@@ -142,12 +142,8 @@ def check_tool_turns(request, log):
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")
 
 
-def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *,
-          exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, cpus=2,
-          audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
-          console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
-          before_start=None, extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False):
-    code, template = next(
+def ovmf_paths():
+    return next(
         (Path(folder) / code, Path(folder) / variables)
         for folder, code, variables in [
             ("/usr/share/OVMF", "OVMF_CODE_4M.fd", "OVMF_VARS_4M.fd"),
@@ -155,6 +151,14 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             ("/usr/share/edk2/x64", "OVMF_CODE.4m.fd", "OVMF_VARS.4m.fd"),
         ] if (Path(folder) / code).exists()
     )
+
+
+def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False, *,
+          exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, cpus=2,
+          audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
+          console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
+          before_start=None, extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False):
+    code, template = ovmf_paths()
     variables = tmp / "vars.fd"
     shutil.copyfile(template, variables)
     log = tmp / "serial.log"

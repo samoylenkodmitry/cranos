@@ -2679,6 +2679,59 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
 }
 
 
+// Terminal shares the build slot and completion tickets with HTTP and chat.
+// Report only the command and status here. The full reply belongs in Terminal.
+pub(crate) fn terminal_result(outcome: ToolOutcome) -> (u8, String) {
+    let failed = outcome.result_text.starts_with("error:");
+    crate::kprintln!(
+        "[terminal] {} {}",
+        outcome.resolved_name,
+        if failed { "error" } else { "ok" }
+    );
+    (if failed { 3 } else { 2 }, outcome.result_text)
+}
+
+pub(crate) fn terminal_command(
+    line: &str,
+    pending: &mut Option<BuildReceipt>,
+) -> Option<(u8, String)> {
+    let (name, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let args = args.trim();
+    match name {
+        "toolchain" => return Some(match crate::toolchain::terminal(args) {
+            Ok(body) => (2, body),
+            Err(e) => (3, format!("error: {e}")),
+        }),
+        "rust_app" | "vm_exec" => {}
+        _ => return None,
+    }
+    let Ok(body @ serde_json::Value::Object(_)) = serde_json::from_str(args) else {
+        return Some((3, "expected a JSON object with an action".into()));
+    };
+    let Some(action) = body.get("action").and_then(|a| a.as_str()) else {
+        return Some((3, "missing action".into()));
+    };
+    if pending.is_some() && matches!(action, "run" | "build" | "append") {
+        return Some((3, "terminal build pending".into()));
+    }
+    let Ok(inv) = try_begin_invocation() else {
+        return Some((3, "tool queue full".into()));
+    };
+    let payload = body.to_string();
+    let mut outcome = if name == "rust_app" {
+        rust_app(&payload)
+    } else {
+        submit_build(&payload)
+    };
+    if let Some(mut receipt) = outcome.wait_for_build.take() {
+        receipt.attach_invocation(inv);
+        *pending = Some(receipt);
+        return Some((2, outcome.display_line));
+    }
+    let _ = commit_outcome(inv, &outcome);
+    Some(terminal_result(outcome))
+}
+
 fn rust_app(json: &str) -> ToolOutcome {
     let action = extract_json_str(json, "action").unwrap_or_default();
     let name = extract_json_str(json, "name").unwrap_or_default();
@@ -2719,7 +2772,7 @@ fn rust_app(json: &str) -> ToolOutcome {
         Ok(receipt) => receipt,
         Err(e) => return finish(Err(e.into())),
     };
-    crate::kprintln!("[tool] rust_app({}) -> queued build_id={}", json, receipt.id);
+    crate::kprintln!("[tool] rust_app({}) -> queued build_id={}", backend.as_str(), receipt.id);
     let mut out = ToolOutcome::plain("rust_app".into(), format!("[rust_app {} compiling]", receipt.id), String::new());
     out.wait_for_build = Some(BuildReceipt {
         tool: "rust_app",

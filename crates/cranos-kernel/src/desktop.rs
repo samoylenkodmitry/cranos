@@ -1261,7 +1261,7 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         return (
             2,
             String::from(
-                "Commands: help | clear | sys | smart | zims | adb <cmd> | ls <path> | cat <path> | ping <host> | asm <x86_64> | <CranScript code>",
+                "Commands: help | clear | sys | smart | zims | adb <cmd> | ls <path> | cat <path> | ping <host> | asm <x86_64> | toolchain verify <sha256> [commit] | toolchain status/cancel <id> | rust_app <json> | vm_exec <json> | <CranScript code>",
             ),
             false,
             false,

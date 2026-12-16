@@ -2058,6 +2058,7 @@ fn kernel_main(
     }
     let mut api_req_seq = 0u64;
     let mut active_api: Option<ActiveApiStream> = None;
+    let mut terminal_build: Option<tools::BuildReceipt> = None;
 
     loop {
         let mut input_triggered_render = false;
@@ -2090,6 +2091,16 @@ fn kernel_main(
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
         let guest_busy = tools::poll_guest() | worker::poll_worker();
+        if terminal_build.as_ref().is_some_and(tools::is_build_complete)
+            && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
+        {
+            let _ = tools::commit_outcome(inv, &outcome);
+            let mut s = shared.borrow_mut();
+            let (kind, message) = tools::terminal_result(outcome);
+            s.terminal.push(kind, message);
+            s.scroll_app_to_end(desktop::AppId::Terminal);
+            s.notify();
+        }
         while let Some((conn_idx, inv, outcome)) = net::take_completed_build() {
             let _ = tools::commit_outcome(inv, &outcome);
             finish_tool_http(conn_idx, &outcome);
@@ -3084,6 +3095,17 @@ fn kernel_main(
                 && ui.active_window_is(desktop::AppId::Guest.title())
                 && live_window::keyboard(&shared.borrow().desktop, ev)
             {
+                continue;
+            }
+            if let InputEvent::KeyDown {
+                key: KeyCode::Char('t' | 'T'),
+                ctrl: true,
+                alt: true,
+                ..
+            } = ev
+            {
+                shared.borrow_mut().actions.push(UiAction::WinOpen(desktop::AppId::Terminal));
+                input_triggered_render = true;
                 continue;
             }
             match route_host_input(
@@ -4378,7 +4400,10 @@ fn kernel_main(
                             s.terminal.push(1, format!("> {}", trimmed));
                             s.terminal.input.clear();
                         }
-                        let (kind, out, drew, inter) = desktop::exec_terminal(trimmed);
+                        let (kind, out, drew, inter) = match tools::terminal_command(trimmed, &mut terminal_build) {
+                            Some((kind, out)) => (kind, out, false, false),
+                            None => desktop::exec_terminal(trimmed),
+                        };
                         if drew {
                             need_full_repaint = true;
                             hold_static_canvas = !inter;

@@ -258,6 +258,25 @@ pub fn poll() {
     scan.slot.tick(cpu::now_nanos);
 }
 
+pub fn terminal(args: &str) -> Result<String> {
+    let mut fields = args.split_ascii_whitespace();
+    let reply = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some("verify"), Some(pin), commit, None) => {
+            start_scan(digest(pin)?, commit.map(String::from))?
+        }
+        (Some(op @ ("status" | "cancel")), Some(id), None, None) => {
+            scan_status(id.parse().map_err(|_| "invalid scan ID")?, op == "cancel")?
+        }
+        _ => return Err("toolchain verify <sha256> [commit] | toolchain status/cancel <id>"),
+    };
+    crate::kprintln!(
+        "[terminal] toolchain {} {}",
+        reply["id"],
+        reply["state"].as_str().unwrap_or("unknown")
+    );
+    Ok(reply.to_string())
+}
+
 pub fn start(body: &str) -> Result<String> {
     let body: serde_json::Value = serde_json::from_str(body).map_err(|_| "invalid scan request")?;
     let pin = manifest_id(&body)?;
@@ -270,16 +289,24 @@ pub fn start(body: &str) -> Result<String> {
                 .ok_or("invalid rustc commit")
         })
         .transpose()?;
+    Ok(start_scan(pin, commit)?.to_string())
+}
+
+fn start_scan(pin: Id, commit: Option<String>) -> Result<serde_json::Value> {
     let mut scan = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     let id = scan.last.checked_add(1).ok_or("scan IDs exhausted")?;
     scan.slot
         .start(|| (id, verify(pin, commit)))
         .map_err(|_| "toolchain scan busy")?;
     scan.last = id;
-    Ok(json!({"id": id, "state":"running"}).to_string())
+    Ok(json!({"id": id, "state":"running"}))
 }
 
 pub fn status(id: u64, cancel: bool) -> Result<String> {
+    Ok(scan_status(id, cancel)?.to_string())
+}
+
+fn scan_status(id: u64, cancel: bool) -> Result<serde_json::Value> {
     let mut scan = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     if cancel {
         scan.slot.cancel(id, || Err("cancelled"));
@@ -291,5 +318,5 @@ pub fn status(id: u64, cancel: bool) -> Result<String> {
         Some(Err("cancelled")) => json!({"id":id, "state":"cancelled"}),
         Some(Err(reason)) => json!({"id":id, "state":"failed", "error":reason}),
     };
-    Ok(body.to_string())
+    Ok(body)
 }

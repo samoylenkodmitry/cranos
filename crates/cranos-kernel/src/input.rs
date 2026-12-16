@@ -317,6 +317,7 @@ pub fn poll_serial() {
             b'\r' | b'\n' => Some(KeyCode::Enter),
             0x08 | 0x7F => Some(KeyCode::Backspace),
             b'\t' => Some(KeyCode::Tab),
+            0x14 => Some(KeyCode::Char('t')), // COM1 Ctrl+T opens Terminal.
             0x1B => Some(KeyCode::Escape),
             0x20..=0x7E => Some(KeyCode::Char(b as char)),
             _ => None,
@@ -325,8 +326,8 @@ pub fn poll_serial() {
             push(InputEvent::KeyDown {
                 key,
                 shift: false,
-                ctrl: false,
-                alt: false,
+                ctrl: b == 0x14,
+                alt: b == 0x14,
             });
             push(InputEvent::KeyUp { key });
         }

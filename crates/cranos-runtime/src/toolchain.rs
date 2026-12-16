@@ -10,7 +10,7 @@ pub const PAGE: usize = 4096;
 pub const CHUNK: usize = 128 * 1024;
 pub const TARGET: &str = "x86_64-unknown-cranos";
 const SPEC: &[u8] = include_bytes!("../../../x86_64-unknown-cranos.json");
-const MAGIC: &[u8] = b"CRANBLD1";
+const MAGIC: &[u8; 8] = b"CRANBLD1";
 const INDEX_LIMIT: usize = 128 * 1024;
 type Result<T> = core::result::Result<T, &'static str>;
 pub type Id = [u8; 32];
@@ -279,28 +279,41 @@ impl Catalog {
 
     /// Skip unrelated disks. A caller must reject duplicate matches.
     pub async fn open(source: &mut impl Source, pin: Id) -> Result<Option<Self>> {
-        if source.size() < PAGE {
+        let Some(index) = read_index(source, pin, MAGIC).await? else {
             return Ok(None);
-        }
-        let mut header = vec![0; PAGE];
-        source.read(0, &mut header).await?;
-        if &header[..8] != MAGIC || header[12..44] != pin {
-            return Ok(None);
-        }
-        let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-        if !(1..=INDEX_LIMIT).contains(&len)
-            || header[44..].iter().any(|&byte| byte != 0)
-            || PAGE + align(len)? > source.size()
-        {
-            return Err("invalid build volume header");
-        }
-        let mut index = vec![0; align(len)?];
-        source.read(PAGE, &mut index).await?;
-        if Id::from(Sha256::digest(&index[..len])) != pin {
-            return Err("manifest digest mismatch");
-        }
-        Self::parse(&index[..len], source.size()).map(Some)
+        };
+        Self::parse(&index, source.size()).map(Some)
     }
+}
+
+/// The source and compiler volumes share a page-aligned, pinned index envelope.
+pub(crate) async fn read_index(
+    source: &mut impl Source,
+    pin: Id,
+    magic: &[u8; 8],
+) -> Result<Option<Vec<u8>>> {
+    if source.size() < PAGE {
+        return Ok(None);
+    }
+    let mut header = vec![0; PAGE];
+    source.read(0, &mut header).await?;
+    if &header[..8] != magic || header[12..44] != pin {
+        return Ok(None);
+    }
+    let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+    if !(1..=INDEX_LIMIT).contains(&len)
+        || header[44..].iter().any(|&byte| byte != 0)
+        || PAGE + align(len)? > source.size()
+    {
+        return Err("invalid volume header");
+    }
+    let mut index = vec![0; align(len)?];
+    source.read(PAGE, &mut index).await?;
+    if Id::from(Sha256::digest(&index[..len])) != pin {
+        return Err("manifest digest mismatch");
+    }
+    index.truncate(len);
+    Ok(Some(index))
 }
 
 impl Entry {

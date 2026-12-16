@@ -1,5 +1,7 @@
 //! Pinned, immutable source snapshots. The caller provides a trusted root ID.
 //! The same object reader serves offline extraction and scoped process inputs.
+pub mod frozen;
+
 use crate::{
     toolchain::{Id, digest},
     worker::{Workspace, is_valid_rel_path},

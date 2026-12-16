@@ -328,6 +328,19 @@ impl Workspace {
         Ok(())
     }
 
+    /// After a worker exits, carry only its declared output into the next
+    /// process. No writable scratch files or directories cross this boundary.
+    pub fn seal_output(mut self, path: &str) -> Result<Self, i64> {
+        if self.inputs.contains(path) || self.get(path).is_none_or(|data| data.is_empty()) {
+            return Err(EINVAL);
+        }
+        self.inputs.insert(path.to_string());
+        self.files.retain(|name, _| self.inputs.contains(name));
+        self.dirs.clear();
+        self.total_bytes = self.files.values().map(Vec::len).sum();
+        Ok(self)
+    }
+
     pub fn file_count(&self) -> usize {
         self.files.len()
     }

@@ -14,6 +14,7 @@ use cranos_runtime::builder::{
     format_backends_report,
 };
 use cranos_runtime::guest::Window;
+use cranos_runtime::source_store::frozen::Plan;
 
 use crate::mem;
 use crate::process;
@@ -145,7 +146,10 @@ pub fn build_output(
     kernel: bool,
 ) -> Result<(String, Vec<u8>), String> {
     let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
-    builds.select(id, name, kernel).cloned().map_err(String::from)
+    builds
+        .select(id, name, kernel)
+        .cloned()
+        .map_err(String::from)
 }
 
 pub fn pin_build(id: u64) -> Result<usize, String> {
@@ -244,14 +248,31 @@ async fn run_native_workspace(
     };
     let is_sandbox = spec.layout == NativeLayout::Sandbox;
     let exec_after = spec.exec && !is_sandbox;
-    let entry_path = if is_sandbox {
-        files
-            .iter()
-            .find(|(p, _)| *p == "app.rs")
-            .map(|(p, _)| *p)
-            .ok_or_else(|| String::from("native sandbox build requires app.rs in workspace"))?
+    let (ws, plan, provenance) = if let Some(source) = spec.frozen {
+        if !files.is_empty() || is_sandbox {
+            return Err("frozen build requires standalone layout and no RAM inputs".into());
+        }
+        let (ws, plan) = toolchain::load_frozen(source, pin)
+            .await
+            .map_err(String::from)?;
+        let hex = |id: [u8; 32]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let info = format!(
+            " frozen={} snapshot={} toolchain={} units={}",
+            hex(source),
+            hex(plan.snapshot),
+            hex(pin),
+            plan.units.len()
+        );
+        (ws, plan, info)
     } else {
-        ["src/main.rs", "src/app.rs", "main.rs", "app.rs"]
+        let entry_path = if is_sandbox {
+            files
+                .iter()
+                .find(|(p, _)| *p == "app.rs")
+                .map(|(p, _)| *p)
+                .ok_or_else(|| String::from("native sandbox build requires app.rs in workspace"))?
+        } else {
+            ["src/main.rs", "src/app.rs", "main.rs", "app.rs"]
             .into_iter()
             .find(|cand| files.iter().any(|(p, _)| p == cand))
             .ok_or_else(|| {
@@ -259,92 +280,87 @@ async fn run_native_workspace(
                     "native build requires src/main.rs, src/app.rs, main.rs, or app.rs in workspace",
                 )
             })?
+        };
+
+        let mut ws = Workspace::default();
+        for (path, data) in files {
+            if NativeBuildSpec::is_reserved_input_path(path) {
+                return Err(format!(
+                    "native workspace rejects reserved input path '{path}'"
+                ));
+            }
+            ws.insert_input(path, data.to_vec())
+                .map_err(|e| format!("native workspace input '{path}' failed (errno={e})"))?;
+        }
+
+        (ws, Plan::single(entry_path), String::new())
     };
 
-    let mut ws = Workspace::default();
-    for (path, data) in files {
-        if NativeBuildSpec::is_reserved_input_path(path) {
-            return Err(format!(
-                "native workspace rejects reserved input path '{path}'"
-            ));
-        }
-        ws.insert_input(path, data.to_vec())
-            .map_err(|e| format!("native workspace input '{path}' failed (errno={e})"))?;
-    }
-
     // Step 1: compile Rust source natively via verified bin/rustc (loaded outside workspace quota).
-    let (ws, rustc_elf, sysroot) =
+    let (mut ws, rustc_elf, sysroot) =
         toolchain::load_native_step(pin, &commit, "bin/rustc", ws, true, is_sandbox)
             .await
             .map_err(|e| format!("native toolchain load failed: {e}"))?;
-    let mut rustc_args = alloc::vec![
-        String::from("/bin/rustc"),
-        String::from("--edition=2024"),
-        String::from(if is_sandbox {
-            "--crate-type=rlib"
-        } else {
-            "--crate-type=staticlib"
-        }),
-        String::from("--crate-name=app"),
-        String::from("--target=/x86_64-unknown-cranos.json"),
-        String::from("-Z"),
-        String::from("unstable-options"),
-        String::from("-C"),
-        String::from("panic=abort"),
-        String::from("-C"),
-        String::from("opt-level=2"),
-        String::from("--sysroot=/"),
-        String::from("-L"),
-        String::from("all=/lib/rustlib/x86_64-unknown-cranos/lib"),
-    ];
-    if !is_sandbox {
-        rustc_args.push(String::from("--extern"));
-        rustc_args.push(String::from("cranos_hosted"));
-    }
+    let mut rustc_slices = 0u64;
+    let mut rustc_peak = 0usize;
+    let mut compiler_log = String::new();
     let compiled_artifact = if is_sandbox {
         "tmp/libapp.rlib"
     } else {
         "tmp/libapp.a"
     };
-    rustc_args.push(String::from("-o"));
-    rustc_args.push(format!("/{compiled_artifact}"));
-    rustc_args.push(format!("/{entry_path}"));
+    for i in 0..plan.units.len() {
+        let (rustc_args, output) = plan.invocation(i, is_sandbox);
+        let rustc_cfg = WorkerConfig {
+            args: rustc_args,
+            env: alloc::vec![(String::from("RUSTC_BOOTSTRAP"), String::from("1"))],
+            stdin: Vec::new(),
+            memory_limit: 768 << 20,
+            time_budget_ns: 120_000_000_000,
+            depth: 0,
+        };
+        let rustc_proc = HeadlessProcess::load(&rustc_elf, rustc_cfg)?;
+        let (comp, next) = worker::run_loaded_worker(rustc_proc, ws).await?;
+        let comp_err = String::from_utf8_lossy(&comp.stderr).into_owned();
+        let comp_out = String::from_utf8_lossy(&comp.stdout).into_owned();
+        if comp.fault_vector.is_some() || comp.exit_code != 0 {
+            let detail = if comp_err.trim().is_empty() {
+                format!(
+                    "native rustc failed exit={} fault={:?}",
+                    comp.exit_code, comp.fault_vector
+                )
+            } else {
+                comp_err.trim().into()
+            };
+            let exit_code = if comp.fault_vector.is_some() && comp.exit_code == 0 {
+                1
+            } else {
+                comp.exit_code
+            };
+            return Err(format!(
+                "exit_status={exit_code} backend=native unit={i} rustc_slices={} rustc_peak_mib={} worker_allocated_after={} arena_bytes_after={}\n{detail}",
+                comp.slices,
+                comp.peak_bytes >> 20,
+                process::allocated(),
+                mem::vm_arena_used_bytes()
+            ));
+        }
 
-    let rustc_cfg = WorkerConfig {
-        args: rustc_args,
-        env: alloc::vec![(String::from("RUSTC_BOOTSTRAP"), String::from("1"))],
-        stdin: Vec::new(),
-        memory_limit: 768 << 20,
-        time_budget_ns: 120_000_000_000,
-        depth: 0,
-    };
-    let rustc_proc = HeadlessProcess::load(&rustc_elf, rustc_cfg)?;
-    drop(rustc_elf);
-    let (comp, ws) = worker::run_loaded_worker(rustc_proc, ws).await?;
-    let comp_err = String::from_utf8_lossy(&comp.stderr).into_owned();
-    let comp_out = String::from_utf8_lossy(&comp.stdout).into_owned();
-    if comp.fault_vector.is_some() || comp.exit_code != 0 {
-        let detail = if comp_err.trim().is_empty() {
-            format!(
-                "native rustc failed exit={} fault={:?}",
-                comp.exit_code, comp.fault_vector
-            )
-        } else {
-            comp_err.trim().into()
-        };
-        let exit_code = if comp.fault_vector.is_some() && comp.exit_code == 0 {
-            1
-        } else {
-            comp.exit_code
-        };
-        return Err(format!(
-            "exit_status={exit_code} backend=native rustc_slices={} rustc_peak_mib={} worker_allocated_after={} arena_bytes_after={}\n{detail}",
-            comp.slices,
-            comp.peak_bytes >> 20,
-            process::allocated(),
-            mem::vm_arena_used_bytes()
-        ));
+        rustc_slices = rustc_slices.saturating_add(comp.slices);
+        rustc_peak = rustc_peak.max(comp.peak_bytes);
+        ws = next
+            .seal_output(&output)
+            .map_err(|_| format!("native compiler did not produce {output}"))?;
+        for chunk in [comp_out, comp_err] {
+            if !chunk.trim().is_empty()
+                && compiler_log.len() < cranos_runtime::worker::MAX_STDIO_BYTES
+            {
+                compiler_log.push_str(chunk.trim_end());
+                compiler_log.push('\n');
+            }
+        }
     }
+    drop(rustc_elf);
 
     // Step 2: link natively via verified bin/ld on the same scoped workspace.
     let (ws, ld_elf, _) =
@@ -381,7 +397,7 @@ async fn run_native_workspace(
     let ld_out = String::from_utf8_lossy(&linked.stdout).into_owned();
     let ld_err = String::from_utf8_lossy(&linked.stderr).into_owned();
     let mut combined_log = String::new();
-    for chunk in [&comp_out, &comp_err, &ld_out, &ld_err] {
+    for chunk in [&compiler_log, &ld_out, &ld_err] {
         if !chunk.trim().is_empty() {
             if !combined_log.is_empty() {
                 combined_log.push('\n');
@@ -391,10 +407,10 @@ async fn run_native_workspace(
     }
     let arena_after = mem::vm_arena_used_bytes();
     let metrics = format!(
-        "backend=native layout={} rustc_slices={} rustc_peak_mib={} ld_slices={} ld_peak_mib={} worker_allocated_after={} arena_bytes_after={}",
+        "backend=native layout={} rustc_slices={} rustc_peak_mib={} ld_slices={} ld_peak_mib={} worker_allocated_after={} arena_bytes_after={}{provenance}",
         spec.layout.as_str(),
-        comp.slices,
-        comp.peak_bytes >> 20,
+        rustc_slices,
+        rustc_peak >> 20,
         linked.slices,
         linked.peak_bytes >> 20,
         process::allocated(),
@@ -423,7 +439,10 @@ async fn run_native_workspace(
         }
     }
     out_files.push((String::from(".vm_status.txt"), b"0".to_vec()));
-    out_files.push((String::from(".vm_log.txt"), combined_log.as_bytes().to_vec()));
+    out_files.push((
+        String::from(".vm_log.txt"),
+        combined_log.as_bytes().to_vec(),
+    ));
     Ok(BuildExecution {
         backend: BuildBackend::NativeProcess,
         fallback_log: combined_log,

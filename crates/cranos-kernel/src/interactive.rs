@@ -2,9 +2,9 @@
 //! and clock belong to the desktop and survive a new build or model unload.
 use crate::applications::Entry;
 use crate::{
-    cpu,
+    build_service, cpu,
     desktop_apps::{DeChip, de_txt},
-    elf_loader, sandbox, svm,
+    elf_loader, sandbox,
     tools::json_escape,
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -121,7 +121,7 @@ pub fn restore() {
                     .current
                     .build
                     .max(app.previous.as_ref().map_or(0, |p| p.build));
-                svm::reserve_build_ids(high);
+                build_service::reserve_build_ids(high);
                 crate::kprintln!(
                     "[rust_app] restored {} build={} schema={}",
                     app.name,
@@ -412,18 +412,16 @@ pub fn prepare(
     })
 }
 
-pub async fn install(id: u64, candidate: Candidate) -> Result<String, String> {
+pub async fn install(
+    id: u64,
+    backend: cranos_runtime::builder::BuildBackend,
+    candidate: Candidate,
+) -> Result<String, String> {
     let source = candidate.program.rust();
-    let result = svm::workspace_job(
-        "vol0:/boot/vmlinuz-linux-lts",
-        "/EFI/cranos/CRANOSBL.CPO",
-        Some("vol0:/cranos/slotb_builder.img"),
-        768,
-        8,
-        6_000_000,
-        &[(".cmd.sh", BUILD), ("app.rs", source.as_bytes())],
-        None,
-    )
+    let files = [(".cmd.sh", BUILD), ("app.rs", source.as_bytes())];
+    let result = build_service::run_workspace(build_service::WorkspaceRequest::with_defaults(
+        backend, &files,
+    ))
     .await?;
     // The SVM runner has verified this guest's lease. Other applications
     // may still hold independent arena reservations.

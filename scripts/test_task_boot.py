@@ -578,8 +578,33 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         def vm(**args):
             return request("/tool", {"name": "vm_exec", "args": args})["result"]
         assert vm(cmd="true").startswith("error:")
+        svm_ready = request("/vm/status")["ready_for_vmrun"]
+        expected_linux = "available" if svm_ready else "unsupported"
+        assert vm(action="backends") == f"default=linux_guest backends=linux_guest({expected_linux}),native_process(not_installed)"
+        schemas_raw = request("/tool", {"name": "find_tools", "args": {"names": "rust_app,vm_exec"}})["result"]
+        for tool_name in ("rust_app", "vm_exec"):
+            match = re.search(rf'\{{[^\n]*"name":"{tool_name}"[^\n]*\}}', schemas_raw)
+            assert match, (tool_name, schemas_raw)
+            schema = json.loads(match[0])
+            props = schema["parameters"]["properties"]
+            assert props["backend"]["enum"] == ["auto", "linux_guest", "native_process"], (tool_name, props)
+            if tool_name == "vm_exec":
+                assert "backends" in props["action"]["enum"], props
         assert vm(action="pinned") == "pinned_builds=0"
         assert vm(action="pin", build_id=999).startswith("error: stale build_id")
+        bad_backend = vm(action="run", backend="bogus", cmd="true")
+        assert "unknown build backend" in bad_backend, bad_backend
+        bad_type_backend = vm(action="run", backend=123, cmd="true")
+        assert "invalid 'backend' parameter" in bad_type_backend, bad_type_backend
+        native_win = vm(action="window", backend="native_process")
+        assert "does not support interactive guest windows" in native_win, native_win
+        assert not request("/vm/window")["active"]
+        native_run = vm(action="run", backend="native_process", inputs="", cmd="true")
+        assert "native_process build backend is not installed" in native_run and "arena_bytes_after=0" in native_run, native_run
+        native_ticket = vm(action="start", backend="native_process", inputs="", cmd="true")
+        native_id = int(re.search(r"build_id=(\d+)", native_ticket)[1])
+        native_status = vm(action="status", build_id=native_id)
+        assert "native_process build backend is not installed" in native_status and "arena_bytes_after=0" in native_status, native_status
         missing_in = vm(action="run", inputs="missing_source.rs", cmd="true")
         assert "declared input not found" in missing_in and "arena_bytes_after=0" in missing_in, missing_in
         bad_in = vm(action="run", inputs="../escape.rs", cmd="true")
@@ -611,6 +636,8 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
             assert reply["tool"] == "rust_app", reply
             return reply["result"]
         assert rust_app("build", name="Test", source="Go: running=true;").startswith("error:")
+        native_app = rust_app("build", name="Test", backend="native_process", source="Go: running=true;")
+        assert "native_process build backend is not installed" in native_app, native_app
         assert rust_app("list") == "[]"
         assert request("/vm/status")["vm_arena_used_bytes"] == 0
         for action in ("check", "run"):

@@ -34,7 +34,7 @@ use crate::xhci;
 /// Compact canonical JSON entries for built-in bare-metal specialist tools (`sort_keys=true`).
 const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Route native apps and monitors by handle. Use list to discover handles, run IDs and surfaces. Open attaches a view. Start runs in the background. Close needs the current run and surface. Stop needs the current run. Metrics reports process scheduling for a handle and current run. Invoke requires the current run, surface and a listed control. Supply input for text. Refresh the surface after input.","name":"application","parameters":{"properties":{"action":{"enum":["list","open","start","close","stop","invoke","metrics"],"type":"string"},"handle":{"type":"integer"},"run":{"type":"integer"},"surface":{"type":"integer"},"control":{"type":"string"},"input":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
-    r#"{"description":"Build native Rust controls. For an editable text field start the source with @field 2 then a newline. Each button returns &str from state or input. Example: @field 2\nApply: input\nRevert: state. Pass input for a programmatic press. For a stopwatch, timer or counter use the following format. build creates or replaces all buttons. append adds only new buttons to the same name. Both open the window and retain state. Source has 1 to 4 lines, each Label: Rust statements. Use real newlines and short labels. Mutable variables are running (bool), ms (u64 elapsed time automatically advancing when running), count (u64). Example: Add: count+=1;\nReset: running=false; ms=0; count=0; The Reset button must clear all three fields. Only set counter when adding a counter button. It labels count, e.g. Laps. Use save(name) to persist the source, executable, undo and data in the launcher across boots. Use list to find the name. Unpin keeps a temporary copy. Never simulate clicks unless asked.","name":"rust_app","parameters":{"properties":{"action":{"enum":["build","append","query","list","press","close","open","undo","save","unpin","remove"],"type":"string"},"name":{"type":"string"},"source":{"type":"string"},"button":{"type":"string"},"input":{"type":"string"},"counter":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Build native Rust controls. For an editable text field start the source with @field 2 then a newline. Each button returns &str from state or input. Example: @field 2\nApply: input\nRevert: state. Pass input for a programmatic press. For a stopwatch, timer or counter use the following format. build creates or replaces all buttons. append adds only new buttons to the same name. Both open the window and retain state. Source has 1 to 4 lines, each Label: Rust statements. Use real newlines and short labels. Mutable variables are running (bool), ms (u64 elapsed time automatically advancing when running), count (u64). Example: Add: count+=1;\nReset: running=false; ms=0; count=0; The Reset button must clear all three fields. Only set counter when adding a counter button. It labels count, e.g. Laps. Optional backend for build/append: auto (default), linux_guest, or native_process. Use save(name) to persist the source, executable, undo and data in the launcher across boots. Use list to find the name. Unpin keeps a temporary copy. Never simulate clicks unless asked.","name":"rust_app","parameters":{"properties":{"action":{"enum":["build","append","query","list","press","close","open","undo","save","unpin","remove"],"type":"string"},"backend":{"enum":["auto","linux_guest","native_process"],"type":"string"},"name":{"type":"string"},"source":{"type":"string"},"button":{"type":"string"},"input":{"type":"string"},"counter":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Generate a background telemetry task. sources reports sensor availability. run(id,source) starts or revises it. The source gpu_c 1000 60 1 line keeps one minute at one sample per second. The fields are sensor (cpu_c|gpu_c|cpu_mhz|cpu_fan_pct|gpu_fan_pct), period ms 250..60000, count 2..600, moving average width 1..count, line|bars. Use width 1 for raw readings unless the user asks for smoothing. Use the current result for smoothing. Only plotted_average is smoothed. The latest reading and peak are always raw, even on a bar graph. The window holds valid readings and gaps. The readings count since start can exceed the window. Use list to find existing ids. Use open for a graph. Query returns latest and peak. pin saves the definition for manual start on reboot.","name":"task","parameters":{"properties":{"action":{"enum":["sources","run","start","query","list","open","close","undo","pin","unpin","stop","remove"],"type":"string"},"id":{"type":"string"},"source":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"List firmware ACPI tables (including DSDT and indexed SSDTs) with checksum audit, or hex-dump up to 2 KiB of a named 4-character table (sig, optional index for repeated SSDTs, optional byte offset).","name":"acpi_tables","parameters":{"properties":{"index":{"type":"integer"},"offset":{"type":"integer"},"sig":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Play polyphonic chords, drums (K/S/H/P/T), and melodies on Intel HDA speakers or freq+ms+wave.","name":"audio_play","parameters":{"properties":{"freq":{"type":"number"},"melody":{"type":"string"},"ms":{"type":"integer"},"wave":{"type":"string"}},"type":"object"},"type":"function"}"#,
@@ -69,7 +69,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"List all USB devices detected across active xHCI root ports with VID:PID, class/subclass/protocol, interface descriptors, and endpoints resolved dynamically from usb.ids.","name":"usb_list","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect bare-metal USB ADB connection status (attached Android/Quest headset VID:PID, serial, composite NCM state, RSA key source, and session banner).","name":"adb_status","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run a native bare-metal USB ADB command on the attached Android/Quest device: pass cmd for `adb shell <cmd>`, or args for full CLI (`devices`, `logcat -t 80`, `push <src> <dst>`, `install <apk>`, `launch <pkg>`, `reboot`).","name":"adb_shell","parameters":{"properties":{"args":{"type":"string"},"cmd":{"type":"string"},"timeout_ms":{"type":"integer"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Run cmd in a disposable Linux VM. action=run waits, start detaches, window opens an interactive guest (omit cmd for Linux sketch pad). status/cancel/pin/unpin require build_id; pinned lists pinned builds. inputs: newline-separated relative /ram paths (default non-app /ram files; empty string imports none). Returns build_id and /work/out files with size, kind, and SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"action":{"type":"string","enum":["run","start","window","status","cancel","pin","unpin","pinned"]},"build_id":{"type":"integer"},"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run a workspace build or disposable Linux guest. action=run waits, start detaches, window opens an interactive Linux guest (omit cmd for Linux sketch pad). status/cancel/pin/unpin require build_id; pinned lists pinned builds; backends lists available build backends. Optional backend: auto (default), linux_guest, or native_process. inputs: newline-separated relative /ram paths (default non-app /ram files; empty string imports none). Returns build_id and /work/out files with size, kind, and SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"action":{"type":"string","enum":["run","start","window","status","cancel","pin","unpin","pinned","backends"]},"backend":{"type":"string","enum":["auto","linux_guest","native_process"]},"build_id":{"type":"integer"},"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
@@ -520,7 +520,16 @@ fn selected_output(payload: &str, kernel: bool) -> Result<(String, Vec<u8>), Str
     if (payload.contains("\"build_id\"") && id.is_none()) || (payload.contains("\"artifact\"") && name.is_none()) {
         return Err(String::from("invalid build_id or artifact"));
     }
-    crate::svm::build_output(id, name.as_deref(), kernel)
+    crate::build_service::build_output(id, name.as_deref(), kernel)
+}
+
+fn parse_build_backend(json: &str) -> Result<cranos_runtime::builder::BuildBackend, String> {
+    let raw = extract_optional_str_field(json, "backend")
+        .map_err(|_| String::from("invalid 'backend' parameter: expected string"))?;
+    cranos_runtime::builder::BuildBackend::resolve(
+        raw.as_deref(),
+        crate::build_service::default_backend(),
+    )
 }
 
 fn parse_opt_hex16(raw: Option<String>) -> Option<u16> {
@@ -533,37 +542,6 @@ fn parse_opt_subsys(raw: Option<String>) -> Option<(u16, u16)> {
     let s = raw?;
     let (v, d) = s.trim().split_once(':')?;
     Some((parse_opt_hex16(Some(String::from(v)))?, parse_opt_hex16(Some(String::from(d)))?))
-}
-
-fn format_vm_serial(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let body = text.find("CRANOS_BUILDER_INIT").map_or(text.as_ref(), |i| &text[i..]);
-    let mut lines = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let cleaned = if trimmed.starts_with('[')
-            && let Some(pos) = trimmed.find("] ")
-            && pos <= 15
-        {
-            &trimmed[pos + 2..]
-        } else {
-            trimmed
-        };
-        lines.push(cleaned);
-    }
-    let joined = lines.join("\n");
-    if joined.len() > 3200 {
-        let mut start = joined.len() - 3200;
-        while !joined.is_char_boundary(start) {
-            start += 1;
-        }
-        format!("...{}", &joined[start..])
-    } else {
-        joined
-    }
 }
 
 /// Extracts a string or primitive value for `"key"` from a JSON object (handles escapes).
@@ -2648,6 +2626,10 @@ fn rust_app(json: &str) -> ToolOutcome {
         let input=extract_json_str(json,"input");
         return finish(crate::interactive::action_with_input(&action, &name, &button,input.as_deref()));
     }
+    let backend = match parse_build_backend(json) {
+        Ok(backend) => backend,
+        Err(msg) => return finish(Err(msg)),
+    };
     let source = extract_json_str(json, "source").unwrap_or_default();
     let counter = extract_json_str(json, "counter");
     let candidate = match crate::interactive::prepare(&name, action == "append", &source, counter.as_deref()) {
@@ -2657,9 +2639,9 @@ fn rust_app(json: &str) -> ToolOutcome {
     let mut jobs = guests();
     let slot = &mut jobs.build;
     let receipt = match slot.start(|| {
-        let id = crate::svm::begin_build();
+        let id = crate::build_service::begin_build();
         (id, async move {
-            match crate::interactive::install(id, candidate).await {
+            match crate::interactive::install(id, backend, candidate).await {
                 Ok(report) => (format!("[rust_app {id} opened]"), report),
                 Err(e) => {
                     let diagnostic: String = e.chars().take(1200).collect();
@@ -2719,16 +2701,21 @@ fn submit_build(json: &str) -> ToolOutcome {
     let mut jobs = guests();
     let slot = &mut jobs.build;
     match action.as_str() {
+        "backends" => ToolOutcome::plain(
+            "vm_exec".into(),
+            String::from("[vm_exec backends]"),
+            crate::build_service::backends_report(),
+        ),
         "pinned" => ToolOutcome::plain(
             "vm_exec".into(),
             String::from("[vm_exec pinned]"),
-            crate::svm::pinned_builds_report(),
+            crate::build_service::pinned_builds_report(),
         ),
         "pin" => {
             let Some(id) = extract_json_u64(json, "build_id") else {
                 return error("expected build_id");
             };
-            match crate::svm::pin_build(id) {
+            match crate::build_service::pin_build(id) {
                 Ok(count) => ToolOutcome::plain(
                     "vm_exec".into(),
                     format!("[vm_exec {id} pinned]"),
@@ -2741,7 +2728,7 @@ fn submit_build(json: &str) -> ToolOutcome {
             let Some(id) = extract_json_u64(json, "build_id") else {
                 return error("expected build_id");
             };
-            match crate::svm::unpin_build(id) {
+            match crate::build_service::unpin_build(id) {
                 Ok(()) => ToolOutcome::plain(
                     "vm_exec".into(),
                     format!("[vm_exec {id} unpinned]"),
@@ -2768,6 +2755,13 @@ fn submit_build(json: &str) -> ToolOutcome {
         "run" | "start" | "window" => {
             if slot.busy() { return error("builder busy"); }
             let interactive = action == "window";
+            let backend = match parse_build_backend(json) {
+                Ok(backend) => backend,
+                Err(msg) => return error(&msg),
+            };
+            if let Err(msg) = backend.validate_mode(interactive) {
+                return error(msg);
+            }
             if interactive && crate::live_window::surface() != 0 {
                 return error("guest window busy");
             }
@@ -2778,7 +2772,7 @@ fn submit_build(json: &str) -> ToolOutcome {
             if extract_optional_str_field(json, "kernel_output").is_err() {
                 return error("invalid 'kernel_output' parameter: expected string");
             }
-            let id = crate::svm::begin_build();
+            let id = crate::build_service::begin_build();
             let mut lease = if interactive {
                 match crate::live_window::Lease::attach(id, None) {
                     Ok(lease) => Some(lease),
@@ -2792,7 +2786,7 @@ fn submit_build(json: &str) -> ToolOutcome {
                 } else { crate::cranscript::ram_snapshot() };
                 (id, async move {
                     let binding = lease.as_ref().map(|producer| producer.0);
-                    let result = run_build(id, &payload, files, binding).await;
+                    let result = run_build(id, backend, &payload, files, binding).await;
                     if let Some(producer) = &mut lease
                         && result.result_text.starts_with("error:")
                     {
@@ -2820,12 +2814,15 @@ fn submit_build(json: &str) -> ToolOutcome {
             }
             accepted
         }
-        _ => error("expected run, start, window, status, cancel, pin, unpin or pinned"),
+        _ => error("expected run, start, window, status, cancel, pin, unpin, pinned or backends"),
     }
 }
 
 async fn run_build(
-    build_id: u64, json_payload: &str, snap: Vec<(String, String)>,
+    build_id: u64,
+    backend: cranos_runtime::builder::BuildBackend,
+    json_payload: &str,
+    snap: Vec<(String, String)>,
     surface: Option<cranos_runtime::surface::Binding>,
 ) -> ToolOutcome {
     let resolved = String::from("vm_exec");
@@ -2866,14 +2863,17 @@ async fn run_build(
         );
     };
     let kernel = extract_json_str(json_payload, "kernel")
-        .unwrap_or_else(|| String::from("vol0:/boot/vmlinuz-linux-lts"));
+        .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
     let initrd = extract_json_str(json_payload, "initrd")
-        .unwrap_or_else(|| String::from("/EFI/cranos/CRANOSBL.CPO"));
+        .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_INITRD));
     let blk = extract_json_str(json_payload, "blk")
-        .or_else(|| Some(String::from("vol0:/cranos/slotb_builder.img")));
-    let mem_mib = extract_json_usize(json_payload, "mem_mib").unwrap_or(768);
-    let disk_mib = extract_json_usize(json_payload, "disk_mib").unwrap_or(8);
-    let max_exits = extract_json_usize(json_payload, "max_exits").unwrap_or(6_000_000) as u32;
+        .or_else(|| Some(String::from(crate::build_service::DEFAULT_LINUX_BLK)));
+    let mem_mib = extract_json_usize(json_payload, "mem_mib")
+        .unwrap_or(crate::build_service::DEFAULT_LINUX_MEM_MIB);
+    let disk_mib = extract_json_usize(json_payload, "disk_mib")
+        .unwrap_or(crate::build_service::DEFAULT_LINUX_DISK_MIB);
+    let max_exits = extract_json_usize(json_payload, "max_exits")
+        .unwrap_or(crate::build_service::DEFAULT_LINUX_MAX_EXITS as usize) as u32;
     let script_body = format!("#!/usr/bin/bash\n{cmd}\n");
     let reserved: &[&str] = if sketch { &["linux_sketch.rs"] } else { &[] };
     let scoped = match cranos_runtime::builder::select_workspace_inputs(
@@ -2901,95 +2901,73 @@ async fn run_build(
         .iter()
         .map(|(p, b)| (p.as_str(), b.as_slice()))
         .collect();
-    match crate::svm::workspace_job(
-        &kernel,
-        &initrd,
-        blk.as_deref(),
-        mem_mib,
-        disk_mib,
-        max_exits,
-        &file_refs,
-        surface.map(cranos_runtime::guest::Window::Job),
-    ).await {
-        Ok(res) => {
-            let mut artifact_summary = Vec::new();
-            let mut pending_ram_writes: Vec<(String, String)> = Vec::new();
-            let mut vm_log: Option<String> = None;
-            let mut vm_status: Option<String> = None;
-            for (rel, data) in &res.out_files {
-                if rel == ".vm_log.txt" {
-                    let s = String::from_utf8_lossy(data);
-                    let clipped = if s.len() > 6000 {
-                        let mut start = s.len() - 6000;
-                        while !s.is_char_boundary(start) {
-                            start += 1;
-                        }
-                        format!("...{}", &s[start..])
-                    } else {
-                        s.into_owned()
-                    };
-                    vm_log = Some(clipped);
-                    continue;
-                }
-                if rel == ".vm_status.txt" {
-                    vm_status = Some(String::from_utf8_lossy(data).trim().into());
-                    continue;
-                }
-                let kind = cranos_runtime::builder::classify_output(rel, data, kernel_output.as_deref());
-                let ram_note = if kind == cranos_runtime::builder::OutputKind::Text
-                    && let Ok(txt) = core::str::from_utf8(data)
-                {
-                    pending_ram_writes.push((format!("/ram/out/{rel}"), String::from(txt)));
-                    " -> /ram/out"
-                } else {
-                    ""
-                };
-                use sha2::{Digest, Sha256};
-                let digest = Sha256::digest(data);
-                artifact_summary.push(format!(
-                    "  {rel} ({} bytes, kind={}{ram_note}) sha256={digest:x}",
-                    data.len(),
-                    kind.as_str(),
-                ));
-            }
-            if let Err(err) = crate::cranscript::ram_preflight_batch(&pending_ram_writes) {
-                return ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    format!("error: build_id={build_id} /ram/out save failed: {err} arena_bytes_after={}", res.arena_bytes_after),
-                );
-            }
-            if let Err(err) = crate::svm::publish_build(build_id, res.out_files, kernel_output) {
-                return ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    format!("error: build_id={build_id} {err} arena_bytes_after={}", res.arena_bytes_after),
-                );
-            }
-            if let Err(err) = crate::cranscript::ram_commit_batch(&pending_ram_writes) {
-                let _ = crate::svm::begin_build();
-                return ToolOutcome::plain(
-                    resolved,
-                    String::from("[tool vm_exec -> error]"),
-                    format!("error: build_id={build_id} /ram/out commit failed: {err} arena_bytes_after={}", res.arena_bytes_after),
-                );
-            }
-            let out_text = vm_log
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format_vm_serial(&res.serial_out));
-            let status_str = vm_status.as_deref().unwrap_or("?");
-            let mut report = format!(
-                "build_id={build_id} exit_status={status_str} vm_exit={:#x} exits={} blk_reads={} arena_bytes_after={}\n",
-                res.exit_code, res.total_exits, res.blk_reads, res.arena_bytes_after
+    let request = crate::build_service::WorkspaceRequest {
+        backend,
+        files: &file_refs,
+        surface: surface.map(cranos_runtime::guest::Window::Job),
+        linux: crate::build_service::LinuxGuestConfig {
+            kernel: &kernel,
+            initrd: &initrd,
+            blk: blk.as_deref(),
+            mem_mib,
+            disk_mib,
+            max_exits,
+        },
+    };
+    match crate::build_service::run_workspace(request).await {
+        Ok(exec) => {
+            let prepared = cranos_runtime::builder::prepare_build_outputs(
+                &exec.out_files,
+                kernel_output.as_deref(),
             );
-            if !artifact_summary.is_empty() {
-                report.push_str(&format!("out_files ({}):\n{}\n", artifact_summary.len(), artifact_summary.join("\n")));
+            if let Err(err) = crate::cranscript::ram_preflight_batch(&prepared.pending_ram_writes) {
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool vm_exec -> error]"),
+                    format!("error: build_id={build_id} /ram/out save failed: {err} arena_bytes_after={}", exec.arena_bytes_after),
+                );
+            }
+            if let Err(err) = crate::build_service::publish_build(
+                build_id,
+                exec.backend,
+                exec.out_files,
+                kernel_output,
+            ) {
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool vm_exec -> error]"),
+                    format!("error: build_id={build_id} {err} arena_bytes_after={}", exec.arena_bytes_after),
+                );
+            }
+            if let Err(err) = crate::cranscript::ram_commit_batch(&prepared.pending_ram_writes) {
+                let _ = crate::build_service::begin_build();
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool vm_exec -> error]"),
+                    format!("error: build_id={build_id} /ram/out commit failed: {err} arena_bytes_after={}", exec.arena_bytes_after),
+                );
+            }
+            let out_text = prepared
+                .log_tail
+                .filter(|s| !s.is_empty())
+                .unwrap_or(exec.fallback_log);
+            let status_str = prepared.exit_status.as_str();
+            let mut report = format!(
+                "build_id={build_id} exit_status={status_str} {}\n",
+                exec.metrics
+            );
+            if !prepared.artifact_lines.is_empty() {
+                report.push_str(&format!(
+                    "out_files ({}):\n{}\n",
+                    prepared.artifact_lines.len(),
+                    prepared.artifact_lines.join("\n")
+                ));
             }
             report.push_str("output:\n");
             report.push_str(&out_text);
             ToolOutcome::plain(
                 resolved,
-                format!("[tool vm_exec(rc={status_str}) -> {} out file(s)]", artifact_summary.len()),
+                format!("[tool vm_exec(rc={status_str}) -> {} out file(s)]", prepared.artifact_lines.len()),
                 report,
             )
         }

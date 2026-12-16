@@ -10,6 +10,7 @@ mod boot_slots;
 mod boot_trace;
 mod startup;
 mod build_job;
+mod build_service;
 mod live_window;
 mod compose_rt;
 mod cpu;

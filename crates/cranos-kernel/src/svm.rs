@@ -14,7 +14,6 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr::write_volatile;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
 
 use crate::mem;
 use crate::ring0;
@@ -130,59 +129,6 @@ const VIRTIO_BLK_PIC_IRQ: u8 = 5;
 const VIRTIO_BLK_RW_PIC_IRQ: u8 = 6;
 const WORKSPACE_MAGIC: &[u8; 8] = b"CRWS0001";
 const WORKSPACE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
-
-static BUILDS: Mutex<cranos_runtime::builder::Builds> =
-    Mutex::new(cranos_runtime::builder::Builds::new());
-
-pub fn reserve_build_ids(id: u64) {
-    BUILDS.lock().unwrap_or_else(|e| e.into_inner()).reserve_through(id);
-}
-
-pub fn begin_build() -> u64 {
-    BUILDS.lock().unwrap_or_else(|e| e.into_inner()).begin()
-}
-
-pub fn publish_build(id: u64, files: Vec<(String, Vec<u8>)>, kernel: Option<String>) -> Result<(), &'static str> {
-    BUILDS.lock().unwrap_or_else(|e| e.into_inner()).publish(id, files, kernel)
-}
-
-pub fn build_output(id: Option<u64>, name: Option<&str>, kernel: bool) -> Result<(String, Vec<u8>), String> {
-    let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
-    builds.select(id, name, kernel).cloned().map_err(String::from)
-}
-
-pub fn pin_build(id: u64) -> Result<usize, String> {
-    BUILDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pin(id)
-        .map_err(String::from)
-}
-
-pub fn unpin_build(id: u64) -> Result<(), String> {
-    BUILDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .unpin(id)
-        .map_err(String::from)
-}
-
-pub fn pinned_builds_report() -> String {
-    let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
-    let list = builds.pinned_summary();
-    if list.is_empty() {
-        return String::from("pinned_builds=0");
-    }
-    let mut out = format!("pinned_builds={}", list.len());
-    for (id, items) in list {
-        out.push_str(&format!("\n  build_id={id}:"));
-        for (name, bytes, is_kernel) in items {
-            let kind = if is_kernel { "kernel" } else { "elf" };
-            out.push_str(&format!(" {name}({bytes}B,kind={kind})"));
-        }
-    }
-    out
-}
 
 pub(crate) unsafe fn handle_gpu_svc_send(
     gbase: u64,
@@ -1195,6 +1141,10 @@ fn get_or_alloc_pages(slot: usize) -> Result<&'static SvmProbePages, String> {
         });
     }
     Ok(cell.get().expect("SVM control pages initialized"))
+}
+
+pub fn is_supported() -> bool {
+    require_svm_caps().is_ok()
 }
 
 fn require_svm_caps() -> Result<SvmCaps, String> {

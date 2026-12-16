@@ -1930,8 +1930,15 @@ fn kernel_main(
     let desktop_ms = cpu::now_nanos() / 1_000_000;
     net::record_desktop_interactive(desktop_ms);
     kprintln!("[DESKTOP_FRAME] boot_ms={}", desktop_ms);
-    if !power::snapshot().is_hypervisor && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
+    // A configured session chooses its GPU at construction. The manual
+    // desktop can dispatch input before waiting for GPU firmware.
+    let mut start_gpu = !power::snapshot().is_hypervisor
+        && nvgpu::has_supported_gpu()
+        && !nvgpu::is_ready();
+    if !startup.pending() && start_gpu {
         init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+        trace.mark("gpu");
+        start_gpu = false;
     }
     use cranos_runtime::boot_profile::BootModelPlan;
     let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
@@ -1984,9 +1991,12 @@ fn kernel_main(
         );
         trace.mark("ready");
     };
-    if !startup.pending() {
+    let mut deferred = if startup.pending() {
+        Some(startup)
+    } else {
         mark_ready(&mut trace, session.is_some());
-    }
+        None
+    };
     let watchdog_secs = boot_info.watchdog_secs;
     if watchdog_secs > 0 {
         kprintln!("[watchdog] Unattended failsafe armed: {}s idle -> auto-reboot", watchdog_secs);
@@ -2031,7 +2041,7 @@ fn kernel_main(
         input::poll_serial();
         // The VR host needs the network configuration and can create
         // its persistent identity on the first poll.
-        if !startup.pending() {
+        if deferred.is_none() {
             net::poll();
             vr_host::poll();
         }
@@ -3464,6 +3474,7 @@ fn kernel_main(
                     }
                 }
                 UiAction::GpuInit => {
+                    start_gpu = false;
                     gpu_user_unloaded = false;
                     init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, true);
                 }
@@ -4603,9 +4614,17 @@ fn kernel_main(
         // Always drain real input and present its effects before another
         // device probe. Never sleep between startup passes. Report readiness
         // only after the full catalog is available to clients.
-        if startup.pending() {
-            startup.step(boot_info, &mut trace);
+        if let Some(startup) = deferred.as_mut() {
             if startup.pending() {
+                startup.step(boot_info, &mut trace);
+                // Even the last NIC probe must yield before catalog
+                // publication, the timing report and the first VR poll.
+                continue;
+            }
+            if start_gpu && !gpu_user_unloaded && !nvgpu::is_ready() {
+                start_gpu = false;
+                init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+                trace.mark("gpu");
                 continue;
             }
             // An early local scan may have cached an empty inventory.
@@ -4626,6 +4645,7 @@ fn kernel_main(
                 startup::Startup::load_root(&mut s);
                 s.notify();
             }
+            deferred = None;
             mark_ready(&mut trace, session.is_some());
             watchdog_activity_ns = cpu::now_nanos();
         }

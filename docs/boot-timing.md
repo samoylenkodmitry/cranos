@@ -63,7 +63,10 @@ A manual boot mounts the NVMe ESP and restores application manifests before
 the first paint. The desktop then runs a regular input and presentation pass
 before each secondary probe. SATA discovery precedes filesystem mounts
 because the block layer assigns SATA indices before USB. Model discovery
-follows the mounts. Audio setup precedes Ethernet. The desktop publishes
+follows the mounts. Audio setup precedes Ethernet. The desktop processes input again after
+Ethernet setup. A supported physical GPU gets its own turn before archive
+discovery. The optional `gpu` field records the end of the firmware
+initialization attempt. The desktop publishes
 the completed inventory before serving remote clients. The `archives`
 timestamp includes the archive scan.
 
@@ -71,7 +74,8 @@ The `dispatch` timestamp can precede `ready`. Each probe still occupies
 the bootstrap CPU until it returns. A slow disk can delay the next input
 pass. The KVM network test queues F9 during startup. It requires the
 System and Triage window and its actual framebuffer update before SATA
-initialization completes.
+initialization completes. A QEMU run without the physical GPU cannot
+measure firmware startup latency. GPU setup still occupies a desktop pass.
 
 A configured or firmware-supplied model needs its dependencies before
 loading. Those boots run the same probes synchronously. A standalone

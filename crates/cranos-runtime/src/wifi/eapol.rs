@@ -22,7 +22,7 @@ pub const KEY_INFO_ENC_KEY_DATA: u16 = 0x1000;
 
 const EAPOL_KEY_FIXED_LEN: usize = 99; // 4-byte EAPOL header + 95-byte EAPOL-Key fixed body
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EapolKeyFrame {
     pub version: u8,
     pub desc_type: u8,
@@ -34,6 +34,20 @@ pub struct EapolKeyFrame {
     pub key_rsc: [u8; 8],
     pub key_mic: [u8; 16],
     pub key_data: Vec<u8>,
+}
+
+impl core::fmt::Debug for EapolKeyFrame {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EapolKeyFrame")
+            .field("version", &self.version)
+            .field("desc_type", &self.desc_type)
+            .field("key_info", &self.key_info)
+            .field("key_len", &self.key_len)
+            .field("replay_counter", &self.replay_counter)
+            .field("key_data_len", &self.key_data.len())
+            .field("payload", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl EapolKeyFrame {
@@ -167,7 +181,7 @@ pub fn parse_gtk_kde(key_data: &[u8]) -> Option<GtkKey> {
 }
 
 /// Actions emitted by [`FourWayHandshake`] for the caller/driver to execute.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum HandshakeOutput {
     /// Transmit Message 2 (`EAPOL-Key`) to the AP.
     SendM2(Vec<u8>),
@@ -177,8 +191,45 @@ pub enum HandshakeOutput {
         ptk_tk: [u8; 16],
         gtk: Option<GtkKey>,
     },
+    /// Acknowledge a validated Message 3 retransmission without reinstalling already-installed keys.
+    RetransmitM4(Vec<u8>),
     /// Transmit Group Key Message 2 and install the rotated GTK.
     GroupKeyRotated { m2_frame: Vec<u8>, gtk: GtkKey },
+    /// Acknowledge a validated Group Key Message 1 retransmission without reinstalling the same GTK.
+    RetransmitGroupM2(Vec<u8>),
+}
+
+impl core::fmt::Debug for HandshakeOutput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::SendM2(frame) => f
+                .debug_struct("SendM2")
+                .field("len", &frame.len())
+                .field("payload", &"[REDACTED]")
+                .finish(),
+            Self::Complete { m4_frame, gtk, .. } => f
+                .debug_struct("Complete")
+                .field("m4_len", &m4_frame.len())
+                .field("ptk_tk", &"[REDACTED]")
+                .field("gtk", gtk)
+                .finish(),
+            Self::RetransmitM4(frame) => f
+                .debug_struct("RetransmitM4")
+                .field("len", &frame.len())
+                .field("payload", &"[REDACTED]")
+                .finish(),
+            Self::GroupKeyRotated { m2_frame, gtk } => f
+                .debug_struct("GroupKeyRotated")
+                .field("m2_len", &m2_frame.len())
+                .field("gtk", gtk)
+                .finish(),
+            Self::RetransmitGroupM2(frame) => f
+                .debug_struct("RetransmitGroupM2")
+                .field("len", &frame.len())
+                .field("payload", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,11 +267,10 @@ fn find_rsn_ie(key_data: &[u8]) -> Option<&[u8]> {
     None
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HandshakePhase {
-    AwaitM1,
-    AwaitM3,
-    Authorized,
+struct PendingRekey {
+    anonce: [u8; 32],
+    snonce: [u8; 32],
+    ptk: Ptk,
 }
 
 /// Pure IEEE 802.11i WPA2-PSK 4-Way and Group Key Handshake engine.
@@ -228,13 +278,25 @@ pub struct FourWayHandshake {
     pmk: [u8; 32],
     aa: [u8; 6],
     spa: [u8; 6],
-    snonce: [u8; 32],
+    next_snonce: [u8; 32],
     sta_rsn_ie: Vec<u8>,
     ap_rsn_ie: Vec<u8>,
-    phase: HandshakePhase,
-    anonce: Option<[u8; 32]>,
-    ptk: Option<Ptk>,
+    installed_ptk: Option<Ptk>,
+    installed_anonce: Option<[u8; 32]>,
+    installed_gtk: Option<GtkKey>,
+    pending: Option<PendingRekey>,
     last_replay: Option<u64>,
+}
+
+impl core::fmt::Debug for FourWayHandshake {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FourWayHandshake")
+            .field("authorized", &self.is_authorized())
+            .field("rekey_pending", &self.pending.is_some())
+            .field("last_replay", &self.last_replay)
+            .field("keys", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl FourWayHandshake {
@@ -250,36 +312,82 @@ impl FourWayHandshake {
             pmk,
             aa,
             spa,
-            snonce,
+            next_snonce: snonce,
             sta_rsn_ie,
             ap_rsn_ie,
-            phase: HandshakePhase::AwaitM1,
-            anonce: None,
-            ptk: None,
+            installed_ptk: None,
+            installed_anonce: None,
+            installed_gtk: None,
+            pending: None,
             last_replay: None,
         }
     }
 
-    fn rotate_snonce(&mut self, replay: u64, anonce: &[u8; 32]) {
+    fn derive_next_snonce(&mut self, replay: u64, anonce: &[u8; 32]) -> [u8; 32] {
         let mut h1 = Sha1::new();
-        h1.update(&self.snonce);
+        h1.update(&self.next_snonce);
         h1.update(&replay.to_be_bytes());
         h1.update(anonce);
         let d1 = h1.finalize();
         let mut h2 = Sha1::new();
         h2.update(&d1);
-        h2.update(&self.snonce);
+        h2.update(&self.next_snonce);
         let d2 = h2.finalize();
-        self.snonce[..20].copy_from_slice(&d1);
-        self.snonce[20..32].copy_from_slice(&d2[..12]);
+        let mut out = [0u8; 32];
+        out[..20].copy_from_slice(&d1);
+        out[20..32].copy_from_slice(&d2[..12]);
+        self.next_snonce = out;
+        out
     }
 
     pub const fn is_authorized(&self) -> bool {
-        matches!(self.phase, HandshakePhase::Authorized)
+        self.installed_ptk.is_some()
     }
 
+    pub const fn has_pending_rekey(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Returns the currently installed (verified) PTK; never exposes an unverified pending PTK.
     pub fn ptk(&self) -> Option<Ptk> {
-        self.ptk
+        self.installed_ptk
+    }
+
+    fn build_m4(version: u8, replay_counter: u64, kck: &[u8; 16]) -> Vec<u8> {
+        EapolKeyFrame {
+            version,
+            desc_type: EAPOL_DESC_TYPE_RSN,
+            key_info: KEY_INFO_VERSION_HMAC_SHA1_AES
+                | KEY_INFO_PAIRWISE
+                | KEY_INFO_MIC
+                | KEY_INFO_SECURE,
+            key_len: 0,
+            replay_counter,
+            nonce: [0; 32],
+            key_iv: [0; 16],
+            key_rsc: [0; 8],
+            key_mic: [0; 16],
+            key_data: Vec::new(),
+        }
+        .serialize(Some(kck))
+    }
+
+    fn validate_m3_body(
+        &self,
+        frame: &EapolKeyFrame,
+        raw: &[u8],
+        ptk: &Ptk,
+    ) -> Result<GtkKey, HandshakeError> {
+        if !frame.verify_mic(raw, &ptk.kck) {
+            return Err(HandshakeError::InvalidMic);
+        }
+        let unwrapped = aes_key_unwrap(&ptk.kek, &frame.key_data)
+            .map_err(|_| HandshakeError::KeyUnwrapFailed)?;
+        if !self.ap_rsn_ie.is_empty() && find_rsn_ie(&unwrapped) != Some(self.ap_rsn_ie.as_slice())
+        {
+            return Err(HandshakeError::RsnIeMismatch);
+        }
+        parse_gtk_kde(&unwrapped).ok_or(HandshakeError::MissingGtk)
     }
 
     pub fn on_eapol_frame(&mut self, raw: &[u8]) -> Result<HandshakeOutput, HandshakeError> {
@@ -299,26 +407,43 @@ impl FourWayHandshake {
         let has_mic = (frame.key_info & KEY_INFO_MIC) != 0;
 
         if is_pairwise && !has_mic {
-            // Message 1 of 4-way handshake (may also arrive as rekey or retry)
+            // Message 1 of 4-way handshake (initial join, benign retry, or pairwise rekey)
             if frame.nonce == [0; 32] {
                 return Err(HandshakeError::NonceMismatch);
             }
-            if let Some(prev) = self.last_replay {
-                let benign_retry = self.phase == HandshakePhase::AwaitM3
-                    && frame.replay_counter == prev
-                    && self.anonce == Some(frame.nonce);
-                if frame.replay_counter <= prev && !benign_retry {
-                    return Err(HandshakeError::ReplayCounterRegression);
-                }
+            let benign_retry = self.last_replay == Some(frame.replay_counter)
+                && self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.anonce == frame.nonce);
+            if let Some(prev) = self.last_replay
+                && frame.replay_counter <= prev
+                && !benign_retry
+            {
+                return Err(HandshakeError::ReplayCounterRegression);
             }
-            if self.phase == HandshakePhase::Authorized {
-                self.rotate_snonce(frame.replay_counter, &frame.nonce);
-            }
-            let ptk = derive_ptk(&self.pmk, self.aa, self.spa, &frame.nonce, &self.snonce);
-            self.anonce = Some(frame.nonce);
-            self.ptk = Some(ptk);
-            self.last_replay = Some(frame.replay_counter);
-            self.phase = HandshakePhase::AwaitM3;
+            let (snonce, ptk) = if benign_retry {
+                let p = self
+                    .pending
+                    .as_ref()
+                    .ok_or(HandshakeError::UnexpectedState)?;
+                (p.snonce, p.ptk)
+            } else {
+                // Keep initial caller-provided SNonce for the first join; rotate for rekeys.
+                let snonce = if self.installed_ptk.is_some() || self.pending.is_some() {
+                    self.derive_next_snonce(frame.replay_counter, &frame.nonce)
+                } else {
+                    self.next_snonce
+                };
+                let ptk = derive_ptk(&self.pmk, self.aa, self.spa, &frame.nonce, &snonce);
+                self.pending = Some(PendingRekey {
+                    anonce: frame.nonce,
+                    snonce,
+                    ptk,
+                });
+                self.last_replay = Some(frame.replay_counter);
+                (snonce, ptk)
+            };
 
             let m2 = EapolKeyFrame {
                 version: frame.version,
@@ -326,7 +451,7 @@ impl FourWayHandshake {
                 key_info: KEY_INFO_VERSION_HMAC_SHA1_AES | KEY_INFO_PAIRWISE | KEY_INFO_MIC,
                 key_len: 0,
                 replay_counter: frame.replay_counter,
-                nonce: self.snonce,
+                nonce: snonce,
                 key_iv: [0; 16],
                 key_rsc: [0; 8],
                 key_mic: [0; 16],
@@ -336,10 +461,7 @@ impl FourWayHandshake {
         }
 
         if is_pairwise && has_mic {
-            // Message 3 of 4-way handshake (IEEE 802.11i requires Secure + Encrypted Key Data + Install)
-            if self.phase != HandshakePhase::AwaitM3 {
-                return Err(HandshakeError::UnexpectedState);
-            }
+            // Message 3 of 4-way handshake (new completion or retransmitted M3 after lost M4)
             let req_bits = KEY_INFO_INSTALL | KEY_INFO_SECURE | KEY_INFO_ENC_KEY_DATA;
             if (frame.key_info & req_bits) != req_bits {
                 return Err(HandshakeError::UnexpectedState);
@@ -349,60 +471,63 @@ impl FourWayHandshake {
             {
                 return Err(HandshakeError::ReplayCounterRegression);
             }
-            let ptk = self.ptk.ok_or(HandshakeError::UnexpectedState)?;
-            let anonce = self.anonce.ok_or(HandshakeError::UnexpectedState)?;
-            if frame.nonce != anonce {
-                return Err(HandshakeError::NonceMismatch);
-            }
-            if !frame.verify_mic(raw, &ptk.kck) {
-                return Err(HandshakeError::InvalidMic);
+
+            // Case 1: Completes an in-flight initial handshake or pairwise rekey.
+            if let Some(pending) = &self.pending {
+                if frame.nonce == pending.anonce {
+                    let pending_ptk = pending.ptk;
+                    let pending_anonce = pending.anonce;
+                    let gtk = self.validate_m3_body(&frame, raw, &pending_ptk)?;
+                    self.pending = None;
+                    self.installed_ptk = Some(pending_ptk);
+                    self.installed_anonce = Some(pending_anonce);
+                    self.installed_gtk = Some(gtk);
+                    self.last_replay = Some(frame.replay_counter);
+                    return Ok(HandshakeOutput::Complete {
+                        m4_frame: Self::build_m4(
+                            frame.version,
+                            frame.replay_counter,
+                            &pending_ptk.kck,
+                        ),
+                        ptk_tk: pending_ptk.tk,
+                        gtk: Some(gtk),
+                    });
+                }
+                // If already authorized and the nonce matches the installed session, fall through
+                // to handle a retransmitted M3 from before the rekey; otherwise fail with NonceMismatch.
+                if self.installed_anonce != Some(frame.nonce) {
+                    return Err(HandshakeError::NonceMismatch);
+                }
             }
 
-            let unwrapped = aes_key_unwrap(&ptk.kek, &frame.key_data)
-                .map_err(|_| HandshakeError::KeyUnwrapFailed)?;
-            if !self.ap_rsn_ie.is_empty()
-                && find_rsn_ie(&unwrapped) != Some(self.ap_rsn_ie.as_slice())
+            // Case 2: Retransmitted M3 after a lost M4 on an already-authorized session.
+            // Validate strictly against the installed PTK and acknowledge WITHOUT reinstalling keys
+            // (preserving CCMP transmit PN monotonicity / KRACK safety).
+            if let (Some(inst_ptk), Some(inst_anonce)) = (self.installed_ptk, self.installed_anonce)
             {
-                return Err(HandshakeError::RsnIeMismatch);
+                if frame.nonce != inst_anonce {
+                    return Err(HandshakeError::NonceMismatch);
+                }
+                let _gtk = self.validate_m3_body(&frame, raw, &inst_ptk)?;
+                self.last_replay = Some(frame.replay_counter);
+                return Ok(HandshakeOutput::RetransmitM4(Self::build_m4(
+                    frame.version,
+                    frame.replay_counter,
+                    &inst_ptk.kck,
+                )));
             }
-            let gtk = parse_gtk_kde(&unwrapped).ok_or(HandshakeError::MissingGtk)?;
 
-            self.last_replay = Some(frame.replay_counter);
-            self.phase = HandshakePhase::Authorized;
-
-            let m4 = EapolKeyFrame {
-                version: frame.version,
-                desc_type: EAPOL_DESC_TYPE_RSN,
-                key_info: KEY_INFO_VERSION_HMAC_SHA1_AES
-                    | KEY_INFO_PAIRWISE
-                    | KEY_INFO_MIC
-                    | KEY_INFO_SECURE,
-                key_len: 0,
-                replay_counter: frame.replay_counter,
-                nonce: [0; 32],
-                key_iv: [0; 16],
-                key_rsc: [0; 8],
-                key_mic: [0; 16],
-                key_data: Vec::new(),
-            };
-            return Ok(HandshakeOutput::Complete {
-                m4_frame: m4.serialize(Some(&ptk.kck)),
-                ptk_tk: ptk.tk,
-                gtk: Some(gtk),
-            });
+            return Err(HandshakeError::UnexpectedState);
         }
 
-        // Group Key Handshake Message 1 (after 4-way authorization)
+        // Group Key Handshake Message 1 (authenticated with the installed PTK only)
         if !is_pairwise && has_mic && (frame.key_info & KEY_INFO_SECURE) != 0 {
-            if self.phase != HandshakePhase::Authorized {
-                return Err(HandshakeError::UnexpectedState);
-            }
+            let ptk = self.installed_ptk.ok_or(HandshakeError::UnexpectedState)?;
             if let Some(prev) = self.last_replay
                 && frame.replay_counter <= prev
             {
                 return Err(HandshakeError::ReplayCounterRegression);
             }
-            let ptk = self.ptk.ok_or(HandshakeError::UnexpectedState)?;
             if !frame.verify_mic(raw, &ptk.kck) {
                 return Err(HandshakeError::InvalidMic);
             }
@@ -425,11 +550,13 @@ impl FourWayHandshake {
                 key_rsc: [0; 8],
                 key_mic: [0; 16],
                 key_data: Vec::new(),
-            };
-            return Ok(HandshakeOutput::GroupKeyRotated {
-                m2_frame: m2.serialize(Some(&ptk.kck)),
-                gtk,
-            });
+            }
+            .serialize(Some(&ptk.kck));
+            if self.installed_gtk == Some(gtk) {
+                return Ok(HandshakeOutput::RetransmitGroupM2(m2));
+            }
+            self.installed_gtk = Some(gtk);
+            return Ok(HandshakeOutput::GroupKeyRotated { m2_frame: m2, gtk });
         }
 
         Err(HandshakeError::UnexpectedState)

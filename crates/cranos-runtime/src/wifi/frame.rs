@@ -84,6 +84,9 @@ impl SecurityKind {
     }
 }
 
+pub const RSN_CAP_MFPR: u16 = 0x0040;
+pub const RSN_CAP_MFPC: u16 = 0x0080;
+
 /// Parsed IEEE 802.11i RSN Information Element (Element ID 48).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RsnInfo {
@@ -154,9 +157,14 @@ impl RsnInfo {
         })
     }
 
+    pub const fn requires_pmf(&self) -> bool {
+        (self.capabilities & RSN_CAP_MFPR) != 0
+    }
+
     pub fn security_kind(&self) -> SecurityKind {
-        let group_ok = self.group_cipher == CIPHER_CCMP_128 || self.group_cipher == CIPHER_TKIP;
-        if !self.pairwise_ccmp || !group_ok {
+        // This STA only installs CCMP-128 pairwise/group keys and does not advertise
+        // 802.11w Management Frame Protection; exclude TKIP-group and MFPR APs.
+        if !self.pairwise_ccmp || self.group_cipher != CIPHER_CCMP_128 || self.requires_pmf() {
             return SecurityKind::Unsupported;
         }
         if self.akm_psk && self.akm_sae {

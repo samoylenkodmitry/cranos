@@ -143,12 +143,14 @@ pub struct WifiMlme {
     sta_mac: [u8; 6],
     state: MlmeState,
     scan: ScanTable,
+    scan_deadline_ns: Option<u64>,
     target: Option<WifiProfile>,
     active_bss: Option<BssInfo>,
     handshake: Option<FourWayHandshake>,
     snonce: [u8; 32],
     seq: u16,
     deadline_ns: u64,
+    rekey_deadline_ns: Option<u64>,
     retry_attempts: u32,
     last_error: Option<String>,
     data_port_open: bool,
@@ -160,12 +162,14 @@ impl WifiMlme {
             sta_mac,
             state: MlmeState::Idle,
             scan: ScanTable::new(),
+            scan_deadline_ns: None,
             target: None,
             active_bss: None,
             handshake: None,
             snonce: [0; 32],
             seq: 1,
             deadline_ns: 0,
+            rekey_deadline_ns: None,
             retry_attempts: 0,
             last_error: None,
             data_port_open: false,
@@ -215,11 +219,25 @@ impl WifiMlme {
     }
 
     /// Requests a fresh scan across all standard 2.4 GHz and 5 GHz channels.
+    ///
+    /// Coalesces overlapping requests while a scan is already running and refuses to retune
+    /// off-channel while an authentication, association, or 4-way handshake join is in progress.
     pub fn start_scan(&mut self, now_ns: u64) -> Vec<MlmeAction> {
+        if self.scan_deadline_ns.is_some()
+            || matches!(
+                self.state,
+                MlmeState::Scanning
+                    | MlmeState::Authenticating
+                    | MlmeState::Associating
+                    | MlmeState::FourWayHandshake
+            )
+        {
+            return Vec::new();
+        }
         self.scan.clear();
+        self.scan_deadline_ns = Some(now_ns.saturating_add(SCAN_TIMEOUT_NS));
         if self.state == MlmeState::Idle || self.state == MlmeState::Backoff {
             self.state = MlmeState::Scanning;
-            self.deadline_ns = now_ns.saturating_add(SCAN_TIMEOUT_NS);
         }
         alloc::vec![MlmeAction::StartScan {
             channels: STANDARD_CHANNELS.to_vec(),
@@ -227,8 +245,9 @@ impl WifiMlme {
     }
 
     /// Requests connection to `profile` using `snonce` (caller-supplied cryptographic nonce).
-    /// Immediately begins authentication if a matching BSS is already cached; otherwise starts
-    /// a scan first.
+    /// Reuses an in-flight firmware scan if one is already running (waiting for completion
+    /// before tuning), begins authentication immediately if a matching BSS is cached, or starts
+    /// a fresh scan otherwise.
     pub fn connect(
         &mut self,
         profile: WifiProfile,
@@ -240,11 +259,14 @@ impl WifiMlme {
         self.snonce = snonce;
         self.retry_attempts = 0;
         self.last_error = None;
-        if let Some(bss) = self.pick_target_bss() {
+        if self.scan_deadline_ns.is_some() {
+            self.state = MlmeState::Scanning;
+        } else if let Some(bss) = self.pick_target_bss() {
             actions.extend(self.begin_auth(bss, now_ns));
         } else {
+            self.scan.clear();
+            self.scan_deadline_ns = Some(now_ns.saturating_add(SCAN_TIMEOUT_NS));
             self.state = MlmeState::Scanning;
-            self.deadline_ns = now_ns.saturating_add(SCAN_TIMEOUT_NS);
             actions.push(MlmeAction::StartScan {
                 channels: STANDARD_CHANNELS.to_vec(),
             });
@@ -255,6 +277,7 @@ impl WifiMlme {
     /// Explicitly disconnects from the active BSS and clears target auto-reconnect state.
     pub fn disconnect(&mut self) -> Vec<MlmeAction> {
         self.target = None;
+        self.scan_deadline_ns = None;
         self.retry_attempts = 0;
         self.last_error = None;
         let actions = self.teardown_active(true, None);
@@ -287,6 +310,7 @@ impl WifiMlme {
     /// Notifies MLME that a firmware scan completed. If a target profile is pending, starts auth
     /// against the strongest matching BSS or schedules reconnect backoff if not found.
     pub fn on_scan_complete(&mut self, now_ns: u64) -> Vec<MlmeAction> {
+        self.scan_deadline_ns = None;
         if self.state != MlmeState::Scanning {
             return Vec::new();
         }
@@ -426,7 +450,11 @@ impl WifiMlme {
         };
         match hs.on_eapol_frame(eapol_payload) {
             Ok(HandshakeOutput::SendM2(m2)) => {
-                self.deadline_ns = now_ns.saturating_add(HANDSHAKE_TIMEOUT_NS);
+                if self.state == MlmeState::Connected {
+                    self.rekey_deadline_ns = Some(now_ns.saturating_add(HANDSHAKE_TIMEOUT_NS));
+                } else {
+                    self.deadline_ns = now_ns.saturating_add(HANDSHAKE_TIMEOUT_NS);
+                }
                 alloc::vec![MlmeAction::SendEapol {
                     dst_mac: bssid,
                     payload: m2,
@@ -451,12 +479,21 @@ impl WifiMlme {
                         gtk: gtk.key,
                     });
                 }
+                self.rekey_deadline_ns = None;
                 self.state = MlmeState::Connected;
                 self.retry_attempts = 0;
                 self.last_error = None;
-                self.data_port_open = true;
-                actions.push(MlmeAction::SetDataPortOpen(true));
+                if !self.data_port_open {
+                    self.data_port_open = true;
+                    actions.push(MlmeAction::SetDataPortOpen(true));
+                }
                 actions
+            }
+            Ok(HandshakeOutput::RetransmitM4(m4_frame)) => {
+                alloc::vec![MlmeAction::SendEapol {
+                    dst_mac: bssid,
+                    payload: m4_frame,
+                }]
             }
             Ok(HandshakeOutput::GroupKeyRotated { m2_frame, gtk }) => {
                 alloc::vec![
@@ -471,17 +508,42 @@ impl WifiMlme {
                     },
                 ]
             }
+            Ok(HandshakeOutput::RetransmitGroupM2(m2_frame)) => {
+                alloc::vec![MlmeAction::SendEapol {
+                    dst_mac: bssid,
+                    payload: m2_frame,
+                }]
+            }
             Err(HandshakeError::InvalidMic | HandshakeError::KeyUnwrapFailed) => {
-                self.fail_and_backoff_with_deauth("WPA2 handshake authentication failed", now_ns)
+                if self.state == MlmeState::Connected && self.rekey_deadline_ns.is_none() {
+                    Vec::new()
+                } else {
+                    self.fail_and_backoff_with_deauth(
+                        "WPA2 handshake authentication failed",
+                        now_ns,
+                    )
+                }
             }
             Err(HandshakeError::NonceMismatch) => {
-                self.fail_and_backoff_with_deauth("WPA2 handshake nonce mismatch", now_ns)
+                if self.state == MlmeState::Connected && self.rekey_deadline_ns.is_none() {
+                    Vec::new()
+                } else {
+                    self.fail_and_backoff_with_deauth("WPA2 handshake nonce mismatch", now_ns)
+                }
             }
             Err(HandshakeError::RsnIeMismatch) => {
-                self.fail_and_backoff_with_deauth("WPA2 RSN IE mismatch", now_ns)
+                if self.state == MlmeState::Connected && self.rekey_deadline_ns.is_none() {
+                    Vec::new()
+                } else {
+                    self.fail_and_backoff_with_deauth("WPA2 RSN IE mismatch", now_ns)
+                }
             }
             Err(HandshakeError::MissingGtk) => {
-                self.fail_and_backoff_with_deauth("WPA2 handshake missing GTK", now_ns)
+                if self.state == MlmeState::Connected && self.rekey_deadline_ns.is_none() {
+                    Vec::new()
+                } else {
+                    self.fail_and_backoff_with_deauth("WPA2 handshake missing GTK", now_ns)
+                }
             }
             Err(
                 HandshakeError::MalformedFrame
@@ -504,7 +566,8 @@ impl WifiMlme {
     /// Periodic timer tick driving auth/assoc/handshake timeouts and reconnect backoff.
     pub fn tick(&mut self, now_ns: u64, next_snonce: Option<[u8; 32]>) -> Vec<MlmeAction> {
         match self.state {
-            MlmeState::Scanning if now_ns >= self.deadline_ns => {
+            MlmeState::Scanning if self.scan_deadline_ns.is_none_or(|dl| now_ns >= dl) => {
+                self.scan_deadline_ns = None;
                 if self.target.is_some() {
                     self.enter_backoff("scan timed out", now_ns)
                 } else {
@@ -521,12 +584,29 @@ impl WifiMlme {
             MlmeState::FourWayHandshake if now_ns >= self.deadline_ns => {
                 self.fail_and_backoff_with_deauth("WPA2 4-way handshake timed out", now_ns)
             }
+            MlmeState::Connected => {
+                // Expire a lost background scan without disturbing the active data link.
+                if let Some(sdl) = self.scan_deadline_ns
+                    && now_ns >= sdl
+                {
+                    self.scan_deadline_ns = None;
+                }
+                if let Some(dl) = self.rekey_deadline_ns
+                    && now_ns >= dl
+                {
+                    return self
+                        .fail_and_backoff_with_deauth("WPA2 pairwise rekey timed out", now_ns);
+                }
+                Vec::new()
+            }
             MlmeState::Backoff if now_ns >= self.deadline_ns && self.target.is_some() => {
                 if let Some(snonce) = next_snonce {
                     self.snonce = snonce;
                 }
+                // Evict stale pre-backoff scan entries so vanished APs cannot be re-selected.
+                self.scan.clear();
+                self.scan_deadline_ns = Some(now_ns.saturating_add(SCAN_TIMEOUT_NS));
                 self.state = MlmeState::Scanning;
-                self.deadline_ns = now_ns.saturating_add(SCAN_TIMEOUT_NS);
                 alloc::vec![MlmeAction::StartScan {
                     channels: STANDARD_CHANNELS.to_vec(),
                 }]
@@ -553,6 +633,8 @@ impl WifiMlme {
         let auth = build_auth_req(bss.bssid, self.sta_mac, seq);
         let channel = bss.channel;
         let freq_mhz = bss.freq_mhz;
+        self.scan_deadline_ns = None;
+        self.rekey_deadline_ns = None;
         self.active_bss = Some(bss);
         self.handshake = None;
         self.state = MlmeState::Authenticating;
@@ -565,6 +647,7 @@ impl WifiMlme {
 
     fn teardown_active(&mut self, send_deauth: bool, reason: Option<&str>) -> Vec<MlmeAction> {
         let mut actions = Vec::new();
+        self.rekey_deadline_ns = None;
         if self.data_port_open {
             self.data_port_open = false;
             actions.push(MlmeAction::SetDataPortOpen(false));

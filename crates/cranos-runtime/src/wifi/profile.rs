@@ -1,7 +1,9 @@
-//! Crash-safe CRC32-protected persistent Wi-Fi network profiles (`/esp/WIFI.DAT`).
+//! CRC32-checked binary serialization for persistent Wi-Fi network profiles.
 //!
 //! Stores only pre-derived 32-byte WPA2 PSK/PMK values (never plaintext passphrases) and
 //! strictly redacts key material from `Debug`, `Display`, status summaries, and diagnostics.
+//! CRC32 detects corruption and truncation of the encoded bytes; atomic write replacement and
+//! private non-public storage isolation are enforced by the host storage layer.
 
 use alloc::format;
 use alloc::string::String;
@@ -11,7 +13,6 @@ use core::fmt;
 use crate::block_volume::crc32_ieee;
 use crate::wifi::crypto::pbkdf2_hmac_sha1_psk;
 
-pub const WIFI_STORE_PATH: &str = "/esp/WIFI.DAT";
 pub const WIFI_STORE_MAGIC: &[u8; 8] = b"CRNWIF01";
 pub const MAX_WIFI_PROFILES: usize = 16;
 pub const MAX_WIFI_STORE_BYTES: usize = 4096;

@@ -129,6 +129,7 @@ jobs:
           python3 scripts/test_guest_volume.py
           python3 scripts/linux_app/test_steam_client.py
           python3 scripts/linux_app/test_launch.py
+          python3 scripts/linux_app/test_arch_pkg.py
           for script in scripts/linux_app/*.sh; do bash -n "$script"; done
           python3 scripts/test_task_boot.py
       - name: Build the independent application and exercise process recovery

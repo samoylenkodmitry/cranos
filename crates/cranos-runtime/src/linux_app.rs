@@ -5,8 +5,8 @@ use crate::guest_net::{Ports, VrPeerGrant};
 use crate::render::Backend;
 use alloc::{format, string::String, vec::Vec};
 
-pub const MAX_BYTES: usize = 4096;
-pub const MAX_ENTRIES: usize = 8;
+pub const MAX_BYTES: usize = 8192;
+pub const MAX_ENTRIES: usize = 32;
 
 /// OpenVR runtime layer selected inside a VR guest (`CRANVR_OPENVR`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,17 +398,19 @@ mod tests {
         assert!(parse(&[0xff]).is_err());
         assert!(parse(&[b' '; MAX_BYTES]).is_ok());
         assert!(parse(&[b' '; MAX_BYTES + 1]).is_err());
-        let eight = b"one a A\none b B\none c C\none d D\none e E\none f F\none g G\none h H\n";
-        assert_eq!(parse(eight).unwrap().len(), MAX_ENTRIES);
-        let mut exact_max = eight.to_vec();
+        let max_rows: String = (0..MAX_ENTRIES)
+            .map(|i| format!("img{i} app{i} App {i}\n"))
+            .collect();
+        assert_eq!(parse(max_rows.as_bytes()).unwrap().len(), MAX_ENTRIES);
+        let mut exact_max = max_rows.into_bytes();
         exact_max.resize(MAX_BYTES, b' ');
         assert_eq!(parse(&exact_max).unwrap().len(), MAX_ENTRIES);
         exact_max.push(b' ');
         assert!(parse(&exact_max).is_err());
-        assert!(
-            parse(b"one a A\none b B\none c C\none d D\none e E\none f F\none g G\none h H\none i I")
-                .is_err()
-        );
+        let over_rows: String = (0..=MAX_ENTRIES)
+            .map(|i| format!("img{i} app{i} App {i}\n"))
+            .collect();
+        assert!(parse(over_rows.as_bytes()).is_err());
     }
 
     #[test]

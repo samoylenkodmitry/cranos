@@ -156,6 +156,7 @@ fn act(revision: u64, action: Action) {
                 && let Some(process) = other.process.as_mut()
                 && process.services.files.is_ok()
             {
+                p.message = "The selection changed. Choose the file again.".into();
                 let selected = &mut process.services.selected;
                 if matches!(action, Action::Revoke(_)) {
                     if selected

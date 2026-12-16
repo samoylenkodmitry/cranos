@@ -35,9 +35,13 @@ def button(bmp, rgb):
     pitch = (w * 3 + 3) & ~3
     # Any 16-pixel run above the text, inside a rounded corner, is clickable.
     needle = bytes(reversed(rgb)) * 16
-    for y in range(min(550, abs(height))):
+    # Only the exposed part of the receiver counts. The owner also paints
+    # green when it reads its own file on the second boot.
+    receiver = rgb in (DENIED, DELIVERED, RETIRED)
+    left, top, right, bottom = (360, 200, 400, 320) if receiver else (0, 0, 900, 550)
+    for y in range(top, min(bottom, abs(height))):
         start = off + (height - 1 - y if height > 0 else y) * pitch
-        x = bmp.find(needle, start, start + min(900, w) * 3)
+        x = bmp.find(needle, start + left * 3, start + min(right, w) * 3)
         if x >= 0 and (x - start) % 3 == 0:
             return ((x - start) // 3 + 8, y + 3)
 
@@ -73,6 +77,8 @@ class Session:
         return run
 
     def find(self, color, label, timeout=15):
+        # Controls can replace one another under the pointer. Clear the hover tint.
+        self.d.post("/input", dict(type="mouse", action="move", x=4, y=4))
         end = time.monotonic() + timeout
         while True:
             bmp = self.d.screen(label)

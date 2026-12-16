@@ -13,14 +13,15 @@ use alloc::{
 };
 use core::arch::asm;
 
+use cranos_runtime::driver_sdk::GrantTable;
 use cranos_runtime::process::BASE;
 use cranos_runtime::worker::{
     DEFAULT_MEMORY_LIMIT, EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ELOOP, ENAMETOOLONG, ENOENT,
     ENOMEM, ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH, MAX_STDIO_BYTES,
-    SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV, SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_ENVIRON,
-    SYS_EXIT, SYS_FSTAT, SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR, SYS_MMAP,
-    SYS_MUNMAP, SYS_OPEN, SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME, SYS_RMDIR,
-    SYS_SEEK, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION,
+    SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV, SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_DRV_OP,
+    SYS_ENVIRON, SYS_EXIT, SYS_FSTAT, SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR,
+    SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME,
+    SYS_RMDIR, SYS_SEEK, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION,
     WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_BASE,
     WORKER_STACK_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio, decode_spawn_request,
     encode_spawn_reply, is_valid_rel_path, is_valid_tls_base, resolve_scoped_path, worker_image,
@@ -38,7 +39,7 @@ const DEFAULT_TIME_BUDGET_NS: u64 = 15_000_000_000;
 const WORKER_SLICE_MS: u64 = 2;
 const MAX_SYSCALLS_PER_SLICE: usize = 256;
 
-fn write_sized_reply(space: &mut Space, data: &[u8], out_ptr: u64, out_cap: u64) -> i64 {
+pub(crate) fn write_sized_reply(space: &mut Space, data: &[u8], out_ptr: u64, out_cap: u64) -> i64 {
     if out_ptr == 0 && out_cap == 0 {
         return data.len() as i64;
     }
@@ -116,6 +117,27 @@ pub struct HeadlessProcess {
     syscalls: u64,
     peak_bytes: usize,
     child: Option<PendingChild>,
+    driver_grants: Option<GrantTable>,
+}
+
+impl Drop for HeadlessProcess {
+    fn drop(&mut self) {
+        if let Some(grants) = self.driver_grants.as_mut() {
+            grants.revoke_all();
+        }
+    }
+}
+
+/// Aggregated outcome of an isolated Ring-3 driver execution, including final grant-table telemetry
+/// and driver-owned page teardown verification sampled after mandatory grant revocation.
+#[derive(Clone, Debug)]
+pub struct DriverRunOutcome {
+    pub worker: WorkerOutcome,
+    pub granted_ops: u64,
+    pub unauthorized_attempts: u64,
+    pub total_revoked: u64,
+    pub active_grants_after: usize,
+    pub leaked_bytes: usize,
 }
 
 impl HeadlessProcess {
@@ -182,24 +204,78 @@ impl HeadlessProcess {
             syscalls: 0,
             peak_bytes,
             child: None,
+            driver_grants: None,
         })
+    }
+
+    /// Loads an isolated Ring-3 driver process with an explicit kernel-validated [`GrantTable`].
+    /// Grants are never inherited by child processes and are unconditionally revoked on exit,
+    /// fault, timeout, or drop.
+    pub fn load_with_grants(
+        elf: &[u8],
+        cfg: WorkerConfig,
+        grants: GrantTable,
+    ) -> Result<Self, String> {
+        let mut proc = Self::load(elf, cfg)?;
+        proc.driver_grants = Some(grants);
+        Ok(proc)
+    }
+
+    pub fn revoke_all_grants(&mut self) -> usize {
+        self.driver_grants
+            .as_mut()
+            .map_or(0, GrantTable::revoke_all)
     }
 
     pub fn bytes(&self) -> usize {
         self.space.bytes() + self.child.as_ref().map_or(0, |c| c.process.bytes())
     }
 
-    fn finish(self, exit_code: i32, fault_vector: Option<u64>, fault_rip: u64) -> WorkerOutcome {
+    fn finish(mut self, exit_code: i32, fault_vector: Option<u64>, fault_rip: u64) -> WorkerOutcome {
+        let _ = self.revoke_all_grants();
         WorkerOutcome {
             exit_code,
             fault_vector,
             fault_rip,
-            stdout: self.stdout,
-            stderr: self.stderr,
+            stdout: core::mem::take(&mut self.stdout),
+            stderr: core::mem::take(&mut self.stderr),
             cpu_ns: self.cpu_ns,
             slices: self.slices,
             syscalls: self.syscalls,
             peak_bytes: self.peak_bytes,
+        }
+    }
+
+    fn finish_driver(
+        mut self,
+        exit_code: i32,
+        fault_vector: Option<u64>,
+        fault_rip: u64,
+    ) -> DriverRunOutcome {
+        let _ = self.revoke_all_grants();
+        let (granted_ops, unauthorized_attempts, total_revoked, active_grants_after) = self
+            .driver_grants
+            .as_ref()
+            .map_or((0, 0, 0, 0), |g| {
+                (
+                    g.granted_ops,
+                    g.unauthorized_attempts,
+                    g.total_revoked,
+                    g.active_count(),
+                )
+            });
+        let owned_bytes = self.bytes();
+        let global_before = process::allocated();
+        let worker = self.finish(exit_code, fault_vector, fault_rip);
+        let released_bytes = global_before.saturating_sub(process::allocated());
+        let leaked_bytes = owned_bytes.saturating_sub(released_bytes);
+        DriverRunOutcome {
+            worker,
+            granted_ops,
+            unauthorized_attempts,
+            total_revoked,
+            active_grants_after,
+            leaked_bytes,
         }
     }
 
@@ -459,6 +535,10 @@ impl HeadlessProcess {
                     return None;
                 }
             }
+            SYS_DRV_OP => match self.driver_grants.as_mut() {
+                Some(grants) => crate::driver_host::handle_syscall(grants, &mut self.space, a0, a1, a2, a3),
+                None => EACCES,
+            },
             SYS_FSTAT => match self.fds.fstat(workspace, a0) {
                 Ok(info) => {
                     if self.space.write_user(a1, &info.encode()) {
@@ -679,6 +759,22 @@ pub async fn run_loaded_worker(
         {
             let outcome = proc.finish(exit_code, fault_vector, fault_rip);
             return Ok((outcome, workspace));
+        }
+        cranos_runtime::checkpoint().await;
+    }
+}
+
+/// Runs an already-loaded isolated Ring-3 driver process asynchronously, revoking every capability
+/// grant before returning (and on drop/cancellation).
+pub async fn run_loaded_driver(
+    mut proc: HeadlessProcess,
+    mut workspace: Workspace,
+) -> Result<DriverRunOutcome, String> {
+    loop {
+        if let Some((exit_code, fault_vector, fault_rip)) =
+            proc.step(&mut workspace, WORKER_SLICE_MS)?
+        {
+            return Ok(proc.finish_driver(exit_code, fault_vector, fault_rip));
         }
         cranos_runtime::checkpoint().await;
     }

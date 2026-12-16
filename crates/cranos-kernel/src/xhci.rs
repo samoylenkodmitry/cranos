@@ -252,6 +252,11 @@ enum HidKind {
     Mouse,
     Wheel(MouseReport),
     AbsMouse,
+    Generic {
+        vendor_id: u16,
+        product_id: u16,
+        interface: u8,
+    },
 }
 
 const HID_IN_SLOTS: usize = 16;
@@ -733,6 +738,17 @@ impl XhciController {
                                 input::push(InputEvent::MouseWheel { delta: wheel });
                             }
                         }
+                    }
+                    HidKind::Generic {
+                        vendor_id,
+                        product_id,
+                        interface,
+                    } if !data.is_empty() => {
+                        crate::driver_host::push_hid_report(
+                            cranos_runtime::driver_sdk::HidReport::new(
+                                vendor_id, product_id, interface, data,
+                            ),
+                        );
                     }
                     _ => {}
                 }
@@ -2859,6 +2875,16 @@ impl XhciController {
                         cur_hid = Some((HidKind::Keyboard, iface_num, true));
                     } else if cls == 3 && (sub == 1 || sub == 0) && proto == 2 {
                         cur_hid = Some((HidKind::Mouse, iface_num, sub == 1));
+                    } else if cls == 3 && usb_info.vendor != 0 && usb_info.product != 0 {
+                        cur_hid = Some((
+                            HidKind::Generic {
+                                vendor_id: usb_info.vendor,
+                                product_id: usb_info.product,
+                                interface: iface_num,
+                            },
+                            iface_num,
+                            false,
+                        ));
                     } else if cls == 8 && (sub == 6 || sub == 5) && proto == 0x50 && found_msc.is_none() {
                         cur_msc = Some(FoundMsc {
                             iface_num,
@@ -2963,6 +2989,9 @@ impl XhciController {
         } else {
             None
         };
+        if is_hub || found_msc.is_some() || found_ncm.is_some() || found_adb.is_some() {
+            found.retain(|h| !matches!(h.kind, HidKind::Generic { .. }));
+        }
         let probe_hub = is_hub
             && found.is_empty()
             && found_msc.is_none()
@@ -3189,6 +3218,7 @@ impl XhciController {
                 HidKind::Mouse => "USB HID Mouse",
                 HidKind::Wheel(_) => "USB HID Wheel Mouse",
                 HidKind::AbsMouse => "USB HID AbsPointer",
+                HidKind::Generic { .. } => "USB HID Generic",
             };
             kprintln!(
                 "[xhci] Bound {} on port {} (slot={} dci={} speed={} mps={})",
@@ -3763,6 +3793,27 @@ pub fn list_devices() -> Vec<UsbDeviceInfo> {
     out
 }
 
+/// Returns `(vendor_id, product_id, interface, events)` for bound nonessential USB HID interfaces
+/// mediated to isolated Ring-3 drivers (excluding boot-critical keyboard and mouse interfaces).
+pub fn generic_hid_devices() -> Vec<(u16, u16, u8, u64)> {
+    let mut out = Vec::new();
+    unsafe {
+        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+            for dev in &ctrl.hid_devices {
+                if let HidKind::Generic {
+                    vendor_id,
+                    product_id,
+                    interface,
+                } = dev.kind
+                {
+                    out.push((vendor_id, product_id, interface, dev.events));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Returns `(bus, dev, func, cap_base, max_ports, connected_ports)` for each initialized xHCI controller.
 pub fn controllers_info() -> Vec<(u8, u8, u8, u64, u8, Vec<u8>)> {
     let mut out = Vec::new();
@@ -3951,6 +4002,7 @@ pub fn hid_status_lines() -> Vec<String> {
                     HidKind::Mouse => "mouse",
                     HidKind::Wheel(_) => "wheel_mouse",
                     HidKind::AbsMouse => "abs_mouse",
+                    HidKind::Generic { .. } => "generic_hid",
                 };
                 out.push(alloc::format!(
                     "  xhci {:02x}:{:02x}.{} port={} slot={} dci={} {} mps={} report_len={} events={} errors={} halted={}",

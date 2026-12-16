@@ -41,6 +41,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Manage kernel updates and inspect crash logs. Actions include status and last_crash. arm_last stages a candidate with tries=1..5 and requires build_id and artifact matching kernel_output. promote saves the current healthy trial as Stable. clear requests Recovery A.","name":"boot_slots","parameters":{"properties":{"action":{"type":"string"},"artifact":{"type":"string"},"build_id":{"type":"integer"},"tries":{"type":"integer"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Evaluate math (+,-,*,/,%,^,**,sqrt,abs,sin,cos,tan,ln,log10,exp,floor,ceil,pi,e,0x,0b).","name":"calc","parameters":{"properties":{"expr":{"type":"string"}},"required":["expr"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Build general Cranpose GUI apps. Use rust_app for stopwatches and timers. Use compose_app for other live layouts (action: docs, run(name,code), check(code), list, open(name), remove(name)).","name":"compose_app","parameters":{"properties":{"action":{"type":"string"},"code":{"type":"string"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Manage isolated capability-based Ring-3 native drivers (Stage 4). action: status (default), receipts, trial (name, device, capabilities, elf or build_id+artifact, optional revision/args/fault_rounds), job_status (id), cancel (id), install (name), rollback (name), uninstall (name), fault (device_id, action, mode). Kernel enforces IOMMU isolation for PCI DMA and requires a passing kernel trial receipt before installation.","name":"driver","parameters":{"properties":{"action":{"enum":["status","receipts","trial","job_status","cancel","install","rollback","uninstall","fault"],"type":"string"},"args":{"type":"array"},"artifact":{"type":"string"},"build_id":{"type":"integer"},"capabilities":{"type":"array"},"device":{"type":"object"},"device_id":{"type":"integer"},"dma_budget_bytes":{"type":"integer"},"elf":{"type":"string"},"fault_rounds":{"type":"integer"},"id":{"type":"integer"},"mode":{"type":"string"},"name":{"type":"string"},"revision":{"type":"integer"},"rollback_revision":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect or safely repair files on the FAT32 EFI System Partition (auto .BAK backup on write; writes need F8 unlock) and list UEFI boot entries. action: list(path), read(path), write(path,content), boot_entries.","name":"esp_rescue","parameters":{"properties":{"action":{"type":"string"},"content":{"type":"string"},"path":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Assemble and run x86_64 asm or hex in hardware Ring-3 W^X+NX sandbox (r8=64KiB scratch, r9=65536, 4 guard pages, preemptive timeout; always usable without F8 unlock).","name":"exec_sandbox","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["code"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Assemble and run Ring-0 x86_64 asm or hex/byte list in JIT_CODE_ARENA with fault trapping (needs F8 unlock).","name":"exec_x86","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"}},"required":["code"],"type":"object"},"type":"function"}"#,
@@ -112,8 +113,8 @@ const CORE_TOOL_NAMES: &[&str] = &[
 
 fn tool_category(name: &str) -> &'static str {
     match name {
-        "acpi_tables" | "adb_shell" | "adb_status" | "exec_x86" | "gpu_info" | "hw_diag"
-        | "hw_lookup" | "nvme_smart" | "pci_list" | "triage" | "usb_list" => "hw",
+        "acpi_tables" | "adb_shell" | "adb_status" | "driver" | "exec_x86" | "gpu_info"
+        | "hw_diag" | "hw_lookup" | "nvme_smart" | "pci_list" | "triage" | "usb_list" => "hw",
         "grep_files" | "index_files" | "list_files" | "read_file" | "search_index"
         | "write_file" => "storage",
         "net_diag" => "net",
@@ -1077,6 +1078,42 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     resolved,
                     format!("[tool esp_rescue({}) -> error: {}]", action, e),
                     format!("error: {}", e),
+                ),
+            }
+        }
+        "driver" => {
+            let action =
+                extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("status"));
+            let res: Result<String, String> = match action.trim().to_ascii_lowercase().as_str() {
+                "status" | "inspect" => Ok(crate::driver_host::status_json()),
+                "receipts" => Ok(crate::driver_host::receipts_json()),
+                "job_status" => {
+                    let id = extract_json_u64(json_payload, "id").unwrap_or(0);
+                    Ok(crate::driver_host::job_status_json(id))
+                }
+                "trial" => crate::driver_host::trial_json(json_payload),
+                "cancel" => {
+                    let id = extract_json_u64(json_payload, "id").unwrap_or(0);
+                    Ok(crate::driver_host::cancel_json(id))
+                }
+                "install" => crate::driver_host::install_json(json_payload),
+                "rollback" => crate::driver_host::rollback_json(json_payload),
+                "uninstall" => crate::driver_host::uninstall_json(json_payload),
+                "fault" => crate::driver_host::fault_json(json_payload),
+                _ => Err(String::from(
+                    "unknown driver action (use status|receipts|trial|job_status|cancel|install|rollback|uninstall|fault)",
+                )),
+            };
+            match res {
+                Ok(out) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool driver({action}) -> ok]"),
+                    out,
+                ),
+                Err(e) => ToolOutcome::plain(
+                    resolved,
+                    format!("[tool driver({action}) -> error]"),
+                    format!("error: {e}"),
                 ),
             }
         }

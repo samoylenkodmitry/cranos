@@ -56,7 +56,7 @@ pub const SYS_MMAP: u64 = 14;
 pub const SYS_MUNMAP: u64 = 15;
 pub const SYS_SET_TLS: u64 = 16;
 pub const SYS_SPAWN_WAIT: u64 = 17;
-// 18 reserved for Stage 4 SYS_DRV_OP.
+pub const SYS_DRV_OP: u64 = 18;
 pub const SYS_FSTAT: u64 = 19;
 pub const SYS_METADATA: u64 = 20;
 pub const SYS_MKDIR: u64 = 21;

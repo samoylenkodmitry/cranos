@@ -4,6 +4,7 @@ import argparse
 import json
 from math import ceil
 import os
+import re
 from pathlib import Path
 from statistics import median
 import struct
@@ -37,13 +38,22 @@ def launcher_pixels(bmp):
     return b"".join(rows)
 
 
-def check(port, log):
+def check(port, log, cpus=None):
     d = Desktop(CranosClient("127.0.0.1", port), None)
     initial = launcher_pixels(d.screen("desktop"))
     text = log.read_text(errors="replace")
     assert "[sandbox] exchange verified owner=exclusive fault=discarded pages=clean" in text
     assert "[sandbox] Ring-3 W^X hardware isolation verified" not in text
     assert "[selftest]" not in text
+    barrier = re.search(
+        r"\[smp\] 200 barriers across (\d+) physical cores \((\d+) logical\): .*?\(mask=(0x[\da-f]+)\)", text
+    )
+    assert barrier, "missing processor startup check"
+    physical, logical, mask = (int(n, 0) for n in barrier.groups())
+    if cpus is not None:
+        assert logical == cpus, barrier.group()
+    assert 1 <= physical <= logical, barrier.group()
+    assert mask == (1 << physical) - 1, barrier.group()
     boot = record(text, "BOOT_US")
     assert boot["clock"] in ("pit", "crystal", "base_mhz"), boot
     assert int(boot["loader"]) > 0 and int(boot["hz"]) > 0
@@ -79,6 +89,7 @@ def check(port, log):
     assert app("metrics", active)["open_to_frame_ns"] == m["open_to_frame_ns"]
     app("stop", active)
     sample = {key: int(boot[key]) for key in ("loader", "frame", "dispatch")}
+    sample["processor_start"] = int(boot["smp"]) - int(boot["memory"])
     sample.update({k: int(v) for k, v in reply.items()})
     sample["open_to_frame"] = m["open_to_frame_ns"] // 1000
     return sample
@@ -89,7 +100,13 @@ def main():
     parser.add_argument("--efi", type=Path, required=True)
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--runs", type=int, default=1)
+    parser.add_argument("--cpus", type=int, help="number of QEMU processors for the startup check")
     args = parser.parse_args()
+    kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
+    cpus = args.cpus if args.cpus is not None else (2 if kvm else 1)
+    if not 1 <= cpus <= 64:
+        parser.error("CranOS supports 1 to 64 processors")
+
     if args.runs < 1:
         parser.error("runs must be positive")
     samples = []
@@ -102,10 +119,10 @@ def main():
             build_image(str(args.efi), str(image), None,
                         extra_esp_files=[("APPS.TXT", str(manifest)), ("PACE.ELF", str(args.app))],
                         net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-            samples.append(probe(tmp, image, virtual_clock=True,
-                                 exercise=lambda port: check(port, tmp / "serial.log")))
-    clock = "KVM" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "TCG virtual clock"
-    print(f"PASS {len(samples)} fresh QEMU boots ({clock}), times in microseconds")
+            samples.append(probe(tmp, image, cpus=cpus, virtual_clock=cpus == 1,
+                                 exercise=lambda port: check(port, tmp / "serial.log", cpus)))
+    clock = "KVM" if kvm else ("TCG virtual clock" if cpus == 1 else "TCG")
+    print(f"PASS fresh QEMU boots={len(samples)} ({clock}, cpus={cpus}), times in microseconds")
     for key in samples[0]:
         values = sorted(s[key] for s in samples)
         print(key, "median", median(values), "p95", values[ceil(len(values) * .95) - 1])

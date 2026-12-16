@@ -1,3 +1,5 @@
+mod bringup;
+
 use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
 use core::arch::x86_64::{__cpuid, __cpuid_count};
@@ -85,11 +87,11 @@ const MAX_WORKERS: usize = 64;
 
 #[repr(C)]
 struct ApMailbox {
-    pml4_phys: u64,   // +0
-    entry_addr: u64,  // +8
-    stack_top: u64,   // +16
-    worker_id: u32,   // +24
-    ready: AtomicU32, // +28
+    pml4_phys: u64,        // +0
+    entry_addr: u64,       // +8
+    stack_top: u64,        // +16
+    worker_id: u32,        // +24
+    reply: bringup::Reply, // +28
 }
 
 // 16-bit real mode -> 32-bit protected mode -> 64-bit long mode AP trampoline.
@@ -208,9 +210,6 @@ static DONE: DoneCounter = DoneCounter {
 static ONLINE_CORES: AtomicUsize = AtomicUsize::new(1);
 static PHYSICAL_CORES: AtomicUsize = AtomicUsize::new(1);
 
-// Tracks whether each worker_id is a primary physical core (SMT thread 0).
-static WORKER_IS_PRIMARY: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(0) }; MAX_WORKERS];
-
 fn is_smt_secondary_thread() -> bool {
     // 1. CPUID leaf 0xB subleaf 0: SMT level width in EAX[4:0], x2APIC ID in EDX
     //    (supported on Intel Core and AMD Zen 2 / Ryzen 3950X).
@@ -246,39 +245,20 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     cpu::enable_nxe_on_current_core();
     cpu::configure_pat_wc();
 
-    let secondary = is_smt_secondary_thread();
-    let idx = worker_id as usize;
-    if idx < MAX_WORKERS {
-        WORKER_IS_PRIMARY[idx].store(u32::from(!secondary), Ordering::Relaxed);
-    }
-    ONLINE_CORES.fetch_add(1, Ordering::Release);
-
-    let mailbox = unsafe { &*(MAILBOX_PHYS as *const ApMailbox) };
-
-    // Park SMT secondary threads in HLT immediately: memory-bandwidth-bound LLM
-    // matmul runs faster on dedicated physical cores, and halting sibling
-    // threads avoids unnecessary heat and L1/L2 contention (e.g. Ryzen 9 3950X).
-    if secondary {
-        mailbox.ready.store(1, Ordering::Release);
+    let primary_slot = worker_id as usize;
+    let primary = !is_smt_secondary_thread();
+    let use_mwait = USE_MWAIT_IDLE.load(Ordering::Acquire);
+    // Snapshot the epoch before reporting readiness. The bootstrap processor
+    // may dispatch its first job as soon as it sees the last reply.
+    let mut last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
+    let reply = unsafe { &(*(MAILBOX_PHYS as *const ApMailbox)).reply };
+    if !reply.report(primary) || !primary {
+        // Park both SMT siblings and processors that missed the deadline.
         loop {
             unsafe { asm!("cli; hlt", options(nomem, nostack)) };
         }
     }
 
-    // Claim a dense physical-core slot (1..PHYSICAL_CORES) before signalling ready.
-    let primary_slot = PHYSICAL_CORES.fetch_add(1, Ordering::AcqRel);
-    if primary_slot < MAX_WORKERS
-        && let Some(lapic) = current_lapic()
-    {
-        PRIMARY_APIC_IDS[primary_slot].store(lapic.current_id(), Ordering::Release);
-    }
-    mailbox.ready.store(1, Ordering::Release);
-
-    // Tight zero-jitter spin-barrier loop during active inference, transitioning
-    // into hardware MONITOR/MWAIT C1 sleep on bare metal once idle so unused cores
-    // stay silent and near 0 W between prompts (waking in < 1 us on epoch write!).
-    let use_mwait = USE_MWAIT_IDLE.load(Ordering::Acquire);
-    let mut last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
     let mut idle_spins: u32 = 0;
     loop {
         let cur = DISPATCH.epoch.load(Ordering::Acquire);
@@ -587,8 +567,6 @@ pub fn idle_wait_tick() {
 }
 
 pub fn init(rsdp_addr: u64, pml4_phys: u64) {
-    WORKER_IS_PRIMARY[0].store(1, Ordering::Relaxed);
-
     // Enable hardware MONITOR/MWAIT C1 idle for APs on bare metal (skip in hypervisors).
     let leaf1 = __cpuid(1);
     let has_monitor = (leaf1.ecx & (1 << 3)) != 0;
@@ -613,15 +591,19 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
     BSP_APIC_ID.store(bsp_id, Ordering::Release);
     PRIMARY_APIC_IDS[0].store(bsp_id, Ordering::Release);
 
-    let mut target_aps: Vec<u32> = madt
+    const AP_STACK_SIZE: usize = 256 * 1024;
+    // Exclude the broadcast ID and IDs that would truncate in xAPIC mode.
+    let broadcast = if lapic.x2apic { u32::MAX } else { 0xff };
+    let target_aps: Vec<_> = madt
         .apic_ids
         .into_iter()
-        .filter(|&id| id != bsp_id)
+        .filter(|&id| id != bsp_id && id < broadcast)
+        .take(MAX_WORKERS - 1)
+        .map_while(|id| {
+            let base = mem::alloc_dma_zeroed(AP_STACK_SIZE, 4096)?;
+            Some((id, base + AP_STACK_SIZE as u64))
+        })
         .collect();
-    // Cap workers to MAX_WORKERS - 1.
-    if target_aps.len() >= MAX_WORKERS {
-        target_aps.truncate(MAX_WORKERS - 1);
-    }
 
     if target_aps.is_empty() {
         kprintln!("[smp] 1 core detected (BSP apic_id={})", bsp_id);
@@ -636,48 +618,49 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
         core::ptr::copy_nonoverlapping(start, TRAMPOLINE_PHYS as *mut u8, len);
     }
 
-    let mut next_worker_id = 1u32;
-    for apic_id in target_aps {
-        const AP_STACK_SIZE: usize = 256 * 1024;
-        let Some(stack_phys) = mem::alloc_dma_zeroed(AP_STACK_SIZE, 4096) else {
-            break;
-        };
-
-        let mailbox = unsafe { &mut *(MAILBOX_PHYS as *mut ApMailbox) };
-        mailbox.pml4_phys = pml4_phys;
-        mailbox.entry_addr = ap_entry as *const () as u64;
-        mailbox.stack_top = stack_phys + AP_STACK_SIZE as u64;
-        mailbox.worker_id = next_worker_id;
-        mailbox.ready.store(0, Ordering::Release);
-
-        // INIT IPI (assert, level)
-        lapic.send_ipi(apic_id, 0x0000_4500);
-        cpu::busy_wait_us(10_000);
-        // SIPI #1 (vector 0x08 -> 0x8000)
-        lapic.send_ipi(apic_id, 0x0000_4608);
-
-        let mut booted = false;
-        for attempt in 0..2 {
-            let deadline = cpu::now_nanos() + 20_000_000; // 20 ms
-            while cpu::now_nanos() < deadline {
-                if mailbox.ready.load(Ordering::Acquire) != 0 {
-                    booted = true;
+    let failed = bringup::start(
+        &target_aps,
+        |id| lapic.send_ipi(id, 0x0000_4500),
+        cpu::busy_wait_us,
+        |id, stack_top| {
+            let slot = physical_cores();
+            let mailbox = MAILBOX_PHYS as *mut ApMailbox;
+            // Only one processor receives a startup vector at a time.
+            // The previous reply ends that processor's access to the mailbox.
+            unsafe {
+                mailbox.write(ApMailbox {
+                    pml4_phys,
+                    entry_addr: ap_entry as *const () as u64,
+                    stack_top,
+                    worker_id: slot as u32,
+                    reply: bringup::Reply::new(),
+                });
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let reply = unsafe { &(*mailbox).reply };
+            for _ in 0..2 {
+                if !reply.pending() {
                     break;
                 }
-                core::hint::spin_loop();
+                lapic.send_ipi(id, 0x0000_4608);
+                let deadline = cpu::now_nanos() + 20_000_000;
+                while reply.pending() && cpu::now_nanos() < deadline {
+                    core::hint::spin_loop();
+                }
             }
-            if booted {
-                break;
+            let Some(primary) = reply.finish() else {
+                return false;
+            };
+            if primary {
+                PRIMARY_APIC_IDS[slot].store(id, Ordering::Release);
+                PHYSICAL_CORES.store(slot + 1, Ordering::Release);
             }
-            if attempt == 0 {
-                // SIPI #2 retry per Intel MP spec
-                lapic.send_ipi(apic_id, 0x0000_4608);
-            }
-        }
-
-        if booted {
-            next_worker_id += 1;
-        }
+            ONLINE_CORES.fetch_add(1, Ordering::Release);
+            true
+        },
+    );
+    if let Some(id) = failed {
+        kprintln!("[smp] Startup timed out at APIC ID {}. Stopping further starts.", id);
     }
 
     kprintln!(

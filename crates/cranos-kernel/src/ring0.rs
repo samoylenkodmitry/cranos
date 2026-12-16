@@ -13,11 +13,9 @@ use crate::cpu;
 use crate::idt;
 use crate::kprintln;
 use crate::mem;
-use crate::nvme;
+pub(crate) use crate::pci::pci_read32;
 use crate::serial::{inb, outb};
 
-const PCI_CONFIG_ADDR: u16 = 0xCF8;
-const PCI_CONFIG_DATA: u16 = 0xCFC;
 const JIT_ARENA_SIZE: usize = 256 * 1024;
 
 static RING0_WRITE_UNLOCKED: AtomicBool = AtomicBool::new(false);
@@ -63,33 +61,11 @@ unsafe fn inw(port: u16) -> u16 {
     val
 }
 
-pub fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        inl(PCI_CONFIG_DATA)
-    }
-}
-
 pub(crate) fn pci_enable_bus_master(bus: u8, dev: u8, func: u8) {
     let cur = pci_read32(bus, dev, func, 0x04);
     let want = cur | 0x0000_0006; // Memory Space + Bus Master Enable
     if want != cur {
-        let _guard = crate::sync::PCI_CF8_LOCK.lock();
-        let addr = 0x8000_0000u32
-            | ((bus as u32) << 16)
-            | ((dev as u32) << 11)
-            | ((func as u32) << 8)
-            | 0x04;
-        unsafe {
-            outl(PCI_CONFIG_ADDR, addr);
-            outl(PCI_CONFIG_DATA, want);
-        }
+        crate::pci::pci_write32(bus, dev, func, 0x04, want);
     }
 }
 
@@ -97,16 +73,7 @@ pub fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) -> Result<(
     if !is_write_unlocked() {
         return Err("Ring-0 writes are LOCKED (press F8 or click Ring-0 to unlock)");
     }
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        outl(PCI_CONFIG_DATA, val);
-    }
+    crate::pci::pci_write32(bus, dev, func, offset, val);
     Ok(())
 }
 
@@ -249,7 +216,7 @@ pub fn init(pml4_phys: u64) {
 
     // Discover PCIe GPUs (class 0x03) and map BAR0 as UC for safe live register reads.
     let mut gpus = Vec::new();
-    for d in nvme::pci_devices() {
+    for d in crate::pci::devices() {
         if d.class == 0x03 {
             let bar0 = read_pci_bar(d.bus, d.dev, d.func, 0x10);
             let bar1 = read_pci_bar(d.bus, d.dev, d.func, 0x14);

@@ -25,7 +25,7 @@ use cranos_runtime::iommu_domain::{
 use crate::acpi;
 use crate::cpu;
 use crate::mem;
-use crate::nvme::{pci_read32, pci_write32};
+use crate::pci::{pci_read32, pci_write32};
 use crate::ring0;
 use crate::svm::DisposableGuestRam;
 

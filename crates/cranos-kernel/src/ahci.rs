@@ -13,7 +13,7 @@ use core::sync::atomic::{Ordering, fence};
 use crate::cpu;
 use crate::kprintln;
 use crate::mem;
-use crate::nvme;
+use crate::pci;
 
 const BOUNCE_BYTES: usize = 128 * 1024;
 const MAX_PRDT_ENTRIES: usize = 128;
@@ -530,7 +530,7 @@ static mut AHCI_CTRLS: Vec<((u8, u8, u8), u64)> = Vec::new();
 
 /// Scans all PCI SATA AHCI controllers (`01:06:01`) and attaches active SATA drives read-only.
 pub fn init(pml4_phys: u64) -> usize {
-    let devs = nvme::pci_devices();
+    let devs = pci::devices();
     let mut ports = Vec::new();
     let mut ctrls = Vec::new();
     let mut ctrl_count = 0usize;
@@ -539,13 +539,13 @@ pub fn init(pml4_phys: u64) -> usize {
         if d.class != 0x01 || d.subclass != 0x06 || d.prog_if != 0x01 {
             continue;
         }
-        let bar5_raw = nvme::pci_read32(d.bus, d.dev, d.func, 0x24);
+        let bar5_raw = pci::pci_read32(d.bus, d.dev, d.func, 0x24);
         let abar = (bar5_raw & !0x0Fu32) as u64;
         if abar == 0 || abar == 0xFFFF_FFF0 {
             continue;
         }
-        let cmd = nvme::pci_read32(d.bus, d.dev, d.func, 0x04);
-        nvme::pci_write32(d.bus, d.dev, d.func, 0x04, cmd | 0x0406);
+        let cmd = pci::pci_read32(d.bus, d.dev, d.func, 0x04);
+        pci::pci_write32(d.bus, d.dev, d.func, 0x04, cmd | 0x0406);
         cpu::set_identity_range_cache_attr(pml4_phys, abar, 8192, cpu::PAT_UC_BITS);
 
         let cap = rd32(abar + HBA_CAP);
@@ -622,7 +622,7 @@ pub fn shutdown() {
         for &((bus, dev, func), abar) in &*(&raw const AHCI_CTRLS) {
             let ghc = rd32(abar + HBA_GHC);
             wr32(abar + HBA_GHC, ghc & !(1 << 1)); // clear GHC.IE
-            nvme::pci_disable_bus_master(bus, dev, func);
+            pci::pci_disable_bus_master(bus, dev, func);
         }
     }
 }

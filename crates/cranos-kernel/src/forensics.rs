@@ -429,7 +429,7 @@ fn read_ecam_aer(bus: u8, dev: u8, func: u8) -> Option<(u32, u32)> {
 /// and (when ACPI MCFG ECAM is present) Extended Capability AER uncorrectable/correctable errors.
 /// Returns `(report_text, issue_count)`.
 pub fn pcie_audit_report() -> (String, usize) {
-    let devs = nvme::pci_devices();
+    let devs = crate::pci::devices();
     let ecam = ECAM_BASE.load(Ordering::Acquire);
     let mut out = format!(
         "PCIe Link Health & AER Audit ({} PCI devices, ECAM={}):\n",
@@ -443,7 +443,7 @@ pub fn pcie_audit_report() -> (String, usize) {
     let mut pcie_cnt = 0usize;
     let mut issues = 0usize;
 
-    for d in &devs {
+    for d in devs {
         let Some(cap) = find_pci_cap(d.bus, d.dev, d.func, 0x10) else {
             continue;
         };

@@ -13,7 +13,6 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use crate::cpu;
@@ -21,12 +20,9 @@ use crate::fb;
 use crate::input::{self, InputEvent, KeyCode};
 use crate::kprintln;
 use crate::mem;
-use crate::nvme;
+use crate::pci::{self, pci_read32, pci_write32};
 use crate::ps2;
 use crate::xhci;
-
-const PCI_CONFIG_ADDR: u16 = 0xCF8;
-const PCI_CONFIG_DATA: u16 = 0xCFC;
 
 // Intel HDA Global Registers
 const REG_GCAP: usize = 0x00;
@@ -125,44 +121,6 @@ struct HdaController {
 static HDA_READY: AtomicBool = AtomicBool::new(false);
 static ASYNC_STOP_NS: AtomicU64 = AtomicU64::new(0);
 static mut HDA_STATE: Option<HdaController> = None;
-
-#[inline]
-unsafe fn outl(port: u16, val: u32) {
-    unsafe { asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags)) };
-}
-
-#[inline]
-unsafe fn inl(port: u16) -> u32 {
-    let val: u32;
-    unsafe { asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags)) };
-    val
-}
-
-fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        inl(PCI_CONFIG_DATA)
-    }
-}
-
-fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        outl(PCI_CONFIG_DATA, val);
-    }
-}
 
 #[inline]
 fn mmio_r8(base: u64, off: usize) -> u8 {
@@ -529,7 +487,7 @@ impl HdaController {
     }
 }
 
-fn try_init_controller(pml4_phys: u64, dev: &nvme::PciDeviceInfo) -> Option<HdaController> {
+fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaController> {
     let lo = pci_read32(dev.bus, dev.dev, dev.func, 0x10);
     if lo == 0 || lo == 0xFFFF_FFFF || (lo & 1) != 0 {
         return None;
@@ -781,8 +739,8 @@ fn try_init_controller(pml4_phys: u64, dev: &nvme::PciDeviceInfo) -> Option<HdaC
 
 /// Discovers and initializes the primary analog Intel HD Audio PCIe controller.
 pub fn init(pml4_phys: u64) -> bool {
-    let mut devs: Vec<nvme::PciDeviceInfo> = nvme::pci_devices()
-        .into_iter()
+    let mut devs: Vec<_> = pci::devices()
+        .iter()
         .filter(|d| d.class == 0x04 && d.subclass == 0x03)
         .collect();
     if devs.is_empty() {
@@ -792,7 +750,7 @@ pub fn init(pml4_phys: u64) -> bool {
     // Prefer motherboard analog HDA (AMD/Intel) ahead of GPU HDMI HDA (NVIDIA 0x10DE).
     devs.sort_by_key(|d| if d.vendor == 0x10DE { 1u8 } else { 0u8 });
 
-    for d in &devs {
+    for d in devs.iter().copied() {
         if let Some(ctrl) = try_init_controller(pml4_phys, d) {
             unsafe {
                 *(&raw mut HDA_STATE) = Some(ctrl);
@@ -857,7 +815,7 @@ pub fn shutdown() {
             mmio_w32(c.bar0, REG_INTCTL, 0);
             mmio_w8(c.bar0, REG_CORBCTL, 0);
             mmio_w8(c.bar0, REG_RIRBCTL, 0);
-            crate::nvme::pci_disable_bus_master(c.pci_loc.0, c.pci_loc.1, c.pci_loc.2);
+            pci::pci_disable_bus_master(c.pci_loc.0, c.pci_loc.1, c.pci_loc.2);
         }
     }
 }

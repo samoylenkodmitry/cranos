@@ -18,7 +18,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::cpu;
@@ -26,11 +25,9 @@ use crate::fb;
 use crate::kprintln;
 use crate::mem;
 use crate::nvme;
+use crate::pci::{self, pci_read32, pci_write32};
 use crate::power;
 use crate::sync::SpinMutex;
-
-const PCI_CONFIG_ADDR: u16 = 0xCF8;
-const PCI_CONFIG_DATA: u16 = 0xCFC;
 
 const RING_SIZE: usize = 256;
 const BUF_SIZE: usize = 2048;
@@ -85,44 +82,6 @@ const TCP_ACK: u8 = 0x10;
 // ============================================================================
 // PCI & MMIO Low-Level Helpers
 // ============================================================================
-
-#[inline]
-unsafe fn outl(port: u16, val: u32) {
-    unsafe { asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags)) };
-}
-
-#[inline]
-unsafe fn inl(port: u16) -> u32 {
-    let val: u32;
-    unsafe { asm!("in eax, dx", in("dx") port, out("eax") val, options(nomem, nostack, preserves_flags)) };
-    val
-}
-
-fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        inl(PCI_CONFIG_DATA)
-    }
-}
-
-fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
-    let _guard = crate::sync::PCI_CF8_LOCK.lock();
-    let addr = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        outl(PCI_CONFIG_ADDR, addr);
-        outl(PCI_CONFIG_DATA, val);
-    }
-}
 
 fn read_mmio_bar(bus: u8, dev: u8, func: u8, reg: u8) -> u64 {
     let lo = pci_read32(bus, dev, func, reg);
@@ -588,7 +547,7 @@ fn rtl8411b_fix_phy_down(mmio: u64) {
     rtl_mac_ocp_write(mmio, 0xFC36, 0x012D);
 }
 
-fn init_rtl8168(pml4_phys: u64, d: &nvme::PciDeviceInfo) -> Option<NicHw> {
+fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
     rtl_ensure_pci_d0(d.bus, d.dev, d.func);
 
     // Realtek RTL8168 puts I/O in BAR0 (0x10) and 4 KiB MMIO registers in BAR2 (0x18).
@@ -780,7 +739,7 @@ fn e1000_read_eeprom(mmio: u64, addr: u8) -> Option<u16> {
     None
 }
 
-fn init_e1000(pml4_phys: u64, d: &nvme::PciDeviceInfo) -> Option<NicHw> {
+fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
     let mmio = read_mmio_bar(d.bus, d.dev, d.func, 0x10);
     if mmio == 0 || mmio >= (512u64 << 30) {
         return None;
@@ -3842,11 +3801,9 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
         return false;
     }
 
-    let devs: Vec<nvme::PciDeviceInfo> = nvme::pci_devices()
-        .into_iter()
-        .filter(|d| d.class == 0x02 && d.subclass == 0x00)
-        .collect();
-    if devs.is_empty() {
+    let devs = pci::devices().iter().filter(|d| d.class == 0x02 && d.subclass == 0x00);
+    let count = devs.clone().count();
+    if count == 0 {
         kprintln!("[net] No PCIe Ethernet NIC detected");
         return false;
     }
@@ -3854,7 +3811,7 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
     // Probe all matching Ethernet NICs so multi-NIC machines (e.g. onboard Intel + PCIe Realtek)
     // automatically pick the interface with an active physical Ethernet cable!
     let mut candidates: Vec<NicHw> = Vec::new();
-    for d in &devs {
+    for d in devs {
         let probed = if d.vendor == 0x10EC
             && matches!(d.device, 0x8168 | 0x8169 | 0x8161 | 0x8162 | 0x8136 | 0x8125 | 0x8126)
         {
@@ -3876,7 +3833,7 @@ pub fn init(pml4_phys: u64, boot_info: &cranos_boot_info::BootInfo) -> bool {
     }
 
     if candidates.is_empty() {
-        kprintln!("[net] Found {} Ethernet NIC(s), none matched RTL8168/e1000", devs.len());
+        kprintln!("[net] Found {} Ethernet NIC(s), none matched RTL8168/e1000", count);
         return false;
     }
 
@@ -4261,7 +4218,7 @@ pub fn shutdown_for_reboot() {
                 }
             }
             cpu::busy_wait_us(2_000);
-            crate::nvme::pci_disable_bus_master(
+            pci::pci_disable_bus_master(
                 nic.pci_loc.0,
                 nic.pci_loc.1,
                 nic.pci_loc.2,

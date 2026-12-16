@@ -31,7 +31,7 @@ use cranos_runtime::pci_passthrough::{
 
 use crate::idt::{self, GPU_MSI_VECTOR_BASE, GPU_MSI_VECTOR_COUNT};
 use crate::npt::NptTable;
-use crate::nvme::{pci_read32, pci_write32};
+use crate::pci::{pci_read32, pci_write32};
 use crate::ring0;
 use crate::smp;
 

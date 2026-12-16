@@ -84,7 +84,7 @@ def run(efi, mode):
         extra = ("-netdev", "hubport,id=h,hubid=1", "-device",
                  "e1000,id=first,netdev=h,mac=52:54:00:12:34:21,romfile=")
         probe(tmp, image, exercise=check, before_start=start,
-              extra_nics=extra if mode == "late" else (),
+              extra_devices=extra if mode == "late" else (),
               netdev="hubport,id=n,hubid=0" if isolated else None)
 
 

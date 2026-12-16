@@ -1154,11 +1154,15 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             self.assertIn("DXVK_CONFIG=dxvk.enableDebugUtils=True", lines[1])
             self.assertNotIn("[vrserver.exe]", lines[1])
 
-            # 2. Unrelated or 32-bit sections in system.reg must NOT match the 64-bit Khronos key.
+            # 2. Unrelated or 32-bit sections/headers in system.reg must NOT match the 64-bit Khronos key.
             for decoy_reg in (
                 '[Software\\\\Unrelated] 12345\n'
                 '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
                 '[Software\\\\Wow6432Node\\\\Khronos\\\\OpenXR\\\\1] 12345\n'
+                '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
+                'WINE REGISTRY Version 2\n'
+                '#arch=win32\n\n'
+                '[Software\\\\Khronos\\\\OpenXR\\\\1] 12345\n'
                 '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
                 '[Software\\\\Khronos\\\\OpenXR\\\\1] 12345\n'
                 '#arch=win32\n'
@@ -1186,11 +1190,12 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 self.assertEqual(len(decoy_svr_lines), 1, (decoy_reg, decoy_svr_lines))
                 self.assertIn("explorer.exe", decoy_svr_lines[0])
 
-            # 3. Cached 64-bit ActiveRuntime in system.reg skips redundant wine reg add (without grep in PATH).
+            # 3. Cached 64-bit ActiveRuntime (with header #arch=win64) skips redundant wine reg add (without grep).
             wine_log.unlink()
             (prefix / "system.reg").write_text(
+                'WINE REGISTRY Version 2\n'
+                '#arch=win64\n\n'
                 '[Software\\\\Khronos\\\\OpenXR\\\\1] 1734340000\n'
-                '#arch=win64\n'
                 '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
                 encoding="utf-8",
             )

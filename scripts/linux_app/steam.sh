@@ -104,12 +104,21 @@ OPENXR_DIRECT_REG_VALUE='"ActiveRuntime"="C:\\cranvr\\basalt\\basalt_openxr.json
 system_reg_active_runtime_is_basalt() {
     local sys_reg="$1"
     [[ -f $sys_reg ]] || return 1
+    local seen_section=0
     local in_section=0
     local line
     local sec_re='^\[[Ss][Oo][Ff][Tt][Ww][Aa][Rr][Ee]\\\\[Kk][Hh][Rr][Oo][Nn][Oo][Ss]\\\\[Oo][Pp][Ee][Nn][Xx][Rr]\\\\1\]([[:space:]]|$)'
     while IFS= read -r line || [[ -n $line ]]; do
         line="${line%$'\r'}"
+        if [[ $line == '#arch=win32'* ]]; then
+            if (( ! seen_section )); then
+                return 1
+            fi
+            in_section=0
+            continue
+        fi
         if [[ $line == '['* ]]; then
+            seen_section=1
             if [[ $line =~ $sec_re ]]; then
                 in_section=1
             else
@@ -117,14 +126,8 @@ system_reg_active_runtime_is_basalt() {
             fi
             continue
         fi
-        if (( in_section )); then
-            if [[ $line == '#arch=win32'* ]]; then
-                in_section=0
-                continue
-            fi
-            if [[ $line == "$OPENXR_DIRECT_REG_VALUE" ]]; then
-                return 0
-            fi
+        if (( in_section )) && [[ $line == "$OPENXR_DIRECT_REG_VALUE" ]]; then
+            return 0
         fi
     done < "$sys_reg"
     return 1

@@ -238,6 +238,7 @@ struct LiftedEntry {
 struct ActiveSession {
     transport: PeerTransport,
     core: HostSessionCore,
+    tcp_failed: bool,
     caps: Option<ClientCaps>,
     stream: Option<StreamParams>,
     pending_approval: Option<PendingApproval>,
@@ -272,6 +273,7 @@ impl ActiveSession {
         Self {
             transport,
             core: HostSessionCore::new(identity, true),
+            tcp_failed: false,
             caps: None,
             stream: None,
             pending_approval: None,
@@ -352,7 +354,10 @@ struct VrHostState {
     identity: Option<Identity>,
     paired_keys: Vec<[u8; KEY_LEN]>,
     usb_stack: Option<UsbIpv6Stack>,
-    usb_pending_tx: Option<Vec<u8>>,
+    usb_udp_attempted: u64,
+    usb_udp_rejected: u64,
+    usb_tcp_rejected: u64,
+    ipv4_tcp_rejected: u64,
     session: Option<ActiveSession>,
 
     // On-demand stateless GPU-service NVENC co-processor lease + 4 independent channels.
@@ -380,7 +385,10 @@ impl VrHostState {
             identity: None,
             paired_keys: Vec::new(),
             usb_stack: None,
-            usb_pending_tx: None,
+            usb_udp_attempted: 0,
+            usb_udp_rejected: 0,
+            usb_tcp_rejected: 0,
+            ipv4_tcp_rejected: 0,
             session: None,
             lease: None,
             lease_acquiring: None,
@@ -468,8 +476,16 @@ impl VrHostState {
                 outbox.push(Ipv4Outbound::TcpSend { conn_id, data });
             }
             PeerTransport::UsbIpv6 { conn_id, .. } => {
-                if let Some(stack) = self.usb_stack.as_mut() {
-                    let _ = stack.tcp_send(conn_id, &data, now_ns);
+                if let Some(stack) = self.usb_stack.as_mut()
+                    && !stack.tcp_send(conn_id, &data, now_ns)
+                {
+                    stack.tcp_close(conn_id, now_ns);
+                    self.usb_tcp_rejected = self.usb_tcp_rejected.saturating_add(1);
+                    if let Some(s) = self.session.as_mut()
+                        && s.transport.matches_usb_conn(conn_id)
+                    {
+                        s.tcp_failed = true;
+                    }
                 }
             }
         }
@@ -491,6 +507,22 @@ impl VrHostState {
                 }
             }
         }
+    }
+
+    fn send_usb_udp(
+        &mut self,
+        ip: [u8; 16],
+        mac: [u8; 6],
+        src_port: u16,
+        dst_port: u16,
+        payloads: &[impl AsRef<[u8]>],
+    ) {
+        let count = payloads.len();
+        let rejected = self.usb_stack.as_mut().map_or(count, |stack| {
+            stack.send_udp_batch(ip, Some(mac), src_port, dst_port, payloads, net::usb::flush_tx)
+        });
+        self.usb_udp_attempted = self.usb_udp_attempted.saturating_add(count as u64);
+        self.usb_udp_rejected = self.usb_udp_rejected.saturating_add(rejected as u64);
     }
 
     fn emit_udp_to_peer(
@@ -520,15 +552,7 @@ impl VrHostState {
                 udp_port: Some(port),
                 ..
             } => {
-                if let Some(stack) = self.usb_stack.as_mut() {
-                    let _ = stack.send_udp(
-                        peer_ip,
-                        Some(peer_mac),
-                        CRANVR_MEDIA_PORT,
-                        port,
-                        payload,
-                    );
-                }
+                self.send_usb_udp(peer_ip, peer_mac, CRANVR_MEDIA_PORT, port, &[payload]);
             }
             _ => {}
         }
@@ -564,17 +588,7 @@ impl VrHostState {
                 udp_port: Some(port),
                 ..
             } => {
-                if let Some(stack) = self.usb_stack.as_mut() {
-                    for pkt in payloads {
-                        let _ = stack.send_udp(
-                            peer_ip,
-                            Some(peer_mac),
-                            CRANVR_MEDIA_PORT,
-                            port,
-                            &pkt,
-                        );
-                    }
-                }
+                self.send_usb_udp(peer_ip, peer_mac, CRANVR_MEDIA_PORT, port, &payloads);
             }
             _ => {}
         }
@@ -720,9 +734,7 @@ impl VrHostState {
             return;
         };
         self.discovery_replies = self.discovery_replies.wrapping_add(1);
-        if let Some(stack) = self.usb_stack.as_mut() {
-            let _ = stack.send_udp(src_ip, Some(src_mac), CRANVR_PORT, src_port, &reply);
-        }
+        self.send_usb_udp(src_ip, src_mac, CRANVR_PORT, src_port, &[reply]);
     }
 
     fn accept_transport_conn(
@@ -2867,7 +2879,6 @@ impl VrHostState {
         } else if !attached && self.usb_stack.is_some() {
             kprintln!("[vr] USB 3.0 CDC-NCM detached");
             self.usb_stack = None;
-            self.usb_pending_tx = None;
             if self
                 .session
                 .as_ref()
@@ -2943,19 +2954,8 @@ impl VrHostState {
     }
 
     fn flush_usb_tx(&mut self) {
-        if let Some(frame) = self.usb_pending_tx.take()
-            && !net::usb::host_send(&frame)
-        {
-            self.usb_pending_tx = Some(frame);
-            return;
-        }
         if let Some(stack) = self.usb_stack.as_mut() {
-            while let Some(frame) = stack.pop_tx_frame() {
-                if !net::usb::host_send(&frame) {
-                    self.usb_pending_tx = Some(frame);
-                    break;
-                }
-            }
+            net::usb::flush_tx(stack);
         }
     }
 }
@@ -2977,7 +2977,17 @@ fn flush_ipv4_outbox(outbox: Vec<Ipv4Outbound>) {
     for item in outbox {
         match item {
             Ipv4Outbound::TcpSend { conn_id, data } => {
-                let _ = net::vr_tcp_send(conn_id, &data);
+                if !net::vr_tcp_send(conn_id, &data) {
+                    net::vr_tcp_close(conn_id);
+                    with_host(|st| {
+                        st.ipv4_tcp_rejected = st.ipv4_tcp_rejected.saturating_add(1);
+                        if let Some(s) = st.session.as_mut()
+                            && s.transport.matches_ipv4_conn(conn_id)
+                        {
+                            s.tcp_failed = true;
+                        }
+                    });
+                }
             }
             Ipv4Outbound::TcpClose { conn_id } => {
                 net::vr_tcp_close(conn_id);
@@ -3021,6 +3031,11 @@ pub fn poll() {
     let mut outbox = Vec::new();
 
     with_host(|st| {
+        // The protocol has already sealed the refused TCP record. Later
+        // records cannot repair that gap. Retire only the affected session.
+        if st.session.as_ref().is_some_and(|s| s.tcp_failed) {
+            st.teardown_session("TCP transmit rejected", now_ns, &mut outbox);
+        }
         for ev in ipv4_events {
             match ev {
                 VrNetEvent::Udp {
@@ -3224,6 +3239,10 @@ pub fn status_json() -> String {
                 "eye_queue_overflows": rt.eye_queue_overflows,
                 "ipv4_udp_attempted": udp.0,
                 "ipv4_udp_rejected": udp.1,
+                "usb_udp_attempted": st.usb_udp_attempted,
+                "usb_udp_rejected": st.usb_udp_rejected,
+                "ipv4_tcp_rejected": st.ipv4_tcp_rejected,
+                "usb_tcp_rejected": st.usb_tcp_rejected,
                 "focus": match rt.focus {
                     Focus::Focused => "focused",
                     Focus::Visible => "visible",

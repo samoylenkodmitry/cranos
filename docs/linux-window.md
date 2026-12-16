@@ -196,12 +196,23 @@ decode rates separately.
 Each session tracks `eye_frames_sent` and `display_frames_sent` at the same
 packetization boundary. Their sum gives `frames_sent`. The session reports
 `eye_packetization_errors` and `display_packetization_errors` separately.
-The `vr_runtime` object tracks queue overflows and IPv4 UDP counts since
+The `vr_runtime` object tracks queue overflows and UDP counts since
 boot. The `eye_queue_overflows` counter records discarded eye frames.
 The `ipv4_udp_attempted` and `ipv4_udp_rejected` counters cover local
-CranVR datagrams across all channels. A receiver can still lose packets
+CranVR datagrams at the Ethernet driver. The `usb_udp_attempted` and
+`usb_udp_rejected` counters cover USB IPv6 datagrams at the local queue.
+The IPv6 stack can move queued frames into the USB bridge once during a
+burst. The stack retains blocked frames for the next poll. A full queue
+rejects new datagrams. These counters include discovery and media traffic.
+A receiver can still lose packets
 after the network driver accepts them. Compare counter differences over
 the same interval as the receiver capture.
+
+USB normally sends video over TCP and audio over UDP. The
+`usb_tcp_rejected` and `ipv4_tcp_rejected` counters count refused TCP writes
+since boot. Both stacks reclaim acknowledged bytes before applying the
+4 MiB limit. A refused write breaks the sequence of sealed records. The host
+closes that connection and retires the matching session on the next poll.
 
 ## Graphics checks
 

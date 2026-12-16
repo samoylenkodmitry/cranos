@@ -16,7 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::usb_ncm::{MAX_ETH_FRAME, MIN_ETH_FRAME};
+use crate::usb_ncm::{MAX_ETH_FRAME, MIN_ETH_FRAME, UsbNetBridge};
 
 const ETH_TYPE_IPV6: u16 = 0x86DD;
 const IPV6_HDR_LEN: usize = 40;
@@ -354,6 +354,40 @@ impl UsbIpv6Stack {
         }
     }
 
+    /// Move whole Ethernet frames in order. Retain a blocked head for the next poll.
+    pub fn flush_tx(&mut self, bridge: &mut UsbNetBridge) {
+        bridge.accept_host_frames(&mut self.tx_frames);
+    }
+
+    /// Return the number of rejected datagrams. Give the link a chance to
+    /// drain a full queue once per batch without waiting for device completions.
+    pub fn send_udp_batch(
+        &mut self,
+        dst_ip: [u8; 16],
+        dst_mac: Option<[u8; 6]>,
+        src_port: u16,
+        dst_port: u16,
+        payloads: &[impl AsRef<[u8]>],
+        flush: impl FnOnce(&mut Self),
+    ) -> usize {
+        let mut flush = Some(flush);
+        let mut rejected = 0;
+        for (i, payload) in payloads.iter().enumerate() {
+            if self.tx_frames.len() == MAX_TX_FRAMES {
+                if let Some(drain) = flush.take() {
+                    drain(self);
+                }
+                if self.tx_frames.len() == MAX_TX_FRAMES {
+                    return rejected + payloads.len() - i;
+                }
+            }
+            if !self.send_udp(dst_ip, dst_mac, src_port, dst_port, payload.as_ref()) {
+                rejected += 1;
+            }
+        }
+        rejected
+    }
+
     /// Sends one IPv6 UDP datagram to `dst_ip` (`dst_mac` may be omitted to use the neighbor cache).
     pub fn send_udp(
         &mut self,
@@ -399,10 +433,16 @@ impl UsbIpv6Stack {
         else {
             return false;
         };
-        if self.conns[idx].tx_buf.len().saturating_add(data.len()) > TCP_MAX_TX_BUF {
+        let conn = &mut self.conns[idx];
+        if !crate::tcp::append_record(
+            &mut conn.tx_buf,
+            &mut conn.tx_acked,
+            &mut conn.tx_sent,
+            TCP_MAX_TX_BUF,
+            data,
+        ) {
             return false;
         }
-        self.conns[idx].tx_buf.extend_from_slice(data);
         self.pump_tcp_tx(idx, now_ns);
         true
     }

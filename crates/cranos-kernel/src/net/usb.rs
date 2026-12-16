@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use cranos_runtime::{
     surface::Binding,
+    usb_ipv6::UsbIpv6Stack,
     usb_ncm::{NtbParams, UsbNetBridge},
 };
 use std::sync::{Mutex, MutexGuard};
@@ -91,8 +92,8 @@ pub fn host_recv() -> Option<Vec<u8>> {
     bridge().host_recv()
 }
 
-pub fn host_send(frame: &[u8]) -> bool {
-    bridge().host_send(frame)
+pub fn flush_tx(stack: &mut UsbIpv6Stack) {
+    stack.flush_tx(&mut bridge());
 }
 
 pub fn status_json() -> String {

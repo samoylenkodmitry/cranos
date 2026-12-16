@@ -161,8 +161,7 @@ fn ndp_neighbor_solicitation_and_ff02_1_discovery_udp() {
     assert_eq!(&reply[62..], b"CRVD\x02answer");
 }
 
-#[test]
-fn ipv6_tcp_handshake_multi_segment_transfer_retransmit_and_close() {
+fn established() -> (UsbIpv6Stack, u32, u32) {
     let mut stack = UsbIpv6Stack::new(DEVICE_MAC, 9950);
     let host_mac = stack.host_mac();
     let host_ip = stack.host_ip();
@@ -212,6 +211,16 @@ fn ipv6_tcp_handshake_multi_segment_transfer_retransmit_and_close() {
     );
     // Drain immediate ACK for data.
     let _ = stack.pop_tx_frame();
+
+    (stack, conn_id, host_isn)
+}
+
+#[test]
+fn ipv6_tcp_handshake_multi_segment_transfer_retransmit_and_close() {
+    let (mut stack, conn_id, host_isn) = established();
+    let host_mac = stack.host_mac();
+    let host_ip = stack.host_ip();
+    let quest_ip = eui64_link_local(QUEST_MAC);
 
     // 3. Host sends 4000 bytes (> 2 MSS segments), verifies segmentation + RTO retransmit + ACK.
     let payload: Vec<u8> = (0..4000).map(|i| (i % 251) as u8).collect();
@@ -272,4 +281,121 @@ fn usb_net_bridge_host_mode_yields_to_exclusive_guest_lease() {
     bridge.release_lease(guest);
     bridge.push_from_usb(&frame);
     assert_eq!(bridge.host_recv().as_deref(), Some(&frame[..]));
+}
+
+fn usb_burst(count: u32) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|seq| {
+            let mut packet = vec![0; 1400];
+            packet[..4].copy_from_slice(&seq.to_be_bytes());
+            packet
+        })
+        .collect()
+}
+
+#[test]
+fn usb_udp_burst_uses_both_queues_in_order() {
+    let mut stack = UsbIpv6Stack::new(DEVICE_MAC, 9950);
+    let mut bridge = UsbNetBridge::new();
+    bridge.attach_device(0x2833, 0x5018, DEVICE_MAC);
+    bridge.set_host_active(true);
+    let ip = eui64_link_local(QUEST_MAC);
+    let packets = usb_burst(640);
+    assert!(stack.send_udp(ip, Some(QUEST_MAC), 9950, 50000, b"first"));
+    let rejected = stack.send_udp_batch(ip, Some(QUEST_MAC), 9951, 50001, &packets, |s| {
+        s.flush_tx(&mut bridge);
+    });
+    assert_eq!(rejected, 0);
+    stack.flush_tx(&mut bridge);
+    assert_eq!(&bridge.pop_for_usb().unwrap()[62..], b"first");
+    for packet in &packets {
+        if !bridge.has_tx_pending() {
+            stack.flush_tx(&mut bridge);
+        }
+        let frame = bridge.pop_for_usb().unwrap();
+        assert_eq!(&frame[62..], packet);
+        assert_eq!(ipv6_upper_checksum(stack.host_ip(), ip, 17, &frame[54..]), 0);
+    }
+    assert!(stack.pop_tx_frame().is_none());
+    assert!(!bridge.has_tx_pending());
+    assert_eq!(bridge.stats().tx_frames, 641);
+    assert_eq!(bridge.stats().tx_dropped, 0);
+}
+
+#[test]
+fn usb_udp_full_bridge_never_spins_or_forwards_to_a_guest() {
+    let mut stack = UsbIpv6Stack::new(DEVICE_MAC, 9950);
+    let mut bridge = UsbNetBridge::new();
+    bridge.attach_device(0x2833, 0x5018, DEVICE_MAC);
+    bridge.set_host_active(true);
+    let guest = Binding { instance: 1, surface: 1 };
+    assert!(bridge.open_lease(guest));
+    let ip = eui64_link_local(QUEST_MAC);
+    let packets = usb_burst(520);
+    let mut flushes = 0;
+    let rejected = stack.send_udp_batch(ip, Some(QUEST_MAC), 9951, 50001, &packets, |s| {
+        flushes += 1;
+        s.flush_tx(&mut bridge);
+    });
+    assert_eq!(flushes, 1);
+    assert_eq!(rejected, 8);
+    assert!(!bridge.has_tx_pending());
+    bridge.release_lease(guest);
+    stack.flush_tx(&mut bridge);
+    assert_eq!(bridge.stats().tx_frames, 512);
+    assert_eq!(bridge.stats().tx_dropped, 0);
+    let invalid = vec![vec![0; 1453], vec![0; 1452]];
+    assert_eq!(stack.send_udp_batch(ip, Some(QUEST_MAC), 9951, 50001, &invalid, |_| {}), 1);
+    stack.flush_tx(&mut bridge);
+    assert_eq!(bridge.stats().tx_queue_drops, 0);
+    for packet in &packets[..512] {
+        assert_eq!(&bridge.pop_for_usb().unwrap()[62..], packet);
+    }
+    stack.flush_tx(&mut bridge);
+    assert_eq!(&bridge.pop_for_usb().unwrap()[62..], &invalid[1]);
+    assert!(stack.pop_tx_frame().is_none());
+}
+
+#[test]
+fn tcp_reclaims_partial_ack_before_rejecting_a_record() {
+    let (mut stack, id, isn) = established();
+    let ip = eui64_link_local(QUEST_MAC);
+    let capacity = 4 * 1024 * 1024;
+    assert!(stack.tcp_send(id, &vec![1; capacity], 30_000));
+    let mut sent = 0;
+    while let Some(frame) = stack.pop_tx_frame() {
+        sent += frame.len() - 74;
+    }
+    assert_eq!(sent, 65536);
+    let ack = build_tcp(
+        QUEST_MAC, stack.host_mac(), ip, stack.host_ip(), 50000, 9950, 1007,
+        isn.wrapping_add(1 + 32768), 0x10, 16384, &[], &[],
+    );
+    stack.handle_frame(&ack, 40_000);
+    assert!(!stack.tcp_send(id, &vec![2; 32769], 41_000));
+    assert!(stack.tcp_send(id, &vec![3; 32768], 42_000));
+    assert!(!stack.tcp_send(id, &[0], 43_000));
+    let mut bridge = UsbNetBridge::new();
+    bridge.attach_device(0x2833, 0x5018, DEVICE_MAC);
+    bridge.set_host_active(true);
+    let audio = [4; 960];
+    assert_eq!(
+        stack.send_udp_batch(ip, Some(QUEST_MAC), 9951, 50001, &[audio], |s| {
+            s.flush_tx(&mut bridge);
+        }),
+        0
+    );
+    stack.flush_tx(&mut bridge);
+    let mut next = isn.wrapping_add(1 + sent as u32);
+    while let Some(frame) = bridge.pop_for_usb() {
+        if frame[20] == 17 {
+            assert_eq!(&frame[62..], &audio);
+            assert!(!bridge.has_tx_pending());
+            assert_eq!(next, isn.wrapping_add(1 + 65536 + 32768));
+            return;
+        }
+        assert_eq!(&frame[58..62], &next.to_be_bytes());
+        next = next.wrapping_add((frame.len() - 74) as u32);
+    }
+    panic!("missing UDP audio");
 }

@@ -4122,19 +4122,42 @@ pub fn has_pending_tx() -> bool {
     false
 }
 
-/// Returns `true` when any HTTP API connection is actively mid-handshake, reading a request,
-/// or flushing a response (excluding connections parked in `WaitingLlm`).
-pub fn has_active_api_io() -> bool {
+/// Performs a single non-blocking poll of newly arrived NIC RX packets and pending TX,
+/// returning `true` only if at least one packet was received or TX bytes were flushed.
+pub fn poll_nonblocking_progress() -> bool {
     if !is_ready() {
         return false;
     }
-    if let Some(st) = NET_STATE.lock().as_ref() {
-        return st.api_conns.iter().any(|c| {
-            matches!(c.state, ApiConnState::SynRecvd | ApiConnState::Established)
-                || c.has_unsent_or_inflight()
-        });
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return false;
+    };
+    let mut progressed = false;
+    let mut buf = [0u8; BUF_SIZE];
+    while let Some(n) = st.deferred_host_rx.pop_into(&mut buf) {
+        st.handle_background_frame(&buf[..n]);
+        progressed = true;
     }
-    false
+    for _ in 0..64 {
+        let Some(n) = st.nic.recv_frame(&mut buf) else {
+            break;
+        };
+        st.handle_background_frame(&buf[..n]);
+        progressed = true;
+    }
+    for i in 0..MAX_TCP_CONNS {
+        let state = st.api_conns[i].state;
+        if matches!(state, ApiConnState::Established | ApiConnState::Streaming)
+            && st.api_conns[i].has_unsent_or_inflight()
+        {
+            let before = st.api_conns[i].tx_sent;
+            st.pump_tx(i);
+            if st.api_conns[i].tx_sent != before {
+                progressed = true;
+            }
+        }
+    }
+    progressed
 }
 
 /// Polls the NIC RX ring for ARP, incoming ICMP ping, HTTP/KVM/OpenAI API, and VNC (:5900).

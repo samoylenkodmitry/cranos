@@ -239,8 +239,13 @@ impl Ext4Volume {
 
                 zero_gap(dst_phys, done, ov_start - range_start, total, on_progress)?;
                 let mut cur = ov_start;
+                let max_step = if total <= 4 * 1024 * 1024 {
+                    64 * 1024
+                } else {
+                    512 * 1024
+                };
                 while cur < ov_end {
-                    let step = (ov_end - cur).min(128 * 1024) as usize;
+                    let step = (ov_end - cur).min(max_step) as usize;
                     let dst_off = (cur - range_start) as u64;
                     let target_phys = dst_phys + dst_off;
                     if is_unwritten {

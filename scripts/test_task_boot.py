@@ -404,17 +404,39 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                                     time.sleep(0.05)
                                 raise AssertionError(f"Timed out waiting for {label}: {last}")
 
-                            # 1) Throttled load with in-flight desktop prompt enqueue -> delivered once.
+                            # 1) Negative headless test: unfocused Chat must NOT capture unrelated input as a prompt.
                             before_done = done_count()
-                            set_throttle(128 * 1024)
+                            request("/desktop", {"action": "close", "app": "chat"})
+                            assert request("/desktop")["focused"] != "Chat"
+                            set_throttle(64 * 1024)
+                            t0, box0 = start_load_thread()
+                            wait_health(lambda h: h["loading"], "loading=true (headless negative leg)")
+                            request("/input", {"type": "text", "text": "not_a_prompt\n"})
+                            h_neg = request("/health")
+                            assert not h_neg["milestones"]["queued_prompt"], h_neg
+                            set_throttle(0)
+                            t0.join(timeout=20)
+                            assert not t0.is_alive() and "ok" in box0, box0
+                            time.sleep(0.3)
+                            assert done_count() == before_done, "headless load turned unfocused input into a prompt"
+                            assert request("/desktop")["focused"] != "Chat"
+                            request("/models/unload", {})
+                            check_model("")
+
+                            # 2) Positive focused Chat test: in-flight enqueue + reject second enqueue -> single delivery.
+                            request("/desktop", {"action": "open", "app": "chat"})
+                            assert request("/desktop")["focused"] == "Chat"
+                            set_throttle(64 * 1024)
                             t1, box1 = start_load_thread()
                             wait_health(lambda h: h["loading"], "loading=true (enqueue leg)")
                             request("/input", {"type": "text", "text": "queued\n"})
                             wait_health(lambda h: h["milestones"]["queued_prompt"], "queued_prompt=true")
+                            request("/input", {"type": "text", "text": "second_rejected\n"})
                             set_throttle(0)
                             t1.join(timeout=20)
                             assert not t1.is_alive() and "ok" in box1, box1
                             wait_for(lambda text: text.count("[llm] Done:") == before_done + 1, timeout=15)
+                            wait_for(lambda text: "Rejected extra queued prompt" in text, timeout=10)
                             time.sleep(0.4)
                             assert done_count() == before_done + 1, "queued prompt delivered more than once"
                             check_model("CranOS-Probe", expected_backend="cpu", expected_reason="configured_cpu_backend")
@@ -422,8 +444,9 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                             request("/models/unload", {})
                             check_model("")
 
-                            # 2) Second throttled load with in-flight desktop + API prompt -> cancelled mid-stream -> no replay.
-                            set_throttle(128 * 1024)
+                            # 3) Second throttled load with focused Chat + API prompt -> cancelled mid-stream -> no replay.
+                            request("/desktop", {"action": "open", "app": "chat"})
+                            set_throttle(64 * 1024)
                             t2, box2 = start_load_thread()
                             wait_health(lambda h: h["loading"], "loading=true (cancel leg)")
                             request("/input", {"type": "text", "text": "cancelled\n"})
@@ -463,9 +486,11 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                             assert not cancelled_health["milestones"]["queued_api_prompt"], cancelled_health
                             check_model("")
 
-                            # 3) Fresh load after cancel must not replay either cancelled prompt.
+                            # 4) Unthrottled fresh load after cancel must complete fast (no per-chunk spin) and not replay.
+                            t_fast = time.monotonic()
                             reloaded = request("/models/load?index=0&backend=cpu", {})
-                            assert reloaded["ok"], reloaded
+                            fast_elapsed = time.monotonic() - t_fast
+                            assert reloaded["ok"] and fast_elapsed < 3.0, (reloaded, fast_elapsed)
                             reloaded_health = request("/health")
                             assert not reloaded_health["milestones"]["load_cancelled"], reloaded_health
                             assert reloaded_health["milestones"]["recovery_reason"] is None, reloaded_health
@@ -473,7 +498,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                             assert done_count() == before_done + 1, "cancelled prompt replayed after reload"
                             request("/models/unload", {})
                             check_model("")
-                            print("PASS in-flight queued prompt single delivery and mid-stream cancel without replay", flush=True)
+                            print(f"PASS headless focus guard, queued prompt single delivery, mid-stream cancel, unthrottled load {fast_elapsed:.2f}s", flush=True)
             assert re.search(r"instance=(\d+)", original).group() in task("open")
             window(True)
             task("remove")

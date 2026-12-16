@@ -112,6 +112,19 @@ impl RingQueue {
         self.head = (self.head + 1) % QUEUE_CAP;
         ev
     }
+
+    fn pop_if(&mut self, pred: impl FnOnce(InputEvent) -> bool) -> Option<InputEvent> {
+        if self.head == self.tail {
+            return None;
+        }
+        let ev = self.buf[self.head]?;
+        if !pred(ev) {
+            return None;
+        }
+        self.buf[self.head] = None;
+        self.head = (self.head + 1) % QUEUE_CAP;
+        Some(ev)
+    }
 }
 
 static LOCK: AtomicBool = AtomicBool::new(false);
@@ -205,6 +218,20 @@ pub fn pop() -> Option<InputEvent> {
         }
     } else {
         PENDING_EVENTS.store(0, Ordering::Release);
+    }
+    unlock();
+    ev
+}
+
+/// Pops the front event only if it satisfies `pred`, leaving unrelated input untouched.
+pub fn pop_if(pred: impl FnOnce(InputEvent) -> bool) -> Option<InputEvent> {
+    lock();
+    let ev = unsafe { (*(&raw mut QUEUE)).pop_if(pred) };
+    if ev.is_some() {
+        let cur = PENDING_EVENTS.load(Ordering::Relaxed);
+        if cur > 0 {
+            PENDING_EVENTS.store(cur - 1, Ordering::Release);
+        }
     }
     unlock();
     ev

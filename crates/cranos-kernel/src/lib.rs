@@ -917,7 +917,6 @@ fn activate_session(
     };
     s.loopcd_label = "OFF";
     s.messages.clear();
-    s.draft.clear();
     s.perf = PerfMetrics::default();
     s.phase = SessionPhase::Idle;
     s.scroll_to_top();
@@ -986,7 +985,6 @@ fn load_discovered_model(
             kprintln!("[llm] Model arena error for {}: {}", model.path, err);
             let mut s = shared.borrow_mut();
             s.queued_prompt.cancel();
-            s.draft.clear();
             s.load_error = Some(String::from(err));
             s.loading_progress = None;
             s.notify();
@@ -997,7 +995,6 @@ fn load_discovered_model(
     {
         let mut s = shared.borrow_mut();
         s.queued_prompt.cancel();
-        s.draft.clear();
         net::set_queued_prompt_pending(false);
         s.load_error = None;
         s.loading_progress = Some(ModelLoadProgress {
@@ -1030,65 +1027,102 @@ fn load_discovered_model(
         if now.saturating_sub(last_pump_ns) >= 4_000_000 || done == total {
             last_pump_ns = now;
             fb::pump_live_mid_inference();
-            let drain_until = cpu::now_nanos().saturating_add(40_000_000);
-            while net::has_active_api_io() && cpu::now_nanos() < drain_until {
-                cpu::busy_wait_us(200);
-                fb::pump_live_mid_inference();
+            for _ in 0..4 {
+                if !net::poll_nonblocking_progress() {
+                    break;
+                }
             }
             input::poll_serial();
             if input::take_live_cancel() {
                 return Err("Model load cancelled");
             }
-            for _ in 0..64 {
-                let Some(ev) = input::pop() else {
-                    break;
-                };
-                match ev {
-                    InputEvent::KeyDown { key: KeyCode::Escape, .. } => {
-                        return Err("Model load cancelled");
-                    }
-                    InputEvent::KeyDown { key: KeyCode::Enter, ctrl: false, alt: false, .. } => {
-                        let mut s = shared.borrow_mut();
-                        let draft = core::mem::take(&mut s.draft);
-                        let trimmed = draft.trim();
-                        if !trimmed.is_empty() && s.queued_prompt.enqueue(trimmed).is_ok() {
-                            net::set_queued_prompt_pending(true);
-                            kprintln!(
-                                "[llm] Queued prompt during model load ({} bytes)",
-                                trimmed.len()
-                            );
-                            s.messages.push(ChatMessage {
-                                is_user: true,
-                                text: String::from(trimmed),
-                                meta: String::new(),
-                            });
-                            s.messages.push(ChatMessage {
-                                is_user: false,
-                                text: String::from(
-                                    "Prompt queued while model is loading (press Esc to cancel load).",
-                                ),
-                                meta: String::from("queued"),
-                            });
-                            s.request_scroll_to_bottom(true);
-                            s.notify();
+            let chat_focused = {
+                let s = shared.borrow();
+                s.desktop.is_visible(desktop::AppId::Chat)
+                    && s.desktop.is_focused(desktop::AppId::Chat)
+                    && s.desktop.active_input == desktop::InputTarget::ChatDraft
+            };
+            if chat_focused {
+                for _ in 0..64 {
+                    let Some(ev) = input::pop_if(|e| {
+                        matches!(
+                            e,
+                            InputEvent::KeyDown {
+                                key: KeyCode::Escape | KeyCode::Enter | KeyCode::Backspace,
+                                ctrl: false,
+                                alt: false,
+                                ..
+                            } | InputEvent::KeyDown {
+                                key: KeyCode::Char(_),
+                                ctrl: false,
+                                alt: false,
+                                ..
+                            } | InputEvent::KeyUp {
+                                key: KeyCode::Escape
+                                    | KeyCode::Enter
+                                    | KeyCode::Backspace
+                                    | KeyCode::Char(_),
+                            }
+                        )
+                    }) else {
+                        break;
+                    };
+                    match ev {
+                        InputEvent::KeyDown { key: KeyCode::Escape, .. } => {
+                            return Err("Model load cancelled");
                         }
-                    }
-                    InputEvent::KeyDown { key: KeyCode::Backspace, .. } => {
-                        let mut s = shared.borrow_mut();
-                        if s.draft.pop().is_some() {
-                            s.notify();
+                        InputEvent::KeyDown { key: KeyCode::Enter, ctrl: false, alt: false, .. } => {
+                            let mut s = shared.borrow_mut();
+                            let draft = core::mem::take(&mut s.draft);
+                            let trimmed = draft.trim();
+                            if !trimmed.is_empty() {
+                                match s.queued_prompt.enqueue(trimmed) {
+                                    Ok(()) => {
+                                        net::set_queued_prompt_pending(true);
+                                        kprintln!(
+                                            "[llm] Queued prompt during model load ({} bytes)",
+                                            trimmed.len()
+                                        );
+                                        s.messages.push(ChatMessage {
+                                            is_user: true,
+                                            text: String::from(trimmed),
+                                            meta: String::new(),
+                                        });
+                                        s.messages.push(ChatMessage {
+                                            is_user: false,
+                                            text: String::from(
+                                                "Prompt queued while model is loading (press Esc to cancel load).",
+                                            ),
+                                            meta: String::from("queued"),
+                                        });
+                                        s.request_scroll_to_bottom(true);
+                                        s.notify();
+                                    }
+                                    Err(reason) => {
+                                        // Preserve the user's unsent draft when one prompt is already queued.
+                                        s.draft = draft;
+                                        kprintln!("[llm] Rejected extra queued prompt: {}", reason);
+                                    }
+                                }
+                            }
                         }
-                    }
-                    InputEvent::KeyDown { key: KeyCode::Char(c), ctrl: false, alt: false, .. }
-                        if !c.is_control() =>
-                    {
-                        let mut s = shared.borrow_mut();
-                        if s.draft.len() < 4096 {
-                            s.draft.push(c);
-                            s.notify();
+                        InputEvent::KeyDown { key: KeyCode::Backspace, .. } => {
+                            let mut s = shared.borrow_mut();
+                            if s.draft.pop().is_some() {
+                                s.notify();
+                            }
                         }
+                        InputEvent::KeyDown { key: KeyCode::Char(c), ctrl: false, alt: false, .. }
+                            if !c.is_control() =>
+                        {
+                            let mut s = shared.borrow_mut();
+                            if s.draft.len() < 4096 {
+                                s.draft.push(c);
+                                s.notify();
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
@@ -1122,7 +1156,6 @@ fn load_discovered_model(
         kprintln!("[llm] Model stream stopped for {}: {}", model.path, err);
         let mut s = shared.borrow_mut();
         s.queued_prompt.cancel();
-        s.draft.clear();
         s.load_error = Some(String::from(err));
         s.loading_progress = None;
         s.notify();
@@ -1163,8 +1196,16 @@ fn load_discovered_model(
             };
             *session = Some(sess);
             if let Some(prompt) = queued {
-                let max_tok = shared.borrow().max_gen_tokens;
+                let (max_tok, preserved_draft) = {
+                    let mut s = shared.borrow_mut();
+                    (s.max_gen_tokens, core::mem::take(&mut s.draft))
+                };
                 start_prompt(shared, session, prompt, false, false, max_tok);
+                if !preserved_draft.is_empty() {
+                    let mut s = shared.borrow_mut();
+                    s.draft = preserved_draft;
+                    s.notify();
+                }
             }
         }
         Err(err) => {
@@ -1175,7 +1216,6 @@ fn load_discovered_model(
             kprintln!("[llm] GGUF activation failed for {}: {}", model.path, err);
             let mut s = shared.borrow_mut();
             s.queued_prompt.cancel();
-            s.draft.clear();
             s.load_error = Some(format!("GGUF activation failed: {}", err));
             s.loading_progress = None;
             s.notify();

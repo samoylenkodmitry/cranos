@@ -30,6 +30,7 @@ const MAX_SAFE_WRITE_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 struct Fat32Volume {
+    guid: [u8; 16],
     disk_idx: usize,
     part_num: usize,
     cluster_bytes: usize,
@@ -63,7 +64,7 @@ fn le32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-fn try_mount_fat32(disk_idx: usize, part_num: usize, part_byte_start: u64) -> Option<Fat32Volume> {
+fn try_mount_fat32(disk_idx: usize, part_num: usize, part_byte_start: u64, guid: [u8; 16]) -> Option<Fat32Volume> {
     let mut bpb = [0u8; 512];
     nvme::read_bytes(disk_idx, part_byte_start, &mut bpb).ok()?;
     if bpb[510] != 0x55 || bpb[511] != 0xAA {
@@ -97,11 +98,12 @@ fn try_mount_fat32(disk_idx: usize, part_num: usize, part_byte_start: u64) -> Op
         return None;
     }
     let total_clusters = (total_secs - data_start_sec) / secs_per_clus;
-    if total_clusters < 65525 {
+    if total_clusters < 65525 || (total_clusters as u64 + 2) * 4 > fat32_secs as u64 * 512 {
         return None; // Not FAT32 per Microsoft spec
     }
     let label = core::str::from_utf8(&bpb[71..82]).unwrap_or("").trim();
     Some(Fat32Volume {
+        guid,
         disk_idx,
         part_num,
         cluster_bytes: (bytes_per_sec * secs_per_clus) as usize,
@@ -123,15 +125,6 @@ impl Fat32Volume {
         Ok(self.data_byte_start + ((cluster - 2) as u64) * (self.cluster_bytes as u64))
     }
 
-    fn read_fat_entry(&self, cluster: u32) -> Result<u32, &'static str> {
-        if cluster < 2 || cluster >= self.total_clusters + 2 {
-            return Err("FAT32 cluster out of range");
-        }
-        let mut raw = [0u8; 4];
-        nvme::read_bytes(self.disk_idx, self.fat_byte_start + (cluster as u64) * 4, &mut raw)?;
-        Ok(u32::from_le_bytes(raw) & FAT32_MASK)
-    }
-
     fn write_fat_entry(&self, cluster: u32, val: u32) -> Result<(), &'static str> {
         if cluster < 2 || cluster >= self.total_clusters + 2 {
             return Err("FAT32 cluster out of range");
@@ -147,52 +140,84 @@ impl Fat32Volume {
         Ok(())
     }
 
-    fn alloc_cluster(&self) -> Result<u32, &'static str> {
-        // Scan FAT in 4 KiB pages (1024 entries per page) for a free cluster
+    // The single ESP writer gathers all free clusters before touching the
+    // FAT. An out-of-space failure leaves the old chain and free list intact.
+    fn free_clusters(&self, count: usize) -> Result<Vec<u32>, &'static str> {
+        let mut chain = Vec::with_capacity(count);
         let mut page = [0u8; 4096];
-        let max_c = self.total_clusters + 2;
-        let mut c = 2u32;
-        while c < max_c {
-            let page_start = (c / 1024) * 1024;
-            let byte_off = self.fat_byte_start + (page_start as u64) * 4;
-            let take = (((max_c - page_start) as usize) * 4).min(4096);
-            nvme::read_bytes(self.disk_idx, byte_off, &mut page[..take])?;
-            let entries = take / 4;
-            let start_idx = (c - page_start) as usize;
-            for idx in start_idx..entries {
-                let v = le32(&page, idx * 4) & FAT32_MASK;
-                if v == 0 {
-                    let chosen = page_start + idx as u32;
-                    if chosen >= 2 && chosen < max_c {
-                        self.write_fat_entry(chosen, FAT32_EOF_WRITE)?;
-                        return Ok(chosen);
+        let max = self.total_clusters + 2;
+        for base in (0..max).step_by(1024) {
+            let off = self.fat_byte_start + base as u64 * 4;
+            let entries = (max - base).min(1024) as usize;
+            nvme::read_bytes(self.disk_idx, off, &mut page[..entries * 4])?;
+            for i in 0..entries {
+                let cluster = base + i as u32;
+                if cluster >= 2 && le32(&page, i * 4) & FAT32_MASK == 0 {
+                    chain.push(cluster);
+                    if chain.len() == count {
+                        return Ok(chain);
                     }
                 }
             }
-            c = page_start + 1024;
         }
         Err("ESP FAT32 volume out of free clusters")
     }
 
-    fn free_chain(&self, start_cluster: u32) -> Result<(), &'static str> {
-        let mut cur = start_cluster;
-        for _ in 0..16384 {
-            if cur < 2 || cur >= FAT32_EOC {
-                break;
+    // Persist each changed FAT page once per copy. Per-link synchronous
+    // flushes for a kernel would block the desktop for tens of seconds.
+    fn set_chain(&self, chain: &[u32], allocate: bool) -> Result<(), &'static str> {
+        let mut page = [0u8; 4096];
+        let mut i = 0;
+        while i < chain.len() {
+            let base = chain[i] / 1024 * 1024;
+            let off = self.fat_byte_start + base as u64 * 4;
+            let len = (self.total_clusters + 2 - base).min(1024) as usize * 4;
+            nvme::read_bytes(self.disk_idx, off, &mut page[..len])?;
+            while i < chain.len() && chain[i] / 1024 == base / 1024 {
+                let pos = (chain[i] - base) as usize * 4;
+                let old = le32(&page, pos);
+                let value = if allocate {
+                    if old & FAT32_MASK != 0 {
+                        return Err("ESP allocation changed");
+                    }
+                    chain.get(i + 1).copied().unwrap_or(FAT32_EOF_WRITE)
+                } else {
+                    0
+                };
+                page[pos..pos + 4].copy_from_slice(&((old & !FAT32_MASK) | value).to_le_bytes());
+                i += 1;
             }
-            let next = self.read_fat_entry(cur)?;
-            self.write_fat_entry(cur, 0)?;
-            cur = next;
+            for f in 0..self.num_fats {
+                nvme::write_bytes(self.disk_idx, off + f as u64 * self.fat_bytes, &page[..len])?;
+            }
         }
         Ok(())
+    }
+
+    fn free_chain(&self, start_cluster: u32, size: u32) -> Result<(), &'static str> {
+        let n = (size as usize).div_ceil(self.cluster_bytes);
+        let chain = self.cluster_chain(start_cluster, n)?;
+        self.set_chain(&chain, false)
     }
 
     fn cluster_chain(&self, start: u32, max_clusters: usize) -> Result<Vec<u32>, &'static str> {
         let mut chain = Vec::new();
         let mut cur = start;
+        let mut page = [0u8; 4096];
+        let mut cached = None;
         while cur >= 2 && cur < FAT32_EOC && chain.len() < max_clusters {
+            if cur >= self.total_clusters + 2 {
+                return Err("FAT32 cluster out of range");
+            }
+            let base = cur / 1024 * 1024;
+            if cached != Some(base) {
+                let off = self.fat_byte_start + base as u64 * 4;
+                let len = (self.total_clusters + 2 - base).min(1024) as usize * 4;
+                nvme::read_bytes(self.disk_idx, off, &mut page[..len])?;
+                cached = Some(base);
+            }
             chain.push(cur);
-            cur = self.read_fat_entry(cur)?;
+            cur = le32(&page, (cur - base) as usize * 4) & FAT32_MASK;
         }
         Ok(chain)
     }
@@ -319,18 +344,13 @@ impl Fat32Volume {
         if want == 0 || entry.first_cluster < 2 {
             return Ok(Vec::new());
         }
-        let max_cl = (want + self.cluster_bytes - 1) / self.cluster_bytes + 1;
-        let chain = self.cluster_chain(entry.first_cluster, max_cl)?;
-        let mut out = Vec::with_capacity(want);
-        let mut cbuf = vec![0u8; self.cluster_bytes];
-        for &cl in &chain {
-            if out.len() >= want {
-                break;
-            }
-            let base = self.cluster_disk_byte(cl)?;
-            nvme::read_bytes(self.disk_idx, base, &mut cbuf)?;
-            let take = (want - out.len()).min(self.cluster_bytes);
-            out.extend_from_slice(&cbuf[..take]);
+        let chain = self.cluster_chain(entry.first_cluster, want.div_ceil(self.cluster_bytes))?;
+        let mut out = vec![0; want.min(chain.len() * self.cluster_bytes)];
+        let mut start = 0;
+        for run in chain.chunk_by(|a, b| *a + 1 == *b) {
+            let end = (start + run.len() * self.cluster_bytes).min(out.len());
+            nvme::read_bytes(self.disk_idx, self.cluster_disk_byte(run[0])?, &mut out[start..end])?;
+            start = end;
         }
         Ok(out)
     }
@@ -339,32 +359,24 @@ impl Fat32Volume {
         if data.is_empty() {
             return Ok(0);
         }
-        let need_clusters = (data.len() + self.cluster_bytes - 1) / self.cluster_bytes;
-        let mut chain = Vec::with_capacity(need_clusters);
-        for _ in 0..need_clusters {
-            let cl = match self.alloc_cluster() {
-                Ok(c) => c,
-                Err(e) => {
-                    if let Some(&first) = chain.first() {
-                        let _ = self.free_chain(first);
-                    }
-                    return Err(e);
-                }
-            };
-            if let Some(&prev) = chain.last() {
-                self.write_fat_entry(prev, cl)?;
+        let chain = self.free_clusters(data.len().div_ceil(self.cluster_bytes))?;
+        let mut start = 0;
+        for run in chain.chunk_by(|a, b| *a + 1 == *b) {
+            let end = (start + run.len() * self.cluster_bytes).min(data.len());
+            let base = self.cluster_disk_byte(run[0])?;
+            let full = (end - start) / self.cluster_bytes * self.cluster_bytes;
+            if full > 0 {
+                nvme::write_bytes(self.disk_idx, base, &data[start..start + full])?;
+                start += full;
             }
-            chain.push(cl);
+            if start < end {
+                let mut tail = vec![0u8; self.cluster_bytes];
+                tail[..end - start].copy_from_slice(&data[start..end]);
+                nvme::write_bytes(self.disk_idx, base + full as u64, &tail)?;
+                start = end;
+            }
         }
-        let mut cbuf = vec![0u8; self.cluster_bytes];
-        for (i, &cl) in chain.iter().enumerate() {
-            cbuf.fill(0);
-            let start = i * self.cluster_bytes;
-            let end = (start + self.cluster_bytes).min(data.len());
-            cbuf[..end - start].copy_from_slice(&data[start..end]);
-            let base = self.cluster_disk_byte(cl)?;
-            nvme::write_bytes(self.disk_idx, base, &cbuf)?;
-        }
+        self.set_chain(&chain, true)?;
         Ok(chain[0])
     }
 
@@ -388,7 +400,7 @@ impl Fat32Volume {
             raw[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
             nvme::write_bytes(self.disk_idx, existing.entry_disk_byte, &raw)?;
             if existing.first_cluster >= 2 && existing.first_cluster != new_first {
-                let _ = self.free_chain(existing.first_cluster);
+                let _ = self.free_chain(existing.first_cluster, existing.size);
             }
             return Ok(());
         }
@@ -444,7 +456,8 @@ impl Fat32Volume {
         }
 
         // Extend directory by one fresh zeroed cluster
-        let ext_cl = self.alloc_cluster()?;
+        let ext_cl = self.free_clusters(1)?[0];
+        self.set_chain(&[ext_cl], true)?;
         if let Some(&last) = chain.last() {
             self.write_fat_entry(last, ext_cl)?;
         }
@@ -581,7 +594,7 @@ pub fn init() -> usize {
     for p in nvme::gpt_partitions() {
         if p.kind == "EFI System" {
             let start_byte = p.start_lba.saturating_mul(p.sector_size as u64);
-            if let Some(v) = try_mount_fat32(p.disk_idx, p.part_num, start_byte) {
+            if let Some(v) = try_mount_fat32(p.disk_idx, p.part_num, start_byte, p.guid) {
                 kprintln!(
                     "[fat32] Mounted esp{} (nvme{}p{}, clus={}B, label='{}')",
                     mounted.len(),
@@ -613,16 +626,30 @@ pub fn summary_line() -> String {
     s
 }
 
+/// A cloned GPT can have two ESPs with the same ID. Never guess which is live.
+pub(crate) fn mounted_esp(guid: [u8; 16]) -> Option<usize> {
+    let vols = unsafe { &*(&raw const ESP_VOLUMES) };
+    let mut matches = vols.iter().enumerate().filter(|(_, v)| v.guid == guid);
+    let (index, _) = matches.next()?;
+    (guid != [0; 16] && matches.next().is_none()).then_some(index)
+}
+
 fn resolve_esp(raw: &str) -> Result<(&'static Fat32Volume, String), &'static str> {
     let vols = unsafe { &*(&raw const ESP_VOLUMES) };
     if vols.is_empty() {
         return Err("no FAT32 EFI System Partition mounted");
     }
     let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("/esp") {
+        let (index, rel) = rest.split_once('/').unwrap_or((rest, "/"));
+        if !index.is_empty() && index.bytes().all(|c| c.is_ascii_digit()) {
+            let i = index.parse::<usize>().map_err(|_| "invalid ESP index")?;
+            let vol = vols.get(i).ok_or("ESP index not mounted")?;
+            return Ok((vol, String::from(if rel.is_empty() { "/" } else { rel })));
+        }
+    }
     let rel = trimmed
-        .strip_prefix("/esp0/")
-        .or_else(|| (trimmed == "/esp0").then_some("/"))
-        .or_else(|| trimmed.strip_prefix("/esp/"))
+        .strip_prefix("/esp/")
         .or_else(|| (trimmed == "/esp").then_some("/"))
         .or_else(|| trimmed.strip_prefix("esp0:"))
         .or_else(|| trimmed.strip_prefix("esp:"))
@@ -657,15 +684,35 @@ pub fn read_file(path: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> 
     vol.read_entry_bytes(&entry, max_bytes.min(64 * 1024 * 1024))
 }
 
+/// Read exactly one bounded file. Never accept a prefix of a larger or damaged file.
+pub(crate) fn read_complete(path: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+    let (vol, rel) = resolve_esp(path)?;
+    let entry = vol.resolve_path(&rel)?.ok_or(NOT_FOUND)?;
+    if entry.size as usize > limit {
+        return Err("ESP file exceeds size limit");
+    }
+    let bytes = vol.read_entry_bytes(&entry, limit)?;
+    if bytes.len() != entry.size as usize {
+        return Err("truncated ESP file");
+    }
+    Ok(bytes)
+}
+
 /// Safely writes a rescue config file on the mounted FAT32 EFI System Partition.
 /// Automatically writes a `<STEM>.BAK` backup copy before overwriting an existing file,
 /// uses copy-on-write cluster allocation, and verifies readback byte-for-byte.
 pub fn write_file_safe(path: &str, data: &[u8]) -> Result<String, &'static str> {
+    replace_verified(path, data, MAX_SAFE_WRITE_BYTES)
+}
+
+/// Internal copy-on-write path for a caller that keeps its own previous generation.
+/// The public rescue API retains the smaller file limit and automatic backups.
+pub(crate) fn replace_verified(path: &str, data: &[u8], limit: usize) -> Result<String, &'static str> {
     // This API owns every FAT mutation. Even a failed write can have
     // touched a directory. A launch must never combine two revisions.
     REVISION.fetch_add(1, Ordering::AcqRel);
-    if data.len() > MAX_SAFE_WRITE_BYTES {
-        return Err("ESP safe write limited to 512 KiB");
+    if data.len() > limit || data.len() > u32::MAX as usize {
+        return Err("ESP write exceeds size limit");
     }
     let (vol, rel) = resolve_esp(path)?;
     let trimmed = rel.trim().trim_matches('/');
@@ -714,7 +761,7 @@ pub fn write_file_safe(path: &str, data: &[u8]) -> Result<String, &'static str> 
     vol.update_or_create_in_dir(parent_cluster, file_name, data)?;
 
     // Readback verification to guarantee exact NVMe persistence
-    let verify = read_file(path, data.len() + 16)?;
+    let verify = read_complete(path, data.len())?;
     if verify.as_slice() != data {
         return Err("ESP write readback verification mismatch");
     }

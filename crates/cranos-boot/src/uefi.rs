@@ -315,6 +315,8 @@ pub struct FileProtocol {
         buffer_size: *mut usize,
         buffer: *mut c_void,
     ) -> Status,
+    pub set_info: *const c_void,
+    pub flush: extern "efiapi" fn(*mut Self) -> Status,
 }
 
 #[repr(C)]

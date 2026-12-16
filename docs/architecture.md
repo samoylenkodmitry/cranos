@@ -74,6 +74,8 @@ The final test starts in the CranOS launcher. SteamVR runs in an isolated compat
 
 ### 6. A recoverable work session
 
+The [kernel update protocol](kernel-updates.md) keeps the embedded Recovery kernel available during every trial. A successful promotion saves a verified Stable copy before the next candidate replaces B.
+
 Boot a known-good slot. Edit and save a real document while playing audio. Disconnect storage, restore the connection and recover without corrupting the last saved file. Test sleep and resume, a failed system update and a restart without network access. Verify the backup on a separate volume. Keep a working recovery path until this passes. Record dropped audio, time to resume and any lost work.
 
 ## Change review

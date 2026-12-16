@@ -13,7 +13,7 @@ candidate. The firmware owns the active mode. The loader releases each
 temporary result of [GOP QueryMode](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/Protocol/GraphicsOutput.h).
 The console retains failure reports and the trial slot messages.
 
-The embedded kernel and Slot B use the same ELF reader. The reader checks
+Every [kernel generation](kernel-updates.md) uses the same ELF reader. The reader checks
 the load ranges and entry address before it requests pages. It copies
 ordered segments directly into those pages and clears every gap including
 the last page tail. It clears the whole allocation first when segments
@@ -33,10 +33,14 @@ the launcher and runs the application again.
 
 ## Clock and compatibility
 
-The loader keeps the existing `BootInfo` layout and passes its address in
-RDI. It passes the little-endian tag `CRANTSC1` in RSI, the loader entry
-counter in RDX and the counter after successful exit in RCX. A previous
-kernel ignores these registers. A missing tag or inconsistent counter order
+The loader passes the original `BootInfo` prefix in RDI by address.
+The little-endian tag `CRANTSC2` in RSI identifies the extended structure.
+The tail records the generation and trial flag. It includes SHA-256
+digests of the active kernel and consumed trial metadata. It also supplies
+the boot partition GUID. The kernel reads this tail only for V2.
+Both `CRANTSC1` and `CRANTSC2` supply the loader entry counter in RDX
+and the counter after successful exit in RCX. Older kernels can ignore
+the new tag and use their own entry time. A missing tag or inconsistent counter order
 causes the new kernel to omit `loader` and `entry`. Other milestones then use
 kernel entry as their origin. Such a boot cannot establish the 50 ms target.
 

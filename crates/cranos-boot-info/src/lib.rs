@@ -1,6 +1,8 @@
 #![no_std]
 
+pub mod digest;
 pub mod pci;
+pub mod slots;
 pub mod timing;
 
 pub const BOOT_INFO_MAGIC: u64 = 0x4352_414E_4F53_3031; // "CRANOS01"
@@ -89,7 +91,7 @@ pub struct BootInfo {
     pub has_1gib_pages: u8,
     pub has_static_net: u8,
     pub airgap_mode: u8,
-    /// Active kernel slot: `0` = immutable embedded Slot A, `1` = ESP Slot B (`CRANOS_B.ELF`).
+    /// Recovery A (0), candidate or legacy B (1), or committed stable image (2).
     pub active_slot: u8,
     pub boot_current: u16,
     /// Former padding. Zero preserves the default on older bootloaders.

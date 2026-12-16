@@ -1,6 +1,8 @@
 //! Optional SysV register arguments at kernel entry. RDI and BootInfo are
 //! unchanged. Older kernels ignore the extra arguments. An older loader
 //! supplies no tag, so the kernel has only its own timestamps.
+/// V2 uses the same timing registers. RDI points at BootInfoV2.
+pub const TIMING_V2: u64 = u64::from_le_bytes(*b"CRANTSC2");
 pub const TIMING_V1: u64 = u64::from_le_bytes(*b"CRANTSC1");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,7 +13,8 @@ pub struct Handoff {
 
 impl Handoff {
     pub fn decode(tag: u64, loader: u64, exit: u64, kernel: u64) -> Option<Self> {
-        (tag == TIMING_V1 && loader < exit && exit <= kernel).then_some(Self { loader, exit })
+        (matches!(tag, TIMING_V1 | TIMING_V2) && loader < exit && exit <= kernel)
+            .then_some(Self { loader, exit })
     }
 }
 

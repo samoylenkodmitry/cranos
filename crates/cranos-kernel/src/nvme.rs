@@ -410,6 +410,7 @@ pub fn write_bytes(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), 
 
 #[derive(Clone, Debug)]
 pub struct GptPartition {
+    pub guid: [u8; 16],
     pub disk_idx: usize,
     pub part_num: usize,
     pub kind: &'static str,
@@ -444,6 +445,7 @@ pub fn gpt_partitions() -> Vec<GptPartition> {
             let kind = decode_gpt_type_guid(&e[0..16]);
             let start_lba = le_u128_lo(&e[32..40]);
             parts.push(GptPartition {
+                guid: e[16..32].try_into().unwrap(),
                 disk_idx: di,
                 part_num: p + 1,
                 kind,

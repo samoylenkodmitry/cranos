@@ -1,7 +1,8 @@
 use cranos_runtime::{
     builder::{
-        Builds, MAX_PINNED_BUILDS, OutputKind, RAM_MAX_FILE_BYTES, RAM_MAX_FILES, classify_output,
-        decode_output, preflight_ram_writes, select_named_output, select_workspace_inputs,
+        BuildBackend, Builds, MAX_PINNED_BUILDS, OutputKind, RAM_MAX_FILE_BYTES, RAM_MAX_FILES,
+        classify_output, decode_output, format_backends_report, preflight_ram_writes,
+        prepare_build_outputs, select_named_output, select_workspace_inputs,
     },
     continuation_fits, dense_kv_range,
 };
@@ -336,6 +337,103 @@ fn tool_result_context_boundary() {
     assert!(continuation_fits(1024, 944, 32));
     assert!(!continuation_fits(1024, 945, 32));
     assert!(!continuation_fits(1024, 945, usize::MAX));
+}
+
+#[test]
+fn build_backend_selection_and_substitution_preserve_artifact_identity() {
+    assert_eq!(
+        BuildBackend::resolve(None, BuildBackend::LinuxGuest),
+        Ok(BuildBackend::LinuxGuest)
+    );
+    assert_eq!(
+        BuildBackend::resolve(Some("auto"), BuildBackend::NativeProcess),
+        Ok(BuildBackend::NativeProcess)
+    );
+    assert_eq!(
+        BuildBackend::resolve(Some("linux_guest"), BuildBackend::NativeProcess),
+        Ok(BuildBackend::LinuxGuest)
+    );
+    assert_eq!(
+        BuildBackend::resolve(Some("native_process"), BuildBackend::LinuxGuest),
+        Ok(BuildBackend::NativeProcess)
+    );
+    assert!(BuildBackend::resolve(Some("bogus"), BuildBackend::LinuxGuest).is_err());
+    assert!(BuildBackend::LinuxGuest.validate_mode(true).is_ok());
+    assert!(BuildBackend::NativeProcess.validate_mode(false).is_ok());
+    assert!(BuildBackend::NativeProcess.validate_mode(true).is_err());
+    assert!(BuildBackend::NativeProcess.unavailable_error().contains("not installed"));
+    assert_eq!(
+        format_backends_report(BuildBackend::LinuxGuest, true, false),
+        "default=linux_guest backends=linux_guest(available),native_process(unavailable)"
+    );
+
+    // Output preparation produces identical SHA-256 digests, classifications, and /ram/out writes
+    // independent of which build backend produced the files.
+    let files = vec![
+        (String::from(".vm_status.txt"), b"0\n".to_vec()),
+        (String::from(".vm_log.txt"), b"compiled ok\n".to_vec()),
+        (String::from("app.elf"), b"\x7fELF-app".to_vec()),
+        (String::from("kernel.elf"), b"\x7fELF-kern".to_vec()),
+        (String::from("notes.txt"), b"hello".to_vec()),
+        (String::from("blob.bin"), vec![0u8, 1, 2, 3]),
+    ];
+    let prepared = prepare_build_outputs(&files, Some("kernel.elf"));
+    assert_eq!(prepared.exit_status, "0");
+    assert_eq!(prepared.log_tail.as_deref(), Some("compiled ok\n"));
+    assert_eq!(
+        prepared.pending_ram_writes,
+        vec![(String::from("/ram/out/notes.txt"), String::from("hello"))]
+    );
+    assert_eq!(prepared.artifact_lines.len(), 4);
+    assert!(prepared.artifact_lines[0].contains("app.elf (8 bytes, kind=elf) sha256="));
+    assert!(prepared.artifact_lines[1].contains("kernel.elf (9 bytes, kind=kernel) sha256="));
+    assert!(prepared.artifact_lines[2].contains("notes.txt (5 bytes, kind=text -> /ram/out) sha256=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"));
+    assert!(prepared.artifact_lines[3].contains("blob.bin (4 bytes, kind=binary) sha256="));
+
+    // Substituting NativeProcess for LinuxGuest preserves build IDs, pinning, and artifact
+    // selection identically. A failed native attempt clears transient defaults without dropping
+    // explicitly pinned Linux builds.
+    let mut builds = Builds::new();
+    let linux_id = builds.begin();
+    builds
+        .publish_with_backend(
+            linux_id,
+            BuildBackend::LinuxGuest,
+            files.clone(),
+            Some("kernel.elf".into()),
+        )
+        .unwrap();
+    assert_eq!(builds.backend_of(linux_id), Some(BuildBackend::LinuxGuest));
+    assert_eq!(builds.pin(linux_id), Ok(2));
+
+    let native_id = builds.begin();
+    assert!(native_id > linux_id);
+    builds
+        .publish_with_backend(
+            native_id,
+            BuildBackend::NativeProcess,
+            files,
+            Some("kernel.elf".into()),
+        )
+        .unwrap();
+    assert_eq!(builds.backend_of(native_id), Some(BuildBackend::NativeProcess));
+    assert_eq!(
+        builds.select(Some(native_id), Some("app.elf"), false).unwrap().1,
+        builds.select(Some(linux_id), Some("app.elf"), false).unwrap().1
+    );
+    assert_eq!(
+        builds.select(Some(native_id), Some("kernel.elf"), true).unwrap().1,
+        builds.select(Some(linux_id), Some("kernel.elf"), true).unwrap().1
+    );
+
+    let failed_native = builds.begin();
+    assert_eq!(builds.backend_of(failed_native), None);
+    assert!(builds.select(None, None, false).is_err());
+    assert_eq!(builds.backend_of(linux_id), Some(BuildBackend::LinuxGuest));
+    assert_eq!(
+        builds.select(Some(linux_id), Some("app.elf"), false).unwrap().1,
+        b"\x7fELF-app"
+    );
 }
 
 use cranos_runtime::tasks::{Action, MAX_TASKS, Registry, Sensor};

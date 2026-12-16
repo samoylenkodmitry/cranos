@@ -311,14 +311,11 @@ pub fn compile_spirv_in_builder_guest(
         "#!/usr/bin/bash\nset -euo pipefail\nmkdir -p /work/out\nexec cranos-nak-compile --sm {target_sm} --stage {stage} --entry {entry} --crnv /work/out/stage.crnv /work/stage.spv\n"
     );
     let files = [(".cmd.sh", script.as_bytes()), ("stage.spv", spirv)];
-    let output = crate::svm::exec_workspace_in_linux_vm(
-        "vol0:/boot/vmlinuz-linux-lts",
-        "/EFI/cranos/CRANOSBL.CPO",
-        Some("vol0:/cranos/slotb_builder.img"),
-        768,
-        8,
-        6_000_000,
-        &files,
+    let output = crate::build_service::run_workspace_sync(
+        crate::build_service::WorkspaceRequest::with_defaults(
+            cranos_runtime::builder::BuildBackend::LinuxGuest,
+            &files,
+        ),
     )?;
     let crnv = cranos_runtime::builder::select_named_output(&output.out_files, "stage.crnv")
         .map_err(|_| String::from("builder guest did not emit stage.crnv"))?;

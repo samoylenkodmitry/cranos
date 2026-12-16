@@ -1,7 +1,154 @@
 //! Result contract shared by Rust, application, and shader builds. No device or UI dependencies.
 use alloc::{format, string::String, vec::Vec};
+use sha2::{Digest, Sha256};
 
 pub type File = (String, Vec<u8>);
+
+/// Execution backend selected for a build request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuildBackend {
+    /// Disposable Linux AMD SVM builder VM (reference backend).
+    #[default]
+    LinuxGuest,
+    /// Isolated native Ring-3 CranOS compiler process (Track F Stages 1–2).
+    NativeProcess,
+}
+
+impl BuildBackend {
+    /// Stable lowercase identifier reported in build diagnostics and backend listings.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxGuest => "linux_guest",
+            Self::NativeProcess => "native_process",
+        }
+    }
+
+    /// Parses an explicit backend selector string.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" | "linux_guest" => Ok(Self::LinuxGuest),
+            "native" | "native_process" => Ok(Self::NativeProcess),
+            other => Err(format!(
+                "unknown build backend '{other}' (expected linux_guest or native_process)"
+            )),
+        }
+    }
+
+    /// Resolves an optional caller backend selector against `default`.
+    /// `None` or `"auto"` preserves the configured default backend.
+    pub fn resolve(requested: Option<&str>, default: Self) -> Result<Self, String> {
+        match requested.map(str::trim) {
+            None | Some("") | Some("auto") => Ok(default),
+            Some(raw) => Self::parse(raw),
+        }
+    }
+
+    /// Validates whether this backend supports the requested execution mode.
+    pub const fn validate_mode(self, interactive_window: bool) -> Result<(), &'static str> {
+        if interactive_window && matches!(self, Self::NativeProcess) {
+            return Err("native_process backend does not support interactive guest windows");
+        }
+        Ok(())
+    }
+
+    /// Explicit error returned when a selected backend is not yet installed.
+    pub const fn unavailable_error(self) -> &'static str {
+        match self {
+            Self::LinuxGuest => "linux_guest build backend is unavailable",
+            Self::NativeProcess => {
+                "native_process build backend is not installed (Track F Stage 1/2 native compiler runtime unavailable)"
+            }
+        }
+    }
+}
+
+/// Formats the canonical backend availability summary reported by build discovery actions.
+pub fn format_backends_report(
+    default: BuildBackend,
+    linux_available: bool,
+    native_available: bool,
+) -> String {
+    let status = |ok: bool| if ok { "available" } else { "unavailable" };
+    format!(
+        "default={} backends=linux_guest({}),native_process({})",
+        default.as_str(),
+        status(linux_available),
+        status(native_available),
+    )
+}
+
+/// Backend-independent execution result returned by any build backend runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildExecution {
+    pub backend: BuildBackend,
+    pub out_files: Vec<File>,
+    /// Backend-supplied fallback log used only when `.vm_log.txt` is missing or empty.
+    pub fallback_log: String,
+    /// Backend-specific execution metrics appended after `exit_status=<rc>`.
+    pub metrics: String,
+    pub arena_bytes_after: usize,
+}
+
+/// Backend-independent output summary prepared before publishing artifacts or writing `/ram/out`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedOutputs {
+    pub exit_status: String,
+    pub log_tail: Option<String>,
+    pub artifact_lines: Vec<String>,
+    pub pending_ram_writes: Vec<(String, String)>,
+}
+
+/// Classifies outputs, computes SHA-256 digests, collects `/ram/out` text writes, and extracts
+/// status/log control metadata identically across all build backends.
+pub fn prepare_build_outputs(files: &[File], kernel_output: Option<&str>) -> PreparedOutputs {
+    let mut artifact_lines = Vec::new();
+    let mut pending_ram_writes = Vec::new();
+    let mut log_tail = None;
+    let mut exit_status = None;
+
+    for (rel, data) in files {
+        if rel == ".vm_log.txt" {
+            let text = String::from_utf8_lossy(data);
+            let clipped = if text.len() > 6000 {
+                let mut start = text.len() - 6000;
+                while !text.is_char_boundary(start) {
+                    start += 1;
+                }
+                format!("...{}", &text[start..])
+            } else {
+                text.into_owned()
+            };
+            log_tail = Some(clipped);
+            continue;
+        }
+        if rel == ".vm_status.txt" {
+            exit_status = Some(String::from_utf8_lossy(data).trim().into());
+            continue;
+        }
+        let kind = classify_output(rel, data, kernel_output);
+        let ram_note = if kind == OutputKind::Text
+            && let Ok(txt) = core::str::from_utf8(data)
+        {
+            pending_ram_writes.push((format!("/ram/out/{rel}"), String::from(txt)));
+            " -> /ram/out"
+        } else {
+            ""
+        };
+        let digest = Sha256::digest(data);
+        artifact_lines.push(format!(
+            "  {rel} ({} bytes, kind={}{ram_note}) sha256={digest:x}",
+            data.len(),
+            kind.as_str(),
+        ));
+    }
+
+    PreparedOutputs {
+        exit_status: exit_status.unwrap_or_else(|| String::from("?")),
+        log_tail,
+        artifact_lines,
+        pending_ram_writes,
+    }
+}
 
 /// Maximum number of deliberately pinned known-good builds retained alongside the current build.
 pub const MAX_PINNED_BUILDS: usize = 4;
@@ -316,11 +463,13 @@ pub fn decode_output(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, St
 
 struct PinnedBuild {
     id: u64,
+    backend: BuildBackend,
     outputs: Vec<File>,
     kernel: Option<String>,
 }
 
-/// Tracks the latest transient `vm_exec` build alongside explicitly pinned known-good builds.
+/// Tracks the latest transient build alongside explicitly pinned known-good builds,
+/// independent of which [`BuildBackend`] produced the artifacts.
 ///
 /// - Starting a new build (`begin`) immediately clears the latest transient outputs so a failed,
 ///   cancelled, or log-only build can never leave an older binary implicitly selected.
@@ -330,6 +479,7 @@ struct PinnedBuild {
 /// - Kernel outputs (`kernel_output`) stay strictly separated from application ELFs.
 pub struct Builds {
     generation: u64,
+    backend: Option<BuildBackend>,
     outputs: Vec<File>,
     kernel: Option<String>,
     pinned: Vec<PinnedBuild>,
@@ -339,6 +489,7 @@ impl Builds {
     pub const fn new() -> Self {
         Self {
             generation: 0,
+            backend: None,
             outputs: Vec::new(),
             kernel: None,
             pinned: Vec::new(),
@@ -351,6 +502,7 @@ impl Builds {
     }
 
     pub fn begin(&mut self) -> u64 {
+        self.backend = None;
         self.outputs.clear();
         self.kernel = None;
         self.generation += 1;
@@ -360,6 +512,16 @@ impl Builds {
     pub fn publish(
         &mut self,
         generation: u64,
+        files: Vec<File>,
+        kernel: Option<String>,
+    ) -> Result<(), &'static str> {
+        self.publish_with_backend(generation, BuildBackend::LinuxGuest, files, kernel)
+    }
+
+    pub fn publish_with_backend(
+        &mut self,
+        generation: u64,
+        backend: BuildBackend,
         files: Vec<File>,
         kernel: Option<String>,
     ) -> Result<(), &'static str> {
@@ -381,9 +543,21 @@ impl Builds {
         {
             return Err("declared kernel output missing");
         }
+        self.backend = Some(backend);
         self.outputs = outputs;
         self.kernel = kernel;
         Ok(())
+    }
+
+    /// Returns the backend that produced a current or pinned `build_id`.
+    pub fn backend_of(&self, build_id: u64) -> Option<BuildBackend> {
+        if build_id != 0 && build_id == self.generation {
+            return self.backend;
+        }
+        self.pinned
+            .iter()
+            .find(|p| p.id == build_id)
+            .map(|p| p.backend)
     }
 
     /// Deliberately pins the current successful `build_id` so it remains launchable by explicit
@@ -414,6 +588,7 @@ impl Builds {
         let count = self.outputs.len();
         self.pinned.push(PinnedBuild {
             id: build_id,
+            backend: self.backend.unwrap_or_default(),
             outputs: self.outputs.clone(),
             kernel: self.kernel.clone(),
         });

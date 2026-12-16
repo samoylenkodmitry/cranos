@@ -313,6 +313,10 @@ impl Workspace {
         self.max_bytes - self.total_bytes
     }
 
+    pub fn remaining_files(&self) -> usize {
+        self.max_files - self.files.len()
+    }
+
     /// Immutable inputs count against the same quota as writable files. They
     /// cannot replace a path that might already have a writable descriptor.
     pub fn insert_input(&mut self, path: &str, data: Vec<u8>) -> Result<(), i64> {
@@ -349,7 +353,7 @@ impl Workspace {
         if self.inputs.contains(path) {
             return Err(EACCES);
         }
-        if self.dirs.contains(path) {
+        if self.is_dir(path) {
             return Err(EEXIST);
         }
         let existing_len = if let Some(prev) = self.files.get(path) {
@@ -500,7 +504,11 @@ impl Workspace {
         if !self.files.contains_key(from) {
             return Err(ENOENT);
         }
-        if !self.files.contains_key(to) && self.files.keys().any(|k| k != from && paths_collide(k, to))
+        if to.strip_prefix(from).is_some_and(|r| r.starts_with('/')) {
+            return Err(ENOTDIR);
+        }
+        if !self.files.contains_key(to)
+            && self.files.keys().any(|k| k != from && paths_collide(k, to))
         {
             return Err(EEXIST);
         }

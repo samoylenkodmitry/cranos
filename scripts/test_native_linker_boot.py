@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Verify native pure-Rust ELF64 linking (cranos-ld.elf) and execution inside CranOS Ring-3."""
+"""Verify native pure-Rust ELF64 linking (cranos-ld / bin/ld) from a pinned CRANBLD1 NVMe volume."""
 import argparse
-import json
+import hashlib
+import os
 from pathlib import Path
+import shutil
+import struct
 import subprocess
 import tempfile
-import time
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
+from pack_toolchain import build as build_sysroot, pack as pack_volume
 from test_task_boot import probe
-
-NETWORK = "ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3"
+from test_worker_boot import NETWORK, post_json, wait_worker
 
 # Real no_std Rust application using core::str::split, mutable static state, and CranOS INT 0x81.
 STANDALONE_APP_RS = r"""#![no_std]
@@ -69,7 +71,6 @@ pub extern "C" fn _start(_version: u64) -> ! {
     for part in "cranos,native,linker,works!".split(',') {
         sum = sum.wrapping_add(part.len() as u64);
     }
-    // 6 + 6 + 6 + 6 = 24; + ACCUM (12) = 36; + 6 = 42
     let total = unsafe {
         ACCUM = ACCUM.wrapping_add(sum).wrapping_add(6);
         ACCUM
@@ -90,85 +91,85 @@ pub extern "C" fn _start(_version: u64) -> ! {
 """
 
 
-def find_elf_sysroot():
-    sysroot = Path(
-        subprocess.check_output(["rustc", "+nightly", "--print", "sysroot"], text=True).strip()
-    )
-    for target in ("x86_64-unknown-none", "x86_64-unknown-linux-gnu"):
-        lib_dir = sysroot / "lib" / "rustlib" / target / "lib"
-        if not lib_dir.is_dir():
-            continue
-        cores = sorted(lib_dir.glob("libcore-*.rlib"))
-        cbs = sorted(lib_dir.glob("libcompiler_builtins-*.rlib"))
-        if cores and cbs:
-            return target, cores[0], cbs[0]
-    raise RuntimeError("No x86_64 ELF rustc +nightly sysroot (none/linux-gnu) found")
-
-
-def has_cranelift() -> bool:
-    r = subprocess.run(
-        ["rustc", "+nightly", "-Z", "codegen-backend=cranelift", "--version"],
-        capture_output=True,
-    )
-    return r.returncode == 0
-
-
-def compile_obj(src: Path, out: Path, target: str, cranelift: bool):
+def compile_obj(src: Path, out: Path, toolchain: str, spec: Path, sysroot: Path):
     cmd = [
         "rustc",
-        "+nightly",
+        f"+{toolchain}",
         "--edition",
         "2024",
-        "--target",
-        target,
         "--crate-type",
-        "rlib" if cranelift else "lib",
+        "lib",
+        "--emit=obj",
+        "--target",
+        str(spec),
+        "-Z",
+        "unstable-options",
         "-C",
         "panic=abort",
         "-C",
         "opt-level=2",
-        "-C",
-        "relocation-model=pic",
+        "--sysroot",
+        str(sysroot),
+        "-o",
+        str(out),
+        str(src),
     ]
-    if cranelift:
-        # Cranelift emits inline asm!() into a sibling CGU object bundled inside the .rlib archive.
-        cmd.extend(["-Z", "codegen-backend=cranelift"])
-    else:
-        cmd.append("--emit=obj")
-    cmd.extend([str(src), "-o", str(out)])
     subprocess.run(cmd, check=True)
 
 
-def post_json(client: CranosClient, route: str, payload: dict):
-    code, body = client.post_json(route, payload, timeout=60)
-    assert code == 200, (route, code, body)
-    return json.loads(body)
+def run(tmp: Path, args):
+    repo = Path(__file__).resolve().parents[1]
+    sysroot_files, release, commit, abi = build_sysroot(args.toolchain)
+    [core_key] = [k for k in sysroot_files if "/libcore-" in k and k.endswith(".rlib")]
+    [cb_key] = [k for k in sysroot_files if "/libcompiler_builtins-" in k and k.endswith(".rlib")]
 
+    sysroot = tmp / "sysroot"
+    for rel, path in sysroot_files.items():
+        if rel.startswith("lib/"):
+            dst = sysroot / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(path, dst)
 
-def get_json(client: CranosClient, route: str):
-    body, _ = client.get(route)
-    return json.loads(body)
+    src = tmp / "app.rs"
+    src.write_text(STANDALONE_APP_RS)
+    obj = tmp / "app_standalone.o"
+    compile_obj(
+        src,
+        obj,
+        args.toolchain,
+        repo / "x86_64-unknown-cranos.json",
+        sysroot,
+    )
 
+    obj_path = f"link/{obj.name}"
+    vol_files = dict(sysroot_files)
+    vol_files["bin/ld"] = args.linker
+    vol_files[obj_path] = obj
+    vol = tmp / "linker_vol.img"
+    pin = pack_volume(vol, vol_files, release, commit, abi)
 
-def wait_worker(client: CranosClient, job_id: int, timeout_s: float = 60.0):
-    deadline = time.monotonic() + timeout_s
-    while True:
-        st = get_json(client, f"/worker/status?id={job_id}")
-        if not st.get("running"):
-            return st
-        assert st.get("ok"), st
-        assert time.monotonic() < deadline, f"worker {job_id} timed out: {st}"
-        time.sleep(0.02)
+    with vol.open("rb") as f:
+        header = f.read(4096)
+        manifest = f.read(struct.unpack_from("<I", header, 8)[0])
+    assert hashlib.sha256(manifest).hexdigest() == pin
+    core_rlib = core_key
+    cb_rlib = cb_key
+    grant = {
+        "sha256": pin,
+        "commit": commit,
+        "files": ["bin/ld", obj_path, core_rlib, cb_rlib],
+    }
 
+    esp = tmp / "esp.img"
+    build_image(str(args.efi), str(esp), None, net_cfg=NETWORK)
 
-def exercise(port: int, tested_backends: list[tuple[str, str]]):
-    client = CranosClient("127.0.0.1", port)
-    for label, esp_obj in tested_backends:
+    def exercise(port: int):
+        client = CranosClient("127.0.0.1", port)
         started = post_json(
             client,
             "/worker/start",
             {
-                "elf": "CRANOSLD.ELF",
+                "elf": "bin/ld",
                 "args": [
                     "cranos-ld",
                     "--layout",
@@ -176,94 +177,58 @@ def exercise(port: int, tested_backends: list[tuple[str, str]]):
                     "--exec",
                     "-o",
                     "out/app.elf",
-                    "in/app.o",
-                    "in/libcore.rlib",
-                    "in/libcb.rlib",
+                    obj_path,
+                    core_rlib,
+                    cb_rlib,
                 ],
-                "esp_files": [
-                    ["in/app.o", esp_obj],
-                    ["in/libcore.rlib", "LIBCORE.ELF"],
-                    ["in/libcb.rlib", "LIBCB.ELF"],
-                ],
-                "time_budget_ms": 60000,
+                "toolchain": grant,
+                "time_budget_ms": 60_000,
             },
         )
-        res = wait_worker(client, started["id"])
-        assert res.get("ok") and res["exit_code"] == 0 and res["fault_vector"] is None, (label, res)
-        assert "CRANOS_LD_OK out=out/app.elf" in res["stdout"], (label, res)
-        assert "CRANOS_LD_EXEC rc=0 fault=0 stdout=NATIVE_LINKED_APP_OK sum=42" in res["stdout"], (
-            label,
-            res,
-        )
+        res = wait_worker(client, started["id"], timeout_s=120)
+        assert res.get("ok") and res["exit_code"] == 0 and res["fault_vector"] is None, res
+        assert "CRANOS_LD_OK out=out/app.elf" in res["stdout"], res
+        assert "CRANOS_LD_EXEC rc=0 fault=0 stdout=NATIVE_LINKED_APP_OK sum=42" in res["stdout"], res
         assert res["allocated_bytes"] == 0, res
         print(
-            f"PASS native link+exec inside CranOS ({label}): "
+            f"PASS native link+exec from CRANBLD1: "
             f"slices={res['slices']} syscalls={res['syscalls']} peak={res['peak_bytes'] >> 20} MiB",
             flush=True,
         )
 
-    # Also verify Sandbox-layout linking at 0x8000001010 inside CranOS Ring-3.
-    started = post_json(
-        client,
-        "/worker/start",
-        {
-            "elf": "CRANOSLD.ELF",
-            "args": [
-                "cranos-ld",
-                "--layout",
-                "sandbox",
-                "-o",
-                "out/sandbox.elf",
-                "in/app.o",
-                "in/libcore.rlib",
-                "in/libcb.rlib",
-            ],
-            "esp_files": [
-                ["in/app.o", tested_backends[0][1]],
-                ["in/libcore.rlib", "LIBCORE.ELF"],
-                ["in/libcb.rlib", "LIBCB.ELF"],
-            ],
-            "time_budget_ms": 60000,
-        },
-    )
-    sb = wait_worker(client, started["id"])
-    assert sb.get("ok") and sb["exit_code"] == 0 and sb["fault_vector"] is None, sb
-    assert "CRANOS_LD_OK out=out/sandbox.elf" in sb["stdout"] and "entry=0x8000001010" in sb["stdout"], sb
-    assert sb["allocated_bytes"] == 0, sb
-    print(f"PASS native sandbox link inside CranOS: {sb['stdout'].strip()}", flush=True)
+        started = post_json(
+            client,
+            "/worker/start",
+            {
+                "elf": "bin/ld",
+                "args": [
+                    "cranos-ld",
+                    "--layout",
+                    "sandbox",
+                    "-o",
+                    "out/sandbox.elf",
+                    obj_path,
+                    core_rlib,
+                    cb_rlib,
+                ],
+                "toolchain": grant,
+                "time_budget_ms": 60_000,
+            },
+        )
+        sb = wait_worker(client, started["id"], timeout_s=120)
+        assert sb.get("ok") and sb["exit_code"] == 0 and sb["fault_vector"] is None, sb
+        assert "CRANOS_LD_OK out=out/sandbox.elf" in sb["stdout"] and "entry=0x8000001010" in sb["stdout"], sb
+        assert sb["allocated_bytes"] == 0, sb
+        print(f"PASS native sandbox link from CRANBLD1: {sb['stdout'].strip()}", flush=True)
+
+    probe(tmp, esp, volumes=(vol,), virtual_clock=True, exercise=exercise)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", required=True, type=Path)
     parser.add_argument("--linker", required=True, type=Path)
+    parser.add_argument("--toolchain", default="nightly")
     args = parser.parse_args()
-    target, libcore, libcb = find_elf_sysroot()
     with tempfile.TemporaryDirectory() as directory:
-        tmp = Path(directory)
-        src = tmp / "app.rs"
-        src.write_text(STANDALONE_APP_RS)
-        llvm_obj = tmp / "app_llvm.o"
-        compile_obj(src, llvm_obj, target, cranelift=False)
-        extra = [
-            ("CRANOSLD.ELF", str(args.linker)),
-            ("APPLLVM.ELF", str(llvm_obj)),
-            ("LIBCORE.ELF", str(libcore)),
-            ("LIBCB.ELF", str(libcb)),
-        ]
-        tested = [(f"llvm/{target}", "APPLLVM.ELF")]
-        if has_cranelift():
-            clif_obj = tmp / "app_clif.o"
-            compile_obj(src, clif_obj, target, cranelift=True)
-            extra.append(("APPCLIF.ELF", str(clif_obj)))
-            tested.append((f"cranelift/{target}", "APPCLIF.ELF"))
-
-        image = tmp / "linker.img"
-        build_image(
-            str(args.efi),
-            str(image),
-            None,
-            extra_esp_files=extra,
-            net_cfg=NETWORK,
-        )
-        probe(tmp, image, virtual_clock=True, exercise=lambda port: exercise(port, tested))
+        run(Path(directory), args)

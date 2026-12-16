@@ -557,11 +557,79 @@ pub fn fill_bytes(bytes: &mut [u8]) {
 """
 
 PATHS_CRANOS = """use crate::ffi::{OsStr, OsString};
-use crate::io;
 use crate::path::{Path, PathBuf};
 use crate::sys::pal::abi;
+use crate::{fmt, io};
 
-pub use super::unsupported::{JoinPathsError, SplitPaths, SplitPathsRef, home_dir, join_paths, split_paths, split_paths_ref};
+pub fn home_dir() -> Option<PathBuf> {
+    Some(PathBuf::from("/"))
+}
+
+pub struct SplitPaths<'a> {
+    inner: core::slice::Split<'a, u8, fn(&u8) -> bool>,
+}
+
+pub struct SplitPathsRef<'a> {
+    inner: core::slice::Split<'a, u8, fn(&u8) -> bool>,
+}
+
+fn is_colon(b: &u8) -> bool {
+    *b == b':'
+}
+
+pub fn split_paths(unparsed: &OsStr) -> SplitPaths<'_> {
+    SplitPaths { inner: unparsed.as_encoded_bytes().split(is_colon as fn(&u8) -> bool) }
+}
+
+pub fn split_paths_ref(unparsed: &OsStr) -> Option<SplitPathsRef<'_>> {
+    Some(SplitPathsRef { inner: unparsed.as_encoded_bytes().split(is_colon as fn(&u8) -> bool) })
+}
+
+impl<'a> Iterator for SplitPaths<'a> {
+    type Item = PathBuf;
+    fn next(&mut self) -> Option<PathBuf> {
+        let part = self.inner.next()?;
+        Some(PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(part.to_vec()) }))
+    }
+}
+
+impl<'a> Iterator for SplitPathsRef<'a> {
+    type Item = &'a Path;
+    fn next(&mut self) -> Option<&'a Path> {
+        let part = self.inner.next()?;
+        Some(Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(part) }))
+    }
+}
+
+#[derive(Debug)]
+pub struct JoinPathsError;
+
+impl fmt::Display for JoinPathsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("path segment contains ':'")
+    }
+}
+
+impl crate::error::Error for JoinPathsError {}
+
+pub fn join_paths<I, T>(paths: I) -> Result<OsString, JoinPathsError>
+where
+    I: Iterator<Item = T>,
+    T: AsRef<OsStr>,
+{
+    let mut out = Vec::new();
+    for (i, p) in paths.enumerate() {
+        let bytes = p.as_ref().as_encoded_bytes();
+        if bytes.contains(&b':') {
+            return Err(JoinPathsError);
+        }
+        if i > 0 {
+            out.push(b':');
+        }
+        out.extend_from_slice(bytes);
+    }
+    Ok(unsafe { OsString::from_encoded_bytes_unchecked(out) })
+}
 
 pub fn getcwd() -> io::Result<PathBuf> {
     let len = abi::cvt(unsafe { abi::syscall4(abi::SYS_GETCWD, 0, 0, 0, 0) })?;
@@ -1006,6 +1074,16 @@ def patch_rust_tree(rust_dir: Path, reset: bool = False):
         '        target_os = "cranos" => crate::sys::pal::abi::exit(code),\n        target_os = "motor" => moto_rt::process::exit(code),',
     )
     replace_once(
+        sys_dir / "process" / "unsupported.rs",
+        'pub fn getpid() -> u32 {\n    panic!("no pids on this platform")\n}',
+        'pub fn getpid() -> u32 {\n    #[cfg(target_os = "cranos")]\n    {\n        return 1;\n    }\n    #[cfg(not(target_os = "cranos"))]\n    panic!("no pids on this platform")\n}',
+    )
+    replace_once(
+        sys_dir / "thread" / "unsupported.rs",
+        'pub fn sleep(_dur: Duration) {\n    panic!("can\'t sleep");\n}',
+        'pub fn sleep(_dur: Duration) {\n    #[cfg(not(target_os = "cranos"))]\n    panic!("can\'t sleep");\n}',
+    )
+    replace_once(
         sys_dir / "env_consts.rs",
         '#[cfg(target_os = "zkvm")]',
         '#[cfg(target_os = "cranos")]\npub mod os {\n    pub const FAMILY: &str = "";\n    pub const OS: &str = "cranos";\n    pub const DLL_PREFIX: &str = "lib";\n    pub const DLL_SUFFIX: &str = ".so";\n    pub const DLL_EXTENSION: &str = "so";\n    pub const EXE_SUFFIX: &str = ".elf";\n    pub const EXE_EXTENSION: &str = "elf";\n}\n\n#[cfg(target_os = "zkvm")]',
@@ -1070,11 +1148,18 @@ def patch_rust_tree(rust_dir: Path, reset: bool = False):
             '    #[allow(unreachable_code)]\n'
             '    // The "thread pool" is a single spawned thread in the non-parallel',
         )
-    replace_once(
-        rust_dir / "compiler" / "rustc_session" / "src" / "filesearch.rs",
-        '#[cfg(target_os = "wasi")]',
-        '#[cfg(any(target_os = "wasi", target_os = "cranos"))]',
+    fs_rs = rust_dir / "compiler" / "rustc_session" / "src" / "filesearch.rs"
+    fs_orig = subprocess.check_output(
+        ["git", "show", "HEAD:compiler/rustc_session/src/filesearch.rs"],
+        cwd=rust_dir,
+        text=True,
     )
+    fs_new = fs_orig.replace(
+        '#[cfg(target_os = "wasi")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Err("dll_path is not supported on WASI".to_string())\n}',
+        '#[cfg(target_os = "cranos")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Ok(PathBuf::from("/lib/librustc_driver.so"))\n}\n\n#[cfg(target_os = "wasi")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Err("dll_path is not supported on WASI".to_string())\n}',
+    )
+    assert 'target_os = "cranos"' in fs_new, "filesearch.rs dll_path pattern missing"
+    write_if_changed(fs_rs, fs_new)
     marker = rust_dir / "compiler" / "rustc_data_structures" / "src" / "marker.rs"
     marker_text = marker.read_text()
     if 'target_os = "cranos"' not in marker_text:
@@ -1168,11 +1253,109 @@ def patch_rust_tree(rust_dir: Path, reset: bool = False):
             'smallvec = "1.8.1"',
             f'smallvec = "1.8.1"\n{clif_deps}',
         )
-    replace_once(
-        rust_dir / "compiler" / "rustc_codegen_cranelift" / "src" / "lib.rs",
-        "extern crate rustc_driver;",
-        '#[cfg(not(target_os = "cranos"))]\nextern crate rustc_driver;',
+    clif_lib = rust_dir / "compiler" / "rustc_codegen_cranelift" / "src" / "lib.rs"
+    clif_lib_orig = subprocess.check_output(
+        ["git", "show", "HEAD:compiler/rustc_codegen_cranelift/src/lib.rs"],
+        cwd=rust_dir,
+        text=True,
     )
+    clif_lib_new = (
+        clif_lib_orig.replace(
+            "extern crate rustc_driver;",
+            '#[cfg(not(target_os = "cranos"))]\nextern crate rustc_driver;',
+        )
+        .replace(
+            "            Box::new(rustc_codegen_ssa::base::codegen_crate(driver::aot::AotDriver, tcx))",
+            '            #[cfg(target_os = "cranos")]\n'
+            '            {\n'
+            '                Box::new(driver::aot::run_aot_sync(tcx))\n'
+            '            }\n'
+            '            #[cfg(not(target_os = "cranos"))]\n'
+            '            {\n'
+            '                Box::new(rustc_codegen_ssa::base::codegen_crate(driver::aot::AotDriver, tcx))\n'
+            '            }',
+        )
+        .replace(
+            "        ongoing_codegen\n"
+            "            .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::aot::AotDriver>>()\n"
+            "            .unwrap()\n"
+            "            .join(sess, incr_comp_session, crate_info)",
+            '        #[cfg(target_os = "cranos")]\n'
+            '        {\n'
+            '            let _ = (sess, incr_comp_session, crate_info);\n'
+            '            *ongoing_codegen\n'
+            '                .downcast::<(CompiledModules, WorkProductMap)>()\n'
+            '                .unwrap()\n'
+            '        }\n'
+            '        #[cfg(not(target_os = "cranos"))]\n'
+            '        ongoing_codegen\n'
+            '            .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::aot::AotDriver>>()\n'
+            '            .unwrap()\n'
+            '            .join(sess, incr_comp_session, crate_info)',
+        )
+    )
+    assert "run_aot_sync" in clif_lib_new, "rustc_codegen_cranelift/src/lib.rs patch failed"
+    write_if_changed(clif_lib, clif_lib_new)
+
+    clif_aot = rust_dir / "compiler" / "rustc_codegen_cranelift" / "src" / "driver" / "aot.rs"
+    clif_aot_orig = subprocess.check_output(
+        ["git", "show", "HEAD:compiler/rustc_codegen_cranelift/src/driver/aot.rs"],
+        cwd=rust_dir,
+        text=True,
+    )
+    sync_fn = """
+#[cfg(target_os = "cranos")]
+pub(crate) fn run_aot_sync(
+    tcx: TyCtxt<'_>,
+) -> (rustc_codegen_ssa::CompiledModules, rustc_middle::dep_graph::WorkProductMap) {
+    let cgu_name_builder = &mut rustc_middle::mono::CodegenUnitNameBuilder::new(tcx);
+    let codegen_units = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let outputs = tcx.output_filenames(());
+    let allocator_module = rustc_codegen_ssa::base::allocator_kind_for_codegen(tcx).map(|kind| {
+        let llmod_id = cgu_name_builder
+            .build_cgu_name(rustc_hir::def_id::LOCAL_CRATE, &["crate"], Some("allocator"))
+            .to_string();
+        let aot_module = AotDriver.codegen_allocator(
+            tcx,
+            &llmod_id,
+            &rustc_codegen_ssa::base::allocator_shim_contents(tcx, kind),
+        );
+        compile_cgu(
+            &tcx.prof,
+            tcx.dcx(),
+            outputs,
+            false,
+            aot_module,
+            llmod_id,
+            ModuleKind::Allocator,
+        )
+        .unwrap_or_else(|err| tcx.dcx().fatal(err))
+    });
+    let mut modules = Vec::with_capacity(codegen_units.len());
+    for cgu in codegen_units {
+        let (mc, _) = AotDriver.compile_codegen_unit(tcx, cgu.name(), false);
+        let compiled = compile_cgu(
+            &tcx.prof,
+            tcx.dcx(),
+            outputs,
+            false,
+            mc.module_llvm,
+            mc.name,
+            mc.kind,
+        )
+        .unwrap_or_else(|err| tcx.dcx().fatal(err));
+        modules.push(compiled);
+    }
+    (
+        rustc_codegen_ssa::CompiledModules {
+            modules,
+            allocator_module,
+        },
+        Default::default(),
+    )
+}
+"""
+    write_if_changed(clif_aot, clif_aot_orig + sync_fn)
 
     # Add statically linked cranos_rustc binary crate into the rust workspace (inherits Cargo.lock).
     cranos_rustc = rust_dir / "compiler" / "cranos_rustc"

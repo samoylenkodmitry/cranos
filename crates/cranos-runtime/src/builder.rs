@@ -62,6 +62,94 @@ impl BuildBackend {
     }
 }
 
+/// Target executable layout for the native CranOS compiler + linker pipeline (`BuildBackend::NativeProcess`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NativeLayout {
+    /// Standalone headless Ring-3 process (`0x80_0020_0000`, `cranos_hosted` + `alloc` + `core`).
+    #[default]
+    Standalone,
+    /// Ring-3 sandbox interactive app (`0x80_0000_1010`, `core` + `compiler_builtins`).
+    Sandbox,
+}
+
+impl NativeLayout {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standalone => "standalone",
+            Self::Sandbox => "sandbox",
+        }
+    }
+}
+
+/// Typed command specification for [`BuildBackend::NativeProcess`].
+///
+/// The native backend does not execute arbitrary shell scripts; callers select an explicit build
+/// mode rather than passing a bash pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeBuildSpec {
+    pub layout: NativeLayout,
+    pub exec: bool,
+}
+
+impl NativeBuildSpec {
+    /// Workspace paths reserved for the native toolchain and scratch files (in addition to `out`
+    /// and `.cmd.sh`, which are already rejected by [`is_safe_workspace_path`]).
+    pub const RESERVED_INPUT_PATHS: &'static [&'static str] = &[
+        "tmp",
+        "lib",
+        "bin",
+        "x86_64-unknown-cranos.json",
+    ];
+
+    /// Typed preset for Ring-3 sandbox interactive apps (`rust_app`).
+    pub const fn sandbox() -> Self {
+        Self {
+            layout: NativeLayout::Sandbox,
+            exec: false,
+        }
+    }
+
+    /// Parses an exact `vm_exec(backend="native", cmd=...)` command string.
+    ///
+    /// Accepted forms:
+    /// - `"build"` / `"build --standalone"` -> compile+link `out/app.elf` (compile-only default)
+    /// - `"build --exec"` / `"build --standalone --exec"` -> compile+link and execute in child worker
+    /// - `"build --sandbox"` -> compile+link Ring-3 sandbox `out/app.elf` (compile-only)
+    pub fn parse_command(raw: &str) -> Result<Self, String> {
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        match tokens.as_slice() {
+            ["build"] | ["build", "--standalone"] => Ok(Self {
+                layout: NativeLayout::Standalone,
+                exec: false,
+            }),
+            ["build", "--exec"] | ["build", "--standalone", "--exec"] => Ok(Self {
+                layout: NativeLayout::Standalone,
+                exec: true,
+            }),
+            ["build", "--sandbox"] => Ok(Self {
+                layout: NativeLayout::Sandbox,
+                exec: false,
+            }),
+            ["build", "--sandbox", "--exec"] => Err(String::from(
+                "native_process: --exec is only supported with standalone layout",
+            )),
+            _ => Err(format!(
+                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', or 'build --sandbox')",
+                raw.trim()
+            )),
+        }
+    }
+
+    /// Returns `true` when `path` collides with any reserved native toolchain, scratch, or output
+    /// workspace path.
+    pub fn is_reserved_input_path(path: &str) -> bool {
+        !is_safe_workspace_path(path)
+            || Self::RESERVED_INPUT_PATHS
+                .iter()
+                .any(|reserved| paths_collide(path, reserved))
+    }
+}
+
 /// Runtime availability of a build backend on the active machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendStatus {

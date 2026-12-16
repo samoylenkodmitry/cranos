@@ -1,8 +1,9 @@
 use cranos_runtime::{
     builder::{
-        BackendStatus, BuildBackend, Builds, MAX_PINNED_BUILDS, OutputKind, RAM_MAX_FILE_BYTES,
-        RAM_MAX_FILES, classify_output, decode_output, format_backends_report,
-        preflight_ram_writes, prepare_build_outputs, select_named_output, select_workspace_inputs,
+        BackendStatus, BuildBackend, Builds, MAX_PINNED_BUILDS, NativeBuildSpec, NativeLayout,
+        OutputKind, RAM_MAX_FILE_BYTES, RAM_MAX_FILES, classify_output, decode_output,
+        format_backends_report, preflight_ram_writes, prepare_build_outputs, select_named_output,
+        select_workspace_inputs,
     },
     continuation_fits, dense_kv_range,
 };
@@ -378,6 +379,73 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
         ),
         "default=linux_guest backends=linux_guest(unsupported),native_process(not_installed)"
     );
+
+    // NativeBuildSpec uses explicit typed commands (never substring matching) and reserves
+    // toolchain/scratch/output paths against user input shadowing.
+    assert_eq!(
+        NativeBuildSpec::default(),
+        NativeBuildSpec {
+            layout: NativeLayout::Standalone,
+            exec: false,
+        }
+    );
+    assert_eq!(
+        NativeBuildSpec::parse_command("build"),
+        Ok(NativeBuildSpec {
+            layout: NativeLayout::Standalone,
+            exec: false,
+        })
+    );
+    assert_eq!(
+        NativeBuildSpec::parse_command("  build --standalone  "),
+        Ok(NativeBuildSpec {
+            layout: NativeLayout::Standalone,
+            exec: false,
+        })
+    );
+    assert_eq!(
+        NativeBuildSpec::parse_command("build --exec"),
+        Ok(NativeBuildSpec {
+            layout: NativeLayout::Standalone,
+            exec: true,
+        })
+    );
+    assert_eq!(
+        NativeBuildSpec::parse_command("build --sandbox"),
+        Ok(NativeBuildSpec::sandbox())
+    );
+    for invalid in [
+        "",
+        "echo --exec",
+        "build --execute-disabled",
+        "build --sandbox --exec",
+        "rustc app.rs && ld -T sandbox.ld",
+        "build --exec extra",
+    ] {
+        assert!(
+            NativeBuildSpec::parse_command(invalid).is_err(),
+            "expected native command rejection for: {invalid:?}"
+        );
+    }
+    for reserved in [
+        "out",
+        "out/app.elf",
+        "tmp",
+        "tmp/libapp.a",
+        "lib",
+        "lib/rustlib/x86_64-unknown-cranos/lib/libcore.rlib",
+        "bin",
+        "bin/rustc",
+        ".cmd.sh",
+        "x86_64-unknown-cranos.json",
+    ] {
+        assert!(
+            NativeBuildSpec::is_reserved_input_path(reserved),
+            "expected reserved native input path: {reserved}"
+        );
+    }
+    assert!(!NativeBuildSpec::is_reserved_input_path("src/app.rs"));
+    assert!(!NativeBuildSpec::is_reserved_input_path("app.rs"));
 
     // Output preparation produces identical SHA-256 digests, classifications, and /ram/out writes
     // independent of which build backend produced the files.

@@ -75,31 +75,146 @@ impl Selection {
         Ok(Self { pin, commit, files })
     }
 
-    pub async fn grant(self, workspace: Workspace) -> Result<Workspace> {
+    pub async fn grant_with_executable(
+        self,
+        workspace: Workspace,
+        executable: Option<&str>,
+    ) -> Result<(Workspace, Option<Vec<u8>>)> {
         let (mut disk, catalog) = open(self.pin).await?;
         if self.commit != catalog.commit {
             return Err("incompatible rustc commit");
         }
-        catalog.grant(&mut disk, workspace, &self.files).await
+        catalog
+            .grant_with_executable(&mut disk, workspace, &self.files, executable)
+            .await
     }
 }
 
-async fn verify(pin: Id, expected: Option<String>) -> Result<serde_json::Value> {
+#[derive(Clone)]
+struct ActivePin {
+    pin: Id,
+    commit: String,
+}
+
+static ACTIVE: Mutex<Option<ActivePin>> = Mutex::new(None);
+
+pub fn native_compiler_ready() -> bool {
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+pub fn active_pin() -> Option<(Id, String)> {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|a| (a.pin, a.commit.clone()))
+}
+
+pub struct NativeSysroot {
+    pub core_rlib: String,
+    pub builtins_rlib: String,
+}
+
+/// Re-opens and re-verifies the pinned `CRANBLD1` volume for one native build step,
+/// loading `executable` (`bin/rustc` or `bin/ld`) outside the workspace quota and
+/// optionally granting the verified target sysroot into `workspace`.
+pub async fn load_native_step(
+    pin: Id,
+    commit: &str,
+    executable: &str,
+    workspace: Workspace,
+    grant_sysroot: bool,
+    sandbox_only: bool,
+) -> Result<(Workspace, Vec<u8>, NativeSysroot)> {
     let (mut disk, catalog) = open(pin).await?;
-    if expected.is_some_and(|revision| revision != catalog.commit) {
+    if catalog.commit != commit {
         return Err("incompatible rustc commit");
     }
-    let mut bytes = 0;
-    for entry in &catalog.files {
-        entry.verify(&mut disk).await?;
-        bytes += entry.size;
+    if catalog.find("bin/rustc").is_none() || catalog.find("bin/ld").is_none() {
+        return Err("native compiler or linker missing from toolchain volume");
     }
-    Ok(json!({
-        "target": TARGET, "rustc": catalog.release, "commit": catalog.commit,
-        "verified_bytes": bytes, "files": catalog.files.len(),
-        "compiler_present": catalog.find("bin/rustc").is_some(),
-        "linker_present": catalog.find("bin/ld").is_some(),
-    }))
+    let lib_prefix = alloc::format!("lib/rustlib/{TARGET}/lib/");
+    let core_prefix = alloc::format!("{lib_prefix}libcore-");
+    let builtins_prefix = alloc::format!("{lib_prefix}libcompiler_builtins-");
+    let core_rlib = catalog
+        .files
+        .iter()
+        .find(|f| f.path.starts_with(&core_prefix) && f.path.ends_with(".rlib"))
+        .map(|f| f.path.clone())
+        .ok_or("missing libcore archive")?;
+    let builtins_rlib = catalog
+        .files
+        .iter()
+        .find(|f| f.path.starts_with(&builtins_prefix) && f.path.ends_with(".rlib"))
+        .map(|f| f.path.clone())
+        .ok_or("missing libcompiler_builtins archive")?;
+
+    let mut selected = Vec::new();
+    selected.push(String::from(executable));
+    if grant_sysroot {
+        let spec_name = alloc::format!("{TARGET}.json");
+        selected.push(spec_name);
+        for entry in &catalog.files {
+            if !entry.path.starts_with(&lib_prefix) {
+                continue;
+            }
+            if sandbox_only
+                && !entry.path.starts_with(&core_prefix)
+                && !entry.path.starts_with(&builtins_prefix)
+            {
+                continue;
+            }
+            selected.push(entry.path.clone());
+        }
+    }
+    let (ws, exec) = catalog
+        .grant_with_executable(&mut disk, workspace, &selected, Some(executable))
+        .await?;
+    let exec = exec.ok_or("missing toolchain executable grant")?;
+    Ok((
+        ws,
+        exec,
+        NativeSysroot {
+            core_rlib,
+            builtins_rlib,
+        },
+    ))
+}
+
+async fn verify(pin: Id, expected: Option<String>) -> Result<serde_json::Value> {
+    let res = async {
+        let (mut disk, catalog) = open(pin).await?;
+        if expected.is_some_and(|revision| revision != catalog.commit) {
+            return Err("incompatible rustc commit");
+        }
+        let mut bytes = 0;
+        for entry in &catalog.files {
+            entry.verify(&mut disk).await?;
+            bytes += entry.size;
+        }
+        let compiler_present = catalog.find("bin/rustc").is_some();
+        let linker_present = catalog.find("bin/ld").is_some();
+        if compiler_present && linker_present {
+            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActivePin {
+                pin,
+                commit: catalog.commit.clone(),
+            });
+        }
+        Ok(json!({
+            "target": TARGET, "rustc": catalog.release, "commit": catalog.commit,
+            "verified_bytes": bytes, "files": catalog.files.len(),
+            "compiler_present": compiler_present,
+            "linker_present": linker_present,
+        }))
+    }
+    .await;
+    if res.is_err() {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|a| a.pin == pin) {
+            *active = None;
+        }
+    }
+    res
 }
 
 struct Scan {

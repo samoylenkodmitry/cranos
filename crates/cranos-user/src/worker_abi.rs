@@ -5,7 +5,7 @@ use core::arch::asm;
 
 pub use cranos_runtime::worker::*;
 
-#[inline(always)]
+#[inline(never)]
 pub unsafe fn syscall0(nr: u64) -> i64 {
     let ret: i64;
     unsafe {
@@ -18,7 +18,7 @@ pub unsafe fn syscall0(nr: u64) -> i64 {
     ret
 }
 
-#[inline(always)]
+#[inline(never)]
 pub unsafe fn syscall1(nr: u64, a0: u64) -> i64 {
     let ret: i64;
     unsafe {
@@ -32,7 +32,7 @@ pub unsafe fn syscall1(nr: u64, a0: u64) -> i64 {
     ret
 }
 
-#[inline(always)]
+#[inline(never)]
 pub unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> i64 {
     let ret: i64;
     unsafe {
@@ -47,7 +47,7 @@ pub unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> i64 {
     ret
 }
 
-#[inline(always)]
+#[inline(never)]
 pub unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let ret: i64;
     unsafe {
@@ -63,7 +63,7 @@ pub unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     ret
 }
 
-#[inline(always)]
+#[inline(never)]
 pub unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     let ret: i64;
     unsafe {
@@ -80,6 +80,7 @@ pub unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     ret
 }
 
+#[inline(never)]
 pub fn exit(code: i32) -> ! {
     unsafe {
         let _ = syscall1(SYS_EXIT, (code & 0xff) as u64);

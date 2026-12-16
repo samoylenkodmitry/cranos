@@ -69,7 +69,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"List all USB devices detected across active xHCI root ports with VID:PID, class/subclass/protocol, interface descriptors, and endpoints resolved dynamically from usb.ids.","name":"usb_list","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect bare-metal USB ADB connection status (attached Android/Quest headset VID:PID, serial, composite NCM state, RSA key source, and session banner).","name":"adb_status","parameters":{"properties":{},"type":"object"},"type":"function"}"#,
     r#"{"description":"Run a native bare-metal USB ADB command on the attached Android/Quest device: pass cmd for `adb shell <cmd>`, or args for full CLI (`devices`, `logcat -t 80`, `push <src> <dst>`, `install <apk>`, `launch <pkg>`, `reboot`).","name":"adb_shell","parameters":{"properties":{"args":{"type":"string"},"cmd":{"type":"string"},"timeout_ms":{"type":"integer"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Run a workspace build or disposable Linux guest. action=run waits, start detaches, window opens an interactive Linux guest (omit cmd for Linux sketch pad). status/cancel/pin/unpin require build_id; pinned lists pinned builds; backends lists available build backends. Optional backend: auto (default), linux_guest, or native_process. inputs: newline-separated relative /ram paths (default non-app /ram files; empty string imports none). Returns build_id and /work/out files with size, kind, and SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"action":{"type":"string","enum":["run","start","window","status","cancel","pin","unpin","pinned","backends"]},"backend":{"type":"string","enum":["auto","linux_guest","native_process"]},"build_id":{"type":"integer"},"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"type":"object"},"type":"function"}"#,
+    r#"{"description":"Run a workspace build or disposable Linux guest. action=run waits, start detaches, window opens an interactive Linux guest (omit cmd for Linux sketch pad). status/cancel/pin/unpin require build_id; pinned lists pinned builds; backends lists available build backends. Optional backend: auto (default), linux_guest, or native_process (cmd: 'build', 'build --exec', or 'build --sandbox'). inputs: newline-separated relative /ram paths (default non-app /ram files; empty string imports none). Returns build_id and /work/out files with size, kind, and SHA256. Declare kernel_output only for an explicit kernel build.","name":"vm_exec","parameters":{"properties":{"action":{"type":"string","enum":["run","start","window","status","cancel","pin","unpin","pinned","backends"]},"backend":{"type":"string","enum":["auto","linux_guest","native_process"]},"build_id":{"type":"integer"},"blk":{"type":"string"},"cmd":{"type":"string"},"disk_mib":{"type":"integer"},"initrd":{"type":"string"},"inputs":{"type":"string"},"kernel":{"type":"string"},"kernel_output":{"type":"string"},"max_exits":{"type":"integer"},"mem_mib":{"type":"integer"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
@@ -2862,6 +2862,36 @@ async fn run_build(
             String::from("error: missing required 'cmd' string"),
         );
     };
+    let native_spec = if backend == cranos_runtime::builder::BuildBackend::NativeProcess {
+        if crate::build_service::backend_status(backend)
+            != cranos_runtime::builder::BackendStatus::Available
+        {
+            return ToolOutcome::plain(
+                resolved,
+                String::from("[tool vm_exec -> error]"),
+                format!(
+                    "error: build_id={build_id} {} arena_bytes_after={}",
+                    backend.unavailable_error(),
+                    mem::vm_arena_used_bytes()
+                ),
+            );
+        }
+        match cranos_runtime::builder::NativeBuildSpec::parse_command(&cmd) {
+            Ok(spec) => spec,
+            Err(msg) => {
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool vm_exec -> error]"),
+                    format!(
+                        "error: build_id={build_id} {msg} arena_bytes_after={}",
+                        mem::vm_arena_used_bytes()
+                    ),
+                );
+            }
+        }
+    } else {
+        cranos_runtime::builder::NativeBuildSpec::default()
+    };
     let kernel = extract_json_str(json_payload, "kernel")
         .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));
     let initrd = extract_json_str(json_payload, "initrd")
@@ -2874,8 +2904,13 @@ async fn run_build(
         .unwrap_or(crate::build_service::DEFAULT_LINUX_DISK_MIB);
     let max_exits = extract_json_usize(json_payload, "max_exits")
         .unwrap_or(crate::build_service::DEFAULT_LINUX_MAX_EXITS as usize) as u32;
-    let script_body = format!("#!/usr/bin/bash\n{cmd}\n");
-    let reserved: &[&str] = if sketch { &["linux_sketch.rs"] } else { &[] };
+    let reserved: &[&str] = if backend == cranos_runtime::builder::BuildBackend::NativeProcess {
+        cranos_runtime::builder::NativeBuildSpec::RESERVED_INPUT_PATHS
+    } else if sketch {
+        &["linux_sketch.rs"]
+    } else {
+        &[]
+    };
     let scoped = match cranos_runtime::builder::select_workspace_inputs(
         &snap,
         inputs.as_deref(),
@@ -2892,9 +2927,12 @@ async fn run_build(
         }
     };
     let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(scoped.len() + 2);
-    owned_entries.push((String::from(".cmd.sh"), script_body.into_bytes()));
-    if sketch {
-        owned_entries.push(("linux_sketch.rs".into(), include_bytes!("../../../scripts/linux_sketch.rs").to_vec()));
+    if backend == cranos_runtime::builder::BuildBackend::LinuxGuest {
+        let script_body = format!("#!/usr/bin/bash\n{cmd}\n");
+        owned_entries.push((String::from(".cmd.sh"), script_body.into_bytes()));
+        if sketch {
+            owned_entries.push(("linux_sketch.rs".into(), include_bytes!("../../../scripts/linux_sketch.rs").to_vec()));
+        }
     }
     owned_entries.extend(scoped);
     let file_refs: Vec<(&str, &[u8])> = owned_entries
@@ -2913,6 +2951,7 @@ async fn run_build(
             disk_mib,
             max_exits,
         },
+        native: native_spec,
     };
     match crate::build_service::run_workspace(request).await {
         Ok(exec) => {

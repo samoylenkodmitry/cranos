@@ -20,7 +20,7 @@ use cranos_runtime::worker::{
     SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV, SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_ENVIRON,
     SYS_EXIT, SYS_FSTAT, SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR, SYS_MMAP,
     SYS_MUNMAP, SYS_OPEN, SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME, SYS_RMDIR,
-    SYS_SEEK, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, StatInfo, WORKER_ABI_VERSION,
+    SYS_SEEK, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION,
     WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_BASE,
     WORKER_STACK_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio, decode_spawn_request,
     encode_spawn_reply, is_valid_rel_path, is_valid_tls_base, resolve_scoped_path, worker_image,
@@ -837,21 +837,24 @@ pub fn start_json(body: &str) -> Result<String, String> {
             (id, async move {
                 let run_result: Result<(WorkerOutcome, Workspace), String> = async {
                     let mut workspace = Workspace::default();
-                    if let Some(inputs) = inputs {
-                        workspace = inputs.grant(workspace).await?;
-                    }
+                    let volume_elf = if let Some(inputs) = inputs {
+                        let exec_name = from_volume.then_some(elf_name.as_str());
+                        let (ws, elf) = inputs.grant_with_executable(workspace, exec_name).await?;
+                        workspace = ws;
+                        elf
+                    } else {
+                        None
+                    };
                     // A tool on the volume must have an explicit grant. It
                     // cannot fall back to a similarly named file on the ESP.
-                    let esp = if from_volume {
-                        None
+                    let elf = if from_volume {
+                        volume_elf.ok_or("missing toolchain executable grant")?
                     } else {
-                        Some(read_worker_elf(&elf_name).await?)
+                        read_worker_elf(&elf_name).await?
                     };
                     if seed_self {
-                        let seed = esp.as_deref().or_else(|| workspace.get(&elf_name))
-                            .ok_or("missing worker executable")?.to_vec();
                         workspace
-                            .insert("bin/worker.elf", seed)
+                            .insert("bin/worker.elf", elf.clone())
                             .map_err(|e| format!("seed bin/worker.elf failed: {e}"))?;
                     }
                     for (ws_path, data) in inline_files {
@@ -868,8 +871,6 @@ pub fn start_json(body: &str) -> Result<String, String> {
                             .insert("input.bin", buf)
                             .map_err(|e| format!("seed input.bin failed: {e}"))?;
                     }
-                    let elf = esp.as_deref().or_else(|| workspace.get(&elf_name))
-                        .ok_or("missing toolchain executable grant")?;
                     let cfg = WorkerConfig {
                         args,
                         env,
@@ -878,7 +879,8 @@ pub fn start_json(body: &str) -> Result<String, String> {
                         time_budget_ns,
                         depth: 0,
                     };
-                    let proc = HeadlessProcess::load(elf, cfg)?;
+                    let proc = HeadlessProcess::load(&elf, cfg)?;
+                    drop(elf);
                     run_loaded_worker(proc, workspace).await
                 }
                 .await;
@@ -1001,7 +1003,7 @@ pub fn status_json(id: u64) -> String {
     )
 }
 
-#[target_feature(enable = "rdrnd")]
+#[target_feature(enable = "rdrand")]
 unsafe fn rdrand64_try(word: &mut u64) -> bool {
-    (0..8).any(|_| unsafe { core::arch::x86_64::_rdrand64_step(word) } == 1)
+    (0..8).any(|_| core::arch::x86_64::_rdrand64_step(word) == 1)
 }

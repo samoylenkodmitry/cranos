@@ -11,6 +11,8 @@ use cranos_runtime::worker::{
 #[test]
 fn workspace_enforces_path_safety_collisions_quotas_and_fd_lifecycle() {
     let mut ws = Workspace::new(4, 16);
+    assert_eq!(ws.remaining_files(), 4);
+    assert_eq!(ws.remaining_bytes(), 16);
     assert!(is_valid_rel_path("src/main.rs"));
     for bad in ["", "/abs", "../escape", "a//b", "a/./b", "bad\nname"] {
         assert!(!is_valid_rel_path(bad), "expected invalid path: {bad}");
@@ -18,6 +20,8 @@ fn workspace_enforces_path_safety_collisions_quotas_and_fd_lifecycle() {
     }
 
     ws.insert("src/main.rs", b"fn main".to_vec()).unwrap();
+    assert_eq!(ws.remaining_files(), 3);
+    assert_eq!(ws.remaining_bytes(), 9);
     // Directory/file collision in either direction is rejected.
     assert_eq!(ws.insert("src", b"x".to_vec()), Err(EEXIST));
     assert_eq!(ws.insert("src/main.rs/child", b"x".to_vec()), Err(EEXIST));
@@ -67,6 +71,7 @@ fn workspace_enforces_path_safety_collisions_quotas_and_fd_lifecycle() {
 
     assert_eq!(ws.remove("out/data.bin"), Ok(()));
     assert_eq!(ws.remove("out/data.bin"), Err(ENOENT));
+    assert_eq!(ws.remaining_files(), 3);
     assert_eq!(fds.open_count(), 0);
 }
 
@@ -234,4 +239,23 @@ fn scoped_paths_dirs_metadata_rename_readdir_and_o_excl_work() {
     assert_eq!(out_dir, b"Fapp.o\0");
     ws.rmdir("tmp").unwrap();
     assert_eq!(ws.metadata("tmp"), Err(ENOENT));
+
+    // Implicit parent directory from mkdir("nested/leaf") must reject file creation at "nested",
+    // and renaming a file under itself must fail with ENOTDIR.
+    ws.mkdir("nested/leaf").unwrap();
+    assert_eq!(ws.insert("nested", b"nope".to_vec()), Err(EEXIST));
+    assert_eq!(ws.rename("out/app.o", "out/app.o/child"), Err(ENOTDIR));
+
+    // Read-only toolchain inputs report STAT_FLAG_READONLY and reject rename/overwrite.
+    ws.insert_input("ro/core.rlib", b"ro".to_vec()).unwrap();
+    let ro_meta = ws.metadata("ro/core.rlib").unwrap();
+    assert_eq!(
+        ro_meta,
+        StatInfo {
+            size: 2,
+            flags: cranos_runtime::worker::STAT_FLAG_READONLY
+        }
+    );
+    assert_eq!(ws.rename("ro/core.rlib", "out/core.rlib"), Err(EACCES));
+    assert_eq!(ws.rename("out/app.o", "ro/core.rlib"), Err(EACCES));
 }

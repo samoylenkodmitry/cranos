@@ -83,7 +83,11 @@ def boot(tmp, esp, compiler=None):
     variables = tmp / "vars.fd"
     shutil.copyfile(template, variables)
     cmd = [
-        "qemu-system-x86_64", "-machine", "q35", "-enable-kvm", "-cpu", "host,-svm,-vmx",
+        # OVMF intermittently stalls during NVMe discovery on this NIC-free
+        # machine with the default in-kernel interrupt controller. Keep KVM
+        # and both vCPUs, but let QEMU handle the I/O APIC and legacy PIC.
+        "qemu-system-x86_64", "-machine", "q35,kernel-irqchip=split",
+        "-enable-kvm", "-cpu", "host,-svm,-vmx",
         "-m", "4096", "-smp", "2", "-nic", "none",
         "-display", "none", "-vga", "std",
         "-serial", "stdio", "-monitor", "none", "-no-reboot",

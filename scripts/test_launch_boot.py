@@ -40,6 +40,7 @@ def check(port, capture):
     first = app("open", client)
     # A blocking open cannot return control while the program is still on disk.
     m = app("metrics", first)
+    assert m["open_to_frame_ns"] is None, m
     assert not m["turns"] and m.get("loading"), ("load already finished", m)
     assert app("open", first) == first
     wait(first, lambda s: s["load_polls"] >= 10)
@@ -62,6 +63,8 @@ def check(port, capture):
     print("resumed", result, flush=True)
     print("animation", after, flush=True)
     assert not result["loading"] and result["load_ns"] > 0
+    assert result["open_to_frame_ns"] >= result["load_ns"]
+    assert after["open_to_frame_ns"] == start["open_to_frame_ns"] > 0
     assert after["presented"] > progress["presented"] + 5
     d.screen("loaded")
     app("stop", second)

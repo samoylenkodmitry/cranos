@@ -741,6 +741,7 @@ fn classify_efi_mem(ty: u32) -> MemoryKind {
 
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemTable) -> Status {
+    let loader = cranos_boot_info::timing::stamp();
     let st = unsafe { &*system_table };
     let bs = unsafe { &*st.boot_services };
 
@@ -977,6 +978,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         }
     }
 
+    let exit = cranos_boot_info::timing::stamp();
     // Boot services are gone; we own the machine bare-metal from this instruction on.
     unsafe { asm!("cli", options(nomem, nostack)) };
 
@@ -1039,6 +1041,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             stack = in(reg) KERNEL_STACK_TOP - 8,
             entry = in(reg) kernel.entry_virt,
             in("rdi") boot_info_phys,
+            in("rsi") cranos_boot_info::timing::TIMING_V1,
+            in("rdx") loader,
+            in("rcx") exit,
             options(noreturn)
         );
     }

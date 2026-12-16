@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod timing;
+
 pub const BOOT_INFO_MAGIC: u64 = 0x4352_414E_4F53_3031; // "CRANOS01"
 pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_FFFF_8000_0000;
 pub const KERNEL_STACK_TOP: u64 = 0xFFFF_FFFF_9000_0000;

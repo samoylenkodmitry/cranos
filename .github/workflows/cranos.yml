@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-unknown-uefi
       - run: python3 scripts/audit_sass.py
-      - run: cargo +nightly test -p cranos-runtime -p cranos-window
+      - run: cargo +nightly test -p cranos-runtime -p cranos-window -p cranos-boot-info
       - name: Link generated button code at the sandbox address
         run: |
           mkdir -p "$RUNNER_TEMP/buttons/out"
@@ -130,6 +130,7 @@ jobs:
       - name: Build the independent application and exercise process recovery
         run: |
           bash scripts/build_user.sh
+          python3 scripts/test_boot_timing.py --efi dist/cranos.efi --app dist/cadence.elf
           python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
       - name: Exercise private files with disposable NVMe storage

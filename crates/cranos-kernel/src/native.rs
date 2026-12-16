@@ -38,6 +38,8 @@ fn dirty() {
 struct View {
     channel: Channel,
     clock: FrameClock,
+    opened_ns: u64,
+    open_to_frame_ns: Option<u64>,
     sampled: Option<(WindowState, u64)>,
     composited: Option<u64>,
     front: Option<ImageBitmap>,
@@ -187,6 +189,12 @@ impl App {
                     self.view = Some(View {
                         channel: Channel::new(Binding { instance, surface }),
                         clock: FrameClock::default(),
+                        opened_ns: if starting {
+                            self.load_start
+                        } else {
+                            cpu::now_nanos()
+                        },
+                        open_to_frame_ns: None,
                         sampled: None,
                         composited: None,
                         front: None,
@@ -266,11 +274,16 @@ pub fn metrics(handle: u64, run: u64) -> Result<String, String> {
     let empty_stats = crate::process::Stats::default();
     let s = app.process.as_ref().map_or(&empty_stats, |p| &p.stats);
     let published = app.view.as_ref().map_or(0, |v| v.channel.frames);
+    let open_to_frame_ns = app
+        .view
+        .as_ref()
+        .and_then(|v| v.open_to_frame_ns)
+        .map_or_else(|| String::from("null"), |ns| format!("{ns}"));
     let empty = FrameClock::default();
     let clock = app.view.as_ref().map_or(&empty, |v| &v.clock);
     let (width, height) = app.view.as_ref().map_or((0, 0), |v| (v.width, v.height));
     Ok(format!(
-        r#"{{"width":{width},"height":{height},"turns":{},"yields":{},"frames":{},"published":{},"presented":{},"missed":{},"max_gap_ns":{},"replaced":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{},"io_ns":{},"io_polls":{},"waiting_for_io":{},"loading":{},"load_ns":{},"load_polls":{}}}"#,
+        r#"{{"width":{width},"height":{height},"turns":{},"yields":{},"frames":{},"published":{},"presented":{},"missed":{},"max_gap_ns":{},"replaced":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{},"io_ns":{},"io_polls":{},"waiting_for_io":{},"loading":{},"load_ns":{},"open_to_frame_ns":{open_to_frame_ns},"load_polls":{}}}"#,
         s.turns,
         s.yields,
         s.frames,
@@ -347,6 +360,9 @@ pub fn presented() {
     for v in apps().iter_mut().filter_map(|a| a.view.as_mut()) {
         if let Some(seq) = v.composited.take() {
             v.clock.present(seq, now);
+            if v.open_to_frame_ns.is_none() && v.clock.presented > 0 {
+                v.open_to_frame_ns = now.checked_sub(v.opened_ns);
+            }
         }
     }
 }

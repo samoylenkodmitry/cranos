@@ -196,3 +196,143 @@ fn packed_rect_crop_preserves_pixels_and_checks_bounds() {
         Err(BridgeStatus::BufferTooSmall)
     );
 }
+
+#[test]
+fn vr_lobby_enforces_saved_busy_stale_focus_and_verified_vr_owner_stop() {
+    use cranos_runtime::host_desktop::{
+        CatalogItem, CatalogKind, ContainerCommand, ContainerPersistence, RunningContainer,
+    };
+
+    let b_chrome = Binding { instance: 1, surface: 10 };
+    let b_vr_old = Binding { instance: 2, surface: 20 };
+    let b_vr_restarted = Binding { instance: 3, surface: 21 };
+
+    // 1) Busy saved group: entry 0 (Steam VR) holds the saved home, sibling entry 1 shares it.
+    let busy_catalog = vec![
+        CatalogItem {
+            id: "linux:0".into(),
+            title: "Steam VR (Venus)".into(),
+            detail: CatalogItem::container_detail(
+                ContainerPersistence::SavedInUse,
+                Some(RunningContainer { binding: b_vr_old, saved: true }),
+            )
+            .into(),
+            kind: CatalogKind::Container {
+                persistence: ContainerPersistence::SavedInUse,
+                running: Some(RunningContainer { binding: b_vr_old, saved: true }),
+            },
+        },
+        CatalogItem {
+            id: "linux:1".into(),
+            title: "Steam VR (Direct)".into(),
+            detail: CatalogItem::container_detail(ContainerPersistence::SavedInUse, None).into(),
+            kind: CatalogKind::Container {
+                persistence: ContainerPersistence::SavedInUse,
+                running: None,
+            },
+        },
+        CatalogItem {
+            id: "linux:2".into(),
+            title: "Scratch App".into(),
+            detail: CatalogItem::container_detail(ContainerPersistence::TemporaryOnly, None).into(),
+            kind: CatalogKind::Container {
+                persistence: ContainerPersistence::TemporaryOnly,
+                running: None,
+            },
+        },
+        CatalogItem {
+            id: "linux:3".into(),
+            title: "Google Chrome".into(),
+            detail: CatalogItem::container_detail(
+                ContainerPersistence::SavedAvailable,
+                Some(RunningContainer { binding: b_chrome, saved: false }),
+            )
+            .into(),
+            kind: CatalogKind::Container {
+                persistence: ContainerPersistence::SavedAvailable,
+                running: Some(RunningContainer { binding: b_chrome, saved: false }),
+            },
+        },
+    ];
+
+    // Stale Launch (Saved) on busy saved owner, busy sibling, or temporary-only entry MUST be
+    // rejected instead of silently creating an empty temporary session.
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.open", "linux:0", &busy_catalog),
+        Err(BridgeStatus::Denied)
+    );
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.open", "linux:1", &busy_catalog),
+        Err(BridgeStatus::Denied)
+    );
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.open", "linux:2", &busy_catalog),
+        Err(BridgeStatus::Denied)
+    );
+    // Explicit Temporary launch succeeds on every valid entry.
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.open_temp", "linux:1", &busy_catalog),
+        Ok(ContainerCommand::LaunchTemporary(1))
+    );
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.open_temp", "linux:2", &busy_catalog),
+        Ok(ContainerCommand::LaunchTemporary(2))
+    );
+    // Saved launch succeeds only when its saved home is genuinely free (linux:3 has a temporary
+    // session running, so its saved home is still SavedAvailable).
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.open", "linux:3", &busy_catalog),
+        Ok(ContainerCommand::LaunchSaved(3))
+    );
+
+    // 2) Parallel non-VR app (Chrome on b_chrome) alongside active VR game (b_vr_old):
+    // Active VR Session top Stop MUST target only the verified VR owner, never Chrome.
+    let (owner_item, owner_binding) =
+        CatalogItem::active_vr_stop_target(&busy_catalog, Some(b_vr_old)).unwrap();
+    assert_eq!(owner_item.title, "Steam VR (Venus)");
+    assert_eq!(owner_binding, b_vr_old);
+    // If VR owner is unknown (None) or stale, omit top Stop cleanly (never pick Chrome).
+    assert!(CatalogItem::active_vr_stop_target(&busy_catalog, None).is_none());
+    assert!(CatalogItem::active_vr_stop_target(&busy_catalog, Some(b_vr_restarted)).is_none());
+
+    // 3) Stale Focus & Stop after exit/restart: old binding fails with StaleWindow and never
+    // relaunches or touches the restarted instance.
+    let old_subj = CatalogItem::format_binding_subject(b_vr_old);
+    let new_subj = CatalogItem::format_binding_subject(b_vr_restarted);
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.focus", &old_subj, &busy_catalog),
+        Ok(ContainerCommand::Focus(b_vr_old))
+    );
+    let restarted_catalog = vec![
+        CatalogItem {
+            id: "linux:0".into(),
+            title: "Steam VR (Venus)".into(),
+            detail: CatalogItem::container_detail(
+                ContainerPersistence::SavedInUse,
+                Some(RunningContainer { binding: b_vr_restarted, saved: true }),
+            )
+            .into(),
+            kind: CatalogKind::Container {
+                persistence: ContainerPersistence::SavedInUse,
+                running: Some(RunningContainer { binding: b_vr_restarted, saved: true }),
+            },
+        },
+        busy_catalog[3].clone(),
+    ];
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.focus", &old_subj, &restarted_catalog),
+        Err(BridgeStatus::StaleWindow)
+    );
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.close", &old_subj, &restarted_catalog),
+        Err(BridgeStatus::StaleWindow)
+    );
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.focus", &new_subj, &restarted_catalog),
+        Ok(ContainerCommand::Focus(b_vr_restarted))
+    );
+    assert_eq!(
+        CatalogItem::resolve_container_action("cranos.close", &new_subj, &restarted_catalog),
+        Ok(ContainerCommand::Stop(b_vr_restarted))
+    );
+}

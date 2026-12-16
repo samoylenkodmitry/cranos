@@ -2001,7 +2001,7 @@ pub fn push_guest_vr_bus_rx(grant: ClientGrant, bytes: &[u8]) -> Result<(), Stri
 }
 
 enum HostVrAction {
-    GameAttach(BusGameAttach),
+    GameAttach(BusGameAttach, Option<Binding>),
     GameDetach,
     EyeConfig(cranvr_proto::wire::Codec, Vec<u8>),
     EyeFrame(SubmittedEyeFrame),
@@ -2158,7 +2158,12 @@ pub fn pump_vr_bus(now_ns: u64) {
                                         .send(grant, BusMessage::SessionState(snap.session_state));
                                     let _ = svc.vr_bus.send(grant, BusMessage::RequestIdr);
                                     pushed_any_tx = true;
-                                    actions.push(HostVrAction::GameAttach(attach));
+                                    let owner = svc
+                                        .client_bindings
+                                        .iter()
+                                        .find(|(_, g)| *g == grant)
+                                        .map(|(b, _)| *b);
+                                    actions.push(HostVrAction::GameAttach(attach, owner));
                                 } else {
                                     let _ = svc.vr_bus.send(
                                         grant,
@@ -2432,13 +2437,14 @@ pub fn pump_vr_bus(now_ns: u64) {
 
     for action in actions {
         match action {
-            HostVrAction::GameAttach(attach) => {
+            HostVrAction::GameAttach(attach, owner) => {
                 vr_runtime::on_game_attached(
                     attach.name,
                     attach.eye_w,
                     attach.eye_h,
                     attach.fps,
                     bus_codec_to_proto(attach.codec),
+                    owner,
                 );
             }
             HostVrAction::GameDetach => vr_runtime::on_game_detached(),

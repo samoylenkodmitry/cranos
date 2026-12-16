@@ -140,14 +140,183 @@ pub struct CursorSnapshot {
     pub seq: u64,
 }
 
+/// Persistence availability for one containerized application entry in the VR lobby.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerPersistence {
+    /// Entry has no configured persistent saved home volume; launches are always temporary.
+    TemporaryOnly,
+    /// Entry has a configured saved home volume that is currently free to claim.
+    SavedAvailable,
+    /// Entry has a configured saved home volume currently owned by another running session.
+    SavedInUse,
+}
+
+/// Live state for a currently running containerized application surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunningContainer {
+    pub binding: Binding,
+    pub saved: bool,
+}
+
+/// Kind and typed lifecycle/persistence state of a VR hand-menu catalog entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogKind {
+    Native {
+        running: bool,
+    },
+    Container {
+        persistence: ContainerPersistence,
+        running: Option<RunningContainer>,
+    },
+}
+
 /// One launchable/toggleable entry exposed in CranOS's VR hand-menu catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogItem {
     pub id: String,
     pub title: String,
     pub detail: String,
-    pub running: bool,
-    pub kind: &'static str,
+    pub kind: CatalogKind,
+}
+
+/// Resolved container lifecycle command validated against live catalog & surface state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerCommand {
+    LaunchSaved(usize),
+    LaunchTemporary(usize),
+    Focus(Binding),
+    Stop(Binding),
+}
+
+impl CatalogItem {
+    /// Human-readable status detail for a containerized application entry.
+    pub const fn container_detail(
+        persistence: ContainerPersistence,
+        running: Option<RunningContainer>,
+    ) -> &'static str {
+        match (running, persistence) {
+            (Some(RunningContainer { saved: true, .. }), _) => "Running (Saved home)",
+            (Some(RunningContainer { saved: false, .. }), _) => {
+                "Running (Temporary - changes discarded on stop)"
+            }
+            (None, ContainerPersistence::SavedAvailable) => "Saved home available",
+            (None, ContainerPersistence::SavedInUse) => "Saved home in use - Temporary available",
+            (None, ContainerPersistence::TemporaryOnly) => {
+                "Temporary only (no saved disk configured)"
+            }
+        }
+    }
+
+    /// Formats a generation-checked binding subject (`binding:<instance>:<surface>`).
+    pub fn format_binding_subject(binding: Binding) -> String {
+        alloc::format!("binding:{}:{}", binding.instance, binding.surface)
+    }
+
+    /// Parses a generation-checked binding subject (`binding:<instance>:<surface>`).
+    pub fn parse_binding_subject(subject: &str) -> Option<Binding> {
+        let rest = subject.strip_prefix("binding:")?;
+        let (inst, surf) = rest.split_once(':')?;
+        let instance = inst.parse::<u64>().ok()?;
+        let surface = surf.parse::<u64>().ok()?;
+        (surface != 0).then_some(Binding { instance, surface })
+    }
+
+    /// Validates a VR lobby container action against live catalog state:
+    /// - `cranos.open` (`linux:<idx>`) only launches a saved session when its saved home is free;
+    ///   it never silently downgrades to Temporary and never acts as Focus.
+    /// - `cranos.open_temp` (`linux:<idx>`) explicitly requests a Temporary session.
+    /// - `cranos.focus` / `cranos.close` (`binding:<instance>:<surface>`) require an exact live
+    ///   binding match and fail with `BridgeStatus::StaleWindow` after exit or restart.
+    pub fn resolve_container_action(
+        action: &str,
+        subject: &str,
+        catalog: &[CatalogItem],
+    ) -> Result<ContainerCommand, BridgeStatus> {
+        match action {
+            "cranos.open" => {
+                let idx_str = subject.strip_prefix("linux:").ok_or(BridgeStatus::Invalid)?;
+                let idx = idx_str.parse::<usize>().map_err(|_| BridgeStatus::Invalid)?;
+                let mut found = false;
+                let mut saved_available = false;
+                for item in catalog {
+                    if item.id == subject
+                        && let CatalogKind::Container { persistence, .. } = item.kind
+                    {
+                        found = true;
+                        if persistence == ContainerPersistence::SavedAvailable {
+                            saved_available = true;
+                        }
+                    }
+                }
+                if !found {
+                    return Err(BridgeStatus::Invalid);
+                }
+                if !saved_available {
+                    return Err(BridgeStatus::Denied);
+                }
+                Ok(ContainerCommand::LaunchSaved(idx))
+            }
+            "cranos.open_temp" => {
+                let idx_str = subject.strip_prefix("linux:").ok_or(BridgeStatus::Invalid)?;
+                let idx = idx_str.parse::<usize>().map_err(|_| BridgeStatus::Invalid)?;
+                let exists = catalog
+                    .iter()
+                    .any(|item| item.id == subject && matches!(item.kind, CatalogKind::Container { .. }));
+                if !exists {
+                    return Err(BridgeStatus::Invalid);
+                }
+                Ok(ContainerCommand::LaunchTemporary(idx))
+            }
+            "cranos.focus" => {
+                let binding = Self::parse_binding_subject(subject).ok_or(BridgeStatus::Invalid)?;
+                let live = catalog.iter().any(|item| {
+                    matches!(
+                        item.kind,
+                        CatalogKind::Container {
+                            running: Some(r),
+                            ..
+                        } if r.binding == binding
+                    )
+                });
+                if !live {
+                    return Err(BridgeStatus::StaleWindow);
+                }
+                Ok(ContainerCommand::Focus(binding))
+            }
+            "cranos.close" => {
+                let binding = Self::parse_binding_subject(subject).ok_or(BridgeStatus::Invalid)?;
+                let live = catalog.iter().any(|item| {
+                    matches!(
+                        item.kind,
+                        CatalogKind::Container {
+                            running: Some(r),
+                            ..
+                        } if r.binding == binding
+                    )
+                });
+                if !live {
+                    return Err(BridgeStatus::StaleWindow);
+                }
+                Ok(ContainerCommand::Stop(binding))
+            }
+            _ => Err(BridgeStatus::Invalid),
+        }
+    }
+
+    /// Resolves the verified container item owning the active VR session so the top-level
+    /// `Active VR Session` card never exposes a Stop button for unrelated parallel containers.
+    pub fn active_vr_stop_target(
+        catalog: &[CatalogItem],
+        game_owner: Option<Binding>,
+    ) -> Option<(&CatalogItem, Binding)> {
+        let owner = game_owner?;
+        catalog.iter().find_map(|item| match item.kind {
+            CatalogKind::Container {
+                running: Some(r), ..
+            } if r.binding == owner => Some((item, owner)),
+            _ => None,
+        })
+    }
 }
 
 /// Capability state, generation-checked window table, and held-input safety guard for CranOS's

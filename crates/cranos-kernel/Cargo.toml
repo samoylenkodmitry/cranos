@@ -18,9 +18,9 @@ cranos-boot-info = { path = "../cranos-boot-info" }
 cranos-llm = { path = "../cranos-llm" }
 cranos-runtime = { path = "../cranos-runtime" }
 cranos-window = { path = "../cranos-window" }
-cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "002c442524e55953fbcfefd02ad3dd36de4872de" }
-cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "002c442524e55953fbcfefd02ad3dd36de4872de", default-features = false, features = ["pure-crypto"] }
-cranvr-host-core = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "002c442524e55953fbcfefd02ad3dd36de4872de", default-features = false, features = ["pure-crypto"] }
+cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "dfab8d1d393c7cc450f9f09caee763cf2d0939e8" }
+cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "dfab8d1d393c7cc450f9f09caee763cf2d0939e8", default-features = false, features = ["pure-crypto"] }
+cranvr-host-core = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "dfab8d1d393c7cc450f9f09caee763cf2d0939e8", default-features = false, features = ["pure-crypto"] }
 cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "2d181685ba09fb9406a6b6492919324d293aca15", default-features = false, features = ["renderer-pixels", "native-windows", "embedded-default-font", "host-timers"] }
 cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "2d181685ba09fb9406a6b6492919324d293aca15", default-features = false }
 cranpose-audio = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "2d181685ba09fb9406a6b6492919324d293aca15", default-features = false, optional = true }

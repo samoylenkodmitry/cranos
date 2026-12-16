@@ -85,3 +85,18 @@ python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf \
 These tests do not simulate arbitrary power cuts during FAT updates.
 The [self-hosting roadmap](https://github.com/samoylenkodmitry/cranos/issues/173)
 tracks power interruption and watchdog expiry separately.
+
+The [builder integration test](../scripts/test_kernel_staging.py) requires
+nested SVM and `debugfs`. The test copies a prebuilt ELF into a disposable
+copy of the Linux builder disk. The guest returns it through `vm_exec`.
+CranOS rejects a different artifact name and stages the declared output.
+The next two boots verify the exact candidate digest and rollback to the
+previous installation. This test covers artifact delivery. Native kernel
+compilation remains a separate milestone.
+
+```sh
+python3 scripts/test_kernel_staging.py --efi dist/cranos.efi \
+  --kernel target/x86_64-cranos/release/cranos-kernel \
+  --guest-kernel /path/to/vmlinuz-linux-lts --builder /path/to/slotb_builder.img \
+  --initrd /path/to/CRANOSBL.CPO
+```

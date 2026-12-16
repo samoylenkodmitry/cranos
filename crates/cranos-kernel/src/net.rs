@@ -4168,10 +4168,16 @@ pub fn vr_tcp_send(conn_id: u32, data: &[u8]) -> bool {
     }) else {
         return false;
     };
-    if st.api_conns[idx].tx_buf.len().saturating_add(data.len()) > VR_TCP_MAX_TX_BUF {
+    let conn = &mut st.api_conns[idx];
+    if !cranos_runtime::tcp::append_record(
+        &mut conn.tx_buf,
+        &mut conn.tx_acked,
+        &mut conn.tx_sent,
+        VR_TCP_MAX_TX_BUF,
+        data,
+    ) {
         return false;
     }
-    st.api_conns[idx].tx_buf.extend_from_slice(data);
     st.pump_tx(idx);
     true
 }

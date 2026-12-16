@@ -40,6 +40,7 @@ pub mod surface;
 pub mod svm_msrpm;
 pub mod svm_xstate;
 pub mod tasks;
+pub mod tcp;
 pub mod touchpad;
 pub mod usb_adb;
 pub mod usb_ipv6;

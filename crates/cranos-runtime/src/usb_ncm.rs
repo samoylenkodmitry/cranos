@@ -609,6 +609,18 @@ impl UsbNetBridge {
         self.rx_queue.pop_front()
     }
 
+    /// Transfer frames from the IPv6 stack without copying their payloads.
+    /// Backpressure leaves unsent frames with the stack for its next poll.
+    pub(crate) fn accept_host_frames(&mut self, frames: &mut VecDeque<Vec<u8>>) {
+        if self.owner.is_some() || !self.host_active || !self.link_up {
+            return;
+        }
+        let count = frames.len().min(MAX_TX_QUEUED_FRAMES - self.tx_queue.len());
+        self.tx_queue.extend(frames.drain(..count));
+        self.tx_peak_queued = self.tx_peak_queued.max(self.tx_queue.len());
+        self.tx_frames = self.tx_frames.saturating_add(count as u64);
+    }
+
     /// Enqueues one outbound bare-metal host Ethernet frame toward USB Bulk-OUT when unleased.
     pub fn host_send(&mut self, frame: &[u8]) -> bool {
         if self.owner.is_some()

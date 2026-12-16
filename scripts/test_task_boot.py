@@ -127,6 +127,8 @@ def check_tool_turns(request, log):
     assert boundary > 0
     assert run(boundary, 4, 1) == 2000
     run(boundary + 1, 4, 1, overflow=True)
+    stored = request("/tool", {"name": "tool_result", "id": 1})
+    assert stored["ok"] and "saved to /ram/apps/watch.cp.cs" in stored["result"], stored
     run(1, 2, 0)   # Incomplete call after a completed turn.
     run(1, 28, 8)  # The ninth complete call exceeds the per-turn limit.
     print("PASS native tool effects at context boundary, overflow, truncation and hop limit")

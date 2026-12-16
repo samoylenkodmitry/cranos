@@ -1191,7 +1191,7 @@ impl LlmSession {
                 ..
             } => {
                 piece.push_str(&format!(
-                    "[Tool completed. Full result stored as #{handle_id}; context full. Turn ended.]\n"
+                    "[Tool completed. Context full. Result stored as #{handle_id}. Turn ended.]\n"
                 ));
                 None
             }

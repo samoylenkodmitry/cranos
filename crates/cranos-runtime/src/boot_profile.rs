@@ -333,10 +333,14 @@ impl LoadPromptQueue {
     }
 
     /// Queues one trimmed non-empty prompt while a model load is underway.
+    /// Rejects a second prompt while one is already queued so the first is never silently overwritten.
     pub fn enqueue(&mut self, prompt: &str) -> Result<(), &'static str> {
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
             return Err("empty prompt");
+        }
+        if self.queued.is_some() {
+            return Err("a prompt is already queued");
         }
         self.queued = Some(String::from(trimmed));
         Ok(())

@@ -177,6 +177,7 @@ fn milestones_and_queued_prompt_track_readiness_recovery_and_cancellation() {
     let mut q = LoadPromptQueue::new();
     assert!(q.enqueue("   ").is_err());
     q.enqueue("  hello world  ").unwrap();
+    assert_eq!(q.enqueue("second prompt"), Err("a prompt is already queued"));
     assert_eq!(q.peek(), Some("hello world"));
     assert!(q.cancel());
     assert!(!q.cancel());

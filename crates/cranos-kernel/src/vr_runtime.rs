@@ -32,6 +32,7 @@ const _: () = assert!(PACKET_BYTES <= MAX_AUDIO_BYTES);
 const GAME_AUDIO_SUPPRESS_HOST_NS: u64 = 500_000_000;
 
 static VR_CONNECTED: AtomicBool = AtomicBool::new(false);
+static VR_GAME_RUNS: AtomicBool = AtomicBool::new(false);
 
 /// One encoded stereoscopic eye frame submitted to the bare-metal Quest 3 eye stream (`stream 0`).
 #[derive(Clone, Debug)]
@@ -225,6 +226,35 @@ fn state() -> MutexGuard<'static, VrRuntimeState> {
 #[inline]
 pub fn is_connected() -> bool {
     VR_CONNECTED.load(Ordering::Acquire)
+}
+
+/// Fast lock-free check for whether a VR application is actively attached on the VR bus.
+#[inline]
+pub fn is_game_running() -> bool {
+    VR_GAME_RUNS.load(Ordering::Acquire)
+}
+
+/// Updates the host's negotiated base stream parameters (refresh rate, target render size,
+/// bitrate, codec) and notifies attached VR-bus peers via a bumped session epoch.
+///
+/// Returns `true` when a VR game is currently running (eye resolution changes apply on the next
+/// VR app launch while fps/codec/bitrate trigger an immediate encoder reconfigure).
+pub fn update_base_stream(stream: StreamParams) -> bool {
+    let mut st = state();
+    let changed = st.base_stream_params.as_ref() != Some(&stream);
+    st.base_stream_params = Some(stream.clone());
+    if changed {
+        st.session_epoch = st.session_epoch.wrapping_add(1).max(1);
+    }
+    if !st.game_runs {
+        if st.active_stream_params.as_ref() != Some(&stream) {
+            st.active_stream_params = Some(stream);
+            st.eye_stream_update_dirty = true;
+        }
+    } else if let Some(active) = st.active_stream_params.as_mut() {
+        active.bitrate_bps = stream.bitrate_bps;
+    }
+    st.game_runs
 }
 
 /// Records an active Quest 3 session on the bus and marks initial game state for sync.
@@ -470,6 +500,7 @@ pub fn on_game_attached(name: String, eye_w: u32, eye_h: u32, fps: u32, codec: C
     if !st.game_runs {
         st.game_runs = true;
         st.game_runs_dirty = true;
+        VR_GAME_RUNS.store(true, Ordering::Release);
     }
     st.game_name = Some(name);
     st.last_eye_config = None;
@@ -493,6 +524,7 @@ pub fn on_game_detached() {
     if st.game_runs {
         st.game_runs = false;
         st.game_runs_dirty = true;
+        VR_GAME_RUNS.store(false, Ordering::Release);
     }
     st.game_name = None;
     st.last_eye_config = None;

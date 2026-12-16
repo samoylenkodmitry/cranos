@@ -1,0 +1,203 @@
+use cranos_runtime::vr_bus::Codec;
+use cranos_runtime::vr_presentation::{
+    FrameTimingStats, GameHorizon, GamePredictor, HEAD_MAX_HORIZON_S, MotionPose,
+    StreamPreferences,
+};
+
+const MS: u64 = 1_000_000;
+
+#[test]
+fn stream_preferences_scale_stays_even_and_applies_settings() {
+    let mut prefs = StreamPreferences::new();
+    let quest3 = [2064, 2208];
+    assert_eq!(prefs.target_eye_width(quest3), 1680);
+    assert_eq!(prefs.effective_bitrate_bps(true), 120_000_000);
+    assert_eq!(prefs.effective_bitrate_bps(false), 80_000_000);
+    assert_eq!(prefs.codec_priority(), [Codec::Hevc, Codec::H264]);
+
+    assert_eq!(prefs.apply_setting("stream.scale", "85"), Ok(true));
+    assert_eq!(prefs.apply_setting("stream.scale", "85"), Ok(false));
+    assert_eq!(prefs.target_eye_width(quest3), 1428);
+
+    assert_eq!(prefs.apply_setting("stream.scale", "70"), Ok(true));
+    assert_eq!(prefs.target_eye_width(quest3), 1176);
+
+    assert_eq!(prefs.apply_setting("stream.scale", "60"), Ok(true));
+    assert_eq!(prefs.target_eye_width(quest3), 1008);
+
+    assert_eq!(prefs.apply_setting("stream.fps", "90"), Ok(true));
+    assert_eq!(prefs.refresh_hz, 90);
+    assert!(prefs.apply_setting("stream.fps", "144").is_err());
+
+    assert_eq!(prefs.apply_setting("stream.mbps", "100"), Ok(true));
+    assert_eq!(prefs.effective_bitrate_bps(false), 100_000_000);
+    assert_eq!(prefs.apply_setting("stream.mbps", "auto"), Ok(true));
+    assert_eq!(prefs.effective_bitrate_bps(false), 80_000_000);
+
+    assert_eq!(prefs.apply_setting("stream.codec", "h264"), Ok(true));
+    assert_eq!(prefs.codec_priority(), [Codec::H264, Codec::Hevc]);
+
+    assert_eq!(prefs.apply_setting("stream.predict", "off"), Ok(true));
+    assert!(!prefs.predict_poses);
+    assert_eq!(prefs.apply_setting("stream.predict", "on"), Ok(true));
+    assert!(prefs.predict_poses);
+}
+
+#[test]
+fn frame_timing_stats_tracks_rolling_means_and_rejects_outliers() {
+    let mut stats = FrameTimingStats::new();
+    assert_eq!(stats.samples(), 0);
+    assert!(stats.mean_pose_to_display_ms().is_none());
+
+    // Invalid / outlier samples are ignored.
+    stats.record(10 * MS, 16 * MS, 40 * MS, 0);
+    stats.record(10 * MS, 16 * MS, 900 * MS, 1 * MS);
+    stats.record(10 * MS, 16 * MS, 5 * MS, 20 * MS);
+    assert_eq!(stats.samples(), 0);
+
+    // Valid samples: pose->display 44 ms and 48 ms, decode 6 ms and 8 ms.
+    stats.record(18 * MS, 24 * MS, 44 * MS, 0 + 1);
+    stats.record(18 * MS + 1, 26 * MS + 1, 48 * MS + 1, 1);
+    assert_eq!(stats.samples(), 2);
+    assert!((stats.mean_decode_ms().unwrap() - 7.0).abs() < 0.05);
+    assert!((stats.mean_pose_to_display_ms().unwrap() - 46.0).abs() < 0.05);
+    assert!((stats.min_pose_to_display_ms().unwrap() - 44.0).abs() < 0.05);
+    assert!((stats.max_pose_to_display_ms().unwrap() - 48.0).abs() < 0.05);
+
+    stats.reset();
+    assert_eq!(stats.samples(), 0);
+}
+
+#[test]
+fn game_horizon_computes_median_and_ignores_pause_outliers() {
+    let mut h = GameHorizon::new();
+    let base = 1_000 * MS;
+    h.note_tracking_sample(1, base);
+    h.note_tracking_sample(2, base + 8 * MS);
+    h.note_tracking_sample(3, base + 16 * MS);
+
+    h.note_eye_frame_sent(1);
+    h.note_eye_frame_sent(2);
+    h.note_eye_frame_sent(3);
+
+    h.on_frame_shown(1, base + 24 * MS);
+    h.on_frame_shown(2, base + 8 * MS + 32 * MS);
+    h.on_frame_shown(3, base + 16 * MS + 28 * MS);
+    assert!((h.median_seconds().unwrap() - 0.028).abs() < 1e-4);
+
+    // Pause outlier (>150 ms) is ignored.
+    h.note_tracking_sample(4, base + 24 * MS);
+    h.note_eye_frame_sent(4);
+    h.on_frame_shown(4, base + 24 * MS + 500 * MS);
+    assert!((h.median_seconds().unwrap() - 0.028).abs() < 1e-4);
+}
+
+#[test]
+fn game_predictor_clamps_head_damps_braking_and_locks_aim_to_grip() {
+    let raw_head = MotionPose {
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        position: [0.0, 1.6, 0.0],
+        linear_velocity: [1.0, 0.0, 0.0],
+        angular_velocity: [0.0, 0.0, 0.0],
+    };
+    let pred_head = GamePredictor::predict_head(&raw_head, 0.120);
+    assert!((pred_head.position[0] - HEAD_MAX_HORIZON_S).abs() < 1e-4);
+
+    // Braking controller moves less far forward than steady motion at the same instantaneous speed.
+    let mut predictor = GamePredictor::new();
+    let t0 = 1_000 * MS;
+    let dt_sample = 8 * MS;
+    let s0 = MotionPose {
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        position: [0.0, 1.0, 0.0],
+        linear_velocity: [2.0, 0.0, 0.0],
+        angular_velocity: [0.0, 0.0, 0.0],
+    };
+    let s1 = MotionPose {
+        position: [0.016, 1.0, 0.0],
+        linear_velocity: [2.0, 0.0, 0.0],
+        ..s0
+    };
+    let s2 = MotionPose {
+        position: [0.032, 1.0, 0.0],
+        linear_velocity: [1.0, 0.0, 0.0],
+        ..s0
+    };
+    let _ = predictor.predict_controller(1, t0, &s0, None, 0.030);
+    let (smooth, _) = predictor.predict_controller(1, t0 + dt_sample, &s1, None, 0.030);
+    let (braking, _) = predictor.predict_controller(1, t0 + 2 * dt_sample, &s2, None, 0.030);
+    let smooth_dx = smooth.position[0] - s1.position[0];
+    let braking_dx = braking.position[0] - s2.position[0];
+    assert!(braking_dx < smooth_dx * 0.5, "smooth_dx={smooth_dx} braking_dx={braking_dx}");
+
+    // Aim pose stays rigidly locked to grip pose under rotation + translation.
+    let grip = MotionPose {
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        position: [0.2, 1.1, -0.3],
+        linear_velocity: [0.5, -0.2, 0.1],
+        angular_velocity: [0.0, 3.0, 0.0],
+    };
+    let aim = MotionPose {
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        position: [0.2, 1.1, -0.4],
+        linear_velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+    };
+    let (grip_pred, aim_pred) = predictor.predict_controller(0, t0, &grip, Some(&aim), 0.030);
+    let aim_pred = aim_pred.unwrap();
+    let dx = aim_pred.position[0] - grip_pred.position[0];
+    let dy = aim_pred.position[1] - grip_pred.position[1];
+    let dz = aim_pred.position[2] - grip_pred.position[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    assert!((dist - 0.1).abs() < 1e-4, "rigid grip-to-aim distance drifted: {dist}");
+
+    // Non-finite inputs fail closed without poisoning subsequent valid samples.
+    let nan_pose = MotionPose {
+        orientation: [f32::NAN, 0.0, 0.0, 1.0],
+        position: [0.0, 1.0, 0.0],
+        linear_velocity: [f32::INFINITY, 0.0, 0.0],
+        angular_velocity: [0.0; 3],
+    };
+    let head_out = GamePredictor::predict_head(&nan_pose, 0.020);
+    assert!(head_out.orientation[0].is_nan());
+    let (ctrl_out, _) = predictor.predict_controller(0, t0 + dt_sample, &nan_pose, None, 0.020);
+    assert!(ctrl_out.orientation[0].is_nan());
+    let (recovered, _) =
+        predictor.predict_controller(0, t0 + 2 * dt_sample, &grip, Some(&aim), 0.020);
+    assert!(recovered.position.iter().all(|v| v.is_finite()));
+    assert!(recovered.orientation.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn rolling_timing_and_horizon_windows_evict_stale_spikes_on_wrap() {
+    let mut stats = FrameTimingStats::new();
+    // Initial 120 ms spike followed by 32 steady 42 ms samples -> rolling mean must reflect 42 ms
+    // while session max preserves the 120 ms peak.
+    stats.record(20 * MS, 26 * MS, 120 * MS, 1);
+    for i in 0..32u64 {
+        let base = (i + 1) * 10 * MS;
+        stats.record(base + 18 * MS, base + 22 * MS, base + 42 * MS, base);
+    }
+    assert_eq!(stats.samples(), 33);
+    assert!((stats.mean_pose_to_display_ms().unwrap() - 42.0).abs() < 0.1);
+    assert!((stats.max_pose_to_display_ms().unwrap() - 120.0).abs() < 0.1);
+    assert!((stats.min_pose_to_display_ms().unwrap() - 42.0).abs() < 0.1);
+
+    let mut h = GameHorizon::new();
+    let t0 = 10_000 * MS;
+    h.note_tracking_sample(10, t0);
+    h.note_eye_frame_sent(10);
+    h.note_tracking_sample(11, t0 + 8 * MS);
+    h.note_eye_frame_sent(11);
+    // Out-of-order / skipped frame 10: completing 11 drains 10 too.
+    h.on_frame_shown(11, t0 + 8 * MS + 30 * MS);
+    assert!((h.median_seconds().unwrap() - 0.030).abs() < 1e-4);
+
+    // reset_samples clears old cadence median while keeping new in-flight mappings intact.
+    h.note_tracking_sample(12, t0 + 16 * MS);
+    h.note_eye_frame_sent(12);
+    h.reset_samples();
+    assert!(h.median_seconds().is_none());
+    h.on_frame_shown(12, t0 + 16 * MS + 20 * MS);
+    assert!((h.median_seconds().unwrap() - 0.020).abs() < 1e-4);
+}

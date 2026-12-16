@@ -5,7 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-sha2 = { version = "0.10", default-features = false }
-
-[target.'cfg(target_os = "zkvm")'.dependencies]
 libm = "0.2"
+sha2 = { version = "0.10", default-features = false }

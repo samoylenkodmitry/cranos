@@ -168,9 +168,6 @@ class ImageCatalogTests(unittest.TestCase):
             (["--ram", "8194"], "even number"),
             (["--vcpus", "0"], "invalid choice"),
             (["--vcpus", "9"], "invalid choice"),
-            (["--direct-gpu", "--venus", ".", "--steam", ".", "--web", "one",
-              "--calculator", "--venus-check", "--nvenc-probe",
-              "--share", "chrome,steam"], "eight entries"),
         ):
             with self.subTest(flags=flags):
                 result = subprocess.run(
@@ -195,7 +192,20 @@ class ImageCatalogTests(unittest.TestCase):
             "--direct-gpu", "--venus", ".",
             extra=("--calculator", "--venus-check", "--nvenc-probe"),
         )
-        self.assertEqual(len(rows8), build.MAX_CATALOG_ENTRIES)
+        self.assertEqual(len(rows8), 8)
+        # Max-entry (32) and over-limit (33) enforcement in the runtime parser.
+        max_cat = "".join(f"img{i} app{i} App {i}\n" for i in range(build.MAX_CATALOG_ENTRIES))
+        ok_max = subprocess.run(
+            ["cargo", "+nightly", "run", "-q", "-p", "cranos-runtime", "--example", "linux_catalog"],
+            cwd=HERE.parents[1], input=max_cat, text=True, capture_output=True,
+        )
+        self.assertEqual(ok_max.returncode, 0, ok_max.stderr)
+        over_cat = max_cat + "over extra Overflow\n"
+        bad_max = subprocess.run(
+            ["cargo", "+nightly", "run", "-q", "-p", "cranos-runtime", "--example", "linux_catalog"],
+            cwd=HERE.parents[1], input=over_cat, text=True, capture_output=True,
+        )
+        self.assertNotEqual(bad_max.returncode, 0)
         # Byte-limit enforcement in both builder and runtime parser.
         oversized = ("one a A\n" * 1) + (" " * (build.MAX_CATALOG_BYTES - 7))
         self.assertEqual(len(oversized.encode("utf-8")), build.MAX_CATALOG_BYTES + 1)
@@ -204,17 +214,26 @@ class ImageCatalogTests(unittest.TestCase):
             cwd=HERE.parents[1], input=oversized, text=True, capture_output=True,
         )
         self.assertNotEqual(bad_bytes.returncode, 0)
+        orig_entries = build.MAX_CATALOG_ENTRIES
         orig_limit = build.MAX_CATALOG_BYTES
         try:
-            build.MAX_CATALOG_BYTES = 16
+            build.MAX_CATALOG_ENTRIES = 1
             import io
             from contextlib import redirect_stderr
             err = io.StringIO()
             with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
                 build.parse_args(["--out", "unused", "--calculator"])
             self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("exceeds 1 entries", err.getvalue())
+            build.MAX_CATALOG_ENTRIES = orig_entries
+            build.MAX_CATALOG_BYTES = 16
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                build.parse_args(["--out", "unused", "--calculator"])
+            self.assertEqual(ctx.exception.code, 2)
             self.assertIn("exceeds 16 bytes", err.getvalue())
         finally:
+            build.MAX_CATALOG_ENTRIES = orig_entries
             build.MAX_CATALOG_BYTES = orig_limit
         # Duplicate label and duplicate target rejection in the runtime parser.
         for dup in (

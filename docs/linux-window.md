@@ -21,7 +21,20 @@ desktop chrome Google Chrome
 desktop calc Calculator
 ```
 
-The first field selects `vol0:/cranos/<image>.img`. The second field selects `/mnt/apps/<program>.sh` inside the guest. The optional `+web` suffix grants network access. The optional `+home=ID` suffix binds one installed entry to a private block volume. The optional `+ram=M` suffix sets guest memory in MiB. The parser accepts even values from 256 through 3072. Each identifier starts with an ASCII letter or digit and allows letters, digits, underscores and hyphens up to 48 bytes. The remaining text supplies a display label of up to 36 characters. A catalog holds up to eight distinct entries in 4096 bytes. Duplicate labels or targets invalidate the catalog. The boot loader and image require trusted storage.
+The first field selects `vol0:/cranos/<image>.img`. The second field selects `/mnt/apps/<program>.sh` inside the guest. The optional `+web` suffix grants network access. The optional `+home=ID` suffix binds one installed entry to a private block volume. The optional `+ram=M` suffix sets guest memory in MiB. The parser accepts even values from 256 through 8192. Each identifier starts with an ASCII letter or digit and allows letters, digits, underscores and hyphens up to 48 bytes. The remaining text supplies a display label of up to 36 characters. A catalog holds up to 32 distinct entries in 8192 bytes. Duplicate labels or targets invalidate the catalog. The boot loader and image require trusted storage.
+
+## Packaging any Arch or AUR application
+
+Use [arch_pkg.py](../scripts/linux_app/arch_pkg.py) on an x86-64 Arch Linux machine to package any installed Arch or AUR GUI application into its own standalone `<image>.img` and merge its entry into `LINUX.CFG`.
+
+```sh
+python3 scripts/linux_app/arch_pkg.py \
+  --pkg galculator \
+  --out dist/linux/galculator \
+  --merge-catalog dist/linux/existing/LINUX.CFG
+```
+
+The packager reads the package's `.desktop` metadata for the default display name and executable (overridable via `--label` and `--exec`), walks the transitive `pacman` runtime closure (including virtual `Provides` providers), strips host state (`/etc`, `/home`, `/root`, `/var`, docs, locales, and any symlink chain resolving outside allowed paths), and writes an isolated per-app ext4 image. Pass `--web <kernel-release>`, `--venus <mesa-dir>`, `--home <32-hex-uuid>`, `--ram <MiB>`, `--vcpus <1..8>`, or `--x11` to grant explicit capabilities per container. Use `--replace` to update an existing entry with the same `(image, program, render)` identity.
 
 The guest mounts the image read-only and receives an empty workspace. The default session starts Xvfb and the selected application as UID 1000. Chrome uses its normal sandbox flags. The launcher offers a [saved home](linux-homes.md) when the catalog binds a private volume. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and forwards keyboard input and primary clicks through XTest. The pointer handler forwards wheel events from a mouse or [touchpad](touchpad.md) in both directions. The keyboard bridge preserves US punctuation and modifier chords. The image uses a fixed 1120 by 700 software display and a default allocation of 1344 MiB of guest RAM. Two application sessions can run alongside a workspace job if physical memory permits. Each guest needs one contiguous allocation. Installed applications keep separate state from compiler jobs. Opening an application preserves the last build result. The compiler cannot cancel the application through a build ID. This default configuration uses software rendering.
 

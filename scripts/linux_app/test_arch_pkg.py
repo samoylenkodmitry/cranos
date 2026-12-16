@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Host-side integration tests for scripts/linux_app/arch_pkg.py."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import arch_pkg
+
+
+def assert_raises(exc_type, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc_type:
+        return
+    raise AssertionError(f"Expected {exc_type.__name__} from {fn.__name__}")
+
+
+def test_desktop_discovery_and_exec_parsing():
+    assert arch_pkg.parse_desktop_exec("/usr/bin/gimp-3.0 --no-splash %U") == [
+        "/usr/bin/gimp-3.0",
+        "--no-splash",
+    ]
+    assert arch_pkg.parse_desktop_exec("env 'FOO=a b' /usr/bin/app --file=%f --pct=%%100") == [
+        "env",
+        "FOO=a b",
+        "/usr/bin/app",
+        "--file=",
+        "--pct=%100",
+    ]
+    assert_raises(ValueError, arch_pkg.parse_desktop_exec, "/usr/bin/app\nrm -rf /")
+    assert_raises(ValueError, arch_pkg.parse_desktop_exec, "%U %F")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        fake_root = Path(tmp)
+        apps = fake_root / "usr/share/applications"
+        apps.mkdir(parents=True)
+        (apps / "01-hidden.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Hidden\nExec=/usr/bin/hidden\nNoDisplay=true\n",
+            encoding="utf-8",
+        )
+        (apps / "02-term.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=TermTool\nExec=/usr/bin/htop\nTerminal=true\n",
+            encoding="utf-8",
+        )
+        (apps / "03-gui.desktop").write_text(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name[ru]=Калькулятор\n"
+            "Name=Scientific   Calculator\n"
+            "Exec=galculator %u\n"
+            "[Desktop Action New]\n"
+            "Name=WrongSection\n"
+            "Exec=/usr/bin/wrong\n",
+            encoding="utf-8",
+        )
+        (fake_root / "usr/bin").mkdir(parents=True)
+        (fake_root / "usr/bin/galculator").write_text("#!/bin/sh\n", encoding="utf-8")
+
+        found = arch_pkg.discover_desktop_app(
+            [
+                "/usr/share/applications/01-hidden.desktop",
+                "/usr/share/applications/02-term.desktop",
+                "/usr/share/applications/03-gui.desktop",
+            ],
+            root=fake_root,
+        )
+        assert found == ("Scientific Calculator", ["galculator"]), found
+        assert arch_pkg.resolve_executable(found[1], root=fake_root) == ["/usr/bin/galculator"]
+
+
+def test_path_and_symlink_isolation():
+    assert arch_pkg.is_allowed_package_path("/usr/bin/galculator")
+    assert arch_pkg.is_allowed_package_path("/opt/my-aur-app/bin/run")
+    assert arch_pkg.is_allowed_package_path("/usr/share/X11/locale/en_US.UTF-8/Compose")
+    for blocked in (
+        "/",
+        "/usr/bin/",
+        "/etc/shadow",
+        "/home/user/.ssh/id_ed25519",
+        "/root/.bashrc",
+        "/var/lib/pacman/local",
+        "/usr/share/man/man1/foo.1.gz",
+        "/usr/share/locale/ru/LC_MESSAGES/foo.mo",
+        "/usr/include/stdio.h",
+        "/usr/bin/../../etc/passwd",
+        "relative/path",
+    ):
+        assert not arch_pkg.is_allowed_package_path(blocked), f"should block {blocked}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "host"
+        dst = Path(tmp) / "dst"
+        (root / "usr/bin").mkdir(parents=True)
+        (root / "usr/lib").mkdir(parents=True)
+        (root / "etc").mkdir(parents=True)
+        (root / "etc/secret").write_text("do-not-leak\n", encoding="utf-8")
+
+        real_bin = root / "usr/bin/app"
+        real_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        real_bin.chmod(0o755)
+
+        safe_link = root / "usr/bin/app-alias"
+        safe_link.symlink_to("app")
+
+        direct_escape = root / "usr/lib/bad-abs"
+        direct_escape.symlink_to("/etc/secret")
+
+        rel_escape = root / "usr/lib/bad-rel"
+        rel_escape.symlink_to("../../etc/secret")
+
+        hop_a = root / "usr/lib/hop-a"
+        hop_b = root / "usr/lib/hop-b"
+        hop_b.symlink_to("/etc/secret")
+        hop_a.symlink_to("hop-b")
+
+        unreadable = root / "usr/lib/dbus-daemon-launch-helper"
+        unreadable.write_bytes(b"root-helper")
+        unreadable.chmod(0o000)
+
+        try:
+            assert arch_pkg.copy_package_file(real_bin, dst, "/usr/bin/app", host_root=root)
+            assert arch_pkg.copy_package_file(safe_link, dst, "/usr/bin/app-alias", host_root=root)
+            assert not arch_pkg.copy_package_file(direct_escape, dst, "/usr/lib/bad-abs", host_root=root)
+            assert not arch_pkg.copy_package_file(rel_escape, dst, "/usr/lib/bad-rel", host_root=root)
+            assert not arch_pkg.copy_package_file(hop_a, dst, "/usr/lib/hop-a", host_root=root)
+            assert not arch_pkg.copy_package_file(unreadable, dst, "/usr/lib/dbus-daemon-launch-helper", host_root=root)
+        finally:
+            unreadable.chmod(0o644)
+
+        assert (dst / "usr/bin/app").is_file()
+        assert (dst / "usr/bin/app-alias").is_symlink()
+        assert not (dst / "usr/lib/bad-abs").exists() and not (dst / "usr/lib/bad-abs").is_symlink()
+        assert not (dst / "usr/lib/bad-rel").exists() and not (dst / "usr/lib/bad-rel").is_symlink()
+        assert not (dst / "usr/lib/hop-a").exists() and not (dst / "usr/lib/hop-a").is_symlink()
+        assert not (dst / "usr/lib/dbus-daemon-launch-helper").exists()
+
+
+def test_pacman_closure_with_virtual_provides():
+    fake_db = """\
+Name            : aur-viewer
+Provides        : None
+Depends On      : gtk3>=3.24  libgl  sh  libfoo.so=1-64
+                  systemd
+
+Name            : gtk3
+Provides        : None
+Depends On      : libpng  filesystem
+
+Name            : libglvnd
+Provides        : libgl  libegl
+Depends On      : glibc
+
+Name            : bash
+Provides        : sh
+Depends On      : glibc
+
+Name            : libpng
+Provides        : None
+Depends On      : None
+
+Name            : glibc
+Provides        : None
+Depends On      : None
+
+Name            : systemd
+Provides        : None
+Depends On      : glibc
+"""
+    fake_ql = {
+        "aur-viewer": "aur-viewer /usr/bin/aur-viewer\naur-viewer /etc/aur-viewer.conf\n",
+        "gtk3": "gtk3 /usr/lib/libgtk-3.so.0\ngtk3 /usr/share/locale/fr/gtk.mo\n",
+        "libglvnd": "libglvnd /usr/lib/libGL.so.1\n",
+        "bash": "bash /usr/bin/bash\n",
+        "libpng": "libpng /usr/lib/libpng16.so.16\n",
+        "glibc": "glibc /usr/lib/libc.so.6\n",
+    }
+
+    def fake_runner(cmd, **_kwargs):
+        if cmd == ["pacman", "-Qi"]:
+            return fake_db
+        if cmd[:2] == ["pacman", "-Ql"]:
+            return "".join(fake_ql[p] for p in cmd[2:])
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    closure = arch_pkg.pacman_dependency_closure(["aur-viewer"], runner=fake_runner)
+    assert closure == ["aur-viewer", "gtk3", "libglvnd", "bash", "libpng", "glibc"], closure
+    primary, all_files = arch_pkg.collect_package_files(["aur-viewer"], runner=fake_runner)
+    assert primary == ["/usr/bin/aur-viewer"], primary
+    assert "/usr/lib/libGL.so.1" in all_files
+    assert "/etc/aur-viewer.conf" not in all_files
+    assert "/usr/share/locale/fr/gtk.mo" not in all_files
+    assert_raises(RuntimeError, arch_pkg.pacman_dependency_closure, ["missing-pkg"], runner=fake_runner)
+
+
+def test_catalog_merge_and_runtime_roundtrip():
+    base = (
+        "chrome chrome+web Google Chrome\n"
+        "calc calc Calculator\n"
+    )
+    home_id = "0123456789abcdef0123456789abcdef"
+    row_gimp = arch_pkg.format_catalog_entry(
+        image="pkg_gimp",
+        program="gimp",
+        label="GNU Image Editor",
+        render="venus",
+        home=home_id,
+        ram=2048,
+        vcpus=4,
+    )
+    assert row_gimp == f"pkg_gimp gimp+ram=2048+vcpus=4+render=venus+home={home_id} GNU Image Editor\n"
+
+    merged = arch_pkg.merge_catalog(base, row_gimp)
+    assert len(merged.splitlines()) == 3
+    # Reject duplicate target without --replace, allow with --replace.
+    assert_raises(ValueError, arch_pkg.merge_catalog, merged, row_gimp, replace=False)
+    row_gimp_updated = arch_pkg.format_catalog_entry(
+        image="pkg_gimp",
+        program="gimp",
+        label="GIMP 3",
+        render="venus",
+        home=home_id,
+        ram=4096,
+        vcpus=4,
+    )
+    replaced = arch_pkg.merge_catalog(merged, row_gimp_updated, replace=True)
+    assert "GIMP 3" in replaced and "GNU Image Editor" not in replaced and len(replaced.splitlines()) == 3
+
+    # Reject duplicate label and conflicting home volume on a different app.
+    dup_label = arch_pkg.format_catalog_entry(image="pkg_other", program="other", label="GIMP 3")
+    assert_raises(ValueError, arch_pkg.merge_catalog, replaced, dup_label)
+    dup_home = arch_pkg.format_catalog_entry(
+        image="pkg_other", program="other", label="Other App", home=home_id
+    )
+    assert_raises(ValueError, arch_pkg.merge_catalog, replaced, dup_home)
+
+    # Fill up to MAX_CATALOG_ENTRIES (32) and verify 33rd fails + cranos-runtime parses all 32.
+    cat = replaced
+    for idx in range(4, 33):
+        row = arch_pkg.format_catalog_entry(
+            image=f"pkg_app{idx}",
+            program=f"app{idx}",
+            label=f"Arch App {idx}",
+        )
+        cat = arch_pkg.merge_catalog(cat, row)
+    assert len(cat.splitlines()) == 32
+    extra = arch_pkg.format_catalog_entry(image="pkg_app33", program="app33", label="Arch App 33")
+    assert_raises(ValueError, arch_pkg.merge_catalog, cat, extra)
+
+    script = arch_pkg.render_app_script(["/usr/bin/my app", "--flag", "a'b"])
+    assert script == "#!/bin/bash\nset -euo pipefail\nexec '/usr/bin/my app' --flag 'a'\"'\"'b'\n", script
+
+    # Verify cranos-runtime's Rust parser accepts the exact 32-entry generated catalog.
+    res = subprocess.run(
+        ["cargo", "+nightly", "run", "--quiet", "-p", "cranos-runtime", "--example", "linux_catalog"],
+        input=cat,
+        text=True,
+        capture_output=True,
+        cwd=ROOT,
+        check=True,
+    )
+    scripts = [s for s in res.stdout.split("#!/usr/bin/bash\n") if s]
+    assert len(scripts) == 32, f"expected 32 scripts, got {len(scripts)}"
+    assert "export CRANOS_HOME=1\nexport CRANOS_VENUS=1\n" in scripts[2], scripts[2]
+    assert "exec bash /mnt/launch.sh gimp\n" in scripts[2], scripts[2]
+    assert "exec bash /mnt/launch.sh app32\n" in scripts[31], scripts[31]
+
+
+def main():
+    test_desktop_discovery_and_exec_parsing()
+    test_path_and_symlink_isolation()
+    test_pacman_closure_with_virtual_provides()
+    test_catalog_merge_and_runtime_roundtrip()
+    print("PASS test_arch_pkg")
+
+
+if __name__ == "__main__":
+    main()

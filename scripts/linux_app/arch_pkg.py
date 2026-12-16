@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""Package any installed Arch Linux or AUR GUI application as a standalone
+isolated CranOS Linux container image and LINUX.CFG catalog entry.
+
+Each packaged application receives its own read-only ext4 image (<image>.img)
+with zero host home/credential files. Optional --web, --venus, --home, --ram,
+and --vcpus flags grant explicit capabilities per container.
+"""
+import argparse
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import build as linux_build
+
+IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+HOME_ID_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
+FIELD_CODE_RE = re.compile(r"%[fFuUdDnNickvm]")
+
+# Host paths and docs/headers that must never leak into a guest application image.
+EXCLUDED_PREFIXES = (
+    "/boot/",
+    "/dev/",
+    "/etc/",
+    "/home/",
+    "/proc/",
+    "/root/",
+    "/run/",
+    "/sys/",
+    "/tmp/",
+    "/var/",
+    "/usr/include/",
+    "/usr/lib/firmware/",
+    "/usr/lib/initcpio/",
+    "/usr/lib/modules/",
+    "/usr/lib/systemd/",
+    "/usr/share/bash-completion/",
+    "/usr/share/doc/",
+    "/usr/share/fish/",
+    "/usr/share/gir-1.0/",
+    "/usr/share/gtk-doc/",
+    "/usr/share/help/",
+    "/usr/share/info/",
+    "/usr/share/licenses/",
+    "/usr/share/locale/",
+    "/usr/share/man/",
+    "/usr/share/vala/",
+    "/usr/share/zsh/",
+)
+
+# Host-only system packages that add bloat or are provided by CranOS's guest init/kernel.
+SKIP_DEP_PACKAGES = {
+    "filesystem",
+    "linux",
+    "linux-lts",
+    "linux-zen",
+    "linux-firmware",
+    "mkinitcpio",
+    "systemd",
+    "systemd-sysvcompat",
+    "pacman",
+    "base",
+}
+
+
+def sanitize_ident(raw: str, *, fallback: str = "app") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", raw.strip()).strip("_-")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f"{fallback}_{cleaned}" if cleaned else fallback
+    return cleaned[:48]
+
+
+def sanitize_label(raw: str, *, fallback: str = "Linux App") -> str:
+    cleaned = " ".join(ch for ch in raw.strip().split())
+    cleaned = "".join(ch for ch in cleaned if 32 <= ord(ch) < 127)
+    cleaned = cleaned.strip()[:36].strip()
+    return cleaned or fallback
+
+
+def parse_desktop_entry(text: str) -> dict[str, str] | None:
+    """Parse the [Desktop Entry] section of a freedesktop .desktop file."""
+    in_entry = False
+    entry: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if in_entry:
+                break
+            in_entry = line == "[Desktop Entry]"
+            continue
+        if not in_entry or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        # Keep only unlocalized keys (ignore Name[ru]=..., Comment[de]=...).
+        if "[" not in key and key not in entry:
+            entry[key] = value.strip()
+    if not entry:
+        return None
+    if entry.get("Type", "Application") != "Application":
+        return None
+    if entry.get("NoDisplay", "").lower() == "true":
+        return None
+    if entry.get("Hidden", "").lower() == "true":
+        return None
+    if entry.get("Terminal", "").lower() == "true":
+        return None
+    if not entry.get("Exec"):
+        return None
+    return entry
+
+
+def parse_desktop_exec(exec_value: str) -> list[str]:
+    """Split a freedesktop Exec= value into argv tokens, stripping field codes."""
+    if any(ord(c) < 32 for c in exec_value):
+        raise ValueError("Exec command contains control characters")
+    tokens = shlex.split(exec_value)
+    argv: list[str] = []
+    for tok in tokens:
+        if tok in ("%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%i", "%c", "%k", "%v", "%m"):
+            continue
+        expanded = FIELD_CODE_RE.sub("", tok).replace("%%", "%")
+        if expanded:
+            argv.append(expanded)
+    if not argv:
+        raise ValueError("Exec command has no executable after stripping field codes")
+    return argv
+
+
+def discover_desktop_app(owned_files: list[str], *, root: Path = Path("/")) -> tuple[str, list[str]] | None:
+    """Find the first visible GUI .desktop entry among a package's owned files."""
+    candidates = sorted(
+        f for f in owned_files
+        if f.startswith("/usr/share/applications/") and f.endswith(".desktop")
+    )
+    for rel in candidates:
+        path = root / rel.lstrip("/")
+        if not path.is_file():
+            continue
+        parsed = parse_desktop_entry(path.read_text(encoding="utf-8", errors="replace"))
+        if not parsed:
+            continue
+        argv = parse_desktop_exec(parsed["Exec"])
+        label = sanitize_label(parsed.get("Name", Path(argv[0]).name))
+        return label, argv
+    return None
+
+
+def resolve_executable(argv: list[str], *, root: Path = Path("/")) -> list[str]:
+    """Resolve bare command names against /usr/bin inside the build root."""
+    cmd = argv[0]
+    if cmd.startswith("/"):
+        return argv
+    for prefix in ("/usr/bin/", "/usr/local/bin/", "/bin/"):
+        if (root / (prefix + cmd).lstrip("/")).exists():
+            return [prefix + cmd, *argv[1:]]
+    return ["/usr/bin/" + cmd, *argv[1:]]
+
+
+def is_allowed_package_path(path_str: str) -> bool:
+    if not path_str.startswith("/") or path_str.endswith("/"):
+        return False
+    norm = os.path.normpath(path_str)
+    if norm == "/" or not norm.startswith("/"):
+        return False
+    if ".." in Path(norm).parts:
+        return False
+    return not any(norm == p.rstrip("/") or norm.startswith(p) for p in EXCLUDED_PREFIXES)
+
+
+def strip_dep_constraint(dep: str) -> str:
+    return re.split(r"[<>=:]", dep.strip(), maxsplit=1)[0].strip()
+
+
+def parse_pacman_qi_db(text: str) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Parse `pacman -Qi` output (single or full DB) into (depends_map, provides_map)."""
+    depends_map: dict[str, list[str]] = {}
+    provides_map: dict[str, list[str]] = {}
+    current_name: str | None = None
+    field: str | None = None
+    for line in text.splitlines():
+        if not line.strip():
+            current_name = None
+            field = None
+            continue
+        if not line.startswith(" ") and ":" in line:
+            key, _, rhs = line.partition(":")
+            key = key.strip()
+            field = key
+            if key == "Name":
+                current_name = rhs.strip()
+                depends_map.setdefault(current_name, [])
+                continue
+            parts = rhs.split()
+        elif line.startswith(" ") and field in ("Depends On", "Provides"):
+            parts = line.split()
+        else:
+            field = None
+            continue
+        if not current_name:
+            continue
+        if field == "Depends On":
+            for item in parts:
+                if item == "None":
+                    continue
+                name = strip_dep_constraint(item)
+                if name and not name.endswith(".so"):
+                    depends_map[current_name].append(name)
+        elif field == "Provides":
+            for item in parts:
+                if item == "None":
+                    continue
+                prov = strip_dep_constraint(item)
+                if prov and not prov.endswith(".so"):
+                    providers = provides_map.setdefault(prov, [])
+                    if current_name not in providers:
+                        providers.append(current_name)
+    for providers in provides_map.values():
+        providers.sort()
+    return depends_map, provides_map
+
+
+def parse_pacman_qi_depends(text: str) -> list[str]:
+    """Extract Depends On package names from `pacman -Qi` output."""
+    depends_map, _ = parse_pacman_qi_db(text)
+    if depends_map:
+        return next(iter(depends_map.values()))
+    deps: list[str] = []
+    collecting = False
+    for line in text.splitlines():
+        if line.startswith("Depends On"):
+            collecting = True
+            _, _, rhs = line.partition(":")
+            parts = rhs.split()
+        elif collecting and line.startswith(" "):
+            parts = line.split()
+        else:
+            collecting = False
+            continue
+        for item in parts:
+            if item == "None":
+                continue
+            name = strip_dep_constraint(item)
+            if name and not name.endswith(".so"):
+                deps.append(name)
+    return deps
+
+
+def parse_pacman_ql_files(text: str) -> list[str]:
+    files: list[str] = []
+    for line in text.splitlines():
+        if " " not in line:
+            continue
+        _, path = line.split(" ", 1)
+        path = path.strip()
+        if path and not path.endswith("/"):
+            files.append(path)
+    return files
+
+
+def is_elf_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def render_app_script(argv: list[str]) -> str:
+    if not argv:
+        raise ValueError("application argv cannot be empty")
+    for token in argv:
+        if any(ord(c) < 32 for c in token):
+            raise ValueError("application argv contains control characters")
+    quoted = " ".join(shlex.quote(tok) for tok in argv)
+    return f"#!/bin/bash\nset -euo pipefail\nexec {quoted}\n"
+
+
+def format_catalog_entry(
+    *,
+    image: str,
+    program: str,
+    label: str,
+    web: bool = False,
+    render: str | None = None,
+    home: str | None = None,
+    ram: int | None = None,
+    vcpus: int | None = None,
+) -> str:
+    if not IDENT_RE.fullmatch(image):
+        raise ValueError(f"invalid image identifier: {image}")
+    if not IDENT_RE.fullmatch(program):
+        raise ValueError(f"invalid program identifier: {program}")
+    label = sanitize_label(label)
+    if not label or len(label) > 36:
+        raise ValueError(f"invalid container label: {label!r}")
+    spec = program
+    if web:
+        spec += "+web"
+    if ram is not None:
+        if ram % 2 or not 256 <= ram <= 8192:
+            raise ValueError("--ram needs an even MiB value from 256 through 8192")
+        spec += f"+ram={ram}"
+    if vcpus is not None:
+        if not 1 <= vcpus <= 8:
+            raise ValueError("--vcpus needs a value from 1 through 8")
+        spec += f"+vcpus={vcpus}"
+    if render:
+        if render not in ("venus", "direct"):
+            raise ValueError(f"unsupported render mode: {render}")
+        spec += f"+render={render}"
+    if home:
+        if not HOME_ID_RE.fullmatch(home) or int(home, 16) == 0:
+            raise ValueError("home requires a nonzero 32-digit hex volume ID")
+        spec += f"+home={home.lower()}"
+    return f"{image} {spec} {label}\n"
+
+
+def _entry_identity(row: str) -> tuple[str, str, str | None, str | None, str, str | None]:
+    image, spec, label = row.strip().split(" ", 2)
+    parts = spec.split("+")
+    program = parts[0]
+    render = None
+    openvr = None
+    home = None
+    for part in parts[1:]:
+        if part.startswith("render="):
+            render = part.split("=", 1)[1]
+        elif part.startswith("openvr="):
+            openvr = part.split("=", 1)[1]
+        elif part.startswith("home="):
+            home = part.split("=", 1)[1].lower()
+    return image, program, render, openvr, label.strip(), home
+
+
+def merge_catalog(existing_text: str, new_row: str, *, replace: bool = False) -> str:
+    """Append (or replace) a container entry in a LINUX.CFG catalog, enforcing runtime invariants."""
+    new_row = new_row.strip()
+    n_img, n_prog, n_ren, n_ovr, n_lbl, n_home = _entry_identity(new_row)
+    rows: list[str] = []
+    replaced = False
+    for raw in existing_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        e_img, e_prog, e_ren, e_ovr, e_lbl, e_home = _entry_identity(line)
+        same_target = (e_img, e_prog, e_ren, e_ovr) == (n_img, n_prog, n_ren, n_ovr)
+        if same_target:
+            if replace:
+                rows.append(new_row)
+                replaced = True
+                continue
+            raise ValueError(f"catalog already contains {(n_img, n_prog, n_ren, n_ovr)} (pass --replace to update)")
+        if e_lbl == n_lbl:
+            raise ValueError(f"duplicate container label in catalog: {n_lbl!r}")
+        if n_home and e_home == n_home and (e_img, e_prog) != (n_img, n_prog):
+            raise ValueError(f"home volume {n_home} is already bound to {e_img}/{e_prog}")
+        rows.append(line)
+    if not replaced:
+        rows.append(new_row)
+    if len(rows) > linux_build.MAX_CATALOG_ENTRIES:
+        raise ValueError(f"Linux catalog exceeds {linux_build.MAX_CATALOG_ENTRIES} entries")
+    merged = "".join(r + "\n" for r in rows)
+    if len(merged.encode("utf-8")) > linux_build.MAX_CATALOG_BYTES:
+        raise ValueError(f"Linux catalog exceeds {linux_build.MAX_CATALOG_BYTES} bytes")
+    return merged
+
+
+def resolve_symlink_target(rel_path: str, link_target: str) -> str:
+    """Resolve a symlink target in container root coordinates without reading host state."""
+    if link_target.startswith("/"):
+        return os.path.normpath(link_target)
+    return os.path.normpath(os.path.join(os.path.dirname(rel_path), link_target))
+
+
+def symlink_chain_allowed(rel_path: str, *, host_root: Path = Path("/"), max_hops: int = 16) -> bool:
+    """Verify every hop of a symlink chain stays inside allowed container paths."""
+    current = rel_path
+    for _ in range(max_hops):
+        if not is_allowed_package_path(current):
+            return False
+        host_path = host_root / current.lstrip("/")
+        if not host_path.is_symlink():
+            return True
+        current = resolve_symlink_target(current, os.readlink(host_path))
+    return False
+
+
+def copy_package_file(src: Path, dst_root: Path, rel_path: str, *, host_root: Path = Path("/")) -> bool:
+    """Copy a regular file or preserve a safe symlink inside the container rootfs.
+
+    Returns True if a file or symlink was materialized, False if skipped/rejected.
+    """
+    if not is_allowed_package_path(rel_path):
+        return False
+    target = dst_root / rel_path.lstrip("/")
+    if target.exists() or target.is_symlink():
+        return False
+    if src.is_symlink():
+        link_target = os.readlink(src)
+        resolved = resolve_symlink_target(rel_path, link_target)
+        if not is_allowed_package_path(resolved):
+            return False
+        if not symlink_chain_allowed(rel_path, host_root=host_root):
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(link_target)
+        return True
+    if src.is_file():
+        st = src.stat()
+        # Never copy setuid/setgid or root-only unreadable host helpers into an unprivileged guest.
+        if st.st_mode & (stat.S_ISUID | stat.S_ISGID) or not os.access(src, os.R_OK):
+            return False
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, target)
+        target.chmod(0o755 if st.st_mode & 0o111 else 0o644)
+        return True
+    return False
+
+
+def _run_pacman(cmd: list[str], *, runner=subprocess.check_output) -> str:
+    env = {"PATH": "/usr/bin", "LC_ALL": "C"}
+    if runner is subprocess.check_output:
+        res = subprocess.run(cmd, text=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if res.returncode != 0:
+            raise subprocess.CalledProcessError(res.returncode, cmd, output=res.stdout, stderr=res.stderr)
+        return res.stdout
+    return runner(cmd, text=True, env=env)
+
+
+def pacman_dependency_closure(packages: list[str], *, runner=subprocess.check_output) -> list[str]:
+    """Compute transitive runtime package closure (including virtual Provides) from local pacman DB."""
+    db_text = _run_pacman(["pacman", "-Qi"], runner=runner)
+    depends_map, provides_map = parse_pacman_qi_db(db_text)
+
+    queue: list[str] = []
+    for pkg in packages:
+        if pkg in depends_map:
+            queue.append(pkg)
+        elif pkg in provides_map:
+            queue.extend(provides_map[pkg])
+        else:
+            raise RuntimeError(f"Arch/AUR package is not installed locally: {pkg}")
+
+    visited: list[str] = []
+    seen: set[str] = set()
+    while queue:
+        pkg = queue.pop(0)
+        if pkg in seen or pkg in SKIP_DEP_PACKAGES or pkg not in depends_map:
+            continue
+        seen.add(pkg)
+        visited.append(pkg)
+        for dep in depends_map[pkg]:
+            if dep in depends_map:
+                if dep not in seen and dep not in SKIP_DEP_PACKAGES:
+                    queue.append(dep)
+            elif dep in provides_map:
+                for provider in provides_map[dep]:
+                    if provider not in seen and provider not in SKIP_DEP_PACKAGES:
+                        queue.append(provider)
+    return visited
+
+
+def collect_package_files(
+    packages: list[str],
+    *,
+    include_deps: bool = True,
+    runner=subprocess.check_output,
+) -> tuple[list[str], list[str]]:
+    """Return (primary_files, all_allowed_files) from installed Arch/AUR packages."""
+    all_pkgs = pacman_dependency_closure(packages, runner=runner) if include_deps else list(packages)
+    primary_pkg = all_pkgs[0] if all_pkgs else packages[0]
+    primary_ql = _run_pacman(["pacman", "-Ql", primary_pkg], runner=runner)
+    primary_files = [f for f in parse_pacman_ql_files(primary_ql) if is_allowed_package_path(f)]
+    seen: set[str] = set()
+    all_files: list[str] = []
+    if all_pkgs:
+        ql = _run_pacman(["pacman", "-Ql", *all_pkgs], runner=runner)
+        for path in parse_pacman_ql_files(ql):
+            if is_allowed_package_path(path) and path not in seen:
+                seen.add(path)
+                all_files.append(path)
+    return primary_files, all_files
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pkg", action="append", required=True, metavar="ARCH_OR_AUR_PKG",
+                        help="installed Arch or AUR package to containerize (repeatable for add-on packages)")
+    parser.add_argument("--out", required=True, type=Path,
+                        help="output directory for <image>.img and LINUX.CFG")
+    parser.add_argument("--image", metavar="NAME",
+                        help="standalone ext4 image basename (default: sanitized first --pkg name)")
+    parser.add_argument("--program", metavar="NAME",
+                        help="program entrypoint id in LINUX.CFG (default: sanitized executable name)")
+    parser.add_argument("--exec", dest="exec_cmd", metavar="CMD",
+                        help="explicit command to launch inside container (default: auto-detected from .desktop)")
+    parser.add_argument("--label", metavar="LABEL",
+                        help="display label in CranOS Containers menu (default: auto-detected from .desktop)")
+    parser.add_argument("--x11", action="store_true",
+                        help="force X11/Xwayland backend instead of headless Wayland")
+    parser.add_argument("--no-deps", action="store_true",
+                        help="copy only the listed --pkg files plus ldd shared libraries")
+    parser.add_argument("--web", metavar="KERNEL_RELEASE",
+                        help="grant public HTTP/HTTPS network access and include tun.ko for KERNEL_RELEASE")
+    parser.add_argument("--venus", type=Path,
+                        help="trusted Mesa vulkan-virtio directory for GPU-accelerated Venus + Zink")
+    parser.add_argument("--venus-core-driver", type=Path,
+                        help="trusted 64-bit Venus core driver for Wayland WebGPU (requires --venus)")
+    parser.add_argument("--home", metavar="HEX32",
+                        help="bind a persistent CRANVOL1 home volume UUID to this container")
+    parser.add_argument("--ram", type=int, metavar="MIB",
+                        help="guest RAM in even MiB (256..=8192)")
+    parser.add_argument("--vcpus", type=int, choices=range(1, 9),
+                        help="guest vCPU count (1..=8)")
+    parser.add_argument("--merge-catalog", type=Path,
+                        help="existing LINUX.CFG to merge the new container entry into")
+    parser.add_argument("--replace", action="store_true",
+                        help="replace an existing catalog row matching (image, program, render)")
+    args = parser.parse_args(argv)
+    if args.venus_core_driver and not args.venus:
+        parser.error("--venus-core-driver needs --venus")
+    if args.ram is not None and (args.ram % 2 or not 256 <= args.ram <= 8192):
+        parser.error("--ram needs an even MiB value from 256 through 8192")
+    if args.home and (not HOME_ID_RE.fullmatch(args.home) or int(args.home, 16) == 0):
+        parser.error("--home needs a nonzero 32-digit hex volume ID")
+    return args
+
+
+def build_container(args) -> tuple[Path, str]:
+    primary_files, all_files = collect_package_files(args.pkg, include_deps=not args.no_deps)
+    discovered = discover_desktop_app(primary_files)
+    if args.exec_cmd:
+        argv = parse_desktop_exec(args.exec_cmd)
+        default_label = sanitize_label(Path(argv[0]).name)
+    elif discovered:
+        default_label, argv = discovered
+    else:
+        raise SystemExit(
+            f"No visible GUI .desktop entry found in package {args.pkg[0]!r}; pass --exec <command>"
+        )
+    argv = resolve_executable(argv)
+    entry_bin = Path(argv[0])
+    if not entry_bin.exists():
+        raise SystemExit(f"Resolved executable does not exist: {entry_bin}")
+
+    image_name = args.image or sanitize_ident(f"pkg_{args.pkg[0]}", fallback="pkg")
+    program_name = args.program or sanitize_ident(entry_bin.name, fallback="app")
+    label = sanitize_label(args.label or default_label)
+    render_mode = "venus" if args.venus else None
+
+    row = format_catalog_entry(
+        image=image_name,
+        program=program_name,
+        label=label,
+        web=bool(args.web),
+        render=render_mode,
+        home=args.home,
+        ram=args.ram,
+        vcpus=args.vcpus,
+    )
+    if args.merge_catalog and args.merge_catalog.is_file():
+        catalog_text = merge_catalog(args.merge_catalog.read_text(encoding="utf-8"), row, replace=args.replace)
+    else:
+        catalog_text = row
+
+    if args.out.exists():
+        raise SystemExit(f"output directory already exists: {args.out}")
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.out.parent) as temporary:
+        temp = Path(temporary)
+        tree = temp / "tree"
+        img = linux_build.Image(tree)
+        img.base(temp)
+        if args.venus:
+            img.gpu_graphics(temp)
+            img.venus_graphics(temp, args.venus, args.venus_core_driver)
+        if args.web:
+            img.network(temp, args.web, None)
+        for rel in all_files:
+            src = Path(rel)
+            if src.exists() or src.is_symlink():
+                copy_package_file(src, tree, rel)
+        # Ensure all dynamic libraries required by ELF entrypoints are present.
+        if is_elf_file(entry_bin):
+            img.binary(str(entry_bin))
+        elif entry_bin.is_file():
+            img.put(entry_bin)
+        # Ensure standard X11 fonts for non-fontconfig X11 clients when installed on the host.
+        for family in ("75dpi", "misc"):
+            font_dir = Path("/usr/share/fonts") / family
+            dst_font_dir = tree / "usr/share/fonts" / family
+            if font_dir.is_dir() and not dst_font_dir.exists():
+                shutil.copytree(font_dir, dst_font_dir)
+        img.write(f"apps/{program_name}.sh", render_app_script(argv))
+        (tree / f"apps/{program_name}.sh").chmod(0o755)
+        if args.x11:
+            img.write(f"apps/{program_name}.x11", "")
+
+        files_bytes = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file() and not p.is_symlink())
+        size = files_bytes + max(128 << 20, files_bytes // 6)
+        result = temp / "output"
+        result.mkdir()
+        disk = result / f"{image_name}.img"
+        with disk.open("xb") as f:
+            f.truncate((size + (1 << 20) - 1) // (1 << 20) * (1 << 20))
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, disk], check=True)
+        (result / "LINUX.CFG").write_text(catalog_text, encoding="utf-8")
+        result.rename(args.out)
+    return args.out / f"{image_name}.img", catalog_text
+
+
+def main():
+    args = parse_args()
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise SystemExit("build on the x86_64 Arch Linux machine with the installed packages")
+    disk, _ = build_container(args)
+    print(f"Wrote {args.out} with {disk.name} and LINUX.CFG")
+
+
+if __name__ == "__main__":
+    main()

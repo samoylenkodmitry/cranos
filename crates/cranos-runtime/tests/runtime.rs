@@ -385,6 +385,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
     assert_eq!(
         NativeBuildSpec::default(),
         NativeBuildSpec {
+            frozen: None,
             layout: NativeLayout::Standalone,
             exec: false,
         }
@@ -392,6 +393,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
     assert_eq!(
         NativeBuildSpec::parse_command("build"),
         Ok(NativeBuildSpec {
+            frozen: None,
             layout: NativeLayout::Standalone,
             exec: false,
         })
@@ -399,6 +401,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
     assert_eq!(
         NativeBuildSpec::parse_command("  build --standalone  "),
         Ok(NativeBuildSpec {
+            frozen: None,
             layout: NativeLayout::Standalone,
             exec: false,
         })
@@ -406,6 +409,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
     assert_eq!(
         NativeBuildSpec::parse_command("build --exec"),
         Ok(NativeBuildSpec {
+            frozen: None,
             layout: NativeLayout::Standalone,
             exec: true,
         })

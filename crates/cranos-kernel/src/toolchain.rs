@@ -1,6 +1,7 @@
 //! Explicit, cancellable scans of a pinned offline build volume. The desktop
 //! polls one read at a time. Neither the ESP nor a Linux guest is involved.
 use crate::{build_job::Slot, cpu, nvme};
+use cranos_runtime::source_store::frozen::{Plan, Volume};
 use cranos_runtime::toolchain::{Catalog, Id, Source, TARGET, digest};
 use cranos_runtime::worker::Workspace;
 use serde_json::json;
@@ -22,17 +23,27 @@ impl Source for Disk {
     }
 }
 
+fn disks() -> impl Iterator<Item = Result<Disk>> {
+    (0..nvme::disk_count()).filter_map(|index| {
+        let Some(info) = nvme::disk_info(index) else {
+            return Some(Err("namespace unavailable"));
+        };
+        if !matches!(info.sector_size, 512 | 4096) {
+            return None;
+        }
+        Some(
+            (info.total_sectors as usize)
+                .checked_mul(info.sector_size)
+                .map(|bytes| Disk { index, bytes })
+                .ok_or("namespace too large"),
+        )
+    })
+}
+
 async fn open(pin: Id) -> Result<(Disk, Catalog)> {
     let mut found = None;
-    for index in 0..nvme::disk_count() {
-        let info = nvme::disk_info(index).ok_or("namespace unavailable")?;
-        if !matches!(info.sector_size, 512 | 4096) {
-            continue;
-        }
-        let bytes = (info.total_sectors as usize)
-            .checked_mul(info.sector_size)
-            .ok_or("namespace too large")?;
-        let mut disk = Disk { index, bytes };
+    for disk in disks() {
+        let mut disk = disk?;
         if let Some(catalog) = Catalog::open(&mut disk, pin).await? {
             if found.is_some() {
                 return Err("ambiguous build volume");
@@ -41,6 +52,21 @@ async fn open(pin: Id) -> Result<(Disk, Catalog)> {
         }
     }
     found.ok_or("pinned build volume not found")
+}
+
+pub async fn load_frozen(pin: Id, compiler: Id) -> Result<(Workspace, Plan)> {
+    let mut found = None;
+    for disk in disks() {
+        let mut disk = disk?;
+        if let Some(volume) = Volume::open(&mut disk, pin).await? {
+            if found.is_some() {
+                return Err("ambiguous frozen source volume");
+            }
+            found = Some((disk, volume));
+        }
+    }
+    let (mut disk, volume) = found.ok_or("pinned frozen source volume not found")?;
+    volume.load(&mut disk, compiler).await
 }
 
 pub struct Selection {

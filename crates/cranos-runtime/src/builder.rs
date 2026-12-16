@@ -89,23 +89,21 @@ impl NativeLayout {
 pub struct NativeBuildSpec {
     pub layout: NativeLayout,
     pub exec: bool,
+    pub frozen: Option<crate::toolchain::Id>,
 }
 
 impl NativeBuildSpec {
     /// Workspace paths reserved for the native toolchain and scratch files (in addition to `out`
     /// and `.cmd.sh`, which are already rejected by [`is_safe_workspace_path`]).
-    pub const RESERVED_INPUT_PATHS: &'static [&'static str] = &[
-        "tmp",
-        "lib",
-        "bin",
-        "x86_64-unknown-cranos.json",
-    ];
+    pub const RESERVED_INPUT_PATHS: &'static [&'static str] =
+        &["tmp", "lib", "bin", "x86_64-unknown-cranos.json"];
 
     /// Typed preset for Ring-3 sandbox interactive apps (`rust_app`).
     pub const fn sandbox() -> Self {
         Self {
             layout: NativeLayout::Sandbox,
             exec: false,
+            frozen: None,
         }
     }
 
@@ -115,26 +113,35 @@ impl NativeBuildSpec {
     /// - `"build"` / `"build --standalone"` -> compile+link `out/app.elf` (compile-only default)
     /// - `"build --exec"` / `"build --standalone --exec"` -> compile+link and execute in child worker
     /// - `"build --sandbox"` -> compile+link Ring-3 sandbox `out/app.elf` (compile-only)
+    /// - `"build --frozen SHA256 [--exec]"` -> use only the named source volume
     pub fn parse_command(raw: &str) -> Result<Self, String> {
         let tokens: Vec<&str> = raw.split_whitespace().collect();
         match tokens.as_slice() {
+            ["build", "--frozen", pin] | ["build", "--frozen", pin, "--exec"] => Ok(Self {
+                layout: NativeLayout::Standalone,
+                exec: tokens.len() == 4,
+                frozen: Some(crate::toolchain::digest(pin).map_err(String::from)?),
+            }),
             ["build"] | ["build", "--standalone"] => Ok(Self {
                 layout: NativeLayout::Standalone,
                 exec: false,
+                frozen: None,
             }),
             ["build", "--exec"] | ["build", "--standalone", "--exec"] => Ok(Self {
                 layout: NativeLayout::Standalone,
                 exec: true,
+                frozen: None,
             }),
             ["build", "--sandbox"] => Ok(Self {
                 layout: NativeLayout::Sandbox,
                 exec: false,
+                frozen: None,
             }),
             ["build", "--sandbox", "--exec"] => Err(String::from(
                 "native_process: --exec is only supported with standalone layout",
             )),
             _ => Err(format!(
-                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', or 'build --sandbox')",
+                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', or 'build --frozen SHA256 [--exec]')",
                 raw.trim()
             )),
         }

@@ -1150,7 +1150,40 @@ static NET_READY: AtomicBool = AtomicBool::new(false);
 static AIRGAP_MODE: AtomicBool = AtomicBool::new(false);
 static LAST_REMOTE_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_LEFT_S: AtomicU32 = AtomicU32::new(0);
+static CLAIMED_NIC_BDFS: [AtomicU32; 8] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
 static NET_STATE: SpinMutex<Option<NetStack>> = SpinMutex::new(None);
+
+fn record_claimed_nic_bdf(loc: (u8, u8, u8)) {
+    if loc == (0, 0, 0) {
+        return;
+    }
+    let encoded = 0x8000_0000u32
+        | (u32::from(loc.0) << 8)
+        | (u32::from(loc.1 & 0x1F) << 3)
+        | u32::from(loc.2 & 0x07);
+    for slot in &CLAIMED_NIC_BDFS {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == encoded {
+            return;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+    }
+}
 
 pub fn is_airgap() -> bool {
     AIRGAP_MODE.load(Ordering::Acquire)
@@ -1360,6 +1393,7 @@ impl NetStack {
         let id = self.router.try_register_interface(name, kind, mac, None).ok()?;
         let (up, mbps, full) = hw.link_status();
         self.router.set_link(id, up, mbps, full);
+        record_claimed_nic_bdf(hw.pci_loc());
         self.ifaces.push(KernelIface {
             id,
             hw,
@@ -3268,6 +3302,37 @@ impl NetStack {
                 "501 Not Implemented"
             };
             self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/iommu/driver_probe" {
+            let b_raw = query_param(path, "bus");
+            let d_raw = query_param(path, "dev");
+            let f_raw = query_param(path, "func");
+            let target_res: Result<Option<(u8, u8, u8)>, String> =
+                if b_raw.is_none() && d_raw.is_none() && f_raw.is_none() {
+                    Ok(None)
+                } else {
+                    match (
+                        b_raw.and_then(|s| s.parse::<u8>().ok()),
+                        d_raw.and_then(|s| s.parse::<u8>().ok()).filter(|&d| d < 32),
+                        f_raw.and_then(|s| s.parse::<u8>().ok()).filter(|&f| f < 8),
+                    ) {
+                        (Some(b), Some(d), Some(f)) => Ok(Some((b, d, f))),
+                        _ => Err(String::from(
+                            "expected bus (0..=255), dev (0..=31), and func (0..=7) query parameters",
+                        )),
+                    }
+                };
+            match target_res.and_then(crate::iommu::driver_domain_roundtrip_probe) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let status = if err.contains("AMD-Vi unavailable") {
+                        "501 Not Implemented"
+                    } else {
+                        "422 Unprocessable Entity"
+                    };
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
         } else if method == "POST" && path_base == "/vm/gpu_handoff" {
             let mem_mib = query_param(path, "mem_mib")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -5235,6 +5300,26 @@ pub fn interface_summaries() -> Vec<InterfaceUiSummary> {
             }
         })
         .collect()
+}
+
+/// Returns PCI `(bus, dev, func)` locations claimed by active kernel network interfaces.
+/// Lock-free so it is safe to query from synchronous HTTP API handlers holding `NET_STATE`.
+pub fn claimed_pci_bdfs() -> Vec<(u8, u8, u8)> {
+    let mut out = Vec::new();
+    for slot in &CLAIMED_NIC_BDFS {
+        let raw = slot.load(Ordering::Acquire);
+        if (raw & 0x8000_0000) != 0 {
+            let loc = (
+                ((raw >> 8) & 0xFF) as u8,
+                ((raw >> 3) & 0x1F) as u8,
+                (raw & 0x07) as u8,
+            );
+            if !out.contains(&loc) {
+                out.push(loc);
+            }
+        }
+    }
+    out
 }
 
 pub fn info_report() -> String {

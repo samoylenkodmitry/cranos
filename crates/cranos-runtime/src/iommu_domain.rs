@@ -16,17 +16,28 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// 4 KiB AMD-Vi v1 Level-1 leaf page size (used by per-driver PCI DMA domains).
+pub const PAGE_SIZE_4K: usize = 4096;
 /// 2 MiB AMD-Vi v1 leaf page size.
 pub const PAGE_SIZE_2M: usize = 2 << 20;
 /// Maximum number of 4 KiB IO Page Directory pages (16 * 512 * 2 MiB = 16 GiB).
 pub const MAX_IOPT_PD_PAGES: usize = 16;
 /// Maximum contiguous guest RAM span mapped by one 2 MiB IO page table.
 pub const MAX_IOPT_BYTES: usize = MAX_IOPT_PD_PAGES * 512 * PAGE_SIZE_2M;
+/// Maximum number of 4 KiB Level-1 IO Page Table pages for one isolated driver
+/// (`9 * 512 * 4 KiB = 18 MiB` IOVA window covering `[DRIVER_DMA_IOVA_BASE, DRIVER_DMA_IOVA_BASE + 16 MiB)`).
+pub const MAX_DRIVER_IOPT_PT_PAGES: usize = 9;
+/// Maximum contiguous DMA buffer mapped for one isolated Ring-3 PCI driver (16 MiB).
+pub const MAX_DRIVER_IOPT_BYTES: usize = 16 << 20;
+/// Non-zero IOVA base for isolated per-driver DMA buffers so null-pointer DMA always faults.
+pub const DRIVER_DMA_IOVA_BASE: u64 = 0x0001_0000;
 
 /// AMD-Vi passthrough domain ID assigned to host devices.
 pub const PASSTHROUGH_DOMID: u64 = 0x00FF;
 /// AMD-Vi isolated domain ID assigned to the GPU-service VM.
 pub const GUEST_GPU_DOMID: u16 = 1;
+/// AMD-Vi isolated domain ID assigned to an isolated native PCI driver.
+pub const DRIVER_PCI_DOMID: u16 = 2;
 
 /// PCI Command register bit 0: I/O Space Enable.
 pub const PCI_CMD_IO_SPACE: u16 = 1 << 0;
@@ -200,6 +211,18 @@ pub const fn isolated_v1_dte(root_pml4_pa: u64, domid: u16) -> [u64; 4] {
     ]
 }
 
+/// Encodes an AMD-Vi v1 non-leaf IO page table entry pointing to `next_pa` at `next_level` (`1..=3`).
+pub const fn branch_iopt_entry(next_pa: u64, next_level: u8) -> u64 {
+    let flags = (1u64 << 0) | DTE_FLAG_IR | DTE_FLAG_IW;
+    flags | (((next_level as u64) & 0x7) << 9) | (next_pa & ADDR_MASK_4K)
+}
+
+/// Encodes a 4 KiB AMD-Vi v1 Level-1 leaf PTE (`NextLevel = 0`, `FC | IR | IW | PR`).
+pub const fn leaf_4k_pte(hpa: u64) -> u64 {
+    let flags = (1u64 << 0) | DTE_FLAG_FC | DTE_FLAG_IR | DTE_FLAG_IW;
+    flags | (hpa & ADDR_MASK_4K)
+}
+
 /// Encodes a 2 MiB AMD-Vi v1 Level-2 leaf PDE mapping one 2 MiB guest frame to `hpa`.
 ///
 /// In AMD-Vi v1 4-level I/O page tables (`Mode = 4`), Level-2 (PD) entries naturally span 2 MiB
@@ -210,6 +233,382 @@ pub const fn leaf_2m_pde(hpa: u64) -> u64 {
     let flags = (1u64 << 0) | DTE_FLAG_FC | DTE_FLAG_IR | DTE_FLAG_IW;
     let aligned_hpa = hpa & !0x1F_FFFFu64;
     flags | aligned_hpa
+}
+
+/// Validates alignment and capacity for a 4 KiB-granular isolated driver DMA buffer.
+/// Returns the number of 4 KiB pages to map starting at [`DRIVER_DMA_IOVA_BASE`].
+pub fn validate_driver_dma_span(dma_hpa: u64, dma_bytes: usize) -> Result<usize, String> {
+    if (dma_hpa & 0xFFF) != 0 || dma_bytes < PAGE_SIZE_4K || (dma_bytes & 0xFFF) != 0 {
+        return Err(format!(
+            "driver DMA span {dma_hpa:#x} ({dma_bytes:#x} B) must be 4 KiB aligned"
+        ));
+    }
+    if dma_bytes > MAX_DRIVER_IOPT_BYTES {
+        return Err(format!(
+            "driver DMA span {dma_bytes:#x} B exceeds per-driver IO page-table limit {MAX_DRIVER_IOPT_BYTES:#x} B"
+        ));
+    }
+    if dma_hpa.checked_add(dma_bytes as u64).is_none()
+        || DRIVER_DMA_IOVA_BASE.checked_add(dma_bytes as u64).is_none()
+    {
+        return Err(format!(
+            "driver DMA span {dma_hpa:#x} + {dma_bytes:#x} overflows 64-bit address"
+        ));
+    }
+    let end_iova = DRIVER_DMA_IOVA_BASE + (dma_bytes as u64);
+    let max_iova = (MAX_DRIVER_IOPT_PT_PAGES as u64) * 512 * (PAGE_SIZE_4K as u64);
+    if end_iova > max_iova {
+        return Err(format!(
+            "driver DMA IOVA end {end_iova:#x} exceeds 4 KiB page-table window {max_iova:#x}"
+        ));
+    }
+    Ok(dma_bytes >> 12)
+}
+
+/// Target PCI function metadata checked by [`validate_driver_pci_target`] before allowing a
+/// Ring-3 driver or IOMMU probe to attach an isolated DMA domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciDeviceTarget {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub vendor: u16,
+    pub device: u16,
+    pub class_code: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub flr_supported: bool,
+}
+
+impl PciDeviceTarget {
+    pub const fn to_func_info(self) -> PciFuncInfo {
+        PciFuncInfo {
+            bus: self.bus,
+            dev: self.dev,
+            func: self.func,
+            vendor: self.vendor,
+            device: self.device,
+            flr_supported: self.flr_supported,
+        }
+    }
+}
+
+/// Rejects boot-critical, infrastructure, or kernel-claimed PCI devices so isolated drivers cannot
+/// hijack bridges, IOMMUs, boot storage, host display/GPU, xHCI controllers, or active host NICs.
+pub fn validate_driver_pci_target(
+    target: PciDeviceTarget,
+    claimed_host_bdfs: &[(u8, u8, u8)],
+) -> Result<(), String> {
+    if target.dev >= 32 || target.func >= 8 {
+        return Err(format!(
+            "invalid PCI BDF {:02x}:{:02x}.{}",
+            target.bus, target.dev, target.func
+        ));
+    }
+    if target.vendor == 0 || target.vendor == 0xFFFF || target.device == 0 || target.device == 0xFFFF {
+        return Err(format!(
+            "no present PCI function at {:02x}:{:02x}.{}",
+            target.bus, target.dev, target.func
+        ));
+    }
+    if claimed_host_bdfs.contains(&(target.bus, target.dev, target.func)) {
+        return Err(format!(
+            "PCI {:02x}:{:02x}.{} is already owned by a kernel driver",
+            target.bus, target.dev, target.func
+        ));
+    }
+    let forbidden = match (target.class_code, target.subclass) {
+        (0x01, _) => Some("mass storage controller (boot-critical)"),
+        (0x03, _) => Some("display/GPU controller (managed by GPU arbiter)"),
+        (0x06, _) => Some("PCI/system bridge"),
+        (0x08, 0x00..=0x03) => Some("base system peripheral (PIC/DMA/timer/RTC)"),
+        (0x08, 0x06) => Some("IOMMU controller"),
+        (0x0C, 0x03) => Some("USB host controller (mediated by kernel xHCI)"),
+        (0x0C, 0x05) => Some("SMBus controller"),
+        _ => None,
+    };
+    if let Some(reason) = forbidden {
+        return Err(format!(
+            "refusing driver PCI isolation on {:02x}:{:02x}.{} ({:04x}:{:04x}): {reason}",
+            target.bus, target.dev, target.func, target.vendor, target.device
+        ));
+    }
+    Ok(())
+}
+
+/// ACPI `DMAR` (Intel VT-d) remapping structure types.
+pub const DMAR_TYPE_DRHD: u16 = 0;
+pub const DMAR_TYPE_RMRR: u16 = 1;
+pub const DMAR_TYPE_ATSR: u16 = 2;
+pub const DMAR_TYPE_RHSA: u16 = 3;
+pub const DMAR_TYPE_ANDD: u16 = 4;
+pub const DMAR_TYPE_SATC: u16 = 5;
+
+/// Parsed Intel VT-d ACPI `DMAR` Device Scope entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmarDeviceScope {
+    pub scope_type: u8,
+    pub enum_id: u8,
+    pub start_bus: u8,
+    pub path: Vec<(u8, u8)>,
+}
+
+/// Parsed Intel VT-d ACPI `DMAR` DMA Remapping Hardware Unit Definition (`DRHD`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmarDrhd {
+    pub flags: u8,
+    pub include_pci_all: bool,
+    pub size_bytes: u64,
+    pub segment: u16,
+    pub register_base: u64,
+    pub scopes: Vec<DmarDeviceScope>,
+}
+
+/// Parsed Intel VT-d ACPI `DMAR` Reserved Memory Region Reporting (`RMRR`) entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmarRmrr {
+    pub segment: u16,
+    pub base_addr: u64,
+    pub limit_addr: u64,
+    pub scopes: Vec<DmarDeviceScope>,
+}
+
+/// Parsed Intel VT-d ACPI `DMAR` table summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmarTable {
+    pub len: usize,
+    pub host_addr_width: u8,
+    pub flags: u8,
+    pub intr_remap: bool,
+    pub x2apic_opt_out: bool,
+    pub drhds: Vec<DmarDrhd>,
+    pub rmrrs: Vec<DmarRmrr>,
+    pub other_structures: usize,
+}
+
+/// Decoded snapshot of Intel VT-d DRHD MMIO capability and global status registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VtdRegSnapshot {
+    pub ver: u32,
+    pub cap: u64,
+    pub ecap: u64,
+    pub gsts: u32,
+}
+
+impl VtdRegSnapshot {
+    pub const fn ver_major(self) -> u8 {
+        ((self.ver >> 4) & 0x0F) as u8
+    }
+
+    pub const fn ver_minor(self) -> u8 {
+        (self.ver & 0x0F) as u8
+    }
+
+    /// Number of hardware-supported VT-d domains (`2^(4 + 2*ND)`).
+    pub const fn ndoms(self) -> u32 {
+        let nd = (self.cap & 0x7) as u32;
+        if nd > 6 {
+            0
+        } else {
+            1u32 << (4 + 2 * nd)
+        }
+    }
+
+    /// Supported Adjusted Guest Address Widths bitmask (`bit 1 = 39-bit`, `bit 2 = 48-bit`, `bit 3 = 57-bit`).
+    pub const fn sagaw(self) -> u8 {
+        ((self.cap >> 8) & 0x1F) as u8
+    }
+
+    /// Maximum Guest Address Width (`MGAW + 1`).
+    pub const fn mgaw(self) -> u8 {
+        (((self.cap >> 16) & 0x3F) + 1) as u8
+    }
+
+    /// Whether Queued Invalidation (`ECAP.QI`) is supported.
+    pub const fn qi_supported(self) -> bool {
+        (self.ecap & (1 << 1)) != 0
+    }
+
+    /// Whether Interrupt Remapping (`ECAP.IR`) is supported.
+    pub const fn ir_supported(self) -> bool {
+        (self.ecap & (1 << 3)) != 0
+    }
+
+    /// Whether DMA remapping translation (`GSTS.TES`) is currently enabled.
+    pub const fn translation_enabled(self) -> bool {
+        (self.gsts & (1 << 31)) != 0
+    }
+}
+
+fn rd_le16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn rd_le32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn rd_le64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+fn parse_dmar_scopes(raw: &[u8]) -> Result<Vec<DmarDeviceScope>, String> {
+    let mut scopes = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if pos + 6 > raw.len() {
+            return Err(String::from("truncated Intel VT-d DMAR device scope header"));
+        }
+        let scope_type = raw[pos];
+        let scope_len = usize::from(raw[pos + 1]);
+        if scope_len < 6 || (scope_len - 6) % 2 != 0 || pos + scope_len > raw.len() {
+            return Err(format!(
+                "invalid Intel VT-d DMAR device scope length {scope_len} at +{pos}"
+            ));
+        }
+        let enum_id = raw[pos + 4];
+        let start_bus = raw[pos + 5];
+        let mut path = Vec::with_capacity((scope_len - 6) / 2);
+        let mut p = pos + 6;
+        while p + 2 <= pos + scope_len {
+            let dev = raw[p];
+            let func = raw[p + 1];
+            if dev >= 32 || func >= 8 {
+                return Err(format!(
+                    "invalid Intel VT-d DMAR device scope path ({dev:#x}, {func:#x})"
+                ));
+            }
+            path.push((dev, func));
+            p += 2;
+        }
+        scopes.push(DmarDeviceScope {
+            scope_type,
+            enum_id,
+            start_bus,
+            path,
+        });
+        pos += scope_len;
+    }
+    Ok(scopes)
+}
+
+/// Parses and validates an ACPI `DMAR` table (Intel VT-d Specification Chapter 8).
+pub fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, String> {
+    if bytes.len() < 48 {
+        return Err(format!("ACPI DMAR table truncated ({} B)", bytes.len()));
+    }
+    if &bytes[0..4] != b"DMAR" {
+        return Err(String::from("ACPI table signature is not DMAR"));
+    }
+    let declared_len = rd_le32(bytes, 4) as usize;
+    if declared_len < 48 || declared_len > bytes.len() {
+        return Err(format!(
+            "ACPI DMAR declared length {declared_len} out of bounds ({} B)",
+            bytes.len()
+        ));
+    }
+    let checksum = bytes[..declared_len]
+        .iter()
+        .fold(0u8, |acc, &b| acc.wrapping_add(b));
+    if checksum != 0 {
+        return Err(format!("ACPI DMAR checksum mismatch ({checksum:#04x})"));
+    }
+    let host_addr_width = bytes[36]
+        .checked_add(1)
+        .filter(|&w| (32..=64).contains(&w))
+        .ok_or_else(|| format!("invalid ACPI DMAR host address width {}", bytes[36]))?;
+    let flags = bytes[37];
+    let intr_remap = (flags & (1 << 0)) != 0;
+    let x2apic_opt_out = (flags & (1 << 1)) != 0;
+
+    let mut drhds = Vec::new();
+    let mut rmrrs = Vec::new();
+    let mut other_structures = 0usize;
+    let mut off = 48usize;
+    while off < declared_len {
+        if off + 4 > declared_len {
+            return Err(format!("truncated ACPI DMAR remapping header at +{off}"));
+        }
+        let stype = rd_le16(bytes, off);
+        let slen = usize::from(rd_le16(bytes, off + 2));
+        if slen < 4 || off + slen > declared_len {
+            return Err(format!(
+                "invalid ACPI DMAR structure type={stype} len={slen} at +{off}"
+            ));
+        }
+        match stype {
+            DMAR_TYPE_DRHD => {
+                if slen < 16 {
+                    return Err(format!("truncated ACPI DMAR DRHD entry ({slen} B)"));
+                }
+                let dflags = bytes[off + 4];
+                let size_log2 = bytes[off + 5] & 0x0F;
+                let size_bytes = 4096u64 << u32::from(size_log2);
+                let segment = rd_le16(bytes, off + 6);
+                let register_base = rd_le64(bytes, off + 8);
+                if register_base == 0 || (register_base & 0xFFF) != 0 {
+                    return Err(format!(
+                        "invalid Intel VT-d DRHD register base {register_base:#x}"
+                    ));
+                }
+                let scopes = parse_dmar_scopes(&bytes[off + 16..off + slen])?;
+                drhds.push(DmarDrhd {
+                    flags: dflags,
+                    include_pci_all: (dflags & 1) != 0,
+                    size_bytes,
+                    segment,
+                    register_base,
+                    scopes,
+                });
+            }
+            DMAR_TYPE_RMRR => {
+                if slen < 24 {
+                    return Err(format!("truncated ACPI DMAR RMRR entry ({slen} B)"));
+                }
+                let segment = rd_le16(bytes, off + 6);
+                let base_addr = rd_le64(bytes, off + 8);
+                let limit_addr = rd_le64(bytes, off + 16);
+                if limit_addr < base_addr {
+                    return Err(format!(
+                        "invalid Intel VT-d RMRR range {base_addr:#x}..{limit_addr:#x}"
+                    ));
+                }
+                let scopes = parse_dmar_scopes(&bytes[off + 24..off + slen])?;
+                rmrrs.push(DmarRmrr {
+                    segment,
+                    base_addr,
+                    limit_addr,
+                    scopes,
+                });
+            }
+            _ => {
+                other_structures += 1;
+            }
+        }
+        off += slen;
+    }
+    if drhds.is_empty() {
+        return Err(String::from("ACPI DMAR contains no DRHD remapping units"));
+    }
+    Ok(DmarTable {
+        len: declared_len,
+        host_addr_width,
+        flags,
+        intr_remap,
+        x2apic_opt_out,
+        drhds,
+        rmrrs,
+        other_structures,
+    })
 }
 
 /// Validates guest RAM alignment and capacity for 2 MiB AMD-Vi leaf mappings.
@@ -278,6 +677,7 @@ pub trait IommuHardware {
 /// fail-safe RAM/domain quarantine on any drain, reset, or invalidation failure.
 pub struct IsolationSession<H: IommuHardware> {
     hw: H,
+    domid: u16,
     funcs: Vec<(PciFuncInfo, u16)>,
     devids: Vec<u16>,
     guest_hpa: u64,
@@ -288,21 +688,60 @@ pub struct IsolationSession<H: IommuHardware> {
 }
 
 impl<H: IommuHardware> IsolationSession<H> {
-    /// Attaches all `funcs` into AMD-Vi domain `1` over `[guest_hpa, guest_hpa + guest_bytes)`.
+    /// Attaches all `funcs` into AMD-Vi domain `1` over 2 MiB-aligned `[guest_hpa, guest_hpa + guest_bytes)`.
     ///
     /// Fails closed if quiesce or `COMPLETION_WAIT` fails. If rollback invalidation also fails,
     /// quarantines the guest RAM span and keeps AMD-Vi active + locked.
     pub fn attach(
-        mut hw: H,
+        hw: H,
         funcs: Vec<PciFuncInfo>,
         guest_hpa: u64,
         guest_bytes: usize,
     ) -> Result<Self, String> {
+        Self::attach_domain(
+            hw,
+            GUEST_GPU_DOMID,
+            funcs,
+            guest_hpa,
+            guest_bytes,
+            validate_guest_span,
+            "no NVIDIA PCI GPU functions found for IOMMU isolation",
+        )
+    }
+
+    /// Attaches an isolated native PCI driver function into AMD-Vi domain [`DRIVER_PCI_DOMID`]
+    /// over 4 KiB-aligned `[dma_hpa, dma_hpa + dma_bytes)` mapped at [`DRIVER_DMA_IOVA_BASE`].
+    pub fn attach_driver(
+        hw: H,
+        func: PciFuncInfo,
+        dma_hpa: u64,
+        dma_bytes: usize,
+    ) -> Result<Self, String> {
+        Self::attach_domain(
+            hw,
+            DRIVER_PCI_DOMID,
+            alloc::vec![func],
+            dma_hpa,
+            dma_bytes,
+            validate_driver_dma_span,
+            "no PCI function found for driver IOMMU isolation",
+        )
+    }
+
+    fn attach_domain(
+        mut hw: H,
+        domid: u16,
+        funcs: Vec<PciFuncInfo>,
+        guest_hpa: u64,
+        guest_bytes: usize,
+        validate_span: fn(u64, usize) -> Result<usize, String>,
+        empty_err: &str,
+    ) -> Result<Self, String> {
         if funcs.is_empty() {
             hw.release_busy_lock();
-            return Err(String::from("no NVIDIA PCI GPU functions found for IOMMU isolation"));
+            return Err(String::from(empty_err));
         }
-        if let Err(err) = validate_guest_span(guest_hpa, guest_bytes) {
+        if let Err(err) = validate_span(guest_hpa, guest_bytes) {
             hw.release_busy_lock();
             return Err(err);
         }
@@ -362,6 +801,7 @@ impl<H: IommuHardware> IsolationSession<H> {
 
         Ok(Self {
             hw,
+            domid,
             funcs: saved_funcs,
             devids,
             guest_hpa,
@@ -370,6 +810,23 @@ impl<H: IommuHardware> IsolationSession<H> {
             attach_wait_ok,
             released: false,
         })
+    }
+
+    /// Enables Memory Space and Bus Master on the isolated function(s) ONLY while AMD-Vi confines DMA.
+    pub fn enable_isolated_bus_master(&mut self) {
+        if self.released {
+            return;
+        }
+        for &(func, _) in &self.funcs {
+            let cur = self.hw.read_pci_command(func);
+            self.hw
+                .write_pci_command(func, (cur | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER) & !PCI_CMD_INTX_DISABLE);
+        }
+    }
+
+    /// Reads the live AMD-Vi event log while this isolation domain is active.
+    pub fn read_event_log(&self) -> IommuEventLog {
+        self.hw.read_event_log()
     }
 
     fn finish_quarantined(
@@ -390,7 +847,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         // wait timeout), do NOT clear IO page tables, do NOT disable AMD-Vi, and do NOT release
         // the global busy lock: the domain and RAM stay confined until reboot.
         let summary = IsolationSummary {
-            domid: GUEST_GPU_DOMID,
+            domid: self.domid,
             mapped_mib: self.mapped_mib,
             devids: self.devids.clone(),
             attach_wait_ok: self.attach_wait_ok,
@@ -486,7 +943,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         self.hw.release_busy_lock();
 
         let summary = IsolationSummary {
-            domid: GUEST_GPU_DOMID,
+            domid: self.domid,
             mapped_mib: self.mapped_mib,
             devids: self.devids.clone(),
             attach_wait_ok: self.attach_wait_ok,

@@ -309,14 +309,14 @@ impl DriverJobReport {
     }
 }
 
-/// RAII guard stopping any in-flight Bulk IN TRBs and clearing buffered RX bytes on granted USB
+/// RAII guard stopping any in-flight Bulk IN TRBs and clearing buffered RX bytes on pinned USB
 /// interfaces when a Ring-3 driver exits, faults, or is cancelled mid-transfer.
-struct UsbInterfaceQuiesceGuard(Vec<(u16, u16, u8)>);
+struct UsbInterfaceQuiesceGuard(Vec<(u64, u8)>);
 
 impl Drop for UsbInterfaceQuiesceGuard {
     fn drop(&mut self) {
-        for &(vid, pid, iface) in &self.0 {
-            xhci::generic_usb_quiesce_interface(vid, pid, iface);
+        for &(instance_id, iface) in &self.0 {
+            xhci::generic_usb_quiesce_interface(instance_id, iface);
         }
     }
 }
@@ -328,23 +328,12 @@ async fn run_driver_once(
     time_budget_ns: u64,
     iommu_ok: bool,
 ) -> Result<DriverRunOutcome, String> {
-    let grants = GrantTable::from_manifest(manifest, iommu_ok)
-        .map_err(|e| format!("manifest policy rejected: {e:?}"))?;
-    let _usb_quiesce = UsbInterfaceQuiesceGuard(
-        manifest
-            .capabilities
-            .iter()
-            .filter_map(|cap| match *cap {
-                DriverCapability::UsbInterface {
-                    vendor_id,
-                    product_id,
-                    interface,
-                    ..
-                } => Some((vendor_id, product_id, interface)),
-                _ => None,
-            })
-            .collect(),
-    );
+    let grants = GrantTable::from_manifest_with_usb_resolver(
+        manifest,
+        iommu_ok,
+        xhci::resolve_unique_generic_usb,
+    )?;
+    let _usb_quiesce = UsbInterfaceQuiesceGuard(grants.pinned_usb_interfaces());
     let cfg = WorkerConfig {
         args,
         env: Vec::new(),
@@ -538,11 +527,15 @@ pub fn handle_syscall(
             HID_REPORT_WIRE_LEN as i64
         }
         DRV_OP_USB_DESC => {
-            let (vid, pid, iface) = match grants.check_usb_desc(GrantHandle(handle_raw)) {
-                Ok(v) => v,
-                Err(e) => return e,
+            let (instance_id, _vid, _pid, iface) =
+                match grants.check_usb_desc(GrantHandle(handle_raw)) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+            let Some(instance_id) = instance_id else {
+                return ENOENT;
             };
-            let Some(desc) = xhci::generic_usb_desc(vid, pid, iface) else {
+            let Some(desc) = xhci::generic_usb_desc(instance_id, iface) else {
                 return ENOENT;
             };
             let encoded = desc.encode();
@@ -555,10 +548,11 @@ pub fn handle_syscall(
             reply
         }
         DRV_OP_USB_CONTROL => {
-            let (vid, pid, iface) = match grants.check_usb_control(GrantHandle(handle_raw)) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
+            let (instance_id, _vid, _pid, iface) =
+                match grants.check_usb_control(GrantHandle(handle_raw)) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
             let Ok(req_len) = usize::try_from(arg1) else {
                 return EINVAL;
             };
@@ -597,14 +591,16 @@ pub fn handle_syscall(
                 };
                 data_out = bytes;
             }
+            let Some(instance_id) = instance_id else {
+                return ENOENT;
+            };
             let timeout_ms = if hdr.timeout_ms == 0 {
                 USB_MAX_SYSCALL_TIMEOUT_MS
             } else {
                 hdr.timeout_ms.min(USB_MAX_SYSCALL_TIMEOUT_MS)
             } as u64;
             match xhci::generic_usb_control(
-                vid,
-                pid,
+                instance_id,
                 iface,
                 hdr.setup,
                 &data_out,
@@ -627,10 +623,11 @@ pub fn handle_syscall(
             }
         }
         DRV_OP_USB_BULK_OUT => {
-            let (vid, pid, iface) = match grants.check_usb_bulk(GrantHandle(handle_raw)) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
+            let (instance_id, _vid, _pid, iface) =
+                match grants.check_usb_bulk(GrantHandle(handle_raw)) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
             let Ok(req_len) = usize::try_from(arg1) else {
                 return EINVAL;
             };
@@ -658,12 +655,16 @@ pub fn handle_syscall(
             } else {
                 Vec::new()
             };
+            let Some(instance_id) = instance_id else {
+                return ENOENT;
+            };
             let timeout_ms = if hdr.timeout_ms == 0 {
                 20
             } else {
                 hdr.timeout_ms.min(USB_MAX_SYSCALL_TIMEOUT_MS)
             } as u64;
-            match xhci::generic_usb_bulk_out(vid, pid, iface, hdr.ep_addr, &payload, timeout_ms) {
+            match xhci::generic_usb_bulk_out(instance_id, iface, hdr.ep_addr, &payload, timeout_ms)
+            {
                 Ok(n) => {
                     grants.record_granted();
                     n as i64
@@ -676,10 +677,11 @@ pub fn handle_syscall(
             }
         }
         DRV_OP_USB_BULK_IN => {
-            let (vid, pid, iface) = match grants.check_usb_bulk(GrantHandle(handle_raw)) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
+            let (instance_id, _vid, _pid, iface) =
+                match grants.check_usb_bulk(GrantHandle(handle_raw)) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
             let Ok(req_len) = usize::try_from(arg1) else {
                 return EINVAL;
             };
@@ -702,9 +704,12 @@ pub fn handle_syscall(
                 grants.record_unauthorized();
                 return EFAULT;
             }
+            let Some(instance_id) = instance_id else {
+                return ENOENT;
+            };
             let timeout_ms = hdr.timeout_ms.min(USB_MAX_SYSCALL_TIMEOUT_MS) as u64;
             let mut buf = vec![0u8; payload_len];
-            match xhci::generic_usb_bulk_in(vid, pid, iface, hdr.ep_addr, &mut buf, timeout_ms) {
+            match xhci::generic_usb_bulk_in(instance_id, iface, hdr.ep_addr, &mut buf, timeout_ms) {
                 Ok(n) => {
                     if n > 0 && !space.write_user(data_va, &buf[..n]) {
                         grants.record_unauthorized();
@@ -721,17 +726,21 @@ pub fn handle_syscall(
             }
         }
         DRV_OP_USB_RESET_EP => {
-            let (vid, pid, iface) = match grants.check_usb_bulk(GrantHandle(handle_raw)) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
+            let (instance_id, _vid, _pid, iface) =
+                match grants.check_usb_bulk(GrantHandle(handle_raw)) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
             let Ok(ep_addr) = u8::try_from(arg0) else {
                 return EINVAL;
             };
             if arg1 != 0 {
                 return EINVAL;
             }
-            match xhci::generic_usb_reset_ep(vid, pid, iface, ep_addr) {
+            let Some(instance_id) = instance_id else {
+                return ENOENT;
+            };
+            match xhci::generic_usb_reset_ep(instance_id, iface, ep_addr) {
                 Ok(()) => {
                     grants.record_granted();
                     0
@@ -1748,7 +1757,8 @@ pub fn status_json() -> String {
                 })
                 .collect();
             format!(
-                "{{\"vendor_id\":{},\"product_id\":{},\"vid_hex\":\"{:04x}\",\"pid_hex\":\"{:04x}\",\"interface\":{},\"class\":{},\"subclass\":{},\"protocol\":{},\"speed\":{},\"device_interface_count\":{},\"endpoints\":[{}]}}",
+                "{{\"instance_id\":{},\"vendor_id\":{},\"product_id\":{},\"vid_hex\":\"{:04x}\",\"pid_hex\":\"{:04x}\",\"interface\":{},\"class\":{},\"subclass\":{},\"protocol\":{},\"speed\":{},\"device_interface_count\":{},\"endpoints\":[{}]}}",
+                u.instance_id,
                 u.vendor_id,
                 u.product_id,
                 u.vendor_id,

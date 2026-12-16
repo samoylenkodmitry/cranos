@@ -60,7 +60,7 @@ def wait_allocated(client: CranosClient, job_id: int, timeout_s: float = 10.0):
         time.sleep(0.005)
 
 
-def qmp_send_events(qmp_path: Path, events: list[dict]):
+def qmp_exec(qmp_path: Path, execute: str, arguments: dict | None = None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(5.0)
         s.connect(str(qmp_path))
@@ -81,15 +81,20 @@ def qmp_send_events(qmp_path: Path, events: list[dict]):
         s.sendall((json.dumps({"execute": "qmp_capabilities"}) + "\n").encode())
         ack = recv_line()
         assert "return" in ack, ack
-        s.sendall(
-            (json.dumps({"execute": "input-send-event", "arguments": {"events": events}}) + "\n").encode()
-        )
+        cmd: dict = {"execute": execute}
+        if arguments is not None:
+            cmd["arguments"] = arguments
+        s.sendall((json.dumps(cmd) + "\n").encode())
         while True:
             msg = recv_line()
             if "return" in msg:
-                return
+                return msg["return"]
             if "error" in msg:
-                raise RuntimeError(f"QMP error: {msg}")
+                raise RuntimeError(f"QMP error on {execute}: {msg}")
+
+
+def qmp_send_events(qmp_path: Path, events: list[dict]):
+    qmp_exec(qmp_path, "input-send-event", {"events": events})
 
 
 class UsbSerialEchoServer:
@@ -148,14 +153,18 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
         for d in info["usb_hid_devices"]
     ), f"expected xHCI-bound QEMU usb-tablet in usb_hid_devices: {info}"
     usb_ifaces = info["usb_interface_devices"]
-    assert any(
-        d["vendor_id"] == 0x0403
+    serial_ifaces = [
+        d
+        for d in usb_ifaces
+        if d["vendor_id"] == 0x0403
         and d["product_id"] == 0x6001
         and d["interface"] == 0
+        and d.get("instance_id", 0) >= 1
         and any(e["ep_addr"] == 0x81 for e in d["endpoints"])
         and any(e["ep_addr"] == 0x02 for e in d["endpoints"])
-        for d in usb_ifaces
-    ), f"expected xHCI-bound QEMU usb-serial (0403:6001) in usb_interface_devices: {info}"
+    ]
+    assert len(serial_ifaces) == 1, f"expected 1 xHCI-bound QEMU usb-serial (0403:6001): {info}"
+    primary_serial_instance = serial_ifaces[0]["instance_id"]
     assert not any(
         d["vendor_id"] == 0x0627 for d in usb_ifaces
     ), f"HID devices must never appear in generic usb_interface_devices: {usb_ifaces}"
@@ -599,6 +608,73 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
     usb_cancelled = post_json(client, "/drivers/cancel", {"id": usb_spin["id"]})
     assert usb_cancelled["cancelled"] and usb_cancelled["allocated_bytes"] == 0, usb_cancelled
 
+    # Hot-plug a second identical 0403:6001 adapter via QMP to verify live duplicate ambiguity
+    # rejection (fail-closed) and clean hot-unplug DMA pool recycling before running serial_trial.
+    qmp_exec(qmp_path, "chardev-add", {"id": "dupser", "backend": {"type": "null", "data": {}}})
+    qmp_exec(
+        qmp_path,
+        "device_add",
+        {
+            "driver": "usb-serial",
+            "id": "dup-usb-serial",
+            "bus": "usb.0",
+            "chardev": "dupser",
+            "always-plugged": True,
+        },
+    )
+    dup_deadline = time.monotonic() + 8.0
+    while True:
+        st = get_json(client, "/drivers")
+        ids = [
+            d["instance_id"]
+            for d in st["usb_interface_devices"]
+            if d["vendor_id"] == 0x0403 and d["product_id"] == 0x6001 and d["interface"] == 0
+        ]
+        if len(ids) == 2 and len(set(ids)) == 2:
+            break
+        assert time.monotonic() < dup_deadline, f"second usb-serial never enumerated: {st}"
+        time.sleep(0.05)
+
+    ambig_trial = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "usb-serial-ambig",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "usb_interface", "vendor_id": 0x0403, "product_id": 0x6001, "interface": 0},
+            "capabilities": [
+                {
+                    "kind": "usb_interface",
+                    "vendor_id": 0x0403,
+                    "product_id": 0x6001,
+                    "interface": 0,
+                    "allow_control": True,
+                    "allow_bulk": True,
+                }
+            ],
+            "args": ["drvprobe", "usb_serial"],
+        },
+    )
+    ambig_res = wait_job(client, ambig_trial["id"])
+    assert not ambig_res["passed"] and "ambiguous USB interface" in (ambig_res.get("error") or ""), ambig_res
+    assert ambig_res["active_grants_after"] == 0 and ambig_res["allocated_bytes"] == 0, ambig_res
+
+    qmp_exec(qmp_path, "device_del", {"id": "dup-usb-serial"})
+    unplug_deadline = time.monotonic() + 8.0
+    while True:
+        st = get_json(client, "/drivers")
+        ids = [
+            d["instance_id"]
+            for d in st["usb_interface_devices"]
+            if d["vendor_id"] == 0x0403 and d["product_id"] == 0x6001 and d["interface"] == 0
+        ]
+        if ids == [primary_serial_instance]:
+            break
+        assert time.monotonic() < unplug_deadline, f"duplicate usb-serial never detached cleanly: {st}"
+        time.sleep(0.05)
+    print("PASS live xHCI hot-plug duplicate ambiguity rejection + hot-unplug detach", flush=True)
+
     serial_trial = post_json(
         client,
         "/drivers/trial",
@@ -797,7 +873,7 @@ if __name__ == "__main__":
         echo_server = UsbSerialEchoServer(ser_sock)
         try:
             usb_base = (
-                "-device", "qemu-xhci,id=usb",
+                "-device", "qemu-xhci,id=usb,p2=6",
                 "-device", "usb-kbd,bus=usb.0",
                 "-device", "usb-tablet,bus=usb.0",
                 "-chardev", f"socket,id=usbser0,path={ser_sock},server=off",

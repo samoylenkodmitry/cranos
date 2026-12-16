@@ -764,10 +764,10 @@ fn usb_interface_manifest_grants_control_validator_and_store_roundtrip() {
     assert_eq!(info.param0, 0x0403);
     assert_eq!(info.param1, 0x6001);
     assert_eq!(info.param2, 0);
-    assert_eq!(table.check_usb_desc(info.handle), Ok((0x0403, 0x6001, 0)));
+    assert_eq!(table.check_usb_desc(info.handle), Ok((None, 0x0403, 0x6001, 0)));
     assert_eq!(
         table.check_usb_control(info.handle),
-        Ok((0x0403, 0x6001, 0))
+        Ok((None, 0x0403, 0x6001, 0))
     );
     assert_eq!(table.check_usb_bulk(info.handle), Err(EACCES));
     assert_eq!(table.unauthorized_attempts, 1);
@@ -786,7 +786,7 @@ fn usb_interface_manifest_grants_control_validator_and_store_roundtrip() {
     assert_eq!(bulk_info.flags, USB_FLAG_ALLOW_BULK);
     assert_eq!(
         bulk_table.check_usb_bulk(bulk_info.handle),
-        Ok((0x0403, 0x6001, 0))
+        Ok((None, 0x0403, 0x6001, 0))
     );
     assert_eq!(bulk_table.check_usb_control(bulk_info.handle), Err(EACCES));
     bulk_table.revoke_all();

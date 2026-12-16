@@ -1017,6 +1017,7 @@ pub fn validate_usb_control_setup(
 struct GrantEntry {
     generation: u32,
     cap: DriverCapability,
+    usb_instance: Option<u64>,
     revoked: bool,
 }
 
@@ -1059,6 +1060,50 @@ impl GrantTable {
         Ok(table)
     }
 
+    /// Validates `manifest`, resolves each declared `UsbInterface` capability to a unique live
+    /// hardware `instance_id` via `resolve_usb`, and populates a fresh grant table. Fails closed
+    /// on ambiguous duplicate USB devices without minting partial grants.
+    pub fn from_manifest_with_usb_resolver(
+        manifest: &DriverManifest,
+        iommu_available: bool,
+        mut resolve_usb: impl FnMut(u16, u16, u8) -> Result<Option<u64>, String>,
+    ) -> Result<Self, String> {
+        manifest
+            .validate(iommu_available)
+            .map_err(|e| format!("manifest policy rejected: {e:?}"))?;
+        let mut table = Self::default();
+        for &cap in &manifest.capabilities {
+            let instance_id = match cap {
+                DriverCapability::UsbInterface {
+                    vendor_id,
+                    product_id,
+                    interface,
+                    ..
+                } => resolve_usb(vendor_id, product_id, interface)?,
+                _ => None,
+            };
+            table
+                .grant_with_instance(cap, instance_id)
+                .map_err(|_| String::from("too many capabilities"))?;
+        }
+        Ok(table)
+    }
+
+    /// Returns every distinct pinned live USB `(instance_id, interface)` owned by this grant table.
+    pub fn pinned_usb_interfaces(&self) -> Vec<(u64, u8)> {
+        let mut out = Vec::new();
+        for entry in self.slots.iter().flatten() {
+            if !entry.revoked
+                && let DriverCapability::UsbInterface { interface, .. } = entry.cap
+                && let Some(id) = entry.usb_instance
+                && !out.contains(&(id, interface))
+            {
+                out.push((id, interface));
+            }
+        }
+        out
+    }
+
     pub fn record_unauthorized(&mut self) {
         self.unauthorized_attempts += 1;
     }
@@ -1083,6 +1128,14 @@ impl GrantTable {
     }
 
     pub fn grant(&mut self, cap: DriverCapability) -> Result<GrantHandle, i64> {
+        self.grant_with_instance(cap, None)
+    }
+
+    pub fn grant_with_instance(
+        &mut self,
+        cap: DriverCapability,
+        usb_instance: Option<u64>,
+    ) -> Result<GrantHandle, i64> {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_none() || slot.is_some_and(|e| e.revoked) {
                 let generation = self.next_gen;
@@ -1090,6 +1143,7 @@ impl GrantTable {
                 *slot = Some(GrantEntry {
                     generation,
                     cap,
+                    usb_instance,
                     revoked: false,
                 });
                 return Ok(GrantHandle::new(i as u16, generation));
@@ -1105,7 +1159,7 @@ impl GrantTable {
             .count()
     }
 
-    fn lookup(&mut self, handle: GrantHandle) -> Result<DriverCapability, i64> {
+    fn lookup_entry(&mut self, handle: GrantHandle) -> Result<GrantEntry, i64> {
         let slot = handle.slot();
         let generation = handle.generation();
         if generation == 0 || slot >= MAX_DRIVER_GRANTS {
@@ -1113,12 +1167,16 @@ impl GrantTable {
             return Err(EACCES);
         }
         match self.slots[slot] {
-            Some(entry) if !entry.revoked && entry.generation == generation => Ok(entry.cap),
+            Some(entry) if !entry.revoked && entry.generation == generation => Ok(entry),
             _ => {
                 self.unauthorized_attempts += 1;
                 Err(EACCES)
             }
         }
+    }
+
+    fn lookup(&mut self, handle: GrantHandle) -> Result<DriverCapability, i64> {
+        Ok(self.lookup_entry(handle)?.cap)
     }
 
     pub fn revoke(&mut self, handle: GrantHandle) -> bool {
@@ -1215,14 +1273,15 @@ impl GrantTable {
         }
     }
 
-    pub fn check_usb_desc(&mut self, handle: GrantHandle) -> Result<(u16, u16, u8), i64> {
-        match self.lookup(handle)? {
+    pub fn check_usb_desc(&mut self, handle: GrantHandle) -> Result<(Option<u64>, u16, u16, u8), i64> {
+        let entry = self.lookup_entry(handle)?;
+        match entry.cap {
             DriverCapability::UsbInterface {
                 vendor_id,
                 product_id,
                 interface,
                 ..
-            } => Ok((vendor_id, product_id, interface)),
+            } => Ok((entry.usb_instance, vendor_id, product_id, interface)),
             _ => {
                 self.unauthorized_attempts += 1;
                 Err(EACCES)
@@ -1230,15 +1289,19 @@ impl GrantTable {
         }
     }
 
-    pub fn check_usb_control(&mut self, handle: GrantHandle) -> Result<(u16, u16, u8), i64> {
-        match self.lookup(handle)? {
+    pub fn check_usb_control(
+        &mut self,
+        handle: GrantHandle,
+    ) -> Result<(Option<u64>, u16, u16, u8), i64> {
+        let entry = self.lookup_entry(handle)?;
+        match entry.cap {
             DriverCapability::UsbInterface {
                 vendor_id,
                 product_id,
                 interface,
                 allow_control: true,
                 ..
-            } => Ok((vendor_id, product_id, interface)),
+            } => Ok((entry.usb_instance, vendor_id, product_id, interface)),
             _ => {
                 self.unauthorized_attempts += 1;
                 Err(EACCES)
@@ -1246,15 +1309,16 @@ impl GrantTable {
         }
     }
 
-    pub fn check_usb_bulk(&mut self, handle: GrantHandle) -> Result<(u16, u16, u8), i64> {
-        match self.lookup(handle)? {
+    pub fn check_usb_bulk(&mut self, handle: GrantHandle) -> Result<(Option<u64>, u16, u16, u8), i64> {
+        let entry = self.lookup_entry(handle)?;
+        match entry.cap {
             DriverCapability::UsbInterface {
                 vendor_id,
                 product_id,
                 interface,
                 allow_bulk: true,
                 ..
-            } => Ok((vendor_id, product_id, interface)),
+            } => Ok((entry.usb_instance, vendor_id, product_id, interface)),
             _ => {
                 self.unauthorized_attempts += 1;
                 Err(EACCES)

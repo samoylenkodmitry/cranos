@@ -151,7 +151,8 @@ impl TxRing {
     }
 
     fn update_byte_cnt(&self, idx: usize, byte_cnt: u16, num_tbs: u16) {
-        let filled_tfd_size = 2usize + (num_tbs as usize) * size_of::<TfhTb>();
+        let filled_tfd_size =
+            core::mem::offset_of!(TfhTfd, tbs) + (num_tbs as usize) * size_of::<TfhTb>();
         let num_fetch_chunks = filled_tfd_size.div_ceil(64).saturating_sub(1) as u16;
         let dws = byte_cnt.div_ceil(4);
         let entry = dws | (num_fetch_chunks << 12);
@@ -851,7 +852,7 @@ impl Ax200Hw {
         mvm_res?;
 
         kprintln!(
-            "[wifi] Intel AX200 ALIVE & MVM ready: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} phy_sku={:#x} tx_ant={:#x} rx_ant={:#x} rate_v2={} sec_key_v={} scd_v={}",
+            "[wifi] Intel AX200 ALIVE & MVM ready: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} phy_sku={:#x} tx_ant={:#x} rx_ant={:#x} cdb={} rate_v2={} sec_key_v={} scd_v={}",
             self.mac[0],
             self.mac[1],
             self.mac[2],
@@ -861,6 +862,7 @@ impl Ax200Hw {
             self.phy_sku,
             self.tx_ant,
             self.rx_ant,
+            self.has_capa(CAPA_CDB_SUPPORT),
             self.rate_n_flags_v2,
             self.lookup_cmd_ver(DATA_PATH_GROUP, DP_SEC_KEY),
             self.lookup_cmd_ver(DATA_PATH_GROUP, DP_SCD_QUEUE_CONFIG)

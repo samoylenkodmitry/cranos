@@ -29,7 +29,8 @@ pub const CAPA_LAR_SUPPORT: usize = 1;
 pub const CAPA_DS_PARAM_SET_IE_SUPPORT: usize = 9;
 pub const CAPA_DQA_SUPPORT: usize = 12;
 pub const CAPA_LAR_MULTI_MCC: usize = 29;
-pub const CAPA_CDB_SUPPORT: usize = 39;
+// Bit 39 is CAPA_BINDING_CDB_SUPPORT; bit 40 is CAPA_CDB_SUPPORT (dual-LMAC CDB).
+pub const CAPA_CDB_SUPPORT: usize = 40;
 pub const CAPA_ULTRA_HB_CHANNELS: usize = 48;
 pub const CAPA_CT_KILL_BY_FW: usize = 74;
 

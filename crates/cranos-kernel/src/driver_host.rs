@@ -19,10 +19,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_boot_info::digest::sha256;
 use cranos_runtime::driver_sdk::{
     DRIVER_ABI_VERSION, DRV_OP_DMA_REQUEST, DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL,
-    DRV_OP_REG_READ, DRV_OP_REG_WRITE, DeviceMatch, DriverCapability, DriverManifest,
+    DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL,
+    DRV_OP_USB_DESC, DRV_OP_USB_RESET_EP, DeviceMatch, DriverCapability, DriverManifest,
     DriverRegistry, DriverStoreIo, GrantHandle, GrantTable, HID_REPORT_WIRE_LEN, HidQueue,
-    HidReport, MAX_RECEIPT_DETAIL_BYTES, SIM_REG_COUNT, SimDevice, SimFaultMode,
-    driver_elf_filename, persist_registry_to, restore_registry_from, truncate_utf8_bytes,
+    HidReport, MAX_RECEIPT_DETAIL_BYTES, SIM_REG_COUNT, SimDevice, SimFaultMode, USB_BULK_HDR_LEN,
+    USB_CONTROL_HDR_LEN, USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN, USB_MAX_SYSCALL_TIMEOUT_MS,
+    UsbBulkReqHeader, UsbControlReqHeader, driver_elf_filename, persist_registry_to,
+    restore_registry_from, truncate_utf8_bytes,
 };
 use cranos_runtime::worker::{
     DEFAULT_MEMORY_LIMIT, EACCES, EFAULT, EINVAL, ENOENT, ENOSPC, WORKER_IMAGE_LIMIT, Workspace,
@@ -306,6 +309,18 @@ impl DriverJobReport {
     }
 }
 
+/// RAII guard stopping any in-flight Bulk IN TRBs and clearing buffered RX bytes on granted USB
+/// interfaces when a Ring-3 driver exits, faults, or is cancelled mid-transfer.
+struct UsbInterfaceQuiesceGuard(Vec<(u16, u16, u8)>);
+
+impl Drop for UsbInterfaceQuiesceGuard {
+    fn drop(&mut self) {
+        for &(vid, pid, iface) in &self.0 {
+            xhci::generic_usb_quiesce_interface(vid, pid, iface);
+        }
+    }
+}
+
 async fn run_driver_once(
     manifest: &DriverManifest,
     elf: &[u8],
@@ -315,6 +330,21 @@ async fn run_driver_once(
 ) -> Result<DriverRunOutcome, String> {
     let grants = GrantTable::from_manifest(manifest, iommu_ok)
         .map_err(|e| format!("manifest policy rejected: {e:?}"))?;
+    let _usb_quiesce = UsbInterfaceQuiesceGuard(
+        manifest
+            .capabilities
+            .iter()
+            .filter_map(|cap| match *cap {
+                DriverCapability::UsbInterface {
+                    vendor_id,
+                    product_id,
+                    interface,
+                    ..
+                } => Some((vendor_id, product_id, interface)),
+                _ => None,
+            })
+            .collect(),
+    );
     let cfg = WorkerConfig {
         args,
         env: Vec::new(),
@@ -506,6 +536,212 @@ pub fn handle_syscall(
             }
             let _ = HOST.lock().hid_queue.pop_matching(vid, pid, iface);
             HID_REPORT_WIRE_LEN as i64
+        }
+        DRV_OP_USB_DESC => {
+            let (vid, pid, iface) = match grants.check_usb_desc(GrantHandle(handle_raw)) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(desc) = xhci::generic_usb_desc(vid, pid, iface) else {
+                return ENOENT;
+            };
+            let encoded = desc.encode();
+            let reply = crate::worker::write_sized_reply(space, &encoded, arg0, arg1);
+            if reply >= 0 {
+                grants.record_granted();
+            } else if reply == EFAULT {
+                grants.record_unauthorized();
+            }
+            reply
+        }
+        DRV_OP_USB_CONTROL => {
+            let (vid, pid, iface) = match grants.check_usb_control(GrantHandle(handle_raw)) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Ok(req_len) = usize::try_from(arg1) else {
+                return EINVAL;
+            };
+            if !(USB_CONTROL_HDR_LEN..=USB_CONTROL_HDR_LEN + USB_MAX_CONTROL_LEN)
+                .contains(&req_len)
+            {
+                return EINVAL;
+            }
+            let Some(hdr_raw) = space.read_user(arg0, USB_CONTROL_HDR_LEN) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let Some(hdr) = UsbControlReqHeader::decode(&hdr_raw) else {
+                return EINVAL;
+            };
+            let w_len = usize::from(hdr.w_length());
+            if w_len > USB_MAX_CONTROL_LEN || req_len != USB_CONTROL_HDR_LEN + w_len {
+                return EINVAL;
+            }
+            let Some(data_va) = arg0.checked_add(USB_CONTROL_HDR_LEN as u64) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let mut data_out = Vec::new();
+            let mut data_in = Vec::new();
+            if hdr.dir_in() {
+                if !space.user_writable(data_va, w_len) {
+                    grants.record_unauthorized();
+                    return EFAULT;
+                }
+                data_in.resize(w_len, 0);
+            } else if w_len > 0 {
+                let Some(bytes) = space.read_user(data_va, w_len) else {
+                    grants.record_unauthorized();
+                    return EFAULT;
+                };
+                data_out = bytes;
+            }
+            let timeout_ms = if hdr.timeout_ms == 0 {
+                USB_MAX_SYSCALL_TIMEOUT_MS
+            } else {
+                hdr.timeout_ms.min(USB_MAX_SYSCALL_TIMEOUT_MS)
+            } as u64;
+            match xhci::generic_usb_control(
+                vid,
+                pid,
+                iface,
+                hdr.setup,
+                &data_out,
+                &mut data_in,
+                timeout_ms,
+            ) {
+                Ok(n) => {
+                    if hdr.dir_in() && n > 0 && !space.write_user(data_va, &data_in[..n]) {
+                        grants.record_unauthorized();
+                        return EFAULT;
+                    }
+                    grants.record_granted();
+                    n as i64
+                }
+                Err(EACCES) => {
+                    grants.record_unauthorized();
+                    EACCES
+                }
+                Err(e) => e,
+            }
+        }
+        DRV_OP_USB_BULK_OUT => {
+            let (vid, pid, iface) = match grants.check_usb_bulk(GrantHandle(handle_raw)) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Ok(req_len) = usize::try_from(arg1) else {
+                return EINVAL;
+            };
+            if !(USB_BULK_HDR_LEN..=USB_BULK_HDR_LEN + USB_MAX_BULK_LEN).contains(&req_len) {
+                return EINVAL;
+            }
+            let Some(hdr_raw) = space.read_user(arg0, USB_BULK_HDR_LEN) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let Some(hdr) = UsbBulkReqHeader::decode(&hdr_raw) else {
+                return EINVAL;
+            };
+            let payload_len = req_len - USB_BULK_HDR_LEN;
+            let Some(data_va) = arg0.checked_add(USB_BULK_HDR_LEN as u64) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let payload = if payload_len > 0 {
+                let Some(bytes) = space.read_user(data_va, payload_len) else {
+                    grants.record_unauthorized();
+                    return EFAULT;
+                };
+                bytes
+            } else {
+                Vec::new()
+            };
+            let timeout_ms = if hdr.timeout_ms == 0 {
+                20
+            } else {
+                hdr.timeout_ms.min(USB_MAX_SYSCALL_TIMEOUT_MS)
+            } as u64;
+            match xhci::generic_usb_bulk_out(vid, pid, iface, hdr.ep_addr, &payload, timeout_ms) {
+                Ok(n) => {
+                    grants.record_granted();
+                    n as i64
+                }
+                Err(EACCES) => {
+                    grants.record_unauthorized();
+                    EACCES
+                }
+                Err(e) => e,
+            }
+        }
+        DRV_OP_USB_BULK_IN => {
+            let (vid, pid, iface) = match grants.check_usb_bulk(GrantHandle(handle_raw)) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Ok(req_len) = usize::try_from(arg1) else {
+                return EINVAL;
+            };
+            if req_len <= USB_BULK_HDR_LEN || req_len > USB_BULK_HDR_LEN + USB_MAX_BULK_LEN {
+                return EINVAL;
+            }
+            let Some(hdr_raw) = space.read_user(arg0, USB_BULK_HDR_LEN) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let Some(hdr) = UsbBulkReqHeader::decode(&hdr_raw) else {
+                return EINVAL;
+            };
+            let payload_len = req_len - USB_BULK_HDR_LEN;
+            let Some(data_va) = arg0.checked_add(USB_BULK_HDR_LEN as u64) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            if !space.user_writable(data_va, payload_len) {
+                grants.record_unauthorized();
+                return EFAULT;
+            }
+            let timeout_ms = hdr.timeout_ms.min(USB_MAX_SYSCALL_TIMEOUT_MS) as u64;
+            let mut buf = vec![0u8; payload_len];
+            match xhci::generic_usb_bulk_in(vid, pid, iface, hdr.ep_addr, &mut buf, timeout_ms) {
+                Ok(n) => {
+                    if n > 0 && !space.write_user(data_va, &buf[..n]) {
+                        grants.record_unauthorized();
+                        return EFAULT;
+                    }
+                    grants.record_granted();
+                    n as i64
+                }
+                Err(EACCES) => {
+                    grants.record_unauthorized();
+                    EACCES
+                }
+                Err(e) => e,
+            }
+        }
+        DRV_OP_USB_RESET_EP => {
+            let (vid, pid, iface) = match grants.check_usb_bulk(GrantHandle(handle_raw)) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Ok(ep_addr) = u8::try_from(arg0) else {
+                return EINVAL;
+            };
+            if arg1 != 0 {
+                return EINVAL;
+            }
+            match xhci::generic_usb_reset_ep(vid, pid, iface, ep_addr) {
+                Ok(()) => {
+                    grants.record_granted();
+                    0
+                }
+                Err(EACCES) => {
+                    grants.record_unauthorized();
+                    EACCES
+                }
+                Err(e) => e,
+            }
         }
         _ => {
             grants.record_unauthorized();
@@ -804,6 +1040,11 @@ fn parse_device_match(val: &serde_json::Value) -> Result<DeviceMatch, String> {
             product_id: req_u16(val, "product_id")?,
             interface: opt_u8(val, "interface", 0)?,
         }),
+        "usb_interface" => Ok(DeviceMatch::UsbInterface {
+            vendor_id: req_u16(val, "vendor_id")?,
+            product_id: req_u16(val, "product_id")?,
+            interface: opt_u8(val, "interface", 0)?,
+        }),
         "pci" => Ok(DeviceMatch::Pci {
             vendor_id: req_u16(val, "vendor_id")?,
             device_id: req_u16(val, "device_id")?,
@@ -827,6 +1068,13 @@ fn parse_capability(val: &serde_json::Value) -> Result<DriverCapability, String>
             vendor_id: req_u16(val, "vendor_id")?,
             product_id: req_u16(val, "product_id")?,
             interface: opt_u8(val, "interface", 0)?,
+        }),
+        "usb_interface" => Ok(DriverCapability::UsbInterface {
+            vendor_id: req_u16(val, "vendor_id")?,
+            product_id: req_u16(val, "product_id")?,
+            interface: opt_u8(val, "interface", 0)?,
+            allow_control: opt_bool(val, "allow_control", true)?,
+            allow_bulk: opt_bool(val, "allow_bulk", true)?,
         }),
         "pci_dma" => Ok(DriverCapability::PciDma {
             bus: opt_u8(val, "bus", 0)?,
@@ -1486,6 +1734,35 @@ pub fn status_json() -> String {
             )
         })
         .collect();
+    let usb_interfaces: Vec<String> = xhci::generic_usb_devices()
+        .into_iter()
+        .map(|u| {
+            let eps: Vec<String> = u
+                .endpoints
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"ep_addr\":{},\"ep_hex\":\"{:#04x}\",\"attrs\":{},\"mps\":{},\"burst\":{},\"interval\":{}}}",
+                        e.ep_addr, e.ep_addr, e.attrs, e.mps, e.burst, e.interval
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"vendor_id\":{},\"product_id\":{},\"vid_hex\":\"{:04x}\",\"pid_hex\":\"{:04x}\",\"interface\":{},\"class\":{},\"subclass\":{},\"protocol\":{},\"speed\":{},\"device_interface_count\":{},\"endpoints\":[{}]}}",
+                u.vendor_id,
+                u.product_id,
+                u.vendor_id,
+                u.product_id,
+                u.interface,
+                u.class,
+                u.subclass,
+                u.protocol,
+                u.speed,
+                u.device_interface_count,
+                eps.join(",")
+            )
+        })
+        .collect();
 
     let mut host = HOST.lock();
     host.ensure_default_sim();
@@ -1519,6 +1796,11 @@ pub fn status_json() -> String {
                     product_id,
                     interface,
                 } => format!("usb_hid:{vendor_id:04x}:{product_id:04x}:{interface}"),
+                DeviceMatch::UsbInterface {
+                    vendor_id,
+                    product_id,
+                    interface,
+                } => format!("usb_interface:{vendor_id:04x}:{product_id:04x}:{interface}"),
                 DeviceMatch::Pci {
                     vendor_id,
                     device_id,
@@ -1568,7 +1850,7 @@ pub fn status_json() -> String {
     drop(host);
 
     format!(
-        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":{},\"autostart_pending\":{},\"allocated_bytes\":{},\"store_generation\":{},\"active_bank\":{},\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[{}],\"usb_hid_devices\":[{}],\"installed\":[{}],\"boot_restored\":[{}],\"receipts_count\":{}}}\n",
+        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":{},\"autostart_pending\":{},\"allocated_bytes\":{},\"store_generation\":{},\"active_bank\":{},\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[{}],\"usb_hid_devices\":[{}],\"usb_interface_devices\":[{}],\"installed\":[{}],\"boot_restored\":[{}],\"receipts_count\":{}}}\n",
         DRIVER_ABI_VERSION,
         iommu_hw_present(),
         iommu_driver_domain_active(),
@@ -1582,6 +1864,7 @@ pub fn status_json() -> String {
         hid_queue_dropped,
         sims.join(","),
         usb_hids.join(","),
+        usb_interfaces.join(","),
         installed.join(","),
         boot_restored.join(","),
         receipts_count

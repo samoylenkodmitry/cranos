@@ -1,7 +1,12 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
+use cranos_runtime::driver_sdk::{
+    USB_MAX_BULK_LEN, USB_MAX_IFACE_EPS, UsbEndpointDesc, UsbInterfaceDesc,
+    validate_usb_control_setup,
+};
 use cranos_runtime::hid_mouse::MouseReport;
+use cranos_runtime::worker::{EACCES, EAGAIN, EIO, EINVAL, ENOENT};
 use cranos_runtime::xhci_quirks::{should_route_intel_xhci_ports, XhciPciId, PCI_VENDOR_INTEL};
 
 use crate::cpu;
@@ -493,6 +498,149 @@ struct FoundMsc {
     bulk_out_burst: u8,
 }
 
+const MAX_GENERIC_USB_DEVICES: usize = 8;
+const GENERIC_USB_DMA_BYTES: usize = 4096;
+const GENERIC_USB_MAX_RX_BUF: usize = 16 * 1024;
+
+struct FoundGenericEp {
+    ep_addr: u8,
+    attrs: u8,
+    mps: u16,
+    burst: u8,
+    interval: u8,
+}
+
+struct FoundGenericIface {
+    iface_num: u8,
+    class: u8,
+    subclass: u8,
+    protocol: u8,
+    endpoints: Vec<FoundGenericEp>,
+}
+
+struct GenericUsbEp {
+    ep_addr: u8,
+    dci: u8,
+    attrs: u8,
+    mps: u16,
+    burst: u8,
+    interval: u8,
+    ring: TrbRing,
+    dma_phys: u64,
+    in_pending: bool,
+    in_req_len: usize,
+    in_zlp_seen: bool,
+    halted: bool,
+    last_err: u32,
+    rx_buf: Vec<u8>,
+    rx_pos: usize,
+}
+
+impl GenericUsbEp {
+    fn is_in(&self) -> bool {
+        (self.ep_addr & 0x80) != 0
+    }
+
+    fn take_buffered(&mut self, dst: &mut [u8]) -> usize {
+        if self.rx_pos >= self.rx_buf.len() || dst.is_empty() {
+            return 0;
+        }
+        let avail = self.rx_buf.len() - self.rx_pos;
+        let n = avail.min(dst.len());
+        dst[..n].copy_from_slice(&self.rx_buf[self.rx_pos..self.rx_pos + n]);
+        self.rx_pos += n;
+        if self.rx_pos == self.rx_buf.len() {
+            self.rx_buf.clear();
+            self.rx_pos = 0;
+        }
+        n
+    }
+
+    fn complete_in_event(&mut self, ev: Trb) {
+        self.in_pending = false;
+        let cc = (ev.status >> 24) & 0xFF;
+        let residual = (ev.status & 0x00FF_FFFF) as usize;
+        if cc == 1 || cc == 13 {
+            let got = self.in_req_len.saturating_sub(residual);
+            if got > 0 {
+                if self.rx_pos > 0
+                    && (self.rx_pos == self.rx_buf.len()
+                        || self.rx_buf.len().saturating_add(got) > GENERIC_USB_MAX_RX_BUF)
+                {
+                    self.rx_buf.drain(..self.rx_pos);
+                    self.rx_pos = 0;
+                }
+                let room = GENERIC_USB_MAX_RX_BUF.saturating_sub(self.rx_buf.len());
+                let keep = got.min(room);
+                if keep > 0 {
+                    let src =
+                        unsafe { core::slice::from_raw_parts(self.dma_phys as *const u8, keep) };
+                    self.rx_buf.extend_from_slice(src);
+                }
+            } else {
+                self.in_zlp_seen = true;
+            }
+        } else if !matches!(cc, 26..=28) {
+            self.last_err = cc;
+            if matches!(cc, 3 | 4 | 6) {
+                self.halted = true;
+            }
+        }
+    }
+}
+
+struct GenericUsbIface {
+    iface_num: u8,
+    class: u8,
+    subclass: u8,
+    protocol: u8,
+    endpoints: Vec<GenericUsbEp>,
+}
+
+struct GenericUsbDevice {
+    port: u8,
+    route: u32,
+    slot_id: u8,
+    speed: u8,
+    vendor_id: u16,
+    product_id: u16,
+    total_alt0_ifaces: u8,
+    ep0_ring: TrbRing,
+    ep0_dma_phys: u64,
+    interfaces: Vec<GenericUsbIface>,
+}
+
+fn complete_generic_in_on_ifaces(slot_id: u8, interfaces: &mut [GenericUsbIface], ev: Trb) -> bool {
+    let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
+    if ev_slot != slot_id {
+        return false;
+    }
+    let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
+    for iface in interfaces {
+        for ep in &mut iface.endpoints {
+            if ep.is_in() && ep.dci == ev_dci {
+                ep.complete_in_event(ev);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Public discovery summary of an unclaimed nonessential USB interface mediated for Ring-3 drivers.
+#[derive(Clone, Debug)]
+pub struct GenericUsbSummary {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub interface: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    pub speed: u8,
+    pub device_interface_count: u8,
+    pub endpoints: Vec<UsbEndpointDesc>,
+}
+
 struct XhciController {
     pci_loc: (u8, u8, u8),
     cap_base: u64,
@@ -510,6 +658,7 @@ struct XhciController {
     msc_devices: Vec<Option<UsbDisk>>,
     ncm_device: Option<NcmDevice>,
     adb_device: Option<AdbDevice>,
+    generic_usb_devices: Vec<Option<GenericUsbDevice>>,
     usb_devices: Vec<UsbDeviceInfo>,
     port_bound_slot: [u8; MAX_PORTS_TRACKED],
     port_child_slots: Vec<(u8, u8)>,
@@ -856,6 +1005,12 @@ impl XhciController {
             && dci == adb.in_dci
         {
             adb.complete_in_event(ev);
+            return;
+        }
+        for dev in self.generic_usb_devices.iter_mut().flatten() {
+            if complete_generic_in_on_ifaces(dev.slot_id, &mut dev.interfaces, ev) {
+                return;
+            }
         }
     }
 
@@ -1038,6 +1193,18 @@ impl XhciController {
         setup_packet: u64,
         data_buf: Option<(u64, u16, bool)>,
     ) -> Option<usize> {
+        self.control_transfer_len_timeout(slot_id, ep0_ring, setup_packet, data_buf, 500, |_| false)
+    }
+
+    fn control_transfer_len_timeout(
+        &mut self,
+        slot_id: u8,
+        ep0_ring: &mut TrbRing,
+        setup_packet: u64,
+        data_buf: Option<(u64, u16, bool)>,
+        timeout_ms: u64,
+        mut extra_transfer: impl FnMut(Trb) -> bool,
+    ) -> Option<usize> {
         let trt = match data_buf {
             None => 0u32,
             Some((_, _, true)) => 3u32,
@@ -1061,7 +1228,7 @@ impl XhciController {
         self.ring_doorbell(slot_id, 1);
 
         let mut data_got = data_buf.map_or(0, |(_, l, _)| l as usize);
-        let deadline = cpu::now_nanos() + 500_000_000;
+        let deadline = cpu::now_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000));
         while cpu::now_nanos() < deadline {
             if let Some(ev) = self.pop_event() {
                 let ty = (ev.control >> 10) & 0x3F;
@@ -1091,13 +1258,16 @@ impl XhciController {
                         }
                         return None;
                     }
-                    self.dispatch_transfer_event(ev);
+                    if !extra_transfer(ev) {
+                        self.dispatch_transfer_event(ev);
+                    }
                 } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
                     self.stash_hotplug_event(ev);
                 }
             }
             core::hint::spin_loop();
         }
+        self.stop_and_reset_ep_ring(slot_id, 1, ep0_ring);
         None
     }
 
@@ -2029,11 +2199,11 @@ impl XhciController {
         ProbeOutcome::Bound(slot_id)
     }
 
-    fn stop_and_reset_adb_ring(&mut self, slot_id: u8, dci: u8, ring: &TrbRing) {
+    fn stop_and_reset_ep_ring(&mut self, slot_id: u8, dci: u8, ring: &TrbRing) {
         let ep_ctrl = ((dci as u32) << 16) | ((slot_id as u32) << 24);
         if let Err(cc) = self.send_command_cc(0, (TRB_TYPE_STOP_EP << 10) | ep_ctrl) {
             kprintln!(
-                "[xhci] ADB STOP_EP slot={} dci={} failed cc={}",
+                "[xhci] STOP_EP slot={} dci={} failed cc={}",
                 slot_id,
                 dci,
                 cc
@@ -2224,7 +2394,7 @@ impl XhciController {
                         if cc == 6 {
                             self.clear_adb_ep_halt(adb, false);
                         } else if matches!(cc, 3 | 4) {
-                            self.stop_and_reset_adb_ring(adb.slot_id, adb.out_dci, &adb.out_ring);
+                            self.stop_and_reset_ep_ring(adb.slot_id, adb.out_dci, &adb.out_ring);
                         }
                         return Err(alloc::format!("USB ADB OUT error cc={cc}"));
                     }
@@ -2241,7 +2411,7 @@ impl XhciController {
                 core::hint::spin_loop();
             }
         }
-        self.stop_and_reset_adb_ring(adb.slot_id, adb.out_dci, &adb.out_ring);
+        self.stop_and_reset_ep_ring(adb.slot_id, adb.out_dci, &adb.out_ring);
         Err(String::from("USB ADB OUT timed out"))
     }
 
@@ -2299,6 +2469,20 @@ impl XhciController {
                 "[xhci] Unplugged USB ADB device on port {}",
                 format_port(port, route)
             );
+        }
+        for slot_opt in &mut self.generic_usb_devices {
+            if let Some(dev) = slot_opt.as_ref()
+                && dev.port == port
+            {
+                let (vid, pid, route) = (dev.vendor_id, dev.product_id, dev.route);
+                *slot_opt = None;
+                kprintln!(
+                    "[xhci] Unplugged mediated USB {:04x}:{:04x} on port {}",
+                    vid,
+                    pid,
+                    format_port(port, route)
+                );
+            }
         }
         self.usb_devices.retain(|d| d.port != port);
         let mut child_slots = Vec::new();
@@ -2846,6 +3030,12 @@ impl XhciController {
         let mut in_hub_iface = false;
         let mut found_hub_ep: Option<(u8, u16, u8)> = None;
         let mut is_hub = usb_info.dev_class == 9;
+        let mut generic_ifaces: Vec<FoundGenericIface> = Vec::new();
+        let mut seen_alt0_ifaces: Vec<u8> = Vec::new();
+        let mut cur_generic_iface: Option<usize> = None;
+        let mut last_generic_ep: Option<(usize, usize)> = None;
+        let mut generic_ep_count = 0usize;
+        let mut seen_generic_dcis: u32 = 0;
         let mut pos = 0usize;
         while pos + 2 <= cfg.len() {
             let len = cfg[pos] as usize;
@@ -2867,7 +3057,24 @@ impl XhciController {
                 cur_msc = None;
                 last_msc_dir = 0;
                 in_hub_iface = false;
+                cur_generic_iface = None;
+                last_generic_ep = None;
                 if alt_setting == 0 {
+                    if !seen_alt0_ifaces.contains(&iface_num) {
+                        seen_alt0_ifaces.push(iface_num);
+                    }
+                    if generic_ifaces.len() < 8
+                        && !generic_ifaces.iter().any(|i| i.iface_num == iface_num)
+                    {
+                        generic_ifaces.push(FoundGenericIface {
+                            iface_num,
+                            class: cls,
+                            subclass: sub,
+                            protocol: proto,
+                            endpoints: Vec::new(),
+                        });
+                        cur_generic_iface = Some(generic_ifaces.len() - 1);
+                    }
                     if cls == 9 {
                         is_hub = true;
                         in_hub_iface = true;
@@ -2899,24 +3106,56 @@ impl XhciController {
                 }
             } else if dtype == 0x21 && len >= 9 && cur_hid.is_some() && cfg[pos + 6] == 0x22 {
                 descriptor_len = u16::from_le_bytes([cfg[pos + 7], cfg[pos + 8]]);
-            } else if dtype == 0x30 && len >= 6 && last_msc_dir != 0 {
+            } else if dtype == 0x30 && len >= 6 && (last_msc_dir != 0 || last_generic_ep.is_some()) {
                 let burst = cfg[pos + 2].min(15);
-                if let Some(m) = cur_msc.as_mut().or(found_msc.as_mut()) {
-                    if last_msc_dir == 1 {
-                        m.bulk_in_burst = burst;
-                    } else if last_msc_dir == 2 {
-                        m.bulk_out_burst = burst;
+                if last_msc_dir != 0 {
+                    if let Some(m) = cur_msc.as_mut().or(found_msc.as_mut()) {
+                        if last_msc_dir == 1 {
+                            m.bulk_in_burst = burst;
+                        } else if last_msc_dir == 2 {
+                            m.bulk_out_burst = burst;
+                        }
+                    }
+                    last_msc_dir = 0;
+                }
+                if let Some((ii, ei)) = last_generic_ep.take() {
+                    if let Some(ep) = generic_ifaces.get_mut(ii).and_then(|i| i.endpoints.get_mut(ei)) {
+                        ep.burst = burst;
                     }
                 }
-                last_msc_dir = 0;
             } else if dtype == 5 && len >= 7 {
                 last_msc_dir = 0;
+                last_generic_ep = None;
                 let ep_addr_raw = cfg[pos + 2];
                 let attrs_raw = cfg[pos + 3];
                 let mps_raw = u16::from_le_bytes([cfg[pos + 4], cfg[pos + 5]]) & 0x7FF;
                 let interval_raw = cfg[pos + 6];
                 if usb_info.endpoints.len() < 24 {
                     usb_info.endpoints.push((ep_addr_raw, attrs_raw, mps_raw, interval_raw));
+                }
+                if let Some(ii) = cur_generic_iface
+                    && (attrs_raw & 0x03) == 2
+                    && generic_ep_count < USB_MAX_IFACE_EPS
+                {
+                    let ep_num = ep_addr_raw & 0x0F;
+                    let dci = if (ep_addr_raw & 0x80) != 0 {
+                        ep_num * 2 + 1
+                    } else {
+                        ep_num * 2
+                    };
+                    if (2..32).contains(&dci) && (seen_generic_dcis & (1u32 << dci)) == 0 {
+                        seen_generic_dcis |= 1u32 << dci;
+                        generic_ep_count += 1;
+                        let eps = &mut generic_ifaces[ii].endpoints;
+                        eps.push(FoundGenericEp {
+                            ep_addr: ep_addr_raw,
+                            attrs: attrs_raw,
+                            mps: mps_raw.clamp(8, 1024),
+                            burst: 0,
+                            interval: interval_raw,
+                        });
+                        last_generic_ep = Some((ii, eps.len() - 1));
+                    }
                 }
                 if in_hub_iface
                     && found_hub_ep.is_none()
@@ -2998,11 +3237,21 @@ impl XhciController {
             && found_ncm.is_none()
             && found_adb.is_none()
             && route.depth < MAX_HUB_DEPTH;
+        let bind_generic = found.is_empty()
+            && found_msc.is_none()
+            && found_ncm.is_none()
+            && found_adb.is_none()
+            && !is_hub
+            && dev_vendor != 0
+            && dev_product != 0
+            && generic_ep_count > 0
+            && self.generic_usb_devices.iter().flatten().count() < MAX_GENERIC_USB_DEVICES;
         if found.is_empty()
             && found_msc.is_none()
             && found_ncm.is_none()
             && found_adb.is_none()
             && !probe_hub
+            && !bind_generic
         {
             if is_hub {
                 kprintln!(
@@ -3074,6 +3323,22 @@ impl XhciController {
         {
             return self.bind_adb(
                 route, speed, slot_id, dev_ctx, in_ctx, desc_buf, ep0_ring, dev_meta, adb,
+            );
+        }
+
+        if found.is_empty() && bind_generic {
+            let total_alt0_ifaces = seen_alt0_ifaces.len().min(255) as u8;
+            return self.bind_generic_usb(
+                route,
+                speed,
+                slot_id,
+                dev_ctx,
+                in_ctx,
+                ep0_ring,
+                dev_vendor,
+                dev_product,
+                total_alt0_ifaces,
+                generic_ifaces,
             );
         }
 
@@ -3368,6 +3633,523 @@ impl XhciController {
     fn poll_transfers_only(&mut self) {
         self.poll_events_inner(false);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_generic_usb(
+        &mut self,
+        route: UsbRoute,
+        speed: u32,
+        slot_id: u8,
+        dev_ctx: u64,
+        in_ctx: u64,
+        ep0_ring: TrbRing,
+        vendor_id: u16,
+        product_id: u16,
+        total_alt0_ifaces: u8,
+        found_ifaces: Vec<FoundGenericIface>,
+    ) -> ProbeOutcome {
+        let Some(ep0_dma_phys) = mem::alloc_dma_zeroed(GENERIC_USB_DMA_BYTES, 4096) else {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
+        };
+
+        let mut interfaces = Vec::with_capacity(found_ifaces.len());
+        let mut add_flags = 1u32;
+        let mut max_entries = 1u32;
+        let mut ep_total = 0usize;
+        for iface in found_ifaces {
+            let mut eps = Vec::with_capacity(iface.endpoints.len());
+            for ep in iface.endpoints {
+                let is_in = (ep.ep_addr & 0x80) != 0;
+                let ep_num = ep.ep_addr & 0x0F;
+                let dci = if is_in { ep_num * 2 + 1 } else { ep_num * 2 };
+                if !(2..32).contains(&dci) {
+                    continue;
+                }
+                let (Some(ring), Some(dma_phys)) = (
+                    TrbRing::new(),
+                    mem::alloc_dma_zeroed(GENERIC_USB_DMA_BYTES, 4096),
+                ) else {
+                    self.disable_slot(slot_id);
+                    return ProbeOutcome::Retryable;
+                };
+                add_flags |= 1u32 << dci;
+                max_entries = max_entries.max(dci as u32);
+                ep_total += 1;
+                eps.push(GenericUsbEp {
+                    ep_addr: ep.ep_addr,
+                    dci,
+                    attrs: ep.attrs,
+                    mps: ep.mps,
+                    burst: ep.burst,
+                    interval: ep.interval,
+                    ring,
+                    dma_phys,
+                    in_pending: false,
+                    in_req_len: 0,
+                    in_zlp_seen: false,
+                    halted: false,
+                    last_err: 0,
+                    rx_buf: Vec::new(),
+                    rx_pos: 0,
+                });
+            }
+            interfaces.push(GenericUsbIface {
+                iface_num: iface.iface_num,
+                class: iface.class,
+                subclass: iface.subclass,
+                protocol: iface.protocol,
+                endpoints: eps,
+            });
+        }
+        if ep_total == 0 {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::NonHid;
+        }
+
+        unsafe {
+            core::ptr::write_bytes(in_ctx as *mut u8, 0, 33 * self.ctx_size);
+            core::ptr::copy_nonoverlapping(
+                dev_ctx as *const u8,
+                (in_ctx + self.ctx_size as u64) as *mut u8,
+                self.ctx_size,
+            );
+            self.ctx_ptr(in_ctx, 0).add(1).write_volatile(add_flags);
+            let slot_c = self.ctx_ptr(in_ctx, 1);
+            let cur_d0 = slot_c.add(0).read_volatile();
+            let new_entries = ((cur_d0 >> 27) & 0x1F).max(max_entries);
+            slot_c
+                .add(0)
+                .write_volatile((cur_d0 & !(0x1F << 27)) | (new_entries << 27));
+            for iface in &interfaces {
+                for ep in &iface.endpoints {
+                    self.write_bulk_ep_ctx(
+                        in_ctx,
+                        ep.dci,
+                        ep.is_in(),
+                        ep.mps,
+                        ep.burst,
+                        ep.ring.phys,
+                    );
+                }
+            }
+        }
+        if self
+            .send_command(
+                in_ctx,
+                (TRB_TYPE_CONFIGURE_EP << 10) | ((slot_id as u32) << 24),
+            )
+            .is_none()
+        {
+            self.disable_slot(slot_id);
+            return ProbeOutcome::Retryable;
+        }
+
+        kprintln!(
+            "[xhci] Bound mediated USB {:04x}:{:04x} on {:02x}:{:02x}.{} port={} (slot={} speed={} ifaces={} bulk_eps={})",
+            vendor_id,
+            product_id,
+            self.pci_loc.0,
+            self.pci_loc.1,
+            self.pci_loc.2,
+            format_port(route.root_port, route.route_string),
+            slot_id,
+            speed,
+            interfaces.len(),
+            ep_total,
+        );
+
+        let dev = GenericUsbDevice {
+            port: route.root_port,
+            route: route.route_string,
+            slot_id,
+            speed: speed as u8,
+            vendor_id,
+            product_id,
+            total_alt0_ifaces: total_alt0_ifaces.max(interfaces.len().min(255) as u8),
+            ep0_ring,
+            ep0_dma_phys,
+            interfaces,
+        };
+        if let Some(empty) = self.generic_usb_devices.iter_mut().find(|s| s.is_none()) {
+            *empty = Some(dev);
+        } else {
+            self.generic_usb_devices.push(Some(dev));
+        }
+        self.record_bound_slot(route, slot_id);
+        ProbeOutcome::Bound(slot_id)
+    }
+
+    fn generic_usb_control_op(
+        &mut self,
+        dev: &mut GenericUsbDevice,
+        iface_num: u8,
+        setup: [u8; 8],
+        data_out: &[u8],
+        data_in: &mut [u8],
+        timeout_ms: u64,
+    ) -> Result<usize, i64> {
+        let device_iface_count = dev.total_alt0_ifaces;
+        let iface_eps: Vec<u8> = dev
+            .interfaces
+            .iter()
+            .find(|i| i.iface_num == iface_num)
+            .ok_or(ENOENT)?
+            .endpoints
+            .iter()
+            .map(|e| e.ep_addr)
+            .collect();
+        let validated =
+            validate_usb_control_setup(setup, iface_num, &iface_eps, device_iface_count)?;
+        if validated.dir_in {
+            if data_in.len() < validated.w_length {
+                return Err(EINVAL);
+            }
+            if validated.w_length > 0 {
+                unsafe {
+                    core::ptr::write_bytes(dev.ep0_dma_phys as *mut u8, 0, validated.w_length);
+                }
+            }
+        } else {
+            if data_out.len() != validated.w_length {
+                return Err(EINVAL);
+            }
+            if validated.w_length > 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data_out.as_ptr(),
+                        dev.ep0_dma_phys as *mut u8,
+                        validated.w_length,
+                    );
+                }
+            }
+        }
+        let data_arg = if validated.w_length > 0 {
+            Some((dev.ep0_dma_phys, validated.w_length as u16, validated.dir_in))
+        } else {
+            None
+        };
+        let slot_id = dev.slot_id;
+        let ep0_ring = &mut dev.ep0_ring;
+        let interfaces = &mut dev.interfaces;
+        let Some(got) = self.control_transfer_len_timeout(
+            slot_id,
+            ep0_ring,
+            validated.setup_u64,
+            data_arg,
+            timeout_ms,
+            |ev| complete_generic_in_on_ifaces(slot_id, interfaces, ev),
+        ) else {
+            return Err(EIO);
+        };
+        if validated.dir_in {
+            let n = got.min(validated.w_length).min(data_in.len());
+            if n > 0 {
+                let src = unsafe { core::slice::from_raw_parts(dev.ep0_dma_phys as *const u8, n) };
+                data_in[..n].copy_from_slice(src);
+            }
+            Ok(n)
+        } else {
+            Ok(validated.w_length)
+        }
+    }
+
+    fn generic_usb_bulk_out_op(
+        &mut self,
+        dev: &mut GenericUsbDevice,
+        iface_num: u8,
+        ep_addr: u8,
+        data: &[u8],
+        timeout_ms: u64,
+    ) -> Result<usize, i64> {
+        if data.len() > USB_MAX_BULK_LEN {
+            return Err(EINVAL);
+        }
+        let iface_idx = dev
+            .interfaces
+            .iter()
+            .position(|i| i.iface_num == iface_num)
+            .ok_or(ENOENT)?;
+        let ep_idx = dev.interfaces[iface_idx]
+            .endpoints
+            .iter()
+            .position(|e| e.ep_addr == ep_addr)
+            .ok_or(EACCES)?;
+        if (ep_addr & 0x80) != 0 {
+            return Err(EINVAL);
+        }
+        let dci = {
+            if dev.interfaces[iface_idx].endpoints[ep_idx].halted {
+                let dci = dev.interfaces[iface_idx].endpoints[ep_idx].dci;
+                let ep0 = &mut dev.ep0_ring;
+                let ep = &mut dev.interfaces[iface_idx].endpoints[ep_idx];
+                ep.halted = false;
+                self.clear_ep_halt(dev.slot_id, ep0, dci, ep_addr, &mut ep.ring);
+            }
+            let ep = &mut dev.interfaces[iface_idx].endpoints[ep_idx];
+            if !data.is_empty() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        ep.dma_phys as *mut u8,
+                        data.len(),
+                    );
+                }
+            }
+            let _ = ep.ring.push(
+                ep.dma_phys,
+                data.len() as u32,
+                (TRB_TYPE_NORMAL << 10) | (1 << 5), // IOC
+            );
+            ep.dci
+        };
+        self.ring_doorbell(dev.slot_id, dci as u32);
+        let deadline = cpu::now_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000));
+        while cpu::now_nanos() < deadline {
+            if let Some(ev) = self.pop_event() {
+                let ty = (ev.control >> 10) & 0x3F;
+                if ty == TRB_TYPE_TRANSFER_EVENT {
+                    let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
+                    let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
+                    if ev_slot == dev.slot_id && ev_dci == dci {
+                        let cc = (ev.status >> 24) & 0xFF;
+                        let residual = (ev.status & 0x00FF_FFFF) as usize;
+                        if cc == 1 || cc == 13 {
+                            return Ok(data.len().saturating_sub(residual));
+                        }
+                        if cc == 6 {
+                            let ep0 = &mut dev.ep0_ring;
+                            let ring = &mut dev.interfaces[iface_idx].endpoints[ep_idx].ring;
+                            self.clear_ep_halt(dev.slot_id, ep0, dci, ep_addr, ring);
+                        } else if matches!(cc, 3 | 4) {
+                            let ring = &dev.interfaces[iface_idx].endpoints[ep_idx].ring;
+                            self.stop_and_reset_ep_ring(dev.slot_id, dci, ring);
+                        }
+                        return Err(EIO);
+                    }
+                    if !complete_generic_in_on_ifaces(dev.slot_id, &mut dev.interfaces, ev) {
+                        self.dispatch_transfer_event(ev);
+                    }
+                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
+                    self.stash_hotplug_event(ev);
+                }
+            } else {
+                self.pump_ncm_tx();
+                core::hint::spin_loop();
+            }
+        }
+        let ring = &dev.interfaces[iface_idx].endpoints[ep_idx].ring;
+        self.stop_and_reset_ep_ring(dev.slot_id, dci, ring);
+        Err(EAGAIN)
+    }
+
+    fn generic_usb_bulk_in_op(
+        &mut self,
+        dev: &mut GenericUsbDevice,
+        iface_num: u8,
+        ep_addr: u8,
+        dst: &mut [u8],
+        timeout_ms: u64,
+    ) -> Result<usize, i64> {
+        if dst.is_empty() || dst.len() > USB_MAX_BULK_LEN {
+            return Err(EINVAL);
+        }
+        let iface_idx = dev
+            .interfaces
+            .iter()
+            .position(|i| i.iface_num == iface_num)
+            .ok_or(ENOENT)?;
+        let ep_idx = dev.interfaces[iface_idx]
+            .endpoints
+            .iter()
+            .position(|e| e.ep_addr == ep_addr)
+            .ok_or(EACCES)?;
+        if (ep_addr & 0x80) == 0 {
+            return Err(EINVAL);
+        }
+        {
+            let ep = &mut dev.interfaces[iface_idx].endpoints[ep_idx];
+            let buffered = ep.take_buffered(dst);
+            if buffered > 0 {
+                return Ok(buffered);
+            }
+            if ep.in_zlp_seen {
+                ep.in_zlp_seen = false;
+                return Ok(0);
+            }
+            if ep.last_err != 0 {
+                ep.last_err = 0;
+                return Err(EIO);
+            }
+        }
+        if dev.interfaces[iface_idx].endpoints[ep_idx].halted {
+            let dci = dev.interfaces[iface_idx].endpoints[ep_idx].dci;
+            let ep0 = &mut dev.ep0_ring;
+            let ep = &mut dev.interfaces[iface_idx].endpoints[ep_idx];
+            ep.halted = false;
+            ep.in_pending = false;
+            self.clear_ep_halt(dev.slot_id, ep0, dci, ep_addr, &mut ep.ring);
+        }
+        let dci = {
+            let ep = &mut dev.interfaces[iface_idx].endpoints[ep_idx];
+            if !ep.in_pending {
+                let mps = (ep.mps as usize).max(8);
+                let max_aligned = (GENERIC_USB_DMA_BYTES / mps).max(1) * mps;
+                let xfer_len = dst
+                    .len()
+                    .max(mps)
+                    .div_ceil(mps)
+                    .saturating_mul(mps)
+                    .min(max_aligned);
+                ep.ring.push(
+                    ep.dma_phys,
+                    xfer_len as u32,
+                    (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2), // IOC | ISP
+                );
+                ep.in_pending = true;
+                ep.in_req_len = xfer_len;
+                self.ring_doorbell(dev.slot_id, ep.dci as u32);
+            }
+            ep.dci
+        };
+
+        let deadline = cpu::now_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000));
+        loop {
+            if let Some(ev) = self.pop_event() {
+                let ty = (ev.control >> 10) & 0x3F;
+                if ty == TRB_TYPE_TRANSFER_EVENT {
+                    let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
+                    let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
+                    if ev_slot == dev.slot_id && ev_dci == dci {
+                        let ep = &mut dev.interfaces[iface_idx].endpoints[ep_idx];
+                        ep.complete_in_event(ev);
+                        if ep.halted {
+                            ep.halted = false;
+                            ep.last_err = 0;
+                            let ep0 = &mut dev.ep0_ring;
+                            let ring = &mut dev.interfaces[iface_idx].endpoints[ep_idx].ring;
+                            self.clear_ep_halt(dev.slot_id, ep0, dci, ep_addr, ring);
+                            return Err(EIO);
+                        }
+                        if ep.last_err != 0 {
+                            ep.last_err = 0;
+                            return Err(EIO);
+                        }
+                        let got = ep.take_buffered(dst);
+                        if got > 0 {
+                            return Ok(got);
+                        }
+                        if ep.in_zlp_seen {
+                            ep.in_zlp_seen = false;
+                            return Ok(0);
+                        }
+                        if cpu::now_nanos() < deadline {
+                            let mps = (ep.mps as usize).max(8);
+                            let max_aligned = (GENERIC_USB_DMA_BYTES / mps).max(1) * mps;
+                            let xfer_len = dst
+                                .len()
+                                .max(mps)
+                                .div_ceil(mps)
+                                .saturating_mul(mps)
+                                .min(max_aligned);
+                            ep.ring.push(
+                                ep.dma_phys,
+                                xfer_len as u32,
+                                (TRB_TYPE_NORMAL << 10) | (1 << 5) | (1 << 2),
+                            );
+                            ep.in_pending = true;
+                            ep.in_req_len = xfer_len;
+                            self.ring_doorbell(dev.slot_id, dci as u32);
+                            continue;
+                        }
+                        return Err(EAGAIN);
+                    }
+                    if !complete_generic_in_on_ifaces(dev.slot_id, &mut dev.interfaces, ev) {
+                        self.dispatch_transfer_event(ev);
+                    }
+                } else if ty == TRB_TYPE_PORT_STATUS_CHANGE {
+                    self.stash_hotplug_event(ev);
+                }
+            } else {
+                if cpu::now_nanos() >= deadline {
+                    return Err(EAGAIN);
+                }
+                self.pump_ncm_tx();
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    fn generic_usb_reset_ep_op(
+        &mut self,
+        dev: &mut GenericUsbDevice,
+        iface_num: u8,
+        ep_addr: u8,
+    ) -> Result<(), i64> {
+        let iface_idx = dev
+            .interfaces
+            .iter()
+            .position(|i| i.iface_num == iface_num)
+            .ok_or(ENOENT)?;
+        let ep_idx = dev.interfaces[iface_idx]
+            .endpoints
+            .iter()
+            .position(|e| e.ep_addr == ep_addr)
+            .ok_or(EACCES)?;
+        let (dci, was_halted) = {
+            let ep = &mut dev.interfaces[iface_idx].endpoints[ep_idx];
+            let was_halted = ep.halted;
+            ep.halted = false;
+            ep.in_pending = false;
+            ep.in_zlp_seen = false;
+            ep.last_err = 0;
+            ep.rx_buf.clear();
+            ep.rx_pos = 0;
+            (ep.dci, was_halted)
+        };
+        if was_halted {
+            let ep0 = &mut dev.ep0_ring;
+            let ring = &mut dev.interfaces[iface_idx].endpoints[ep_idx].ring;
+            self.clear_ep_halt(dev.slot_id, ep0, dci, ep_addr, ring);
+        } else {
+            {
+                let ring = &dev.interfaces[iface_idx].endpoints[ep_idx].ring;
+                self.stop_and_reset_ep_ring(dev.slot_id, dci, ring);
+            }
+            let _ = self.control_transfer_len_timeout(
+                dev.slot_id,
+                &mut dev.ep0_ring,
+                make_setup(0x02, 1, 0, ep_addr as u16, 0),
+                None,
+                25,
+                |ev| complete_generic_in_on_ifaces(dev.slot_id, &mut dev.interfaces, ev),
+            );
+        }
+        Ok(())
+    }
+
+    fn generic_usb_quiesce_iface_op(&mut self, dev: &mut GenericUsbDevice, iface_num: u8) {
+        let Some(iface_idx) = dev.interfaces.iter().position(|i| i.iface_num == iface_num) else {
+            return;
+        };
+        let ep_count = dev.interfaces[iface_idx].endpoints.len();
+        for ep_idx in 0..ep_count {
+            let need_stop = {
+                let ep = &mut dev.interfaces[iface_idx].endpoints[ep_idx];
+                let pending = ep.in_pending;
+                ep.in_pending = false;
+                ep.in_zlp_seen = false;
+                ep.last_err = 0;
+                ep.rx_buf.clear();
+                ep.rx_pos = 0;
+                pending.then_some(ep.dci)
+            };
+            if let Some(dci) = need_stop {
+                let ring = &dev.interfaces[iface_idx].endpoints[ep_idx].ring;
+                self.stop_and_reset_ep_ring(dev.slot_id, dci, ring);
+            }
+        }
+    }
 }
 
 static mut XHCI_CONTROLLERS: Vec<XhciController> = Vec::new();
@@ -3453,6 +4235,7 @@ fn init_one(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Option<XhciCo
         msc_devices: Vec::new(),
         ncm_device: None,
         adb_device: None,
+        generic_usb_devices: Vec::new(),
         usb_devices: Vec::new(),
         port_bound_slot: [0; MAX_PORTS_TRACKED],
         port_child_slots: Vec::new(),
@@ -3812,6 +4595,167 @@ pub fn generic_hid_devices() -> Vec<(u16, u16, u8, u64)> {
         }
     }
     out
+}
+
+/// Returns unclaimed nonessential USB interfaces with configured Bulk endpoints mediated for
+/// isolated Ring-3 drivers (never includes boot keyboard/mouse, hubs, MSC, NCM, or ADB).
+pub fn generic_usb_devices() -> Vec<GenericUsbSummary> {
+    let mut out = Vec::new();
+    unsafe {
+        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+            for dev in ctrl.generic_usb_devices.iter().flatten() {
+                let device_interface_count = dev.total_alt0_ifaces;
+                for iface in &dev.interfaces {
+                    let endpoints = iface
+                        .endpoints
+                        .iter()
+                        .map(|e| UsbEndpointDesc {
+                            ep_addr: e.ep_addr,
+                            attrs: e.attrs,
+                            mps: e.mps,
+                            burst: e.burst,
+                            interval: e.interval,
+                        })
+                        .collect();
+                    out.push(GenericUsbSummary {
+                        vendor_id: dev.vendor_id,
+                        product_id: dev.product_id,
+                        interface: iface.iface_num,
+                        class: iface.class,
+                        subclass: iface.subclass,
+                        protocol: iface.protocol,
+                        speed: dev.speed,
+                        device_interface_count,
+                        endpoints,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns the mediated [`UsbInterfaceDesc`] for a bound nonessential `(vid, pid, iface)`.
+pub fn generic_usb_desc(vid: u16, pid: u16, iface_num: u8) -> Option<UsbInterfaceDesc> {
+    unsafe {
+        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+            for dev in ctrl.generic_usb_devices.iter().flatten() {
+                if dev.vendor_id == vid && dev.product_id == pid {
+                    let device_interface_count = dev.total_alt0_ifaces;
+                    if let Some(iface) = dev.interfaces.iter().find(|i| i.iface_num == iface_num) {
+                        return Some(UsbInterfaceDesc {
+                            vendor_id: dev.vendor_id,
+                            product_id: dev.product_id,
+                            interface: iface.iface_num,
+                            class: iface.class,
+                            subclass: iface.subclass,
+                            protocol: iface.protocol,
+                            speed: dev.speed,
+                            device_interface_count,
+                            endpoints: iface
+                                .endpoints
+                                .iter()
+                                .map(|e| UsbEndpointDesc {
+                                    ep_addr: e.ep_addr,
+                                    attrs: e.attrs,
+                                    mps: e.mps,
+                                    burst: e.burst,
+                                    interval: e.interval,
+                                })
+                                .collect(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn with_generic_usb<R>(
+    vid: u16,
+    pid: u16,
+    iface_num: u8,
+    f: impl FnOnce(&mut XhciController, &mut GenericUsbDevice) -> Result<R, i64>,
+) -> Result<R, i64> {
+    unsafe {
+        for ctrl in &mut *(&raw mut XHCI_CONTROLLERS) {
+            let pos = ctrl.generic_usb_devices.iter().position(|slot| {
+                slot.as_ref().is_some_and(|d| {
+                    d.vendor_id == vid
+                        && d.product_id == pid
+                        && d.interfaces.iter().any(|i| i.iface_num == iface_num)
+                })
+            });
+            if let Some(idx) = pos
+                && let Some(mut dev) = ctrl.generic_usb_devices[idx].take()
+            {
+                let res = f(ctrl, &mut dev);
+                ctrl.generic_usb_devices[idx] = Some(dev);
+                return res;
+            }
+        }
+    }
+    Err(ENOENT)
+}
+
+/// Executes a scope-validated mediated EP0 control transfer on a bound nonessential USB device.
+pub fn generic_usb_control(
+    vid: u16,
+    pid: u16,
+    iface_num: u8,
+    setup: [u8; 8],
+    data_out: &[u8],
+    data_in: &mut [u8],
+    timeout_ms: u64,
+) -> Result<usize, i64> {
+    with_generic_usb(vid, pid, iface_num, |ctrl, dev| {
+        ctrl.generic_usb_control_op(dev, iface_num, setup, data_out, data_in, timeout_ms)
+    })
+}
+
+/// Executes a mediated Bulk OUT transfer on an endpoint belonging to `(vid, pid, iface_num)`.
+pub fn generic_usb_bulk_out(
+    vid: u16,
+    pid: u16,
+    iface_num: u8,
+    ep_addr: u8,
+    data: &[u8],
+    timeout_ms: u64,
+) -> Result<usize, i64> {
+    with_generic_usb(vid, pid, iface_num, |ctrl, dev| {
+        ctrl.generic_usb_bulk_out_op(dev, iface_num, ep_addr, data, timeout_ms)
+    })
+}
+
+/// Executes a mediated Bulk IN transfer on an endpoint belonging to `(vid, pid, iface_num)`.
+pub fn generic_usb_bulk_in(
+    vid: u16,
+    pid: u16,
+    iface_num: u8,
+    ep_addr: u8,
+    dst: &mut [u8],
+    timeout_ms: u64,
+) -> Result<usize, i64> {
+    with_generic_usb(vid, pid, iface_num, |ctrl, dev| {
+        ctrl.generic_usb_bulk_in_op(dev, iface_num, ep_addr, dst, timeout_ms)
+    })
+}
+
+/// Resets and clears halt state on a Bulk endpoint belonging to `(vid, pid, iface_num)`.
+pub fn generic_usb_reset_ep(vid: u16, pid: u16, iface_num: u8, ep_addr: u8) -> Result<(), i64> {
+    with_generic_usb(vid, pid, iface_num, |ctrl, dev| {
+        ctrl.generic_usb_reset_ep_op(dev, iface_num, ep_addr)
+    })
+}
+
+/// Stops any in-flight Bulk IN TRBs and clears buffered RX bytes on `(vid, pid, iface_num)` when
+/// an isolated Ring-3 driver exits, faults, or is cancelled.
+pub fn generic_usb_quiesce_interface(vid: u16, pid: u16, iface_num: u8) {
+    let _ = with_generic_usb(vid, pid, iface_num, |ctrl, dev| {
+        ctrl.generic_usb_quiesce_iface_op(dev, iface_num);
+        Ok(())
+    });
 }
 
 /// Returns `(bus, dev, func, cap_base, max_ports, connected_ports)` for each initialized xHCI controller.

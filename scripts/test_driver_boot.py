@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 import socket
 import tempfile
+import threading
 import time
 
 from cranos_ctl import CranosClient
@@ -91,6 +92,51 @@ def qmp_send_events(qmp_path: Path, events: list[dict]):
                 raise RuntimeError(f"QMP error: {msg}")
 
 
+class UsbSerialEchoServer:
+    """In-process Unix socket echo backend wired to QEMU's usb-serial (FTDI 0403:6001) chardev."""
+
+    def __init__(self, sock_path: Path):
+        self.sock_path = sock_path
+        self._stop = threading.Event()
+        self.bytes_echoed = 0
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(str(sock_path))
+        self._sock.listen(4)
+        self._sock.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(0.1)
+                while not self._stop.is_set():
+                    try:
+                        data = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    self.bytes_echoed += len(data)
+                    conn.sendall(data)
+
+    def close(self):
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+
 def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: bool):
     client = CranosClient("127.0.0.1", port)
     info = get_json(client, "/drivers")
@@ -101,6 +147,18 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
         d["vendor_id"] == 0x0627 and d["product_id"] == 0x0001 and d["interface"] == 0
         for d in info["usb_hid_devices"]
     ), f"expected xHCI-bound QEMU usb-tablet in usb_hid_devices: {info}"
+    usb_ifaces = info["usb_interface_devices"]
+    assert any(
+        d["vendor_id"] == 0x0403
+        and d["product_id"] == 0x6001
+        and d["interface"] == 0
+        and any(e["ep_addr"] == 0x81 for e in d["endpoints"])
+        and any(e["ep_addr"] == 0x02 for e in d["endpoints"])
+        for d in usb_ifaces
+    ), f"expected xHCI-bound QEMU usb-serial (0403:6001) in usb_interface_devices: {info}"
+    assert not any(
+        d["vendor_id"] == 0x0627 for d in usb_ifaces
+    ), f"HID devices must never appear in generic usb_interface_devices: {usb_ifaces}"
 
     # 1. Mandatory IOMMU gate rejects PCI DMA without active per-driver IOMMU isolation.
     dma_rej = post_json(
@@ -190,6 +248,42 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
                 "source_sha256": "0" * 64,
                 "device": {"kind": "sim", "device_id": 1},
                 "capabilities": [{"kind": "sim_device", "device_id": 1, "max_regs": 4, "allow_write": False}],
+            },
+        ),
+        (
+            "usb_interface no permissions",
+            {
+                "name": "bad-usb-empty",
+                "elf": "DRVPROBE.ELF",
+                "device": {"kind": "usb_interface", "vendor_id": 0x0403, "product_id": 0x6001, "interface": 0},
+                "capabilities": [
+                    {
+                        "kind": "usb_interface",
+                        "vendor_id": 0x0403,
+                        "product_id": 0x6001,
+                        "interface": 0,
+                        "allow_control": False,
+                        "allow_bulk": False,
+                    }
+                ],
+            },
+        ),
+        (
+            "usb_interface allow_control=string",
+            {
+                "name": "bad-usb-bool",
+                "elf": "DRVPROBE.ELF",
+                "device": {"kind": "usb_interface", "vendor_id": 0x0403, "product_id": 0x6001, "interface": 0},
+                "capabilities": [
+                    {
+                        "kind": "usb_interface",
+                        "vendor_id": 0x0403,
+                        "product_id": 0x6001,
+                        "interface": 0,
+                        "allow_control": "true",
+                        "allow_bulk": True,
+                    }
+                ],
             },
         ),
     ]:
@@ -422,6 +516,120 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
     assert hid_res["active_grants_after"] == 0 and hid_res["allocated_bytes"] == 0, hid_res
     print(f"PASS mediated xHCI USB HID + boot-keyboard/VID:PID isolation ({hid_res['stdout'].strip()})", flush=True)
 
+    # 5b. Mediated generic USB interface transport: least-privilege control-only check,
+    # wrong-VID:PID isolation, and pure Ring-3 FTDI FT232BM USB Serial echo over real xHCI.
+    wrong_usb = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "wrong-usb-drv",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "usb_interface", "vendor_id": 0x0403, "product_id": 0x9999, "interface": 0},
+            "capabilities": [
+                {
+                    "kind": "usb_interface",
+                    "vendor_id": 0x0403,
+                    "product_id": 0x9999,
+                    "interface": 0,
+                    "allow_control": True,
+                    "allow_bulk": True,
+                }
+            ],
+            "args": ["drvprobe", "autostart"],
+        },
+    )
+    wrong_usb_res = wait_job(client, wrong_usb["id"])
+    assert not wrong_usb_res["passed"] and wrong_usb_res["exit_code"] == 60, wrong_usb_res
+    assert wrong_usb_res["active_grants_after"] == 0 and wrong_usb_res["leaked_bytes"] == 0, wrong_usb_res
+
+    ctrl_only = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "usb-ctrl-only",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "usb_interface", "vendor_id": 0x0403, "product_id": 0x6001, "interface": 0},
+            "capabilities": [
+                {
+                    "kind": "usb_interface",
+                    "vendor_id": 0x0403,
+                    "product_id": 0x6001,
+                    "interface": 0,
+                    "allow_control": True,
+                    "allow_bulk": False,
+                }
+            ],
+            "args": ["drvprobe", "usb_control_only"],
+        },
+    )
+    ctrl_only_res = wait_job(client, ctrl_only["id"])
+    assert ctrl_only_res["ok"] and ctrl_only_res["passed"] and ctrl_only_res["exit_code"] == 0, ctrl_only_res
+    assert "DRV_USB_CTRL_ONLY_OK vid=0403 pid=6001 iface=0" in ctrl_only_res["stdout"], ctrl_only_res
+    assert ctrl_only_res["unauthorized_attempts"] >= 3, ctrl_only_res
+    assert ctrl_only_res["active_grants_after"] == 0 and ctrl_only_res["leaked_bytes"] == 0, ctrl_only_res
+
+    # Cancel a driver mid-USB-Bulk-IN polling to verify UsbInterfaceQuiesceGuard stops pending TRBs
+    # cleanly without hanging or leaking pages before the next driver runs on the same endpoint.
+    usb_spin = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "usb-serial-cancel",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "usb_interface", "vendor_id": 0x0403, "product_id": 0x6001, "interface": 0},
+            "capabilities": [
+                {
+                    "kind": "usb_interface",
+                    "vendor_id": 0x0403,
+                    "product_id": 0x6001,
+                    "interface": 0,
+                    "allow_control": True,
+                    "allow_bulk": True,
+                }
+            ],
+            "args": ["drvprobe", "usb_poll_spin"],
+            "time_budget_ms": 30000,
+        },
+    )
+    wait_allocated(client, usb_spin["id"])
+    time.sleep(0.05)
+    usb_cancelled = post_json(client, "/drivers/cancel", {"id": usb_spin["id"]})
+    assert usb_cancelled["cancelled"] and usb_cancelled["allocated_bytes"] == 0, usb_cancelled
+
+    serial_trial = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "usb-serial-ftdi",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "device": {"kind": "usb_interface", "vendor_id": 0x0403, "product_id": 0x6001, "interface": 0},
+            "capabilities": [
+                {
+                    "kind": "usb_interface",
+                    "vendor_id": 0x0403,
+                    "product_id": 0x6001,
+                    "interface": 0,
+                    "allow_control": True,
+                    "allow_bulk": True,
+                }
+            ],
+            "args": ["drvprobe", "usb_serial"],
+        },
+    )
+    serial_res = wait_job(client, serial_trial["id"])
+    assert serial_res["ok"] and serial_res["passed"] and serial_res["exit_code"] == 0, serial_res
+    assert (
+        "DRV_USB_SERIAL_OK vid=0403 pid=6001 iface=0 in_ep=0x81 out_ep=0x02 mps=64 echoed1=32 echoed2=25"
+        in serial_res["stdout"]
+    ), serial_res
+    assert serial_res["unauthorized_attempts"] >= 19, serial_res
+    assert serial_res["active_grants_after"] == 0 and serial_res["leaked_bytes"] == 0, serial_res
+    print(f"PASS mediated xHCI USB Serial (Ring-3 FTDI + reset + isolation) ({serial_res['stdout'].strip()})", flush=True)
+
     # 6. Receipt-gated install, crash-trial rejection, upgrade rev 1 -> rev 2, and LLM tool check.
     post_json(client, "/drivers/install", {"name": "never-tested"}, expected=422)
 
@@ -466,6 +674,13 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
         {"name": "usb-tablet-drv", "revision": 1, "elf_sha256": hid_res["elf_sha256"]},
     )
     assert inst_hid["ok"] and inst_hid["revision"] == 1, inst_hid
+
+    inst_serial = post_json(
+        client,
+        "/drivers/install",
+        {"name": "usb-serial-ftdi", "revision": 1, "elf_sha256": serial_res["elf_sha256"]},
+    )
+    assert inst_serial["ok"] and inst_serial["revision"] == 1, inst_serial
 
     inst_sim1 = post_json(client, "/drivers/install", {"name": "sim-drv", "revision": 1})
     assert inst_sim1["ok"] and inst_sim1["revision"] == 1, inst_sim1
@@ -528,17 +743,20 @@ def wait_boot_restored(client: CranosClient, expected_count: int, timeout_s: flo
 
 def exercise_boot2_reboot_and_rollback(port: int):
     client = CranosClient("127.0.0.1", port)
-    st = wait_boot_restored(client, expected_count=2)
+    st = wait_boot_restored(client, expected_count=3)
     assert st["allocated_bytes"] == 0, st
     restored = {entry["name"]: entry for entry in st["boot_restored"]}
-    assert set(restored.keys()) == {"sim-drv", "usb-tablet-drv"}, restored
+    assert set(restored.keys()) == {"sim-drv", "usb-serial-ftdi", "usb-tablet-drv"}, restored
     assert restored["usb-tablet-drv"]["ok"] and restored["usb-tablet-drv"]["revision"] == 1, restored
     assert restored["usb-tablet-drv"]["active_grants_after"] == 0, restored
+    assert restored["usb-serial-ftdi"]["ok"] and restored["usb-serial-ftdi"]["revision"] == 1, restored
+    assert "DRV_USB_AUTOSTART_OK vid=0403 pid=6001 iface=0 eps=2" in restored["usb-serial-ftdi"]["detail"], restored
+    assert restored["usb-serial-ftdi"]["active_grants_after"] == 0, restored
     assert restored["sim-drv"]["ok"] and restored["sim-drv"]["revision"] == 2, restored
     assert restored["sim-drv"]["active_grants_after"] == 0, restored
     # Unpromoted trials from Boot 1 must NOT authorize install after reboot.
     post_json(client, "/drivers/install", {"name": "sim-ro-audit"}, expected=422)
-    print("PASS Boot 2 cold-reboot autostart of persisted Ring-3 drivers without LLM", flush=True)
+    print("PASS Boot 2 cold-reboot autostart of persisted Ring-3 drivers (sim + USB HID + USB Serial) without LLM", flush=True)
 
     # Roll back sim-drv from rev 2 -> rev 1 persistently.
     rb = post_json(client, "/drivers/rollback", {"name": "sim-drv"})
@@ -548,12 +766,13 @@ def exercise_boot2_reboot_and_rollback(port: int):
 
 def exercise_boot3_verify_rollback(port: int):
     client = CranosClient("127.0.0.1", port)
-    st = wait_boot_restored(client, expected_count=2)
+    st = wait_boot_restored(client, expected_count=3)
     assert st["allocated_bytes"] == 0, st
     restored = {entry["name"]: entry for entry in st["boot_restored"]}
     assert restored["sim-drv"]["ok"] and restored["sim-drv"]["revision"] == 1, restored
     assert restored["usb-tablet-drv"]["ok"] and restored["usb-tablet-drv"]["revision"] == 1, restored
-    print("PASS Boot 3 verified rolled-back sim-drv rev 1 persisted across reboot", flush=True)
+    assert restored["usb-serial-ftdi"]["ok"] and restored["usb-serial-ftdi"]["revision"] == 1, restored
+    print("PASS Boot 3 verified rolled-back sim-drv rev 1 + USB HID + USB Serial persisted across reboot", flush=True)
 
 
 if __name__ == "__main__":
@@ -574,44 +793,43 @@ if __name__ == "__main__":
             net_cfg=NETWORK,
         )
         qmp = tmp / "driver.qmp"
-        usb_devices = (
-            "-device", "qemu-xhci,id=usb",
-            "-device", "usb-kbd,bus=usb.0",
-            "-device", "usb-tablet,bus=usb.0",
-            "-qmp", f"unix:{qmp},server=on,wait=off",
-        )
-        probe(
-            tmp,
-            image,
-            virtual_clock=True,
-            extra_devices=usb_devices,
-            exercise=lambda port: exercise_boot1(port, qmp, args.fault_rounds, not args.skip_timing),
-        )
-        boot2_dir = tmp / "boot2"
-        boot2_dir.mkdir()
-        probe(
-            boot2_dir,
-            image,
-            second=True,
-            virtual_clock=True,
-            extra_devices=(
+        ser_sock = tmp / "usbser.sock"
+        echo_server = UsbSerialEchoServer(ser_sock)
+        try:
+            usb_base = (
                 "-device", "qemu-xhci,id=usb",
                 "-device", "usb-kbd,bus=usb.0",
                 "-device", "usb-tablet,bus=usb.0",
-            ),
-            exercise=exercise_boot2_reboot_and_rollback,
-        )
-        boot3_dir = tmp / "boot3"
-        boot3_dir.mkdir()
-        probe(
-            boot3_dir,
-            image,
-            second=True,
-            virtual_clock=True,
-            extra_devices=(
-                "-device", "qemu-xhci,id=usb",
-                "-device", "usb-kbd,bus=usb.0",
-                "-device", "usb-tablet,bus=usb.0",
-            ),
-            exercise=exercise_boot3_verify_rollback,
-        )
+                "-chardev", f"socket,id=usbser0,path={ser_sock},server=off",
+                "-device", "usb-serial,bus=usb.0,chardev=usbser0,always-plugged=on",
+            )
+            probe(
+                tmp,
+                image,
+                virtual_clock=True,
+                extra_devices=usb_base + ("-qmp", f"unix:{qmp},server=on,wait=off"),
+                exercise=lambda port: exercise_boot1(port, qmp, args.fault_rounds, not args.skip_timing),
+            )
+            assert echo_server.bytes_echoed == 57, f"expected 57 echoed serial bytes, got {echo_server.bytes_echoed}"
+            boot2_dir = tmp / "boot2"
+            boot2_dir.mkdir()
+            probe(
+                boot2_dir,
+                image,
+                second=True,
+                virtual_clock=True,
+                extra_devices=usb_base,
+                exercise=exercise_boot2_reboot_and_rollback,
+            )
+            boot3_dir = tmp / "boot3"
+            boot3_dir.mkdir()
+            probe(
+                boot3_dir,
+                image,
+                second=True,
+                virtual_clock=True,
+                extra_devices=usb_base,
+                exercise=exercise_boot3_verify_rollback,
+            )
+        finally:
+            echo_server.close()

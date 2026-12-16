@@ -371,13 +371,16 @@ impl HeadlessProcess {
                 }
                 Ok(SliceStop::Syscall) => {
                     self.syscalls += 1;
-                    if let Some(code) = self.handle_syscall(workspace) {
+                    let exited = self.handle_syscall(workspace);
+                    let after_sys = cpu::now_nanos();
+                    self.cpu_ns = self.cpu_ns.saturating_add(after_sys.saturating_sub(now));
+                    if let Some(code) = exited {
                         return Ok(Some((code, None, 0)));
                     }
                     if self.cpu_ns >= self.time_budget_ns {
                         return Ok(Some((-1, Some(0x40), self.context.instruction())));
                     }
-                    if self.child.is_some() || cpu::now_nanos() >= slice_deadline {
+                    if self.child.is_some() || after_sys >= slice_deadline {
                         return Ok(None);
                     }
                 }

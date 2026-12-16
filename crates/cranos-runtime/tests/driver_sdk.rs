@@ -3,12 +3,14 @@ use std::collections::BTreeMap;
 use cranos_runtime::driver_sdk::{
     DRIVER_ABI_VERSION, DRIVER_STORE_BANKS, DeviceMatch, DriverCapability, DriverManifest,
     DriverPolicyError, DriverRegistry, DriverStoreIo, GRANT_INFO_WIRE_LEN, GRANT_KIND_SIM,
-    GRANT_KIND_USB_HID, GrantHandle, GrantInfoEntry, GrantTable, HID_REPORT_WIRE_LEN, HidQueue,
-    HidReport, MAX_DRIVER_DMA_BYTES, MAX_DRIVER_RECEIPTS, MAX_RECEIPT_DETAIL_BYTES,
-    SIM_CMD_XOR_MASK, SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_COUNT, SIM_REG_CTRL, SIM_REG_DATA0,
-    SIM_REG_STATUS, SIM_REG_VENDOR, SIM_STATUS_IRQ_PENDING, SIM_STATUS_READY, SIM_VENDOR_ID,
-    SimDevice, SimFaultMode, driver_elf_filename, persist_registry_to, restore_registry_from,
-    truncate_utf8_bytes,
+    GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, GrantTable,
+    HID_REPORT_WIRE_LEN, HidQueue, HidReport, MAX_DRIVER_DMA_BYTES, MAX_DRIVER_RECEIPTS,
+    MAX_RECEIPT_DETAIL_BYTES, SIM_CMD_XOR_MASK, SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_COUNT,
+    SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS, SIM_REG_VENDOR, SIM_STATUS_IRQ_PENDING,
+    SIM_STATUS_READY, SIM_VENDOR_ID, SimDevice, SimFaultMode, USB_FLAG_ALLOW_BULK,
+    USB_FLAG_ALLOW_CONTROL, USB_MAX_CONTROL_LEN, UsbBulkReqHeader, UsbControlReqHeader,
+    UsbEndpointDesc, UsbInterfaceDesc, driver_elf_filename, persist_registry_to,
+    restore_registry_from, truncate_utf8_bytes, validate_usb_control_setup,
 };
 use cranos_runtime::worker::{EACCES, EINVAL, ENOENT};
 
@@ -671,4 +673,223 @@ fn unreadable_destination_bank_or_newer_generation_is_never_overwritten() {
     let repaired_bank = persist_registry_to(&mut io, after.active_bank, &mut repair).unwrap();
     assert_eq!(repaired_bank, 0);
     assert_eq!(repair.generation(), 3);
+}
+
+#[test]
+fn usb_interface_manifest_grants_control_validator_and_store_roundtrip() {
+    let valid_manifest = DriverManifest {
+        name: String::from("ftdi-serial"),
+        abi_version: DRIVER_ABI_VERSION,
+        revision: 1,
+        rollback_revision: None,
+        source_sha256: Some([0x31; 32]),
+        elf_sha256: [0x32; 32],
+        device: DeviceMatch::UsbInterface {
+            vendor_id: 0x0403,
+            product_id: 0x6001,
+            interface: 0,
+        },
+        capabilities: vec![DriverCapability::UsbInterface {
+            vendor_id: 0x0403,
+            product_id: 0x6001,
+            interface: 0,
+            allow_control: true,
+            allow_bulk: true,
+        }],
+        dma_budget_bytes: 0,
+    };
+    assert!(valid_manifest.validate(false).is_ok());
+
+    // Reject empty UsbInterface permission set (neither control nor bulk).
+    let mut empty_perms = valid_manifest.clone();
+    empty_perms.capabilities = vec![DriverCapability::UsbInterface {
+        vendor_id: 0x0403,
+        product_id: 0x6001,
+        interface: 0,
+        allow_control: false,
+        allow_bulk: false,
+    }];
+    assert_eq!(
+        empty_perms.validate(false),
+        Err(DriverPolicyError::CapabilityDeviceMismatch)
+    );
+
+    // Reject cross-device VID/PID/interface mismatch and zero VID/PID.
+    let mut wrong_iface = valid_manifest.clone();
+    wrong_iface.capabilities = vec![DriverCapability::UsbInterface {
+        vendor_id: 0x0403,
+        product_id: 0x6001,
+        interface: 1,
+        allow_control: true,
+        allow_bulk: true,
+    }];
+    assert_eq!(
+        wrong_iface.validate(false),
+        Err(DriverPolicyError::CapabilityDeviceMismatch)
+    );
+
+    let mut zero_vid = valid_manifest.clone();
+    zero_vid.device = DeviceMatch::UsbInterface {
+        vendor_id: 0,
+        product_id: 0x6001,
+        interface: 0,
+    };
+    zero_vid.capabilities = vec![DriverCapability::UsbInterface {
+        vendor_id: 0,
+        product_id: 0x6001,
+        interface: 0,
+        allow_control: true,
+        allow_bulk: true,
+    }];
+    assert_eq!(
+        zero_vid.validate(false),
+        Err(DriverPolicyError::CapabilityDeviceMismatch)
+    );
+
+    // Control-only grant allows desc+control and denies bulk.
+    let mut ctrl_only = valid_manifest.clone();
+    ctrl_only.capabilities = vec![DriverCapability::UsbInterface {
+        vendor_id: 0x0403,
+        product_id: 0x6001,
+        interface: 0,
+        allow_control: true,
+        allow_bulk: false,
+    }];
+    let mut table = GrantTable::from_manifest(&ctrl_only, false).unwrap();
+    let encoded_grants = table.encode_active_grants();
+    assert_eq!(encoded_grants.len(), GRANT_INFO_WIRE_LEN);
+    let info = GrantInfoEntry::decode(&encoded_grants).unwrap();
+    assert_eq!(info.kind, GRANT_KIND_USB_INTERFACE);
+    assert_eq!(info.flags, USB_FLAG_ALLOW_CONTROL);
+    assert_eq!(info.param0, 0x0403);
+    assert_eq!(info.param1, 0x6001);
+    assert_eq!(info.param2, 0);
+    assert_eq!(table.check_usb_desc(info.handle), Ok((0x0403, 0x6001, 0)));
+    assert_eq!(
+        table.check_usb_control(info.handle),
+        Ok((0x0403, 0x6001, 0))
+    );
+    assert_eq!(table.check_usb_bulk(info.handle), Err(EACCES));
+    assert_eq!(table.unauthorized_attempts, 1);
+
+    // Bulk-only grant allows desc+bulk and denies control.
+    let mut bulk_only = valid_manifest.clone();
+    bulk_only.capabilities = vec![DriverCapability::UsbInterface {
+        vendor_id: 0x0403,
+        product_id: 0x6001,
+        interface: 0,
+        allow_control: false,
+        allow_bulk: true,
+    }];
+    let mut bulk_table = GrantTable::from_manifest(&bulk_only, false).unwrap();
+    let bulk_info = GrantInfoEntry::decode(&bulk_table.encode_active_grants()).unwrap();
+    assert_eq!(bulk_info.flags, USB_FLAG_ALLOW_BULK);
+    assert_eq!(
+        bulk_table.check_usb_bulk(bulk_info.handle),
+        Ok((0x0403, 0x6001, 0))
+    );
+    assert_eq!(bulk_table.check_usb_control(bulk_info.handle), Err(EACCES));
+    bulk_table.revoke_all();
+    assert_eq!(bulk_table.check_usb_bulk(bulk_info.handle), Err(EACCES));
+
+    // Validate USB SETUP packet policy thoroughly.
+    let eps = [0x81u8, 0x02u8];
+    assert!(validate_usb_control_setup([0x80, 6, 0, 1, 0, 0, 18, 0], 0, &eps, 1).is_ok());
+    assert!(validate_usb_control_setup([0x81, 0, 0, 0, 0, 0, 2, 0], 0, &eps, 2).is_ok());
+    assert!(validate_usb_control_setup([0x82, 0, 0, 0, 0x81, 0, 2, 0], 0, &eps, 2).is_ok());
+    assert!(validate_usb_control_setup([0x21, 0x20, 0, 0, 0, 0, 7, 0], 0, &eps, 2).is_ok());
+    assert!(validate_usb_control_setup([0x41, 0x01, 0, 0, 0, 0, 0, 0], 0, &eps, 2).is_ok());
+    assert!(validate_usb_control_setup([0x42, 0x01, 0, 0, 0x02, 0, 0, 0], 0, &eps, 2).is_ok());
+    assert!(validate_usb_control_setup([0x40, 0x03, 0x1A, 0, 0, 0, 0, 0], 0, &eps, 1).is_ok());
+    assert_eq!(
+        validate_usb_control_setup([0x40, 0x03, 0x1A, 0, 0, 0, 0, 0], 0, &eps, 2),
+        Err(EACCES)
+    );
+    for denied in [
+        [0x00, 5, 2, 0, 0, 0, 0, 0],
+        [0x00, 9, 1, 0, 0, 0, 0, 0],
+        [0x00, 3, 1, 0, 0, 0, 0, 0],
+        [0x02, 1, 0, 0, 0x81, 0, 0, 0],
+        [0x01, 11, 1, 0, 0, 0, 0, 0],
+        [0x81, 0, 0, 0, 1, 0, 2, 0],
+        [0x82, 0, 0, 0, 0x83, 0, 2, 0],
+        [0x21, 0x20, 0, 0, 1, 0, 7, 0],
+        [0x42, 0x01, 0, 0, 0x07, 0, 0, 0],
+        [0x20, 0x00, 0, 0, 0, 0, 0, 0],
+        [0x60, 0x00, 0, 0, 0, 0, 0, 0],
+        [0x43, 0x00, 0, 0, 0, 0, 0, 0],
+    ] {
+        assert_eq!(
+            validate_usb_control_setup(denied, 0, &eps, 1),
+            Err(EACCES),
+            "expected EACCES for setup {denied:02x?}"
+        );
+    }
+    let over = (USB_MAX_CONTROL_LEN as u16 + 1).to_le_bytes();
+    assert_eq!(
+        validate_usb_control_setup([0x80, 6, 0, 1, 0, 0, over[0], over[1]], 0, &eps, 1),
+        Err(EINVAL)
+    );
+
+    // Wire codec roundtrips and reserved-byte enforcement.
+    let desc = UsbInterfaceDesc {
+        vendor_id: 0x0403,
+        product_id: 0x6001,
+        interface: 0,
+        class: 0xFF,
+        subclass: 0xFF,
+        protocol: 0xFF,
+        speed: 1,
+        device_interface_count: 1,
+        endpoints: vec![
+            UsbEndpointDesc {
+                ep_addr: 0x81,
+                attrs: 2,
+                mps: 64,
+                burst: 0,
+                interval: 0,
+            },
+            UsbEndpointDesc {
+                ep_addr: 0x02,
+                attrs: 2,
+                mps: 64,
+                burst: 0,
+                interval: 0,
+            },
+        ],
+    };
+    let mut enc_desc = desc.encode();
+    assert_eq!(UsbInterfaceDesc::decode(&enc_desc), Some(desc.clone()));
+    enc_desc[11] = 1;
+    assert_eq!(UsbInterfaceDesc::decode(&enc_desc), None);
+
+    let ctrl_hdr = UsbControlReqHeader::new(0x40, 0x03, 0x001A, 0, 0, 25);
+    let mut enc_ctrl = ctrl_hdr.encode();
+    assert_eq!(UsbControlReqHeader::decode(&enc_ctrl), Some(ctrl_hdr));
+    enc_ctrl[12] = 1;
+    assert_eq!(UsbControlReqHeader::decode(&enc_ctrl), None);
+
+    let bulk_hdr = UsbBulkReqHeader {
+        ep_addr: 0x81,
+        timeout_ms: 15,
+    };
+    let mut enc_bulk = bulk_hdr.encode();
+    assert_eq!(UsbBulkReqHeader::decode(&enc_bulk), Some(bulk_hdr));
+    enc_bulk[2] = 0xFF;
+    assert_eq!(UsbBulkReqHeader::decode(&enc_bulk), None);
+
+    // Two-bank store persistence roundtrip with UsbInterface manifest.
+    let mut io = FakeDriverStoreIo::new();
+    let mut reg = DriverRegistry::new();
+    reg.record_trial(&valid_manifest, false, true, None, String::from("ok"))
+        .unwrap();
+    reg.install(valid_manifest.clone(), false).unwrap();
+    let bank = persist_registry_to(&mut io, None, &mut reg).unwrap();
+    assert_eq!(bank, 0);
+    let restored = restore_registry_from(&io);
+    assert_eq!(restored.active_bank, Some(0));
+    assert_eq!(
+        restored.registry.installed("ftdi-serial"),
+        Some(&valid_manifest)
+    );
 }

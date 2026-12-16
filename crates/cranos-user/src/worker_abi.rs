@@ -235,3 +235,48 @@ pub fn drv_hid_poll(handle: u64, out: &mut [u8]) -> i64 {
         out.len() as u64,
     )
 }
+
+pub fn drv_usb_desc(handle: u64, out: &mut [u8]) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_USB_DESC,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+    )
+}
+
+pub fn drv_usb_control(handle: u64, req_buf: &mut [u8]) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_USB_CONTROL,
+        req_buf.as_mut_ptr() as u64,
+        req_buf.len() as u64,
+    )
+}
+
+pub fn drv_usb_bulk_out(handle: u64, req_buf: &[u8]) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_USB_BULK_OUT,
+        req_buf.as_ptr() as u64,
+        req_buf.len() as u64,
+    )
+}
+
+pub fn drv_usb_bulk_in(handle: u64, req_buf: &mut [u8]) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_USB_BULK_IN,
+        req_buf.as_mut_ptr() as u64,
+        req_buf.len() as u64,
+    )
+}
+
+pub fn drv_usb_reset_ep(handle: u64, ep_addr: u8) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_USB_RESET_EP,
+        u64::from(ep_addr),
+        0,
+    )
+}

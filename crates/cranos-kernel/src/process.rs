@@ -274,14 +274,13 @@ impl Space {
     }
 
     /// Copies bytes into mapped writable user virtual memory safely without switching CR3.
-    pub(crate) fn write_user(&mut self, va: u64, src: &[u8]) -> bool {
-        if src.is_empty() {
+    pub(crate) fn user_writable(&self, va: u64, len: usize) -> bool {
+        if len == 0 {
             return true;
         }
-        let Some(end) = va.checked_add(src.len() as u64) else {
+        let Some(end) = va.checked_add(len as u64) else {
             return false;
         };
-        // Pre-validate every segment is mapped and writable so failed writes never partially mutate user memory.
         let mut cur = va;
         while cur < end {
             let Some(region) = self
@@ -294,6 +293,17 @@ impl Space {
             let take = (region.va + region.pages.len as u64 - cur).min(end - cur);
             cur += take;
         }
+        true
+    }
+
+    pub(crate) fn write_user(&mut self, va: u64, src: &[u8]) -> bool {
+        if !self.user_writable(va, src.len()) {
+            return false;
+        }
+        if src.is_empty() {
+            return true;
+        }
+        let end = va + src.len() as u64;
         let mut cur = va;
         let mut off = 0usize;
         while cur < end {

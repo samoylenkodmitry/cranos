@@ -71,6 +71,9 @@ def run(tmp, args):
             failed = post_json(client, "/worker/start", dict(request, toolchain=dict(grant, **invalid)))
             result = wait_worker(client, failed["id"], timeout_s=120, expect_ok=False)
             assert reason in result["error"] and result["allocated_bytes"] == 0, result
+        failed = post_json(client, "/worker/start", dict(request, elf="bin/ld", toolchain=dict(grant, files=[archive])))
+        missing = wait_worker(client, failed["id"], timeout_s=120, expect_ok=False)
+        assert "executable grant" in missing["error"] and missing["allocated_bytes"] == 0, missing
         worker = post_json(client, "/worker/start", request)
         cancelled = post_json(client, "/worker/cancel", {"id": worker["id"]})
         assert cancelled["cancelled"] and cancelled["allocated_bytes"] == 0, cancelled
@@ -86,6 +89,19 @@ def run(tmp, args):
         assert result["verified_bytes"] == payload_bytes and result["files"] == len(lines) - 4
         assert result["commit"] == commit and result["target"] == "x86_64-unknown-cranos"
         print("PASS pin and compiler checks, cancellation, re-entry and hosted worker", result, flush=True)
+        if args.link_and_run:
+            [builtins] = [k for k in files if "/libcompiler_builtins-" in k and k.endswith(".rlib")]
+            inputs = [args.link_and_run, archive, builtins]
+            command = ["cranos-ld", "--layout", "standalone", "--exec", "-o", "out/app.elf", *inputs]
+            linker = post_json(client, "/worker/start", {
+                "elf": "bin/ld", "args": command,
+                "toolchain": dict(grant, files=["bin/ld", *inputs]),
+            })
+            linked = wait_worker(client, linker["id"], timeout_s=120)
+            assert linked["exit_code"] == 0 and linked["allocated_bytes"] == 0, linked
+            assert dict(linked["workspace_files"])["out/app.elf"] > 0
+            assert "CRANOS_LD_OK" in linked["stdout"] and args.expect in linked["stdout"], linked
+            print("PASS native linker and child", linked["stdout"].strip(), flush=True)
 
     probe(tmp, esp, volumes=(disk,), virtual_clock=True, exercise=check)
     clone = tmp / "clone.img"
@@ -125,5 +141,10 @@ if __name__ == "__main__":
     for flag in ("--efi", "--volume", "--worker"):
         parser.add_argument(flag, type=Path, required=True)
     parser.add_argument("--pin", required=True)
+    parser.add_argument("--link-and-run", help="manifest object path for an optional native bin/ld test")
+    parser.add_argument("--expect", help="expected child output for the native linker test")
+    args = parser.parse_args()
+    if bool(args.link_and_run) != bool(args.expect):
+        parser.error("--link-and-run and --expect must be used together")
     with tempfile.TemporaryDirectory() as directory:
-        run(Path(directory), parser.parse_args())
+        run(Path(directory), args)

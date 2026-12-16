@@ -42,6 +42,8 @@ The [desktop scheduler](scheduling.md) preempts a slow application. A view can r
 
 Move one resource at a time behind a revocable service interface. Start with read-only telemetry. Add private files with explicit user grants for shared files. Test revocation during an in-flight request. The [audio boot test](audio.md) records a short clip from the Cranpose music player. Exercise continuous playback and measure underruns during storage activity. Keep private app source out of the public tree. The [isolation backlog](https://github.com/samoylenkodmitry/cranos/issues/2) covers driver mediation and process separation.
 
+The [offline build volume](build-volume.md) holds a versioned sysroot outside the application workspace. A headless process receives read-only snapshots of selected inputs. The kernel verifies the bytes before execution. The volume grants no access to the underlying namespace.
+
 ### 3. Installed Linux applications
 
 The [Linux launcher](linux-window.md) selects a read-only image and an entry point. Each guest uses the same X11 bridge for its clients. The desktop receives a surface with an instance identity. The kernel has no application-specific paths. The installed image contains the application and its userspace dependencies. CranOS supplies the guest kernel and owns the devices.

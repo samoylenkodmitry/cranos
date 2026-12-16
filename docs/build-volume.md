@@ -1,0 +1,38 @@
+# Offline build inputs
+
+The build volume holds a Rust sysroot for `x86_64-unknown-cranos`. The packer selects target outputs from one Cargo invocation. Each archive has a matching metadata file. The volume also contains the target specification and two linker scripts. The `cranos-hosted` library gives a standalone Rust program the headless process entry point and syscall wrappers.
+
+The kernel reads the volume through the asynchronous NVMe queue. A scan hashes one file at a time in chunks of at most 128 KiB. A large sysroot consumes disk space outside the 16 MiB application scratch store. A worker receives only selected files. Their snapshots count against its 128 MiB workspace limit. A larger toolchain will need demand paging or a streaming file interface before a worker can consume the entire volume at once.
+
+## Build and test
+
+The example uses an installed nightly toolchain with rust-src and cached Cargo dependencies. The host uses its own rustc and rust-lld for this test. The target libraries come from the verified volume. The host compiler must match the exact commit in the manifest.
+
+```sh
+bash scripts/build.sh
+work=$(mktemp -d)
+channel=nightly
+export CARGO_NET_OFFLINE=true
+pin=$(python3 scripts/pack_toolchain.py "$work/tools.img" --toolchain "$channel")
+python3 scripts/check_toolchain.py "$work/tools.img" "$pin" "$work/probe.elf" --toolchain "$channel"
+python3 scripts/test_toolchain_boot.py --efi dist/cranos.efi --volume "$work/tools.img" \
+    --pin "$pin" --worker "$work/probe.elf"
+```
+
+The packer refuses an existing output path. It prints a manifest pin to standard output. The caller stores this pin with the build configuration outside the volume. The pin identifies the content. It does not establish the author's identity.
+
+The boot test attaches disposable NVMe images to QEMU. The test uses a restricted control connection and no Linux builder disk. The worker reads an archive header and checks the size of its metadata. It tries to truncate an input and remove another. It checks that the linker script remains invisible. The test cancels requests and retries them. Separate boots cover duplicate volumes and a modified final metadata byte.
+
+The packer accepts optional native executables via `--compiler` and `--linker`. It adds each `--object name.o` as `link/name.o`. The loader still checks each executable against the worker ELF contract. A package can carry files before the corresponding programs work on CranOS. The [native compilation gate](https://github.com/samoylenkodmitry/cranos/issues/173) requires compilation and execution under CranOS with networking disabled.
+
+## Request contract
+
+A client sends `POST /build/toolchain/verify` with a JSON object. The required `sha256` field holds the manifest pin. An optional `commit` field pins the rustc revision. The response contains an integer `id`. The client polls `GET /build/toolchain/status?id=N` or sends `POST /build/toolchain/cancel?id=N`. A scan ends in `verified`, `failed` or `cancelled`. A second start fails while a scan runs. A stale ID cannot cancel a later scan.
+
+A client can pass a `toolchain` object to `POST /worker/start`. The object requires `sha256`, `commit` and a nonempty `files` array of exact manifest paths. The worker keeps those relative paths. A child shares the same workspace. A request can select an ESP worker such as `PROBE.ELF` or name a granted executable as `elf` with the value `bin/ld` or `bin/rustc`. The latter paths never fall back to the ESP.
+
+The kernel opens the pinned volume for each job and rechecks every selected file during the copy. A prior scan confers no authority. A cancelled job drops its partial workspace. A failed grant prevents process creation. A worker can create writable outputs alongside its inputs.
+
+## Volume format
+
+The image occupies one complete raw namespace. Every region starts at a 4096-byte boundary. The first page contains the eight bytes `CRANBLD1`, a little-endian u32 manifest length and a 32-byte SHA-256 digest of the unpadded manifest. The remaining header bytes are zero. The next pages hold the manifest. Its first four lines hold `rustc=`, `commit=`, `target=` and `abi=`. The ABI value uses 16 hexadecimal digits. Each remaining line holds the file SHA-256 in hex, decimal byte length and relative path with one space between fields. Paths follow strict ascending byte order. The payloads follow that order with page padding after each file. Hashes cover the exact file bytes. The reader rejects a volume with extra or missing pages. The manifest has a 128 KiB limit and a maximum of 1024 entries.

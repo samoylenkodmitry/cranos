@@ -170,6 +170,11 @@ jobs:
             python3 scripts/test_scheduler_boot.py --efi dist/cranos.efi --app dist/schedule.elf \
               --stalled dist/stalled.elf --capture "$RUNNER_TEMP/scheduling"
             python3 scripts/test_worker_boot.py --efi dist/cranos.efi --worker dist/worker.elf
+            volume="$RUNNER_TEMP/toolchain.img"
+            worker="$RUNNER_TEMP/toolchain.elf"
+            pin=$(python3 scripts/pack_toolchain.py "$volume")
+            python3 scripts/check_toolchain.py "$volume" "$pin" "$worker"
+            python3 scripts/test_toolchain_boot.py --efi dist/cranos.efi --volume "$volume" --pin "$pin" --worker "$worker"
             python3 scripts/test_audio_boot.py --efi dist/cranos.efi --app dist/music.elf \
               --capture "$RUNNER_TEMP/audio"
           else

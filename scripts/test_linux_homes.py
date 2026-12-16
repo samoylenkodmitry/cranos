@@ -10,6 +10,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import zlib
 
 from cranos_ctl import CranosClient
 from make_guest_volume import HEADER, MIB, create, create_gpt
@@ -286,11 +287,17 @@ def main():
             print("PASS GPT primary/backup tables, neighbor partition, CRANVOL1 headers, and slack tails unchanged", flush=True)
             corrupt = tmp / "corrupt-backup.img"
             shutil.copyfile(primary, corrupt)
+            # Flip backup disk_guid and recompute backup header CRC32 so UEFI OVMF
+            # does not auto-repair it from the primary header before CranOS boots;
+            # CranOS must still reject the primary/backup disagreement.
             with corrupt.open("r+b") as f:
-                f.seek(-512 + 56, os.SEEK_END)
-                b = f.read(1)
-                f.seek(-512 + 56, os.SEEK_END)
-                f.write(bytes([b[0] ^ 0xFF]))
+                f.seek(-512, os.SEEK_END)
+                bak = bytearray(f.read(512))
+                bak[56] ^= 0xFF
+                bak[16:20] = b"\x00\x00\x00\x00"
+                struct.pack_into("<I", bak, 16, zlib.crc32(bak[:92]) & 0xFFFF_FFFF)
+                f.seek(-512, os.SEEK_END)
+                f.write(bak)
             run("corrupt-backup", [corrupt])
             raw_dup = tmp / "raw-dup.img"
             with raw_dup.open("wb") as f:

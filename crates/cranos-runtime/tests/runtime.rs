@@ -1,7 +1,7 @@
 use cranos_runtime::{
     builder::{
-        Builds, MAX_PINNED_BUILDS, OutputKind, classify_output, decode_output,
-        select_named_output, select_workspace_inputs,
+        Builds, MAX_PINNED_BUILDS, OutputKind, RAM_MAX_FILE_BYTES, RAM_MAX_FILES, classify_output,
+        decode_output, preflight_ram_writes, select_named_output, select_workspace_inputs,
     },
     continuation_fits, dense_kv_range,
 };
@@ -116,6 +116,29 @@ fn explicit_artifacts_separate_kernels_from_apps() {
 fn pinned_known_good_build_survives_failures_without_becoming_implicit_default() {
     let mut builds = Builds::new();
 
+    // Control files (.vm_log.txt, .vm_status.txt) are never published, pinned, or selectable even
+    // if their contents begin with the ELF magic header.
+    let id_ctrl = builds.begin();
+    let elf_log = disk(&[
+        (".vm_status.txt", b"0"),
+        (".vm_log.txt", b"\x7fELF pretending to be binary"),
+    ]);
+    builds
+        .publish(id_ctrl, decode_output(&elf_log, Some(0)).unwrap(), None)
+        .unwrap();
+    assert!(builds.select(None, None, false).is_err());
+    assert!(builds.select(Some(id_ctrl), Some(".vm_log.txt"), false).is_err());
+    assert!(builds.pin(id_ctrl).is_err());
+    assert!(
+        builds
+            .publish(
+                id_ctrl,
+                decode_output(&elf_log, Some(0)).unwrap(),
+                Some(".vm_log.txt".into()),
+            )
+            .is_err()
+    );
+
     // Build 1 succeeds with an app ELF and a kernel ELF; deliberately pin build 1.
     let id1 = builds.begin();
     let v1 = disk(&[
@@ -130,7 +153,8 @@ fn pinned_known_good_build_survives_failures_without_becoming_implicit_default()
     assert_eq!(builds.pin(id1), Ok(2)); // idempotent
 
     // Build 2 starts and fails with partial ELF + diagnostics: implicit default must fail,
-    // while explicitly referencing pinned build 1 by ID still works (with strict app/kernel split).
+    // pinned build 1 requires an explicit (build_id, artifact) pair (even when only one app ELF
+    // exists), and strict app/kernel separation holds on pinned builds.
     let id2 = builds.begin();
     let bad = disk(&[
         (".vm_status.txt", b"1"),
@@ -139,6 +163,7 @@ fn pinned_known_good_build_survives_failures_without_becoming_implicit_default()
     ]);
     assert!(decode_output(&bad, Some(0)).unwrap_err().contains("line 7"));
     assert!(builds.select(None, None, false).is_err());
+    assert!(builds.select(Some(id1), None, false).is_err());
     assert!(builds.select(Some(id2), Some("app.elf"), false).is_err());
     assert_eq!(
         builds.select(Some(id1), Some("app.elf"), false).unwrap().1,
@@ -231,21 +256,59 @@ fn workspace_inputs_and_output_classification_are_strictly_scoped() {
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].0, "src/main.rs");
 
-    // Missing, traversal, control, output, or reserved declared paths are rejected.
+    // Missing, traversal, control, reserved files/descendants/ancestors, or output collisions are rejected.
+    let collide_snap = vec![
+        ("/ram/src/main.rs".into(), "fn main() {}".into()),
+        ("/ram/out".into(), "clash".into()),
+        ("/ram/.cmd.sh/child".into(), "clash".into()),
+        ("/ram/linux_sketch.rs/child".into(), "clash".into()),
+        ("/ram/src".into(), "dir-vs-file".into()),
+    ];
     for bad in [
         "missing.rs",
         "../escape.rs",
+        "out",
         "out/stale.txt",
         ".cmd.sh",
+        ".cmd.sh/child",
         "linux_sketch.rs",
+        "linux_sketch.rs/child",
+        "src\nsrc/main.rs",
     ] {
         assert!(
-            select_workspace_inputs(&snap, Some(bad), false, &["linux_sketch.rs"]).is_err(),
+            select_workspace_inputs(&collide_snap, Some(bad), false, &["linux_sketch.rs"]).is_err(),
             "expected error for declared input {bad}"
         );
     }
 
+    // Atomic /ram/out preflight enforces normalized paths, 256 KiB cap, and 128-file limit.
+    let existing: Vec<String> = (0..(RAM_MAX_FILES - 1))
+        .map(|i| format!("/ram/f{i}.txt"))
+        .collect();
+    // Overwriting an existing normalized file + adding 1 new file fits at 128 exactly.
+    let ok_batch = vec![
+        ("ram/f0.txt".into(), "updated".into()),
+        ("/ram/out/new.txt".into(), "ok".into()),
+    ];
+    assert_eq!(preflight_ram_writes(&existing, &ok_batch).unwrap().len(), 2);
+    // Adding 2 new files exceeds 128 and rejects the entire batch atomically.
+    let full_batch = vec![
+        ("/ram/out/a.txt".into(), "a".into()),
+        ("/ram/out/b.txt".into(), "b".into()),
+    ];
+    assert!(preflight_ram_writes(&existing, &full_batch).is_err());
+    // Oversized text file (> 256 KiB) rejects the entire batch atomically.
+    let big_batch = vec![
+        ("/ram/out/small.txt".into(), "ok".into()),
+        ("/ram/out/huge.txt".into(), "x".repeat(RAM_MAX_FILE_BYTES + 1)),
+    ];
+    assert!(preflight_ram_writes(&[], &big_batch).is_err());
+
     // Output classification and shared named extraction (used by NAK shader & rust_app builders).
+    assert_eq!(
+        classify_output(".vm_log.txt", b"\x7fELF log", Some(".vm_log.txt")),
+        OutputKind::Text
+    );
     assert_eq!(
         classify_output("kernel.elf", b"\x7fELF", Some("kernel.elf")),
         OutputKind::Kernel
@@ -265,6 +328,7 @@ fn workspace_inputs_and_output_classification_are_strictly_scoped() {
     )
     .unwrap();
     assert_eq!(select_named_output(&out, "stage.crnv"), Ok(&b"CRNV1234"[..]));
+    assert!(select_named_output(&out, ".vm_status.txt").is_err());
     assert!(select_named_output(&out, "missing.crnv").is_err());
 }
 #[test]

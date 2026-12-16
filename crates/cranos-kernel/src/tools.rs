@@ -384,6 +384,20 @@ impl ToolOutcome {
     }
 }
 
+fn extract_optional_str_field(json: &str, key: &str) -> Result<Option<String>, &'static str> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Err("invalid JSON payload");
+    };
+    let Some(obj) = val.as_object() else {
+        return Err("expected JSON object");
+    };
+    match obj.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err("field must be a string"),
+    }
+}
+
 fn selected_output(payload: &str, kernel: bool) -> Result<(String, Vec<u8>), String> {
     let id = extract_json_u64(payload, "build_id");
     let name = extract_json_str(payload, "artifact");
@@ -2597,6 +2611,13 @@ fn submit_build(json: &str) -> ToolOutcome {
             if interactive && crate::live_window::surface() != 0 {
                 return error("guest window busy");
             }
+            let declared_inputs = match extract_optional_str_field(json, "inputs") {
+                Ok(v) => v,
+                Err(_) => return error("invalid 'inputs' parameter: expected string"),
+            };
+            if extract_optional_str_field(json, "kernel_output").is_err() {
+                return error("invalid 'kernel_output' parameter: expected string");
+            }
             let id = crate::svm::begin_build();
             let mut lease = if interactive {
                 match crate::live_window::Lease::attach(id, None) {
@@ -2606,7 +2627,7 @@ fn submit_build(json: &str) -> ToolOutcome {
             } else { None };
             let receipt = match slot.start(|| {
                 let payload = String::from(json);
-                let files = if interactive && extract_json_str(json, "inputs").is_none() {
+                let files = if interactive && declared_inputs.is_none() {
                     Vec::new()
                 } else { crate::cranscript::ram_snapshot() };
                 (id, async move {
@@ -2644,8 +2665,26 @@ async fn run_build(
     surface: Option<cranos_runtime::surface::Binding>,
 ) -> ToolOutcome {
     let resolved = String::from("vm_exec");
-    let kernel_output = extract_json_str(json_payload, "kernel_output");
-    let inputs = extract_json_str(json_payload, "inputs");
+    let kernel_output = match extract_optional_str_field(json_payload, "kernel_output") {
+        Ok(v) => v,
+        Err(_) => {
+            return ToolOutcome::plain(
+                resolved,
+                String::from("[tool vm_exec -> error]"),
+                format!("error: build_id={build_id} invalid 'kernel_output' parameter: expected string arena_bytes_after={}", mem::vm_arena_used_bytes()),
+            );
+        }
+    };
+    let inputs = match extract_optional_str_field(json_payload, "inputs") {
+        Ok(v) => v,
+        Err(_) => {
+            return ToolOutcome::plain(
+                resolved,
+                String::from("[tool vm_exec -> error]"),
+                format!("error: build_id={build_id} invalid 'inputs' parameter: expected string arena_bytes_after={}", mem::vm_arena_used_bytes()),
+            );
+        }
+    };
     let command = extract_json_str(json_payload, "cmd");
     let sketch = surface.is_some() && command.is_none();
     let command = command.or_else(|| {
@@ -2749,6 +2788,13 @@ async fn run_build(
                     kind.as_str(),
                 ));
             }
+            if let Err(err) = crate::cranscript::ram_preflight_batch(&pending_ram_writes) {
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool vm_exec -> error]"),
+                    format!("error: build_id={build_id} /ram/out save failed: {err} arena_bytes_after={}", res.arena_bytes_after),
+                );
+            }
             if let Err(err) = crate::svm::publish_build(build_id, res.out_files, kernel_output) {
                 return ToolOutcome::plain(
                     resolved,
@@ -2756,8 +2802,13 @@ async fn run_build(
                     format!("error: build_id={build_id} {err} arena_bytes_after={}", res.arena_bytes_after),
                 );
             }
-            for (path, txt) in pending_ram_writes {
-                let _ = crate::cranscript::ram_write(&path, &txt);
+            if let Err(err) = crate::cranscript::ram_commit_batch(&pending_ram_writes) {
+                let _ = crate::svm::begin_build();
+                return ToolOutcome::plain(
+                    resolved,
+                    String::from("[tool vm_exec -> error]"),
+                    format!("error: build_id={build_id} /ram/out commit failed: {err} arena_bytes_after={}", res.arena_bytes_after),
+                );
             }
             let out_text = vm_log
                 .filter(|s| !s.is_empty())

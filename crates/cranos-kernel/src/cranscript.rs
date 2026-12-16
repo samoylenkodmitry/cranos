@@ -48,13 +48,34 @@ static CUSTOM_TOOLS_REV: AtomicU64 = AtomicU64::new(0);
 static RAM_FILES_REV: AtomicU64 = AtomicU64::new(0);
 
 fn norm_ram_path(raw: &str) -> String {
-    let t = raw.trim();
-    let stripped = t
-        .strip_prefix("/ram/")
-        .or_else(|| t.strip_prefix("ram/"))
-        .or_else(|| t.strip_prefix('/'))
-        .unwrap_or(t);
-    format!("/ram/{}", stripped)
+    cranos_runtime::builder::normalize_ram_path(raw)
+}
+
+pub fn ram_preflight_batch(writes: &[(String, String)]) -> Result<Vec<(String, String)>, &'static str> {
+    let existing: Vec<String> = unsafe {
+        let files = &*(&raw const RAM_FILES);
+        files.iter().map(|(p, _)| p.clone()).collect()
+    };
+    cranos_runtime::builder::preflight_ram_writes(&existing, writes)
+}
+
+pub fn ram_commit_batch(writes: &[(String, String)]) -> Result<(), &'static str> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let planned = ram_preflight_batch(writes)?;
+    unsafe {
+        let files = &mut *(&raw mut RAM_FILES);
+        for (norm, body) in planned {
+            if let Some((_, existing)) = files.iter_mut().find(|(p, _)| p == &norm) {
+                *existing = body;
+            } else {
+                files.push((norm, body));
+            }
+        }
+    }
+    RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
+    Ok(())
 }
 
 pub fn ram_write(path: &str, content: &str) -> Result<usize, &'static str> {

@@ -7,6 +7,10 @@ pub type File = (String, Vec<u8>);
 pub const MAX_PINNED_BUILDS: usize = 4;
 /// Total ELF byte cap across all pinned builds.
 pub const MAX_PINNED_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of files permitted in `/ram`.
+pub const RAM_MAX_FILES: usize = 128;
+/// Maximum size in bytes of a single `/ram` file.
+pub const RAM_MAX_FILE_BYTES: usize = 256 * 1024;
 
 /// Classification of one workspace output artifact returned by a builder VM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,9 +37,23 @@ impl OutputKind {
     }
 }
 
+/// Returns `true` for internal builder control files that must never be published, launched, or
+/// pinned as executable or kernel artifacts.
+pub fn is_control_output(name: &str) -> bool {
+    matches!(name, ".vm_log.txt" | ".vm_status.txt")
+}
+
+/// Returns `true` when two relative paths are identical or one is an ancestor directory of the
+/// other (so they cannot coexist in the same filesystem tree).
+fn paths_collide(a: &str, b: &str) -> bool {
+    a == b
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Classifies one returned builder file by content and declared `kernel_output`.
 pub fn classify_output(name: &str, data: &[u8], declared_kernel: Option<&str>) -> OutputKind {
-    if data.starts_with(b"\x7fELF") {
+    if !is_control_output(name) && data.starts_with(b"\x7fELF") {
         if declared_kernel == Some(name) {
             OutputKind::Kernel
         } else {
@@ -48,24 +66,26 @@ pub fn classify_output(name: &str, data: &[u8], declared_kernel: Option<&str>) -
     }
 }
 
-/// Returns `true` when `path` is a safe relative workspace path outside reserved control/output slots.
+/// Returns `true` when `path` is a safe relative workspace path that does not collide with
+/// reserved control/output slots (`out`, `.cmd.sh`, or their descendants).
 pub fn is_safe_workspace_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 240
         && !path.chars().any(char::is_control)
         && !path.split('/').any(|s| matches!(s, "" | "." | ".."))
-        && path != ".cmd.sh"
-        && !path.starts_with("out/")
+        && !paths_collide(path, ".cmd.sh")
+        && !paths_collide(path, "out")
 }
 
 /// Scopes `/ram` snapshot entries into the input workspace for a builder invocation.
 ///
 /// - When `declared` is `Some("")` (or blank), returns an empty input list.
-/// - When `declared` lists newline-separated paths, every path must be safe, non-reserved, and
-///   present in `snap`; unrelated `/ram` files are excluded.
+/// - When `declared` lists newline-separated paths, every path must be safe, free of collisions
+///   with reserved paths (including ancestors/descendants) or other declared paths, and present in
+///   `snap`; unrelated `/ram` files are excluded.
 /// - When `declared` is `None`: interactive (`window`) sessions import no `/ram` files, while
-///   non-interactive builds exclude `out/`, `.cmd.sh`, `apps/` (interactive Compose apps), and
-///   any `reserved` paths.
+///   non-interactive builds exclude `out`, `.cmd.sh`, `apps` (interactive Compose apps), and any
+///   `reserved` paths (including descendants/ancestors).
 pub fn select_workspace_inputs(
     snap: &[(String, String)],
     declared: Option<&str>,
@@ -74,7 +94,7 @@ pub fn select_workspace_inputs(
 ) -> Result<Vec<File>, String> {
     if let Some(raw) = declared {
         let mut selected = Vec::new();
-        let mut seen = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -84,11 +104,14 @@ pub fn select_workspace_inputs(
             if !is_safe_workspace_path(rel) {
                 return Err(format!("invalid declared input path: {rel}"));
             }
-            if reserved.contains(&rel) {
+            if reserved.iter().any(|r| paths_collide(rel, r)) {
                 return Err(format!("reserved workspace path cannot be declared: {rel}"));
             }
-            if seen.iter().any(|existing: &&str| *existing == rel) {
+            if seen.contains(&rel) {
                 continue;
+            }
+            if seen.iter().any(|existing| paths_collide(rel, existing)) {
+                return Err(format!("conflicting declared input path: {rel}"));
             }
             let Some((_, body)) = snap
                 .iter()
@@ -110,9 +133,9 @@ pub fn select_workspace_inputs(
     for (path, body) in snap {
         let rel = path.strip_prefix("/ram/").unwrap_or(path.as_str());
         if !is_safe_workspace_path(rel)
-            || rel.starts_with("apps/")
-            || reserved.contains(&rel)
-            || out.iter().any(|(existing, _)| existing == rel)
+            || paths_collide(rel, "apps")
+            || reserved.iter().any(|r| paths_collide(rel, r))
+            || out.iter().any(|(existing, _)| paths_collide(rel, existing))
         {
             continue;
         }
@@ -121,8 +144,53 @@ pub fn select_workspace_inputs(
     Ok(out)
 }
 
+/// Normalizes a `/ram/...` virtual filesystem path matching `cranscript::norm_ram_path`.
+pub fn normalize_ram_path(raw: &str) -> String {
+    let t = raw.trim();
+    let stripped = t
+        .strip_prefix("/ram/")
+        .or_else(|| t.strip_prefix("ram/"))
+        .or_else(|| t.strip_prefix('/'))
+        .unwrap_or(t);
+    format!("/ram/{stripped}")
+}
+
+/// Preflights a batch of `/ram` writes against existing normalized paths, the `256 KiB` file cap,
+/// and the `128` file directory limit before any mutation or build publication occurs.
+pub fn preflight_ram_writes(
+    existing_paths: &[String],
+    writes: &[(String, String)],
+) -> Result<Vec<(String, String)>, &'static str> {
+    let mut planned: Vec<(String, String)> = Vec::with_capacity(writes.len());
+    let mut new_files = 0usize;
+    for (raw_path, body) in writes {
+        let norm = normalize_ram_path(raw_path);
+        if norm == "/ram/" {
+            return Err("filename cannot be empty");
+        }
+        if body.len() > RAM_MAX_FILE_BYTES {
+            return Err("file exceeds 256 KiB /ram limit");
+        }
+        if let Some((_, prev)) = planned.iter_mut().find(|(p, _)| *p == norm) {
+            *prev = body.clone();
+            continue;
+        }
+        if !existing_paths.iter().any(|p| p == &norm) {
+            new_files += 1;
+            if existing_paths.len().saturating_add(new_files) > RAM_MAX_FILES {
+                return Err("/ram directory full (max 128 files)");
+            }
+        }
+        planned.push((norm, body.clone()));
+    }
+    Ok(planned)
+}
+
 /// Extracts one named artifact from a validated builder output set.
 pub fn select_named_output<'a>(files: &'a [File], name: &str) -> Result<&'a [u8], &'static str> {
+    if is_control_output(name) {
+        return Err("control file is not a build artifact");
+    }
     files
         .iter()
         .find(|(path, _)| path == name)
@@ -256,8 +324,9 @@ struct PinnedBuild {
 ///
 /// - Starting a new build (`begin`) immediately clears the latest transient outputs so a failed,
 ///   cancelled, or log-only build can never leave an older binary implicitly selected.
-/// - Deliberately pinned builds (`pin`) remain launchable ONLY by their explicit `build_id` and
-///   never serve as an implicit fallback when `build_id` is omitted.
+/// - Deliberately pinned builds (`pin`) remain launchable ONLY by an explicit `(build_id, artifact)`
+///   pair and never serve as an implicit default when `build_id` or `artifact` is omitted.
+/// - Control files (`.vm_log.txt`, `.vm_status.txt`) are never published or pinned as outputs.
 /// - Kernel outputs (`kernel_output`) stay strictly separated from application ELFs.
 pub struct Builds {
     generation: u64,
@@ -298,13 +367,13 @@ impl Builds {
             return Err("obsolete build");
         }
         if let Some(name) = kernel.as_deref()
-            && !is_safe_workspace_path(name)
+            && (is_control_output(name) || !is_safe_workspace_path(name))
         {
             return Err("invalid kernel_output path");
         }
         let outputs: Vec<_> = files
             .into_iter()
-            .filter(|(_, data)| data.starts_with(b"\x7fELF"))
+            .filter(|(name, data)| !is_control_output(name) && data.starts_with(b"\x7fELF"))
             .collect();
         if kernel
             .as_ref()
@@ -318,7 +387,7 @@ impl Builds {
     }
 
     /// Deliberately pins the current successful `build_id` so it remains launchable by explicit
-    /// `build_id` across subsequent failed or newer builds.
+    /// `(build_id, artifact)` across subsequent failed or newer builds.
     pub fn pin(&mut self, build_id: u64) -> Result<usize, &'static str> {
         if let Some(existing) = self.pinned.iter().find(|p| p.id == build_id) {
             return Ok(existing.outputs.len());
@@ -393,18 +462,21 @@ impl Builds {
         if artifact.is_some() && build.is_none() {
             return Err("named output requires build_id");
         }
-        let (outputs, declared_kernel): (&[File], Option<&str>) = match build {
-            None => (&self.outputs, self.kernel.as_deref()),
+        let (outputs, declared_kernel, is_pinned): (&[File], Option<&str>, bool) = match build {
+            None => (&self.outputs, self.kernel.as_deref(), false),
             Some(id) if id != 0 && id == self.generation => {
-                (&self.outputs, self.kernel.as_deref())
+                (&self.outputs, self.kernel.as_deref(), false)
             }
             Some(id) => {
                 let Some(pinned) = self.pinned.iter().find(|p| p.id == id) else {
                     return Err("stale build_id");
                 };
-                (&pinned.outputs, pinned.kernel.as_deref())
+                (&pinned.outputs, pinned.kernel.as_deref(), true)
             }
         };
+        if is_pinned && artifact.is_none() {
+            return Err("pinned build requires explicit build_id and artifact");
+        }
         let mut candidates = outputs.iter().filter(|(name, _)| {
             let is_kernel = declared_kernel == Some(name.as_str());
             kernel == is_kernel && artifact.is_none_or(|path| path == name)

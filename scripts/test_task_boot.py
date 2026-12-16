@@ -366,6 +366,8 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         assert "declared input not found" in missing_in and "arena_bytes_after=0" in missing_in, missing_in
         bad_in = vm(action="run", inputs="../escape.rs", cmd="true")
         assert "invalid declared input path" in bad_in and "arena_bytes_after=0" in bad_in, bad_in
+        bad_type_in = vm(action="run", inputs=123, cmd="true")
+        assert "invalid 'inputs' parameter" in bad_type_in, bad_type_in
         script_stale = request("/script", {"code": "return elf_run_build(999, 'app.elf');"})
         assert not script_stale["ok"] and "stale build_id" in script_stale["error"], script_stale
         ticket = vm(action="start", cmd="true")

@@ -1,5 +1,8 @@
 use cranos_asm::assemble;
-use object::{Architecture, BinaryFormat, Object, ObjectSection, ObjectSymbol, SymbolKind};
+use object::{
+    Architecture, BinaryFormat, Object, ObjectSection, ObjectSymbol, RelocationFlags,
+    RelocationTarget, SymbolKind, elf,
+};
 
 #[test]
 fn cranelift_inline_wrappers() {
@@ -95,14 +98,23 @@ fn refuse_unsupported_directives_operands_and_relocations() {
         ".size f, .-unknown",
         ".size f, 20",
         "f:",
-        "call outside",
+        "call .Lmissing",
+        "jmp .Lmissing",
         "mov rax, f",
+        "mov rax, outside",
+        "call outside\nmov rax, outside",
         ".att_syntax\nnop",
         ".section .text.f,\"aw\",@progbits",
-        "nop; ret",
+        "nop; .byte 0",
+        "nop; .include \"x\"",
+        ".global a; .global b",
+        ";",
+        "nop;",
+        ";nop",
+        "nop;;ret",
+        "f: nop",
         "invalid_cranos_opcode",
         "mov rax,",
-        "ret\n.section .text.g,\"ax\",@progbits\ng:\ncall f",
     ] {
         let source = format!(".intel_syntax noprefix\n.global f\nf:\n{line}\nret");
         assert!(assemble(&source).is_err(), "accepted {line}");
@@ -596,4 +608,249 @@ fn system_and_svm_instructions_match_gnu_as() {
         .unwrap()
         .to_vec();
     assert_eq!(got, expected);
+}
+
+#[test]
+fn semicolon_separated_kernel_instructions() {
+    let bytes = assemble(
+        ".intel_syntax noprefix
+.globl irq_helpers
+irq_helpers:
+    cli; hlt
+    sti; hlt; cli
+    sti; pause; cli
+    pushfq; pop rax; cli
+    sti; nop; nop; cli
+    nop; nop
+    ret
+.att_syntax",
+    )
+    .unwrap();
+    let elf = object::File::parse(&*bytes).unwrap();
+    let code = elf.section_by_name(".text").unwrap().data().unwrap();
+    assert_eq!(
+        code,
+        &[
+            0xfa, 0xf4, // cli; hlt
+            0xfb, 0xf4, 0xfa, // sti; hlt; cli
+            0xfb, 0xf3, 0x90, 0xfa, // sti; pause; cli
+            0x9c, 0x58, 0xfa, // pushfq; pop rax; cli
+            0xfb, 0x90, 0x90, 0xfa, // sti; nop; nop; cli
+            0x90, 0x90, // nop; nop
+            0xc3, // ret
+        ]
+    );
+}
+
+#[test]
+fn pc_relative_external_and_cross_section_relocations() {
+    let source = r#"
+.globl local_callee
+.type local_callee,@function
+.section .text.local_callee,"ax",@progbits
+local_callee:
+.intel_syntax noprefix
+    ret
+.att_syntax
+.size local_callee, .-local_callee
+
+.globl idt_trampoline
+.type idt_trampoline,@function
+.section .text.idt_trampoline,"ax",@progbits
+idt_trampoline:
+.intel_syntax noprefix
+    lea rax, [rip + 2f]
+    mov [rip + RING3_RESUME_RIP], rax
+    mov byte ptr [rip + RING3_SANDBOX_ACTIVE], 1
+    cmp byte ptr [rip + USE_XSAVE], 0
+    fxrstor64 [rip + KERNEL_FX]
+    lock or dword ptr [rip + GPU_MSI_PENDING], 16
+    lock or dword ptr [rip + GPU_MSI_PENDING], 0x8000
+    lock inc dword ptr [rip + DRIVER_MSI_COUNT_0]
+    lea rcx, [rip + RING3_RESUME_RIP + 16]
+    call local_callee
+    call exception_dispatch
+    jne isr_lapic_eoi
+    jmp common_exception_stub
+2:
+    iretq
+.att_syntax
+.size idt_trampoline, .-idt_trampoline
+"#;
+    let bytes = assemble(source).unwrap();
+    assert_eq!(bytes, assemble(source).unwrap());
+    let parsed = object::File::parse(&*bytes).unwrap();
+    for sym in parsed.symbols() {
+        let name = sym.name().unwrap_or("");
+        assert!(
+            !name.starts_with("__cranos_asm_"),
+            "synthetic label leaked into ELF symtab: {name}"
+        );
+    }
+    let sec = parsed.section_by_name(".text.idt_trampoline").unwrap();
+    let mut got_relocs = Vec::new();
+    for (offset, reloc) in sec.relocations() {
+        let sym_name = match reloc.target() {
+            RelocationTarget::Symbol(idx) => parsed
+                .symbol_by_index(idx)
+                .unwrap()
+                .name()
+                .unwrap()
+                .to_owned(),
+            other => panic!("unexpected relocation target: {other:?}"),
+        };
+        let r_type = match reloc.flags() {
+            RelocationFlags::Elf { r_type } => r_type,
+            other => panic!("unexpected relocation flags: {other:?}"),
+        };
+        got_relocs.push((offset, r_type, sym_name, reloc.addend()));
+    }
+    assert_eq!(got_relocs.len(), 12);
+    // Verify exact relocation types and addends including trailing immediates (+1 / +4) and +16 offset.
+    assert_eq!(got_relocs[0].1, elf::R_X86_64_PC32);
+    assert_eq!(got_relocs[0].2, "RING3_RESUME_RIP");
+    assert_eq!(got_relocs[0].3, -4);
+
+    assert_eq!(got_relocs[1].1, elf::R_X86_64_PC32);
+    assert_eq!(got_relocs[1].2, "RING3_SANDBOX_ACTIVE");
+    assert_eq!(got_relocs[1].3, -5);
+
+    assert_eq!(got_relocs[2].1, elf::R_X86_64_PC32);
+    assert_eq!(got_relocs[2].2, "USE_XSAVE");
+    assert_eq!(got_relocs[2].3, -5);
+
+    assert_eq!(got_relocs[3].1, elf::R_X86_64_PC32);
+    assert_eq!(got_relocs[3].2, "KERNEL_FX");
+    assert_eq!(got_relocs[3].3, -4);
+
+    assert_eq!(got_relocs[4].1, elf::R_X86_64_PC32);
+    assert_eq!(got_relocs[4].2, "GPU_MSI_PENDING");
+    assert_eq!(got_relocs[4].3, -5);
+
+    assert_eq!(got_relocs[5].1, elf::R_X86_64_PC32);
+    assert_eq!(got_relocs[5].2, "GPU_MSI_PENDING");
+    assert_eq!(got_relocs[5].3, -8);
+
+    assert_eq!(got_relocs[6].1, elf::R_X86_64_PC32);
+    assert_eq!(got_relocs[6].2, "DRIVER_MSI_COUNT_0");
+    assert_eq!(got_relocs[6].3, -4);
+
+    assert_eq!(got_relocs[7].1, elf::R_X86_64_PC32);
+    assert_eq!(got_relocs[7].2, "RING3_RESUME_RIP");
+    assert_eq!(got_relocs[7].3, 12);
+
+    assert_eq!(got_relocs[8].1, elf::R_X86_64_PLT32);
+    assert_eq!(got_relocs[8].2, "local_callee");
+    assert_eq!(got_relocs[8].3, -4);
+
+    assert_eq!(got_relocs[9].1, elf::R_X86_64_PLT32);
+    assert_eq!(got_relocs[9].2, "exception_dispatch");
+    assert_eq!(got_relocs[9].3, -4);
+
+    assert_eq!(got_relocs[10].1, elf::R_X86_64_PLT32);
+    assert_eq!(got_relocs[10].2, "isr_lapic_eoi");
+    assert_eq!(got_relocs[10].3, -4);
+
+    assert_eq!(got_relocs[11].1, elf::R_X86_64_PLT32);
+    assert_eq!(got_relocs[11].2, "common_exception_stub");
+    assert_eq!(got_relocs[11].3, -4);
+
+    // Cross-section target `local_callee` stays defined; external symbols are undefined.
+    assert!(
+        parsed
+            .symbol_by_name("local_callee")
+            .unwrap()
+            .section_index()
+            .is_some()
+    );
+    assert!(
+        parsed
+            .symbol_by_name("RING3_RESUME_RIP")
+            .unwrap()
+            .is_undefined()
+    );
+    assert!(
+        parsed
+            .symbol_by_name("exception_dispatch")
+            .unwrap()
+            .is_undefined()
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn kernel_relocs_and_semicolons_match_gnu_as() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let source = r#".intel_syntax noprefix
+.globl idt_and_svm
+idt_and_svm:
+    cli; hlt
+    sti; hlt; cli
+    sti; pause; cli
+    pushfq; pop rax; cli
+    lea rax, [rip + 2f]
+    mov [rip + RING3_RESUME_RIP], rax
+    mov byte ptr [rip + RING3_SANDBOX_ACTIVE], 1
+    cmp byte ptr [rip + USE_XSAVE], 0
+    fxrstor64 [rip + KERNEL_FX]
+    lock or dword ptr [rip + GPU_MSI_PENDING], 16
+    lock or dword ptr [rip + GPU_MSI_PENDING], 0x8000
+    lock inc dword ptr [rip + DRIVER_MSI_COUNT_0]
+    lea rcx, [rip + RING3_RESUME_RIP + 16]
+    call exception_dispatch
+    jne isr_lapic_eoi
+    jmp common_exception_stub
+2:
+    iretq
+.att_syntax
+"#;
+
+    let dir = std::env::temp_dir().join(format!("cranos-asm-reloc-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("reference.o");
+    let mut child = Command::new("as")
+        .args(["--64", "-o"])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let reference = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+
+    let code = assemble(source).unwrap();
+    let got_elf = object::File::parse(&*code).unwrap();
+    let ref_elf = object::File::parse(&*reference).unwrap();
+    let got_sec = got_elf.section_by_name(".text").unwrap();
+    let ref_sec = ref_elf.section_by_name(".text").unwrap();
+    assert_eq!(got_sec.data().unwrap(), ref_sec.data().unwrap());
+
+    let collect =
+        |f: &object::File<'_>, s: &object::Section<'_, '_>| -> Vec<(u64, u32, String, i64)> {
+            s.relocations()
+                .map(|(off, r)| {
+                    let name = match r.target() {
+                        RelocationTarget::Symbol(idx) => {
+                            f.symbol_by_index(idx).unwrap().name().unwrap().to_owned()
+                        }
+                        other => panic!("unexpected target {other:?}"),
+                    };
+                    let ty = match r.flags() {
+                        RelocationFlags::Elf { r_type } => r_type,
+                        other => panic!("unexpected flags {other:?}"),
+                    };
+                    (off, ty, name, r.addend())
+                })
+                .collect()
+        };
+    assert_eq!(collect(&got_elf, &got_sec), collect(&ref_elf, &ref_sec));
 }

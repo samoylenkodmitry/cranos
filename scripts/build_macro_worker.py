@@ -69,12 +69,282 @@ def prepare(rust, work):
     return modules
 
 
-def build(rust, source, work, dest):
+def compile_source_macro(rustc, target, sysroot, remaps, source, work):
+    obj, meta = work / "macros.o", work / "libmacros.rmeta"
+    common = [*rustc, "--edition=2024", "--crate-name=macros", "--crate-type=proc-macro",
+              "--target", str(target), "--sysroot", str(sysroot), "-Zunstable-options",
+              "-Ccodegen-units=1", "-Cpanic=abort", "-Copt-level=2", *remaps, str(source)]
+    subprocess.run([*common, f"--emit=obj={obj},metadata={meta}"], check=True)
+    root = subprocess.check_output([*rustc, "-Zls=root", str(meta)], text=True)
+    expanded = subprocess.check_output([*common, "-Zunpretty=expanded"], text=True)
+    return obj, [], root, expanded
+
+
+def parse_build_script_stdout(stdout):
+    """Parse Cargo build script directives (`cargo:` and `cargo::` syntax)."""
+    flags = []
+    env_vars = {}
+    for raw in stdout.splitlines():
+        if raw.startswith("cargo::"):
+            directive = raw[len("cargo::"):]
+        elif raw.startswith("cargo:"):
+            directive = raw[len("cargo:"):]
+        else:
+            continue
+        key, sep, val = directive.partition("=")
+        if not sep:
+            continue
+        if key == "rustc-cfg":
+            flags.extend(["--cfg", val])
+        elif key == "rustc-check-cfg":
+            flags.extend(["--check-cfg", val])
+        elif key == "rustc-env":
+            ek, esep, ev = val.partition("=")
+            if esep:
+                env_vars[ek] = ev
+        elif key in ("rustc-link-lib", "rustc-link-search", "rustc-link-arg"):
+            raise ValueError(f"unsupported native link directive in proc-macro build script: {raw}")
+    return flags, env_vars
+
+
+def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, features, no_default_features, rust, work):
+    """Cross-compile a Cargo proc-macro crate and its locked dependency DAG for x86_64-unknown-cranos."""
+    offline = ["--offline"] if rust is not None else []
+    meta_json = json.loads(subprocess.check_output(
+        ["cargo", f"+{PINNED_TOOLCHAIN}", "metadata", "--locked", "--format-version=1",
+         "--manifest-path", str(manifest), *offline],
+        text=True,
+    ))
+    packages = {p["id"]: p for p in meta_json["packages"]}
+
+    graph_cmd = [
+        "cargo", f"+{PINNED_TOOLCHAIN}", "rustc", "--locked", "--release",
+        "--manifest-path", str(manifest), "--package", package, "--lib",
+        "--target", str(target), "-Zjson-target-spec", "-Zunstable-options", "--unit-graph",
+        *offline,
+    ]
+    if no_default_features:
+        graph_cmd.append("--no-default-features")
+    if features:
+        graph_cmd.extend(["--features", features])
+    graph = json.loads(subprocess.check_output(graph_cmd, text=True))
+    units = graph["units"]
+    if len(graph["roots"]) != 1:
+        raise ValueError(f"expected single proc-macro root unit, got {graph['roots']}")
+    root_idx = graph["roots"][0]
+
+    rustc_exe = subprocess.check_output(["rustup", "which", "--toolchain", PINNED_TOOLCHAIN, "rustc"], text=True).strip()
+    host_triple = next(
+        line.split(": ", 1)[1]
+        for line in subprocess.check_output([*rustc, "-vV"], text=True).splitlines()
+        if line.startswith("host: ")
+    )
+    workspace_root = Path(meta_json["workspace_root"]).resolve()
+    remaps = [*remaps, f"--remap-path-prefix={workspace_root}=/macros"]
+    target_deps_dir = work / "cargo-target-deps"
+    host_deps_dir = work / "cargo-host-deps"
+    out_root = work / "cargo-out"
+    target_deps_dir.mkdir(parents=True, exist_ok=True)
+    host_deps_dir.mkdir(parents=True, exist_ok=True)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    def pkg_env(pkg, unit_features, out_dir, *, for_host=False):
+        ver = pkg["version"].split("+", 1)[0]
+        base_ver, _, pre = ver.partition("-")
+        parts = (base_ver.split(".") + ["0", "0", "0"])[:3]
+        manifest_dir = str(Path(pkg["manifest_path"]).parent)
+        e = dict(os.environ)
+        e.update({
+            "CARGO_MANIFEST_DIR": manifest_dir,
+            "CARGO_MANIFEST_PATH": pkg["manifest_path"],
+            "CARGO_PKG_NAME": pkg["name"],
+            "CARGO_PKG_VERSION": pkg["version"],
+            "CARGO_PKG_VERSION_MAJOR": parts[0],
+            "CARGO_PKG_VERSION_MINOR": parts[1],
+            "CARGO_PKG_VERSION_PATCH": parts[2],
+            "CARGO_PKG_VERSION_PRE": pre,
+            "CARGO_PKG_AUTHORS": ":".join(pkg.get("authors") or []),
+            "CARGO_PKG_DESCRIPTION": pkg.get("description") or "",
+            "CARGO_PKG_HOMEPAGE": pkg.get("homepage") or "",
+            "CARGO_PKG_REPOSITORY": pkg.get("repository") or "",
+            "CARGO_PKG_LICENSE": pkg.get("license") or "",
+            "CARGO_PKG_LICENSE_FILE": pkg.get("license_file") or "",
+            "CARGO_PKG_RUST_VERSION": pkg.get("rust_version") or "",
+            "CARGO_CRATE_NAME": pkg["name"].replace("-", "_"),
+            "OUT_DIR": str(out_dir),
+            "RUSTC": rustc_exe,
+            "HOST": host_triple,
+            "TARGET": host_triple if for_host else TARGET,
+            "OPT_LEVEL": "0" if for_host else "2",
+            "DEBUG": "false",
+            "PROFILE": "release",
+            "NUM_JOBS": "1",
+        })
+        if not for_host:
+            e.update({
+                "CARGO_CFG_TARGET_ARCH": "x86_64",
+                "CARGO_CFG_TARGET_ENDIAN": "little",
+                "CARGO_CFG_TARGET_ENV": "",
+                "CARGO_CFG_TARGET_FAMILY": "",
+                "CARGO_CFG_TARGET_FEATURE": "fxsr,sse,sse2",
+                "CARGO_CFG_TARGET_HAS_ATOMIC": "8,16,32,64,ptr",
+                "CARGO_CFG_TARGET_OS": "zkvm",
+                "CARGO_CFG_TARGET_POINTER_WIDTH": "64",
+                "CARGO_CFG_TARGET_VENDOR": "unknown",
+                "CARGO_CFG_PANIC": "abort",
+            })
+        for feat in unit_features:
+            e["CARGO_FEATURE_" + feat.upper().replace("-", "_")] = "1"
+        return e
+
+    built_target = {}   # unit idx -> Path (.rlib)
+    built_host = {}     # unit idx -> Path (host bin or rlib)
+    script_out = {}     # run-custom-build unit idx -> (flags, env_vars, out_dir)
+    dep_rlibs = []
+    obj, meta = work / "macros.o", work / "libmacros.rmeta"
+    root_common = None
+    root_env = None
+
+    def build_host_unit(idx):
+        if idx in built_host:
+            return built_host[idx]
+        u = units[idx]
+        t = u["target"]
+        pkg = packages[u["pkg_id"]]
+        crate_name = t["name"].replace("-", "_")
+        is_bin = "custom-build" in t["kind"] or "bin" in t["kind"]
+        out_path = host_deps_dir / (f"{crate_name}_{idx}" if is_bin else f"lib{crate_name}-h{idx}.rlib")
+        extra_flags = []
+        extra_env = {}
+        out_dir = out_root / f"host_{idx}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            *rustc, f"--edition={t['edition']}", f"--crate-name={crate_name}",
+            "--crate-type=bin" if is_bin else "--crate-type=rlib",
+            f"-Cmetadata=h{idx}", "-Copt-level=0", "--cap-lints=allow",
+            "-L", f"dependency={host_deps_dir}",
+        ]
+        for feat in sorted(u["features"]):
+            cmd.extend(["--cfg", f'feature="{feat}"'])
+        for dep in sorted(u["dependencies"], key=lambda d: (d["extern_crate_name"], d["index"])):
+            di = dep["index"]
+            du = units[di]
+            if du["mode"] == "run-custom-build":
+                sf, se, sdir = run_build_script(di, for_host=True)
+                extra_flags.extend(sf)
+                extra_env.update(se)
+                out_dir = sdir
+            else:
+                dep_path = build_host_unit(di)
+                cmd.extend(["--extern", f"{dep['extern_crate_name']}={dep_path}"])
+        cmd.extend(extra_flags)
+        cmd.extend(["-o", str(out_path), t["src_path"]])
+        env = pkg_env(pkg, u["features"], out_dir, for_host=True)
+        env.update(extra_env)
+        subprocess.run(cmd, check=True, env=env)
+        built_host[idx] = out_path
+        return out_path
+
+    def run_build_script(idx, *, for_host=False):
+        key = (idx, for_host)
+        if key in script_out:
+            return script_out[key]
+        u = units[idx]
+        pkg = packages[u["pkg_id"]]
+        bin_dep = next(d["index"] for d in u["dependencies"] if units[d["index"]]["mode"] == "build")
+        script_bin = build_host_unit(bin_dep)
+        out_dir = out_root / f"u{idx}_{'h' if for_host else 't'}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        env = pkg_env(pkg, u["features"], out_dir, for_host=for_host)
+        stdout = subprocess.check_output(
+            [str(script_bin)],
+            cwd=str(Path(pkg["manifest_path"]).parent),
+            env=env,
+            text=True,
+        )
+        res = (*parse_build_script_stdout(stdout), out_dir)
+        script_out[key] = res
+        return res
+
+    def build_target_unit(idx):
+        nonlocal root_common, root_env
+        if idx in built_target:
+            return built_target[idx]
+        u = units[idx]
+        t = u["target"]
+        pkg = packages[u["pkg_id"]]
+        crate_name = t["name"].replace("-", "_")
+        is_root = idx == root_idx
+        if is_root and "proc-macro" not in t["kind"]:
+            raise ValueError(f"package {package!r} is not a proc-macro crate (kind={t['kind']})")
+        if not is_root and "proc-macro" in t["kind"]:
+            raise ValueError(f"nested proc-macro dependency {crate_name!r} inside proc-macro crate is unsupported")
+
+        extra_flags = []
+        extra_env = {}
+        out_dir = out_root / f"target_{idx}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        extern_args = []
+        for dep in sorted(u["dependencies"], key=lambda d: (d["extern_crate_name"], d["index"])):
+            di = dep["index"]
+            du = units[di]
+            if du["mode"] == "run-custom-build":
+                sf, se, sdir = run_build_script(di, for_host=False)
+                extra_flags.extend(sf)
+                extra_env.update(se)
+                out_dir = sdir
+            else:
+                dep_rlib = build_target_unit(di)
+                extern_args.extend(["--extern", f"{dep['extern_crate_name']}={dep_rlib}"])
+
+        cmd = [
+            *rustc, f"--edition={t['edition']}", f"--crate-name={crate_name}",
+            "--crate-type=proc-macro" if is_root else "--crate-type=rlib",
+            "--target", str(target), "--sysroot", str(sysroot),
+            "-Zunstable-options", "-Cpanic=abort", "-Copt-level=2",
+            "--cap-lints=allow",
+            "-L", f"dependency={target_deps_dir}",
+            *remaps,
+        ]
+        if is_root:
+            cmd.extend(["-Ccodegen-units=1", "--extern", "proc_macro"])
+        else:
+            cmd.append(f"-Cmetadata=pmu{idx}")
+        for feat in sorted(u["features"]):
+            cmd.extend(["--cfg", f'feature="{feat}"'])
+        cmd.extend(extra_flags)
+        cmd.extend(extern_args)
+        cmd.append(t["src_path"])
+
+        env = pkg_env(pkg, u["features"], out_dir)
+        env.update(extra_env)
+        if is_root:
+            subprocess.run([*cmd, f"--emit=obj={obj},metadata={meta}"], check=True, env=env)
+            root_common = cmd
+            root_env = env
+            built_target[idx] = obj
+            return obj
+
+        rlib_path = target_deps_dir / f"lib{crate_name}-pmu{idx}.rlib"
+        subprocess.run([*cmd, "-o", str(rlib_path)], check=True, env=env)
+        built_target[idx] = rlib_path
+        dep_rlibs.append(rlib_path)
+        return rlib_path
+
+    build_target_unit(root_idx)
+    root = subprocess.check_output([*rustc, "-Zls=root", str(meta)], text=True)
+    expanded = subprocess.check_output([*root_common, "-Zunpretty=expanded"], env=root_env, text=True)
+    return obj, dep_rlibs, root, expanded
+
+
+def build(rust, source, work, dest, *, manifest=None, package=None, features=None, no_default_features=False):
     rustc = ["rustc", f"+{PINNED_TOOLCHAIN}"]
     if f"commit-hash: {PINNED_COMMIT}" not in subprocess.check_output(rustc + ["-vV"], text=True).splitlines():
         raise ValueError("unexpected rustc revision")
-    if source == dest.resolve():
+    if source is not None and source == dest.resolve():
         raise ValueError("output would replace the macro source")
+    if manifest is not None and manifest == dest.resolve():
+        raise ValueError("output would replace the Cargo manifest")
     target = work / f"{TARGET}.json"
     spec = json.loads((ROOT / target.name).read_bytes())
     # rustc only accepts proc-macro crates on a dylib-capable target. We request
@@ -82,8 +352,9 @@ def build(rust, source, work, dest):
     spec["dynamic-linking"] = True
     target.write_text(json.dumps(spec))
     toolchain = subprocess.check_output([*rustc, "--print", "sysroot"], text=True).strip()
+    macro_root = source.parent if source is not None else manifest.parent
     paths = [(Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")), "/cargo"),
-             (toolchain, "/rust"), (ROOT, "/cranos"), (source.parent, "/macros"),
+             (toolchain, "/rust"), (ROOT, "/cranos"), (macro_root, "/macros"),
              (work, "/worker")]
     remaps = [f"--remap-path-prefix={path}={name}" for path, name in paths]
     flags = ['--cfg=getrandom_backend="custom"', *remaps]
@@ -106,19 +377,21 @@ def build(rust, source, work, dest):
             p = Path(file)
             if TARGET in p.parts and p.suffix in (".rlib", ".rmeta"):
                 (libs / p.name).symlink_to(p)
-    obj, meta = work / "macros.o", work / "libmacros.rmeta"
-    common = [*rustc, "--edition=2024", "--crate-name=macros", "--crate-type=proc-macro",
-              "--target", str(target), "--sysroot", str(sysroot), "-Zunstable-options",
-              "-Ccodegen-units=1", "-Cpanic=abort", "-Copt-level=2", *remaps, str(source)]
-    subprocess.run([*common, f"--emit=obj={obj},metadata={meta}"], check=True)
-    root = subprocess.check_output([*rustc, "-Zls=root", str(meta)], text=True)
-    expanded = subprocess.check_output([*common, "-Zunpretty=expanded"], text=True)
+    if source is not None:
+        obj, dep_rlibs, root, expanded = compile_source_macro(rustc, target, sysroot, remaps, source, work)
+    else:
+        obj, dep_rlibs, root, expanded = compile_cargo_macro(
+            rustc, target, sysroot, remaps, manifest, package, features, no_default_features, rust, work
+        )
     registry = work / "registry.rs"
     registry.write_text(registrar(root, expanded))
     env["CRANOS_MACRO_REGISTRY"] = str(registry)
-    link = f"-Clink-arg=-T{ROOT}/crates/cranos-user/app.ld"
-    events = subprocess.check_output([*cargo, "--bin", "cranos-macro-worker", "--",
-                                      link, f"-Clink-arg={obj}"], env=env)
+    link_args = [f"-Clink-arg=-T{ROOT}/crates/cranos-user/app.ld", f"-Clink-arg={obj}"]
+    if dep_rlibs:
+        link_args.append("-Clink-arg=--start-group")
+        link_args.extend(f"-Clink-arg={rlib}" for rlib in dep_rlibs)
+        link_args.append("-Clink-arg=--end-group")
+    events = subprocess.check_output([*cargo, "--bin", "cranos-macro-worker", "--", *link_args], env=env)
     executable, = [e["executable"] for e in map(json.loads, events.splitlines()) if e.get("executable")]
     # Only publish after the compiler, registry check and link have succeeded.
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -159,8 +432,26 @@ if __name__ == "__main__":
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--rust-dir", type=Path, help="Offline build from pinned Rust sources")
     inputs.add_argument("--fetch", action="store_true", help="Fetch five verified Rust inputs and allow Cargo downloads")
-    parser.add_argument("--source", required=True, type=Path)
+    source_kind = parser.add_mutually_exclusive_group(required=True)
+    source_kind.add_argument("--source", type=Path, help="Standalone single-file proc-macro crate (.rs)")
+    source_kind.add_argument("--manifest-path", type=Path, help="Cargo.toml of a proc-macro crate or workspace")
+    parser.add_argument("--package", help="Cargo package name (required with --manifest-path)")
+    parser.add_argument("--features", help="Comma-separated Cargo features for --manifest-path")
+    parser.add_argument("--no-default-features", action="store_true")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
+    if args.manifest_path and not args.package:
+        parser.error("--package is required with --manifest-path")
+    if args.source and (args.package or args.features or args.no_default_features):
+        parser.error("--package/--features/--no-default-features require --manifest-path")
     with tempfile.TemporaryDirectory(prefix="cranos-macro-") as temp:
-        build(args.rust_dir, args.source.resolve(), Path(temp), args.out)
+        build(
+            args.rust_dir,
+            args.source.resolve() if args.source else None,
+            Path(temp),
+            args.out,
+            manifest=args.manifest_path.resolve() if args.manifest_path else None,
+            package=args.package,
+            features=args.features,
+            no_default_features=args.no_default_features,
+        )

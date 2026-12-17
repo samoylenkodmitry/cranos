@@ -2,6 +2,8 @@
 //! (`SYS_DRV_OP` mediation, 1,000-request invalid-access audit, fault detection/recovery, crash
 //! isolation, mediated USB HID report polling, and reboot autostart).
 #![no_main]
+#[path = "../igb_driver.rs"]
+mod igb_driver;
 #[path = "../mem.rs"]
 mod mem;
 #[path = "../pal.rs"]
@@ -1113,7 +1115,7 @@ fn svc_send_reply(req_id: u64, status: i32, payload: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-fn svc_poll_next(buf: &mut [u8]) -> Result<(u64, String), i32> {
+fn svc_poll_next_bytes(buf: &mut [u8]) -> Result<(u64, Vec<u8>), i32> {
     loop {
         let got = sys::drv_svc_poll_req(buf);
         if got == sys::EAGAIN {
@@ -1131,9 +1133,13 @@ fn svc_poll_next(buf: &mut [u8]) -> Result<(u64, String), i32> {
         if end != n {
             return Err(153);
         }
-        let text = String::from_utf8_lossy(&buf[SVC_IPC_HDR_LEN..end]).into_owned();
-        return Ok((hdr.req_id, text));
+        return Ok((hdr.req_id, buf[SVC_IPC_HDR_LEN..end].to_vec()));
     }
+}
+
+fn svc_poll_next(buf: &mut [u8]) -> Result<(u64, String), i32> {
+    let (req_id, raw) = svc_poll_next_bytes(buf)?;
+    Ok((req_id, String::from_utf8_lossy(&raw).into_owned()))
 }
 
 fn run_service_denied_trial() -> i32 {
@@ -1384,6 +1390,22 @@ fn run_service_pci_edu(mmio: GrantInfoEntry, dma: GrantInfoEntry, irq: GrantInfo
     }
 }
 
+fn run_pci_igb_probe_entry() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let (Some(mmio), Some(dma), Some(irq)) = (
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO).copied(),
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA).copied(),
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ).copied(),
+    ) else {
+        eprintln!("pci_igb_probe requires PciMmio + PciDma + PciIrq grants");
+        return 168;
+    };
+    igb_driver::run_pci_igb_probe(mmio, dma, irq)
+}
+
 fn run_service() -> i32 {
     let grants = match load_grants() {
         Ok(g) => g,
@@ -1394,7 +1416,12 @@ fn run_service() -> i32 {
         grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA).copied(),
         grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ).copied(),
     ) {
-        return run_service_pci_edu(mmio, dma, irq);
+        if let Ok(id0) = pci_mmio_read(mmio.handle.0, 0x00, 4)
+            && (id0 & 0xFFFF_0000) == 0x0100_0000
+        {
+            return run_service_pci_edu(mmio, dma, irq);
+        }
+        return igb_driver::run_service_igb(mmio, dma, irq);
     }
     if let Some(usb) = grants
         .iter()
@@ -1477,6 +1504,7 @@ unsafe extern "C" fn _start(version: u64) -> ! {
         "pci_edu_irq_only" => run_pci_edu_irq_only(false),
         "pci_edu_irq_rogue_dma" => run_pci_edu_irq_only(true),
         "pci_edu_irq" => run_pci_edu_irq(),
+        "pci_igb_probe" => run_pci_igb_probe_entry(),
         "pci_edu_spin" => run_pci_edu_spin(),
         "pci_edu_dma_spin" => run_pci_edu_dma_spin(),
         "fault_crash" => {

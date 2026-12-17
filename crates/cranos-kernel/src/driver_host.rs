@@ -281,6 +281,8 @@ struct DriverJobReport {
     iommu_quarantined: bool,
     iommu_ram_reusable: bool,
     iommu_cmd_restored: bool,
+    iommu_flr_attempted: usize,
+    iommu_flr_ok: bool,
 }
 
 impl DriverJobReport {
@@ -334,6 +336,8 @@ impl DriverJobReport {
             iommu_quarantined: out.pci_teardown.quarantined,
             iommu_ram_reusable: out.pci_teardown.ram_reusable,
             iommu_cmd_restored: out.pci_teardown.cmd_restored,
+            iommu_flr_attempted: out.pci_teardown.flr_attempted,
+            iommu_flr_ok: out.pci_teardown.flr_ok,
             ..Self::default()
         }
     }
@@ -348,6 +352,8 @@ pub struct PciTeardownTelemetry {
     pub quarantined: bool,
     pub ram_reusable: bool,
     pub cmd_restored: bool,
+    pub flr_attempted: usize,
+    pub flr_ok: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -797,6 +803,8 @@ impl PciDriverBinding {
                 quarantined,
                 ram_reusable: reusable,
                 cmd_restored: outcome.summary.cmd_restored,
+                flr_attempted: outcome.summary.flr_attempted,
+                flr_ok: outcome.summary.flr_ok,
             }
         } else {
             if let Some(msi) = msi_lease {
@@ -1834,7 +1842,7 @@ pub(crate) fn req_str<'a>(val: &'a serde_json::Value, key: &str) -> Result<&'a s
         .ok_or_else(|| format!("'{key}' string required"))
 }
 
-fn opt_str<'a>(val: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>, String> {
+pub(crate) fn opt_str<'a>(val: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>, String> {
     match val.get(key) {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(v) => v
@@ -2645,7 +2653,7 @@ pub fn job_status_json(id: u64) -> String {
         .fault_vector
         .map_or_else(|| String::from("null"), |v| format!("{v}"));
     format!(
-        "{{\"ok\":{},\"id\":{},\"running\":false,\"cancelled\":{},\"passed\":{},\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"exit_code\":{},\"fault_vector\":{},\"fault_rip\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"fault_rounds_completed\":{},\"crash_recoveries\":{},\"sim_resets\":{},\"iommu_had_domain\":{},\"iommu_evt_count\":{},\"iommu_io_page_fault\":{},\"iommu_quarantined\":{},\"iommu_ram_reusable\":{},\"iommu_cmd_restored\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"cpu_ns\":{},\"syscalls\":{},\"peak_bytes\":{},\"allocated_bytes\":{}}}\n",
+        "{{\"ok\":{},\"id\":{},\"running\":false,\"cancelled\":{},\"passed\":{},\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"exit_code\":{},\"fault_vector\":{},\"fault_rip\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"fault_rounds_completed\":{},\"crash_recoveries\":{},\"sim_resets\":{},\"iommu_had_domain\":{},\"iommu_evt_count\":{},\"iommu_io_page_fault\":{},\"iommu_quarantined\":{},\"iommu_ram_reusable\":{},\"iommu_cmd_restored\":{},\"iommu_flr_attempted\":{},\"iommu_flr_ok\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"cpu_ns\":{},\"syscalls\":{},\"peak_bytes\":{},\"allocated_bytes\":{}}}\n",
         report.error.is_none(),
         id,
         report.cancelled,
@@ -2670,6 +2678,8 @@ pub fn job_status_json(id: u64) -> String {
         report.iommu_quarantined,
         report.iommu_ram_reusable,
         report.iommu_cmd_restored,
+        report.iommu_flr_attempted,
+        report.iommu_flr_ok,
         esc(&report.stdout),
         esc(&report.stderr),
         err_json,

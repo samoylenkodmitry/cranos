@@ -11,9 +11,50 @@
 //!   [`MAX_SERVICE_RESTARTS`] crash-loop caps, permanent fail-closed [`ServiceRunState::Quarantined`]
 //!   on hardware/IOMMU quarantine, and zero automatic restarts after explicit stop.
 
-use alloc::{collections::VecDeque, string::String, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 
 use crate::worker::EINVAL;
+
+/// Encodes arbitrary binary service IPC payload bytes as lowercase hexadecimal.
+pub fn encode_hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Strictly decodes an even-length hexadecimal string into at most `max_bytes` raw bytes.
+pub fn decode_hex_bytes(hex: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let raw = hex.as_bytes();
+    if !raw.len().is_multiple_of(2) {
+        return Err(String::from("hex payload must have even length"));
+    }
+    let byte_len = raw.len() / 2;
+    if byte_len > max_bytes {
+        return Err(format!(
+            "hex payload length {byte_len} exceeds {max_bytes}-byte limit"
+        ));
+    }
+    let mut out = Vec::with_capacity(byte_len);
+    for pair in raw.chunks_exact(2) {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex byte {b:#04x}")),
+    }
+}
 
 /// Fixed 16-byte wire header exchanged over `DRV_OP_SVC_POLL_REQ` and `DRV_OP_SVC_REPLY`.
 ///

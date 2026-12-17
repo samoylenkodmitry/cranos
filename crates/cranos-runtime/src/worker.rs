@@ -13,6 +13,10 @@ use alloc::{
 use crate::elf;
 use crate::process::BASE;
 
+#[path = "spawn_client.rs"]
+mod spawn_client;
+pub use spawn_client::*;
+
 /// ABI version passed in `rdi` to headless worker `_start(version)`.
 pub const WORKER_ABI_VERSION: u64 = 0x4352_574B_0001_0001; // "CRWK" v1.1
 
@@ -32,11 +36,8 @@ pub const WORKER_USER_END: u64 = BASE + (512u64 << 30);
 pub const DEFAULT_MEMORY_LIMIT: usize = 256 << 20;
 pub const DEFAULT_WORKSPACE_FILES: usize = 1024;
 pub const DEFAULT_WORKSPACE_BYTES: usize = 128 << 20;
-pub const MAX_STDIO_BYTES: usize = 256 * 1024;
 pub const MAX_OPEN_FDS: usize = 64;
 pub const MAX_SPAWN_DEPTH: u8 = 4;
-pub const MAX_SPAWN_ARGS: usize = 64;
-pub const MAX_SPAWN_ENVS: usize = 64;
 
 /// `INT 0x81` syscall numbers (`rax`).
 pub const SYS_EXIT: u64 = 1;
@@ -139,9 +140,6 @@ impl StatInfo {
         Some(Self { size, flags })
     }
 }
-
-/// Fixed 16-byte header written at the start of `SYS_SPAWN_WAIT`'s output buffer.
-pub const SPAWN_REPLY_HEADER: usize = 16;
 
 /// Validates a statically linked Ring-3 worker ELF64 image with strict W^X enforcement.
 pub fn worker_image(bytes: &[u8]) -> Result<elf::Image, String> {
@@ -803,27 +801,6 @@ pub struct SpawnRequest {
     pub envs: Vec<(String, String)>,
 }
 
-/// Encodes a [`SpawnRequest`] into the flat binary wire format accepted by `SYS_SPAWN_WAIT`.
-pub fn encode_spawn_request(elf_path: &str, args: &[&str], envs: &[(&str, &str)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&(elf_path.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(args.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(envs.len() as u32).to_le_bytes());
-    out.extend_from_slice(elf_path.as_bytes());
-    for arg in args {
-        out.extend_from_slice(&(arg.len() as u32).to_le_bytes());
-        out.extend_from_slice(arg.as_bytes());
-    }
-    for (k, v) in envs {
-        let pair_len = k.len() + 1 + v.len();
-        out.extend_from_slice(&(pair_len as u32).to_le_bytes());
-        out.extend_from_slice(k.as_bytes());
-        out.push(b'=');
-        out.extend_from_slice(v.as_bytes());
-    }
-    out
-}
-
 /// Decodes and validates a `SYS_SPAWN_WAIT` wire payload.
 pub fn decode_spawn_request(mut raw: &[u8]) -> Result<SpawnRequest, i64> {
     fn take<'a>(raw: &mut &'a [u8], len: usize) -> Result<&'a [u8], i64> {
@@ -875,15 +852,6 @@ pub fn decode_spawn_request(mut raw: &[u8]) -> Result<SpawnRequest, i64> {
     })
 }
 
-/// Structured child completion summary returned in `SYS_SPAWN_WAIT`'s output buffer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpawnReply {
-    pub exit_code: i32,
-    pub fault_vector: u32,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
 /// Serializes a child worker's status + captured stdout/stderr into `out` (bounded to `out.len()`).
 pub fn encode_spawn_reply(
     exit_code: i32,
@@ -905,30 +873,6 @@ pub fn encode_spawn_reply(
     out[16..16 + out_take].copy_from_slice(&stdout[..out_take]);
     out[16 + out_take..16 + out_take + err_take].copy_from_slice(&stderr[..err_take]);
     Ok(SPAWN_REPLY_HEADER + out_take + err_take)
-}
-
-/// Decodes a `SYS_SPAWN_WAIT` reply buffer written by the kernel.
-pub fn decode_spawn_reply(raw: &[u8]) -> Result<SpawnReply, i64> {
-    if raw.len() < SPAWN_REPLY_HEADER {
-        return Err(EINVAL);
-    }
-    let exit_code = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    let fault_vector = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-    let out_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
-    let err_len = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
-    let total = SPAWN_REPLY_HEADER
-        .checked_add(out_len)
-        .and_then(|n| n.checked_add(err_len))
-        .ok_or(EINVAL)?;
-    if total > raw.len() {
-        return Err(EINVAL);
-    }
-    Ok(SpawnReply {
-        exit_code,
-        fault_vector,
-        stdout: raw[16..16 + out_len].to_vec(),
-        stderr: raw[16 + out_len..total].to_vec(),
-    })
 }
 
 /// Appends `data` to a bounded stdio capture buffer without exceeding `limit`.

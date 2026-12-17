@@ -325,12 +325,85 @@ def test_merge_catalog_hardening_and_cli_validation():
         assert_raises(SystemExit, arch_pkg.parse_args, bad_args)
 
 
+def test_audio_shared_group_and_terminal_wrapper():
+    # 1. Terminal=true .desktop (such as ranger) is skipped without --terminal-emu, wrapped with it.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        desktop_dir = root / "usr/share/applications"
+        desktop_dir.mkdir(parents=True)
+        (desktop_dir / "ranger.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Ranger\nExec=ranger %F\nTerminal=true\n",
+            encoding="utf-8",
+        )
+        assert arch_pkg.discover_desktop_app(["/usr/share/applications/ranger.desktop"], root=root) is None
+        wrapped = arch_pkg.discover_desktop_app(
+            ["/usr/share/applications/ranger.desktop"],
+            root=root,
+            terminal_argv=["/usr/bin/xterm", "-e"],
+        )
+        assert wrapped == ("Ranger", ["/usr/bin/xterm", "-e", "ranger"]), wrapped
+
+    # 2. Shared member specs parse cleanly and reject malformed/reserved specs.
+    assert arch_pkg.parse_shared_member("browser=/usr/bin/firefox --new-window") == (
+        "browser",
+        ["/usr/bin/firefox", "--new-window"],
+        False,
+    )
+    assert arch_pkg.parse_shared_member("ranger:x11=/usr/bin/xterm -e ranger") == (
+        "ranger",
+        ["/usr/bin/xterm", "-e", "ranger"],
+        True,
+    )
+    for bad in ("shared=/usr/bin/foo", "noequals", "bad name=/bin/true", "a="):
+        assert_raises(ValueError, arch_pkg.parse_shared_member, bad)
+
+    # 3. CLI rejects single --member, duplicate member names, and --member + --exec.
+    for bad_args in (
+        ["--pkg", "ranger", "--out", "/tmp/unused", "--member", "fm=/usr/bin/xterm -e ranger"],
+        [
+            "--pkg", "ranger", "--out", "/tmp/unused",
+            "--member", "a=/usr/bin/true", "--member", "a=/usr/bin/false",
+        ],
+        [
+            "--pkg", "ranger", "--out", "/tmp/unused",
+            "--member", "a=/usr/bin/true", "--member", "b=/usr/bin/false", "--exec", "/usr/bin/true",
+        ],
+    ):
+        assert_raises(SystemExit, arch_pkg.parse_args, bad_args)
+
+    # 4. Shared + audio + web catalog entry parses cleanly in cranos-runtime's Rust parser.
+    row = arch_pkg.format_catalog_entry(
+        image="pkg_suite",
+        program="shared",
+        label="Ranger + Audio Suite",
+        web=True,
+        audio=True,
+        render="venus",
+        ram=2048,
+        vcpus=2,
+    )
+    assert row == "pkg_suite shared+web+audio+ram=2048+vcpus=2+render=venus Ranger + Audio Suite\n", row
+    res = subprocess.run(
+        ["cargo", "+nightly", "run", "--quiet", "-p", "cranos-runtime", "--example", "linux_catalog"],
+        input=row,
+        text=True,
+        capture_output=True,
+        cwd=ROOT,
+        check=True,
+    )
+    assert "export CRANOS_WEB=1\n" in res.stdout, res.stdout
+    assert "export CRANOS_AUDIO=1\n" in res.stdout, res.stdout
+    assert "export CRANOS_VENUS=1\n" in res.stdout, res.stdout
+    assert "exec bash /mnt/launch.sh shared\n" in res.stdout, res.stdout
+
+
 def main():
     test_desktop_discovery_and_exec_parsing()
     test_path_and_symlink_isolation()
     test_pacman_closure_with_virtual_provides()
     test_catalog_merge_and_runtime_roundtrip()
     test_merge_catalog_hardening_and_cli_validation()
+    test_audio_shared_group_and_terminal_wrapper()
     print("PASS test_arch_pkg")
 
 

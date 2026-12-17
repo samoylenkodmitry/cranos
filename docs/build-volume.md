@@ -59,16 +59,20 @@ The usual archive and link steps consume that object. The worker needs no
 additional executable grant. Existing volumes retain their original compiler.
 A new compiler volume has a new manifest pin. Frozen builds need that new pin.
 
-The assembler accepts Intel instructions in self-contained text sections.
-It supports named labels, GNU numeric local labels (`N:`, `Nb`, `Nf`), and local
-relative branches. The ELF directives include `.text`,
-`.section .text.name,"ax",@progbits`, `.global` or `.globl`, function `.type`
-and `.size name, .-name`. The encoder uses `asm-kit` with AVX and adds
-four-register FMA4 forms plus x86-64 system and AMD SVM instructions (`retfq`,
-`lgdt`, `lidt`, `invlpg`, `ltr`, `mov` to/from `cr0`/`cr2`/`cr3`/`cr4`/`cr8`,
-`vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`). The assembler rejects
-AT&T instructions, absolute symbol fixups and references outside the section. It accepts one statement per
-line with limits of 512 KiB of source and 1 MiB of text per compilation unit.
+The assembler accepts Intel instructions in text sections.
+It supports named labels, GNU numeric local labels (`N:`, `Nb`, `Nf`), local
+relative branches, semicolon-separated Intel instructions on a single line
+(for example `cli; hlt` or `pushfq; pop rax; cli`), and cross-section or
+external PC-relative references (`[rip + sym]`, `call`/`jmp`/`jcc sym`)
+emitted as ELF `R_X86_64_PC32` / `R_X86_64_PLT32` relocations. The ELF
+directives include `.text`, `.section .text.name,"ax",@progbits`, `.global` or
+`.globl`, function `.type` and `.size name, .-name`. The encoder uses `asm-kit`
+with AVX and adds four-register FMA4 forms plus x86-64 system and AMD SVM
+instructions (`retfq`, `lgdt`, `lidt`, `invlpg`, `ltr`, `mov` to/from
+`cr0`/`cr2`/`cr3`/`cr4`/`cr8`, `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`,
+`clgi`). The assembler rejects AT&T instructions, absolute symbol fixups,
+undefined `.L*` local labels, and semicolons on directive or label lines. It
+enforces limits of 512 KiB of source and 1 MiB of text per compilation unit.
 Unsupported input produces a compiler diagnostic.
 
 The host test runs with

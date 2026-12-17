@@ -1,10 +1,12 @@
-//! Assemble self-contained x86-64 text sections for hosted Cranelift.
-//! The encoder resolves local PC-relative references. Absolute fixups and
-//! cross-section references need ELF relocations and must fail here.
+//! Assemble x86-64 text sections for hosted Cranelift.
+//! Local PC-relative references are resolved in place; cross-section and external
+//! RIP-relative / branch references emit ELF `R_X86_64_PC32` / `R_X86_64_PLT32`
+//! relocations. Absolute fixups remain rejected.
 use asm_kit::{Arch, Assembler, RelocKind, ResourceLimits};
-use object::write::{Object, Symbol, SymbolSection};
+use object::write::{Object, Relocation, SectionId, Symbol, SymbolId, SymbolSection};
 use object::{
-    Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
+    Architecture, BinaryFormat, Endianness, RelocationFlags, SectionKind, SymbolFlags, SymbolKind,
+    SymbolScope, elf,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,9 +15,12 @@ use std::fmt::Write as _;
 const MAX_SOURCE: usize = 512 * 1024;
 const MAX_LABELS: usize = 4096;
 const MAX_TEXT: usize = 1024 * 1024;
+const MAX_STMTS_PER_LINE: usize = 16;
+const EXT_TAIL_PAD: usize = 132;
 const RESERVED: &str = "__cranos_asm_";
 const END: &str = "__cranos_asm_end_";
 const LOCAL: &str = "__cranos_asm_num_";
+const TAIL: &str = "__cranos_asm_tail_";
 
 fn name(s: &str) -> Result<&str, String> {
     let s = s.trim();
@@ -55,16 +60,18 @@ fn is_word_byte(b: u8) -> bool {
 struct Text<'a> {
     encoder: Assembler,
     labels: Vec<&'a str>,
+    local_labels: BTreeSet<&'a str>,
     sized: BTreeSet<&'a str>,
     numeric_counts: BTreeMap<u32, usize>,
     pending_forward: BTreeMap<u32, usize>,
+    candidate_externals: BTreeSet<String>,
 }
 
 impl Default for Text<'_> {
     fn default() -> Self {
         let mut encoder = Assembler::new(Arch::X86_64);
         encoder.limits(ResourceLimits {
-            max_output_bytes: MAX_TEXT,
+            max_output_bytes: MAX_TEXT + EXT_TAIL_PAD,
             max_statements: 65536,
             max_labels: 2 * MAX_LABELS,
             ..Default::default()
@@ -72,9 +79,11 @@ impl Default for Text<'_> {
         Self {
             encoder,
             labels: Vec::new(),
+            local_labels: BTreeSet::new(),
             sized: BTreeSet::new(),
             numeric_counts: BTreeMap::new(),
             pending_forward: BTreeMap::new(),
+            candidate_externals: BTreeSet::new(),
         }
     }
 }
@@ -158,7 +167,11 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
             continue;
         }
         let fail = |reason: &str| format!("line {}: {reason}", index + 1);
-        if line.len() > 2048 || line.contains(';') || !line.is_ascii() {
+        if line.len() > 2048 || !line.is_ascii() {
+            return Err(fail("expected one ASCII statement"));
+        }
+        let is_directive_or_label = line.starts_with('.') || line.ends_with(':');
+        if is_directive_or_label && line.contains(';') {
             return Err(fail("expected one ASCII statement"));
         }
         let (op, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -194,7 +207,7 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                 let id = name(id)?;
                 let text = sections.entry(section).or_default();
                 if expr.trim().strip_prefix(".-").map(str::trim) != Some(id)
-                    || !text.labels.contains(&id)
+                    || !text.local_labels.contains(id)
                     || !text.sized.insert(id)
                 {
                     return Err(fail("expected .size symbol, .-symbol in defining section"));
@@ -223,34 +236,23 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                     let text = sections.entry(section).or_default();
                     text.encoder.label(id).map_err(|e| fail(&e.to_string()))?;
                     text.labels.push(id);
+                    text.local_labels.insert(id);
                 }
             }
             _ => {
-                // Only instruction lines go through the encoder's parser. Do not
-                // pass directives, macros, data definitions or nested expressions.
-                if !intel
-                    || !op.starts_with(|c: char| c.is_ascii_alphabetic())
-                    || !op.bytes().all(|b| b.is_ascii_alphanumeric())
-                    || matches!(
-                        op.to_ascii_lowercase().as_str(),
-                        "db" | "dw" | "dd" | "dq" | "times" | "org" | "equ" | "align"
-                    )
-                    || args.contains([':', '(', ')', '\\', '"', '\'', '%', '=', '{', '}'])
-                {
-                    return Err(fail("expected Intel instruction or supported directive"));
-                }
                 let text = sections.entry(section).or_default();
-                let resolved = text.resolve_numeric_refs(args).map_err(fail)?;
-                if let Some(bytes) = fma4(op, &resolved).map_err(fail)? {
-                    text.encoder.db(&bytes)
-                } else if let Some((bytes, len)) = system_op(op, &resolved).map_err(fail)? {
-                    text.encoder.db(&bytes[..len])
-                } else if matches!(resolved, Cow::Borrowed(_)) {
-                    text.encoder.emit(line)
-                } else {
-                    text.encoder.emit(&format!("{op} {resolved}"))
+                let mut stmt_count = 0usize;
+                for raw_stmt in line.split(';') {
+                    stmt_count += 1;
+                    if stmt_count > MAX_STMTS_PER_LINE {
+                        return Err(fail("too many statements on one line"));
+                    }
+                    let stmt = raw_stmt.trim();
+                    if stmt.is_empty() {
+                        return Err(fail("empty statement"));
+                    }
+                    emit_intel_instruction(text, stmt, intel).map_err(|e| fail(&e))?;
                 }
-                .map_err(|e| fail(&e.to_string()))?;
             }
         }
     }
@@ -259,24 +261,80 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
     }
     let mut elf = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
     let mut remaining = MAX_TEXT;
-    for (section, text) in sections {
+    let mut symbol_ids: BTreeMap<String, SymbolId> = BTreeMap::new();
+    let mut pending_relocs: Vec<(SectionId, u64, String, i64, u32)> = Vec::new();
+    for (section, mut text) in sections {
         if !text.pending_forward.is_empty() {
             return Err("undefined forward numeric label".into());
         }
+        let external_syms: BTreeSet<String> = text
+            .candidate_externals
+            .into_iter()
+            .filter(|sym| !text.local_labels.contains(sym.as_str()))
+            .collect();
+        if defined.len() + total_numeric + external_syms.len() > MAX_LABELS {
+            return Err("too many labels".into());
+        }
+        if !external_syms.is_empty() {
+            text.encoder.label(TAIL).map_err(|e| e.to_string())?;
+            text.encoder
+                .db(&[0x90; EXT_TAIL_PAD])
+                .map_err(|e| e.to_string())?;
+            for sym in &external_syms {
+                text.encoder.label(sym).map_err(|e| e.to_string())?;
+            }
+        }
         let code = text.encoder.finish().map_err(|e| e.to_string())?;
-        if code.is_empty() || code.len() > remaining {
+        let real_len = if external_syms.is_empty() {
+            code.len()
+        } else {
+            usize::try_from(code.label_address(TAIL).ok_or("missing tail label")?)
+                .map_err(|_| "oversized text")?
+        };
+        if real_len == 0 || real_len > remaining {
             return Err("empty or oversized text".into());
         }
-        if code
-            .relocations()
-            .iter()
-            .any(|r| r.kind != RelocKind::X86Relative)
-        {
-            return Err("unsupported assembly relocation".into());
+        let mut bytes = code.bytes()[..real_len].to_vec();
+        let mut section_relocs: Vec<(u64, String, i64, u32)> = Vec::new();
+        for r in code.relocations() {
+            if r.kind != RelocKind::X86Relative {
+                return Err("unsupported assembly relocation".into());
+            }
+            if !external_syms.contains(&r.label) {
+                continue;
+            }
+            if r.size != 4 || r.offset + 4 > bytes.len() {
+                return Err("unsupported external relocation width".into());
+            }
+            let patched = i32::from_le_bytes(
+                bytes[r.offset..r.offset + 4]
+                    .try_into()
+                    .map_err(|_| "relocation slice mismatch")?,
+            ) as i64;
+            let target = i64::try_from(
+                code.label_address(&r.label)
+                    .ok_or("missing external tail label")?,
+            )
+            .map_err(|_| "external label offset overflow")?;
+            // asm-kit patched `target - (offset + 4 + trailing_bytes) + r.addend`,
+            // so `patched - target + offset` yields the exact ELF RELA addend
+            // `-(4 + trailing_bytes) + r.addend`.
+            let elf_addend = patched - target + (r.offset as i64);
+            let is_branch = (r.offset >= 1 && matches!(bytes[r.offset - 1], 0xe8 | 0xe9))
+                || (r.offset >= 2
+                    && bytes[r.offset - 2] == 0x0f
+                    && (0x80..=0x8f).contains(&bytes[r.offset - 1]));
+            let r_type = if is_branch {
+                elf::R_X86_64_PLT32
+            } else {
+                elf::R_X86_64_PC32
+            };
+            bytes[r.offset..r.offset + 4].copy_from_slice(&[0; 4]);
+            section_relocs.push((r.offset as u64, r.label.clone(), elf_addend, r_type));
         }
-        remaining -= code.len();
+        remaining -= bytes.len();
         let sid = elf.add_section(Vec::new(), section.as_bytes().to_vec(), SectionKind::Text);
-        elf.append_section_data(sid, code.bytes(), 1);
+        elf.append_section_data(sid, &bytes, 1);
         for id in text.labels {
             let start = code.label_address(id).ok_or("missing label")?;
             let size = if text.sized.contains(id) {
@@ -287,7 +345,7 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
             } else {
                 0
             };
-            elf.add_symbol(Symbol {
+            let sym_id = elf.add_symbol(Symbol {
                 name: id.as_bytes().to_vec(),
                 value: start,
                 size,
@@ -305,9 +363,212 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                 section: SymbolSection::Section(sid),
                 flags: SymbolFlags::None,
             });
+            symbol_ids.insert(String::from(id), sym_id);
+        }
+        for (offset, label, addend, r_type) in section_relocs {
+            pending_relocs.push((sid, offset, label, addend, r_type));
         }
     }
+    for (sid, offset, label, addend, r_type) in pending_relocs {
+        let sym_id = match symbol_ids.get(&label) {
+            Some(&id) => id,
+            None => {
+                let id = elf.add_symbol(Symbol {
+                    name: label.as_bytes().to_vec(),
+                    value: 0,
+                    size: 0,
+                    kind: SymbolKind::Unknown,
+                    scope: SymbolScope::Dynamic,
+                    weak: false,
+                    section: SymbolSection::Undefined,
+                    flags: SymbolFlags::None,
+                });
+                symbol_ids.insert(label, id);
+                id
+            }
+        };
+        elf.add_relocation(
+            sid,
+            Relocation {
+                offset,
+                symbol: sym_id,
+                addend,
+                flags: RelocationFlags::Elf { r_type },
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    }
     elf.write().map_err(|e| e.to_string())
+}
+
+fn emit_intel_instruction(text: &mut Text<'_>, stmt: &str, intel: bool) -> Result<(), String> {
+    let (op, args) = stmt.split_once(char::is_whitespace).unwrap_or((stmt, ""));
+    let args = args.trim();
+    // Only instruction lines go through the encoder's parser. Do not
+    // pass directives, macros, data definitions or nested expressions.
+    if !intel
+        || !op.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !op.bytes().all(|b| b.is_ascii_alphanumeric())
+        || matches!(
+            op.to_ascii_lowercase().as_str(),
+            "db" | "dw" | "dd" | "dq" | "times" | "org" | "equ" | "align"
+        )
+        || args.contains([':', '(', ')', '\\', '"', '\'', '%', '=', '{', '}'])
+    {
+        return Err("expected Intel instruction or supported directive".into());
+    }
+    let resolved = text.resolve_numeric_refs(args).map_err(String::from)?;
+    record_pc_rel_external_candidate(text, op, &resolved);
+    if let Some(bytes) = fma4(op, &resolved).map_err(String::from)? {
+        text.encoder.db(&bytes)
+    } else if let Some((bytes, len)) = system_op(op, &resolved).map_err(String::from)? {
+        text.encoder.db(&bytes[..len])
+    } else if matches!(resolved, Cow::Borrowed(_)) {
+        text.encoder.emit(stmt)
+    } else {
+        text.encoder.emit(&format!("{op} {resolved}"))
+    }
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+fn is_external_symbol(tok: &str) -> bool {
+    !tok.starts_with(".L") && name(tok).is_ok() && !is_x86_register(tok)
+}
+
+fn is_pc_rel_branch_op(op: &str) -> bool {
+    matches!(
+        op.to_ascii_lowercase().as_str(),
+        "call"
+            | "jmp"
+            | "ja"
+            | "jae"
+            | "jb"
+            | "jbe"
+            | "jc"
+            | "je"
+            | "jg"
+            | "jge"
+            | "jl"
+            | "jle"
+            | "jna"
+            | "jnae"
+            | "jnb"
+            | "jnbe"
+            | "jnc"
+            | "jne"
+            | "jng"
+            | "jnge"
+            | "jnl"
+            | "jnle"
+            | "jno"
+            | "jnp"
+            | "jns"
+            | "jnz"
+            | "jo"
+            | "jp"
+            | "jpe"
+            | "jpo"
+            | "js"
+            | "jz"
+    )
+}
+
+fn is_x86_register(tok: &str) -> bool {
+    let lo = tok.to_ascii_lowercase();
+    if matches!(
+        lo.as_str(),
+        "rax"
+            | "rbx"
+            | "rcx"
+            | "rdx"
+            | "rsi"
+            | "rdi"
+            | "rbp"
+            | "rsp"
+            | "rip"
+            | "eax"
+            | "ebx"
+            | "ecx"
+            | "edx"
+            | "esi"
+            | "edi"
+            | "ebp"
+            | "esp"
+            | "eip"
+            | "ax"
+            | "bx"
+            | "cx"
+            | "dx"
+            | "si"
+            | "di"
+            | "bp"
+            | "sp"
+            | "al"
+            | "bl"
+            | "cl"
+            | "dl"
+            | "sil"
+            | "dil"
+            | "bpl"
+            | "spl"
+            | "ah"
+            | "bh"
+            | "ch"
+            | "dh"
+            | "cs"
+            | "ds"
+            | "es"
+            | "fs"
+            | "gs"
+            | "ss"
+    ) {
+        return true;
+    }
+    if let Some(rest) = lo.strip_prefix('r') {
+        let digits = rest.strip_suffix(['d', 'w', 'b']).unwrap_or(rest);
+        if matches!(digits.parse::<u8>(), Ok(8..=15)) {
+            return true;
+        }
+    }
+    for prefix in ["xmm", "ymm", "zmm", "cr", "dr", "mm", "st"] {
+        if let Some(rest) = lo.strip_prefix(prefix)
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn record_pc_rel_external_candidate(text: &mut Text<'_>, op: &str, args: &str) {
+    if is_pc_rel_branch_op(op) && is_external_symbol(args) {
+        text.candidate_externals.insert(String::from(args));
+        return;
+    }
+    let Some(open) = args.find('[') else {
+        return;
+    };
+    let Some(close_rel) = args[open + 1..].find(']') else {
+        return;
+    };
+    let inner = args[open + 1..open + 1 + close_rel].trim();
+    let Some((lhs, rhs)) = inner.split_once('+') else {
+        return;
+    };
+    if !lhs.trim().eq_ignore_ascii_case("rip") {
+        return;
+    }
+    let rhs = rhs.trim();
+    let end = rhs
+        .bytes()
+        .position(|b| !is_word_byte(b))
+        .unwrap_or(rhs.len());
+    let sym = &rhs[..end];
+    if is_external_symbol(sym) {
+        text.candidate_externals.insert(String::from(sym));
+    }
 }
 
 // asm-kit 0.2.1 supports FMA3 but lacks the four-register VEX forms.

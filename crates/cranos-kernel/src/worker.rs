@@ -816,18 +816,16 @@ impl HeadlessProcess {
                         return None;
                     }
                 };
-                let has_rdrand = (core::arch::x86_64::__cpuid(1).ecx & (1 << 30)) != 0;
-                if !has_rdrand {
+                if !crate::pal::cpu_has_rdrand() {
                     ENOSYS
                 } else {
                     let mut buf = vec![0u8; len];
                     let mut failed = false;
                     for chunk in buf.chunks_mut(8) {
-                        let mut word = 0u64;
-                        if !unsafe { rdrand64_try(&mut word) } {
+                        let Some(word) = crate::pal::try_rdrand_u64() else {
                             failed = true;
                             break;
-                        }
+                        };
                         chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
                     }
                     if failed {
@@ -1341,9 +1339,4 @@ pub fn status_json(id: u64) -> String {
         child_json,
         process::allocated()
     )
-}
-
-#[target_feature(enable = "rdrand")]
-unsafe fn rdrand64_try(word: &mut u64) -> bool {
-    (0..16).any(|_| core::arch::x86_64::_rdrand64_step(word) == 1)
 }

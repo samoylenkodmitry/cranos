@@ -4,7 +4,7 @@
 //! `(x + 127) / 255` for every `(src, dst, alpha)` triple in `0..=255` without
 //! integer division.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "avx2", test)))]
 use core::arch::x86_64::{
     __m256i, _mm256_add_epi16, _mm256_and_si256, _mm256_blendv_epi8, _mm256_cmpeq_epi8,
     _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_mullo_epi16, _mm256_packus_epi16,
@@ -102,7 +102,7 @@ pub fn composite_rgba_row_transparent_scalar(src: &[u8], dst: &mut [u32], bgrx: 
 ///
 /// # Safety
 /// Caller must ensure AVX2 is supported and `dst` is valid for `count` `u32` reads/writes.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "avx2", test)))]
 #[target_feature(enable = "avx2")]
 pub unsafe fn blend_solid_row_avx2(
     dst: *mut u32,
@@ -158,7 +158,7 @@ pub unsafe fn blend_solid_row_avx2(
 /// # Safety
 /// Caller must ensure AVX2 is supported, `src` is valid for `count * 4` byte reads,
 /// and `dst` is valid for `count` `u32` reads/writes.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "avx2", test)))]
 #[target_feature(enable = "avx2")]
 pub unsafe fn composite_rgba_row_transparent_avx2(
     src: *const u8,

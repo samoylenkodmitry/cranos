@@ -16,6 +16,8 @@ const MAX_SOURCE: usize = 512 * 1024;
 const MAX_LABELS: usize = 4096;
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_STMTS_PER_LINE: usize = 16;
+const MAX_SECTION_STACK: usize = 64;
+const MAX_ALIGN: u32 = 4096;
 const EXT_TAIL_PAD: usize = 132;
 const RESERVED: &str = "__cranos_asm_";
 const END: &str = "__cranos_asm_end_";
@@ -59,6 +61,7 @@ fn is_word_byte(b: u8) -> bool {
 
 struct Text<'a> {
     encoder: Assembler,
+    align: u64,
     labels: Vec<&'a str>,
     local_labels: BTreeSet<&'a str>,
     sized: BTreeSet<&'a str>,
@@ -78,6 +81,7 @@ impl Default for Text<'_> {
         });
         Self {
             encoder,
+            align: 1,
             labels: Vec::new(),
             local_labels: BTreeSet::new(),
             sized: BTreeSet::new(),
@@ -86,6 +90,19 @@ impl Default for Text<'_> {
             candidate_externals: BTreeSet::new(),
         }
     }
+}
+
+fn parse_text_section(args: &str) -> Result<&str, &'static str> {
+    let mut parts = args.split(',').map(str::trim);
+    let id = name(parts.next().unwrap_or("")).map_err(|_| "unsupported section")?;
+    if !(id == ".text" || id.starts_with(".text."))
+        || parts.next() != Some("\"ax\"")
+        || !matches!(parts.next(), Some("@progbits" | "%progbits"))
+        || parts.next().is_some()
+    {
+        return Err("unsupported section");
+    }
+    Ok(id)
 }
 
 impl Text<'_> {
@@ -143,13 +160,77 @@ impl Text<'_> {
     }
 }
 
+fn strip_block_comments(source: &str) -> Result<Cow<'_, str>, String> {
+    if !source.contains("/*") {
+        return Ok(Cow::Borrowed(source));
+    }
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut copied = 0;
+    let mut in_line = false;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        if in_line {
+            if bytes[i] == b'\n' {
+                in_line = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_quote {
+            if bytes[i] == b'"' || bytes[i] == b'\n' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out.push_str(&source[copied..i]);
+            i += 2;
+            let mut closed = false;
+            while i < bytes.len() {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated block comment".into());
+            }
+            out.push(' ');
+            copied = i;
+            continue;
+        }
+        if bytes[i] == b'#' || (i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/') {
+            in_line = true;
+        } else if bytes[i] == b'"' {
+            in_quote = true;
+        }
+        i += 1;
+    }
+    out.push_str(&source[copied..]);
+    Ok(Cow::Owned(out))
+}
+
 pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
     if source.len() > MAX_SOURCE {
         return Err("assembly exceeds source limit".into());
     }
+    let stripped = strip_block_comments(source)?;
+    let source = stripped.as_ref();
     let mut sections = BTreeMap::<&str, Text>::new();
     let mut section = ".text";
+    let mut section_stack: Vec<&str> = Vec::new();
     let mut globals = BTreeSet::new();
+    let mut weaks = BTreeSet::new();
+    let mut hidden = BTreeSet::new();
+    let mut protected = BTreeSet::new();
     let mut defined = BTreeSet::new();
     let mut functions = BTreeSet::new();
     let mut total_numeric = 0usize;
@@ -181,19 +262,64 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
             ".att_syntax" if args.is_empty() || args == "prefix" => intel = false,
             ".text" if args.is_empty() => section = ".text",
             ".section" => {
-                let mut parts = args.split(',').map(str::trim);
-                let id = name(parts.next().unwrap())?;
-                if !(id == ".text" || id.starts_with(".text."))
-                    || parts.next() != Some("\"ax\"")
-                    || parts.next() != Some("@progbits")
-                    || parts.next().is_some()
-                {
-                    return Err(fail("unsupported section"));
+                section = parse_text_section(args).map_err(fail)?;
+            }
+            ".pushsection" => {
+                if section_stack.len() >= MAX_SECTION_STACK {
+                    return Err(fail("section stack overflow"));
                 }
-                section = id;
+                let next = parse_text_section(args).map_err(fail)?;
+                section_stack.push(section);
+                section = next;
+            }
+            ".popsection" => {
+                if !args.is_empty() {
+                    return Err(fail("unexpected popsection arguments"));
+                }
+                section = section_stack
+                    .pop()
+                    .ok_or_else(|| fail("popsection without pushsection"))?;
+            }
+            ".balign" => {
+                let align: u32 = args
+                    .parse()
+                    .ok()
+                    .filter(|&n: &u32| n.is_power_of_two() && (1..=MAX_ALIGN).contains(&n))
+                    .ok_or_else(|| fail("invalid alignment"))?;
+                let text = sections.entry(section).or_default();
+                text.align = text.align.max(u64::from(align));
+                text.encoder.align(align);
+            }
+            ".p2align" => {
+                let shift: u32 = args
+                    .parse()
+                    .ok()
+                    .filter(|&k: &u32| k <= MAX_ALIGN.trailing_zeros())
+                    .ok_or_else(|| fail("invalid alignment"))?;
+                let align = 1u32 << shift;
+                let text = sections.entry(section).or_default();
+                text.align = text.align.max(u64::from(align));
+                text.encoder.align(align);
             }
             ".global" | ".globl" => {
                 globals.insert(name(args)?);
+            }
+            ".weak" => {
+                weaks.insert(name(args)?);
+            }
+            ".hidden" => {
+                let id = name(args)?;
+                if protected.contains(id) {
+                    return Err(fail("conflicting symbol visibility"));
+                }
+                hidden.insert(id);
+            }
+            ".protected" => {
+                let id = name(args)?;
+                if hidden.contains(id) {
+                    return Err(fail("conflicting symbol visibility"));
+                }
+                protected.insert(id);
             }
             ".type" => {
                 let (id, ty) = args.split_once(',').ok_or_else(|| fail("missing type"))?;
@@ -206,9 +332,12 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                 let (id, expr) = args.split_once(',').ok_or_else(|| fail("missing size"))?;
                 let id = name(id)?;
                 let text = sections.entry(section).or_default();
-                if expr.trim().strip_prefix(".-").map(str::trim) != Some(id)
-                    || !text.local_labels.contains(id)
-                    || !text.sized.insert(id)
+                let size_sym = expr
+                    .trim()
+                    .strip_prefix('.')
+                    .and_then(|rest| rest.trim_start().strip_prefix('-'))
+                    .map(str::trim);
+                if size_sym != Some(id) || !text.local_labels.contains(id) || !text.sized.insert(id)
                 {
                     return Err(fail("expected .size symbol, .-symbol in defining section"));
                 }
@@ -216,6 +345,24 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                     .label(&format!("{END}{id}"))
                     .map_err(|e| fail(&e.to_string()))?;
             }
+            // DWARF CFI unwind annotations are no-ops on CranOS panic=abort targets
+            // whose linker scripts discard `.eh_frame`.
+            ".cfi_startproc" | ".cfi_endproc" | ".cfi_remember_state" | ".cfi_restore_state"
+                if args.is_empty() => {}
+            ".cfi_adjust_cfa_offset"
+            | ".cfi_offset"
+            | ".cfi_def_cfa"
+            | ".cfi_def_cfa_offset"
+            | ".cfi_def_cfa_register"
+            | ".cfi_restore"
+            | ".cfi_rel_offset"
+            | ".cfi_same_value"
+            | ".cfi_undefined"
+                if !args.is_empty()
+                    && args.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b' ' | b'\t' | b',' | b'-' | b'+' | b'_')
+                    }) => {}
             _ if line.ends_with(':') => {
                 let raw_label = &line[..line.len() - 1];
                 if let Some(n) = numeric_label(raw_label) {
@@ -256,7 +403,13 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
             }
         }
     }
-    if defined.is_empty() || !globals.is_subset(&defined) || !functions.is_subset(&defined) {
+    if defined.is_empty()
+        || !globals.is_subset(&defined)
+        || !weaks.is_subset(&defined)
+        || !hidden.is_subset(&defined)
+        || !protected.is_subset(&defined)
+        || !functions.is_subset(&defined)
+    {
         return Err("missing assembly symbol definition".into());
     }
     let mut elf = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
@@ -334,7 +487,7 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
         }
         remaining -= bytes.len();
         let sid = elf.add_section(Vec::new(), section.as_bytes().to_vec(), SectionKind::Text);
-        elf.append_section_data(sid, &bytes, 1);
+        elf.append_section_data(sid, &bytes, text.align);
         for id in text.labels {
             let start = code.label_address(id).ok_or("missing label")?;
             let size = if text.sized.contains(id) {
@@ -345,23 +498,56 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
             } else {
                 0
             };
+            let is_weak = weaks.contains(id);
+            let is_global = globals.contains(id) || is_weak;
+            let is_hidden = hidden.contains(id);
+            let is_protected = protected.contains(id);
+            let is_func = functions.contains(id) || is_global;
+            let st_bind = if is_weak {
+                elf::STB_WEAK
+            } else if is_global {
+                elf::STB_GLOBAL
+            } else {
+                elf::STB_LOCAL
+            };
+            let st_type = if is_func {
+                elf::STT_FUNC
+            } else {
+                elf::STT_NOTYPE
+            };
+            let flags = if is_protected {
+                SymbolFlags::Elf {
+                    st_info: (st_bind << 4) | st_type,
+                    st_other: elf::STV_PROTECTED,
+                }
+            } else if is_hidden && !is_global {
+                SymbolFlags::Elf {
+                    st_info: (st_bind << 4) | st_type,
+                    st_other: elf::STV_HIDDEN,
+                }
+            } else {
+                SymbolFlags::None
+            };
+            let scope = if is_global && is_hidden {
+                SymbolScope::Linkage
+            } else if is_global {
+                SymbolScope::Dynamic
+            } else {
+                SymbolScope::Compilation
+            };
             let sym_id = elf.add_symbol(Symbol {
                 name: id.as_bytes().to_vec(),
                 value: start,
                 size,
-                kind: if functions.contains(id) || globals.contains(id) {
+                kind: if is_func {
                     SymbolKind::Text
                 } else {
                     SymbolKind::Label
                 },
-                scope: if globals.contains(id) {
-                    SymbolScope::Dynamic
-                } else {
-                    SymbolScope::Compilation
-                },
-                weak: false,
+                scope,
+                weak: is_weak,
                 section: SymbolSection::Section(sid),
-                flags: SymbolFlags::None,
+                flags,
             });
             symbol_ids.insert(String::from(id), sym_id);
         }
@@ -683,7 +869,13 @@ fn system_op(op: &str, args: &str) -> Result<Option<([u8; 9], usize)>, &'static 
             out[n + 2] = 0xd8 | (reg & 7);
             Ok(Some((out, n + 3)))
         }
-        "mov" => encode_mov_cr(args),
+        "mov" => {
+            if let Some(enc) = encode_mov_cr(args)? {
+                Ok(Some(enc))
+            } else {
+                encode_mov_sreg(args)
+            }
+        }
         _ => Ok(None),
     }
 }
@@ -729,6 +921,96 @@ fn gpr16(s: &str) -> Option<u8> {
         "r14w" => Some(14),
         "r15w" => Some(15),
         _ => None,
+    }
+}
+
+fn gpr32(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "eax" => Some(0),
+        "ecx" => Some(1),
+        "edx" => Some(2),
+        "ebx" => Some(3),
+        "esp" => Some(4),
+        "ebp" => Some(5),
+        "esi" => Some(6),
+        "edi" => Some(7),
+        "r8d" => Some(8),
+        "r9d" => Some(9),
+        "r10d" => Some(10),
+        "r11d" => Some(11),
+        "r12d" => Some(12),
+        "r13d" => Some(13),
+        "r14d" => Some(14),
+        "r15d" => Some(15),
+        _ => None,
+    }
+}
+
+fn seg_reg(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "es" => Some(0),
+        "cs" => Some(1),
+        "ss" => Some(2),
+        "ds" => Some(3),
+        "fs" => Some(4),
+        "gs" => Some(5),
+        _ => None,
+    }
+}
+
+// asm-kit 0.2.1 misencodes `mov sreg, r16` as a GPR-to-GPR move (`66 89`), clobbering
+// general registers instead of emitting `8E /r` (`mov Sreg, r/m16`) or `8C /r`.
+fn encode_mov_sreg(args: &str) -> Result<Option<([u8; 9], usize)>, &'static str> {
+    let Some((dst, src)) = args.split_once(',') else {
+        return Ok(None);
+    };
+    let dst = dst.trim();
+    let src = src.trim();
+    let dst_sreg = seg_reg(dst);
+    let src_sreg = seg_reg(src);
+    if dst_sreg.is_none() && src_sreg.is_none() {
+        return Ok(None);
+    }
+    if src.contains(',') || (dst_sreg.is_some() && src_sreg.is_some()) {
+        return Err("invalid segment register mov operand");
+    }
+    let mut out = [0u8; 9];
+    let mut n = 0;
+    if let Some(sreg) = dst_sreg {
+        if sreg == 1 {
+            return Err("cannot mov directly to cs");
+        }
+        let reg = gpr16(src)
+            .or_else(|| gpr32(src))
+            .or_else(|| gpr64(src))
+            .ok_or("mov to segment register requires general-purpose register")?;
+        if reg >= 8 {
+            out[n] = 0x41;
+            n += 1;
+        }
+        out[n] = 0x8e;
+        out[n + 1] = 0xc0 | (sreg << 3) | (reg & 7);
+        Ok(Some((out, n + 2)))
+    } else {
+        let sreg = src_sreg.unwrap();
+        let (reg, is16) = if let Some(r) = gpr16(dst) {
+            (r, true)
+        } else if let Some(r) = gpr32(dst).or_else(|| gpr64(dst)) {
+            (r, false)
+        } else {
+            return Err("mov from segment register requires general-purpose register");
+        };
+        if is16 {
+            out[n] = 0x66;
+            n += 1;
+        }
+        if reg >= 8 {
+            out[n] = 0x41;
+            n += 1;
+        }
+        out[n] = 0x8c;
+        out[n + 1] = 0xc0 | (sreg << 3) | (reg & 7);
+        Ok(Some((out, n + 2)))
     }
 }
 

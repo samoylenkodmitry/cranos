@@ -641,9 +641,11 @@ pub fn SystemWindowView(
                                         de_txt(accent_amber, 11.5),
                                     );
                                 }
-                                if !wui.status_msg.is_empty() {
+                                if let Some(notice_text) =
+                                    wui.notice.display_text(winfo.as_live_status())
+                                {
                                     Text(
-                                        wui.status_msg.clone(),
+                                        notice_text,
                                         Modifier::empty(),
                                         de_txt(accent_cyan, 11.5),
                                     );
@@ -809,65 +811,6 @@ pub fn SystemWindowView(
                                     },
                                 );
 
-                                Text(
-                                    format!("Scanned Networks ({})", wscans.len()),
-                                    Modifier::empty(),
-                                    de_txt(accent_cyan, 12.5),
-                                );
-                                for entry in &wscans {
-                                    let band = if entry.freq_mhz >= 5000 { "5 GHz" } else { "2.4 GHz" };
-                                    let name = if entry.ssid.is_empty() {
-                                        String::from("<hidden>")
-                                    } else {
-                                        entry.ssid.clone()
-                                    };
-                                    let row_txt = format!(
-                                        "{} | ch {} ({}) | {} dBm | {}",
-                                        name, entry.channel, band, entry.rssi_dbm, entry.security
-                                    );
-                                    let sel_ssid = entry.ssid.clone();
-                                    let sel_open = entry.security == "open";
-                                    let joinable = entry.joinable && !entry.ssid.is_empty();
-                                    let s_pick = Rc::clone(&sh_n);
-                                    Row(
-                                        Modifier::empty().fill_max_width(),
-                                        RowSpec::default()
-                                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                                            .vertical_alignment(VerticalAlignment::CenterVertically),
-                                        move || {
-                                            Text(
-                                                row_txt.clone(),
-                                                Modifier::empty(),
-                                                de_txt(
-                                                    if joinable { text_primary } else { text_muted },
-                                                    12.0,
-                                                ),
-                                            );
-                                            if joinable {
-                                                let sp = Rc::clone(&s_pick);
-                                                let ss = sel_ssid.clone();
-                                                DeBtn(
-                                                    String::from("Select"),
-                                                    Color::from_rgb_u8(24, 34, 52),
-                                                    accent_cyan,
-                                                    move || {
-                                                        let mut sh = sp.borrow_mut();
-                                                        sh.wifi.ssid_input = ss.clone();
-                                                        sh.wifi.clear_passphrase();
-                                                        sh.wifi.open_network = sel_open;
-                                                        sh.desktop.active_input = if sel_open {
-                                                            InputTarget::WifiSsid
-                                                        } else {
-                                                            InputTarget::WifiPassphrase
-                                                        };
-                                                        sh.notify();
-                                                    },
-                                                );
-                                            }
-                                        },
-                                    );
-                                }
-
                                 if !wsaved.is_empty() {
                                     Text(
                                         format!("Saved Profiles ({})", wsaved.len()),
@@ -939,6 +882,65 @@ pub fn SystemWindowView(
                                             },
                                         );
                                     }
+                                }
+
+                                Text(
+                                    format!("Scanned Networks ({})", wscans.len()),
+                                    Modifier::empty(),
+                                    de_txt(accent_cyan, 12.5),
+                                );
+                                for entry in &wscans {
+                                    let band = if entry.freq_mhz >= 5000 { "5 GHz" } else { "2.4 GHz" };
+                                    let name = if entry.ssid.is_empty() {
+                                        String::from("<hidden>")
+                                    } else {
+                                        entry.ssid.clone()
+                                    };
+                                    let row_txt = format!(
+                                        "{} | ch {} ({}) | {} dBm | {}",
+                                        name, entry.channel, band, entry.rssi_dbm, entry.security
+                                    );
+                                    let sel_ssid = entry.ssid.clone();
+                                    let sel_open = entry.security == "open";
+                                    let joinable = entry.joinable && !entry.ssid.is_empty();
+                                    let s_pick = Rc::clone(&sh_n);
+                                    Row(
+                                        Modifier::empty().fill_max_width(),
+                                        RowSpec::default()
+                                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                                        move || {
+                                            Text(
+                                                row_txt.clone(),
+                                                Modifier::empty(),
+                                                de_txt(
+                                                    if joinable { text_primary } else { text_muted },
+                                                    12.0,
+                                                ),
+                                            );
+                                            if joinable {
+                                                let sp = Rc::clone(&s_pick);
+                                                let ss = sel_ssid.clone();
+                                                DeBtn(
+                                                    String::from("Select"),
+                                                    Color::from_rgb_u8(24, 34, 52),
+                                                    accent_cyan,
+                                                    move || {
+                                                        let mut sh = sp.borrow_mut();
+                                                        sh.wifi.ssid_input = ss.clone();
+                                                        sh.wifi.clear_passphrase();
+                                                        sh.wifi.open_network = sel_open;
+                                                        sh.desktop.active_input = if sel_open {
+                                                            InputTarget::WifiSsid
+                                                        } else {
+                                                            InputTarget::WifiPassphrase
+                                                        };
+                                                        sh.notify();
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
                                 }
                             }
                         },

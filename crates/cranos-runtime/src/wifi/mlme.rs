@@ -248,6 +248,17 @@ impl WifiMlme {
         self.active_bss.as_ref()
     }
 
+    pub fn current_ssid(&self) -> Option<&str> {
+        self.active_bss
+            .as_ref()
+            .map(|b| b.ssid.as_str())
+            .or_else(|| self.target.as_ref().map(|p| p.ssid.as_str()))
+    }
+
+    pub fn last_error_str(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
     pub fn status(&self) -> WifiStatusSnapshot {
         WifiStatusSnapshot {
             state: self.state,

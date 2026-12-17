@@ -184,7 +184,7 @@ pub struct WifiUiSnapshot {
     pub open_network: bool,
     pub save_profile: bool,
     pub auto_connect: bool,
-    pub status_msg: String,
+    pub notice: cranos_runtime::wifi::notice::WifiUiNotice,
 }
 
 #[derive(Default)]
@@ -194,7 +194,7 @@ pub struct WifiUiState {
     pub open_network: bool,
     pub save_profile: bool,
     pub auto_connect: bool,
-    pub status_msg: String,
+    pub notice: cranos_runtime::wifi::notice::WifiUiNotice,
 }
 
 impl core::fmt::Debug for WifiUiState {
@@ -205,7 +205,7 @@ impl core::fmt::Debug for WifiUiState {
             .field("open_network", &self.open_network)
             .field("save_profile", &self.save_profile)
             .field("auto_connect", &self.auto_connect)
-            .field("status_msg", &self.status_msg)
+            .field("notice", &self.notice)
             .finish()
     }
 }
@@ -232,7 +232,7 @@ impl WifiUiState {
             open_network: self.open_network,
             save_profile: self.save_profile,
             auto_connect: self.auto_connect,
-            status_msg: self.status_msg.clone(),
+            notice: self.notice.clone(),
         }
     }
 }

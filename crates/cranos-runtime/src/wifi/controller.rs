@@ -124,6 +124,12 @@ impl<H: WifiHardware> WifiController<H> {
             .or_else(|| self.mlme.status().last_error)
     }
 
+    pub fn last_error_str(&self) -> Option<&str> {
+        self.last_hw_error
+            .as_deref()
+            .or_else(|| self.mlme.last_error_str())
+    }
+
     pub fn status(&self) -> WifiStatusSnapshot {
         let mut snap = self.mlme.status();
         snap.data_port_open = self.is_data_port_open();

@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::net_iface::LinkKind;
 use cranos_runtime::wifi::controller::WifiController;
 use cranos_runtime::wifi::crypto::hmac_sha1;
+use cranos_runtime::wifi::notice::WifiLiveStatus;
 use cranos_runtime::wifi::profile::{WifiCredentials, WifiProfile, WifiProfileStore};
 
 use crate::net::{self, NetDevice};
@@ -58,6 +59,16 @@ pub struct WifiInterfaceInfo {
 }
 
 impl WifiInterfaceInfo {
+    pub fn as_live_status(&self) -> WifiLiveStatus<'_> {
+        WifiLiveStatus {
+            available: self.available,
+            state: self.state,
+            data_port_open: self.data_port_open,
+            ssid: self.ssid.as_deref(),
+            last_error: self.last_error.as_deref(),
+        }
+    }
+
     fn unavailable(airgap_blocked: bool, err: Option<String>) -> Self {
         Self {
             available: false,
@@ -83,10 +94,33 @@ impl WifiInterfaceInfo {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct WifiUiSig {
+    state: &'static str,
+    data_port_open: bool,
+    scan_count: usize,
+    saved_count: usize,
+    ssid_hash: u64,
+    err_hash: u64,
+}
+
+fn fnv1a_opt(s: Option<&str>) -> u64 {
+    let Some(s) = s else {
+        return 0;
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h.max(1)
+}
+
 struct WifiService {
     ctrl: WifiController<Ax200Hw>,
     store: WifiProfileStore,
     pending_autoconnect: bool,
+    last_ui_sig: WifiUiSig,
 }
 
 static WIFI_STATE: SpinMutex<Option<WifiService>> = SpinMutex::new(None);
@@ -95,6 +129,12 @@ static WIFI_AIRGAP_BLOCKED: AtomicBool = AtomicBool::new(false);
 static WIFI_STOPPED: AtomicBool = AtomicBool::new(false);
 static WIFI_DMA_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static WIFI_UI_REV: AtomicU64 = AtomicU64::new(1);
+static WIFI_LINK_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+pub fn ui_revision() -> u64 {
+    WIFI_UI_REV.load(Ordering::Acquire)
+}
 
 fn cpu_has_rdrand() -> bool {
     let ecx: u32;
@@ -231,6 +271,26 @@ fn snonce_for_profile(profile: &WifiProfile, sta_mac: [u8; 6]) -> Result<[u8; 32
 }
 
 impl WifiService {
+    fn ui_sig(&self) -> WifiUiSig {
+        let mlme = self.ctrl.mlme();
+        WifiUiSig {
+            state: mlme.state().as_str(),
+            data_port_open: self.ctrl.is_data_port_open(),
+            scan_count: mlme.scan_results().len(),
+            saved_count: self.store.profiles().len(),
+            ssid_hash: fnv1a_opt(mlme.current_ssid()),
+            err_hash: fnv1a_opt(self.ctrl.last_error_str()),
+        }
+    }
+
+    fn note_ui_change(&mut self) {
+        let sig = self.ui_sig();
+        if sig != self.last_ui_sig {
+            self.last_ui_sig = sig;
+            WIFI_UI_REV.fetch_add(1, Ordering::Release);
+        }
+    }
+
     fn poll_once(&mut self, now_ns: u64) {
         let mac = self.ctrl.hw().mac();
         let scan_done_idle = self.ctrl.poll_once(now_ns, || generate_snonce(mac));
@@ -238,6 +298,7 @@ impl WifiService {
             self.pending_autoconnect = false;
             self.try_autoconnect_from_scan(now_ns);
         }
+        self.note_ui_change();
     }
 
     fn try_autoconnect_from_scan(&mut self, now_ns: u64) {
@@ -262,6 +323,7 @@ impl WifiService {
             "[wifi] Auto-connecting saved profile: {}",
             profile.redacted_summary()
         );
+        WIFI_LINK_EPOCH.fetch_add(1, Ordering::Release);
         self.ctrl.connect(profile, snonce, now_ns);
     }
 }
@@ -308,6 +370,10 @@ impl NetDevice for Ax200NetDevice {
         };
         let open = svc.ctrl.is_data_port_open();
         (open, if open { 54 } else { 0 }, true)
+    }
+
+    fn link_epoch(&self) -> u64 {
+        WIFI_LINK_EPOCH.load(Ordering::Acquire)
     }
 
     fn set_promisc(&self, _enable: bool) {}
@@ -385,11 +451,13 @@ pub fn init(pml4_phys: u64, airgap_mode: bool) -> bool {
         ctrl: WifiController::new(hw),
         store: profile_store,
         pending_autoconnect: has_autoconnect,
+        last_ui_sig: WifiUiSig::default(),
     };
 
     if has_autoconnect {
         svc.ctrl.start_scan(cpu::now_nanos());
     }
+    svc.note_ui_change();
 
     // Store WifiService and drop WIFI_STATE lock BEFORE registering into net::NET_STATE
     // to uphold the strict NET_STATE -> WIFI_STATE lock hierarchy.
@@ -435,6 +503,7 @@ pub fn request_scan() -> Result<(), String> {
         .as_mut()
         .ok_or_else(|| String::from("Wi-Fi interface not available"))?;
     svc.ctrl.start_scan(cpu::now_nanos());
+    svc.note_ui_change();
     Ok(())
 }
 
@@ -473,7 +542,9 @@ pub fn connect_saved(ssid: &str) -> Result<(), String> {
         "[wifi] Connecting saved profile: {}",
         profile.redacted_summary()
     );
+    WIFI_LINK_EPOCH.fetch_add(1, Ordering::Release);
     svc.ctrl.connect(profile, snonce, cpu::now_nanos());
+    svc.note_ui_change();
     Ok(())
 }
 
@@ -491,7 +562,9 @@ fn connect_profile(profile: WifiProfile, save: bool) -> Result<(), String> {
     }
     svc.pending_autoconnect = false;
     kprintln!("[wifi] Connecting: {}", profile.redacted_summary());
+    WIFI_LINK_EPOCH.fetch_add(1, Ordering::Release);
     svc.ctrl.connect(profile, snonce, cpu::now_nanos());
+    svc.note_ui_change();
     Ok(())
 }
 
@@ -504,7 +577,9 @@ pub fn disconnect() -> Result<(), String> {
         .as_mut()
         .ok_or_else(|| String::from("Wi-Fi interface not available"))?;
     svc.pending_autoconnect = false;
+    WIFI_LINK_EPOCH.fetch_add(1, Ordering::Release);
     svc.ctrl.disconnect(cpu::now_nanos());
+    svc.note_ui_change();
     Ok(())
 }
 
@@ -516,7 +591,9 @@ pub fn forget_profile(ssid: &str) -> Result<bool, String> {
     let svc = guard
         .as_mut()
         .ok_or_else(|| String::from("Wi-Fi interface not available"))?;
-    store::stage_forget(&mut svc.store, ssid)
+    let removed = store::stage_forget(&mut svc.store, ssid)?;
+    svc.note_ui_change();
+    Ok(removed)
 }
 
 pub fn status_info() -> WifiInterfaceInfo {

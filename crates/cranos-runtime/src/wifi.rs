@@ -6,5 +6,6 @@ pub mod crypto;
 pub mod eapol;
 pub mod frame;
 pub mod mlme;
+pub mod notice;
 pub mod profile;
 pub mod storage;

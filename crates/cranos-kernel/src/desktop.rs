@@ -267,6 +267,23 @@ pub enum InputTarget {
     WifiPassphrase,
 }
 
+impl InputTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ChatDraft => "chat_draft",
+            Self::KiwixQuery => "kiwix_query",
+            Self::FilesSearch => "files_search",
+            Self::EditorBody => "editor_body",
+            Self::EditorName => "editor_name",
+            Self::WebQuery => "web_query",
+            Self::TerminalCmd => "terminal_cmd",
+            Self::WifiSsid => "wifi_ssid",
+            Self::WifiPassphrase => "wifi_passphrase",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct WinRect {
     pub x: f32,
@@ -1216,7 +1233,8 @@ pub fn read_any_text(path: &str) -> Result<String, String> {
     crate::ext4::read_text_file(p, 1, 160, 12_000).map_err(String::from)
 }
 
-pub fn format_desktop_state_json(d: &DesktopState) -> String {
+pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
+    let d = &s.desktop;
     let lay = match d.layout {
         LayoutMode::Floating => "floating",
         LayoutMode::Tiled => "tiled",
@@ -1226,11 +1244,15 @@ pub fn format_desktop_state_json(d: &DesktopState) -> String {
         Some((cx, cy)) => alloc::format!("{{\"x\":{},\"y\":{}}}", cx as i32, cy as i32),
         None => String::from("null"),
     };
+    let wifi_snap = s.wifi.redacted_snapshot();
     let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
+        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{}}},\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
         lay,
         d.active_ws + 1,
         foc,
+        d.active_input.as_str(),
+        crate::tools::json_escape(&wifi_snap.ssid_input),
+        wifi_snap.passphrase_len,
         d.launcher_open,
         d.power_menu_open,
         ctx_json,

@@ -138,6 +138,7 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/vr_audio.c -lasound -o "$RUNNER_TEMP/vr-audio"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_audio.c -lasound -o "$RUNNER_TEMP/test-audio"
           "$RUNNER_TEMP/test-audio"
+          python3 -m py_compile scripts/test_wifi_input_boot.py
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"
           "$RUNNER_TEMP/venus-queue-test"
@@ -237,6 +238,7 @@ jobs:
               --capture "$RUNNER_TEMP/audio"
             python3 scripts/test_audio_boot.py --efi dist/cranos.efi --stream --app dist/stream.elf \
               --capture "$RUNNER_TEMP/streams"
+            python3 scripts/test_wifi_input_boot.py --efi dist/cranos.efi
           else
             python3 scripts/test_worker_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
               --cancel-rounds 10 --skip-timing

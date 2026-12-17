@@ -107,6 +107,14 @@ pub fn SystemWindowView(
                                 DeChip(String::from(label), tab == t, accent_cyan, move || {
                                     let mut sh = st.borrow_mut();
                                     sh.system_tab = t;
+                                    if t != SystemTab::Network
+                                        && matches!(
+                                            sh.desktop.active_input,
+                                            InputTarget::WifiSsid | InputTarget::WifiPassphrase
+                                        )
+                                    {
+                                        sh.desktop.active_input = InputTarget::None;
+                                    }
                                     if t == SystemTab::Storage {
                                         sh.actions.push(UiAction::RefreshStorage);
                                     } else if t == SystemTab::Triage && sh.triage_report.is_empty()
@@ -637,7 +645,13 @@ pub fn SystemWindowView(
                                     move || {
                                         let s1 = Rc::clone(&s_form);
                                         let ssid_label = if ssid_val.is_empty() {
-                                            String::from("SSID: <click or pick below>")
+                                            if ssid_foc {
+                                                String::from("SSID: _")
+                                            } else {
+                                                String::from("SSID: <click or pick below>")
+                                            }
+                                        } else if ssid_foc {
+                                            format!("SSID: {ssid_val}_")
                                         } else {
                                             format!("SSID: {ssid_val}")
                                         };
@@ -649,7 +663,13 @@ pub fn SystemWindowView(
                                         if !is_open {
                                             let s2 = Rc::clone(&s_form);
                                             let pass_label = if pass_masked.is_empty() {
-                                                String::from("Passphrase: <click to type>")
+                                                if pass_foc {
+                                                    String::from("Passphrase: _")
+                                                } else {
+                                                    String::from("Passphrase: <click to type>")
+                                                }
+                                            } else if pass_foc {
+                                                format!("Passphrase: {pass_masked}_")
                                             } else {
                                                 format!("Passphrase: {pass_masked}")
                                             };

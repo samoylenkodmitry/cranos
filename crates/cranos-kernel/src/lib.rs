@@ -2792,16 +2792,54 @@ fn kernel_main(
                                 s.actions.push(UiAction::EditorRun);
                                 s.notify();
                             }
+                            "system_tab" => {
+                                let tab = match tools::extract_json_str(&payload, "tab")
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase()
+                                    .as_str()
+                                {
+                                    "network" | "wifi" => system_ui::SystemTab::Network,
+                                    "vr" | "display" => system_ui::SystemTab::Vr,
+                                    "triage" | "hardware" => system_ui::SystemTab::Triage,
+                                    _ => system_ui::SystemTab::Storage,
+                                };
+                                let input_opt = tools::extract_json_str(&payload, "input")
+                                    .map(|s| s.to_ascii_lowercase());
+                                let mut s = shared.borrow_mut();
+                                s.desktop.open_or_focus(desktop::AppId::Triage);
+                                s.system_tab = tab;
+                                if tab == system_ui::SystemTab::Network {
+                                    match input_opt.as_deref() {
+                                        Some("wifi_ssid") => {
+                                            s.desktop.active_input =
+                                                desktop::InputTarget::WifiSsid;
+                                        }
+                                        Some("wifi_passphrase") => {
+                                            s.desktop.active_input =
+                                                desktop::InputTarget::WifiPassphrase;
+                                        }
+                                        _ => {}
+                                    }
+                                } else if matches!(
+                                    s.desktop.active_input,
+                                    desktop::InputTarget::WifiSsid
+                                        | desktop::InputTarget::WifiPassphrase
+                                ) {
+                                    s.desktop.active_input = desktop::InputTarget::None;
+                                }
+                                let _ = raise_builtin_window(&mut ui, desktop::AppId::Triage);
+                                s.notify();
+                            }
                             "rtx_aurora" => {
                                 let frame = tools::extract_json_u64(&payload, "frame").unwrap_or(24) as u32;
                                 let _ = nvgpu_ui::render_aurora_frame(frame, true);
-                                let body = desktop::format_desktop_state_json(&shared.borrow().desktop);
+                                let body = desktop::format_desktop_state_json(&shared.borrow());
                                 net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                                 continue;
                             }
                             "repaint" => {
                                 repaint_full_cranpose(&mut ui, &mut hw_fb, false);
-                                let body = desktop::format_desktop_state_json(&shared.borrow().desktop);
+                                let body = desktop::format_desktop_state_json(&shared.borrow());
                                 net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                                 continue;
                             }
@@ -2809,7 +2847,7 @@ fn kernel_main(
                         }
                         input_triggered_render = true;
                     }
-                    let body = desktop::format_desktop_state_json(&shared.borrow().desktop);
+                    let body = desktop::format_desktop_state_json(&shared.borrow());
                     net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                 }
                 net::PendingHttpAction::VrPairApprove { conn_idx, code } => {
@@ -3146,6 +3184,31 @@ fn kernel_main(
                 input_triggered_render = true;
                 continue;
             }
+            if let InputEvent::KeyDown {
+                key: KeyCode::Tab,
+                ctrl: false,
+                alt: false,
+                ..
+            } = ev
+            {
+                let mut s = shared.borrow_mut();
+                if s.desktop.is_focused(desktop::AppId::Triage)
+                    && matches!(
+                        s.desktop.active_input,
+                        desktop::InputTarget::WifiSsid | desktop::InputTarget::WifiPassphrase
+                    )
+                    && !s.wifi.open_network
+                {
+                    s.desktop.active_input = match s.desktop.active_input {
+                        desktop::InputTarget::WifiSsid => desktop::InputTarget::WifiPassphrase,
+                        _ => desktop::InputTarget::WifiSsid,
+                    };
+                    s.caret_visible = true;
+                    s.notify();
+                    input_triggered_render = true;
+                    continue;
+                }
+            }
             match route_host_input(
                 &mut ui,
                 ev,
@@ -3194,6 +3257,11 @@ fn kernel_main(
                             s.desktop.active_input,
                         )
                     };
+                    let in_triage_text = in_triage
+                        && matches!(
+                            active_input,
+                            desktop::InputTarget::WifiSsid | desktop::InputTarget::WifiPassphrase
+                        );
                     match key {
                         KeyCode::F9 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
@@ -3226,25 +3294,25 @@ fn kernel_main(
                             s.desktop.close_popovers();
                             s.notify();
                         }
-                        KeyCode::Up if in_triage => {
+                        KeyCode::Up if in_triage && !in_triage_text => {
                             shared.borrow_mut().scroll_by(-90.0);
                         }
-                        KeyCode::Down if in_triage => {
+                        KeyCode::Down if in_triage && !in_triage_text => {
                             shared.borrow_mut().scroll_by(90.0);
                         }
-                        KeyCode::Home if in_triage => {
+                        KeyCode::Home if in_triage && !in_triage_text => {
                             shared.borrow_mut().scroll_to_top();
                         }
-                        KeyCode::End if in_triage => {
+                        KeyCode::End if in_triage && !in_triage_text => {
                             shared.borrow_mut().scroll_app_to_end(desktop::AppId::Triage);
                         }
-                        KeyCode::Escape if in_triage => {
+                        KeyCode::Escape if in_triage && !in_triage_text => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
                         }
-                        KeyCode::Char('r' | 'R') if in_triage && !ctrl && !alt => {
+                        KeyCode::Char('r' | 'R') if in_triage && !in_triage_text && !ctrl && !alt => {
                             shared.borrow_mut().actions.push(UiAction::RefreshTriage);
                         }
-                        _ if in_triage => {}
+                        _ if in_triage && !in_triage_text => {}
                         KeyCode::Char(c @ '1'..='9') if in_chooser && !ctrl && !alt => {
                             let idx = (c as usize) - ('1' as usize);
                             let mut s = shared.borrow_mut();
@@ -3307,7 +3375,7 @@ fn kernel_main(
                                 shared.borrow_mut().scroll_app_to_end(fid);
                             }
                         }
-                        KeyCode::Char(c) => {
+                        KeyCode::Char(c) if !ctrl => {
                             let mut s = shared.borrow_mut();
                             if active_input == desktop::InputTarget::EditorBody {
                                 s.editor.push_char(c);
@@ -3423,6 +3491,9 @@ fn kernel_main(
                             let mut s = shared.borrow_mut();
                             if s.desktop.active_input == desktop::InputTarget::WifiPassphrase {
                                 s.wifi.clear_passphrase();
+                                s.desktop.active_input = desktop::InputTarget::None;
+                                s.notify();
+                            } else if s.desktop.active_input == desktop::InputTarget::WifiSsid {
                                 s.desktop.active_input = desktop::InputTarget::None;
                                 s.notify();
                             } else {

@@ -3331,7 +3331,9 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, status, "application/json", &body);
                 }
                 Err(err) => {
-                    let status = if err.contains("AMD-Vi unavailable") {
+                    let status = if err.contains("AMD-Vi unavailable")
+                        || err.contains("IOMMU unavailable")
+                    {
                         "501 Not Implemented"
                     } else {
                         "422 Unprocessable Entity"
@@ -3351,7 +3353,9 @@ impl NetStack {
             match crate::iommu::handoff_gpu_roundtrip(mem_mib, do_flr, reinit) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err(err) => {
-                    let status = if err.contains("AMD-Vi unavailable") {
+                    let status = if err.contains("AMD-Vi unavailable")
+                        || err.contains("IOMMU unavailable")
+                    {
                         "501 Not Implemented"
                     } else {
                         "422 Unprocessable Entity"

@@ -847,7 +847,7 @@ pub fn iommu_hw_present() -> bool {
 
 /// Returns whether this host can attach a live 4 KiB per-driver hardware IOMMU isolation domain.
 pub fn iommu_pci_isolatable() -> bool {
-    iommu::amd_vi_isolatable()
+    iommu::pci_isolatable()
 }
 
 /// Returns whether a dedicated per-driver hardware IOMMU DMA isolation domain is currently active.

@@ -3773,10 +3773,19 @@ pub fn exec_workspace_in_linux_vm(
 }
 
 /// The catalog supplies the only launch parameters. The temporary disk has
-/// no host inputs. Only an explicit volume grant outlives a session.
+/// no host inputs unless an explicit single-file intent handoff is supplied.
+/// Only an explicit volume grant outlives a session.
 pub async fn run_installed(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
+) -> Result<(), String> {
+    run_installed_with_file(target, id, None).await
+}
+
+pub async fn run_installed_with_file(
+    target: &cranos_runtime::linux_app::Entry,
+    id: cranos_runtime::surface::Binding,
+    open_file: Option<(&str, &[u8])>,
 ) -> Result<(), String> {
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
@@ -3835,14 +3844,26 @@ pub async fn run_installed(
     };
     let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
     let requested_vcpus = target.vcpus as u8;
+    let script = target.script_with_open_file(open_file.map(|(rel, _)| rel));
+    let mut ws_files: Vec<(&str, &[u8])> = Vec::with_capacity(2);
+    ws_files.push((".cmd.sh", script.as_bytes()));
+    let disk_mib = if let Some((rel, bytes)) = open_file {
+        if bytes.len() > cranos_runtime::intent::MAX_INTENT_FILE_BYTES {
+            return Err(String::from("open file exceeds 16 MiB container handoff limit"));
+        }
+        ws_files.push((rel, bytes));
+        (bytes.len() >> 20).saturating_add(4).clamp(8, 24)
+    } else {
+        8
+    };
     let res = workspace_job_ex(
         "vol0:/boot/vmlinuz-linux-lts",
         "/EFI/cranos/CRANOSBL.CPO",
         Some(&target.disk()),
         target.memory_mib,
-        8,
+        disk_mib,
         if is_gpu_heavy { 20_000_000 } else { 6_000_000 },
-        &[(".cmd.sh", target.script().as_bytes())],
+        &ws_files,
         Some(Window::Application(id, target.render, target.home)),
         venus_lease,
         direct_gpu_hw,

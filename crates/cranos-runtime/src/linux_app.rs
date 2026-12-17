@@ -49,6 +49,10 @@ impl Entry {
     }
 
     pub fn script(&self) -> String {
+        self.script_with_open_file(None)
+    }
+
+    pub fn script_with_open_file(&self, open_rel_path: Option<&str>) -> String {
         let grant = if self.web {
             "export CRANOS_WEB=1\n"
         } else {
@@ -99,11 +103,28 @@ impl Entry {
             Some(OpenVrRuntime::SteamVr) => "export CRANVR_OPENVR=steamvr\n",
             None => "",
         };
+        let open_file = match open_rel_path {
+            Some(rel) if is_safe_open_rel(rel) => format!("export CRANOS_OPEN_FILE=/work/{rel}\n"),
+            _ => String::new(),
+        };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{audio}{home}{render}{nvenc}{vrbus}{vr}{openvr}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{audio}{home}{render}{nvenc}{vrbus}{vr}{openvr}{open_file}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
+}
+
+fn is_safe_open_rel(rel: &str) -> bool {
+    let Some(name) = rel.strip_prefix("open/") else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= crate::intent::MAX_OPEN_FILENAME_LEN
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Returns `true` when launching `candidate` as a saved session conflicts with an already-running

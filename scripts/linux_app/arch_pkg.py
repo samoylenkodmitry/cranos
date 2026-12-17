@@ -316,7 +316,14 @@ def render_app_script(argv: list[str]) -> str:
         if any(ord(c) < 32 for c in token):
             raise ValueError("application argv contains control characters")
     quoted = " ".join(shlex.quote(tok) for tok in argv)
-    return f"#!/bin/bash\nset -euo pipefail\nexec {quoted}\n"
+    return (
+        "#!/bin/bash\n"
+        "set -euo pipefail\n"
+        "if [[ -n ${CRANOS_OPEN_FILE:-} && -r $CRANOS_OPEN_FILE ]]; then\n"
+        f"    exec {quoted} \"$CRANOS_OPEN_FILE\"\n"
+        "fi\n"
+        f"exec {quoted}\n"
+    )
 
 
 def format_catalog_entry(

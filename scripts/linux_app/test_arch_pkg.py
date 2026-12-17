@@ -253,7 +253,14 @@ def test_catalog_merge_and_runtime_roundtrip():
     assert_raises(ValueError, arch_pkg.merge_catalog, cat, extra)
 
     script = arch_pkg.render_app_script(["/usr/bin/my app", "--flag", "a'b"])
-    assert script == "#!/bin/bash\nset -euo pipefail\nexec '/usr/bin/my app' --flag 'a'\"'\"'b'\n", script
+    assert script == (
+        "#!/bin/bash\n"
+        "set -euo pipefail\n"
+        "if [[ -n ${CRANOS_OPEN_FILE:-} && -r $CRANOS_OPEN_FILE ]]; then\n"
+        "    exec '/usr/bin/my app' --flag 'a'\"'\"'b' \"$CRANOS_OPEN_FILE\"\n"
+        "fi\n"
+        "exec '/usr/bin/my app' --flag 'a'\"'\"'b'\n"
+    ), script
 
     # Verify cranos-runtime's Rust parser accepts the exact 32-entry generated catalog.
     res = subprocess.run(

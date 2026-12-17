@@ -3,6 +3,7 @@
 //! Stores per-container launch persistence defaults and CranVR runtime/stream/floor
 //! preferences in a CRC32-protected, versioned format validated before application.
 use crate::block_volume::crc32_ieee;
+use crate::intent::{IntentBinding, IntentTarget, IntentVerb, MAX_INTENT_BINDINGS, MediaType};
 use crate::linux_app::{Entry, OpenVrRuntime};
 use crate::render::Backend;
 use crate::vr_bus::Codec;
@@ -156,6 +157,7 @@ impl VrConfig {
 pub struct SystemConfig {
     pub vr: VrConfig,
     pub containers: Vec<ContainerPref>,
+    pub intents: Vec<IntentBinding>,
 }
 
 /// Canonical container identity key matching `linux_app::Entry` uniqueness semantics.
@@ -259,6 +261,46 @@ impl SystemConfig {
         Ok(self.containers.len() != before)
     }
 
+    pub fn intent_binding(&self, media: MediaType, verb: IntentVerb) -> Option<&IntentTarget> {
+        self.intents
+            .iter()
+            .find(|b| b.media == media && b.verb == verb)
+            .map(|b| &b.target)
+    }
+
+    pub fn set_intent_binding(
+        &mut self,
+        media: MediaType,
+        verb: IntentVerb,
+        target: IntentTarget,
+    ) -> Result<(), &'static str> {
+        let _ = target.encode()?;
+        if let Some(existing) = self
+            .intents
+            .iter_mut()
+            .find(|b| b.media == media && b.verb == verb)
+        {
+            existing.target = target;
+            return Ok(());
+        }
+        if self.intents.len() >= MAX_INTENT_BINDINGS {
+            return Err("too many intent bindings");
+        }
+        self.intents.push(IntentBinding {
+            media,
+            verb,
+            target,
+        });
+        Ok(())
+    }
+
+    pub fn clear_intent_binding(&mut self, media: MediaType, verb: IntentVerb) -> bool {
+        let before = self.intents.len();
+        self.intents
+            .retain(|b| !(b.media == media && b.verb == verb));
+        self.intents.len() != before
+    }
+
     /// Selects the catalog index matching the user's preferred VR runtime among VR-bus entries.
     pub fn preferred_vr_entry(&self, catalog: &[Entry]) -> Option<usize> {
         let want = match self.vr.runtime {
@@ -275,6 +317,9 @@ impl SystemConfig {
         self.vr.validate()?;
         if self.containers.len() > MAX_CONTAINER_PREFS {
             return Err("too many container preferences");
+        }
+        if self.intents.len() > MAX_INTENT_BINDINGS {
+            return Err("too many intent bindings");
         }
         let bitrate = match self.vr.stream.bitrate_mbps {
             Some(mbps) => format!("{mbps}"),
@@ -301,6 +346,21 @@ impl SystemConfig {
                 "container.{}={}\n",
                 pref.key,
                 pref.persistence.as_str()
+            ));
+        }
+        for (i, binding) in self.intents.iter().enumerate() {
+            if self.intents[..i]
+                .iter()
+                .any(|prev| prev.media == binding.media && prev.verb == binding.verb)
+            {
+                return Err("duplicate intent binding");
+            }
+            let encoded = binding.target.encode()?;
+            body.push_str(&format!(
+                "intent.{}.{}={}\n",
+                binding.media.mime(),
+                binding.verb.as_str(),
+                encoded
             ));
         }
         let payload = body.as_bytes();
@@ -384,6 +444,29 @@ impl SystemConfig {
                     cfg.containers.push(ContainerPref {
                         key: String::from(ckey),
                         persistence: mode,
+                    });
+                }
+                _ if key.starts_with("intent.") => {
+                    let rest = &key["intent.".len()..];
+                    let (mime_str, verb_str) =
+                        rest.rsplit_once('.').ok_or("malformed intent config key")?;
+                    let media = MediaType::parse_mime(mime_str).ok_or("unknown intent MIME type")?;
+                    let verb = IntentVerb::parse(verb_str).ok_or("unknown intent verb")?;
+                    let target = IntentTarget::parse(value)?;
+                    if cfg
+                        .intents
+                        .iter()
+                        .any(|b| b.media == media && b.verb == verb)
+                    {
+                        return Err("duplicate intent binding");
+                    }
+                    if cfg.intents.len() >= MAX_INTENT_BINDINGS {
+                        return Err("too many intent bindings");
+                    }
+                    cfg.intents.push(IntentBinding {
+                        media,
+                        verb,
+                        target,
                     });
                 }
                 _ => return Err("unknown system config key"),

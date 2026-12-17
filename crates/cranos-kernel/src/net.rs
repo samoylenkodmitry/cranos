@@ -1050,6 +1050,14 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    IntentsDefault {
+        conn_idx: usize,
+        payload: String,
+    },
+    FilesOpen {
+        conn_idx: usize,
+        payload: String,
+    },
 }
 
 mod dhcp;
@@ -4013,6 +4021,28 @@ impl NetStack {
         } else if method == "POST" && path_base == "/config" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::SystemConfig {
+                conn_idx,
+                payload: String::from(body_part),
+            });
+        } else if method == "GET" && path_base == "/intents" {
+            let target_path = query_param(path, "path");
+            let verb = query_param(path, "verb")
+                .and_then(|v| cranos_runtime::intent::IntentVerb::parse(&v));
+            let body = format!(
+                "{}\n",
+                crate::intents::resolution_json(target_path.as_deref(), verb)
+            );
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/intents/default" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions
+                .push(PendingHttpAction::IntentsDefault {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
+        } else if method == "POST" && path_base == "/files/open" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::FilesOpen {
                 conn_idx,
                 payload: String::from(body_part),
             });

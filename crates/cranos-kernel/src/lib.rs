@@ -40,6 +40,7 @@ mod hwids;
 mod idt;
 mod i2c_hid;
 mod input;
+mod intents;
 mod iommu;
 mod iso9660;
 mod kvm;
@@ -2957,6 +2958,65 @@ fn kernel_main(
                         }
                     }
                 }
+                net::PendingHttpAction::IntentsDefault { conn_idx, payload } => {
+                    match intents::apply_default_json(&payload) {
+                        Ok(json_body) => {
+                            {
+                                let mut s = shared.borrow_mut();
+                                let sel = s.files.selected_path.clone();
+                                if !sel.is_empty() {
+                                    s.files.intent_resolution =
+                                        Some(intents::resolve_for_path(&sel, None));
+                                }
+                                s.notify();
+                            }
+                            let body = format!("{json_body}\n");
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => {
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&err)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                net::PendingHttpAction::FilesOpen { conn_idx, payload } => {
+                    match intents::dispatch_open_json(&payload, &shared) {
+                        Ok(json_body) => {
+                            let body = format!("{json_body}\n");
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => {
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&err)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -4215,22 +4275,67 @@ fn kernel_main(
                     let parent = desktop::parent_dir(&shared.borrow().files.current_path);
                     shared.borrow_mut().actions.push(UiAction::FilesNavigate(parent));
                 }
-                UiAction::FilesOpen(path) => match desktop::read_any_text(&path) {
-                    Ok(txt) => {
-                        let mut s = shared.borrow_mut();
-                        s.files.preview_path = path;
-                        s.files.preview_text = txt;
-                        if let Some(st) = s.files_preview_scroll {
-                            st.scroll_to(0.0);
-                        }
-                        s.notify();
-                    }
-                    Err(e) => {
+                UiAction::FilesOpen(path) => {
+                    if let Err(e) = intents::dispatch_open(&path, None, None, &shared) {
                         let mut s = shared.borrow_mut();
                         s.files.status = format!("Open error: {}", e);
                         s.notify();
                     }
+                }
+                UiAction::FilesOpenWith { path, target } => {
+                    if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {
+                        let mut s = shared.borrow_mut();
+                        s.files.status = format!("Open With error: {}", e);
+                        s.notify();
+                    }
+                }
+                UiAction::FilesSetDefault {
+                    media,
+                    verb,
+                    target,
+                } => match system_config::apply_change(system_config::ConfigChange::SetIntent {
+                    media,
+                    verb,
+                    target,
+                }) {
+                    Ok(_) => {
+                        let mut s = shared.borrow_mut();
+                        let sel = s.files.selected_path.clone();
+                        if !sel.is_empty() {
+                            s.files.intent_resolution =
+                                Some(intents::resolve_for_path(&sel, Some(verb)));
+                        }
+                        s.files.status = format!("Saved default for {} ({})", media.mime(), verb.as_str());
+                        s.notify();
+                    }
+                    Err(e) => {
+                        let mut s = shared.borrow_mut();
+                        s.files.status = format!("Save default failed: {e}");
+                        s.notify();
+                    }
                 },
+                UiAction::FilesClearDefault { media, verb } => {
+                    match system_config::apply_change(system_config::ConfigChange::ClearIntent {
+                        media,
+                        verb,
+                    }) {
+                        Ok(_) => {
+                            let mut s = shared.borrow_mut();
+                            let sel = s.files.selected_path.clone();
+                            if !sel.is_empty() {
+                                s.files.intent_resolution =
+                                    Some(intents::resolve_for_path(&sel, Some(verb)));
+                            }
+                            s.files.status = format!("Reset default for {}", media.mime());
+                            s.notify();
+                        }
+                        Err(e) => {
+                            let mut s = shared.borrow_mut();
+                            s.files.status = format!("Reset default failed: {e}");
+                            s.notify();
+                        }
+                    }
+                }
                 UiAction::FilesBuildIndex(path) => match search_index::build_index(&path, 4000, 64) {
                     Ok(st) => {
                         let mut s = shared.borrow_mut();

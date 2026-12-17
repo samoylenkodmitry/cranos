@@ -132,6 +132,19 @@ pub enum UiAction {
     FilesNavigate(String),
     FilesUp,
     FilesOpen(String),
+    FilesOpenWith {
+        path: String,
+        target: cranos_runtime::intent::IntentTarget,
+    },
+    FilesSetDefault {
+        media: cranos_runtime::intent::MediaType,
+        verb: cranos_runtime::intent::IntentVerb,
+        target: cranos_runtime::intent::IntentTarget,
+    },
+    FilesClearDefault {
+        media: cranos_runtime::intent::MediaType,
+        verb: cranos_runtime::intent::IntentVerb,
+    },
     FilesBuildIndex(String),
     FilesQuery,
     EditorNew,

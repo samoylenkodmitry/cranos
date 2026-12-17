@@ -1024,6 +1024,8 @@ impl EditorUiState {
 pub struct FilesUiState {
     pub current_path: String,
     pub entries: Vec<FsDirEntry>,
+    pub selected_path: String,
+    pub intent_resolution: Option<cranos_runtime::intent::IntentResolution>,
     pub preview_path: String,
     pub preview_text: String,
     pub search_query: String,
@@ -1038,6 +1040,8 @@ impl Default for FilesUiState {
         Self {
             current_path: String::from("vol0:/"),
             entries: Vec::new(),
+            selected_path: String::new(),
+            intent_resolution: None,
             preview_path: String::new(),
             preview_text: String::new(),
             search_query: String::new(),
@@ -1254,6 +1258,52 @@ pub fn read_any_text(path: &str) -> Result<String, String> {
             .map_err(|_| String::from("binary file on ESP"));
     }
     crate::ext4::read_text_file(p, 1, 160, 12_000).map_err(String::from)
+}
+
+/// Reads up to `max_bytes` from any mounted CranOS filesystem, returning `(bytes, total_size)`.
+/// Always rejects restricted secret files and parent-directory traversal.
+pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), String> {
+    let p = path.trim();
+    if p.is_empty() || p.split('/').any(|seg| seg == "..") {
+        return Err(String::from("invalid file path"));
+    }
+    if crate::wifi::is_restricted_secret_path(p) {
+        return Err(String::from("access denied: reserved credential file"));
+    }
+    if p.starts_with("/ram/") {
+        let txt = crate::cranscript::ram_read(p)
+            .ok_or_else(|| String::from("file not found in /ram"))?;
+        let raw = txt.into_bytes();
+        let total = raw.len() as u64;
+        let take = raw.len().min(max_bytes);
+        return Ok((raw[..take].to_vec(), total));
+    }
+    if p.starts_with("/ntfs") {
+        return crate::ntfs::read_file_range(p, 0, max_bytes).map_err(String::from);
+    }
+    if p.starts_with("/data") {
+        let bytes = crate::fat32::read_file(p, max_bytes).map_err(String::from)?;
+        let total = bytes.len() as u64;
+        return Ok((bytes, total));
+    }
+    if p.starts_with("/esp") {
+        let rel = p
+            .strip_prefix("/esp0")
+            .or_else(|| p.strip_prefix("/esp"))
+            .unwrap_or("/");
+        if crate::wifi::is_restricted_secret_path(rel) {
+            return Err(String::from("access denied: reserved credential file"));
+        }
+        let bytes = crate::fat32::read_file(rel, max_bytes).map_err(String::from)?;
+        let total = bytes.len() as u64;
+        return Ok((bytes, total));
+    }
+    if max_bytes <= 4 * 1024 * 1024 {
+        return crate::ext4::read_file_range(p, 0, max_bytes).map_err(String::from);
+    }
+    let bytes = crate::ext4::read_file_all(p, max_bytes)?;
+    let total = bytes.len() as u64;
+    Ok((bytes, total))
 }
 
 pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {

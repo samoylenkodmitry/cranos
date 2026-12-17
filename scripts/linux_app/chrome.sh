@@ -14,6 +14,9 @@ fi
 if [[ ${CRANOS_WEB:-0} == 1 && -s /mnt/url ]]; then
     page=$(< /mnt/url)
 fi
+if [[ -n ${CRANOS_OPEN_FILE:-} && -r $CRANOS_OPEN_FILE ]]; then
+    page="file://$CRANOS_OPEN_FILE"
+fi
 gpu_flags=()
 size=1120,700
 platform=x11

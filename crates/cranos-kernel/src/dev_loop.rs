@@ -37,6 +37,7 @@ use crate::xhci;
 use crate::zim;
 
 const MAX_TRACKED_JOBS: usize = 16;
+const MAX_VERIFIED_TRIAL_RECEIPTS: usize = 16;
 
 struct Fat32DevStoreIo;
 
@@ -302,10 +303,11 @@ pub fn restore() {
             restored.ledger.policy().revision
         );
     }
+    let suspend = restored.should_suspend_store();
     let mut st = DEV_STATE.lock();
     st.ledger = restored.ledger;
     st.active_bank = restored.active_bank;
-    if restored.should_suspend_store() {
+    if suspend {
         st.store_unavailable = Some(restored.warnings.join("; "));
         kprintln!(
             "[dev] Store suspended fail-closed at boot (unreadable={} corrupt={}): {}",
@@ -356,6 +358,17 @@ fn flush_pending_driver_trial(force_retry: bool) -> Result<(), (u16, String)> {
             let key = (link.name, link.revision, elf_sha256, link.source_sha256);
             if passed {
                 st.verified_trial_receipts.insert(key, receipt.id);
+                while st.verified_trial_receipts.len() > MAX_VERIFIED_TRIAL_RECEIPTS {
+                    let Some(oldest_key) = st
+                        .verified_trial_receipts
+                        .iter()
+                        .min_by_key(|(_, rec_id)| **rec_id)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    st.verified_trial_receipts.remove(&oldest_key);
+                }
             } else {
                 st.verified_trial_receipts.remove(&key);
             }

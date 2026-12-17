@@ -6,6 +6,7 @@ mod paging;
 mod pci;
 mod slot_ab;
 mod uefi;
+mod watchdog;
 
 use core::arch::asm;
 use core::ffi::c_void;
@@ -320,6 +321,7 @@ fn try_load_fat_model(bs: &BootServices, st: &SystemTable) -> Option<LoadedModel
 
 struct EspConfig {
     watchdog_secs: u32,
+    trial_watchdog_secs: u32,
     auth_token: [u8; 64],
     auth_token_len: u32,
     has_static_net: bool,
@@ -455,8 +457,28 @@ fn esp_file_exists(bs: &BootServices, candidates: &[&str]) -> bool {
     found
 }
 
+fn parse_esp_positive_u32(bs: &BootServices, candidates: &[&str]) -> Option<u32> {
+    let mut buf = [0u8; 32];
+    let n = read_esp_small_file(bs, candidates, &mut buf);
+    if n == 0 {
+        return None;
+    }
+    let mut val = 0u32;
+    let mut any_digit = false;
+    for &b in &buf[..n] {
+        if b.is_ascii_digit() {
+            any_digit = true;
+            val = val.saturating_mul(10).saturating_add((b - b'0') as u32);
+        } else if any_digit {
+            break;
+        }
+    }
+    (any_digit && val > 0).then_some(val)
+}
+
 /// Reads optional headless ESP configuration files:
 /// - `\EFI\cranos\watchdog` (unattended auto-reboot timeout in seconds, clamped 20..=600)
+/// - `\EFI\cranos\TRIALWDT` (optional Slot B trial-only timeout in seconds, clamped 4..=600)
 /// - `\EFI\cranos\token` (optional HTTP Bearer token for HTTP routes only)
 /// - `\EFI\cranos\no_vnc` (presence disables the separate RFB listener)
 /// - `\EFI\cranos\net.cfg` (optional static IPv4 fallback: `ip=... mask=... gw=... dns=...`)
@@ -464,6 +486,7 @@ fn esp_file_exists(bs: &BootServices, candidates: &[&str]) -> bool {
 fn load_esp_config(bs: &BootServices, st: &SystemTable) -> EspConfig {
     let mut cfg = EspConfig {
         watchdog_secs: 0,
+        trial_watchdog_secs: 0,
         auth_token: [0; 64],
         auth_token_len: 0,
         has_static_net: false,
@@ -480,25 +503,15 @@ fn load_esp_config(bs: &BootServices, st: &SystemTable) -> EspConfig {
         print_ascii(st, "[cranos-boot] AIR-GAP MODE enabled (network hardware will remain disabled)\n");
     }
 
-    let mut wbuf = [0u8; 32];
-    let wn = read_esp_small_file(bs, &["\\EFI\\cranos\\watchdog", "\\watchdog"], &mut wbuf);
-    if wn > 0 {
-        let mut val = 0u32;
-        let mut any_digit = false;
-        for &b in &wbuf[..wn] {
-            if b.is_ascii_digit() {
-                any_digit = true;
-                val = val.saturating_mul(10).saturating_add((b - b'0') as u32);
-            } else if any_digit {
-                break;
-            }
-        }
-        if any_digit && val > 0 {
-            cfg.watchdog_secs = val.clamp(20, 600);
-            print_ascii(st, "[cranos-boot] Unattended watchdog: ");
-            print_u64(st, cfg.watchdog_secs as u64);
-            print_ascii(st, "s\n");
-        }
+    if let Some(val) = parse_esp_positive_u32(bs, &["\\EFI\\cranos\\watchdog", "\\watchdog"]) {
+        cfg.watchdog_secs = cranos_boot_info::watchdog::clamp_explicit_watchdog_secs(val);
+        print_ascii(st, "[cranos-boot] Unattended watchdog: ");
+        print_u64(st, cfg.watchdog_secs as u64);
+        print_ascii(st, "s\n");
+    }
+
+    if let Some(val) = parse_esp_positive_u32(bs, &["\\EFI\\cranos\\TRIALWDT"]) {
+        cfg.trial_watchdog_secs = cranos_boot_info::watchdog::clamp_trial_watchdog_secs(val);
     }
 
     let mut tbuf = [0u8; 64];
@@ -788,7 +801,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     // Keep FAT32 USB `/model.gguf` support for standalone USB boot sticks;
     // NVMe ext4 models are discovered & loaded on demand by cranos-kernel's
     // bare-metal PCIe NVMe driver and Model Chooser UI so boot completes in < 1s!
-    let mut esp_cfg = load_esp_config(bs, st);
+    let esp_cfg = load_esp_config(bs, st);
     let (boot_current, boot_entries_ptr, boot_entries_len) = collect_uefi_boot_entries(bs, st);
     let (ventoy_os_param_addr, ventoy_os_param_len, ventoy_img_loc_addr, ventoy_img_loc_len) =
         collect_ventoy_os_param(bs, st);
@@ -807,9 +820,36 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         let hash = *include_bytes!(concat!(env!("OUT_DIR"), "/recovery.sha256"));
         (kernel, RECOVERY, BootUpdate::verified(0, hash))
     });
-    if update.trial_boot != 0 && esp_cfg.watchdog_secs == 0 {
-        esp_cfg.watchdog_secs = 120;
-        print_ascii(st, "[cranos-boot] Slot B trial safety watchdog armed: 120s\n");
+    let trial_watchdog_secs = if update.trial_boot != 0 {
+        let secs = if esp_cfg.trial_watchdog_secs > 0 {
+            esp_cfg.trial_watchdog_secs
+        } else {
+            cranos_boot_info::watchdog::DEFAULT_TRIAL_WATCHDOG_SECS
+        };
+        print_ascii(st, "[cranos-boot] Slot B trial safety watchdog armed: ");
+        print_u64(st, secs as u64);
+        print_ascii(st, "s\n");
+        secs
+    } else {
+        0
+    };
+    let effective_watchdog_secs = cranos_boot_info::watchdog::WatchdogPolicy::new(
+        esp_cfg.watchdog_secs,
+        trial_watchdog_secs,
+        update.trial_boot != 0,
+    )
+    .effective_secs();
+    let mut hw_wdt = watchdog::discover();
+    if let Some(ref mut wdt) = hw_wdt {
+        print_ascii(st, "[cranos-boot] Hardware watchdog i6300esb detected\n");
+        if let Ok(status) = watchdog::probe(wdt)
+            && status.fired_prev
+        {
+            print_ascii(
+                st,
+                "[cranos-boot] Hardware watchdog i6300esb: previous timeout reset detected\n",
+            );
+        }
     }
     let (pci_tag, pci_roots) = pci::roots(bs);
 
@@ -858,6 +898,12 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     let mut desc_size = 0usize;
     let mut desc_ver = 0u32;
     let mut max_phys = fb.phys_addr.saturating_add(fb.size);
+    if let Some(wdt) = hw_wdt {
+        let wdt_end = wdt.mmio_base.saturating_add(4096);
+        if wdt_end > max_phys {
+            max_phys = wdt_end;
+        }
+    }
     if (bs.get_memory_map)(
         &mut probe_size,
         mmap_buf_phys as *mut MemoryDescriptor,
@@ -890,6 +936,23 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             }
         }
     };
+
+    // Arm the hardware watchdog right before ExitBootServices so any hang during exit,
+    // page-table switch, or early candidate kernel boot triggers an automatic hardware reset.
+    if effective_watchdog_secs > 0
+        && let Some(ref mut wdt) = hw_wdt
+    {
+        match watchdog::arm(wdt, effective_watchdog_secs) {
+            Ok(_) => {
+                print_ascii(st, "[cranos-boot] Hardware watchdog i6300esb armed: ");
+                print_u64(st, effective_watchdog_secs as u64);
+                print_ascii(st, "s\n");
+            }
+            Err(_) => {
+                print_ascii(st, "[cranos-boot] Hardware watchdog i6300esb arm failed\n");
+            }
+        }
+    }
 
     // Final GetMemoryMap + ExitBootServices retry loop (no allocations inside!).
     let mut region_count: usize;
@@ -972,7 +1035,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             model_size,
             model_name,
             model_name_len,
-            model_load_ms: 0,
+            trial_watchdog_tagged: cranos_boot_info::watchdog::encode_trial_watchdog_word(
+                trial_watchdog_secs,
+            ),
             has_1gib_pages: u8::from(pt.has_1gib_pages),
             has_static_net: u8::from(esp_cfg.has_static_net),
             airgap_mode: u8::from(esp_cfg.airgap_mode),
@@ -995,7 +1060,11 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             ventoy_img_loc_len,
             ventoy_img_loc_addr,
         };
-        (boot_info_phys as *mut BootInfoV2).write(BootInfoV2 { prefix, update, esp_guid });
+        (boot_info_phys as *mut BootInfoV2).write(BootInfoV2 {
+            prefix,
+            update,
+            esp_guid,
+        });
     }
 
     enable_sse_avx();

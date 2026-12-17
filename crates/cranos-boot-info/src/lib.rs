@@ -4,6 +4,7 @@ pub mod digest;
 pub mod pci;
 pub mod slots;
 pub mod timing;
+pub mod watchdog;
 
 pub const BOOT_INFO_MAGIC: u64 = 0x4352_414E_4F53_3031; // "CRANOS01"
 pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_FFFF_8000_0000;
@@ -87,7 +88,10 @@ pub struct BootInfo {
     pub model_size: u64,
     pub model_name: [u8; 64],
     pub model_name_len: u32,
-    pub model_load_ms: u32,
+    /// Retired `model_load_ms` (always `0` in older bootloaders). Carries the tagged Slot B trial
+    /// watchdog handoff word (`watchdog::encode_trial_watchdog_word`), preserving the exact
+    /// `BootInfo` / `BootInfoV2` ABI layout and `TIMING_V2` entry tag.
+    pub trial_watchdog_tagged: u32,
     pub has_1gib_pages: u8,
     pub has_static_net: u8,
     pub airgap_mode: u8,

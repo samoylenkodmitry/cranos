@@ -1495,6 +1495,11 @@ fn claimed_host_pci_bdfs() -> Vec<(u8, u8, u8)> {
     {
         bdfs.push(loc);
     }
+    if let Some(loc) = crate::hw_watchdog::claimed_pci_bdf()
+        && !bdfs.contains(&loc)
+    {
+        bdfs.push(loc);
+    }
     // Protect all NVIDIA GPU slot functions managed by the kernel GPU arbiter / nvgpu.
     let mut nv_slots = Vec::new();
     for d in pci::devices() {

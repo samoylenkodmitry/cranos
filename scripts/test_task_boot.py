@@ -157,7 +157,8 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
           exercise=None, memory_mib=4096, volumes=(), virtual_clock=False, cpus=2,
           audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
           console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
-          before_start=None, extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False):
+          before_start=None, extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False,
+          allow_reboot=False):
     code, template = ovmf_paths()
     variables = tmp / "vars.fd"
     shutil.copyfile(template, variables)
@@ -193,8 +194,10 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         *extra_devices,
         "-netdev", netdev or f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",
         "-device", "e1000,netdev=n,id=ethernet,bus=pcie.0", "-vga", vga, "-display", "none",
-        "-serial", f"file:{log}", "-monitor", "none", "-no-reboot",
+        "-serial", f"file:{log}", "-monitor", "none",
     ]
+    if not allow_reboot:
+        cmd.append("-no-reboot")
     if model_disk is not None:
         throttle = f",throttling.bps-total={int(disk_bps)}" if disk_bps else ""
         cmd.extend(["-drive", f"id=models,if=none,format=raw,file={model_disk}{throttle}"])

@@ -237,6 +237,7 @@ impl WifiUiState {
 pub struct UiShared {
     pub sys: SystemSummary,
     pub discovered_models: Vec<DiscoveredModel>,
+    pub models_scanned: bool,
     pub active_model_idx: Option<usize>,
     pub gpu_ready: bool,
     pub gpu_status: String,
@@ -299,6 +300,7 @@ impl UiShared {
         let has_model = sys.has_model;
         Rc::new(RefCell::new(Self {
             sys,
+            models_scanned: !discovered_models.is_empty(),
             discovered_models,
             active_model_idx: None,
             gpu_ready: false,
@@ -891,8 +893,9 @@ fn ModelsWindowView(
                                         );
                                     }
                                     let sr = Rc::clone(&sg3);
+                                    let scanned = sr.borrow().models_scanned;
                                     DeBtn(
-                                        String::from("Rescan Disks"),
+                                        String::from(if scanned { "Rescan Disks" } else { "Scan Disks" }),
                                         Color::from_rgb_u8(24, 34, 52),
                                         accent_cyan,
                                         move || {
@@ -1043,8 +1046,15 @@ fn ModelsWindowView(
                 );
             }
 
+            let models_scanned = shared.borrow().models_scanned;
             Text(
-                format!("Discovered GGUF Models ({})", models.len()),
+                if !models_scanned && models.is_empty() {
+                    String::from(
+                        "Models not scanned at boot (0 ms) — click Scan Disks to discover .gguf files",
+                    )
+                } else {
+                    format!("Discovered GGUF Models ({})", models.len())
+                },
                 Modifier::empty(),
                 de_txt(text_primary, 13.5),
             );

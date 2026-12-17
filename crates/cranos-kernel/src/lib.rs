@@ -1740,7 +1740,8 @@ fn kernel_main(
     // configured boot, an external app or diagnostics need other devices
     // before the first desktop pass. Apply a requested air gap immediately.
     let model_cfg = fat32::read_file("/esp/EFI/cranos/MODEL.CFG", 1025).ok();
-    let mut startup = startup::Startup::default();
+    let scan_models_at_boot = diagnostics || model_cfg.is_some();
+    let mut startup = startup::Startup::new(scan_models_at_boot);
     if diagnostics
         || external_app.is_some()
         || boot_info.model_size != 0
@@ -1759,8 +1760,9 @@ fn kernel_main(
         model_cfg.as_deref(),
         discovered_models.iter().map(|m| m.display_path()),
     );
-    // Keep optional archive scanning out of the configured cold-start path.
-    let mut defer_zims = !matches!(selection, Ok(cranos_runtime::boot_profile::BootModelPlan::Manual));
+    // Only diagnostic boots scan ZIM archives eagerly; ordinary and configured
+    // boots spend 0 ms scanning archives until Kiwix or `/zim/*` is used.
+    let mut defer_zims = !diagnostics;
     let discovered_zims = if defer_zims || startup.pending() {
         Vec::new()
     } else {
@@ -1894,6 +1896,7 @@ fn kernel_main(
     );
     {
         let mut s = shared.borrow_mut();
+        s.models_scanned = startup.models_scanned;
         s.thermal_pill = power::format_header_pill();
         s.airgap_mode = net::is_airgap();
         s.desktop.clock_text = desktop::format_clock_utc();
@@ -1968,11 +1971,14 @@ fn kernel_main(
     let desktop_ms = cpu::now_nanos() / 1_000_000;
     net::record_desktop_interactive(desktop_ms);
     kprintln!("[DESKTOP_FRAME] boot_ms={}", desktop_ms);
-    // A configured session chooses its GPU at construction. The manual
-    // desktop can dispatch input before waiting for GPU firmware.
+    // Only configured boot models initialize bare-metal RTX GSP firmware during
+    // startup; manual desktop boots keep AVX2 WC present live immediately and
+    // initialize the GPU on demand when loading a model, opening GPU demo, or
+    // clicking Init GPU (leaving RTX immediately free for Venus/VR guests).
     let mut start_gpu = !power::snapshot().is_hypervisor
         && nvgpu::has_supported_gpu()
-        && !nvgpu::is_ready();
+        && !nvgpu::is_ready()
+        && model_cfg.is_some();
     if !startup.pending() && start_gpu {
         init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
         trace.mark("gpu");
@@ -2093,7 +2099,7 @@ fn kernel_main(
             vr_host::poll();
         }
 
-        if defer_zims && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {
+        if defer_zims && deferred.is_none() && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {
             defer_zims = false;
             let list = zim::discover(false);
             let mut s = shared.borrow_mut();
@@ -2299,6 +2305,13 @@ fn kernel_main(
                         && sess.is_busy()
                     {
                         sess.stop();
+                    }
+                    if !shared.borrow().models_scanned {
+                        let refreshed = ext4::discover_models();
+                        let mut s = shared.borrow_mut();
+                        s.discovered_models = refreshed;
+                        s.models_scanned = true;
+                        s.notify();
                     }
                     let chosen_idx = {
                         let s = shared.borrow();
@@ -2603,7 +2616,10 @@ fn kernel_main(
                             "open" | "focus" => {
                                 if let Some(id) = app_opt {
                                     if id == desktop::AppId::Triage {
-                                        if shared.borrow().triage_report.is_empty() {
+                                        if shared.borrow().system_tab
+                                            == system_ui::SystemTab::Triage
+                                            && shared.borrow().triage_report.is_empty()
+                                        {
                                             shared.borrow_mut().triage_report =
                                                 forensics::triage_report();
                                         }
@@ -3780,6 +3796,7 @@ fn kernel_main(
                     let refreshed = ext4::discover_models();
                     let mut s = shared.borrow_mut();
                     s.discovered_models = refreshed;
+                    s.models_scanned = true;
                     s.load_error = None;
                     s.notify();
                 }
@@ -4057,7 +4074,9 @@ fn kernel_main(
                 }
                 UiAction::WinOpen(id) => {
                     if id == desktop::AppId::Triage {
-                        if shared.borrow().triage_report.is_empty() {
+                        if shared.borrow().system_tab == system_ui::SystemTab::Triage
+                            && shared.borrow().triage_report.is_empty()
+                        {
                             shared.borrow_mut().triage_report = forensics::triage_report();
                         }
                         shared.borrow_mut().storage_snapshot =
@@ -4072,7 +4091,9 @@ fn kernel_main(
                 }
                 UiAction::WinDockClick(id) => {
                     if id == desktop::AppId::Triage {
-                        if shared.borrow().triage_report.is_empty() {
+                        if shared.borrow().system_tab == system_ui::SystemTab::Triage
+                            && shared.borrow().triage_report.is_empty()
+                        {
                             shared.borrow_mut().triage_report = forensics::triage_report();
                         }
                         shared.borrow_mut().storage_snapshot =
@@ -5088,8 +5109,11 @@ fn kernel_main(
                 trace.mark("gpu");
                 continue;
             }
-            // An early local scan may have cached an empty inventory.
-            let archives = desktop::KiwixUiState::new(zim::discover(true));
+            let archives = if defer_zims {
+                None
+            } else {
+                Some(desktop::KiwixUiState::new(zim::discover(true)))
+            };
             trace.mark("archives");
             {
                 let mut s = shared.borrow_mut();
@@ -5098,11 +5122,16 @@ fn kernel_main(
                 s.sys.storage_summary = startup.storage_summary(nvme_disks, esp_vols);
                 s.sys.audio_summary = startup.audio_summary();
                 s.sys.net_summary = net::summary_line();
-                s.discovered_models = core::mem::take(&mut startup.models);
-                if s.kiwix.catalog.is_empty() {
-                    s.kiwix.selected_archive = archives.selected_archive;
+                if startup.models_scanned {
+                    s.discovered_models = core::mem::take(&mut startup.models);
+                    s.models_scanned = true;
                 }
-                s.kiwix.catalog = archives.catalog;
+                if let Some(archives) = archives {
+                    if s.kiwix.catalog.is_empty() {
+                        s.kiwix.selected_archive = archives.selected_archive;
+                    }
+                    s.kiwix.catalog = archives.catalog;
+                }
                 startup::Startup::load_root(&mut s);
                 s.notify();
             }

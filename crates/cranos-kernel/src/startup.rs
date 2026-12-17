@@ -21,6 +21,8 @@ enum Probe {
 #[derive(Default)]
 pub struct Startup {
     next: Probe,
+    scan_models: bool,
+    pub models_scanned: bool,
     pub ext4: usize,
     pub ntfs: usize,
     pub models: Vec<ext4::DiscoveredModel>,
@@ -29,6 +31,13 @@ pub struct Startup {
 }
 
 impl Startup {
+    pub fn new(scan_models: bool) -> Self {
+        Self {
+            scan_models,
+            ..Self::default()
+        }
+    }
+
     pub fn pending(&self) -> bool {
         !matches!(self.next, Probe::Done)
     }
@@ -55,10 +64,16 @@ impl Startup {
                     iso9660::ventoy_status()
                 );
                 trace.mark("volumes");
-                Probe::Models
+                if self.scan_models {
+                    Probe::Models
+                } else {
+                    trace.mark("discovery");
+                    Probe::Audio
+                }
             }
             Probe::Models => {
                 self.models = ext4::discover_models();
+                self.models_scanned = true;
                 trace.mark("discovery");
                 Probe::Audio
             }

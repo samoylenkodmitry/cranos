@@ -228,6 +228,7 @@ def exercise_boot1(port: int, qmp_sock: Path, dump_dir: Path, label: str):
         err_vga = vga_res.get("error") or ""
         assert (
             "already owned by a kernel driver" in err_vga
+            or "display/GPU controller" in err_vga
             or "VGA-compatible boot display controller" in err_vga
         ), vga_res
 

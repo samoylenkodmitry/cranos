@@ -370,7 +370,7 @@ pub fn validate_driver_pci_target(
     }
     let forbidden = match (target.class_code, target.subclass) {
         (0x01, 0x01) => Some("legacy IDE storage controller (boot-critical)"),
-        (0x03, 0x00) => Some("VGA-compatible boot display controller"),
+        (0x03, _) => Some("display/GPU controller (managed by GPU arbiter)"),
         (0x06, _) => Some("PCI/system bridge"),
         (0x08, 0x00..=0x03) => Some("base system peripheral (PIC/DMA/timer/RTC)"),
         (0x08, 0x06) => Some("IOMMU controller"),
@@ -387,40 +387,159 @@ pub fn validate_driver_pci_target(
     Ok(())
 }
 
-/// Identifies the display PCI function(s) whose non-zero MMIO BAR base is closest `<= fb_phys`
-/// within 512 MiB so the active UEFI GOP boot framebuffer controller can never be delegated to a
-/// Ring-3 driver (without writing to live PCI BAR registers).
-pub fn select_gop_framebuffer_pci_bdfs(
-    fb_phys: u64,
-    display_bar_bases: &[(u8, u8, u8, u64)],
-) -> Vec<(u8, u8, u8)> {
-    const MAX_GOP_BAR_SPAN: u64 = 512 << 20;
-    if fb_phys == 0 {
-        return Vec::new();
+/// Active UEFI GOP boot framebuffer metadata used to affirmatively prove a secondary PCIe GPU is
+/// distinct from the boot display before any BAR sizing or delegation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootDisplayEvidence {
+    pub gop_fb_phys: u64,
+    pub gop_fb_bytes: u64,
+    pub gop_in_ram: bool,
+}
+
+/// Read-only PCI MMIO BAR descriptor gathered without mutating live PCI BAR registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciMmioBarInfo {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub is_display: bool,
+    pub mem_enabled: bool,
+    pub is_64: bool,
+    pub bar_base: u64,
+    /// Trustworthy verified BAR aperture size when known (e.g. from firmware ownership metadata).
+    /// When `None`, only an exact base match (`bar_base == gop_fb_phys`) is accepted so an
+    /// unsized lower BAR can never be assumed to cover an arbitrary offset.
+    pub bar_size: Option<u64>,
+}
+
+/// Validates a PCI target for Ring-3 driver isolation with fail-closed secondary display gating.
+///
+/// Retains the default refusal for all unknown display/GPU adapters (`class 0x03`). Permits
+/// delegation ONLY for an unclaimed secondary Modern VirtIO-GPU (`1af4:1050`, class `0x03:0x80`)
+/// when `boot_display` and `pci_bars` affirmatively prove a distinct, Memory-Space-enabled PCI
+/// display controller owns the non-RAM UEFI GOP framebuffer.
+pub fn validate_driver_pci_target_with_boot_display(
+    target: PciDeviceTarget,
+    claimed_host_bdfs: &[(u8, u8, u8)],
+    boot_display: BootDisplayEvidence,
+    pci_bars: &[PciMmioBarInfo],
+) -> Result<(), String> {
+    if target.class_code != 0x03 {
+        return validate_driver_pci_target(target, claimed_host_bdfs);
     }
-    let mut best_dist = u64::MAX;
-    for &(_, _, _, bar_base) in display_bar_bases {
-        if bar_base != 0 && bar_base <= fb_phys {
-            let dist = fb_phys - bar_base;
-            if dist < MAX_GOP_BAR_SPAN && dist < best_dist {
-                best_dist = dist;
+    if target.dev >= 32 || target.func >= 8 {
+        return Err(format!(
+            "invalid PCI BDF {:02x}:{:02x}.{}",
+            target.bus, target.dev, target.func
+        ));
+    }
+    if target.vendor == 0 || target.vendor == 0xFFFF || target.device == 0 || target.device == 0xFFFF {
+        return Err(format!(
+            "no present PCI function at {:02x}:{:02x}.{}",
+            target.bus, target.dev, target.func
+        ));
+    }
+    let target_bdf = (target.bus, target.dev, target.func);
+    if claimed_host_bdfs.contains(&target_bdf) {
+        return Err(format!(
+            "PCI {:02x}:{:02x}.{} is already owned by a kernel driver",
+            target.bus, target.dev, target.func
+        ));
+    }
+    const VIRTIO_VENDOR_ID: u16 = 0x1AF4;
+    const VIRTIO_GPU_DEVICE_ID: u16 = 0x1050;
+    if !(target.subclass == 0x80
+        && target.vendor == VIRTIO_VENDOR_ID
+        && target.device == VIRTIO_GPU_DEVICE_ID)
+    {
+        return Err(format!(
+            "refusing driver PCI isolation on {:02x}:{:02x}.{} ({:04x}:{:04x}): display/GPU controller (managed by GPU arbiter)",
+            target.bus, target.dev, target.func, target.vendor, target.device
+        ));
+    }
+    if boot_display.gop_fb_phys == 0 || boot_display.gop_fb_bytes == 0 {
+        return Err(format!(
+            "refusing secondary virtio-gpu {:02x}:{:02x}.{}: missing UEFI GOP framebuffer info to prove boot display separation",
+            target.bus, target.dev, target.func
+        ));
+    }
+    if boot_display.gop_in_ram {
+        return Err(format!(
+            "refusing secondary virtio-gpu {:02x}:{:02x}.{}: UEFI GOP framebuffer resides in system RAM (cannot prove separation from virtio-gpu boot scanout)",
+            target.bus, target.dev, target.func
+        ));
+    }
+    let Some(fb_end) = boot_display.gop_fb_phys.checked_add(boot_display.gop_fb_bytes) else {
+        return Err(String::from("UEFI GOP framebuffer physical span overflows u64"));
+    };
+
+    // Locate the highest non-zero PCI MMIO BAR base <= gop_fb_phys across ALL PCI devices.
+    // Without a trustworthy verified BAR extent (`bar_size: Some(sz)`), require exact base match
+    // (`best_base == gop_fb_phys`) so a short lower BAR (e.g. 16 MiB at 0x8000_0000) can never be
+    // assumed to cover a distant framebuffer (e.g. 0x9f00_0000).
+    let best_base = pci_bars
+        .iter()
+        .filter(|b| b.bar_base != 0 && b.bar_base <= boot_display.gop_fb_phys)
+        .map(|b| b.bar_base)
+        .max();
+    let Some(best_base) = best_base else {
+        return Err(format!(
+            "refusing secondary virtio-gpu {:02x}:{:02x}.{}: no active PCI display BAR found covering UEFI GOP framebuffer {:#x}",
+            target.bus, target.dev, target.func, boot_display.gop_fb_phys
+        ));
+    };
+    if pci_bars
+        .iter()
+        .any(|b| b.bar_base > best_base && b.bar_base < fb_end)
+    {
+        return Err(format!(
+            "refusing secondary virtio-gpu {:02x}:{:02x}.{}: intervening PCI BAR splits GOP framebuffer {:#x}..{:#x} from nearest lower BAR {:#x}",
+            target.bus, target.dev, target.func, boot_display.gop_fb_phys, fb_end, best_base
+        ));
+    }
+    let mut distinct_display_owner = None;
+    for b in pci_bars.iter().filter(|b| b.bar_base == best_base) {
+        let owner_bdf = (b.bus, b.dev, b.func);
+        if !b.is_display || !b.mem_enabled || owner_bdf == target_bdf {
+            return Err(format!(
+                "refusing secondary virtio-gpu {:02x}:{:02x}.{}: nearest GOP BAR {:#x} does not belong exclusively to a distinct active boot display",
+                target.bus, target.dev, target.func, best_base
+            ));
+        }
+        let covers_gop = match b.bar_size {
+            Some(sz) if sz != 0 => b
+                .bar_base
+                .checked_add(sz)
+                .is_some_and(|bar_end| {
+                    fb_end <= bar_end && (b.is_64 || bar_end <= 0x1_0000_0000)
+                }),
+            Some(_) => false,
+            None => b.bar_base == boot_display.gop_fb_phys && (b.is_64 || fb_end <= 0x1_0000_0000),
+        };
+        if !covers_gop {
+            return Err(format!(
+                "refusing secondary virtio-gpu {:02x}:{:02x}.{}: boot display BAR {:#x} lacks verified extent covering GOP framebuffer {:#x}..{:#x}",
+                target.bus, target.dev, target.func, best_base, boot_display.gop_fb_phys, fb_end
+            ));
+        }
+        if let Some(prev) = distinct_display_owner {
+            if prev != owner_bdf {
+                return Err(format!(
+                    "refusing secondary virtio-gpu {:02x}:{:02x}.{}: ambiguous PCI BAR {:#x} shared by multiple displays",
+                    target.bus, target.dev, target.func, best_base
+                ));
             }
+        } else {
+            distinct_display_owner = Some(owner_bdf);
         }
     }
-    if best_dist == u64::MAX {
-        return Vec::new();
+    if distinct_display_owner.is_none() {
+        return Err(format!(
+            "refusing secondary virtio-gpu {:02x}:{:02x}.{}: could not prove distinct boot display ownership",
+            target.bus, target.dev, target.func
+        ));
     }
-    let mut out = Vec::new();
-    for &(bus, dev, func, bar_base) in display_bar_bases {
-        if bar_base != 0
-            && bar_base <= fb_phys
-            && fb_phys - bar_base == best_dist
-            && !out.contains(&(bus, dev, func))
-        {
-            out.push((bus, dev, func));
-        }
-    }
-    out
+    Ok(())
 }
 
 /// Exclusive per-BDF ownership and permanent-quarantine registry shared by DMA drivers, MMIO-only

@@ -14,12 +14,12 @@ use cranos_runtime::iommu_domain::{
     build_pci_msi_program, classify_driver_drain_evidence, disable_and_verify_pci_msi,
     dmar_rmrr_conflicts_bdf, driver_teardown_action, is_io_page_fault_for, isolated_v1_dte,
     leaf_2m_pde, leaf_4k_pte, parse_dmar, parse_pci_msi_capability, passthrough_dte,
-    quiesce_pci_command, select_gop_framebuffer_pci_bdfs,
-    select_vtd_drhd_index_for_bdf, validate_driver_dma_span, validate_driver_pci_target,
+    quiesce_pci_command, select_vtd_drhd_index_for_bdf, validate_driver_dma_span,
+    validate_driver_pci_target, validate_driver_pci_target_with_boot_display,
     validate_driver_zero_dma_span, validate_guest_span, validate_vtd_driver_dma_hpa_width,
     validate_vtd_unit_for_driver_isolation, vtd_context_passthrough, vtd_context_slpt,
     vtd_frcd_matches_devid, vtd_gcmd_base_from_gsts, vtd_root_entry, vtd_slpt_branch,
-    vtd_slpt_leaf_4k,
+    vtd_slpt_leaf_4k, BootDisplayEvidence, PciMmioBarInfo,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -688,9 +688,8 @@ fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
     vblk.subclass = 0x00;
     assert!(validate_driver_pci_target(vblk, &[(0, 2, 0), (0, 31, 2)]).is_ok());
 
-    // Unclaimed non-VGA secondary PCIe GPU (e.g., VirtIO-gpu 1af4:1050, class 0x03:0x80) is
-    // permitted, while boot VGA (0x03:0x00), UEFI GOP owner, NVIDIA GPU arbiter devices, and
-    // kernel-claimed virtio-gpu BDFs are rejected.
+    // Default `validate_driver_pci_target` refuses ALL displays (including virtio-gpu, VGA, and
+    // unknown non-VGA physical adapters) until affirmative boot-display separation is proven.
     let mut vgpu = edu;
     vgpu.bus = 1;
     vgpu.dev = 0;
@@ -699,30 +698,201 @@ fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
     vgpu.device = 0x1050;
     vgpu.class_code = 0x03;
     vgpu.subclass = 0x80;
-    assert!(validate_driver_pci_target(vgpu, &[(0, 1, 0), (7, 0, 0)]).is_ok());
-    assert!(validate_driver_pci_target(vgpu, &[(1, 0, 0)]).is_err());
+    assert!(validate_driver_pci_target(vgpu, &[]).is_err());
 
+    let qemu_boot = BootDisplayEvidence {
+        gop_fb_phys: 0x8000_0000,
+        gop_fb_bytes: 1920 * 1080 * 4,
+        gop_in_ram: false,
+    };
+    let qemu_bars = [
+        PciMmioBarInfo {
+            bus: 0,
+            dev: 1,
+            func: 0,
+            is_display: true,
+            mem_enabled: true,
+            is_64: false,
+            bar_base: 0x8000_0000,
+            bar_size: None,
+        },
+        PciMmioBarInfo {
+            bus: 1,
+            dev: 0,
+            func: 0,
+            is_display: true,
+            mem_enabled: true,
+            is_64: false,
+            bar_base: 0x8100_0000,
+            bar_size: None,
+        },
+    ];
+    // Secondary virtio-gpu (1af4:1050) allowed when distinct active boot display matches exact
+    // GOP BAR base.
+    assert!(
+        validate_driver_pci_target_with_boot_display(vgpu, &[], qemu_boot, &qemu_bars).is_ok()
+    );
+    // Kernel-claimed virtio-gpu BDF is still rejected.
+    assert!(
+        validate_driver_pci_target_with_boot_display(vgpu, &[(1, 0, 0)], qemu_boot, &qemu_bars)
+            .is_err()
+    );
+    // Unsized lower display BAR at 0x8000_0000 CANNOT prove ownership of an offset GOP at
+    // 0x9f00_0000 (e.g. if the BAR only spans 16 MiB and target sits at 0xa000_0000).
+    let offset_boot = BootDisplayEvidence {
+        gop_fb_phys: 0x9F00_0000,
+        gop_fb_bytes: 8 << 20,
+        gop_in_ram: false,
+    };
+    let unsized_gap_bars = [
+        PciMmioBarInfo {
+            bus: 0,
+            dev: 1,
+            func: 0,
+            is_display: true,
+            mem_enabled: true,
+            is_64: false,
+            bar_base: 0x8000_0000,
+            bar_size: None,
+        },
+        PciMmioBarInfo {
+            bus: 1,
+            dev: 0,
+            func: 0,
+            is_display: true,
+            mem_enabled: true,
+            is_64: false,
+            bar_base: 0xA000_0000,
+            bar_size: None,
+        },
+    ];
+    assert!(
+        validate_driver_pci_target_with_boot_display(vgpu, &[], offset_boot, &unsized_gap_bars)
+            .is_err()
+    );
+    // Same offset with verified 16 MiB BAR size is rejected, while verified 1 GiB aperture
+    // covering BAR + 512 MiB succeeds.
+    let small_verified_bars = [PciMmioBarInfo {
+        bar_size: Some(16 << 20),
+        ..unsized_gap_bars[0]
+    }];
+    assert!(
+        validate_driver_pci_target_with_boot_display(vgpu, &[], offset_boot, &small_verified_bars)
+            .is_err()
+    );
+    let large_aperture_boot = BootDisplayEvidence {
+        gop_fb_phys: 0x8000_0000 + (512 << 20),
+        gop_fb_bytes: 8 << 20,
+        gop_in_ram: false,
+    };
+    let large_aperture_bars = [
+        PciMmioBarInfo {
+            bus: 0,
+            dev: 1,
+            func: 0,
+            is_display: true,
+            mem_enabled: true,
+            is_64: true,
+            bar_base: 0x8000_0000,
+            bar_size: Some(1 << 30),
+        },
+        PciMmioBarInfo {
+            bus: 1,
+            dev: 0,
+            func: 0,
+            is_display: true,
+            mem_enabled: true,
+            is_64: true,
+            bar_base: 0xC000_0000,
+            bar_size: Some(16 << 10),
+        },
+    ];
+    assert!(
+        validate_driver_pci_target_with_boot_display(
+            vgpu,
+            &[],
+            large_aperture_boot,
+            &large_aperture_bars
+        )
+        .is_ok()
+    );
+    // Intervening PCI BAR between lower display BAR and GOP framebuffer fails closed even with size.
+    let split_bars = [
+        large_aperture_bars[0],
+        PciMmioBarInfo {
+            bus: 0,
+            dev: 3,
+            func: 0,
+            is_display: false,
+            mem_enabled: true,
+            is_64: false,
+            bar_base: 0x8100_0000,
+            bar_size: None,
+        },
+    ];
+    assert!(
+        validate_driver_pci_target_with_boot_display(vgpu, &[], large_aperture_boot, &split_bars)
+            .is_err()
+    );
+    // Missing framebuffer info, RAM-backed GOP (e.g. sole virtio-gpu), or disabled/unreadable BAR
+    // ALL fail closed.
+    assert!(
+        validate_driver_pci_target_with_boot_display(
+            vgpu,
+            &[],
+            BootDisplayEvidence {
+                gop_fb_phys: 0,
+                gop_fb_bytes: 0,
+                gop_in_ram: false,
+            },
+            &qemu_bars,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_driver_pci_target_with_boot_display(
+            vgpu,
+            &[],
+            BootDisplayEvidence {
+                gop_fb_phys: 0x8000_0000,
+                gop_fb_bytes: 8 << 20,
+                gop_in_ram: true,
+            },
+            &qemu_bars,
+        )
+        .is_err()
+    );
+    let unreadable_bars = [PciMmioBarInfo {
+        bus: 0,
+        dev: 1,
+        func: 0,
+        is_display: true,
+        mem_enabled: false,
+        is_64: false,
+        bar_base: 0x8000_0000,
+        bar_size: None,
+    }];
+    assert!(
+        validate_driver_pci_target_with_boot_display(vgpu, &[], qemu_boot, &unreadable_bars)
+            .is_err()
+    );
+    // Unrelated non-VGA physical adapters (NVIDIA/AMD/Intel 0x03:0x02 or 0x03:0x80) remain refused
+    // even when boot display evidence is present.
+    let mut other_gpu = vgpu;
+    other_gpu.vendor = 0x1002;
+    other_gpu.device = 0x73DF;
+    assert!(
+        validate_driver_pci_target_with_boot_display(other_gpu, &[], qemu_boot, &qemu_bars)
+            .is_err()
+    );
     let mut nv_3d = vgpu;
     nv_3d.bus = 7;
     nv_3d.vendor = 0x10DE;
     nv_3d.device = 0x1F14;
     nv_3d.subclass = 0x02;
-    assert!(validate_driver_pci_target(nv_3d, &[(7, 0, 0)]).is_err());
-
-    // UEFI GOP framebuffer PCI owner detection selects the closest BAR <= fb_phys within 512 MiB.
-    assert!(select_gop_framebuffer_pci_bdfs(0, &[(0, 1, 0, 0x8000_0000)]).is_empty());
-    assert_eq!(
-        select_gop_framebuffer_pci_bdfs(
-            0x8001_0000,
-            &[
-                (0, 1, 0, 0x8000_0000),
-                (1, 0, 0, 0x8400_0000),
-                (2, 0, 0, 0x7000_0000),
-            ],
-        ),
-        vec![(0, 1, 0)]
+    assert!(
+        validate_driver_pci_target_with_boot_display(nv_3d, &[], qemu_boot, &qemu_bars).is_err()
     );
-    assert!(select_gop_framebuffer_pci_bdfs(0xD000_0000, &[(0, 1, 0, 0x8000_0000)]).is_empty());
     let mut boot_nvme = vblk;
     boot_nvme.dev = 2;
     boot_nvme.subclass = 0x08;

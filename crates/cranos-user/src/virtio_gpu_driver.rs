@@ -28,6 +28,7 @@ const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
 const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
+const VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 const VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
 
 // 4 KiB-isolated 64 KiB DMA buffer layout (rings occupy 0x0000..0x3000; zero HPAs exposed).
@@ -51,6 +52,7 @@ enum GpuError {
 struct VirtioGpu {
     queue: VirtioModernQueue,
     num_scanouts: u32,
+    scanout_id: u32,
     display_w: u32,
     display_h: u32,
     next_res_id: u32,
@@ -81,6 +83,7 @@ impl VirtioGpu {
         let mut gpu = Self {
             queue,
             num_scanouts,
+            scanout_id: 0,
             display_w: 0,
             display_h: 0,
             next_res_id: 1,
@@ -88,6 +91,7 @@ impl VirtioGpu {
             frames_rendered: 0,
         };
         if let Err(e) = gpu.query_display_info() {
+            gpu.shutdown();
             return Err(match e {
                 GpuError::Fatal(c) => c,
                 GpuError::Recoverable(_) => 222,
@@ -139,10 +143,25 @@ impl VirtioGpu {
         }
         let resp_ty = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
         if resp_ty != expected_resp {
-            if resp_ty >= VIRTIO_GPU_RESP_ERR_UNSPEC {
+            // Only well-formed 24-byte known VirtIO-GPU 1.0 protocol error responses (0x1200..=0x1205)
+            // are recoverable; malformed lengths or unknown codes (e.g. 0xffff_ffff) trigger FLR.
+            if (VIRTIO_GPU_RESP_ERR_UNSPEC..=VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER)
+                .contains(&resp_ty)
+                && used_len == 24
+            {
                 return Err(GpuError::Recoverable(resp_ty));
             }
-            eprintln!("vgpu unexpected resp_ty={resp_ty:#x} (expected {expected_resp:#x})");
+            eprintln!(
+                "vgpu unexpected resp_ty={resp_ty:#x} used_len={used_len} (expected {expected_resp:#x})"
+            );
+            return Err(GpuError::Fatal(224));
+        }
+        // Success replies must carry the exact fixed response structure length.
+        if used_len as usize != resp.len() {
+            eprintln!(
+                "vgpu truncated success reply used_len={used_len} (expected {})",
+                resp.len()
+            );
             return Err(GpuError::Fatal(224));
         }
         Ok((used_len, irqs))
@@ -160,15 +179,24 @@ impl VirtioGpu {
         let mut resp = [0u8; 24 + 16 * 24];
         let (_used, irqs) = self.exec_cmd(&req, &mut resp, VIRTIO_GPU_RESP_OK_DISPLAY_INFO)?;
         let rd = |o: usize| u32::from_le_bytes([resp[o], resp[o + 1], resp[o + 2], resp[o + 3]]);
-        for i in 0..16 {
+        let scanout_limit = usize::try_from(self.num_scanouts).unwrap_or(0).min(16);
+        for i in 0..scanout_limit {
             let base = 24 + i * 24;
-            if rd(base + 16) != 0 && rd(base + 8) > 0 && rd(base + 12) > 0 {
-                self.display_w = rd(base + 8);
-                self.display_h = rd(base + 12);
-                return Ok((self.display_w, self.display_h, irqs));
+            let w = rd(base + 8);
+            let h = rd(base + 12);
+            let enabled = rd(base + 16);
+            if enabled != 0 && w >= FB_WIDTH && h >= FB_HEIGHT {
+                self.scanout_id = i as u32;
+                self.display_w = w;
+                self.display_h = h;
+                return Ok((w, h, irqs));
             }
         }
-        Ok((0, 0, irqs))
+        eprintln!(
+            "vgpu no enabled in-range scanout >= {FB_WIDTH}x{FB_HEIGHT} (num_scanouts={})",
+            self.num_scanouts
+        );
+        Err(GpuError::Fatal(222))
     }
 
     fn unref_resource(&mut self, res_id: u32) -> Result<u32, GpuError> {
@@ -213,8 +241,14 @@ impl VirtioGpu {
             }
         }
 
-        let res_id = self.next_res_id;
-        self.next_res_id = self.next_res_id.wrapping_add(1).max(1);
+        let mut res_id = self.next_res_id;
+        if res_id == 0 || res_id == self.active_res_id {
+            res_id = res_id.wrapping_add(1).max(1);
+            if res_id == self.active_res_id {
+                res_id = res_id.wrapping_add(1).max(1);
+            }
+        }
+        self.next_res_id = res_id.wrapping_add(1).max(1);
         let mut irqs = 0u32;
 
         // 1. RESOURCE_CREATE_2D
@@ -226,7 +260,10 @@ impl VirtioGpu {
         create[36..40].copy_from_slice(&FB_HEIGHT.to_le_bytes());
         irqs = irqs.saturating_add(self.cmd_nodata(&create)?);
 
-        // 2. RESOURCE_ATTACH_BACKING (strictly IOMMU-translated IOVA, zero HPA!)
+        // 2-4. Pre-scanout stages (ATTACH_BACKING -> TRANSFER_TO_HOST_2D -> SET_SCANOUT).
+        // If any step returns a well-formed Recoverable error before SET_SCANOUT succeeds, unref
+        // `res_id` cleanly; escalate ANY cleanup failure (Fatal or Recoverable) to Fatal so a
+        // stalled queue or leaked resource forces immediate PCIe FLR.
         let backing_iova = self.queue.info.iova_base + u64::from(FB_BACKING_OFF);
         let mut attach = [0u8; 48];
         attach[0..4].copy_from_slice(&VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING.to_le_bytes());
@@ -234,19 +271,10 @@ impl VirtioGpu {
         attach[28..32].copy_from_slice(&1u32.to_le_bytes());
         attach[32..40].copy_from_slice(&backing_iova.to_le_bytes());
         attach[40..44].copy_from_slice(&(FB_BYTES as u32).to_le_bytes());
-        let step_result = (|| -> Result<u32, GpuError> {
+        let pre_scanout = (|| -> Result<u32, GpuError> {
             let mut step_irqs = self.cmd_nodata(&attach)?;
 
-            // 3. SET_SCANOUT (head 0 -> res_id)
-            let mut scanout = [0u8; 48];
-            scanout[0..4].copy_from_slice(&VIRTIO_GPU_CMD_SET_SCANOUT.to_le_bytes());
-            scanout[32..36].copy_from_slice(&FB_WIDTH.to_le_bytes());
-            scanout[36..40].copy_from_slice(&FB_HEIGHT.to_le_bytes());
-            scanout[40..44].copy_from_slice(&0u32.to_le_bytes());
-            scanout[44..48].copy_from_slice(&res_id.to_le_bytes());
-            step_irqs = step_irqs.saturating_add(self.cmd_nodata(&scanout)?);
-
-            // 4. TRANSFER_TO_HOST_2D
+            // 3. TRANSFER_TO_HOST_2D (upload backing before switching scanout atomically)
             let mut xfer = [0u8; 56];
             xfer[0..4].copy_from_slice(&VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D.to_le_bytes());
             xfer[32..36].copy_from_slice(&FB_WIDTH.to_le_bytes());
@@ -254,28 +282,59 @@ impl VirtioGpu {
             xfer[48..52].copy_from_slice(&res_id.to_le_bytes());
             step_irqs = step_irqs.saturating_add(self.cmd_nodata(&xfer)?);
 
-            // 5. RESOURCE_FLUSH
-            step_irqs = step_irqs.saturating_add(self.flush_resource(res_id, FB_WIDTH, FB_HEIGHT)?);
+            // 4. SET_SCANOUT (consistent selected scanout_id -> res_id)
+            let mut scanout = [0u8; 48];
+            scanout[0..4].copy_from_slice(&VIRTIO_GPU_CMD_SET_SCANOUT.to_le_bytes());
+            scanout[32..36].copy_from_slice(&FB_WIDTH.to_le_bytes());
+            scanout[36..40].copy_from_slice(&FB_HEIGHT.to_le_bytes());
+            scanout[40..44].copy_from_slice(&self.scanout_id.to_le_bytes());
+            scanout[44..48].copy_from_slice(&res_id.to_le_bytes());
+            step_irqs = step_irqs.saturating_add(self.cmd_nodata(&scanout)?);
             Ok(step_irqs)
         })();
-        match step_result {
+        match pre_scanout {
             Ok(step_irqs) => irqs = irqs.saturating_add(step_irqs),
-            Err(err) => {
-                if matches!(err, GpuError::Recoverable(_)) {
-                    let _ = self.unref_resource(res_id);
+            Err(GpuError::Fatal(code)) => return Err(GpuError::Fatal(code)),
+            Err(GpuError::Recoverable(ty)) => {
+                if let Err(cleanup_err) = self.unref_resource(res_id) {
+                    let code = match cleanup_err {
+                        GpuError::Fatal(c) => c,
+                        GpuError::Recoverable(_) => 228,
+                    };
+                    return Err(GpuError::Fatal(code));
                 }
-                return Err(err);
+                return Err(GpuError::Recoverable(ty));
             }
         }
 
-        // 6. Release prior active resource cleanly so host memory never grows across frames.
+        // SET_SCANOUT succeeded: `res_id` is now the live scanout resource immediately, so never
+        // report `old_res` as active if RESOURCE_FLUSH subsequently fails.
         let old_res = self.active_res_id;
         self.active_res_id = res_id;
-        if old_res != 0 {
-            irqs = irqs.saturating_add(self.unref_resource(old_res)?);
+
+        // 5. RESOURCE_FLUSH
+        let flush_res = self.flush_resource(res_id, FB_WIDTH, FB_HEIGHT);
+        if let Err(GpuError::Fatal(code)) = flush_res {
+            return Err(GpuError::Fatal(code));
         }
-        self.frames_rendered = self.frames_rendered.saturating_add(1);
-        Ok((res_id, fnv, irqs))
+
+        // 6. Retire prior active resource cleanly; any failure to unref leaks host memory per
+        // render or leaves queue ownership uncertain, so escalate directly to Fatal (PCIe FLR).
+        if old_res != 0 {
+            match self.unref_resource(old_res) {
+                Ok(unref_irqs) => irqs = irqs.saturating_add(unref_irqs),
+                Err(GpuError::Fatal(code)) => return Err(GpuError::Fatal(code)),
+                Err(GpuError::Recoverable(_)) => return Err(GpuError::Fatal(229)),
+            }
+        }
+        match flush_res {
+            Ok(flush_irqs) => {
+                irqs = irqs.saturating_add(flush_irqs);
+                self.frames_rendered = self.frames_rendered.saturating_add(1);
+                Ok((res_id, fnv, irqs))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn trigger_oob_dma_and_spin(&mut self) -> ! {

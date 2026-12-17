@@ -486,6 +486,15 @@ def bind_homes(catalog, bindings):
     return "".join(result)
 
 
+def audio_release(args):
+    """Keep images without a speaker grant or a Wine headset free of ALSA dependencies."""
+    if args.audio:
+        return args.audio
+    if args.cranvr_nvenc_host and (args.wine or args.steam):
+        return args.wine or args.web or args.vr_net
+    return None
+
+
 def catalog_for(args):
     """Emit only the grants of the selected installation, repeated across its render modes."""
     rows = []
@@ -799,8 +808,8 @@ def main():
                     wts_dll = built_wts
             if wts_dll:
                 image.install_wts_override(wts_dll)
-        if args.audio or args.cranvr_nvenc_host:
-            image.audio(temp, args.audio or args.wine or net_release)
+        if release := audio_release(args):
+            image.audio(temp, release)
         if args.steam_no_cef_sandbox:
             print("Warning: Steam will run without its internal CEF sandbox in this image")
             image.write("steam-no-cef-sandbox", "1\n")

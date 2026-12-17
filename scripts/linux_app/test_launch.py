@@ -76,6 +76,20 @@ class ImageCatalogTests(unittest.TestCase):
                    if script.endswith("/mnt/launch.sh steam\n")]
         return text.splitlines(), scripts
 
+    def test_audio_modules_require_an_audio_consumer(self):
+        sys.path.insert(0, str(HERE))
+        try:
+            from build import audio_release, parse_args
+        finally:
+            sys.path.pop(0)
+        # An installed encoder alone never used to require snd-aloop.
+        base = ["--out", "unused", "--web", "test", "--cranvr-nvenc-host", sys.executable]
+        args, _ = parse_args(base)
+        self.assertIsNone(audio_release(args))
+        for flags in (["--audio", "test"], ["--wine", "test"], ["--steam", "."]):
+            args, _ = parse_args(base + flags)
+            self.assertEqual(audio_release(args), "test")
+
     def test_speaker_grant_skips_headset_entries(self):
         rows, scripts = self.catalog("--venus", ".", extra=("--audio", "test"))
         self.assertTrue(any(row.startswith("desktop chrome+") and "+audio" in row for row in rows))

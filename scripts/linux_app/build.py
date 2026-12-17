@@ -246,8 +246,8 @@ class Image:
         self.put(src, "prefix/drive_c/windows/system32/wtsapi32.dll", overwrite=True)
         self.write("etc/cran-wts-override", "1\n")
 
-    def vr_audio(self, build, release):
-        """Build ALSA loopback capture helper and package snd-aloop + dmix config for VR game audio."""
+    def audio(self, build, release):
+        """Build ALSA loopback capture helper and package snd-aloop + dmix config for speaker or headset audio."""
         vr_audio_bin = build / "vr_audio"
         subprocess.run([
             "cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "vr_audio.c",
@@ -281,6 +281,7 @@ ctl.!default {
 }
 """)
         self.write("etc/cran-vr-audio", "1\n")
+        self.write("etc/cran-audio-v1", "1\n")
 
     def install_dxvk(self, dxvk_dir):
         """Install DXVK Direct3D-over-Vulkan DLLs into the Wine prefix."""
@@ -510,6 +511,8 @@ def catalog_for(args):
                     options += "+nvenc"
                 options += "+vr=" + args.vr_peer
                 has_vr = True
+            if args.audio and not has_vr:
+                options += "+audio"
             if openvr and has_vr:
                 options += "+openvr=" + openvr
             suffix = f" ({mode.title()})" if len(renderers) > 1 else ""
@@ -577,6 +580,8 @@ def parse_args(argv=None):
     parser.add_argument("--share-steam-ports", action="store_true",
                         help="also grant every member of the Steam group ports 27015 through 27050")
     parser.add_argument("--calculator", action="store_true", help="include XCalc as a second client")
+    parser.add_argument("--audio", metavar="KERNEL_RELEASE",
+                        help="include ALSA loopback and grant local speaker output to non-headset entries")
     parser.add_argument("--web", metavar="KERNEL_RELEASE",
                         help="grant public web access and include the TUN module for this Linux guest release")
     parser.add_argument("--url", help="initial public HTTPS page for --web")
@@ -627,10 +632,12 @@ def parse_args(argv=None):
     parser.add_argument("--game", type=Path, action="append", default=[],
                         help="one appmanifest file in a trusted Windows library (repeatable, e.g. SteamVR + game)")
     args = parser.parse_args(argv)
+    if args.audio and any(r and r != args.audio for r in (args.web, args.wine, args.vr_net, args.direct_gpu)):
+        parser.error("--audio needs the same kernel release as the other guest modules")
     if args.ram is not None and (args.ram % 2 or not 256 <= args.ram <= 8192):
         parser.error("--ram needs an even number of MiB from 256 through 8192")
     if args.direct_gpu is not None:
-        args.direct_gpu = args.direct_gpu or args.web or args.wine or args.vr_net
+        args.direct_gpu = args.direct_gpu or args.web or args.wine or args.vr_net or args.audio
         if not args.direct_gpu:
             parser.error("--direct-gpu needs a guest kernel release")
         if any(release and release != args.direct_gpu for release in (args.web, args.wine, args.vr_net)):
@@ -792,9 +799,8 @@ def main():
                     wts_dll = built_wts
             if wts_dll:
                 image.install_wts_override(wts_dll)
-            audio_release = args.wine or net_release
-            if args.cranvr_nvenc_host and audio_release:
-                image.vr_audio(temp, audio_release)
+        if args.audio or args.cranvr_nvenc_host:
+            image.audio(temp, args.audio or args.wine or net_release)
         if args.steam_no_cef_sandbox:
             print("Warning: Steam will run without its internal CEF sandbox in this image")
             image.write("steam-no-cef-sandbox", "1\n")

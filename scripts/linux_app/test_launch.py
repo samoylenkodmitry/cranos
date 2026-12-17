@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Verify NVENC HVC device discovery and network fail-closed checks in scripts/linux_app/launch.sh."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import re
@@ -73,6 +75,15 @@ class ImageCatalogTests(unittest.TestCase):
         scripts = [script for script in parsed.stdout.split("#!/usr/bin/bash\n")
                    if script.endswith("/mnt/launch.sh steam\n")]
         return text.splitlines(), scripts
+
+    def test_speaker_grant_skips_headset_entries(self):
+        rows, scripts = self.catalog("--venus", ".", extra=("--audio", "test"))
+        self.assertTrue(any(row.startswith("desktop chrome+") and "+audio" in row for row in rows))
+        self.assertTrue(scripts)
+        self.assertTrue(all("CRANOS_AUDIO" not in script for script in scripts))
+        self.assertFalse(any("+audio" in row and "+vr=" in row for row in rows))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.catalog("--venus", ".", extra=("--audio", "different"))
 
     def test_gpu_catalog_matches_runtime(self):
         for flags, expected in (

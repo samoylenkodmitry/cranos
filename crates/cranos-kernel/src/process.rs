@@ -548,7 +548,7 @@ impl Process {
         let buffer = self.space.region_bytes_mut(self.output);
         if matches!(
             op,
-            files::READ | files::WRITE | files::READ_SELECTED | audio::PLAY | audio::STOP
+            files::READ | files::WRITE | files::READ_SELECTED | audio::PLAY | audio::STREAM | audio::STOP
         ) {
             if !work.budget.request() {
                 return Err("too many service requests in one frame".into());

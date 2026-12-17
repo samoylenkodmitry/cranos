@@ -100,7 +100,7 @@ jobs:
           # This job needs only Ubuntu packages. Ignore unrelated runner feeds.
           ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           sudo apt-get "${ubuntu[@]}" update -qq
-          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs xvfb xauth libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
+          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs xvfb xauth libasound2-dev libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_mirror_test.c -lX11 -lXtst -lXdamage -lutil -o "$RUNNER_TEMP/mirror"
           mirror=(xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/mirror")
@@ -135,6 +135,9 @@ jobs:
           python3 scripts/test_autonomous_drivers_boot.py --self-test
           python3 scripts/test_build_native_rustc.py
           python3 -m py_compile scripts/build_macro_worker.py scripts/test_macro_worker.py scripts/test_macro_worker_boot.py
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/vr_audio.c -lasound -o "$RUNNER_TEMP/vr-audio"
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_audio.c -lasound -o "$RUNNER_TEMP/test-audio"
+          "$RUNNER_TEMP/test-audio"
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"
           "$RUNNER_TEMP/venus-queue-test"
@@ -230,6 +233,8 @@ jobs:
             python3 scripts/test_native_linker_boot.py --efi dist/cranos.efi --linker dist/cranos-ld.elf
             python3 scripts/test_audio_boot.py --efi dist/cranos.efi --app dist/music.elf \
               --capture "$RUNNER_TEMP/audio"
+            python3 scripts/test_audio_boot.py --efi dist/cranos.efi --stream --app dist/stream.elf \
+              --capture "$RUNNER_TEMP/streams"
           else
             python3 scripts/test_worker_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
               --cancel-rounds 10 --skip-timing

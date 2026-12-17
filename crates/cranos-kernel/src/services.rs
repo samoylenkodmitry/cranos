@@ -58,12 +58,15 @@ impl Services {
 
     pub fn audio_request(&mut self, op: u64, len: usize, buf: &mut [u8]) -> u64 {
         let result = match op {
-            audio::PLAY | audio::STOP => match &mut self.audio {
+            audio::PLAY | audio::STREAM | audio::STOP => match &mut self.audio {
                 None => Err(service::DENIED),
+                Some(output) if op == audio::STREAM && len <= audio::mixer::CHUNK_FRAMES => {
+                    audio::pcm(len, buf).and_then(|pcm| reply(output.stream(pcm)))
+                }
                 Some(output) if op == audio::PLAY => {
                     audio::pcm(len, buf).and_then(|pcm| reply(output.play(pcm)))
                 }
-                Some(output) if len == 0 => reply(output.release()),
+                Some(output) if op == audio::STOP && len == 0 => reply(output.release()),
                 _ => Err(service::INVALID),
             },
             _ => Err(service::INVALID),

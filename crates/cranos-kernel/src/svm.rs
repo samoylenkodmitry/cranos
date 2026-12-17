@@ -46,6 +46,7 @@ pub(crate) const HC_CANCEL_ON_UNMAP: u64 = 0xC4A0_000C;
 pub(crate) const HC_CANCEL_ON_DISPLAY: u64 = 0xC4A0_000E;
 pub(crate) const HC_GPU_SVC_SEND: u64 = 0xC4A0_000F;
 pub(crate) const HC_GPU_SVC_RECV: u64 = 0xC4A0_0010;
+pub(crate) const HC_AUDIO_SEND: u64 = 0xC4A0_0011;
 pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
 pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -2033,7 +2034,7 @@ impl VmExecState<'_> {
                     unsafe { rd_u64(v, SAVE_RIP) + 3 }
                 };
                 match hc {
-                    HC_CLOCK | HC_NET_SEND | HC_NET_RECV => {
+                    HC_CLOCK | HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND => {
                         let result = (|| -> Option<u64> {
                             let Window::Application(id, ..) = self.window? else {
                                 return None;
@@ -2053,6 +2054,9 @@ impl VmExecState<'_> {
                                 crate::svm_mmio::packet_page(gbase, ram_size, cr3, self.regs.rbx)
                             }?;
                             let host = self.ram_layout.host_addr(gbase, gpa, len)?;
+                            if hc == HC_AUDIO_SEND {
+                                return unsafe { crate::hda::stream::packet(id, host, len) };
+                            }
                             let page = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
                             crate::net::guest::transfer(id, page, hc == HC_NET_SEND).map(|n| n as u64)
                         })();
@@ -3769,6 +3773,11 @@ pub async fn run_installed(
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
+    let _audio = if target.audio {
+        Some(crate::hda::stream::Guest::open(id).ok_or("Audio output unavailable")?)
+    } else {
+        None
+    };
     let _usb_net = if target.vr_grant.is_some() {
         crate::net::usb::Lease::open(id).ok()
     } else {

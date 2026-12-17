@@ -9,6 +9,60 @@ use cranos_runtime::worker::{
 };
 
 #[test]
+fn mounted_libraries_leave_the_build_budget_intact_across_workers() {
+    let mut ws = Workspace::new(5, 16);
+    ws.insert_input("src/lib.rs", vec![1; 3]).unwrap();
+    let mut libs = Workspace::new(2, 16);
+    libs.insert_input("lib/core", vec![2; 12]).unwrap();
+    let mut ws = ws.mount_inputs(libs).unwrap();
+    assert_eq!(ws.remaining_files(), 3);
+    assert_eq!(ws.remaining_bytes(), 13);
+    assert_eq!(ws.total_bytes(), 15);
+    let mut fds = FdTable::default();
+    let fd = fds.open(&mut ws, "tmp/meta", O_CREAT | O_WRONLY).unwrap();
+    assert_eq!(fds.write(&mut ws, fd, &[3; 8]), Ok(8));
+    ws.insert("out/lib", vec![4; 5]).unwrap();
+    assert_eq!(fds.write(&mut ws, fd, &[0]), Err(ENOSPC));
+    assert_eq!(ws.remove("lib/core"), Err(EACCES));
+    assert_eq!(ws.rename("tmp/meta", "lib/core"), Err(EACCES));
+
+    let mut next = ws.seal_output("out/lib").unwrap();
+    assert_eq!(next.get("tmp/meta"), None);
+    assert_eq!(next.get("lib/core"), Some(&[2; 12][..]));
+    assert_eq!(next.total_bytes(), 20);
+    assert_eq!(next.remaining_bytes(), 8);
+    assert_eq!(next.insert("lib/core", vec![]), Err(EACCES));
+    next.insert("out/app", vec![5; 8]).unwrap();
+    assert_eq!(next.insert("out/app", vec![0; 9]), Err(ENOSPC));
+    assert_eq!(next.mount_inputs(Workspace::default()).unwrap_err(), EINVAL);
+}
+
+#[test]
+fn mounts_reject_writable_files_collisions_and_excess_grants() {
+    let mut libs = Workspace::new(2, 8);
+    libs.insert_input("lib/core", vec![0; 8]).unwrap();
+    let mut ws = Workspace::new(2, 8);
+    ws.insert_input("lib", vec![0]).unwrap();
+    assert_eq!(ws.mount_inputs(libs.clone()).unwrap_err(), EEXIST);
+    assert_eq!(
+        Workspace::new(0, 8).mount_inputs(libs.clone()).unwrap_err(),
+        ENOSPC
+    );
+    assert_eq!(
+        Workspace::new(1, 7).mount_inputs(libs.clone()).unwrap_err(),
+        ENOSPC
+    );
+    assert_eq!(
+        Workspace::new(1, usize::MAX)
+            .mount_inputs(libs.clone())
+            .unwrap_err(),
+        ENOSPC
+    );
+    libs.insert("scratch", vec![]).unwrap();
+    assert_eq!(Workspace::default().mount_inputs(libs).unwrap_err(), EINVAL);
+}
+
+#[test]
 fn workspace_enforces_path_safety_collisions_quotas_and_fd_lifecycle() {
     let mut ws = Workspace::new(4, 16);
     assert_eq!(ws.remaining_files(), 4);

@@ -221,18 +221,18 @@ struct Rela {
 }
 
 #[derive(Clone, Debug)]
-struct InputSection {
+struct InputSection<'a> {
     kind: SecKind,
     align: u64,
     size: u64,
-    data: Vec<u8>,
+    data: &'a [u8],
     relas: Vec<Rela>,
     discarded_comdat: bool,
 }
 
-#[derive(Clone, Debug)]
-struct InputSym {
-    name: String,
+#[derive(Clone, Copy, Debug)]
+struct InputSym<'a> {
+    name: &'a str,
     bind: u8,
     shndx: u32,
     value: u64,
@@ -240,11 +240,11 @@ struct InputSym {
 }
 
 #[derive(Clone, Debug)]
-struct ParsedObject {
+struct ParsedObject<'a> {
     name: String,
-    sections: BTreeMap<usize, InputSection>,
-    symbols: Vec<InputSym>,
-    comdat_groups: Vec<(String, Vec<usize>)>,
+    sections: BTreeMap<usize, InputSection<'a>>,
+    symbols: Vec<InputSym<'a>>,
+    comdat_groups: Vec<(&'a str, Vec<usize>)>,
 }
 
 fn classify_section(name: &str, sh_type: u32, flags: u64) -> Option<SecKind> {
@@ -281,7 +281,7 @@ fn classify_section(name: &str, sh_type: u32, flags: u64) -> Option<SecKind> {
     None
 }
 
-fn parse_object(name: &str, bytes: &[u8]) -> Result<ParsedObject, String> {
+fn parse_object<'a>(name: &str, bytes: &'a [u8]) -> Result<ParsedObject<'a>, String> {
     if bytes.len() < 64 || bytes[0..4] != ELF_MAGIC {
         return Err(format!("{name}: invalid ELF64 header"));
     }
@@ -396,7 +396,7 @@ fn parse_object(name: &str, bytes: &[u8]) -> Result<ParsedObject, String> {
             let value = rd_u64(sym_bytes, off + 8).ok_or("st_value")?;
             let size = rd_u64(sym_bytes, off + 16).ok_or("st_size")?;
             symbols.push(InputSym {
-                name: read_cstr(strtab, st_name).to_string(),
+                name: read_cstr(strtab, st_name),
                 bind: st_info >> 4,
                 shndx,
                 value,
@@ -423,7 +423,7 @@ fn parse_object(name: &str, bytes: &[u8]) -> Result<ParsedObject, String> {
         }
         let sig_name = symbols
             .get(s.info as usize)
-            .map(|sym| sym.name.clone())
+            .map(|sym| sym.name)
             .unwrap_or_default();
         if sig_name.is_empty() {
             continue;
@@ -446,13 +446,12 @@ fn parse_object(name: &str, bytes: &[u8]) -> Result<ParsedObject, String> {
         let Some(kind) = classify_section(sec_name, s.sh_type, s.flags) else {
             continue;
         };
-        let data = if s.sh_type == SHT_NOBITS {
-            Vec::new()
+        let data: &'a [u8] = if s.sh_type == SHT_NOBITS {
+            &[]
         } else {
             bytes
                 .get(s.offset..s.offset + s.size)
                 .ok_or_else(|| format!("{name}: truncated section '{sec_name}'"))?
-                .to_vec()
         };
         sections.insert(
             idx,
@@ -507,7 +506,7 @@ fn parse_object(name: &str, bytes: &[u8]) -> Result<ParsedObject, String> {
 struct ArchiveMember<'a> {
     name: String,
     bytes: &'a [u8],
-    defined_globals: Vec<String>,
+    defined_globals: Vec<&'a str>,
     loaded: bool,
 }
 
@@ -591,7 +590,7 @@ fn parse_archive<'a>(archive_name: &str, bytes: &'a [u8]) -> Result<Vec<ArchiveM
 }
 
 /// Fast symbol-table scan for archive indexing without copying section payloads.
-fn scan_elf_defined_globals(bytes: &[u8]) -> Result<Vec<String>, String> {
+fn scan_elf_defined_globals<'a>(bytes: &'a [u8]) -> Result<Vec<&'a str>, String> {
     if bytes.len() < 64 || bytes[0..4] != ELF_MAGIC || bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
         return Ok(Vec::new());
     }
@@ -650,7 +649,7 @@ fn scan_elf_defined_globals(bytes: &[u8]) -> Result<Vec<String>, String> {
         let name_off = rd_u32(st_bytes, off).unwrap_or(0) as usize;
         let sym_name = read_cstr(strtab, name_off);
         if !sym_name.is_empty() {
-            defs.push(sym_name.to_string());
+            defs.push(sym_name);
         }
     }
     Ok(defs)
@@ -674,21 +673,21 @@ enum GlobalDef {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum GotKey {
-    Global(String),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum GotKey<'a> {
+    Global(&'a str),
     Local { obj: usize, sym: usize },
 }
 
-fn register_object_symbols(
+fn register_object_symbols<'a>(
     obj_idx: usize,
-    obj: &mut ParsedObject,
-    seen_comdat: &mut BTreeSet<String>,
-    globals: &mut BTreeMap<String, GlobalDef>,
+    obj: &mut ParsedObject<'a>,
+    seen_comdat: &mut BTreeSet<&'a str>,
+    globals: &mut BTreeMap<&'a str, GlobalDef>,
 ) -> Result<(), String> {
     let mut discarded_secs = BTreeSet::new();
     for (sig, members) in &obj.comdat_groups {
-        if !seen_comdat.insert(sig.clone()) {
+        if !seen_comdat.insert(*sig) {
             for &sec_idx in members {
                 discarded_secs.insert(sec_idx);
             }
@@ -727,9 +726,9 @@ fn register_object_symbols(
             }
         };
 
-        match globals.get(&sym.name) {
+        match globals.get(sym.name) {
             None => {
-                globals.insert(sym.name.clone(), new_def);
+                globals.insert(sym.name, new_def);
             }
             Some(existing) => match (existing, &new_def) {
                 (GlobalDef::Defined { weak: false, .. }, GlobalDef::Defined { weak: false, .. })
@@ -745,11 +744,11 @@ fn register_object_symbols(
                         size: (*s0).max(*s1),
                         align: (*a0).max(*a1),
                     };
-                    globals.insert(sym.name.clone(), merged);
+                    globals.insert(sym.name, merged);
                 }
                 (_, GlobalDef::Defined { weak: false, .. })
                 | (_, GlobalDef::Abs { weak: false, .. }) => {
-                    globals.insert(sym.name.clone(), new_def);
+                    globals.insert(sym.name, new_def);
                 }
                 (GlobalDef::Common { .. }, GlobalDef::Defined { weak: true, .. })
                 | (GlobalDef::Common { .. }, GlobalDef::Abs { weak: true, .. }) => {}
@@ -777,24 +776,24 @@ fn is_linker_synthesized(name: &str) -> bool {
 
 /// Links one or more ELF64 relocatable objects and `.rlib`/`.a` archives into a static W^X ELF64
 /// image ready for CranOS Ring-3 execution.
-pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput, String> {
+pub fn link<'a>(inputs: &[LinkInput<'a>], config: &LinkConfig) -> Result<LinkOutput, String> {
     if inputs.is_empty() {
         return Err(String::from("no linker inputs provided"));
     }
 
-    let mut objects: Vec<ParsedObject> = Vec::new();
-    let mut archives: Vec<ArchiveMember<'_>> = Vec::new();
-    let mut archive_index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut seen_comdat: BTreeSet<String> = BTreeSet::new();
-    let mut globals: BTreeMap<String, GlobalDef> = BTreeMap::new();
+    let mut objects: Vec<ParsedObject<'a>> = Vec::new();
+    let mut archives: Vec<ArchiveMember<'a>> = Vec::new();
+    let mut archive_index: BTreeMap<&'a str, Vec<usize>> = BTreeMap::new();
+    let mut seen_comdat: BTreeSet<&'a str> = BTreeSet::new();
+    let mut globals: BTreeMap<&'a str, GlobalDef> = BTreeMap::new();
 
     for input in inputs {
         if input.bytes.len() >= 8 && &input.bytes[0..8] == AR_MAGIC {
             let members = parse_archive(input.name, input.bytes)?;
             for m in members {
                 let m_idx = archives.len();
-                for sym in &m.defined_globals {
-                    archive_index.entry(sym.clone()).or_default().push(m_idx);
+                for &sym in &m.defined_globals {
+                    archive_index.entry(sym).or_default().push(m_idx);
                 }
                 archives.push(m);
             }
@@ -810,8 +809,8 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
     let mut archive_members_loaded = 0usize;
 
     // Pull in archive member providing entry symbol if not already defined.
-    if !globals.contains_key(&config.entry)
-        && let Some(candidates) = archive_index.get(&config.entry)
+    if !globals.contains_key(config.entry.as_str())
+        && let Some(candidates) = archive_index.get(config.entry.as_str())
     {
         for &m_idx in candidates {
             if !archives[m_idx].loaded {
@@ -821,7 +820,7 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                 register_object_symbols(obj_idx, &mut obj, &mut seen_comdat, &mut globals)?;
                 objects.push(obj);
                 archive_members_loaded += 1;
-                if globals.contains_key(&config.entry) {
+                if globals.contains_key(config.entry.as_str()) {
                     break;
                 }
             }
@@ -829,17 +828,17 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
     }
 
     let entry_def = globals
-        .get(&config.entry)
+        .get(config.entry.as_str())
         .cloned()
         .ok_or_else(|| format!("entry symbol '{}' not defined", config.entry))?;
 
     // Reachability + on-demand archive extraction fixed-point BFS.
     let mut live: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
-    let mut used_commons: BTreeSet<String> = BTreeSet::new();
+    let mut used_commons: BTreeSet<&'a str> = BTreeSet::new();
 
     let enqueue = |pair: (usize, usize),
-                   objects: &[ParsedObject],
+                   objects: &[ParsedObject<'a>],
                    live: &mut BTreeSet<(usize, usize)>,
                    queue: &mut VecDeque<(usize, usize)>| {
         if let Some(sec) = objects.get(pair.0).and_then(|o| o.sections.get(&pair.1))
@@ -862,12 +861,13 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
     }
 
     while let Some((o_idx, s_idx)) = queue.pop_front() {
-        let relas: Vec<Rela> = objects[o_idx].sections[&s_idx].relas.clone();
-        for rela in relas {
-            let Some(sym) = objects[o_idx].symbols.get(rela.sym_idx).cloned() else {
+        let rela_count = objects[o_idx].sections[&s_idx].relas.len();
+        for r_idx in 0..rela_count {
+            let sym_idx = objects[o_idx].sections[&s_idx].relas[r_idx].sym_idx;
+            let Some(&sym) = objects[o_idx].symbols.get(sym_idx) else {
                 return Err(format!(
                     "{}: relocation references invalid symbol index {}",
-                    objects[o_idx].name, rela.sym_idx
+                    objects[o_idx].name, sym_idx
                 ));
             };
             if sym.bind == STB_LOCAL {
@@ -876,12 +876,12 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                 }
                 continue;
             }
-            if sym.name.is_empty() || is_linker_synthesized(&sym.name) {
+            if sym.name.is_empty() || is_linker_synthesized(sym.name) {
                 continue;
             }
             // Demand-load archive member if symbol is not yet defined.
-            if !globals.contains_key(&sym.name)
-                && let Some(candidates) = archive_index.get(&sym.name)
+            if !globals.contains_key(sym.name)
+                && let Some(candidates) = archive_index.get(sym.name)
             {
                 for &m_idx in candidates {
                     if !archives[m_idx].loaded {
@@ -891,13 +891,13 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                         register_object_symbols(new_idx, &mut new_obj, &mut seen_comdat, &mut globals)?;
                         objects.push(new_obj);
                         archive_members_loaded += 1;
-                        if globals.contains_key(&sym.name) {
+                        if globals.contains_key(sym.name) {
                             break;
                         }
                     }
                 }
             }
-            match globals.get(&sym.name) {
+            match globals.get(sym.name) {
                 Some(GlobalDef::Defined { obj, sec, .. }) => {
                     enqueue((*obj, *sec), &objects, &mut live, &mut queue);
                 }
@@ -921,7 +921,7 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
     let sections_discarded = total_sections.saturating_sub(sections_kept);
 
     // Collect required GOT entries deterministically.
-    let mut got_keys: BTreeSet<GotKey> = BTreeSet::new();
+    let mut got_keys: BTreeSet<GotKey<'a>> = BTreeSet::new();
     for &(o_idx, s_idx) in &live {
         for rela in &objects[o_idx].sections[&s_idx].relas {
             if matches!(
@@ -940,7 +940,7 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                         sym: rela.sym_idx,
                     });
                 } else {
-                    got_keys.insert(GotKey::Global(sym.name.clone()));
+                    got_keys.insert(GotKey::Global(sym.name));
                 }
             }
         }
@@ -971,8 +971,8 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
 
     // Place sections into W^X segments.
     let mut sec_vas: BTreeMap<(usize, usize), u64> = BTreeMap::new();
-    let mut common_vas: BTreeMap<String, u64> = BTreeMap::new();
-    let mut got_vas: BTreeMap<GotKey, u64> = BTreeMap::new();
+    let mut common_vas: BTreeMap<&'a str, u64> = BTreeMap::new();
+    let mut got_vas: BTreeMap<GotKey<'a>, u64> = BTreeMap::new();
 
     struct OutSeg {
         flags: u32,
@@ -984,7 +984,7 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
     let place_list = |list: &[(usize, usize)],
                       base_va: u64,
                       bytes: &mut Vec<u8>,
-                      objects: &[ParsedObject],
+                      objects: &[ParsedObject<'a>],
                       sec_vas: &mut BTreeMap<(usize, usize), u64>|
      -> Result<u64, String> {
         let mut cur = base_va + bytes.len() as u64;
@@ -994,7 +994,7 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
             let pad = (aligned - cur) as usize;
             bytes.resize(bytes.len() + pad, 0);
             sec_vas.insert((o_idx, s_idx), aligned);
-            bytes.extend_from_slice(&sec.data);
+            bytes.extend_from_slice(sec.data);
             cur = aligned + sec.data.len() as u64;
         }
         Ok(cur)
@@ -1085,10 +1085,10 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                     sec_vas.insert((o_idx, s_idx), cur);
                     cur = cur.checked_add(sec.size).ok_or("bss overflow")?;
                 }
-                for name in &used_commons {
+                for &name in &used_commons {
                     if let Some(GlobalDef::Common { size, align }) = globals.get(name) {
                         cur = align_up(cur, *align).ok_or("common overflow")?;
-                        common_vas.insert(name.clone(), cur);
+                        common_vas.insert(name, cur);
                         cur = cur.checked_add(*size).ok_or("common overflow")?;
                     }
                 }
@@ -1208,10 +1208,10 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                     sec_vas.insert((o_idx, s_idx), cur);
                     cur = cur.checked_add(sec.size).ok_or("bss overflow")?;
                 }
-                for name in &used_commons {
+                for &name in &used_commons {
                     if let Some(GlobalDef::Common { size, align }) = globals.get(name) {
                         cur = align_up(cur, *align).ok_or("common overflow")?;
-                        common_vas.insert(name.clone(), cur);
+                        common_vas.insert(name, cur);
                         cur = cur.checked_add(*size).ok_or("common overflow")?;
                     }
                 }
@@ -1270,7 +1270,7 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
         }
     };
 
-    let resolve_sym = |o_idx: usize, sym_idx: usize| -> Result<(u64, String), String> {
+    let resolve_sym = |o_idx: usize, sym_idx: usize| -> Result<(u64, &'a str), String> {
         let sym = objects[o_idx]
             .symbols
             .get(sym_idx)
@@ -1286,10 +1286,10 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                     base.wrapping_add(sym.value)
                 }
             };
-            Ok((val, sym.name.clone()))
+            Ok((val, sym.name))
         } else {
-            let val = resolve_global(&sym.name, sym.bind == STB_WEAK)?;
-            Ok((val, sym.name.clone()))
+            let val = resolve_global(sym.name, sym.bind == STB_WEAK)?;
+            Ok((val, sym.name))
         }
     };
 
@@ -1341,7 +1341,7 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                         sym: rela.sym_idx,
                     }
                 } else {
-                    GotKey::Global(sym.name.clone())
+                    GotKey::Global(sym.name)
                 };
                 got_vas
                     .get(&key)

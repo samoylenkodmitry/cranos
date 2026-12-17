@@ -28,7 +28,12 @@ pub fn tag(item: TokenStream) -> TokenStream {
 
 #[proc_macro]
 pub fn repeat(_: TokenStream) -> TokenStream {
-    "value ".repeat(45000).parse().unwrap()
+    let mut ident = String::with_capacity(1025);
+    for _ in 0..1024 {
+        ident.push('a');
+    }
+    ident.push(' ');
+    ident.repeat(4100).parse().unwrap()
 }
 
 #[proc_macro]

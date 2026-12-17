@@ -375,9 +375,9 @@ pub fn prepare_build_outputs(files: &[File], kernel_output: Option<&str>) -> Pre
 
 /// Maximum number of deliberately pinned known-good builds retained alongside the current build.
 pub const MAX_PINNED_BUILDS: usize = 4;
-/// Total ELF byte cap across all pinned builds (matches `WORKER_IMAGE_LIMIT` so a self-hosted
-/// compiler or full kernel image can be deliberately pinned alongside auxiliary tools).
-pub const MAX_PINNED_BYTES: usize = 256 * 1024 * 1024;
+/// Total ELF byte cap across all pinned builds (exceeds `WORKER_IMAGE_LIMIT` so a Cranelift-built
+/// self-hosted compiler or full kernel image can be deliberately pinned alongside auxiliary tools).
+pub const MAX_PINNED_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum number of files permitted in `/ram`.
 pub const RAM_MAX_FILES: usize = 128;
 /// Maximum size in bytes of a single `/ram` file.

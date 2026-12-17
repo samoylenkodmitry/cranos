@@ -11,16 +11,25 @@ struct Block {
 
 pub(crate) struct FreeList {
     head: *mut Block,
+    free_bytes: usize,
 }
 
 impl FreeList {
     pub(crate) const fn new() -> Self {
-        Self { head: null_mut() }
+        Self {
+            head: null_mut(),
+            free_bytes: 0,
+        }
+    }
+
+    pub(crate) fn free_bytes(&self) -> usize {
+        self.free_bytes
     }
 
     /// The caller returns a page-aligned allocation of `size` bytes.
     /// The allocation spans whole pages. Keep address order to join either or both neighbors.
     pub(crate) unsafe fn release(&mut self, ptr: *mut u8, size: usize) {
+        self.free_bytes = self.free_bytes.saturating_add(size);
         let addr = ptr as usize;
         let mut link = &mut self.head as *mut *mut Block;
         let mut prev: *mut Block = null_mut();
@@ -77,6 +86,7 @@ impl FreeList {
                     (*block).size = padding;
                     (*block).next = next;
                 }
+                self.free_bytes = self.free_bytes.saturating_sub(size);
                 return result;
             }
         }
@@ -110,7 +120,9 @@ mod tests {
                 free.release(a, 3 * PAGE);
                 free.release(b, 2 * PAGE);
             }
+            assert_eq!(free.free_bytes(), 5 * PAGE);
             assert_eq!(free.take(5 * PAGE, PAGE), start);
+            assert_eq!(free.free_bytes(), 0);
         }
     }
 
@@ -174,6 +186,8 @@ mod tests {
         for (start, pages) in live {
             unsafe { free.release(base.add(start * PAGE), pages * PAGE) };
         }
+        assert_eq!(free.free_bytes(), PAGES * PAGE);
         assert_eq!(unsafe { free.take(PAGES * PAGE, PAGE) }, base);
+        assert_eq!(free.free_bytes(), 0);
     }
 }

@@ -73,6 +73,7 @@ fn run_cli() -> Result<(), String> {
                 layout = match v.as_str() {
                     "sandbox" => LinkLayout::Sandbox,
                     "standalone" => LinkLayout::Standalone,
+                    "kernel" => LinkLayout::Kernel,
                     other => return Err(format!("unknown --layout '{other}'")),
                 };
             }

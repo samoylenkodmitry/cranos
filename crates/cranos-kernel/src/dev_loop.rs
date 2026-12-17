@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use cranos_boot_info::digest::sha256;
-use cranos_runtime::builder::{BuildBackend, NativeBuildSpec};
+use cranos_runtime::builder::{BuildBackend, NativeBuildSpec, NativeLayout};
 use cranos_runtime::dev_loop::{
     AutonomyPolicy, AutonomyPolicyPatch, DevCaller, DevLedger, DevOp, DevPersistError, DevReceipt,
     DevStoreIo, MAX_DEV_STORE_BYTES, NewReceipt, SourceSnapshotStore, commit_ledger_to,
@@ -1351,7 +1351,30 @@ fn handle_build_submit(
             ));
         }
     };
+    let layout = match opt_str(obj, "layout")? {
+        None | Some("standalone") => NativeLayout::Standalone,
+        Some("sandbox") => NativeLayout::Sandbox,
+        Some("kernel") => NativeLayout::Kernel,
+        Some(other) => {
+            return Err((
+                400,
+                format!("unsupported build layout '{other}' (expected 'standalone', 'sandbox', or 'kernel')"),
+            ));
+        }
+    };
+    let native_spec = NativeBuildSpec {
+        layout,
+        exec: false,
+        frozen: None,
+    };
     let kernel_output = opt_str(obj, "kernel_output")?.map(String::from);
+    let kernel_output = if backend == BuildBackend::NativeProcess {
+        native_spec
+            .resolve_kernel_output(kernel_output)
+            .map_err(|msg| (400, msg))?
+    } else {
+        kernel_output
+    };
     let parent_receipt_id = DEV_STATE
         .lock()
         .ledger
@@ -1389,7 +1412,7 @@ fn handle_build_submit(
                         files: &refs,
                         surface: None,
                         linux: LinuxGuestConfig::default(),
-                        native: NativeBuildSpec::default(),
+                        native: native_spec,
                     };
                     match build_service::run_workspace(req).await {
                         Ok(exec) => {

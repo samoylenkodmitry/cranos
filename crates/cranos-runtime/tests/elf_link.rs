@@ -4,6 +4,7 @@ use std::process::Command;
 use cranos_runtime::elf;
 use cranos_runtime::elf_link::{LinkConfig, LinkInput, LinkLayout, link};
 use cranos_runtime::interactive::Program;
+use cranos_runtime::kernel_guest::{plan_candidate_kernel, populate_guest_memory};
 use cranos_runtime::worker::worker_image;
 
 fn rustc_bin() -> std::ffi::OsString {
@@ -298,6 +299,92 @@ fn links_relocations_got_archive_extraction_and_rejects_errors() {
 }
 
 #[test]
+fn links_higher_half_kernel_layout_with_signed_32s_and_bss_bounds() {
+    // Higher-half kernel entry calling archive helper (PLT32), loading higher-half rodata
+    // pointer via R_X86_64_32S (negative 2 GiB range), and storing __bss_start / __bss_end via
+    // R_X86_64_64 while placing a COMMON symbol in .bss.
+    // Code layout (29 bytes):
+    //   [0..5]   call rel32 (PLT32 -> helper)
+    //   [5..12]  mov rax, sign_ext_imm32 (48 c7 c0 <imm32>) -> R_X86_64_32S at off 8 -> msg
+    //   [12..22] movabs rcx, imm64 (48 b9 <imm64>) -> R_X86_64_64 at off 14 -> __bss_start
+    //   [22..32] movabs rdx, imm64 (48 ba <imm64>) -> R_X86_64_64 at off 24 -> __bss_end
+    //   [32..34] cli; hlt
+    let mut main_code = vec![0xE8, 0, 0, 0, 0];
+    main_code.extend_from_slice(&[0x48, 0xC7, 0xC0, 0, 0, 0, 0]);
+    main_code.extend_from_slice(&[0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0, 0]);
+    main_code.extend_from_slice(&[0x48, 0xBA, 0, 0, 0, 0, 0, 0, 0, 0]);
+    main_code.extend_from_slice(&[0xFA, 0xF4]);
+    let main_obj = build_synthetic_obj(
+        &main_code,
+        b"[CANDIDATE_GUEST_OK]\n\0",
+        &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+        &[
+            ("_start", 1, 3, 0, main_code.len() as u64),
+            ("msg", 1, 4, 0, 22),
+            ("helper", 1, 0, 0, 0),
+            ("__bss_start", 1, 0, 0, 0),
+            ("__bss_end", 1, 0, 0, 0),
+            ("kscratch", 1, 0xfff2, 16, 256), // SHN_COMMON: 16-byte aligned, 256 bytes in .bss
+        ],
+        &[
+            (1, 3, 4, -4),  // R_X86_64_PLT32 -> helper
+            (8, 2, 11, 0),  // R_X86_64_32S -> msg (higher-half negative i32)
+            (14, 4, 1, 0),  // R_X86_64_64 -> __bss_start
+            (24, 5, 1, 0),  // R_X86_64_64 -> __bss_end
+        ],
+    );
+    // Keep kscratch reachable via an R_X86_64_64 relocation in a helper object loaded from archive.
+    let helper_code = [0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3]; // movabs rax, kscratch; ret
+    let helper_obj = build_synthetic_obj(
+        &helper_code,
+        &[],
+        &[],
+        &[
+            ("helper", 1, 3, 0, helper_code.len() as u64),
+            ("kscratch", 1, 0, 0, 0),
+        ],
+        &[(2, 2, 1, 0)], // R_X86_64_64 -> kscratch
+    );
+    let lib_ar = wrap_ar(&[("helper.o", &helper_obj)]);
+
+    let cfg = LinkConfig {
+        layout: LinkLayout::Kernel,
+        entry: String::from("_start"),
+        gc_sections: true,
+    };
+    let inputs = [
+        LinkInput { name: "kernel.o", bytes: &main_obj },
+        LinkInput { name: "libhelper.a", bytes: &lib_ar },
+    ];
+    let out1 = link(&inputs, &cfg).expect("kernel link");
+    let out2 = link(&inputs, &cfg).expect("deterministic second kernel link");
+    assert_eq!(out1.elf, out2.elf, "kernel link must be deterministic");
+    assert_eq!(out1.stats.entry_va, cranos_boot_info::KERNEL_VIRT_BASE);
+    assert!(out1.stats.bss_bytes >= 256, "COMMON must contribute to .bss");
+
+    // Verify CranOS's candidate-kernel guest loader accepts and maps the linked ELF cleanly.
+    let plan = plan_candidate_kernel(&out1.elf).expect("valid candidate kernel ELF");
+    assert_eq!(plan.virt_base, cranos_boot_info::KERNEL_VIRT_BASE);
+    assert_eq!(plan.entry_va, cranos_boot_info::KERNEL_VIRT_BASE);
+    let mut ram = vec![0u8; plan.mem_mib << 20];
+    populate_guest_memory(&plan, &out1.elf, &mut ram).expect("populate candidate guest RAM");
+
+    // Inspect patched higher-half R_X86_64_32S and __bss_start/__bss_end in the loaded image.
+    let kphys = plan.kernel_phys_gpa as usize;
+    let msg_imm32 = i32::from_le_bytes(ram[kphys + 8..kphys + 12].try_into().unwrap());
+    let msg_va = (msg_imm32 as i64) as u64;
+    assert_eq!(
+        msg_va,
+        cranos_boot_info::KERNEL_VIRT_BASE + 0x1000,
+        "R_X86_64_32S must sign-extend to higher-half .rodata page"
+    );
+    let bss_start = u64::from_le_bytes(ram[kphys + 14..kphys + 22].try_into().unwrap());
+    let bss_end = u64::from_le_bytes(ram[kphys + 24..kphys + 32].try_into().unwrap());
+    assert!(bss_start >= cranos_boot_info::KERNEL_VIRT_BASE + 0x2000);
+    assert!(bss_end - bss_start >= 256);
+}
+
+#[test]
 fn links_real_rustc_object_against_core_and_compiler_builtins_rlibs() {
     let Some((sysroot, target, rlibs)) = find_rustc_sysroot_rlibs() else {
         assert!(
@@ -420,6 +507,64 @@ pub extern "C" fn _start(x: u64) -> u64 {
             .unwrap_or_else(|e| panic!("link {label} ({backend_name}/{target}) sandbox: {e}"));
             let sb = elf::parse(&sandbox.elf).expect("sandbox ELF valid");
             assert!(sb.entry >= 0x80_0000_1010 && sb.entry < 0x80_0001_1000);
+
+            // Also verify higher-half LinkLayout::Kernel on real rustc output (LLVM code-model=kernel
+            // emitting R_X86_64_32S, Cranelift code-model=large emitting R_X86_64_64).
+            if label == "app" {
+                let kobj = tmp.join(format!("kernel_{backend_name}.o"));
+                let kmodel = if *backend_name == "llvm" {
+                    "code-model=kernel"
+                } else {
+                    "code-model=large"
+                };
+                let kstatus = Command::new(&rustc)
+                    .args([
+                        "--edition",
+                        "2024",
+                        "--target",
+                        target,
+                        "--crate-type",
+                        "lib",
+                        "--emit=obj",
+                        "-C",
+                        "panic=abort",
+                        "-C",
+                        "opt-level=2",
+                        "-C",
+                        "relocation-model=static",
+                        "-C",
+                        kmodel,
+                    ])
+                    .args(backend_flags)
+                    .arg(src)
+                    .arg("-o")
+                    .arg(&kobj)
+                    .status()
+                    .expect("run rustc kernel obj");
+                assert!(
+                    kstatus.success(),
+                    "rustc ({backend_name}) failed compiling kernel obj ({kmodel})"
+                );
+                let kobj_bytes = std::fs::read(&kobj).unwrap();
+                let mut kinputs = vec![LinkInput {
+                    name: "kernel",
+                    bytes: &kobj_bytes,
+                }];
+                for (name, bytes) in &rlib_blobs {
+                    kinputs.push(LinkInput { name, bytes });
+                }
+                let kernel_out = link(
+                    &kinputs,
+                    &LinkConfig {
+                        layout: LinkLayout::Kernel,
+                        entry: String::from("_start"),
+                        gc_sections: true,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("link kernel ({backend_name}/{kmodel}): {e}"));
+                let plan = plan_candidate_kernel(&kernel_out.elf).expect("valid candidate kernel");
+                assert!(plan.entry_va >= cranos_boot_info::KERNEL_VIRT_BASE);
+            }
             eprintln!(
                 "linked {label} ({backend_name}/{target}): standalone={}B (code={}B, ro={}B, data={}B, got={}, ar={}) sandbox={}B",
                 standalone.elf.len(),

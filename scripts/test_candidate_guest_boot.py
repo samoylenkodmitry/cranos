@@ -38,10 +38,55 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
 from test_iommu_boot import get_json, post_json
+from test_native_compiler_boot import ROOT as TOOLCHAIN_ROOT, wait_scan
 from test_task_boot import probe
 
 NET_CFG = "ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3"
 KERNEL_ENTRY_VA = 0xFFFF_FFFF_8000_1000
+
+NATIVE_CANDIDATE_KERNEL_RS = r"""#![no_std]
+#![no_main]
+use core::arch::asm;
+use core::panic::PanicInfo;
+
+static MSG: &[u8] = b"[CANDIDATE_GUEST_OK]\n";
+static mut BSS_SCRATCH: [u64; 16] = [0; 16];
+
+unsafe extern "C" {
+    static __bss_start: u8;
+    static __bss_end: u8;
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.boot")]
+pub extern "C" fn _start(boot_info: *const u64) -> ! {
+    let magic = unsafe { *boot_info };
+    let bss_start = (&raw const __bss_start) as usize;
+    let bss_end = (&raw const __bss_end) as usize;
+    unsafe { BSS_SCRATCH[0] = magic; }
+    let ok = magic == 0x4352_414E_4F53_3031 && bss_end >= bss_start + 128;
+    if ok {
+        for &b in MSG {
+            unsafe {
+                asm!("out dx, al", in("dx") 0x3F8u16, in("al") b, options(nomem, nostack, preserves_flags));
+            }
+        }
+    }
+    let code: u32 = if ok { 0xC4A0_00F0 } else { 0xC4A0_00F1 };
+    unsafe {
+        asm!("vmmcall", in("eax") code, options(nomem, nostack));
+        asm!("cli; hlt", options(noreturn));
+    }
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    unsafe {
+        asm!("vmmcall", in("eax") 0xC4A0_00F1u32, options(nomem, nostack));
+        asm!("cli; hlt", options(noreturn));
+    }
+}
+"""
 
 
 def build_elf64(vaddr: int, code: bytes) -> bytes:
@@ -141,13 +186,29 @@ def wait_dev_test(client: CranosClient, test_id: int, timeout_s: float = 20.0) -
     raise AssertionError(f"timed out waiting for dev test {test_id}; last={last}")
 
 
+def wait_dev_build(client: CranosClient, build_id: int, timeout_s: float = 120.0) -> dict:
+    deadline = time.monotonic() + timeout_s
+    last = None
+    while time.monotonic() < deadline:
+        body = post_json(client, "/dev/op", {"op": "build.status", "build_id": build_id}, expected=200)
+        last = body
+        if not body.get("running", False):
+            return body
+        time.sleep(0.1)
+    raise AssertionError(f"timed out waiting for dev build {build_id}; last={last}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", required=True, type=Path)
     parser.add_argument("--kernel-elf", type=Path, help="optional real cranos-kernel ELF to boot in disposable SVM guest")
+    parser.add_argument("--toolchain-volume", type=Path, help="optional CRANBLD1 native rustc+ld volume for end-to-end native kernel build+guest test")
+    parser.add_argument("--pin", help="independent manifest SHA-256 for --toolchain-volume")
     parser.add_argument("--require-svm", action="store_true", help="fail if nested/host AMD SVM is unavailable")
     parser.add_argument("--cpu", default=None, help="optional QEMU -cpu override (e.g. host,+svm)")
     args = parser.parse_args()
+    if bool(args.toolchain_volume) != bool(args.pin):
+        parser.error("--toolchain-volume and --pin must appear together")
 
     with tempfile.TemporaryDirectory(prefix="cranos-candidate-guest-") as folder:
         tmp = Path(folder)
@@ -289,9 +350,101 @@ def main() -> None:
                     flush=True,
                 )
 
+            # 6. Optional end-to-end native Rust kernel compilation (bin/rustc + cranos-ld --layout kernel),
+            #    disposable AMD SVM candidate-kernel test, and gated Slot B trial — zero Linux guest.
+            if args.toolchain_volume and args.pin:
+                scan = post_json(client, f"{TOOLCHAIN_ROOT}/verify", {"sha256": args.pin}, expected=200)
+                st = wait_scan(client, scan["id"])
+                assert st["state"] == "verified", st
+                assert st["result"]["compiler_present"] and st["result"]["linker_present"], st
+
+                patched = post_json(
+                    client,
+                    "/dev/op",
+                    {"op": "source.patch", "files": {"src/kernel.rs": NATIVE_CANDIDATE_KERNEL_RS}},
+                    expected=200,
+                )
+                assert patched.get("ok") is True, patched
+                snap_id = patched["snapshot_id"]
+
+                submitted = post_json(
+                    client,
+                    "/dev/op",
+                    {
+                        "op": "build.submit",
+                        "snapshot_id": snap_id,
+                        "backend": "native_process",
+                        "layout": "kernel",
+                    },
+                    expected=200,
+                )
+                assert submitted.get("ok") is True, submitted
+                bid = submitted["build_id"]
+                built = wait_dev_build(client, bid)
+                assert built.get("ok") is True, built
+                assert built.get("artifact_name") == "kernel.elf", built
+                assert built.get("allocated_bytes") == 0, built
+                native_sha = built["artifact_sha256"]
+                assert isinstance(native_sha, str) and len(native_sha) == 64, built
+
+                # Must refuse Slot B staging before candidate passes disposable SVM guest.
+                post_json(
+                    client,
+                    "/dev/op",
+                    {
+                        "op": "kernel.trial",
+                        "build_id": bid,
+                        "artifact": "kernel.elf",
+                        "require_guest_test": True,
+                    },
+                    expected=422,
+                )
+
+                tstart = post_json(
+                    client,
+                    "/dev/op",
+                    {
+                        "op": "test.run",
+                        "kind": "kernel_guest",
+                        "build_id": bid,
+                        "artifact": "kernel.elf",
+                        "timeout_ms": 5000,
+                    },
+                    expected=200,
+                )
+                tres = wait_dev_test(client, tstart["test_id"], timeout_s=20.0)
+                assert tres["ok"] is True, tres
+                assert "[CANDIDATE_GUEST_OK]" in tres["stdout"], tres
+                assert tres["artifact_sha256"] == native_sha, tres
+                assert "marker=true" in tres["stderr"] and "arena_reclaimed=true" in tres["stderr"], tres
+                native_guest_rec = tres["receipt_id"]
+
+                armed = post_json(
+                    client,
+                    "/dev/op",
+                    {
+                        "op": "kernel.trial",
+                        "build_id": bid,
+                        "artifact": "kernel.elf",
+                        "require_guest_test": True,
+                        "tries": 2,
+                    },
+                    expected=200,
+                )
+                assert armed.get("ok") is True and armed.get("sha256") == native_sha, armed
+                print(
+                    f"PASS native Rust kernel build -> disposable SVM guest -> Slot B trial (build_id={bid}, sha256={native_sha[:12]}, guest_receipt={native_guest_rec})",
+                    flush=True,
+                )
+
             print("PASS AMD SVM candidate-kernel test guest suite", flush=True)
 
-        probe(tmp, esp, exercise=exercise)
+        extra_volumes = ()
+        if args.toolchain_volume:
+            vol_copy = tmp / "toolchain.img"
+            shutil.copyfile(args.toolchain_volume, vol_copy)
+            extra_volumes = (vol_copy,)
+        probe(tmp, esp, volumes=extra_volumes, exercise=exercise)
         print("CANDIDATE_GUEST_PASS", flush=True)
 
 

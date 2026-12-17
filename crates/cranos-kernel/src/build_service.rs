@@ -14,7 +14,7 @@ use cranos_runtime::builder::{
     format_backends_report,
 };
 use cranos_runtime::guest::Window;
-use cranos_runtime::source_store::frozen::Plan;
+use cranos_runtime::source_store::frozen::{Plan, decode_macro_reply};
 
 use crate::mem;
 use crate::process;
@@ -248,22 +248,28 @@ async fn run_native_workspace(
     };
     let is_sandbox = spec.layout == NativeLayout::Sandbox;
     let exec_after = spec.exec && !is_sandbox;
-    let (ws, plan, provenance) = if let Some(source) = spec.frozen {
+    let (mut ws, plan, macro_workers, provenance) = if let Some(source) = spec.frozen {
         if !files.is_empty() || is_sandbox {
             return Err("frozen build requires standalone layout and no RAM inputs".into());
         }
-        let (ws, plan) = toolchain::load_frozen(source, pin)
+        let loaded = toolchain::load_frozen(source, pin)
             .await
             .map_err(String::from)?;
         let hex = |id: [u8; 32]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let macro_count = loaded.plan.macro_count();
+        let macro_tag = if macro_count > 0 {
+            format!(" macros={macro_count}")
+        } else {
+            String::new()
+        };
         let info = format!(
-            " frozen={} snapshot={} toolchain={} units={}",
+            " frozen={} snapshot={} toolchain={} units={}{macro_tag}",
             hex(source),
-            hex(plan.snapshot),
+            hex(loaded.plan.snapshot),
             hex(pin),
-            plan.invocations(false).len()
+            loaded.plan.invocations(false).len()
         );
-        (ws, plan, info)
+        (loaded.workspace, loaded.plan, loaded.macro_workers, info)
     } else {
         let entry_path = if is_sandbox {
             files
@@ -293,8 +299,74 @@ async fn run_native_workspace(
                 .map_err(|e| format!("native workspace input '{path}' failed (errno={e})"))?;
         }
 
-        (ws, Plan::single(entry_path), String::new())
+        (ws, Plan::single(entry_path), alloc::collections::BTreeMap::new(), String::new())
     };
+
+    // Step 0: expand any v3 isolated proc-macro workers before loading rustc so
+    // macro worker binaries and processes never overlap peak compiler memory.
+    for (unit_idx, expansion) in plan.macro_expansions() {
+        let worker_elf = macro_workers
+            .get(&expansion.worker)
+            .ok_or_else(|| format!("missing verified macro worker '{}'", expansion.worker))?;
+        let req_bytes = ws
+            .get(&expansion.request)
+            .ok_or_else(|| format!("missing macro request '{}'", expansion.request))?
+            .to_vec();
+        let mut macro_ws = Workspace::default();
+        macro_ws
+            .insert_input("request", req_bytes)
+            .map_err(|e| format!("macro worker input failed (errno={e})"))?;
+        let macro_cfg = WorkerConfig {
+            args: alloc::vec![String::from("macro")],
+            env: Vec::new(),
+            stdin: Vec::new(),
+            memory_limit: 32 << 20,
+            time_budget_ns: 10_000_000_000,
+            depth: 0,
+        };
+        let macro_proc = HeadlessProcess::load(worker_elf, macro_cfg)?;
+        let (expanded, _macro_ws) = worker::run_loaded_worker(macro_proc, macro_ws).await?;
+        if expanded.fault_vector.is_some()
+            || expanded.exit_code != 0
+            || !expanded.stderr.is_empty()
+        {
+            let err_text = String::from_utf8_lossy(&expanded.stderr);
+            let detail = err_text.trim();
+            let exit_code = if expanded.exit_code != 0 {
+                expanded.exit_code
+            } else {
+                1
+            };
+            return Err(format!(
+                "exit_status={exit_code} backend=native unit={unit_idx} macro={} fault={:?} worker_allocated_after={} arena_bytes_after={}\n{}",
+                expansion.worker,
+                expanded.fault_vector,
+                process::allocated(),
+                mem::vm_arena_used_bytes(),
+                if detail.is_empty() {
+                    "macro worker failed"
+                } else {
+                    detail
+                }
+            ));
+        }
+        let body = decode_macro_reply(&expanded.stdout).map_err(|e| {
+            format!(
+                "exit_status=1 backend=native unit={unit_idx} macro={} worker_allocated_after={} arena_bytes_after={}\ninvalid macro reply: {e}",
+                expansion.worker,
+                process::allocated(),
+                mem::vm_arena_used_bytes()
+            )
+        })?;
+        ws.insert_input(&expansion.output, body.as_bytes().to_vec())
+            .map_err(|e| {
+                format!(
+                    "macro output '{}' failed (errno={e})",
+                    expansion.output
+                )
+            })?;
+    }
+    drop(macro_workers);
 
     // Step 1: compile Rust source natively via verified bin/rustc (loaded outside workspace quota).
     let (mut ws, rustc_elf, sysroot) =

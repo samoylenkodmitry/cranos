@@ -1,7 +1,7 @@
 //! Explicit, cancellable scans of a pinned offline build volume. The desktop
 //! polls one read at a time. Neither the ESP nor a Linux guest is involved.
 use crate::{build_job::Slot, cpu, nvme};
-use cranos_runtime::source_store::frozen::{Plan, Volume};
+use cranos_runtime::source_store::frozen::{LoadedFrozen, Volume};
 use cranos_runtime::toolchain::{Catalog, Id, Source, TARGET, digest};
 use cranos_runtime::worker::Workspace;
 use serde_json::json;
@@ -54,7 +54,7 @@ async fn open(pin: Id) -> Result<(Disk, Catalog)> {
     found.ok_or("pinned build volume not found")
 }
 
-pub async fn load_frozen(pin: Id, compiler: Id) -> Result<(Workspace, Plan)> {
+pub async fn load_frozen(pin: Id, compiler: Id) -> Result<LoadedFrozen> {
     let mut found = None;
     for disk in disks() {
         let mut disk = disk?;

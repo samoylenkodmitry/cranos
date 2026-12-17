@@ -325,3 +325,21 @@ pub fn drv_pci_dma_read(handle: u64, req_buf: &mut [u8]) -> i64 {
         req_buf.len() as u64,
     )
 }
+
+pub fn drv_svc_poll_req(out: &mut [u8]) -> i64 {
+    drv_op(
+        0,
+        cranos_runtime::driver_sdk::DRV_OP_SVC_POLL_REQ,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+    )
+}
+
+pub fn drv_svc_reply(frame: &[u8]) -> i64 {
+    drv_op(
+        0,
+        cranos_runtime::driver_sdk::DRV_OP_SVC_REPLY,
+        frame.as_ptr() as u64,
+        frame.len() as u64,
+    )
+}

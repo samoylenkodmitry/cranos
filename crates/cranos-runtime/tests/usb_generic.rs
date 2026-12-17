@@ -142,6 +142,7 @@ fn duplicate_usb_devices_reject_ambiguity_and_pin_live_instance_id() {
             allow_bulk: true,
         }],
         dma_budget_bytes: 0,
+        launch_mode: cranos_runtime::driver_sdk::DriverLaunchMode::OneShot,
     };
 
     // Ambiguous duplicate hardware must fail before creating a grant table.

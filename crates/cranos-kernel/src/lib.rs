@@ -90,6 +90,7 @@ mod services;
 mod process;
 mod worker;
 mod driver_host;
+mod driver_service;
 mod toolchain;
 mod tools;
 mod ui;

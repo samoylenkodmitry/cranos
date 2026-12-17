@@ -8,6 +8,7 @@ pub mod block_volume;
 pub mod boot_profile;
 pub mod builder;
 pub mod driver_sdk;
+pub mod driver_service;
 pub mod elf;
 pub mod elf_link;
 pub mod files;

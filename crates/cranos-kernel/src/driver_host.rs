@@ -23,22 +23,27 @@ use cranos_boot_info::digest::sha256;
 use cranos_runtime::driver_sdk::{
     DRIVER_ABI_VERSION, DRV_OP_DMA_REQUEST, DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL,
     DRV_OP_PCI_DMA_INFO, DRV_OP_PCI_DMA_READ, DRV_OP_PCI_DMA_WRITE, DRV_OP_PCI_MMIO_READ,
-    DRV_OP_PCI_MMIO_WRITE, DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_USB_BULK_IN,
-    DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL, DRV_OP_USB_DESC, DRV_OP_USB_RESET_EP, DeviceMatch,
-    DriverCapability, DriverManifest, DriverRegistry, DriverStoreIo, GrantHandle, GrantTable,
-    HID_REPORT_WIRE_LEN, HidQueue, HidReport, IrqGrantTarget, MAX_PCI_DMA_COPY_LEN,
-    MAX_RECEIPT_DETAIL_BYTES, PCI_DMA_BUF_HDR_LEN, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader,
-    PciDmaInfo, PciGrantSpec, PciMmioReq, SIM_REG_COUNT, SimDevice, SimFaultMode,
-    USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN, USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN,
-    USB_MAX_SYSCALL_TIMEOUT_MS, UsbBulkReqHeader, UsbControlReqHeader, driver_elf_filename,
-    persist_registry_to, restore_registry_from, truncate_utf8_bytes,
+    DRV_OP_PCI_MMIO_WRITE, DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_SVC_POLL_REQ,
+    DRV_OP_SVC_REPLY, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL,
+    DRV_OP_USB_DESC, DRV_OP_USB_RESET_EP, DeviceMatch, DriverCapability, DriverLaunchMode,
+    DriverManifest, DriverRegistry, DriverStoreIo, GrantHandle, GrantTable, HID_REPORT_WIRE_LEN,
+    HidQueue, HidReport, IrqGrantTarget, MAX_PCI_DMA_COPY_LEN, MAX_RECEIPT_DETAIL_BYTES,
+    PCI_DMA_BUF_HDR_LEN, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader, PciDmaInfo, PciGrantSpec,
+    PciMmioReq, SIM_REG_COUNT, SimDevice, SimFaultMode, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN,
+    USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN, USB_MAX_SYSCALL_TIMEOUT_MS, UsbBulkReqHeader,
+    UsbControlReqHeader, driver_elf_filename, persist_registry_to, restore_registry_from,
+    truncate_utf8_bytes,
+};
+use cranos_runtime::driver_service::{
+    SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN, ServiceChannel, ServiceIpcHeader,
 };
 use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DriverTeardownAction, PciDeviceTarget, RamDisposition, TeardownReset,
     classify_driver_drain_evidence, driver_teardown_action,
 };
 use cranos_runtime::worker::{
-    DEFAULT_MEMORY_LIMIT, EACCES, EFAULT, EINVAL, ENOENT, ENOSPC, WORKER_IMAGE_LIMIT, Workspace,
+    DEFAULT_MEMORY_LIMIT, EACCES, EAGAIN, EFAULT, EINVAL, ENOENT, ENOSPC, WORKER_IMAGE_LIMIT,
+    Workspace,
 };
 
 use crate::process::{self, Space};
@@ -47,7 +52,7 @@ use crate::sync::SpinMutex;
 use crate::worker::{DriverRunOutcome, HeadlessProcess, WorkerConfig};
 use crate::{build_service, cpu, fat32, iommu, kprintln, xhci};
 
-const MAX_DRIVER_ELF_BYTES: usize = 16 << 20;
+pub(crate) const MAX_DRIVER_ELF_BYTES: usize = 16 << 20;
 const MAX_PENDING_TRIALS: usize = 8;
 const MAX_PENDING_TRIAL_BYTES: usize = 32 << 20;
 const DEFAULT_DRIVER_TIME_BUDGET_NS: u64 = 15_000_000_000;
@@ -165,6 +170,7 @@ struct DriverHostState {
     pending_trial_bytes: usize,
     boot_restored: Vec<BootProbeResult>,
     boot_probe_queue: VecDeque<BootProbeTarget>,
+    active_trial_usb: Vec<(u64, u8)>,
     sim_initialized: bool,
 }
 
@@ -180,6 +186,7 @@ impl DriverHostState {
             pending_trial_bytes: 0,
             boot_restored: Vec::new(),
             boot_probe_queue: VecDeque::new(),
+            active_trial_usb: Vec::new(),
             sim_initialized: false,
         }
     }
@@ -431,7 +438,7 @@ pub struct PciDriverBinding {
 }
 
 impl PciDriverBinding {
-    fn attach(
+    pub(crate) fn attach(
         manifest: &DriverManifest,
         spec: Option<PciGrantSpec>,
     ) -> Result<Option<Self>, String> {
@@ -589,6 +596,26 @@ impl PciDriverBinding {
         }
         let bdf = (self.target.bus, self.target.dev, self.target.func);
         (iommu::active_driver_domain_bdf() == Some(bdf)).then_some(bdf)
+    }
+
+    pub(crate) fn has_pending_irq(&self) -> bool {
+        !self.torn_down
+            && self
+                .msi_lease
+                .as_ref()
+                .is_some_and(iommu::DriverMsiLease::has_pending)
+    }
+
+    pub(crate) fn has_active_iommu(&self) -> bool {
+        !self.torn_down && self.iommu_guard.is_some()
+    }
+
+    pub(crate) fn has_iommu_fault(&self) -> bool {
+        !self.torn_down
+            && self
+                .iommu_guard
+                .as_ref()
+                .is_some_and(|g| g.has_io_page_fault_for(self.target.to_func_info().devid()))
     }
 
     fn find_bar(&self, bus: u8, dev: u8, func: u8, bar_index: u8) -> Option<MappedPciBar> {
@@ -793,7 +820,13 @@ impl Drop for PciDriverBinding {
 
 /// RAII guard stopping any in-flight Bulk IN TRBs and clearing buffered RX bytes on pinned USB
 /// interfaces when a Ring-3 driver exits, faults, or is cancelled mid-transfer.
-struct UsbInterfaceQuiesceGuard(Vec<(u64, u8)>);
+pub(crate) struct UsbInterfaceQuiesceGuard(Vec<(u64, u8)>);
+
+impl UsbInterfaceQuiesceGuard {
+    pub(crate) fn new(pinned: Vec<(u64, u8)>) -> Self {
+        Self(pinned)
+    }
+}
 
 impl Drop for UsbInterfaceQuiesceGuard {
     fn drop(&mut self) {
@@ -801,6 +834,56 @@ impl Drop for UsbInterfaceQuiesceGuard {
             xhci::generic_usb_quiesce_interface(instance_id, iface);
         }
     }
+}
+
+struct TrialUsbClaimGuard(Vec<(u64, u8)>);
+
+impl TrialUsbClaimGuard {
+    fn acquire(pinned: Vec<(u64, u8)>) -> Self {
+        if !pinned.is_empty() {
+            HOST.lock().active_trial_usb = pinned.clone();
+        }
+        Self(pinned)
+    }
+}
+
+impl Drop for TrialUsbClaimGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            HOST.lock().active_trial_usb.clear();
+        }
+    }
+}
+
+pub(crate) fn check_trial_usb_free(requested: &[(u64, u8)]) -> Result<(), String> {
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let host = HOST.lock();
+    for &(inst, iface) in requested {
+        if host.active_trial_usb.contains(&(inst, iface)) {
+            return Err(format!(
+                "USB interface (instance={inst}, iface={iface}) currently claimed by an active driver trial"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn installed_manifest_for_service(name: &str) -> Option<DriverManifest> {
+    HOST.lock().registry.installed(name).cloned()
+}
+
+pub(crate) fn record_service_receipt(
+    action: &str,
+    manifest: &DriverManifest,
+    ok: bool,
+    fault_vector: Option<u64>,
+    detail: String,
+) {
+    HOST.lock()
+        .registry
+        .record_runtime_receipt(action, manifest, ok, fault_vector, detail);
 }
 
 async fn run_driver_once(
@@ -815,8 +898,11 @@ async fn run_driver_once(
         iommu_ok,
         xhci::resolve_unique_generic_usb,
     )?;
+    let pinned_usb = grants.pinned_usb_interfaces();
+    crate::driver_service::check_usb_interfaces_available(&pinned_usb)?;
+    let _trial_usb_claim = TrialUsbClaimGuard::acquire(pinned_usb.clone());
     let pci_spec = grants.pci_grant_spec();
-    let _usb_quiesce = UsbInterfaceQuiesceGuard(grants.pinned_usb_interfaces());
+    let _usb_quiesce = UsbInterfaceQuiesceGuard::new(pinned_usb);
     let cfg = WorkerConfig {
         args,
         env: Vec::new(),
@@ -910,9 +996,12 @@ fn persist_staged_registry(
 }
 
 /// Handles `INT 0x81` `SYS_DRV_OP` for an isolated Ring-3 driver process.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_syscall(
     grants: &mut GrantTable,
     pci_binding: Option<&mut PciDriverBinding>,
+    service_ipc: Option<&mut ServiceChannel>,
+    yield_slice: &mut bool,
     space: &mut Space,
     handle_raw: u64,
     op: u64,
@@ -1468,6 +1557,90 @@ pub fn handle_syscall(
                 }
             }
         }
+        DRV_OP_SVC_POLL_REQ => {
+            if handle_raw != 0 {
+                grants.record_unauthorized();
+                return EACCES;
+            }
+            let Some(ch) = service_ipc else {
+                grants.record_unauthorized();
+                return EACCES;
+            };
+            let Ok(cap) = usize::try_from(arg1) else {
+                return EINVAL;
+            };
+            let Some((req_id, payload)) = ch.peek_next_request() else {
+                *yield_slice = true;
+                return EAGAIN;
+            };
+            let total = SVC_IPC_HDR_LEN + payload.len();
+            if cap < total {
+                return ENOSPC;
+            }
+            let hdr = ServiceIpcHeader {
+                req_id,
+                status: 0,
+                payload_len: payload.len() as u32,
+            }
+            .encode();
+            let mut frame = Vec::with_capacity(total);
+            frame.extend_from_slice(&hdr);
+            frame.extend_from_slice(payload);
+            if !space.write_user(arg0, &frame) {
+                grants.record_unauthorized();
+                return EFAULT;
+            }
+            let _ = ch.commit_in_flight(req_id);
+            grants.record_granted();
+            total as i64
+        }
+        DRV_OP_SVC_REPLY => {
+            if handle_raw != 0 {
+                grants.record_unauthorized();
+                return EACCES;
+            }
+            let Some(ch) = service_ipc else {
+                grants.record_unauthorized();
+                return EACCES;
+            };
+            let Ok(frame_len) = usize::try_from(arg1) else {
+                return EINVAL;
+            };
+            if !(SVC_IPC_HDR_LEN..=SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN).contains(&frame_len) {
+                return EINVAL;
+            }
+            let Some(hdr_raw) = space.read_user(arg0, SVC_IPC_HDR_LEN) else {
+                grants.record_unauthorized();
+                return EFAULT;
+            };
+            let Some(hdr) = ServiceIpcHeader::decode(&hdr_raw) else {
+                return EINVAL;
+            };
+            let payload_len = hdr.payload_len as usize;
+            if frame_len != SVC_IPC_HDR_LEN + payload_len {
+                return EINVAL;
+            }
+            let payload = if payload_len > 0 {
+                let Some(data_va) = arg0.checked_add(SVC_IPC_HDR_LEN as u64) else {
+                    grants.record_unauthorized();
+                    return EFAULT;
+                };
+                let Some(bytes) = space.read_user(data_va, payload_len) else {
+                    grants.record_unauthorized();
+                    return EFAULT;
+                };
+                bytes
+            } else {
+                Vec::new()
+            };
+            match ch.submit_reply(hdr.req_id, hdr.status, payload) {
+                Ok(()) => {
+                    grants.record_granted();
+                    0
+                }
+                Err(e) => e,
+            }
+        }
         _ => {
             grants.record_unauthorized();
             EACCES
@@ -1475,44 +1648,57 @@ pub fn handle_syscall(
     }
 }
 
-/// Restores the persistent two-bank driver registry on boot and queues driver identities for lazy,
-/// one-shot Ring-3 verification probes without loading driver ELFs before the first desktop frame.
+/// Restores the persistent two-bank driver registry on boot and queues driver identities for lazy
+/// post-frame launch (one-shot verification probes for `OneShot` manifests, persistent Ring-3
+/// service daemons for `Service` manifests) without loading driver ELFs before the first frame.
 pub fn restore() {
     let io = Fat32DriverStoreIo;
     let restored = restore_registry_from(&io);
     for warn in &restored.warnings {
         kprintln!("[driver] Store warning: {warn}");
     }
-    let targets: VecDeque<BootProbeTarget> = restored
-        .registry
-        .installed_entries()
-        .into_iter()
-        .map(|(cur, _)| BootProbeTarget {
-            name: cur.name.clone(),
-            revision: cur.revision,
-            elf_sha256: cur.elf_sha256,
-        })
-        .collect();
+    let mut probe_targets: VecDeque<BootProbeTarget> = VecDeque::new();
+    let mut service_targets: Vec<(String, u32, [u8; 32])> = Vec::new();
+    for (cur, _) in restored.registry.installed_entries() {
+        match cur.launch_mode {
+            DriverLaunchMode::OneShot => probe_targets.push_back(BootProbeTarget {
+                name: cur.name.clone(),
+                revision: cur.revision,
+                elf_sha256: cur.elf_sha256,
+            }),
+            DriverLaunchMode::Service => {
+                service_targets.push((cur.name.clone(), cur.revision, cur.elf_sha256))
+            }
+        }
+    }
+    let total_installed = probe_targets.len() + service_targets.len();
     if let Some(bank) = restored.active_bank {
         kprintln!(
-            "[driver] Restored {} installed driver(s) from bank {bank} gen={} ({} queued for one-shot boot probe)",
-            targets.len(),
+            "[driver] Restored {} installed driver(s) from bank {bank} gen={} ({} one-shot probe(s), {} persistent service(s) queued)",
+            total_installed,
             restored.registry.generation(),
-            targets.len()
+            probe_targets.len(),
+            service_targets.len()
         );
     }
+    crate::driver_service::queue_boot_services(service_targets);
     let mut host = HOST.lock();
     host.ensure_default_sim();
     host.registry = restored.registry;
     host.active_bank = restored.active_bank;
-    host.boot_probe_queue = targets;
+    host.boot_probe_queue = probe_targets;
     host.boot_restored.clear();
 }
 
-/// Polls the active driver slot and drains queued one-shot boot probes lazily (one verified ELF
-/// loaded per launch, rechecking current installed identity on dequeue so stale probes after
-/// rollback or uninstall never execute).
+/// Polls the active driver trial/probe slot and persistent Ring-3 driver services lazily without
+/// nesting `DRIVER_SLOT` and `SERVICES` locks.
 pub fn poll() -> bool {
+    let slot_busy = poll_trial_slot();
+    let svc_busy = crate::driver_service::poll();
+    slot_busy || svc_busy
+}
+
+fn poll_trial_slot() -> bool {
     let mut slot = driver_slot();
     if slot.busy() {
         slot.tick(cpu::now_nanos);
@@ -1642,7 +1828,7 @@ pub fn poll() -> bool {
 // Strict checked JSON field extractors: apply defaults ONLY when a key is absent, and reject
 // wrong JSON types or out-of-range integers instead of silently truncating.
 
-fn req_str<'a>(val: &'a serde_json::Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn req_str<'a>(val: &'a serde_json::Value, key: &str) -> Result<&'a str, String> {
     val.get(key)
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| format!("'{key}' string required"))
@@ -1664,7 +1850,7 @@ fn req_u64(val: &serde_json::Value, key: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("'{key}' unsigned integer required"))
 }
 
-fn opt_u64_absent_only(val: &serde_json::Value, key: &str) -> Result<Option<u64>, String> {
+pub(crate) fn opt_u64_absent_only(val: &serde_json::Value, key: &str) -> Result<Option<u64>, String> {
     match val.get(key) {
         None => Ok(None),
         Some(v) => v
@@ -1735,7 +1921,7 @@ fn opt_bool(val: &serde_json::Value, key: &str, default: bool) -> Result<bool, S
     }
 }
 
-fn opt_string_array(val: &serde_json::Value, key: &str) -> Result<Option<Vec<String>>, String> {
+pub(crate) fn opt_string_array(val: &serde_json::Value, key: &str) -> Result<Option<Vec<String>>, String> {
     match val.get(key) {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(v) => {
@@ -1877,6 +2063,12 @@ pub fn trial_json(body: &str) -> Result<String, String> {
         capabilities.push(parse_capability(item)?);
     }
     let dma_budget_bytes = opt_usize(&parsed, "dma_budget_bytes", 0)?;
+    let launch_mode = match opt_str(&parsed, "launch_mode")? {
+        None => DriverLaunchMode::OneShot,
+        Some(raw) => DriverLaunchMode::from_str(raw).ok_or_else(|| {
+            format!("unsupported 'launch_mode' '{raw}' (expected 'one_shot' or 'service')")
+        })?,
+    };
     let elf_name = opt_str(&parsed, "elf")?;
     let build_id = opt_u64_nullable(&parsed, "build_id")?;
     let artifact = opt_str(&parsed, "artifact")?;
@@ -1918,6 +2110,7 @@ pub fn trial_json(body: &str) -> Result<String, String> {
         device,
         capabilities,
         dma_budget_bytes,
+        launch_mode,
     };
     let iommu_ok = iommu_pci_isolatable();
     manifest
@@ -2296,6 +2489,8 @@ pub fn install_json(body: &str) -> Result<String, String> {
         }
     }
     persist_staged_registry(staged_registry, Some(name))?;
+    // Stop any running persistent service for the old revision ONLY after ESP persistence commits.
+    crate::driver_service::stop_for_lifecycle_change(name, "driver upgraded");
     let elf_hex = hex_encode(&pending.manifest.elf_sha256);
     kprintln!(
         "[driver] installed name={} rev={} elf_file={} elf_sha256={}",
@@ -2346,6 +2541,7 @@ pub fn rollback_json(body: &str) -> Result<String, String> {
     }
 
     persist_staged_registry(staged_registry, Some(name))?;
+    crate::driver_service::stop_for_lifecycle_change(name, "driver rolled back");
 
     let esc = crate::tools::json_escape;
     Ok(format!(
@@ -2368,6 +2564,7 @@ pub fn uninstall_json(body: &str) -> Result<String, String> {
     let mut staged_registry = HOST.lock().registry.clone();
     let removed = staged_registry.uninstall(name)?;
     persist_staged_registry(staged_registry, Some(name))?;
+    crate::driver_service::stop_for_lifecycle_change(name, "driver uninstalled");
 
     let esc = crate::tools::json_escape;
     Ok(format!(
@@ -2517,6 +2714,8 @@ pub fn status_json() -> String {
         .running_id()
         .map_or_else(|| String::from("null"), |id| format!("{id}"));
     drop(slot);
+    let (services_running, service_autostart_pending, services_json) =
+        crate::driver_service::status_snapshot();
 
     let usb_hids: Vec<String> = xhci::generic_hid_devices()
         .into_iter()
@@ -2600,10 +2799,11 @@ pub fn status_json() -> String {
                 } => format!("pci:{vendor_id:04x}:{device_id:04x}"),
             };
             format!(
-                "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":{},\"device\":\"{}\",\"elf_file\":\"{}\",\"elf_sha256\":\"{}\",\"source_sha256\":{}}}",
+                "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":{},\"launch_mode\":\"{}\",\"device\":\"{}\",\"elf_file\":\"{}\",\"elf_sha256\":\"{}\",\"source_sha256\":{}}}",
                 esc(&cur.name),
                 cur.revision,
                 prev_rev,
+                cur.launch_mode.as_str(),
                 esc(&dev_kind),
                 esc(&driver_elf_filename(&cur.elf_sha256)),
                 hex_encode(&cur.elf_sha256),
@@ -2643,7 +2843,7 @@ pub fn status_json() -> String {
     drop(host);
 
     format!(
-        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_pci_isolatable\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":{},\"autostart_pending\":{},\"allocated_bytes\":{},\"store_generation\":{},\"active_bank\":{},\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[{}],\"usb_hid_devices\":[{}],\"usb_interface_devices\":[{}],\"installed\":[{}],\"boot_restored\":[{}],\"receipts_count\":{}}}\n",
+        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_pci_isolatable\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":{},\"autostart_pending\":{},\"service_autostart_pending\":{},\"services_running\":{},\"allocated_bytes\":{},\"store_generation\":{},\"active_bank\":{},\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[{}],\"usb_hid_devices\":[{}],\"usb_interface_devices\":[{}],\"installed\":[{}],\"services\":[{}],\"boot_restored\":[{}],\"receipts_count\":{}}}\n",
         DRIVER_ABI_VERSION,
         iommu_hw_present(),
         iommu_pci_isolatable(),
@@ -2651,6 +2851,8 @@ pub fn status_json() -> String {
         busy,
         running_id,
         autostart_pending,
+        service_autostart_pending,
+        services_running,
         process::allocated(),
         store_generation,
         active_bank,
@@ -2660,6 +2862,7 @@ pub fn status_json() -> String {
         usb_hids.join(","),
         usb_interfaces.join(","),
         installed.join(","),
+        services_json.join(","),
         boot_restored.join(","),
         receipts_count
     )

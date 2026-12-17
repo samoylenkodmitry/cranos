@@ -357,6 +357,11 @@ impl DriverMsiLease {
         idt::take_driver_msi_count(self.slot)
     }
 
+    /// Returns whether at least one hardware MSI interrupt is pending on this slot.
+    pub fn has_pending(&self) -> bool {
+        idt::peek_driver_msi_count(self.slot) != 0
+    }
+
     fn disable_msi_regs(&mut self) -> bool {
         if self.hw_silenced {
             return true;

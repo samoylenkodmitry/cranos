@@ -13,9 +13,10 @@ use core::arch::asm;
 
 use cranos_runtime::driver_sdk::{
     DRV_OP_DMA_REQUEST, DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL, DRV_OP_PCI_MMIO_READ,
-    DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL,
-    DRV_OP_USB_DESC, GRANT_INFO_WIRE_LEN, GRANT_KIND_PCI_DMA, GRANT_KIND_PCI_IRQ,
-    GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM, GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, HID_REPORT_WIRE_LEN,
+    DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_SVC_POLL_REQ, DRV_OP_SVC_REPLY, DRV_OP_USB_BULK_IN,
+    DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL, DRV_OP_USB_DESC, GRANT_INFO_WIRE_LEN,
+    GRANT_KIND_PCI_DMA, GRANT_KIND_PCI_IRQ, GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM,
+    GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, HID_REPORT_WIRE_LEN,
     HidReport, MAX_DRIVER_GRANTS, PCI_DMA_BUF_HDR_LEN, PCI_DMA_INFO_WIRE_LEN,
     PCI_MMIO_FLAG_ALLOW_WRITE, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader, PciDmaInfo, PciMmioReq,
     SIM_CMD_XOR_MASK, SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS,
@@ -24,6 +25,7 @@ use cranos_runtime::driver_sdk::{
     USB_IFACE_DESC_HDR_LEN, USB_MAX_IFACE_EPS, UsbBulkReqHeader, UsbControlReqHeader,
     UsbInterfaceDesc,
 };
+use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN, ServiceIpcHeader};
 
 fn read_arg(index: usize) -> Option<String> {
     let mut buf = [0u8; 256];
@@ -1093,6 +1095,321 @@ fn run_pci_edu_irq() -> i32 {
     0
 }
 
+fn svc_send_reply(req_id: u64, status: i32, payload: &[u8]) -> Result<(), i32> {
+    let hdr = ServiceIpcHeader {
+        req_id,
+        status,
+        payload_len: payload.len() as u32,
+    }
+    .encode();
+    let mut frame = Vec::with_capacity(SVC_IPC_HDR_LEN + payload.len());
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(payload);
+    let rc = sys::drv_svc_reply(&frame);
+    if rc != 0 {
+        eprintln!("drv_svc_reply failed: {rc}");
+        return Err(150);
+    }
+    Ok(())
+}
+
+fn svc_poll_next(buf: &mut [u8]) -> Result<(u64, String), i32> {
+    loop {
+        let got = sys::drv_svc_poll_req(buf);
+        if got == sys::EAGAIN {
+            continue;
+        }
+        if got < SVC_IPC_HDR_LEN as i64 {
+            eprintln!("drv_svc_poll_req failed: {got}");
+            return Err(151);
+        }
+        let n = got as usize;
+        let Some(hdr) = ServiceIpcHeader::decode(&buf[..SVC_IPC_HDR_LEN]) else {
+            return Err(152);
+        };
+        let end = SVC_IPC_HDR_LEN + hdr.payload_len as usize;
+        if end != n {
+            return Err(153);
+        }
+        let text = String::from_utf8_lossy(&buf[SVC_IPC_HDR_LEN..end]).into_owned();
+        return Ok((hdr.req_id, text));
+    }
+}
+
+fn run_service_denied_trial() -> i32 {
+    let mut buf = [0u8; 64];
+    let r1 = sys::drv_op(0, DRV_OP_SVC_POLL_REQ, buf.as_mut_ptr() as u64, buf.len() as u64);
+    let r2 = sys::drv_op(0, DRV_OP_SVC_REPLY, buf.as_ptr() as u64, SVC_IPC_HDR_LEN as u64);
+    if r1 != sys::EACCES || r2 != sys::EACCES {
+        eprintln!("expected EACCES for service IPC in one-shot trial, got r1={r1} r2={r2}");
+        return 154;
+    }
+    println!("DRV_SVC_DENIED_OK r1={r1} r2={r2}");
+    0
+}
+
+fn run_service_sim(sim: GrantInfoEntry) -> i32 {
+    let h = sim.handle.0;
+    if sys::drv_reg_read(h, SIM_REG_VENDOR) != i64::from(SIM_VENDOR_ID) {
+        return 155;
+    }
+    let mut buf = vec![0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    loop {
+        let (req_id, cmd) = match svc_poll_next(&mut buf) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        if cmd == "ping" {
+            if let Err(rc) = svc_send_reply(req_id, 0, b"SIM_SVC_PONG") {
+                return rc;
+            }
+        } else if let Some(hex_val) = cmd.strip_prefix("xor:") {
+            let val = u32::from_str_radix(hex_val.trim_start_matches("0x"), 16).unwrap_or(0);
+            if sys::drv_reg_write(h, SIM_REG_CTRL, SIM_CTRL_ARM_IRQ) != 0
+                || sys::drv_reg_write(h, SIM_REG_CMD, val) != 0
+            {
+                let _ = svc_send_reply(req_id, -1, b"SIM_WRITE_ERR");
+                continue;
+            }
+            let data0 = sys::drv_reg_read(h, SIM_REG_DATA0);
+            let irq = sys::drv_irq_poll(h);
+            let expected = i64::from(val ^ SIM_CMD_XOR_MASK);
+            let reply = if data0 == expected && irq == 1 {
+                format!("SIM_XOR_OK data0={data0:#010x} irq={irq}")
+            } else {
+                format!("SIM_XOR_ERR data0={data0:#010x} expected={expected:#010x} irq={irq}")
+            };
+            let st = if data0 == expected && irq == 1 { 0 } else { -2 };
+            if let Err(rc) = svc_send_reply(req_id, st, reply.as_bytes()) {
+                return rc;
+            }
+        } else if let Some(ms_str) = cmd.strip_prefix("delay:") {
+            let ms = ms_str.parse::<u64>().unwrap_or(100).min(5_000);
+            let deadline = sys::clock_nanos().saturating_add(ms.saturating_mul(1_000_000));
+            while sys::clock_nanos() < deadline {
+                core::hint::spin_loop();
+            }
+            let reply = format!("SIM_DELAY_OK ms={ms}");
+            if let Err(rc) = svc_send_reply(req_id, 0, reply.as_bytes()) {
+                return rc;
+            }
+        } else if cmd == "crash" {
+            unsafe {
+                asm!("ud2", options(noreturn));
+            }
+        } else if cmd == "spin" {
+            let mut acc = 0u64;
+            loop {
+                acc = acc.wrapping_add(1);
+                core::hint::black_box(acc);
+            }
+        } else if cmd == "exit" {
+            return 7;
+        } else if let Err(rc) = svc_send_reply(req_id, -1, b"UNKNOWN_CMD") {
+            return rc;
+        }
+    }
+}
+
+fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
+    let h = usb.handle.0;
+    let desc = match load_usb_desc(h) {
+        Ok(d) => d,
+        Err(rc) => return rc,
+    };
+    let mut in_ep = 0u8;
+    let mut out_ep = 0u8;
+    let mut in_mps = 64usize;
+    for ep in &desc.endpoints {
+        if (ep.attrs & 3) == 2 {
+            if (ep.ep_addr & 0x80) != 0 {
+                in_ep = ep.ep_addr;
+                in_mps = usize::from(ep.mps).clamp(8, 512);
+            } else {
+                out_ep = ep.ep_addr;
+            }
+        }
+    }
+    if in_ep == 0 || out_ep == 0 {
+        eprintln!("FTDI service missing bulk endpoints");
+        return 156;
+    }
+    // Initialize FTDI FT232BM once for the lifetime of this persistent Ring-3 daemon.
+    if usb_control_req(h, 0x40, 0x00, 0, 0, &mut [], 25) < 0
+        || usb_control_req(h, 0x40, 0x03, 0x001A, 0, &mut [], 25) < 0
+        || usb_control_req(h, 0x40, 0x01, 0x0303, 0, &mut [], 25) < 0
+    {
+        eprintln!("FTDI service init control transfers failed");
+        return 157;
+    }
+    let mut buf = vec![0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    loop {
+        let (req_id, cmd) = match svc_poll_next(&mut buf) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        if cmd == "ping" {
+            let msg = format!(
+                "USB_SVC_PONG vid={:04x} pid={:04x} in={in_ep:#04x} out={out_ep:#04x}",
+                desc.vendor_id, desc.product_id
+            );
+            if let Err(rc) = svc_send_reply(req_id, 0, msg.as_bytes()) {
+                return rc;
+            }
+        } else if let Some(body) = cmd.strip_prefix("echo:") {
+            let mut wire = body.as_bytes().to_vec();
+            wire.push(b'\n');
+            match ftdi_echo_roundtrip(h, in_ep, out_ep, in_mps, &wire) {
+                Ok(n) => {
+                    let msg = format!("USB_ECHO_OK bytes={n} text={body}");
+                    if let Err(rc) = svc_send_reply(req_id, 0, msg.as_bytes()) {
+                        return rc;
+                    }
+                }
+                Err(rc) => {
+                    let msg = format!("USB_ECHO_ERR rc={rc}");
+                    if let Err(r) = svc_send_reply(req_id, -1, msg.as_bytes()) {
+                        return r;
+                    }
+                }
+            }
+        } else if let Some(ms_str) = cmd.strip_prefix("delay:") {
+            let ms = ms_str.parse::<u64>().unwrap_or(100).min(5_000);
+            let deadline = sys::clock_nanos().saturating_add(ms.saturating_mul(1_000_000));
+            while sys::clock_nanos() < deadline {
+                core::hint::spin_loop();
+            }
+            let reply = format!("USB_DELAY_OK ms={ms}");
+            if let Err(rc) = svc_send_reply(req_id, 0, reply.as_bytes()) {
+                return rc;
+            }
+        } else if cmd == "crash" {
+            unsafe {
+                asm!("ud2", options(noreturn));
+            }
+        } else if let Err(rc) = svc_send_reply(req_id, -1, b"UNKNOWN_CMD") {
+            return rc;
+        }
+    }
+}
+
+fn run_service_pci_edu(mmio: GrantInfoEntry, dma: GrantInfoEntry, irq: GrantInfoEntry) -> i32 {
+    let mmio_h = mmio.handle.0;
+    let dma_h = dma.handle.0;
+    let irq_h = irq.handle.0;
+    let Ok(edu_id) = pci_mmio_read(mmio_h, 0x00, 4) else {
+        return 160;
+    };
+    if (edu_id & 0xFFFF_0000) != 0x0100_0000 {
+        return 161;
+    }
+    let Ok(info) = pci_dma_info(dma_h) else {
+        return 162;
+    };
+    if info.mapped_bytes < 4096 {
+        return 163;
+    }
+    let _ = pci_mmio_write(mmio_h, 0x64, 4, 0xFFFF_FFFF);
+    let _ = sys::drv_irq_poll(irq_h);
+
+    let mut buf = vec![0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    loop {
+        let (req_id, cmd) = match svc_poll_next(&mut buf) {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        if cmd == "ping" {
+            let msg = format!(
+                "PCI_SVC_PONG devid={:#06x} iova={:#x} max={}",
+                info.bdf_devid, info.iova_base, info.mapped_bytes
+            );
+            if let Err(rc) = svc_send_reply(req_id, 0, msg.as_bytes()) {
+                return rc;
+            }
+        } else if let Some(seed_hex) = cmd.strip_prefix("dma:") {
+            let seed = u8::from_str_radix(seed_hex.trim_start_matches("0x"), 16).unwrap_or(0x33);
+            let mut payload = [0u8; 64];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = seed.wrapping_add((i as u8).wrapping_mul(13));
+            }
+            let ok = pci_dma_write(dma_h, 0, &payload) == payload.len() as i64
+                && pci_mmio_write(mmio_h, 0x80, 8, info.iova_base) == 0
+                && pci_mmio_write(mmio_h, 0x88, 8, 0x4_0000) == 0
+                && pci_mmio_write(mmio_h, 0x90, 8, payload.len() as u64) == 0
+                && pci_mmio_write(mmio_h, 0x98, 8, 1 | 4) == 0
+                && wait_edu_idle(mmio_h);
+            let irq1 = if ok { wait_pci_irq(irq_h).ok() } else { None };
+            let _ = pci_mmio_write(mmio_h, 0x64, 4, 0x100);
+            let ok2 = irq1.is_some()
+                && pci_mmio_write(mmio_h, 0x80, 8, 0x4_0000) == 0
+                && pci_mmio_write(mmio_h, 0x88, 8, info.iova_base + 128) == 0
+                && pci_mmio_write(mmio_h, 0x90, 8, payload.len() as u64) == 0
+                && pci_mmio_write(mmio_h, 0x98, 8, 3 | 4) == 0
+                && wait_edu_idle(mmio_h);
+            let irq2 = if ok2 { wait_pci_irq(irq_h).ok() } else { None };
+            let _ = pci_mmio_write(mmio_h, 0x64, 4, 0x100);
+            let mut rx = [0u8; 64];
+            let matched = irq1.is_some()
+                && irq2.is_some()
+                && pci_dma_read(dma_h, 128, &mut rx) == rx.len() as i64
+                && rx == payload;
+            let irqs = irq1.unwrap_or(0).saturating_add(irq2.unwrap_or(0));
+            let msg = if matched {
+                format!(
+                    "PCI_DMA_OK devid={:#06x} seed={seed:#04x} bytes=64 irqs={irqs}",
+                    info.bdf_devid
+                )
+            } else {
+                String::from("PCI_DMA_ERR")
+            };
+            if let Err(rc) = svc_send_reply(req_id, if matched { 0 } else { -1 }, msg.as_bytes()) {
+                return rc;
+            }
+        } else if cmd == "oob" {
+            // Hostile out-of-bounds Bus-Master DMA past the 4 KiB IOMMU page boundary, then refuse
+            // to exit so the kernel's proactive IOMMU fault watcher must kill and quarantine us.
+            let _ = pci_mmio_write(mmio_h, 0x80, 8, info.iova_base + 4096);
+            let _ = pci_mmio_write(mmio_h, 0x88, 8, 0x4_0000);
+            let _ = pci_mmio_write(mmio_h, 0x90, 8, 64);
+            let _ = pci_mmio_write(mmio_h, 0x98, 8, 1);
+            let _ = wait_edu_idle(mmio_h);
+            let mut acc = 0u64;
+            loop {
+                acc = acc.wrapping_add(1);
+                core::hint::black_box(acc);
+            }
+        } else if let Err(rc) = svc_send_reply(req_id, -1, b"UNKNOWN_CMD") {
+            return rc;
+        }
+    }
+}
+
+fn run_service() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    if let (Some(mmio), Some(dma), Some(irq)) = (
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO).copied(),
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA).copied(),
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ).copied(),
+    ) {
+        return run_service_pci_edu(mmio, dma, irq);
+    }
+    if let Some(usb) = grants
+        .iter()
+        .find(|g| g.kind == GRANT_KIND_USB_INTERFACE)
+        .copied()
+    {
+        return run_service_usb_serial(usb);
+    }
+    if let Some(sim) = grants.iter().find(|g| g.kind == GRANT_KIND_SIM).copied() {
+        return run_service_sim(sim);
+    }
+    eprintln!("no supported grant for persistent service");
+    159
+}
+
 fn run_autostart() -> i32 {
     let grants = match load_grants() {
         Ok(g) => g,
@@ -1138,6 +1455,8 @@ unsafe extern "C" fn _start(version: u64) -> ! {
     let mode = read_arg(1).unwrap_or_else(|| String::from("autostart"));
     let code = match mode.as_str() {
         "autostart" => run_autostart(),
+        "service" => run_service(),
+        "service_denied_trial" => run_service_denied_trial(),
         "sim_probe" => {
             let round = read_arg(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
             run_sim_probe(round)

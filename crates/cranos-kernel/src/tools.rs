@@ -2723,7 +2723,7 @@ fn exec_write_file_tool(json_payload: &str) -> ToolOutcome {
 
 fn exec_driver_tool(json_payload: &str) -> ToolOutcome {
     let resolved = String::from("driver");
-    let (action, top_id) = match serde_json::from_str::<serde_json::Value>(json_payload) {
+    let (action, top_id, top_name) = match serde_json::from_str::<serde_json::Value>(json_payload) {
         Ok(serde_json::Value::Object(map)) => {
             let action = match map.get("action") {
                 None => String::from("status"),
@@ -2738,7 +2738,12 @@ fn exec_driver_tool(json_payload: &str) -> ToolOutcome {
                     }
                 },
             };
-            (action, map.get("id").and_then(|v| v.as_u64()))
+            let id = map
+                .get("id")
+                .or_else(|| map.get("req_id"))
+                .and_then(|v| v.as_u64());
+            let name = map.get("name").and_then(|v| v.as_str()).map(String::from);
+            (action, id, name)
         }
         _ => {
             return ToolOutcome::plain(
@@ -2758,8 +2763,16 @@ fn exec_driver_tool(json_payload: &str) -> ToolOutcome {
         "rollback" => crate::driver_host::rollback_json(json_payload),
         "uninstall" => crate::driver_host::uninstall_json(json_payload),
         "fault" => crate::driver_host::fault_json(json_payload),
+        "service_start" => crate::driver_service::start_json(json_payload),
+        "service_stop" => crate::driver_service::stop_json(json_payload),
+        "service_call" => crate::driver_service::call_json(json_payload),
+        "service_reply" => match top_name.as_deref() {
+            Some(name) => Ok(crate::driver_service::reply_json(name, top_id.unwrap_or(0))),
+            None => Err(String::from("'name' string required")),
+        },
+        "service_cancel_call" => crate::driver_service::cancel_call_json(json_payload),
         _ => Err(String::from(
-            "unknown driver action (use status|receipts|trial|job_status|cancel|install|rollback|uninstall|fault)",
+            "unknown driver action (use status|receipts|trial|job_status|cancel|install|rollback|uninstall|fault|service_start|service_stop|service_call|service_reply|service_cancel_call)",
         )),
     };
     match res {

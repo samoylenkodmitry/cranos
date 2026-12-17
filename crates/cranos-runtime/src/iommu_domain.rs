@@ -283,6 +283,17 @@ pub fn validate_driver_dma_span(dma_hpa: u64, dma_bytes: usize) -> Result<usize,
     Ok(dma_bytes >> 12)
 }
 
+/// Validates a zero-DMA per-driver IOMMU domain span used for MSI-only (`PciIrq` without `PciDma`)
+/// PCI drivers so Bus Master can emit MSI writes to `0xFEE0_0000` while zero host RAM is mapped.
+pub fn validate_driver_zero_dma_span(dma_hpa: u64, dma_bytes: usize) -> Result<usize, String> {
+    if dma_hpa != 0 || dma_bytes != 0 {
+        return Err(format!(
+            "zero-DMA driver domain requires dma_hpa=0 and dma_bytes=0 (got {dma_hpa:#x}, {dma_bytes:#x})"
+        ));
+    }
+    Ok(0)
+}
+
 /// Target PCI function metadata checked by [`validate_driver_pci_target`] before allowing a
 /// Ring-3 driver or IOMMU probe to attach an isolated DMA domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,6 +420,415 @@ impl PciFunctionReservationTable {
 
     pub fn is_quarantined(&self, bdf: (u8, u8, u8)) -> bool {
         self.quarantined.contains(&bdf)
+    }
+}
+
+/// Number of dedicated host IDT vector slots (`0x60..=0x6F`) available for isolated PCI driver MSI.
+pub const DRIVER_MSI_SLOT_COUNT: usize = 16;
+/// Standard PCI Capability ID for Message Signaled Interrupts (MSI).
+pub const PCI_CAP_ID_MSI: u8 = 0x05;
+/// Standard PCI Capability ID for MSI-X (checked to refuse clobbering active MSI-X routes).
+pub const PCI_CAP_ID_MSIX: u8 = 0x11;
+/// PCI MSI Message Control bit 0: MSI Enable.
+pub const MSI_CTRL_ENABLE: u16 = 1 << 0;
+/// PCI MSI Message Control bits [6:4]: Multiple Message Enable (`000b` = 1 vector).
+pub const MSI_CTRL_MME_MASK: u16 = 0x07 << 4;
+/// PCI MSI Message Control bit 7: 64-bit Address Capable.
+pub const MSI_CTRL_64BIT: u16 = 1 << 7;
+/// PCI MSI Message Control bit 8: Per-Vector Masking Capable.
+pub const MSI_CTRL_PVM: u16 = 1 << 8;
+/// PCI MSI-X Message Control bit 15: MSI-X Enable.
+pub const MSIX_CTRL_ENABLE: u16 = 1 << 15;
+
+/// Decoded PCI MSI capability layout for an unclaimed driver function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciMsiCapability {
+    pub cap_offset: u8,
+    pub is_64bit: bool,
+    pub per_vector_masking: bool,
+    pub max_vectors_log2: u8,
+}
+
+impl PciMsiCapability {
+    /// Byte offset of Message Data register inside PCI config space.
+    pub const fn data_offset(self) -> u8 {
+        if self.is_64bit {
+            self.cap_offset + 12
+        } else {
+            self.cap_offset + 8
+        }
+    }
+
+    /// Byte offset of Per-Vector Mask Bits register inside PCI config space, if supported.
+    pub const fn mask_offset(self) -> Option<u8> {
+        if !self.per_vector_masking {
+            return None;
+        }
+        Some(if self.is_64bit {
+            self.cap_offset + 16
+        } else {
+            self.cap_offset + 12
+        })
+    }
+
+    /// Required byte length of this MSI capability structure in PCI config space.
+    pub const fn struct_len(self) -> usize {
+        match (self.is_64bit, self.per_vector_masking) {
+            (false, false) => 12,
+            (true, false) => 16,
+            (false, true) => 20,
+            (true, true) => 24,
+        }
+    }
+}
+
+/// Validated x86 physical MSI address and vector programming values for one PCI function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciMsiProgram {
+    pub cap: PciMsiCapability,
+    pub addr_lo: u32,
+    pub addr_hi: u32,
+    pub data: u16,
+    pub vector: u8,
+}
+
+/// Parses and validates a standard PCI MSI capability (`cap_id == 0x05`) from a 256-byte config
+/// header, rejecting missing devices (`0xFFFF`), cyclic capability lists, and functions that
+/// already have MSI or MSI-X enabled.
+pub fn parse_pci_msi_capability(cfg: &[u8; 256]) -> Result<PciMsiCapability, String> {
+    if rd_le16(cfg, 0x00) == 0xFFFF {
+        return Err(String::from("PCI function is not present (vendor 0xffff)"));
+    }
+    let status = rd_le16(cfg, 0x06);
+    if (status & (1 << 4)) == 0 {
+        return Err(String::from("PCI function does not advertise a capability list"));
+    }
+    let mut ptr = cfg[0x34] & 0xFC;
+    let mut visited = [false; 64];
+    let mut found_msi: Option<PciMsiCapability> = None;
+    let mut terminated = false;
+    for _ in 0..48 {
+        if ptr == 0 {
+            terminated = true;
+            break;
+        }
+        if ptr < 0x40 {
+            return Err(format!(
+                "invalid PCI capability pointer {ptr:#04x} inside standard config header"
+            ));
+        }
+        let slot = usize::from(ptr >> 2);
+        if visited[slot] {
+            return Err(String::from("cycle detected in PCI capability list"));
+        }
+        visited[slot] = true;
+        let off = usize::from(ptr);
+        if off + 4 > 256 {
+            return Err(format!("truncated PCI capability header at +{ptr:#04x}"));
+        }
+        let id = cfg[off];
+        let next = cfg[off + 1] & 0xFC;
+        if id == PCI_CAP_ID_MSI {
+            if found_msi.is_some() {
+                return Err(String::from(
+                    "duplicate PCI MSI capability in capability list",
+                ));
+            }
+            let ctrl = rd_le16(cfg, off + 2);
+            if (ctrl & MSI_CTRL_ENABLE) != 0 {
+                return Err(String::from("PCI function already has MSI enabled"));
+            }
+            let cap = PciMsiCapability {
+                cap_offset: ptr,
+                is_64bit: (ctrl & MSI_CTRL_64BIT) != 0,
+                per_vector_masking: (ctrl & MSI_CTRL_PVM) != 0,
+                max_vectors_log2: ((ctrl >> 1) & 0x07) as u8,
+            };
+            if off + cap.struct_len() > 256 {
+                return Err(format!(
+                    "PCI MSI capability at +{ptr:#04x} ({} B) exceeds 256-byte config header",
+                    cap.struct_len()
+                ));
+            }
+            found_msi = Some(cap);
+        } else if id == PCI_CAP_ID_MSIX {
+            let ctrl = rd_le16(cfg, off + 2);
+            if (ctrl & MSIX_CTRL_ENABLE) != 0 {
+                return Err(String::from("PCI function already has MSI-X enabled"));
+            }
+        }
+        ptr = next;
+    }
+    if !terminated && ptr != 0 {
+        return Err(String::from(
+            "unterminated PCI capability list (exceeded 48 entries)",
+        ));
+    }
+    found_msi.ok_or_else(|| String::from("PCI function does not expose an MSI capability"))
+}
+
+/// Builds validated xAPIC physical MSI address/data values targeting `target_apic_id` and `vector`.
+/// Excludes `0xFF` (xAPIC physical broadcast ID) and values above `0xFE`.
+pub fn build_pci_msi_program(
+    cap: PciMsiCapability,
+    target_apic_id: u32,
+    vector: u8,
+) -> Result<PciMsiProgram, String> {
+    if target_apic_id >= 0xFF {
+        return Err(format!(
+            "target LAPIC ID {target_apic_id} is outside valid physical xAPIC destinations (0..=254)"
+        ));
+    }
+    if vector < 0x20 || vector == 0xFF {
+        return Err(format!("invalid host MSI IDT vector {vector:#04x}"));
+    }
+    Ok(PciMsiProgram {
+        cap,
+        addr_lo: 0xFEE0_0000u32 | (target_apic_id << 12),
+        addr_hi: 0,
+        data: u16::from(vector),
+        vector,
+    })
+}
+
+/// Hardware PCI configuration and IDT slot counter access required for verified MSI attach/teardown.
+pub trait PciMsiConfigIo {
+    fn read_cfg16(&mut self, offset: u8) -> u16;
+    fn read_cfg32(&mut self, offset: u8) -> u32;
+    fn write_cfg16(&mut self, offset: u8, val: u16);
+    fn write_cfg32(&mut self, offset: u8, val: u32);
+    fn clear_slot_counter(&mut self, slot: usize);
+}
+
+/// Failure disposition returned by [`attach_and_verify_pci_msi`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MsiAttachError {
+    /// Attach failed cleanly and hardware MSI is verified disabled (or untouched); caller may
+    /// release the PCI reservation and IOMMU domain normally.
+    FailedClean(String),
+    /// Attach failed AND disabling/verifying hardware MSI also failed; the MSI vector slot is
+    /// already permanently quarantined and caller MUST quarantine the PCI function and IOMMU domain.
+    FailedQuarantined(String),
+}
+
+impl MsiAttachError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::FailedClean(msg) | Self::FailedQuarantined(msg) => msg,
+        }
+    }
+
+    pub const fn is_quarantined(&self) -> bool {
+        matches!(self, Self::FailedQuarantined(_))
+    }
+}
+
+/// Disables PCI MSI (and masks vector 0 when Per-Vector Masking is supported), then verifies via
+/// PCI configuration readbacks that the device is still live (`vendor != 0xFFFF`), `MSI_CTRL_ENABLE`
+/// cleared to 0, and vector 0 is masked. Returns `false` if any readback fails or the device is gone.
+pub fn disable_and_verify_pci_msi<IO: PciMsiConfigIo>(io: &mut IO, cap: PciMsiCapability) -> bool {
+    if io.read_cfg16(0x00) == 0xFFFF {
+        return false;
+    }
+    let ctrl_off = cap.cap_offset + 2;
+    let ctrl = io.read_cfg16(ctrl_off);
+    if ctrl == 0xFFFF {
+        return false;
+    }
+    io.write_cfg16(ctrl_off, ctrl & !MSI_CTRL_ENABLE);
+    if let Some(mask_off) = cap.mask_offset() {
+        io.write_cfg32(mask_off, u32::MAX);
+    }
+    let rb_ctrl = io.read_cfg16(ctrl_off);
+    if rb_ctrl == 0xFFFF || (rb_ctrl & MSI_CTRL_ENABLE) != 0 {
+        return false;
+    }
+    if let Some(mask_off) = cap.mask_offset() {
+        let rb_mask = io.read_cfg32(mask_off);
+        if (rb_mask & 1) == 0 {
+            return false;
+        }
+    }
+    io.read_cfg16(0x00) != 0xFFFF
+}
+
+/// Parses MSI/MSI-X state, allocates an exclusive vector slot, programs physical MSI address/data,
+/// and verifies every programmed register readback before reporting success. Rolls back (and
+/// quarantines the slot if disable readback cannot be verified) on any mismatch or missing device.
+pub fn attach_and_verify_pci_msi<IO: PciMsiConfigIo>(
+    io: &mut IO,
+    slots: &mut DriverMsiSlotTable,
+    bdf: (u8, u8, u8),
+    cfg: &[u8; 256],
+    target_apic_id: u32,
+    vector_base: u8,
+) -> Result<(PciMsiCapability, usize, u8), MsiAttachError> {
+    let cap = parse_pci_msi_capability(cfg).map_err(MsiAttachError::FailedClean)?;
+    let slot = slots
+        .try_allocate(bdf)
+        .map_err(MsiAttachError::FailedClean)?;
+    let Some(vector) = vector_base.checked_add(slot as u8) else {
+        slots.release(slot, bdf);
+        return Err(MsiAttachError::FailedClean(String::from(
+            "PCI MSI IDT vector overflow",
+        )));
+    };
+    let prog = match build_pci_msi_program(cap, target_apic_id, vector) {
+        Ok(p) => p,
+        Err(err) => {
+            slots.release(slot, bdf);
+            return Err(MsiAttachError::FailedClean(err));
+        }
+    };
+
+    let ctrl_off = cap.cap_offset + 2;
+    let orig_ctrl = io.read_cfg16(ctrl_off);
+    if io.read_cfg16(0x00) == 0xFFFF || orig_ctrl == 0xFFFF {
+        slots.release(slot, bdf);
+        return Err(MsiAttachError::FailedClean(String::from(
+            "PCI function vanished before MSI programming",
+        )));
+    }
+    if (orig_ctrl & MSI_CTRL_ENABLE) != 0 {
+        slots.release(slot, bdf);
+        return Err(MsiAttachError::FailedClean(String::from(
+            "PCI function already has MSI enabled",
+        )));
+    }
+
+    let base_ctrl = orig_ctrl & !(MSI_CTRL_ENABLE | MSI_CTRL_MME_MASK);
+    io.write_cfg16(ctrl_off, base_ctrl);
+    io.write_cfg32(cap.cap_offset + 4, prog.addr_lo);
+    if cap.is_64bit {
+        io.write_cfg32(cap.cap_offset + 8, prog.addr_hi);
+    }
+    io.write_cfg16(cap.data_offset(), prog.data);
+    if let Some(mask_off) = cap.mask_offset() {
+        io.write_cfg32(mask_off, 0);
+    }
+    io.clear_slot_counter(slot);
+    io.write_cfg16(ctrl_off, base_ctrl | MSI_CTRL_ENABLE);
+
+    // Read back and verify every programmed MSI field before reporting success.
+    let rb_addr_lo = io.read_cfg32(cap.cap_offset + 4);
+    let rb_addr_hi = if cap.is_64bit {
+        io.read_cfg32(cap.cap_offset + 8)
+    } else {
+        0
+    };
+    let rb_data = io.read_cfg16(cap.data_offset());
+    let rb_mask_ok = cap
+        .mask_offset()
+        .is_none_or(|mask_off| (io.read_cfg32(mask_off) & 1) == 0);
+    let rb_ctrl = io.read_cfg16(ctrl_off);
+    let live = io.read_cfg16(0x00) != 0xFFFF;
+    let verified = live
+        && rb_addr_lo == prog.addr_lo
+        && rb_addr_hi == prog.addr_hi
+        && rb_data == prog.data
+        && rb_mask_ok
+        && rb_ctrl != 0xFFFF
+        && (rb_ctrl & MSI_CTRL_ENABLE) != 0
+        && (rb_ctrl & MSI_CTRL_MME_MASK) == 0;
+
+    if verified {
+        return Ok((cap, slot, vector));
+    }
+
+    let detail = format!(
+        "PCI {:02x}:{:02x}.{} MSI readback verification failed (live={live} addr={rb_addr_hi:#x}:{rb_addr_lo:#x} data={rb_data:#x} ctrl={rb_ctrl:#x} mask_ok={rb_mask_ok})",
+        bdf.0, bdf.1, bdf.2
+    );
+    let silenced = disable_and_verify_pci_msi(io, cap);
+    io.clear_slot_counter(slot);
+    if silenced {
+        slots.release(slot, bdf);
+        Err(MsiAttachError::FailedClean(detail))
+    } else {
+        slots.quarantine(slot, bdf);
+        Err(MsiAttachError::FailedQuarantined(format!(
+            "{detail}; MSI disable readback failed, vector slot quarantined"
+        )))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MsiSlotState {
+    Free,
+    Allocated((u8, u8, u8)),
+    Quarantined((u8, u8, u8)),
+}
+
+/// Tracks allocation and permanent quarantine of the 16 host IDT vector slots reserved for isolated
+/// Ring-3 PCI drivers. Quarantined slots are never reused until reboot so an undrained PCI function
+/// can never inject a late MSI into another driver's vector slot.
+#[derive(Clone, Debug)]
+pub struct DriverMsiSlotTable {
+    slots: [MsiSlotState; DRIVER_MSI_SLOT_COUNT],
+}
+
+impl Default for DriverMsiSlotTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DriverMsiSlotTable {
+    pub const fn new() -> Self {
+        Self {
+            slots: [MsiSlotState::Free; DRIVER_MSI_SLOT_COUNT],
+        }
+    }
+
+    pub fn try_allocate(&mut self, bdf: (u8, u8, u8)) -> Result<usize, String> {
+        if self.slots.iter().any(|s| {
+            matches!(
+                *s,
+                MsiSlotState::Allocated(existing) | MsiSlotState::Quarantined(existing) if existing == bdf
+            )
+        }) {
+            return Err(format!(
+                "PCI {:02x}:{:02x}.{} already owns or quarantined an MSI slot",
+                bdf.0, bdf.1, bdf.2
+            ));
+        }
+        let Some(slot) = self.slots.iter().position(|s| *s == MsiSlotState::Free) else {
+            return Err(String::from("all isolated PCI driver MSI vector slots are in use or quarantined"));
+        };
+        self.slots[slot] = MsiSlotState::Allocated(bdf);
+        Ok(slot)
+    }
+
+    pub fn release(&mut self, slot: usize, bdf: (u8, u8, u8)) -> bool {
+        if let Some(entry) = self.slots.get_mut(slot)
+            && *entry == MsiSlotState::Allocated(bdf)
+        {
+            *entry = MsiSlotState::Free;
+            return true;
+        }
+        false
+    }
+
+    pub fn quarantine(&mut self, slot: usize, bdf: (u8, u8, u8)) {
+        if let Some(entry) = self.slots.get_mut(slot)
+            && *entry == MsiSlotState::Allocated(bdf)
+        {
+            *entry = MsiSlotState::Quarantined(bdf);
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| matches!(s, MsiSlotState::Allocated(_)))
+            .count()
+    }
+
+    pub fn quarantined_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| matches!(s, MsiSlotState::Quarantined(_)))
+            .count()
     }
 }
 
@@ -865,6 +1285,21 @@ impl<H: IommuHardware> IsolationSession<H> {
             dma_hpa,
             dma_bytes,
             validate_driver_dma_span,
+            "no PCI function found for driver IOMMU isolation",
+        )
+    }
+
+    /// Attaches an isolated native PCI driver function into AMD-Vi domain [`DRIVER_PCI_DOMID`]
+    /// with ZERO mapped DMA pages so MSI writes (`0xFEE0_0000`) work under `PCI_CMD_BUS_MASTER`
+    /// while any host RAM DMA attempt faults hardware-enforced in AMD-Vi.
+    pub fn attach_driver_zero_dma(hw: H, func: PciFuncInfo) -> Result<Self, String> {
+        Self::attach_domain(
+            hw,
+            DRIVER_PCI_DOMID,
+            alloc::vec![func],
+            0,
+            0,
+            validate_driver_zero_dma_span,
             "no PCI function found for driver IOMMU isolation",
         )
     }

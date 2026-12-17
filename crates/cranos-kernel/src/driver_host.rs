@@ -26,12 +26,12 @@ use cranos_runtime::driver_sdk::{
     DRV_OP_PCI_MMIO_WRITE, DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_USB_BULK_IN,
     DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL, DRV_OP_USB_DESC, DRV_OP_USB_RESET_EP, DeviceMatch,
     DriverCapability, DriverManifest, DriverRegistry, DriverStoreIo, GrantHandle, GrantTable,
-    HID_REPORT_WIRE_LEN, HidQueue, HidReport, MAX_PCI_DMA_COPY_LEN, MAX_RECEIPT_DETAIL_BYTES,
-    PCI_DMA_BUF_HDR_LEN, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader, PciDmaInfo, PciGrantSpec,
-    PciMmioReq, SIM_REG_COUNT, SimDevice, SimFaultMode, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN,
-    USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN, USB_MAX_SYSCALL_TIMEOUT_MS, UsbBulkReqHeader,
-    UsbControlReqHeader, driver_elf_filename, persist_registry_to, restore_registry_from,
-    truncate_utf8_bytes,
+    HID_REPORT_WIRE_LEN, HidQueue, HidReport, IrqGrantTarget, MAX_PCI_DMA_COPY_LEN,
+    MAX_RECEIPT_DETAIL_BYTES, PCI_DMA_BUF_HDR_LEN, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader,
+    PciDmaInfo, PciGrantSpec, PciMmioReq, SIM_REG_COUNT, SimDevice, SimFaultMode,
+    USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN, USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN,
+    USB_MAX_SYSCALL_TIMEOUT_MS, UsbBulkReqHeader, UsbControlReqHeader, driver_elf_filename,
+    persist_registry_to, restore_registry_from, truncate_utf8_bytes,
 };
 use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DriverTeardownAction, PciDeviceTarget, RamDisposition, TeardownReset,
@@ -425,6 +425,7 @@ pub struct PciDriverBinding {
     bars: Vec<MappedPciBar>,
     dma_buf: Option<DriverDmaBuffer>,
     iommu_guard: Option<iommu::DriverPciIsolationGuard>,
+    msi_lease: Option<iommu::DriverMsiLease>,
     mmio_writes: u64,
     torn_down: bool,
 }
@@ -473,7 +474,7 @@ impl PciDriverBinding {
                 allow_write,
             });
         }
-        let (dma_buf, iommu_guard) = if let Some(dma_bytes) = spec.dma_bytes {
+        let (dma_buf, iommu_guard, msi_lease) = if let Some(dma_bytes) = spec.dma_bytes {
             let buf = DriverDmaBuffer::alloc_zeroed_pages(dma_bytes)?;
             let q_flag = buf.quarantine_flag();
             let mut guard = match iommu::DriverPciIsolationGuard::attach_for_driver_with_quarantine(
@@ -494,11 +495,66 @@ impl PciDriverBinding {
                     return Err(err);
                 }
             };
+            let msi = if spec.irq {
+                match iommu::DriverMsiLease::attach(&pci_lease, &guard) {
+                    Ok(m) => Some(m),
+                    Err(err) => {
+                        if err.is_quarantined() {
+                            let _ = guard.quarantine_unverified_drain();
+                            buf.quarantine_forever();
+                            pci_lease.quarantine_forever();
+                        } else {
+                            let outcome = guard.release_with_reset(TeardownReset::QuiesceOnly);
+                            if outcome.summary.ram_disposition == RamDisposition::Reusable
+                                && !iommu::is_quarantined()
+                            {
+                                buf.release_reusable();
+                            } else {
+                                buf.quarantine_forever();
+                                pci_lease.quarantine_forever();
+                            }
+                        }
+                        return Err(err.into_message());
+                    }
+                }
+            } else {
+                None
+            };
             guard.enable_bus_master_no_intx();
-            (Some(buf), Some(guard))
+            (Some(buf), Some(guard), msi)
+        } else if spec.irq {
+            let mut guard = match iommu::DriverPciIsolationGuard::attach_zero_dma_for_driver(&pci_lease)
+            {
+                Ok(g) => g,
+                Err(err) => {
+                    if iommu::is_quarantined() {
+                        pci_lease.quarantine_forever();
+                    }
+                    return Err(err);
+                }
+            };
+            let msi = match iommu::DriverMsiLease::attach(&pci_lease, &guard) {
+                Ok(m) => m,
+                Err(err) => {
+                    if err.is_quarantined() {
+                        let _ = guard.quarantine_unverified_drain();
+                        pci_lease.quarantine_forever();
+                    } else {
+                        let outcome = guard.release_with_reset(TeardownReset::QuiesceOnly);
+                        if outcome.summary.ram_disposition != RamDisposition::Reusable
+                            || iommu::is_quarantined()
+                        {
+                            pci_lease.quarantine_forever();
+                        }
+                    }
+                    return Err(err.into_message());
+                }
+            };
+            guard.enable_bus_master_no_intx();
+            (None, Some(guard), Some(msi))
         } else {
             iommu::set_pci_driver_mmio_only(&pci_lease, true);
-            (None, None)
+            (None, None, None)
         };
         let pcie_cap_present = iommu::pci_has_pcie_cap(&pci_lease);
         Ok(Some(Self {
@@ -508,9 +564,23 @@ impl PciDriverBinding {
             bars,
             dma_buf,
             iommu_guard,
+            msi_lease,
             mmio_writes: 0,
             torn_down: false,
         }))
+    }
+
+    fn poll_pci_irq(&self, bus: u8, dev: u8, func: u8) -> Result<u32, i64> {
+        if self.torn_down || self.iommu_guard.is_none() {
+            return Err(EACCES);
+        }
+        let Some(msi) = self.msi_lease.as_ref() else {
+            return Err(EACCES);
+        };
+        if msi.bdf() != (bus, dev, func) {
+            return Err(EACCES);
+        }
+        Ok(msi.poll_count())
     }
 
     pub fn active_iommu_bdf(&self) -> Option<(u8, u8, u8)> {
@@ -634,10 +704,18 @@ impl PciDriverBinding {
             return PciTeardownTelemetry::default();
         }
         self.torn_down = true;
+        // Disable PCI MSI hardware generation and verify disable/mask readbacks BEFORE quiescing
+        // or detaching IOMMU; an unverified MSI disable forces full domain + slot quarantine.
+        let mut msi_lease = self.msi_lease.take();
+        let msi_silenced = match msi_lease.as_mut() {
+            Some(msi) => msi.silence_hardware(&self.pci_lease),
+            None => true,
+        };
         if let Some(guard) = self.iommu_guard.take() {
             let io_page_fault = guard.has_io_page_fault_for(self.target.to_func_info().devid());
             let kernel_verified_legacy_idle =
-                if !self.pcie_cap_present && self.mmio_writes > 0 && !abnormal_termination {
+                if msi_silenced && !self.pcie_cap_present && self.mmio_writes > 0 && !abnormal_termination
+                {
                     let bar0 = self
                         .bars
                         .iter()
@@ -647,12 +725,16 @@ impl PciDriverBinding {
                 } else {
                     false
                 };
-            let evidence = classify_driver_drain_evidence(
-                self.pcie_cap_present,
-                self.mmio_writes,
-                abnormal_termination,
-                kernel_verified_legacy_idle,
-            );
+            let evidence = if !msi_silenced {
+                cranos_runtime::iommu_domain::LegacyDrainEvidence::Unverified
+            } else {
+                classify_driver_drain_evidence(
+                    self.pcie_cap_present,
+                    self.mmio_writes,
+                    abnormal_termination,
+                    kernel_verified_legacy_idle,
+                )
+            };
             let outcome = match driver_teardown_action(evidence) {
                 DriverTeardownAction::QuarantineUnverifiedDrain => {
                     guard.quarantine_unverified_drain()
@@ -674,9 +756,12 @@ impl PciDriverBinding {
                     buf.quarantine_forever();
                 }
             }
-            let quarantined = !reusable || iommu::is_quarantined();
+            let quarantined = !reusable || !msi_silenced || iommu::is_quarantined();
             if quarantined {
                 self.pci_lease.quarantine_forever();
+            }
+            if let Some(msi) = msi_lease {
+                let _ = msi.finish(&self.pci_lease, quarantined);
             }
             PciTeardownTelemetry {
                 had_iommu: true,
@@ -687,6 +772,10 @@ impl PciDriverBinding {
                 cmd_restored: outcome.summary.cmd_restored,
             }
         } else {
+            if let Some(msi) = msi_lease {
+                let _ = msi.finish(&self.pci_lease, true);
+                self.pci_lease.quarantine_forever();
+            }
             iommu::set_pci_driver_mmio_only(&self.pci_lease, false);
             if let Some(buf) = self.dma_buf.take() {
                 buf.release_reusable();
@@ -877,18 +966,30 @@ pub fn handle_syscall(
                 None => ENOENT,
             }
         }
-        DRV_OP_IRQ_POLL => {
-            let dev_id = match grants.authorize_irq_poll(GrantHandle(handle_raw)) {
-                Ok(id) => id,
-                Err(e) => return e,
-            };
-            let mut host = HOST.lock();
-            host.ensure_default_sim();
-            match host.sim_devices.get_mut(&dev_id) {
-                Some(dev) => i64::from(dev.poll_irq()),
-                None => ENOENT,
+        DRV_OP_IRQ_POLL => match grants.authorize_irq_target(GrantHandle(handle_raw)) {
+            Ok(IrqGrantTarget::Sim(dev_id)) => {
+                let mut host = HOST.lock();
+                host.ensure_default_sim();
+                match host.sim_devices.get_mut(&dev_id) {
+                    Some(dev) => i64::from(dev.poll_irq()),
+                    None => ENOENT,
+                }
             }
-        }
+            Ok(IrqGrantTarget::Pci { bus, dev, func }) => {
+                let Some(binding) = pci_binding.as_deref() else {
+                    grants.record_unauthorized();
+                    return EACCES;
+                };
+                match binding.poll_pci_irq(bus, dev, func) {
+                    Ok(count) => i64::from(count),
+                    Err(e) => {
+                        grants.record_unauthorized();
+                        e
+                    }
+                }
+            }
+            Err(e) => e,
+        },
         DRV_OP_DMA_REQUEST => {
             let Ok(bytes) = usize::try_from(arg0) else {
                 grants.record_unauthorized();
@@ -1717,6 +1818,11 @@ fn parse_capability(val: &serde_json::Value) -> Result<DriverCapability, String>
             bar_index: opt_u8(val, "bar_index", 0)?,
             max_bytes: opt_usize(val, "max_bytes", 4096)?,
             allow_write: opt_bool(val, "allow_write", false)?,
+        }),
+        "pci_irq" => Ok(DriverCapability::PciIrq {
+            bus: opt_u8(val, "bus", 0)?,
+            dev: opt_u8(val, "dev", 0)?,
+            func: opt_u8(val, "func", 0)?,
         }),
         "irq_notify" => Ok(DriverCapability::IrqNotify {
             device_id: opt_u32(val, "device_id", 1)?,

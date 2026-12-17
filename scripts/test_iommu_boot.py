@@ -80,7 +80,17 @@ def parse_bdf(bdf: str) -> tuple[int, int, int]:
     return int(bus_s, 16), int(dev_s, 16), int(func_s, 16)
 
 
-def pci_edu_manifest(name: str, bus: int, dev: int, func: int, *, args: list[str], ro: bool = False):
+def pci_edu_manifest(
+    name: str,
+    bus: int,
+    dev: int,
+    func: int,
+    *,
+    args: list[str],
+    ro: bool = False,
+    dma: bool = True,
+    irq: bool = False,
+):
     if ro:
         return {
             "name": name,
@@ -101,21 +111,19 @@ def pci_edu_manifest(name: str, bus: int, dev: int, func: int, *, args: list[str
             "dma_budget_bytes": 0,
             "args": args,
         }
-    return {
-        "name": name,
-        "revision": 1,
-        "elf": "DRVPROBE.ELF",
-        "device": {"kind": "pci", "vendor_id": 0x1234, "device_id": 0x11E8},
-        "capabilities": [
-            {
-                "kind": "pci_mmio",
-                "bus": bus,
-                "dev": dev,
-                "func": func,
-                "bar_index": 0,
-                "max_bytes": 0x10_0000,
-                "allow_write": True,
-            },
+    caps = [
+        {
+            "kind": "pci_mmio",
+            "bus": bus,
+            "dev": dev,
+            "func": func,
+            "bar_index": 0,
+            "max_bytes": 0x10_0000,
+            "allow_write": True,
+        }
+    ]
+    if dma:
+        caps.append(
             {
                 "kind": "pci_dma",
                 "bus": bus,
@@ -123,9 +131,24 @@ def pci_edu_manifest(name: str, bus: int, dev: int, func: int, *, args: list[str
                 "func": func,
                 "max_dma_bytes": 4096,
                 "iommu_required": True,
-            },
-        ],
-        "dma_budget_bytes": 4096,
+            }
+        )
+    if irq:
+        caps.append(
+            {
+                "kind": "pci_irq",
+                "bus": bus,
+                "dev": dev,
+                "func": func,
+            }
+        )
+    return {
+        "name": name,
+        "revision": 1,
+        "elf": "DRVPROBE.ELF",
+        "device": {"kind": "pci", "vendor_id": 0x1234, "device_id": 0x11E8},
+        "capabilities": caps,
+        "dma_budget_bytes": 4096 if dma else 0,
         "args": args,
     }
 
@@ -201,21 +224,66 @@ def exercise_amd_vi_driver_isolation(port: int, has_driver: bool):
     assert ro_res["active_grants_after"] == 0 and ro_res["leaked_bytes"] == 0, ro_res
     print(f"PASS Ring-3 read-only PCI MMIO driver: {ro_res['stdout'].strip()}", flush=True)
 
-    # 2. Pure Ring-3 PciMmio + PciDma runs real 256-byte Bus-Master DMA via 4 KiB AMD-Vi IOVA.
+    # 2a. Pure Ring-3 PciMmio + PciIrq (zero-DMA AMD-Vi isolation) receives real hardware MSI,
+    #     blocks DMA syscalls with EACCES, and hardware-faults if Ring-3 attempts rogue DMA via MMIO.
+    irq_only_start = post_json(
+        client,
+        "/drivers/trial",
+        pci_edu_manifest(
+            "pci-edu-irq-only", bus, dev, func, args=["drvprobe", "pci_edu_irq_only"], dma=False, irq=True
+        ),
+    )
+    irq_only_res = wait_driver_job(client, irq_only_start["id"])
+    assert irq_only_res["ok"] and irq_only_res["passed"] and irq_only_res["exit_code"] == 0, irq_only_res
+    assert irq_only_res["iommu_had_domain"] and irq_only_res["iommu_evt_count"] == 0, irq_only_res
+    assert not irq_only_res["iommu_quarantined"] and irq_only_res["iommu_ram_reusable"], irq_only_res
+    assert irq_only_res["active_grants_after"] == 0 and irq_only_res["leaked_bytes"] == 0, irq_only_res
+    assert "DRV_PCI_IRQ_ONLY_OK" in irq_only_res["stdout"] and "raise_irqs=1" in irq_only_res["stdout"], irq_only_res
+    st_irq = get_json(client, "/vm/iommu")
+    assert st_irq["driver_msi_active_slots"] == 0 and st_irq["driver_msi_quarantined_slots"] == 0, st_irq
+    print(f"PASS Ring-3 zero-DMA PCI MSI driver: {irq_only_res['stdout'].strip()}", flush=True)
+
+    rogue_start = post_json(
+        client,
+        "/drivers/trial",
+        pci_edu_manifest(
+            "pci-edu-irq-rogue",
+            bus,
+            dev,
+            func,
+            args=["drvprobe", "pci_edu_irq_rogue_dma"],
+            dma=False,
+            irq=True,
+        ),
+    )
+    rogue_res = wait_driver_job(client, rogue_start["id"])
+    assert not rogue_res["passed"] and rogue_res["iommu_had_domain"] and rogue_res["iommu_io_page_fault"], rogue_res
+    assert rogue_res["iommu_evt_count"] >= 1 and not rogue_res["iommu_quarantined"], rogue_res
+    rogue_inst = post_json(client, "/drivers/install", {"name": "pci-edu-irq-rogue"}, expected=422)
+    assert not rogue_inst["ok"], rogue_inst
+    print(
+        f"PASS Ring-3 zero-DMA PCI MSI rogue DMA caught by AMD-Vi: evts={rogue_res['iommu_evt_count']} install_denied=True",
+        flush=True,
+    )
+
+    # 2b. Pure Ring-3 PciMmio + PciDma + PciIrq runs 256-byte Bus-Master DMA via 4 KiB AMD-Vi IOVA
+    #     with real hardware PCI MSI on both explicit IRQ_RAISE and DMA completion (EDU_DMA_CMD_IRQ).
     ok_start = post_json(
         client,
         "/drivers/trial",
-        pci_edu_manifest("pci-edu-drv", bus, dev, func, args=["drvprobe", "pci_edu"]),
+        pci_edu_manifest("pci-edu-drv", bus, dev, func, args=["drvprobe", "pci_edu_irq"], dma=True, irq=True),
     )
     ok_res = wait_driver_job(client, ok_start["id"])
     assert ok_res["ok"] and ok_res["passed"] and ok_res["exit_code"] == 0, ok_res
-    assert "DRV_PCI_EDU_OK" in ok_res["stdout"], ok_res
+    assert "DRV_PCI_EDU_IRQ_OK" in ok_res["stdout"] and "raise_irqs=1 dma_irqs=2" in ok_res["stdout"], ok_res
     assert ok_res["iommu_had_domain"] and ok_res["iommu_evt_count"] == 0, ok_res
     assert not ok_res["iommu_io_page_fault"] and not ok_res["iommu_quarantined"], ok_res
     assert not ok_res["iommu_cmd_restored"], ok_res
     assert ok_res["iommu_ram_reusable"] and ok_res["active_grants_after"] == 0, ok_res
     assert ok_res["leaked_bytes"] == 0 and ok_res["allocated_bytes"] == 0, ok_res
-    print(f"PASS Ring-3 PCI MMIO+DMA driver (4 KiB AMD-Vi): {ok_res['stdout'].strip()}", flush=True)
+    st_ok = get_json(client, "/vm/iommu")
+    assert st_ok["driver_msi_active_slots"] == 0 and st_ok["driver_msi_quarantined_slots"] == 0, st_ok
+    print(f"PASS Ring-3 PCI MMIO+DMA+MSI driver (4 KiB AMD-Vi): {ok_res['stdout'].strip()}", flush=True)
 
     # 3. Hostile Ring-3 DMA past 4 KiB IOVA boundary (0x11000) raises hardware IO_PAGE_FAULT,
     #    fails trial admission even with exit_code=0, silences device, and blocks install.
@@ -346,18 +414,20 @@ def exercise_amd_vi_cold_reboot_autostart(port: int):
         time.sleep(0.1)
     assert restored is not None, get_json(client, "/drivers")
     assert restored["ok"] and restored["exit_code"] == 0 and restored["fault_vector"] is None, restored
-    assert restored["active_grants_after"] == 0 and "DRV_PCI_EDU_OK" in restored["detail"], restored
+    assert restored["active_grants_after"] == 0 and "DRV_PCI_EDU_IRQ_OK" in restored["detail"], restored
+    assert "raise_irqs=1 dma_irqs=2" in restored["detail"], restored
     st = get_json(client, "/vm/iommu")
     assert st["ok"] and not st["busy"] and not st["quarantined"] and st["active_driver_bdf"] is None, st
+    assert st["driver_msi_active_slots"] == 0 and st["driver_msi_quarantined_slots"] == 0, st
     print(
-        f"PASS Boot 2 cold-reboot autostart of persisted Ring-3 PCI driver without LLM: "
+        f"PASS Boot 2 cold-reboot autostart of persisted Ring-3 PCI DMA+MSI driver without LLM: "
         f"{restored['detail']}",
         flush=True,
     )
 
     # End-of-boot active-DMA cancel proof: cancelling a Ring-3 driver AFTER it issues MMIO DMA
-    # writes on a legacy non-PCIe device (no hardware Transactions Pending) MUST quarantine AMD-Vi
-    # and the PCI function until reboot, rejecting all subsequent MMIO/DMA/probe attempts.
+    # writes on a legacy non-PCIe device (no hardware Transactions Pending) MUST quarantine AMD-Vi,
+    # the PCI function, and its allocated MSI vector slot until reboot.
     edu_bdf = None
     pci_list = get_json(client, "/vm/iommu")
     assert not pci_list["quarantined"] and not pci_list["busy"], pci_list
@@ -368,13 +438,16 @@ def exercise_amd_vi_cold_reboot_autostart(port: int):
     dma_spin = post_json(
         client,
         "/drivers/trial",
-        pci_edu_manifest("pci-edu-dma-spin", bus, dev, func, args=["drvprobe", "pci_edu_dma_spin"]),
+        pci_edu_manifest(
+            "pci-edu-dma-spin", bus, dev, func, args=["drvprobe", "pci_edu_dma_spin"], dma=True, irq=True
+        ),
     )
     active = False
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         st_live = get_json(client, "/vm/iommu")
         if st_live.get("busy") and st_live.get("active_driver_bdf") == edu_bdf:
+            assert st_live["driver_msi_active_slots"] == 1, st_live
             active = True
             break
         time.sleep(0.02)
@@ -385,6 +458,7 @@ def exercise_amd_vi_cold_reboot_autostart(port: int):
     assert cancel_q["ok"] and cancel_q["cancelled"] and cancel_q["allocated_bytes"] == 0, cancel_q
     st_q = get_json(client, "/vm/iommu")
     assert st_q["quarantined"] and st_q["busy"] and st_q["active_driver_bdf"] is None, st_q
+    assert st_q["driver_msi_active_slots"] == 0 and st_q["driver_msi_quarantined_slots"] == 1, st_q
     # Subsequent diagnostic probe, PCI DMA trial, and even read-only PCI MMIO trial MUST fail closed.
     probe_rej = post_json(
         client,
@@ -435,6 +509,15 @@ def exercise_intel_vtd_discovery(port: int, has_driver: bool):
             expected=422,
         )
         assert not rej["ok"] and "IommuRequiredForDma" in rej.get("error", ""), rej
+        irq_rej = post_json(
+            client,
+            "/drivers/trial",
+            pci_edu_manifest(
+                "pci-vtd-irq-denied", 0, 4, 0, args=["drvprobe", "pci_edu_irq_only"], dma=False, irq=True
+            ),
+            expected=422,
+        )
+        assert not irq_rej["ok"] and "IommuRequiredForDma" in irq_rej.get("error", ""), irq_rej
     print(
         f"PASS Intel VT-d DMAR discovery (DMA isolation fail-closed): dmar={vtd['dmar_len']}B "
         f"haw={vtd['host_addr_width']} units={len(vtd['units'])} base={u0['register_base']} "

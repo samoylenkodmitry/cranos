@@ -633,11 +633,17 @@ impl Drop for DisplayBar1OuterGuard {
     }
 }
 
-struct DisplayBar1InnerGuard;
+struct DisplayBar1InnerGuard {
+    generation: Option<u64>,
+}
 
 impl Drop for DisplayBar1InnerGuard {
     fn drop(&mut self) {
-        crate::fb::suspend_bar1_for_teardown();
+        if let Some(generation) = self.generation {
+            crate::fb::suspend_bar1_for_teardown_generation(generation);
+        } else {
+            crate::fb::suspend_bar1_for_teardown();
+        }
     }
 }
 
@@ -2780,7 +2786,9 @@ async unsafe fn run_guest_sliced(
         }
         exact_bar1_overlap = Some(overlap);
     }
-    let display_inner_guard = display_outer_guard.as_ref().map(|_| DisplayBar1InnerGuard);
+    let display_inner_guard = display_outer_guard.as_ref().map(|outer| DisplayBar1InnerGuard {
+        generation: outer.generation,
+    });
 
     let arena_bytes_during = ram.size_bytes;
     if load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram_layout.low_bytes() {

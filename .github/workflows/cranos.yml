@@ -137,6 +137,8 @@ jobs:
           python3 -B scripts/guest_kernel/test_builder.py
           cc -static -O2 -Wall -Wextra -Werror scripts/guest_kernel/probe.c -o "$RUNNER_TEMP/guest-kernel-probe"
           cc -O2 -Wall -Wextra -Werror scripts/guest_kernel/pixels.c -lX11 -o "$RUNNER_TEMP/guest-kernel-pixels"
+          cc -O2 -Wall -Wextra -Werror -DPROBE_AUDIO scripts/guest_kernel/pixels.c -lX11 -lXtst -o "$RUNNER_TEMP/guest-kernel-click"
+          cc -O2 -Wall -Wextra -Werror scripts/guest_kernel/audio.c -lasound -o "$RUNNER_TEMP/guest-kernel-audio"
           python3 -m py_compile scripts/build_macro_worker.py scripts/test_macro_worker.py scripts/test_macro_worker_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/vr_audio.c -lasound -o "$RUNNER_TEMP/vr-audio"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_audio.c -lasound -o "$RUNNER_TEMP/test-audio"

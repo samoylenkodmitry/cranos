@@ -59,6 +59,14 @@ desktop calc Calculator
 
 A shared guest has one output grant for all its clients. Separate guests have independent queues in the [CranOS mixer](audio.md#continuous-speaker-output). Headset entries use their own transport. The parser rejects a local speaker grant with `+vrbus` or `+vr=`. The guest requires an audio-capable image and a working HDA device for a local speaker grant.
 
+The builder can read a matching guest module tree from `--modules-root DIR`.
+The directory must contain an indexed `lib/modules/KERNEL_RELEASE` tree.
+The direct NVIDIA build still uses the installed module tree.
+The [packaged image test](guest-kernel.md#chrome-audio-in-a-packaged-image)
+checks Chrome stereo playback inside a Linux guest. An upgrade needs
+both the audio helper in the image and an explicit `+audio` grant.
+The existing home identifiers and other grants stay unchanged.
+
 ## Running applications together
 
 The **Apps** button in the Guest title bar opens the session list. A blue button starts an isolated guest. A green button resumes a running session. Both guests keep running while you switch. The desktop displays one session at a time. Closing the selected session returns to the other one. Each isolated session has separate temporary storage. A headless workspace can run at the same time. The sketch pad and remote display still require an empty Guest window.

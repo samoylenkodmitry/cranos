@@ -71,6 +71,11 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         if [[ -n ${CRANOS_WL_CLIPBOARD:-} ]]; then
             wl_args+=(--clipboard-out "$CRANOS_WL_CLIPBOARD")
         fi
+        unset CRANOS_WL_OPAQUE_FD_FILE
+        if [[ ${CRANOS_VENUS:-0} == 1 && -f /mnt/etc/cran-venus-core ]]; then
+            export CRANOS_WL_OPAQUE_FD_FILE=$XDG_RUNTIME_DIR/venus-opaque-fd
+            rm -f "$CRANOS_WL_OPAQUE_FD_FILE"
+        fi
         /mnt/wl_headless "${wl_args[@]}" &
         wl_pid=$!
         if [[ -n ${CRANOS_WL_OUTPUT:-} ]]; then
@@ -78,6 +83,11 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
             unset CRANOS_WL_OUTPUT
         fi
         wait_for_display "$wl_pid" "$XDG_RUNTIME_DIR/$wl_socket" || exit 12
+        export CRANOS_VENUS_OPAQUE_FD=0
+        if [[ -f ${CRANOS_WL_OPAQUE_FD_FILE:-} ]]; then
+            export CRANOS_VENUS_OPAQUE_FD=1
+        fi
+        unset CRANOS_WL_OPAQUE_FD_FILE
         if [[ -x ${CRANOS_WL_OBSERVER:-} ]]; then
             "$CRANOS_WL_OBSERVER" &
             bridge=$!

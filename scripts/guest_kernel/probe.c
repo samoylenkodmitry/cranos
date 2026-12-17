@@ -125,7 +125,9 @@ int main(void) {
     console_ports();
     if (!device("/dev/fuse")) fail("fuse");
     if (!device("/dev/net/tun")) fail("tun");
-    if (!device("/dev/snd/pcmC0D0p") || !device("/dev/snd/pcmC0D1c")) fail("snd-aloop");
+    int audio = !access("/audio.html", R_OK);
+    // The packaged launcher loads its own sound modules in the audio test.
+    if (!audio && (!device("/dev/snd/pcmC0D0p") || !device("/dev/snd/pcmC0D1c"))) fail("snd-aloop");
     check(mkdir("/tmp/upper", 0700), "upper");
     check(mkdir("/tmp/work", 0700), "work");
     check(mkdir("/tmp/view", 0700), "view");
@@ -135,14 +137,22 @@ int main(void) {
     check(access("/mnt/etc/cran-guest", R_OK), "unchanged lower layer");
     check(umount("/tmp/view"), "release overlay");
     mark("READY");
-    if (access("/mnt/page.html", F_OK)) for (;;) pause();
+    if (audio) {
+        check(access("/mnt/etc/cran-audio-v1", R_OK), "missing audio support");
+        check(access("/mnt/vr_audio", X_OK), "missing speaker bridge");
+        check(mount("/listen", "/mnt/vr_audio", NULL, MS_BIND, NULL), "speaker observer");
+        check(mount("/pixels", "/mnt/x11", NULL, MS_BIND, NULL), "click observer");
+        check(setenv("CRANOS_AUDIO", "1", 1), "speaker grant");
+    } else if (access("/mnt/page.html", F_OK)) {
+        for (;;) pause();
+    }
     check(umount("/sys"), "release sysfs");
     check(symlink("/mnt/usr", "/usr"), "usr");
     check(symlink("/usr/lib", "/lib"), "lib");
     check(symlink("/usr/lib", "/lib64"), "lib64");
     check(symlink("/usr/bin", "/bin"), "bin");
     check(setenv("PATH", "/usr/bin:/bin", 1), "PATH");
-    check(setenv("CRANOS_OPEN_FILE", "/mnt/page.html", 1), "fixture");
+    check(setenv("CRANOS_OPEN_FILE", audio ? "/audio.html" : "/mnt/page.html", 1), "fixture");
     pid_t child = fork();
     check(child, "fork");
     if (!child) {

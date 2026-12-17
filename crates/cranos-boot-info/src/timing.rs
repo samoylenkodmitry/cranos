@@ -24,7 +24,7 @@ pub fn stamp() -> u64 {
     // Both stages sample on the bootstrap CPU. Keep the read after the
     // preceding work, including the successful ExitBootServices return.
     unsafe {
-        core::arch::x86_64::_mm_lfence();
+        core::arch::asm!("lfence", options(nostack, preserves_flags));
         core::arch::x86_64::_rdtsc()
     }
 }

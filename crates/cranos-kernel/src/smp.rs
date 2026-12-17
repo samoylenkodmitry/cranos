@@ -444,6 +444,7 @@ fn current_lapic() -> Option<Lapic> {
 }
 
 /// Sends End-Of-Interrupt to the calling core's Local APIC (invoked from `idt::isr_lapic_eoi`).
+#[unsafe(no_mangle)]
 pub extern "C" fn lapic_eoi() {
     if !LAPIC_READY.load(Ordering::Acquire) {
         return;

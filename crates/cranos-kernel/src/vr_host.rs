@@ -256,7 +256,7 @@ struct ActiveSession {
     desktop_grant_id: Option<u64>,
     desktop_wish: DesktopWish,
     lifted: Vec<LiftedEntry>,
-    last_mouse_seq: Option<u32>,
+    last_mouse_seq: [Option<u32>; 16],
     last_cursor_seq: u64,
     last_cursor_tx_ns: u64,
     cursor_out_seq: u32,
@@ -299,7 +299,7 @@ impl ActiveSession {
                 max_fps: 60,
             },
             lifted: Vec::new(),
-            last_mouse_seq: None,
+            last_mouse_seq: [None; 16],
             last_cursor_seq: 0,
             last_cursor_tx_ns: 0,
             cursor_out_seq: 0,
@@ -1303,12 +1303,14 @@ impl VrHostState {
                 let Some(sess) = self.session.as_mut() else {
                     return;
                 };
-                if let Some(prev) = sess.last_mouse_seq
-                    && (mouse.seq.wrapping_sub(prev) as i32) <= 0
-                {
-                    return;
+                if let Some(slot) = sess.last_mouse_seq.get_mut(usize::from(stream)) {
+                    if let Some(prev) = *slot
+                        && (mouse.seq.wrapping_sub(prev) as i32) <= 0
+                    {
+                        return;
+                    }
+                    *slot = Some(mouse.seq);
                 }
-                sess.last_mouse_seq = Some(mouse.seq);
                 let Some(grant) = sess.desktop_grant_id else {
                     return;
                 };
@@ -4111,6 +4113,7 @@ fn build_menu_json(
     serde_json::json!({
         "pages": pages,
         "notice": sess.menu_notice.as_deref(),
+        "controls": cranvr_common::controls::Controls::default(),
     })
     .to_string()
 }

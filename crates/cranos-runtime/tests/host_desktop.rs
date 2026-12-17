@@ -336,3 +336,59 @@ fn vr_lobby_enforces_saved_busy_stale_focus_and_verified_vr_owner_stop() {
         Ok(ContainerCommand::Stop(b_vr_restarted))
     );
 }
+
+#[test]
+fn vr_pointer_click_stabilizes_trigger_recoil_without_blocking_drags() {
+    let mut policy = HostDesktopPolicy::new();
+    let (grant, _) = policy.grant();
+
+    // 1. Trigger press pins anchor at (0.50, 0.50).
+    let down = policy
+        .inject_mouse(grant, true, 0.50, 0.50, BTN_LEFT, 0.0)
+        .expect("down");
+    assert_eq!(
+        down,
+        vec![
+            HostInputAction::MouseAbs { x: 16384, y: 16384 },
+            HostInputAction::MouseButton { button: 0, pressed: true },
+        ]
+    );
+
+    // 2. Typical VR trigger-squeeze recoil (~19 px right, ~22 px down on 1920x1080) stays pinned.
+    let jitter = policy
+        .inject_mouse(grant, true, 0.51, 0.52, BTN_LEFT, 0.0)
+        .expect("jitter");
+    assert!(jitter.is_empty(), "expected trigger recoil to stay pinned: {jitter:?}");
+
+    // 3. Release within stabilization emits MouseButton(up) BEFORE moving cursor to final point.
+    let up = policy
+        .inject_mouse(grant, true, 0.51, 0.52, 0, 0.0)
+        .expect("up");
+    assert_eq!(
+        up,
+        vec![
+            HostInputAction::MouseButton { button: 0, pressed: false },
+            HostInputAction::MouseAbs { x: 16711, y: 17039 },
+        ]
+    );
+
+    // 4. Intentional drag past stabilization radius unlocks 1:1 tracking and drops at drag end.
+    let _ = policy.inject_mouse(grant, true, 0.40, 0.40, BTN_LEFT, 0.0).unwrap();
+    let drag = policy
+        .inject_mouse(grant, true, 0.45, 0.40, BTN_LEFT, 0.0)
+        .expect("drag");
+    assert_eq!(
+        drag,
+        vec![HostInputAction::MouseAbs { x: 14745, y: 13107 }]
+    );
+    let drop = policy
+        .inject_mouse(grant, true, 0.46, 0.41, 0, 0.0)
+        .expect("drop");
+    assert_eq!(
+        drop,
+        vec![
+            HostInputAction::MouseAbs { x: 15073, y: 13434 },
+            HostInputAction::MouseButton { button: 0, pressed: false },
+        ]
+    );
+}

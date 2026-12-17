@@ -113,6 +113,10 @@ struct BridgeState {
     snapshots_served: u64,
     snapshots_unchanged: u64,
     denied_calls: u64,
+    mouse_packets: u64,
+    mouse_button_downs: u64,
+    mouse_button_ups: u64,
+    last_buttons: u8,
 }
 
 impl BridgeState {
@@ -124,6 +128,10 @@ impl BridgeState {
             snapshots_served: 0,
             snapshots_unchanged: 0,
             denied_calls: 0,
+            mouse_packets: 0,
+            mouse_button_downs: 0,
+            mouse_button_ups: 0,
+            last_buttons: 0,
         }
     }
 
@@ -205,7 +213,7 @@ pub fn status_json() -> String {
     let grant = st.policy.active_grant().unwrap_or(0);
     let cursor = fb::cursor_snapshot();
     format!(
-        r#"{{"granted":{},"grant_id":{},"content_seq":{},"cursor_seq":{},"windows":{},"snapshots_served":{},"snapshots_unchanged":{},"denied_calls":{}}}"#,
+        r#"{{"granted":{},"grant_id":{},"content_seq":{},"cursor_seq":{},"windows":{},"snapshots_served":{},"snapshots_unchanged":{},"denied_calls":{},"mouse_packets":{},"mouse_button_downs":{},"mouse_button_ups":{},"last_buttons":{}}}"#,
         grant != 0,
         grant,
         fb::content_seq(),
@@ -214,6 +222,10 @@ pub fn status_json() -> String {
         st.snapshots_served,
         st.snapshots_unchanged,
         st.denied_calls,
+        st.mouse_packets,
+        st.mouse_button_downs,
+        st.mouse_button_ups,
+        st.last_buttons,
     )
 }
 
@@ -453,7 +465,19 @@ pub fn inject_mouse(
         if res == Err(BridgeStatus::Denied) {
             st.denied_calls = st.denied_calls.wrapping_add(1);
         }
-        res?
+        let actions = res?;
+        st.mouse_packets = st.mouse_packets.wrapping_add(1);
+        st.last_buttons = if hit { buttons } else { 0 };
+        for action in &actions {
+            if let HostInputAction::MouseButton { pressed, .. } = *action {
+                if pressed {
+                    st.mouse_button_downs = st.mouse_button_downs.wrapping_add(1);
+                } else {
+                    st.mouse_button_ups = st.mouse_button_ups.wrapping_add(1);
+                }
+            }
+        }
+        actions
     };
     emit_input_actions(&actions);
     Ok(())
@@ -526,7 +550,14 @@ pub fn release_inputs(grant_id: u64) -> Result<(), BridgeStatus> {
         if res == Err(BridgeStatus::Denied) {
             st.denied_calls = st.denied_calls.wrapping_add(1);
         }
-        res?
+        let actions = res?;
+        st.last_buttons = 0;
+        for action in &actions {
+            if let HostInputAction::MouseButton { pressed: false, .. } = *action {
+                st.mouse_button_ups = st.mouse_button_ups.wrapping_add(1);
+            }
+        }
+        actions
     };
     emit_input_actions(&actions);
     Ok(())

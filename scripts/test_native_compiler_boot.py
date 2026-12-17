@@ -235,6 +235,20 @@ def run(tmp: Path, args):
         assert "worker_allocated_after=0 arena_bytes_after=0" in compile_only, compile_only
         assert "app.elf (" in compile_only and "kind=elf" in compile_only, compile_only
         assert "CRANOS_LD_OK" in compile_only and "CRANOS_LD_EXEC" not in compile_only, compile_only
+        current = {"build_id": extract_build_id(compile_only), "artifact": "app.elf"}
+
+        def run_artifact(selector, **grants):
+            job = post_json(client, "/worker/start", {**selector, **grants})
+            result = wait_worker(client, job["id"])
+            assert result["fault_vector"] is None and result["exit_code"] == 0, result
+            assert result["allocated_bytes"] == 0, result
+            assert result["stdout"].strip() == "NATIVE_CRANOS_RUSTC_OK sum=42", result
+            return dict(result["workspace_files"])
+
+        assert run_artifact(current) == {}
+        for invalid in [dict(current, artifact="wrong.elf"), dict(current, elf="WORKER.ELF")]:
+            rejected = post_json(client, "/worker/start", invalid, expected=422)
+            assert not rejected["ok"], rejected
         print(
             f"PASS vm_exec(backend=native, cmd='build') compile-only ({dt:.2f}s): "
             f"{compile_only.splitlines()[0]}",
@@ -284,6 +298,12 @@ def run(tmp: Path, args):
         assert "worker_allocated_after=0 arena_bytes_after=0" in bad_build, bad_build
         pinned_after_fail = call_tool(client, "vm_exec", action="pinned")
         assert f"build_id={good_id}:" in pinned_after_fail, pinned_after_fail
+        stale = post_json(client, "/worker/start", current, expected=422)
+        assert "stale build_id" in stale["error"], stale
+        pinned = {"build_id": good_id, "artifact": "app.elf"}
+        assert run_artifact(pinned, toolchain=compiler_only) == {"bin/rustc": files["bin/rustc"]}
+        assert run_artifact(pinned) == {}
+        print("PASS current and pinned workers, stale selector rejection and fresh grants", flush=True)
         print("PASS vm_exec(backend=native) diagnostics + pin preserved", flush=True)
 
         # 8. Mid-build cancellation leaves zero leaked worker allocations.

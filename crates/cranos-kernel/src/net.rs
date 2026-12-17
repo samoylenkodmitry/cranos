@@ -4031,6 +4031,41 @@ impl NetStack {
         } else if method == "GET" && path_base == "/vr/captures" {
             let body = format!("{}\n", crate::vr_captures::list_captures_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vr/captures/screenshot" {
+            match crate::vr_captures::capture_desktop_screenshot_now() {
+                Ok(saved) => {
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "name": saved.name,
+                        "bytes": saved.bytes,
+                        "persisted": saved.persisted_path.is_some(),
+                        "path": saved.persisted_path,
+                        "persist_error": saved.persist_error,
+                        "note": saved.user_note("Saved"),
+                        "url": format!("/vr/captures/{}", saved.name),
+                    })
+                    .to_string()
+                        + "\n";
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = serde_json::json!({
+                        "ok": false,
+                        "error": err,
+                    })
+                    .to_string()
+                        + "\n";
+                    self.send_api_http_response(
+                        conn_idx,
+                        "500 Internal Server Error",
+                        "application/json",
+                        &body,
+                    );
+                }
+            }
+        } else if method == "POST" && path_base == "/vr/captures/sync" {
+            let body = format!("{}\n", crate::vr_captures::retry_persist_pending_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET"
             && let Some(cap_name) = path_base.strip_prefix("/vr/captures/")
         {

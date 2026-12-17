@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use cranos_runtime::block_volume::{DiscoveredVolume, discover_all_volumes};
+use cranos_runtime::capture_storage::WritableVolumeInfo;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::system_config::{
     LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig, VrRuntimePref, codec_as_str,
@@ -53,6 +54,10 @@ pub struct VolumeEntry {
 pub struct StorageSnapshot {
     pub disks: Vec<DiskEntry>,
     pub volumes: Vec<VolumeEntry>,
+    pub writable_volumes: Vec<WritableVolumeInfo>,
+    pub esp_free_mib: Option<u64>,
+    pub esp_total_mib: Option<u64>,
+    pub captures_root: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -211,7 +216,14 @@ pub fn discover_storage_snapshot() -> StorageSnapshot {
         })
         .collect();
 
-    StorageSnapshot { disks, volumes }
+    StorageSnapshot {
+        disks,
+        volumes,
+        writable_volumes: fat32::data_volume_infos(),
+        esp_free_mib: fat32::esp_free_bytes().map(|b| b >> 20),
+        esp_total_mib: fat32::esp_total_bytes().map(|b| b >> 20),
+        captures_root: crate::vr_captures::active_storage_root(),
+    }
 }
 
 pub fn status_json() -> String {
@@ -291,8 +303,31 @@ pub fn status_json() -> String {
         })
         .collect();
 
+    let writable_json: Vec<serde_json::Value> = storage
+        .writable_volumes
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "mount": w.mount,
+                "label": w.label,
+                "disk": w.disk_idx,
+                "part": w.part_num,
+                "free_mib": w.free_bytes >> 20,
+                "total_mib": w.total_bytes >> 20,
+            })
+        })
+        .collect();
+
     serde_json::json!({
         "store_path": STORE_PATH,
+        "cranos_storage": {
+            "captures_root": storage.captures_root,
+            "screenshots_dir": storage.captures_root.as_ref().map(|r| format!("{r}/Pictures/Screenshots")),
+            "recordings_dir": storage.captures_root.as_ref().map(|r| format!("{r}/Videos/Recordings")),
+            "esp_free_mib": storage.esp_free_mib,
+            "esp_total_mib": storage.esp_total_mib,
+            "writable_volumes": writable_json,
+        },
         "vr": {
             "runtime": cfg.vr.runtime.as_str(),
             "runtime_label": cfg.vr.runtime.label(),

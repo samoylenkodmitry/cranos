@@ -629,10 +629,10 @@ impl VrHostState {
             );
             if let Some(rec) = sess.active_recording.take() {
                 match rec.finish_and_store() {
-                    Ok((name, summary)) => {
+                    Ok((saved, summary)) => {
                         kprintln!(
                             "[vr] finalized MP4 on disconnect: {} ({} frames, {} ms)",
-                            name,
+                            saved.user_note("Saved"),
                             summary.video_frames,
                             summary.duration_ms
                         );
@@ -1608,7 +1608,11 @@ impl VrHostState {
                                 out.png.clone(),
                             )
                             .ok()
-                            .map(|name| format!("/vr/captures/{name}"));
+                            .map(|saved| {
+                                saved
+                                    .persisted_path
+                                    .unwrap_or_else(|| format!("/vr/captures/{}", saved.name))
+                            });
                             CutoutImage {
                                 id: req.id,
                                 size_px: out.size_px,
@@ -1819,16 +1823,17 @@ impl VrHostState {
         if let Some(rec) = sess.active_recording.take() {
             let was_crop = matches!(rec.target, RecordingTarget::CropChannel { .. });
             match rec.finish_and_store() {
-                Ok((name, summary)) => {
+                Ok((saved, summary)) => {
+                    let note = saved.user_note("Saved");
                     kprintln!(
-                        "[vr] saved MP4 {} ({}x{}, {} frames, {} ms)",
-                        name,
+                        "[vr] recording finished: {} ({}x{}, {} frames, {} ms)",
+                        note,
                         summary.width,
                         summary.height,
                         summary.video_frames,
                         summary.duration_ms
                     );
-                    sess.set_recording_note(false, Some(format!("Saved: {name}")));
+                    sess.set_recording_note(false, Some(note));
                 }
                 Err(err) => {
                     sess.set_recording_note(false, Some(err));
@@ -2024,7 +2029,7 @@ impl VrHostState {
                         "screenshot",
                         png,
                     ) {
-                        Ok(name) => format!("Saved: {name}"),
+                        Ok(saved) => saved.user_note("Saved"),
                         Err(err) => err,
                     },
                     Err(err) => err,
@@ -2103,12 +2108,12 @@ impl VrHostState {
                     );
                 }
             },
-            ClientCaptureNotice::Saved { kind, origin, name } => {
+            ClientCaptureNotice::Saved { kind, origin, saved } => {
                 let label = match origin {
-                    CaptureOrigin::ScreenShare => format!("Saved: {name}"),
-                    CaptureOrigin::LibrarySync => format!("Synced: {name}"),
+                    CaptureOrigin::ScreenShare => saved.user_note("Saved"),
+                    CaptureOrigin::LibrarySync => saved.user_note("Synced"),
                 };
-                kprintln!("[vr] headset capture stored: /vr/captures/{name}");
+                kprintln!("[vr] headset capture stored: {} (/vr/captures/{})", label, saved.name);
                 match kind {
                     CaptureKind::Screenshot => {
                         sess.screen_share_capturing = false;

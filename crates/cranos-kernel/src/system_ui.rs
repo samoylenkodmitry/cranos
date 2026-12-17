@@ -201,6 +201,53 @@ pub fn SystemWindowView(
                             );
 
                             Text(
+                                String::from("CranOS Storage & Captures"),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 13.0),
+                            );
+                            if let Some(ref root) = stor_s.captures_root {
+                                Text(
+                                    format!(
+                                        "Active root: {root}  |  Screenshots: {root}/Pictures/Screenshots  |  Recordings: {root}/Videos/Recordings"
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(accent_green, 11.5),
+                                );
+                            } else {
+                                Text(
+                                    String::from(
+                                        "Active root: RAM-only (attach a writable FAT32 CRANOS_DATA volume or leave >= 128 MiB free on ESP)",
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(accent_amber, 11.5),
+                                );
+                            }
+                            if let (Some(free), Some(tot)) = (stor_s.esp_free_mib, stor_s.esp_total_mib) {
+                                Text(
+                                    format!(
+                                        "Boot ESP (/esp0): {free} MiB free / {tot} MiB total (128 MiB strictly reserved for boot slots & configs)"
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 11.5),
+                                );
+                            }
+                            for w in &stor_s.writable_volumes {
+                                Text(
+                                    format!(
+                                        "{} (nvme{}p{}, label='{}')  |  {} MiB free / {} MiB total  |  FAT32 writable",
+                                        w.mount,
+                                        w.disk_idx,
+                                        w.part_num,
+                                        if w.label.is_empty() { "unnamed" } else { &w.label },
+                                        w.free_bytes >> 20,
+                                        w.total_bytes >> 20,
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(text_primary, 11.5),
+                                );
+                            }
+
+                            Text(
                                 format!("NVMe Storage ({} namespace(s))", stor_s.disks.len()),
                                 Modifier::empty(),
                                 de_txt(accent_cyan, 13.0),

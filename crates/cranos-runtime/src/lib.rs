@@ -34,7 +34,7 @@ pub mod iommu_domain;
 pub mod kernel_guest;
 pub mod lifecycle;
 pub mod linux_app;
-#[cfg(target_os = "zkvm")]
+#[cfg(all(target_os = "zkvm", feature = "math-shims"))]
 mod math;
 pub mod mp_table;
 pub mod net_iface;

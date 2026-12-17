@@ -17,7 +17,7 @@ cp "$ROOT/target/x86_64-cranos/release/cadence" "$ROOT/dist/cadence.elf"
 cp "$ROOT/target/x86_64-cranos/release/selected" "$ROOT/dist/selected.elf"
 # Build hosted Ring-3 headless worker, native static linker, and Ring-3 driver probe against the dedicated hosted user target spec.
 RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-user/app.ld --cfg getrandom_backend=\"custom\"" \
-    cargo +nightly build -p cranos-user --bin worker --bin cranos_ld --bin driver_probe --release \
+    cargo +nightly build -p cranos-user --bin worker --bin driver_probe -p cranos-hosted --bin cranos_ld --release \
     --target "$ROOT/x86_64-unknown-cranos.json" \
     -Z json-target-spec -Z build-std=std,panic_abort -Z build-std-features=compiler-builtins-mem \
     --manifest-path "$ROOT/Cargo.toml"

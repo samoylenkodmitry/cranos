@@ -134,6 +134,7 @@ jobs:
           python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_linux_homes.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py scripts/build_native_rustc.py scripts/test_build_native_rustc.py scripts/test_native_linker_boot.py scripts/test_native_compiler_boot.py scripts/test_native_offline_boot.py scripts/test_driver_boot.py scripts/test_driver_service_boot.py scripts/test_igb_nic_boot.py scripts/test_virtio_blk_boot.py scripts/test_virtio_gpu_boot.py scripts/test_iommu_boot.py scripts/test_native_driver_boot.py scripts/test_dev_loop_boot.py scripts/test_autonomous_drivers_boot.py
           python3 scripts/test_autonomous_drivers_boot.py --self-test
           python3 scripts/test_build_native_rustc.py
+          python3 -m py_compile scripts/build_macro_worker.py scripts/test_macro_worker.py scripts/test_macro_worker_boot.py
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"
           "$RUNNER_TEMP/venus-queue-test"
@@ -190,6 +191,13 @@ jobs:
           python3 scripts/test_shared_boot.py --efi dist/cranos.efi --app dist/private.elf \
             --reader dist/selected.elf --capture "$RUNNER_TEMP/shared"
           python3 scripts/test_system_config_boot.py --efi dist/cranos.efi
+      - name: Expand procedural macros in isolated CranOS workers
+        run: |
+          rustup toolchain install nightly-2026-10-03 --profile minimal --component rust-src
+          python3 -B scripts/test_macro_worker.py
+          python3 -B scripts/build_macro_worker.py --fetch \
+            --source tools/native-rustc/macro-worker/examples.rs --out "$RUNNER_TEMP/macro-worker/macro.elf"
+          python3 -B scripts/test_macro_worker_boot.py --efi dist/cranos.efi --worker "$RUNNER_TEMP/macro-worker/macro.elf"
       - name: Check native input, scheduling, frame delivery and process audio with KVM
         run: |
           if test -r /dev/kvm && test -w /dev/kvm; then

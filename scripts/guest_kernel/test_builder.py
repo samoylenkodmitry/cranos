@@ -1,0 +1,97 @@
+"""Fast offline checks for the app kernel build and its guest test."""
+from pathlib import Path
+import re
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import build
+from test_boot import Probe
+
+
+class BuilderTest(unittest.TestCase):
+    fragment = build.CONFIG.read_text()
+
+    def test_transport_layout(self):
+        init = (build.HERE.parent / "cranos_builder_init.c").read_text()
+        expected = re.findall(r"\bdevice=(4K@0x[0-9a-f]+:[0-9]+)", init)
+        self.assertEqual(len(expected), 6)
+        command = re.search(r'^CONFIG_CMDLINE="(.+)"$', self.fragment, re.M)[1]
+        self.assertEqual(re.findall(r"virtio_mmio\.device=(\S+)", command), expected)
+        for param in ("index=0", "id=Loopback", "pcm_substreams=1"):
+            self.assertIn(f"snd_aloop.{param}", command.split())
+
+    def test_config_drift(self):
+        resolved = self.fragment + "\nCONFIG_MITIGATION_RETPOLINE=y\nCONFIG_MITIGATION_PAGE_TABLE_ISOLATION=y"
+        build.check_config(resolved, self.fragment)
+        for key in ("VIRTIO_MMIO_CMDLINE_DEVICES", "DEBUG_FS", "TUN", "X86_X2APIC", "MITIGATION_RETPOLINE"):
+            setting = f"CONFIG_{key}=y"
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                build.check_config(resolved.replace(setting, ""), self.fragment)
+        for key in ("PCI=y", "MODULES=y", "HID=m", "CMDLINE_OVERRIDE=y"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key.split("=")[0]):
+                build.check_config(resolved + f"\nCONFIG_{key}", self.fragment)
+
+    def test_module_index_requires_builtins(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("build.subprocess.run") as run, \
+                patch("build.subprocess.check_output", return_value="(builtin)\n") as info:
+            obj = Path(tmp)
+            for name in ("modules.builtin", "modules.builtin.modinfo"):
+                (obj / name).write_bytes(b"sample")
+            output = obj / "new"
+            build.module_index(obj, output)
+            run.assert_called_once_with(["depmod", "-b", output, build.RELEASE], check=True)
+            self.assertIn("snd-aloop", [call.args[0][-1] for call in info.call_args_list])
+            info.return_value = "/lib/modules/other/virtio_mmio.ko"
+            with self.assertRaisesRegex(ValueError, "virtio_mmio"):
+                build.module_index(obj, obj / "bad")
+
+    def test_bad_archive_rejected_before_unpack(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("build.subprocess.run") as run:
+            archive = Path(tmp) / build.ARCHIVE
+            archive.write_bytes(b"damaged archive")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                build.build(Path(tmp) / "result", archive, 1)
+            run.assert_not_called()
+            self.assertEqual(list(Path(tmp).iterdir()), [archive])
+
+    def test_leave_existing_output_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            (output / "bzImage").write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                build.build(output, None, 1)
+            self.assertEqual((output / "bzImage").read_bytes(), b"keep")
+            with self.assertRaises(ValueError):
+                build.build(output / "other", None, 0)
+
+
+class ProbeTest(unittest.TestCase):
+    def test_chrome_requires_both_paint_records(self):
+        probe = Probe(True, False)
+        self.assertIsNone(probe.feed(b"console\r\nPROBE-IN", 1))
+        self.assertIsNone(probe.feed(b"IT 4\r\nPROBE-READY 9\r\n", 13))
+        self.assertIsNone(probe.feed(b"PROBE-PAINT\n", 27))
+        self.assertIsNone(probe.feed(b"other PROBE-CHANGED\nPROBE-CHANG", 40))
+        self.assertEqual(probe.feed(b"ED\r\n", 53),
+                         {"init_ms": 13, "ready_ms": 13, "paint_ms": 27, "changed_ms": 53})
+
+    def test_reject_false_success(self):
+        for record in (b"PROBE-CHANGED", b"PROBE-PAINT.extra", b"Kernel panic",
+                       b"PROBE-FAIL launcher status=1"):
+            probe = Probe(True, False)
+            probe.feed(b"PROBE-INIT 0\nPROBE-READY 1\n", 1)
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                probe.feed(record + b"\n", 2)
+
+    def test_invalid_requires_specific_failure(self):
+        for record in (b"PROBE-FAIL ext4", b"PROBE-FAIL application image", b"PROBE-READY 1"):
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                Probe(False, True).feed(b"PROBE-INIT 0\n" + record + b"\n", 1)
+        self.assertEqual(Probe(False, True).feed(
+            b"PROBE-INIT 0\nPROBE-FAIL missing app marker (No such file or directory)\n", 5),
+            {"rejected_ms": 5})
+
+
+if __name__ == "__main__":
+    unittest.main()

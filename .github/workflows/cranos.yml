@@ -134,6 +134,9 @@ jobs:
           python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_linux_homes.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py scripts/build_native_rustc.py scripts/test_build_native_rustc.py scripts/test_native_linker_boot.py scripts/test_native_compiler_boot.py scripts/test_native_offline_boot.py scripts/test_driver_boot.py scripts/test_driver_service_boot.py scripts/test_igb_nic_boot.py scripts/test_virtio_blk_boot.py scripts/test_virtio_gpu_boot.py scripts/test_iommu_boot.py scripts/test_native_driver_boot.py scripts/test_dev_loop_boot.py scripts/test_autonomous_drivers_boot.py
           python3 scripts/test_autonomous_drivers_boot.py --self-test
           python3 scripts/test_build_native_rustc.py
+          python3 -B scripts/guest_kernel/test_builder.py
+          cc -static -O2 -Wall -Wextra -Werror scripts/guest_kernel/probe.c -o "$RUNNER_TEMP/guest-kernel-probe"
+          cc -O2 -Wall -Wextra -Werror scripts/guest_kernel/pixels.c -lX11 -o "$RUNNER_TEMP/guest-kernel-pixels"
           python3 -m py_compile scripts/build_macro_worker.py scripts/test_macro_worker.py scripts/test_macro_worker_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/vr_audio.c -lasound -o "$RUNNER_TEMP/vr-audio"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_audio.c -lasound -o "$RUNNER_TEMP/test-audio"

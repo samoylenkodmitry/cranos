@@ -136,10 +136,20 @@ def run(tmp, args):
     duplicate = tmp / "duplicate.img"
     shutil.copyfile(source, duplicate)
     rejection((source, duplicate), "ambiguous frozen source volume")
-    # Damage one byte of the first payload. The index and its pin remain intact.
+    # The first payload can be an ungranted lockfile. Damage a verified
+    # object instead. The index and its pin remain intact.
     with source.open("r+b") as image:
-        size, = struct.unpack_from("<I", image.read(12), 8)
+        size, = struct.unpack_from("<I", image.read(4096), 8)
         offset = 4096 + ((size + 4095) // 4096) * 4096
+        extents = {}
+        paths = {}
+        for row in image.read(size).decode().splitlines():
+            digest, _, length, name = row.split(" ", 3)
+            if digest not in extents:
+                extents[digest] = offset
+                offset += ((int(length) + 4095) // 4096) * 4096
+            paths[name] = extents[digest]
+        offset = paths.get("inputs/0", paths["plan"])
         image.seek(offset)
         byte = image.read(1)[0]
         image.seek(offset)

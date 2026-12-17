@@ -248,11 +248,11 @@ async fn run_native_workspace(
     };
     let is_sandbox = spec.layout == NativeLayout::Sandbox;
     let exec_after = spec.exec && spec.layout == NativeLayout::Standalone;
-    let (mut ws, plan, mut macro_workers, provenance) = if let Some(source) = spec.frozen {
+    let (mut ws, plan, mut macro_workers, provenance, mut inputs) = if let Some(source) = spec.frozen {
         if !files.is_empty() || is_sandbox {
             return Err("frozen build requires standalone or kernel layout and no RAM inputs".into());
         }
-        let loaded = toolchain::load_frozen(source, pin)
+        let (loaded, inputs) = toolchain::load_frozen(source, pin)
             .await
             .map_err(String::from)?;
         let hex = |id: [u8; 32]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -272,7 +272,7 @@ async fn run_native_workspace(
             hex(pin),
             loaded.plan.invocations(spec.layout).len()
         );
-        (loaded.workspace, loaded.plan, loaded.macro_workers, info)
+        (loaded.workspace, loaded.plan, loaded.macro_workers, info, inputs)
     } else {
         let entry_path = match spec.layout {
             NativeLayout::Sandbox => files
@@ -316,7 +316,7 @@ async fn run_native_workspace(
                 .map_err(|e| format!("native workspace input '{path}' failed (errno={e})"))?;
         }
 
-        (ws, Plan::single(entry_path), alloc::collections::BTreeMap::new(), String::new())
+        (ws, Plan::single(entry_path), alloc::collections::BTreeMap::new(), String::new(), None)
     };
 
     // Step 0: expand any v3 isolated proc-macro workers before loading rustc so
@@ -383,12 +383,14 @@ async fn run_native_workspace(
                 )
             })?;
     }
-    for worker_path in plan.inline_macro_workers() {
-        let elf = macro_workers
-            .remove(worker_path)
-            .ok_or_else(|| format!("missing verified inline macro worker '{worker_path}'"))?;
-        ws.insert_input(worker_path, elf)
-            .map_err(|e| format!("inline macro worker '{worker_path}' grant failed (errno={e})"))?;
+    if inputs.is_none() {
+        for worker_path in plan.inline_macro_workers() {
+            let elf = macro_workers
+                .remove(worker_path)
+                .ok_or_else(|| format!("missing verified inline macro worker '{worker_path}'"))?;
+            ws.insert_input(worker_path, elf)
+                .map_err(|e| format!("inline macro worker '{worker_path}' grant failed (errno={e})"))?;
+        }
     }
     drop(macro_workers);
 
@@ -412,6 +414,10 @@ async fn run_native_workspace(
             time_budget_ns: 120_000_000_000,
             depth: 0,
         };
+        if let Some(source) = &mut inputs {
+            ws = source.grant(&plan, i, ws).await
+                .map_err(|err| format!("native source grant for unit {i} failed: {err}"))?;
+        }
         let rustc_proc = HeadlessProcess::load(&rustc_elf, rustc_cfg)?;
         let (comp, next) = worker::run_loaded_worker(rustc_proc, ws).await?;
         let comp_err = String::from_utf8_lossy(&comp.stderr).into_owned();
@@ -456,6 +462,7 @@ async fn run_native_workspace(
     }
     drop(rustc_elf);
 
+    drop(inputs);
     // Step 2: link natively via verified bin/ld on the same scoped workspace.
     let (ws, ld_elf, _) =
         toolchain::load_native_step(pin, &commit, "bin/ld", ws, false, is_sandbox)

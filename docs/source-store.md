@@ -76,9 +76,42 @@ The publisher rejects build scripts and procedural macros. The first format cove
 
 ### Source volume format
 
-The first 4096-byte page holds `CRANSRC1`, a little-endian u32 index length and the index SHA-256. The remaining header bytes are zero. The next pages contain a source index of at most 128 KiB in the format above. Each distinct object starts on a page boundary in order of first appearance. The reader derives offsets from the verified index. The final page ends at the namespace boundary.
+The first 4096-byte page holds `CRANSRC1`, a little-endian u32 index length and the index SHA-256. The remaining header bytes are zero. The next pages contain a source index in the format above. Versions 1 through 4 allow 128 KiB for the index. Version 5 allows 2 MiB. Each distinct object starts on a page boundary in order of first appearance. The reader derives offsets from the verified index. The final page ends at the namespace boundary.
 
 The `plan` object starts with `v1 COMPILER_PIN SNAPSHOT_PIN`. Each subsequent row contains a crate name, edition and source path. Optional fields use `+feature` or `alias=earlier_unit_number` with zero-based indices. Every dependency must contribute to the last unit. The kernel constructs the compiler arguments from these typed fields.
+
+### Per-unit files
+
+The `--scoped` option on `scripts/freeze_build.py` selects version 5. The
+default publisher still writes version 1. The same command works for the
+SHA-256 example above. The publisher includes each package manifest and
+its source directory. It includes the package README.md when present.
+It stops at nested package manifests. A separate publisher can select
+extra files such as generated modules through `write_inputs`.
+
+The header uses `v5 COMPILER_PIN SNAPSHOT_PIN`. Each unit has one
+non-executable file named `inputs/N`. N is its zero-based decimal position
+in dependency order. The index pins each list along with the plan.
+Each line contains one UTF-8 path under `cranos/` or `vendor/` with
+a final LF. Paths follow strict byte order. Each list must include the
+unit entry point. A list cannot grant the plan or a worker executable.
+Version 5 accepts typed `cargo:` settings and inline `proc-macro:`
+dependencies. Version 3 or 4 handles pre-expansion through `macro:`.
+
+The kernel reads and verifies the list immediately before each compiler
+invocation. It grants the selected files and the inline macro workers
+required by that unit and its dependencies. Sealing the declared output
+removes the grants and scratch files. The sysroot and all sealed outputs
+remain available. A failed read or cancellation drops the entire workspace.
+
+Version 5 accepts up to 256 units with a 128 KiB plan. The plan and
+sources share 128 MiB on disk. Each list can occupy 256 KiB and select
+up to 16 MiB of source data. The publisher limits each selection to 960
+files. The volume can hold up to 16 macro workers with 16 MiB per worker
+and 32 MiB combined. Each live workspace still has a 1,024-file limit
+including the sysroot. The 128 MiB workspace budget covers the selected
+sources, loaded workers and compiler products. The sysroot has its own
+byte budget. A large graph can still exhaust the workspace with archives.
 
 ### Frozen compiler settings
 

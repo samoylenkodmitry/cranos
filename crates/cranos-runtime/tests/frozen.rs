@@ -2,7 +2,7 @@ use cranos_runtime::{
     builder::{NativeBuildSpec, NativeLayout},
     checkpoint, drive,
     source_store::frozen::{LoadedFrozen, MacroExpansion, Volume, decode_macro_reply},
-    toolchain::{Id, PAGE, Source},
+    toolchain::{CHUNK, Id, PAGE, Source},
     worker::EACCES,
 };
 use sha2::{Digest, Sha256};
@@ -17,6 +17,7 @@ impl Source for Disk {
     async fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), &'static str> {
         assert_eq!(offset % PAGE, 0);
         assert_eq!(out.len() % PAGE, 0);
+        assert!(out.len() <= CHUNK);
         checkpoint().await;
         out.copy_from_slice(&self.0[offset..offset + out.len()]);
         Ok(())
@@ -40,18 +41,20 @@ fn versioned_with_files(version: &str, graph: &str, extra: &[(&str, &str, &[u8])
     ];
     entries.extend_from_slice(extra);
     entries.sort_by_key(|&(name, _, _)| name);
-    let mut bytes = vec![0; 2 * PAGE];
+    let mut payload = Vec::new();
     let mut index = String::new();
     let mut seen = BTreeSet::new();
     for (name, mode, data) in entries {
         let id = Sha256::digest(data);
         index.push_str(&format!("{id:x} {mode} {} {name}\n", data.len()));
         if seen.insert(id) {
-            bytes.extend_from_slice(data);
-            bytes.resize(bytes.len().next_multiple_of(PAGE), 0);
+            payload.extend_from_slice(data);
+            payload.resize(payload.len().next_multiple_of(PAGE), 0);
         }
     }
     let pin = Id::from(Sha256::digest(&index));
+    let mut bytes = vec![0; PAGE + index.len().next_multiple_of(PAGE)];
+    bytes.extend(payload);
     bytes[..8].copy_from_slice(b"CRANSRC1");
     bytes[8..12].copy_from_slice(&(index.len() as u32).to_le_bytes());
     bytes[12..44].copy_from_slice(&pin);
@@ -215,11 +218,31 @@ fn published_cargo_projection() {
         macro_workers,
     } = run(vol.load(&mut disk, toolchain)).unwrap();
     assert!(macro_workers.is_empty());
+    let steps = plan
+        .invocations(NativeLayout::Standalone)
+        .collect::<Vec<_>>();
     assert_eq!(
-        ws.get("cranos/Cargo.lock"),
-        Some(include_bytes!("../../../Cargo.lock").as_slice())
+        vol.is_scoped(),
+        std::env::var("CRANOS_TEST_MODE").as_deref() == Ok("scoped")
     );
-    let steps = plan.invocations(NativeLayout::Standalone).collect::<Vec<_>>();
+    if vol.is_scoped() {
+        let mut ws = ws;
+        assert_eq!(ws.file_count(), 0);
+        for (i, step) in steps.iter().enumerate() {
+            ws = run(vol.grant_unit(&mut disk, &plan, i, ws)).unwrap();
+            let entry = step.args.last().unwrap().strip_prefix('/').unwrap();
+            assert!(ws.get(entry).is_some());
+            assert!(ws.get("cranos/Cargo.lock").is_none());
+            ws.insert(&step.output, vec![1]).unwrap();
+            ws = ws.seal_output(&step.output).unwrap();
+            assert_eq!(ws.file_count(), i + 1);
+        }
+    } else {
+        assert_eq!(
+            ws.get("cranos/Cargo.lock"),
+            Some(include_bytes!("../../../Cargo.lock").as_slice())
+        );
+    }
     assert_eq!(steps.len(), 3);
     let root = &steps[2].args;
     assert!(
@@ -679,5 +702,201 @@ fn rejects_invalid_v4_inline_proc_macro_plans() {
         let (mut disk, pin) = versioned_with_files(version, &graph, &extra);
         let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
         assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "{version} {graph}");
+    }
+}
+
+#[test]
+fn large_scoped_index_reads_in_chunks_and_keeps_only_live_files() {
+    let mut graph = String::from("lib0 2024 cranos/lib.rs\n");
+    let mut names = vec!["inputs/0".to_string()];
+    for i in 1..256 {
+        graph.push_str(&format!("lib{i} 2024 cranos/lib.rs dep={}\n", i - 1));
+        names.push(format!("inputs/{i}"));
+    }
+    let filler: Vec<_> = (0..1500).map(|i| format!("vendor/unused/{i}")).collect();
+    let mut extra: Vec<_> = names
+        .iter()
+        .map(|n| (n.as_str(), "644", b"cranos/lib.rs\n".as_slice()))
+        .collect();
+    extra.extend(filler.iter().map(|n| (n.as_str(), "644", b"".as_slice())));
+    let (mut disk, pin) = versioned_with_files("v5", &graph, &extra);
+    assert!(u32::from_le_bytes(disk.0[8..12].try_into().unwrap()) as usize > CHUNK);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    let mut ws = loaded.workspace;
+    for (i, step) in loaded
+        .plan
+        .invocations(NativeLayout::Standalone)
+        .enumerate()
+    {
+        ws = run(vol.grant_unit(&mut disk, &loaded.plan, i, ws)).unwrap();
+        assert_eq!(ws.file_count(), i + 1);
+        ws.insert(&step.output, vec![1]).unwrap();
+        ws = ws.seal_output(&step.output).unwrap();
+    }
+    assert_eq!(ws.file_count(), 256);
+    graph.push_str("overflow 2024 cranos/main.rs dep=255\n");
+    let (mut disk, pin) = versioned_with_files("v5", &graph, &extra);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    assert!(matches!(
+        run(vol.load(&mut disk, [0xaa; 32])),
+        Err("invalid frozen crate")
+    ));
+}
+
+#[test]
+fn scoped_sources_expire_at_seal_but_dependencies_survive() {
+    let graph = "a 2021 vendor/dep/src/lib.rs\nproc-macro:derive macros/derive.elf\n\
+                 b 2024 cranos/lib.rs\ncargo:rustc-cfg=feature_b\n\
+                 app 2024 cranos/main.rs a=0 b=1\n";
+    let (mut disk, pin) = versioned_with_files(
+        "v5",
+        graph,
+        &[
+            ("inputs/0", "644", b"vendor/dep/src/lib.rs\n"),
+            ("inputs/1", "644", b"cranos/lib.rs\n"),
+            ("inputs/2", "644", b"cranos/main.rs\n"),
+            ("macros/derive.elf", "755", b"worker"),
+        ],
+    );
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    assert!(vol.is_scoped());
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    assert!(loaded.macro_workers.is_empty());
+    let mut sysroot = cranos_runtime::worker::Workspace::default();
+    sysroot.insert_input("lib/sysroot", vec![1; 7]).unwrap();
+    let mut ws = loaded.workspace.mount_inputs(sysroot).unwrap();
+    let bytes = ws.remaining_bytes();
+    let entries = ["vendor/dep/src/lib.rs", "cranos/lib.rs", "cranos/main.rs"];
+    for (i, step) in loaded
+        .plan
+        .invocations(NativeLayout::Standalone)
+        .enumerate()
+    {
+        ws = run(vol.grant_unit(&mut disk, &loaded.plan, i, ws)).unwrap();
+        for (j, path) in entries.iter().enumerate() {
+            assert_eq!(ws.get(path).is_some(), i == j);
+        }
+        assert_eq!(ws.get("macros/derive.elf").is_some(), i != 1);
+        assert_eq!(step.args.contains(&"--cfg=feature_b".into()), i == 1);
+        assert!(ws.get("inputs/0").is_none() && ws.get("cranos/Cargo.lock").is_none());
+        assert_eq!(ws.insert(entries[i], vec![1]), Err(EACCES));
+        assert!(ws.clone().seal_output(entries[i]).is_err());
+        if i == 0 {
+            assert!(run(vol.grant_unit(&mut disk, &loaded.plan, 1, ws.clone())).is_err());
+        }
+        ws.insert("scratch", vec![2; 10]).unwrap();
+        ws.insert(&step.output, vec![3]).unwrap();
+        ws = ws.seal_output(&step.output).unwrap();
+        assert_eq!(ws.file_count(), i + 2);
+        assert_eq!(ws.remaining_bytes(), bytes - i - 1);
+        assert_eq!(ws.get("lib/sysroot"), Some([1; 7].as_slice()));
+        assert_eq!(ws.insert(&step.output, vec![4]), Err(EACCES));
+        assert!(ws.get(entries[i]).is_none() && ws.get("macros/derive.elf").is_none());
+    }
+}
+
+#[test]
+fn deferred_grants_verify_lists_and_payloads_on_each_attempt() {
+    let graph = "app 2024 cranos/main.rs\n";
+    let (mut disk, pin) = versioned_with_files(
+        "v5",
+        graph,
+        &[("inputs/0", "644", b"cranos/lib.rs\ncranos/main.rs\n")],
+    );
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    let mut polls = 0;
+    let cancelled = drive(
+        vol.grant_unit(&mut disk, &loaded.plan, 0, loaded.workspace),
+        || {
+            polls += 1;
+            if polls == 3 {
+                Err(Err("cancelled"))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(matches!(cancelled, Err("cancelled")));
+    for needle in [b"cranos/lib.rs\ncranos/main.rs\n".as_slice(), b"entry"] {
+        let pos = disk
+            .0
+            .chunks(PAGE)
+            .position(|p| p.starts_with(needle))
+            .unwrap()
+            * PAGE;
+        disk.0[pos] ^= 1;
+        let retry = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+        assert!(matches!(
+            run(vol.grant_unit(&mut disk, &retry.plan, 0, retry.workspace)),
+            Err("invalid source object")
+        ));
+        disk.0[pos] ^= 1;
+    }
+    let retry = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    assert_eq!(
+        run(vol.grant_unit(&mut disk, &retry.plan, 0, retry.workspace))
+            .unwrap()
+            .file_count(),
+        2
+    );
+}
+
+#[test]
+fn scoped_input_lists_require_exact_coverage_and_canonical_source_paths() {
+    let graph = "app 2024 cranos/main.rs\n";
+    let entry = b"cranos/main.rs\n".as_slice();
+    for bad in [
+        "cranos/lib.rs\n",
+        "cranos/main.rs",
+        "cranos/main.rs\r\n",
+        "/cranos/main.rs\n",
+        "cranos/main.rs\ncranos/main.rs\n",
+        "cranos/main.rs\ncranos/lib.rs\n",
+        "cranos/main.rs\nplan\n",
+        "cranos/main.rs\nmacros/derive.elf\n",
+        "cranos/main.rs\nvendor/../plan\n",
+        "cranos/main.rs\nvendor/missing.rs\n",
+    ] {
+        let (mut disk, pin) =
+            versioned_with_files("v5", graph, &[("inputs/0", "644", bad.as_bytes())]);
+        let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+        let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+        assert!(
+            run(vol.grant_unit(&mut disk, &loaded.plan, 0, loaded.workspace)).is_err(),
+            "{bad}"
+        );
+    }
+    for (version, body, files) in [
+        ("v4", graph, vec![("inputs/0", "644", entry)]),
+        ("v5", graph, vec![]),
+        (
+            "v5",
+            graph,
+            vec![("inputs/0", "644", entry), ("inputs/1", "644", entry)],
+        ),
+        ("v5", GRAPH, vec![("inputs/0", "644", entry)]),
+        (
+            "v5",
+            GRAPH,
+            vec![
+                ("inputs/0", "644", entry),
+                ("inputs/1", "644", entry),
+                ("inputs/3", "644", entry),
+            ],
+        ),
+    ] {
+        let (mut disk, pin) = versioned_with_files(version, body, &files);
+        let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err());
+    }
+    for bad in ["inputs/00", "inputs/-1", "inputs/256", "inputs/x"] {
+        let (mut disk, pin) = versioned_with_files(
+            "v5",
+            graph,
+            &[("inputs/0", "644", entry), (bad, "644", entry)],
+        );
+        assert!(run(Volume::open(&mut disk, pin)).is_err());
     }
 }

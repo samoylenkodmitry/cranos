@@ -23,12 +23,16 @@ jobs:
           cargo +nightly run --locked -p cranos-runtime --example unpack_source_store -- \
             "$store" "$pin" "$store/tree"
           # Exercise the real Cargo unit graph with a fixture compiler identity.
-          frozen=$(python3 -B scripts/freeze_build.py "$store/source.img" \
-            --extractor target/debug/examples/unpack_source_store --store "$store" \
-            --snapshot "$pin" --compiler "$(printf '%064d' 1)" \
-            --package cranos-boot-info --example sha256)
-          CRANOS_TEST_VOLUME="$store/source.img" CRANOS_TEST_PIN="$frozen" \
-            cargo +nightly test --locked -p cranos-runtime --test frozen -- --ignored
+          for mode in eager scoped; do
+            flags=()
+            if [[ "$mode" == scoped ]]; then flags+=(--scoped); fi
+            frozen=$(python3 -B scripts/freeze_build.py "$store/$mode.img" "${flags[@]}" \
+              --extractor target/debug/examples/unpack_source_store --store "$store" \
+              --snapshot "$pin" --compiler "$(printf '%064d' 1)" \
+              --package cranos-boot-info --example sha256)
+            CRANOS_TEST_VOLUME="$store/$mode.img" CRANOS_TEST_PIN="$frozen" CRANOS_TEST_MODE="$mode" \
+              cargo +nightly test --locked -p cranos-runtime --test frozen -- --ignored
+          done
           cd "$store/tree/cranos"
           export CARGO_HOME="$(mktemp -d)" CARGO_NET_OFFLINE=true
           cargo +nightly metadata --all-features --frozen --format-version 1 >/dev/null

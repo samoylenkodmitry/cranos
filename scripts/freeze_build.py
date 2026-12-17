@@ -75,12 +75,49 @@ def verified_settings(stdout, expected_sha256, package):
     return fields
 
 
-def project(root, dest, snapshot, toolchain, graph, metadata):
+def write_inputs(dest, selections):
+    """Pin one exact set of projected source paths per unit in plan order."""
+    if not 1 <= len(selections) <= 256:
+        raise ValueError("invalid number of input lists")
+    lists = dest / "inputs"
+    lists.mkdir()
+    for i, paths in enumerate(selections):
+        if not 1 <= len(paths) <= 960 or len(set(paths)) != len(paths):
+            raise ValueError("invalid unit file count or duplicate")
+        total = 0
+        for name in paths:
+            path = dest / name
+            if (not name.startswith(("cranos/", "vendor/")) or ".." in Path(name).parts
+                    or Path(name).as_posix() != name or "\n" in name or "\r" in name
+                    or path.resolve() != dest.resolve() / name or not path.is_file()):
+                raise ValueError("invalid unit input")
+            total += path.stat().st_size
+        data = ("\n".join(sorted(paths)) + "\n").encode()
+        if total > 16 << 20 or len(data) > 256 << 10:
+            raise ValueError("oversized unit inputs")
+        (lists / str(i)).write_bytes(data)
+
+
+def package_files(folder, package):
+    """A source directory can contain other packages with separate grants."""
+    for directory, children, names in os.walk(folder):
+        here = Path(directory)
+        if here != package and "Cargo.toml" in names:
+            children.clear()
+            continue
+        for name in names:
+            yield here / name
+
+
+def project(root, dest, snapshot, toolchain, graph, metadata, *, scoped=False):
     """Normalize paths and edge indices. Never forward Cargo command lines to a worker."""
-    if graph["version"] != 1 or len(graph["roots"]) != 1 or not 1 <= len(graph["units"]) <= 32:
-        raise ValueError("expected one root and up to 32 units")
+    limit = 256 if scoped else 32
+    if graph["version"] != 1 or len(graph["roots"]) != 1 or not 1 <= len(graph["units"]) <= limit:
+        raise ValueError(f"expected one root and up to {limit} units")
     packages = {p["id"]: Path(p["manifest_path"]).resolve() for p in metadata["packages"]}
-    lines = [f"v1 {check_pin(toolchain)} {check_pin(snapshot)}"]
+    version = "v5" if scoped else "v1"
+    lines = [f"{version} {check_pin(toolchain)} {check_pin(snapshot)}"]
+    selections = []
     selected = {root / "cranos/Cargo.lock", root / "cranos/Cargo.toml"}
     active = set()
     built = {}
@@ -107,12 +144,25 @@ def project(root, dest, snapshot, toolchain, graph, metadata):
                 or not rel.endswith(".rs") or any(c.isspace() for c in rel)):
             raise ValueError("unsupported crate entry")
         manifest.relative_to(root)
-        selected.update([manifest, entry])
+        files = {manifest, entry}
         # Include modules and embedded data only from this source directory.
         src = manifest.parent / "src"
-        selected.update(f for f in src.rglob("*") if f.is_file())
+        folders = {src}
         if top and entry.name == "main.rs" and not entry.is_relative_to(src):
-            selected.update(f for f in entry.parent.rglob("*") if f.is_file())
+            folders.add(entry.parent)
+        if scoped:
+            for folder in folders:
+                files.update(package_files(folder, manifest.parent))
+            readme = manifest.parent / "README.md"
+            if readme.is_file():
+                files.add(readme)
+            if any((p / "Cargo.toml").is_file() for p in entry.parents
+                   if p != manifest.parent and p.is_relative_to(manifest.parent)):
+                raise ValueError("crate entry belongs to a different package")
+        else:
+            for folder in folders:
+                files.update(f for f in folder.rglob("*") if f.is_file())
+        selected.update(files)
         name = identifier(target["name"].replace("-", "_"))
         fields = [name, target["edition"], rel]
         for feature in sorted(unit["features"]):
@@ -131,13 +181,15 @@ def project(root, dest, snapshot, toolchain, graph, metadata):
         active.remove(i)
         built[i] = len(built)
         lines.append(" ".join(fields))
+        if scoped:
+            selections.append([f.relative_to(root).as_posix() for f in files])
         return built[i]
 
     visit(graph["roots"][0])
     if len(built) != len(graph["units"]):
         raise ValueError("unreachable compile unit")
     plan = ("\n".join(lines) + "\n").encode()
-    if len(plan) > 32768 or len(selected) > 960:
+    if len(plan) > (128 << 10 if scoped else 32768) or (not scoped and len(selected) > 960):
         raise ValueError("native plan too large")
     dest.mkdir()
     (dest / "plan").write_bytes(plan)
@@ -146,11 +198,13 @@ def project(root, dest, snapshot, toolchain, graph, metadata):
         rel = source.relative_to(root)
         total += source.stat().st_size
         if (source.is_symlink() or source.resolve() != source or rel.parts[0] not in ("cranos", "vendor")
-                or total > 16 << 20):
+                or total > (128 << 20 if scoped else 16 << 20)):
             raise ValueError("invalid or oversized frozen source selection")
         out = dest / rel
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, out)
+    if scoped:
+        write_inputs(dest, selections)
 
 
 def write_volume(folder, dest):
@@ -161,7 +215,7 @@ def write_volume(folder, dest):
         pin = pack(folder, store)
         objects = store / "objects"
         index = (objects / pin).read_bytes()
-        if len(index) > 128 << 10:
+        if len(index) > (2 << 20 if (folder / "inputs/0").is_file() else 128 << 10):
             raise ValueError("frozen index too large")
         image = store / "image"
         with image.open("xb") as stream:
@@ -202,7 +256,7 @@ def freeze(args):
                       "--target", str(cwd / TARGET), "--release", "--unit-graph",
                       "--package", args.package, *kind)
         dest = scratch / "projection"
-        project(root, dest, args.snapshot, args.compiler, graph, metadata)
+        project(root, dest, args.snapshot, args.compiler, graph, metadata, scoped=args.scoped)
         return write_volume(dest, args.output)
 
 
@@ -215,6 +269,7 @@ if __name__ == "__main__":
     ap.add_argument("--extractor", type=Path, required=True, help="trusted unpack_source_store executable")
     ap.add_argument("--toolchain", default="nightly")
     ap.add_argument("--package", required=True)
+    ap.add_argument("--scoped", action="store_true", help="grant sources separately to each compiler unit (v5)")
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--bin")
     group.add_argument("--example")

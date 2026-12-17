@@ -279,7 +279,7 @@ impl Catalog {
 
     /// Skip unrelated disks. A caller must reject duplicate matches.
     pub async fn open(source: &mut impl Source, pin: Id) -> Result<Option<Self>> {
-        let Some(index) = read_index(source, pin, MAGIC).await? else {
+        let Some(index) = read_index(source, pin, MAGIC, INDEX_LIMIT).await? else {
             return Ok(None);
         };
         Self::parse(&index, source.size()).map(Some)
@@ -291,6 +291,7 @@ pub(crate) async fn read_index(
     source: &mut impl Source,
     pin: Id,
     magic: &[u8; 8],
+    limit: usize,
 ) -> Result<Option<Vec<u8>>> {
     if source.size() < PAGE {
         return Ok(None);
@@ -301,15 +302,19 @@ pub(crate) async fn read_index(
         return Ok(None);
     }
     let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-    if !(1..=INDEX_LIMIT).contains(&len)
+    if !(1..=limit).contains(&len)
         || header[44..].iter().any(|&byte| byte != 0)
         || PAGE + align(len)? > source.size()
     {
         return Err("invalid build volume header");
     }
     let mut index = vec![0; align(len)?];
-    source.read(PAGE, &mut index).await?;
-    if Id::from(Sha256::digest(&index[..len])) != pin {
+    let mut hash = Sha256::new();
+    for (i, chunk) in index.chunks_mut(CHUNK).enumerate() {
+        source.read(PAGE + i * CHUNK, chunk).await?;
+        hash.update(&chunk[..chunk.len().min(len - i * CHUNK)]);
+    }
+    if Id::from(hash.finalize()) != pin {
         return Err("manifest digest mismatch");
     }
     index.truncate(len);

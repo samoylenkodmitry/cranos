@@ -279,6 +279,7 @@ fn paths_collide(a: &str, b: &str) -> bool {
 pub struct Workspace {
     files: BTreeMap<String, Vec<u8>>,
     inputs: BTreeSet<String>,
+    step_inputs: Vec<String>,
     dirs: BTreeSet<String>,
     total_bytes: usize,
     max_files: usize,
@@ -297,6 +298,7 @@ impl Workspace {
         Self {
             files: BTreeMap::new(),
             inputs: BTreeSet::new(),
+            step_inputs: Vec::new(),
             dirs: BTreeSet::new(),
             total_bytes: 0,
             max_files,
@@ -324,6 +326,7 @@ impl Workspace {
     pub fn mount_inputs(mut self, inputs: Self) -> Result<Self, i64> {
         if self.has_mount
             || inputs.has_mount
+            || !inputs.step_inputs.is_empty()
             || !inputs.dirs.is_empty()
             || inputs.files.len() != inputs.inputs.len()
         {
@@ -354,11 +357,24 @@ impl Workspace {
         Ok(())
     }
 
+    /// Reserve new paths for a single compiler step. Existing inputs,
+    /// including mounted files, must never expire with the step.
+    pub(crate) fn scope_inputs(&mut self, paths: &[&str]) -> Result<(), i64> {
+        if !self.step_inputs.is_empty() || paths.iter().any(|p| self.inputs.contains(*p)) {
+            return Err(EINVAL);
+        }
+        self.step_inputs = paths.iter().map(|p| String::from(*p)).collect();
+        Ok(())
+    }
+
     /// After a worker exits, carry only its declared output into the next
     /// process. No writable scratch files or directories cross this boundary.
     pub fn seal_output(mut self, path: &str) -> Result<Self, i64> {
         if self.inputs.contains(path) || self.get(path).is_none_or(|data| data.is_empty()) {
             return Err(EINVAL);
+        }
+        for name in self.step_inputs.drain(..) {
+            self.inputs.remove(&name);
         }
         self.inputs.insert(path.to_string());
         self.files.retain(|name, _| self.inputs.contains(name));

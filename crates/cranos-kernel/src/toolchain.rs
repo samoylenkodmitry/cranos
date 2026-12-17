@@ -1,7 +1,7 @@
 //! Explicit, cancellable scans of a pinned offline build volume. The desktop
 //! polls one read at a time. Neither the ESP nor a Linux guest is involved.
 use crate::{build_job::Slot, cpu, nvme};
-use cranos_runtime::source_store::frozen::{LoadedFrozen, Volume};
+use cranos_runtime::source_store::frozen::{LoadedFrozen, Plan, Volume};
 use cranos_runtime::toolchain::{Catalog, Id, Source, TARGET, digest};
 use cranos_runtime::worker::Workspace;
 use serde_json::json;
@@ -54,7 +54,18 @@ async fn open(pin: Id) -> Result<(Disk, Catalog)> {
     found.ok_or("pinned build volume not found")
 }
 
-pub async fn load_frozen(pin: Id, compiler: Id) -> Result<LoadedFrozen> {
+pub struct FrozenInputs {
+    disk: Disk,
+    volume: Volume,
+}
+
+impl FrozenInputs {
+    pub async fn grant(&mut self, plan: &Plan, i: usize, ws: Workspace) -> Result<Workspace> {
+        self.volume.grant_unit(&mut self.disk, plan, i, ws).await
+    }
+}
+
+pub async fn load_frozen(pin: Id, compiler: Id) -> Result<(LoadedFrozen, Option<FrozenInputs>)> {
     let mut found = None;
     for disk in disks() {
         let mut disk = disk?;
@@ -66,7 +77,9 @@ pub async fn load_frozen(pin: Id, compiler: Id) -> Result<LoadedFrozen> {
         }
     }
     let (mut disk, volume) = found.ok_or("pinned frozen source volume not found")?;
-    volume.load(&mut disk, compiler).await
+    let loaded = volume.load(&mut disk, compiler).await?;
+    let inputs = volume.is_scoped().then_some(FrozenInputs { disk, volume });
+    Ok((loaded, inputs))
 }
 
 pub struct Selection {

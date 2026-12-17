@@ -16,6 +16,11 @@ use alloc::{
 
 const MAX_UNITS: usize = 32;
 const MAX_BYTES: usize = 16 << 20;
+const SCOPED_UNITS: usize = 256;
+const SCOPED_BYTES: usize = 128 << 20;
+const SCOPED_INDEX: usize = 2 << 20;
+const SCOPED_PLAN: usize = 128 << 10;
+const INPUT_LIST: usize = 256 << 10;
 const MAX_MACRO_WORKERS: usize = 8;
 const MAX_MACRO_WORKER_BYTES: usize = 16 << 20;
 const MAX_MACRO_WORKERS_TOTAL: usize = 32 << 20;
@@ -45,9 +50,7 @@ pub fn decode_macro_reply(stdout: &[u8]) -> Result<&str> {
     let rest = text
         .strip_prefix("CRNMAC1\n")
         .ok_or("invalid macro reply protocol")?;
-    let (len_str, body) = rest
-        .split_once('\n')
-        .ok_or("missing macro reply length")?;
+    let (len_str, body) = rest.split_once('\n').ok_or("missing macro reply length")?;
     if len_str.is_empty()
         || len_str.len() > 6
         || !len_str.bytes().all(|b| b.is_ascii_digit())
@@ -78,6 +81,7 @@ fn is_safe_scoped_path(path: &str, prefix: &str, suffix: &str) -> bool {
 pub struct Volume {
     index: Index,
     offsets: BTreeMap<Id, (usize, usize)>,
+    lists: usize,
 }
 
 struct Payloads<'a, S> {
@@ -101,34 +105,57 @@ impl<S: Source + Send> Objects for Payloads<'_, S> {
 
 impl Volume {
     pub async fn open(disk: &mut impl Source, pin: Id) -> Result<Option<Self>> {
-        let Some(bytes) = read_index(disk, pin, b"CRANSRC1").await? else {
+        let Some(bytes) = read_index(disk, pin, b"CRANSRC1", SCOPED_INDEX).await? else {
             return Ok(None);
         };
         let index = Index::parse(&bytes).await?;
-        if index.find(LOCK).is_none_or(|f| f.size == 0)
-            || index.find(PLAN).is_none_or(|f| f.size > 32768)
+        let scoped = index.find("inputs/0").is_some();
+        let plan_limit = if scoped { SCOPED_PLAN } else { 32768 };
+        let source_limit = if scoped { SCOPED_BYTES } else { MAX_BYTES };
+        let worker_limit = if scoped { 16 } else { MAX_MACRO_WORKERS };
+        if (!scoped && bytes.len() > 128 << 10)
+            || index.find(LOCK).is_none_or(|f| f.size == 0)
+            || index.find(PLAN).is_none_or(|f| f.size > plan_limit)
         {
             return Err("invalid frozen source selection");
         }
         let mut offset = PAGE + bytes.len().next_multiple_of(PAGE);
+        drop(bytes);
         let mut offsets = BTreeMap::new();
         let mut source_bytes = 0usize;
         let mut macro_workers = 0usize;
         let mut macro_bytes = 0usize;
-        for file in index.files() {
-            if file.path == PLAN
-                || file.path.starts_with("cranos/")
-                || file.path.starts_with("vendor/")
-            {
+        let mut lists = 0;
+        for (n, file) in index.files().iter().enumerate() {
+            if n > 0 && n % super::BATCH_FILES == 0 {
+                crate::checkpoint().await;
+            }
+            if let Some(suffix) = file.path.strip_prefix("inputs/") {
+                let i = suffix
+                    .parse::<usize>()
+                    .map_err(|_| "invalid frozen input list")?;
+                if !scoped
+                    || i >= SCOPED_UNITS
+                    || file.path != format!("inputs/{i}")
+                    || file.executable()
+                    || !(1..=INPUT_LIST).contains(&file.size)
+                {
+                    return Err("invalid frozen input list");
+                }
+                lists += 1;
+            } else if file.path == PLAN || source_path(&file.path) {
                 source_bytes = source_bytes
                     .checked_add(file.size)
                     .ok_or("invalid frozen source selection")?;
-                if source_bytes > MAX_BYTES {
+                if source_bytes > source_limit {
                     return Err("invalid frozen source selection");
                 }
             } else if is_safe_scoped_path(&file.path, "macros/", ".elf") && file.executable() {
                 macro_workers += 1;
-                if macro_workers > MAX_MACRO_WORKERS || file.size == 0 || file.size > MAX_MACRO_WORKER_BYTES {
+                if macro_workers > worker_limit
+                    || file.size == 0
+                    || file.size > MAX_MACRO_WORKER_BYTES
+                {
                     return Err("invalid frozen macro worker");
                 }
                 macro_bytes = macro_bytes
@@ -154,7 +181,15 @@ impl Volume {
         if offset != disk.size() {
             return Err("frozen volume length mismatch");
         }
-        Ok(Some(Self { index, offsets }))
+        Ok(Some(Self {
+            index,
+            offsets,
+            lists,
+        }))
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        self.lists != 0
     }
 
     pub async fn load(
@@ -170,9 +205,21 @@ impl Volume {
             .index
             .find(PLAN)
             .unwrap()
-            .load(&mut store, 32768)
+            .load(&mut store, SCOPED_PLAN)
             .await?;
-        let plan = Plan::parse(&data, &self.index, compiler)?;
+        let plan = Plan::parse(&data, &self.index, compiler, self.is_scoped())?;
+        if self.is_scoped() {
+            if self.lists != plan.units.len()
+                || (0..self.lists).any(|i| self.index.find(&format!("inputs/{i}")).is_none())
+            {
+                return Err("frozen input lists do not match plan");
+            }
+            return Ok(LoadedFrozen {
+                workspace: Workspace::default(),
+                plan,
+                macro_workers: BTreeMap::new(),
+            });
+        }
         let paths: Vec<_> = self
             .index
             .files()
@@ -199,6 +246,62 @@ impl Volume {
             macro_workers,
         })
     }
+
+    /// Grant exactly one pinned file list and the macro workers needed to
+    /// read this unit's dependencies. Sealing the output revokes both.
+    pub async fn grant_unit(
+        &self,
+        disk: &mut (impl Source + Send),
+        plan: &Plan,
+        i: usize,
+        mut workspace: Workspace,
+    ) -> Result<Workspace> {
+        let unit = plan.units.get(i).ok_or("unknown frozen unit")?;
+        let mut store = Payloads {
+            disk,
+            offsets: &self.offsets,
+        };
+        let data = self
+            .index
+            .find(&format!("inputs/{i}"))
+            .ok_or("missing frozen input list")?
+            .load(&mut store, INPUT_LIST)
+            .await?;
+        let list = core::str::from_utf8(&data)
+            .ok()
+            .and_then(|s| s.strip_suffix('\n'))
+            .ok_or("invalid frozen input list")?;
+        let mut remaining = MAX_BYTES;
+        let mut paths = Vec::new();
+        for (n, path) in list.split('\n').enumerate() {
+            if n > 0 && n % super::BATCH_FILES == 0 {
+                crate::checkpoint().await;
+            }
+            if !source_path(path)
+                || paths.last().is_some_and(|&prev| prev >= path)
+                || paths.len() >= workspace.remaining_files()
+            {
+                return Err("invalid frozen unit input");
+            }
+            let file = self.index.find(path).ok_or("unknown frozen unit input")?;
+            remaining = remaining
+                .checked_sub(file.size)
+                .ok_or("frozen unit sources too large")?;
+            paths.push(path);
+        }
+        if paths.binary_search(&unit.path.as_str()).is_err() {
+            return Err("missing frozen unit entry");
+        }
+        paths.extend(plan.unit_inline_workers(i));
+        workspace
+            .scope_inputs(&paths)
+            .map_err(|_| "overlapping frozen units")?;
+        self.index.grant(&mut store, workspace, &paths).await
+    }
+}
+
+fn source_path(path: &str) -> bool {
+    path.starts_with("cranos/") || path.starts_with("vendor/")
 }
 
 pub struct Plan {
@@ -323,14 +426,23 @@ fn ident(s: &str) -> bool {
 }
 
 impl Plan {
-    fn parse(bytes: &[u8], index: &Index, compiler: Id) -> Result<Self> {
+    fn parse(bytes: &[u8], index: &Index, compiler: Id, scoped: bool) -> Result<Self> {
         let mut rows = core::str::from_utf8(bytes)
             .map_err(|_| "invalid frozen plan encoding")?
             .lines();
         let header: Vec<_> = rows.next().unwrap_or_default().split(' ').collect();
-        let [version @ ("v1" | "v2" | "v3" | "v4"), toolchain, snapshot] = header.as_slice() else {
+        let [
+            version @ ("v1" | "v2" | "v3" | "v4" | "v5"),
+            toolchain,
+            snapshot,
+        ] = header.as_slice()
+        else {
             return Err("invalid frozen plan header");
         };
+        if scoped != (*version == "v5") {
+            return Err("frozen version and input lists disagree");
+        }
+        let unit_limit = if scoped { SCOPED_UNITS } else { MAX_UNITS };
         if digest(toolchain)? != compiler {
             return Err("frozen toolchain mismatch");
         }
@@ -340,7 +452,7 @@ impl Plan {
         let mut referenced_workers: BTreeSet<String> = BTreeSet::new();
         let mut total_macros = 0usize;
         for row in rows {
-            if matches!(*version, "v2" | "v3" | "v4")
+            if *version != "v1"
                 && let Some(field) = row.strip_prefix("cargo:")
             {
                 let unit = units
@@ -399,7 +511,7 @@ impl Plan {
                 total_macros += 1;
                 continue;
             }
-            if *version == "v4"
+            if matches!(*version, "v4" | "v5")
                 && let Some(rest) = row.strip_prefix("proc-macro:")
             {
                 let unit = units
@@ -434,7 +546,7 @@ impl Plan {
             let name = parts.next().unwrap_or_default();
             let edition = parts.next().unwrap_or_default();
             let path = parts.next().unwrap_or_default();
-            if units.len() >= MAX_UNITS
+            if units.len() >= unit_limit
                 || !ident(name)
                 || name == "cranos_hosted"
                 || !matches!(edition, "2015" | "2018" | "2021" | "2024")
@@ -491,7 +603,7 @@ impl Plan {
                 proc_macros: Vec::new(),
             });
         }
-        // Reject any macro worker binary in the volume that is not referenced by a v3 plan.
+        // Every macro worker in the volume must be reachable from the plan.
         for file in index.files() {
             if file.path.starts_with("macros/") && !referenced_workers.contains(&file.path) {
                 return Err("unreferenced frozen macro worker");
@@ -544,8 +656,9 @@ impl Plan {
             .collect()
     }
 
-    fn unit_uses_inline_macros(&self, i: usize) -> bool {
+    fn unit_inline_workers(&self, i: usize) -> BTreeSet<&str> {
         let mut stack = vec![i];
+        let mut workers = BTreeSet::new();
         let mut seen = vec![false; self.units.len()];
         while let Some(idx) = stack.pop() {
             if seen[idx] {
@@ -553,14 +666,12 @@ impl Plan {
             }
             seen[idx] = true;
             let unit = &self.units[idx];
-            if !unit.proc_macros.is_empty() {
-                return true;
-            }
+            workers.extend(unit.proc_macros.iter().map(|(_, w)| w.as_str()));
             for &(_, dep) in &unit.deps {
                 stack.push(dep);
             }
         }
-        false
+        workers
     }
 
     /// The ordinary single-file compiler also uses the same invocation builder.
@@ -626,7 +737,7 @@ impl Plan {
         if !unit.deps.is_empty() {
             args.push("-Ldependency=/tmp".into());
         }
-        if self.unit_uses_inline_macros(i) {
+        if !self.unit_inline_workers(i).is_empty() {
             args.push("-Ldependency=/macros".into());
         }
         for (alias, dep) in &unit.deps {
@@ -641,7 +752,10 @@ impl Plan {
         args.extend(unit.settings.flags.iter().cloned());
         args.extend(["-o".into(), format!("/{output}"), format!("/{}", unit.path)]);
         let mut env = Vec::with_capacity(unit.settings.env.len() + 3);
-        env.push((String::from("CARGO_MANIFEST_DIR"), unit.manifest_dir.clone()));
+        env.push((
+            String::from("CARGO_MANIFEST_DIR"),
+            unit.manifest_dir.clone(),
+        ));
         env.push((String::from("CARGO_PKG_NAME"), unit.name.clone()));
         if let Some(out_dir) = &unit.out_dir {
             env.push((String::from("OUT_DIR"), out_dir.clone()));

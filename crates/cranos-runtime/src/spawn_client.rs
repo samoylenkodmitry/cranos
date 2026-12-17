@@ -1,7 +1,7 @@
 //! Worker-side wire format shared by the runtime and the hosted Rust standard library.
 use super::{EINVAL, Vec};
 
-pub const MAX_STDIO_BYTES: usize = 256 * 1024;
+pub const MAX_STDIO_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SPAWN_ARGS: usize = 64;
 pub const MAX_SPAWN_ENVS: usize = 64;
 

@@ -20,8 +20,8 @@ use rustc_span::{FileName, Span};
 use crate::base::{self, Annotatable, ExpandResult, ExtCtxt, MultiItemModifier};
 use crate::diagnostics;
 
-const MAX_REQUEST_BYTES: usize = 128 * 1024;
-const MAX_REPLY_BYTES: usize = 240 * 1024;
+const MAX_REQUEST_BYTES: usize = 512 * 1024;
+const MAX_REPLY_BYTES: usize = 4000 * 1024;
 const REQ_FILE_PATH: &str = "/tmp/cranos_macro_req";
 const REQ_ARG_PATH: &str = "tmp/cranos_macro_req";
 
@@ -55,7 +55,7 @@ fn decode_reply(stdout: &[u8]) -> Result<String, String> {
         .split_once('\n')
         .ok_or_else(|| String::from("missing proc-macro reply length"))?;
     if len_str.is_empty()
-        || len_str.len() > 6
+        || len_str.len() > 7
         || !len_str.bytes().all(|b| b.is_ascii_digit())
         || (len_str.len() > 1 && len_str.starts_with('0'))
     {

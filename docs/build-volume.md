@@ -44,7 +44,7 @@ The compiler's hosted standard library uses the existing synchronous
 `/bin/rustc` in `RUSTC`. The child shares the worker's workspace and remaining
 resource budget. The kernel checks the executable in that workspace. The call
 does not search the host or grant any extra files. The parent receives the exit
-code and up to 256 KiB per output stream. A missing executable returns
+code and up to 4 MiB per output stream. A missing executable returns
 `ENOENT`. The child starts at the workspace root with empty input. The adapter
 rejects other working directories and unsupported stream redirections.
 Asynchronous process creation remains unsupported. The application sysroot
@@ -239,7 +239,11 @@ immutable package/stdlib metadata env vars, and linking the natively built
 `core` and `compiler_builtins` archives after reclaiming intermediate `.rlib`
 files before `cranos-ld` runs) or compile `cranos_hosted` from source (recording
 `runtime=self-hosted` and excluding prebuilt `libcranos_hosted` and
-`libcranos_runtime` from the mounted sysroot).
+`libcranos_runtime` from the mounted sysroot). A `v5` self-hosted sysroot plan
+may also declare `target:x86_64-cranos-none-elf` before its first unit to
+compile the `cranos_rustc` compiler host target (`os = "cranos"`) using the
+kernel's deterministic built-in target specification with zero `CRANBLD1`
+target libraries mounted.
 
 ## Request contract
 

@@ -416,7 +416,7 @@ impl NetStack {
             let max_rx = match c.kind {
                 ConnKind::Vnc => 131_072,
                 ConnKind::CranVr => 2 * 1024 * 1024,
-                ConnKind::Http => 528_384,
+                ConnKind::Http => 1024 * 1024,
             };
             if c.rx_buf.len() + fresh.len() > max_rx {
                 // No more room for this message. Do not acknowledge discarded bytes.

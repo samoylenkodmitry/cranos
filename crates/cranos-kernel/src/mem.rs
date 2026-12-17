@@ -5,7 +5,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_boot_info::{BootInfo, MemoryKind};
 
 const PAGE_SIZE: usize = 4096;
-const SLAB_CLASSES: [usize; 9] = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
+// Keep 4 KiB page allocations on `large_free` so freed page tables and Ring-3 pages coalesce
+// back into contiguous multi-MiB ranges instead of fragmenting the heap permanently.
+const SLAB_CLASSES: [usize; 8] = [16, 32, 64, 128, 256, 512, 1024, 2048];
 
 struct SpinLock {
     locked: AtomicBool,
@@ -127,10 +129,13 @@ impl HeapInner {
                 }
                 return head as *mut u8;
             }
-            // Refill this slab class with a 64 KiB chunk (or 1 page for 4 KiB).
+            // Refill this slab class with a 64 KiB chunk (or 16 KiB for 2 KiB slabs).
             let cls = SLAB_CLASSES[idx];
             let chunk_size = if cls <= 1024 { 64 * 1024 } else { 16 * 1024 };
-            let chunk = self.bump_raw(chunk_size, PAGE_SIZE);
+            let mut chunk = self.bump_raw(chunk_size, PAGE_SIZE);
+            if chunk.is_null() {
+                chunk = unsafe { self.large_free.take(chunk_size, PAGE_SIZE) };
+            }
             if chunk.is_null() {
                 return null_mut();
             }
@@ -281,10 +286,14 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
         const ALIGN_2M: usize = 2 * 1024 * 1024;
         let largest_len = inner.regions[0].end - inner.regions[0].cur;
         let other_bytes = inner.total_bytes.saturating_sub(largest_len);
-        let desired_heap: usize = if inner.total_bytes >= 16usize << 30 {
-            4usize << 30 // keep 4 GiB for heap + KV caches on >= 16 GiB hosts
+        let desired_heap: usize = if inner.total_bytes >= 32usize << 30 {
+            12usize << 30 // keep 12 GiB heap on >= 32 GiB hosts (leaves 52 GiB arena on 64 GiB)
+        } else if inner.total_bytes >= 16usize << 30 {
+            8usize << 30 // keep 8 GiB heap on 16-31 GiB hosts
+        } else if inner.total_bytes >= 12usize << 30 {
+            6usize << 30 // keep 6 GiB heap on 12-15 GiB hosts
         } else if inner.total_bytes >= 6usize << 30 {
-            1536usize << 20 // keep 1.5 GiB on 6-15 GiB hosts
+            4usize << 30 // keep 4 GiB heap on 6-11 GiB hosts (e.g. 8 GiB QEMU)
         } else if inner.total_bytes >= 2usize << 30 {
             768usize << 20 // keep 768 MiB on 2-5 GiB hosts (e.g. 4 GiB QEMU)
         } else {
@@ -313,6 +322,17 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
     };
     ALLOCATOR.lock.unlock();
     stats
+}
+
+pub fn heap_free_bytes() -> usize {
+    ALLOCATOR.lock.lock();
+    let inner = unsafe { &*ALLOCATOR.inner.get() };
+    let mut free = inner.large_free.free_bytes();
+    for i in 0..inner.region_count {
+        free = free.saturating_add(inner.regions[i].end.saturating_sub(inner.regions[i].cur));
+    }
+    ALLOCATOR.lock.unlock();
+    free
 }
 
 pub fn stats() -> MemoryStats {

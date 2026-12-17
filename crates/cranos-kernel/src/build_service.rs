@@ -14,7 +14,7 @@ use cranos_runtime::builder::{
     NativeToolRole, format_backends_report,
 };
 use cranos_runtime::guest::Window;
-use cranos_runtime::source_store::frozen::{Plan, decode_macro_reply};
+use cranos_runtime::source_store::frozen::{Plan, TargetSpec, decode_macro_reply};
 
 use crate::mem;
 use crate::process;
@@ -362,8 +362,8 @@ async fn run_native_workspace(
             args: alloc::vec![String::from("macro")],
             env: Vec::new(),
             stdin: Vec::new(),
-            memory_limit: 32 << 20,
-            time_budget_ns: 10_000_000_000,
+            memory_limit: 128 << 20,
+            time_budget_ns: 60_000_000_000,
             depth: 0,
         };
         let macro_proc = HeadlessProcess::load(worker_elf, macro_cfg)?;
@@ -425,22 +425,29 @@ async fn run_native_workspace(
     if is_sandbox && self_hosted_runtime {
         return Err("sandbox builds cannot self-host cranos_hosted".into());
     }
+    let target_spec = plan.target_spec();
+    if is_sandbox && target_spec != TargetSpec::Hosted {
+        return Err("sandbox builds require the hosted target specification".into());
+    }
     let unit_count = plan.invocations(spec.layout).len();
     let large_build = self_hosted_core.is_some() || unit_count > 16;
-    let free_heap = {
-        let s = mem::stats();
-        s.total_bytes.saturating_sub(s.allocated_bytes)
-    };
+    let free_heap = mem::heap_free_bytes();
     if large_build {
         // Multi-crate and self-hosted sysroot builds stage intermediate `.rlib` archives and
         // `lib.rmeta` inside `/tmp` before link-time pruning reclaims them.
         let ws_limit = free_heap
-            .saturating_div(4)
-            .clamp(384 << 20, 1024 << 20);
-        ws.raise_byte_limit(ws_limit);
+            .saturating_div(3)
+            .clamp(384 << 20, 3072 << 20);
+        ws.raise_limits(2048, ws_limit);
     }
     let sysroot_grant = if self_hosted_core.is_some() {
         provenance.push_str(" sysroot=self-hosted");
+        if target_spec == TargetSpec::CompilerHost {
+            provenance.push_str(" target=x86_64-cranos-none-elf");
+        }
+        // `cranos_rustc` always loads its own host target specification
+        // (`x86_64-unknown-cranos.json`) even when cross-targeting
+        // `x86_64-cranos-none-elf.json`, while receiving zero prebuilt `.rlib`s.
         toolchain::SysrootGrant::TargetSpecOnly
     } else if self_hosted_runtime {
         toolchain::SysrootGrant::WithoutHostedRuntime
@@ -451,6 +458,10 @@ async fn run_native_workspace(
     };
     if self_hosted_runtime {
         provenance.push_str(" runtime=self-hosted");
+    }
+    if let Some(builtin_json) = target_spec.builtin_json() {
+        ws.insert_input(target_spec.spec_filename(), builtin_json.as_bytes().to_vec())
+            .map_err(|e| format!("built-in target specification grant failed (errno={e})"))?;
     }
     let (mut ws, rustc_elf, sysroot) = if let Some(cc_build_id) = spec.compiler_build {
         let (elf, sha) = pinned_native_tool_elf(cc_build_id, NativeToolRole::Compiler)
@@ -473,13 +484,13 @@ async fn run_native_workspace(
     let mut compiler_log = String::new();
     let rustc_memory_limit = if large_build {
         free_heap
-            .saturating_sub(384 << 20)
-            .clamp(768 << 20, 2048 << 20)
+            .saturating_sub(512 << 20)
+            .clamp(768 << 20, 4096 << 20)
     } else {
         768 << 20
     };
     let rustc_time_budget_ns = if large_build {
-        240_000_000_000
+        600_000_000_000
     } else {
         120_000_000_000
     };
@@ -531,9 +542,10 @@ async fn run_native_workspace(
         ws = next
             .seal_output(&output)
             .map_err(|_| format!("native compiler did not produce {output}"))?;
+        const MAX_COMPILER_LOG_BYTES: usize = 256 * 1024;
         for chunk in [comp_out, comp_err] {
             let text = chunk.trim_end();
-            let remaining = cranos_runtime::worker::MAX_STDIO_BYTES - compiler_log.len();
+            let remaining = MAX_COMPILER_LOG_BYTES.saturating_sub(compiler_log.len());
             if !text.is_empty() && remaining > 1 {
                 let end = text.floor_char_boundary(remaining - 1);
                 compiler_log.push_str(&text[..end]);
@@ -584,18 +596,15 @@ async fn run_native_workspace(
     ld_args.push(link_builtins);
 
     let ld_memory_limit = if large_build {
-        let ld_free = {
-            let s = mem::stats();
-            s.total_bytes.saturating_sub(s.allocated_bytes)
-        };
+        let ld_free = mem::heap_free_bytes();
         ld_free
-            .saturating_sub(256 << 20)
-            .clamp(512 << 20, 1536 << 20)
+            .saturating_sub(512 << 20)
+            .clamp(512 << 20, 4096 << 20)
     } else {
         512 << 20
     };
     let ld_time_budget_ns = if large_build {
-        180_000_000_000
+        300_000_000_000
     } else {
         60_000_000_000
     };

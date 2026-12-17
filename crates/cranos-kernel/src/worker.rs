@@ -40,8 +40,8 @@ const MAX_SPAWN_REQ_BYTES: usize = 64 * 1024;
 const DEFAULT_TIME_BUDGET_NS: u64 = 15_000_000_000;
 const WORKER_SLICE_MS: u64 = 2;
 const MAX_SYSCALLS_PER_SLICE: usize = 256;
-const MACRO_CHILD_MEMORY_LIMIT: usize = 64 << 20;
-const MACRO_CHILD_TIME_BUDGET_NS: u64 = 10_000_000_000;
+const MACRO_CHILD_MEMORY_LIMIT: usize = 128 << 20;
+const MACRO_CHILD_TIME_BUDGET_NS: u64 = 60_000_000_000;
 
 pub(crate) fn write_sized_reply(space: &mut Space, data: &[u8], out_ptr: u64, out_cap: u64) -> i64 {
     if out_ptr == 0 && out_cap == 0 {
@@ -463,7 +463,10 @@ impl HeadlessProcess {
                 let reply = if completed.out_cap < SPAWN_REPLY_HEADER {
                     ENOSPC
                 } else {
-                    let mut buf = vec![0u8; completed.out_cap.min(SPAWN_REPLY_HEADER + MAX_STDIO_BYTES * 2)];
+                    let needed = SPAWN_REPLY_HEADER
+                        .saturating_add(child_out.stdout.len())
+                        .saturating_add(child_out.stderr.len());
+                    let mut buf = vec![0u8; completed.out_cap.min(needed)];
                     match encode_spawn_reply(
                         child_out.exit_code,
                         child_out.fault_vector.unwrap_or(0) as u32,

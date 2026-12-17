@@ -24,12 +24,12 @@ pub const WORKER_ABI_VERSION: u64 = 0x4352_574B_0001_0001; // "CRWK" v1.1
 pub const WORKER_PAGE: usize = 4096;
 pub const WORKER_IMAGE_START: u64 = BASE + (2 << 20);
 pub const WORKER_IMAGE_END: u64 = BASE + (512 << 20);
-pub const WORKER_IMAGE_LIMIT: usize = 256 << 20;
+pub const WORKER_IMAGE_LIMIT: usize = 448 << 20;
 pub const WORKER_STACK_LEN: usize = 8 << 20;
 pub const WORKER_STACK_BASE: u64 = BASE + (512 << 20) + (8 << 20);
 pub const WORKER_STACK_TOP: u64 = WORKER_STACK_BASE + WORKER_STACK_LEN as u64;
 pub const WORKER_MMAP_BASE: u64 = BASE + (544 << 20);
-pub const WORKER_MMAP_END: u64 = BASE + (4 << 30);
+pub const WORKER_MMAP_END: u64 = BASE + (64 << 30);
 pub const WORKER_USER_END: u64 = BASE + (512u64 << 30);
 
 /// Default per-process dynamic memory cap (256 MiB) and spawn nesting ceiling.
@@ -144,7 +144,7 @@ impl StatInfo {
 /// Validates a statically linked Ring-3 worker ELF64 image with strict W^X enforcement.
 pub fn worker_image(bytes: &[u8]) -> Result<elf::Image, String> {
     if bytes.len() > WORKER_IMAGE_LIMIT {
-        return Err(String::from("worker image exceeds 256 MiB"));
+        return Err(String::from("worker image exceeds 448 MiB"));
     }
     let image = elf::parse(bytes)?;
     if image.dynamic {
@@ -319,8 +319,11 @@ impl Workspace {
         self.max_files - self.files.len()
     }
 
-    /// Raises the workspace byte budget monotonically for large self-hosted builds.
-    pub fn raise_byte_limit(&mut self, max_bytes: usize) {
+    /// Raises workspace file and byte budgets monotonically for large self-hosted builds.
+    pub fn raise_limits(&mut self, max_files: usize, max_bytes: usize) {
+        if max_files > self.max_files {
+            self.max_files = max_files;
+        }
         if max_bytes > self.max_bytes {
             self.max_bytes = max_bytes;
         }
@@ -679,6 +682,21 @@ impl Workspace {
             return Err(ENOSPC);
         }
         if end > existing.len() {
+            if end > existing.capacity() {
+                let target = if end <= (16 << 20) {
+                    existing.capacity().saturating_mul(2).max(end)
+                } else {
+                    end.next_multiple_of(8 << 20).min(self.max_bytes.max(end))
+                };
+                if existing
+                    .try_reserve_exact(target.saturating_sub(existing.len()))
+                    .is_err()
+                {
+                    existing
+                        .try_reserve_exact(end.saturating_sub(existing.len()))
+                        .map_err(|_| ENOMEM)?;
+                }
+            }
             existing.resize(end, 0);
             self.total_bytes = next_total;
         }

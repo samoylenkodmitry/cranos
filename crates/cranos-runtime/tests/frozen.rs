@@ -1,7 +1,10 @@
 use cranos_runtime::{
     builder::{NativeBuildSpec, NativeLayout},
     checkpoint, drive,
-    source_store::frozen::{LoadedFrozen, MacroExpansion, Volume, decode_macro_reply},
+    source_store::frozen::{
+        LoadedFrozen, MAX_MACRO_REPLY_BYTES, MAX_MACRO_REQUEST_BYTES, MacroExpansion, TargetSpec,
+        Volume, decode_macro_reply,
+    },
     toolchain::{CHUNK, Id, PAGE, Source},
     worker::EACCES,
 };
@@ -515,7 +518,7 @@ fn rejects_invalid_v3_macro_records_and_unreferenced_workers() {
 
     // macro: lines rejected in v1/v2, before first unit, with bad paths, collisions, or over quota.
     type Entry<'a> = (&'a str, &'a str, &'a [u8]);
-    let big_req = vec![b'x'; 128 * 1024 + 1];
+    let big_req = vec![b'x'; MAX_MACRO_REQUEST_BYTES + 1];
     let bad_cases: Vec<(&str, String, Vec<Entry<'_>>)> = vec![
         (
             "v2",
@@ -586,7 +589,7 @@ fn decodes_and_validates_crnmac1_replies() {
         decode_macro_reply("CRNMAC1\n11\n(β + 2)* 2".as_bytes()),
         Ok("(β + 2)* 2")
     );
-    let max_body = "a".repeat(240 * 1024);
+    let max_body = "a".repeat(MAX_MACRO_REPLY_BYTES);
     let max_frame = format!("CRNMAC1\n{}\n{max_body}", max_body.len());
     assert_eq!(decode_macro_reply(max_frame.as_bytes()), Ok(max_body.as_str()));
 
@@ -994,6 +997,7 @@ cranos_hosted 2024 cranos/lib.rs noprelude:core=0 std=3 cfg_if=4
 cargo:rustc-cfg=getrandom_backend=\"custom\"
 cargo:rustc-check-cfg=cfg(getrandom_backend, values(none(), \"custom\"))
 cargo:rustc-env=CARGO_PKG_VERSION=0.4.4
+cargo:rustc-env=ISLE_DIR=/vendor/dep/out
 app 2024 cranos/main.rs core=0 std=3 cranos_hosted=5
 ";
     let (mut disk, pin) = versioned_with_files("v4", graph, &[]);
@@ -1013,6 +1017,7 @@ app 2024 cranos/main.rs core=0 std=3 cranos_hosted=5
     assert!(steps[5].args.contains(&"--cfg=getrandom_backend=\"custom\"".into()));
     assert!(steps[5].args.contains(&"--check-cfg=cfg(getrandom_backend, values(none(), \"custom\"))".into()));
     assert!(steps[5].env.contains(&("CARGO_PKG_VERSION".into(), "0.4.4".into())));
+    assert!(steps[5].env.contains(&("ISLE_DIR".into(), "/vendor/dep/out".into())));
     assert!(!steps[5].args.contains(&"-Zforce-unstable-if-unmarked".into()));
 
     // Link-time pruning reclaims intermediate rlibs/sysroot files while keeping link inputs & user files.
@@ -1033,11 +1038,80 @@ app 2024 cranos/main.rs core=0 std=3 cranos_hosted=5
         "rustc-check-cfg=cfg(getrandom_backend, values())",
         "rustc-check-cfg=cfg(getrandom_backend, values(\"a b\"))",
         "rustc-env=CARGO_PKG_NAME=spoof",
+        "rustc-env=ISLE_DIR=/etc/passwd",
+        "rustc-env=ISLE_DIR=/vendor/../escape",
         "rustc-env=RUSTC_WRAPPER=/evil",
     ] {
         let bad = format!("{GRAPH}cargo:{bad_setting}\n");
         let (mut disk, pin) = versioned_with_files("v2", &bad, &[]);
         let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
         assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "accepted: {bad_setting}");
+    }
+}
+
+#[test]
+fn compiler_host_target_spec_requires_self_hosted_sysroot_and_omits_hosted_extern() {
+    let graph = "\
+target:x86_64-cranos-none-elf
+core 2024 vendor/dep/src/lib.rs
+compiler_builtins 2024 vendor/dep/src/lib.rs core=0
+app 2024 cranos/main.rs core=0 compiler_builtins=1
+";
+    let inputs = [
+        ("inputs/0", "644", b"vendor/dep/src/lib.rs\n".as_slice()),
+        ("inputs/1", "644", b"vendor/dep/src/lib.rs\n".as_slice()),
+        ("inputs/2", "644", b"cranos/main.rs\n".as_slice()),
+    ];
+    let (mut disk, pin) = versioned_with_files("v5", graph, &inputs);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    assert_eq!(loaded.plan.target_spec(), TargetSpec::CompilerHost);
+    assert_eq!(
+        loaded.plan.target_spec().spec_filename(),
+        "x86_64-cranos-none-elf.json"
+    );
+    let spec_json = loaded.plan.target_spec().builtin_json().unwrap();
+    assert!(spec_json.contains("\"os\": \"cranos\""));
+    let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Standalone).collect();
+    assert_eq!(steps.len(), 3);
+    for step in &steps {
+        assert!(
+            step.args
+                .contains(&"--target=/x86_64-cranos-none-elf.json".into())
+        );
+        assert!(!step.args.contains(&"--extern=cranos_hosted".into()));
+    }
+
+    // Rejected: without self-hosted sysroot, unknown target, after unit, duplicate, or in v4.
+    let single_input = [("inputs/0", "644", b"cranos/main.rs\n".as_slice())];
+    for (version, bad_graph, extra) in [
+        (
+            "v5",
+            "target:x86_64-cranos-none-elf\napp 2024 cranos/main.rs\n",
+            single_input.as_slice(),
+        ),
+        (
+            "v5",
+            "target:x86_64-unknown-linux-gnu\ncore 2024 vendor/dep/src/lib.rs\ncompiler_builtins 2024 vendor/dep/src/lib.rs core=0\napp 2024 cranos/main.rs core=0 compiler_builtins=1\n",
+            inputs.as_slice(),
+        ),
+        (
+            "v5",
+            "core 2024 vendor/dep/src/lib.rs\ntarget:x86_64-cranos-none-elf\ncompiler_builtins 2024 vendor/dep/src/lib.rs core=0\napp 2024 cranos/main.rs core=0 compiler_builtins=1\n",
+            inputs.as_slice(),
+        ),
+        (
+            "v5",
+            "target:x86_64-cranos-none-elf\ntarget:x86_64-cranos-none-elf\ncore 2024 vendor/dep/src/lib.rs\ncompiler_builtins 2024 vendor/dep/src/lib.rs core=0\napp 2024 cranos/main.rs core=0 compiler_builtins=1\n",
+            inputs.as_slice(),
+        ),
+        ("v4", graph, &[]),
+    ] {
+        let (mut disk, pin) = versioned_with_files(version, bad_graph, extra);
+        let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+        assert!(
+            run(vol.load(&mut disk, [0xaa; 32])).is_err(),
+            "accepted {version}: {bad_graph}"
+        );
     }
 }

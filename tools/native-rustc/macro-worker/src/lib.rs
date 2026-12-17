@@ -31,8 +31,8 @@ impl fmt::Display for Symbol {
     }
 }
 
-pub const MAX_REQUEST: usize = 128 * 1024;
-pub const MAX_REPLY: usize = 240 * 1024;
+pub const MAX_REQUEST: usize = 512 * 1024;
+pub const MAX_REPLY: usize = 4000 * 1024;
 
 struct Output(String);
 impl Write for Output {
@@ -83,7 +83,7 @@ pub fn expand(
     let (name, body) = request.split_once('\n').ok_or("missing name")?;
     let (count, body) = body.split_once('\n').ok_or("missing length")?;
     if count.is_empty()
-        || count.len() > 6
+        || count.len() > 7
         || !count.bytes().all(|b| b.is_ascii_digit())
         || (count.len() > 1 && count.starts_with('0'))
     {

@@ -32,8 +32,8 @@ const MAX_UNIT_SETTINGS: usize = 32;
 const SCOPED_UNIT_SETTINGS: usize = 128;
 const MAX_MACROS_PER_UNIT: usize = 8;
 const MAX_TOTAL_MACROS: usize = 32;
-pub const MAX_MACRO_REQUEST_BYTES: usize = 128 * 1024;
-pub const MAX_MACRO_REPLY_BYTES: usize = 240 * 1024;
+pub const MAX_MACRO_REQUEST_BYTES: usize = 512 * 1024;
+pub const MAX_MACRO_REPLY_BYTES: usize = 4000 * 1024;
 const PLAN: &str = "plan";
 const LOCK: &str = "cranos/Cargo.lock";
 
@@ -58,7 +58,7 @@ pub fn decode_macro_reply(stdout: &[u8]) -> Result<&str> {
         .ok_or("invalid macro reply protocol")?;
     let (len_str, body) = rest.split_once('\n').ok_or("missing macro reply length")?;
     if len_str.is_empty()
-        || len_str.len() > 6
+        || len_str.len() > 7
         || !len_str.bytes().all(|b| b.is_ascii_digit())
         || (len_str.len() > 1 && len_str.starts_with('0'))
     {
@@ -319,8 +319,62 @@ fn source_path(path: &str) -> bool {
     path.starts_with("cranos/") || path.starts_with("vendor/")
 }
 
+/// Deterministic target specification for a frozen native build plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetSpec {
+    /// Standard `x86_64-unknown-cranos` (`os = "zkvm"`) target mounted from `CRANBLD1`.
+    Hosted,
+    /// Compiler-host `x86_64-cranos-none-elf` (`os = "cranos"`) target synthesized by the kernel
+    /// strictly for self-hosted sysroot (`core` + `compiler_builtins`) compiler bootstrap plans.
+    CompilerHost,
+}
+
+const CRANOS_COMPILER_TARGET_JSON: &str = r#"{
+  "arch": "x86_64",
+  "code-model": "large",
+  "cpu": "x86-64",
+  "crt-objects-fallback": "false",
+  "data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+  "disable-redzone": false,
+  "features": "+sse,+sse2,+fxsr",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-target": "x86_64-unknown-none-elf",
+  "max-atomic-width": 64,
+  "os": "cranos",
+  "panic-strategy": "abort",
+  "plt-by-default": false,
+  "position-independent-executables": false,
+  "relocation-model": "static",
+  "singlethread": true,
+  "stack-probes": {
+    "kind": "inline"
+  },
+  "target-pointer-width": 64
+}
+"#;
+
+impl TargetSpec {
+    /// Workspace filename for `--target=/<file>`.
+    pub const fn spec_filename(self) -> &'static str {
+        match self {
+            Self::Hosted => "x86_64-unknown-cranos.json",
+            Self::CompilerHost => "x86_64-cranos-none-elf.json",
+        }
+    }
+
+    /// Returns the deterministic built-in JSON target specification when not mounted from `CRANBLD1`.
+    pub const fn builtin_json(self) -> Option<&'static str> {
+        match self {
+            Self::Hosted => None,
+            Self::CompilerHost => Some(CRANOS_COMPILER_TARGET_JSON),
+        }
+    }
+}
+
 pub struct Plan {
     pub snapshot: Id,
+    target_spec: TargetSpec,
     units: Vec<Unit>,
 }
 
@@ -412,6 +466,7 @@ fn is_allowed_env_key(key: &str) -> bool {
             | "STD_ENV_ARCH"
             | "RUSTC_INSTALL_BINDIR"
             | "REAL_LIBRARY_PATH_VAR"
+            | "ISLE_DIR"
     )
 }
 
@@ -463,6 +518,10 @@ impl Settings {
             if !is_allowed_env_key(key)
                 || value.len() > 256
                 || !value.bytes().all(|b| (b' '..=b'~').contains(&b))
+                || (key == "ISLE_DIR"
+                    && !value
+                        .strip_prefix('/')
+                        .is_some_and(|rel| is_valid_rel_path(rel) && source_path(rel)))
                 || self.env.iter().any(|(k, _)| k == key)
             {
                 return Err("invalid or repeated frozen environment key or value");
@@ -572,10 +631,23 @@ impl Plan {
         }
         let snapshot = digest(snapshot)?;
         let mut units: Vec<Unit> = Vec::new();
+        let mut target_spec: Option<TargetSpec> = None;
         let mut macro_outputs: BTreeSet<String> = BTreeSet::new();
         let mut referenced_workers: BTreeSet<String> = BTreeSet::new();
         let mut total_macros = 0usize;
         for row in rows {
+            if *version == "v5"
+                && let Some(target_name) = row.strip_prefix("target:")
+            {
+                if !units.is_empty() || target_spec.is_some() {
+                    return Err("invalid or repeated frozen target directive");
+                }
+                target_spec = Some(match target_name {
+                    "x86_64-cranos-none-elf" => TargetSpec::CompilerHost,
+                    _ => return Err("unsupported frozen target directive"),
+                });
+                continue;
+            }
             if *version != "v1"
                 && let Some(field) = row.strip_prefix("cargo:")
             {
@@ -797,7 +869,20 @@ impl Plan {
             }
             _ => return Err("incomplete self-hosted sysroot"),
         }
-        Ok(Self { snapshot, units })
+        let target_spec = target_spec.unwrap_or(TargetSpec::Hosted);
+        if target_spec == TargetSpec::CompilerHost && core_idx.is_none() {
+            return Err("compiler target requires self-hosted sysroot");
+        }
+        Ok(Self {
+            snapshot,
+            target_spec,
+            units,
+        })
+    }
+
+    /// Returns the validated target specification for this build plan.
+    pub const fn target_spec(&self) -> TargetSpec {
+        self.target_spec
     }
 
     /// Returns `(core_rlib, compiler_builtins_rlib)` workspace paths when the plan
@@ -877,6 +962,7 @@ impl Plan {
     pub fn single(path: &str) -> Self {
         Self {
             snapshot: [0; 32],
+            target_spec: TargetSpec::Hosted,
             units: vec![Unit {
                 name: "app".into(),
                 edition: "2024".into(),
@@ -920,7 +1006,7 @@ impl Plan {
                 "--crate-type=rlib".into()
             },
             format!("--crate-name={}", unit.name),
-            "--target=/x86_64-unknown-cranos.json".into(),
+            format!("--target=/{}", self.target_spec.spec_filename()),
             "-Zunstable-options".into(),
             "-Cpanic=abort".into(),
             "-Copt-level=2".into(),
@@ -943,7 +1029,11 @@ impl Plan {
         if !root {
             args.push(format!("-Cmetadata=unit{i}"));
         }
-        if root && layout == NativeLayout::Standalone && !self.has_self_hosted_runtime() {
+        if root
+            && layout == NativeLayout::Standalone
+            && self.self_hosted_core_archives().is_none()
+            && !self.has_self_hosted_runtime()
+        {
             args.push("--extern=cranos_hosted".into());
         }
         if !unit.deps.is_empty() {

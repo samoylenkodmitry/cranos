@@ -949,6 +949,7 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         name: String,
         payload: String,
+        as_llm: bool,
     },
     Script {
         conn_idx: usize,
@@ -2066,11 +2067,16 @@ impl NetStack {
             }
             let payload = extract_json_object_field(body_part, "args")
                 .unwrap_or_else(|| String::from(body_part));
+            let as_llm = serde_json::from_str::<serde_json::Value>(body_part)
+                .ok()
+                .and_then(|v| v.get("as_llm").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::Tool {
                 conn_idx,
                 name,
                 payload,
+                as_llm,
             });
         } else if method == "POST" && path_base == "/script" {
             let trimmed = body_part.trim();
@@ -3053,6 +3059,70 @@ impl NetStack {
                 Err(err) => {
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
+        } else if method == "GET" && path_base == "/dev/status" {
+            let body = crate::dev_loop::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/dev/receipts" {
+            let body = crate::dev_loop::receipts_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/dev/test" {
+            let id = query_param(path, "id")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let body = crate::dev_loop::test_status_json(id);
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/dev/policy" {
+            match crate::dev_loop::set_policy_user_json(body_part) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err((code, err)) => {
+                    let status = match code {
+                        400 => "400 Bad Request",
+                        403 => "403 Forbidden",
+                        500 => "500 Internal Server Error",
+                        503 => "503 Service Unavailable",
+                        _ => "422 Unprocessable Entity",
+                    };
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
+        } else if method == "POST" && path_base == "/dev/cancel" {
+            match crate::dev_loop::cancel_json(body_part) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err((code, err)) => {
+                    let status = match code {
+                        400 => "400 Bad Request",
+                        404 => "404 Not Found",
+                        500 => "500 Internal Server Error",
+                        503 => "503 Service Unavailable",
+                        _ => "422 Unprocessable Entity",
+                    };
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                }
+            }
+        } else if method == "POST" && (path_base == "/dev/op" || path_base == "/dev/llm_op") {
+            let caller = if path_base == "/dev/llm_op" {
+                cranos_runtime::dev_loop::DevCaller::Llm
+            } else {
+                cranos_runtime::dev_loop::DevCaller::User
+            };
+            match crate::dev_loop::exec_op_json(caller, body_part) {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err((code, err)) => {
+                    let status = match code {
+                        400 => "400 Bad Request",
+                        403 => "403 Forbidden",
+                        404 => "404 Not Found",
+                        409 => "409 Conflict",
+                        500 => "500 Internal Server Error",
+                        503 => "503 Service Unavailable",
+                        _ => "422 Unprocessable Entity",
+                    };
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, status, "application/json", &body);
                 }
             }
         } else if method == "POST" && path_base == "/vm/probe" {

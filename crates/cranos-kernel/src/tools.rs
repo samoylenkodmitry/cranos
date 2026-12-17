@@ -41,6 +41,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Manage kernel updates and inspect crash logs. Actions include status and last_crash. arm_last stages a candidate with tries=1..5 and requires build_id and artifact matching kernel_output. promote saves the current healthy trial as Stable. clear requests Recovery A.","name":"boot_slots","parameters":{"properties":{"action":{"type":"string"},"artifact":{"type":"string"},"build_id":{"type":"integer"},"tries":{"type":"integer"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Evaluate math (+,-,*,/,%,^,**,sqrt,abs,sin,cos,tan,ln,log10,exp,floor,ceil,pi,e,0x,0b).","name":"calc","parameters":{"properties":{"expr":{"type":"string"}},"required":["expr"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Build general Cranpose GUI apps. Use rust_app for stopwatches and timers. Use compose_app for other live layouts (action: docs, run(name,code), check(code), list, open(name), remove(name)).","name":"compose_app","parameters":{"properties":{"action":{"type":"string"},"code":{"type":"string"},"name":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Structured autonomous development loop API (Stage 5) with kernel-issued SHA-256 hash-chained receipts and user-authorized autonomy policy. op: hardware.inspect, source.search (query, optional snapshot_id/limit), source.patch (files map, optional parent_id), build.submit (snapshot_id or source_sha256, optional backend), build.status (build_id), test.run (build_id or elf or test_id), driver.trial (manifest fields), driver.install (name), kernel.trial (build_id+artifact), kernel.promote, rollback (target: driver|kernel, name).","name":"dev","parameters":{"properties":{"args":{"type":"array"},"artifact":{"type":"string"},"artifact_sha256":{"type":"string"},"backend":{"type":"string"},"build_id":{"type":"integer"},"capabilities":{"type":"array"},"device":{"type":"object"},"dma_budget_bytes":{"type":"integer"},"elf":{"type":"string"},"files":{"type":"object"},"launch_mode":{"type":"string"},"limit":{"type":"integer"},"name":{"type":"string"},"op":{"enum":["hardware.inspect","source.search","source.patch","build.submit","build.status","test.run","driver.trial","driver.install","kernel.trial","kernel.promote","rollback"],"type":"string"},"parent_id":{"type":"integer"},"query":{"type":"string"},"revision":{"type":"integer"},"snapshot_id":{"type":"integer"},"source_sha256":{"type":"string"},"target":{"type":"string"},"test_id":{"type":"integer"},"tries":{"type":"integer"}},"required":["op"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Manage isolated capability-based Ring-3 native drivers (Stage 4: sim, usb_hid, usb_interface control/bulk, pci). action: status (default, lists sim_devices, usb_hid_devices, usb_interface_devices, installed), receipts, trial (name, device, capabilities, elf or build_id+artifact, optional revision/args/fault_rounds/source_sha256), job_status (id), cancel (id), install (name), rollback (name), uninstall (name), fault (device_id, fault_action, mode). Kernel enforces IOMMU isolation for PCI DMA and requires a passing kernel trial receipt before installation.","name":"driver","parameters":{"properties":{"action":{"enum":["status","receipts","trial","job_status","cancel","install","rollback","uninstall","fault"],"type":"string"},"args":{"type":"array"},"artifact":{"type":"string"},"build_id":{"type":"integer"},"capabilities":{"type":"array"},"device":{"type":"object"},"device_id":{"type":"integer"},"dma_budget_bytes":{"type":"integer"},"elf":{"type":"string"},"fault_action":{"type":"string"},"fault_rounds":{"type":"integer"},"id":{"type":"integer"},"mode":{"type":"string"},"name":{"type":"string"},"revision":{"type":"integer"},"rollback_revision":{"type":"integer"},"source_sha256":{"type":"string"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Inspect or safely repair files on the FAT32 EFI System Partition (auto .BAK backup on write; writes need F8 unlock) and list UEFI boot entries. action: list(path), read(path), write(path,content), boot_entries.","name":"esp_rescue","parameters":{"properties":{"action":{"type":"string"},"content":{"type":"string"},"path":{"type":"string"}},"required":["action"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Assemble and run x86_64 asm or hex in hardware Ring-3 W^X+NX sandbox (r8=64KiB scratch, r9=65536, 4 guard pages, preemptive timeout; always usable without F8 unlock).","name":"exec_sandbox","parameters":{"properties":{"a0":{"type":"integer"},"a1":{"type":"integer"},"a2":{"type":"integer"},"a3":{"type":"integer"},"code":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["code"],"type":"object"},"type":"function"}"#,
@@ -120,7 +121,7 @@ fn tool_category(name: &str) -> &'static str {
         "net_diag" => "net",
         "web_fetch" | "web_search" => "web",
         "zim_list" | "zim_read" | "zim_search" => "zim",
-        "calc" | "exec_sandbox" | "find_tools" | "get_time" | "os_tune" | "register_tool"
+        "calc" | "dev" | "exec_sandbox" | "find_tools" | "get_time" | "os_tune" | "register_tool"
         | "run_script" | "sandbox_elf" | "sys_info" | "tool_result" => "system",
         "application" | "compose_app" | "rust_app" | "task" | "open_demo" => "ui",
         "run_linux_vm" | "vm_exec" => "vm",
@@ -186,6 +187,7 @@ pub struct ToolContext<'a> {
     pub loopcd_label: &'static str,
     pub prefill_cores: usize,
     pub decode_cores: usize,
+    pub caller: cranos_runtime::dev_loop::DevCaller,
 }
 
 pub struct PendingInvocation(Option<InvocationTicket>);
@@ -1081,7 +1083,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 ),
             }
         }
-        "driver" => exec_driver_tool(json_payload),
+        "dev" => exec_dev_tool(json_payload),
+        "driver" => exec_driver_tool(json_payload, ctx.caller),
         "wifi" => {
             let action =
                 extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("status"));
@@ -1982,19 +1985,27 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
         }
         "boot_slots" => {
             let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("status"));
-            let res = match action.as_str() {
-                "status" => Ok(crate::boot_slots::status_json()),
-                "last_crash" => Ok(crate::crash_log::read_last()),
-                "arm_last" => {
-                    let tries = extract_json_usize(json_payload, "tries").unwrap_or(1) as u32;
-                    match selected_output(json_payload, true) {
-                        Ok((_, bytes)) => crate::boot_slots::stage_and_arm_slot_b(&bytes, tries),
-                        Err(err) => Err(err),
+            let policy_res = if matches!(ctx.caller, cranos_runtime::dev_loop::DevCaller::Llm) {
+                crate::dev_loop::authorize_llm_boot_slot_action(&action)
+            } else {
+                Ok(())
+            };
+            let res = match policy_res {
+                Err(err) => Err(err),
+                Ok(()) => match action.as_str() {
+                    "status" => Ok(crate::boot_slots::status_json()),
+                    "last_crash" => Ok(crate::crash_log::read_last()),
+                    "arm_last" => {
+                        let tries = extract_json_usize(json_payload, "tries").unwrap_or(1) as u32;
+                        match selected_output(json_payload, true) {
+                            Ok((_, bytes)) => crate::boot_slots::stage_and_arm_slot_b(&bytes, tries),
+                            Err(err) => Err(err),
+                        }
                     }
-                }
-                "promote" => crate::boot_slots::promote_slot_b(),
-                "clear" => crate::boot_slots::clear_slot_b(),
-                other => Err(format!("unknown action '{other}'")),
+                    "promote" => crate::boot_slots::promote_slot_b(),
+                    "clear" => crate::boot_slots::clear_slot_b(),
+                    other => Err(format!("unknown action '{other}'")),
+                },
             };
             match res {
                 Ok(body) => ToolOutcome::plain(resolved, format!("[tool boot_slots({action}) -> ok]"), body),
@@ -2721,7 +2732,27 @@ fn exec_write_file_tool(json_payload: &str) -> ToolOutcome {
     }
 }
 
-fn exec_driver_tool(json_payload: &str) -> ToolOutcome {
+fn exec_dev_tool(json_payload: &str) -> ToolOutcome {
+    let resolved = String::from("dev");
+    let op = extract_json_str(json_payload, "op").unwrap_or_else(|| String::from("unknown"));
+    match crate::dev_loop::exec_op_json(cranos_runtime::dev_loop::DevCaller::Llm, json_payload) {
+        Ok(body) => ToolOutcome::plain(
+            resolved,
+            format!("[tool dev({op}) -> ok]"),
+            body,
+        ),
+        Err((code, err)) => ToolOutcome::plain(
+            resolved,
+            format!("[tool dev({op}) -> error {code}: {err}]"),
+            format!("{{\"ok\":false,\"status\":{code},\"error\":\"{}\"}}", json_escape(&err)),
+        ),
+    }
+}
+
+fn exec_driver_tool(
+    json_payload: &str,
+    caller: cranos_runtime::dev_loop::DevCaller,
+) -> ToolOutcome {
     let resolved = String::from("driver");
     let (action, top_id, top_name) = match serde_json::from_str::<serde_json::Value>(json_payload) {
         Ok(serde_json::Value::Object(map)) => {
@@ -2753,27 +2784,36 @@ fn exec_driver_tool(json_payload: &str) -> ToolOutcome {
             );
         }
     };
-    let res: Result<String, String> = match action.trim().to_ascii_lowercase().as_str() {
-        "status" | "inspect" => Ok(crate::driver_host::status_json()),
-        "receipts" => Ok(crate::driver_host::receipts_json()),
-        "job_status" => Ok(crate::driver_host::job_status_json(top_id.unwrap_or(0))),
-        "trial" => crate::driver_host::trial_json(json_payload),
-        "cancel" => Ok(crate::driver_host::cancel_json(top_id.unwrap_or(0))),
-        "install" => crate::driver_host::install_json(json_payload),
-        "rollback" => crate::driver_host::rollback_json(json_payload),
-        "uninstall" => crate::driver_host::uninstall_json(json_payload),
-        "fault" => crate::driver_host::fault_json(json_payload),
-        "service_start" => crate::driver_service::start_json(json_payload),
-        "service_stop" => crate::driver_service::stop_json(json_payload),
-        "service_call" => crate::driver_service::call_json(json_payload),
-        "service_reply" => match top_name.as_deref() {
-            Some(name) => Ok(crate::driver_service::reply_json(name, top_id.unwrap_or(0))),
-            None => Err(String::from("'name' string required")),
+    let action_norm = action.trim().to_ascii_lowercase();
+    let policy_res = if matches!(caller, cranos_runtime::dev_loop::DevCaller::Llm) {
+        crate::dev_loop::authorize_llm_driver_action(&action_norm, top_name.as_deref())
+    } else {
+        Ok(())
+    };
+    let res: Result<String, String> = match policy_res {
+        Err(err) => Err(err),
+        Ok(()) => match action_norm.as_str() {
+            "status" | "inspect" => Ok(crate::driver_host::status_json()),
+            "receipts" => Ok(crate::driver_host::receipts_json()),
+            "job_status" => Ok(crate::driver_host::job_status_json(top_id.unwrap_or(0))),
+            "trial" => crate::driver_host::trial_json(json_payload),
+            "cancel" => Ok(crate::driver_host::cancel_json(top_id.unwrap_or(0))),
+            "install" => crate::driver_host::install_json(json_payload),
+            "rollback" => crate::driver_host::rollback_json(json_payload),
+            "uninstall" => crate::driver_host::uninstall_json(json_payload),
+            "fault" => crate::driver_host::fault_json(json_payload),
+            "service_start" => crate::driver_service::start_json(json_payload),
+            "service_stop" => crate::driver_service::stop_json(json_payload),
+            "service_call" => crate::driver_service::call_json(json_payload),
+            "service_reply" => match top_name.as_deref() {
+                Some(name) => Ok(crate::driver_service::reply_json(name, top_id.unwrap_or(0))),
+                None => Err(String::from("'name' string required")),
+            },
+            "service_cancel_call" => crate::driver_service::cancel_call_json(json_payload),
+            _ => Err(String::from(
+                "unknown driver action (use status|receipts|trial|job_status|cancel|install|rollback|uninstall|fault|service_start|service_stop|service_call|service_reply|service_cancel_call)",
+            )),
         },
-        "service_cancel_call" => crate::driver_service::cancel_call_json(json_payload),
-        _ => Err(String::from(
-            "unknown driver action (use status|receipts|trial|job_status|cancel|install|rollback|uninstall|fault|service_start|service_stop|service_call|service_reply|service_cancel_call)",
-        )),
     };
     match res {
         Ok(out) => ToolOutcome::plain(resolved, format!("[tool driver({action}) -> ok]"), out),
@@ -2820,7 +2860,7 @@ pub(crate) fn terminal_command(
             let Ok(inv) = try_begin_invocation() else {
                 return Some((3, "tool queue full".into()));
             };
-            let outcome = exec_driver_tool(args);
+            let outcome = exec_driver_tool(args, cranos_runtime::dev_loop::DevCaller::User);
             let _ = commit_outcome(inv, &outcome);
             return Some(terminal_result(outcome));
         }

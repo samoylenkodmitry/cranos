@@ -17,7 +17,7 @@ wait_for_display() {
     for ((i=0;i<100;i++)); do
         kill -0 "$pid" 2>/dev/null || return 1
         [[ -S $path ]] && return 0
-        sleep .03
+        if (( i < 20 )); then sleep .005; else sleep .035; fi
     done
     [[ -S $path ]] && kill -0 "$pid" 2>/dev/null
 }

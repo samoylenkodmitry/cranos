@@ -2688,12 +2688,44 @@ async unsafe fn run_guest_sliced(
     let pages = get_or_alloc_pages(ram.lease.slot())?;
     // The arena may have held a different guest or model. Clear every page
     // before granting access. A cancelled scrub cannot reach VMRUN.
-    const CHUNK: usize = 8 << 20;
-    for offset in (0..ram.size_bytes).step_by(CHUNK) {
-        unsafe {
-            core::ptr::write_bytes((ram.phys_base as *mut u8).add(offset), 0, CHUNK.min(ram.size_bytes-offset));
+    // On multi-core hosts, scrub 64 MiB slabs in parallel across pooled SMP APs
+    // (automatically excluding dedicated SVM APs) to cut multi-GiB guest setup from
+    // hundreds of cooperative yields to tens of milliseconds while preserving UI pacing.
+    let scrub_start_ns = crate::cpu::now_nanos();
+    let phys_cores = crate::smp::physical_cores();
+    let scrub_workers = if phys_cores >= 2 { phys_cores.min(8) } else { 1 };
+    let chunk: usize = if scrub_workers >= 2 { 64 << 20 } else { 8 << 20 };
+    for offset in (0..ram.size_bytes).step_by(chunk) {
+        let slab_len = chunk.min(ram.size_bytes - offset);
+        let slab_base = ram.phys_base + offset as u64;
+        if scrub_workers >= 2 {
+            crate::smp::parallel_run(scrub_workers, &|worker, total| {
+                let range = cranos_runtime::guest_memory::scrub_worker_slice(slab_len, worker, total);
+                if !range.is_empty() {
+                    unsafe {
+                        core::ptr::write_bytes(
+                            (slab_base + range.start as u64) as *mut u8,
+                            0,
+                            range.len(),
+                        );
+                    }
+                }
+            });
+        } else {
+            unsafe {
+                core::ptr::write_bytes(slab_base as *mut u8, 0, slab_len);
+            }
         }
         if cooperative { cranos_runtime::checkpoint().await; }
+    }
+    let scrub_ms = crate::cpu::now_nanos().saturating_sub(scrub_start_ns) / 1_000_000;
+    if ram.size_bytes >= (256 << 20) {
+        crate::kprintln!(
+            "[guest-boot-ms] ram_scrub={}MiB workers={} scrub_ms={}",
+            ram.size_bytes >> 20,
+            scrub_workers,
+            scrub_ms,
+        );
     }
     // The lease token survives cancellation and is valid during rollback,
     // explicit detach and Drop. Always retire the domain before the RAM.
@@ -3827,8 +3859,9 @@ pub async fn run_installed(
     };
     let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
     let requested_vcpus = target.vcpus as u8;
+    let kernel_path = select_guest_kernel_path();
     let res = workspace_job_ex(
-        "vol0:/boot/vmlinuz-linux-lts",
+        kernel_path,
         "/EFI/cranos/CRANOSBL.CPO",
         Some(&target.disk()),
         target.memory_mib,
@@ -3876,6 +3909,70 @@ pub async fn run_installed(
     })
 }
 
+const FAST_GUEST_KERNEL_PATH: &str = "vol0:/cranos/vmlinuz-fast";
+const STOCK_GUEST_KERNEL_PATH: &str = "vol0:/boot/vmlinuz-linux-lts";
+
+struct CachedBootAsset {
+    path: String,
+    bytes: alloc::sync::Arc<Vec<u8>>,
+}
+
+static BOOT_ASSET_CACHE: crate::sync::SpinMutex<Vec<CachedBootAsset>> =
+    crate::sync::SpinMutex::new(Vec::new());
+
+fn is_cacheable_boot_asset(path: &str) -> bool {
+    path.ends_with("/vmlinuz-fast")
+        || path.ends_with("/vmlinuz-linux-lts")
+        || path.ends_with("/CRANOSBL.CPO")
+}
+
+async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<Vec<u8>>, bool), String> {
+    let cacheable = is_cacheable_boot_asset(path);
+    if cacheable {
+        let guard = BOOT_ASSET_CACHE.lock();
+        if let Some(hit) = guard.iter().find(|e| e.path == path && e.bytes.len() <= max) {
+            return Ok((alloc::sync::Arc::clone(&hit.bytes), true));
+        }
+    }
+    let esp_path = path.strip_prefix("esp:").or_else(|| path.strip_prefix("esp0:"));
+    let bytes = if esp_path.is_some() || !path.contains(':') {
+        let raw = crate::fat32::read_file(esp_path.unwrap_or(path), max)
+            .map_err(|e| format!("fat32 read {path}: {e}"))?;
+        cranos_runtime::checkpoint().await;
+        raw
+    } else {
+        let mut file =
+            crate::ext4::OpenFile::open(path).map_err(|e| format!("ext4 open {path}: {e}"))?;
+        cranos_runtime::builder::read_image(file.size(), max, |offset, chunk| {
+            file.read_at(offset, chunk)
+        })
+        .await
+        .map_err(|e| format!("ext4 read {path}: {e}"))?
+    };
+    let arc = alloc::sync::Arc::new(bytes);
+    if cacheable {
+        let mut guard = BOOT_ASSET_CACHE.lock();
+        if !guard.iter().any(|e| e.path == path) {
+            if guard.len() >= 4 {
+                guard.remove(0);
+            }
+            guard.push(CachedBootAsset {
+                path: String::from(path),
+                bytes: alloc::sync::Arc::clone(&arc),
+            });
+        }
+    }
+    Ok((arc, false))
+}
+
+fn select_guest_kernel_path() -> &'static str {
+    if crate::ext4::OpenFile::open(FAST_GUEST_KERNEL_PATH).is_ok() {
+        FAST_GUEST_KERNEL_PATH
+    } else {
+        STOCK_GUEST_KERNEL_PATH
+    }
+}
+
 /// Cooperatively boots the single on-demand Linux GPU-service micro-VM owning the physical RTX
 /// slot via AMD-Vi + PCIe passthrough + `0xD000_5000` (`virtio-console`, IRQ 3).
 pub async fn run_gpu_service_vm() -> Result<(), String> {
@@ -3892,27 +3989,21 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     #[cfg(feature = "wgpu-custom")]
     crate::wgpu_custom::reset_gr_fault();
 
-    async fn read_vm_file(path: &str, max: usize) -> Result<Vec<u8>, String> {
-        let esp_path = path.strip_prefix("esp:").or_else(|| path.strip_prefix("esp0:"));
-        if esp_path.is_some() || !path.contains(':') {
-            let bytes = crate::fat32::read_file(esp_path.unwrap_or(path), max)
-                .map_err(|e| format!("fat32 read {path}: {e}"))?;
-            cranos_runtime::checkpoint().await;
-            return Ok(bytes);
-        }
-        let mut file = crate::ext4::OpenFile::open(path).map_err(|e| format!("ext4 open {path}: {e}"))?;
-        cranos_runtime::builder::read_image(file.size(), max, |offset, chunk| {
-            file.read_at(offset, chunk)
-        })
-        .await
-        .map_err(|e| format!("ext4 read {path}: {e}"))
-    }
-
-    let bzimage = read_vm_file("vol0:/boot/vmlinuz-linux-lts", MAX_BZIMAGE_BYTES).await?;
-    let initrd = match read_vm_file("/EFI/cranos/CRANOSBL.CPO", MAX_INITRD_BYTES).await {
+    let assets_start_ns = crate::cpu::now_nanos();
+    let (bzimage, k_cached) = read_vm_boot_asset(STOCK_GUEST_KERNEL_PATH, MAX_BZIMAGE_BYTES).await?;
+    let (initrd, i_cached) = match read_vm_boot_asset("/EFI/cranos/CRANOSBL.CPO", MAX_INITRD_BYTES).await {
         Ok(b) => b,
-        Err(_) => read_vm_file("vol0:/home/s/cranos-gpu-stage/CRANOSBL.CPO", MAX_INITRD_BYTES).await?,
+        Err(_) => {
+            read_vm_boot_asset("vol0:/home/s/cranos-gpu-stage/CRANOSBL.CPO", MAX_INITRD_BYTES).await?
+        }
     };
+    let assets_ms = crate::cpu::now_nanos().saturating_sub(assets_start_ns) / 1_000_000;
+    crate::kprintln!(
+        "[guest-boot-ms] role=gpu-service assets_ms={} kernel_cached={} initrd_cached={}",
+        assets_ms,
+        k_cached,
+        i_cached,
+    );
     let blk_ro_file = crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img")
         .or_else(|_| crate::ext4::OpenFile::open("vol0:/home/s/cranos-gpu-stage/gpu-service.img"))
         .map_err(|e| format!("open gpu-service.img: {e}"))?;
@@ -4139,23 +4230,17 @@ async fn workspace_job_ex(
     requested_vcpus: u8,
 ) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
-    async fn read_vm_file(path: &str, max: usize) -> Result<Vec<u8>, String> {
-        let esp_path = path.strip_prefix("esp:").or_else(|| path.strip_prefix("esp0:"));
-        if esp_path.is_some() || !path.contains(':') {
-            let bytes = crate::fat32::read_file(esp_path.unwrap_or(path), max)
-                .map_err(|e| format!("fat32 read {path}: {e}"))?;
-            cranos_runtime::checkpoint().await;
-            return Ok(bytes);
-        }
-        let mut file = crate::ext4::OpenFile::open(path).map_err(|e| format!("ext4 open {path}: {e}"))?;
-        cranos_runtime::builder::read_image(file.size(), max, |offset, chunk| {
-            file.read_at(offset, chunk)
-        })
-        .await
-        .map_err(|e| format!("ext4 read {path}: {e}"))
-    }
-    let bzimage = read_vm_file(kernel_path, MAX_BZIMAGE_BYTES).await?;
-    let initrd = read_vm_file(initrd_path, MAX_INITRD_BYTES).await?;
+    let assets_start_ns = crate::cpu::now_nanos();
+    let (bzimage, k_cached) = read_vm_boot_asset(kernel_path, MAX_BZIMAGE_BYTES).await?;
+    let (initrd, i_cached) = read_vm_boot_asset(initrd_path, MAX_INITRD_BYTES).await?;
+    let assets_ms = crate::cpu::now_nanos().saturating_sub(assets_start_ns) / 1_000_000;
+    crate::kprintln!(
+        "[guest-boot-ms] role=app kernel={} assets_ms={} kernel_cached={} initrd_cached={}",
+        kernel_path,
+        assets_ms,
+        k_cached,
+        i_cached,
+    );
     let mut opened_blk_ro = match blk_ro_path {
         Some(p) if !p.is_empty() => {
             Some(crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?)

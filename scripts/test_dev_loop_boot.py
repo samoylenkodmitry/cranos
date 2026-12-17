@@ -247,7 +247,16 @@ def exercise_boot1(
     assert hw["ok"] and hw["op"] == "hardware.inspect" and len(hw["pci"]) >= 3, hw
     assert hw["receipt_id"] == 1, hw
 
-    # 2. `source.patch`: rejects path traversal and creates an immutable SHA-256 snapshot.
+    # 2. `source.patch`: rejects path traversal + invalid typed `parent_id`, then creates immutable snapshot.
+    for bad_parent in ("bad", -1, 0, None):
+        bad_pid = post_json(
+            client,
+            "/dev/llm_op",
+            {"op": "source.patch", "parent_id": bad_parent, "files": {"src/a.rs": "fn f(){}"}},
+            expected=400,
+        )
+        assert not bad_pid["ok"], (bad_parent, bad_pid)
+
     bad_patch = post_json(
         client,
         "/dev/llm_op",
@@ -290,9 +299,26 @@ def exercise_boot1(
     )
     assert srch_missing["ok"] and len(srch_missing["snapshot_hits"]) == 0, srch_missing
 
-    # 4. `build.submit` + `build.status` (verifies source_sha256 mismatch is rejected fail-closed,
-    #    then submits valid snapshot; compiles natively via bin/rustc + bin/ld when toolchain
-    #    volume is attached, or fails closed without launching Linux when absent).
+    # 4. `build.submit` + `build.status`: reject invalid typed selectors (`snapshot_id` / `build_id`)
+    #    and source_sha256 mismatch fail-closed, then submit valid snapshot; while a live native
+    #    build is running, verify a duplicate `build.submit` returns 409 WITHOUT invalidating the
+    #    running build or its published artifact!
+    for bad_sel in ("bad", -1, 0, None):
+        bad_bs = post_json(
+            client,
+            "/dev/llm_op",
+            {"op": "build.submit", "snapshot_id": bad_sel},
+            expected=400,
+        )
+        assert not bad_bs["ok"], (bad_sel, bad_bs)
+        bad_st = post_json(
+            client,
+            "/dev/llm_op",
+            {"op": "build.status", "build_id": bad_sel},
+            expected=400,
+        )
+        assert not bad_st["ok"], (bad_sel, bad_st)
+
     bad_build = post_json(
         client,
         "/dev/llm_op",
@@ -307,12 +333,21 @@ def exercise_boot1(
         {"op": "build.submit", "snapshot_id": 1, "source_sha256": src_sha},
     )
     assert sub["ok"] and sub["backend"] == "native_process" and sub["build_id"] >= 1, sub
+    if toolchain_info is not None:
+        dup = post_json(
+            client,
+            "/dev/llm_op",
+            {"op": "build.submit", "snapshot_id": 1, "source_sha256": src_sha},
+            expected=409,
+        )
+        assert not dup["ok"], dup
     b_res = wait_dev_build(client, sub["build_id"], timeout_s=180.0 if toolchain_info else 30.0)
     assert b_res["source_sha256"] == src_sha and b_res["receipt_id"] is not None, b_res
     assert b_res["allocated_bytes"] == 0, b_res
     if toolchain_info is not None:
         assert b_res["ok"] and b_res["artifact_name"] == "app.elf" and b_res["artifact_sha256"], b_res
         native_build_id = sub["build_id"]
+        native_build_receipt_id = b_res["receipt_id"]
         native_sha = b_res["artifact_sha256"]
         # Run 0-grant `test.run` on the natively compiled ELF!
         nt_sub = post_json(
@@ -336,6 +371,7 @@ def exercise_boot1(
         ), nt_res
     else:
         native_build_id = None
+        native_build_receipt_id = None
 
     # 5. `test.run`: executes DRVPROBE.ELF inside isolated headless worker with zero grants.
     #    First verifies a passing 0-grant test (`noop` -> exit 0, ok == True), then verifies a
@@ -379,7 +415,8 @@ def exercise_boot1(
         and t_fail["allocated_bytes"] == 0
     ), t_fail
 
-    # Verify runaway `test.run` (`spin`) cancels in <100 ms with 0 leaked worker pages.
+    # Verify runaway `test.run` (`spin`) rejects malformed cancel `id` selectors (WITHOUT killing
+    # the live job!) and then cancels cleanly in <100 ms with 0 leaked worker pages on valid id.
     t_spin = post_json(
         client,
         "/dev/llm_op",
@@ -391,6 +428,16 @@ def exercise_boot1(
         },
     )
     assert t_spin["ok"] and t_spin["running"], t_spin
+    for bad_cancel_id in ("bad", -1, 0, None):
+        rej_c = post_json(
+            client,
+            "/dev/cancel",
+            {"kind": "test", "id": bad_cancel_id},
+            expected=400,
+        )
+        assert not rej_c["ok"], (bad_cancel_id, rej_c)
+    still_running = get_json(client, f"/dev/test?id={t_spin['test_id']}")
+    assert still_running["running"] is True, still_running
     t0 = time.monotonic()
     cancel_res = post_json(client, "/dev/cancel", {"kind": "test", "id": t_spin["test_id"]})
     cancel_ms = (time.monotonic() - t0) * 1000.0
@@ -401,13 +448,56 @@ def exercise_boot1(
         and cancel_ms < 100.0
     ), (cancel_ms, cancel_res)
 
-    # 6. `driver.trial`: trials isolated Ring-3 SimDevice driver rev=1 via LLM dev API
-    #    (uses the natively compiled `app.elf` when `--toolchain-volume` is supplied!).
+    # 6. `driver.trial`: enforce authoritative source provenance!
+    #    - External ESP binary (`DRVPROBE.ELF`) MUST NOT acquire a build's `source_sha256` (422).
+    #    - Native `build_id` trial MUST reject mismatched `source_sha256` (422) and auto-derive
+    #      authoritative `source_sha256` + `parent_receipt_id` from the build report!
+    forged_esp_trial = post_json(
+        client,
+        "/dev/llm_op",
+        {
+            "op": "driver.trial",
+            "name": "forged-lineage",
+            "revision": 1,
+            "elf": "DRVPROBE.ELF",
+            "source_sha256": src_sha,
+            "device": {"kind": "sim", "device_id": 1},
+            "capabilities": [
+                {"kind": "sim_device", "device_id": 1, "max_regs": 8, "allow_write": True},
+                {"kind": "irq_notify", "device_id": 1},
+            ],
+            "args": ["drvprobe", "sim_probe", "1"],
+        },
+        expected=422,
+    )
+    assert not forged_esp_trial["ok"] and "external ESP binary" in forged_esp_trial["error"], forged_esp_trial
+
+    if native_build_id is not None:
+        mismatched_src = post_json(
+            client,
+            "/dev/llm_op",
+            {
+                "op": "driver.trial",
+                "name": "bad-src-build",
+                "revision": 1,
+                "build_id": native_build_id,
+                "artifact": "app.elf",
+                "source_sha256": "f" * 64,
+                "device": {"kind": "sim", "device_id": 1},
+                "capabilities": [
+                    {"kind": "sim_device", "device_id": 1, "max_regs": 8, "allow_write": True},
+                    {"kind": "irq_notify", "device_id": 1},
+                ],
+                "args": ["drv", "run"],
+            },
+            expected=422,
+        )
+        assert not mismatched_src["ok"] and "authoritative build source" in mismatched_src["error"], mismatched_src
+
     trial_rev1_req = {
         "op": "driver.trial",
         "name": "devloop-sim",
         "revision": 1,
-        "source_sha256": src_sha,
         "device": {"kind": "sim", "device_id": 1},
         "capabilities": [
             {"kind": "sim_device", "device_id": 1, "max_regs": 8, "allow_write": True},
@@ -474,11 +564,10 @@ def exercise_boot1(
     assert pol_upd["policy"]["revision"] == 1, pol_upd
 
     # 9. LLM retries `driver.install` -> SUCCEEDS and links to passing `driver.trial` receipt!
-    inst = post_json(
-        client,
-        "/dev/llm_op",
-        {"op": "driver.install", "name": "devloop-sim", "revision": 1, "source_sha256": src_sha},
-    )
+    inst_req1 = {"op": "driver.install", "name": "devloop-sim", "revision": 1}
+    if native_build_id is not None:
+        inst_req1["source_sha256"] = src_sha
+    inst = post_json(client, "/dev/llm_op", inst_req1)
     assert inst["ok"] and inst.get("receipt_id"), inst
 
     # Untrialed driver install still fails closed (cannot forge trial receipt).
@@ -504,7 +593,6 @@ def exercise_boot1(
         "op": "driver.trial",
         "name": "devloop-sim",
         "revision": 2,
-        "source_sha256": src_sha,
         "device": {"kind": "sim", "device_id": 1},
         "capabilities": [
             {"kind": "sim_device", "device_id": 1, "max_regs": 8, "allow_write": True},
@@ -520,18 +608,28 @@ def exercise_boot1(
         trial_rev2_req["args"] = ["drvprobe", "sim_probe", "2"]
     tr2 = post_json(client, "/dev/llm_op", trial_rev2_req)
     assert wait_driver_job(client, tr2["id"])["passed"]
-    inst2 = post_json(
-        client,
-        "/dev/llm_op",
-        {"op": "driver.install", "name": "devloop-sim", "revision": 2, "source_sha256": src_sha},
-    )
+    inst_req2 = {"op": "driver.install", "name": "devloop-sim", "revision": 2}
+    if native_build_id is not None:
+        inst_req2["source_sha256"] = src_sha
+    inst2 = post_json(client, "/dev/llm_op", inst_req2)
     assert inst2["ok"], inst2
 
-    # 10. Verify complete SHA-256 hash chain independently in Python!
+    # 10. Verify complete SHA-256 hash chain AND authoritative provenance linkage independently!
     recs = get_json(client, "/dev/receipts")
     head = verify_receipt_chain(recs)
     denied_ops = [r["op"] for r in recs["receipts"] if r["policy_denied"]]
     assert "driver.install" in denied_ops and "kernel.trial" in denied_ops and "kernel.promote" in denied_ops, denied_ops
+    trial_recs = [r for r in recs["receipts"] if r["op"] == "driver.trial" and r["ok"]]
+    assert len(trial_recs) == 2, trial_recs
+    if native_build_id is not None:
+        assert all(
+            r["input_sha256"] == src_sha and r["parent_receipt_id"] == native_build_receipt_id
+            for r in trial_recs
+        ), trial_recs
+    else:
+        assert all(
+            r["input_sha256"] is None and r["parent_receipt_id"] is None for r in trial_recs
+        ), trial_recs
     install_recs = [r for r in recs["receipts"] if r["op"] == "driver.install" and r["ok"]]
     assert len(install_recs) == 2 and all(r["parent_receipt_id"] is not None for r in install_recs), install_recs
 

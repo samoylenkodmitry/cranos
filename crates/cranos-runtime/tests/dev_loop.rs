@@ -1,17 +1,21 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+use cranos_runtime::builder::{BuildBackend, Builds};
 use cranos_runtime::dev_loop::{
-    AutonomyPolicy, AutonomyPolicyPatch, DEV_STORE_BANKS, DevCaller, DevLedger, DevOp, DevStoreIo,
-    MAX_DEV_RECEIPTS, NewReceipt, SourceSnapshotStore, compute_receipt_hash, hex_decode_32,
-    hex_encode_32, persist_ledger_to, restore_ledger_from, validate_snapshot_path,
+    AutonomyPolicy, AutonomyPolicyPatch, DEV_STORE_BANKS, DevCaller, DevLedger, DevOp,
+    DevPersistError, DevStoreIo, MAX_DEV_RECEIPTS, NewReceipt, SourceSnapshotStore,
+    commit_ledger_to, compute_receipt_hash, hex_decode_32, hex_encode_32, persist_ledger_to,
+    restore_ledger_from, select_published_artifact, validate_snapshot_path,
 };
 
 #[derive(Default)]
 struct MemDevStore {
     banks: RefCell<BTreeMap<String, Vec<u8>>>,
     fail_write_after_bytes: RefCell<Option<usize>>,
+    fail_write_after_full_commit: RefCell<bool>,
     fail_read_bank: RefCell<Option<String>>,
+    fail_read_bank_once: RefCell<Option<String>>,
     corrupt_written_bank_once: RefCell<bool>,
 }
 
@@ -27,6 +31,10 @@ impl MemDevStore {
 
 impl DevStoreIo for MemDevStore {
     fn read_bank(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        if self.fail_read_bank_once.borrow().as_deref() == Some(name) {
+            *self.fail_read_bank_once.borrow_mut() = None;
+            return Err(format!("transient readback error on {name}"));
+        }
         if self.fail_read_bank.borrow().as_deref() == Some(name) {
             return Err(format!("injected read error on {name}"));
         }
@@ -47,6 +55,10 @@ impl DevStoreIo for MemDevStore {
             }
         }
         self.banks.borrow_mut().insert(String::from(name), stored);
+        if *self.fail_write_after_full_commit.borrow() {
+            *self.fail_write_after_full_commit.borrow_mut() = false;
+            return Err(format!("spurious write completion error on {name}"));
+        }
         Ok(())
     }
 }
@@ -209,8 +221,22 @@ fn hash_chained_receipt_ledger_detects_tampering_and_survives_ring_eviction() {
         detail: "passed isolated trial",
     });
     assert_eq!(r2.prev_hash, r1.entry_hash);
-    assert_eq!(ledger.latest_passing_driver_trial("native-sim", elf_sha), Some(r2.id));
-    assert_eq!(ledger.latest_passing_driver_trial("native-sim", [0x99u8; 32]), None);
+    assert_eq!(
+        ledger.latest_passing_driver_trial("native-sim", elf_sha, Some(src_sha)),
+        Some(r2.id)
+    );
+    assert_eq!(
+        ledger.latest_passing_driver_trial("native-sim", elf_sha, None),
+        None
+    );
+    assert_eq!(
+        ledger.latest_passing_driver_trial("native-sim", elf_sha, Some([0x22u8; 32])),
+        None
+    );
+    assert_eq!(
+        ledger.latest_passing_driver_trial("native-sim", [0x99u8; 32], Some(src_sha)),
+        None
+    );
     assert!(ledger.verify_chain().is_ok());
 
     // Tampering with even one byte of encoded envelope breaks CRC32 / decode.
@@ -351,5 +377,220 @@ fn two_bank_dev_ledger_recovers_across_120_simulated_power_loss_interrupted_writ
     persist_ledger_to(&store, &mut newer, &mut newer_bank).unwrap();
     let stale_bytes = store.get_bank(target_name).unwrap();
     store.set_bank(target_name, stale_bytes);
-    assert!(persist_ledger_to(&store, &mut ledger, &mut active_bank).is_err());
+    assert!(matches!(
+        persist_ledger_to(&store, &mut ledger, &mut active_bank),
+        Err(DevPersistError::AbortedClean(_))
+    ));
+}
+
+#[test]
+fn durable_commit_reconciles_ambiguous_readback_and_rejects_non_elf_builds() {
+    let store = MemDevStore::default();
+    let mut ledger = DevLedger::new();
+    let mut active_bank = None;
+    ledger.record_receipt(NewReceipt {
+        timestamp_ns: 1,
+        op: DevOp::HardwareInspect,
+        caller: DevCaller::User,
+        ok: true,
+        policy_denied: false,
+        subject: "seed",
+        input_sha256: None,
+        artifact_sha256: None,
+        parent_receipt_id: None,
+        detail: "seed",
+    });
+    assert_eq!(persist_ledger_to(&store, &mut ledger, &mut active_bank).unwrap(), 0);
+    assert_eq!(ledger.generation(), 1);
+
+    // 1. Write lands complete gen=2 on bank 1, then initial readback fails transiently once ->
+    //    reconciliation re-reads bank 1, confirms exact match, and treats gen=2 as COMMITTED!
+    let mut staged = ledger.clone();
+    staged
+        .set_policy(
+            DevCaller::User,
+            AutonomyPolicyPatch {
+                allow_llm_driver_install: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let target1 = DEV_STORE_BANKS[1];
+    // Preflight reads bank 1 (absent), write succeeds, first readback fails -> reconciliation
+    // re-reads bank 1 and finds exact match.
+    let mut staged_after_write = staged.clone();
+    staged_after_write.set_generation(2);
+    *store.fail_write_after_full_commit.borrow_mut() = true;
+    let (bank_a, gen_a) =
+        commit_ledger_to(&store, &staged, ledger.generation(), active_bank).unwrap();
+    assert_eq!((bank_a, gen_a), (1, 2));
+    staged.set_generation(gen_a);
+    ledger = staged;
+    active_bank = Some(bank_a);
+    assert!(ledger.policy().allow_llm_driver_install);
+
+    // 1b. Write succeeds on bank 0, initial readback fails transiently once -> reconciliation
+    //     re-reads bank 0, finds exact match, and treats gen=3 as COMMITTED!
+    let mut staged_rb = ledger.clone();
+    staged_rb.record_receipt(NewReceipt {
+        timestamp_ns: 2,
+        op: DevOp::HardwareInspect,
+        caller: DevCaller::User,
+        ok: true,
+        policy_denied: false,
+        subject: "readback-reconcile",
+        input_sha256: None,
+        artifact_sha256: None,
+        parent_receipt_id: None,
+        detail: "transient readback glitch",
+    });
+    struct TransientReadbackIo<'a> {
+        inner: &'a MemDevStore,
+        writes: RefCell<usize>,
+        failed_once: RefCell<bool>,
+        target: &'a str,
+    }
+    impl DevStoreIo for TransientReadbackIo<'_> {
+        fn read_bank(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+            if *self.writes.borrow() > 0 && name == self.target && !*self.failed_once.borrow() {
+                *self.failed_once.borrow_mut() = true;
+                return Err(String::from("transient readback error"));
+            }
+            self.inner.read_bank(name)
+        }
+        fn write_bank(&self, name: &str, data: &[u8]) -> Result<(), String> {
+            *self.writes.borrow_mut() += 1;
+            self.inner.write_bank(name, data)
+        }
+    }
+    let tr_io = TransientReadbackIo {
+        inner: &store,
+        writes: RefCell::new(0),
+        failed_once: RefCell::new(false),
+        target: DEV_STORE_BANKS[0],
+    };
+    let (bank_b, gen_b) =
+        commit_ledger_to(&tr_io, &staged_rb, ledger.generation(), active_bank).unwrap();
+    assert_eq!((bank_b, gen_b), (0, 3));
+    assert!(*tr_io.failed_once.borrow());
+    staged_rb.set_generation(gen_b);
+    ledger = staged_rb;
+    active_bank = Some(bank_b);
+
+    // 2. Write fails leaving torn bank 1 while prior bank 0 is intact -> AbortedClean!
+    let mut staged_abort = ledger.clone();
+    staged_abort
+        .set_policy(
+            DevCaller::User,
+            AutonomyPolicyPatch {
+                allow_llm_kernel_trial: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    *store.fail_write_after_bytes.borrow_mut() = Some(20);
+    let err_abort = commit_ledger_to(&store, &staged_abort, ledger.generation(), active_bank)
+        .unwrap_err();
+    assert!(matches!(err_abort, DevPersistError::AbortedClean(_)), "{err_abort:?}");
+    assert!(!ledger.policy().allow_llm_kernel_trial);
+
+    // 3. Write lands on bank 1 AND bank 1 becomes permanently unreadable during readback +
+    //    reconciliation -> Ambiguous (caller MUST mark store unavailable)!
+    let target_ambig = DEV_STORE_BANKS[1];
+    let mut staged_ambig = ledger.clone();
+    staged_ambig
+        .set_policy(
+            DevCaller::User,
+            AutonomyPolicyPatch {
+                allow_llm_kernel_promote: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Make preflight succeed on bank 1, then inject read failure after write via custom Io wrapper.
+    struct AmbiguousIo<'a> {
+        inner: &'a MemDevStore,
+        writes: RefCell<usize>,
+        target: &'a str,
+    }
+    impl DevStoreIo for AmbiguousIo<'_> {
+        fn read_bank(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+            if *self.writes.borrow() > 0 && name == self.target {
+                return Err(String::from("media offline after write"));
+            }
+            self.inner.read_bank(name)
+        }
+        fn write_bank(&self, name: &str, data: &[u8]) -> Result<(), String> {
+            *self.writes.borrow_mut() += 1;
+            self.inner.write_bank(name, data)
+        }
+    }
+    let ambig_io = AmbiguousIo {
+        inner: &store,
+        writes: RefCell::new(0),
+        target: target_ambig,
+    };
+    let err_ambig = commit_ledger_to(&ambig_io, &staged_ambig, ledger.generation(), active_bank)
+        .unwrap_err();
+    assert!(matches!(err_ambig, DevPersistError::Ambiguous(_)), "{err_ambig:?}");
+    let _ = target1;
+
+    // 3b. `verify_chain` rejects strict consecutive ID gaps, next_receipt_id mismatch, and
+    //     non-zero anchor hash when chain_anchor_id == 0.
+    let mut raw_gap = ledger.encode().unwrap();
+    // Header layout: magic(8) ver(4) gen(8) next_id(8 @ 20..28) anchor_id(8 @ 28..36) anchor_hash(32 @ 36..68).
+    // Bump next_receipt_id by +1 and re-sign CRC32 -> decode MUST fail verify_chain!
+    let bumped_next = u64::from_le_bytes(raw_gap[20..28].try_into().unwrap()) + 1;
+    raw_gap[20..28].copy_from_slice(&bumped_next.to_le_bytes());
+    let body_len = raw_gap.len() - 4;
+    let crc = cranos_runtime::block_volume::crc32_ieee(&raw_gap[..body_len]);
+    raw_gap[body_len..].copy_from_slice(&crc.to_le_bytes());
+    assert!(DevLedger::decode(&raw_gap).is_err());
+
+    let empty_raw = DevLedger::new().encode().unwrap();
+    let mut bad_anchor = empty_raw.clone();
+    bad_anchor[36] = 0xAA;
+    let bl = bad_anchor.len() - 4;
+    let crc2 = cranos_runtime::block_volume::crc32_ieee(&bad_anchor[..bl]);
+    bad_anchor[bl..].copy_from_slice(&crc2.to_le_bytes());
+    assert!(DevLedger::decode(&bad_anchor).is_err());
+
+    // 4. `restore_ledger_from` reports unreadable banks when media fails on boot.
+    let bad_store = MemDevStore::default();
+    *bad_store.fail_read_bank.borrow_mut() = Some(String::from(DEV_STORE_BANKS[0]));
+    let restored_bad = restore_ledger_from(&bad_store);
+    assert_eq!(restored_bad.active_bank, None);
+    assert_eq!(restored_bad.unreadable_banks, 1);
+
+    // 5. Text/log-only builds dropped by `Builds::publish_with_backend` MUST fail closed in
+    //    `select_published_artifact`, while a real published ELF succeeds with exact SHA-256.
+    let mut builds = Builds::new();
+    let log_only_id = builds.begin();
+    builds
+        .publish_with_backend(
+            log_only_id,
+            BuildBackend::NativeProcess,
+            vec![(String::from("build.log"), b"all good, no elf".to_vec())],
+            None,
+        )
+        .unwrap();
+    assert!(select_published_artifact(&builds, log_only_id, None).is_err());
+
+    let elf_id = builds.begin();
+    let fake_elf = b"\x7fELF\x02\x01\x01\x00hello".to_vec();
+    builds
+        .publish_with_backend(
+            elf_id,
+            BuildBackend::NativeProcess,
+            vec![
+                (String::from("notes.txt"), b"ignored text".to_vec()),
+                (String::from("app.elf"), fake_elf.clone()),
+            ],
+            None,
+        )
+        .unwrap();
+    let (name, digest) = select_published_artifact(&builds, elf_id, None).unwrap();
+    assert_eq!(name, "app.elf");
+    let expected: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&fake_elf).into();
+    assert_eq!(digest, expected);
 }

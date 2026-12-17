@@ -15,9 +15,9 @@ use std::sync::Mutex;
 use cranos_boot_info::digest::sha256;
 use cranos_runtime::builder::{BuildBackend, NativeBuildSpec};
 use cranos_runtime::dev_loop::{
-    AutonomyPolicy, AutonomyPolicyPatch, DevCaller, DevLedger, DevOp, DevReceipt, DevStoreIo,
-    MAX_DEV_STORE_BYTES, NewReceipt, SourceSnapshotStore, hex_decode_32, hex_encode_32,
-    persist_ledger_to, restore_ledger_from,
+    AutonomyPolicy, AutonomyPolicyPatch, DevCaller, DevLedger, DevOp, DevPersistError, DevReceipt,
+    DevStoreIo, MAX_DEV_STORE_BYTES, NewReceipt, SourceSnapshotStore, commit_ledger_to,
+    hex_decode_32, hex_encode_32, restore_ledger_from,
 };
 use cranos_runtime::worker::Workspace;
 
@@ -68,6 +68,7 @@ struct DevBuildReport {
     artifact_name: Option<String>,
     artifact_sha256: Option<[u8; 32]>,
     receipt_id: Option<u64>,
+    receipt_error: Option<String>,
     metrics: String,
     log: String,
     error: Option<String>,
@@ -83,6 +84,7 @@ struct DevTestReport {
     exit_code: i32,
     fault_vector: Option<u64>,
     receipt_id: Option<u64>,
+    receipt_error: Option<String>,
     stdout: String,
     stderr: String,
     error: Option<String>,
@@ -100,6 +102,7 @@ struct PendingDriverTrialLink {
 struct DevLoopState {
     ledger: DevLedger,
     active_bank: Option<usize>,
+    store_unavailable: Option<String>,
     snapshots: SourceSnapshotStore,
     builds: BTreeMap<u64, DevBuildReport>,
     tests: BTreeMap<u64, DevTestReport>,
@@ -115,6 +118,7 @@ impl DevLoopState {
         Self {
             ledger: DevLedger::new(),
             active_bank: None,
+            store_unavailable: None,
             snapshots: SourceSnapshotStore::new(),
             builds: BTreeMap::new(),
             tests: BTreeMap::new(),
@@ -145,25 +149,125 @@ fn persist_lock() -> std::sync::MutexGuard<'static, ()> {
     DEV_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn record_and_persist_receipt(input: NewReceipt<'_>) -> DevReceipt {
+fn ensure_store_available() -> Result<(), (u16, String)> {
+    if let Some(reason) = DEV_STATE.lock().store_unavailable.clone() {
+        return Err((503, format!("dev ledger store unavailable: {reason}")));
+    }
+    Ok(())
+}
+
+/// Stages a new receipt on an off-lock clone of `DevLedger`, durably commits and reconciles it
+/// against ESP two-bank storage, and ONLY publishes the committed ledger into `DEV_STATE` once
+/// verified durable. Never hands out an uncommitted receipt ID or exposes an unverified mutation.
+fn commit_new_receipt(input: NewReceipt<'_>) -> Result<DevReceipt, (u16, String)> {
     let _persist = persist_lock();
-    let (receipt, mut staged, mut bank) = {
-        let mut st = DEV_STATE.lock();
-        let r = st.ledger.record_receipt(input);
-        (r, st.ledger.clone(), st.active_bank)
-    };
-    let io = Fat32DevStoreIo;
-    match persist_ledger_to(&io, &mut staged, &mut bank) {
-        Ok(new_bank) => {
-            let mut st = DEV_STATE.lock();
-            st.ledger.set_generation(staged.generation());
-            st.active_bank = Some(new_bank);
+    let (mut staged, prev_gen, active_bank) = {
+        let st = DEV_STATE.lock();
+        if let Some(reason) = &st.store_unavailable {
+            return Err((503, format!("dev ledger store unavailable: {reason}")));
         }
-        Err(err) => {
-            kprintln!("[dev] Receipt persist warning (id={}): {err}", receipt.id);
+        (st.ledger.clone(), st.ledger.generation(), st.active_bank)
+    };
+    let receipt = staged.record_receipt(input);
+    let io = Fat32DevStoreIo;
+    match commit_ledger_to(&io, &staged, prev_gen, active_bank) {
+        Ok((new_bank, new_gen)) => {
+            staged.set_generation(new_gen);
+            let mut st = DEV_STATE.lock();
+            st.ledger = staged;
+            st.active_bank = Some(new_bank);
+            Ok(receipt)
+        }
+        Err(DevPersistError::AbortedClean(err)) => {
+            kprintln!("[dev] Receipt commit aborted cleanly (id={}): {err}", receipt.id);
+            Err((500, err))
+        }
+        Err(DevPersistError::Ambiguous(err)) => {
+            kprintln!("[dev] Receipt commit AMBIGUOUS — marking store unavailable: {err}");
+            DEV_STATE.lock().store_unavailable = Some(err.clone());
+            Err((503, format!("dev ledger store unavailable: {err}")))
         }
     }
-    receipt
+}
+
+/// Strict optional positive integer parser: rejects `null`, `0`, negatives, floats, strings, etc.
+fn opt_u64_id(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Option<u64>, (u16, String)> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => Ok(Some(n)),
+            _ => Err((400, format!("field '{field}' must be a positive integer"))),
+        },
+    }
+}
+
+/// Strict optional non-empty string parser: rejects non-strings or blank strings when present.
+fn opt_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Option<&'a str>, (u16, String)> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s) if !s.trim().is_empty() => Ok(Some(s)),
+            _ => Err((400, format!("field '{field}' must be a non-empty string"))),
+        },
+    }
+}
+
+/// Strict optional 64-hex SHA-256 parser: rejects non-strings or malformed hex when present.
+fn opt_hash32(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Option<[u8; 32]>, (u16, String)> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s) => hex_decode_32(s)
+                .map(Some)
+                .map_err(|e| (400, format!("field '{field}': {e}"))),
+            None => Err((
+                400,
+                format!("field '{field}' must be a 64-character hex SHA-256 string"),
+            )),
+        },
+    }
+}
+
+/// Strict optional boolean parser.
+fn opt_bool(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<Option<bool>, (u16, String)> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| (400, format!("field '{field}' must be a boolean"))),
+    }
+}
+
+/// Strict optional bounded `u64` parser.
+fn opt_u64_range(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    min: u64,
+    max: u64,
+) -> Result<Option<u64>, (u16, String)> {
+    match obj.get(field) {
+        None => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+            _ => Err((
+                400,
+                format!("field '{field}' must be an integer in {min}..={max}"),
+            )),
+        },
+    }
 }
 
 fn trim_map<T>(map: &mut BTreeMap<u64, T>) {
@@ -195,6 +299,13 @@ pub fn restore() {
     let mut st = DEV_STATE.lock();
     st.ledger = restored.ledger;
     st.active_bank = restored.active_bank;
+    if restored.active_bank.is_none() && restored.unreadable_banks > 0 {
+        st.store_unavailable = Some(restored.warnings.join("; "));
+        kprintln!(
+            "[dev] Store marked unavailable after unreadable boot banks: {}",
+            st.store_unavailable.as_deref().unwrap_or("")
+        );
+    }
 }
 
 fn flush_pending_driver_trial() {
@@ -202,25 +313,38 @@ fn flush_pending_driver_trial() {
     if let Some(link) = pending_trial
         && let Some((passed, elf_sha256, detail)) = driver_host::completed_trial_summary(link.job_id)
     {
-        let _ = record_and_persist_receipt(NewReceipt {
-            timestamp_ns: cpu::now_nanos(),
-            op: DevOp::DriverTrial,
-            caller: link.caller,
-            ok: passed,
-            policy_denied: false,
-            subject: &link.name,
-            input_sha256: link.source_sha256,
-            artifact_sha256: Some(elf_sha256),
-            parent_receipt_id: link.parent_receipt_id,
-            detail: &detail,
-        });
-        let mut st = DEV_STATE.lock();
-        if st
-            .pending_driver_trial
-            .as_ref()
-            .is_some_and(|p| p.job_id == link.job_id)
+        // Consume the pending link atomically before persisting so the same trial cannot be
+        // recorded twice.
+        let taken = {
+            let mut st = DEV_STATE.lock();
+            if st
+                .pending_driver_trial
+                .as_ref()
+                .is_some_and(|p| p.job_id == link.job_id)
+            {
+                st.pending_driver_trial.take()
+            } else {
+                None
+            }
+        };
+        if let Some(link) = taken
+            && let Err((_, err)) = commit_new_receipt(NewReceipt {
+                timestamp_ns: cpu::now_nanos(),
+                op: DevOp::DriverTrial,
+                caller: link.caller,
+                ok: passed,
+                policy_denied: false,
+                subject: &link.name,
+                input_sha256: link.source_sha256,
+                artifact_sha256: Some(elf_sha256),
+                parent_receipt_id: link.parent_receipt_id,
+                detail: &detail,
+            })
         {
-            st.pending_driver_trial = None;
+            kprintln!(
+                "[dev] DriverTrial receipt commit failed for job {}: {err}",
+                link.job_id
+            );
         }
     }
 }
@@ -261,7 +385,7 @@ pub fn poll() -> bool {
                 rep.error.as_deref().unwrap_or("unknown error")
             )
         };
-        let r = record_and_persist_receipt(NewReceipt {
+        match commit_new_receipt(NewReceipt {
             timestamp_ns: cpu::now_nanos(),
             op: DevOp::BuildSubmit,
             caller: rep.caller,
@@ -272,8 +396,16 @@ pub fn poll() -> bool {
             artifact_sha256: rep.artifact_sha256,
             parent_receipt_id: rep.parent_receipt_id,
             detail: &detail,
-        });
-        rep.receipt_id = Some(r.id);
+        }) {
+            Ok(r) => {
+                rep.receipt_id = Some(r.id);
+                rep.receipt_error = None;
+            }
+            Err((_, err)) => {
+                rep.receipt_id = None;
+                rep.receipt_error = Some(err);
+            }
+        }
         let mut st = DEV_STATE.lock();
         st.pending_build = None;
         st.builds.insert(rep.build_id, rep);
@@ -308,7 +440,7 @@ pub fn poll() -> bool {
                 rep.error.as_deref().unwrap_or("")
             )
         };
-        let r = record_and_persist_receipt(NewReceipt {
+        match commit_new_receipt(NewReceipt {
             timestamp_ns: cpu::now_nanos(),
             op: DevOp::TestRun,
             caller: rep.caller,
@@ -319,8 +451,16 @@ pub fn poll() -> bool {
             artifact_sha256: Some(rep.artifact_sha256),
             parent_receipt_id: rep.parent_receipt_id,
             detail: &detail,
-        });
-        rep.receipt_id = Some(r.id);
+        }) {
+            Ok(r) => {
+                rep.receipt_id = Some(r.id);
+                rep.receipt_error = None;
+            }
+            Err((_, err)) => {
+                rep.receipt_id = None;
+                rep.receipt_error = Some(err);
+            }
+        }
         let mut st = DEV_STATE.lock();
         st.pending_test = None;
         st.tests.insert(rep.test_id, rep);
@@ -387,8 +527,15 @@ pub fn status_json() -> String {
     let bank_json = st
         .active_bank
         .map_or_else(|| String::from("null"), |b| format!("{b}"));
+    let store_available = st.store_unavailable.is_none();
+    let store_err_json = st
+        .store_unavailable
+        .as_deref()
+        .map_or_else(|| String::from("null"), |e| format!("\"{}\"", json_escape(e)));
     format!(
-        "{{\"ok\":true,\"chain_valid\":{},\"chain_head_hash\":\"{}\",\"chain_anchor_id\":{},\"generation\":{},\"active_bank\":{},\"receipts_count\":{},\"snapshots_count\":{},\"build_busy\":{},\"test_busy\":{},\"allocated_bytes\":{},\"policy\":{}}}\n",
+        "{{\"ok\":true,\"store_available\":{},\"store_error\":{},\"chain_valid\":{},\"chain_head_hash\":\"{}\",\"chain_anchor_id\":{},\"generation\":{},\"active_bank\":{},\"receipts_count\":{},\"snapshots_count\":{},\"build_busy\":{},\"test_busy\":{},\"allocated_bytes\":{},\"policy\":{}}}\n",
+        store_available,
+        store_err_json,
         chain_valid,
         head_hex,
         st.ledger.chain_anchor_id(),
@@ -450,30 +597,40 @@ pub fn set_policy_user_json(body: &str) -> Result<String, (u16, String)> {
             _ => return Err((400, format!("unknown autonomy policy field '{k}'"))),
         }
     }
+    // Stage policy update strictly off-lock on a cloned DevLedger so an unverified policy is
+    // never visible in RAM before commit + reconciliation succeeds.
     let _persist = persist_lock();
-    let (prev_policy, updated, mut staged, mut bank) = {
-        let mut st = DEV_STATE.lock();
-        let prev = st.ledger.policy();
-        let upd = st
-            .ledger
-            .set_policy(DevCaller::User, patch)
-            .map_err(|e| (403, String::from(e)))?;
-        (prev, upd, st.ledger.clone(), st.active_bank)
+    let (mut staged, prev_gen, active_bank) = {
+        let st = DEV_STATE.lock();
+        if let Some(reason) = &st.store_unavailable {
+            return Err((503, format!("dev ledger store unavailable: {reason}")));
+        }
+        (st.ledger.clone(), st.ledger.generation(), st.active_bank)
     };
+    let updated = staged
+        .set_policy(DevCaller::User, patch)
+        .map_err(|e| (403, String::from(e)))?;
     let io = Fat32DevStoreIo;
-    match persist_ledger_to(&io, &mut staged, &mut bank) {
-        Ok(new_bank) => {
+    match commit_ledger_to(&io, &staged, prev_gen, active_bank) {
+        Ok((new_bank, new_gen)) => {
+            staged.set_generation(new_gen);
             let mut st = DEV_STATE.lock();
-            st.ledger.set_generation(staged.generation());
+            st.ledger = staged;
             st.active_bank = Some(new_bank);
             Ok(format!(
                 "{{\"ok\":true,\"policy\":{}}}\n",
                 format_policy_json(updated)
             ))
         }
-        Err(err) => {
-            DEV_STATE.lock().ledger.restore_policy(prev_policy);
+        Err(DevPersistError::AbortedClean(err)) => {
             Err((500, format!("failed to persist autonomy policy: {err}")))
+        }
+        Err(DevPersistError::Ambiguous(err)) => {
+            DEV_STATE.lock().store_unavailable = Some(err.clone());
+            Err((
+                503,
+                format!("autonomy policy commit ambiguous; dev store unavailable: {err}"),
+            ))
         }
     }
 }
@@ -486,11 +643,9 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
     let Some(obj) = parsed.as_object() else {
         return Err((400, String::from("cancel payload must be a JSON object")));
     };
-    let kind = obj
-        .get("kind")
-        .and_then(|v| v.as_str())
+    let kind = opt_str(obj, "kind")?
         .ok_or_else(|| (400, String::from("cancel requires 'kind' ('build' or 'test')")))?;
-    let req_id = obj.get("id").and_then(|v| v.as_u64());
+    let req_id = opt_u64_id(obj, "id")?;
     match kind {
         "build" => {
             let (id, snap_id, src_sha, backend) = {
@@ -520,6 +675,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     artifact_name: None,
                     artifact_sha256: None,
                     receipt_id: None,
+                    receipt_error: None,
                     metrics: String::new(),
                     log: String::new(),
                     error: Some(String::from("build cancelled")),
@@ -532,7 +688,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                 }
                 (running_id, sid, sha, bk)
             };
-            let receipt = record_and_persist_receipt(NewReceipt {
+            let commit_res = commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
                 op: DevOp::BuildSubmit,
                 caller: DevCaller::User,
@@ -544,6 +700,10 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                 parent_receipt_id: None,
                 detail: &format!("build {id} cancelled"),
             });
+            let (receipt_id, receipt_error) = match &commit_res {
+                Ok(r) => (Some(r.id), None),
+                Err((_, e)) => (None, Some(e.clone())),
+            };
             let mut st = DEV_STATE.lock();
             st.pending_build = None;
             st.builds.insert(
@@ -558,19 +718,27 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     ok: false,
                     artifact_name: None,
                     artifact_sha256: None,
-                    receipt_id: Some(receipt.id),
+                    receipt_id,
+                    receipt_error,
                     metrics: String::new(),
                     log: String::new(),
                     error: Some(String::from("build cancelled")),
                 },
             );
             trim_map(&mut st.builds);
-            Ok(format!(
-                "{{\"ok\":true,\"kind\":\"build\",\"id\":{},\"cancelled\":true,\"receipt_id\":{},\"allocated_bytes\":{}}}\n",
-                id,
-                receipt.id,
-                process::allocated()
-            ))
+            drop(st);
+            match commit_res {
+                Ok(receipt) => Ok(format!(
+                    "{{\"ok\":true,\"kind\":\"build\",\"id\":{},\"cancelled\":true,\"receipt_id\":{},\"receipt_persisted\":true,\"allocated_bytes\":{}}}\n",
+                    id,
+                    receipt.id,
+                    process::allocated()
+                )),
+                Err((code, err)) => Err((
+                    code,
+                    format!("side_effect_applied=true (build {id} cancelled); durable receipt commit failed: {err}"),
+                )),
+            }
         }
         "test" => {
             let (id, art_sha) = {
@@ -594,6 +762,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     exit_code: -1,
                     fault_vector: None,
                     receipt_id: None,
+                    receipt_error: None,
                     stdout: String::new(),
                     stderr: String::new(),
                     error: Some(String::from("test cancelled")),
@@ -606,7 +775,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                 }
                 (running_id, sha)
             };
-            let receipt = record_and_persist_receipt(NewReceipt {
+            let commit_res = commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
                 op: DevOp::TestRun,
                 caller: DevCaller::User,
@@ -618,6 +787,10 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                 parent_receipt_id: None,
                 detail: &format!("test {id} cancelled"),
             });
+            let (receipt_id, receipt_error) = match &commit_res {
+                Ok(r) => (Some(r.id), None),
+                Err((_, e)) => (None, Some(e.clone())),
+            };
             let mut st = DEV_STATE.lock();
             st.pending_test = None;
             st.tests.insert(
@@ -630,19 +803,27 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     ok: false,
                     exit_code: -1,
                     fault_vector: None,
-                    receipt_id: Some(receipt.id),
+                    receipt_id,
+                    receipt_error,
                     stdout: String::new(),
                     stderr: String::new(),
                     error: Some(String::from("test cancelled")),
                 },
             );
             trim_map(&mut st.tests);
-            Ok(format!(
-                "{{\"ok\":true,\"kind\":\"test\",\"id\":{},\"cancelled\":true,\"receipt_id\":{},\"allocated_bytes\":{}}}\n",
-                id,
-                receipt.id,
-                process::allocated()
-            ))
+            drop(st);
+            match commit_res {
+                Ok(receipt) => Ok(format!(
+                    "{{\"ok\":true,\"kind\":\"test\",\"id\":{},\"cancelled\":true,\"receipt_id\":{},\"receipt_persisted\":true,\"allocated_bytes\":{}}}\n",
+                    id,
+                    receipt.id,
+                    process::allocated()
+                )),
+                Err((code, err)) => Err((
+                    code,
+                    format!("side_effect_applied=true (test {id} cancelled); durable receipt commit failed: {err}"),
+                )),
+            }
         }
         other => Err((
             400,
@@ -759,6 +940,10 @@ pub fn test_status_json(id: u64) -> String {
     let receipt_json = rep
         .receipt_id
         .map_or_else(|| String::from("null"), |v| format!("{v}"));
+    let receipt_err_json = rep
+        .receipt_error
+        .as_deref()
+        .map_or_else(|| String::from("null"), |e| format!("\"{}\"", json_escape(e)));
     let fault_json = rep
         .fault_vector
         .map_or_else(|| String::from("null"), |v| format!("{v}"));
@@ -767,13 +952,15 @@ pub fn test_status_json(id: u64) -> String {
         .as_deref()
         .map_or_else(|| String::from("null"), |e| format!("\"{}\"", json_escape(e)));
     format!(
-        "{{\"ok\":{},\"id\":{},\"running\":false,\"exit_code\":{},\"fault_vector\":{},\"artifact_sha256\":\"{}\",\"receipt_id\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"allocated_bytes\":{}}}\n",
+        "{{\"ok\":{},\"id\":{},\"running\":false,\"exit_code\":{},\"fault_vector\":{},\"artifact_sha256\":\"{}\",\"receipt_id\":{},\"receipt_persisted\":{},\"receipt_error\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"allocated_bytes\":{}}}\n",
         rep.ok,
         rep.test_id,
         rep.exit_code,
         fault_json,
         hex_encode_32(&rep.artifact_sha256),
         receipt_json,
+        rep.receipt_id.is_some(),
+        receipt_err_json,
         json_escape(&rep.stdout),
         json_escape(&rep.stderr),
         err_json,
@@ -789,9 +976,15 @@ fn check_policy_or_record_denial(
     input_sha256: Option<[u8; 32]>,
     artifact_sha256: Option<[u8; 32]>,
 ) -> Result<(), (u16, String)> {
-    let policy = DEV_STATE.lock().ledger.policy();
+    let policy = {
+        let st = DEV_STATE.lock();
+        if let Some(reason) = &st.store_unavailable {
+            return Err((503, format!("dev ledger store unavailable: {reason}")));
+        }
+        st.ledger.policy()
+    };
     if let Err(reason) = policy.authorize(caller, op, is_pci_driver) {
-        let receipt = record_and_persist_receipt(NewReceipt {
+        return match commit_new_receipt(NewReceipt {
             timestamp_ns: cpu::now_nanos(),
             op,
             caller,
@@ -802,11 +995,11 @@ fn check_policy_or_record_denial(
             artifact_sha256,
             parent_receipt_id: None,
             detail: reason,
-        });
-        return Err((
-            403,
-            format!("{reason} (receipt_id={})", receipt.id),
-        ));
+        }) {
+            Ok(receipt) => Err((403, format!("{reason} (receipt_id={})", receipt.id))),
+            Err((503, err)) => Err((503, format!("{reason}; {err}"))),
+            Err((_, err)) => Err((403, format!("{reason} (receipt_persisted=false: {err})"))),
+        };
     }
     Ok(())
 }
@@ -892,7 +1085,7 @@ fn handle_hardware_inspect(caller: DevCaller) -> Result<String, (u16, String)> {
         iommu_iso,
         active_slot
     );
-    let receipt = record_and_persist_receipt(NewReceipt {
+    let receipt = commit_new_receipt(NewReceipt {
         timestamp_ns: cpu::now_nanos(),
         op: DevOp::HardwareInspect,
         caller,
@@ -903,9 +1096,9 @@ fn handle_hardware_inspect(caller: DevCaller) -> Result<String, (u16, String)> {
         artifact_sha256: None,
         parent_receipt_id: None,
         detail: &detail,
-    });
+    })?;
     Ok(format!(
-        "{{\"ok\":true,\"op\":\"hardware.inspect\",\"receipt_id\":{},\"iommu_hw_present\":{},\"iommu_pci_isolatable\":{},\"active_boot_slot\":\"{}\",\"pci\":[{}],\"usb\":[{}],\"mediated_usb\":[{}]}}\n",
+        "{{\"ok\":true,\"op\":\"hardware.inspect\",\"receipt_id\":{},\"receipt_persisted\":true,\"iommu_hw_present\":{},\"iommu_pci_isolatable\":{},\"active_boot_slot\":\"{}\",\"pci\":[{}],\"usb\":[{}],\"mediated_usb\":[{}]}}\n",
         receipt.id,
         iommu_hw,
         iommu_iso,
@@ -920,17 +1113,13 @@ fn handle_source_search(
     caller: DevCaller,
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
-    let query = obj
-        .get("query")
-        .and_then(|v| v.as_str())
+    ensure_store_available()?;
+    let query = opt_str(obj, "query")?
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| (400, String::from("source.search requires non-empty 'query'")))?;
-    let snapshot_id = obj.get("snapshot_id").and_then(|v| v.as_u64());
-    let limit = obj
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .map_or(10, |n| (n as usize).clamp(1, 25));
+    let snapshot_id = opt_u64_id(obj, "snapshot_id")?;
+    let limit = opt_u64_range(obj, "limit", 1, 25)?.map_or(10usize, |n| n as usize);
 
     let snap_hits = DEV_STATE.lock().snapshots.search(query, snapshot_id, limit);
     let snap_json: Vec<String> = snap_hits
@@ -969,7 +1158,7 @@ fn handle_source_search(
         snap_hits.len(),
         zim_hits.len()
     );
-    let receipt = record_and_persist_receipt(NewReceipt {
+    let receipt = commit_new_receipt(NewReceipt {
         timestamp_ns: cpu::now_nanos(),
         op: DevOp::SourceSearch,
         caller,
@@ -980,9 +1169,9 @@ fn handle_source_search(
         artifact_sha256: None,
         parent_receipt_id: None,
         detail: &detail,
-    });
+    })?;
     Ok(format!(
-        "{{\"ok\":true,\"op\":\"source.search\",\"receipt_id\":{},\"query\":\"{}\",\"snapshot_hits\":[{}],\"doc_hits\":[{}]}}\n",
+        "{{\"ok\":true,\"op\":\"source.search\",\"receipt_id\":{},\"receipt_persisted\":true,\"query\":\"{}\",\"snapshot_hits\":[{}],\"doc_hits\":[{}]}}\n",
         receipt.id,
         json_escape(query),
         snap_json.join(","),
@@ -995,7 +1184,7 @@ fn handle_source_patch(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
     check_policy_or_record_denial(caller, DevOp::SourcePatch, false, "source.patch", None, None)?;
-    let parent_id = obj.get("parent_id").and_then(|v| v.as_u64());
+    let parent_id = opt_u64_id(obj, "parent_id")?;
     let Some(files_obj) = obj.get("files").and_then(|v| v.as_object()) else {
         return Err((
             400,
@@ -1015,9 +1204,9 @@ fn handle_source_patch(
             ));
         }
     }
-    let snap = DEV_STATE
-        .lock()
-        .snapshots
+    // Stage snapshot off-lock on a clone and publish it ONLY after durable receipt commit succeeds.
+    let mut staged_snapshots = DEV_STATE.lock().snapshots.clone();
+    let snap = staged_snapshots
         .create_snapshot(parent_id, &patches)
         .map_err(|e| (422, e))?;
     let sha_hex = hex_encode_32(&snap.sha256);
@@ -1027,7 +1216,7 @@ fn handle_source_patch(
         .map(|k| format!("\"{}\"", json_escape(k)))
         .collect();
     let detail = format!("snapshot={} files={}", snap.id, snap.files.len());
-    let receipt = record_and_persist_receipt(NewReceipt {
+    let receipt = commit_new_receipt(NewReceipt {
         timestamp_ns: cpu::now_nanos(),
         op: DevOp::SourcePatch,
         caller,
@@ -1038,12 +1227,13 @@ fn handle_source_patch(
         artifact_sha256: Some(snap.sha256),
         parent_receipt_id: None,
         detail: &detail,
-    });
+    })?;
+    DEV_STATE.lock().snapshots = staged_snapshots;
     let parent_json = snap
         .parent_id
         .map_or_else(|| String::from("null"), |p| format!("{p}"));
     Ok(format!(
-        "{{\"ok\":true,\"op\":\"source.patch\",\"receipt_id\":{},\"snapshot_id\":{},\"parent_id\":{},\"source_sha256\":\"{}\",\"files\":[{}]}}\n",
+        "{{\"ok\":true,\"op\":\"source.patch\",\"receipt_id\":{},\"receipt_persisted\":true,\"snapshot_id\":{},\"parent_id\":{},\"source_sha256\":\"{}\",\"files\":[{}]}}\n",
         receipt.id,
         snap.id,
         parent_json,
@@ -1056,12 +1246,8 @@ fn handle_build_submit(
     caller: DevCaller,
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
-    let snapshot_id = obj.get("snapshot_id").and_then(|v| v.as_u64());
-    let expected_sha = obj
-        .get("source_sha256")
-        .and_then(|v| v.as_str())
-        .map(|s| hex_decode_32(s).map_err(|e| (400, String::from(e))))
-        .transpose()?;
+    let snapshot_id = opt_u64_id(obj, "snapshot_id")?;
+    let expected_sha = opt_hash32(obj, "source_sha256")?;
     let snap = {
         let st = DEV_STATE.lock();
         let found = match (snapshot_id, expected_sha) {
@@ -1088,7 +1274,7 @@ fn handle_build_submit(
         None,
     )?;
 
-    let backend = match obj.get("backend").and_then(|v| v.as_str()) {
+    let backend = match opt_str(obj, "backend")? {
         None | Some("native_process") => BuildBackend::NativeProcess,
         Some("linux_guest") => BuildBackend::LinuxGuest,
         Some(other) => {
@@ -1098,17 +1284,14 @@ fn handle_build_submit(
             ));
         }
     };
-    let kernel_output = obj
-        .get("kernel_output")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let kernel_output = opt_str(obj, "kernel_output")?.map(String::from);
     let parent_receipt_id = DEV_STATE
         .lock()
         .ledger
         .receipts()
         .iter()
         .rev()
-        .find(|r| r.op == DevOp::SourcePatch && r.artifact_sha256 == Some(snap.sha256))
+        .find(|r| r.op == DevOp::SourcePatch && r.ok && r.artifact_sha256 == Some(snap.sha256))
         .map(|r| r.id);
 
     let files_owned: Vec<(String, Vec<u8>)> = snap
@@ -1116,83 +1299,103 @@ fn handle_build_submit(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let build_id = build_service::begin_build();
     let snap_id = snap.id;
     let src_sha = snap.sha256;
 
-    {
+    // Allocate build_id strictly INSIDE `Slot::start` so a rejected 409 duplicate submit never
+    // calls `begin_build()` or invalidates a live build's active generation.
+    let build_id = {
         let mut slot = build_slot();
         if slot.busy() {
             return Err((409, String::from("a dev build.submit job is already running")));
         }
-        slot.start(|| {
-            (build_id, async move {
-                let refs: Vec<(&str, &[u8])> = files_owned
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_slice()))
-                    .collect();
-                let req = WorkspaceRequest {
-                    backend,
-                    files: &refs,
-                    surface: None,
-                    linux: LinuxGuestConfig::default(),
-                    native: NativeBuildSpec::default(),
-                };
-                match build_service::run_workspace(req).await {
-                    Ok(exec) => {
-                        let (art_name, art_sha) = exec
-                            .out_files
-                            .iter()
-                            .find(|(n, bytes)| !n.starts_with('.') && bytes.starts_with(b"\x7fELF"))
-                            .or_else(|| exec.out_files.iter().find(|(n, _)| !n.starts_with('.')))
-                            .map(|(n, bytes)| (Some(n.clone()), Some(sha256(bytes))))
-                            .unwrap_or((None, None));
-                        let publish_err = build_service::publish_build(
-                            build_id,
-                            exec.backend,
-                            exec.out_files,
-                            kernel_output,
-                        )
-                        .err();
-                        let ok = publish_err.is_none() && art_sha.is_some();
-                        DevBuildReport {
+        let receipt = slot
+            .start(|| {
+                let build_id = build_service::begin_build();
+                (build_id, async move {
+                    let refs: Vec<(&str, &[u8])> = files_owned
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_slice()))
+                        .collect();
+                    let req = WorkspaceRequest {
+                        backend,
+                        files: &refs,
+                        surface: None,
+                        linux: LinuxGuestConfig::default(),
+                        native: NativeBuildSpec::default(),
+                    };
+                    match build_service::run_workspace(req).await {
+                        Ok(exec) => {
+                            let is_kernel = kernel_output.is_some();
+                            let publish_res = build_service::publish_build(
+                                build_id,
+                                exec.backend,
+                                exec.out_files,
+                                kernel_output.clone(),
+                            );
+                            let (ok, art_name, art_sha, error) = match publish_res {
+                                Err(err) => (false, None, None, Some(String::from(err))),
+                                Ok(()) => match build_service::build_output(
+                                    Some(build_id),
+                                    kernel_output.as_deref(),
+                                    is_kernel,
+                                ) {
+                                    Ok((name, bytes)) if bytes.starts_with(b"\x7fELF") => {
+                                        (true, Some(name), Some(sha256(&bytes)), None)
+                                    }
+                                    Ok(_) => (
+                                        false,
+                                        None,
+                                        None,
+                                        Some(String::from("build produced no published ELF artifact")),
+                                    ),
+                                    Err(err) => (
+                                        false,
+                                        None,
+                                        None,
+                                        Some(format!("build produced no published ELF artifact: {err}")),
+                                    ),
+                                },
+                            };
+                            DevBuildReport {
+                                build_id,
+                                snapshot_id: snap_id,
+                                source_sha256: src_sha,
+                                backend: exec.backend,
+                                caller,
+                                parent_receipt_id,
+                                ok,
+                                artifact_name: art_name,
+                                artifact_sha256: art_sha,
+                                receipt_id: None,
+                                receipt_error: None,
+                                metrics: exec.metrics,
+                                log: exec.fallback_log,
+                                error,
+                            }
+                        }
+                        Err(err) => DevBuildReport {
                             build_id,
                             snapshot_id: snap_id,
                             source_sha256: src_sha,
-                            backend: exec.backend,
+                            backend,
                             caller,
                             parent_receipt_id,
-                            ok,
-                            artifact_name: art_name,
-                            artifact_sha256: art_sha,
+                            ok: false,
+                            artifact_name: None,
+                            artifact_sha256: None,
                             receipt_id: None,
-                            metrics: exec.metrics,
-                            log: exec.fallback_log,
-                            error: publish_err.map(String::from).or_else(|| {
-                                (!ok).then(|| String::from("build produced no ELF artifact"))
-                            }),
-                        }
+                            receipt_error: None,
+                            metrics: String::new(),
+                            log: String::new(),
+                            error: Some(err),
+                        },
                     }
-                    Err(err) => DevBuildReport {
-                        build_id,
-                        snapshot_id: snap_id,
-                        source_sha256: src_sha,
-                        backend,
-                        caller,
-                        parent_receipt_id,
-                        ok: false,
-                        artifact_name: None,
-                        artifact_sha256: None,
-                        receipt_id: None,
-                        metrics: String::new(),
-                        log: String::new(),
-                        error: Some(err),
-                    },
-                }
+                })
             })
-        })
-        .map_err(|e| (409, String::from(e)))?;
-    }
+            .map_err(|e| (409, String::from(e)))?;
+        receipt.id
+    };
 
     {
         let mut st = DEV_STATE.lock();
@@ -1212,10 +1415,11 @@ fn handle_build_submit(
 fn handle_build_status(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
-    let req_id = obj
-        .get("build_id")
-        .or_else(|| obj.get("id"))
-        .and_then(|v| v.as_u64());
+    let req_id = if obj.contains_key("build_id") {
+        opt_u64_id(obj, "build_id")?
+    } else {
+        opt_u64_id(obj, "id")?
+    };
     let id = match req_id {
         Some(v) => v,
         None => DEV_STATE
@@ -1253,8 +1457,12 @@ fn handle_build_status(
     let rec_json = rep
         .receipt_id
         .map_or_else(|| String::from("null"), |v| format!("{v}"));
+    let rec_err_json = rep
+        .receipt_error
+        .as_deref()
+        .map_or_else(|| String::from("null"), |e| format!("\"{}\"", json_escape(e)));
     Ok(format!(
-        "{{\"ok\":{},\"op\":\"build.status\",\"build_id\":{},\"snapshot_id\":{},\"source_sha256\":\"{}\",\"backend\":\"{}\",\"running\":false,\"artifact_name\":{},\"artifact_sha256\":{},\"receipt_id\":{},\"metrics\":\"{}\",\"log\":\"{}\",\"error\":{},\"allocated_bytes\":{}}}\n",
+        "{{\"ok\":{},\"op\":\"build.status\",\"build_id\":{},\"snapshot_id\":{},\"source_sha256\":\"{}\",\"backend\":\"{}\",\"running\":false,\"artifact_name\":{},\"artifact_sha256\":{},\"receipt_id\":{},\"receipt_persisted\":{},\"receipt_error\":{},\"metrics\":\"{}\",\"log\":\"{}\",\"error\":{},\"allocated_bytes\":{}}}\n",
         rep.ok,
         rep.build_id,
         rep.snapshot_id,
@@ -1263,6 +1471,8 @@ fn handle_build_status(
         art_name,
         format_opt_hash(rep.artifact_sha256),
         rec_json,
+        rep.receipt_id.is_some(),
+        rec_err_json,
         json_escape(&rep.metrics),
         json_escape(&rep.log),
         err_json,
@@ -1274,31 +1484,46 @@ fn handle_test_run(
     caller: DevCaller,
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
-    // Allow polling an existing test run by `test_id` without re-launching.
-    if let Some(tid) = obj.get("test_id").and_then(|v| v.as_u64()) {
+    // Allow polling an existing test run by strict positive `test_id` without re-launching.
+    if let Some(tid) = opt_u64_id(obj, "test_id")? {
         return Ok(test_status_json(tid));
     }
     check_policy_or_record_denial(caller, DevOp::TestRun, false, "test.run", None, None)?;
 
-    let build_id = obj.get("build_id").and_then(|v| v.as_u64());
-    let artifact = obj.get("artifact").and_then(|v| v.as_str());
-    let expected_sha = obj
-        .get("artifact_sha256")
-        .and_then(|v| v.as_str())
-        .map(|s| hex_decode_32(s).map_err(|e| (400, String::from(e))))
-        .transpose()?;
-    let elf = if let Some(bid) = build_id {
-        let (_name, bytes) = build_service::build_output(Some(bid), artifact, false)
-            .map_err(|e| (422, e))?;
-        bytes
-    } else if let Some(esp_file) = obj.get("elf").and_then(|v| v.as_str()) {
-        if !cranos_runtime::service::valid_filename(esp_file) {
-            return Err((400, format!("invalid ESP test ELF name '{esp_file}'")));
+    let build_id = opt_u64_id(obj, "build_id")?;
+    let artifact = opt_str(obj, "artifact")?;
+    let esp_file = opt_str(obj, "elf")?;
+    let expected_sha = opt_hash32(obj, "artifact_sha256")?;
+    let (elf, parent_receipt_id) = match (build_id, esp_file) {
+        (Some(_), Some(_)) => {
+            return Err((
+                400,
+                String::from("test.run cannot specify both 'build_id' and 'elf'"),
+            ));
         }
-        fat32::read_complete(&format!("/esp/EFI/cranos/{esp_file}"), 16 * 1024 * 1024)
-            .map_err(|e| (422, String::from(e)))?
-    } else {
-        return Err((400, String::from("test.run requires 'build_id' or 'elf'")));
+        (Some(bid), None) => {
+            let (_name, bytes) = build_service::build_output(Some(bid), artifact, false)
+                .map_err(|e| (422, e))?;
+            let actual_sha = sha256(&bytes);
+            let parent = DEV_STATE
+                .lock()
+                .builds
+                .get(&bid)
+                .filter(|rep| rep.ok && rep.artifact_sha256 == Some(actual_sha))
+                .and_then(|rep| rep.receipt_id);
+            (bytes, parent)
+        }
+        (None, Some(esp_name)) => {
+            if !cranos_runtime::service::valid_filename(esp_name) {
+                return Err((400, format!("invalid ESP test ELF name '{esp_name}'")));
+            }
+            let bytes = fat32::read_complete(&format!("/esp/EFI/cranos/{esp_name}"), 16 * 1024 * 1024)
+                .map_err(|e| (422, String::from(e)))?;
+            (bytes, None)
+        }
+        (None, None) => {
+            return Err((400, String::from("test.run requires 'build_id' or 'elf'")));
+        }
     };
     let actual_sha = sha256(&elf);
     if let Some(exp) = expected_sha
@@ -1322,50 +1547,58 @@ fn handle_test_run(
         Some(_) => return Err((400, String::from("test.run 'args' must be an array"))),
     };
 
-    let parent_receipt_id = DEV_STATE
-        .lock()
-        .ledger
-        .receipts()
-        .iter()
-        .rev()
-        .find(|r| r.op == DevOp::BuildSubmit && r.artifact_sha256 == Some(actual_sha))
-        .map(|r| r.id);
-    let test_id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-
-    {
+    let test_id = {
         let mut slot = test_slot();
         if slot.busy() {
             return Err((409, String::from("a dev test.run worker is already running")));
         }
-        slot.start(|| {
-            (test_id, async move {
-                let cfg = WorkerConfig {
-                    args,
-                    ..WorkerConfig::default()
-                };
-                match HeadlessProcess::load(&elf, cfg) {
-                    Ok(proc) => match worker::run_loaded_worker(proc, Workspace::default()).await {
-                        Ok((out, _ws)) => {
-                            let ok = out.exit_code == 0 && out.fault_vector.is_none();
-                            DevTestReport {
+        let receipt = slot
+            .start(|| {
+                let test_id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+                (test_id, async move {
+                    let cfg = WorkerConfig {
+                        args,
+                        ..WorkerConfig::default()
+                    };
+                    match HeadlessProcess::load(&elf, cfg) {
+                        Ok(proc) => match worker::run_loaded_worker(proc, Workspace::default()).await {
+                            Ok((out, _ws)) => {
+                                let ok = out.exit_code == 0 && out.fault_vector.is_none();
+                                DevTestReport {
+                                    test_id,
+                                    artifact_sha256: actual_sha,
+                                    caller,
+                                    parent_receipt_id,
+                                    ok,
+                                    exit_code: out.exit_code,
+                                    fault_vector: out.fault_vector,
+                                    receipt_id: None,
+                                    receipt_error: None,
+                                    stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                                    error: (!ok).then(|| {
+                                        format!(
+                                            "worker exited code={} fault={:?}",
+                                            out.exit_code, out.fault_vector
+                                        )
+                                    }),
+                                }
+                            }
+                            Err(err) => DevTestReport {
                                 test_id,
                                 artifact_sha256: actual_sha,
                                 caller,
                                 parent_receipt_id,
-                                ok,
-                                exit_code: out.exit_code,
-                                fault_vector: out.fault_vector,
+                                ok: false,
+                                exit_code: -1,
+                                fault_vector: None,
                                 receipt_id: None,
-                                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                                error: (!ok).then(|| {
-                                    format!(
-                                        "worker exited code={} fault={:?}",
-                                        out.exit_code, out.fault_vector
-                                    )
-                                }),
-                            }
-                        }
+                                receipt_error: None,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                error: Some(err),
+                            },
+                        },
                         Err(err) => DevTestReport {
                             test_id,
                             artifact_sha256: actual_sha,
@@ -1375,29 +1608,17 @@ fn handle_test_run(
                             exit_code: -1,
                             fault_vector: None,
                             receipt_id: None,
+                            receipt_error: None,
                             stdout: String::new(),
                             stderr: String::new(),
                             error: Some(err),
                         },
-                    },
-                    Err(err) => DevTestReport {
-                        test_id,
-                        artifact_sha256: actual_sha,
-                        caller,
-                        parent_receipt_id,
-                        ok: false,
-                        exit_code: -1,
-                        fault_vector: None,
-                        receipt_id: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        error: Some(err),
-                    },
-                }
+                    }
+                })
             })
-        })
-        .map_err(|e| (409, String::from(e)))?;
-    }
+            .map_err(|e| (409, String::from(e)))?;
+        receipt.id
+    };
 
     {
         let mut st = DEV_STATE.lock();
@@ -1417,61 +1638,130 @@ fn handle_driver_trial(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
     flush_pending_driver_trial();
-    let name = obj
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("driver");
-    let source_sha256 = obj
-        .get("source_sha256")
-        .and_then(|v| v.as_str())
-        .map(|s| hex_decode_32(s).map_err(|e| (400, String::from(e))))
-        .transpose()?;
+    let name = opt_str(obj, "name")?.unwrap_or("driver");
+    let build_id = opt_u64_id(obj, "build_id")?;
+    let artifact = opt_str(obj, "artifact")?;
+    let esp_elf = opt_str(obj, "elf")?;
+    let declared_src = opt_hash32(obj, "source_sha256")?;
     check_policy_or_record_denial(
         caller,
         DevOp::DriverTrial,
         false,
         name,
-        source_sha256,
+        declared_src,
         None,
     )?;
 
-    let body = serde_json::to_string(obj).map_err(|_| (400, String::from("encode error")))?;
+    // Derive authoritative source digest and build parent receipt strictly from the exact
+    // `build_id` report + actual ELF artifact digest. An unrelated ESP binary must never acquire
+    // the source lineage of a different build.
+    let (authoritative_src, parent_receipt_id) = match (build_id, esp_elf) {
+        (Some(_), Some(_)) => {
+            return Err((
+                400,
+                String::from("driver.trial cannot specify both 'build_id' and 'elf'"),
+            ));
+        }
+        (None, None) => {
+            return Err((
+                400,
+                String::from("driver.trial requires 'build_id' or 'elf'"),
+            ));
+        }
+        (Some(bid), None) => {
+            let (_art_name, bytes) = build_service::build_output(Some(bid), artifact, false)
+                .map_err(|e| (422, e))?;
+            let actual_elf_sha = sha256(&bytes);
+            let maybe_rep = DEV_STATE.lock().builds.get(&bid).cloned();
+            match maybe_rep {
+                Some(rep) => {
+                    if !rep.ok || rep.artifact_sha256 != Some(actual_elf_sha) {
+                        return Err((
+                            422,
+                            String::from("build artifact digest does not match authoritative build report"),
+                        ));
+                    }
+                    let Some(build_rec_id) = rep.receipt_id else {
+                        return Err((
+                            422,
+                            String::from("build receipt was not durably committed; refusing unverified lineage"),
+                        ));
+                    };
+                    if let Some(decl) = declared_src
+                        && decl != rep.source_sha256
+                    {
+                        return Err((
+                            422,
+                            String::from("declared source_sha256 does not match authoritative build source digest"),
+                        ));
+                    }
+                    (Some(rep.source_sha256), Some(build_rec_id))
+                }
+                None => {
+                    if declared_src.is_some() {
+                        return Err((
+                            422,
+                            String::from("cannot attach unverified source_sha256 without an authoritative dev build report"),
+                        ));
+                    }
+                    (None, None)
+                }
+            }
+        }
+        (None, Some(_)) => {
+            if declared_src.is_some() {
+                return Err((
+                    422,
+                    String::from("cannot attach source_sha256 to an external ESP binary without matching build_id"),
+                ));
+            }
+            (None, None)
+        }
+    };
+
+    let mut forwarded = obj.clone();
+    match authoritative_src {
+        Some(src) => {
+            forwarded.insert(
+                String::from("source_sha256"),
+                serde_json::Value::String(hex_encode_32(&src)),
+            );
+        }
+        None => {
+            forwarded.remove("source_sha256");
+        }
+    }
+    let body =
+        serde_json::to_string(&forwarded).map_err(|_| (400, String::from("encode error")))?;
     let resp = match driver_host::trial_json(&body) {
         Ok(resp) => resp,
         Err(err) => {
-            let _ = record_and_persist_receipt(NewReceipt {
+            return match commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
                 op: DevOp::DriverTrial,
                 caller,
                 ok: false,
                 policy_denied: false,
                 subject: name,
-                input_sha256: source_sha256,
+                input_sha256: authoritative_src,
                 artifact_sha256: None,
-                parent_receipt_id: None,
+                parent_receipt_id,
                 detail: &err,
-            });
-            return Err((422, err));
+            }) {
+                Ok(_) => Err((422, err)),
+                Err((503, pe)) => Err((503, pe)),
+                Err((_, pe)) => Err((422, format!("{err} (receipt_persisted=false: {pe})"))),
+            };
         }
     };
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp)
         && let Some(job_id) = val.get("id").and_then(|v| v.as_u64())
     {
-        let parent_receipt_id = source_sha256.and_then(|src| {
-            DEV_STATE
-                .lock()
-                .ledger
-                .receipts()
-                .iter()
-                .rev()
-                .find(|r| r.op == DevOp::BuildSubmit && r.input_sha256 == Some(src) && r.ok)
-                .map(|r| r.id)
-        });
         DEV_STATE.lock().pending_driver_trial = Some(PendingDriverTrialLink {
             job_id,
             name: String::from(name),
             caller,
-            source_sha256,
+            source_sha256: authoritative_src,
             parent_receipt_id,
         });
     }
@@ -1483,10 +1773,11 @@ fn handle_driver_install(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
     flush_pending_driver_trial();
-    let name = obj
-        .get("name")
-        .and_then(|v| v.as_str())
+    let name = opt_str(obj, "name")?
         .ok_or_else(|| (400, String::from("driver.install requires string field 'name'")))?;
+    let _rev_check = opt_u64_id(obj, "revision")?;
+    let _src_check = opt_hash32(obj, "source_sha256")?;
+    let _elf_check = opt_hash32(obj, "elf_sha256")?;
 
     // Query kernel-authoritative pending trial state so the caller cannot lie about PCI device
     // class or forge a passing trial receipt.
@@ -1508,40 +1799,44 @@ fn handle_driver_install(
         DEV_STATE
             .lock()
             .ledger
-            .latest_passing_driver_trial(name, sha)
+            .latest_passing_driver_trial(name, sha, src_sha)
     });
     let body = serde_json::to_string(obj).map_err(|_| (400, String::from("encode error")))?;
     match driver_host::install_json(&body) {
-        Ok(resp) => {
-            let receipt = record_and_persist_receipt(NewReceipt {
-                timestamp_ns: cpu::now_nanos(),
-                op: DevOp::DriverInstall,
-                caller,
-                ok: true,
-                policy_denied: false,
-                subject: name,
-                input_sha256: src_sha,
-                artifact_sha256: elf_sha,
-                parent_receipt_id,
-                detail: "driver installed persistently from verified trial",
-            });
-            Ok(inject_receipt_id(&resp, receipt.id))
-        }
-        Err(err) => {
-            let _ = record_and_persist_receipt(NewReceipt {
-                timestamp_ns: cpu::now_nanos(),
-                op: DevOp::DriverInstall,
-                caller,
-                ok: false,
-                policy_denied: false,
-                subject: name,
-                input_sha256: src_sha,
-                artifact_sha256: elf_sha,
-                parent_receipt_id,
-                detail: &err,
-            });
-            Err((422, err))
-        }
+        Ok(resp) => match commit_new_receipt(NewReceipt {
+            timestamp_ns: cpu::now_nanos(),
+            op: DevOp::DriverInstall,
+            caller,
+            ok: true,
+            policy_denied: false,
+            subject: name,
+            input_sha256: src_sha,
+            artifact_sha256: elf_sha,
+            parent_receipt_id,
+            detail: "driver installed persistently from verified trial",
+        }) {
+            Ok(receipt) => Ok(inject_receipt_id(&resp, receipt.id)),
+            Err((code, err)) => Err((
+                code,
+                format!("side_effect_applied=true (driver '{name}' installed); durable receipt commit failed: {err}"),
+            )),
+        },
+        Err(err) => match commit_new_receipt(NewReceipt {
+            timestamp_ns: cpu::now_nanos(),
+            op: DevOp::DriverInstall,
+            caller,
+            ok: false,
+            policy_denied: false,
+            subject: name,
+            input_sha256: src_sha,
+            artifact_sha256: elf_sha,
+            parent_receipt_id,
+            detail: &err,
+        }) {
+            Ok(_) => Err((422, err)),
+            Err((503, pe)) => Err((503, pe)),
+            Err((_, pe)) => Err((422, format!("{err} (receipt_persisted=false: {pe})"))),
+        },
     }
 }
 
@@ -1550,70 +1845,72 @@ fn handle_kernel_trial(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
     check_policy_or_record_denial(caller, DevOp::KernelTrial, false, "kernel:slot_b", None, None)?;
-    let tries = match obj.get("tries") {
-        None => 2u32,
-        Some(v) => match v.as_u64() {
-            Some(n) if (1..=5).contains(&n) => n as u32,
-            _ => {
-                return Err((
-                    400,
-                    String::from("kernel.trial 'tries' must be an integer in 1..=5"),
-                ));
-            }
-        },
-    };
-    let build_id = obj.get("build_id").and_then(|v| v.as_u64());
-    let artifact = obj.get("artifact").and_then(|v| v.as_str());
-    let res = if let Some(bid) = build_id {
-        let (_name, bytes) = build_service::build_output(Some(bid), artifact, true)
-            .map_err(|e| (422, e))?;
-        let digest = sha256(&bytes);
-        boot_slots::stage_and_arm_slot_b(&bytes, tries).map(|resp| (resp, Some(digest)))
-    } else if obj.get("arm_existing").and_then(|v| v.as_bool()) == Some(true) {
-        boot_slots::arm_slot_b(tries).map(|resp| {
+    let tries = opt_u64_range(obj, "tries", 1, 5)?.map_or(2u32, |n| n as u32);
+    let build_id = opt_u64_id(obj, "build_id")?;
+    let artifact = opt_str(obj, "artifact")?;
+    let arm_existing = opt_bool(obj, "arm_existing")?.unwrap_or(false);
+    let res = match (build_id, arm_existing) {
+        (Some(_), true) => {
+            return Err((
+                400,
+                String::from("kernel.trial cannot specify both 'build_id' and 'arm_existing': true"),
+            ));
+        }
+        (Some(bid), false) => {
+            let (_name, bytes) = build_service::build_output(Some(bid), artifact, true)
+                .map_err(|e| (422, e))?;
+            let digest = sha256(&bytes);
+            boot_slots::stage_and_arm_slot_b(&bytes, tries).map(|resp| (resp, Some(digest)))
+        }
+        (None, true) => boot_slots::arm_slot_b(tries).map(|resp| {
             let digest = serde_json::from_str::<serde_json::Value>(&resp)
                 .ok()
                 .and_then(|v| v.get("sha256").and_then(|s| s.as_str()).map(String::from))
                 .and_then(|s| hex_decode_32(&s).ok());
             (resp, digest)
-        })
-    } else {
-        return Err((
-            400,
-            String::from("kernel.trial requires 'build_id' + 'artifact' (or 'arm_existing': true)"),
-        ));
+        }),
+        (None, false) => {
+            return Err((
+                400,
+                String::from("kernel.trial requires 'build_id' + 'artifact' (or 'arm_existing': true)"),
+            ));
+        }
     };
     match res {
-        Ok((resp, digest)) => {
-            let receipt = record_and_persist_receipt(NewReceipt {
-                timestamp_ns: cpu::now_nanos(),
-                op: DevOp::KernelTrial,
-                caller,
-                ok: true,
-                policy_denied: false,
-                subject: "kernel:slot_b",
-                input_sha256: None,
-                artifact_sha256: digest,
-                parent_receipt_id: None,
-                detail: &format!("staged candidate kernel tries={tries}"),
-            });
-            Ok(inject_receipt_id(&resp, receipt.id))
-        }
-        Err(err) => {
-            let _ = record_and_persist_receipt(NewReceipt {
-                timestamp_ns: cpu::now_nanos(),
-                op: DevOp::KernelTrial,
-                caller,
-                ok: false,
-                policy_denied: false,
-                subject: "kernel:slot_b",
-                input_sha256: None,
-                artifact_sha256: None,
-                parent_receipt_id: None,
-                detail: &err,
-            });
-            Err((422, err))
-        }
+        Ok((resp, digest)) => match commit_new_receipt(NewReceipt {
+            timestamp_ns: cpu::now_nanos(),
+            op: DevOp::KernelTrial,
+            caller,
+            ok: true,
+            policy_denied: false,
+            subject: "kernel:slot_b",
+            input_sha256: None,
+            artifact_sha256: digest,
+            parent_receipt_id: None,
+            detail: &format!("staged candidate kernel tries={tries}"),
+        }) {
+            Ok(receipt) => Ok(inject_receipt_id(&resp, receipt.id)),
+            Err((code, err)) => Err((
+                code,
+                format!("side_effect_applied=true (kernel slot_b armed); durable receipt commit failed: {err}"),
+            )),
+        },
+        Err(err) => match commit_new_receipt(NewReceipt {
+            timestamp_ns: cpu::now_nanos(),
+            op: DevOp::KernelTrial,
+            caller,
+            ok: false,
+            policy_denied: false,
+            subject: "kernel:slot_b",
+            input_sha256: None,
+            artifact_sha256: None,
+            parent_receipt_id: None,
+            detail: &err,
+        }) {
+            Ok(_) => Err((422, err)),
+            Err((503, pe)) => Err((503, pe)),
+            Err((_, pe)) => Err((422, format!("{err} (receipt_persisted=false: {pe})"))),
+        },
     }
 }
 
@@ -1632,7 +1929,7 @@ fn handle_kernel_promote(caller: DevCaller) -> Result<String, (u16, String)> {
                 .ok()
                 .and_then(|v| v.get("sha256").and_then(|s| s.as_str()).map(String::from))
                 .and_then(|s| hex_decode_32(&s).ok());
-            let receipt = record_and_persist_receipt(NewReceipt {
+            match commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
                 op: DevOp::KernelPromote,
                 caller,
@@ -1643,24 +1940,30 @@ fn handle_kernel_promote(caller: DevCaller) -> Result<String, (u16, String)> {
                 artifact_sha256: digest,
                 parent_receipt_id: None,
                 detail: "promoted verified healthy trial kernel to Stable",
-            });
-            Ok(inject_receipt_id(&resp, receipt.id))
+            }) {
+                Ok(receipt) => Ok(inject_receipt_id(&resp, receipt.id)),
+                Err((code, err)) => Err((
+                    code,
+                    format!("side_effect_applied=true (kernel promoted to Stable); durable receipt commit failed: {err}"),
+                )),
+            }
         }
-        Err(err) => {
-            let _ = record_and_persist_receipt(NewReceipt {
-                timestamp_ns: cpu::now_nanos(),
-                op: DevOp::KernelPromote,
-                caller,
-                ok: false,
-                policy_denied: false,
-                subject: "kernel:stable",
-                input_sha256: None,
-                artifact_sha256: None,
-                parent_receipt_id: None,
-                detail: &err,
-            });
-            Err((422, err))
-        }
+        Err(err) => match commit_new_receipt(NewReceipt {
+            timestamp_ns: cpu::now_nanos(),
+            op: DevOp::KernelPromote,
+            caller,
+            ok: false,
+            policy_denied: false,
+            subject: "kernel:stable",
+            input_sha256: None,
+            artifact_sha256: None,
+            parent_receipt_id: None,
+            detail: &err,
+        }) {
+            Ok(_) => Err((422, err)),
+            Err((503, pe)) => Err((503, pe)),
+            Err((_, pe)) => Err((422, format!("{err} (receipt_persisted=false: {pe})"))),
+        },
     }
 }
 
@@ -1668,15 +1971,10 @@ fn handle_rollback(
     caller: DevCaller,
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
-    let target = obj
-        .get("target")
-        .and_then(|v| v.as_str())
-        .unwrap_or("driver");
+    let target = opt_str(obj, "target")?.unwrap_or("driver");
     let subject = match target {
-        "driver" => obj
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("driver"),
+        "driver" => opt_str(obj, "name")?
+            .ok_or_else(|| (400, String::from("driver rollback requires string field 'name'")))?,
         "kernel" => "kernel:recovery",
         other => {
             return Err((
@@ -1695,43 +1993,47 @@ fn handle_rollback(
         _ => unreachable!(),
     };
     match res {
-        Ok(resp) => {
-            let receipt = record_and_persist_receipt(NewReceipt {
-                timestamp_ns: cpu::now_nanos(),
-                op: DevOp::Rollback,
-                caller,
-                ok: true,
-                policy_denied: false,
-                subject,
-                input_sha256: None,
-                artifact_sha256: None,
-                parent_receipt_id: None,
-                detail: &format!("rollback target={target} completed"),
-            });
-            Ok(inject_receipt_id(&resp, receipt.id))
-        }
-        Err(err) => {
-            let _ = record_and_persist_receipt(NewReceipt {
-                timestamp_ns: cpu::now_nanos(),
-                op: DevOp::Rollback,
-                caller,
-                ok: false,
-                policy_denied: false,
-                subject,
-                input_sha256: None,
-                artifact_sha256: None,
-                parent_receipt_id: None,
-                detail: &err,
-            });
-            Err((422, err))
-        }
+        Ok(resp) => match commit_new_receipt(NewReceipt {
+            timestamp_ns: cpu::now_nanos(),
+            op: DevOp::Rollback,
+            caller,
+            ok: true,
+            policy_denied: false,
+            subject,
+            input_sha256: None,
+            artifact_sha256: None,
+            parent_receipt_id: None,
+            detail: &format!("rollback target={target} completed"),
+        }) {
+            Ok(receipt) => Ok(inject_receipt_id(&resp, receipt.id)),
+            Err((code, err)) => Err((
+                code,
+                format!("side_effect_applied=true (rollback target={target} completed); durable receipt commit failed: {err}"),
+            )),
+        },
+        Err(err) => match commit_new_receipt(NewReceipt {
+            timestamp_ns: cpu::now_nanos(),
+            op: DevOp::Rollback,
+            caller,
+            ok: false,
+            policy_denied: false,
+            subject,
+            input_sha256: None,
+            artifact_sha256: None,
+            parent_receipt_id: None,
+            detail: &err,
+        }) {
+            Ok(_) => Err((422, err)),
+            Err((503, pe)) => Err((503, pe)),
+            Err((_, pe)) => Err((422, format!("{err} (receipt_persisted=false: {pe})"))),
+        },
     }
 }
 
 fn inject_receipt_id(resp: &str, receipt_id: u64) -> String {
     let trimmed = resp.trim();
     if let Some(prefix) = trimmed.strip_suffix('}') {
-        format!("{prefix},\"receipt_id\":{receipt_id}}}\n")
+        format!("{prefix},\"receipt_id\":{receipt_id},\"receipt_persisted\":true}}\n")
     } else {
         format!("{trimmed}\n")
     }

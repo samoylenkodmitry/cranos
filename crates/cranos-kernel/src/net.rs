@@ -3081,6 +3081,7 @@ impl NetStack {
                         400 => "400 Bad Request",
                         403 => "403 Forbidden",
                         500 => "500 Internal Server Error",
+                        503 => "503 Service Unavailable",
                         _ => "422 Unprocessable Entity",
                     };
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
@@ -3094,6 +3095,8 @@ impl NetStack {
                     let status = match code {
                         400 => "400 Bad Request",
                         404 => "404 Not Found",
+                        500 => "500 Internal Server Error",
+                        503 => "503 Service Unavailable",
                         _ => "422 Unprocessable Entity",
                     };
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
@@ -3114,6 +3117,8 @@ impl NetStack {
                         403 => "403 Forbidden",
                         404 => "404 Not Found",
                         409 => "409 Conflict",
+                        500 => "500 Internal Server Error",
+                        503 => "503 Service Unavailable",
                         _ => "422 Unprocessable Entity",
                     };
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));

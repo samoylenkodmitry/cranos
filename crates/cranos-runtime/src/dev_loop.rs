@@ -637,10 +637,6 @@ impl DevLedger {
         self.policy
     }
 
-    pub fn restore_policy(&mut self, policy: AutonomyPolicy) {
-        self.policy = policy;
-    }
-
     pub fn receipts(&self) -> &[DevReceipt] {
         &self.receipts
     }
@@ -702,18 +698,27 @@ impl DevLedger {
         receipt
     }
 
-    /// Verifies cryptographic hash-chain integrity and strict ID monotonicity from the anchor.
+    /// Verifies cryptographic hash-chain integrity and strict consecutive ID continuity from the
+    /// anchor through `next_receipt_id`.
     pub fn verify_chain(&self) -> Result<(), String> {
         if self.next_receipt_id == 0 {
             return Err(String::from("dev ledger next_receipt_id cannot be zero"));
         }
+        if self.chain_anchor_id == 0 && self.chain_anchor_hash != [0; 32] {
+            return Err(String::from(
+                "dev ledger anchor hash must be zero when chain_anchor_id is zero",
+            ));
+        }
         let mut expected_prev = self.chain_anchor_hash;
-        let mut expected_min_id = self.chain_anchor_id.saturating_add(1);
+        let mut expected_id = self
+            .chain_anchor_id
+            .checked_add(1)
+            .ok_or_else(|| String::from("dev ledger chain_anchor_id overflow"))?;
         for r in &self.receipts {
-            if r.id < expected_min_id || r.id >= self.next_receipt_id {
+            if r.id != expected_id {
                 return Err(format!(
-                    "dev receipt id={} out of monotonic range [{expected_min_id}, {})",
-                    r.id, self.next_receipt_id
+                    "dev receipt id={} violates strict consecutive chain (expected {expected_id})",
+                    r.id
                 ));
             }
             if r.prev_hash != expected_prev {
@@ -724,13 +729,28 @@ impl DevLedger {
                 return Err(format!("dev receipt id={} entry_hash mismatch", r.id));
             }
             expected_prev = r.entry_hash;
-            expected_min_id = r.id.saturating_add(1);
+            expected_id = r
+                .id
+                .checked_add(1)
+                .ok_or_else(|| String::from("dev receipt id overflow"))?;
+        }
+        if expected_id != self.next_receipt_id {
+            return Err(format!(
+                "dev ledger next_receipt_id={} does not match chain end {}",
+                self.next_receipt_id, expected_id
+            ));
         }
         Ok(())
     }
 
-    /// Returns the latest passing kernel-issued `driver.trial` receipt ID matching `(name, elf_sha256)`.
-    pub fn latest_passing_driver_trial(&self, name: &str, elf_sha256: [u8; 32]) -> Option<u64> {
+    /// Returns the latest passing kernel-issued `driver.trial` receipt ID matching
+    /// `(name, elf_sha256, source_sha256)`.
+    pub fn latest_passing_driver_trial(
+        &self,
+        name: &str,
+        elf_sha256: [u8; 32],
+        source_sha256: Option<[u8; 32]>,
+    ) -> Option<u64> {
         self.receipts
             .iter()
             .rev()
@@ -740,6 +760,7 @@ impl DevLedger {
                     && !r.policy_denied
                     && r.subject == name
                     && r.artifact_sha256 == Some(elf_sha256)
+                    && r.input_sha256 == source_sha256
             })
             .map(|r| r.id)
     }
@@ -991,13 +1012,34 @@ pub trait DevStoreIo {
 pub struct RestoredDevLedger {
     pub ledger: DevLedger,
     pub active_bank: Option<usize>,
+    pub unreadable_banks: usize,
     pub warnings: Vec<String>,
+}
+
+/// Failure classification returned by [`commit_ledger_to`] so callers distinguish clean aborts
+/// (media verified still at prior generation) from ambiguous outcomes (store must be marked
+/// unavailable until reconciled/rebooted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DevPersistError {
+    /// Preflight or write failed without committing a newer generation; prior bank verified intact.
+    AbortedClean(String),
+    /// Media state after write could not be verified as either committed or cleanly aborted.
+    Ambiguous(String),
+}
+
+impl DevPersistError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::AbortedClean(m) | Self::Ambiguous(m) => m.as_str(),
+        }
+    }
 }
 
 /// Loads both `CRANDEV0.DAT` and `CRANDEV1.DAT`, verifies CRC32 + SHA-256 hash chains, and
 /// returns the highest-generation valid bank (falling back safely if one bank was torn by power loss).
 pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
     let mut best: Option<(usize, DevLedger)> = None;
+    let mut unreadable_banks = 0usize;
     let mut warnings = Vec::new();
     for (bank, name) in DEV_STORE_BANKS.iter().enumerate() {
         match io.read_bank(name) {
@@ -1014,60 +1056,227 @@ pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
                 Err(err) => warnings.push(format!("bank {bank} ({name}) invalid: {err}")),
             },
             Ok(None) => {}
-            Err(err) => warnings.push(format!("bank {bank} ({name}) read failed: {err}")),
+            Err(err) => {
+                unreadable_banks += 1;
+                warnings.push(format!("bank {bank} ({name}) read failed: {err}"));
+            }
         }
     }
     match best {
         Some((bank, ledger)) => RestoredDevLedger {
             ledger,
             active_bank: Some(bank),
+            unreadable_banks,
             warnings,
         },
         None => RestoredDevLedger {
             ledger: DevLedger::new(),
             active_bank: None,
+            unreadable_banks,
             warnings,
         },
     }
 }
 
-/// Crash-safely commits `ledger` to the inactive bank (`1 - active_bank`), verifying destination
-/// preflight and byte-exact readback before advancing `active_bank` or `ledger.generation`.
-pub fn persist_ledger_to<IO: DevStoreIo>(
+/// Reconciles an uncertain write or readback on `target_bank` by re-reading validated banks.
+/// - Exact match of `staged_committed` on `target_bank` -> treated as durably committed (`Ok`).
+/// - Confirmed prior generation intact without any newer valid generation -> `AbortedClean`.
+/// - Otherwise (unreadable banks or unexpected newer generation) -> `Ambiguous`.
+fn reconcile_after_write<IO: DevStoreIo>(
     io: &IO,
-    ledger: &mut DevLedger,
-    active_bank: &mut Option<usize>,
-) -> Result<usize, String> {
-    let target_bank = match *active_bank {
+    target_bank: usize,
+    active_bank: Option<usize>,
+    expected_prev_gen: u64,
+    staged_committed: &DevLedger,
+    cause: String,
+) -> Result<(usize, u64), DevPersistError> {
+    let target_name = DEV_STORE_BANKS[target_bank];
+    let target_read = io.read_bank(target_name);
+    if let Ok(Some(bytes)) = &target_read
+        && let Ok(parsed) = DevLedger::decode(bytes)
+    {
+        if parsed == *staged_committed {
+            return Ok((target_bank, staged_committed.generation));
+        }
+        if parsed.generation > expected_prev_gen {
+            return Err(DevPersistError::Ambiguous(format!(
+                "{cause}; reconciliation found unexpected bank {target_bank} generation {} != {}",
+                parsed.generation, staged_committed.generation
+            )));
+        }
+    }
+    // Check whether target_bank could be read cleanly (absent, corrupt/torn, or <= expected_prev_gen).
+    let target_cleanly_not_committed = match target_read {
+        Ok(None) => true,
+        Ok(Some(bytes)) => match DevLedger::decode(&bytes) {
+            Err(_) => true,
+            Ok(parsed) => parsed.generation <= expected_prev_gen,
+        },
+        Err(_) => false,
+    };
+    if !target_cleanly_not_committed {
+        return Err(DevPersistError::Ambiguous(format!(
+            "{cause}; reconciliation could not verify target bank {target_bank}"
+        )));
+    }
+    // Verify the prior committed bank (if any) is still intact at expected_prev_gen.
+    match active_bank {
+        Some(prev_bank) => {
+            let prev_name = DEV_STORE_BANKS[prev_bank];
+            match io.read_bank(prev_name) {
+                Ok(Some(bytes)) => match DevLedger::decode(&bytes) {
+                    Ok(parsed) if parsed.generation == expected_prev_gen => {
+                        Err(DevPersistError::AbortedClean(cause))
+                    }
+                    Ok(parsed) => Err(DevPersistError::Ambiguous(format!(
+                        "{cause}; prior bank {prev_bank} generation {} != expected {expected_prev_gen}",
+                        parsed.generation
+                    ))),
+                    Err(e) => Err(DevPersistError::Ambiguous(format!(
+                        "{cause}; prior bank {prev_bank} no longer valid: {e}"
+                    ))),
+                },
+                Ok(None) => Err(DevPersistError::Ambiguous(format!(
+                    "{cause}; prior bank {prev_bank} missing during reconciliation"
+                ))),
+                Err(e) => Err(DevPersistError::Ambiguous(format!(
+                    "{cause}; prior bank {prev_bank} unreadable during reconciliation: {e}"
+                ))),
+            }
+        }
+        None => {
+            // No prior bank existed; verify the inactive bank wasn't mysteriously populated newer.
+            let other_bank = 1 - target_bank;
+            match io.read_bank(DEV_STORE_BANKS[other_bank]) {
+                Ok(None) => Err(DevPersistError::AbortedClean(cause)),
+                Ok(Some(bytes)) => match DevLedger::decode(&bytes) {
+                    Err(_) => Err(DevPersistError::AbortedClean(cause)),
+                    Ok(parsed) if parsed.generation <= expected_prev_gen => {
+                        Err(DevPersistError::AbortedClean(cause))
+                    }
+                    Ok(parsed) => Err(DevPersistError::Ambiguous(format!(
+                        "{cause}; sibling bank {other_bank} holds unexpected generation {}",
+                        parsed.generation
+                    ))),
+                },
+                Err(e) => Err(DevPersistError::Ambiguous(format!(
+                    "{cause}; sibling bank {other_bank} unreadable during reconciliation: {e}"
+                ))),
+            }
+        }
+    }
+}
+
+/// Crash-safely commits a cloned, staged `ledger` to the inactive bank (`1 - active_bank`) without
+/// exposing unverified state in memory. Performs destination preflight, write, byte-exact readback,
+/// and validated two-bank reconciliation on any uncertain write or readback outcome.
+pub fn commit_ledger_to<IO: DevStoreIo>(
+    io: &IO,
+    staged: &DevLedger,
+    expected_prev_gen: u64,
+    active_bank: Option<usize>,
+) -> Result<(usize, u64), DevPersistError> {
+    let target_bank = match active_bank {
         Some(cur) => 1 - cur,
         None => 0,
     };
     let target_name = DEV_STORE_BANKS[target_bank];
-    // Preflight destination bank: fail closed if unreadable or holding a newer valid generation.
-    if let Some(existing) = io.read_bank(target_name)?
-        && let Ok(parsed) = DevLedger::decode(&existing)
-        && parsed.generation > ledger.generation
-    {
-        return Err(format!(
-            "destination bank {target_bank} holds newer generation {} > {}",
-            parsed.generation, ledger.generation
-        ));
+    // Preflight destination bank: fail closed cleanly BEFORE writing if unreadable or newer.
+    match io.read_bank(target_name) {
+        Ok(Some(existing)) => {
+            if let Ok(parsed) = DevLedger::decode(&existing)
+                && parsed.generation > expected_prev_gen
+            {
+                return Err(DevPersistError::AbortedClean(format!(
+                    "destination bank {target_bank} holds newer generation {} > {}",
+                    parsed.generation, expected_prev_gen
+                )));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return Err(DevPersistError::AbortedClean(format!(
+                "destination bank {target_bank} preflight read failed: {err}"
+            )));
+        }
     }
 
-    let next_gen = ledger.generation.saturating_add(1);
-    let mut staged = ledger.clone();
-    staged.generation = next_gen;
-    let encoded = staged.encode()?;
-    io.write_bank(target_name, &encoded)?;
-    let read_back = io
-        .read_bank(target_name)?
-        .ok_or_else(|| format!("destination bank {target_name} missing on readback"))?;
-    if read_back != encoded {
-        return Err(format!("destination bank {target_name} readback mismatch"));
+    let next_gen = expected_prev_gen
+        .checked_add(1)
+        .ok_or_else(|| DevPersistError::AbortedClean(String::from("dev ledger generation overflow")))?;
+    let mut committed = staged.clone();
+    committed.generation = next_gen;
+    let encoded = committed
+        .encode()
+        .map_err(DevPersistError::AbortedClean)?;
+
+    if let Err(write_err) = io.write_bank(target_name, &encoded) {
+        return reconcile_after_write(
+            io,
+            target_bank,
+            active_bank,
+            expected_prev_gen,
+            &committed,
+            format!("write to {target_name} failed: {write_err}"),
+        );
     }
-    ledger.generation = next_gen;
-    *active_bank = Some(target_bank);
-    Ok(target_bank)
+
+    match io.read_bank(target_name) {
+        Ok(Some(read_back)) if read_back == encoded => Ok((target_bank, next_gen)),
+        Ok(Some(_)) => reconcile_after_write(
+            io,
+            target_bank,
+            active_bank,
+            expected_prev_gen,
+            &committed,
+            format!("destination bank {target_name} readback mismatch"),
+        ),
+        Ok(None) => reconcile_after_write(
+            io,
+            target_bank,
+            active_bank,
+            expected_prev_gen,
+            &committed,
+            format!("destination bank {target_name} missing on readback"),
+        ),
+        Err(read_err) => reconcile_after_write(
+            io,
+            target_bank,
+            active_bank,
+            expected_prev_gen,
+            &committed,
+            format!("destination bank {target_name} readback failed: {read_err}"),
+        ),
+    }
+}
+
+/// Convenience wrapper over [`commit_ledger_to`] that updates `ledger.generation` and `active_bank`
+/// only after durable commit succeeds (or is reconciled as committed).
+pub fn persist_ledger_to<IO: DevStoreIo>(
+    io: &IO,
+    ledger: &mut DevLedger,
+    active_bank: &mut Option<usize>,
+) -> Result<usize, DevPersistError> {
+    let (bank, new_gen) = commit_ledger_to(io, ledger, ledger.generation, *active_bank)?;
+    ledger.generation = new_gen;
+    *active_bank = Some(bank);
+    Ok(bank)
+}
+
+/// Selects the authoritative published ELF artifact (and computes its SHA-256) from `Builds`
+/// after `publish_with_backend`. Text/log-only outputs dropped by `publish_with_backend` fail
+/// closed instead of fabricating a build artifact.
+pub fn select_published_artifact<'a>(
+    builds: &'a crate::builder::Builds,
+    build_id: u64,
+    kernel_output: Option<&str>,
+) -> Result<(&'a str, [u8; 32]), &'static str> {
+    let (name, bytes) = builds.select(Some(build_id), kernel_output, kernel_output.is_some())?;
+    if !bytes.starts_with(b"\x7fELF") {
+        return Err("published artifact is not an ELF binary");
+    }
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    Ok((name.as_str(), digest))
 }
 
 /// Formats a 32-byte digest as lowercase hex.

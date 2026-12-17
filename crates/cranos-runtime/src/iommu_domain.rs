@@ -354,6 +354,123 @@ pub fn validate_driver_pci_target(
     Ok(())
 }
 
+/// Exclusive per-BDF ownership and permanent-quarantine registry shared by DMA drivers, MMIO-only
+/// drivers, and diagnostic probes so no caller can size BARs or write `PCI_COMMAND` on a function
+/// that is already in use or left quarantined.
+#[derive(Clone, Debug, Default)]
+pub struct PciFunctionReservationTable {
+    active: Vec<(u8, u8, u8)>,
+    quarantined: Vec<(u8, u8, u8)>,
+}
+
+impl PciFunctionReservationTable {
+    pub const fn new() -> Self {
+        Self {
+            active: Vec::new(),
+            quarantined: Vec::new(),
+        }
+    }
+
+    pub fn try_reserve(
+        &mut self,
+        bdf: (u8, u8, u8),
+        global_iommu_quarantined: bool,
+    ) -> Result<(), String> {
+        if global_iommu_quarantined || self.quarantined.contains(&bdf) {
+            return Err(format!(
+                "PCI {:02x}:{:02x}.{} is quarantined after a prior IOMMU/DMA failure; reboot required",
+                bdf.0, bdf.1, bdf.2
+            ));
+        }
+        if self.active.contains(&bdf) {
+            return Err(format!(
+                "PCI {:02x}:{:02x}.{} is already reserved by an active driver or IOMMU probe",
+                bdf.0, bdf.1, bdf.2
+            ));
+        }
+        self.active.push(bdf);
+        Ok(())
+    }
+
+    pub fn release(&mut self, bdf: (u8, u8, u8)) {
+        self.active.retain(|&entry| entry != bdf);
+    }
+
+    pub fn quarantine(&mut self, bdf: (u8, u8, u8)) {
+        self.active.retain(|&entry| entry != bdf);
+        if !self.quarantined.contains(&bdf) {
+            self.quarantined.push(bdf);
+        }
+    }
+
+    pub fn is_reserved(&self, bdf: (u8, u8, u8)) -> bool {
+        self.active.contains(&bdf)
+    }
+
+    pub fn is_quarantined(&self, bdf: (u8, u8, u8)) -> bool {
+        self.quarantined.contains(&bdf)
+    }
+}
+
+/// Kernel-observed drain evidence for an isolated Ring-3 PCI DMA driver at teardown.
+///
+/// Untrusted Ring-3 `exit_code == 0` is NEVER treated as proof that a legacy non-PCIe DMA engine
+/// is idle; teardown requires either hardware PCIe `Transactions Pending`, zero MMIO writes while
+/// Bus Master was enabled, or a kernel-verified bounded device-idle probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyDrainEvidence {
+    /// Hardware exposes PCIe `Transactions Pending` (checked directly by `quiesce_dma`).
+    PcieHardware,
+    /// Legacy non-PCIe device never received an MMIO write while Bus Master was enabled.
+    NoMmioWrites,
+    /// Bounded kernel-side idle probe verified the legacy device's DMA engine is idle after
+    /// disabling Bus Master (only permitted on clean exit).
+    VerifiedIdle,
+    /// Legacy non-PCIe device had MMIO writes and drain could not be verified (abnormal exit,
+    /// unknown device without a kernel idle probe, or timed-out idle probe).
+    Unverified,
+}
+
+/// Fail-closed teardown policy selected for an isolated Ring-3 PCI DMA driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverTeardownAction {
+    /// Proceed with standard hardware quiesce (+ FLR when supported) and reclaim if clean.
+    QuiesceAndRelease,
+    /// Drain cannot be verified: keep AMD-Vi active and permanently quarantine domain, PCI
+    /// function, and mapped DMA pages until reboot.
+    QuarantineUnverifiedDrain,
+}
+
+/// Selects whether isolated PCI driver teardown may proceed to hardware quiesce/release or must
+/// immediately quarantine an unverified DMA drain.
+pub const fn driver_teardown_action(evidence: LegacyDrainEvidence) -> DriverTeardownAction {
+    match evidence {
+        LegacyDrainEvidence::PcieHardware
+        | LegacyDrainEvidence::NoMmioWrites
+        | LegacyDrainEvidence::VerifiedIdle => DriverTeardownAction::QuiesceAndRelease,
+        LegacyDrainEvidence::Unverified => DriverTeardownAction::QuarantineUnverifiedDrain,
+    }
+}
+
+/// Evaluates [`LegacyDrainEvidence`] from PCIe capability presence, MMIO write count, termination
+/// kind, and the result of any bounded kernel-side legacy idle probe.
+pub const fn classify_driver_drain_evidence(
+    pcie_cap_present: bool,
+    mmio_writes: u64,
+    abnormal_termination: bool,
+    kernel_verified_legacy_idle: bool,
+) -> LegacyDrainEvidence {
+    if pcie_cap_present {
+        LegacyDrainEvidence::PcieHardware
+    } else if mmio_writes == 0 {
+        LegacyDrainEvidence::NoMmioWrites
+    } else if !abnormal_termination && kernel_verified_legacy_idle {
+        LegacyDrainEvidence::VerifiedIdle
+    } else {
+        LegacyDrainEvidence::Unverified
+    }
+}
+
 /// ACPI `DMAR` (Intel VT-d) remapping structure types.
 pub const DMAR_TYPE_DRHD: u16 = 0;
 pub const DMAR_TYPE_RMRR: u16 = 1;
@@ -848,6 +965,21 @@ impl<H: IommuHardware> IsolationSession<H> {
         }
     }
 
+    /// Enables Memory Space and Bus Master while keeping legacy PCI INTx disabled (`INTX_DISABLE`),
+    /// preventing unrouted Ring-3 drivers from raising level-triggered legacy IRQ storms.
+    pub fn enable_isolated_bus_master_no_intx(&mut self) {
+        if self.released {
+            return;
+        }
+        for &(func, _) in &self.funcs {
+            let cur = self.hw.read_pci_command(func);
+            self.hw.write_pci_command(
+                func,
+                cur | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER | PCI_CMD_INTX_DISABLE,
+            );
+        }
+    }
+
     /// Reads the live AMD-Vi event log while this isolation domain is active.
     pub fn read_event_log(&self) -> IommuEventLog {
         self.hw.read_event_log()
@@ -957,7 +1089,9 @@ impl<H: IommuHardware> IsolationSession<H> {
         self.hw.clear_io_page_tables();
         self.hw.restore_iommu_registers();
 
-        let cmd_restored = evts.count == 0;
+        // Per-driver PCI devices (`DRIVER_PCI_DOMID`) must never be left with Bus Master or MMIO
+        // decoding enabled after leaving their isolated AMD-Vi domain back to passthrough.
+        let cmd_restored = evts.count == 0 && self.domid != DRIVER_PCI_DOMID;
         if cmd_restored {
             for &(func, saved_cmd) in &self.funcs {
                 self.hw.write_pci_command(func, saved_cmd);

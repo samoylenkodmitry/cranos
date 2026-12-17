@@ -3,12 +3,13 @@ use std::rc::Rc;
 
 use cranos_runtime::iommu_domain::{
     ADDR_MASK_4K, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID,
-    FlrResult, IommuEventLog, IommuHardware, IsolationSession, MAX_DRIVER_IOPT_BYTES,
-    MAX_IOPT_BYTES, PAGE_SIZE_2M, PAGE_SIZE_4K, PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE,
-    PCI_CMD_IO_SPACE, PCI_CMD_MEM_SPACE, PciDeviceTarget, PciFuncInfo, QuarantineReason,
-    RamDisposition, TeardownReset, VtdRegSnapshot, branch_iopt_entry, is_io_page_fault_for,
-    isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte, quiesce_pci_command,
-    validate_driver_dma_span, validate_driver_pci_target, validate_guest_span,
+    DriverTeardownAction, FlrResult, IommuEventLog, IommuHardware, IsolationSession,
+    LegacyDrainEvidence, MAX_DRIVER_IOPT_BYTES, MAX_IOPT_BYTES, PAGE_SIZE_2M, PAGE_SIZE_4K,
+    PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_IO_SPACE, PCI_CMD_MEM_SPACE, PciDeviceTarget,
+    PciFuncInfo, PciFunctionReservationTable, QuarantineReason, RamDisposition, TeardownReset,
+    VtdRegSnapshot, branch_iopt_entry, classify_driver_drain_evidence, driver_teardown_action,
+    is_io_page_fault_for, isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte,
+    quiesce_pci_command, validate_driver_dma_span, validate_driver_pci_target, validate_guest_span,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -726,4 +727,354 @@ fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
     assert!(state2.borrow().enabled);
     assert!(state2.borrow().busy_locked);
     assert_eq!(state2.borrow().quarantined_spans.len(), 1);
+
+    // Clean per-driver teardown (0 events) still keeps PCI_COMMAND silenced (never restores Bus
+    // Master back into passthrough mode even if firmware left it enabled before attach).
+    let state3 = Rc::new(RefCell::new(FakeState {
+        cmds: [PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER; 8],
+        ..Default::default()
+    }));
+    let mut guard3 = IsolationSession::attach_driver(
+        FakeHw::acquire(state3.clone()).unwrap(),
+        edu.to_func_info(),
+        0x2000_0000,
+        PAGE_SIZE_4K,
+    )
+    .expect("clean driver attach");
+    guard3.enable_isolated_bus_master_no_intx();
+    assert_eq!(
+        state3.borrow().cmds[0] & (PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER | PCI_CMD_INTX_DISABLE),
+        PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER | PCI_CMD_INTX_DISABLE
+    );
+    let clean_out = guard3.release_with_reset(TeardownReset::QuiesceOnly);
+    assert_eq!(clean_out.summary.evt_count, 0);
+    assert!(!clean_out.summary.cmd_restored);
+    assert_eq!(clean_out.summary.ram_disposition, RamDisposition::Reusable);
+    assert_eq!(state3.borrow().cmds[0], PCI_CMD_INTX_DISABLE);
+    assert!(!state3.borrow().busy_locked);
+}
+
+#[test]
+fn driver_dma_buffer_pinned_on_attach_rollback_timeout_and_freed_on_ordinary_reject() {
+    use std::cell::Cell;
+
+    struct TrackedDmaBuf {
+        quarantined: Rc<Cell<bool>>,
+        frees: Rc<Cell<usize>>,
+    }
+    impl Drop for TrackedDmaBuf {
+        fn drop(&mut self) {
+            if !self.quarantined.get() {
+                self.frees.set(self.frees.get() + 1);
+            }
+        }
+    }
+
+    let edu = PciFuncInfo {
+        bus: 0,
+        dev: 4,
+        func: 0,
+        vendor: 0x1234,
+        device: 0x11E8,
+        flr_supported: false,
+    };
+
+    // 1. Ordinary attach rejection (attach wait times out, rollback flush succeeds): buffer MUST be freed.
+    let frees_ok = Rc::new(Cell::new(0));
+    let q_flag_ok = Rc::new(Cell::new(false));
+    let state_ok = Rc::new(RefCell::new(FakeState {
+        flush_results: vec![false, true],
+        ..Default::default()
+    }));
+    {
+        let _buf = TrackedDmaBuf {
+            quarantined: q_flag_ok.clone(),
+            frees: frees_ok.clone(),
+        };
+        let res = IsolationSession::attach_driver(
+            FakeHw::acquire(state_ok.clone()).unwrap(),
+            edu,
+            0x2000_0000,
+            PAGE_SIZE_4K,
+        );
+        assert!(res.is_err());
+        if !state_ok.borrow().quarantined_spans.is_empty() {
+            q_flag_ok.set(true);
+        }
+    }
+    assert!(!q_flag_ok.get());
+    assert_eq!(frees_ok.get(), 1, "ordinary rejection must free DMA buffer");
+    assert!(!state_ok.borrow().busy_locked);
+
+    // 2. Attach + rollback timeout (`AttachRollbackFailed`): buffer MUST stay pinned (0 frees).
+    let frees_q = Rc::new(Cell::new(0));
+    let q_flag_q = Rc::new(Cell::new(false));
+    let state_q = Rc::new(RefCell::new(FakeState {
+        flush_results: vec![false, false],
+        ..Default::default()
+    }));
+    {
+        let _buf = TrackedDmaBuf {
+            quarantined: q_flag_q.clone(),
+            frees: frees_q.clone(),
+        };
+        let res = IsolationSession::attach_driver(
+            FakeHw::acquire(state_q.clone()).unwrap(),
+            edu,
+            0x2000_0000,
+            PAGE_SIZE_4K,
+        );
+        assert!(res.is_err());
+        if !state_q.borrow().quarantined_spans.is_empty() {
+            q_flag_q.set(true);
+        }
+    }
+    assert!(q_flag_q.get());
+    assert_eq!(
+        frees_q.get(),
+        0,
+        "AttachRollbackFailed quarantine must NEVER deallocate quarantined DMA pages"
+    );
+    assert!(state_q.borrow().busy_locked);
+    assert_eq!(
+        state_q.borrow().quarantined_spans,
+        vec![(0x2000_0000, PAGE_SIZE_4K, QuarantineReason::AttachRollbackFailed)]
+    );
+}
+
+#[test]
+fn pci_function_reservation_blocks_conflicts_and_quarantined_functions_before_any_hw_write() {
+    let mut table = PciFunctionReservationTable::new();
+    let bdf = (0, 4, 0);
+    let mut cmd_writes = 0usize;
+    let mut bar_writes = 0usize;
+
+    let try_size_bar = |tbl: &mut PciFunctionReservationTable,
+                        global_q: bool,
+                        cmd_w: &mut usize,
+                        bar_w: &mut usize|
+     -> Result<(), String> {
+        tbl.try_reserve(bdf, global_q)?;
+        *cmd_w += 1;
+        *bar_w += 1;
+        Ok(())
+    };
+
+    // First owner reserves (0, 4, 0) cleanly.
+    assert!(try_size_bar(&mut table, false, &mut cmd_writes, &mut bar_writes).is_ok());
+    assert_eq!((cmd_writes, bar_writes), (1, 1));
+    assert!(table.is_reserved(bdf));
+
+    // Conflicting second owner (e.g. MMIO-only driver or diagnostic probe) is rejected with ZERO HW writes.
+    assert!(try_size_bar(&mut table, false, &mut cmd_writes, &mut bar_writes).is_err());
+    assert_eq!((cmd_writes, bar_writes), (1, 1));
+
+    // After normal release, a subsequent owner can acquire cleanly.
+    table.release(bdf);
+    assert!(!table.is_reserved(bdf));
+    assert!(try_size_bar(&mut table, false, &mut cmd_writes, &mut bar_writes).is_ok());
+    assert_eq!((cmd_writes, bar_writes), (2, 2));
+
+    // After quarantine of that BDF (or global IOMMU quarantine), all future attempts fail with ZERO HW writes.
+    table.quarantine(bdf);
+    assert!(!table.is_reserved(bdf));
+    assert!(table.is_quarantined(bdf));
+    assert!(try_size_bar(&mut table, false, &mut cmd_writes, &mut bar_writes).is_err());
+    assert!(try_size_bar(&mut table, true, &mut cmd_writes, &mut bar_writes).is_err());
+    assert_eq!((cmd_writes, bar_writes), (2, 2));
+
+    // Global IOMMU quarantine also blocks reserving any other PCI function before HW writes.
+    assert!(table.try_reserve((0, 6, 0), true).is_err());
+}
+
+#[test]
+fn driver_cancel_quarantines_unverified_legacy_or_pending_pcie_drain_and_preserves_idle_cancel() {
+    use std::cell::Cell;
+
+    struct TrackedBuf {
+        quarantined: Rc<Cell<bool>>,
+        frees: Rc<Cell<usize>>,
+    }
+    impl Drop for TrackedBuf {
+        fn drop(&mut self) {
+            if !self.quarantined.get() {
+                self.frees.set(self.frees.get() + 1);
+            }
+        }
+    }
+
+    // 1. Policy matrix: clean exit on a legacy device with MMIO writes STILL requires a kernel
+    //    verified idle probe; an unknown device or pending transfer on clean exit MUST quarantine!
+    assert_eq!(
+        classify_driver_drain_evidence(false, 0, true, false),
+        LegacyDrainEvidence::NoMmioWrites
+    );
+    assert_eq!(
+        classify_driver_drain_evidence(false, 4, false, true),
+        LegacyDrainEvidence::VerifiedIdle
+    );
+    assert_eq!(
+        classify_driver_drain_evidence(false, 4, false, false),
+        LegacyDrainEvidence::Unverified
+    );
+    assert_eq!(
+        classify_driver_drain_evidence(false, 4, true, true),
+        LegacyDrainEvidence::Unverified
+    );
+    assert_eq!(
+        classify_driver_drain_evidence(true, 4, true, false),
+        LegacyDrainEvidence::PcieHardware
+    );
+    assert_eq!(
+        driver_teardown_action(LegacyDrainEvidence::NoMmioWrites),
+        DriverTeardownAction::QuiesceAndRelease
+    );
+    assert_eq!(
+        driver_teardown_action(LegacyDrainEvidence::VerifiedIdle),
+        DriverTeardownAction::QuiesceAndRelease
+    );
+    assert_eq!(
+        driver_teardown_action(LegacyDrainEvidence::Unverified),
+        DriverTeardownAction::QuarantineUnverifiedDrain
+    );
+    assert_eq!(
+        driver_teardown_action(LegacyDrainEvidence::PcieHardware),
+        DriverTeardownAction::QuiesceAndRelease
+    );
+
+    let legacy_edu = PciFuncInfo {
+        bus: 0,
+        dev: 4,
+        func: 0,
+        vendor: 0x1234,
+        device: 0x11E8,
+        flr_supported: false,
+    };
+
+    // 2. Clean exit (exit 0) on a legacy device with a simulated pending transfer (idle probe
+    //    returns false / times out): MUST quarantine domain + pin DMA pages (0 frees)!
+    let frees_clean_pending = Rc::new(Cell::new(0));
+    let q_clean_pending = Rc::new(Cell::new(false));
+    let state_clean_pending = Rc::new(RefCell::new(FakeState::default()));
+    {
+        let buf = TrackedBuf {
+            quarantined: q_clean_pending.clone(),
+            frees: frees_clean_pending.clone(),
+        };
+        let mut guard = IsolationSession::attach_driver(
+            FakeHw::acquire(state_clean_pending.clone()).unwrap(),
+            legacy_edu,
+            0x2000_0000,
+            PAGE_SIZE_4K,
+        )
+        .unwrap();
+        guard.enable_isolated_bus_master_no_intx();
+        let evidence = classify_driver_drain_evidence(false, 4, false, false);
+        assert_eq!(
+            driver_teardown_action(evidence),
+            DriverTeardownAction::QuarantineUnverifiedDrain
+        );
+        let outcome = guard.quarantine_unverified_drain();
+        assert_eq!(outcome.summary.ram_disposition, RamDisposition::Quarantine);
+        buf.quarantined.set(true);
+    }
+    assert_eq!(
+        frees_clean_pending.get(),
+        0,
+        "clean exit with unverified/pending legacy DMA transfer must quarantine pages"
+    );
+    assert!(state_clean_pending.borrow().enabled);
+    assert!(state_clean_pending.borrow().busy_locked);
+    assert_eq!(state_clean_pending.borrow().cmds[0], PCI_CMD_INTX_DISABLE);
+
+    // 3. Legacy device cancelled AFTER MMIO DMA writes: must quarantine domain + pin DMA pages (0 frees).
+    let frees_active = Rc::new(Cell::new(0));
+    let q_active = Rc::new(Cell::new(false));
+    let state_active = Rc::new(RefCell::new(FakeState::default()));
+    {
+        let buf = TrackedBuf {
+            quarantined: q_active.clone(),
+            frees: frees_active.clone(),
+        };
+        let mut guard = IsolationSession::attach_driver(
+            FakeHw::acquire(state_active.clone()).unwrap(),
+            legacy_edu,
+            0x2000_0000,
+            PAGE_SIZE_4K,
+        )
+        .unwrap();
+        guard.enable_isolated_bus_master_no_intx();
+        let evidence = classify_driver_drain_evidence(false, 4, true, true);
+        assert_eq!(
+            driver_teardown_action(evidence),
+            DriverTeardownAction::QuarantineUnverifiedDrain
+        );
+        let outcome = guard.quarantine_unverified_drain();
+        assert_eq!(outcome.summary.ram_disposition, RamDisposition::Quarantine);
+        buf.quarantined.set(true);
+    }
+    assert_eq!(frees_active.get(), 0);
+    assert!(state_active.borrow().enabled);
+    assert!(state_active.borrow().busy_locked);
+    assert_eq!(state_active.borrow().cmds[0], PCI_CMD_INTX_DISABLE);
+
+    // 4. Legacy IDLE device cancelled (0 MMIO writes): normal cancellation reclaims domain + pages.
+    let frees_idle = Rc::new(Cell::new(0));
+    let q_idle = Rc::new(Cell::new(false));
+    let state_idle = Rc::new(RefCell::new(FakeState::default()));
+    {
+        let _buf = TrackedBuf {
+            quarantined: q_idle.clone(),
+            frees: frees_idle.clone(),
+        };
+        let mut guard = IsolationSession::attach_driver(
+            FakeHw::acquire(state_idle.clone()).unwrap(),
+            legacy_edu,
+            0x2000_0000,
+            PAGE_SIZE_4K,
+        )
+        .unwrap();
+        guard.enable_isolated_bus_master_no_intx();
+        let evidence = classify_driver_drain_evidence(false, 0, true, false);
+        assert_eq!(
+            driver_teardown_action(evidence),
+            DriverTeardownAction::QuiesceAndRelease
+        );
+        let outcome = guard.release_with_reset(TeardownReset::QuiesceOnly);
+        assert_eq!(outcome.summary.ram_disposition, RamDisposition::Reusable);
+    }
+    assert_eq!(frees_idle.get(), 1);
+    assert!(!state_idle.borrow().busy_locked);
+
+    // 5. PCIe device cancelled with stuck Transactions Pending (quiesce_dma returns false):
+    //    must quarantine domain + pin DMA pages (0 frees).
+    let frees_pcie = Rc::new(Cell::new(0));
+    let q_pcie = Rc::new(Cell::new(false));
+    let state_pcie = Rc::new(RefCell::new(FakeState {
+        quiesce_results: vec![true, false], // attach quiesce passes; teardown pending stuck!
+        ..Default::default()
+    }));
+    {
+        let buf = TrackedBuf {
+            quarantined: q_pcie.clone(),
+            frees: frees_pcie.clone(),
+        };
+        let guard = IsolationSession::attach_driver(
+            FakeHw::acquire(state_pcie.clone()).unwrap(),
+            legacy_edu,
+            0x2000_0000,
+            PAGE_SIZE_4K,
+        )
+        .unwrap();
+        let outcome = guard.release_with_reset(TeardownReset::QuiesceOnly);
+        assert_eq!(outcome.summary.ram_disposition, RamDisposition::Quarantine);
+        assert_eq!(
+            outcome.summary.quarantine_reason,
+            Some(QuarantineReason::TeardownQuiesceFailed)
+        );
+        buf.quarantined.set(true);
+    }
+    assert_eq!(frees_pcie.get(), 0);
+    assert!(state_pcie.borrow().enabled);
+    assert!(state_pcie.borrow().busy_locked);
 }

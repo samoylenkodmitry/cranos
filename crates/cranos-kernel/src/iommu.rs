@@ -21,9 +21,10 @@ pub use cranos_runtime::iommu_domain::{
 };
 use cranos_runtime::iommu_domain::{
     ADDR_MASK_4K, DTE_FLAG_IR, DTE_FLAG_IW, GUEST_GPU_DOMID, IommuEventLog, IommuHardware,
-    IsolationSession, PAGE_SIZE_4K, PCI_CMD_INTX_DISABLE, branch_iopt_entry, is_io_page_fault_for,
-    isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte, quiesce_pci_command,
-    validate_driver_pci_target,
+    IsolationSession, PAGE_SIZE_4K, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE,
+    PciFunctionReservationTable, branch_iopt_entry, is_io_page_fault_for, isolated_v1_dte,
+    leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte, quiesce_pci_command,
+    validate_driver_dma_span, validate_driver_pci_target,
 };
 
 use crate::acpi;
@@ -34,6 +35,7 @@ use crate::net;
 use crate::pci::{self, pci_read32, pci_write32};
 use crate::ring0;
 use crate::svm::DisposableGuestRam;
+use crate::sync::SpinMutex;
 use crate::xhci;
 
 const AMD_VENDOR_ID: u16 = 0x1022;
@@ -105,6 +107,8 @@ static IOMMU_BUSY: AtomicBool = AtomicBool::new(false);
 static IOMMU_QUARANTINED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DRIVER_BDF: AtomicU32 = AtomicU32::new(0);
 static COMPL_SEQ: AtomicU64 = AtomicU64::new(1);
+static PCI_RESERVATIONS: SpinMutex<PciFunctionReservationTable> =
+    SpinMutex::new(PciFunctionReservationTable::new());
 static mut RINGS: Option<IommuRings> = None;
 
 /// Returns whether an AMD-Vi isolation domain (GPU VM or per-driver PCI) is currently active.
@@ -120,6 +124,12 @@ pub fn is_quarantined() -> bool {
 /// Returns whether ACPI AMD-Vi (`IVRS`) or Intel VT-d (`DMAR`) hardware is present and unquarantined.
 pub fn hw_present() -> bool {
     !is_quarantined() && (probe_ivrs().is_ok() || probe_dmar().is_ok())
+}
+
+/// Returns whether this host can attach a live 4 KiB-granular hardware per-driver IOMMU isolation
+/// domain right now (strictly AMD-Vi until Intel VT-d domain attachment is implemented).
+pub fn amd_vi_isolatable() -> bool {
+    !is_quarantined() && probe_ivrs().is_ok()
 }
 
 /// Returns the PCI `(bus, dev, func)` currently confined by an active per-driver IOMMU domain.
@@ -865,13 +875,239 @@ impl GpuIsolationGuard {
     }
 }
 
+/// Hardware-validated MMIO BAR window discovered on an unclaimed non-boot-critical PCI function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbedPciBar {
+    pub bar_index: u8,
+    pub phys_base: u64,
+    pub size: u64,
+}
+
+/// Validates that an unclaimed, non-boot-critical PCI function with exact `expected_vid:expected_did`
+/// is live at `bus:dev.func`.
+pub fn probe_unclaimed_pci_device(
+    bus: u8,
+    dev: u8,
+    func: u8,
+    expected_vid: u16,
+    expected_did: u16,
+) -> Result<PciDeviceTarget, String> {
+    if dev >= 32 || func >= 8 {
+        return Err(format!("invalid PCI BDF {bus:02x}:{dev:02x}.{func}"));
+    }
+    let target = read_pci_target(bus, dev, func)
+        .ok_or_else(|| format!("no PCI device present at {bus:02x}:{dev:02x}.{func}"))?;
+    if target.vendor != expected_vid || target.device != expected_did {
+        return Err(format!(
+            "PCI {bus:02x}:{dev:02x}.{func} is {:04x}:{:04x}, expected {expected_vid:04x}:{expected_did:04x}",
+            target.vendor, target.device
+        ));
+    }
+    validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
+    Ok(target)
+}
+
+/// Exclusive RAII ownership lease for an unclaimed, non-boot-critical PCI function.
+///
+/// Required by type signature before any BAR sizing, `PCI_COMMAND` write, MMIO enable, or AMD-Vi
+/// attach so concurrent MMIO-only drivers, DMA drivers, and `/vm/iommu/driver_probe` can never
+/// race on or touch a reserved or quarantined PCI function.
+pub struct PciFunctionLease {
+    target: PciDeviceTarget,
+    active: bool,
+}
+
+impl PciFunctionLease {
+    pub fn acquire(target: PciDeviceTarget) -> Result<Self, String> {
+        validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
+        PCI_RESERVATIONS.lock().try_reserve(
+            (target.bus, target.dev, target.func),
+            is_quarantined(),
+        )?;
+        Ok(Self {
+            target,
+            active: true,
+        })
+    }
+
+    pub const fn target(&self) -> PciDeviceTarget {
+        self.target
+    }
+
+    /// Permanently quarantines this PCI function so no subsequent MMIO or DMA driver can touch it
+    /// until reboot.
+    pub fn quarantine_forever(&mut self) {
+        if self.active {
+            self.active = false;
+            PCI_RESERVATIONS
+                .lock()
+                .quarantine((self.target.bus, self.target.dev, self.target.func));
+        }
+    }
+}
+
+impl Drop for PciFunctionLease {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            PCI_RESERVATIONS
+                .lock()
+                .release((self.target.bus, self.target.dev, self.target.func));
+        }
+    }
+}
+
+/// Safely sizes and returns an assigned MMIO BAR on an exclusively reserved unclaimed PCI function,
+/// keeping `PCI_COMMAND` silenced (`INTX_DISABLE`, Bus Master & Memory disabled) during BAR sizing.
+pub fn probe_unclaimed_pci_bar_mmio(
+    lease: &PciFunctionLease,
+    bar_index: u8,
+) -> Result<ProbedPciBar, String> {
+    if bar_index >= 6 {
+        return Err(format!("invalid PCI BAR index {bar_index}"));
+    }
+    let target = lease.target();
+    validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
+    let (bus, dev, func) = (target.bus, target.dev, target.func);
+    let mut skip_next = false;
+    for i in 0..bar_index {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let lo = pci_read32(bus, dev, func, 0x10 + i * 4);
+        if (lo & 1) == 0 && ((lo >> 1) & 0x3) == 0x2 {
+            skip_next = true;
+        }
+    }
+    if skip_next {
+        return Err(format!(
+            "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} is upper dword of a 64-bit BAR"
+        ));
+    }
+    let off_lo = 0x10 + bar_index * 4;
+    let orig_lo = pci_read32(bus, dev, func, off_lo);
+    if (orig_lo & 1) != 0 {
+        return Err(format!(
+            "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} is I/O space, not MMIO"
+        ));
+    }
+    let bar_type = (orig_lo >> 1) & 0x3;
+    let is_64 = match bar_type {
+        0x0 => false,
+        0x2 => {
+            if bar_index >= 5 {
+                return Err(format!(
+                    "PCI {bus:02x}:{dev:02x}.{func} 64-bit BAR{bar_index} out of range"
+                ));
+            }
+            true
+        }
+        _ => {
+            return Err(format!(
+                "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} unsupported MMIO type {bar_type}"
+            ));
+        }
+    };
+    let orig_hi = if is_64 {
+        pci_read32(bus, dev, func, off_lo + 4)
+    } else {
+        0
+    };
+    let base = u64::from(orig_lo & !0xFu32) | (u64::from(orig_hi) << 32);
+    if base == 0 {
+        return Err(format!(
+            "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} is unassigned"
+        ));
+    }
+
+    // Silence device decoding before probing BAR size mask; leave silenced on return.
+    pci_write16(bus, dev, func, 0x04, PCI_CMD_INTX_DISABLE);
+    pci_write32(bus, dev, func, off_lo, 0xFFFF_FFFF);
+    let mask_lo = pci_read32(bus, dev, func, off_lo);
+    pci_write32(bus, dev, func, off_lo, orig_lo);
+    let size = if is_64 {
+        pci_write32(bus, dev, func, off_lo + 4, 0xFFFF_FFFF);
+        let mask_hi = pci_read32(bus, dev, func, off_lo + 4);
+        pci_write32(bus, dev, func, off_lo + 4, orig_hi);
+        let mask = u64::from(mask_lo & !0xFu32) | (u64::from(mask_hi) << 32);
+        if mask == 0 {
+            return Err(format!(
+                "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} returned zero size mask"
+            ));
+        }
+        (!mask).wrapping_add(1)
+    } else {
+        let mask = u64::from(mask_lo & !0xFu32);
+        if mask == 0 {
+            return Err(format!(
+                "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} returned zero size mask"
+            ));
+        }
+        ((!mask) & 0xFFFF_FFFF).wrapping_add(1)
+    };
+    pci_write16(bus, dev, func, 0x04, PCI_CMD_INTX_DISABLE);
+
+    if size < 4 || size > (1u64 << 30) || !size.is_power_of_two() || (base & (size - 1)) != 0 {
+        return Err(format!(
+            "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} invalid geometry base={base:#x} size={size:#x}"
+        ));
+    }
+    Ok(ProbedPciBar {
+        bar_index,
+        phys_base: base,
+        size,
+    })
+}
+
+/// Returns whether the exclusively leased PCI function advertises a PCI Express capability
+/// (which exposes the hardware `Transactions Pending` bit verified by `quiesce_pci_dma`).
+pub fn pci_has_pcie_cap(lease: &PciFunctionLease) -> bool {
+    let t = lease.target();
+    find_pci_cap(t.bus, t.dev, t.func, PCI_CAP_ID_PCIE).is_some()
+}
+
+/// Runs a bounded kernel-side DMA-idle probe for supported legacy non-PCIe devices after
+/// disabling Bus Master (keeping MMIO decoding enabled only for the status read).
+/// Returns `false` for unknown legacy devices or on timeout so callers fail closed to quarantine.
+pub fn verify_legacy_pci_dma_idle(
+    lease: &PciFunctionLease,
+    bar0: Option<(u64, usize)>,
+    timeout_ms: u64,
+) -> bool {
+    let t = lease.target();
+    // Silence Bus Master while keeping BAR MMIO readable to sample hardware DMA-idle status.
+    set_pci_driver_mmio_only(lease, true);
+    if t.vendor == QEMU_EDU_VENDOR
+        && t.device == QEMU_EDU_DEVICE
+        && let Some((bar0_phys, len)) = bar0
+        && len >= (EDU_REG_DMA_CMD as usize) + 8
+    {
+        wait_edu_dma_idle(bar0_phys, timeout_ms)
+    } else {
+        false
+    }
+}
+
+/// Enables or disables Memory Space decoding (without Bus Master and with INTx disabled) on an
+/// exclusively reserved unclaimed PCI function used by a non-DMA MMIO-only Ring-3 driver.
+pub fn set_pci_driver_mmio_only(lease: &PciFunctionLease, enable: bool) {
+    let target = lease.target();
+    let cmd = if enable {
+        PCI_CMD_MEM_SPACE | PCI_CMD_INTX_DISABLE
+    } else {
+        PCI_CMD_INTX_DISABLE
+    };
+    pci_write16(target.bus, target.dev, target.func, 0x04, cmd);
+}
+
 impl DriverPciIsolationGuard {
-    /// Acquires `IOMMU_BUSY` before exposing the dedicated probe scratch pages (`mapped_pa`,
-    /// `canary_pa`) and attaches `target` into `DRIVER_PCI_DOMID` with `PCI_COMMAND` still silenced.
-    fn attach_probe_scratch(
+    fn attach_driver_inner(
         info: &IommuInfo,
         target: PciDeviceTarget,
-    ) -> Result<(Self, u64, u64), String> {
+        resolve_span: impl FnOnce(&'static IommuRings) -> Result<(u64, usize), String>,
+        on_quarantine: Option<QuarantineCallback>,
+    ) -> Result<(Self, &'static IommuRings), String> {
         if is_quarantined() {
             return Err(String::from(
                 "AMD-Vi domain quarantined after previous DMA drain/detach failure; reboot required",
@@ -891,15 +1127,13 @@ impl DriverPciIsolationGuard {
                 return Err(e);
             }
         };
-        let mapped_pa = rings.driver_probe_mapped_pa;
-        let canary_pa = rings.driver_probe_canary_pa;
-        if canary_pa >= DRIVER_DMA_IOVA_BASE && canary_pa < DRIVER_DMA_IOVA_BASE + PAGE_SIZE_4K as u64
-        {
-            IOMMU_BUSY.store(false, Ordering::Release);
-            return Err(String::from(
-                "canary DMA page overlaps mapped driver IOVA window",
-            ));
-        }
+        let (dma_hpa, dma_bytes) = match resolve_span(rings) {
+            Ok(span) => span,
+            Err(e) => {
+                IOMMU_BUSY.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
         let hw = BareMetalIommu {
             mmio_base: info.mmio_base,
             rings,
@@ -910,16 +1144,68 @@ impl DriverPciIsolationGuard {
             saved_cmd: 0,
             saved_evt: 0,
             saved_ctrl: 0,
-            on_quarantine: None,
+            on_quarantine,
         };
         let func_info = target.to_func_info();
-        let session = IsolationSession::attach_driver(hw, func_info, mapped_pa, PAGE_SIZE_4K)?;
+        let session = IsolationSession::attach_driver(hw, func_info, dma_hpa, dma_bytes)?;
         ACTIVE_DRIVER_BDF.store(0x8000_0000 | u32::from(func_info.devid()), Ordering::Release);
-        Ok((Self { session }, mapped_pa, canary_pa))
+        Ok((Self { session }, rings))
+    }
+
+    /// Isolates an exclusively leased unclaimed PCI function for a Ring-3 driver into AMD-Vi
+    /// domain [`DRIVER_PCI_DOMID`] mapping `[DRIVER_DMA_IOVA_BASE, +dma_bytes)` ->
+    /// `[dma_hpa, +dma_bytes)` with 4 KiB page granularity. Invokes `on_quarantine` synchronously
+    /// before returning `Err` if attach + rollback both time out (`AttachRollbackFailed`).
+    pub fn attach_for_driver_with_quarantine(
+        lease: &PciFunctionLease,
+        dma_hpa: u64,
+        dma_bytes: usize,
+        on_quarantine: impl FnOnce(u64, usize, QuarantineReason) + Send + 'static,
+    ) -> Result<Self, String> {
+        let info = probe_ivrs()?;
+        validate_driver_dma_span(dma_hpa, dma_bytes)?;
+        let (guard, _) = Self::attach_driver_inner(
+            &info,
+            lease.target(),
+            |_| Ok((dma_hpa, dma_bytes)),
+            Some(Box::new(on_quarantine)),
+        )?;
+        Ok(guard)
+    }
+
+    /// Acquires `IOMMU_BUSY` before exposing the dedicated probe scratch pages (`mapped_pa`,
+    /// `canary_pa`) and attaches `lease.target()` into `DRIVER_PCI_DOMID` with `PCI_COMMAND`
+    /// still silenced.
+    fn attach_probe_scratch(
+        info: &IommuInfo,
+        lease: &PciFunctionLease,
+    ) -> Result<(Self, u64, u64), String> {
+        let (guard, rings) = Self::attach_driver_inner(
+            info,
+            lease.target(),
+            |rings| {
+                let mapped_pa = rings.driver_probe_mapped_pa;
+                let canary_pa = rings.driver_probe_canary_pa;
+                if canary_pa >= DRIVER_DMA_IOVA_BASE
+                    && canary_pa < DRIVER_DMA_IOVA_BASE + PAGE_SIZE_4K as u64
+                {
+                    return Err(String::from(
+                        "canary DMA page overlaps mapped driver IOVA window",
+                    ));
+                }
+                Ok((mapped_pa, PAGE_SIZE_4K))
+            },
+            None,
+        )?;
+        Ok((guard, rings.driver_probe_mapped_pa, rings.driver_probe_canary_pa))
     }
 
     pub fn enable_bus_master(&mut self) {
         self.session.enable_isolated_bus_master();
+    }
+
+    pub fn enable_bus_master_no_intx(&mut self) {
+        self.session.enable_isolated_bus_master_no_intx();
     }
 
     pub const fn iova_base(&self) -> u64 {
@@ -1222,13 +1508,22 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         ));
     }
 
+    let mut lease = PciFunctionLease::acquire(target)?;
     let bar0 = read_pci_bar0_mmio(target.bus, target.dev, target.func)?;
     ring0::map_mmio_uc(bar0, 0x10_0000)
         .map_err(|e| format!("map edu BAR0 {bar0:#x}: {e}"))?;
 
     // Acquire IOMMU_BUSY and attach domain BEFORE touching either global scratch page.
     let (mut guard, mapped_pa, canary_pa) =
-        DriverPciIsolationGuard::attach_probe_scratch(&info, target)?;
+        match DriverPciIsolationGuard::attach_probe_scratch(&info, &lease) {
+            Ok(v) => v,
+            Err(e) => {
+                if is_quarantined() {
+                    lease.quarantine_forever();
+                }
+                return Err(e);
+            }
+        };
 
     let mut expected = [0u8; 256];
     for (i, b) in expected.iter_mut().enumerate() {
@@ -1310,6 +1605,9 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         guard.release_with_reset(TeardownReset::QuiesceOnly)
     };
     let summary = outcome.summary;
+    if summary.ram_disposition != RamDisposition::Reusable || is_quarantined() {
+        lease.quarantine_forever();
+    }
     let oob_fault_logged = oob_fault_for_target && evts_after_oob >= 1 && summary.evt_count >= 1;
     let ok = !dma_timed_out
         && liveness_ok

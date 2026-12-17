@@ -280,3 +280,48 @@ pub fn drv_usb_reset_ep(handle: u64, ep_addr: u8) -> i64 {
         0,
     )
 }
+
+pub fn drv_pci_mmio_read(handle: u64, req_buf: &mut [u8]) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_PCI_MMIO_READ,
+        req_buf.as_mut_ptr() as u64,
+        req_buf.len() as u64,
+    )
+}
+
+pub fn drv_pci_mmio_write(handle: u64, req_buf: &[u8]) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_PCI_MMIO_WRITE,
+        req_buf.as_ptr() as u64,
+        req_buf.len() as u64,
+    )
+}
+
+pub fn drv_pci_dma_info(handle: u64, out: &mut [u8]) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_PCI_DMA_INFO,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+    )
+}
+
+pub fn drv_pci_dma_write(handle: u64, req_buf: &[u8]) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_PCI_DMA_WRITE,
+        req_buf.as_ptr() as u64,
+        req_buf.len() as u64,
+    )
+}
+
+pub fn drv_pci_dma_read(handle: u64, req_buf: &mut [u8]) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_PCI_DMA_READ,
+        req_buf.as_mut_ptr() as u64,
+        req_buf.len() as u64,
+    )
+}

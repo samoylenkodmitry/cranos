@@ -175,7 +175,7 @@ jobs:
           bash scripts/build_user.sh
           python3 scripts/test_boot_timing.py --efi dist/cranos.efi --app dist/cadence.elf
           python3 scripts/test_pci_boot.py --efi dist/cranos.efi
-          python3 scripts/test_iommu_boot.py --efi dist/cranos.efi
+          python3 scripts/test_iommu_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf
           python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel
           python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"

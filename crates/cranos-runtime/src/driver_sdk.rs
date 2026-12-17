@@ -35,10 +35,21 @@ pub const GRANT_KIND_USB_HID: u8 = 2;
 pub const GRANT_KIND_PCI_DMA: u8 = 3;
 pub const GRANT_KIND_IRQ: u8 = 4;
 pub const GRANT_KIND_USB_INTERFACE: u8 = 5;
+pub const GRANT_KIND_PCI_MMIO: u8 = 6;
 
 /// `GrantInfoEntry::flags` bitmask for [`DriverCapability::UsbInterface`].
 pub const USB_FLAG_ALLOW_CONTROL: u8 = 1 << 0;
 pub const USB_FLAG_ALLOW_BULK: u8 = 1 << 1;
+
+/// `GrantInfoEntry::flags` bitmask for [`DriverCapability::PciMmio`].
+pub const PCI_MMIO_FLAG_ALLOW_WRITE: u8 = 1 << 0;
+/// Maximum BAR MMIO span exposed to one isolated PCI driver.
+pub const MAX_DRIVER_MMIO_BYTES: usize = 16 << 20;
+/// Fixed wire sizes and bounds for mediated PCI MMIO and IOMMU-isolated DMA operations.
+pub const PCI_MMIO_REQ_WIRE_LEN: usize = 16;
+pub const PCI_DMA_INFO_WIRE_LEN: usize = 24;
+pub const PCI_DMA_BUF_HDR_LEN: usize = 8;
+pub const MAX_PCI_DMA_COPY_LEN: usize = 4096;
 
 /// Wire sizes and bounds for mediated generic USB interface operations (`DRV_OP_USB_*`).
 pub const USB_MAX_CONTROL_LEN: usize = 1024;
@@ -161,6 +172,23 @@ impl GrantInfoEntry {
                 param1: product_id,
                 param2: u64::from(interface),
             },
+            DriverCapability::PciMmio {
+                bus,
+                dev,
+                func,
+                bar_index,
+                max_bytes,
+                allow_write,
+            } => Self {
+                handle,
+                kind: GRANT_KIND_PCI_MMIO,
+                flags: if allow_write { PCI_MMIO_FLAG_ALLOW_WRITE } else { 0 },
+                param0: ((u16::from(bus)) << 8)
+                    | (u16::from(dev & 0x1f) << 3)
+                    | u16::from(func & 7),
+                param1: u16::from(bar_index),
+                param2: max_bytes as u64,
+            },
         }
     }
 
@@ -202,6 +230,11 @@ pub const DRV_OP_USB_CONTROL: u64 = 8;
 pub const DRV_OP_USB_BULK_OUT: u64 = 9;
 pub const DRV_OP_USB_BULK_IN: u64 = 10;
 pub const DRV_OP_USB_RESET_EP: u64 = 11;
+pub const DRV_OP_PCI_MMIO_READ: u64 = 12;
+pub const DRV_OP_PCI_MMIO_WRITE: u64 = 13;
+pub const DRV_OP_PCI_DMA_INFO: u64 = 14;
+pub const DRV_OP_PCI_DMA_WRITE: u64 = 15;
+pub const DRV_OP_PCI_DMA_READ: u64 = 16;
 
 /// Simulated fault-injectable peripheral register map.
 pub const SIM_VENDOR_ID: u32 = 0x4352_5349; // "CRSI"
@@ -288,6 +321,14 @@ pub enum DriverCapability {
         max_dma_bytes: usize,
         iommu_required: bool,
     },
+    PciMmio {
+        bus: u8,
+        dev: u8,
+        func: u8,
+        bar_index: u8,
+        max_bytes: usize,
+        allow_write: bool,
+    },
     IrqNotify {
         device_id: u32,
     },
@@ -364,6 +405,9 @@ impl DriverManifest {
         }
 
         let mut total_dma = 0usize;
+        let mut pci_bdf: Option<(u8, u8, u8)> = None;
+        let mut pci_dma_seen = false;
+        let mut pci_mmio_bars = [false; 6];
         for (i, cap) in self.capabilities.iter().enumerate() {
             if self.capabilities[..i].contains(cap) {
                 return Err(DriverPolicyError::DuplicateCapability);
@@ -443,25 +487,73 @@ impl DriverManifest {
                         device_id,
                     },
                     DriverCapability::PciDma {
+                        bus,
                         dev,
                         func,
                         max_dma_bytes,
                         iommu_required,
-                        ..
                     },
                 ) => {
                     if vendor_id == 0 || device_id == 0 || dev >= 32 || func >= 8 {
                         return Err(DriverPolicyError::CapabilityDeviceMismatch);
                     }
+                    if let Some(prev) = pci_bdf
+                        && prev != (bus, dev, func)
+                    {
+                        return Err(DriverPolicyError::CapabilityDeviceMismatch);
+                    }
+                    pci_bdf = Some((bus, dev, func));
+                    if pci_dma_seen {
+                        return Err(DriverPolicyError::DuplicateCapability);
+                    }
+                    pci_dma_seen = true;
                     if !iommu_required {
                         return Err(DriverPolicyError::IommuRequiredForDma);
                     }
-                    if max_dma_bytes == 0 || max_dma_bytes > MAX_DRIVER_DMA_BYTES {
+                    if max_dma_bytes < 4096
+                        || max_dma_bytes > MAX_DRIVER_DMA_BYTES
+                        || !max_dma_bytes.is_multiple_of(4096)
+                    {
                         return Err(DriverPolicyError::DmaBudgetExceeded);
                     }
                     total_dma = total_dma
                         .checked_add(max_dma_bytes)
                         .ok_or(DriverPolicyError::DmaBudgetExceeded)?;
+                }
+                (
+                    DeviceMatch::Pci {
+                        vendor_id,
+                        device_id,
+                    },
+                    DriverCapability::PciMmio {
+                        bus,
+                        dev,
+                        func,
+                        bar_index,
+                        max_bytes,
+                        ..
+                    },
+                ) => {
+                    if vendor_id == 0 || device_id == 0 || dev >= 32 || func >= 8 || bar_index >= 6
+                    {
+                        return Err(DriverPolicyError::CapabilityDeviceMismatch);
+                    }
+                    if let Some(prev) = pci_bdf
+                        && prev != (bus, dev, func)
+                    {
+                        return Err(DriverPolicyError::CapabilityDeviceMismatch);
+                    }
+                    pci_bdf = Some((bus, dev, func));
+                    if pci_mmio_bars[usize::from(bar_index)] {
+                        return Err(DriverPolicyError::DuplicateCapability);
+                    }
+                    pci_mmio_bars[usize::from(bar_index)] = true;
+                    if max_bytes < 4
+                        || max_bytes > MAX_DRIVER_MMIO_BYTES
+                        || !max_bytes.is_multiple_of(4)
+                    {
+                        return Err(DriverPolicyError::InvalidRegisterBounds);
+                    }
                 }
                 (
                     DeviceMatch::Pci {
@@ -1013,6 +1105,123 @@ pub fn validate_usb_control_setup(
     })
 }
 
+/// 16-byte wire request/response for `DRV_OP_PCI_MMIO_READ` and `DRV_OP_PCI_MMIO_WRITE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciMmioReq {
+    pub offset: u32,
+    pub width: u8,
+    pub value: u64,
+}
+
+impl PciMmioReq {
+    pub const fn valid_width(width: u8) -> bool {
+        matches!(width, 1 | 2 | 4 | 8)
+    }
+
+    pub const fn valid_bounds(self, max_bytes: usize) -> bool {
+        if !Self::valid_width(self.width) {
+            return false;
+        }
+        let off = self.offset as usize;
+        let w = self.width as usize;
+        if !off.is_multiple_of(w) {
+            return false;
+        }
+        match off.checked_add(w) {
+            Some(end) => end <= max_bytes,
+            None => false,
+        }
+    }
+
+    pub fn encode(self) -> [u8; PCI_MMIO_REQ_WIRE_LEN] {
+        let mut out = [0u8; PCI_MMIO_REQ_WIRE_LEN];
+        out[0..4].copy_from_slice(&self.offset.to_le_bytes());
+        out[4] = self.width;
+        out[8..16].copy_from_slice(&self.value.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < PCI_MMIO_REQ_WIRE_LEN || raw[5..8] != [0, 0, 0] {
+            return None;
+        }
+        Some(Self {
+            offset: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            width: raw[4],
+            value: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+        })
+    }
+}
+
+/// 24-byte IOMMU DMA aperture descriptor returned by `DRV_OP_PCI_DMA_INFO`.
+/// Exposes ONLY the device-visible IOVA base and mapped size; never leaks host physical addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciDmaInfo {
+    pub iova_base: u64,
+    pub mapped_bytes: u64,
+    pub bdf_devid: u16,
+    pub flags: u16,
+}
+
+impl PciDmaInfo {
+    pub fn encode(self) -> [u8; PCI_DMA_INFO_WIRE_LEN] {
+        let mut out = [0u8; PCI_DMA_INFO_WIRE_LEN];
+        out[0..8].copy_from_slice(&self.iova_base.to_le_bytes());
+        out[8..16].copy_from_slice(&self.mapped_bytes.to_le_bytes());
+        out[16..18].copy_from_slice(&self.bdf_devid.to_le_bytes());
+        out[18..20].copy_from_slice(&self.flags.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < PCI_DMA_INFO_WIRE_LEN || raw[20..24] != [0, 0, 0, 0] {
+            return None;
+        }
+        Some(Self {
+            iova_base: u64::from_le_bytes(raw[0..8].try_into().ok()?),
+            mapped_bytes: u64::from_le_bytes(raw[8..16].try_into().ok()?),
+            bdf_devid: u16::from_le_bytes([raw[16], raw[17]]),
+            flags: u16::from_le_bytes([raw[18], raw[19]]),
+        })
+    }
+}
+
+/// 8-byte wire header for `DRV_OP_PCI_DMA_WRITE` and `DRV_OP_PCI_DMA_READ`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciDmaBufHeader {
+    pub offset: u32,
+    pub len: u32,
+}
+
+impl PciDmaBufHeader {
+    pub fn encode(self) -> [u8; PCI_DMA_BUF_HDR_LEN] {
+        let mut out = [0u8; PCI_DMA_BUF_HDR_LEN];
+        out[0..4].copy_from_slice(&self.offset.to_le_bytes());
+        out[4..8].copy_from_slice(&self.len.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < PCI_DMA_BUF_HDR_LEN {
+            return None;
+        }
+        Some(Self {
+            offset: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            len: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        })
+    }
+}
+
+/// Summary of PCI hardware resources declared by a manifest's active grants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PciGrantSpec {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub mmio_bars: Vec<(u8, usize, bool)>,
+    pub dma_bytes: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct GrantEntry {
     generation: u32,
@@ -1326,6 +1535,50 @@ impl GrantTable {
         }
     }
 
+    /// Returns the unique PCI `(bus, dev, func)` resource specification declared by this table.
+    pub fn pci_grant_spec(&self) -> Option<PciGrantSpec> {
+        let mut bdf: Option<(u8, u8, u8)> = None;
+        let mut mmio_bars = Vec::new();
+        let mut dma_bytes = None;
+        for entry in self.slots.iter().flatten() {
+            if entry.revoked {
+                continue;
+            }
+            match entry.cap {
+                DriverCapability::PciMmio {
+                    bus,
+                    dev,
+                    func,
+                    bar_index,
+                    max_bytes,
+                    allow_write,
+                } => {
+                    bdf = Some((bus, dev, func));
+                    mmio_bars.push((bar_index, max_bytes, allow_write));
+                }
+                DriverCapability::PciDma {
+                    bus,
+                    dev,
+                    func,
+                    max_dma_bytes,
+                    ..
+                } => {
+                    bdf = Some((bus, dev, func));
+                    dma_bytes = Some(max_dma_bytes);
+                }
+                _ => {}
+            }
+        }
+        let (bus, dev, func) = bdf?;
+        Some(PciGrantSpec {
+            bus,
+            dev,
+            func,
+            mmio_bars,
+            dma_bytes,
+        })
+    }
+
     /// DMA access requires BOTH a matching `PciDma` grant with `iommu_required == true` AND an
     /// active hardware IOMMU isolation domain (`iommu_isolated == true`).
     pub fn authorize_dma(
@@ -1346,6 +1599,128 @@ impl GrantTable {
             } if bytes <= max_dma_bytes => {
                 self.granted_ops += 1;
                 Ok(())
+            }
+            _ => {
+                self.unauthorized_attempts += 1;
+                Err(EACCES)
+            }
+        }
+    }
+
+    /// Authorizes `DRV_OP_DMA_REQUEST` ONLY when the active per-driver IOMMU domain is bound to
+    /// the exact `(bus, dev, func)` of this grant.
+    pub fn authorize_dma_for_bdf(
+        &mut self,
+        handle: GrantHandle,
+        bytes: usize,
+        active_bdf: Option<(u8, u8, u8)>,
+    ) -> Result<(u8, u8, u8), i64> {
+        if bytes == 0 {
+            self.unauthorized_attempts += 1;
+            return Err(EACCES);
+        }
+        match self.lookup(handle)? {
+            DriverCapability::PciDma {
+                bus,
+                dev,
+                func,
+                max_dma_bytes,
+                iommu_required: true,
+            } if active_bdf == Some((bus, dev, func)) && bytes <= max_dma_bytes => {
+                self.granted_ops += 1;
+                Ok((bus, dev, func))
+            }
+            _ => {
+                self.unauthorized_attempts += 1;
+                Err(EACCES)
+            }
+        }
+    }
+
+    pub fn check_pci_mmio_read(
+        &mut self,
+        handle: GrantHandle,
+        req: PciMmioReq,
+    ) -> Result<(u8, u8, u8, u8), i64> {
+        match self.lookup(handle)? {
+            DriverCapability::PciMmio {
+                bus,
+                dev,
+                func,
+                bar_index,
+                max_bytes,
+                ..
+            } if req.valid_bounds(max_bytes) => Ok((bus, dev, func, bar_index)),
+            _ => {
+                self.unauthorized_attempts += 1;
+                Err(EACCES)
+            }
+        }
+    }
+
+    pub fn check_pci_mmio_write(
+        &mut self,
+        handle: GrantHandle,
+        req: PciMmioReq,
+    ) -> Result<(u8, u8, u8, u8), i64> {
+        match self.lookup(handle)? {
+            DriverCapability::PciMmio {
+                bus,
+                dev,
+                func,
+                bar_index,
+                max_bytes,
+                allow_write: true,
+            } if req.valid_bounds(max_bytes) => Ok((bus, dev, func, bar_index)),
+            _ => {
+                self.unauthorized_attempts += 1;
+                Err(EACCES)
+            }
+        }
+    }
+
+    pub fn check_pci_dma_info(
+        &mut self,
+        handle: GrantHandle,
+        active_bdf: Option<(u8, u8, u8)>,
+    ) -> Result<(u8, u8, u8, usize), i64> {
+        match self.lookup(handle)? {
+            DriverCapability::PciDma {
+                bus,
+                dev,
+                func,
+                max_dma_bytes,
+                iommu_required: true,
+            } if active_bdf == Some((bus, dev, func)) => Ok((bus, dev, func, max_dma_bytes)),
+            _ => {
+                self.unauthorized_attempts += 1;
+                Err(EACCES)
+            }
+        }
+    }
+
+    pub fn check_pci_dma_copy(
+        &mut self,
+        handle: GrantHandle,
+        offset: usize,
+        len: usize,
+        active_bdf: Option<(u8, u8, u8)>,
+    ) -> Result<(u8, u8, u8), i64> {
+        if len == 0 || len > MAX_PCI_DMA_COPY_LEN {
+            self.unauthorized_attempts += 1;
+            return Err(EACCES);
+        }
+        match self.lookup(handle)? {
+            DriverCapability::PciDma {
+                bus,
+                dev,
+                func,
+                max_dma_bytes,
+                iommu_required: true,
+            } if active_bdf == Some((bus, dev, func))
+                && offset.checked_add(len).is_some_and(|end| end <= max_dma_bytes) =>
+            {
+                Ok((bus, dev, func))
             }
             _ => {
                 self.unauthorized_attempts += 1;
@@ -2001,6 +2376,22 @@ fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static
                 out.push(u8::from(allow_control));
                 out.push(u8::from(allow_bulk));
             }
+            DriverCapability::PciMmio {
+                bus,
+                dev,
+                func,
+                bar_index,
+                max_bytes,
+                allow_write,
+            } => {
+                out.push(GRANT_KIND_PCI_MMIO);
+                out.push(bus);
+                out.push(dev);
+                out.push(func);
+                out.push(bar_index);
+                out.extend_from_slice(&(max_bytes as u64).to_le_bytes());
+                out.push(u8::from(allow_write));
+            }
         }
     }
     Ok(())
@@ -2092,6 +2483,19 @@ fn decode_manifest(data: &[u8], pos: &mut usize) -> Result<DriverManifest, &'sta
                     0 => false,
                     1 => true,
                     _ => return Err("invalid allow_bulk flag"),
+                },
+            },
+            GRANT_KIND_PCI_MMIO => DriverCapability::PciMmio {
+                bus: read_u8(data, pos)?,
+                dev: read_u8(data, pos)?,
+                func: read_u8(data, pos)?,
+                bar_index: read_u8(data, pos)?,
+                max_bytes: usize::try_from(read_u64(data, pos)?)
+                    .map_err(|_| "pci mmio size overflow")?,
+                allow_write: match read_u8(data, pos)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("invalid allow_write flag"),
                 },
             },
             _ => return Err("invalid capability tag"),

@@ -126,7 +126,8 @@ The [differential test](../scripts/test_native_differential.py) compares
 program output against the pinned x86-64 Linux rustc. The Linux host needs
 the toolchain from `scripts/build_native_rustc.py` and QEMU with OVMF.
 The [compiler volume](build-volume.md) and the reference compiler must
-use the same pinned Rust commit.
+use the same pinned Rust commit. Both compilers use Rust 2024 with
+optimization level 2 and panic abort.
 
 ```bash
 python3 -B scripts/test_compiler_cases.py

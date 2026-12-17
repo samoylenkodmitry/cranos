@@ -90,7 +90,9 @@ fn test() -> u64 {{
 
 def reference(tmp, source):
     exe = tmp / "reference"
-    subprocess.run(["rustc", "+" + PINNED_TOOLCHAIN, "--edition=2021", "-o", exe, "-"],
+    # Match Plan::single and its standalone invocation on the native backend.
+    subprocess.run(["rustc", "+" + PINNED_TOOLCHAIN, "--edition=2024",
+                    "-Cpanic=abort", "-Copt-level=2", "-o", exe, "-"],
                    input=REFERENCE + source, text=True, check=True, timeout=60)
     return subprocess.check_output([exe], text=True, timeout=5)
 

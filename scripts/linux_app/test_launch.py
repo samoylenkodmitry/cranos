@@ -871,7 +871,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
 
     def _packaged_path(self, bin_dir: Path) -> str:
         # Expose only tools actually packaged by build.py (no seq, no full host /usr/bin).
-        for tool in ("bash", "sleep", "rm", "mkdir"):
+        for tool in ("bash", "chmod", "sleep", "rm", "mkdir"):
             src = Path("/bin") / tool
             if not src.exists():
                 src = Path("/usr/bin") / tool

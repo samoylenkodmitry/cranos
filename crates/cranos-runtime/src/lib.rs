@@ -27,6 +27,7 @@ pub mod guest;
 pub mod guest_memory;
 pub mod guest_net;
 pub mod hid_mouse;
+pub mod intent;
 pub mod interactive;
 pub mod iommu_domain;
 pub mod lifecycle;

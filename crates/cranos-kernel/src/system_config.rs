@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use cranos_runtime::block_volume::{DiscoveredVolume, discover_all_volumes};
 use cranos_runtime::capture_storage::WritableVolumeInfo;
+use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::system_config::{
     LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig, VrRuntimePref, codec_as_str,
@@ -28,6 +29,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
         floor_offset_mm: 0,
     },
     containers: Vec::new(),
+    intents: Vec::new(),
 });
 
 #[derive(Clone, Debug)]
@@ -76,6 +78,15 @@ pub enum ConfigChange {
     VrCodec(Codec),
     VrPredictPoses(bool),
     VrFloorOffsetMm(i16),
+    SetIntent {
+        media: MediaType,
+        verb: IntentVerb,
+        target: IntentTarget,
+    },
+    ClearIntent {
+        media: MediaType,
+        verb: IntentVerb,
+    },
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -156,6 +167,12 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::VrCodec(codec) => cfg.vr.stream.preferred_codec = codec,
             ConfigChange::VrPredictPoses(on) => cfg.vr.stream.predict_poses = on,
             ConfigChange::VrFloorOffsetMm(mm) => cfg.vr.floor_offset_mm = mm,
+            ConfigChange::SetIntent { media, verb, target } => {
+                cfg.set_intent_binding(media, verb, target)?;
+            }
+            ConfigChange::ClearIntent { media, verb } => {
+                cfg.clear_intent_binding(media, verb);
+            }
         }
         cfg.vr.validate()
     })
@@ -318,6 +335,17 @@ pub fn status_json() -> String {
         })
         .collect();
 
+    let intents_json: Vec<serde_json::Value> = cfg
+        .intents
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "media": b.media.mime(),
+                "verb": b.verb.as_str(),
+                "target": b.target.encode().unwrap_or_default(),
+            })
+        })
+        .collect();
     serde_json::json!({
         "store_path": STORE_PATH,
         "cranos_storage": {
@@ -339,6 +367,7 @@ pub fn status_json() -> String {
             "floor_offset_mm": cfg.vr.floor_offset_mm,
         },
         "container_prefs": prefs_json,
+        "intents": intents_json,
         "catalog": catalog_json,
         "disks": disks_json,
         "volumes": volumes_json,

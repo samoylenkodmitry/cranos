@@ -24,6 +24,7 @@ fn system_config_roundtrip_and_corruption_rejection() {
             floor_offset_mm: -140,
         },
         containers: Vec::new(),
+        intents: Vec::new(),
     };
     cfg.set_container_persistence("chrome/chrome", LaunchPersistence::Temporary)
         .unwrap();

@@ -1145,12 +1145,14 @@ pub fn FilesView(
                 },
             );
 
-            // Split pane: directory entries (left) + file preview / index hits (right)
+            // Split pane: directory entries (left) + file preview / intent bar / index hits (right)
             let entries = state.entries.clone();
             let cur_dir = state.current_path.clone();
             let hits = state.search_hits.clone();
             let prev_path = state.preview_path.clone();
             let prev_text = state.preview_text.clone();
+            let sel_path = state.selected_path.clone();
+            let intent_res = state.intent_resolution.clone();
             let s_l = Rc::clone(&shared);
             let s_r = Rc::clone(&shared);
 
@@ -1179,24 +1181,38 @@ pub fn FilesView(
                                     format!("{}/{}", cd, e.name)
                                 };
                                 let is_dir = e.is_dir;
-                                let is_zim = !is_dir
-                                    && e.name.len() > 4
-                                    && e.name.as_bytes()[e.name.len() - 4..]
-                                        .eq_ignore_ascii_case(b".zim");
+                                let media = if is_dir {
+                                    None
+                                } else {
+                                    Some(cranos_runtime::intent::MediaType::detect(&e.name, None))
+                                };
                                 let lbl = if is_dir {
                                     format!("[D] {}/", e.name)
                                 } else {
-                                    format!("{} ({})", e.name, fmt_size_compact(e.size))
+                                    format!(
+                                        "{} ({} · {})",
+                                        e.name,
+                                        fmt_size_compact(e.size),
+                                        media.map_or("File", |m| m.category())
+                                    )
                                 };
                                 let fg = if is_dir {
                                     accent
-                                } else if is_zim {
-                                    Color::from_rgb_u8(52, 211, 153)
                                 } else {
-                                    text_primary
+                                    match media {
+                                        Some(cranos_runtime::intent::MediaType::KiwixZim) => {
+                                            Color::from_rgb_u8(52, 211, 153)
+                                        }
+                                        Some(cranos_runtime::intent::MediaType::GgufModel) => {
+                                            Color::from_rgb_u8(167, 139, 250)
+                                        }
+                                        Some(m) if m.is_image() || m.is_video() || m.is_audio() => {
+                                            Color::from_rgb_u8(56, 189, 248)
+                                        }
+                                        _ => text_primary,
+                                    }
                                 };
                                 let sl_i = Rc::clone(&sl);
-                                let z_name = e.name.clone();
                                 Button(
                                     Modifier::empty()
                                         .fill_max_width()
@@ -1208,10 +1224,6 @@ pub fn FilesView(
                                         let mut sh = sl_i.borrow_mut();
                                         if is_dir {
                                             sh.actions.push(UiAction::FilesNavigate(next_path.clone()));
-                                        } else if is_zim {
-                                            sh.kiwix.selected_archive = z_name.clone();
-                                            sh.desktop.open_or_focus(AppId::Kiwix);
-                                            sh.notify();
                                         } else {
                                             sh.actions.push(UiAction::FilesOpen(next_path.clone()));
                                         }
@@ -1234,11 +1246,13 @@ pub fn FilesView(
                         },
                     );
 
-                    // Right preview / search hits pane
+                    // Right preview / intent router / search hits pane
                     let sr = Rc::clone(&s_r);
                     let hr = hits.clone();
                     let pp = prev_path.clone();
                     let pt = prev_text.clone();
+                    let sp_sel = sel_path.clone();
+                    let ir_sel = intent_res.clone();
                     Column(
                         Modifier::empty()
                             .weight(1.0)
@@ -1250,6 +1264,87 @@ pub fn FilesView(
                             .padding(12.0),
                         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(6.0)),
                         move || {
+                            if let Some(res) = ir_sel.as_ref().filter(|_| !sp_sel.is_empty()) {
+                                let sr_int = Rc::clone(&sr);
+                                let file_path = sp_sel.clone();
+                                let media = res.media;
+                                let verb = res.verb;
+                                let is_custom = res.is_user_override;
+                                let cands = res.candidates.clone();
+                                Text(
+                                    format!(
+                                        "Intent: {} ({})  |  verb={}  |  {}",
+                                        media.mime(),
+                                        media.category(),
+                                        verb.as_str(),
+                                        if is_custom { "custom default" } else { "system default" }
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(Color::from_rgb_u8(56, 189, 248), 11.0),
+                                );
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        for cand in cands.iter().take(4) {
+                                            let s_open = Rc::clone(&sr_int);
+                                            let fp = file_path.clone();
+                                            let tgt = cand.target.clone();
+                                            let btn_lbl = if cand.is_default {
+                                                format!("Open: {} *", cand.label)
+                                            } else {
+                                                format!("Open: {}", cand.label)
+                                            };
+                                            DeChip(
+                                                btn_lbl,
+                                                cand.is_default,
+                                                Color::from_rgb_u8(56, 189, 248),
+                                                move || {
+                                                    s_open.borrow_mut().actions.push(
+                                                        UiAction::FilesOpenWith {
+                                                            path: fp.clone(),
+                                                            target: tgt.clone(),
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                            if !cand.is_default {
+                                                let s_def = Rc::clone(&sr_int);
+                                                let tgt_def = cand.target.clone();
+                                                DeBtn(
+                                                    String::from("Set Default"),
+                                                    Color::from_rgb_u8(22, 34, 52),
+                                                    accent,
+                                                    move || {
+                                                        s_def.borrow_mut().actions.push(
+                                                            UiAction::FilesSetDefault {
+                                                                media,
+                                                                verb,
+                                                                target: tgt_def.clone(),
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        if is_custom {
+                                            let s_rst = Rc::clone(&sr_int);
+                                            DeBtn(
+                                                String::from("Reset Default"),
+                                                Color::from_rgb_u8(46, 26, 36),
+                                                Color::from_rgb_u8(251, 113, 133),
+                                                move || {
+                                                    s_rst.borrow_mut().actions.push(
+                                                        UiAction::FilesClearDefault { media, verb },
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
+                            }
                             if !hr.is_empty() && pt.is_empty() {
                                 for h in &hr {
                                     let hp = h.path.clone();

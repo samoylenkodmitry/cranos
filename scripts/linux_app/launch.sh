@@ -92,6 +92,21 @@ chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0
 export XDG_CONFIG_HOME=/tmp/home/config XDG_CACHE_HOME=/tmp/home/cache
 ip link set lo up
+if [[ -n ${CRANOS_OPEN_FILE:-} && -f $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
+    open_base=${CRANOS_OPEN_FILE##*/}
+    if [[ $open_base =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]; then
+        mkdir -p /tmp/open
+        cp -- "$CRANOS_OPEN_FILE" "/tmp/open/$open_base"
+        chown 1000:1000 /tmp/open "/tmp/open/$open_base"
+        chmod 555 /tmp/open
+        chmod 444 "/tmp/open/$open_base"
+        export CRANOS_OPEN_FILE="/tmp/open/$open_base"
+    else
+        unset CRANOS_OPEN_FILE
+    fi
+else
+    unset CRANOS_OPEN_FILE
+fi
 if [[ ${CRANOS_DIRECT_GPU:-0} == 1 ]]; then
     mod_dir=/mnt/modules
     [[ -d $mod_dir ]] || mod_dir=/mnt

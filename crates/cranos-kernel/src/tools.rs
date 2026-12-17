@@ -2945,6 +2945,14 @@ fn rust_app(json: &str) -> ToolOutcome {
 }
 
 pub fn start_guest(entry: Option<usize>, temporary: bool) -> String {
+    start_guest_with_file(entry, temporary, None)
+}
+
+pub fn start_guest_with_file(
+    entry: Option<usize>,
+    temporary: bool,
+    open_file: Option<(String, Vec<u8>)>,
+) -> String {
     let Some(index) = entry else {
         return submit_build(r#"{"action":"window","inputs":""}"#).result_text;
     };
@@ -2963,7 +2971,10 @@ pub fn start_guest(entry: Option<usize>, temporary: bool) -> String {
     };
     let surface = lease.0.surface;
     let result = slot.start(|| (id, async move {
-        if let Err(reason) = crate::svm::run_installed(&target, lease.0).await {
+        let handoff = open_file
+            .as_ref()
+            .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice()));
+        if let Err(reason) = crate::svm::run_installed_with_file(&target, lease.0, handoff).await {
             crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
             lease.failed(&reason);
         }

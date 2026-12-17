@@ -171,7 +171,7 @@ def exercise_iommu_driver_isolation(port: int, backend: str, has_driver: bool):
             ("malformed-partial", "bus=0&dev=4", "expected bus"),
             ("malformed-range", "bus=0&dev=32&func=0", "expected bus"),
             ("host-bridge", "bus=0&dev=0&func=0", "refusing driver PCI isolation"),
-            ("nvme-storage", "bus=0&dev=2&func=0", "refusing driver PCI isolation"),
+            ("nvme-storage", "bus=0&dev=2&func=0", "already owned by a kernel driver"),
             ("iommu-ctrl", "bus=0&dev=3&func=0", "refusing driver PCI isolation"),
             ("active-nic", f"bus=0&dev={nic_dev}&func=0", "already owned by a kernel driver"),
         ]
@@ -188,7 +188,7 @@ def exercise_iommu_driver_isolation(port: int, backend: str, has_driver: bool):
             ("malformed-partial", "bus=0&dev=3", "expected bus"),
             ("malformed-range", "bus=0&dev=32&func=0", "expected bus"),
             ("host-bridge", "bus=0&dev=0&func=0", "refusing driver PCI isolation"),
-            ("nvme-storage", "bus=0&dev=2&func=0", "refusing driver PCI isolation"),
+            ("nvme-storage", "bus=0&dev=2&func=0", "already owned by a kernel driver"),
             ("active-nic", f"bus=0&dev={nic_dev}&func=0", "already owned by a kernel driver"),
         ]
 

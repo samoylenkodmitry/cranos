@@ -281,6 +281,15 @@ pub fn drv_usb_reset_ep(handle: u64, ep_addr: u8) -> i64 {
     )
 }
 
+pub fn drv_pci_cfg_read(handle: u64, offset: u32) -> i64 {
+    drv_op(
+        handle,
+        cranos_runtime::driver_sdk::DRV_OP_PCI_CFG_READ,
+        u64::from(offset),
+        0,
+    )
+}
+
 pub fn drv_pci_mmio_read(handle: u64, req_buf: &mut [u8]) -> i64 {
     drv_op(
         handle,

@@ -240,9 +240,31 @@ pub const AMDVI_EVT_IO_PAGE_FAULT: u8 = 0x02;
 
 /// Returns whether a 16-byte AMD-Vi event log entry is an `IO_PAGE_FAULT` raised by `expected_devid`.
 pub const fn is_io_page_fault_for(evt: [u32; 4], expected_devid: u16) -> bool {
+    is_io_page_fault_for_device(evt, expected_devid, false)
+}
+
+/// Returns whether a 16-byte AMD-Vi event log entry is an `IO_PAGE_FAULT` raised by `expected_devid`.
+///
+/// When `allow_devfn_only_quirk` is true (strictly narrowed to QEMU's emulated AMD-Vi where
+/// `hw/i386/amd_iommu.c` passes `as->devfn` instead of `PCI_BUILD_BDF(bus, devfn)` on `bus >= 1`
+/// endpoints), also matches `code == 0x02` with an exact `devfn` byte match. Note that when enabled,
+/// a hypothetical `bus == 0` fault sharing the same `devfn` would also trigger quarantine; under
+/// CranOS's single-driver domain every other DTE is passthrough (`TV = 0`), and bare metal /
+/// non-QEMU platforms always set this flag to `false`.
+pub const fn is_io_page_fault_for_device(
+    evt: [u32; 4],
+    expected_devid: u16,
+    allow_devfn_only_quirk: bool,
+) -> bool {
     let code = ((evt[1] >> 28) & 0x0F) as u8;
+    if code != AMDVI_EVT_IO_PAGE_FAULT {
+        return false;
+    }
     let devid = (evt[0] & 0xFFFF) as u16;
-    code == AMDVI_EVT_IO_PAGE_FAULT && devid == expected_devid
+    if devid == expected_devid {
+        return true;
+    }
+    allow_devfn_only_quirk && expected_devid >= 0x0100 && devid == (expected_devid & 0x00FF)
 }
 
 /// Validates alignment and capacity for a 4 KiB-granular isolated driver DMA buffer.
@@ -347,7 +369,7 @@ pub fn validate_driver_pci_target(
         ));
     }
     let forbidden = match (target.class_code, target.subclass) {
-        (0x01, _) => Some("mass storage controller (boot-critical)"),
+        (0x01, 0x01) => Some("legacy IDE storage controller (boot-critical)"),
         (0x03, _) => Some("display/GPU controller (managed by GPU arbiter)"),
         (0x06, _) => Some("PCI/system bridge"),
         (0x08, 0x00..=0x03) => Some("base system peripheral (PIC/DMA/timer/RTC)"),
@@ -439,6 +461,74 @@ pub const MSI_CTRL_64BIT: u16 = 1 << 7;
 pub const MSI_CTRL_PVM: u16 = 1 << 8;
 /// PCI MSI-X Message Control bit 15: MSI-X Enable.
 pub const MSIX_CTRL_ENABLE: u16 = 1 << 15;
+/// PCI MSI-X Message Control bit 14: Function Mask (masks all vectors while modifying the table).
+pub const MSIX_CTRL_FUNCTION_MASK: u16 = 1 << 14;
+/// PCI MSI-X Message Control bits [10:0]: Table Size N-1 (1..=2048 entries).
+pub const MSIX_CTRL_TABLE_SIZE_MASK: u16 = 0x07FF;
+/// PCI MSI-X Vector Control bit 0: Per-Vector Mask.
+pub const MSIX_ENTRY_MASK_BIT: u32 = 1 << 0;
+
+/// Decoded PCIe MSI-X capability (`cap_id == 0x11`) layout for an unclaimed driver function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciMsixCapability {
+    pub cap_offset: u8,
+    pub table_size: u16,
+    pub table_bir: u8,
+    pub table_offset: u32,
+    pub pba_bir: u8,
+    pub pba_offset: u32,
+}
+
+impl PciMsixCapability {
+    /// Total byte length of the MSI-X vector table (`table_size * 16`).
+    pub const fn table_bytes(self) -> usize {
+        (self.table_size as usize) * 16
+    }
+
+    /// Total byte length of the MSI-X Pending Bit Array (`ceil(table_size / 64) * 8`).
+    pub const fn pba_bytes(self) -> usize {
+        (self.table_size as usize).div_ceil(64) * 8
+    }
+
+    /// Returns whether a Ring-3 MMIO mapping `[offset, offset + len)` inside `bar_index` overlaps
+    /// the kernel-owned MSI-X Table or Pending Bit Array (must be denied fail-closed so Ring-3
+    /// cannot forge interrupt vectors or target APIC IDs).
+    pub fn overlaps_bar_range(self, bar_index: u8, offset: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            return true;
+        };
+        let ranges_overlap = |a_start: u64, a_end: u64, b_start: u64, b_end: u64| {
+            a_start < b_end && b_start < a_end
+        };
+        if bar_index == self.table_bir {
+            let t_start = u64::from(self.table_offset);
+            let t_end = t_start.saturating_add(self.table_bytes() as u64);
+            if ranges_overlap(offset, end, t_start, t_end) {
+                return true;
+            }
+        }
+        if bar_index == self.pba_bir {
+            let p_start = u64::from(self.pba_offset);
+            let p_end = p_start.saturating_add(self.pba_bytes() as u64);
+            if ranges_overlap(offset, end, p_start, p_end) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Discovered PCI interrupt capability for an isolated Ring-3 driver function (prefers standard
+/// MSI when present and falls back to PCIe MSI-X vector 0 for MSI-X-only devices such as modern
+/// VirtIO-blk and NVMe controllers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PciInterruptCap {
+    Msi(PciMsiCapability),
+    Msix(PciMsixCapability),
+}
 
 /// Decoded PCI MSI capability layout for an unclaimed driver function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,20 +582,20 @@ pub struct PciMsiProgram {
     pub vector: u8,
 }
 
-/// Parses and validates a standard PCI MSI capability (`cap_id == 0x05`) from a 256-byte config
-/// header, rejecting missing devices (`0xFFFF`), cyclic capability lists, and functions that
-/// already have MSI or MSI-X enabled.
-pub fn parse_pci_msi_capability(cfg: &[u8; 256]) -> Result<PciMsiCapability, String> {
+fn parse_pci_interrupt_capabilities(
+    cfg: &[u8; 256],
+) -> Result<(Option<PciMsiCapability>, Option<PciMsixCapability>), String> {
     if rd_le16(cfg, 0x00) == 0xFFFF {
         return Err(String::from("PCI function is not present (vendor 0xffff)"));
     }
     let status = rd_le16(cfg, 0x06);
     if (status & (1 << 4)) == 0 {
-        return Err(String::from("PCI function does not advertise a capability list"));
+        return Ok((None, None));
     }
     let mut ptr = cfg[0x34] & 0xFC;
     let mut visited = [false; 64];
     let mut found_msi: Option<PciMsiCapability> = None;
+    let mut found_msix: Option<PciMsixCapability> = None;
     let mut terminated = false;
     for _ in 0..48 {
         if ptr == 0 {
@@ -552,10 +642,52 @@ pub fn parse_pci_msi_capability(cfg: &[u8; 256]) -> Result<PciMsiCapability, Str
             }
             found_msi = Some(cap);
         } else if id == PCI_CAP_ID_MSIX {
+            if found_msix.is_some() {
+                return Err(String::from(
+                    "duplicate PCI MSI-X capability in capability list",
+                ));
+            }
+            if off + 12 > 256 {
+                return Err(format!(
+                    "truncated PCI MSI-X capability at +{ptr:#04x}"
+                ));
+            }
             let ctrl = rd_le16(cfg, off + 2);
             if (ctrl & MSIX_CTRL_ENABLE) != 0 {
                 return Err(String::from("PCI function already has MSI-X enabled"));
             }
+            let table_size = (ctrl & MSIX_CTRL_TABLE_SIZE_MASK) + 1;
+            let table_raw = rd_le32(cfg, off + 4);
+            let pba_raw = rd_le32(cfg, off + 8);
+            let table_bir = (table_raw & 0x7) as u8;
+            let pba_bir = (pba_raw & 0x7) as u8;
+            if table_bir > 5 || pba_bir > 5 {
+                return Err(format!(
+                    "invalid PCI MSI-X BIR (table_bir={table_bir}, pba_bir={pba_bir})"
+                ));
+            }
+            let table_offset = table_raw & !0x7;
+            let pba_offset = pba_raw & !0x7;
+            let cap = PciMsixCapability {
+                cap_offset: ptr,
+                table_size,
+                table_bir,
+                table_offset,
+                pba_bir,
+                pba_offset,
+            };
+            if table_bir == pba_bir {
+                let t_start = u64::from(table_offset);
+                let t_end = t_start.saturating_add(cap.table_bytes() as u64);
+                let p_start = u64::from(pba_offset);
+                let p_end = p_start.saturating_add(cap.pba_bytes() as u64);
+                if t_start < p_end && p_start < t_end {
+                    return Err(String::from(
+                        "PCI MSI-X table and PBA overlap inside the same BAR",
+                    ));
+                }
+            }
+            found_msix = Some(cap);
         }
         ptr = next;
     }
@@ -564,7 +696,46 @@ pub fn parse_pci_msi_capability(cfg: &[u8; 256]) -> Result<PciMsiCapability, Str
             "unterminated PCI capability list (exceeded 48 entries)",
         ));
     }
-    found_msi.ok_or_else(|| String::from("PCI function does not expose an MSI capability"))
+    Ok((found_msi, found_msix))
+}
+
+/// Parses an optional PCIe MSI-X capability (`cap_id == 0x11`) independently of whether MSI
+/// (`cap_id == 0x05`) is also advertised or whether the driver requests `PciIrq`, while preserving
+/// devices that expose no PCI capability list (`Ok(None)`).
+pub fn parse_pci_msix_capability_optional(
+    cfg: &[u8; 256],
+) -> Result<Option<PciMsixCapability>, String> {
+    let (_msi, msix) = parse_pci_interrupt_capabilities(cfg)?;
+    Ok(msix)
+}
+
+/// Parses and validates either a standard PCI MSI capability (`cap_id == 0x05`) or a PCIe MSI-X
+/// capability (`cap_id == 0x11`) from a 256-byte config header, rejecting missing devices
+/// (`0xFFFF`), cyclic capability lists, duplicate MSI/MSI-X entries, already-enabled MSI/MSI-X
+/// routes, and malformed MSI-X table/PBA descriptors.
+pub fn parse_pci_interrupt_capability(cfg: &[u8; 256]) -> Result<PciInterruptCap, String> {
+    let (found_msi, found_msix) = parse_pci_interrupt_capabilities(cfg)?;
+    if let Some(msi) = found_msi {
+        Ok(PciInterruptCap::Msi(msi))
+    } else if let Some(msix) = found_msix {
+        Ok(PciInterruptCap::Msix(msix))
+    } else {
+        Err(String::from(
+            "PCI function does not expose an MSI or MSI-X capability",
+        ))
+    }
+}
+
+/// Parses and validates a standard PCI MSI capability (`cap_id == 0x05`) from a 256-byte config
+/// header, rejecting missing devices (`0xFFFF`), cyclic capability lists, and functions that
+/// already have MSI or MSI-X enabled.
+pub fn parse_pci_msi_capability(cfg: &[u8; 256]) -> Result<PciMsiCapability, String> {
+    match parse_pci_interrupt_capability(cfg)? {
+        PciInterruptCap::Msi(cap) => Ok(cap),
+        PciInterruptCap::Msix(_) => Err(String::from(
+            "PCI function does not expose an MSI capability",
+        )),
+    }
 }
 
 /// Builds validated xAPIC physical MSI address/data values targeting `target_apic_id` and `vector`.
@@ -748,6 +919,168 @@ pub fn attach_and_verify_pci_msi<IO: PciMsiConfigIo>(
         slots.quarantine(slot, bdf);
         Err(MsiAttachError::FailedQuarantined(format!(
             "{detail}; MSI disable readback failed, vector slot quarantined"
+        )))
+    }
+}
+
+/// Hardware PCI configuration and MMIO table access required for verified MSI-X attach/teardown.
+pub trait PciMsixTableIo: PciMsiConfigIo {
+    fn read_table32(&mut self, entry: u16, dword_index: u8) -> u32;
+    fn write_table32(&mut self, entry: u16, dword_index: u8, val: u32);
+}
+
+/// Disables PCIe MSI-X (sets `Function Mask`, masks vector 0 in the MSI-X table, and clears
+/// `MSI-X Enable`), verifying every readback before returning `true`.
+pub fn disable_and_verify_pci_msix<IO: PciMsixTableIo>(io: &mut IO, cap: PciMsixCapability) -> bool {
+    if io.read_cfg16(0x00) == 0xFFFF {
+        return false;
+    }
+    let ctrl_off = cap.cap_offset + 2;
+    let ctrl = io.read_cfg16(ctrl_off);
+    if ctrl == 0xFFFF {
+        return false;
+    }
+    io.write_cfg16(ctrl_off, ctrl | MSIX_CTRL_FUNCTION_MASK);
+    io.write_table32(0, 3, MSIX_ENTRY_MASK_BIT);
+    io.write_cfg16(ctrl_off, (ctrl & !MSIX_CTRL_ENABLE) | MSIX_CTRL_FUNCTION_MASK);
+    let rb_ctrl = io.read_cfg16(ctrl_off);
+    let rb_vec0 = io.read_table32(0, 3);
+    if rb_ctrl == 0xFFFF
+        || (rb_ctrl & MSIX_CTRL_ENABLE) != 0
+        || (rb_ctrl & MSIX_CTRL_FUNCTION_MASK) == 0
+        || rb_vec0 == u32::MAX
+        || (rb_vec0 & MSIX_ENTRY_MASK_BIT) == 0
+    {
+        return false;
+    }
+    io.read_cfg16(0x00) != 0xFFFF
+}
+
+/// Programs PCIe MSI-X vector 0 targeting `target_apic_id` and a freshly allocated host IDT vector
+/// slot, masks all other table entries (`1..table_size`), enables MSI-X, and verifies every
+/// config and MMIO table readback before returning success. Rolls back (and quarantines the slot
+/// if disable readbacks cannot be verified) on any mismatch or vanished device.
+pub fn attach_and_verify_pci_msix<IO: PciMsixTableIo>(
+    io: &mut IO,
+    slots: &mut DriverMsiSlotTable,
+    bdf: (u8, u8, u8),
+    cap: PciMsixCapability,
+    target_apic_id: u32,
+    vector_base: u8,
+) -> Result<(usize, u8), MsiAttachError> {
+    if target_apic_id >= 0xFF {
+        return Err(MsiAttachError::FailedClean(format!(
+            "target LAPIC ID {target_apic_id} is outside valid physical xAPIC destinations (0..=254)"
+        )));
+    }
+    let slot = slots
+        .try_allocate(bdf)
+        .map_err(MsiAttachError::FailedClean)?;
+    let Some(vector) = vector_base.checked_add(slot as u8) else {
+        slots.release(slot, bdf);
+        return Err(MsiAttachError::FailedClean(String::from(
+            "PCI MSI-X IDT vector overflow",
+        )));
+    };
+    if vector < 0x20 || vector == 0xFF {
+        slots.release(slot, bdf);
+        return Err(MsiAttachError::FailedClean(format!(
+            "invalid host MSI-X IDT vector {vector:#04x}"
+        )));
+    }
+    let addr_lo = 0xFEE0_0000u32 | (target_apic_id << 12);
+    let addr_hi = 0u32;
+    let data = u32::from(vector);
+
+    let ctrl_off = cap.cap_offset + 2;
+    let orig_ctrl = io.read_cfg16(ctrl_off);
+    if io.read_cfg16(0x00) == 0xFFFF || orig_ctrl == 0xFFFF {
+        slots.release(slot, bdf);
+        return Err(MsiAttachError::FailedClean(String::from(
+            "PCI function vanished before MSI-X programming",
+        )));
+    }
+    if (orig_ctrl & MSIX_CTRL_ENABLE) != 0 {
+        slots.release(slot, bdf);
+        return Err(MsiAttachError::FailedClean(String::from(
+            "PCI function already has MSI-X enabled",
+        )));
+    }
+
+    // Enable MSI-X with Function Mask asserted so every table entry is initialized AND verified
+    // before delivery is ever unmasked.
+    let masked_ctrl = (orig_ctrl & !(MSIX_CTRL_ENABLE | MSIX_CTRL_FUNCTION_MASK))
+        | MSIX_CTRL_ENABLE
+        | MSIX_CTRL_FUNCTION_MASK;
+    io.write_cfg16(ctrl_off, masked_ctrl);
+    for entry in 0..cap.table_size {
+        io.write_table32(entry, 3, MSIX_ENTRY_MASK_BIT);
+    }
+    io.write_table32(0, 0, addr_lo);
+    io.write_table32(0, 1, addr_hi);
+    io.write_table32(0, 2, data);
+
+    // Verify routing + every entry mask strictly while Function Mask is still asserted.
+    let rb_addr_lo = io.read_table32(0, 0);
+    let rb_addr_hi = io.read_table32(0, 1);
+    let rb_data = io.read_table32(0, 2);
+    let rb_vec0_masked = io.read_table32(0, 3);
+    let mut others_masked = true;
+    for entry in 1..cap.table_size {
+        let v = io.read_table32(entry, 3);
+        if v == u32::MAX || (v & MSIX_ENTRY_MASK_BIT) == 0 {
+            others_masked = false;
+            break;
+        }
+    }
+    let rb_ctrl_masked = io.read_cfg16(ctrl_off);
+    let pre_live = io.read_cfg16(0x00) != 0xFFFF;
+    let pre_verified = pre_live
+        && rb_addr_lo == addr_lo
+        && rb_addr_hi == addr_hi
+        && rb_data == data
+        && rb_vec0_masked != u32::MAX
+        && (rb_vec0_masked & MSIX_ENTRY_MASK_BIT) != 0
+        && others_masked
+        && rb_ctrl_masked != 0xFFFF
+        && (rb_ctrl_masked & (MSIX_CTRL_ENABLE | MSIX_CTRL_FUNCTION_MASK))
+            == (MSIX_CTRL_ENABLE | MSIX_CTRL_FUNCTION_MASK);
+
+    let (live, rb_vec_ctrl, rb_ctrl, verified) = if pre_verified {
+        io.clear_slot_counter(slot);
+        io.write_table32(0, 3, 0);
+        io.write_cfg16(ctrl_off, masked_ctrl & !MSIX_CTRL_FUNCTION_MASK);
+        let rb_vec_ctrl = io.read_table32(0, 3);
+        let rb_ctrl = io.read_cfg16(ctrl_off);
+        let live = io.read_cfg16(0x00) != 0xFFFF;
+        let ok = live
+            && rb_vec_ctrl != u32::MAX
+            && (rb_vec_ctrl & MSIX_ENTRY_MASK_BIT) == 0
+            && rb_ctrl != 0xFFFF
+            && (rb_ctrl & MSIX_CTRL_ENABLE) != 0
+            && (rb_ctrl & MSIX_CTRL_FUNCTION_MASK) == 0;
+        (live, rb_vec_ctrl, rb_ctrl, ok)
+    } else {
+        (pre_live, rb_vec0_masked, rb_ctrl_masked, false)
+    };
+
+    if verified {
+        return Ok((slot, vector));
+    }
+
+    let detail = format!(
+        "PCI {:02x}:{:02x}.{} MSI-X readback verification failed (live={live} pre_ok={pre_verified} others_masked={others_masked} addr={rb_addr_hi:#x}:{rb_addr_lo:#x} data={rb_data:#x} vec_ctrl={rb_vec_ctrl:#x} ctrl={rb_ctrl:#x})",
+        bdf.0, bdf.1, bdf.2
+    );
+    let silenced = disable_and_verify_pci_msix(io, cap);
+    io.clear_slot_counter(slot);
+    if silenced {
+        slots.release(slot, bdf);
+        Err(MsiAttachError::FailedClean(detail))
+    } else {
+        slots.quarantine(slot, bdf);
+        Err(MsiAttachError::FailedQuarantined(format!(
+            "{detail}; MSI-X disable readback failed, vector slot quarantined"
         )))
     }
 }
@@ -1212,37 +1545,139 @@ pub fn validate_vtd_unit_for_driver_isolation(
     })
 }
 
-/// Returns whether any segment-0 firmware `RMRR` entry covers or conservatively overlaps `(bus, dev, func)`.
-pub fn dmar_rmrr_conflicts_bdf(table: &DmarTable, bus: u8, dev: u8, func: u8) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DmarScopeMatch {
+    Matched,
+    NotMatched,
+    Unresolvable,
+}
+
+fn match_dmar_scope(
+    scope: &DmarDeviceScope,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    read_bridge: &impl Fn(u8, u8, u8) -> Option<(u8, u8)>,
+) -> DmarScopeMatch {
+    match scope.scope_type {
+        1 => {
+            if scope.path.is_empty() {
+                return DmarScopeMatch::Unresolvable;
+            }
+            if scope.path.len() == 1 {
+                return if scope.start_bus == bus && scope.path[0] == (dev, func) {
+                    DmarScopeMatch::Matched
+                } else {
+                    DmarScopeMatch::NotMatched
+                };
+            }
+            // Multi-hop PCI endpoint behind one or more PCI-to-PCI bridges.
+            let mut cur_bus = scope.start_bus;
+            let mut window: Option<(u8, u8)> = None;
+            for &(bdev, bfunc) in &scope.path[..scope.path.len() - 1] {
+                let Some((sec, sub)) = read_bridge(cur_bus, bdev, bfunc) else {
+                    return if bus == 0 && scope.start_bus == 0 {
+                        DmarScopeMatch::NotMatched
+                    } else {
+                        DmarScopeMatch::Unresolvable
+                    };
+                };
+                if sec <= cur_bus || sub < sec {
+                    return DmarScopeMatch::Unresolvable;
+                }
+                if let Some((psec, psub)) = window
+                    && (sec < psec || sub > psub)
+                {
+                    return DmarScopeMatch::Unresolvable;
+                }
+                window = Some((sec, sub));
+                cur_bus = sec;
+            }
+            let (edev, efunc) = scope.path[scope.path.len() - 1];
+            if (cur_bus, edev, efunc) == (bus, dev, func) {
+                DmarScopeMatch::Matched
+            } else {
+                DmarScopeMatch::NotMatched
+            }
+        }
+        2 => {
+            if scope.path.is_empty() {
+                return DmarScopeMatch::Unresolvable;
+            }
+            // PCI Sub-hierarchy (Intel VT-d §8.3.1): walk PCI-to-PCI bridge hops in `path`;
+            // the final bridge covers all buses in `secondary..=subordinate`.
+            let mut cur_bus = scope.start_bus;
+            let mut window: Option<(u8, u8)> = None;
+            for &(bdev, bfunc) in &scope.path {
+                let Some((sec, sub)) = read_bridge(cur_bus, bdev, bfunc) else {
+                    return if bus == 0 && scope.start_bus != 0 {
+                        DmarScopeMatch::NotMatched
+                    } else if scope.start_bus == bus || bus != 0 {
+                        DmarScopeMatch::Unresolvable
+                    } else {
+                        DmarScopeMatch::NotMatched
+                    };
+                };
+                if sec <= cur_bus || sub < sec {
+                    return DmarScopeMatch::Unresolvable;
+                }
+                if let Some((psec, psub)) = window
+                    && (sec < psec || sub > psub)
+                {
+                    return DmarScopeMatch::Unresolvable;
+                }
+                window = Some((sec, sub));
+                cur_bus = sec;
+            }
+            match window {
+                Some((sec, sub)) if (sec..=sub).contains(&bus) => DmarScopeMatch::Matched,
+                Some(_) => DmarScopeMatch::NotMatched,
+                None => DmarScopeMatch::Unresolvable,
+            }
+        }
+        _ => DmarScopeMatch::NotMatched,
+    }
+}
+
+/// Returns whether any segment-0 firmware `RMRR` entry covers or conservatively overlaps `(bus, dev, func)`,
+/// resolving PCI-to-PCI bridge bus windows via `read_bridge(bus, dev, func) -> Option<(secondary, subordinate)>`.
+pub fn dmar_rmrr_conflicts_bdf_with_bridges(
+    table: &DmarTable,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    read_bridge: impl Fn(u8, u8, u8) -> Option<(u8, u8)>,
+) -> bool {
     for rmrr in &table.rmrrs {
         if rmrr.segment != 0 {
             continue;
         }
         for scope in &rmrr.scopes {
-            if scope.scope_type == 1 && scope.start_bus == bus && scope.path.as_slice() == [(dev, func)]
-            {
-                return true;
-            }
-            if scope.scope_type == 2 && (scope.start_bus == bus || bus != 0) {
-                return true;
-            }
-            if scope.scope_type == 1 && scope.path.len() > 1 && bus != 0 {
-                return true;
+            match match_dmar_scope(scope, bus, dev, func, &read_bridge) {
+                DmarScopeMatch::Matched | DmarScopeMatch::Unresolvable => return true,
+                DmarScopeMatch::NotMatched => {}
             }
         }
     }
     false
 }
 
-/// Selects the unique segment-0 Intel VT-d `DRHD` index owning PCI `(bus, dev, func)`.
+/// Returns whether any segment-0 firmware `RMRR` entry covers or conservatively overlaps `(bus, dev, func)`.
+pub fn dmar_rmrr_conflicts_bdf(table: &DmarTable, bus: u8, dev: u8, func: u8) -> bool {
+    dmar_rmrr_conflicts_bdf_with_bridges(table, bus, dev, func, |_, _, _| None)
+}
+
+/// Selects the unique segment-0 Intel VT-d `DRHD` index owning PCI `(bus, dev, func)`, resolving
+/// PCI-to-PCI bridge sub-hierarchy and multi-hop endpoint scopes via `read_bridge`.
 /// Refuses BDFs covered by firmware `RMRR` regions or ambiguous/unresolvable DRHD scopes.
-pub fn select_vtd_drhd_index_for_bdf(
+pub fn select_vtd_drhd_index_for_bdf_with_bridges(
     table: &DmarTable,
     bus: u8,
     dev: u8,
     func: u8,
+    read_bridge: impl Fn(u8, u8, u8) -> Option<(u8, u8)>,
 ) -> Result<usize, String> {
-    if dmar_rmrr_conflicts_bdf(table, bus, dev, func) {
+    if dmar_rmrr_conflicts_bdf_with_bridges(table, bus, dev, func, &read_bridge) {
         return Err(format!(
             "PCI {bus:02x}:{dev:02x}.{func} is covered by a firmware Intel VT-d RMRR region"
         ));
@@ -1262,22 +1697,19 @@ pub fn select_vtd_drhd_index_for_bdf(
             catch_all = Some(idx);
             continue;
         }
-        let mut matched_endpoint = false;
+        let mut matched = false;
         for scope in &drhd.scopes {
-            if scope.scope_type == 1
-                && scope.start_bus == bus
-                && scope.path.as_slice() == [(dev, func)]
-            {
-                matched_endpoint = true;
-            } else if (scope.scope_type == 2 && (scope.start_bus == bus || bus != 0))
-                || (scope.scope_type == 1 && scope.path.len() > 1 && bus != 0)
-            {
-                return Err(format!(
-                    "PCI {bus:02x}:{dev:02x}.{func} falls under a PCI bridge/sub-hierarchy DRHD scope unsupported for automatic selection"
-                ));
+            match match_dmar_scope(scope, bus, dev, func, &read_bridge) {
+                DmarScopeMatch::Matched => matched = true,
+                DmarScopeMatch::NotMatched => {}
+                DmarScopeMatch::Unresolvable => {
+                    return Err(format!(
+                        "PCI {bus:02x}:{dev:02x}.{func} falls under a PCI bridge/sub-hierarchy DRHD scope unsupported for automatic selection"
+                    ));
+                }
             }
         }
-        if matched_endpoint {
+        if matched {
             if explicit.is_some() {
                 return Err(format!(
                     "ambiguous Intel VT-d DRHD scope for PCI {bus:02x}:{dev:02x}.{func}"
@@ -1295,6 +1727,17 @@ pub fn select_vtd_drhd_index_for_bdf(
             "no segment-0 Intel VT-d DRHD covers PCI {bus:02x}:{dev:02x}.{func}"
         ))
     }
+}
+
+/// Selects the unique segment-0 Intel VT-d `DRHD` index owning PCI `(bus, dev, func)`.
+/// Refuses BDFs covered by firmware `RMRR` regions or ambiguous/unresolvable DRHD scopes.
+pub fn select_vtd_drhd_index_for_bdf(
+    table: &DmarTable,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> Result<usize, String> {
+    select_vtd_drhd_index_for_bdf_with_bridges(table, bus, dev, func, |_, _, _| None)
 }
 
 /// Verifies a driver DMA buffer or VT-d table physical span fits within both `host_addr_width`

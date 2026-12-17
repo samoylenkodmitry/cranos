@@ -17,26 +17,33 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 pub use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, DmarDrhd, DmarTable, FlrResult,
     MAX_DRIVER_IOPT_PT_PAGES, MAX_IOPT_PD_PAGES, MsiAttachError, PciDeviceTarget, PciFuncInfo,
-    QuarantineReason, RamDisposition, TeardownOutcome, TeardownReset, VtdRegSnapshot,
+    PciMsixCapability, QuarantineReason, RamDisposition, TeardownOutcome, TeardownReset,
+    VtdRegSnapshot,
 };
 use cranos_runtime::iommu_domain::{
     ADDR_MASK_4K, DTE_FLAG_IR, DTE_FLAG_IW, DriverMsiSlotTable, GUEST_GPU_DOMID, IommuEventLog,
     IommuHardware, IsolationSession, PAGE_SIZE_4K, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE,
-    PciFunctionReservationTable, PciMsiCapability, PciMsiConfigIo, VtdDriverUnitConfig,
-    attach_and_verify_pci_msi, branch_iopt_entry, disable_and_verify_pci_msi, is_io_page_fault_for,
-    isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte, quiesce_pci_command,
-    select_vtd_drhd_index_for_bdf, validate_driver_dma_span, validate_driver_pci_target,
-    validate_vtd_driver_dma_hpa_width, validate_vtd_unit_for_driver_isolation,
-    vtd_context_passthrough, vtd_context_slpt, vtd_frcd_matches_devid, vtd_gcmd_base_from_gsts,
-    vtd_root_entry, vtd_slpt_branch, vtd_slpt_leaf_4k,
+    PciFunctionReservationTable, PciInterruptCap, PciMsiCapability, PciMsiConfigIo,
+    PciMsixTableIo, VtdDriverUnitConfig, attach_and_verify_pci_msi, attach_and_verify_pci_msix,
+    branch_iopt_entry, disable_and_verify_pci_msi, disable_and_verify_pci_msix,
+    is_io_page_fault_for_device, isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar,
+    parse_pci_interrupt_capability, parse_pci_msix_capability_optional, passthrough_dte,
+    quiesce_pci_command,
+    select_vtd_drhd_index_for_bdf_with_bridges, validate_driver_dma_span,
+    validate_driver_pci_target, validate_vtd_driver_dma_hpa_width,
+    validate_vtd_unit_for_driver_isolation, vtd_context_passthrough, vtd_context_slpt,
+    vtd_frcd_matches_devid, vtd_gcmd_base_from_gsts, vtd_root_entry, vtd_slpt_branch,
+    vtd_slpt_leaf_4k,
 };
 
 use crate::acpi;
+use crate::ahci;
 use crate::cpu;
 use crate::hda;
 use crate::idt;
 use crate::mem;
 use crate::net;
+use crate::nvme;
 use crate::pci::{self, pci_read32, pci_write32};
 use crate::ring0;
 use crate::smp;
@@ -218,6 +225,7 @@ pub struct IommuInfo {
     pub ctrl: u64,
     pub status: u64,
     pub efr: u64,
+    pub qemu_amdvi_devfn_quirk: bool,
     pub gpu_funcs: Vec<PciFuncInfo>,
 }
 
@@ -232,6 +240,7 @@ struct BareMetalIommu {
     rings: &'static IommuRings,
     domid: u16,
     mapping: IoptMapping,
+    qemu_amdvi_devfn_quirk: bool,
     cmd_tail: u32,
     saved_devtab: u64,
     saved_cmd: u64,
@@ -267,13 +276,22 @@ pub struct DriverPciIsolationGuard {
     session: DriverIsolationSession,
 }
 
-/// Exclusive kernel-managed PCI MSI interrupt binding tied to an isolated Ring-3 PCI driver.
+#[derive(Clone, Copy, Debug)]
+enum DriverIrqMode {
+    Msi(PciMsiCapability),
+    Msix {
+        cap: PciMsixCapability,
+        table_phys: u64,
+    },
+}
+
+/// Exclusive kernel-managed PCI MSI / MSI-X interrupt binding tied to an isolated Ring-3 PCI driver.
 ///
 /// Requires both an exclusive [`PciFunctionLease`] and an active [`DriverPciIsolationGuard`] at
-/// attach time so `PCI_CMD_BUS_MASTER` + MSI can never be enabled without IOMMU DMA confinement.
+/// attach time so `PCI_CMD_BUS_MASTER` + MSI/MSI-X can never be enabled without IOMMU DMA confinement.
 pub struct DriverMsiLease {
     bdf: (u8, u8, u8),
-    cap: PciMsiCapability,
+    mode: DriverIrqMode,
     slot: usize,
     hw_silenced: bool,
     finished: bool,
@@ -281,6 +299,12 @@ pub struct DriverMsiLease {
 
 struct BareMetalPciMsiIo {
     bdf: (u8, u8, u8),
+}
+
+struct BareMetalPciMsixIo {
+    bdf: (u8, u8, u8),
+    table_phys: u64,
+    table_size: u16,
 }
 
 impl PciMsiConfigIo for BareMetalPciMsiIo {
@@ -308,10 +332,79 @@ impl PciMsiConfigIo for BareMetalPciMsiIo {
     }
 }
 
+impl PciMsiConfigIo for BareMetalPciMsixIo {
+    fn read_cfg16(&mut self, offset: u8) -> u16 {
+        pci_read16(self.bdf.0, self.bdf.1, self.bdf.2, offset)
+    }
+
+    fn read_cfg32(&mut self, offset: u8) -> u32 {
+        pci_read32(self.bdf.0, self.bdf.1, self.bdf.2, offset)
+    }
+
+    fn write_cfg16(&mut self, offset: u8, val: u16) {
+        pci_write16(self.bdf.0, self.bdf.1, self.bdf.2, offset, val);
+        fence(Ordering::SeqCst);
+    }
+
+    fn write_cfg32(&mut self, offset: u8, val: u32) {
+        pci_write32(self.bdf.0, self.bdf.1, self.bdf.2, offset, val);
+        fence(Ordering::SeqCst);
+    }
+
+    fn clear_slot_counter(&mut self, slot: usize) {
+        fence(Ordering::SeqCst);
+        idt::clear_driver_msi_slot(slot);
+    }
+}
+
+impl PciMsixTableIo for BareMetalPciMsixIo {
+    fn read_table32(&mut self, entry: u16, dword_index: u8) -> u32 {
+        if entry >= self.table_size || dword_index >= 4 {
+            return u32::MAX;
+        }
+        let off = u64::from(entry) * 16 + u64::from(dword_index) * 4;
+        unsafe { read_volatile((self.table_phys + off) as *const u32) }
+    }
+
+    fn write_table32(&mut self, entry: u16, dword_index: u8, val: u32) {
+        if entry >= self.table_size || dword_index >= 4 {
+            return;
+        }
+        let off = u64::from(entry) * 16 + u64::from(dword_index) * 4;
+        unsafe { write_volatile((self.table_phys + off) as *mut u32, val) };
+        fence(Ordering::SeqCst);
+    }
+}
+
+fn read_pci_cfg_header(bus: u8, dev: u8, func: u8) -> [u8; 256] {
+    let mut cfg = [0u8; 256];
+    for dw in 0..64usize {
+        let val = pci_read32(bus, dev, func, (dw * 4) as u8);
+        cfg[dw * 4..dw * 4 + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    cfg
+}
+
+/// Probes whether the exclusively leased PCI function exposes a PCIe MSI-X capability
+/// (`cap_id == 0x11`) independently of whether MSI (`0x05`) is also present or `PciIrq` was
+/// requested, returning the decoded table/PBA layout so every `PciMmio` BAR grant can reject
+/// overlap with the kernel-owned MSI-X table or PBA while preserving devices without interrupts.
+pub fn probe_pci_msix_capability(lease: &PciFunctionLease) -> Result<Option<PciMsixCapability>, String> {
+    let t = lease.target();
+    let cfg = read_pci_cfg_header(t.bus, t.dev, t.func);
+    parse_pci_msix_capability_optional(&cfg)
+}
+
+/// Reads one 4-byte-aligned dword from the leased PCI function's standard configuration header.
+pub fn read_leased_pci_cfg32(lease: &PciFunctionLease, offset: u8) -> u32 {
+    let t = lease.target();
+    pci_read32(t.bus, t.dev, t.func, offset & 0xFC)
+}
+
 impl DriverMsiLease {
     /// Parses the leased PCI function's MSI/MSI-X state (rejecting already-enabled routes),
-    /// allocates an exclusive host IDT vector slot (`0x60..=0x6F`), programs physical MSI
-    /// targeting the BSP LAPIC, and verifies all register readbacks before reporting success.
+    /// allocates an exclusive host IDT vector slot (`0x60..=0x6F`), programs physical MSI or
+    /// MSI-X vector 0 targeting the BSP LAPIC, and verifies all register readbacks before success.
     pub fn attach(
         lease: &PciFunctionLease,
         guard: &DriverPciIsolationGuard,
@@ -324,40 +417,111 @@ impl DriverMsiLease {
                 t.bus, t.dev, t.func
             )));
         }
-        let mut cfg = [0u8; 256];
-        for dw in 0..64usize {
-            let val = pci_read32(t.bus, t.dev, t.func, (dw * 4) as u8);
-            cfg[dw * 4..dw * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        let cfg = read_pci_cfg_header(t.bus, t.dev, t.func);
+        let parsed = parse_pci_interrupt_capability(&cfg).map_err(MsiAttachError::FailedClean)?;
+        match parsed {
+            PciInterruptCap::Msi(_) => {
+                let mut io = BareMetalPciMsiIo { bdf };
+                let mut slots = DRIVER_MSI_SLOTS.lock();
+                let (cap, slot, _vector) = attach_and_verify_pci_msi(
+                    &mut io,
+                    &mut slots,
+                    bdf,
+                    &cfg,
+                    smp::bsp_apic_id(),
+                    idt::DRIVER_MSI_VECTOR_BASE,
+                )?;
+                Ok(Self {
+                    bdf,
+                    mode: DriverIrqMode::Msi(cap),
+                    slot,
+                    hw_silenced: false,
+                    finished: false,
+                })
+            }
+            PciInterruptCap::Msix(cap) => {
+                // Probe and map the MSI-X table BAR (kernel-only UC MMIO) while MEM_SPACE is off.
+                let probed = probe_unclaimed_pci_bar_mmio(lease, cap.table_bir)
+                    .map_err(MsiAttachError::FailedClean)?;
+                let table_end = u64::from(cap.table_offset)
+                    .checked_add(cap.table_bytes() as u64)
+                    .ok_or_else(|| {
+                        MsiAttachError::FailedClean(String::from("PCI MSI-X table offset overflow"))
+                    })?;
+                if table_end > probed.size {
+                    return Err(MsiAttachError::FailedClean(format!(
+                        "PCI {:02x}:{:02x}.{} MSI-X table end {table_end:#x} exceeds BAR{} size {:#x}",
+                        t.bus, t.dev, t.func, cap.table_bir, probed.size
+                    )));
+                }
+                let pba_bar = if cap.pba_bir == cap.table_bir {
+                    probed
+                } else {
+                    probe_unclaimed_pci_bar_mmio(lease, cap.pba_bir)
+                        .map_err(MsiAttachError::FailedClean)?
+                };
+                let pba_end = u64::from(cap.pba_offset)
+                    .checked_add(cap.pba_bytes() as u64)
+                    .ok_or_else(|| {
+                        MsiAttachError::FailedClean(String::from("PCI MSI-X PBA offset overflow"))
+                    })?;
+                if pba_end > pba_bar.size {
+                    return Err(MsiAttachError::FailedClean(format!(
+                        "PCI {:02x}:{:02x}.{} MSI-X PBA end {pba_end:#x} exceeds BAR{} size {:#x}",
+                        t.bus, t.dev, t.func, cap.pba_bir, pba_bar.size
+                    )));
+                }
+                ring0::map_mmio_uc(probed.phys_base, probed.size).map_err(|e| {
+                    MsiAttachError::FailedClean(format!(
+                        "map PCI {:02x}:{:02x}.{} MSI-X BAR{} @{:#x}: {e}",
+                        t.bus, t.dev, t.func, cap.table_bir, probed.phys_base
+                    ))
+                })?;
+                let table_phys = probed.phys_base + u64::from(cap.table_offset);
+                // Enable ONLY Memory Space (keeping Bus Master disabled and INTx disabled) so
+                // MSI-X table MMIO writes reach the device safely.
+                set_pci_driver_mmio_only(lease, true);
+                let mut io = BareMetalPciMsixIo {
+                    bdf,
+                    table_phys,
+                    table_size: cap.table_size,
+                };
+                let mut slots = DRIVER_MSI_SLOTS.lock();
+                let res = attach_and_verify_pci_msix(
+                    &mut io,
+                    &mut slots,
+                    bdf,
+                    cap,
+                    smp::bsp_apic_id(),
+                    idt::DRIVER_MSI_VECTOR_BASE,
+                );
+                match res {
+                    Ok((slot, _vector)) => Ok(Self {
+                        bdf,
+                        mode: DriverIrqMode::Msix { cap, table_phys },
+                        slot,
+                        hw_silenced: false,
+                        finished: false,
+                    }),
+                    Err(err) => {
+                        set_pci_driver_mmio_only(lease, false);
+                        Err(err)
+                    }
+                }
+            }
         }
-        let mut io = BareMetalPciMsiIo { bdf };
-        let mut slots = DRIVER_MSI_SLOTS.lock();
-        let (cap, slot, _vector) = attach_and_verify_pci_msi(
-            &mut io,
-            &mut slots,
-            bdf,
-            &cfg,
-            smp::bsp_apic_id(),
-            idt::DRIVER_MSI_VECTOR_BASE,
-        )?;
-        Ok(Self {
-            bdf,
-            cap,
-            slot,
-            hw_silenced: false,
-            finished: false,
-        })
     }
 
     pub const fn bdf(&self) -> (u8, u8, u8) {
         self.bdf
     }
 
-    /// Atomically drains hardware MSI interrupts delivered to this driver's dedicated IDT slot.
+    /// Atomically drains hardware MSI/MSI-X interrupts delivered to this driver's dedicated IDT slot.
     pub fn poll_count(&self) -> u32 {
         idt::take_driver_msi_count(self.slot)
     }
 
-    /// Returns whether at least one hardware MSI interrupt is pending on this slot.
+    /// Returns whether at least one hardware MSI/MSI-X interrupt is pending on this slot.
     pub fn has_pending(&self) -> bool {
         idt::peek_driver_msi_count(self.slot) != 0
     }
@@ -366,8 +530,31 @@ impl DriverMsiLease {
         if self.hw_silenced {
             return true;
         }
-        let mut io = BareMetalPciMsiIo { bdf: self.bdf };
-        let verified = disable_and_verify_pci_msi(&mut io, self.cap);
+        let verified = match self.mode {
+            DriverIrqMode::Msi(cap) => {
+                let mut io = BareMetalPciMsiIo { bdf: self.bdf };
+                disable_and_verify_pci_msi(&mut io, cap)
+            }
+            DriverIrqMode::Msix { cap, table_phys } => {
+                // Keep Memory Space enabled while masking entry 0 in the MSI-X MMIO table.
+                let cur = pci_read16(self.bdf.0, self.bdf.1, self.bdf.2, 0x04);
+                if cur != 0xFFFF && (cur & PCI_CMD_MEM_SPACE) == 0 {
+                    pci_write16(
+                        self.bdf.0,
+                        self.bdf.1,
+                        self.bdf.2,
+                        0x04,
+                        cur | PCI_CMD_MEM_SPACE | PCI_CMD_INTX_DISABLE,
+                    );
+                }
+                let mut io = BareMetalPciMsixIo {
+                    bdf: self.bdf,
+                    table_phys,
+                    table_size: cap.table_size,
+                };
+                disable_and_verify_pci_msix(&mut io, cap)
+            }
+        };
         if verified {
             self.hw_silenced = true;
         }
@@ -596,6 +783,7 @@ pub fn probe_ivrs() -> Result<IommuInfo, String> {
                     },
                 )
             };
+            let qemu_ivrs_oem = &tbl[10..16] == b"BOCHS " || &tbl[10..16] == b"QEMU  ";
             return Ok(IommuInfo {
                 ivrs_len: tbl.len(),
                 ivhd_type,
@@ -608,6 +796,7 @@ pub fn probe_ivrs() -> Result<IommuInfo, String> {
                 ctrl,
                 status,
                 efr,
+                qemu_amdvi_devfn_quirk: crate::power::snapshot().is_hypervisor && qemu_ivrs_oem,
                 gpu_funcs: discover_nvidia_slot_funcs(),
             });
         }
@@ -662,11 +851,34 @@ fn probe_vtd_any_isolatable() -> Result<VtdInfo, String> {
     ))
 }
 
+fn pci_bridge_bus_range(bus: u8, dev: u8, func: u8) -> Option<(u8, u8)> {
+    let id = pci_read32(bus, dev, func, 0x00);
+    let vendor = (id & 0xFFFF) as u16;
+    if vendor == 0 || vendor == 0xFFFF {
+        return None;
+    }
+    let header_type = ((pci_read32(bus, dev, func, 0x0C) >> 16) & 0x7F) as u8;
+    if header_type != 1 {
+        return None;
+    }
+    let [primary, secondary, subordinate, _] = pci_read32(bus, dev, func, 0x18).to_le_bytes();
+    if primary != bus || secondary <= bus || subordinate < secondary {
+        return None;
+    }
+    Some((secondary, subordinate))
+}
+
 fn resolve_vtd_unit_for_target(
     vtd: &VtdInfo,
     target: PciDeviceTarget,
 ) -> Result<VtdDriverUnitConfig, String> {
-    let idx = select_vtd_drhd_index_for_bdf(&vtd.table, target.bus, target.dev, target.func)?;
+    let idx = select_vtd_drhd_index_for_bdf_with_bridges(
+        &vtd.table,
+        target.bus,
+        target.dev,
+        target.func,
+        pci_bridge_bus_range,
+    )?;
     let unit = vtd
         .units
         .get(idx)
@@ -1142,6 +1354,16 @@ impl IommuHardware for BareMetalVtd {
 
 fn claimed_host_pci_bdfs() -> Vec<(u8, u8, u8)> {
     let mut bdfs = net::claimed_pci_bdfs();
+    for loc in nvme::claimed_pci_bdfs() {
+        if !bdfs.contains(&loc) {
+            bdfs.push(loc);
+        }
+    }
+    for loc in ahci::claimed_pci_bdfs() {
+        if !bdfs.contains(&loc) {
+            bdfs.push(loc);
+        }
+    }
     for (bus, dev, func, _, _, _) in xhci::controllers_info() {
         if !bdfs.contains(&(bus, dev, func)) {
             bdfs.push((bus, dev, func));
@@ -1472,7 +1694,11 @@ impl IommuHardware for BareMetalIommu {
                     read_volatile(p.add(3)),
                 ]
             };
-            if is_io_page_fault_for(evt, expected_devid) {
+            if is_io_page_fault_for_device(
+                evt,
+                expected_devid,
+                self.qemu_amdvi_devfn_quirk,
+            ) {
                 return true;
             }
         }
@@ -1555,6 +1781,7 @@ impl GpuIsolationGuard {
             rings,
             domid: GUEST_GPU_DOMID,
             mapping: IoptMapping::Guest2Mib,
+            qemu_amdvi_devfn_quirk: info.qemu_amdvi_devfn_quirk,
             cmd_tail: 0,
             saved_devtab: 0,
             saved_cmd: 0,
@@ -1843,6 +2070,7 @@ impl DriverPciIsolationGuard {
             rings,
             domid: DRIVER_PCI_DOMID,
             mapping: IoptMapping::Driver4Kib,
+            qemu_amdvi_devfn_quirk: info.qemu_amdvi_devfn_quirk,
             cmd_tail: 0,
             saved_devtab: 0,
             saved_cmd: 0,

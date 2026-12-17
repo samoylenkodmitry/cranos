@@ -8,6 +8,8 @@ mod igb_driver;
 mod mem;
 #[path = "../pal.rs"]
 mod pal;
+#[path = "../virtio_blk_driver.rs"]
+mod virtio_blk_driver;
 #[path = "../worker_abi.rs"]
 mod sys;
 
@@ -1406,6 +1408,22 @@ fn run_pci_igb_probe_entry() -> i32 {
     igb_driver::run_pci_igb_probe(mmio, dma, irq)
 }
 
+fn run_pci_vblk_probe_entry() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let (Some(mmio), Some(dma), Some(irq)) = (
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO).copied(),
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA).copied(),
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ).copied(),
+    ) else {
+        eprintln!("pci_vblk_probe requires PciMmio + PciDma + PciIrq grants");
+        return 203;
+    };
+    virtio_blk_driver::run_pci_vblk_probe(mmio, dma, irq)
+}
+
 fn run_service() -> i32 {
     let grants = match load_grants() {
         Ok(g) => g,
@@ -1416,6 +1434,20 @@ fn run_service() -> i32 {
         grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA).copied(),
         grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ).copied(),
     ) {
+        let vid_did = sys::drv_pci_cfg_read(mmio.handle.0, 0x00);
+        if vid_did >= 0 {
+            let vendor = (vid_did & 0xFFFF) as u16;
+            let device = ((vid_did >> 16) & 0xFFFF) as u16;
+            if vendor == 0x1AF4 && device == 0x1042 {
+                return virtio_blk_driver::run_service_vblk(mmio, dma, irq);
+            }
+            if vendor == 0x1234 && device == 0x11E8 {
+                return run_service_pci_edu(mmio, dma, irq);
+            }
+            if vendor == 0x8086 && device == 0x10C9 {
+                return igb_driver::run_service_igb(mmio, dma, irq);
+            }
+        }
         if let Ok(id0) = pci_mmio_read(mmio.handle.0, 0x00, 4)
             && (id0 & 0xFFFF_0000) == 0x0100_0000
         {
@@ -1505,6 +1537,7 @@ unsafe extern "C" fn _start(version: u64) -> ! {
         "pci_edu_irq_rogue_dma" => run_pci_edu_irq_only(true),
         "pci_edu_irq" => run_pci_edu_irq(),
         "pci_igb_probe" => run_pci_igb_probe_entry(),
+        "pci_vblk_probe" => run_pci_vblk_probe_entry(),
         "pci_edu_spin" => run_pci_edu_spin(),
         "pci_edu_dma_spin" => run_pci_edu_dma_spin(),
         "fault_crash" => {

@@ -631,6 +631,11 @@ pub fn disk_count() -> usize {
     unsafe { (&*(&raw const AHCI_PORTS)).len() }
 }
 
+/// Returns PCI `(bus, dev, func)` coordinates for every kernel-claimed SATA AHCI controller.
+pub fn claimed_pci_bdfs() -> Vec<(u8, u8, u8)> {
+    unsafe { (&*(&raw const AHCI_CTRLS)).iter().map(|(loc, _)| *loc).collect() }
+}
+
 pub fn disk_info(sata_idx: usize) -> Option<AhciDiskInfo> {
     unsafe {
         let ports = &*(&raw const AHCI_PORTS);

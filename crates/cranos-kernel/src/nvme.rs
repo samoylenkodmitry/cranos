@@ -366,6 +366,12 @@ pub fn disk_count() -> usize {
     unsafe { (*(&raw const NVME_DISKS)).len() }
 }
 
+/// Returns PCI `(bus, dev, func)` coordinates for every kernel-claimed NVMe controller so
+/// isolated Ring-3 PCI drivers can never attach to boot or host-mounted NVMe disks.
+pub fn claimed_pci_bdfs() -> Vec<(u8, u8, u8)> {
+    unsafe { (*(&raw const NVME_CTRLS)).iter().map(|c| c.pci_loc).collect() }
+}
+
 pub fn disk_info(disk_idx: usize) -> Option<NvmeDiskInfo> {
     unsafe {
         let disks = &*(&raw const NVME_DISKS);

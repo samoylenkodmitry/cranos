@@ -667,7 +667,7 @@ fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
     assert!(validate_driver_pci_target(edu, &[(0, 2, 0)]).is_ok());
     assert!(validate_driver_pci_target(edu, &[(0, 4, 0)]).is_err());
     for (cls, sub) in [
-        (0x01, 0x08), // NVMe
+        (0x01, 0x01), // legacy IDE
         (0x03, 0x00), // VGA/GPU
         (0x06, 0x04), // PCI bridge
         (0x08, 0x06), // IOMMU
@@ -679,6 +679,23 @@ fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
         forbidden.subclass = sub;
         assert!(validate_driver_pci_target(forbidden, &[]).is_err());
     }
+    // Unclaimed secondary PCIe storage (e.g., VirtIO-blk 1af4:1042) is permitted, while
+    // kernel-claimed NVMe/AHCI controllers are rejected by BDF ownership.
+    let mut vblk = edu;
+    vblk.vendor = 0x1AF4;
+    vblk.device = 0x1042;
+    vblk.class_code = 0x01;
+    vblk.subclass = 0x00;
+    assert!(validate_driver_pci_target(vblk, &[(0, 2, 0), (0, 31, 2)]).is_ok());
+    let mut boot_nvme = vblk;
+    boot_nvme.dev = 2;
+    boot_nvme.subclass = 0x08;
+    assert!(validate_driver_pci_target(boot_nvme, &[(0, 2, 0)]).is_err());
+    let mut host_ahci = vblk;
+    host_ahci.dev = 31;
+    host_ahci.func = 2;
+    host_ahci.subclass = 0x06;
+    assert!(validate_driver_pci_target(host_ahci, &[(0, 31, 2)]).is_err());
 
     // Per-driver attach_driver uses DRIVER_PCI_DOMID, enables isolated Bus Master, and leaves the
     // offending device silenced on teardown if an AMD-Vi IO_PAGE_FAULT event was recorded.
@@ -1828,4 +1845,335 @@ fn attach_driver_quarantines_ram_if_program_and_enable_fails_while_enabled() {
         vec![(0x2000_0000, PAGE_SIZE_4K, QuarantineReason::AttachRollbackFailed)]
     );
     assert_eq!(st_stuck.borrow().cmds[0], PCI_CMD_INTX_DISABLE);
+}
+
+#[test]
+fn pci_msix_capability_parsing_bar_overlap_and_verified_attach_teardown() {
+    use cranos_runtime::iommu_domain::{
+        DriverMsiSlotTable, MSIX_CTRL_ENABLE, MSIX_CTRL_FUNCTION_MASK, MSIX_ENTRY_MASK_BIT,
+        MsiAttachError, PCI_CAP_ID_MSIX, PciInterruptCap, PciMsiConfigIo, PciMsixCapability,
+        PciMsixTableIo, attach_and_verify_pci_msix, disable_and_verify_pci_msix,
+        parse_pci_interrupt_capability,
+    };
+
+    let make_msix_cfg = |table_size_minus1: u16, table_bir: u8, table_off: u32, pba_bir: u8, pba_off: u32, enabled: bool| {
+        let mut cfg = [0u8; 256];
+        cfg[0..2].copy_from_slice(&0x1AF4u16.to_le_bytes());
+        cfg[2..4].copy_from_slice(&0x1042u16.to_le_bytes());
+        cfg[6..8].copy_from_slice(&(1u16 << 4).to_le_bytes()); // Cap list
+        cfg[0x34] = 0x50;
+        cfg[0x50] = PCI_CAP_ID_MSIX;
+        cfg[0x51] = 0x00;
+        let ctrl = table_size_minus1 | if enabled { MSIX_CTRL_ENABLE } else { 0 };
+        cfg[0x52..0x54].copy_from_slice(&ctrl.to_le_bytes());
+        cfg[0x54..0x58].copy_from_slice(&(table_off | u32::from(table_bir)).to_le_bytes());
+        cfg[0x58..0x5C].copy_from_slice(&(pba_off | u32::from(pba_bir)).to_le_bytes());
+        cfg
+    };
+
+    // Valid MSI-X (2 entries on BAR1@0x0, PBA on BAR1@0x800).
+    let cfg = make_msix_cfg(1, 1, 0x0, 1, 0x800, false);
+    let PciInterruptCap::Msix(cap) = parse_pci_interrupt_capability(&cfg).unwrap() else {
+        panic!("expected MSI-X capability");
+    };
+    assert_eq!(cap.cap_offset, 0x50);
+    assert_eq!(cap.table_size, 2);
+    assert_eq!(cap.table_bytes(), 32);
+    assert_eq!(cap.pba_bytes(), 8);
+    assert!(cap.overlaps_bar_range(1, 0, 0x1000));
+    assert!(cap.overlaps_bar_range(1, 0x800, 8));
+    assert!(!cap.overlaps_bar_range(1, 0x20, 0x7E0));
+    assert!(!cap.overlaps_bar_range(4, 0, 0x4000));
+
+    // Reject already-enabled MSI-X, invalid BIR, and overlapping table+PBA.
+    assert!(parse_pci_interrupt_capability(&make_msix_cfg(1, 1, 0, 1, 0x800, true)).is_err());
+    assert!(parse_pci_interrupt_capability(&make_msix_cfg(1, 6, 0, 1, 0x800, false)).is_err());
+    assert!(parse_pci_interrupt_capability(&make_msix_cfg(1, 1, 0, 1, 0x10, false)).is_err());
+
+    // Optional MSI-X parser preserves devices without capabilities and extracts MSI-X independently
+    // even on dual MSI + MSI-X devices (where `parse_pci_interrupt_capability` selects MSI).
+    use cranos_runtime::iommu_domain::parse_pci_msix_capability_optional;
+    let mut no_cap_cfg = [0u8; 256];
+    no_cap_cfg[0x00..0x02].copy_from_slice(&0x1234u16.to_le_bytes());
+    assert_eq!(parse_pci_msix_capability_optional(&no_cap_cfg).unwrap(), None);
+
+    let mut dual_cfg = make_msix_cfg(1, 3, 0x0, 3, 0x800, false);
+    // Prepend a 64-bit MSI capability at 0x40 linking to the MSI-X capability at 0x50.
+    dual_cfg[0x34] = 0x40;
+    dual_cfg[0x40] = PCI_CAP_ID_MSI;
+    dual_cfg[0x41] = 0x50;
+    dual_cfg[0x42..0x44].copy_from_slice(&MSI_CTRL_64BIT.to_le_bytes());
+    assert!(matches!(
+        parse_pci_interrupt_capability(&dual_cfg).unwrap(),
+        PciInterruptCap::Msi(_)
+    ));
+    let dual_msix = parse_pci_msix_capability_optional(&dual_cfg)
+        .unwrap()
+        .expect("dual MSI+MSI-X device must still expose MSI-X layout for BAR guard");
+    assert_eq!(dual_msix.table_bir, 3);
+    assert!(dual_msix.overlaps_bar_range(3, 0, 0x1000));
+    assert!(!dual_msix.overlaps_bar_range(0, 0, 0x20000));
+
+    struct FakeMsixIo {
+        cfg: [u8; 256],
+        table: [[u32; 4]; 4],
+        cleared_slots: Vec<usize>,
+        corrupt_data_readback: bool,
+        unreadable_entry1_ctrl: bool,
+        unreadable_entry0_ctrl: bool,
+        ignore_disable: bool,
+        ever_cleared_function_mask: bool,
+    }
+    impl PciMsiConfigIo for FakeMsixIo {
+        fn read_cfg16(&mut self, offset: u8) -> u16 {
+            let off = usize::from(offset);
+            u16::from_le_bytes([self.cfg[off], self.cfg[off + 1]])
+        }
+        fn read_cfg32(&mut self, offset: u8) -> u32 {
+            let off = usize::from(offset);
+            u32::from_le_bytes(self.cfg[off..off + 4].try_into().unwrap())
+        }
+        fn write_cfg16(&mut self, offset: u8, val: u16) {
+            if offset == 0x52 && (val & MSIX_CTRL_ENABLE) != 0 && (val & MSIX_CTRL_FUNCTION_MASK) == 0 {
+                self.ever_cleared_function_mask = true;
+            }
+            if self.ignore_disable && offset == 0x52 && (val & MSIX_CTRL_ENABLE) == 0 {
+                return;
+            }
+            let off = usize::from(offset);
+            self.cfg[off..off + 2].copy_from_slice(&val.to_le_bytes());
+        }
+        fn write_cfg32(&mut self, offset: u8, val: u32) {
+            let off = usize::from(offset);
+            self.cfg[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        fn clear_slot_counter(&mut self, slot: usize) {
+            self.cleared_slots.push(slot);
+        }
+    }
+    impl PciMsixTableIo for FakeMsixIo {
+        fn read_table32(&mut self, entry: u16, dword_index: u8) -> u32 {
+            if self.corrupt_data_readback && entry == 0 && dword_index == 2 {
+                return 0xDEAD;
+            }
+            if self.unreadable_entry1_ctrl && entry == 1 && dword_index == 3 {
+                return u32::MAX;
+            }
+            if self.unreadable_entry0_ctrl && entry == 0 && dword_index == 3 {
+                return u32::MAX;
+            }
+            self.table[usize::from(entry)][usize::from(dword_index)]
+        }
+        fn write_table32(&mut self, entry: u16, dword_index: u8, val: u32) {
+            self.table[usize::from(entry)][usize::from(dword_index)] = val;
+        }
+    }
+
+    // Happy attach + verified disable.
+    let mut slots = DriverMsiSlotTable::new();
+    let mut io = FakeMsixIo {
+        cfg,
+        table: [[0; 4]; 4],
+        cleared_slots: Vec::new(),
+        corrupt_data_readback: false,
+        unreadable_entry1_ctrl: false,
+        unreadable_entry0_ctrl: false,
+        ignore_disable: false,
+        ever_cleared_function_mask: false,
+    };
+    let (slot, vec) = attach_and_verify_pci_msix(&mut io, &mut slots, (0, 9, 0), cap, 0, 0x60).unwrap();
+    assert_eq!((slot, vec), (0, 0x60));
+    assert!(io.ever_cleared_function_mask);
+    assert_eq!(io.table[0][0], 0xFEE0_0000);
+    assert_eq!(io.table[0][1], 0);
+    assert_eq!(io.table[0][2], 0x60);
+    assert_eq!(io.table[0][3] & MSIX_ENTRY_MASK_BIT, 0);
+    assert_eq!(io.table[1][3] & MSIX_ENTRY_MASK_BIT, MSIX_ENTRY_MASK_BIT);
+    assert_eq!(io.read_cfg16(0x52) & (MSIX_CTRL_ENABLE | MSIX_CTRL_FUNCTION_MASK), MSIX_CTRL_ENABLE);
+    assert!(disable_and_verify_pci_msix(&mut io, cap));
+    assert_eq!(io.read_cfg16(0x52) & MSIX_CTRL_ENABLE, 0);
+    assert_ne!(io.table[0][3] & MSIX_ENTRY_MASK_BIT, 0);
+    assert!(slots.release(slot, (0, 9, 0)));
+
+    // Readback mismatch under Function Mask NEVER clears Function Mask and releases slot cleanly.
+    let mut io_clean_fail = FakeMsixIo {
+        cfg,
+        table: [[0; 4]; 4],
+        cleared_slots: Vec::new(),
+        corrupt_data_readback: true,
+        unreadable_entry1_ctrl: false,
+        unreadable_entry0_ctrl: false,
+        ignore_disable: false,
+        ever_cleared_function_mask: false,
+    };
+    let err1 = attach_and_verify_pci_msix(&mut io_clean_fail, &mut slots, (0, 9, 0), cap, 0, 0x60).unwrap_err();
+    assert!(matches!(err1, MsiAttachError::FailedClean(_)));
+    assert!(!io_clean_fail.ever_cleared_function_mask);
+    assert_eq!(slots.active_count(), 0);
+    assert_eq!(slots.quarantined_count(), 0);
+
+    // Unreadable secondary entry vector control (`u32::MAX`) must fail verification BEFORE unmasking!
+    let mut io_unreadable_sec = FakeMsixIo {
+        cfg,
+        table: [[0; 4]; 4],
+        cleared_slots: Vec::new(),
+        corrupt_data_readback: false,
+        unreadable_entry1_ctrl: true,
+        unreadable_entry0_ctrl: false,
+        ignore_disable: false,
+        ever_cleared_function_mask: false,
+    };
+    let err_sec = attach_and_verify_pci_msix(&mut io_unreadable_sec, &mut slots, (0, 9, 0), cap, 0, 0x60).unwrap_err();
+    assert!(matches!(err_sec, MsiAttachError::FailedClean(_)));
+    assert!(!io_unreadable_sec.ever_cleared_function_mask);
+    assert_eq!(slots.active_count(), 0);
+
+    // Unreadable entry 0 vector control (`u32::MAX`) on disable must FAIL verification (quarantine!).
+    let mut io_unreadable_disable = FakeMsixIo {
+        cfg,
+        table: [[0; 4]; 4],
+        cleared_slots: Vec::new(),
+        corrupt_data_readback: false,
+        unreadable_entry1_ctrl: false,
+        unreadable_entry0_ctrl: true,
+        ignore_disable: false,
+        ever_cleared_function_mask: false,
+    };
+    assert!(!disable_and_verify_pci_msix(&mut io_unreadable_disable, cap));
+    let err_u0 = attach_and_verify_pci_msix(&mut io_unreadable_disable, &mut slots, (0, 9, 0), cap, 0, 0x60).unwrap_err();
+    assert!(matches!(err_u0, MsiAttachError::FailedQuarantined(_)));
+    assert!(!io_unreadable_disable.ever_cleared_function_mask);
+    assert_eq!(slots.quarantined_count(), 1);
+
+    // Readback mismatch + stuck disable quarantines the vector slot permanently without unmasking.
+    let mut io_quar = FakeMsixIo {
+        cfg,
+        table: [[0; 4]; 4],
+        cleared_slots: Vec::new(),
+        corrupt_data_readback: true,
+        unreadable_entry1_ctrl: false,
+        unreadable_entry0_ctrl: false,
+        ignore_disable: true,
+        ever_cleared_function_mask: false,
+    };
+    let err2 = attach_and_verify_pci_msix(&mut io_quar, &mut slots, (0, 10, 0), cap, 0, 0x60).unwrap_err();
+    assert!(matches!(err2, MsiAttachError::FailedQuarantined(_)));
+    assert!(!io_quar.ever_cleared_function_mask);
+    assert_eq!(slots.quarantined_count(), 2);
+    let _: PciMsixCapability = cap;
+}
+
+#[test]
+fn vtd_drhd_and_rmrr_resolve_pcie_bridge_subhierarchies_and_fail_closed() {
+    use cranos_runtime::iommu_domain::{
+        DmarDeviceScope, DmarDrhd, DmarRmrr, DmarTable, dmar_rmrr_conflicts_bdf_with_bridges,
+        select_vtd_drhd_index_for_bdf_with_bridges,
+    };
+
+    // Topology:
+    // - 00:09.0 PCIe Root Port -> buses 1..=3
+    // - 01:00.0 PCIe Switch Downstream Port -> buses 2..=3
+    // - 00:0a.0 separate Root Port -> bus 4..=4
+    let bridges = |bus: u8, dev: u8, func: u8| match (bus, dev, func) {
+        (0, 9, 0) => Some((1, 3)),
+        (1, 0, 0) => Some((2, 3)),
+        (0, 0xA, 0) => Some((4, 4)),
+        _ => None,
+    };
+
+    let table = DmarTable {
+        len: 136,
+        host_addr_width: 48,
+        flags: 0,
+        intr_remap: false,
+        x2apic_opt_out: false,
+        drhds: vec![
+            DmarDrhd {
+                flags: 0,
+                include_pci_all: false,
+                segment: 0,
+                register_base: 0xFED9_0000,
+                size_bytes: 4096,
+                scopes: vec![
+                    DmarDeviceScope {
+                        scope_type: 1,
+                        enum_id: 0,
+                        start_bus: 0,
+                        path: vec![(0x03, 0)],
+                    },
+                    DmarDeviceScope {
+                        scope_type: 2, // PCI Sub-hierarchy at 00:09.0 (buses 1..=3)
+                        enum_id: 0,
+                        start_bus: 0,
+                        path: vec![(0x09, 0)],
+                    },
+                ],
+            },
+            DmarDrhd {
+                flags: 0,
+                include_pci_all: false,
+                segment: 0,
+                register_base: 0xFED9_1000,
+                size_bytes: 4096,
+                scopes: vec![DmarDeviceScope {
+                    scope_type: 1, // Multi-hop endpoint 00:0a.0 -> 04:00.0
+                    enum_id: 0,
+                    start_bus: 0,
+                    path: vec![(0x0A, 0), (0x00, 0)],
+                }],
+            },
+        ],
+        rmrrs: vec![DmarRmrr {
+            segment: 0,
+            base_addr: 0x1000_0000,
+            limit_addr: 0x1000_FFFF,
+            scopes: vec![DmarDeviceScope {
+                scope_type: 2, // Nested sub-hierarchy 00:09.0 -> 01:00.0 (buses 2..=3)
+                enum_id: 0,
+                start_bus: 0,
+                path: vec![(0x09, 0), (0x00, 0)],
+            }],
+        }],
+        other_structures: 0,
+    };
+
+    // Bus 0 endpoint resolves to DRHD 0 and is NOT blocked by buses 2..=3 RMRR.
+    assert_eq!(
+        select_vtd_drhd_index_for_bdf_with_bridges(&table, 0, 3, 0, bridges).unwrap(),
+        0
+    );
+    // Bus 1 endpoint behind 00:09.0 resolves to DRHD 0 and is outside buses 2..=3 RMRR.
+    assert_eq!(
+        select_vtd_drhd_index_for_bdf_with_bridges(&table, 1, 0, 0, bridges).unwrap(),
+        0
+    );
+    assert!(!dmar_rmrr_conflicts_bdf_with_bridges(&table, 1, 0, 0, bridges));
+    // Bus 2 endpoint behind nested switch IS blocked by RMRR.
+    assert!(dmar_rmrr_conflicts_bdf_with_bridges(&table, 2, 0, 0, bridges));
+    assert!(select_vtd_drhd_index_for_bdf_with_bridges(&table, 2, 0, 0, bridges).is_err());
+    // Bus 4 multi-hop endpoint resolves to DRHD 1.
+    assert_eq!(
+        select_vtd_drhd_index_for_bdf_with_bridges(&table, 4, 0, 0, bridges).unwrap(),
+        1
+    );
+    // Uncovered bus 5 fails closed.
+    assert!(select_vtd_drhd_index_for_bdf_with_bridges(&table, 5, 0, 0, bridges).is_err());
+    // Missing bridge config fails closed for bus >= 1 (does not guess).
+    assert!(select_vtd_drhd_index_for_bdf_with_bridges(&table, 1, 0, 0, |_, _, _| None).is_err());
+    // Invalid/inverted bridge window (subordinate < secondary) fails closed.
+    let bad_bridge = |b: u8, d: u8, f: u8| if (b, d, f) == (0, 9, 0) { Some((3, 1)) } else { None };
+    assert!(select_vtd_drhd_index_for_bdf_with_bridges(&table, 1, 0, 0, bad_bridge).is_err());
+
+    // AMD-Vi IO_PAGE_FAULT matching: bare metal requires exact 16-bit devid; hypervisor quirk
+    // accepts QEMU's `as->devfn` truncation only for `bus >= 1`, `code == 0x02`, and exact `devfn`.
+    use cranos_runtime::iommu_domain::is_io_page_fault_for_device;
+    let exact_bus1 = [0x0100, 0x200A_0000, 0x20000, 0];
+    let qemu_truncated_bus1 = [0x0000, 0x200A_0000, 0, 0];
+    let wrong_devfn = [0x0048, 0x200A_0000, 0, 0];
+    let non_iopf = [0x0000, 0x3000_0000, 0, 0];
+    assert!(is_io_page_fault_for_device(exact_bus1, 0x0100, false));
+    assert!(!is_io_page_fault_for_device(qemu_truncated_bus1, 0x0100, false));
+    assert!(is_io_page_fault_for_device(qemu_truncated_bus1, 0x0100, true));
+    assert!(!is_io_page_fault_for_device(wrong_devfn, 0x0100, true));
+    assert!(!is_io_page_fault_for_device(non_iopf, 0x0100, true));
 }

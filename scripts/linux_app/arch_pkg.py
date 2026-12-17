@@ -88,7 +88,7 @@ def sanitize_label(raw: str, *, fallback: str = "Linux App") -> str:
     return cleaned or fallback
 
 
-def parse_desktop_entry(text: str) -> dict[str, str] | None:
+def parse_desktop_entry(text: str, *, allow_terminal: bool = False) -> dict[str, str] | None:
     """Parse the [Desktop Entry] section of a freedesktop .desktop file."""
     in_entry = False
     entry: dict[str, str] = {}
@@ -116,7 +116,7 @@ def parse_desktop_entry(text: str) -> dict[str, str] | None:
         return None
     if entry.get("Hidden", "").lower() == "true":
         return None
-    if entry.get("Terminal", "").lower() == "true":
+    if not allow_terminal and entry.get("Terminal", "").lower() == "true":
         return None
     if not entry.get("Exec"):
         return None
@@ -140,8 +140,13 @@ def parse_desktop_exec(exec_value: str) -> list[str]:
     return argv
 
 
-def discover_desktop_app(owned_files: list[str], *, root: Path = Path("/")) -> tuple[str, list[str]] | None:
-    """Find the first visible GUI .desktop entry among a package's owned files."""
+def discover_desktop_app(
+    owned_files: list[str],
+    *,
+    root: Path = Path("/"),
+    terminal_argv: list[str] | None = None,
+) -> tuple[str, list[str]] | None:
+    """Find the first visible GUI (or terminal-wrapped) .desktop entry among owned files."""
     candidates = sorted(
         f for f in owned_files
         if f.startswith("/usr/share/applications/") and f.endswith(".desktop")
@@ -150,13 +155,36 @@ def discover_desktop_app(owned_files: list[str], *, root: Path = Path("/")) -> t
         path = root / rel.lstrip("/")
         if not path.is_file():
             continue
-        parsed = parse_desktop_entry(path.read_text(encoding="utf-8", errors="replace"))
+        parsed = parse_desktop_entry(
+            path.read_text(encoding="utf-8", errors="replace"),
+            allow_terminal=bool(terminal_argv),
+        )
         if not parsed:
             continue
         argv = parse_desktop_exec(parsed["Exec"])
+        if parsed.get("Terminal", "").lower() == "true" and terminal_argv:
+            argv = [*terminal_argv, *argv]
         label = sanitize_label(parsed.get("Name", Path(argv[0]).name))
         return label, argv
     return None
+
+
+def parse_shared_member(spec: str) -> tuple[str, list[str], bool]:
+    """Parse `--member <prog>[:x11]=<command>` for shared multi-app containers."""
+    if "=" not in spec:
+        raise ValueError(f"member must have form <program>[:x11]=<command>: {spec!r}")
+    lhs, cmd = spec.split("=", 1)
+    x11 = False
+    if lhs.endswith(":x11"):
+        x11 = True
+        prog = lhs[:-4]
+    else:
+        prog = lhs
+    prog = prog.strip()
+    if not IDENT_RE.fullmatch(prog) or prog == "shared":
+        raise ValueError(f"invalid shared member program identifier: {prog!r}")
+    argv = parse_desktop_exec(cmd.strip())
+    return prog, argv, x11
 
 
 def resolve_executable(argv: list[str], *, root: Path = Path("/")) -> list[str]:
@@ -297,6 +325,7 @@ def format_catalog_entry(
     program: str,
     label: str,
     web: bool = False,
+    audio: bool = False,
     render: str | None = None,
     home: str | None = None,
     ram: int | None = None,
@@ -312,6 +341,8 @@ def format_catalog_entry(
     spec = program
     if web:
         spec += "+web"
+    if audio:
+        spec += "+audio"
     if ram is not None:
         if ram % 2 or not 256 <= ram <= 8192:
             raise ValueError("--ram needs an even MiB value from 256 through 8192")
@@ -565,6 +596,10 @@ def parse_args(argv=None):
                         help="program entrypoint id in LINUX.CFG (default: sanitized executable name)")
     parser.add_argument("--exec", dest="exec_cmd", metavar="CMD",
                         help="explicit command to launch inside container (default: auto-detected from .desktop)")
+    parser.add_argument("--terminal-emu", metavar="CMD",
+                        help="terminal emulator wrapper (e.g. 'xterm -e') for Terminal=true apps such as ranger")
+    parser.add_argument("--member", action="append", metavar="PROG[:x11]=CMD",
+                        help="repeatable (2+) app entrypoints sharing one isolated D-Bus/X11/Wayland container")
     parser.add_argument("--label", metavar="LABEL",
                         help="display label in CranOS Containers menu (default: auto-detected from .desktop)")
     parser.add_argument("--x11", action="store_true",
@@ -573,6 +608,8 @@ def parse_args(argv=None):
                         help="copy only the listed --pkg files plus ldd shared libraries")
     parser.add_argument("--web", metavar="KERNEL_RELEASE",
                         help="grant public HTTP/HTTPS network access and include tun.ko for KERNEL_RELEASE")
+    parser.add_argument("--audio", metavar="KERNEL_RELEASE",
+                        help="grant speaker playback (+audio) and package snd-aloop for KERNEL_RELEASE")
     parser.add_argument("--venus", type=Path,
                         help="trusted Mesa vulkan-virtio directory for GPU-accelerated Venus + Zink")
     parser.add_argument("--venus-core-driver", type=Path,
@@ -602,28 +639,57 @@ def parse_args(argv=None):
         parser.error("--clear-home requires --replace")
     if args.merge_catalog is not None and not args.merge_catalog.is_file():
         parser.error(f"--merge-catalog file not found: {args.merge_catalog}")
+    if args.member:
+        if len(args.member) < 2:
+            parser.error("--member requires at least two apps to form a shared container")
+        if args.exec_cmd or args.program:
+            parser.error("--member cannot be combined with --exec or --program")
+        seen_members: set[str] = set()
+        for spec in args.member:
+            try:
+                prog, _argv, _x11 = parse_shared_member(spec)
+            except ValueError as err:
+                parser.error(str(err))
+            if prog in seen_members:
+                parser.error(f"duplicate shared member program: {prog}")
+            seen_members.add(prog)
     return args
 
 
 def build_container(args) -> tuple[Path, str]:
     primary_files, all_files = collect_package_files(args.pkg, include_deps=not args.no_deps)
-    discovered = discover_desktop_app(primary_files)
-    if args.exec_cmd:
-        argv = parse_desktop_exec(args.exec_cmd)
-        default_label = sanitize_label(Path(argv[0]).name)
-    elif discovered:
-        default_label, argv = discovered
+    terminal_argv = parse_desktop_exec(args.terminal_emu) if args.terminal_emu else None
+    members: list[tuple[str, list[str], bool]] = []
+    if args.member:
+        for spec in args.member:
+            prog, raw_argv, member_x11 = parse_shared_member(spec)
+            resolved = resolve_executable(raw_argv)
+            if not Path(resolved[0]).exists():
+                raise SystemExit(f"Resolved member executable does not exist: {resolved[0]}")
+            members.append((prog, resolved, member_x11 or bool(args.x11)))
+        program_name = "shared"
+        default_label = sanitize_label(" + ".join(m[0] for m in members[:3]), fallback="Shared Apps")
     else:
-        raise SystemExit(
-            f"No visible GUI .desktop entry found in package {args.pkg[0]!r}; pass --exec <command>"
-        )
-    argv = resolve_executable(argv)
-    entry_bin = Path(argv[0])
-    if not entry_bin.exists():
-        raise SystemExit(f"Resolved executable does not exist: {entry_bin}")
+        discovered = discover_desktop_app(primary_files, terminal_argv=terminal_argv)
+        if args.exec_cmd:
+            argv = parse_desktop_exec(args.exec_cmd)
+            if terminal_argv:
+                argv = [*terminal_argv, *argv]
+            default_label = sanitize_label(Path(argv[0]).name)
+        elif discovered:
+            default_label, argv = discovered
+        else:
+            raise SystemExit(
+                f"No visible GUI .desktop entry found in package {args.pkg[0]!r}; pass --exec <command>"
+            )
+        argv = resolve_executable(argv)
+        entry_bin = Path(argv[0])
+        if not entry_bin.exists():
+            raise SystemExit(f"Resolved executable does not exist: {entry_bin}")
+        program_name = args.program or sanitize_ident(entry_bin.name, fallback="app")
+        members.append((program_name, argv, bool(args.x11)))
 
     image_name = args.image or sanitize_ident(f"pkg_{args.pkg[0]}", fallback="pkg")
-    program_name = args.program or sanitize_ident(entry_bin.name, fallback="app")
     label = sanitize_label(args.label or default_label)
     render_mode = "venus" if args.venus else None
 
@@ -632,6 +698,7 @@ def build_container(args) -> tuple[Path, str]:
         program=program_name,
         label=label,
         web=bool(args.web),
+        audio=bool(args.audio),
         render=render_mode,
         home=args.home,
         ram=args.ram,
@@ -663,25 +730,32 @@ def build_container(args) -> tuple[Path, str]:
             img.venus_graphics(temp, args.venus, args.venus_core_driver)
         if args.web:
             img.network(temp, args.web, None)
+        if args.audio:
+            img.audio(temp, args.audio)
         for rel in all_files:
             src = Path(rel)
             if src.exists() or src.is_symlink():
                 copy_package_file(src, tree, rel)
         # Ensure all dynamic libraries required by ELF entrypoints are present.
-        if is_elf_file(entry_bin):
-            img.binary(str(entry_bin))
-        elif entry_bin.is_file():
-            img.put(entry_bin)
+        for _prog, m_argv, _m_x11 in members:
+            m_bin = Path(m_argv[0])
+            if is_elf_file(m_bin):
+                img.binary(str(m_bin))
+            elif m_bin.is_file():
+                img.put(m_bin)
         # Ensure standard X11 fonts for non-fontconfig X11 clients when installed on the host.
         for family in ("75dpi", "misc"):
             font_dir = Path("/usr/share/fonts") / family
             dst_font_dir = tree / "usr/share/fonts" / family
             if font_dir.is_dir() and not dst_font_dir.exists():
                 shutil.copytree(font_dir, dst_font_dir)
-        img.write(f"apps/{program_name}.sh", render_app_script(argv))
-        (tree / f"apps/{program_name}.sh").chmod(0o755)
-        if args.x11:
-            img.write(f"apps/{program_name}.x11", "")
+        for m_prog, m_argv, m_x11 in members:
+            img.write(f"apps/{m_prog}.sh", render_app_script(m_argv))
+            (tree / f"apps/{m_prog}.sh").chmod(0o755)
+            if m_x11:
+                img.write(f"apps/{m_prog}.x11", "")
+        if len(members) >= 2:
+            img.shared_session([m[0] for m in members])
 
         files_bytes = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file() and not p.is_symlink())
         size = files_bytes + max(128 << 20, files_bytes // 6)

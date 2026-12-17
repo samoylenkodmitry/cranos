@@ -976,6 +976,54 @@ fn driver_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<Driver
     DRIVER_SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Returns kernel-authoritative `(revision, elf_sha256, source_sha256, is_pci)` for a passing
+/// pending driver trial so `dev_loop` can enforce `AutonomyPolicy` without trusting caller JSON.
+pub(crate) fn pending_trial_info(name: &str) -> Option<(u32, [u8; 32], Option<[u8; 32]>, bool)> {
+    let host = HOST.lock();
+    let pending = host.pending_trials.get(name)?;
+    let is_pci = matches!(pending.manifest.device, DeviceMatch::Pci { .. });
+    Some((
+        pending.manifest.revision,
+        pending.manifest.elf_sha256,
+        pending.manifest.source_sha256,
+        is_pci,
+    ))
+}
+
+/// Returns whether an installed persistent driver with `name` targets a PCI device.
+pub(crate) fn installed_driver_is_pci(name: &str) -> bool {
+    let host = HOST.lock();
+    host.registry
+        .installed(name)
+        .is_some_and(|m| matches!(m.device, DeviceMatch::Pci { .. }))
+}
+
+/// Returns `(passed, elf_sha256, detail)` once trial job `id` has finished, or `None` if still
+/// running or unknown.
+pub(crate) fn completed_trial_summary(id: u64) -> Option<(bool, [u8; 32], String)> {
+    let slot = driver_slot();
+    if slot.running_id() == Some(id) {
+        return None;
+    }
+    let receipt = slot.lookup(id)?;
+    let rep = receipt.result()?;
+    let sha = hex_decode_32(&rep.elf_sha256).unwrap_or([0; 32]);
+    let detail = if rep.passed {
+        format!(
+            "trial id={id} passed exit={} ops={} leaked={}",
+            rep.exit_code, rep.granted_ops, rep.leaked_bytes
+        )
+    } else {
+        format!(
+            "trial id={id} failed exit={} fault={:?} {}",
+            rep.exit_code,
+            rep.fault_vector,
+            rep.error.as_deref().unwrap_or("")
+        )
+    };
+    Some((rep.passed, sha, detail))
+}
+
 /// Returns whether ACPI AMD-Vi or Intel VT-d IOMMU hardware is present and not quarantined.
 pub fn iommu_hw_present() -> bool {
     iommu::hw_present()

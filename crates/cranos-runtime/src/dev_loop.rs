@@ -1,0 +1,1106 @@
+//! Track F Stage 5 structured autonomous LLM development API, user-authorized autonomy policy,
+//! immutable source snapshot store, and tamper-evident hash-chained two-bank kernel receipt ledger
+//! (`CRNDEV01`, `/esp/CRANDEV0.DAT` & `/esp/CRANDEV1.DAT`).
+//!
+//! The model can request structured operations and read receipts, but can never mutate the
+//! user-authorized autonomy policy, forge a passing trial/health receipt, or bypass installation
+//! gates.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use sha2::{Digest, Sha256};
+
+use crate::block_volume::crc32_ieee;
+
+pub const DEV_STORE_MAGIC: &[u8; 8] = b"CRNDEV01";
+pub const DEV_STORE_VERSION: u32 = 1;
+pub const DEV_STORE_BANKS: [&str; 2] = ["/esp/CRANDEV0.DAT", "/esp/CRANDEV1.DAT"];
+pub const MAX_DEV_STORE_BYTES: usize = 128 * 1024;
+pub const MAX_DEV_RECEIPTS: usize = 128;
+pub const MAX_SOURCE_SNAPSHOTS: usize = 32;
+pub const MAX_SNAPSHOT_FILES: usize = 16;
+pub const MAX_SNAPSHOT_FILE_BYTES: usize = 128 * 1024;
+pub const MAX_SNAPSHOT_TOTAL_BYTES: usize = 256 * 1024;
+pub const MAX_RECEIPT_SUBJECT_BYTES: usize = 96;
+pub const MAX_RECEIPT_DETAIL_BYTES: usize = 256;
+
+/// Structured 11-operation autonomous development API (Track F Stage 5, `#173`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DevOp {
+    HardwareInspect = 1,
+    SourceSearch = 2,
+    SourcePatch = 3,
+    BuildSubmit = 4,
+    BuildStatus = 5,
+    TestRun = 6,
+    DriverTrial = 7,
+    DriverInstall = 8,
+    KernelTrial = 9,
+    KernelPromote = 10,
+    Rollback = 11,
+}
+
+impl DevOp {
+    pub const ALL: [Self; 11] = [
+        Self::HardwareInspect,
+        Self::SourceSearch,
+        Self::SourcePatch,
+        Self::BuildSubmit,
+        Self::BuildStatus,
+        Self::TestRun,
+        Self::DriverTrial,
+        Self::DriverInstall,
+        Self::KernelTrial,
+        Self::KernelPromote,
+        Self::Rollback,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HardwareInspect => "hardware.inspect",
+            Self::SourceSearch => "source.search",
+            Self::SourcePatch => "source.patch",
+            Self::BuildSubmit => "build.submit",
+            Self::BuildStatus => "build.status",
+            Self::TestRun => "test.run",
+            Self::DriverTrial => "driver.trial",
+            Self::DriverInstall => "driver.install",
+            Self::KernelTrial => "kernel.trial",
+            Self::KernelPromote => "kernel.promote",
+            Self::Rollback => "rollback",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "hardware.inspect" => Some(Self::HardwareInspect),
+            "source.search" => Some(Self::SourceSearch),
+            "source.patch" => Some(Self::SourcePatch),
+            "build.submit" => Some(Self::BuildSubmit),
+            "build.status" => Some(Self::BuildStatus),
+            "test.run" => Some(Self::TestRun),
+            "driver.trial" => Some(Self::DriverTrial),
+            "driver.install" => Some(Self::DriverInstall),
+            "kernel.trial" => Some(Self::KernelTrial),
+            "kernel.promote" => Some(Self::KernelPromote),
+            "rollback" => Some(Self::Rollback),
+            _ => None,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::HardwareInspect),
+            2 => Some(Self::SourceSearch),
+            3 => Some(Self::SourcePatch),
+            4 => Some(Self::BuildSubmit),
+            5 => Some(Self::BuildStatus),
+            6 => Some(Self::TestRun),
+            7 => Some(Self::DriverTrial),
+            8 => Some(Self::DriverInstall),
+            9 => Some(Self::KernelTrial),
+            10 => Some(Self::KernelPromote),
+            11 => Some(Self::Rollback),
+            _ => None,
+        }
+    }
+}
+
+/// Trust domain of the requester. The LLM tool surface always pins `DevCaller::Llm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DevCaller {
+    User = 1,
+    Llm = 2,
+}
+
+impl DevCaller {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Llm => "llm",
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::User),
+            2 => Some(Self::Llm),
+            _ => None,
+        }
+    }
+}
+
+/// User-authorized autonomy policy persisted alongside the receipt ledger.
+///
+/// Defaults fail closed for every persistent or boot-critical mutation (`driver.install`,
+/// `kernel.trial`, `kernel.promote`, and PCI driver installs) until explicitly enabled by the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutonomyPolicy {
+    pub allow_llm_build_and_test: bool,
+    pub allow_llm_driver_trial: bool,
+    pub allow_llm_driver_install: bool,
+    pub allow_llm_pci_driver_install: bool,
+    pub allow_llm_kernel_trial: bool,
+    pub allow_llm_kernel_promote: bool,
+    pub allow_llm_rollback: bool,
+    pub revision: u64,
+}
+
+impl Default for AutonomyPolicy {
+    fn default() -> Self {
+        Self {
+            allow_llm_build_and_test: true,
+            allow_llm_driver_trial: true,
+            allow_llm_driver_install: false,
+            allow_llm_pci_driver_install: false,
+            allow_llm_kernel_trial: false,
+            allow_llm_kernel_promote: false,
+            allow_llm_rollback: true,
+            revision: 0,
+        }
+    }
+}
+
+/// Partial update applied exclusively by a trusted `DevCaller::User`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AutonomyPolicyPatch {
+    pub allow_llm_build_and_test: Option<bool>,
+    pub allow_llm_driver_trial: Option<bool>,
+    pub allow_llm_driver_install: Option<bool>,
+    pub allow_llm_pci_driver_install: Option<bool>,
+    pub allow_llm_kernel_trial: Option<bool>,
+    pub allow_llm_kernel_promote: Option<bool>,
+    pub allow_llm_rollback: Option<bool>,
+}
+
+impl AutonomyPolicy {
+    /// Checks whether `caller` is permitted by user-authorized autonomy policy to invoke `op`.
+    /// Technical invariants (passing trial receipt, mandatory IOMMU, healthy booted candidate hash)
+    /// are always enforced independently even when policy authorizes the caller.
+    pub const fn authorize(
+        &self,
+        caller: DevCaller,
+        op: DevOp,
+        is_pci_driver: bool,
+    ) -> Result<(), &'static str> {
+        if matches!(caller, DevCaller::User) {
+            return Ok(());
+        }
+        match op {
+            DevOp::HardwareInspect | DevOp::SourceSearch | DevOp::BuildStatus => Ok(()),
+            DevOp::SourcePatch | DevOp::BuildSubmit | DevOp::TestRun => {
+                if self.allow_llm_build_and_test {
+                    Ok(())
+                } else {
+                    Err("autonomy policy forbids LLM source/build/test operations")
+                }
+            }
+            DevOp::DriverTrial => {
+                if self.allow_llm_driver_trial {
+                    Ok(())
+                } else {
+                    Err("autonomy policy forbids LLM driver trials")
+                }
+            }
+            DevOp::DriverInstall => {
+                if !self.allow_llm_driver_install {
+                    Err("autonomy policy requires user authorization for LLM driver installation")
+                } else if is_pci_driver && !self.allow_llm_pci_driver_install {
+                    Err("autonomy policy forbids LLM PCI driver installation without explicit PCI grant")
+                } else {
+                    Ok(())
+                }
+            }
+            DevOp::KernelTrial => {
+                if self.allow_llm_kernel_trial {
+                    Ok(())
+                } else {
+                    Err("autonomy policy forbids LLM boot-critical kernel trial staging")
+                }
+            }
+            DevOp::KernelPromote => {
+                if self.allow_llm_kernel_promote {
+                    Ok(())
+                } else {
+                    Err("autonomy policy forbids LLM boot-critical kernel promotion")
+                }
+            }
+            DevOp::Rollback => {
+                if self.allow_llm_rollback {
+                    Ok(())
+                } else {
+                    Err("autonomy policy forbids LLM rollback")
+                }
+            }
+        }
+    }
+
+    pub fn apply_patch(&mut self, patch: AutonomyPolicyPatch) {
+        if let Some(v) = patch.allow_llm_build_and_test {
+            self.allow_llm_build_and_test = v;
+        }
+        if let Some(v) = patch.allow_llm_driver_trial {
+            self.allow_llm_driver_trial = v;
+        }
+        if let Some(v) = patch.allow_llm_driver_install {
+            self.allow_llm_driver_install = v;
+        }
+        if let Some(v) = patch.allow_llm_pci_driver_install {
+            self.allow_llm_pci_driver_install = v;
+        }
+        if let Some(v) = patch.allow_llm_kernel_trial {
+            self.allow_llm_kernel_trial = v;
+        }
+        if let Some(v) = patch.allow_llm_kernel_promote {
+            self.allow_llm_kernel_promote = v;
+        }
+        if let Some(v) = patch.allow_llm_rollback {
+            self.allow_llm_rollback = v;
+        }
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    fn flag_bits(self) -> u8 {
+        (u8::from(self.allow_llm_build_and_test))
+            | (u8::from(self.allow_llm_driver_trial) << 1)
+            | (u8::from(self.allow_llm_driver_install) << 2)
+            | (u8::from(self.allow_llm_pci_driver_install) << 3)
+            | (u8::from(self.allow_llm_kernel_trial) << 4)
+            | (u8::from(self.allow_llm_kernel_promote) << 5)
+            | (u8::from(self.allow_llm_rollback) << 6)
+    }
+
+    fn from_bits(bits: u8, revision: u64) -> Option<Self> {
+        if (bits & 0x80) != 0 {
+            return None;
+        }
+        Some(Self {
+            allow_llm_build_and_test: (bits & (1 << 0)) != 0,
+            allow_llm_driver_trial: (bits & (1 << 1)) != 0,
+            allow_llm_driver_install: (bits & (1 << 2)) != 0,
+            allow_llm_pci_driver_install: (bits & (1 << 3)) != 0,
+            allow_llm_kernel_trial: (bits & (1 << 4)) != 0,
+            allow_llm_kernel_promote: (bits & (1 << 5)) != 0,
+            allow_llm_rollback: (bits & (1 << 6)) != 0,
+            revision,
+        })
+    }
+}
+
+/// Validates a relative POSIX file path inside an immutable `source.patch` snapshot.
+pub fn validate_snapshot_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() || path.len() > 128 {
+        return Err("snapshot path must be 1..=128 bytes");
+    }
+    if path.starts_with('/') || path.ends_with('/') || path.contains('\\') || path.contains("//") {
+        return Err("snapshot path must be a normalized relative POSIX path");
+    }
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    {
+        return Err("snapshot path contains unsupported characters");
+    }
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("snapshot path cannot contain '.' or '..' segments");
+        }
+    }
+    if crate::builder::NativeBuildSpec::is_reserved_input_path(path)
+        || path == ".cmd.sh"
+        || path.starts_with("out/")
+        || path.starts_with("target/")
+    {
+        return Err("snapshot path targets a reserved build path");
+    }
+    Ok(())
+}
+
+/// Computes a deterministic canonical SHA-256 over a sorted `(path, content)` file map.
+pub fn compute_snapshot_sha256(files: &BTreeMap<String, Vec<u8>>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"CRNDEV_SNAP1");
+    hasher.update((files.len() as u32).to_le_bytes());
+    for (path, data) in files {
+        hasher.update((path.len() as u32).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update((data.len() as u64).to_le_bytes());
+        hasher.update(data);
+    }
+    hasher.finalize().into()
+}
+
+/// Immutable source revision produced by `source.patch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceSnapshot {
+    pub id: u64,
+    pub parent_id: Option<u64>,
+    pub sha256: [u8; 32],
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+/// Single search hit returned by `SourceSnapshotStore::search`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceSearchHit {
+    pub snapshot_id: u64,
+    pub path: String,
+    pub line: usize,
+    pub excerpt: String,
+}
+
+/// Bounded in-memory store of immutable SHA-256-addressed source snapshots.
+#[derive(Clone, Debug, Default)]
+pub struct SourceSnapshotStore {
+    next_id: u64,
+    snapshots: Vec<SourceSnapshot>,
+}
+
+impl SourceSnapshotStore {
+    pub const fn new() -> Self {
+        Self {
+            next_id: 1,
+            snapshots: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.snapshots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.snapshots.is_empty()
+    }
+
+    pub fn get(&self, id: u64) -> Option<&SourceSnapshot> {
+        self.snapshots.iter().find(|s| s.id == id)
+    }
+
+    pub fn get_by_sha256(&self, sha256: [u8; 32]) -> Option<&SourceSnapshot> {
+        self.snapshots.iter().rev().find(|s| s.sha256 == sha256)
+    }
+
+    pub fn latest(&self) -> Option<&SourceSnapshot> {
+        self.snapshots.last()
+    }
+
+    /// Creates a new immutable snapshot by applying `patches` (`Some(bytes)` = upsert,
+    /// `None` = delete) onto an optional `parent_id`.
+    pub fn create_snapshot(
+        &mut self,
+        parent_id: Option<u64>,
+        patches: &[(String, Option<Vec<u8>>)],
+    ) -> Result<SourceSnapshot, String> {
+        if patches.is_empty() {
+            return Err(String::from("source.patch requires at least one file entry"));
+        }
+        let mut files = match parent_id {
+            Some(pid) => self
+                .get(pid)
+                .ok_or_else(|| format!("unknown parent source snapshot id={pid}"))?
+                .files
+                .clone(),
+            None => BTreeMap::new(),
+        };
+        for (path, content) in patches {
+            validate_snapshot_path(path).map_err(|e| format!("{path}: {e}"))?;
+            match content {
+                Some(bytes) => {
+                    if bytes.len() > MAX_SNAPSHOT_FILE_BYTES {
+                        return Err(format!(
+                            "file '{path}' ({} B) exceeds {} B limit",
+                            bytes.len(),
+                            MAX_SNAPSHOT_FILE_BYTES
+                        ));
+                    }
+                    files.insert(path.clone(), bytes.clone());
+                }
+                None => {
+                    files.remove(path);
+                }
+            }
+        }
+        if files.is_empty() {
+            return Err(String::from("resulting source snapshot cannot be empty"));
+        }
+        if files.len() > MAX_SNAPSHOT_FILES {
+            return Err(format!(
+                "source snapshot file count {} exceeds limit {MAX_SNAPSHOT_FILES}",
+                files.len()
+            ));
+        }
+        let total: usize = files.values().map(Vec::len).sum();
+        if total > MAX_SNAPSHOT_TOTAL_BYTES {
+            return Err(format!(
+                "source snapshot total size {total} B exceeds limit {MAX_SNAPSHOT_TOTAL_BYTES} B"
+            ));
+        }
+        let sha256 = compute_snapshot_sha256(&files);
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let snap = SourceSnapshot {
+            id,
+            parent_id,
+            sha256,
+            files,
+        };
+        self.snapshots.push(snap.clone());
+        if self.snapshots.len() > MAX_SOURCE_SNAPSHOTS {
+            let overflow = self.snapshots.len() - MAX_SOURCE_SNAPSHOTS;
+            self.snapshots.drain(0..overflow);
+        }
+        Ok(snap)
+    }
+
+    /// Searches UTF-8 files in the latest snapshot (or specified `snapshot_id`) case-insensitively.
+    pub fn search(
+        &self,
+        query: &str,
+        snapshot_id: Option<u64>,
+        max_hits: usize,
+    ) -> Vec<SourceSearchHit> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() || max_hits == 0 {
+            return Vec::new();
+        }
+        let snap = match snapshot_id {
+            Some(id) => self.get(id),
+            None => self.latest(),
+        };
+        let Some(snap) = snap else {
+            return Vec::new();
+        };
+        let mut hits = Vec::new();
+        for (path, bytes) in &snap.files {
+            let Ok(text) = core::str::from_utf8(bytes) else {
+                continue;
+            };
+            for (idx, line) in text.lines().enumerate() {
+                if line.to_ascii_lowercase().contains(&needle) {
+                    hits.push(SourceSearchHit {
+                        snapshot_id: snap.id,
+                        path: path.clone(),
+                        line: idx + 1,
+                        excerpt: sanitize_bounded_utf8(line.trim(), 160),
+                    });
+                    if hits.len() >= max_hits {
+                        return hits;
+                    }
+                }
+            }
+        }
+        hits
+    }
+}
+
+/// One kernel-issued tamper-evident receipt in the hash-chained development ledger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevReceipt {
+    pub id: u64,
+    pub timestamp_ns: u64,
+    pub op: DevOp,
+    pub caller: DevCaller,
+    pub ok: bool,
+    pub policy_denied: bool,
+    pub subject: String,
+    pub input_sha256: Option<[u8; 32]>,
+    pub artifact_sha256: Option<[u8; 32]>,
+    pub parent_receipt_id: Option<u64>,
+    pub detail: String,
+    pub prev_hash: [u8; 32],
+    pub entry_hash: [u8; 32],
+}
+
+/// Inputs supplied by the kernel when issuing a new chained receipt.
+#[derive(Clone, Debug)]
+pub struct NewReceipt<'a> {
+    pub timestamp_ns: u64,
+    pub op: DevOp,
+    pub caller: DevCaller,
+    pub ok: bool,
+    pub policy_denied: bool,
+    pub subject: &'a str,
+    pub input_sha256: Option<[u8; 32]>,
+    pub artifact_sha256: Option<[u8; 32]>,
+    pub parent_receipt_id: Option<u64>,
+    pub detail: &'a str,
+}
+
+fn sanitize_bounded_utf8(raw: &str, max_bytes: usize) -> String {
+    let mut clean = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        };
+        if clean.len() + mapped.len_utf8() > max_bytes {
+            break;
+        }
+        clean.push(mapped);
+    }
+    clean
+}
+
+/// Computes the deterministic SHA-256 hash binding every field of `r` and `r.prev_hash`.
+pub fn compute_receipt_hash(r: &DevReceipt) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"CRNDEV_R1");
+    h.update(r.id.to_le_bytes());
+    h.update(r.timestamp_ns.to_le_bytes());
+    h.update([
+        r.op as u8,
+        r.caller as u8,
+        u8::from(r.ok),
+        u8::from(r.policy_denied),
+    ]);
+    h.update(r.prev_hash);
+    match r.input_sha256 {
+        Some(dig) => {
+            h.update([1]);
+            h.update(dig);
+        }
+        None => h.update([0]),
+    }
+    match r.artifact_sha256 {
+        Some(dig) => {
+            h.update([1]);
+            h.update(dig);
+        }
+        None => h.update([0]),
+    }
+    match r.parent_receipt_id {
+        Some(pid) => {
+            h.update([1]);
+            h.update(pid.to_le_bytes());
+        }
+        None => h.update([0]),
+    }
+    h.update((r.subject.len() as u32).to_le_bytes());
+    h.update(r.subject.as_bytes());
+    h.update((r.detail.len() as u32).to_le_bytes());
+    h.update(r.detail.as_bytes());
+    h.finalize().into()
+}
+
+/// Durable hash-chained development receipt ledger and user-authorized autonomy policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevLedger {
+    generation: u64,
+    next_receipt_id: u64,
+    chain_anchor_id: u64,
+    chain_anchor_hash: [u8; 32],
+    policy: AutonomyPolicy,
+    receipts: Vec<DevReceipt>,
+}
+
+impl Default for DevLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DevLedger {
+    pub const fn new() -> Self {
+        Self {
+            generation: 0,
+            next_receipt_id: 1,
+            chain_anchor_id: 0,
+            chain_anchor_hash: [0; 32],
+            policy: AutonomyPolicy {
+                allow_llm_build_and_test: true,
+                allow_llm_driver_trial: true,
+                allow_llm_driver_install: false,
+                allow_llm_pci_driver_install: false,
+                allow_llm_kernel_trial: false,
+                allow_llm_kernel_promote: false,
+                allow_llm_rollback: true,
+                revision: 0,
+            },
+            receipts: Vec::new(),
+        }
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    pub const fn policy(&self) -> AutonomyPolicy {
+        self.policy
+    }
+
+    pub fn restore_policy(&mut self, policy: AutonomyPolicy) {
+        self.policy = policy;
+    }
+
+    pub fn receipts(&self) -> &[DevReceipt] {
+        &self.receipts
+    }
+
+    pub fn chain_head_hash(&self) -> [u8; 32] {
+        self.receipts
+            .last()
+            .map_or(self.chain_anchor_hash, |r| r.entry_hash)
+    }
+
+    pub const fn chain_anchor_id(&self) -> u64 {
+        self.chain_anchor_id
+    }
+
+    pub const fn chain_anchor_hash(&self) -> [u8; 32] {
+        self.chain_anchor_hash
+    }
+
+    /// Updates user-authorized autonomy policy. Strictly refuses `DevCaller::Llm`.
+    pub fn set_policy(
+        &mut self,
+        caller: DevCaller,
+        patch: AutonomyPolicyPatch,
+    ) -> Result<AutonomyPolicy, &'static str> {
+        if !matches!(caller, DevCaller::User) {
+            return Err("LLM caller cannot modify user-authorized autonomy policy");
+        }
+        self.policy.apply_patch(patch);
+        Ok(self.policy)
+    }
+
+    /// Appends a kernel-issued tamper-evident receipt to the hash chain.
+    pub fn record_receipt(&mut self, input: NewReceipt<'_>) -> DevReceipt {
+        let prev_hash = self.chain_head_hash();
+        let id = self.next_receipt_id;
+        self.next_receipt_id = self.next_receipt_id.saturating_add(1);
+        let mut receipt = DevReceipt {
+            id,
+            timestamp_ns: input.timestamp_ns,
+            op: input.op,
+            caller: input.caller,
+            ok: input.ok,
+            policy_denied: input.policy_denied,
+            subject: sanitize_bounded_utf8(input.subject, MAX_RECEIPT_SUBJECT_BYTES),
+            input_sha256: input.input_sha256,
+            artifact_sha256: input.artifact_sha256,
+            parent_receipt_id: input.parent_receipt_id,
+            detail: sanitize_bounded_utf8(input.detail, MAX_RECEIPT_DETAIL_BYTES),
+            prev_hash,
+            entry_hash: [0; 32],
+        };
+        receipt.entry_hash = compute_receipt_hash(&receipt);
+        self.receipts.push(receipt.clone());
+        while self.receipts.len() > MAX_DEV_RECEIPTS {
+            let evicted = self.receipts.remove(0);
+            self.chain_anchor_id = evicted.id;
+            self.chain_anchor_hash = evicted.entry_hash;
+        }
+        receipt
+    }
+
+    /// Verifies cryptographic hash-chain integrity and strict ID monotonicity from the anchor.
+    pub fn verify_chain(&self) -> Result<(), String> {
+        if self.next_receipt_id == 0 {
+            return Err(String::from("dev ledger next_receipt_id cannot be zero"));
+        }
+        let mut expected_prev = self.chain_anchor_hash;
+        let mut expected_min_id = self.chain_anchor_id.saturating_add(1);
+        for r in &self.receipts {
+            if r.id < expected_min_id || r.id >= self.next_receipt_id {
+                return Err(format!(
+                    "dev receipt id={} out of monotonic range [{expected_min_id}, {})",
+                    r.id, self.next_receipt_id
+                ));
+            }
+            if r.prev_hash != expected_prev {
+                return Err(format!("dev receipt id={} prev_hash chain break", r.id));
+            }
+            let computed = compute_receipt_hash(r);
+            if r.entry_hash != computed {
+                return Err(format!("dev receipt id={} entry_hash mismatch", r.id));
+            }
+            expected_prev = r.entry_hash;
+            expected_min_id = r.id.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Returns the latest passing kernel-issued `driver.trial` receipt ID matching `(name, elf_sha256)`.
+    pub fn latest_passing_driver_trial(&self, name: &str, elf_sha256: [u8; 32]) -> Option<u64> {
+        self.receipts
+            .iter()
+            .rev()
+            .find(|r| {
+                r.op == DevOp::DriverTrial
+                    && r.ok
+                    && !r.policy_denied
+                    && r.subject == name
+                    && r.artifact_sha256 == Some(elf_sha256)
+            })
+            .map(|r| r.id)
+    }
+
+    /// Returns the latest passing kernel-issued `test.run` receipt ID matching `artifact_sha256`.
+    pub fn latest_passing_test(&self, artifact_sha256: [u8; 32]) -> Option<u64> {
+        self.receipts
+            .iter()
+            .rev()
+            .find(|r| {
+                r.op == DevOp::TestRun
+                    && r.ok
+                    && !r.policy_denied
+                    && r.artifact_sha256 == Some(artifact_sha256)
+            })
+            .map(|r| r.id)
+    }
+
+    /// Encodes the ledger + policy into a CRC32-verified `CRNDEV01` binary envelope.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        self.verify_chain()?;
+        let mut out = Vec::with_capacity(256 + self.receipts.len() * 160);
+        out.extend_from_slice(DEV_STORE_MAGIC);
+        out.extend_from_slice(&DEV_STORE_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.next_receipt_id.to_le_bytes());
+        out.extend_from_slice(&self.chain_anchor_id.to_le_bytes());
+        out.extend_from_slice(&self.chain_anchor_hash);
+        out.push(self.policy.flag_bits());
+        out.extend_from_slice(&[0u8; 3]);
+        out.extend_from_slice(&self.policy.revision.to_le_bytes());
+        out.extend_from_slice(&(self.receipts.len() as u32).to_le_bytes());
+        for r in &self.receipts {
+            out.extend_from_slice(&r.id.to_le_bytes());
+            out.extend_from_slice(&r.timestamp_ns.to_le_bytes());
+            out.push(r.op as u8);
+            out.push(r.caller as u8);
+            out.push(u8::from(r.ok));
+            out.push(u8::from(r.policy_denied));
+            write_opt_hash(&mut out, r.input_sha256);
+            write_opt_hash(&mut out, r.artifact_sha256);
+            match r.parent_receipt_id {
+                Some(pid) => {
+                    out.push(1);
+                    out.extend_from_slice(&pid.to_le_bytes());
+                }
+                None => out.push(0),
+            }
+            write_str(&mut out, &r.subject);
+            write_str(&mut out, &r.detail);
+            out.extend_from_slice(&r.prev_hash);
+            out.extend_from_slice(&r.entry_hash);
+        }
+        let crc = crc32_ieee(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        if out.len() > MAX_DEV_STORE_BYTES {
+            return Err(format!(
+                "encoded dev ledger ({} B) exceeds {} B limit",
+                out.len(),
+                MAX_DEV_STORE_BYTES
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Decodes and verifies a `CRNDEV01` binary envelope (magic, version, CRC32, AND full SHA-256 chain).
+    pub fn decode(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() < 8 + 4 + 8 + 8 + 8 + 32 + 4 + 8 + 4 + 4 || raw.len() > MAX_DEV_STORE_BYTES {
+            return Err(String::from("dev ledger blob length out of bounds"));
+        }
+        let body = &raw[..raw.len() - 4];
+        let expected_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+        if crc32_ieee(body) != expected_crc {
+            return Err(String::from("dev ledger CRC32 mismatch"));
+        }
+        let mut cur = Cursor::new(body);
+        if cur.take(8)? != DEV_STORE_MAGIC {
+            return Err(String::from("dev ledger magic mismatch"));
+        }
+        let version = cur.u32()?;
+        if version != DEV_STORE_VERSION {
+            return Err(format!("unsupported dev ledger version {version}"));
+        }
+        let generation = cur.u64()?;
+        let next_receipt_id = cur.u64()?;
+        let chain_anchor_id = cur.u64()?;
+        let chain_anchor_hash = cur.hash32()?;
+        let policy_bits = cur.u8()?;
+        let pad = cur.take(3)?;
+        if pad != [0, 0, 0] {
+            return Err(String::from("non-zero reserved policy padding bytes"));
+        }
+        let policy_rev = cur.u64()?;
+        let policy = AutonomyPolicy::from_bits(policy_bits, policy_rev)
+            .ok_or_else(|| String::from("invalid reserved autonomy policy flag bit"))?;
+        let count = cur.u32()? as usize;
+        if count > MAX_DEV_RECEIPTS {
+            return Err(format!("dev receipt count {count} exceeds {MAX_DEV_RECEIPTS}"));
+        }
+        let mut receipts = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = cur.u64()?;
+            let timestamp_ns = cur.u64()?;
+            let op = DevOp::from_u8(cur.u8()?)
+                .ok_or_else(|| String::from("invalid DevOp discriminant in ledger"))?;
+            let caller = DevCaller::from_u8(cur.u8()?)
+                .ok_or_else(|| String::from("invalid DevCaller discriminant in ledger"))?;
+            let ok = cur.bool()?;
+            let policy_denied = cur.bool()?;
+            let input_sha256 = cur.opt_hash32()?;
+            let artifact_sha256 = cur.opt_hash32()?;
+            let parent_receipt_id = match cur.u8()? {
+                0 => None,
+                1 => Some(cur.u64()?),
+                _ => return Err(String::from("invalid parent_receipt_id tag")),
+            };
+            let subject = cur.string(MAX_RECEIPT_SUBJECT_BYTES)?;
+            let detail = cur.string(MAX_RECEIPT_DETAIL_BYTES)?;
+            let prev_hash = cur.hash32()?;
+            let entry_hash = cur.hash32()?;
+            receipts.push(DevReceipt {
+                id,
+                timestamp_ns,
+                op,
+                caller,
+                ok,
+                policy_denied,
+                subject,
+                input_sha256,
+                artifact_sha256,
+                parent_receipt_id,
+                detail,
+                prev_hash,
+                entry_hash,
+            });
+        }
+        if cur.remaining() != 0 {
+            return Err(String::from("trailing bytes in dev ledger envelope"));
+        }
+        let ledger = Self {
+            generation,
+            next_receipt_id,
+            chain_anchor_id,
+            chain_anchor_hash,
+            policy,
+            receipts,
+        };
+        ledger.verify_chain()?;
+        Ok(ledger)
+    }
+}
+
+fn write_opt_hash(out: &mut Vec<u8>, h: Option<[u8; 32]>) {
+    match h {
+        Some(bytes) => {
+            out.push(1);
+            out.extend_from_slice(&bytes);
+        }
+        None => out.push(0),
+    }
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    const fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or_else(|| String::from("truncated dev ledger"))?;
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn bool(&mut self) -> Result<bool, String> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(String::from("invalid boolean byte in dev ledger")),
+        }
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn hash32(&mut self) -> Result<[u8; 32], String> {
+        Ok(self.take(32)?.try_into().unwrap())
+    }
+
+    fn opt_hash32(&mut self) -> Result<Option<[u8; 32]>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.hash32()?)),
+            _ => Err(String::from("invalid optional hash tag in dev ledger")),
+        }
+    }
+
+    fn string(&mut self, max_len: usize) -> Result<String, String> {
+        let len = usize::from(self.u16()?);
+        if len > max_len {
+            return Err(format!("dev ledger string len {len} > {max_len}"));
+        }
+        let bytes = self.take(len)?;
+        let s = core::str::from_utf8(bytes)
+            .map_err(|_| String::from("non-UTF-8 string in dev ledger"))?;
+        Ok(String::from(s))
+    }
+}
+
+/// Abstract ESP storage backend for crash-safe two-bank persistence of [`DevLedger`].
+pub trait DevStoreIo {
+    fn read_bank(&self, name: &str) -> Result<Option<Vec<u8>>, String>;
+    fn write_bank(&self, name: &str, data: &[u8]) -> Result<(), String>;
+}
+
+/// Outcome of restoring [`DevLedger`] from the two-bank ESP store.
+#[derive(Clone, Debug)]
+pub struct RestoredDevLedger {
+    pub ledger: DevLedger,
+    pub active_bank: Option<usize>,
+    pub warnings: Vec<String>,
+}
+
+/// Loads both `CRANDEV0.DAT` and `CRANDEV1.DAT`, verifies CRC32 + SHA-256 hash chains, and
+/// returns the highest-generation valid bank (falling back safely if one bank was torn by power loss).
+pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
+    let mut best: Option<(usize, DevLedger)> = None;
+    let mut warnings = Vec::new();
+    for (bank, name) in DEV_STORE_BANKS.iter().enumerate() {
+        match io.read_bank(name) {
+            Ok(Some(raw)) => match DevLedger::decode(&raw) {
+                Ok(ledger) => {
+                    let take = match &best {
+                        None => true,
+                        Some((_, cur)) => ledger.generation > cur.generation,
+                    };
+                    if take {
+                        best = Some((bank, ledger));
+                    }
+                }
+                Err(err) => warnings.push(format!("bank {bank} ({name}) invalid: {err}")),
+            },
+            Ok(None) => {}
+            Err(err) => warnings.push(format!("bank {bank} ({name}) read failed: {err}")),
+        }
+    }
+    match best {
+        Some((bank, ledger)) => RestoredDevLedger {
+            ledger,
+            active_bank: Some(bank),
+            warnings,
+        },
+        None => RestoredDevLedger {
+            ledger: DevLedger::new(),
+            active_bank: None,
+            warnings,
+        },
+    }
+}
+
+/// Crash-safely commits `ledger` to the inactive bank (`1 - active_bank`), verifying destination
+/// preflight and byte-exact readback before advancing `active_bank` or `ledger.generation`.
+pub fn persist_ledger_to<IO: DevStoreIo>(
+    io: &IO,
+    ledger: &mut DevLedger,
+    active_bank: &mut Option<usize>,
+) -> Result<usize, String> {
+    let target_bank = match *active_bank {
+        Some(cur) => 1 - cur,
+        None => 0,
+    };
+    let target_name = DEV_STORE_BANKS[target_bank];
+    // Preflight destination bank: fail closed if unreadable or holding a newer valid generation.
+    if let Some(existing) = io.read_bank(target_name)?
+        && let Ok(parsed) = DevLedger::decode(&existing)
+        && parsed.generation > ledger.generation
+    {
+        return Err(format!(
+            "destination bank {target_bank} holds newer generation {} > {}",
+            parsed.generation, ledger.generation
+        ));
+    }
+
+    let next_gen = ledger.generation.saturating_add(1);
+    let mut staged = ledger.clone();
+    staged.generation = next_gen;
+    let encoded = staged.encode()?;
+    io.write_bank(target_name, &encoded)?;
+    let read_back = io
+        .read_bank(target_name)?
+        .ok_or_else(|| format!("destination bank {target_name} missing on readback"))?;
+    if read_back != encoded {
+        return Err(format!("destination bank {target_name} readback mismatch"));
+    }
+    ledger.generation = next_gen;
+    *active_bank = Some(target_bank);
+    Ok(target_bank)
+}
+
+/// Formats a 32-byte digest as lowercase hex.
+pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Decodes a 64-character hex string into a 32-byte SHA-256 digest.
+pub fn hex_decode_32(s: &str) -> Result<[u8; 32], &'static str> {
+    let raw = s.trim().as_bytes();
+    if raw.len() != 64 {
+        return Err("expected 64-character hex SHA-256 digest");
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in raw.chunks_exact(2).enumerate() {
+        let hi = hex_nibble(pair[0]).ok_or("invalid hex character in SHA-256 digest")?;
+        let lo = hex_nibble(pair[1]).ok_or("invalid hex character in SHA-256 digest")?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}

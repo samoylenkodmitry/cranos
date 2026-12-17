@@ -7,6 +7,7 @@ pub mod bar1_console;
 pub mod block_volume;
 pub mod boot_profile;
 pub mod builder;
+pub mod dev_loop;
 pub mod driver_sdk;
 pub mod driver_service;
 pub mod elf;

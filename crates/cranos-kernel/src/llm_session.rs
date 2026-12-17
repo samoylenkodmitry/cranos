@@ -1107,6 +1107,7 @@ impl LlmSession {
             loopcd_label: self.state.loopcd_mode().label(),
             prefill_cores: self.prefill_runner.worker_count(),
             decode_cores: self.decode_runner.worker_count(),
+            caller: cranos_runtime::dev_loop::DevCaller::Llm,
         };
         match cranos_runtime::tool_completion::dispatch_turn_tool(
             self.metrics.tool_calls,

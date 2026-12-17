@@ -89,6 +89,7 @@ mod guest_volume;
 mod services;
 mod process;
 mod worker;
+mod dev_loop;
 mod driver_host;
 mod driver_service;
 mod toolchain;
@@ -1719,6 +1720,7 @@ fn kernel_main(
         interactive::restore();
         native::restore();
         driver_host::restore();
+        dev_loop::restore();
         live_window::restore_catalog();
     }
     trace.mark("catalog");
@@ -2093,7 +2095,8 @@ fn kernel_main(
 
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
-        let guest_busy = tools::poll_guest() | worker::poll_worker() | driver_host::poll();
+        let guest_busy =
+            tools::poll_guest() | worker::poll_worker() | driver_host::poll() | dev_loop::poll();
         if terminal_build.as_ref().is_some_and(tools::is_build_complete)
             && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
         {
@@ -2151,7 +2154,12 @@ fn kernel_main(
                         net::finish_http_response(conn_idx, "500 Internal Server Error", "application/json", body.as_bytes());
                     }
                 },
-                net::PendingHttpAction::Tool { conn_idx, name, payload } => {
+                net::PendingHttpAction::Tool { conn_idx, name, payload, as_llm } => {
+                    let caller = if as_llm {
+                        cranos_runtime::dev_loop::DevCaller::Llm
+                    } else {
+                        cranos_runtime::dev_loop::DevCaller::User
+                    };
                     let loopcd_label = shared.borrow().loopcd_label;
                     let (model_name, model_size_mib, kv_pos, is_looped, prefill_cores, decode_cores) =
                         match session.as_ref() {
@@ -2181,6 +2189,7 @@ fn kernel_main(
                         loopcd_label,
                         prefill_cores,
                         decode_cores,
+                        caller,
                     };
                     let Ok(invocation) = tools::try_begin_invocation() else {
                         let body = b"{\"ok\":false,\"error\":\"pending tool completion queue full; retry shortly\"}\n";

@@ -416,13 +416,52 @@ async fn run_native_workspace(
     drop(macro_workers);
 
     // Step 1: compile Rust source natively via verified bin/rustc (loaded outside workspace quota).
+    let self_hosted_core = plan.self_hosted_core_archives();
+    let self_hosted_runtime = plan.has_self_hosted_runtime();
+    if is_sandbox && self_hosted_runtime {
+        return Err("sandbox builds cannot self-host cranos_hosted".into());
+    }
+    if self_hosted_core.is_some() {
+        // Compiling Rust `core` stages `lib.rmeta`, object files, and `libcore.rlib`
+        // concurrently inside `/tmp` before `seal_output` reclaims the temporaries.
+        ws.raise_byte_limit(384 << 20);
+    }
+    let sysroot_grant = if self_hosted_core.is_some() {
+        provenance.push_str(" sysroot=self-hosted");
+        toolchain::SysrootGrant::TargetSpecOnly
+    } else if self_hosted_runtime {
+        toolchain::SysrootGrant::WithoutHostedRuntime
+    } else if is_sandbox {
+        toolchain::SysrootGrant::SandboxOnly
+    } else {
+        toolchain::SysrootGrant::Full
+    };
+    if self_hosted_runtime {
+        provenance.push_str(" runtime=self-hosted");
+    }
     let (mut ws, rustc_elf, sysroot) =
-        toolchain::load_native_step(pin, &commit, "bin/rustc", ws, true, is_sandbox)
+        toolchain::load_native_step(pin, &commit, "bin/rustc", ws, sysroot_grant)
             .await
             .map_err(|e| format!("native toolchain load failed: {e}"))?;
     let mut rustc_slices = 0u64;
     let mut rustc_peak = 0usize;
     let mut compiler_log = String::new();
+    let free_heap = {
+        let s = mem::stats();
+        s.total_bytes.saturating_sub(s.allocated_bytes)
+    };
+    let rustc_memory_limit = if self_hosted_core.is_some() {
+        free_heap
+            .saturating_sub(384 << 20)
+            .clamp(768 << 20, 2048 << 20)
+    } else {
+        768 << 20
+    };
+    let rustc_time_budget_ns = if self_hosted_core.is_some() {
+        240_000_000_000
+    } else {
+        120_000_000_000
+    };
     for (i, step) in plan.invocations(spec.layout).enumerate() {
         let output = step.output;
         let mut env = step.env;
@@ -431,8 +470,8 @@ async fn run_native_workspace(
             args: step.args,
             env,
             stdin: Vec::new(),
-            memory_limit: 768 << 20,
-            time_budget_ns: 120_000_000_000,
+            memory_limit: rustc_memory_limit,
+            time_budget_ns: rustc_time_budget_ns,
             depth: 0,
         };
         if let Some(source) = &mut inputs {
@@ -493,12 +532,18 @@ async fn run_native_workspace(
         provenance.push_str(&format!(" linker_build={ld_build_id} linker_sha256={sha_hex}"));
         (ws, elf)
     } else {
-        let (ws, ld_elf, _) =
-            toolchain::load_native_step(pin, &commit, "bin/ld", ws, false, is_sandbox)
-                .await
-                .map_err(|e| format!("native linker load failed: {e}"))?;
+        let (ws, ld_elf, _) = toolchain::load_native_step(
+            pin,
+            &commit,
+            "bin/ld",
+            ws,
+            toolchain::SysrootGrant::ExecutableOnly,
+        )
+        .await
+        .map_err(|e| format!("native linker load failed: {e}"))?;
         (ws, ld_elf)
     };
+    let (link_core, link_builtins) = self_hosted_core.unwrap_or((sysroot.core_rlib, sysroot.builtins_rlib));
     let mut ld_args = alloc::vec![
         String::from("cranos-ld"),
         String::from("--layout"),
@@ -512,8 +557,8 @@ async fn run_native_workspace(
     ld_args.push(String::from("-o"));
     ld_args.push(format!("out/{}", spec.layout.output_name()));
     ld_args.push(String::from(Plan::output(spec.layout)));
-    ld_args.push(sysroot.core_rlib);
-    ld_args.push(sysroot.builtins_rlib);
+    ld_args.push(link_core);
+    ld_args.push(link_builtins);
 
     let ld_cfg = WorkerConfig {
         args: ld_args,

@@ -217,6 +217,12 @@ deliberately pinned `native_process` build's `app.elf` artifact; the kernel
 loads that candidate linker in the same isolated Ring-3 worker sandbox, records
 `linker_build=ID linker_sha256=HEX` in the build metrics, and keeps the
 immutable `bin/ld` intact for immediate fallback if the candidate fails.
+Frozen plans may also compile their own `core` and `compiler_builtins` from
+source (recording `sysroot=self-hosted`, mounting only the target specification
+from `CRANBLD1` with zero prebuilt `.rlib`/`.rmeta` archives, and linking the
+natively built `core` and `compiler_builtins` archives) or compile
+`cranos_hosted` from source (recording `runtime=self-hosted` and excluding
+prebuilt `libcranos_hosted` and `libcranos_runtime` from the mounted sysroot).
 
 ## Request contract
 

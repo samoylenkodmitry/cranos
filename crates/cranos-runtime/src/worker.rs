@@ -319,6 +319,13 @@ impl Workspace {
         self.max_files - self.files.len()
     }
 
+    /// Raises the workspace byte budget monotonically for large self-hosted builds.
+    pub fn raise_byte_limit(&mut self, max_bytes: usize) {
+        if max_bytes > self.max_bytes {
+            self.max_bytes = max_bytes;
+        }
+    }
+
     /// Attach one independently bounded set of read-only files. The two
     /// sets share the file count limit. Only bytes permanently held by the
     /// mount increase the combined limit. The writable budget stays fixed.

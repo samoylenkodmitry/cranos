@@ -152,6 +152,23 @@ pub fn build_output(
         .map_err(String::from)
 }
 
+pub fn check_pinned_linker(id: u64) -> Result<(), String> {
+    let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    builds
+        .select_pinned_native(id, "app.elf")
+        .map(|_| ())
+        .map_err(String::from)
+}
+
+pub fn pinned_linker_elf(id: u64) -> Result<(Vec<u8>, [u8; 32]), String> {
+    let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, bytes) = builds
+        .select_pinned_native(id, "app.elf")
+        .map_err(String::from)?;
+    let digest = cranos_boot_info::digest::sha256(bytes);
+    Ok((bytes.clone(), digest))
+}
+
 pub fn pin_build(id: u64) -> Result<usize, String> {
     BUILDS
         .lock()
@@ -246,9 +263,13 @@ async fn run_native_workspace(
     let Some((pin, commit)) = toolchain::active_pin() else {
         return Err(native_unavailable_error());
     };
+    if let Some(ld_build_id) = spec.linker_build {
+        check_pinned_linker(ld_build_id)
+            .map_err(|e| format!("self-hosted linker load failed: {e}"))?;
+    }
     let is_sandbox = spec.layout == NativeLayout::Sandbox;
     let exec_after = spec.exec && spec.layout == NativeLayout::Standalone;
-    let (mut ws, plan, mut macro_workers, provenance, mut inputs) = if let Some(source) = spec.frozen {
+    let (mut ws, plan, mut macro_workers, mut provenance, mut inputs) = if let Some(source) = spec.frozen {
         if !files.is_empty() || is_sandbox {
             return Err("frozen build requires standalone or kernel layout and no RAM inputs".into());
         }
@@ -463,11 +484,21 @@ async fn run_native_workspace(
     drop(rustc_elf);
 
     drop(inputs);
-    // Step 2: link natively via verified bin/ld on the same scoped workspace.
-    let (ws, ld_elf, _) =
-        toolchain::load_native_step(pin, &commit, "bin/ld", ws, false, is_sandbox)
-            .await
-            .map_err(|e| format!("native linker load failed: {e}"))?;
+    // Step 2: link natively via verified bin/ld or an explicitly selected pinned native linker
+    // build (for self-hosting bootstrap without mutating the immutable CRANBLD1 volume).
+    let (ws, ld_elf) = if let Some(ld_build_id) = spec.linker_build {
+        let (elf, sha) = pinned_linker_elf(ld_build_id)
+            .map_err(|e| format!("self-hosted linker load failed: {e}"))?;
+        let sha_hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
+        provenance.push_str(&format!(" linker_build={ld_build_id} linker_sha256={sha_hex}"));
+        (ws, elf)
+    } else {
+        let (ws, ld_elf, _) =
+            toolchain::load_native_step(pin, &commit, "bin/ld", ws, false, is_sandbox)
+                .await
+                .map_err(|e| format!("native linker load failed: {e}"))?;
+        (ws, ld_elf)
+    };
     let mut ld_args = alloc::vec![
         String::from("cranos-ld"),
         String::from("--layout"),
@@ -530,14 +561,32 @@ async fn run_native_workspace(
         ));
     }
 
+    let expected_name = spec.layout.output_name();
     let mut out_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut produced_valid_elf = false;
     for (path, data) in ws.into_files() {
         if let Some(rel) = path.strip_prefix("out/")
             && !rel.is_empty()
             && !rel.contains('/')
         {
+            if rel == expected_name && data.starts_with(b"\x7fELF") {
+                if spec.layout == NativeLayout::Kernel {
+                    cranos_runtime::kernel_guest::plan_candidate_kernel(&data).map_err(|e| {
+                        format!(
+                            "exit_status=1 {metrics}\nnative linker produced invalid kernel ELF out/{expected_name}: {e}"
+                        )
+                    })?;
+                }
+                produced_valid_elf = true;
+            }
             out_files.push((String::from(rel), data));
         }
+    }
+    if !produced_valid_elf {
+        return Err(format!(
+            "exit_status=1 {metrics}\nnative linker did not produce valid ELF out/{expected_name}: {}",
+            combined_log.trim()
+        ));
     }
     out_files.push((String::from(".vm_status.txt"), b"0".to_vec()));
     out_files.push((

@@ -388,6 +388,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             frozen: None,
             layout: NativeLayout::Standalone,
             exec: false,
+            linker_build: None,
         }
     );
     assert_eq!(
@@ -396,6 +397,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             frozen: None,
             layout: NativeLayout::Standalone,
             exec: false,
+            linker_build: None,
         })
     );
     assert_eq!(
@@ -404,6 +406,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             frozen: None,
             layout: NativeLayout::Standalone,
             exec: false,
+            linker_build: None,
         })
     );
     assert_eq!(
@@ -412,6 +415,25 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             frozen: None,
             layout: NativeLayout::Standalone,
             exec: true,
+            linker_build: None,
+        })
+    );
+    assert_eq!(
+        NativeBuildSpec::parse_command("build --linker-build 7 --exec"),
+        Ok(NativeBuildSpec {
+            frozen: None,
+            layout: NativeLayout::Standalone,
+            exec: true,
+            linker_build: Some(7),
+        })
+    );
+    assert_eq!(
+        NativeBuildSpec::parse_command("build --kernel --linker-build 42"),
+        Ok(NativeBuildSpec {
+            frozen: None,
+            layout: NativeLayout::Kernel,
+            exec: false,
+            linker_build: Some(42),
         })
     );
     assert_eq!(
@@ -452,12 +474,70 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
         "build --kernel --exec",
         "rustc app.rs && ld -T sandbox.ld",
         "build --exec extra",
+        "build --linker-build",
+        "build --linker-build 0",
+        "build --linker-build abc",
+        "build --linker-build 1 --linker-build 2",
+        "build --standalone --kernel",
     ] {
         assert!(
             NativeBuildSpec::parse_command(invalid).is_err(),
             "expected native command rejection for: {invalid:?}"
         );
     }
+
+    // Self-hosting linker selection accepts only deliberately pinned native app.elf artifacts.
+    let mut ld_reg = Builds::new();
+    let g_linux = ld_reg.begin();
+    ld_reg
+        .publish_with_backend(
+            g_linux,
+            BuildBackend::LinuxGuest,
+            vec![(String::from("app.elf"), b"\x7fELFlinux".to_vec())],
+            None,
+        )
+        .unwrap();
+    ld_reg.pin(g_linux).unwrap();
+    assert_eq!(
+        ld_reg.select_pinned_native(g_linux, "app.elf"),
+        Err("linker build_id must come from native_process backend")
+    );
+    let g_native = ld_reg.begin();
+    ld_reg
+        .publish_with_backend(
+            g_native,
+            BuildBackend::NativeProcess,
+            vec![(String::from("app.elf"), b"\x7fELFgenB".to_vec())],
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        ld_reg.select_pinned_native(g_native, "app.elf"),
+        Err("linker build_id must be pinned")
+    );
+    ld_reg.pin(g_native).unwrap();
+    assert_eq!(
+        ld_reg.select_pinned_native(g_native, "app.elf").unwrap().1,
+        b"\x7fELFgenB"
+    );
+    let g_kernel = ld_reg.begin();
+    ld_reg
+        .publish_with_backend(
+            g_kernel,
+            BuildBackend::NativeProcess,
+            vec![(String::from("kernel.elf"), b"\x7fELFkern".to_vec())],
+            Some(String::from("kernel.elf")),
+        )
+        .unwrap();
+    ld_reg.pin(g_kernel).unwrap();
+    assert_eq!(
+        ld_reg.select_pinned_native(g_kernel, "kernel.elf"),
+        Err("linker build_id cannot reference a kernel image")
+    );
+    assert_eq!(
+        ld_reg.select_pinned_native(g_kernel, "app.elf"),
+        Err("pinned linker build missing app.elf artifact")
+    );
     for reserved in [
         "out",
         "out/app.elf",

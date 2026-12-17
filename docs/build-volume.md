@@ -208,6 +208,14 @@ to a fresh Ring-3 address space with read-only workspace access, no nested child
 a 64 MiB memory ceiling, and a 10 s CPU limit. This interface transports token text (up to
 128 KiB request / 240 KiB reply) with call-site hygiene; full compiler callbacks remain open.
 
+The build service keeps the verified toolchain pin on the immutable `CRANBLD1`
+volume. For Stage 6 self-hosting linker bootstrap without mutating that volume,
+any native `build` command may also pass `--linker-build ID` referencing a
+deliberately pinned `native_process` build's `app.elf` artifact; the kernel
+loads that candidate linker in the same isolated Ring-3 worker sandbox, records
+`linker_build=ID linker_sha256=HEX` in the build metrics, and keeps the
+immutable `bin/ld` intact for immediate fallback if the candidate fails.
+
 ## Request contract
 
 A client sends `POST /build/toolchain/verify` with a JSON object. The required `sha256` field holds the manifest pin. An optional `commit` field pins the rustc revision. The response contains an integer `id`. The client polls `GET /build/toolchain/status?id=N` or sends `POST /build/toolchain/cancel?id=N`. A scan ends in `verified`, `failed` or `cancelled`. A second start fails while a scan runs. A stale ID cannot cancel a later scan.

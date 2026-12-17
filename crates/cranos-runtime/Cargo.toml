@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["math-shims"]
+math-shims = []
+
 [dependencies]
 cranos-boot-info = { path = "../cranos-boot-info" }
 libm = "0.2"

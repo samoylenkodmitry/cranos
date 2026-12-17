@@ -100,6 +100,7 @@ pub struct NativeBuildSpec {
     pub layout: NativeLayout,
     pub exec: bool,
     pub frozen: Option<crate::toolchain::Id>,
+    pub linker_build: Option<u64>,
 }
 
 impl NativeBuildSpec {
@@ -114,6 +115,7 @@ impl NativeBuildSpec {
             layout: NativeLayout::Sandbox,
             exec: false,
             frozen: None,
+            linker_build: None,
         }
     }
 
@@ -123,6 +125,7 @@ impl NativeBuildSpec {
             layout: NativeLayout::Kernel,
             exec: false,
             frozen: None,
+            linker_build: None,
         }
     }
 
@@ -134,47 +137,75 @@ impl NativeBuildSpec {
     /// - `"build --sandbox"` -> compile+link Ring-3 sandbox `out/app.elf` (compile-only)
     /// - `"build --kernel"` -> compile+link higher-half `out/kernel.elf` (compile-only)
     /// - `"build --frozen SHA256 [--exec|--kernel]"` -> use only the named source volume
+    /// - Any form may append `--linker-build ID` to link with a pinned native build's `app.elf`.
     pub fn parse_command(raw: &str) -> Result<Self, String> {
         let tokens: Vec<&str> = raw.split_whitespace().collect();
-        match tokens.as_slice() {
-            ["build", "--frozen", pin] | ["build", "--frozen", pin, "--exec"] => Ok(Self {
-                layout: NativeLayout::Standalone,
-                exec: tokens.len() == 4,
-                frozen: Some(crate::toolchain::digest(pin).map_err(String::from)?),
-            }),
-            ["build", "--frozen", pin, "--kernel"] => Ok(Self {
-                layout: NativeLayout::Kernel,
-                exec: false,
-                frozen: Some(crate::toolchain::digest(pin).map_err(String::from)?),
-            }),
-            ["build", "--frozen", _, "--kernel", "--exec"]
-            | ["build", "--frozen", _, "--exec", "--kernel"] => Err(String::from(
-                "native_process: --exec is only supported with standalone layout",
-            )),
-            ["build"] | ["build", "--standalone"] => Ok(Self {
-                layout: NativeLayout::Standalone,
-                exec: false,
-                frozen: None,
-            }),
-            ["build", "--exec"] | ["build", "--standalone", "--exec"] => Ok(Self {
-                layout: NativeLayout::Standalone,
-                exec: true,
-                frozen: None,
-            }),
-            ["build", "--sandbox"] => Ok(Self {
-                layout: NativeLayout::Sandbox,
-                exec: false,
-                frozen: None,
-            }),
-            ["build", "--kernel"] => Ok(Self::kernel()),
-            ["build", "--sandbox", "--exec"] | ["build", "--kernel", "--exec"] => Err(String::from(
-                "native_process: --exec is only supported with standalone layout",
-            )),
-            _ => Err(format!(
-                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel]')",
+        if tokens.first().copied() != Some("build") {
+            return Err(format!(
+                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel] [--linker-build ID]')",
                 raw.trim()
-            )),
+            ));
         }
+        let mut layout: Option<NativeLayout> = None;
+        let mut exec = false;
+        let mut frozen: Option<crate::toolchain::Id> = None;
+        let mut linker_build: Option<u64> = None;
+        let mut i = 1usize;
+        while i < tokens.len() {
+            match tokens[i] {
+                "--standalone" if layout.is_none() => layout = Some(NativeLayout::Standalone),
+                "--sandbox" if layout.is_none() => layout = Some(NativeLayout::Sandbox),
+                "--kernel" if layout.is_none() => layout = Some(NativeLayout::Kernel),
+                "--exec" if !exec => exec = true,
+                "--frozen" if frozen.is_none() => {
+                    i += 1;
+                    let pin = tokens.get(i).ok_or_else(|| {
+                        String::from("native_process: --frozen requires a SHA-256 pin")
+                    })?;
+                    frozen = Some(crate::toolchain::digest(pin).map_err(String::from)?);
+                }
+                "--linker-build" if linker_build.is_none() => {
+                    i += 1;
+                    let id_raw = tokens.get(i).ok_or_else(|| {
+                        String::from("native_process: --linker-build requires a positive build_id")
+                    })?;
+                    let id = id_raw
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| {
+                            format!(
+                                "native_process: invalid --linker-build '{id_raw}' (expected positive integer)"
+                            )
+                        })?;
+                    linker_build = Some(id);
+                }
+                _ => {
+                    return Err(format!(
+                        "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel] [--linker-build ID]')",
+                        raw.trim()
+                    ));
+                }
+            }
+            i += 1;
+        }
+        let layout = layout.unwrap_or(NativeLayout::Standalone);
+        if frozen.is_some() && layout == NativeLayout::Sandbox {
+            return Err(String::from(
+                "native_process: --frozen does not support --sandbox layout",
+            ));
+        }
+        if exec && layout != NativeLayout::Standalone {
+            return Err(String::from(
+                "native_process: --exec is only supported with standalone layout",
+            ));
+        }
+        Ok(Self {
+            layout,
+            exec,
+            frozen,
+            linker_build,
+        })
     }
 
     /// Resolves and validates `kernel_output` for [`BuildBackend::NativeProcess`].
@@ -793,6 +824,29 @@ impl Builds {
                 (p.id, items)
             })
             .collect()
+    }
+
+    /// Selects an explicit non-kernel ELF artifact produced by a deliberately pinned
+    /// [`BuildBackend::NativeProcess`] build (used for self-hosting toolchain bootstrap).
+    pub fn select_pinned_native(
+        &self,
+        build_id: u64,
+        artifact: &str,
+    ) -> Result<&File, &'static str> {
+        let Some(pinned) = self.pinned.iter().find(|p| p.id == build_id) else {
+            return Err("linker build_id must be pinned");
+        };
+        if pinned.backend != BuildBackend::NativeProcess {
+            return Err("linker build_id must come from native_process backend");
+        }
+        if pinned.kernel.as_deref() == Some(artifact) {
+            return Err("linker build_id cannot reference a kernel image");
+        }
+        pinned
+            .outputs
+            .iter()
+            .find(|(name, _)| name == artifact)
+            .ok_or("pinned linker build missing app.elf artifact")
     }
 
     pub fn select(

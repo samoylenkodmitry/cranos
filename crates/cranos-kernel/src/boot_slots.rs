@@ -10,7 +10,6 @@ use std::sync::OnceLock;
 
 struct Boot {
     slot: u8,
-    watchdog: u32,
     update: Option<BootUpdate>,
     esp_guid: [u8; 16],
 }
@@ -19,10 +18,9 @@ static BOOT: OnceLock<Boot> = OnceLock::new();
 static HEALTH: OnceLock<BootUpdate> = OnceLock::new();
 static INVALIDATED: AtomicBool = AtomicBool::new(false);
 
-pub fn init(slot: u8, watchdog: u32, extended: Option<&BootInfoV2>) {
+pub fn init(slot: u8, _watchdog: u32, extended: Option<&BootInfoV2>) {
     let _ = BOOT.set(Boot {
         slot,
-        watchdog,
         update: extended.map(|b| b.update),
         esp_guid: extended.map_or([0; 16], |b| b.esp_guid),
     });
@@ -202,6 +200,7 @@ pub fn promote_slot_b() -> Result<String, String> {
     }
     publish(&bytes, image, update.generation)?;
     INVALIDATED.store(true, Ordering::Release);
+    crate::hw_watchdog::on_trial_promoted();
     Ok(format!(
         "{{\"ok\":true,\"slot\":\"B\",\"promoted\":true,\"generation\":{},\"size\":{},\"sha256\":\"{}\"}}\n",
         update.generation,
@@ -227,7 +226,8 @@ pub fn clear_slot_b() -> Result<String, String> {
 pub fn status_json() -> String {
     let slot = active_slot_label();
     let boot = BOOT.get();
-    let wd = boot.map_or(0, |b| b.watchdog);
+    let hw = crate::hw_watchdog::status();
+    let wd = hw.active_timeout_secs;
     let u = boot.and_then(|b| b.update);
     let active = u.map(|u| hex(&u.active_kernel_sha256)).unwrap_or_default();
     let generation = u.map_or(0, |u| u.generation);
@@ -258,16 +258,25 @@ pub fn status_json() -> String {
     let size = meta.map_or(0, |m| m.image.size);
     let sha = meta.map(|m| hex(&m.image.hash)).unwrap_or_default();
     let rollback = trial && !promoted && !INVALIDATED.load(Ordering::Acquire);
+    let hw_bdf = match hw.bdf {
+        Some((b, d, f)) => format!("\"{b:02x}:{d:02x}.{f}\""),
+        None => String::from("null"),
+    };
     format!(
         concat!(
             "{{\"active_slot\":\"{}\",\"immutable_slot\":\"A\",\"watchdog_secs\":{},",
+            "\"explicit_watchdog_secs\":{},\"trial_watchdog_secs\":{},",
             "\"slot_b_present\":{},\"meta_present\":{},\"tries\":{},\"promoted\":{},",
             "\"size\":{},\"sha256\":\"{}\",\"rollback_armed\":{},",
             "\"generation\":{},\"trial_boot\":{},\"healthy_trial\":{},\"active_kernel_sha256\":\"{}\",",
-            "\"stable_generation\":{},\"stable_sha256\":\"{}\"}}\n"
+            "\"stable_generation\":{},\"stable_sha256\":\"{}\",",
+            "\"hw_watchdog\":\"{}\",\"hw_watchdog_bdf\":{},\"hw_watchdog_armed\":{},",
+            "\"hw_watchdog_timeout_secs\":{},\"hw_watchdog_fired_prev\":{},\"hw_watchdog_pets\":{}}}\n"
         ),
         slot,
         wd,
+        hw.explicit_timeout_secs,
+        hw.trial_timeout_secs,
         present,
         meta.is_some(),
         tries,
@@ -280,6 +289,12 @@ pub fn status_json() -> String {
         healthy,
         active,
         stable_generation,
-        stable_hash
+        stable_hash,
+        hw.kind,
+        hw_bdf,
+        hw.armed,
+        hw.hw_timeout_secs,
+        hw.fired_prev,
+        hw.pets
     )
 }

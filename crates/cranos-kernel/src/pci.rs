@@ -45,6 +45,38 @@ unsafe fn inl(port: u16) -> u32 {
     val
 }
 
+#[inline]
+unsafe fn outw(port: u16, val: u16) {
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") val, options(nomem, nostack, preserves_flags))
+    };
+}
+
+#[inline]
+unsafe fn inw(port: u16) -> u16 {
+    let val: u16;
+    unsafe {
+        asm!("in ax, dx", in("dx") port, out("ax") val, options(nomem, nostack, preserves_flags))
+    };
+    val
+}
+
+#[inline]
+unsafe fn outb(port: u16, val: u8) {
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags))
+    };
+}
+
+#[inline]
+unsafe fn inb(port: u16) -> u8 {
+    let val: u8;
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") val, options(nomem, nostack, preserves_flags))
+    };
+    val
+}
+
 fn config_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     0x8000_0000u32
         | ((bus as u32) << 16)
@@ -68,6 +100,42 @@ pub(crate) fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
     unsafe {
         outl(PCI_CONFIG_ADDR, addr);
         outl(PCI_CONFIG_DATA, val);
+    }
+}
+
+pub(crate) fn pci_read16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
+    let _guard = crate::sync::PCI_CF8_LOCK.lock();
+    let addr = config_address(bus, dev, func, offset);
+    unsafe {
+        outl(PCI_CONFIG_ADDR, addr);
+        inw(PCI_CONFIG_DATA + u16::from(offset & 2))
+    }
+}
+
+pub(crate) fn pci_write16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
+    let _guard = crate::sync::PCI_CF8_LOCK.lock();
+    let addr = config_address(bus, dev, func, offset);
+    unsafe {
+        outl(PCI_CONFIG_ADDR, addr);
+        outw(PCI_CONFIG_DATA + u16::from(offset & 2), val);
+    }
+}
+
+pub(crate) fn pci_read8(bus: u8, dev: u8, func: u8, offset: u8) -> u8 {
+    let _guard = crate::sync::PCI_CF8_LOCK.lock();
+    let addr = config_address(bus, dev, func, offset);
+    unsafe {
+        outl(PCI_CONFIG_ADDR, addr);
+        inb(PCI_CONFIG_DATA + u16::from(offset & 3))
+    }
+}
+
+pub(crate) fn pci_write8(bus: u8, dev: u8, func: u8, offset: u8, val: u8) {
+    let _guard = crate::sync::PCI_CF8_LOCK.lock();
+    let addr = config_address(bus, dev, func, offset);
+    unsafe {
+        outl(PCI_CONFIG_ADDR, addr);
+        outb(PCI_CONFIG_DATA + u16::from(offset & 3), val);
     }
 }
 

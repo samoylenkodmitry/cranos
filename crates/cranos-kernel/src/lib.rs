@@ -35,6 +35,7 @@ mod gpu_bridge;
 mod gpu_hal;
 mod gpu_status;
 mod hda;
+mod hw_watchdog;
 mod hwids;
 mod idt;
 mod i2c_hid;
@@ -1613,10 +1614,18 @@ fn kernel_main(
     });
     let update = extended.map(|b| b.update);
     boot_slots::init(boot_info.active_slot, boot_info.watchdog_secs, extended);
+    let trial_watchdog_secs =
+        cranos_boot_info::watchdog::decode_trial_watchdog_word(boot_info.trial_watchdog_tagged);
+    let initial_watchdog_secs = cranos_boot_info::watchdog::WatchdogPolicy::new(
+        boot_info.watchdog_secs,
+        trial_watchdog_secs,
+        update.is_some_and(|u| u.trial_boot != 0),
+    )
+    .effective_secs();
     kprintln!(
         "[boot] Active slot={} watchdog={}s",
         boot_slots::active_slot_label(),
-        boot_info.watchdog_secs
+        initial_watchdog_secs
     );
     fb::register_diag_fb(&boot_info.fb);
     fb::diag_strip(1, 0x0038_BDF8, 6);
@@ -1705,6 +1714,8 @@ fn kernel_main(
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr, devices);
     trace.mark("nvme");
     ring0::init(boot_info.pml4_phys_addr);
+    let is_trial_boot = update.is_some_and(|u| u.trial_boot != 0);
+    hw_watchdog::init(boot_info.watchdog_secs, trial_watchdog_secs, is_trial_boot);
     let esp_vols = fat32::init();
     // Read one byte beyond the expected value. An invalid or truncated
     // diagnostic request must not start benchmarks on an ordinary boot.
@@ -2028,10 +2039,13 @@ fn kernel_main(
         mark_ready(&mut trace, session.is_some());
         None
     };
-    let watchdog_secs = boot_info.watchdog_secs;
-    if watchdog_secs > 0 {
-        kprintln!("[watchdog] Unattended failsafe armed: {}s idle -> auto-reboot", watchdog_secs);
-        net::set_watchdog_left_s(watchdog_secs);
+    let initial_watchdog_secs = hw_watchdog::active_timeout_secs();
+    if initial_watchdog_secs > 0 {
+        kprintln!(
+            "[watchdog] Unattended failsafe armed: {}s idle -> auto-reboot",
+            initial_watchdog_secs
+        );
+        net::set_watchdog_left_s(initial_watchdog_secs);
     }
 
     let mut last_blink_ns = cpu::now_nanos();
@@ -2997,28 +3011,40 @@ fn kernel_main(
             }
         }
 
-        // Refresh UI network summary and enforce optional unattended ESP watchdog
+        // Refresh UI network summary and enforce active watchdog policy (explicit ESP and/or Slot B trial).
         let now_net = cpu::now_nanos();
         if now_net.saturating_sub(last_net_check_ns) >= 1_000_000_000 {
             last_net_check_ns = now_net;
-            if watchdog_secs > 0 {
+            let active_watchdog_secs = hw_watchdog::active_timeout_secs();
+            if active_watchdog_secs > 0 {
                 watchdog_activity_ns = watchdog_activity_ns.max(net::last_remote_activity_ns());
                 if session.as_ref().is_some_and(LlmSession::is_busy) {
                     watchdog_activity_ns = now_net;
                 }
                 let elapsed_s = (now_net.saturating_sub(watchdog_activity_ns) / 1_000_000_000) as u32;
-                let left = watchdog_secs.saturating_sub(elapsed_s);
-                net::set_watchdog_left_s(left);
-                if left == 0 {
-                    kprintln!(
-                        "[watchdog] {}s unattended timeout expired -> rebooting to default OS",
-                        watchdog_secs
-                    );
-                    interactive::checkpoint();
-                    hda::stop();
-                    power::restore_auto_fans();
-                    cpu::reboot();
+                match hw_watchdog::check_elapsed(elapsed_s) {
+                    cranos_boot_info::watchdog::WatchdogDeadline::Expired => {
+                        kprintln!(
+                            "[watchdog] {}s unattended timeout expired -> rebooting to default OS",
+                            active_watchdog_secs
+                        );
+                        interactive::checkpoint();
+                        hda::stop();
+                        power::restore_auto_fans();
+                        cpu::reboot();
+                    }
+                    cranos_boot_info::watchdog::WatchdogDeadline::Remaining(left) => {
+                        net::set_watchdog_left_s(left);
+                        hw_watchdog::pet();
+                    }
+                    cranos_boot_info::watchdog::WatchdogDeadline::Disabled => {
+                        net::set_watchdog_left_s(0);
+                        hw_watchdog::pet();
+                    }
                 }
+            } else {
+                net::set_watchdog_left_s(0);
+                hw_watchdog::pet();
             }
             let cur_net = net::summary_line();
             let mut s = shared.borrow_mut();

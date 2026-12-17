@@ -368,6 +368,12 @@ pub fn validate_driver_pci_target(
             target.bus, target.dev, target.func
         ));
     }
+    if target.vendor == 0x8086 && target.device == 0x25AB {
+        return Err(format!(
+            "refusing driver PCI isolation on {:02x}:{:02x}.{} ({:04x}:{:04x}): hardware watchdog controller",
+            target.bus, target.dev, target.func, target.vendor, target.device
+        ));
+    }
     let forbidden = match (target.class_code, target.subclass) {
         (0x01, 0x01) => Some("legacy IDE storage controller (boot-critical)"),
         (0x03, _) => Some("display/GPU controller (managed by GPU arbiter)"),

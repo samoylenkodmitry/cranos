@@ -2383,3 +2383,20 @@ fn vtd_drhd_and_rmrr_resolve_pcie_bridge_subhierarchies_and_fail_closed() {
     assert!(!is_io_page_fault_for_device(wrong_devfn, 0x0100, true));
     assert!(!is_io_page_fault_for_device(non_iopf, 0x0100, true));
 }
+
+#[test]
+fn hardware_watchdog_i6300esb_is_refused_for_ring3_pci_isolation() {
+    let wdt = PciDeviceTarget {
+        bus: 0,
+        dev: 8,
+        func: 0,
+        vendor: 0x8086,
+        device: 0x25AB,
+        class_code: 0x08,
+        subclass: 0x80,
+        prog_if: 0x00,
+        flr_supported: false,
+    };
+    let err = validate_driver_pci_target(wdt, &[]).unwrap_err();
+    assert!(err.contains("watchdog"), "unexpected error: {err}");
+}

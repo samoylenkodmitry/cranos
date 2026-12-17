@@ -106,6 +106,7 @@ def build_image(
     token: str | None = None,
     net_cfg: str | None = None,
     watchdog: int | None = None,
+    trial_watchdog: int | None = None,
     boot_model: str | None = None,
     slot_b: str | None = None,
     slot_b_meta: str | None = None,
@@ -186,6 +187,8 @@ def build_image(
         cfg_files.append((b"MODEL   CFG", data))
     if watchdog and watchdog > 0:
         cfg_files.append((b"WATCHDOG   ", f"{watchdog}\n".encode("utf-8")))
+    if trial_watchdog and trial_watchdog > 0:
+        cfg_files.append((b"TRIALWDT   ", f"{trial_watchdog}\n".encode("utf-8")))
     if slot_b_meta:
         with open(slot_b_meta, "rb") as mf:
             cfg_files.append((b"SLOTB   MET", mf.read()))
@@ -501,6 +504,7 @@ if __name__ == "__main__":
     p.add_argument("--net", default=None, help='Static IPv4 fallback (e.g. "ip=192.168.50.99 mask=255.255.255.0 gw=192.168.50.1 dns=1.1.1.1")')
     p.add_argument("--boot-model", help="Load this exact GET /models path at boot (e.g. vol0:/cranos/chat.gguf)")
     p.add_argument("--watchdog", type=int, default=None, help="Optional unattended auto-reboot watchdog in seconds (20..600)")
+    p.add_argument("--trial-watchdog", type=int, default=None, help="Optional Slot B trial-only watchdog in seconds (4..600)")
     p.add_argument("--slot-b", default=None, help="Optional Slot B kernel ELF to embed as /EFI/cranos/CRANOS_B.ELF")
     p.add_argument("--slot-b-meta", default=None, help="Optional Slot B metadata file to embed as /EFI/cranos/SLOTB.MET")
     args = p.parse_args()
@@ -514,6 +518,7 @@ if __name__ == "__main__":
         token=args.token,
         net_cfg=args.net,
         watchdog=args.watchdog,
+        trial_watchdog=args.trial_watchdog,
         boot_model=args.boot_model,
         slot_b=args.slot_b,
         slot_b_meta=args.slot_b_meta,

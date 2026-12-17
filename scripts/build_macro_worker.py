@@ -121,6 +121,7 @@ def build(rust, source, work, dest):
                                       link, f"-Clink-arg={obj}"], env=env)
     executable, = [e["executable"] for e in map(json.loads, events.splitlines()) if e.get("executable")]
     # Only publish after the compiler, registry check and link have succeeded.
+    dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as stage:
         output = Path(stage) / "worker.elf"
         shutil.copyfile(executable, output)

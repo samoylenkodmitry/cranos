@@ -1359,9 +1359,37 @@ pub fn cranos_codegen_backend(name: Option<&str>) -> Result<Box<dyn CodegenBacke
             "rustc_target",
         ]
     )
+    # Keep the standalone assembler tests and the hosted compiler on identical
+    # sources. Cargo resolves this private path dependency in rustc's workspace.
+    assembler = root / "tools/native-rustc/assembler"
+    planned["compiler/cranos_asm/Cargo.toml"] = (
+        (assembler / "Cargo.toml").read_text().split("[dev-dependencies]")[0]
+    )
+    planned["compiler/cranos_asm/src/lib.rs"] = (assembler / "src/lib.rs").read_text()
+    clif = "compiler/rustc_codegen_cranelift/src"
+    planned[f"{clif}/cranos_global_asm.rs"] = (assembler / "hosted.rs").read_text()
+    external = '#[cfg(not(target_os = "cranos"))]\n'
+    sub(
+        f"{clif}/global_asm.rs",
+        ("use std::io::Write;", external + "use std::io::Write;"),
+        ("use std::path::{Path, PathBuf};", external + "use std::path::{Path, PathBuf};"),
+        ("use std::process::{Command, Stdio};", external + "use std::process::{Command, Stdio};"),
+        ("use rustc_session::Session;", external + "use rustc_session::Session;"),
+        (
+            "#[derive(Debug)]\npub(crate) struct GlobalAsmConfig {",
+            '#[cfg(target_os = "cranos")]\n'
+            '#[path = "cranos_global_asm.rs"]\nmod hosted;\n'
+            '#[cfg(target_os = "cranos")]\n'
+            'pub(crate) use hosted::{GlobalAsmConfig, compile_global_asm};\n\n'
+            + external + "#[derive(Debug)]\npub(crate) struct GlobalAsmConfig {",
+        ),
+        ("impl GlobalAsmConfig {", external + "impl GlobalAsmConfig {"),
+        ("pub(crate) fn compile_global_asm(", external + "pub(crate) fn compile_global_asm("),
+    )
     sub(
         "compiler/rustc_codegen_cranelift/Cargo.toml",
         ('crate-type = ["dylib"]', 'crate-type = ["rlib"]'),
+        ('[dependencies]', '[dependencies]\ncranos-asm = { path = "../cranos_asm" }'),
         ('smallvec = "1.8.1"', f'smallvec = "1.8.1"\n{clif_deps}'),
     )
     sub(

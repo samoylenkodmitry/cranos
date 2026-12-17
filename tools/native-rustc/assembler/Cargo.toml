@@ -1,0 +1,14 @@
+[package]
+name = "cranos-asm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+asm-kit = { version = "=0.2.1", default-features = false, features = ["x86_64", "avx"] }
+object = { version = "=0.39.1", default-features = false, features = ["write", "elf"] }
+
+[dev-dependencies]
+object = { version = "=0.39.1", default-features = false, features = ["read_core"] }
+
+[workspace]

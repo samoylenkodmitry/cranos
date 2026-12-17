@@ -33,6 +33,23 @@ use alloc::format;
 use alloc::vec::Vec;
 use cranos_hosted::sys;
 
+// Both exported text and Cranelift's generated inline wrappers must survive
+// the native archive and link steps. The output depends on the assembly.
+core::arch::global_asm!(
+    ".globl twice",
+    "twice:",
+    "mov rax, rdi",
+    "add rax, rax",
+    "ret",
+    // Compile both instruction sets without requiring either CPU feature.
+    ".globl vector_ops",
+    "vector_ops:",
+    "vfmaddsd xmm0, xmm1, xmm2, xmm3",
+    "vfmadd213ss xmm0, xmm1, xmm2",
+    "ret",
+);
+unsafe extern "C" { fn twice(input: u64) -> u64; }
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.boot")]
 pub extern "C" fn _start(version: u64) -> ! {
@@ -41,7 +58,12 @@ pub extern "C" fn _start(version: u64) -> ! {
 
 fn app_main() -> i32 {
     let items: Vec<u64> = (1..=6).collect();
-    let total: u64 = items.iter().sum::<u64>() * 2;
+    let total = unsafe {
+        core::arch::asm!("pause", options(nomem, nostack));
+        let mut value = items.iter().sum::<u64>().pow(2) as f64;
+        core::arch::asm!("sqrtsd {x}, {x}", x = inout(xmm_reg) value, options(nomem, nostack));
+        twice(value as u64)
+    };
     let msg = format!("NATIVE_CRANOS_RUSTC_OK sum={total}\n");
     let _ = sys::write(1, msg.as_bytes());
     0
@@ -296,6 +318,16 @@ def run(tmp: Path, args):
         assert bad_build.startswith("error:"), bad_build
         assert "E0308" in bad_build or "mismatched types" in bad_build, bad_build
         assert "worker_allocated_after=0 arena_bytes_after=0" in bad_build, bad_build
+        # An encoder failure must keep the previous artifact runnable.
+        invalid = HOSTED_APP_RS.replace('"add rax, rax"', '"invalidopcode"')
+        call_tool(client, "write_file", path="/ram/main.rs", content=invalid)
+        asm_error = call_tool(
+            client, "vm_exec", action="run", backend="native_process", inputs="main.rs", cmd="build"
+        )
+        assert asm_error.startswith("error:") and "CranOS assembly failed" in asm_error, asm_error
+        assert "CRANOS_LD_OK" not in asm_error and "panicked" not in asm_error, asm_error
+        assert "worker_allocated_after=0 arena_bytes_after=0" in asm_error, asm_error
+        print("PASS native global_asm, inline asm and invalid instruction diagnostic", flush=True)
         pinned_after_fail = call_tool(client, "vm_exec", action="pinned")
         assert f"build_id={good_id}:" in pinned_after_fail, pinned_after_fail
         stale = post_json(client, "/worker/start", current, expected=422)

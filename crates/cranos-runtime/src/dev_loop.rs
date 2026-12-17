@@ -439,6 +439,20 @@ impl SourceSnapshotStore {
                 "source snapshot total size {total} B exceeds limit {MAX_SNAPSHOT_TOTAL_BYTES} B"
             ));
         }
+        // Validate the final tree for file/directory ancestor collisions after all upserts and
+        // deletions (permits atomic file-to-directory replacement and catches non-adjacent keys
+        // such as `code`, `code-extra.rs`, `code/lib.rs`).
+        for path in files.keys() {
+            let mut prefix = path.as_str();
+            while let Some((dir, _)) = prefix.rsplit_once('/') {
+                if files.contains_key(dir) {
+                    return Err(format!(
+                        "snapshot path collision: '{path}' conflicts with file '{dir}'"
+                    ));
+                }
+                prefix = dir;
+            }
+        }
         let sha256 = compute_snapshot_sha256(&files);
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -1013,7 +1027,22 @@ pub struct RestoredDevLedger {
     pub ledger: DevLedger,
     pub active_bank: Option<usize>,
     pub unreadable_banks: usize,
+    pub corrupt_banks: usize,
     pub warnings: Vec<String>,
+}
+
+impl RestoredDevLedger {
+    /// Returns `true` when boot recovery must suspend policy/dev mutations fail-closed:
+    /// - Any bank had an unresolved I/O read error (e.g., gen-1 grant readable while gen-2
+    ///   revocation bank failed to read).
+    /// - No valid bank was found, yet at least one bank existed and was corrupt (never silently
+    ///   reset an existing corrupted store to default policy).
+    /// Fresh empty media (`active_bank == None, unreadable == 0, corrupt == 0`) and one valid
+    /// bank alongside a single torn/corrupt bank (`active_bank == Some(_), unreadable == 0`)
+    /// remain healthy.
+    pub const fn should_suspend_store(&self) -> bool {
+        self.unreadable_banks > 0 || (self.active_bank.is_none() && self.corrupt_banks > 0)
+    }
 }
 
 /// Failure classification returned by [`commit_ledger_to`] so callers distinguish clean aborts
@@ -1040,6 +1069,7 @@ impl DevPersistError {
 pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
     let mut best: Option<(usize, DevLedger)> = None;
     let mut unreadable_banks = 0usize;
+    let mut corrupt_banks = 0usize;
     let mut warnings = Vec::new();
     for (bank, name) in DEV_STORE_BANKS.iter().enumerate() {
         match io.read_bank(name) {
@@ -1053,7 +1083,10 @@ pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
                         best = Some((bank, ledger));
                     }
                 }
-                Err(err) => warnings.push(format!("bank {bank} ({name}) invalid: {err}")),
+                Err(err) => {
+                    corrupt_banks += 1;
+                    warnings.push(format!("bank {bank} ({name}) invalid: {err}"));
+                }
             },
             Ok(None) => {}
             Err(err) => {
@@ -1067,12 +1100,14 @@ pub fn restore_ledger_from<IO: DevStoreIo>(io: &IO) -> RestoredDevLedger {
             ledger,
             active_bank: Some(bank),
             unreadable_banks,
+            corrupt_banks,
             warnings,
         },
         None => RestoredDevLedger {
             ledger: DevLedger::new(),
             active_bank: None,
             unreadable_banks,
+            corrupt_banks,
             warnings,
         },
     }

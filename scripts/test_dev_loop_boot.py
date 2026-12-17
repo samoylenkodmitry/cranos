@@ -631,7 +631,10 @@ def exercise_boot1(
             r["input_sha256"] is None and r["parent_receipt_id"] is None for r in trial_recs
         ), trial_recs
     install_recs = [r for r in recs["receipts"] if r["op"] == "driver.install" and r["ok"]]
-    assert len(install_recs) == 2 and all(r["parent_receipt_id"] is not None for r in install_recs), install_recs
+    assert len(install_recs) == 2, install_recs
+    assert trial_recs[0]["id"] != trial_recs[1]["id"], trial_recs
+    assert install_recs[0]["parent_receipt_id"] == trial_recs[0]["id"], (trial_recs, install_recs)
+    assert install_recs[1]["parent_receipt_id"] == trial_recs[1]["id"], (trial_recs, install_recs)
 
     state["boot1_head"] = head
     state["boot1_count"] = len(recs["receipts"])

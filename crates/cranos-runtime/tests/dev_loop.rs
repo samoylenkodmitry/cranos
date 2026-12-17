@@ -184,6 +184,49 @@ fn source_snapshot_store_immutability_hashing_search_and_path_guards() {
     // Unknown parent or empty resulting snapshot fails closed.
     assert!(store.create_snapshot(Some(999), &[(String::from("a.rs"), Some(b"x".to_vec()))]).is_err());
     assert!(store.create_snapshot(Some(s1.id), &[(String::from("src/main.rs"), None)]).is_err());
+
+    // File/directory ancestor collisions fail closed (both adjacent and non-adjacent sorted keys),
+    // while an atomic file-to-directory replacement deleting the old file succeeds.
+    assert!(
+        store
+            .create_snapshot(
+                None,
+                &[
+                    (String::from("code"), Some(b"file".to_vec())),
+                    (String::from("code/lib.rs"), Some(b"pub fn x(){}".to_vec())),
+                ],
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .create_snapshot(
+                None,
+                &[
+                    (String::from("code"), Some(b"file".to_vec())),
+                    (String::from("code-extra.rs"), Some(b"fn e(){}".to_vec())),
+                    (String::from("code/lib.rs"), Some(b"pub fn x(){}".to_vec())),
+                ],
+            )
+            .is_err()
+    );
+    let s_file = store
+        .create_snapshot(
+            None,
+            &[(String::from("code"), Some(b"file".to_vec()))],
+        )
+        .unwrap();
+    let s_dir = store
+        .create_snapshot(
+            Some(s_file.id),
+            &[
+                (String::from("code"), None),
+                (String::from("code/lib.rs"), Some(b"pub fn x(){}".to_vec())),
+            ],
+        )
+        .unwrap();
+    assert_eq!(s_dir.files.len(), 1);
+    assert!(s_dir.files.contains_key("code/lib.rs"));
 }
 
 #[test]
@@ -555,12 +598,51 @@ fn durable_commit_reconciles_ambiguous_readback_and_rejects_non_elf_builds() {
     bad_anchor[bl..].copy_from_slice(&crc2.to_le_bytes());
     assert!(DevLedger::decode(&bad_anchor).is_err());
 
-    // 4. `restore_ledger_from` reports unreadable banks when media fails on boot.
-    let bad_store = MemDevStore::default();
-    *bad_store.fail_read_bank.borrow_mut() = Some(String::from(DEV_STORE_BANKS[0]));
-    let restored_bad = restore_ledger_from(&bad_store);
-    assert_eq!(restored_bad.active_bank, None);
-    assert_eq!(restored_bad.unreadable_banks, 1);
+    // 4. `restore_ledger_from` + `should_suspend_store()` boot policy recovery matrix:
+    //    - Fresh empty media -> healthy (`should_suspend_store == false`)
+    //    - Valid bank + torn corrupt sibling -> healthy (`should_suspend_store == false`)
+    //    - Readable gen-1 grant + I/O error on gen-2 revocation bank -> SUSPENDED!
+    //    - Both existing banks corrupt (no valid bank) -> SUSPENDED!
+    let empty_store = MemDevStore::default();
+    let restored_empty = restore_ledger_from(&empty_store);
+    assert_eq!(restored_empty.active_bank, None);
+    assert!(!restored_empty.should_suspend_store());
+
+    let torn_sibling = MemDevStore::default();
+    let mut g1 = DevLedger::new();
+    let mut b_g1 = None;
+    g1.set_policy(
+        DevCaller::User,
+        AutonomyPolicyPatch {
+            allow_llm_driver_install: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    persist_ledger_to(&torn_sibling, &mut g1, &mut b_g1).unwrap();
+    torn_sibling.set_bank(DEV_STORE_BANKS[1], b"torn-half-write".to_vec());
+    let restored_torn = restore_ledger_from(&torn_sibling);
+    assert_eq!(restored_torn.active_bank, Some(0));
+    assert_eq!(restored_torn.corrupt_banks, 1);
+    assert!(!restored_torn.should_suspend_store());
+
+    // Readable gen-1 grant on bank 0 + unresolved I/O error on bank 1 (gen-2 revocation).
+    let io_err_sibling = MemDevStore::default();
+    io_err_sibling.set_bank(DEV_STORE_BANKS[0], torn_sibling.get_bank(DEV_STORE_BANKS[0]).unwrap());
+    *io_err_sibling.fail_read_bank.borrow_mut() = Some(String::from(DEV_STORE_BANKS[1]));
+    let restored_io_err = restore_ledger_from(&io_err_sibling);
+    assert_eq!(restored_io_err.active_bank, Some(0));
+    assert_eq!(restored_io_err.unreadable_banks, 1);
+    assert!(restored_io_err.should_suspend_store());
+
+    // Both existing banks corrupt -> must suspend rather than restoring default policy.
+    let both_corrupt = MemDevStore::default();
+    both_corrupt.set_bank(DEV_STORE_BANKS[0], b"corrupt-0".to_vec());
+    both_corrupt.set_bank(DEV_STORE_BANKS[1], b"corrupt-1".to_vec());
+    let restored_corrupt = restore_ledger_from(&both_corrupt);
+    assert_eq!(restored_corrupt.active_bank, None);
+    assert_eq!(restored_corrupt.corrupt_banks, 2);
+    assert!(restored_corrupt.should_suspend_store());
 
     // 5. Text/log-only builds dropped by `Builds::publish_with_backend` MUST fail closed in
     //    `select_published_artifact`, while a real published ELF succeeds with exact SHA-256.

@@ -94,10 +94,14 @@ struct DevTestReport {
 struct PendingDriverTrialLink {
     job_id: u64,
     name: String,
+    revision: u32,
     caller: DevCaller,
     source_sha256: Option<[u8; 32]>,
     parent_receipt_id: Option<u64>,
+    commit_failed_once: bool,
 }
+
+type TrialIdentityKey = (String, u32, [u8; 32], Option<[u8; 32]>);
 
 struct DevLoopState {
     ledger: DevLedger,
@@ -109,6 +113,7 @@ struct DevLoopState {
     pending_build: Option<(u64, u64, [u8; 32], BuildBackend)>,
     pending_test: Option<(u64, [u8; 32])>,
     pending_driver_trial: Option<PendingDriverTrialLink>,
+    verified_trial_receipts: BTreeMap<TrialIdentityKey, u64>,
     last_build_id: Option<u64>,
     last_test_id: Option<u64>,
 }
@@ -125,6 +130,7 @@ impl DevLoopState {
             pending_build: None,
             pending_test: None,
             pending_driver_trial: None,
+            verified_trial_receipts: BTreeMap::new(),
             last_build_id: None,
             last_test_id: None,
         }
@@ -299,52 +305,76 @@ pub fn restore() {
     let mut st = DEV_STATE.lock();
     st.ledger = restored.ledger;
     st.active_bank = restored.active_bank;
-    if restored.active_bank.is_none() && restored.unreadable_banks > 0 {
+    if restored.should_suspend_store() {
         st.store_unavailable = Some(restored.warnings.join("; "));
         kprintln!(
-            "[dev] Store marked unavailable after unreadable boot banks: {}",
+            "[dev] Store suspended fail-closed at boot (unreadable={} corrupt={}): {}",
+            restored.unreadable_banks,
+            restored.corrupt_banks,
             st.store_unavailable.as_deref().unwrap_or("")
         );
     }
 }
 
-fn flush_pending_driver_trial() {
+/// Attempts to durably commit the receipt for a completed `driver.trial` job.
+/// Retains `pending_driver_trial` on commit failure so subsequent explicit operations retry rather
+/// than silently dropping the job's receipt linkage, while avoiding per-frame I/O hammering in
+/// background `poll()` when `force_retry` is `false`.
+fn flush_pending_driver_trial(force_retry: bool) -> Result<(), (u16, String)> {
     let pending_trial = DEV_STATE.lock().pending_driver_trial.clone();
-    if let Some(link) = pending_trial
-        && let Some((passed, elf_sha256, detail)) = driver_host::completed_trial_summary(link.job_id)
-    {
-        // Consume the pending link atomically before persisting so the same trial cannot be
-        // recorded twice.
-        let taken = {
+    let Some(link) = pending_trial else {
+        return Ok(());
+    };
+    if link.commit_failed_once && !force_retry {
+        return Ok(());
+    }
+    let Some((passed, elf_sha256, detail)) = driver_host::completed_trial_summary(link.job_id) else {
+        return Ok(());
+    };
+    let rev_detail = format!("rev={} {detail}", link.revision);
+    match commit_new_receipt(NewReceipt {
+        timestamp_ns: cpu::now_nanos(),
+        op: DevOp::DriverTrial,
+        caller: link.caller,
+        ok: passed,
+        policy_denied: false,
+        subject: &link.name,
+        input_sha256: link.source_sha256,
+        artifact_sha256: Some(elf_sha256),
+        parent_receipt_id: link.parent_receipt_id,
+        detail: &rev_detail,
+    }) {
+        Ok(receipt) => {
             let mut st = DEV_STATE.lock();
             if st
                 .pending_driver_trial
                 .as_ref()
                 .is_some_and(|p| p.job_id == link.job_id)
             {
-                st.pending_driver_trial.take()
-            } else {
-                None
+                st.pending_driver_trial = None;
             }
-        };
-        if let Some(link) = taken
-            && let Err((_, err)) = commit_new_receipt(NewReceipt {
-                timestamp_ns: cpu::now_nanos(),
-                op: DevOp::DriverTrial,
-                caller: link.caller,
-                ok: passed,
-                policy_denied: false,
-                subject: &link.name,
-                input_sha256: link.source_sha256,
-                artifact_sha256: Some(elf_sha256),
-                parent_receipt_id: link.parent_receipt_id,
-                detail: &detail,
-            })
-        {
+            let key = (link.name, link.revision, elf_sha256, link.source_sha256);
+            if passed {
+                st.verified_trial_receipts.insert(key, receipt.id);
+            } else {
+                st.verified_trial_receipts.remove(&key);
+            }
+            Ok(())
+        }
+        Err((code, err)) => {
+            {
+                let mut st = DEV_STATE.lock();
+                if let Some(p) = st.pending_driver_trial.as_mut()
+                    && p.job_id == link.job_id
+                {
+                    p.commit_failed_once = true;
+                }
+            }
             kprintln!(
-                "[dev] DriverTrial receipt commit failed for job {}: {err}",
+                "[dev] DriverTrial receipt commit failed for job {} (retaining for retry): {err}",
                 link.job_id
             );
+            Err((code, err))
         }
     }
 }
@@ -468,7 +498,7 @@ pub fn poll() -> bool {
     }
 
     // 3. Record chained kernel receipt as soon as a tracked `driver.trial` finishes.
-    flush_pending_driver_trial();
+    let _ = flush_pending_driver_trial(false);
 
     busy
 }
@@ -518,7 +548,7 @@ fn format_receipt_json(r: &DevReceipt) -> String {
 
 /// Formats status, chain validity, policy, and active job state as JSON (`GET /dev/status`).
 pub fn status_json() -> String {
-    flush_pending_driver_trial();
+    let _ = flush_pending_driver_trial(true);
     let build_busy = build_slot().busy();
     let test_busy = test_slot().busy();
     let st = DEV_STATE.lock();
@@ -552,7 +582,7 @@ pub fn status_json() -> String {
 
 /// Formats the full hash-chained receipt ledger (`GET /dev/receipts`).
 pub fn receipts_json() -> String {
-    flush_pending_driver_trial();
+    let _ = flush_pending_driver_trial(true);
     let st = DEV_STATE.lock();
     let chain_valid = st.ledger.verify_chain().is_ok();
     let head_hex = hex_encode_32(&st.ledger.chain_head_hash());
@@ -1637,8 +1667,9 @@ fn handle_driver_trial(
     caller: DevCaller,
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
-    flush_pending_driver_trial();
     let name = opt_str(obj, "name")?.unwrap_or("driver");
+    let revision = opt_u64_range(obj, "revision", 1, u64::from(u32::MAX))?
+        .map_or(1u32, |n| n as u32);
     let build_id = opt_u64_id(obj, "build_id")?;
     let artifact = opt_str(obj, "artifact")?;
     let esp_elf = opt_str(obj, "elf")?;
@@ -1651,6 +1682,7 @@ fn handle_driver_trial(
         declared_src,
         None,
     )?;
+    flush_pending_driver_trial(true)?;
 
     // Derive authoritative source digest and build parent receipt strictly from the exact
     // `build_id` report + actual ELF artifact digest. An unrelated ESP binary must never acquire
@@ -1757,12 +1789,17 @@ fn handle_driver_trial(
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp)
         && let Some(job_id) = val.get("id").and_then(|v| v.as_u64())
     {
-        DEV_STATE.lock().pending_driver_trial = Some(PendingDriverTrialLink {
+        let mut st = DEV_STATE.lock();
+        // Starting a new trial supersedes any prior verified trial receipt for this driver name.
+        st.verified_trial_receipts.retain(|(k_name, _, _, _), _| k_name != name);
+        st.pending_driver_trial = Some(PendingDriverTrialLink {
             job_id,
             name: String::from(name),
+            revision,
             caller,
             source_sha256: authoritative_src,
             parent_receipt_id,
+            commit_failed_once: false,
         });
     }
     Ok(resp)
@@ -1772,7 +1809,7 @@ fn handle_driver_install(
     caller: DevCaller,
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<String, (u16, String)> {
-    flush_pending_driver_trial();
+    let flush_res = flush_pending_driver_trial(true);
     let name = opt_str(obj, "name")?
         .ok_or_else(|| (400, String::from("driver.install requires string field 'name'")))?;
     let _rev_check = opt_u64_id(obj, "revision")?;
@@ -1794,33 +1831,53 @@ fn handle_driver_install(
         src_sha,
         elf_sha,
     )?;
+    // Fail closed if the completed trial receipt still could not be durably committed.
+    flush_res?;
 
-    let parent_receipt_id = elf_sha.and_then(|sha| {
-        DEV_STATE
-            .lock()
-            .ledger
-            .latest_passing_driver_trial(name, sha, src_sha)
-    });
+    // Tie the install receipt strictly to the exact durable passing trial identity (including
+    // revision and digests) rather than scanning older revisions by digest alone.
+    let parent_receipt_id = if let Some((pending_rev, sha, src, _)) = pending_info {
+        let key = (String::from(name), pending_rev, sha, src);
+        let Some(trial_rec_id) = DEV_STATE.lock().verified_trial_receipts.get(&key).copied() else {
+            return Err((
+                422,
+                format!(
+                    "driver '{name}' rev {pending_rev} has no durable passing driver.trial receipt"
+                ),
+            ));
+        };
+        Some(trial_rec_id)
+    } else {
+        None
+    };
     let body = serde_json::to_string(obj).map_err(|_| (400, String::from("encode error")))?;
     match driver_host::install_json(&body) {
-        Ok(resp) => match commit_new_receipt(NewReceipt {
-            timestamp_ns: cpu::now_nanos(),
-            op: DevOp::DriverInstall,
-            caller,
-            ok: true,
-            policy_denied: false,
-            subject: name,
-            input_sha256: src_sha,
-            artifact_sha256: elf_sha,
-            parent_receipt_id,
-            detail: "driver installed persistently from verified trial",
-        }) {
-            Ok(receipt) => Ok(inject_receipt_id(&resp, receipt.id)),
-            Err((code, err)) => Err((
-                code,
-                format!("side_effect_applied=true (driver '{name}' installed); durable receipt commit failed: {err}"),
-            )),
-        },
+        Ok(resp) => {
+            if let Some((pending_rev, sha, src, _)) = pending_info {
+                DEV_STATE
+                    .lock()
+                    .verified_trial_receipts
+                    .remove(&(String::from(name), pending_rev, sha, src));
+            }
+            match commit_new_receipt(NewReceipt {
+                timestamp_ns: cpu::now_nanos(),
+                op: DevOp::DriverInstall,
+                caller,
+                ok: true,
+                policy_denied: false,
+                subject: name,
+                input_sha256: src_sha,
+                artifact_sha256: elf_sha,
+                parent_receipt_id,
+                detail: "driver installed persistently from verified trial",
+            }) {
+                Ok(receipt) => Ok(inject_receipt_id(&resp, receipt.id)),
+                Err((code, err)) => Err((
+                    code,
+                    format!("side_effect_applied=true (driver '{name}' installed); durable receipt commit failed: {err}"),
+                )),
+            }
+        }
         Err(err) => match commit_new_receipt(NewReceipt {
             timestamp_ns: cpu::now_nanos(),
             op: DevOp::DriverInstall,

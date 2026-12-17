@@ -17,13 +17,19 @@ use alloc::{
 const MAX_UNITS: usize = 32;
 const MAX_BYTES: usize = 16 << 20;
 const SCOPED_UNITS: usize = 256;
-const SCOPED_BYTES: usize = 128 << 20;
-const SCOPED_INDEX: usize = 2 << 20;
-const SCOPED_PLAN: usize = 128 << 10;
+const SCOPED_BYTES: usize = 256 << 20;
+const SCOPED_INDEX: usize = 4 << 20;
+const SCOPED_PLAN: usize = 256 << 10;
 const INPUT_LIST: usize = 256 << 10;
 const MAX_MACRO_WORKERS: usize = 8;
+const SCOPED_MACRO_WORKERS: usize = 24;
 const MAX_MACRO_WORKER_BYTES: usize = 16 << 20;
 const MAX_MACRO_WORKERS_TOTAL: usize = 32 << 20;
+const SCOPED_MACRO_WORKERS_TOTAL: usize = 64 << 20;
+const MAX_UNIT_ARGS: usize = 32;
+const SCOPED_UNIT_ARGS: usize = 96;
+const MAX_UNIT_SETTINGS: usize = 32;
+const SCOPED_UNIT_SETTINGS: usize = 128;
 const MAX_MACROS_PER_UNIT: usize = 8;
 const MAX_TOTAL_MACROS: usize = 32;
 pub const MAX_MACRO_REQUEST_BYTES: usize = 128 * 1024;
@@ -112,7 +118,16 @@ impl Volume {
         let scoped = index.find("inputs/0").is_some();
         let plan_limit = if scoped { SCOPED_PLAN } else { 32768 };
         let source_limit = if scoped { SCOPED_BYTES } else { MAX_BYTES };
-        let worker_limit = if scoped { 16 } else { MAX_MACRO_WORKERS };
+        let worker_limit = if scoped {
+            SCOPED_MACRO_WORKERS
+        } else {
+            MAX_MACRO_WORKERS
+        };
+        let macro_bytes_limit = if scoped {
+            SCOPED_MACRO_WORKERS_TOTAL
+        } else {
+            MAX_MACRO_WORKERS_TOTAL
+        };
         if (!scoped && bytes.len() > 128 << 10)
             || index.find(LOCK).is_none_or(|f| f.size == 0)
             || index.find(PLAN).is_none_or(|f| f.size > plan_limit)
@@ -161,7 +176,7 @@ impl Volume {
                 macro_bytes = macro_bytes
                     .checked_add(file.size)
                     .ok_or("invalid frozen macro worker")?;
-                if macro_bytes > MAX_MACRO_WORKERS_TOTAL {
+                if macro_bytes > macro_bytes_limit {
                     return Err("invalid frozen macro worker");
                 }
             } else {
@@ -309,6 +324,13 @@ pub struct Plan {
     units: Vec<Unit>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepKind {
+    Public,
+    Private,
+    NoPrelude,
+}
+
 struct Unit {
     name: String,
     edition: String,
@@ -316,7 +338,7 @@ struct Unit {
     manifest_dir: String,
     out_dir: Option<String>,
     features: Vec<String>,
-    deps: Vec<(String, usize)>,
+    deps: Vec<(DepKind, String, usize)>,
     settings: Settings,
     macros: Vec<MacroExpansion>,
     proc_macros: Vec<(String, String)>,
@@ -367,19 +389,78 @@ pub struct Invocation {
     pub output: String,
 }
 
+fn is_allowed_env_key(key: &str) -> bool {
+    if key.starts_with("CFG_") {
+        return (5..=64).contains(&key.len())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    }
+    matches!(
+        key,
+        "CARGO_PKG_VERSION"
+            | "CARGO_PKG_VERSION_MAJOR"
+            | "CARGO_PKG_VERSION_MINOR"
+            | "CARGO_PKG_VERSION_PATCH"
+            | "CARGO_PKG_VERSION_PRE"
+            | "CARGO_PKG_DESCRIPTION"
+            | "CARGO_PKG_AUTHORS"
+            | "CARGO_PKG_REPOSITORY"
+            | "CARGO_PKG_HOMEPAGE"
+            | "CARGO_PKG_LICENSE"
+            | "CARGO_PKG_LICENSE_FILE"
+            | "STD_ENV_ARCH"
+            | "RUSTC_INSTALL_BINDIR"
+            | "REAL_LIBRARY_PATH_VAR"
+    )
+}
+
+fn is_valid_cfg_name(name: &str) -> bool {
+    ident(name)
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && !matches!(name, "test" | "debug_assertions" | "feature" | "proc_macro")
+}
+
+fn is_valid_cfg_value(val: &str) -> bool {
+    val.len() <= 64
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-+".contains(&b))
+}
+
+fn parse_quoted_cfg_value(raw: &str) -> Option<&str> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    is_valid_cfg_value(inner).then_some(inner)
+}
+
+fn is_std_sysroot_unit(unit: &Unit) -> bool {
+    matches!(
+        unit.name.as_str(),
+        "core"
+            | "compiler_builtins"
+            | "alloc"
+            | "std"
+            | "panic_abort"
+            | "panic_unwind"
+            | "unwind"
+            | "std_detect"
+            | "proc_macro"
+            | "rustc_std_workspace_core"
+            | "rustc_std_workspace_alloc"
+            | "rustc_std_workspace_std"
+    ) || unit.features.iter().any(|f| f == "rustc-dep-of-std")
+}
+
 impl Settings {
-    fn record(&mut self, field: &str) -> Result<()> {
-        if self.flags.len() + self.env.len() >= 32 {
+    fn record(&mut self, field: &str, max_settings: usize) -> Result<()> {
+        if self.flags.len() + self.env.len() >= max_settings {
             return Err("too many frozen compiler settings");
         }
         if let Some(pair) = field.strip_prefix("rustc-env=") {
             let (key, value) = pair.split_once('=').ok_or("invalid frozen environment")?;
-            // Allow configuration data only. No rustc, loader or process controls.
-            if !key.starts_with("CFG_")
-                || !(5..=64).contains(&key.len())
-                || !key
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            // Allow configuration and immutable package/stdlib metadata only.
+            // No rustc, loader, or process controls.
+            if !is_allowed_env_key(key)
                 || value.len() > 256
                 || !value.bytes().all(|b| (b' '..=b'~').contains(&b))
                 || self.env.iter().any(|(k, _)| k == key)
@@ -389,26 +470,59 @@ impl Settings {
             self.env.push((key.into(), value.into()));
             return Ok(());
         }
-        let (name, check) = if let Some(name) = field.strip_prefix("rustc-cfg=") {
-            (name, false)
-        } else if let Some(name) = field
+        let flag = if let Some(raw) = field.strip_prefix("rustc-cfg=") {
+            if let Some((name, quoted)) = raw.split_once('=') {
+                if !is_valid_cfg_name(name) {
+                    return Err("invalid frozen cfg name");
+                }
+                let val = parse_quoted_cfg_value(quoted).ok_or("invalid frozen cfg value")?;
+                format!("--cfg={name}=\"{val}\"")
+            } else {
+                if !is_valid_cfg_name(raw) {
+                    return Err("invalid frozen cfg name");
+                }
+                format!("--cfg={raw}")
+            }
+        } else if let Some(inner) = field
             .strip_prefix("rustc-check-cfg=cfg(")
             .and_then(|s| s.strip_suffix(')'))
         {
-            (name, true)
+            if let Some((name_raw, rest)) = inner.split_once(',') {
+                let name = name_raw.trim();
+                if !is_valid_cfg_name(name) {
+                    return Err("invalid frozen cfg name");
+                }
+                let values_inner = rest
+                    .trim()
+                    .strip_prefix("values(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .ok_or("unsupported frozen compiler setting")?;
+                let mut normalized = Vec::new();
+                for item in values_inner.split(',') {
+                    let trimmed = item.trim();
+                    if normalized.len() >= 32 {
+                        return Err("too many frozen check-cfg values");
+                    }
+                    if trimmed == "none()" {
+                        normalized.push(String::from("none()"));
+                    } else if let Some(val) = parse_quoted_cfg_value(trimmed) {
+                        normalized.push(format!("\"{val}\""));
+                    } else {
+                        return Err("invalid frozen cfg value");
+                    }
+                }
+                if normalized.is_empty() {
+                    return Err("invalid frozen cfg value");
+                }
+                format!("--check-cfg=cfg({name}, values({}))", normalized.join(", "))
+            } else {
+                if !is_valid_cfg_name(inner) {
+                    return Err("invalid frozen cfg name");
+                }
+                format!("--check-cfg=cfg({inner})")
+            }
         } else {
             return Err("unsupported frozen compiler setting");
-        };
-        if !ident(name)
-            || !name.as_bytes()[0].is_ascii_lowercase()
-            || matches!(name, "test" | "debug_assertions" | "feature" | "proc_macro")
-        {
-            return Err("invalid frozen cfg name");
-        }
-        let flag = if check {
-            format!("--check-cfg=cfg({name})")
-        } else {
-            format!("--cfg={name}")
         };
         if self.flags.contains(&flag) {
             return Err("duplicate frozen cfg");
@@ -443,6 +557,16 @@ impl Plan {
             return Err("frozen version and input lists disagree");
         }
         let unit_limit = if scoped { SCOPED_UNITS } else { MAX_UNITS };
+        let max_unit_args = if scoped {
+            SCOPED_UNIT_ARGS
+        } else {
+            MAX_UNIT_ARGS
+        };
+        let max_unit_settings = if scoped {
+            SCOPED_UNIT_SETTINGS
+        } else {
+            MAX_UNIT_SETTINGS
+        };
         if digest(toolchain)? != compiler {
             return Err("frozen toolchain mismatch");
         }
@@ -458,7 +582,7 @@ impl Plan {
                 let unit = units
                     .last_mut()
                     .ok_or("compiler setting before first unit")?;
-                unit.settings.record(field)?;
+                unit.settings.record(field, max_unit_settings)?;
                 continue;
             }
             if matches!(*version, "v3" | "v4")
@@ -518,7 +642,8 @@ impl Plan {
                     .last_mut()
                     .ok_or("proc-macro dependency before first unit")?;
                 if unit.proc_macros.len() >= MAX_MACROS_PER_UNIT
-                    || unit.features.len() + unit.deps.len() + unit.proc_macros.len() >= 32
+                    || unit.features.len() + unit.deps.len() + unit.proc_macros.len()
+                        >= max_unit_args
                 {
                     return Err("too many frozen proc-macro dependencies");
                 }
@@ -528,7 +653,7 @@ impl Plan {
                 };
                 if !ident(alias)
                     || *alias == "cranos_hosted"
-                    || unit.deps.iter().any(|(a, _)| a == alias)
+                    || unit.deps.iter().any(|(_, a, _)| a == alias)
                     || unit.proc_macros.iter().any(|(a, _)| a == alias)
                 {
                     return Err("invalid or duplicate frozen proc-macro alias");
@@ -570,7 +695,14 @@ impl Plan {
                     }
                     features.push(String::from(f));
                 } else {
-                    let (alias, dep) = field.split_once('=').ok_or("invalid frozen dependency")?;
+                    let (spec, dep) = field.split_once('=').ok_or("invalid frozen dependency")?;
+                    let (kind, alias) = if let Some(rest) = spec.strip_prefix("priv:") {
+                        (DepKind::Private, rest)
+                    } else if let Some(rest) = spec.strip_prefix("noprelude:") {
+                        (DepKind::NoPrelude, rest)
+                    } else {
+                        (DepKind::Public, spec)
+                    };
                     let dep = dep
                         .parse::<usize>()
                         .map_err(|_| "invalid frozen dependency index")?;
@@ -581,9 +713,9 @@ impl Plan {
                     {
                         return Err("invalid frozen dependency edge");
                     }
-                    deps.push((String::from(alias), dep));
+                    deps.push((kind, String::from(alias), dep));
                 }
-                if features.len() + deps.len() > 32 {
+                if features.len() + deps.len() > max_unit_args {
                     return Err("too many frozen compiler arguments");
                 }
             }
@@ -614,13 +746,14 @@ impl Plan {
             if !used[i] {
                 return Err("unreachable frozen crate");
             }
-            for &(_, dep) in &unit.deps {
+            for &(_, _, dep) in &unit.deps {
                 used[dep] = true;
             }
         }
         let last = units.len() - 1;
         let mut core_idx: Option<usize> = None;
         let mut builtins_idx: Option<usize> = None;
+        let mut std_idx: Option<usize> = None;
         let mut hosted_idx: Option<usize> = None;
         for (i, unit) in units.iter().enumerate() {
             match unit.name.as_str() {
@@ -634,6 +767,11 @@ impl Plan {
                         return Err("invalid self-hosted compiler_builtins unit");
                     }
                 }
+                "std" => {
+                    if i == last || std_idx.replace(i).is_some() {
+                        return Err("invalid self-hosted std unit");
+                    }
+                }
                 "cranos_hosted" => {
                     if i == last || hosted_idx.replace(i).is_some() {
                         return Err("invalid self-hosted cranos_hosted unit");
@@ -643,9 +781,17 @@ impl Plan {
             }
         }
         match (core_idx, builtins_idx) {
-            (None, None) => {}
+            (None, None) => {
+                if std_idx.is_some() {
+                    return Err("incomplete self-hosted sysroot");
+                }
+            }
             (Some(c), Some(b)) => {
-                if !units[b].deps.iter().any(|(a, d)| a == "core" && *d == c) {
+                if !units[b]
+                    .deps
+                    .iter()
+                    .any(|(_, a, d)| a == "core" && *d == c)
+                {
                     return Err("self-hosted compiler_builtins must depend on core");
                 }
             }
@@ -720,7 +866,7 @@ impl Plan {
             seen[idx] = true;
             let unit = &self.units[idx];
             workers.extend(unit.proc_macros.iter().map(|(_, w)| w.as_str()));
-            for &(_, dep) in &unit.deps {
+            for &(_, _, dep) in &unit.deps {
                 stack.push(dep);
             }
         }
@@ -780,8 +926,16 @@ impl Plan {
             "-Copt-level=2".into(),
             "--sysroot=/".into(),
         ];
+        let std_sysroot_unit =
+            self.self_hosted_core_archives().is_some() && is_std_sysroot_unit(unit);
         if self.self_hosted_core_archives().is_none() {
             args.push("-Lall=/lib/rustlib/x86_64-unknown-cranos/lib".into());
+        } else if std_sysroot_unit {
+            args.push("-Zforce-unstable-if-unmarked".into());
+            args.push("--cap-lints=allow".into());
+        }
+        if unit.path.starts_with("vendor/") && !std_sysroot_unit {
+            args.push("--cap-lints=allow".into());
         }
         if !root {
             args.push(format!("-Cmetadata=unit{i}"));
@@ -795,8 +949,13 @@ impl Plan {
         if !self.unit_inline_workers(i).is_empty() {
             args.push("-Ldependency=/macros".into());
         }
-        for (alias, dep) in &unit.deps {
-            args.push(format!("--extern={alias}=/{}", self.archive(*dep)));
+        for (kind, alias, dep) in &unit.deps {
+            let prefix = match kind {
+                DepKind::Public => "",
+                DepKind::Private => "priv:",
+                DepKind::NoPrelude => "noprelude:",
+            };
+            args.push(format!("--extern={prefix}{alias}=/{}", self.archive(*dep)));
         }
         for (alias, worker) in &unit.proc_macros {
             args.push(format!("--extern={alias}=/{worker}"));

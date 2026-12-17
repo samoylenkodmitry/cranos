@@ -96,20 +96,38 @@ pub unsafe extern "C" fn sys_rand(dst: *mut u32, words: usize) {
         sys_halt()
     }
 }
+fn try_rdrand_u64() -> Option<u64> {
+    for _ in 0..10 {
+        let val: u64;
+        let ok: u8;
+        unsafe {
+            core::arch::asm!(
+                "rdrand {val}",
+                "setc {ok}",
+                val = out(reg) val,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack),
+            );
+        }
+        if ok != 0 {
+            return Some(val);
+        }
+    }
+    None
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn __getrandom_v03_custom(
     dst: *mut u8,
     len: usize,
 ) -> Result<(), getrandom::Error> {
-    use core::arch::x86_64::*;
-    if (__cpuid(1).ecx & (1 << 30)) == 0 {
+    if (core::arch::x86_64::__cpuid(1).ecx & (1 << 30)) == 0 {
         return Err(getrandom::Error::UNSUPPORTED);
     }
     for chunk in unsafe { core::slice::from_raw_parts_mut(dst, len) }.chunks_mut(8) {
-        let mut word = 0u64;
-        if !(0..10).any(|_| unsafe { _rdrand64_step(&mut word) } == 1) {
+        let Some(word) = try_rdrand_u64() else {
             return Err(getrandom::Error::UNSUPPORTED);
-        }
+        };
         chunk.copy_from_slice(&word.to_ne_bytes()[..chunk.len()]);
     }
     Ok(())

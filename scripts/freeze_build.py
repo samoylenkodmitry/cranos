@@ -30,12 +30,41 @@ def check_pin(value):
     return value
 
 
-def verified_settings(stdout, expected_sha256, package):
-    """Project one successful worker's exact stdout into v2 compiler records.
+ALLOWED_ENV_KEYS = frozenset({
+    "CARGO_PKG_VERSION",
+    "CARGO_PKG_VERSION_MAJOR",
+    "CARGO_PKG_VERSION_MINOR",
+    "CARGO_PKG_VERSION_PATCH",
+    "CARGO_PKG_VERSION_PRE",
+    "CARGO_PKG_DESCRIPTION",
+    "CARGO_PKG_AUTHORS",
+    "CARGO_PKG_REPOSITORY",
+    "CARGO_PKG_HOMEPAGE",
+    "CARGO_PKG_LICENSE",
+    "CARGO_PKG_LICENSE_FILE",
+    "STD_ENV_ARCH",
+    "RUSTC_INSTALL_BINDIR",
+    "REAL_LIBRARY_PATH_VAR",
+})
+CFG_NAME = re.compile(r"[a-z][a-zA-Z0-9_]{0,63}")
+CFG_VALUE = re.compile(r"[a-zA-Z0-9_.\-+]{0,64}")
+
+
+def _valid_cfg_name(name):
+    return bool(CFG_NAME.fullmatch(name)) and name not in ("test", "debug_assertions", "feature", "proc_macro")
+
+
+def _valid_quoted_cfg_value(raw):
+    return len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"' and bool(CFG_VALUE.fullmatch(raw[1:-1]))
+
+
+def verified_settings(stdout, expected_sha256, package, *, scoped=False):
+    """Project one successful worker's exact stdout into v2/v5 compiler records.
 
     The caller supplies an independent digest and the frozen package directory.
     The runtime checks the settings again when it loads the pinned volume.
     """
+    max_settings = 128 if scoped else 32
     if len(stdout) > 32768 or hashlib.sha256(stdout).hexdigest() != check_pin(expected_sha256):
         raise ValueError("unexpected build script output")
     if stdout and not stdout.endswith(b"\n"):
@@ -55,23 +84,49 @@ def verified_settings(stdout, expected_sha256, package):
             continue
         if key == "cargo:rustc-env":
             name, sep, value = val.partition("=")
-            if (not sep or not re.fullmatch(r"CFG_[A-Z0-9_]{1,60}", name)
+            if (not sep
+                    or not (re.fullmatch(r"CFG_[A-Z0-9_]{1,60}", name) or name in ALLOWED_ENV_KEYS)
                     or not re.fullmatch(r"[ -~]{0,256}", value)):
                 raise ValueError("invalid compiler environment")
-        else:
-            if key == "cargo:rustc-cfg":
-                name = val
-            elif key == "cargo:rustc-check-cfg" and val.startswith("cfg(") and val.endswith(")"):
-                name = val[4:-1]
+            dedup = (key, name)
+            canonical = line
+        elif key == "cargo:rustc-cfg":
+            if "=" in val:
+                name, _, quoted = val.partition("=")
+                if not _valid_cfg_name(name) or not _valid_quoted_cfg_value(quoted):
+                    raise ValueError("invalid cfg name or value")
+                canonical = f"cargo:rustc-cfg={name}={quoted}"
             else:
-                raise ValueError("unsupported build script output")
-            if (not re.fullmatch(r"[a-z][a-zA-Z0-9_]{0,63}", name)
-                    or name in ("test", "debug_assertions", "feature", "proc_macro")):
-                raise ValueError("invalid cfg name")
-        if (key, name) in seen or len(fields) >= 32:
+                if not _valid_cfg_name(val):
+                    raise ValueError("invalid cfg name")
+                canonical = line
+            dedup = (key, canonical)
+        elif key == "cargo:rustc-check-cfg" and val.startswith("cfg(") and val.endswith(")"):
+            inner = val[4:-1]
+            if "," in inner:
+                name_raw, _, rest = inner.partition(",")
+                name = name_raw.strip()
+                rest = rest.strip()
+                if not _valid_cfg_name(name) or not (rest.startswith("values(") and rest.endswith(")")):
+                    raise ValueError("unsupported build script output")
+                items = [item.strip() for item in rest[7:-1].split(",")]
+                if not items or len(items) > 32:
+                    raise ValueError("invalid check-cfg values")
+                for item in items:
+                    if item != "none()" and not _valid_quoted_cfg_value(item):
+                        raise ValueError("invalid check-cfg value")
+                canonical = f"cargo:rustc-check-cfg=cfg({name}, values({', '.join(items)}))"
+            else:
+                if not _valid_cfg_name(inner):
+                    raise ValueError("invalid cfg name")
+                canonical = line
+            dedup = (key, canonical)
+        else:
+            raise ValueError("unsupported build script output")
+        if dedup in seen or len(fields) >= max_settings:
             raise ValueError("duplicate or excessive compiler settings")
-        seen.add((key, name))
-        fields.append(line)
+        seen.add(dedup)
+        fields.append(canonical)
     return fields
 
 
@@ -176,7 +231,7 @@ def project(root, dest, snapshot, toolchain, graph, metadata, *, scoped=False):
                 raise ValueError("unsupported dependency binding")
             seen.add(alias)
             fields.append(f"{alias}={visit(dep['index'])}")
-        if len(fields) > 35:
+        if len(fields) > (99 if scoped else 35):
             raise ValueError("too many frozen compiler arguments")
         active.remove(i)
         built[i] = len(built)
@@ -189,7 +244,7 @@ def project(root, dest, snapshot, toolchain, graph, metadata, *, scoped=False):
     if len(built) != len(graph["units"]):
         raise ValueError("unreachable compile unit")
     plan = ("\n".join(lines) + "\n").encode()
-    if len(plan) > (128 << 10 if scoped else 32768) or (not scoped and len(selected) > 960):
+    if len(plan) > (256 << 10 if scoped else 32768) or (not scoped and len(selected) > 960):
         raise ValueError("native plan too large")
     dest.mkdir()
     (dest / "plan").write_bytes(plan)
@@ -198,7 +253,7 @@ def project(root, dest, snapshot, toolchain, graph, metadata, *, scoped=False):
         rel = source.relative_to(root)
         total += source.stat().st_size
         if (source.is_symlink() or source.resolve() != source or rel.parts[0] not in ("cranos", "vendor")
-                or total > (128 << 20 if scoped else 16 << 20)):
+                or total > (256 << 20 if scoped else 16 << 20)):
             raise ValueError("invalid or oversized frozen source selection")
         out = dest / rel
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -215,7 +270,7 @@ def write_volume(folder, dest):
         pin = pack(folder, store)
         objects = store / "objects"
         index = (objects / pin).read_bytes()
-        if len(index) > (2 << 20 if (folder / "inputs/0").is_file() else 128 << 10):
+        if len(index) > (4 << 20 if (folder / "inputs/0").is_file() else 128 << 10):
             raise ValueError("frozen index too large")
         image = store / "image"
         with image.open("xb") as stream:

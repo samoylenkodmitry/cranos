@@ -326,6 +326,20 @@ impl Workspace {
         }
     }
 
+    /// Reclaims intermediate compiler archives, mounted sysroot metadata, and macro workers
+    /// outside `keep` before launching the static linker, preserving user workspace files.
+    pub fn prune_for_link(&mut self, keep: &[&str]) {
+        let should_drop = |name: &str| {
+            (name.starts_with("tmp/")
+                || name.starts_with("lib/")
+                || name.starts_with("macros/"))
+                && !keep.contains(&name)
+        };
+        self.inputs.retain(|name| !should_drop(name));
+        self.files.retain(|name, _| !should_drop(name));
+        self.total_bytes = self.files.values().map(Vec::len).sum();
+    }
+
     /// Attach one independently bounded set of read-only files. The two
     /// sets share the file count limit. Only bytes permanently held by the
     /// mount increase the combined limit. The writable budget stays fixed.

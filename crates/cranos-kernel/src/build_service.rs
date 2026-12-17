@@ -421,10 +421,19 @@ async fn run_native_workspace(
     if is_sandbox && self_hosted_runtime {
         return Err("sandbox builds cannot self-host cranos_hosted".into());
     }
-    if self_hosted_core.is_some() {
-        // Compiling Rust `core` stages `lib.rmeta`, object files, and `libcore.rlib`
-        // concurrently inside `/tmp` before `seal_output` reclaims the temporaries.
-        ws.raise_byte_limit(384 << 20);
+    let unit_count = plan.invocations(spec.layout).len();
+    let large_build = self_hosted_core.is_some() || unit_count > 16;
+    let free_heap = {
+        let s = mem::stats();
+        s.total_bytes.saturating_sub(s.allocated_bytes)
+    };
+    if large_build {
+        // Multi-crate and self-hosted sysroot builds stage intermediate `.rlib` archives and
+        // `lib.rmeta` inside `/tmp` before link-time pruning reclaims them.
+        let ws_limit = free_heap
+            .saturating_div(4)
+            .clamp(384 << 20, 1024 << 20);
+        ws.raise_byte_limit(ws_limit);
     }
     let sysroot_grant = if self_hosted_core.is_some() {
         provenance.push_str(" sysroot=self-hosted");
@@ -446,18 +455,14 @@ async fn run_native_workspace(
     let mut rustc_slices = 0u64;
     let mut rustc_peak = 0usize;
     let mut compiler_log = String::new();
-    let free_heap = {
-        let s = mem::stats();
-        s.total_bytes.saturating_sub(s.allocated_bytes)
-    };
-    let rustc_memory_limit = if self_hosted_core.is_some() {
+    let rustc_memory_limit = if large_build {
         free_heap
             .saturating_sub(384 << 20)
             .clamp(768 << 20, 2048 << 20)
     } else {
         768 << 20
     };
-    let rustc_time_budget_ns = if self_hosted_core.is_some() {
+    let rustc_time_budget_ns = if large_build {
         240_000_000_000
     } else {
         120_000_000_000
@@ -544,6 +549,8 @@ async fn run_native_workspace(
         (ws, ld_elf)
     };
     let (link_core, link_builtins) = self_hosted_core.unwrap_or((sysroot.core_rlib, sysroot.builtins_rlib));
+    let mut ws = ws;
+    ws.prune_for_link(&[Plan::output(spec.layout), &link_core, &link_builtins]);
     let mut ld_args = alloc::vec![
         String::from("cranos-ld"),
         String::from("--layout"),
@@ -560,12 +567,28 @@ async fn run_native_workspace(
     ld_args.push(link_core);
     ld_args.push(link_builtins);
 
+    let ld_memory_limit = if large_build {
+        let ld_free = {
+            let s = mem::stats();
+            s.total_bytes.saturating_sub(s.allocated_bytes)
+        };
+        ld_free
+            .saturating_sub(256 << 20)
+            .clamp(512 << 20, 1536 << 20)
+    } else {
+        512 << 20
+    };
+    let ld_time_budget_ns = if large_build {
+        180_000_000_000
+    } else {
+        60_000_000_000
+    };
     let ld_cfg = WorkerConfig {
         args: ld_args,
         env: Vec::new(),
         stdin: Vec::new(),
-        memory_limit: 512 << 20,
-        time_budget_ns: 60_000_000_000,
+        memory_limit: ld_memory_limit,
+        time_budget_ns: ld_time_budget_ns,
         depth: 0,
     };
     let ld_proc = HeadlessProcess::load(&ld_elf, ld_cfg)?;

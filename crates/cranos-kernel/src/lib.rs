@@ -2091,6 +2091,8 @@ fn kernel_main(
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
     let mut last_ram_rev = cranscript::ram_files_rev();
+    let mut last_wifi_rev = wifi::ui_revision();
+    let mut last_net_rev = net::interfaces_revision();
     let mut last_host_diag = if power::snapshot().is_hypervisor {
         ui.debug_summary()
     } else {
@@ -3994,23 +3996,31 @@ fn kernel_main(
                         Err(err) => format!("DHCP refresh failed: {err}"),
                     };
                     let mut s = shared.borrow_mut();
-                    s.wifi.status_msg = msg.clone();
+                    s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
                 }
                 UiAction::WifiScan => {
-                    let msg = match wifi::request_scan() {
-                        Ok(()) => String::from("Wi-Fi scan started"),
-                        Err(err) => format!("Wi-Fi scan failed: {err}"),
+                    let notice = match wifi::request_scan() {
+                        Ok(()) => cranos_runtime::wifi::notice::WifiUiNotice::Scanning,
+                        Err(err) => cranos_runtime::wifi::notice::WifiUiNotice::Message(
+                            format!("Wi-Fi scan failed: {err}"),
+                        ),
                     };
                     let mut s = shared.borrow_mut();
-                    s.wifi.status_msg = msg;
+                    s.wifi.notice = notice;
                     s.notify();
                 }
                 UiAction::WifiConnect => {
                     let (ssid, mut pass, open, save, auto_connect) = {
                         let mut s = shared.borrow_mut();
                         let pass = s.wifi.take_passphrase();
+                        if matches!(
+                            s.desktop.active_input,
+                            desktop::InputTarget::WifiSsid | desktop::InputTarget::WifiPassphrase
+                        ) {
+                            s.desktop.active_input = desktop::InputTarget::None;
+                        }
                         (
                             // Preserve exact IEEE 802.11 SSID (spaces may be significant).
                             s.wifi.ssid_input.clone(),
@@ -4031,24 +4041,50 @@ fn kernel_main(
                         }
                     }
                     drop(pass);
-                    let msg = match res {
-                        Ok(()) => format!("Connecting to '{ssid}'..."),
-                        Err(err) => format!("Wi-Fi connect failed: {err}"),
+                    let (notice, toast) = match res {
+                        Ok(()) => (
+                            cranos_runtime::wifi::notice::WifiUiNotice::Connecting {
+                                target_ssid: ssid.clone(),
+                            },
+                            format!("Connecting to '{ssid}'..."),
+                        ),
+                        Err(err) => {
+                            let msg = format!("Wi-Fi connect failed: {err}");
+                            (
+                                cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone()),
+                                msg,
+                            )
+                        }
                     };
                     let mut s = shared.borrow_mut();
-                    s.wifi.status_msg = msg.clone();
-                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.wifi.notice = notice;
+                    let live = wifi::status_info();
+                    let _ = s.wifi.notice.reconcile(live.as_live_status());
+                    s.desktop.show_toast(toast, cpu::now_nanos());
                     s.notify();
                 }
                 UiAction::WifiConnectSaved(ssid) => {
-                    let msg = match wifi::connect_saved(&ssid) {
-                        Ok(()) => format!("Connecting to saved profile '{ssid}'..."),
-                        Err(err) => format!("Wi-Fi connect failed: {err}"),
+                    let (notice, toast) = match wifi::connect_saved(&ssid) {
+                        Ok(()) => (
+                            cranos_runtime::wifi::notice::WifiUiNotice::Connecting {
+                                target_ssid: ssid.clone(),
+                            },
+                            format!("Connecting to saved profile '{ssid}'..."),
+                        ),
+                        Err(err) => {
+                            let msg = format!("Wi-Fi connect failed: {err}");
+                            (
+                                cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone()),
+                                msg,
+                            )
+                        }
                     };
                     let mut s = shared.borrow_mut();
                     s.wifi.clear_passphrase();
-                    s.wifi.status_msg = msg.clone();
-                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.wifi.notice = notice;
+                    let live = wifi::status_info();
+                    let _ = s.wifi.notice.reconcile(live.as_live_status());
+                    s.desktop.show_toast(toast, cpu::now_nanos());
                     s.notify();
                 }
                 UiAction::WifiDisconnect => {
@@ -4058,7 +4094,7 @@ fn kernel_main(
                     };
                     let mut s = shared.borrow_mut();
                     s.wifi.clear_passphrase();
-                    s.wifi.status_msg = msg.clone();
+                    s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
                 }
@@ -4069,7 +4105,7 @@ fn kernel_main(
                         Err(err) => format!("Forget failed: {err}"),
                     };
                     let mut s = shared.borrow_mut();
-                    s.wifi.status_msg = msg.clone();
+                    s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
                 }
@@ -5036,6 +5072,29 @@ fn kernel_main(
             let mut s = shared.borrow_mut();
             if s.ai_scripts != scripts {
                 s.ai_scripts = scripts;
+                s.notify();
+                force_render = true;
+            }
+        }
+        let cur_wifi_rev = wifi::ui_revision();
+        let cur_net_rev = net::interfaces_revision();
+        if cur_wifi_rev != last_wifi_rev || cur_net_rev != last_net_rev {
+            last_wifi_rev = cur_wifi_rev;
+            last_net_rev = cur_net_rev;
+            let live = wifi::status_info();
+            let mut s = shared.borrow_mut();
+            let prev_notice = s.wifi.notice.clone();
+            let toast = s.wifi.notice.reconcile(live.as_live_status());
+            let notice_changed = s.wifi.notice != prev_notice;
+            if let Some(msg) = toast {
+                s.desktop.show_toast(msg, cpu::now_nanos());
+            }
+            let sys_win = &s.desktop.windows[desktop::AppId::Triage.index()];
+            let network_visible = sys_win.open
+                && !sys_win.minimized
+                && sys_win.workspace == s.desktop.active_ws
+                && s.system_tab == system_ui::SystemTab::Network;
+            if network_visible || notice_changed {
                 s.notify();
                 force_render = true;
             }

@@ -168,6 +168,9 @@ pub(crate) trait NetDevice: Send {
     fn mmio_base(&self) -> u64;
     fn mac(&self) -> [u8; 6];
     fn link_status(&self) -> (bool, u32, bool);
+    fn link_epoch(&self) -> u64 {
+        0
+    }
     fn set_promisc(&self, enable: bool);
     fn send_frame(&mut self, frame: &[u8]) -> bool;
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize>;
@@ -1129,6 +1132,7 @@ struct KernelIface {
     next_probe: u64,
     acquiring: Option<dhcp::Client>,
     last_beacon_ns: u64,
+    last_link_epoch: u64,
 }
 
 struct NetStack {
@@ -1401,6 +1405,7 @@ impl NetStack {
         let mac = hw.mac();
         let id = self.router.try_register_interface(name, kind, mac, None).ok()?;
         let (up, mbps, full) = hw.link_status();
+        let epoch = hw.link_epoch();
         self.router.set_link(id, up, mbps, full);
         record_claimed_nic_bdf(hw.pci_loc());
         self.ifaces.push(KernelIface {
@@ -1411,7 +1416,9 @@ impl NetStack {
             next_probe: 0,
             acquiring: None,
             last_beacon_ns: 0,
+            last_link_epoch: epoch,
         });
+        NET_IFACE_REV.fetch_add(1, Ordering::Release);
         Some(id)
     }
 
@@ -4370,6 +4377,7 @@ impl NetStack {
                 from_dhcp,
             }),
         );
+        NET_IFACE_REV.fetch_add(1, Ordering::Release);
         let name = self
             .router
             .interface(iface)
@@ -4462,6 +4470,7 @@ impl NetStack {
         self.ifaces[idx].acquiring = None;
         self.ifaces[idx].next_probe = now.saturating_add(200_000_000);
         self.router.set_ipv4(id, None);
+        NET_IFACE_REV.fetch_add(1, Ordering::Release);
         let mut closed = 0usize;
         for ci in 0..MAX_TCP_CONNS {
             if self.api_conns[ci].state != ApiConnState::Free && self.api_conns[ci].tuple.iface == id
@@ -4483,12 +4492,19 @@ impl NetStack {
     fn sync_interface_link(&mut self, idx: usize, now: u64) -> bool {
         let id = self.ifaces[idx].id;
         let (up, mbps, full) = self.ifaces[idx].hw.link_status();
+        let epoch = self.ifaces[idx].hw.link_epoch();
+        let epoch_changed = epoch != self.ifaces[idx].last_link_epoch;
+        self.ifaces[idx].last_link_epoch = epoch;
         let was_up = self.router.interface(id).is_some_and(|i| i.link_up);
         let went_down = self.router.set_link(id, up, mbps, full);
-        if went_down {
+        if went_down || (was_up && epoch_changed) {
             self.on_interface_down(idx, id, now);
+            if up {
+                self.ifaces[idx].next_probe = now;
+            }
         } else if !was_up && up {
             self.ifaces[idx].next_probe = now;
+            NET_IFACE_REV.fetch_add(1, Ordering::Release);
         }
         up
     }
@@ -5458,6 +5474,12 @@ pub struct InterfaceUiSummary {
     pub ip: String,
     pub gw: String,
     pub mac: String,
+}
+
+static NET_IFACE_REV: AtomicU64 = AtomicU64::new(1);
+
+pub fn interfaces_revision() -> u64 {
+    NET_IFACE_REV.load(Ordering::Acquire)
 }
 
 pub fn interface_summaries() -> Vec<InterfaceUiSummary> {

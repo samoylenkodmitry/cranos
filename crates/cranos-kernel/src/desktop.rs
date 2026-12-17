@@ -1336,14 +1336,20 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         None => String::from("null"),
     };
     let wifi_snap = s.wifi.redacted_snapshot();
+    let wifi_live = crate::wifi::status_info();
+    let wifi_notice = wifi_snap
+        .notice
+        .display_text(wifi_live.as_live_status())
+        .unwrap_or_default();
     let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{}}},\"models_scanned\":{},\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
+        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{},\"notice\":\"{}\"}},\"models_scanned\":{},\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
         lay,
         d.active_ws + 1,
         foc,
         d.active_input.as_str(),
         crate::tools::json_escape(&wifi_snap.ssid_input),
         wifi_snap.passphrase_len,
+        crate::tools::json_escape(&wifi_notice),
         s.models_scanned,
         d.launcher_open,
         d.power_menu_open,

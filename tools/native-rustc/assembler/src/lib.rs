@@ -243,6 +243,8 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                 let resolved = text.resolve_numeric_refs(args).map_err(fail)?;
                 if let Some(bytes) = fma4(op, &resolved).map_err(fail)? {
                     text.encoder.db(&bytes)
+                } else if let Some((bytes, len)) = system_op(op, &resolved).map_err(fail)? {
+                    text.encoder.db(&bytes[..len])
                 } else if matches!(resolved, Cow::Borrowed(_)) {
                     text.encoder.emit(line)
                 } else {
@@ -359,4 +361,221 @@ fn fma4(op: &str, args: &str) -> Result<Option<[u8; 6]>, &'static str> {
         0xc0 | ((dst & 7) << 3) | (z & 7),
         y << 4,
     ]))
+}
+
+// asm-kit 0.2.1 omits several x86-64 system and AMD SVM instructions used by the
+// bare-metal kernel (`retfq`, SVM `vmrun`/`vmmcall`/`vmload`/`vmsave`/`stgi`/`clgi`,
+// `lgdt`/`lidt`/`invlpg`, `ltr`, and `mov` to/from control registers `cr0`/`cr2`/`cr3`/`cr4`/`cr8`).
+fn system_op(op: &str, args: &str) -> Result<Option<([u8; 9], usize)>, &'static str> {
+    let lower = op.to_ascii_lowercase();
+    let args = args.trim();
+    match lower.as_str() {
+        "retfq" => {
+            if !args.is_empty() {
+                return Err("retfq takes no operands");
+            }
+            Ok(Some(([0x48, 0xcb, 0, 0, 0, 0, 0, 0, 0], 2)))
+        }
+        "vmmcall" | "stgi" | "clgi" => {
+            if !args.is_empty() {
+                return Err("SVM instruction takes no operands");
+            }
+            let b2 = match lower.as_str() {
+                "vmmcall" => 0xd9,
+                "stgi" => 0xdc,
+                "clgi" => 0xdd,
+                _ => unreachable!(),
+            };
+            Ok(Some(([0x0f, 0x01, b2, 0, 0, 0, 0, 0, 0], 3)))
+        }
+        "vmrun" | "vmload" | "vmsave" => {
+            if !args.is_empty() && !args.eq_ignore_ascii_case("rax") {
+                return Err("SVM instruction expects rax or no operand");
+            }
+            let b2 = match lower.as_str() {
+                "vmrun" => 0xd8,
+                "vmload" => 0xda,
+                "vmsave" => 0xdb,
+                _ => unreachable!(),
+            };
+            Ok(Some(([0x0f, 0x01, b2, 0, 0, 0, 0, 0, 0], 3)))
+        }
+        "lgdt" | "lidt" | "invlpg" => {
+            let ext = match lower.as_str() {
+                "lgdt" => 2u8,
+                "lidt" => 3u8,
+                "invlpg" => 7u8,
+                _ => unreachable!(),
+            };
+            Ok(Some(encode_0f01_mem(ext, args)?))
+        }
+        "ltr" => {
+            let reg = gpr16(args).ok_or("ltr requires a 16-bit general-purpose register")?;
+            let mut out = [0u8; 9];
+            let mut n = 0;
+            if reg >= 8 {
+                out[n] = 0x41;
+                n += 1;
+            }
+            out[n] = 0x0f;
+            out[n + 1] = 0x00;
+            out[n + 2] = 0xd8 | (reg & 7);
+            Ok(Some((out, n + 3)))
+        }
+        "mov" => encode_mov_cr(args),
+        _ => Ok(None),
+    }
+}
+
+fn gpr64(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rax" => Some(0),
+        "rcx" => Some(1),
+        "rdx" => Some(2),
+        "rbx" => Some(3),
+        "rsp" => Some(4),
+        "rbp" => Some(5),
+        "rsi" => Some(6),
+        "rdi" => Some(7),
+        "r8" => Some(8),
+        "r9" => Some(9),
+        "r10" => Some(10),
+        "r11" => Some(11),
+        "r12" => Some(12),
+        "r13" => Some(13),
+        "r14" => Some(14),
+        "r15" => Some(15),
+        _ => None,
+    }
+}
+
+fn gpr16(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "ax" => Some(0),
+        "cx" => Some(1),
+        "dx" => Some(2),
+        "bx" => Some(3),
+        "sp" => Some(4),
+        "bp" => Some(5),
+        "si" => Some(6),
+        "di" => Some(7),
+        "r8w" => Some(8),
+        "r9w" => Some(9),
+        "r10w" => Some(10),
+        "r11w" => Some(11),
+        "r12w" => Some(12),
+        "r13w" => Some(13),
+        "r14w" => Some(14),
+        "r15w" => Some(15),
+        _ => None,
+    }
+}
+
+fn control_reg(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "cr0" => Some(0),
+        "cr2" => Some(2),
+        "cr3" => Some(3),
+        "cr4" => Some(4),
+        "cr8" => Some(8),
+        _ => None,
+    }
+}
+
+fn parse_disp(raw: &str, neg: bool) -> Result<i32, &'static str> {
+    let raw = raw.trim();
+    let mag = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+    } else {
+        raw.parse::<u32>()
+    }
+    .map_err(|_| "invalid memory displacement")?;
+    let val = if neg { -(mag as i64) } else { mag as i64 };
+    i32::try_from(val).map_err(|_| "memory displacement out of 32-bit signed range")
+}
+
+fn encode_0f01_mem(ext: u8, raw_args: &str) -> Result<([u8; 9], usize), &'static str> {
+    let inner = raw_args
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or("expected [reg64] memory operand")?
+        .trim();
+    let (base_str, disp) = if let Some((l, r)) = inner.split_once('+') {
+        (l, parse_disp(r, false)?)
+    } else if let Some((l, r)) = inner.split_once('-') {
+        (l, parse_disp(r, true)?)
+    } else {
+        (inner, 0)
+    };
+    let base = gpr64(base_str).ok_or("expected 64-bit base register in memory operand")?;
+    let mut out = [0u8; 9];
+    let mut n = 0;
+    if base >= 8 {
+        out[n] = 0x41;
+        n += 1;
+    }
+    out[n] = 0x0f;
+    out[n + 1] = 0x01;
+    n += 2;
+    let rm = base & 7;
+    let (mod_bits, disp_len) = if disp == 0 && rm != 5 {
+        (0x00u8, 0usize)
+    } else if i8::try_from(disp).is_ok() {
+        (0x40u8, 1usize)
+    } else {
+        (0x80u8, 4usize)
+    };
+    out[n] = mod_bits | (ext << 3) | rm;
+    n += 1;
+    if rm == 4 {
+        out[n] = 0x24;
+        n += 1;
+    }
+    if disp_len == 1 {
+        out[n] = (disp as i8) as u8;
+        n += 1;
+    } else if disp_len == 4 {
+        out[n..n + 4].copy_from_slice(&disp.to_le_bytes());
+        n += 4;
+    }
+    Ok((out, n))
+}
+
+fn encode_mov_cr(args: &str) -> Result<Option<([u8; 9], usize)>, &'static str> {
+    let Some((dst, src)) = args.split_once(',') else {
+        return Ok(None);
+    };
+    let dst = dst.trim();
+    let src = src.trim();
+    let is_cr_like = |s: &str| {
+        let lo = s.to_ascii_lowercase();
+        lo.starts_with("cr") && lo.len() > 2 && lo[2..].bytes().all(|b| b.is_ascii_digit())
+    };
+    if !is_cr_like(dst) && !is_cr_like(src) {
+        return Ok(None);
+    }
+    if src.contains(',') {
+        return Err("extra mov operand");
+    }
+    let (opcode, cr, reg) = if let Some(cr) = control_reg(src) {
+        let reg = gpr64(dst).ok_or("mov from control register requires 64-bit GPR")?;
+        (0x20u8, cr, reg)
+    } else if let Some(cr) = control_reg(dst) {
+        let reg = gpr64(src).ok_or("mov to control register requires 64-bit GPR")?;
+        (0x22u8, cr, reg)
+    } else {
+        return Err("unsupported control register");
+    };
+    let mut out = [0u8; 9];
+    let mut n = 0;
+    let rex = 0x40 | ((cr & 8) >> 1) | ((reg & 8) >> 3);
+    if rex != 0x40 {
+        out[n] = rex;
+        n += 1;
+    }
+    out[n] = 0x0f;
+    out[n + 1] = opcode;
+    out[n + 2] = 0xc0 | ((cr & 7) << 3) | (reg & 7);
+    Ok(Some((out, n + 3)))
 }

@@ -64,8 +64,10 @@ It supports named labels, GNU numeric local labels (`N:`, `Nb`, `Nf`), and local
 relative branches. The ELF directives include `.text`,
 `.section .text.name,"ax",@progbits`, `.global` or `.globl`, function `.type`
 and `.size name, .-name`. The encoder uses `asm-kit` with AVX and adds
-four-register FMA4 forms. The assembler rejects AT&T instructions, absolute
-symbol fixups and references outside the section. It accepts one statement per
+four-register FMA4 forms plus x86-64 system and AMD SVM instructions (`retfq`,
+`lgdt`, `lidt`, `invlpg`, `ltr`, `mov` to/from `cr0`/`cr2`/`cr3`/`cr4`/`cr8`,
+`vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`, `clgi`). The assembler rejects
+AT&T instructions, absolute symbol fixups and references outside the section. It accepts one statement per
 line with limits of 512 KiB of source and 1 MiB of text per compilation unit.
 Unsupported input produces a compiler diagnostic.
 

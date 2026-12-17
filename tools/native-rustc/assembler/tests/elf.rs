@@ -438,3 +438,162 @@ atomic_ref:
         .to_vec();
     assert_eq!(got, expected);
 }
+
+#[test]
+fn kernel_system_and_svm_instructions() {
+    let bytes = assemble(
+        ".intel_syntax noprefix
+.globl sys_ops
+sys_ops:
+    mov rax, cr0
+    mov cr0, rax
+    mov r8, cr3
+    mov cr4, r15
+    mov rax, cr8
+    mov cr8, r9
+    lgdt [rdi]
+    lidt [rbp]
+    lidt [rsp]
+    lgdt [r12 + 0x10]
+    invlpg [r13 - 8]
+    invlpg [r8 + 0x200]
+    ltr ax
+    ltr r12w
+    vmrun
+    vmrun rax
+    vmmcall
+    vmload rax
+    vmsave rax
+    stgi
+    clgi
+    retfq
+.att_syntax",
+    )
+    .unwrap();
+    let code = object::File::parse(&*bytes)
+        .unwrap()
+        .section_by_name(".text")
+        .unwrap()
+        .data()
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        code,
+        &[
+            0x0f, 0x20, 0xc0, // mov rax, cr0
+            0x0f, 0x22, 0xc0, // mov cr0, rax
+            0x41, 0x0f, 0x20, 0xd8, // mov r8, cr3
+            0x41, 0x0f, 0x22, 0xe7, // mov cr4, r15
+            0x44, 0x0f, 0x20, 0xc0, // mov rax, cr8
+            0x45, 0x0f, 0x22, 0xc1, // mov cr8, r9
+            0x0f, 0x01, 0x17, // lgdt [rdi]
+            0x0f, 0x01, 0x5d, 0x00, // lidt [rbp]
+            0x0f, 0x01, 0x1c, 0x24, // lidt [rsp]
+            0x41, 0x0f, 0x01, 0x54, 0x24, 0x10, // lgdt [r12 + 0x10]
+            0x41, 0x0f, 0x01, 0x7d, 0xf8, // invlpg [r13 - 8]
+            0x41, 0x0f, 0x01, 0xb8, 0x00, 0x02, 0x00, 0x00, // invlpg [r8 + 0x200]
+            0x0f, 0x00, 0xd8, // ltr ax
+            0x41, 0x0f, 0x00, 0xdc, // ltr r12w
+            0x0f, 0x01, 0xd8, // vmrun
+            0x0f, 0x01, 0xd8, // vmrun rax
+            0x0f, 0x01, 0xd9, // vmmcall
+            0x0f, 0x01, 0xda, // vmload rax
+            0x0f, 0x01, 0xdb, // vmsave rax
+            0x0f, 0x01, 0xdc, // stgi
+            0x0f, 0x01, 0xdd, // clgi
+            0x48, 0xcb, // retfq
+        ]
+    );
+    for bad in [
+        "retfq 8",
+        "vmmcall rax",
+        "stgi rax",
+        "clgi rax",
+        "vmrun rbx",
+        "vmload rdi",
+        "vmsave rcx",
+        "lgdt rax",
+        "lidt [eax]",
+        "invlpg [rax + rbx]",
+        "ltr eax",
+        "ltr rax",
+        "mov eax, cr0",
+        "mov cr0, eax",
+        "mov rax, cr1",
+        "mov cr5, rax",
+        "mov cr0, cr3",
+    ] {
+        let src = format!(".intel_syntax noprefix\n.globl f\nf:\n{bad}\nret");
+        assert!(assemble(&src).is_err(), "accepted invalid system op: {bad}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn system_and_svm_instructions_match_gnu_as() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let regs64 = [
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
+    ];
+    let regs16 = [
+        "ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w",
+        "r13w", "r14w", "r15w",
+    ];
+    let mut source = String::from(".intel_syntax noprefix\nsys:\n");
+    for cr in ["cr0", "cr2", "cr3", "cr4", "cr8"] {
+        for r in regs64 {
+            source.push_str(&format!("mov {r}, {cr}\nmov {cr}, {r}\n"));
+        }
+    }
+    for op in ["lgdt", "lidt", "invlpg"] {
+        for r in regs64 {
+            source.push_str(&format!(
+                "{op} [{r}]\n{op} [{r} + 16]\n{op} [{r} - 8]\n{op} [{r} + 0x200]\n"
+            ));
+        }
+    }
+    for r in regs16 {
+        source.push_str(&format!("ltr {r}\n"));
+    }
+    source.push_str("vmrun\nvmrun rax\nvmmcall\nvmload\nvmload rax\nvmsave\nvmsave rax\nstgi\nclgi\nretfq\n.att_syntax\n");
+
+    let dir = std::env::temp_dir().join(format!("cranos-asm-sys-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("reference.o");
+    let mut child = Command::new("as")
+        .args(["--64", "-o"])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let reference = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+
+    let code = assemble(&source).unwrap();
+    let got = object::File::parse(&*code)
+        .unwrap()
+        .section_by_name(".text")
+        .unwrap()
+        .data()
+        .unwrap()
+        .to_vec();
+    let expected = object::File::parse(&*reference)
+        .unwrap()
+        .section_by_name(".text")
+        .unwrap()
+        .data()
+        .unwrap()
+        .to_vec();
+    assert_eq!(got, expected);
+}

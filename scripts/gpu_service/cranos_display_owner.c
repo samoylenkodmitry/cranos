@@ -1,6 +1,7 @@
 // Optional GPU service launcher. The owner alone holds the primary node.
-// Usage: cranos_display_owner CARD GENERATION PROGRAM [ARGS...]
-//        cranos_display_owner --check-console CARD
+// Usage: cranos_display_owner [--connector ID] CARD GENERATION PROGRAM [ARGS...]
+//        cranos_display_owner [--connector ID] --check-console CARD
+//        cranos_display_owner --inventory CARD
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
@@ -8,7 +9,8 @@
 #include "display_link.h"
 #include "display_console.h"
 
-static int receive_frame(int sock, struct display_scanout *s, uint32_t generation,
+static int receive_frame(int sock, struct display_scanout *s, const struct console_layout *layout,
+                         uint32_t generation,
                          uint64_t *released) {
     struct display_request r = {0};
     struct iovec vec = {&r, sizeof(r)};
@@ -34,6 +36,7 @@ static int receive_frame(int sock, struct display_scanout *s, uint32_t generatio
     struct display_ack ack = {.serial = r.serial};
     int valid = n == sizeof(r) && !(msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) &&
         r.generation == generation && !r.reserved && r.released == *released &&
+        layout_matches(s, layout, 1) &&
         !display_present(s, r.frame, fds[0], fds[1], r.serial, &ack.retired);
     close(fds[0]);
     close(fds[1]);
@@ -59,12 +62,23 @@ static int restore_console(struct display_scanout *s, struct display_ack *ack) {
 }
 
 int main(int argc, char **argv) {
-    uint32_t generation = 0;
+    if (argc == 3 && !strcmp(argv[1], "--inventory")) {
+        int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
+        struct display_inventory report;
+        if (fd < 0 || inventory(fd, &report) || close(fd)) return 1;
+        return write(STDOUT_FILENO, &report, sizeof(report)) != sizeof(report);
+    }
+    uint32_t generation = 0, selected = 0;
+    if (argc > 1 && !strcmp(argv[1], "--connector")) {
+        if (argc < 5 || display_number(argv[2], &selected)) return 1;
+        argc -= 2;
+        argv += 2;
+    }
     int check = argc > 1 && !strcmp(argv[1], "--check-console");
     if (check ? argc != 3 : (argc < 4 || display_number(argv[2], &generation))) return 1;
     struct display_scanout s = {.fd = open(argv[check ? 2 : 1], O_RDWR | O_CLOEXEC)};
-    drmModeModeInfo mode;
-    if (s.fd < 0 || find_console(&s, &mode)) {
+    struct console_layout layout;
+    if (s.fd < 0 || find_console(&s, selected, &layout)) {
         fprintf(stderr, "display owner return=unavailable crtc=%u fb=%u connector=%u\n",
                 s.crtc, s.original, s.connector);
         return 1;
@@ -105,10 +119,10 @@ int main(int argc, char **argv) {
     uint64_t released = 0;
     int rc;
     do {
-        rc = receive_frame(pair[0], &s, generation, &released);
+        rc = receive_frame(pair[0], &s, &layout, generation, &released);
     } while (rc > 0);
     struct display_ack end = {0};
-    int restored = !restore_console(&s, &end) && console_restored(&s);
+    int restored = target_attached(&s) && !restore_console(&s, &end) && console_restored(&s, &layout);
     if (close(s.fd)) restored = 0;
     if (restored) {
         if (write(done[1], "R", 1) != 1 && errno != EPIPE) restored = 0;

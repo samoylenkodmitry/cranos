@@ -205,6 +205,19 @@ def check_encoder_isolation(exe, directory, env=None):
                 raise
 
 
+def display_fixture(work: Path) -> bytes:
+    """Use the actual KMS producer with two simulated controllers."""
+    fixture = work / "console"
+    drm = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libdrm"], text=True).split()
+    subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", HERE / "test_display_console.c",
+                    *drm, "-o", fixture], check=True)
+    raw = subprocess.check_output([fixture, "--fixture"])
+    assert len(raw) == 2376 and struct.unpack_from("<4sI", raw) == (b"DSP1", 2)
+    assert struct.unpack_from("<10I", raw, 8) == (8, 14, 1, 1, 7, 20, 1280, 800, 60000, 0)
+    assert struct.unpack_from("<10I", raw, 304) == (11, 11, 1, 1, 9, 20, 3840, 2160, 60000, 0)
+    return raw
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="cranos_gpu_svc_") as td:
         exe = Path(td) / "cranos_gpu_service"
@@ -494,6 +507,9 @@ def main():
         s_client, s_daemon = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         os.set_inheritable(s_daemon.fileno(), True)
         svc_cmd = [str(exe), "--fd", str(s_daemon.fileno()), "--worker-timeout-ms", "500"]
+        snapshot = Path(td) / "displays.bin"
+        snapshot.write_bytes(display_fixture(Path(td)))
+        svc_cmd.extend(["--display-inventory", str(snapshot)])
         if nvenc_proc is not None:
             svc_cmd.extend(["--nvenc-socket", str(nvenc_sock)])
         proc = subprocess.Popen(svc_cmd, pass_fds=(s_daemon.fileno(),))
@@ -508,6 +524,14 @@ def main():
             max_clients, cap_ver, cap_size, nvenc = struct.unpack("<IIII", body)
             print(f"HELLO: max_clients={max_clients} venus_ver={cap_ver} venus_size={cap_size} nvenc={nvenc}")
             assert max_clients == 8 and cap_size > 0
+
+            st, extended = rpc(s_client, OP_HELLO, 0, seq, b"DSP1")
+            seq += 1
+            assert st == OK and extended[:16] == body and extended[16:] == snapshot.read_bytes()
+            st, legacy = rpc(s_client, OP_HELLO, 0, seq, b"DSP2")
+            seq += 1
+            assert st == OK and legacy == body
+            print("PASS negotiated display inventory and legacy HELLO")
 
             # 2. Open two parallel isolated clients (Chrome=10, BeatSaber=20)
             st, body = rpc(s_client, OP_CLIENT_OPEN, 10, seq)
@@ -820,7 +844,7 @@ def main():
         s_attr[3] = (s_attr[3] | termios.ICANON | termios.ISIG) & ~termios.ECHO
         termios.tcsetattr(slave_fd, termios.TCSANOW, s_attr)
         os.write(master_fd, b"stale-pre-open-line\n")
-        tty_proc = subprocess.Popen([str(exe), "--device", slave_name])
+        tty_proc = subprocess.Popen([str(exe), "--device", slave_name, "--display-inventory", str(snapshot)])
         slave_open = True
         try:
             def read_fd_exact(fd: int, n: int, timeout_s: float = 5.0) -> bytes:

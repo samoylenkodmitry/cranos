@@ -1,0 +1,140 @@
+use cranos_runtime::gpu_protocol::displays::DisplayInventory;
+use cranos_runtime::gpu_protocol::{Frame, FrameDecoder, Opcode, ServiceBackingRegions};
+use cranos_runtime::venus_bridge::VenusBridge;
+
+fn query() -> (VenusBridge, u64) {
+    let regions = ServiceBackingRegions {
+        service_ram_hpa: 0x2_0000_0000,
+        service_ram_bytes: 512 << 20,
+        gpu_bar1: None,
+    };
+    let mut bridge = VenusBridge::new(regions, 4).unwrap();
+    let mut decoder = FrameDecoder::new();
+    decoder.push_bytes(&bridge.drain_service_tx(4096)).unwrap();
+    let request = decoder.next_frame().unwrap().unwrap();
+    assert_eq!(request.header.opcode, Opcode::Hello);
+    assert_eq!(request.payload, b"DSP1");
+    assert_ne!(request.header.seq, 0);
+    (bridge, request.header.seq)
+}
+
+fn reply(seq: u64, generation: u32, inventory: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0; 16];
+    bytes[0] = 8;
+    bytes.extend_from_slice(inventory);
+    Frame::new_request(Opcode::Hello, generation, seq, bytes)
+        .unwrap()
+        .encode()
+        .unwrap()
+}
+
+fn put(bytes: &mut [u8], offset: usize, fields: &[u32]) {
+    for (field, value) in bytes[offset..].chunks_exact_mut(4).zip(fields) {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+fn snapshot() -> Vec<u8> {
+    let mut bytes = vec![0; 2376];
+    bytes[..4].copy_from_slice(b"DSP1");
+    put(
+        &mut bytes,
+        4,
+        &[
+            2, 8, 14, 1, 1, 7, 1, 1920, 1080, 59940, 0, 1920, 1080, 59940, 1,
+        ],
+    );
+    put(&mut bytes, 304, &[11, 11, 2, 2, 0, 0]);
+    bytes
+}
+
+#[test]
+fn startup_does_not_consume_the_query_and_legacy_replies_still_work() {
+    let (mut bridge, seq) = query();
+    bridge.push_service_rx(&reply(0, 0, &[])).unwrap();
+    assert!(bridge.is_service_ready());
+    assert!(bridge.displays().is_none());
+    let message = reply(seq, 0, &snapshot());
+    for chunk in message.chunks(31) {
+        bridge.push_service_rx(chunk).unwrap();
+    }
+    bridge.push_service_rx(&reply(0, 0, &[])).unwrap();
+    let json = bridge.displays().unwrap().json();
+    assert_eq!(
+        json,
+        concat!(
+            r#"{"total":2,"items":[{"id":8,"type":14,"name":"eDP-1","connected":true,"crtc":7,"#,
+            r#""current":[1920,1080,59940,0],"mode_count":1,"modes":[[1920,1080,59940,1]]},"#,
+            r#"{"id":11,"type":11,"name":"HDMI-A-2","connected":false,"crtc":0,"current":null,"mode_count":0,"modes":[]}]}"#
+        )
+    );
+    assert!(bridge.push_service_rx(&message).is_err());
+    assert_eq!(bridge.displays().unwrap().json(), json);
+
+    let (mut old, seq) = query();
+    old.push_service_rx(&reply(seq, 0, &[])).unwrap();
+    assert_eq!(old.hello().unwrap().max_clients, 8);
+    assert!(old.displays().is_none());
+    assert!(old.push_service_rx(&message).is_err());
+}
+
+#[test]
+fn unsolicited_or_invalid_reports_never_publish_partial_state() {
+    for (offset, generation) in [(0, 1), (1, 0), (-1, 0)] {
+        let (mut bridge, seq) = query();
+        let msg = reply(seq.wrapping_add_signed(offset), generation, &snapshot());
+        assert!(bridge.push_service_rx(&msg).is_err());
+        assert!(!bridge.is_service_ready());
+        assert!(bridge.displays().is_none());
+    }
+    for (offset, bad) in [
+        (0, 1),
+        (4, u32::MAX),
+        (8, 0),
+        (20, 4),
+        (24, 0),
+        (28, u32::MAX),
+        (32, 0),
+        (44, 4),
+        (48, 65536),
+        (52, 0),
+        (304, 8),
+    ] {
+        let (mut bridge, seq) = query();
+        let mut bytes = snapshot();
+        put(&mut bytes, offset, &[bad]);
+        assert!(bridge.push_service_rx(&reply(seq, 0, &bytes)).is_err());
+        assert!(!bridge.is_service_ready());
+        assert!(bridge.displays().is_none());
+    }
+    assert!(DisplayInventory::decode(&snapshot()[..2375]).is_err());
+    let mut oversized = snapshot();
+    oversized.push(0);
+    assert!(DisplayInventory::decode(&oversized).is_err());
+}
+
+#[test]
+fn counts_report_truncation_without_requesting_extra_memory() {
+    let mut bytes = snapshot();
+    put(&mut bytes, 4, &[100_000]);
+    for i in 0..8 {
+        let start = 8 + i * 296;
+        put(&mut bytes, start, &[i as u32 + 1, 0, 0, 3, 7, 100_000]);
+        for j in 0..16 {
+            put(&mut bytes, start + 40 + j * 16, &[3840, 2160, 60000, 2]);
+        }
+    }
+    let inventory = DisplayInventory::decode(&bytes).unwrap();
+    assert_eq!(inventory.total, 100_000);
+    assert_eq!(inventory.items.len(), 8);
+    for item in &inventory.items {
+        assert_eq!(item.connected, None);
+        assert_eq!(item.mode_count, 100_000);
+        assert_eq!(item.modes.len(), 16);
+    }
+    put(&mut bytes, 4, &[0]);
+    assert_eq!(
+        DisplayInventory::decode(&bytes).unwrap().json(),
+        r#"{"total":0,"items":[]}"#
+    );
+}

@@ -27,6 +27,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use crate::gpu_protocol::displays::{self, DisplayInventory};
 use crate::gpu_protocol::{
     CLIENT_FLAG_EVENT_FIRST, CLIENT_FLAG_FENCE_READY, CLIENT_FLAG_RENDERER_DRAIN,
     CLIENT_FLAG_SUBMIT_FENCED, ClientOpenResp, CreateBlobReq, FenceEvent, FenceSubmissionLedger,
@@ -445,6 +446,8 @@ pub struct VenusBridge {
     next_revocation_id: u64,
     backing_regions: ServiceBackingRegions,
     hello: Option<HelloResp>,
+    display_query: Option<u64>,
+    displays: Option<DisplayInventory>,
     renderer_drain: RendererDrain,
     page_table: GrantedBlobPageTable,
     fences: FenceSubmissionLedger,
@@ -478,6 +481,8 @@ impl VenusBridge {
             next_revocation_id: 1,
             backing_regions,
             hello: None,
+            display_query: None,
+            displays: None,
             renderer_drain: RendererDrain::Legacy,
             page_table: GrantedBlobPageTable::new(),
             fences: FenceSubmissionLedger::new(),
@@ -491,7 +496,8 @@ impl VenusBridge {
             last_error: None,
         };
         let seq = bridge.alloc_seq();
-        bridge.enqueue_frame(&Frame::hello(seq))?;
+        bridge.display_query = Some(seq);
+        bridge.enqueue_frame(&Frame::new_request(Opcode::Hello, 0, seq, displays::QUERY.to_vec())?)?;
         Ok(bridge)
     }
 
@@ -520,6 +526,11 @@ impl VenusBridge {
     /// client close since the previous call.
     pub fn drain_invalidated_resources(&mut self) -> Vec<(ClientGrant, u32)> {
         core::mem::take(&mut self.invalidated_resources)
+    }
+
+    /// The service may start before it answers the optional inventory query.
+    pub fn displays(&self) -> Option<&DisplayInventory> {
+        self.displays.as_ref()
     }
 
     /// Returns cached GPU-service `HELLO` capability info once the service handshake completes.
@@ -1886,8 +1897,22 @@ impl VenusBridge {
 
         match frame.header.opcode {
             Opcode::Hello => {
+                let queried = self.display_query == Some(frame.header.seq)
+                    && frame.header.client_generation == 0;
+                if queried {
+                    self.display_query = None;
+                }
                 if status == WireStatus::Ok {
-                    self.hello = Some(HelloResp::decode(&frame.payload)?);
+                    // Unsolicited startup and legacy replies keep their strict
+                    // size. Only our own query can supply the optional tail.
+                    if queried && frame.payload.len() > 16 {
+                        let (base, tail) = frame.payload.split_at(16);
+                        let inventory = DisplayInventory::decode(tail)?;
+                        self.hello = Some(HelloResp::decode(base)?);
+                        self.displays = Some(inventory);
+                    } else {
+                        self.hello = Some(HelloResp::decode(&frame.payload)?);
+                    }
                 }
                 return Ok(None);
             }

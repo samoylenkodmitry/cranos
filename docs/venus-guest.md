@@ -237,11 +237,40 @@ Physical handback to the firmware console remains unverified.
 
 ### GPU service display owner
 
-The GPU service image includes an optional launcher. A trusted service
-launch can use `cranos_display_owner CARD GENERATION PROGRAM [ARGS...]`.
-The input card must have one active console with its own return framebuffer.
-The renderer output must match its dimensions. The launcher keeps the
-primary descriptor and gives the GPU daemon a private socket. The daemon
+The service reads the cached connectors and modes of the primary card
+that shares the device of `renderD128`. The probe opens the card read-only.
+It never requests a mode change or forces a connector rescan.
+`GET /gpu/service/status` returns this startup snapshot in
+`display_outputs`. A missing report gives `null`. An empty list with
+`total: 0` means the card reported no connectors. Consumers can use the
+same snapshot for display settings and for a VR mirror target.
+
+```json
+{"total":1,"items":[{"id":8,"type":14,"name":"eDP-1","connected":true,"crtc":7,"current":[1920,1080,60000,0],"mode_count":1,"modes":[[1920,1080,60000,1]]}]}
+```
+
+The list holds up to eight connectors and sixteen modes per connector.
+`total` and `mode_count` include omitted entries. A mode contains width,
+height, refresh in millihertz and flags. Bit 0 marks a preferred mode.
+Bit 1 marks interlacing. Zero refresh means unknown. A connector can have
+unknown connection state (`null`) or no current mode (`null`). The numeric
+ID belongs to this card during this boot. The snapshot grants no control
+over the display. A hotplug can make the snapshot stale.
+
+The host requests the snapshot with a four-byte `DSP1` payload on its
+initial HELLO. The daemon appends the fixed 2376-byte report from
+`display_inventory.h` only to the matching solicited reply. Startup
+notifications and legacy replies keep the original 16 bytes. An older
+service ignores the request payload. A failed probe leaves rendering
+available without an inventory.
+
+A trusted service launch can use
+`cranos_display_owner [--connector ID] CARD GENERATION PROGRAM [ARGS...]`.
+The launcher selects the sole active controller automatically. Multiple
+active controllers require an explicit connector ID. The launcher rejects
+cloned routes. Each active controller needs its own return framebuffer.
+The renderer output must match the selected dimensions. The launcher keeps
+the primary descriptor and gives the GPU daemon a private socket. The daemon
 passes that socket only to the selected client generation. The default
 boot script leaves this launcher inactive. A firmware framebuffer alone
 cannot supply the KMS return framebuffer.
@@ -252,12 +281,15 @@ It runs `cranos_display_owner --check-console CARD` before the daemon.
 The service keeps `modeset=1 fbdev=0`. The check never enables a panel
 or launches a renderer. The ordinary service starts even if the check fails.
 
-The owner requires a free DRM master and one connected output. The active
-primary plane must show an uncropped XRGB8888 framebuffer at native scale.
-The check rejects a second active plane. The driver must accept the
+The diagnostic also accepts `--connector ID` before `--check-console`.
+The owner requires a free DRM master. The selected primary plane must show an uncropped XRGB8888 framebuffer at native scale.
+The check rejects a second active plane on that controller. The driver must accept the
 current framebuffer on that plane with `DRM_MODE_ATOMIC_TEST_ONLY`.
 The owner repeats these checks before it confirms restoration. The
-connector, CRTC, mode and framebuffer must match the original state.
+owner checks every active controller before each frame and after recovery.
+A sibling change stops presentation. The owner attempts to restore its
+own target if the original connection still exists. It withholds the
+receipt unless all original routes, modes, offsets and framebuffers match.
 
 The physical test uses a separate service image. Record the serial result
 at startup and check the normal desktop after guest cancellation. A

@@ -50,6 +50,7 @@
 #include "cranos_pfnmap_uapi.h"
 #include "nvenc_protocol.h"
 #include "protocol.h"
+#include "display_inventory.h"
 #include "host_slots.h"
 #include "venus_display.h"
 #include "display_link.h"
@@ -1752,6 +1753,8 @@ int main(int argc, char **argv) {
     int in_fd = STDIN_FILENO;
     int out_fd = STDOUT_FILENO;
     const char *device_path = NULL;
+    struct display_inventory displays = {0};
+    bool have_displays = false;
     bool self_test = false;
 
     for (int i = 1; i < argc; i++) {
@@ -1771,6 +1774,12 @@ int main(int argc, char **argv) {
             if (v < 100) v = 100;
             if (v > 60000) v = 60000;
             g_worker_reply_timeout_ms = v;
+        } else if (!strcmp(argv[i], "--display-inventory") && i + 1 < argc) {
+            FILE *file = fopen(argv[++i], "rb");
+            have_displays = file && fread(&displays, sizeof(displays), 1, file) == 1 &&
+                            fgetc(file) == EOF && !ferror(file) &&
+                            !memcmp(displays.tag, DISPLAY_QUERY, 4);
+            if (file) fclose(file);
         } else if (strcmp(argv[i], "--display-fd") == 0) {
             uint32_t fd;
             if (i + 3 >= argc || display_connect(&scanout, argv[i + 1], argv[i + 2]) ||
@@ -1886,7 +1895,16 @@ int main(int argc, char **argv) {
         if (hdr.opcode == CRANOS_GPU_OP_HELLO) {
             struct cranos_gpu_hello_resp hello;
             probe_service_caps(&hello, false);
-            send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, 0, hdr.seq, &hello, sizeof(hello));
+            // Old hosts and unsolicited startup notifications always get
+            // the original 16 bytes. Only a host query can request the tail.
+            size_t size = sizeof(hello);
+            memcpy(resp_buf, &hello, size);
+            if (have_displays && !hdr.client_generation && hdr.seq && !hdr.status_or_flags &&
+                hdr.payload_len == 4 && !memcmp(req_buf, DISPLAY_QUERY, 4)) {
+                memcpy(resp_buf + size, &displays, sizeof(displays));
+                size += sizeof(displays);
+            }
+            if (!send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, 0, hdr.seq, resp_buf, size)) break;
             continue;
         }
 

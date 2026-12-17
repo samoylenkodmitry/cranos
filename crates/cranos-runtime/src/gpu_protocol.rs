@@ -18,6 +18,8 @@
 //!    mapping_generation)` active at submit time so neither a late fence nor a fence on another
 //!    ring can authorize a replacement mapping.
 
+pub mod displays;
+
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;

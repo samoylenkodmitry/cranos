@@ -1,0 +1,181 @@
+//! Read-only inventory of the GPU service's render card at startup.
+//! Layout matches scripts/gpu_service/display_inventory.h. Counts include
+//! connectors and modes beyond the fixed prefixes in the message.
+use super::read_u32;
+use alloc::{string::String, vec::Vec};
+use core::fmt::Write;
+
+pub const QUERY: &[u8; 4] = b"DSP1";
+const MAX_OUTPUTS: usize = 8;
+const MAX_MODES: usize = 16;
+const MODE_BYTES: usize = 16;
+const OUTPUT_BYTES: usize = 24 + (1 + MAX_MODES) * MODE_BYTES;
+const REPORT_BYTES: usize = 8 + MAX_OUTPUTS * OUTPUT_BYTES;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DisplayInventory {
+    pub total: u32,
+    pub items: Vec<Connector>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Connector {
+    pub id: u32,
+    pub kind: u32,
+    pub index: u32,
+    pub connected: Option<bool>,
+    pub crtc: u32,
+    pub current: Option<Mode>,
+    pub mode_count: u32,
+    pub modes: Vec<Mode>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Mode {
+    pub width: u32,
+    pub height: u32,
+    pub millihz: u32,
+    pub flags: u32,
+}
+
+impl Mode {
+    fn decode(raw: &[u8]) -> Result<Self, String> {
+        let mode = Self {
+            width: read_u32(raw, 0),
+            height: read_u32(raw, 4),
+            millihz: read_u32(raw, 8),
+            flags: read_u32(raw, 12),
+        };
+        if !(1..=65535).contains(&mode.width)
+            || !(1..=65535).contains(&mode.height)
+            || mode.flags & !3 != 0
+        {
+            return Err("invalid display mode".into());
+        }
+        Ok(mode)
+    }
+
+    fn append(&self, out: &mut String) {
+        write!(
+            out,
+            "[{},{},{},{}]",
+            self.width, self.height, self.millihz, self.flags
+        )
+        .unwrap();
+    }
+}
+
+impl DisplayInventory {
+    pub fn decode(raw: &[u8]) -> Result<Self, String> {
+        if raw.len() != REPORT_BYTES || !raw.starts_with(QUERY) {
+            return Err("invalid display inventory header".into());
+        }
+        let total = read_u32(raw, 4);
+        if total > i32::MAX as u32 {
+            return Err("invalid connector count".into());
+        }
+        let mut items = Vec::<Connector>::new();
+        // Fixed record boundaries cap iteration and allocation even for a
+        // large untrusted total. Never use reported counts as capacities.
+        for record in raw[8..].chunks_exact(OUTPUT_BYTES).take(total as usize) {
+            let id = read_u32(record, 0);
+            if id == 0 || items.iter().any(|c| c.id == id) {
+                return Err("invalid connector ID".into());
+            }
+            let connected = match read_u32(record, 12) {
+                1 => Some(true),
+                2 => Some(false),
+                3 => None,
+                _ => return Err("invalid connector state".into()),
+            };
+            let crtc = read_u32(record, 16);
+            let mode_count = read_u32(record, 20);
+            if mode_count > i32::MAX as u32 {
+                return Err("invalid mode count".into());
+            }
+            let raw_mode = &record[24..40];
+            let current = if raw_mode == [0; MODE_BYTES] {
+                None
+            } else if crtc == 0 {
+                return Err("mode without display controller".into());
+            } else {
+                Some(Mode::decode(raw_mode)?)
+            };
+            let mut modes = Vec::new();
+            for mode in record[40..]
+                .chunks_exact(MODE_BYTES)
+                .take(mode_count as usize)
+            {
+                modes.push(Mode::decode(mode)?);
+            }
+            items.push(Connector {
+                id,
+                kind: read_u32(record, 4),
+                index: read_u32(record, 8),
+                connected,
+                crtc,
+                current,
+                mode_count,
+                modes,
+            });
+        }
+        Ok(Self { total, items })
+    }
+
+    /// Emit only numbers and fixed strings. No EDID text crosses the bridge.
+    pub fn json(&self) -> String {
+        const TYPES: [&str; 21] = [
+            "Unknown",
+            "VGA",
+            "DVI-I",
+            "DVI-D",
+            "DVI-A",
+            "Composite",
+            "SVIDEO",
+            "LVDS",
+            "Component",
+            "DIN",
+            "DP",
+            "HDMI-A",
+            "HDMI-B",
+            "TV",
+            "eDP",
+            "Virtual",
+            "DSI",
+            "DPI",
+            "Writeback",
+            "SPI",
+            "USB",
+        ];
+        let mut out = String::new();
+        write!(out, r#"{{"total":{},"items":["#, self.total).unwrap();
+        for (i, c) in self.items.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            let kind = TYPES.get(c.kind as usize).unwrap_or(&"Unknown");
+            let state = match c.connected {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "null",
+            };
+            write!(out, r#"{{"id":{},"type":{},"name":"{kind}-{}","connected":{state},"crtc":{},"current":"#,
+                c.id, c.kind, c.index, c.crtc).unwrap();
+            if let Some(mode) = &c.current {
+                mode.append(&mut out);
+            } else {
+                out.push_str("null");
+            }
+            write!(out, r#","mode_count":{},"modes":["#, c.mode_count).unwrap();
+            for (j, mode) in c.modes.iter().enumerate() {
+                if j != 0 {
+                    out.push(',');
+                }
+                mode.append(&mut out);
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+        out
+    }
+}

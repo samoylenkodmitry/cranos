@@ -6,11 +6,47 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 from test_gpu_service import (
     HDR_FMT, HDR_SIZE, MAGIC, VERSION, OK, ERR_RENDERER, OP_CLIENT_CLOSE,
-    OP_CLIENT_OPEN, OP_HELLO, OP_PING_WORKER, OP_RENDERER_DRAIN, recv_exact, rpc,
+    OP_CLIENT_OPEN, OP_HELLO, OP_PING_WORKER, OP_RENDERER_DRAIN, display_fixture, recv_exact, rpc,
 )
+
+
+def check_inventory(exe: str) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        snapshot = Path(td) / "displays.bin"
+        raw = display_fixture(Path(td))
+        for data in (raw, raw[:-1], raw + b"x"):
+            snapshot.write_bytes(data)
+            host, service = socket.socketpair()
+            with host, service:
+                host.settimeout(10)
+                proc = subprocess.Popen([exe, "--fd", str(service.fileno()),
+                                         "--display-inventory", str(snapshot)],
+                                        pass_fds=(service.fileno(),))
+                service.close()
+                try:
+                    st, hello = rpc(host, OP_HELLO, 0, 1)
+                    assert st == OK and len(hello) == 16
+                    expected = hello + raw if data == raw else hello
+                    assert rpc(host, OP_HELLO, 0, 2, b"DSP1") == (OK, expected)
+                    if data == raw:
+                        assert rpc(host, OP_HELLO, 0, 0, b"DSP1") == (OK, hello)
+                        assert rpc(host, OP_HELLO, 1, 3, b"DSP1") == (OK, hello)
+                        assert rpc(host, OP_HELLO, 0, 4, b"DSP2") == (OK, hello)
+                finally:
+                    host.close()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                        raise
+                assert proc.returncode == 0
+    print("PASS two display controllers, bounded inventory and legacy HELLO")
 
 
 def exercise(exe: str, crash: bool) -> None:
@@ -80,5 +116,6 @@ def exercise(exe: str, crash: bool) -> None:
 
 
 if __name__ == "__main__":
+    check_inventory(sys.argv[1])
     exercise(sys.argv[1], crash=False)
     exercise(sys.argv[1], crash=True)

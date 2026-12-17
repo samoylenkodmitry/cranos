@@ -361,6 +361,8 @@ ctl.!default {
     def module(self, release, name):
         module = subprocess.check_output(
             ["modinfo", "-k", release, "-F", "filename", name], text=True).strip()
+        if module == "(builtin)":
+            return
         target = self.root / (name + ".ko")
         if module.endswith(".zst"):
             subprocess.run(["zstd", "-dq", module, "-o", target], check=True)

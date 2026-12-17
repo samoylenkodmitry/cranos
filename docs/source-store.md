@@ -119,3 +119,36 @@ for the association between a script result and its unit. The Cargo exporter
 still rejects host steps. Automatic script execution needs a separate scheduler.
 The [frozen boot test](../scripts/test_frozen_boot.py) compiles one library
 source twice with distinct settings. The root checks for leaks at compile time.
+
+## Native compiler comparison
+
+The [differential test](../scripts/test_native_differential.py) compares
+program output against the pinned x86-64 Linux rustc. The Linux host needs
+the toolchain from `scripts/build_native_rustc.py` and QEMU with OVMF.
+The [compiler volume](build-volume.md) and the reference compiler must
+use the same pinned Rust commit.
+
+```bash
+python3 -B scripts/test_compiler_cases.py
+python3 -B scripts/test_native_differential.py --efi dist/cranos.efi \
+  --volume "$COMPILER_IMAGE" --pin "$COMPILER_PIN"
+```
+
+One CranOS session compiles and runs 1,000 separate programs. Each case
+uses one of ten Rust functions with two transformations of its integer
+values. The functions cover arithmetic and control flow as well as
+collections and formatting. Each case uses identical function source on
+both targets. Linux prints the result through its standard library.
+CranOS writes the result through the hosted worker ABI. QEMU exposes
+only a restricted loopback control connection. The guest boots from
+a temporary ESP with a copy of the compiler volume.
+
+The test compares exact results and checks worker memory after each build.
+The error report gives the case number. The options `--first 33 --count 1`
+select a single case. The option `--repeat 40` runs 40 clean native builds
+of each selected case and requires identical ELF hashes within each case.
+A failure after several builds can depend on heap reuse. Replay the full
+sequence when a single case succeeds in isolation.
+
+The comparison covers the generated programs. The frozen package test
+above checks a separate path for dependency builds.

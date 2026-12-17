@@ -42,11 +42,7 @@ struct FreeNode {
     next: *mut FreeNode,
 }
 
-#[repr(C)]
-struct LargeBlock {
-    size: usize,
-    next: *mut LargeBlock,
-}
+mod large;
 
 struct Region {
     cur: usize,
@@ -59,7 +55,7 @@ struct HeapInner {
     total_bytes: usize,
     allocated_bytes: usize,
     slabs: [*mut FreeNode; SLAB_CLASSES.len()],
-    large_free: *mut LargeBlock,
+    large_free: large::FreeList,
 }
 
 impl HeapInner {
@@ -70,7 +66,7 @@ impl HeapInner {
             total_bytes: 0,
             allocated_bytes: 0,
             slabs: [null_mut(); SLAB_CLASSES.len()],
-            large_free: null_mut(),
+            large_free: large::FreeList::new(),
         }
     }
 
@@ -154,26 +150,12 @@ impl HeapInner {
         let eff_align = align.max(PAGE_SIZE);
         let alloc_size = (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
 
-        let mut prev: *mut LargeBlock = null_mut();
-        let mut cur = self.large_free;
-        while !cur.is_null() {
-            unsafe {
-                let addr = cur as usize;
-                let blk_size = (*cur).size;
-                if (addr & (eff_align - 1)) == 0 && blk_size >= alloc_size && blk_size <= alloc_size * 2 {
-                    if prev.is_null() {
-                        self.large_free = (*cur).next;
-                    } else {
-                        (*prev).next = (*cur).next;
-                    }
-                    return cur as *mut u8;
-                }
-                prev = cur;
-                cur = (*cur).next;
-            }
+        let reused = unsafe { self.large_free.take(alloc_size, eff_align) };
+        if reused.is_null() {
+            self.bump_raw(alloc_size, eff_align)
+        } else {
+            reused
         }
-
-        self.bump_raw(alloc_size, eff_align)
     }
 
     unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
@@ -193,14 +175,7 @@ impl HeapInner {
         }
 
         let alloc_size = (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        if alloc_size >= core::mem::size_of::<LargeBlock>() {
-            let blk = ptr as *mut LargeBlock;
-            unsafe {
-                (*blk).size = alloc_size;
-                (*blk).next = self.large_free;
-            }
-            self.large_free = blk;
-        }
+        unsafe { self.large_free.release(ptr, alloc_size) };
     }
 }
 

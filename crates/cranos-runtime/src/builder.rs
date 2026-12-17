@@ -91,6 +91,15 @@ impl NativeLayout {
     }
 }
 
+/// Role of a pinned native build executable selected during self-hosting bootstrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeToolRole {
+    /// Native Rust compiler candidate (`--compiler-build ID`).
+    Compiler,
+    /// Native static ELF linker candidate (`--linker-build ID`).
+    Linker,
+}
+
 /// Typed command specification for [`BuildBackend::NativeProcess`].
 ///
 /// The native backend does not execute arbitrary shell scripts; callers select an explicit build
@@ -100,7 +109,17 @@ pub struct NativeBuildSpec {
     pub layout: NativeLayout,
     pub exec: bool,
     pub frozen: Option<crate::toolchain::Id>,
+    pub compiler_build: Option<u64>,
     pub linker_build: Option<u64>,
+}
+
+fn parse_positive_build_id(flag: &str, next: Option<&str>) -> Result<u64, String> {
+    let id_raw = next.ok_or_else(|| format!("native_process: {flag} requires a positive build_id"))?;
+    id_raw
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("native_process: invalid {flag} '{id_raw}' (expected positive integer)"))
 }
 
 impl NativeBuildSpec {
@@ -115,6 +134,7 @@ impl NativeBuildSpec {
             layout: NativeLayout::Sandbox,
             exec: false,
             frozen: None,
+            compiler_build: None,
             linker_build: None,
         }
     }
@@ -125,6 +145,7 @@ impl NativeBuildSpec {
             layout: NativeLayout::Kernel,
             exec: false,
             frozen: None,
+            compiler_build: None,
             linker_build: None,
         }
     }
@@ -137,18 +158,20 @@ impl NativeBuildSpec {
     /// - `"build --sandbox"` -> compile+link Ring-3 sandbox `out/app.elf` (compile-only)
     /// - `"build --kernel"` -> compile+link higher-half `out/kernel.elf` (compile-only)
     /// - `"build --frozen SHA256 [--exec|--kernel]"` -> use only the named source volume
-    /// - Any form may append `--linker-build ID` to link with a pinned native build's `app.elf`.
+    /// - Any form may append `--compiler-build ID` and/or `--linker-build ID` to compile or link
+    ///   with a pinned native build's `app.elf`.
     pub fn parse_command(raw: &str) -> Result<Self, String> {
         let tokens: Vec<&str> = raw.split_whitespace().collect();
         if tokens.first().copied() != Some("build") {
             return Err(format!(
-                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel] [--linker-build ID]')",
+                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel] [--compiler-build ID] [--linker-build ID]')",
                 raw.trim()
             ));
         }
         let mut layout: Option<NativeLayout> = None;
         let mut exec = false;
         let mut frozen: Option<crate::toolchain::Id> = None;
+        let mut compiler_build: Option<u64> = None;
         let mut linker_build: Option<u64> = None;
         let mut i = 1usize;
         while i < tokens.len() {
@@ -164,25 +187,23 @@ impl NativeBuildSpec {
                     })?;
                     frozen = Some(crate::toolchain::digest(pin).map_err(String::from)?);
                 }
+                "--compiler-build" if compiler_build.is_none() => {
+                    i += 1;
+                    compiler_build = Some(parse_positive_build_id(
+                        "--compiler-build",
+                        tokens.get(i).copied(),
+                    )?);
+                }
                 "--linker-build" if linker_build.is_none() => {
                     i += 1;
-                    let id_raw = tokens.get(i).ok_or_else(|| {
-                        String::from("native_process: --linker-build requires a positive build_id")
-                    })?;
-                    let id = id_raw
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|&n| n > 0)
-                        .ok_or_else(|| {
-                            format!(
-                                "native_process: invalid --linker-build '{id_raw}' (expected positive integer)"
-                            )
-                        })?;
-                    linker_build = Some(id);
+                    linker_build = Some(parse_positive_build_id(
+                        "--linker-build",
+                        tokens.get(i).copied(),
+                    )?);
                 }
                 _ => {
                     return Err(format!(
-                        "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel] [--linker-build ID]')",
+                        "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel] [--compiler-build ID] [--linker-build ID]')",
                         raw.trim()
                     ));
                 }
@@ -204,6 +225,7 @@ impl NativeBuildSpec {
             layout,
             exec,
             frozen,
+            compiler_build,
             linker_build,
         })
     }
@@ -353,8 +375,9 @@ pub fn prepare_build_outputs(files: &[File], kernel_output: Option<&str>) -> Pre
 
 /// Maximum number of deliberately pinned known-good builds retained alongside the current build.
 pub const MAX_PINNED_BUILDS: usize = 4;
-/// Total ELF byte cap across all pinned builds.
-pub const MAX_PINNED_BYTES: usize = 16 * 1024 * 1024;
+/// Total ELF byte cap across all pinned builds (matches `WORKER_IMAGE_LIMIT` so a self-hosted
+/// compiler or full kernel image can be deliberately pinned alongside auxiliary tools).
+pub const MAX_PINNED_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum number of files permitted in `/ram`.
 pub const RAM_MAX_FILES: usize = 128;
 /// Maximum size in bytes of a single `/ram` file.
@@ -827,26 +850,39 @@ impl Builds {
     }
 
     /// Selects an explicit non-kernel ELF artifact produced by a deliberately pinned
-    /// [`BuildBackend::NativeProcess`] build (used for self-hosting toolchain bootstrap).
+    /// [`BuildBackend::NativeProcess`] build (used for self-hosting compiler/linker bootstrap).
     pub fn select_pinned_native(
         &self,
         build_id: u64,
         artifact: &str,
+        role: NativeToolRole,
     ) -> Result<&File, &'static str> {
         let Some(pinned) = self.pinned.iter().find(|p| p.id == build_id) else {
-            return Err("linker build_id must be pinned");
+            return Err(match role {
+                NativeToolRole::Compiler => "compiler build_id must be pinned",
+                NativeToolRole::Linker => "linker build_id must be pinned",
+            });
         };
         if pinned.backend != BuildBackend::NativeProcess {
-            return Err("linker build_id must come from native_process backend");
+            return Err(match role {
+                NativeToolRole::Compiler => "compiler build_id must come from native_process backend",
+                NativeToolRole::Linker => "linker build_id must come from native_process backend",
+            });
         }
         if pinned.kernel.as_deref() == Some(artifact) {
-            return Err("linker build_id cannot reference a kernel image");
+            return Err(match role {
+                NativeToolRole::Compiler => "compiler build_id cannot reference a kernel image",
+                NativeToolRole::Linker => "linker build_id cannot reference a kernel image",
+            });
         }
         pinned
             .outputs
             .iter()
             .find(|(name, _)| name == artifact)
-            .ok_or("pinned linker build missing app.elf artifact")
+            .ok_or(match role {
+                NativeToolRole::Compiler => "pinned compiler build missing app.elf artifact",
+                NativeToolRole::Linker => "pinned linker build missing app.elf artifact",
+            })
     }
 
     pub fn select(

@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use cranos_runtime::builder::{
     BackendStatus, BuildBackend, BuildExecution, Builds, NativeBuildSpec, NativeLayout,
-    format_backends_report,
+    NativeToolRole, format_backends_report,
 };
 use cranos_runtime::guest::Window;
 use cranos_runtime::source_store::frozen::{Plan, decode_macro_reply};
@@ -152,18 +152,18 @@ pub fn build_output(
         .map_err(String::from)
 }
 
-pub fn check_pinned_linker(id: u64) -> Result<(), String> {
+fn check_pinned_native_tool(id: u64, role: NativeToolRole) -> Result<(), String> {
     let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
     builds
-        .select_pinned_native(id, "app.elf")
+        .select_pinned_native(id, "app.elf", role)
         .map(|_| ())
         .map_err(String::from)
 }
 
-pub fn pinned_linker_elf(id: u64) -> Result<(Vec<u8>, [u8; 32]), String> {
+fn pinned_native_tool_elf(id: u64, role: NativeToolRole) -> Result<(Vec<u8>, [u8; 32]), String> {
     let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
     let (_, bytes) = builds
-        .select_pinned_native(id, "app.elf")
+        .select_pinned_native(id, "app.elf", role)
         .map_err(String::from)?;
     let digest = cranos_boot_info::digest::sha256(bytes);
     Ok((bytes.clone(), digest))
@@ -263,8 +263,12 @@ async fn run_native_workspace(
     let Some((pin, commit)) = toolchain::active_pin() else {
         return Err(native_unavailable_error());
     };
+    if let Some(cc_build_id) = spec.compiler_build {
+        check_pinned_native_tool(cc_build_id, NativeToolRole::Compiler)
+            .map_err(|e| format!("self-hosted compiler load failed: {e}"))?;
+    }
     if let Some(ld_build_id) = spec.linker_build {
-        check_pinned_linker(ld_build_id)
+        check_pinned_native_tool(ld_build_id, NativeToolRole::Linker)
             .map_err(|e| format!("self-hosted linker load failed: {e}"))?;
     }
     let is_sandbox = spec.layout == NativeLayout::Sandbox;
@@ -448,10 +452,22 @@ async fn run_native_workspace(
     if self_hosted_runtime {
         provenance.push_str(" runtime=self-hosted");
     }
-    let (mut ws, rustc_elf, sysroot) =
+    let (mut ws, rustc_elf, sysroot) = if let Some(cc_build_id) = spec.compiler_build {
+        let (elf, sha) = pinned_native_tool_elf(cc_build_id, NativeToolRole::Compiler)
+            .map_err(|e| format!("self-hosted compiler load failed: {e}"))?;
+        let sha_hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
+        provenance.push_str(&format!(
+            " compiler_build={cc_build_id} compiler_sha256={sha_hex}"
+        ));
+        let (ws, sysroot) = toolchain::load_native_sysroot(pin, &commit, ws, sysroot_grant)
+            .await
+            .map_err(|e| format!("native sysroot load failed: {e}"))?;
+        (ws, elf, sysroot)
+    } else {
         toolchain::load_native_step(pin, &commit, "bin/rustc", ws, sysroot_grant)
             .await
-            .map_err(|e| format!("native toolchain load failed: {e}"))?;
+            .map_err(|e| format!("native toolchain load failed: {e}"))?
+    };
     let mut rustc_slices = 0u64;
     let mut rustc_peak = 0usize;
     let mut compiler_log = String::new();
@@ -502,7 +518,7 @@ async fn run_native_workspace(
                 comp.exit_code
             };
             return Err(format!(
-                "exit_status={exit_code} backend=native unit={i} rustc_slices={} rustc_peak_mib={} worker_allocated_after={} arena_bytes_after={}\n{detail}",
+                "exit_status={exit_code} backend=native unit={i} rustc_slices={} rustc_peak_mib={} worker_allocated_after={} arena_bytes_after={}{provenance}\n{detail}",
                 comp.slices,
                 comp.peak_bytes >> 20,
                 process::allocated(),
@@ -531,7 +547,7 @@ async fn run_native_workspace(
     // Step 2: link natively via verified bin/ld or an explicitly selected pinned native linker
     // build (for self-hosting bootstrap without mutating the immutable CRANBLD1 volume).
     let (ws, ld_elf) = if let Some(ld_build_id) = spec.linker_build {
-        let (elf, sha) = pinned_linker_elf(ld_build_id)
+        let (elf, sha) = pinned_native_tool_elf(ld_build_id, NativeToolRole::Linker)
             .map_err(|e| format!("self-hosted linker load failed: {e}"))?;
         let sha_hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
         provenance.push_str(&format!(" linker_build={ld_build_id} linker_sha256={sha_hex}"));

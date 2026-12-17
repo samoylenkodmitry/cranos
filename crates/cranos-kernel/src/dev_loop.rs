@@ -1362,11 +1362,13 @@ fn handle_build_submit(
             ));
         }
     };
+    let compiler_build = opt_u64_id(obj, "compiler_build")?;
     let linker_build = opt_u64_id(obj, "linker_build")?;
     let native_spec = NativeBuildSpec {
         layout,
         exec: false,
         frozen: None,
+        compiler_build,
         linker_build,
     };
     let kernel_output = opt_str(obj, "kernel_output")?.map(String::from);

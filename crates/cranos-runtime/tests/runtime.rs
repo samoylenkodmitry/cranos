@@ -1,9 +1,9 @@
 use cranos_runtime::{
     builder::{
-        BackendStatus, BuildBackend, Builds, MAX_PINNED_BUILDS, NativeBuildSpec, NativeLayout,
-        OutputKind, RAM_MAX_FILE_BYTES, RAM_MAX_FILES, classify_output, decode_output,
-        format_backends_report, preflight_ram_writes, prepare_build_outputs, select_named_output,
-        select_workspace_inputs,
+        BackendStatus, BuildBackend, Builds, MAX_PINNED_BUILDS, MAX_PINNED_BYTES, NativeBuildSpec,
+        NativeLayout, NativeToolRole, OutputKind, RAM_MAX_FILE_BYTES, RAM_MAX_FILES,
+        classify_output, decode_output, format_backends_report, preflight_ram_writes,
+        prepare_build_outputs, select_named_output, select_workspace_inputs,
     },
     continuation_fits, dense_kv_range,
 };
@@ -388,6 +388,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             frozen: None,
             layout: NativeLayout::Standalone,
             exec: false,
+            compiler_build: None,
             linker_build: None,
         }
     );
@@ -397,6 +398,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             frozen: None,
             layout: NativeLayout::Standalone,
             exec: false,
+            compiler_build: None,
             linker_build: None,
         })
     );
@@ -406,6 +408,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             frozen: None,
             layout: NativeLayout::Standalone,
             exec: false,
+            compiler_build: None,
             linker_build: None,
         })
     );
@@ -415,6 +418,7 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             frozen: None,
             layout: NativeLayout::Standalone,
             exec: true,
+            compiler_build: None,
             linker_build: None,
         })
     );
@@ -424,15 +428,27 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
             frozen: None,
             layout: NativeLayout::Standalone,
             exec: true,
+            compiler_build: None,
             linker_build: Some(7),
         })
     );
     assert_eq!(
-        NativeBuildSpec::parse_command("build --kernel --linker-build 42"),
+        NativeBuildSpec::parse_command("build --compiler-build 9 --linker-build 7 --exec"),
+        Ok(NativeBuildSpec {
+            frozen: None,
+            layout: NativeLayout::Standalone,
+            exec: true,
+            compiler_build: Some(9),
+            linker_build: Some(7),
+        })
+    );
+    assert_eq!(
+        NativeBuildSpec::parse_command("build --kernel --compiler-build 11 --linker-build 42"),
         Ok(NativeBuildSpec {
             frozen: None,
             layout: NativeLayout::Kernel,
             exec: false,
+            compiler_build: Some(11),
             linker_build: Some(42),
         })
     );
@@ -474,6 +490,10 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
         "build --kernel --exec",
         "rustc app.rs && ld -T sandbox.ld",
         "build --exec extra",
+        "build --compiler-build",
+        "build --compiler-build 0",
+        "build --compiler-build abc",
+        "build --compiler-build 1 --compiler-build 2",
         "build --linker-build",
         "build --linker-build 0",
         "build --linker-build abc",
@@ -486,7 +506,8 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
         );
     }
 
-    // Self-hosting linker selection accepts only deliberately pinned native app.elf artifacts.
+    // Self-hosting compiler & linker selection accept only deliberately pinned native app.elf artifacts.
+    assert!(MAX_PINNED_BYTES >= 256 * 1024 * 1024);
     let mut ld_reg = Builds::new();
     let g_linux = ld_reg.begin();
     ld_reg
@@ -499,8 +520,12 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
         .unwrap();
     ld_reg.pin(g_linux).unwrap();
     assert_eq!(
-        ld_reg.select_pinned_native(g_linux, "app.elf"),
+        ld_reg.select_pinned_native(g_linux, "app.elf", NativeToolRole::Linker),
         Err("linker build_id must come from native_process backend")
+    );
+    assert_eq!(
+        ld_reg.select_pinned_native(g_linux, "app.elf", NativeToolRole::Compiler),
+        Err("compiler build_id must come from native_process backend")
     );
     let g_native = ld_reg.begin();
     ld_reg
@@ -512,12 +537,26 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
         )
         .unwrap();
     assert_eq!(
-        ld_reg.select_pinned_native(g_native, "app.elf"),
+        ld_reg.select_pinned_native(g_native, "app.elf", NativeToolRole::Linker),
         Err("linker build_id must be pinned")
+    );
+    assert_eq!(
+        ld_reg.select_pinned_native(g_native, "app.elf", NativeToolRole::Compiler),
+        Err("compiler build_id must be pinned")
     );
     ld_reg.pin(g_native).unwrap();
     assert_eq!(
-        ld_reg.select_pinned_native(g_native, "app.elf").unwrap().1,
+        ld_reg
+            .select_pinned_native(g_native, "app.elf", NativeToolRole::Linker)
+            .unwrap()
+            .1,
+        b"\x7fELFgenB"
+    );
+    assert_eq!(
+        ld_reg
+            .select_pinned_native(g_native, "app.elf", NativeToolRole::Compiler)
+            .unwrap()
+            .1,
         b"\x7fELFgenB"
     );
     let g_kernel = ld_reg.begin();
@@ -531,12 +570,20 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
         .unwrap();
     ld_reg.pin(g_kernel).unwrap();
     assert_eq!(
-        ld_reg.select_pinned_native(g_kernel, "kernel.elf"),
+        ld_reg.select_pinned_native(g_kernel, "kernel.elf", NativeToolRole::Linker),
         Err("linker build_id cannot reference a kernel image")
     );
     assert_eq!(
-        ld_reg.select_pinned_native(g_kernel, "app.elf"),
+        ld_reg.select_pinned_native(g_kernel, "kernel.elf", NativeToolRole::Compiler),
+        Err("compiler build_id cannot reference a kernel image")
+    );
+    assert_eq!(
+        ld_reg.select_pinned_native(g_kernel, "app.elf", NativeToolRole::Linker),
         Err("pinned linker build missing app.elf artifact")
+    );
+    assert_eq!(
+        ld_reg.select_pinned_native(g_kernel, "app.elf", NativeToolRole::Compiler),
+        Err("pinned compiler build missing app.elf artifact")
     );
     for reserved in [
         "out",

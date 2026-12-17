@@ -87,6 +87,28 @@ if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
         setpriv --reuid=1000 --regid=1000 --clear-groups /mnt/vr_audio --speakers &
     fi
 fi
+if [[ ${CRANOS_VFS_RO:-0} == 1 ]]; then
+    [[ -x /mnt/vfs_ro && -f /mnt/etc/cran-vfs-ro-v1 ]] || exit 79
+    if [[ ! -c /dev/fuse && -f /mnt/fuse.ko ]]; then
+        insmod /mnt/fuse.ko
+    fi
+    vfs_root="${CRANOS_VFS_ROOT:-/cranos}"
+    vfs_ready="${CRANOS_VFS_READY:-/tmp/cranos-vfs.ready}"
+    mkdir -p "$vfs_root"
+    rm -f "$vfs_ready"
+    /mnt/vfs_ro "$vfs_root" "$vfs_ready" &
+    vfs_pid=$!
+    for ((i=0;i<100;i++)); do
+        [[ -f $vfs_ready ]] && break
+        kill -0 "$vfs_pid" 2>/dev/null || exit 79
+        sleep .02
+    done
+    if [[ ! -f $vfs_ready ]] || ! kill -0 "$vfs_pid" 2>/dev/null; then
+        kill "$vfs_pid" 2>/dev/null || true
+        exit 79
+    fi
+    export CRANOS_VFS_ROOT="$vfs_root"
+fi
 chown 1000:1000 /tmp/home /tmp/run
 chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0

@@ -1,0 +1,280 @@
+/*
+ * Host unit tests for scripts/linux_app/vfs_ro.c (compiled on macOS & Linux).
+ * Verifies FUSE 7.x handshake, directory pagination, multi-chunk reads (>3840 B),
+ * read-only enforcement (-EROFS), secret rejection (-EACCES), and inode eviction.
+ */
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define CRANOS_VFS_RO_TEST_LIB 1
+
+static uint64_t mock_vfs_call(unsigned char *page, size_t len);
+#define CRANOS_VFS_RO_CALL mock_vfs_call
+
+#include "vfs_ro.c"
+
+static unsigned char g_big_file[9000];
+static int g_call_count = 0;
+
+static void write_mock_reply(unsigned char *page, uint16_t op, int16_t status,
+                             uint64_t arg0, uint32_t arg1,
+                             const unsigned char *payload, size_t plen) {
+    put_le32(page + 0, VFS_MAGIC);
+    put_le16(page + 4, op);
+    put_le16(page + 6, (uint16_t)status);
+    put_le64(page + 8, arg0);
+    put_le32(page + 16, arg1);
+    put_le32(page + 20, (uint32_t)plen);
+    memset(page + 24, 0, 8);
+    if (plen > 0) {
+        memcpy(page + VFS_HEADER_BYTES, payload, plen);
+    }
+}
+
+static size_t append_wire_dirent(unsigned char *dst, int is_dir, uint64_t size,
+                                 const char *name) {
+    size_t nlen = strlen(name);
+    dst[0] = (unsigned char)(is_dir ? 1 : 0);
+    dst[1] = 0;
+    put_le16(dst + 2, (uint16_t)nlen);
+    put_le64(dst + 4, size);
+    memcpy(dst + 12, name, nlen);
+    return 12 + nlen;
+}
+
+static uint64_t mock_vfs_call(unsigned char *page, size_t len) {
+    assert(len == VFS_BUF_BYTES);
+    assert(((uintptr_t)page & 4095u) == 0);
+    assert(get_le32(page + 0) == VFS_MAGIC);
+    g_call_count++;
+
+    uint16_t op = get_le16(page + 4);
+    uint64_t arg0 = get_le64(page + 8);
+    uint32_t arg1 = get_le32(page + 16);
+    uint32_t plen = get_le32(page + 20);
+    assert(plen > 0 && plen <= VFS_MAX_PATH);
+
+    char path[VFS_MAX_PATH + 1];
+    memcpy(path, page + VFS_HEADER_BYTES, plen);
+    path[plen] = '\0';
+
+    if (strcmp(path, "/esp0/WIFI.DAT") == 0) {
+        write_mock_reply(page, op, -EACCES, 0, 0, NULL, 0);
+        return 0;
+    }
+
+    if (op == VFS_OP_STAT) {
+        if (strcmp(path, "/") == 0 || strcmp(path, "/vol0") == 0 ||
+            strcmp(path, "/esp0") == 0) {
+            write_mock_reply(page, op, 0, 0, VFS_FLAG_IS_DIR, NULL, 0);
+        } else if (strcmp(path, "/vol0/big.bin") == 0) {
+            write_mock_reply(page, op, 0, sizeof(g_big_file), 0, NULL, 0);
+        } else {
+            write_mock_reply(page, op, -ENOENT, 0, 0, NULL, 0);
+        }
+        return 0;
+    }
+
+    if (op == VFS_OP_READDIR) {
+        unsigned char buf[256];
+        if (strcmp(path, "/") == 0) {
+            if (arg0 == 0) {
+                size_t n = append_wire_dirent(buf, 1, 0, "vol0");
+                write_mock_reply(page, op, 0, 0, 1, buf, n);
+            } else if (arg0 == 1) {
+                size_t n = append_wire_dirent(buf, 1, 0, "esp0");
+                write_mock_reply(page, op, 0, 0, 0, buf, n);
+            } else {
+                write_mock_reply(page, op, 0, 0, 0, NULL, 0);
+            }
+            return 0;
+        }
+        write_mock_reply(page, op, -ENOENT, 0, 0, NULL, 0);
+        return 0;
+    }
+
+    if (op == VFS_OP_READ) {
+        if (strcmp(path, "/vol0/big.bin") == 0) {
+            if (arg0 >= sizeof(g_big_file)) {
+                write_mock_reply(page, op, 0, 0, 0, NULL, 0);
+                return 0;
+            }
+            size_t avail = sizeof(g_big_file) - (size_t)arg0;
+            size_t take = avail < arg1 ? avail : arg1;
+            if (take > VFS_MAX_PAYLOAD) {
+                take = VFS_MAX_PAYLOAD;
+            }
+            write_mock_reply(page, op, 0, take, 0, g_big_file + arg0, take);
+            return 0;
+        }
+        write_mock_reply(page, op, -ENOENT, 0, 0, NULL, 0);
+        return 0;
+    }
+
+    write_mock_reply(page, op, -EROFS, 0, 0, NULL, 0);
+    return 0;
+}
+
+static size_t send_msg(VfsState *st, uint32_t opcode, uint64_t unique,
+                       uint64_t nodeid, const void *body, size_t body_len,
+                       uint8_t *resp, size_t resp_cap) {
+    uint8_t req[1024];
+    struct fuse_in_header hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.len = (uint32_t)(sizeof(hdr) + body_len);
+    hdr.opcode = opcode;
+    hdr.unique = unique;
+    hdr.nodeid = nodeid;
+    memcpy(req, &hdr, sizeof(hdr));
+    if (body_len > 0) {
+        memcpy(req + sizeof(hdr), body, body_len);
+    }
+    size_t resp_len = 0;
+    vfs_handle_fuse_msg(st, req, hdr.len, resp, resp_cap, &resp_len);
+    return resp_len;
+}
+
+int main(void) {
+    for (size_t i = 0; i < sizeof(g_big_file); ++i) {
+        g_big_file[i] = (unsigned char)((i * 37u + 13u) & 0xffu);
+    }
+
+    VfsState st;
+    assert(vfs_state_init(&st) == 0);
+    uint8_t resp[131072];
+
+    /* 1. FUSE_INIT negotiates 7.23 without write capabilities. */
+    struct fuse_init_in init_in;
+    memset(&init_in, 0, sizeof(init_in));
+    init_in.major = 7;
+    init_in.minor = 38;
+    init_in.max_readahead = 131072;
+    size_t n = send_msg(&st, FUSE_INIT, 1, 0, &init_in, sizeof(init_in), resp,
+                        sizeof(resp));
+    assert(n == sizeof(struct fuse_out_header) + sizeof(struct fuse_init_out));
+    struct fuse_out_header out_hdr;
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0 && out_hdr.unique == 1);
+
+    /* 2. Paginated FUSE_READDIR on "/" returns ".", "..", "vol0", "esp0". */
+    struct fuse_read_in rd = {0};
+    rd.fh = FUSE_ROOT_ID;
+    rd.offset = 0;
+    rd.size = 4096;
+    n = send_msg(&st, FUSE_READDIR, 2, FUSE_ROOT_ID, &rd, sizeof(rd), resp,
+                 sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0);
+    const uint8_t *p = resp + sizeof(out_hdr);
+    size_t rem = n - sizeof(out_hdr);
+    const char *expected[] = {".", "..", "vol0", "esp0"};
+    size_t idx = 0;
+    while (rem >= sizeof(struct fuse_dirent)) {
+        struct fuse_dirent d;
+        memcpy(&d, p, sizeof(d));
+        size_t sz = (sizeof(d) + d.namelen + 7u) & ~7u;
+        assert(idx < 4);
+        assert(d.namelen == strlen(expected[idx]));
+        assert(memcmp(p + sizeof(d), expected[idx], d.namelen) == 0);
+        idx++;
+        p += sz;
+        rem -= sz;
+    }
+    assert(idx == 4 && rem == 0);
+
+    /* 3. FUSE_LOOKUP "/vol0" -> "/vol0/big.bin" and multi-chunk FUSE_READ (9000 B > 3840 B). */
+    n = send_msg(&st, FUSE_LOOKUP, 3, FUSE_ROOT_ID, "vol0", 5, resp,
+                 sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0);
+    struct fuse_entry_out ent;
+    memcpy(&ent, resp + sizeof(out_hdr), sizeof(ent));
+    uint64_t vol0_ino = ent.nodeid;
+    assert(vol0_ino > FUSE_ROOT_ID);
+
+    n = send_msg(&st, FUSE_LOOKUP, 4, vol0_ino, "big.bin", 8, resp,
+                 sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0);
+    memcpy(&ent, resp + sizeof(out_hdr), sizeof(ent));
+    uint64_t file_ino = ent.nodeid;
+    assert(ent.attr.size == sizeof(g_big_file));
+
+    /* Reject write open with -EROFS; allow read-only open. */
+    struct fuse_open_in open_w;
+    memset(&open_w, 0, sizeof(open_w));
+    open_w.flags = O_RDWR;
+    send_msg(&st, FUSE_OPEN, 5, file_ino, &open_w, sizeof(open_w), resp,
+             sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == -EROFS);
+
+    struct fuse_open_in open_r;
+    memset(&open_r, 0, sizeof(open_r));
+    open_r.flags = O_RDONLY;
+    send_msg(&st, FUSE_OPEN, 6, file_ino, &open_r, sizeof(open_r), resp,
+             sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0);
+
+    rd.fh = file_ino;
+    rd.offset = 0;
+    rd.size = 16384;
+    n = send_msg(&st, FUSE_READ, 7, file_ino, &rd, sizeof(rd), resp,
+                 sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0);
+    assert(n - sizeof(out_hdr) == sizeof(g_big_file));
+    assert(memcmp(resp + sizeof(out_hdr), g_big_file, sizeof(g_big_file)) == 0);
+
+    /* 4. Secret file WIFI.DAT is rejected with -EACCES. */
+    n = send_msg(&st, FUSE_LOOKUP, 8, FUSE_ROOT_ID, "esp0", 5, resp,
+                 sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0);
+    memcpy(&ent, resp + sizeof(out_hdr), sizeof(ent));
+    uint64_t esp0_ino = ent.nodeid;
+
+    send_msg(&st, FUSE_LOOKUP, 9, esp0_ino, "WIFI.DAT", 9, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == -EACCES);
+
+    /* 5. Write opcodes and W_OK access fail closed with -EROFS. */
+    struct fuse_access_in acc_w;
+    memset(&acc_w, 0, sizeof(acc_w));
+    acc_w.mask = W_OK;
+    send_msg(&st, FUSE_ACCESS, 10, vol0_ino, &acc_w, sizeof(acc_w), resp,
+             sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == -EROFS);
+
+    send_msg(&st, FUSE_UNLINK, 11, vol0_ino, "big.bin", 8, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == -EROFS);
+
+    send_msg(&st, FUSE_MKDIR, 12, vol0_ino, "hack", 5, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == -EROFS);
+
+    /* 6. FUSE_FORGET produces zero reply and evicts inode cleanly. */
+    struct fuse_forget_in fgt;
+    memset(&fgt, 0, sizeof(fgt));
+    fgt.nlookup = 1;
+    n = send_msg(&st, FUSE_FORGET, 13, file_ino, &fgt, sizeof(fgt), resp,
+                 sizeof(resp));
+    assert(n == 0);
+    assert(inode_find_by_id(&st, file_ino) == NULL);
+
+    /* 7. FUSE_DESTROY sets destroyed flag cleanly. */
+    send_msg(&st, FUSE_DESTROY, 14, 0, NULL, 0, resp, sizeof(resp));
+    assert(st.destroyed == 1);
+
+    vfs_state_free(&st);
+    printf("test_vfs_ro: all assertions passed (%d RPC calls)\n", g_call_count);
+    return 0;
+}

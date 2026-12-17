@@ -24,6 +24,7 @@ pub struct Entry {
     pub label: String,
     pub web: bool,
     pub audio: bool,
+    pub vfs_ro: bool,
     pub home: Option<crate::block_volume::Id>,
     pub render: Option<Backend>,
     pub nvenc: bool,
@@ -60,6 +61,11 @@ impl Entry {
         };
         let audio = if self.audio {
             "test -f /mnt/etc/cran-audio-v1 || exit 78\nexport CRANOS_AUDIO=1\n"
+        } else {
+            ""
+        };
+        let vfs_ro = if self.vfs_ro {
+            "test -f /mnt/etc/cran-vfs-ro-v1 || exit 79\nexport CRANOS_VFS_RO=1\n"
         } else {
             ""
         };
@@ -108,7 +114,7 @@ impl Entry {
             _ => String::new(),
         };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{audio}{home}{render}{nvenc}{vrbus}{vr}{openvr}{open_file}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{audio}{vfs_ro}{home}{render}{nvenc}{vrbus}{vr}{openvr}{open_file}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
@@ -169,6 +175,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let program = parameters.next().unwrap_or_default();
         let mut web = false;
         let mut audio = false;
+        let mut vfs_ro = false;
         let mut home = None;
         let mut extra = None;
         let mut vr_grant = None;
@@ -190,6 +197,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             match parameter.split_once('=') {
                 None if parameter == "audio" && !audio => audio = true,
                 None if parameter == "web" && !web => web = true,
+                Some(("vfs", "ro")) if !vfs_ro => vfs_ro = true,
                 None if parameter == "nvenc" && !nvenc => nvenc = true,
                 None if parameter == "vrbus" && !vrbus => vrbus = true,
                 Some(("home", value)) if home.is_none() => {
@@ -307,6 +315,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             home,
             web,
             audio,
+            vfs_ro,
             render,
             nvenc,
             vrbus,
@@ -629,6 +638,23 @@ mod tests {
             "vrsteam steam+render=venus+nvenc+vrbus+openvr=bogus Bad",
             "vrsteam steam+render=venus+nvenc+vrbus+openvr=opencomposite+openvr=steamvr Dup",
             "vrsteam steam+render=venus+nvenc+vrbus+openvr=steamvr A\nvrsteam steam+render=venus+nvenc+vrbus+openvr=steamvr B\n",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn vfs_ro_is_opt_in_and_rejects_write_or_duplicate_grants() {
+        let entries = parse(b"fm ranger+vfs=ro Ranger\nplain calc Calc\n").unwrap();
+        assert!(entries[0].vfs_ro);
+        assert!(!entries[1].vfs_ro);
+        assert!(entries[0].script().contains("test -f /mnt/etc/cran-vfs-ro-v1 || exit 79\n"));
+        assert!(entries[0].script().contains("export CRANOS_VFS_RO=1\n"));
+        assert!(!entries[1].script().contains("CRANOS_VFS_RO"));
+        for bad in [
+            "fm ranger+vfs=rw Ranger",
+            "fm ranger+vfs=ro+vfs=ro Ranger",
+            "fm ranger+vfs Ranger",
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }

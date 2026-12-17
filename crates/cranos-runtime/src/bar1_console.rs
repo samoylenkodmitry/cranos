@@ -656,18 +656,39 @@ impl Bar1ConsoleLifecycle {
         false
     }
 
+    /// Returns the active service generation while BAR1 is under a GPU-service lifecycle.
+    pub const fn active_generation(&self) -> Option<u64> {
+        match self.state {
+            Bar1AccessState::HostOwned => None,
+            Bar1AccessState::ProbingSuspended { generation }
+            | Bar1AccessState::ServiceVerified { generation, .. }
+            | Bar1AccessState::TeardownSuspended { generation } => Some(generation),
+        }
+    }
+
     /// Re-suspends host BAR1 accesses prior to service shutdown, PCI teardown, or FLR.
     /// Returns `false` (no-op) when already `HostOwned` so post-restore exit notifications or
     /// early pre-probe spawn failures never re-close an active host BAR1 gate.
     pub fn begin_teardown(&mut self) -> bool {
-        let generation = match self.state {
-            Bar1AccessState::HostOwned => return false,
-            Bar1AccessState::ProbingSuspended { generation }
-            | Bar1AccessState::ServiceVerified { generation, .. }
-            | Bar1AccessState::TeardownSuspended { generation } => generation,
+        let Some(generation) = self.active_generation() else {
+            return false;
         };
         self.state = Bar1AccessState::TeardownSuspended { generation };
         true
+    }
+
+    /// Generation-scoped variant of [`Self::begin_teardown`]: ignores stale teardown calls from an
+    /// earlier service instance after a newer generation has already claimed BAR1.
+    pub fn begin_teardown_for(&mut self, expected_generation: u64) -> bool {
+        match self.active_generation() {
+            Some(active) if active == expected_generation => {
+                self.state = Bar1AccessState::TeardownSuspended {
+                    generation: active,
+                };
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Restores host BAR1 ownership only after FLR succeeds, the IOMMU domain is not quarantined,

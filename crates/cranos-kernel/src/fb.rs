@@ -582,10 +582,32 @@ pub(crate) fn on_service_bar1_changed(raw_bar1: Option<(Range<u64>, u64)>) {
     }
 }
 
+pub(crate) fn active_service_bar1_generation() -> Option<u64> {
+    let st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+    st.lifecycle.active_generation()
+}
+
 pub(crate) fn suspend_bar1_for_teardown() {
     let suspended = {
         let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
         let changed = st.lifecycle.begin_teardown();
+        if changed {
+            sync_bar1_atomics(&st.lifecycle);
+        }
+        changed
+    };
+    if suspended {
+        let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            unsafe { (*ptr).cursor_drawn = false };
+        }
+    }
+}
+
+pub(crate) fn suspend_bar1_for_teardown_generation(generation: u64) {
+    let suspended = {
+        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = st.lifecycle.begin_teardown_for(generation);
         if changed {
             sync_bar1_atomics(&st.lifecycle);
         }

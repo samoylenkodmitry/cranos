@@ -563,3 +563,71 @@ fn bar1_row_clipping_handles_divisible_and_non_divisible_pitches() {
     // Unaligned non-4-byte shift is always rejected.
     assert_eq!(clip_bar1_row_words(0, 10, 100, 1920, 65_537), None);
 }
+
+#[test]
+fn generation_scoped_teardown_never_suspends_a_newer_verified_service() {
+    let console = ConsoleGeometry {
+        phys_base: 0xE000_0000,
+        width: 1920,
+        height: 1080,
+        stride_pixels: 1920,
+        is_bgrx: true,
+    };
+    let reserved = console.reserved_bytes().unwrap();
+    let raw_bar1 = Some((0xE000_0000..(0xE000_0000 + (256 << 20)), 0xE000_0000));
+    let mut pixels = [0u32; PANEL_SAMPLE_COUNT];
+    let mut pre_minus_64k = [None; PANEL_SAMPLE_COUNT];
+    let mut pre_plus_64k = [None; PANEL_SAMPLE_COUNT];
+    for i in 0..PANEL_SAMPLE_COUNT {
+        pixels[i] = 0x0010_0000 + (i as u32) * 0x01_0101;
+        if i >= 2 {
+            pre_minus_64k[i] = Some(0x0040_0000 + (i as u32) * 0x02_0202);
+        }
+        if i + 2 < PANEL_SAMPLE_COUNT {
+            pre_plus_64k[i] = Some(0x0070_0000 + (i as u32) * 0x03_0303);
+        }
+    }
+    let snap = PanelSnapshot {
+        coords: console.sample_coords().unwrap(),
+        pixels,
+        pre_minus_64k,
+        pre_plus_64k,
+    };
+    let check = snap.evaluate(&pixels, &pre_minus_64k);
+    assert_eq!(check.verified_mapping(), Some(ConsoleBar1Mapping::Direct));
+
+    let mut lc = Bar1ConsoleLifecycle::new();
+    assert_eq!(lc.active_generation(), None);
+
+    // Generation 1 probes, verifies, tears down, and restores HostOwned.
+    assert!(lc.begin_probe(1));
+    assert_eq!(lc.active_generation(), Some(1));
+    assert_eq!(
+        lc.verify_service(1, Some(0xE000_0000), raw_bar1.clone(), console.phys_base, reserved, check),
+        Some(ConsoleBar1Mapping::Direct)
+    );
+    assert!(lc.begin_teardown_for(1));
+    assert!(!lc.host_bar1_allowed());
+    assert!(lc.restore_host(true, false, true));
+    assert!(lc.host_bar1_allowed());
+    assert_eq!(lc.active_generation(), None);
+
+    // Generation 2 probes and verifies live physical BAR1 scanout.
+    assert!(lc.begin_probe(2));
+    assert_eq!(lc.active_generation(), Some(2));
+    assert_eq!(
+        lc.verify_service(2, Some(0xE000_0000), raw_bar1, console.phys_base, reserved, check),
+        Some(ConsoleBar1Mapping::Direct)
+    );
+    assert!(lc.host_bar1_allowed());
+
+    // A stale teardown call for generation 1 MUST be ignored so generation 2's display stays live.
+    assert!(!lc.begin_teardown_for(1));
+    assert!(lc.host_bar1_allowed());
+    assert!(matches!(lc.state(), Bar1AccessState::ServiceVerified { generation: 2, .. }));
+
+    // A matching teardown call for generation 2 suspends cleanly.
+    assert!(lc.begin_teardown_for(2));
+    assert!(!lc.host_bar1_allowed());
+    assert_eq!(lc.state(), Bar1AccessState::TeardownSuspended { generation: 2 });
+}

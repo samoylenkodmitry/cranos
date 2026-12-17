@@ -282,7 +282,8 @@ The service keeps `modeset=1 fbdev=0`. The check never enables a panel
 or launches a renderer. The ordinary service starts even if the check fails.
 
 The diagnostic also accepts `--connector ID` before `--check-console`.
-The owner requires a free DRM master. The selected primary plane must show an uncropped XRGB8888 framebuffer at native scale.
+The owner requires a free DRM master. The selected primary plane must show
+an uncropped XRGB8888 framebuffer at native scale.
 The check rejects a second active plane on that controller. The driver must accept the
 current framebuffer on that plane with `DRM_MODE_ATOMIC_TEST_ONLY`.
 The owner repeats these checks before it confirms restoration. The
@@ -330,6 +331,23 @@ test "$(basename "$(readlink -f /sys/class/drm/card0/device)")" = vkms || exit 1
 ! ./owner "$card" 77 ./producer "$card" stale
 ! ./owner "$card" 77 ./producer "$card" size
 ~~~
+
+A second test uses a fresh disposable Linux VM with no graphics card.
+The kernel needs configfs support in vkms and an active framebuffer
+console. The VM must have configfs mounted at `/sys/kernel/config`.
+The following commands use the same owner and producer binaries.
+
+~~~sh
+modprobe vkms create_default_dev=0
+bash test_dual_kms.sh
+~~~
+
+The script creates two virtual outputs with independent controllers.
+It checks that automatic selection fails. Each explicit selection runs
+the four cases above. The producer checks the other controller after
+each flip. The script compares the original inventory after every run.
+The VM owns the test device until shutdown. This test uses Linux KMS.
+Physical console recovery under CranOS remains open.
 
 ### GPU service image
 

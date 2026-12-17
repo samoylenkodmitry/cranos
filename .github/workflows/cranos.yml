@@ -144,6 +144,7 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/vfs_ro.c -o "$RUNNER_TEMP/vfs-ro"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_ro.c -o "$RUNNER_TEMP/test-vfs-ro"
           "$RUNNER_TEMP/test-vfs-ro"
+          python3 -m py_compile scripts/test_cranvr_displays_boot.py
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"
           "$RUNNER_TEMP/venus-queue-test"
@@ -247,6 +248,7 @@ jobs:
             python3 scripts/test_wifi_input_boot.py --efi dist/cranos.efi
             python3 scripts/test_persistent_captures_boot.py --efi dist/cranos.efi
             python3 scripts/test_fastboot_lazy_scan.py --efi dist/cranos.efi
+            python3 scripts/test_cranvr_displays_boot.py --efi dist/cranos.efi
           else
             python3 scripts/test_worker_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
               --cancel-rounds 10 --skip-timing

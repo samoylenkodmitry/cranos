@@ -81,6 +81,7 @@ mod smp;
 mod sync;
 mod system_config;
 mod system_ui;
+mod cranvr_ui;
 mod tls;
 mod tasks;
 mod interactive;
@@ -992,6 +993,35 @@ fn is_builtin_window(id: desktop::AppId, title: &str, state: Option<cranpose::Wi
 
 fn raise_builtin_window(ui: &mut CranposeHost, id: desktop::AppId) -> bool {
     ui.raise_window_matching(|title, state| is_builtin_window(id, title, state))
+}
+
+fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: desktop::AppId) {
+    if id == desktop::AppId::Triage {
+        let tab = shared.borrow().system_tab;
+        if tab == system_ui::SystemTab::Triage && shared.borrow().triage_report.is_empty() {
+            shared.borrow_mut().triage_report = forensics::triage_report();
+        }
+        let storage = system_config::discover_storage_snapshot();
+        let (outputs, vdisps) = if tab == system_ui::SystemTab::Displays {
+            (
+                Some(gpu_bridge::display_outputs_snapshot().map(Rc::new)),
+                Some(Rc::new(vr_host::virtual_displays_summary())),
+            )
+        } else {
+            (None, None)
+        };
+        let mut s = shared.borrow_mut();
+        s.storage_snapshot = storage;
+        if let Some(outputs) = outputs {
+            s.display_outputs = outputs;
+        }
+        if let Some(vdisps) = vdisps {
+            s.virtual_displays = vdisps;
+        }
+    } else if id == desktop::AppId::CranVr {
+        let menu = Rc::new(vr_host::local_menu_snapshot());
+        shared.borrow_mut().vr_menu = menu;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2616,17 +2646,7 @@ fn kernel_main(
                         match act.as_str() {
                             "open" | "focus" => {
                                 if let Some(id) = app_opt {
-                                    if id == desktop::AppId::Triage {
-                                        if shared.borrow().system_tab
-                                            == system_ui::SystemTab::Triage
-                                            && shared.borrow().triage_report.is_empty()
-                                        {
-                                            shared.borrow_mut().triage_report =
-                                                forensics::triage_report();
-                                        }
-                                        shared.borrow_mut().storage_snapshot =
-                                            system_config::discover_storage_snapshot();
-                                    }
+                                    refresh_app_open_state(&shared, id);
                                     let mut s = shared.borrow_mut();
                                     s.desktop.open_or_focus(id);
                                     let _ = raise_builtin_window(&mut ui, id);
@@ -2817,15 +2837,27 @@ fn kernel_main(
                                     .as_str()
                                 {
                                     "network" | "wifi" => system_ui::SystemTab::Network,
-                                    "vr" | "display" => system_ui::SystemTab::Vr,
+                                    "vr" | "display" | "displays" => system_ui::SystemTab::Displays,
                                     "triage" | "hardware" => system_ui::SystemTab::Triage,
                                     _ => system_ui::SystemTab::Storage,
                                 };
                                 let input_opt = tools::extract_json_str(&payload, "input")
                                     .map(|s| s.to_ascii_lowercase());
+                                let (disp_out, virt_disp) = if tab == system_ui::SystemTab::Displays {
+                                    (
+                                        gpu_bridge::display_outputs_snapshot().map(Rc::new),
+                                        Rc::new(vr_host::virtual_displays_summary()),
+                                    )
+                                } else {
+                                    (None, Rc::new(Vec::new()))
+                                };
                                 let mut s = shared.borrow_mut();
                                 s.desktop.open_or_focus(desktop::AppId::Triage);
                                 s.system_tab = tab;
+                                if tab == system_ui::SystemTab::Displays {
+                                    s.display_outputs = disp_out;
+                                    s.virtual_displays = virt_disp;
+                                }
                                 if tab == system_ui::SystemTab::Network {
                                     match input_opt.as_deref() {
                                         Some("wifi_ssid") => {
@@ -3930,6 +3962,32 @@ fn kernel_main(
                     s.storage_snapshot = storage;
                     s.notify();
                 }
+                UiAction::RefreshDisplays => {
+                    let outputs = gpu_bridge::display_outputs_snapshot().map(Rc::new);
+                    let vdisps = Rc::new(vr_host::virtual_displays_summary());
+                    let mut s = shared.borrow_mut();
+                    s.display_outputs = outputs;
+                    s.virtual_displays = vdisps;
+                    s.notify();
+                }
+                UiAction::RefreshVrMenu => {
+                    let menu = Rc::new(vr_host::local_menu_snapshot());
+                    let mut s = shared.borrow_mut();
+                    s.vr_menu = menu;
+                    s.notify();
+                }
+                UiAction::VrMenuRequest(req) => {
+                    let note = vr_host::apply_local_menu_request(req);
+                    let menu = Rc::new(vr_host::local_menu_snapshot());
+                    let vdisps = Rc::new(vr_host::virtual_displays_summary());
+                    let mut s = shared.borrow_mut();
+                    s.vr_menu = menu;
+                    s.virtual_displays = vdisps;
+                    if let Some(msg) = note {
+                        s.desktop.show_toast(msg, cpu::now_nanos());
+                    }
+                    s.notify();
+                }
                 UiAction::NetworkDhcpRefresh => {
                     let msg = match net::run_dhcp_refresh() {
                         Ok(ok) => ok,
@@ -4074,15 +4132,7 @@ fn kernel_main(
                     }
                 }
                 UiAction::WinOpen(id) => {
-                    if id == desktop::AppId::Triage {
-                        if shared.borrow().system_tab == system_ui::SystemTab::Triage
-                            && shared.borrow().triage_report.is_empty()
-                        {
-                            shared.borrow_mut().triage_report = forensics::triage_report();
-                        }
-                        shared.borrow_mut().storage_snapshot =
-                            system_config::discover_storage_snapshot();
-                    }
+                    refresh_app_open_state(&shared, id);
                     {
                         let mut s = shared.borrow_mut();
                         s.desktop.open_or_focus(id);
@@ -4091,15 +4141,7 @@ fn kernel_main(
                     let _ = raise_builtin_window(&mut ui, id);
                 }
                 UiAction::WinDockClick(id) => {
-                    if id == desktop::AppId::Triage {
-                        if shared.borrow().system_tab == system_ui::SystemTab::Triage
-                            && shared.borrow().triage_report.is_empty()
-                        {
-                            shared.borrow_mut().triage_report = forensics::triage_report();
-                        }
-                        shared.borrow_mut().storage_snapshot =
-                            system_config::discover_storage_snapshot();
-                    }
+                    refresh_app_open_state(&shared, id);
                     let top_builtin = ui
                         .top_normal_window()
                         .is_some_and(|(title, state)| is_builtin_window(id, title, state));

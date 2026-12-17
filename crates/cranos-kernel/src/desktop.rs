@@ -34,9 +34,10 @@ pub enum AppId {
     Terminal = 7,
     ComposeApp = 8,
     Guest = 9,
+    CranVr = 10,
 }
 
-pub const APP_COUNT: usize = 10;
+pub const APP_COUNT: usize = 11;
 
 pub const ALL_APPS: [AppId; APP_COUNT] = [
     AppId::Chat,
@@ -49,13 +50,20 @@ pub const ALL_APPS: [AppId; APP_COUNT] = [
     AppId::Terminal,
     AppId::ComposeApp,
     AppId::Guest,
+    AppId::CranVr,
 ];
 
 /// Pinned daily built-in anchors alongside the leading Apps launcher button (4 total).
 pub const DAILY_DOCK_APPS: [AppId; 3] = [AppId::Files, AppId::Chat, AppId::Models];
 
 /// Core system surfaces presented in the launcher's System section.
-pub const SYSTEM_APPS: [AppId; 4] = [AppId::Files, AppId::Chat, AppId::Models, AppId::Triage];
+pub const SYSTEM_APPS: [AppId; 5] = [
+    AppId::Files,
+    AppId::Chat,
+    AppId::Models,
+    AppId::CranVr,
+    AppId::Triage,
+];
 
 /// Secondary built-in developer & utility tools presented in the launcher's Tools section.
 pub const TOOL_APPS: [AppId; 5] = [
@@ -83,6 +91,7 @@ impl AppId {
             Self::Terminal => "Terminal",
             Self::ComposeApp => "Cranpose Apps",
             Self::Guest => "Guest",
+            Self::CranVr => "CranVR",
         }
     }
 
@@ -98,6 +107,7 @@ impl AppId {
             Self::Terminal => "Term",
             Self::ComposeApp => "Apps",
             Self::Guest => "Guest",
+            Self::CranVr => "CranVR",
         }
     }
 
@@ -114,6 +124,7 @@ impl AppId {
             Self::Terminal => "Terminal",
             Self::ComposeApp => "Scripts",
             Self::Guest => "Containers",
+            Self::CranVr => "CranVR",
         }
     }
 
@@ -129,6 +140,7 @@ impl AppId {
             Self::Terminal => ">_",
             Self::ComposeApp => "CP",
             Self::Guest => "VM",
+            Self::CranVr => "VR",
         }
     }
 
@@ -140,10 +152,11 @@ impl AppId {
             Self::Editor => "Edit & run CranScript or Ring-3 x86_64 code",
             Self::Web => "Verified pure-Rust TLS 1.3 web search & reader",
             Self::Models => "Load GGUF models & configure bare-metal GPU",
-            Self::Triage => "NVMe/SATA SMART, MCA, PCIe & ACPI forensics",
+            Self::Triage => "Storage, network, displays & hardware triage",
             Self::Terminal => "CranScript console & Ring-3 x86_64 sandbox",
             Self::Guest => "Interactive Linux and remote windows",
             Self::ComposeApp => "Live Jetpack-Compose-style Cranpose apps",
+            Self::CranVr => "Quest 3 streaming, OpenXR Direct, floor & captures",
         }
     }
 
@@ -159,6 +172,7 @@ impl AppId {
             Self::Terminal => (45, 212, 191), // teal
             Self::Guest => (88, 208, 181),
             Self::ComposeApp => (96, 165, 250), // bright azure
+            Self::CranVr => (56, 189, 248),     // VR cyan
         }
     }
 
@@ -174,6 +188,7 @@ impl AppId {
             "terminal" | "term" | "console" | "script" => Some(Self::Terminal),
             "guest" | "linux" => Some(Self::Guest),
             "apps" | "compose" | "composeapp" | "compose_app" => Some(Self::ComposeApp),
+            "vr" | "cranvr" | "quest" => Some(Self::CranVr),
             _ => None,
         }
     }
@@ -186,7 +201,9 @@ impl AppId {
             Self::Editor => InputTarget::EditorBody,
             Self::Web => InputTarget::WebQuery,
             Self::Terminal => InputTarget::TerminalCmd,
-            Self::Models | Self::Triage | Self::Guest | Self::ComposeApp => InputTarget::None,
+            Self::Models | Self::Triage | Self::Guest | Self::ComposeApp | Self::CranVr => {
+                InputTarget::None
+            }
         }
     }
 }
@@ -352,6 +369,7 @@ fn default_rect(id: AppId, ws_w: f32, ws_h: f32) -> WinRect {
         }
         AppId::Guest => clamp(100.0, 84.0, 768.0, 483.0),
         AppId::ComposeApp => clamp(ws_w * 0.16, 34.0, ws_w * 0.68, ws_h - 68.0),
+        AppId::CranVr => clamp(ws_w * 0.18, 36.0, ws_w * 0.62, ws_h - 72.0),
     }
 }
 

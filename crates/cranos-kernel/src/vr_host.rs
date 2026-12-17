@@ -1711,6 +1711,30 @@ impl VrHostState {
                         Ok(false) => {}
                         Err(err) => notice = Some(String::from(err)),
                     }
+                } else if id == "vr.runtime" {
+                    if let Some(rt) = cranos_runtime::system_config::VrRuntimePref::parse(&value) {
+                        match crate::system_config::apply_change(
+                            crate::system_config::ConfigChange::VrRuntime(rt),
+                        ) {
+                            Ok(_) => notice = Some(format!("Preferred VR runtime: {}", rt.label())),
+                            Err(err) => notice = Some(err),
+                        }
+                    }
+                } else if id == "vr.floor_mm" {
+                    if let Ok(mm) = value.parse::<i16>() {
+                        let clamped = mm.clamp(-1000, 1000);
+                        match crate::system_config::apply_change(
+                            crate::system_config::ConfigChange::VrFloorOffsetMm(clamped),
+                        ) {
+                            Ok(_) => {
+                                notice = Some(format!(
+                                    "Standing floor offset: {:+} mm",
+                                    clamped
+                                ));
+                            }
+                            Err(err) => notice = Some(err),
+                        }
+                    }
                 } else if let Some(sess) = self.session.as_mut() {
                     match id.as_str() {
                         "capture_source" => {
@@ -3608,6 +3632,313 @@ pub fn update_stream_config(payload: &str) -> Result<String, String> {
     res
 }
 
+/// Snapshot of a CranVR virtual display or lifted window stream for System Settings -> Displays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualDisplaySummary {
+    pub stream_id: u8,
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+    pub transport: String,
+    pub fps: u32,
+}
+
+/// Owned snapshot of CranVR menu pages and status for the standalone `AppId::CranVr` window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LocalVrMenuSnapshot {
+    pub connected: bool,
+    pub headset_name: Option<String>,
+    pub transport: Option<String>,
+    pub pending_code: Option<String>,
+    pub pages: Vec<Page>,
+    pub notice: Option<String>,
+}
+
+fn is_session_connected() -> bool {
+    host_lock()
+        .as_ref()
+        .is_some_and(|st| st.initialized && st.session.as_ref().is_some_and(|s| s.core.is_running()))
+}
+
+/// Returns active CranVR virtual display streams for System Settings -> Displays.
+pub fn virtual_displays_summary() -> Vec<VirtualDisplaySummary> {
+    let guard = host_lock();
+    let Some(st) = guard.as_ref().filter(|st| st.initialized) else {
+        return Vec::new();
+    };
+    let Some(sess) = st.session.as_ref().filter(|s| s.core.is_running()) else {
+        return Vec::new();
+    };
+    let transport = String::from(sess.transport.label());
+    let mut out = Vec::new();
+    let (dw, dh) = fb::screen_dims();
+    if sess.desktop_wish.enabled || !st.channels.iter().all(ChannelPhase::is_idle) {
+        let (w, h) = target_desktop_dims(dw, dh, sess.desktop_wish.max_width);
+        out.push(VirtualDisplaySummary {
+            stream_id: DESKTOP_STREAM,
+            label: format!(
+                "CranVR Virtual Desktop ({})",
+                sess.caps.as_ref().map_or("Quest", |c| c.name.as_str())
+            ),
+            width: w,
+            height: h,
+            transport: transport.clone(),
+            fps: sess
+                .stream
+                .as_ref()
+                .map_or(u32::from(sess.desktop_wish.max_fps), |s| s.refresh_hz as u32),
+        });
+    }
+    for lifted in &sess.lifted {
+        let label = if lifted.title.is_empty() {
+            format!("Lifted Window #{}", lifted.window_id)
+        } else {
+            lifted.title.clone()
+        };
+        out.push(VirtualDisplaySummary {
+            stream_id: window_stream(lifted.slot as u8),
+            label,
+            width: lifted.size_px[0],
+            height: lifted.size_px[1],
+            transport: transport.clone(),
+            fps: lifted.wish.map_or(60, |w| u32::from(w.max_fps)),
+        });
+    }
+    out
+}
+
+/// Builds an owned snapshot of CranVR menu pages for the standalone CranOS `CranVR` app.
+pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
+    let catalog = desktop_bridge::local_catalog();
+    let sys_cfg = crate::system_config::snapshot();
+    let guard = host_lock();
+    let Some(st) = guard.as_ref().filter(|st| st.initialized) else {
+        let pages = build_menu_pages(None, sys_cfg.vr.stream, &catalog);
+        return LocalVrMenuSnapshot {
+            connected: false,
+            headset_name: None,
+            transport: None,
+            pending_code: None,
+            pages,
+            notice: None,
+        };
+    };
+    let sess = st.session.as_ref();
+    let connected = sess.is_some_and(|s| s.core.is_running());
+    let headset_name = sess.and_then(|s| s.caps.as_ref().map(|c| c.name.clone()));
+    let transport = sess.map(|s| String::from(s.transport.label()));
+    let pending_code = sess
+        .and_then(|s| s.pending_approval.as_ref())
+        .map(|p| format_code(p.code));
+    let notice = sess.and_then(|s| s.menu_notice.clone());
+    let pages = build_menu_pages(sess, st.stream_prefs, &catalog);
+    LocalVrMenuSnapshot {
+        connected,
+        headset_name,
+        transport,
+        pending_code,
+        pages,
+        notice,
+    }
+}
+
+/// Applies a `cranvr_common::menu::Request` triggered from the standalone CranOS `CranVR` app.
+pub fn apply_local_menu_request(req: Request) -> Option<String> {
+    match req {
+        Request::Run { id, subject } => match id.as_str() {
+            "vr.approve" => match approve_pending_pairing(None) {
+                Ok(msg) | Err(msg) => Some(msg),
+            },
+            "vr.deny" => match deny_pending_pairing() {
+                Ok(msg) | Err(msg) => Some(msg),
+            },
+            "screenshot.take" => {
+                let connected = is_session_connected();
+                if connected {
+                    let now_ns = cpu::now_nanos();
+                    let mut outbox = Vec::new();
+                    let note = with_host(|st| {
+                        let mut out_tcp = Vec::new();
+                        st.take_screenshot(&mut out_tcp);
+                        if let Some(sess) = st.session.as_mut() {
+                            let tr = sess.transport;
+                            let note = sess.screenshot_state.note.clone();
+                            st.emit_tcp_to_peer(tr, out_tcp, now_ns, &mut outbox);
+                            st.flush_usb_tx();
+                            note
+                        } else {
+                            None
+                        }
+                    });
+                    flush_ipv4_outbox(outbox);
+                    note.or_else(|| Some(String::from("Screenshot requested.")))
+                } else {
+                    match vr_captures::capture_desktop_screenshot_now() {
+                        Ok(saved) => Some(saved.user_note("Saved")),
+                        Err(err) => Some(err),
+                    }
+                }
+            }
+            "recording.toggle" => {
+                if !is_session_connected() {
+                    return Some(String::from("Connect a Quest headset to record VR video."));
+                }
+                let now_ns = cpu::now_nanos();
+                let mut outbox = Vec::new();
+                let note = with_host(|st| {
+                    let mut out_tcp = Vec::new();
+                    st.toggle_recording(now_ns, &mut out_tcp);
+                    if let Some(sess) = st.session.as_mut() {
+                        let tr = sess.transport;
+                        let running = sess.recording_state.running;
+                        let note = sess.recording_state.note.clone();
+                        st.emit_tcp_to_peer(tr, out_tcp, now_ns, &mut outbox);
+                        st.flush_usb_tx();
+                        note.or_else(|| {
+                            Some(String::from(if running {
+                                "Recording started."
+                            } else {
+                                "Recording stopped."
+                            }))
+                        })
+                    } else {
+                        None
+                    }
+                });
+                flush_ipv4_outbox(outbox);
+                note
+            }
+            other => match desktop_bridge::run_local_catalog_action(other, subject.as_deref()) {
+                Ok(msg) => Some(msg),
+                Err(err) => Some(format!("Action failed ({err:?}).")),
+            },
+        },
+        Request::Set { id, value, .. } => {
+            if id == "vr.runtime" {
+                let Some(rt) = cranos_runtime::system_config::VrRuntimePref::parse(&value) else {
+                    return Some(String::from("Unsupported VR runtime."));
+                };
+                return match crate::system_config::apply_change(
+                    crate::system_config::ConfigChange::VrRuntime(rt),
+                ) {
+                    Ok(_) => Some(format!("Preferred VR runtime: {}", rt.label())),
+                    Err(err) => Some(err),
+                };
+            }
+            if id == "vr.floor_mm" {
+                let Ok(mm) = value.parse::<i16>() else {
+                    return Some(String::from("Invalid floor height offset."));
+                };
+                let clamped = mm.clamp(-1000, 1000);
+                return match crate::system_config::apply_change(
+                    crate::system_config::ConfigChange::VrFloorOffsetMm(clamped),
+                ) {
+                    Ok(_) => Some(format!("Standing floor offset: {:+} mm", clamped)),
+                    Err(err) => Some(err),
+                };
+            }
+            if id.starts_with("stream.") {
+                let now_ns = cpu::now_nanos();
+                let mut outbox = Vec::new();
+                let mut applied_via_host = false;
+                let host_note = with_host(|st| {
+                    applied_via_host = true;
+                    let prev = st.stream_prefs;
+                    match st.stream_prefs.apply_setting(&id, &value) {
+                        Ok(true) => match st.apply_stream_prefs() {
+                            Ok(msg) => {
+                                let save_res =
+                                    crate::system_config::save_vr_stream(st.stream_prefs);
+                                let outcome = cranos_runtime::system_config::stream_save_outcome(
+                                    &msg,
+                                    save_res.as_ref().map(|&()| ()).map_err(String::as_str),
+                                );
+                                if let Some(ref warn) = outcome.warning {
+                                    kprintln!(
+                                        "[vr] Stream config applied for session only ({warn})"
+                                    );
+                                }
+                                if let Some(sess) = st.session.as_mut() {
+                                    if sess.core.is_running() {
+                                        sess.menu_notice = Some(outcome.message.clone());
+                                        let mut out_tcp = Vec::new();
+                                        let catalog = desktop_bridge::local_catalog();
+                                        let menu =
+                                            build_menu_json(sess, st.stream_prefs, &catalog);
+                                        sess.last_menu_json = menu.clone();
+                                        let _ = sess
+                                            .core
+                                            .send_control(&HostMsg::Menu(menu), &mut out_tcp);
+                                        let status = build_menu_status_json(sess);
+                                        let _ = sess.core.send_control(
+                                            &HostMsg::MenuStatus(status),
+                                            &mut out_tcp,
+                                        );
+                                        let tr = sess.transport;
+                                        st.emit_tcp_to_peer(tr, out_tcp, now_ns, &mut outbox);
+                                        st.flush_usb_tx();
+                                    }
+                                }
+                                Some(outcome.message)
+                            }
+                            Err(err) => {
+                                st.stream_prefs = prev;
+                                Some(err)
+                            }
+                        },
+                        Ok(false) => None,
+                        Err(err) => Some(String::from(err)),
+                    }
+                });
+                flush_ipv4_outbox(outbox);
+                if applied_via_host {
+                    return host_note;
+                }
+                let mut prefs = crate::system_config::snapshot().vr.stream;
+                return match prefs.apply_setting(&id, &value) {
+                    Ok(true) => match crate::system_config::save_vr_stream(prefs) {
+                        Ok(()) => Some(String::from("Stream setting applied and saved.")),
+                        Err(warn) => Some(format!("Applied for session ({warn})")),
+                    },
+                    Ok(false) => None,
+                    Err(err) => Some(String::from(err)),
+                };
+            }
+            let now_ns = cpu::now_nanos();
+            let mut outbox = Vec::new();
+            let note = with_host(|st| {
+                let mut out_tcp = Vec::new();
+                if let Some(sess) = st.session.as_mut() {
+                    match id.as_str() {
+                        "capture_source" => {
+                            if let Some(src) = CaptureSource::from_key(&value) {
+                                sess.capture_source = src;
+                            }
+                        }
+                        "sync_headset_captures" => {
+                            let on = matches!(value.as_str(), "on" | "true" | "1");
+                            sess.sync_headset_captures = on;
+                            if sess.caps.as_ref().is_some_and(|c| c.media_sync) {
+                                let _ = sess.core.send_control(
+                                    &HostMsg::ClientCapture(ClientCaptureCommand::SetAutoSync(on)),
+                                    &mut out_tcp,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    let tr = sess.transport;
+                    st.emit_tcp_to_peer(tr, out_tcp, now_ns, &mut outbox);
+                    st.flush_usb_tx();
+                }
+                None
+            });
+            flush_ipv4_outbox(outbox);
+            note
+        }
+    }
+}
+
 /// Applies persisted VR stream and floor preferences from `system_config` to any live session.
 pub fn sync_from_system_config(vr: &cranos_runtime::system_config::VrConfig) {
     let mut outbox = Vec::new();
@@ -3776,8 +4107,51 @@ fn build_menu_json(
     prefs: StreamPreferences,
     catalog: &[CatalogItem],
 ) -> String {
+    let pages = build_menu_pages(Some(sess), prefs, catalog);
+    serde_json::json!({
+        "pages": pages,
+        "notice": sess.menu_notice.as_deref(),
+    })
+    .to_string()
+}
+
+fn build_menu_pages(
+    sess: Option<&ActiveSession>,
+    prefs: StreamPreferences,
+    catalog: &[CatalogItem],
+) -> Vec<Page> {
     let mut app_items = Vec::new();
     let rt = vr_runtime::summary();
+    let sys_cfg = crate::system_config::snapshot();
+
+    if let Some(pending) = sess.and_then(|s| s.pending_approval.as_ref()) {
+        app_items.push(Item::Heading {
+            text: String::from("Headset Pairing Request"),
+        });
+        app_items.push(Item::Buttons(Buttons {
+            title: format!("{} · Code {}", pending.caps.name, format_code(pending.code)),
+            detail: String::from("Verify this code matches the headset before approving."),
+            hint: String::new(),
+            buttons: vec![
+                Button::run("Approve Headset", "vr.approve").styled(Style::Primary),
+                Button::run("Deny", "vr.deny").styled(Style::Danger),
+            ],
+        }));
+    } else if let Some(s) = sess.filter(|s| s.core.is_running()) {
+        let name = s.caps.as_ref().map_or("Quest Headset", |c| c.name.as_str());
+        app_items.push(Item::Text {
+            text: format!("Connected: {} ({})", name, s.transport.label()),
+            tone: Tone::Good,
+        });
+    } else {
+        app_items.push(Item::Text {
+            text: String::from(
+                "Waiting for Quest 3 over USB 3.0 or Wi-Fi/LAN. Settings persist to ESP and apply when connected.",
+            ),
+            tone: Tone::Muted,
+        });
+    }
+
     let container_items: Vec<(&CatalogItem, ContainerPersistence, Option<cranos_runtime::host_desktop::RunningContainer>)> = catalog
         .iter()
         .filter_map(|c| match c.kind {
@@ -3830,7 +4204,6 @@ fn build_menu_json(
     }));
 
     if !container_items.is_empty() {
-        let sys_cfg = crate::system_config::snapshot();
         let live_catalog = crate::live_window::catalog();
         let preferred_vr_idx = sys_cfg.preferred_vr_entry(live_catalog);
         let mut ordered = container_items;
@@ -3976,7 +4349,7 @@ fn build_menu_json(
             .iter()
             .copied()
             .filter(|&hz| {
-                sess.caps.as_ref().is_none_or(|c| {
+                sess.and_then(|s| s.caps.as_ref()).is_none_or(|c| {
                     c.refresh_rates.is_empty()
                         || c.refresh_rates
                             .iter()
@@ -4006,15 +4379,13 @@ fn build_menu_json(
     let codec_options: Vec<Opt> = {
         let mut opts = Vec::new();
         if sess
-            .caps
-            .as_ref()
+            .and_then(|s| s.caps.as_ref())
             .is_none_or(|c| c.codecs.is_empty() || c.codecs.contains(&Codec::Hevc))
         {
             opts.push(Opt::new("hevc", "HEVC"));
         }
         if sess
-            .caps
-            .as_ref()
+            .and_then(|s| s.caps.as_ref())
             .is_none_or(|c| c.codecs.is_empty() || c.codecs.contains(&Codec::H264))
         {
             opts.push(Opt::new("h264", "H.264"));
@@ -4025,14 +4396,13 @@ fn build_menu_json(
         opts
     };
     let scale_hint = sess
-        .caps
-        .as_ref()
-        .and_then(|c| {
-            let is_cable = sess.transport.is_cable() || c.cable;
-            negotiate_stream(prefs, c, is_cable).ok().map(|s| {
+        .and_then(|s| {
+            let c = s.caps.as_ref()?;
+            let is_cable = s.transport.is_cable() || c.cable;
+            negotiate_stream(prefs, c, is_cable).ok().map(|st| {
                 format!(
                     "Target {}x{} per eye unfoveated. Lower scale gives higher GPU headroom for locked 120 FPS.",
-                    s.eye_size[0], s.eye_size[1]
+                    st.eye_size[0], st.eye_size[1]
                 )
             })
         })
@@ -4044,19 +4414,69 @@ fn build_menu_json(
         if fps_options.iter().any(|o| o.value == wanted) {
             wanted
         } else {
-            sess.stream
-                .as_ref()
+            sess.and_then(|s| s.stream.as_ref())
                 .map(|s| format!("{}", s.refresh_hz as u32))
                 .filter(|v| fps_options.iter().any(|o| o.value == *v))
                 .unwrap_or_else(|| fps_options[0].value.clone())
         }
     };
+    let floor_presets_mm: [i16; 9] = [-200, -150, -100, -50, 0, 50, 100, 150, 200];
+    let mut floor_options: Vec<Opt> = floor_presets_mm
+        .iter()
+        .map(|&mm| {
+            let lbl = if mm == 0 {
+                String::from("0 mm (Quest floor)")
+            } else {
+                format!("{:+} mm", mm)
+            };
+            Opt::new(format!("{mm}"), lbl)
+        })
+        .collect();
+    let cur_floor_str = format!("{}", sys_cfg.vr.floor_offset_mm);
+    if !floor_options.iter().any(|o| o.value == cur_floor_str) {
+        floor_options.push(Opt::new(
+            cur_floor_str.clone(),
+            format!("{:+} mm", sys_cfg.vr.floor_offset_mm),
+        ));
+    }
     let stream_page = Page {
         id: String::from("stream"),
         title: String::from("Stream"),
         short: String::from("Stream"),
         listed: true,
         items: vec![
+            Item::Heading {
+                text: String::from("VR Runtime & Playspace"),
+            },
+            Item::Choice(Choice {
+                id: String::from("vr.runtime"),
+                subject: None,
+                label: String::from("Preferred OpenVR runtime"),
+                hint: String::from("OpenXR Direct runs Beat Saber without SteamVR."),
+                value: String::from(sys_cfg.vr.runtime.as_str()),
+                options: vec![
+                    Opt::new(
+                        cranos_runtime::system_config::VrRuntimePref::OpenXrDirect.as_str(),
+                        cranos_runtime::system_config::VrRuntimePref::OpenXrDirect.label(),
+                    ),
+                    Opt::new(
+                        cranos_runtime::system_config::VrRuntimePref::SteamVr.as_str(),
+                        cranos_runtime::system_config::VrRuntimePref::SteamVr.label(),
+                    ),
+                ],
+                restarts: false,
+                shape: ChoiceShape::Stepper,
+            }),
+            Item::Choice(Choice {
+                id: String::from("vr.floor_mm"),
+                subject: None,
+                label: String::from("Standing floor height offset"),
+                hint: String::from("Adjusts standing floor calibration relative to Quest guardian floor."),
+                value: cur_floor_str,
+                options: floor_options,
+                restarts: false,
+                shape: ChoiceShape::Stepper,
+            }),
             Item::Heading {
                 text: String::from("VR Presentation"),
             },
@@ -4119,6 +4539,11 @@ fn build_menu_json(
         ],
     };
 
+    let recording_running = sess.is_some_and(|s| s.recording_state.running);
+    let capture_source_key = sess.map_or(CaptureSource::Auto.key(), |s| s.capture_source.key());
+    let sync_captures = sess.is_some_and(|s| s.sync_headset_captures);
+    let captures_root = vr_captures::active_storage_root()
+        .unwrap_or_else(|| String::from("RAM-only (no writable FAT32 storage)"));
     let record_page = Page {
         id: String::from("record"),
         title: String::from("Record"),
@@ -4130,18 +4555,18 @@ fn build_menu_json(
             },
             Item::Buttons(Buttons {
                 title: String::from("Capture now"),
-                detail: String::new(),
+                detail: format!("Saves to {captures_root}/Pictures/Screenshots & Videos/Recordings"),
                 hint: String::new(),
                 buttons: vec![
                     Button::run(
-                        if sess.recording_state.running {
+                        if recording_running {
                             "Stop recording"
                         } else {
                             "Record what I see"
                         },
                         "recording.toggle",
                     )
-                    .styled(if sess.recording_state.running {
+                    .styled(if recording_running {
                         Style::Danger
                     } else {
                         Style::Primary
@@ -4154,7 +4579,7 @@ fn build_menu_json(
                 subject: None,
                 label: String::from("Capture source"),
                 hint: String::new(),
-                value: String::from(sess.capture_source.key()),
+                value: String::from(capture_source_key),
                 options: vec![
                     Opt::new(CaptureSource::Auto.key(), "Automatic"),
                     Opt::new(CaptureSource::HostDirect.key(), "Host (Game / Display)"),
@@ -4171,7 +4596,7 @@ fn build_menu_json(
                 subject: None,
                 label: String::from("Sync Quest captures"),
                 hint: String::new(),
-                on: sess.sync_headset_captures,
+                on: sync_captures,
                 restarts: false,
             }),
             Item::Text {
@@ -4183,11 +4608,7 @@ fn build_menu_json(
         ],
     };
 
-    serde_json::json!({
-        "pages": [cranos_page, stream_page, record_page],
-        "notice": sess.menu_notice.as_deref(),
-    })
-    .to_string()
+    vec![cranos_page, stream_page, record_page]
 }
 
 fn negotiate_stream(

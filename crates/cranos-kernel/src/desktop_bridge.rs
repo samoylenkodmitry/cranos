@@ -532,6 +532,17 @@ pub fn release_inputs(grant_id: u64) -> Result<(), BridgeStatus> {
     Ok(())
 }
 
+/// Returns an owned copy of the current desktop app & container catalog for local desktop UIs.
+pub fn local_catalog() -> Vec<CatalogItem> {
+    BRIDGE.lock().catalog.clone()
+}
+
+/// Queues a CranOS app, Linux guest, or layout/workspace action from the local CranVR app.
+pub fn run_local_catalog_action(id: &str, subject: Option<&str>) -> Result<String, BridgeStatus> {
+    let mut st = BRIDGE.lock();
+    dispatch_catalog_action(&mut st, id, subject)
+}
+
 /// Queues a CranOS app, Linux guest, or layout/workspace action from the VR hand menu.
 pub fn run_catalog_action(
     grant_id: u64,
@@ -543,6 +554,14 @@ pub fn run_catalog_action(
         st.denied_calls = st.denied_calls.wrapping_add(1);
         return Err(BridgeStatus::Denied);
     }
+    dispatch_catalog_action(&mut st, id, subject)
+}
+
+fn dispatch_catalog_action(
+    st: &mut BridgeState,
+    id: &str,
+    subject: Option<&str>,
+) -> Result<String, BridgeStatus> {
     match id {
         "cranos.open" => {
             let subj = subject.ok_or(BridgeStatus::Invalid)?;

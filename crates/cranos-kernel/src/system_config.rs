@@ -16,7 +16,6 @@ use cranos_runtime::system_config::{
     LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig, VrRuntimePref, codec_as_str,
     container_key, parse_codec,
 };
-use cranos_runtime::vr_bus::Codec;
 use cranos_runtime::vr_presentation::StreamPreferences;
 
 use crate::sync::SpinMutex;
@@ -72,11 +71,6 @@ pub enum ConfigChange {
         key: String,
     },
     VrRuntime(VrRuntimePref),
-    VrFps(u32),
-    VrScale(u8),
-    VrBitrate(Option<u32>),
-    VrCodec(Codec),
-    VrPredictPoses(bool),
     VrFloorOffsetMm(i16),
     SetIntent {
         media: MediaType,
@@ -161,11 +155,6 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
                 cfg.clear_container_persistence(&key)?;
             }
             ConfigChange::VrRuntime(rt) => cfg.vr.runtime = rt,
-            ConfigChange::VrFps(fps) => cfg.vr.stream.refresh_hz = fps,
-            ConfigChange::VrScale(pct) => cfg.vr.stream.scale_pct = pct,
-            ConfigChange::VrBitrate(mbps) => cfg.vr.stream.bitrate_mbps = mbps,
-            ConfigChange::VrCodec(codec) => cfg.vr.stream.preferred_codec = codec,
-            ConfigChange::VrPredictPoses(on) => cfg.vr.stream.predict_poses = on,
             ConfigChange::VrFloorOffsetMm(mm) => cfg.vr.floor_offset_mm = mm,
             ConfigChange::SetIntent { media, verb, target } => {
                 cfg.set_intent_binding(media, verb, target)?;

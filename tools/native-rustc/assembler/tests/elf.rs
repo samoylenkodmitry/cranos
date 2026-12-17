@@ -947,6 +947,44 @@ aligned_tail:
     );
     assert!(assemble(".intel_syntax noprefix\n.globl f\nf:\n/* unterminated\nret\n").is_err());
 
+    // Segment register moves must emit `8E /r` / `8C /r` (never GPR-to-GPR `66 89`).
+    let seg_obj = assemble(
+        ".intel_syntax noprefix
+.globl seg_moves
+seg_moves:
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov fs, ax
+    mov gs, ax
+    mov ds, r8w
+    mov ax, ds
+    mov r8w, gs
+    mov rax, cs
+    ret
+.att_syntax
+",
+    )
+    .unwrap();
+    let seg_elf = object::File::parse(&*seg_obj).unwrap();
+    assert_eq!(
+        seg_elf.section_by_name(".text").unwrap().data().unwrap(),
+        &[
+            0x8e, 0xd8, // mov ds, ax
+            0x8e, 0xc0, // mov es, ax
+            0x8e, 0xd0, // mov ss, ax
+            0x8e, 0xe0, // mov fs, ax
+            0x8e, 0xe8, // mov gs, ax
+            0x41, 0x8e, 0xd8, // mov ds, r8w
+            0x66, 0x8c, 0xd8, // mov ax, ds
+            0x66, 0x41, 0x8c, 0xe8, // mov r8w, gs
+            0x8c, 0xc8, // mov rax, cs
+            0xc3, // ret
+        ]
+    );
+    assert!(assemble(".intel_syntax noprefix\n.globl f\nf:\nmov cs, ax\nret\n").is_err());
+    assert!(assemble(".intel_syntax noprefix\n.globl f\nf:\nmov ds, es\nret\n").is_err());
+
     for bad in [
         ".cfi_startproc extra",
         ".cfi_endproc extra",
@@ -1024,6 +1062,15 @@ mem_ops:
     rep stosq
     movdqa xmm0, [rdi]
     div rcx
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov fs, ax
+    mov gs, ax
+    mov ds, r8w
+    mov ax, ds
+    mov r8w, gs
+    mov rax, cs
     ret
 .att_syntax
 "#;

@@ -72,7 +72,8 @@ or `.globl`, `.weak`, `.hidden`, `.protected`, function `.type`,
 unwind annotations (discarded on CranOS `panic=abort` targets). The encoder uses `asm-kit`
 with AVX and adds four-register FMA4 forms plus x86-64 system and AMD SVM
 instructions (`retfq`, `lgdt`, `lidt`, `invlpg`, `ltr`, `mov` to/from
-`cr0`/`cr2`/`cr3`/`cr4`/`cr8`, `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`,
+`cr0`/`cr2`/`cr3`/`cr4`/`cr8`, segment register `mov` to/from `es`/`cs`/`ss`/`ds`/`fs`/`gs`,
+`vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`,
 `clgi`). The assembler rejects AT&T instructions, absolute symbol fixups,
 undefined `.L*` local labels, and semicolons on directive or label lines. It
 enforces limits of 512 KiB of source and 1 MiB of text per compilation unit.

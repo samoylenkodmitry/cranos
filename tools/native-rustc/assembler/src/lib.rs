@@ -869,7 +869,13 @@ fn system_op(op: &str, args: &str) -> Result<Option<([u8; 9], usize)>, &'static 
             out[n + 2] = 0xd8 | (reg & 7);
             Ok(Some((out, n + 3)))
         }
-        "mov" => encode_mov_cr(args),
+        "mov" => {
+            if let Some(enc) = encode_mov_cr(args)? {
+                Ok(Some(enc))
+            } else {
+                encode_mov_sreg(args)
+            }
+        }
         _ => Ok(None),
     }
 }
@@ -915,6 +921,96 @@ fn gpr16(s: &str) -> Option<u8> {
         "r14w" => Some(14),
         "r15w" => Some(15),
         _ => None,
+    }
+}
+
+fn gpr32(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "eax" => Some(0),
+        "ecx" => Some(1),
+        "edx" => Some(2),
+        "ebx" => Some(3),
+        "esp" => Some(4),
+        "ebp" => Some(5),
+        "esi" => Some(6),
+        "edi" => Some(7),
+        "r8d" => Some(8),
+        "r9d" => Some(9),
+        "r10d" => Some(10),
+        "r11d" => Some(11),
+        "r12d" => Some(12),
+        "r13d" => Some(13),
+        "r14d" => Some(14),
+        "r15d" => Some(15),
+        _ => None,
+    }
+}
+
+fn seg_reg(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "es" => Some(0),
+        "cs" => Some(1),
+        "ss" => Some(2),
+        "ds" => Some(3),
+        "fs" => Some(4),
+        "gs" => Some(5),
+        _ => None,
+    }
+}
+
+// asm-kit 0.2.1 misencodes `mov sreg, r16` as a GPR-to-GPR move (`66 89`), clobbering
+// general registers instead of emitting `8E /r` (`mov Sreg, r/m16`) or `8C /r`.
+fn encode_mov_sreg(args: &str) -> Result<Option<([u8; 9], usize)>, &'static str> {
+    let Some((dst, src)) = args.split_once(',') else {
+        return Ok(None);
+    };
+    let dst = dst.trim();
+    let src = src.trim();
+    let dst_sreg = seg_reg(dst);
+    let src_sreg = seg_reg(src);
+    if dst_sreg.is_none() && src_sreg.is_none() {
+        return Ok(None);
+    }
+    if src.contains(',') || (dst_sreg.is_some() && src_sreg.is_some()) {
+        return Err("invalid segment register mov operand");
+    }
+    let mut out = [0u8; 9];
+    let mut n = 0;
+    if let Some(sreg) = dst_sreg {
+        if sreg == 1 {
+            return Err("cannot mov directly to cs");
+        }
+        let reg = gpr16(src)
+            .or_else(|| gpr32(src))
+            .or_else(|| gpr64(src))
+            .ok_or("mov to segment register requires general-purpose register")?;
+        if reg >= 8 {
+            out[n] = 0x41;
+            n += 1;
+        }
+        out[n] = 0x8e;
+        out[n + 1] = 0xc0 | (sreg << 3) | (reg & 7);
+        Ok(Some((out, n + 2)))
+    } else {
+        let sreg = src_sreg.unwrap();
+        let (reg, is16) = if let Some(r) = gpr16(dst) {
+            (r, true)
+        } else if let Some(r) = gpr32(dst).or_else(|| gpr64(dst)) {
+            (r, false)
+        } else {
+            return Err("mov from segment register requires general-purpose register");
+        };
+        if is16 {
+            out[n] = 0x66;
+            n += 1;
+        }
+        if reg >= 8 {
+            out[n] = 0x41;
+            n += 1;
+        }
+        out[n] = 0x8c;
+        out[n + 1] = 0xc0 | (sreg << 3) | (reg & 7);
+        Ok(Some((out, n + 2)))
     }
 }
 

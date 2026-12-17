@@ -92,9 +92,6 @@ if [[ ${CRANOS_VFS_RO:-0} == 1 ]]; then
     if [[ ! -c /dev/fuse && -f /mnt/fuse.ko ]]; then
         insmod /mnt/fuse.ko
     fi
-    if [[ ! -c /dev/fuse ]]; then
-        mknod -m 666 /dev/fuse c 10 229
-    fi
     vfs_root="${CRANOS_VFS_ROOT:-/cranos}"
     vfs_ready="${CRANOS_VFS_READY:-/tmp/cranos-vfs.ready}"
     mkdir -p "$vfs_root"

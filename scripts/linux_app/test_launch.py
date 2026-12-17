@@ -1813,5 +1813,50 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         self.assertIn('[[ -x /mnt/vfs_ro && -f /mnt/etc/cran-vfs-ro-v1 ]] || exit 79', launch_src)
         self.assertIn('export CRANOS_VFS_ROOT="$vfs_root"', launch_src)
 
+    def test_vfs_ro_launch_hook_handles_builtin_fuse_without_mknod(self) -> None:
+        launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
+        start = launch_src.index('if [[ ${CRANOS_VFS_RO:-0} == 1 ]]; then')
+        end = launch_src.index("\nchown 1000:1000 /tmp/home /tmp/run", start)
+        block = launch_src[start:end]
+        self.assertNotIn("mknod", block)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mnt = root / "mnt"
+            (mnt / "etc").mkdir(parents=True)
+            (mnt / "etc/cran-vfs-ro-v1").write_text("1\n", encoding="utf-8")
+            vfs_stub = mnt / "vfs_ro"
+            vfs_stub.write_text(
+                "#!/bin/bash\nset -euo pipefail\ntouch \"$2\"\nsleep 5\n",
+                encoding="utf-8",
+            )
+            vfs_stub.chmod(0o755)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            for forbidden in ("mknod", "insmod"):
+                stub = fake_bin / forbidden
+                stub.write_text("#!/bin/bash\nexit 99\n", encoding="utf-8")
+                stub.chmod(0o755)
+            # Rewrite /mnt and /dev/fuse to temp paths where neither fuse.ko nor /dev/fuse exists.
+            script = (
+                "set -euo pipefail\n"
+                + block.replace("/mnt", str(mnt)).replace("/dev/fuse", str(root / "no-dev-fuse"))
+                + '\necho "ROOT=$CRANOS_VFS_ROOT"\nkill "$vfs_pid" 2>/dev/null || true\n'
+            )
+            env = {
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "CRANOS_VFS_RO": "1",
+                "CRANOS_VFS_ROOT": str(root / "cranos"),
+                "CRANOS_VFS_READY": str(root / "vfs.ready"),
+            }
+            res = subprocess.run(
+                ["bash", "-c", script],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f"ROOT={root / 'cranos'}", res.stdout)
+
 if __name__ == "__main__":
     unittest.main()

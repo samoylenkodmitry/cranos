@@ -300,18 +300,20 @@ fn resolves_deterministic_cargo_manifest_dir_from_verified_ancestors() {
         GRAPH,
         &[
             ("vendor/dep/Cargo.toml", "644", b"[package]\nname = \"dep\"\n"),
+            ("vendor/dep/out/private.rs", "644", b"pub const GEN: u32 = 1;\n"),
             ("cranos/Cargo.toml", "644", b"[package]\nname = \"app\"\n"),
         ],
     );
     let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
     let LoadedFrozen { plan, .. } = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
     let steps: Vec<_> = plan.invocations(NativeLayout::Standalone).collect();
-    // vendor/dep/src/lib.rs walks up to vendor/dep/Cargo.toml -> /vendor/dep.
+    // vendor/dep/src/lib.rs walks up to vendor/dep/Cargo.toml -> /vendor/dep and finds /vendor/dep/out.
     assert_eq!(
         steps[0].env,
         [
             ("CARGO_MANIFEST_DIR".into(), "/vendor/dep".into()),
             ("CARGO_PKG_NAME".into(), "dep".into()),
+            ("OUT_DIR".into(), "/vendor/dep/out".into()),
         ]
     );
     assert_eq!(
@@ -342,7 +344,7 @@ fn rejects_unscoped_and_unsafe_compiler_records() {
         assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "{graph}");
     };
     rejected("v1", &format!("{GRAPH}cargo:rustc-cfg=fast\n"));
-    rejected("v4", GRAPH);
+    rejected("v5", GRAPH);
     rejected("v2", &format!("cargo:rustc-cfg=fast\n{GRAPH}"));
     for setting in [
         "rustc-flags=-Cpanic=unwind",
@@ -480,7 +482,7 @@ fn rejects_invalid_v3_macro_records_and_unreferenced_workers() {
 
     // macro: lines rejected in v1/v2, before first unit, with bad paths, collisions, or over quota.
     type Entry<'a> = (&'a str, &'a str, &'a [u8]);
-    let big_req = vec![b'x'; 8193];
+    let big_req = vec![b'x'; 128 * 1024 + 1];
     let bad_cases: Vec<(&str, String, Vec<Entry<'_>>)> = vec![
         (
             "v2",
@@ -551,11 +553,11 @@ fn decodes_and_validates_crnmac1_replies() {
         decode_macro_reply("CRNMAC1\n11\n(β + 2)* 2".as_bytes()),
         Ok("(β + 2)* 2")
     );
-    let max_body = "a".repeat(16384);
-    let max_frame = format!("CRNMAC1\n16384\n{max_body}");
+    let max_body = "a".repeat(240 * 1024);
+    let max_frame = format!("CRNMAC1\n{}\n{max_body}", max_body.len());
     assert_eq!(decode_macro_reply(max_frame.as_bytes()), Ok(max_body.as_str()));
 
-    let over_frame = format!("CRNMAC1\n16385\n{}a", max_body);
+    let over_frame = format!("CRNMAC1\n{}\n{}a", max_body.len() + 1, max_body);
     for bad in [
         b"CRNMAC2\n0\n".as_slice(),
         b"CRNMAC1\n00\n",
@@ -566,5 +568,116 @@ fn decodes_and_validates_crnmac1_replies() {
         over_frame.as_bytes(),
     ] {
         assert!(decode_macro_reply(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn loads_v4_inline_proc_macro_plan_and_propagates_transitive_macro_search_path() {
+    let worker_elf = b"\x7fELFfake-proc-macro-worker";
+    let prepass_elf = b"\x7fELFfake-prepass-worker";
+    let req = b"CRNMAC1\ntwice\n0\n21";
+    let graph = concat!(
+        "dep 2021 vendor/dep/src/lib.rs\n",
+        "proc-macro:dep_macros macros/dep_macros.elf\n",
+        "app 2024 cranos/main.rs dep=0\n",
+        "macro:macros/prepass.elf cranos/r.req gen/out.rs\n",
+    );
+    let (mut disk, pin) = versioned_with_files(
+        "v4",
+        graph,
+        &[
+            ("cranos/r.req", "644", req),
+            ("macros/dep_macros.elf", "755", worker_elf),
+            ("macros/prepass.elf", "755", prepass_elf),
+        ],
+    );
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+
+    // Pre-pass and inline workers are both verified and kept out of the initial source workspace.
+    assert_eq!(loaded.workspace.get("macros/dep_macros.elf"), None);
+    assert_eq!(loaded.workspace.get("macros/prepass.elf"), None);
+    assert_eq!(
+        loaded.macro_workers.get("macros/dep_macros.elf").map(Vec::as_slice),
+        Some(worker_elf.as_slice())
+    );
+    assert_eq!(
+        loaded.macro_workers.get("macros/prepass.elf").map(Vec::as_slice),
+        Some(prepass_elf.as_slice())
+    );
+    let inline: Vec<_> = loaded.plan.inline_macro_workers().into_iter().collect();
+    assert_eq!(inline, vec!["macros/dep_macros.elf"]);
+
+    let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Standalone).collect();
+    assert_eq!(steps.len(), 2);
+    // Direct proc-macro consumer receives both --extern and -Ldependency=/macros.
+    assert!(steps[0].args.iter().any(|a| a == "--extern=dep_macros=/macros/dep_macros.elf"));
+    assert!(steps[0].args.iter().any(|a| a == "-Ldependency=/macros"));
+    // Downstream crate depending transitively on dep also receives -Ldependency=/macros for re-exported macros.
+    assert!(!steps[1].args.iter().any(|a| a.starts_with("--extern=dep_macros=")));
+    assert!(steps[1].args.iter().any(|a| a == "-Ldependency=/macros"));
+}
+
+#[test]
+fn rejects_invalid_v4_inline_proc_macro_plans() {
+    type Entry<'a> = (&'a str, &'a str, &'a [u8]);
+    let worker_elf = b"\x7fELFworker";
+    let bad_cases: Vec<(&str, String, Vec<Entry<'_>>)> = vec![
+        // proc-macro: is rejected in v3 plans.
+        (
+            "v3",
+            format!("{GRAPH}proc-macro:my_mac macros/a.elf\n"),
+            vec![("macros/a.elf", "755", worker_elf)],
+        ),
+        // proc-macro: before first unit.
+        (
+            "v4",
+            format!("proc-macro:my_mac macros/a.elf\n{GRAPH}"),
+            vec![("macros/a.elf", "755", worker_elf)],
+        ),
+        // Alias collides with regular dependency alias (`lib=1` on `app`).
+        (
+            "v4",
+            format!("{GRAPH}proc-macro:lib macros/a.elf\n"),
+            vec![("macros/a.elf", "755", worker_elf)],
+        ),
+        // Duplicate proc-macro alias.
+        (
+            "v4",
+            format!("{GRAPH}proc-macro:m macros/a.elf\nproc-macro:m macros/a.elf\n"),
+            vec![("macros/a.elf", "755", worker_elf)],
+        ),
+        // Reserved cranos_hosted alias.
+        (
+            "v4",
+            format!("{GRAPH}proc-macro:cranos_hosted macros/a.elf\n"),
+            vec![("macros/a.elf", "755", worker_elf)],
+        ),
+        // Unreferenced macro worker binary in v4.
+        (
+            "v4",
+            format!("{GRAPH}proc-macro:m macros/a.elf\n"),
+            vec![
+                ("macros/a.elf", "755", worker_elf),
+                ("macros/unused.elf", "755", worker_elf),
+            ],
+        ),
+        // Missing worker file.
+        (
+            "v4",
+            format!("{GRAPH}proc-macro:m macros/missing.elf\n"),
+            vec![],
+        ),
+        // Bad worker prefix.
+        (
+            "v4",
+            format!("{GRAPH}proc-macro:m cranos/a.elf\n"),
+            vec![("cranos/a.elf", "755", worker_elf)],
+        ),
+    ];
+    for (version, graph, extra) in bad_cases {
+        let (mut disk, pin) = versioned_with_files(version, &graph, &extra);
+        let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "{version} {graph}");
     }
 }

@@ -31,8 +31,8 @@ impl fmt::Display for Symbol {
     }
 }
 
-pub const MAX_REQUEST: usize = 8192;
-pub const MAX_REPLY: usize = 16384;
+pub const MAX_REQUEST: usize = 128 * 1024;
+pub const MAX_REPLY: usize = 240 * 1024;
 
 struct Output(String);
 impl Write for Output {
@@ -42,6 +42,29 @@ impl Write for Output {
         }
         self.0.push_str(s);
         Ok(())
+    }
+}
+
+fn resolve_slot(name: &str, slots: &[(&str, bool)]) -> Result<usize, &'static str> {
+    if let Some(digits) = name.strip_prefix('#') {
+        if digits.is_empty()
+            || digits.len() > 4
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+        {
+            return Err("invalid macro slot");
+        }
+        let idx = digits.parse::<usize>().map_err(|_| "invalid macro slot")?;
+        if idx < slots.len() {
+            Ok(idx)
+        } else {
+            Err("unknown macro")
+        }
+    } else {
+        slots
+            .iter()
+            .position(|&(n, _)| n == name)
+            .ok_or("unknown macro")
     }
 }
 
@@ -59,7 +82,8 @@ pub fn expand(
         .ok_or("invalid protocol")?;
     let (name, body) = request.split_once('\n').ok_or("missing name")?;
     let (count, body) = body.split_once('\n').ok_or("missing length")?;
-    if count.len() > 4
+    if count.is_empty()
+        || count.len() > 6
         || !count.bytes().all(|b| b.is_ascii_digit())
         || (count.len() > 1 && count.starts_with('0'))
     {
@@ -69,10 +93,7 @@ pub fn expand(
     let (attr, input) = body
         .split_at_checked(count)
         .ok_or("invalid attribute length")?;
-    let i = slots
-        .iter()
-        .position(|&(n, _)| n == name)
-        .ok_or("unknown macro")?;
+    let i = resolve_slot(name, slots)?;
     let server = SpanIdServer {
         call_site: SpanId(1),
         def_site: SpanId(2),

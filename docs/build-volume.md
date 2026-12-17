@@ -189,9 +189,23 @@ must be a verified `cranos/` or `vendor/` file within 8192 bytes, and
 a fresh 32 MiB / 10 s isolated worker containing only `request`, fails closed
 on any fault, non-zero exit, stderr output, or malformed `CRNMAC1` frame, and
 seals the verified token stream read-only into the compiler workspace at
-`output_path` (dropping all macro worker binaries before `rustc` loads). This
-interface transports token text and loses span hygiene; compiler callbacks and
-automatic Cargo proc-macro discovery remain open.
+`output_path` (dropping pre-pass-only macro worker binaries before `rustc` loads).
+
+In a `v4` frozen plan, each unit may also declare inline compiler-invoked proc-macro
+dependencies via `proc-macro:<alias> <worker_path>`. Each unit receives deterministic
+`CARGO_MANIFEST_DIR`, `CARGO_PKG_NAME`, and (when verified regular files exist under
+`<manifest_dir>/out/`) `OUT_DIR=/<manifest_dir>/out` in its compiler environment. Each worker built by
+`scripts/build_macro_worker.py` embeds its crate metadata in a non-`SHF_ALLOC` `.rustc`
+ELF section (outside every `PT_LOAD` segment, adding zero worker RAM). The build service
+grants referenced inline `macros/*.elf` binaries read-only into the compiler workspace and
+passes `--extern=<alias>=/<worker_path>` and `-Ldependency=/macros` (including for
+downstream units that transitively depend on a re-exported proc-macro). When `cranos-rustc`
+expands a `#[proc_macro]`, `#[proc_macro_attribute]`, or `#[proc_macro_derive]` item, it
+reads `.rustc` metadata directly without `dlopen` and dispatches the expansion via
+`SYS_SPAWN_WAIT` to the verified worker binary. The kernel confines every `macros/*` child
+to a fresh Ring-3 address space with read-only workspace access, no nested child spawning,
+a 64 MiB memory ceiling, and a 10 s CPU limit. This interface transports token text (up to
+128 KiB request / 240 KiB reply) with call-site hygiene; full compiler callbacks remain open.
 
 ## Request contract
 

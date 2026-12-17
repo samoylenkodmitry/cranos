@@ -13,13 +13,16 @@ from test_task_boot import probe
 from test_worker_boot import CranosClient, NETWORK, get_json, post_json, wait_allocated, wait_worker
 
 
+MAX_MACRO_REPLY = 240 * 1024
+
+
 def encode(name, item, attr=""):
     return f"CRNMAC1\n{name}\n{len(attr.encode())}\n{attr}{item}"
 
 
 def decode(frame):
     version, length, body = frame.split("\n", 2)
-    if version != "CRNMAC1" or length != str(len(body.encode())) or int(length) > 16384:
+    if version != "CRNMAC1" or length != str(len(body.encode())) or int(length) > MAX_MACRO_REPLY:
         raise ValueError("invalid reply")
     return body
 
@@ -174,7 +177,7 @@ def exercise(port, pin, v3_pins=None):
     invoke("CRNMAC1\ntwice\n00\nx", "invalid length")
     invoke("CRNMAC1\noffset\n1\nα", "invalid attribute length")
     invoke(encode("twice", "(1"), "invalid tokens")
-    invoke(encode("twice", "x" * 8192), "invalid request or registry")
+    invoke(encode("twice", "x" * (128 * 1024)), "invalid request or registry")
     invoke(encode("repeat", ""), "reply too large")
 
     # A panic inside a faulty macro must leave no reply or resident pages.

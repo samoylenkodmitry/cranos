@@ -1207,7 +1207,7 @@ def plan_patches(rust_dir: Path) -> dict[str, str]:
         (
             '[target.\'cfg(not(target_family = "wasm"))\'.dependencies]',
             '[target.\'cfg(target_os = "cranos")\'.dependencies]\n'
-            'rustc_codegen_cranelift = { path = "../rustc_codegen_cranelift", default-features = false }\n\n'
+            'rustc_codegen_cranelift = { path = "../rustc_codegen_cranelift", default-features = false, features = ["inline_asm_sym"] }\n\n'
             '[target.\'cfg(not(any(target_family = "wasm", target_os = "cranos")))\'.dependencies]',
         ),
     )

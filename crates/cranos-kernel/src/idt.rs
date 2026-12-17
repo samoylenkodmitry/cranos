@@ -612,6 +612,7 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const UserContext) {
     );
 }
 
+#[unsafe(no_mangle)]
 extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) -> u64 {
     // Periodic LAPIC timer tick (vector 0x40): acknowledge EOI and preempt runaway Ring-3 code.
     if frame.vector == 0x40 {

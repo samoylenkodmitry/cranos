@@ -129,6 +129,54 @@ python3 scripts/test_native_offline_boot.py --efi dist/cranos.efi \
     --volume "$compiler_volume" --pin "$compiler_pin"
 ```
 
+## Isolated procedural macro expansion
+
+The [worker builder](../scripts/build_macro_worker.py) takes a standalone Rust
+2024 proc-macro crate. The host compiles the crate to an object and metadata.
+The builder obtains the registration symbol from the metadata. It checks the
+order and arity of each function in the expanded compiler registration table.
+The linker combines the object with the matching Rust token bridge and the
+rust-analyzer SpanId server in one static worker. The build uses the Rust
+revision from the compiler volume recipe above. The builder enables dynamic
+linking in a temporary target description for the proc-macro crate type.
+CranOS loads only the resulting static ELF.
+
+The following test needs the pinned nightly with rust-src. The offline command
+uses a populated Cargo cache and the pinned Rust sources. The `--fetch` option
+can replace `--rust-dir "$RUST_TREE"` on a connected build host. That option
+downloads five files from the pinned Rust revision and allows Cargo downloads.
+Both modes check the same SHA-256 values and Cargo.lock.
+
+```sh
+work=$(mktemp -d)
+python3 -B scripts/test_macro_worker.py
+python3 -B scripts/build_macro_worker.py --rust-dir "$RUST_TREE" \
+    --source tools/native-rustc/macro-worker/examples.rs --out "$work/macro.elf"
+python3 -B scripts/test_macro_worker_boot.py --efi dist/cranos.efi \
+    --worker "$work/macro.elf" --volume "$compiler_volume" --pin "$compiler_pin"
+```
+
+Each expansion gets a fresh process with a 32 MiB limit and a ten-second CPU
+budget in the boot test. Its workspace contains only a UTF-8 file named
+`request`. Three newline-terminated fields precede the input. They contain
+`CRNMAC1`, the Rust function name and the attribute byte count. The worker
+splits the remaining bytes at that UTF-8 boundary. Function and derive
+macros require zero attribute bytes. The entire request fits in 8192 bytes.
+
+A successful worker exits with code zero. Its stdout contains `CRNMAC1` and
+a decimal byte count on separate lines followed by exactly that many UTF-8
+bytes. The output limit is 16384 bytes plus the header. The reader must
+reject a fault, a cancelled request or a malformed reply. The test checks
+all three macro forms and the result after a panic and cancellation.
+
+The test can omit both compiler arguments for the expansion checks. With a
+verified compiler volume, the test client passes the checked expansions to
+a new native build under CranOS. The resulting program checks two expressions
+and prints the type name from the derive macro. The client still schedules
+each step. This interface transports token text and loses span hygiene.
+The worker cannot provide compiler callbacks or resolve Cargo dependencies.
+Native macro packaging and automatic scheduling remain open.
+
 ## Request contract
 
 A client sends `POST /build/toolchain/verify` with a JSON object. The required `sha256` field holds the manifest pin. An optional `commit` field pins the rustc revision. The response contains an integer `id`. The client polls `GET /build/toolchain/status?id=N` or sends `POST /build/toolchain/cancel?id=N`. A scan ends in `verified`, `failed` or `cancelled`. A second start fails while a scan runs. A stale ID cannot cancel a later scan.

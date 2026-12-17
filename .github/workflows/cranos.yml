@@ -189,6 +189,13 @@ jobs:
           python3 scripts/test_shared_boot.py --efi dist/cranos.efi --app dist/private.elf \
             --reader dist/selected.elf --capture "$RUNNER_TEMP/shared"
           python3 scripts/test_system_config_boot.py --efi dist/cranos.efi
+      - name: Expand procedural macros in isolated CranOS workers
+        run: |
+          rustup toolchain install nightly-2026-10-03 --profile minimal --component rust-src
+          python3 -B scripts/test_macro_worker.py
+          python3 -B scripts/build_macro_worker.py --fetch \
+            --source tools/native-rustc/macro-worker/examples.rs --out "$RUNNER_TEMP/macro.elf"
+          python3 -B scripts/test_macro_worker_boot.py --efi dist/cranos.efi --worker "$RUNNER_TEMP/macro.elf"
       - name: Check native input, scheduling, frame delivery and process audio with KVM
         run: |
           if test -r /dev/kvm && test -w /dev/kvm; then

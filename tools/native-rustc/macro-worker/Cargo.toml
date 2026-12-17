@@ -1,0 +1,18 @@
+[package]
+name = "cranos-macro-worker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cranos-hosted = { path = "../../../crates/cranos-hosted" }
+# The pinned rustc_lexer module uses these crates.
+memchr = "2.8"
+unicode-properties = { version = "=0.1.4", default-features = false, features = ["emoji"] }
+unicode-ident = "=1.0.24"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1

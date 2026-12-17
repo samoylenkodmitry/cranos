@@ -14,8 +14,8 @@ use core::arch::asm;
 use cranos_runtime::driver_sdk::{
     DRV_OP_DMA_REQUEST, DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL, DRV_OP_PCI_MMIO_READ,
     DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL,
-    DRV_OP_USB_DESC, GRANT_INFO_WIRE_LEN, GRANT_KIND_PCI_DMA, GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM,
-    GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, HID_REPORT_WIRE_LEN,
+    DRV_OP_USB_DESC, GRANT_INFO_WIRE_LEN, GRANT_KIND_PCI_DMA, GRANT_KIND_PCI_IRQ,
+    GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM, GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, HID_REPORT_WIRE_LEN,
     HidReport, MAX_DRIVER_GRANTS, PCI_DMA_BUF_HDR_LEN, PCI_DMA_INFO_WIRE_LEN,
     PCI_MMIO_FLAG_ALLOW_WRITE, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader, PciDmaInfo, PciMmioReq,
     SIM_CMD_XOR_MASK, SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS,
@@ -896,6 +896,203 @@ fn run_pci_edu_dma_spin() -> i32 {
     }
 }
 
+fn wait_pci_irq(irq_h: u64) -> Result<u32, i32> {
+    for _ in 0..200_000u32 {
+        let rc = sys::drv_op(irq_h, DRV_OP_IRQ_POLL, 0, 0);
+        if rc < 0 {
+            eprintln!("pci irq poll failed: {rc}");
+            return Err(115);
+        }
+        if rc > 0 {
+            return Ok(rc as u32);
+        }
+        core::hint::spin_loop();
+    }
+    eprintln!("timed out waiting for hardware PCI MSI");
+    Err(116)
+}
+
+fn verify_edu_raise_msi(mmio_h: u64, irq_h: u64) -> Result<u32, i32> {
+    // Clear any stale hardware IRQ state and drain any residual count.
+    if pci_mmio_write(mmio_h, 0x64, 4, 0xFFFF_FFFF) != 0 {
+        return Err(117);
+    }
+    let _ = sys::drv_op(irq_h, DRV_OP_IRQ_POLL, 0, 0);
+
+    // Wrong-handle DRV_OP_IRQ_POLL using an MMIO grant must fail closed with EACCES.
+    if sys::drv_op(mmio_h, DRV_OP_IRQ_POLL, 0, 0) != sys::EACCES {
+        eprintln!("DRV_OP_IRQ_POLL leaked on non-IRQ MMIO handle");
+        return Err(118);
+    }
+
+    // Trigger a real hardware PCI MSI via edu IRQ_RAISE (0x60) and confirm delivery via IDT 0x60+.
+    if pci_mmio_write(mmio_h, 0x60, 4, 0x5A) != 0 {
+        return Err(119);
+    }
+    let count = wait_pci_irq(irq_h)?;
+    let Ok(st) = pci_mmio_read(mmio_h, 0x24, 4) else {
+        return Err(120);
+    };
+    if (st & 0x5A) != 0x5A {
+        eprintln!("edu IRQ_STATUS mismatch: {st:#x}");
+        return Err(121);
+    }
+    if pci_mmio_write(mmio_h, 0x64, 4, 0x5A) != 0 {
+        return Err(122);
+    }
+    if pci_mmio_read(mmio_h, 0x24, 4) != Ok(0) {
+        eprintln!("edu IRQ_STATUS did not clear after ACK");
+        return Err(123);
+    }
+    if sys::drv_op(irq_h, DRV_OP_IRQ_POLL, 0, 0) != 0 {
+        eprintln!("unexpected spurious MSI after ACK");
+        return Err(124);
+    }
+    Ok(count)
+}
+
+fn run_pci_edu_irq_only(attempt_rogue_dma: bool) -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let Some(mmio) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO) else {
+        eprintln!("no PciMmio grant");
+        return 125;
+    };
+    let Some(irq) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ) else {
+        eprintln!("no PciIrq grant");
+        return 126;
+    };
+    let mmio_h = mmio.handle.0;
+    let irq_h = irq.handle.0;
+
+    // Zero-DMA driver must have no DMA grant and must receive EACCES on DMA syscalls.
+    if pci_dma_info(mmio_h) != Err(sys::EACCES) || pci_dma_info(irq_h) != Err(sys::EACCES) {
+        eprintln!("MSI-only PCI driver leaked DMA syscall access");
+        return 127;
+    }
+    let Ok(edu_id) = pci_mmio_read(mmio_h, 0x00, 4) else {
+        return 128;
+    };
+    let raise_irqs = match verify_edu_raise_msi(mmio_h, irq_h) {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+    if attempt_rogue_dma {
+        // Attempt Bus-Master DMA despite having zero PciDma grant: empty AMD-Vi domain MUST fault.
+        if pci_mmio_write(mmio_h, 0x80, 8, 0x1_0000) != 0
+            || pci_mmio_write(mmio_h, 0x88, 8, 0x4_0000) != 0
+            || pci_mmio_write(mmio_h, 0x90, 8, 64) != 0
+            || pci_mmio_write(mmio_h, 0x98, 8, 1) != 0
+            || !wait_edu_idle(mmio_h)
+        {
+            eprintln!("zero-DMA rogue trigger did not settle");
+            return 129;
+        }
+        println!(
+            "DRV_PCI_IRQ_ROGUE_DMA_ATTEMPTED bdf_devid={:#06x} raise_irqs={raise_irqs}",
+            mmio.param0
+        );
+        return 0;
+    }
+    println!(
+        "DRV_PCI_IRQ_ONLY_OK bdf_devid={:#06x} edu_id={edu_id:#010x} raise_irqs={raise_irqs}",
+        mmio.param0
+    );
+    0
+}
+
+fn run_pci_edu_irq() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let Some(mmio) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO) else {
+        eprintln!("no PciMmio grant");
+        return 130;
+    };
+    let Some(dma) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA) else {
+        eprintln!("no PciDma grant");
+        return 131;
+    };
+    let Some(irq) = grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ) else {
+        eprintln!("no PciIrq grant");
+        return 132;
+    };
+    let mmio_h = mmio.handle.0;
+    let dma_h = dma.handle.0;
+    let irq_h = irq.handle.0;
+    let Ok(info) = pci_dma_info(dma_h) else {
+        eprintln!("pci_dma_info failed");
+        return 133;
+    };
+    if sys::drv_op(dma_h, DRV_OP_IRQ_POLL, 0, 0) != sys::EACCES {
+        eprintln!("DRV_OP_IRQ_POLL leaked on PciDma handle");
+        return 134;
+    }
+    let Ok(edu_id) = pci_mmio_read(mmio_h, 0x00, 4) else {
+        return 135;
+    };
+    let raise_irqs = match verify_edu_raise_msi(mmio_h, irq_h) {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+
+    // Execute 256-byte AMD-Vi DMA roundtrip with EDU_DMA_CMD_IRQ (bit 2 = 0x04) so each transfer
+    // delivers a real hardware PCI MSI on completion.
+    let mut payload = [0u8; 256];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(0x19);
+    }
+    if pci_dma_write(dma_h, 0, &payload) != payload.len() as i64 {
+        return 136;
+    }
+    if pci_mmio_write(mmio_h, 0x80, 8, info.iova_base) != 0
+        || pci_mmio_write(mmio_h, 0x88, 8, 0x4_0000) != 0
+        || pci_mmio_write(mmio_h, 0x90, 8, payload.len() as u64) != 0
+        || pci_mmio_write(mmio_h, 0x98, 8, 1 | 4) != 0
+        || !wait_edu_idle(mmio_h)
+    {
+        eprintln!("edu IRQ DMA host->dev failed");
+        return 137;
+    }
+    let dma_irq_1 = match wait_pci_irq(irq_h) {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+    let _ = pci_mmio_write(mmio_h, 0x64, 4, 0x100);
+
+    if pci_mmio_write(mmio_h, 0x80, 8, 0x4_0000) != 0
+        || pci_mmio_write(mmio_h, 0x88, 8, info.iova_base + 256) != 0
+        || pci_mmio_write(mmio_h, 0x90, 8, payload.len() as u64) != 0
+        || pci_mmio_write(mmio_h, 0x98, 8, 3 | 4) != 0
+        || !wait_edu_idle(mmio_h)
+    {
+        eprintln!("edu IRQ DMA dev->host failed");
+        return 138;
+    }
+    let dma_irq_2 = match wait_pci_irq(irq_h) {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+    let _ = pci_mmio_write(mmio_h, 0x64, 4, 0x100);
+
+    let mut rx = [0u8; 256];
+    if pci_dma_read(dma_h, 256, &mut rx) != rx.len() as i64 || rx != payload {
+        eprintln!("edu IRQ DMA roundtrip payload mismatch");
+        return 139;
+    }
+    let dma_irqs = dma_irq_1.saturating_add(dma_irq_2);
+    println!(
+        "DRV_PCI_EDU_IRQ_OK bdf_devid={:#06x} edu_id={edu_id:#010x} iova={:#x} bytes={} raise_irqs={raise_irqs} dma_irqs={dma_irqs}",
+        info.bdf_devid,
+        info.iova_base,
+        payload.len()
+    );
+    0
+}
+
 fn run_autostart() -> i32 {
     let grants = match load_grants() {
         Ok(g) => g,
@@ -913,6 +1110,12 @@ fn run_autostart() -> i32 {
         .copied()
     {
         return run_usb_autostart(usb);
+    }
+    if grants.iter().any(|g| g.kind == GRANT_KIND_PCI_MMIO)
+        && grants.iter().any(|g| g.kind == GRANT_KIND_PCI_DMA)
+        && grants.iter().any(|g| g.kind == GRANT_KIND_PCI_IRQ)
+    {
+        return run_pci_edu_irq();
     }
     if grants.iter().any(|g| g.kind == GRANT_KIND_PCI_MMIO)
         && grants.iter().any(|g| g.kind == GRANT_KIND_PCI_DMA)
@@ -952,6 +1155,9 @@ unsafe extern "C" fn _start(version: u64) -> ! {
         "pci_edu" => run_pci_edu(false),
         "pci_edu_ro" => run_pci_edu_ro(),
         "pci_edu_oob" => run_pci_edu(true),
+        "pci_edu_irq_only" => run_pci_edu_irq_only(false),
+        "pci_edu_irq_rogue_dma" => run_pci_edu_irq_only(true),
+        "pci_edu_irq" => run_pci_edu_irq(),
         "pci_edu_spin" => run_pci_edu_spin(),
         "pci_edu_dma_spin" => run_pci_edu_dma_spin(),
         "fault_crash" => {

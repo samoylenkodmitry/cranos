@@ -2,14 +2,18 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cranos_runtime::iommu_domain::{
-    ADDR_MASK_4K, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID,
-    DriverTeardownAction, FlrResult, IommuEventLog, IommuHardware, IsolationSession,
-    LegacyDrainEvidence, MAX_DRIVER_IOPT_BYTES, MAX_IOPT_BYTES, PAGE_SIZE_2M, PAGE_SIZE_4K,
-    PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_IO_SPACE, PCI_CMD_MEM_SPACE, PciDeviceTarget,
-    PciFuncInfo, PciFunctionReservationTable, QuarantineReason, RamDisposition, TeardownReset,
-    VtdRegSnapshot, branch_iopt_entry, classify_driver_drain_evidence, driver_teardown_action,
-    is_io_page_fault_for, isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte,
-    quiesce_pci_command, validate_driver_dma_span, validate_driver_pci_target, validate_guest_span,
+    ADDR_MASK_4K, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DRIVER_DMA_IOVA_BASE, DRIVER_MSI_SLOT_COUNT,
+    DRIVER_PCI_DOMID, DriverMsiSlotTable, DriverTeardownAction, FlrResult, IommuEventLog,
+    IommuHardware, IsolationSession, LegacyDrainEvidence, MAX_DRIVER_IOPT_BYTES, MAX_IOPT_BYTES,
+    MSI_CTRL_64BIT, MSI_CTRL_ENABLE, MSI_CTRL_PVM, MSIX_CTRL_ENABLE, MsiAttachError, PAGE_SIZE_2M,
+    PAGE_SIZE_4K, PCI_CAP_ID_MSI, PCI_CAP_ID_MSIX, PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE,
+    PCI_CMD_IO_SPACE, PCI_CMD_MEM_SPACE, PciDeviceTarget, PciFuncInfo, PciFunctionReservationTable,
+    PciMsiConfigIo, QuarantineReason, RamDisposition, TeardownReset, VtdRegSnapshot,
+    attach_and_verify_pci_msi, branch_iopt_entry, build_pci_msi_program,
+    classify_driver_drain_evidence, disable_and_verify_pci_msi, driver_teardown_action,
+    is_io_page_fault_for, isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar,
+    parse_pci_msi_capability, passthrough_dte, quiesce_pci_command, validate_driver_dma_span,
+    validate_driver_pci_target, validate_driver_zero_dma_span, validate_guest_span,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1077,4 +1081,353 @@ fn driver_cancel_quarantines_unverified_legacy_or_pending_pcie_drain_and_preserv
     assert_eq!(frees_pcie.get(), 0);
     assert!(state_pcie.borrow().enabled);
     assert!(state_pcie.borrow().busy_locked);
+}
+
+#[test]
+fn pci_msi_capability_parser_slot_quarantine_and_zero_dma_domain() {
+    // 1. Missing cap-list bit or missing MSI capability fails closed.
+    let mut cfg = [0u8; 256];
+    assert!(parse_pci_msi_capability(&cfg).is_err());
+    cfg[0x06] = 1 << 4; // Status.CapabilitiesList
+    cfg[0x34] = 0x40;
+    cfg[0x40] = 0x10; // PCIe cap, next = 0
+    assert!(parse_pci_msi_capability(&cfg).is_err());
+
+    // 2. Cyclic PCI capability list must fail closed instead of looping.
+    cfg[0x41] = 0x40;
+    assert!(parse_pci_msi_capability(&cfg).is_err());
+
+    // 3. Valid 64-bit MSI capability (matches QEMU edu layout) and 32-bit + PVM layout.
+    cfg[0x41] = 0x80;
+    cfg[0x80] = PCI_CAP_ID_MSI;
+    cfg[0x81] = 0x00;
+    cfg[0x82..0x84].copy_from_slice(&MSI_CTRL_64BIT.to_le_bytes());
+    let cap64 = parse_pci_msi_capability(&cfg).unwrap();
+    assert_eq!(cap64.cap_offset, 0x80);
+    assert!(cap64.is_64bit && !cap64.per_vector_masking);
+    assert_eq!(cap64.data_offset(), 0x8C);
+    assert_eq!(cap64.mask_offset(), None);
+
+    let prog = build_pci_msi_program(cap64, 7, 0x60).unwrap();
+    assert_eq!(prog.addr_lo, 0xFEE0_7000);
+    assert_eq!(prog.addr_hi, 0);
+    assert_eq!(prog.data, 0x0060);
+    // Reject xAPIC physical broadcast ID (0xFF), >255 x2APIC ID, and reserved vectors.
+    assert!(build_pci_msi_program(cap64, 0xFE, 0x60).is_ok());
+    assert!(build_pci_msi_program(cap64, 0xFF, 0x60).is_err());
+    assert!(build_pci_msi_program(cap64, 256, 0x60).is_err());
+    assert!(build_pci_msi_program(cap64, 0, 0x1F).is_err());
+    assert!(build_pci_msi_program(cap64, 0, 0xFF).is_err());
+
+    // Reject already-enabled MSI and already-enabled MSI-X routes before touching any registers.
+    let mut active_msi_cfg = cfg;
+    active_msi_cfg[0x82..0x84]
+        .copy_from_slice(&(MSI_CTRL_64BIT | MSI_CTRL_ENABLE).to_le_bytes());
+    assert!(parse_pci_msi_capability(&active_msi_cfg).is_err());
+
+    let mut active_msix_cfg = cfg;
+    active_msix_cfg[0x81] = 0xA0;
+    active_msix_cfg[0xA0] = PCI_CAP_ID_MSIX;
+    active_msix_cfg[0xA1] = 0x00;
+    active_msix_cfg[0xA2..0xA4].copy_from_slice(&MSIX_CTRL_ENABLE.to_le_bytes());
+    assert!(parse_pci_msi_capability(&active_msix_cfg).is_err());
+
+    // Missing device (vendor 0xFFFF) fails closed.
+    let mut vanished_cfg = cfg;
+    vanished_cfg[0x00] = 0xFF;
+    vanished_cfg[0x01] = 0xFF;
+    assert!(parse_pci_msi_capability(&vanished_cfg).is_err());
+
+    // Duplicate MSI capabilities (e.g. inactive at 0x40 followed by active/duplicate at 0x60) fail closed.
+    let mut dup_msi_cfg = [0u8; 256];
+    dup_msi_cfg[0x00..0x02].copy_from_slice(&0x1234u16.to_le_bytes());
+    dup_msi_cfg[0x06] = 1 << 4;
+    dup_msi_cfg[0x34] = 0x40;
+    dup_msi_cfg[0x40] = PCI_CAP_ID_MSI;
+    dup_msi_cfg[0x41] = 0x60;
+    dup_msi_cfg[0x42..0x44].copy_from_slice(&MSI_CTRL_64BIT.to_le_bytes());
+    dup_msi_cfg[0x60] = PCI_CAP_ID_MSI;
+    dup_msi_cfg[0x61] = 0x00;
+    dup_msi_cfg[0x62..0x64]
+        .copy_from_slice(&(MSI_CTRL_64BIT | MSI_CTRL_ENABLE).to_le_bytes());
+    let dup_err = parse_pci_msi_capability(&dup_msi_cfg).unwrap_err();
+    assert!(dup_err.contains("duplicate"), "{dup_err}");
+    // Even if both MSI entries are inactive, duplicate MSI capabilities are ambiguous and rejected.
+    dup_msi_cfg[0x62..0x64].copy_from_slice(&MSI_CTRL_64BIT.to_le_bytes());
+    let dup_err2 = parse_pci_msi_capability(&dup_msi_cfg).unwrap_err();
+    assert!(dup_err2.contains("duplicate"), "{dup_err2}");
+
+    // Invalid non-zero capability pointer into standard header (< 0x40) fails closed.
+    let mut bad_ptr_cfg = cfg;
+    bad_ptr_cfg[0x81] = 0x20;
+    let ptr_err = parse_pci_msi_capability(&bad_ptr_cfg).unwrap_err();
+    assert!(ptr_err.contains("invalid PCI capability pointer"), "{ptr_err}");
+
+    // Unterminated capability list exceeding 48 entries (48 distinct 4-byte caps without 0 terminator) fails closed.
+    // Note: 0x40..=0xFC holds 48 distinct 4-byte aligned slots (0x40 + 47*4 = 0xFC); linking
+    // slot 47 (0xFC) to a 49th non-zero pointer hits the explicit 48-step termination check!
+    let mut long_cfg = [0u8; 256];
+    long_cfg[0x00..0x02].copy_from_slice(&0x1234u16.to_le_bytes());
+    long_cfg[0x06] = 1 << 4;
+    long_cfg[0x34] = 0x40;
+    long_cfg[0x40] = PCI_CAP_ID_MSI;
+    for i in 0..48usize {
+        let off = 0x40 + i * 4;
+        if i > 0 {
+            long_cfg[off] = 0x09; // vendor-specific dummy cap
+        }
+        long_cfg[off + 1] = if i == 47 { 0x40 } else { (off + 4) as u8 };
+    }
+    let long_err = parse_pci_msi_capability(&long_cfg).unwrap_err();
+    assert!(long_err.contains("unterminated"), "{long_err}");
+
+    // 32-bit with per-vector masking at +0xE8 fits (20 bytes -> 0xFC), whereas +0xF0 overflows 256 B.
+    let mut cfg32 = [0u8; 256];
+    cfg32[0x06] = 1 << 4;
+    cfg32[0x34] = 0xE8;
+    cfg32[0xE8] = PCI_CAP_ID_MSI;
+    cfg32[0xEA..0xEC].copy_from_slice(&MSI_CTRL_PVM.to_le_bytes());
+    let cap32 = parse_pci_msi_capability(&cfg32).unwrap();
+    assert!(!cap32.is_64bit && cap32.per_vector_masking);
+    assert_eq!(cap32.data_offset(), 0xF0);
+    assert_eq!(cap32.mask_offset(), Some(0xF4));
+    cfg32[0x34] = 0xF0;
+    cfg32[0xF0] = PCI_CAP_ID_MSI;
+    cfg32[0xF2..0xF4].copy_from_slice(&MSI_CTRL_PVM.to_le_bytes());
+    assert!(parse_pci_msi_capability(&cfg32).is_err());
+
+    // 4. DriverMsiSlotTable enforces per-BDF uniqueness, clean release, exhaustion, and permanent
+    //    slot quarantine so a quarantined device can never spoof a reused vector slot.
+    let mut slots = DriverMsiSlotTable::new();
+    let s0 = slots.try_allocate((0, 4, 0)).unwrap();
+    assert_eq!(s0, 0);
+    assert_eq!(slots.active_count(), 1);
+    assert!(slots.try_allocate((0, 4, 0)).is_err()); // duplicate BDF rejected
+    assert!(!slots.release(s0, (0, 5, 0))); // wrong BDF cannot release
+    assert!(slots.release(s0, (0, 4, 0)));
+    assert_eq!(slots.active_count(), 0);
+
+    let s_q = slots.try_allocate((0, 4, 0)).unwrap();
+    slots.quarantine(s_q, (0, 4, 0));
+    assert_eq!(slots.active_count(), 0);
+    assert_eq!(slots.quarantined_count(), 1);
+    assert!(!slots.release(s_q, (0, 4, 0))); // quarantined slot never releases
+    assert!(slots.try_allocate((0, 4, 0)).is_err()); // quarantined BDF never re-allocates
+    // Remaining 15 slots allocate cleanly without ever returning quarantined slot 0; 16th fails.
+    for i in 1..DRIVER_MSI_SLOT_COUNT {
+        let idx = slots.try_allocate((0, i as u8 + 4, 0)).unwrap();
+        assert_ne!(idx, s_q);
+    }
+    assert!(slots.try_allocate((1, 0, 0)).is_err());
+
+    // 5. Zero-DMA per-driver isolation domain maps 0 bytes cleanly and rejects non-zero args.
+    assert_eq!(validate_driver_zero_dma_span(0, 0), Ok(0));
+    assert!(validate_driver_zero_dma_span(0x1000, 0).is_err());
+    assert!(validate_driver_zero_dma_span(0, 4096).is_err());
+    let st = Rc::new(RefCell::new(FakeState::default()));
+    let edu = PciFuncInfo {
+        bus: 0,
+        dev: 4,
+        func: 0,
+        vendor: 0x1234,
+        device: 0x11E8,
+        flr_supported: false,
+    };
+    let mut zero_guard =
+        IsolationSession::attach_driver_zero_dma(FakeHw::acquire(st.clone()).unwrap(), edu).unwrap();
+    zero_guard.enable_isolated_bus_master_no_intx();
+    assert!(st.borrow().events.contains(&Event::ProgramEnable(0, 0)));
+    let out = zero_guard.release_with_reset(TeardownReset::QuiesceOnly);
+    assert_eq!(out.summary.domid, DRIVER_PCI_DOMID);
+    assert_eq!(out.summary.ram_disposition, RamDisposition::Reusable);
+    assert!(!out.summary.cmd_restored);
+    assert!(!st.borrow().busy_locked);
+}
+
+struct FakeMsiIo {
+    cfg: [u8; 256],
+    vanished: bool,
+    corrupt_addr_readback: bool,
+    corrupt_data_readback: bool,
+    refuse_enable: bool,
+    stuck_enable_on_disable: bool,
+    stuck_mask_on_disable: bool,
+    writes: usize,
+    clears: usize,
+}
+
+impl FakeMsiIo {
+    fn new_pvm_64bit() -> Self {
+        let mut cfg = [0u8; 256];
+        cfg[0x00..0x02].copy_from_slice(&0x1234u16.to_le_bytes());
+        cfg[0x06] = 1 << 4;
+        cfg[0x34] = 0x80;
+        cfg[0x80] = PCI_CAP_ID_MSI;
+        cfg[0x81] = 0x00;
+        cfg[0x82..0x84].copy_from_slice(&(MSI_CTRL_64BIT | MSI_CTRL_PVM).to_le_bytes());
+        Self {
+            cfg,
+            vanished: false,
+            corrupt_addr_readback: false,
+            corrupt_data_readback: false,
+            refuse_enable: false,
+            stuck_enable_on_disable: false,
+            stuck_mask_on_disable: false,
+            writes: 0,
+            clears: 0,
+        }
+    }
+}
+
+impl PciMsiConfigIo for FakeMsiIo {
+    fn read_cfg16(&mut self, offset: u8) -> u16 {
+        if self.vanished {
+            return 0xFFFF;
+        }
+        let off = usize::from(offset);
+        let val = u16::from_le_bytes([self.cfg[off], self.cfg[off + 1]]);
+        if self.corrupt_data_readback && offset == 0x8C {
+            return val ^ 0x0001;
+        }
+        val
+    }
+
+    fn read_cfg32(&mut self, offset: u8) -> u32 {
+        if self.vanished {
+            return 0xFFFF_FFFF;
+        }
+        let off = usize::from(offset);
+        let val = u32::from_le_bytes([
+            self.cfg[off],
+            self.cfg[off + 1],
+            self.cfg[off + 2],
+            self.cfg[off + 3],
+        ]);
+        if self.corrupt_addr_readback && offset == 0x84 {
+            return val ^ 0x1000;
+        }
+        val
+    }
+
+    fn write_cfg16(&mut self, offset: u8, mut val: u16) {
+        self.writes += 1;
+        if self.vanished {
+            return;
+        }
+        if offset == 0x82 {
+            if self.refuse_enable {
+                val &= !MSI_CTRL_ENABLE;
+            }
+            if self.stuck_enable_on_disable && (val & MSI_CTRL_ENABLE) == 0 {
+                val |= MSI_CTRL_ENABLE;
+            }
+        }
+        let off = usize::from(offset);
+        self.cfg[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_cfg32(&mut self, offset: u8, mut val: u32) {
+        self.writes += 1;
+        if self.vanished {
+            return;
+        }
+        if offset == 0x90 && self.stuck_mask_on_disable && (val & 1) != 0 {
+            val &= !1;
+        }
+        let off = usize::from(offset);
+        self.cfg[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn clear_slot_counter(&mut self, _slot: usize) {
+        self.clears += 1;
+    }
+}
+
+#[test]
+fn pci_msi_attach_and_teardown_verify_readbacks_and_quarantine_on_failure() {
+    let bdf = (0, 4, 0);
+
+    // 1. Clean attach + clean disable readback verifies every field and releases slot.
+    let mut io = FakeMsiIo::new_pvm_64bit();
+    let cfg = io.cfg;
+    let mut slots = DriverMsiSlotTable::new();
+    let (cap, slot, vec) = attach_and_verify_pci_msi(&mut io, &mut slots, bdf, &cfg, 3, 0x60).unwrap();
+    assert_eq!((slot, vec), (0, 0x60));
+    assert_eq!(io.read_cfg32(0x84), 0xFEE0_3000);
+    assert_eq!(io.read_cfg32(0x88), 0);
+    assert_eq!(io.read_cfg16(0x8C), 0x0060);
+    assert_ne!(io.read_cfg16(0x82) & MSI_CTRL_ENABLE, 0);
+    assert!(disable_and_verify_pci_msi(&mut io, cap));
+    assert_eq!(io.read_cfg16(0x82) & MSI_CTRL_ENABLE, 0);
+    assert_eq!(io.read_cfg32(0x90) & 1, 1);
+    assert!(slots.release(slot, bdf));
+    assert_eq!((slots.active_count(), slots.quarantined_count()), (0, 0));
+
+    // 2. Attach fails on address, data, or enable readback mismatch -> clean disable releases slot.
+    for case in ["addr", "data", "enable"] {
+        let mut bad_io = FakeMsiIo::new_pvm_64bit();
+        let bad_cfg = bad_io.cfg;
+        match case {
+            "addr" => bad_io.corrupt_addr_readback = true,
+            "data" => bad_io.corrupt_data_readback = true,
+            "enable" => bad_io.refuse_enable = true,
+            _ => unreachable!(),
+        }
+        let mut s = DriverMsiSlotTable::new();
+        let err = attach_and_verify_pci_msi(&mut bad_io, &mut s, bdf, &bad_cfg, 0, 0x60).unwrap_err();
+        assert!(matches!(err, MsiAttachError::FailedClean(_)), "{case}: {err:?}");
+        assert_eq!((s.active_count(), s.quarantined_count()), (0, 0));
+    }
+
+    // 3. Attach readback mismatch AND disable fails (stuck enable) -> slot permanently quarantined.
+    let mut stuck_attach = FakeMsiIo::new_pvm_64bit();
+    let stuck_cfg = stuck_attach.cfg;
+    stuck_attach.corrupt_data_readback = true;
+    stuck_attach.stuck_enable_on_disable = true;
+    let mut s_q = DriverMsiSlotTable::new();
+    let err = attach_and_verify_pci_msi(&mut stuck_attach, &mut s_q, bdf, &stuck_cfg, 0, 0x60)
+        .unwrap_err();
+    assert!(matches!(err, MsiAttachError::FailedQuarantined(_)), "{err:?}");
+    assert_eq!((s_q.active_count(), s_q.quarantined_count()), (0, 1));
+
+    // 4. Teardown disable failures (vanished 0xFFFF device, stuck MSI_CTRL_ENABLE, stuck PVM mask)
+    //    all return false so caller quarantines both MSI slot and PCI reservation!
+    let mut vanished_io = FakeMsiIo::new_pvm_64bit();
+    let vanished_cfg = vanished_io.cfg;
+    let mut s_v = DriverMsiSlotTable::new();
+    let (v_cap, v_slot, _) =
+        attach_and_verify_pci_msi(&mut vanished_io, &mut s_v, bdf, &vanished_cfg, 0, 0x60).unwrap();
+    vanished_io.vanished = true;
+    assert!(!disable_and_verify_pci_msi(&mut vanished_io, v_cap));
+    s_v.quarantine(v_slot, bdf);
+    assert_eq!((s_v.active_count(), s_v.quarantined_count()), (0, 1));
+
+    let mut stuck_en = FakeMsiIo::new_pvm_64bit();
+    let stuck_en_cfg = stuck_en.cfg;
+    let mut s_e = DriverMsiSlotTable::new();
+    let (e_cap, _, _) =
+        attach_and_verify_pci_msi(&mut stuck_en, &mut s_e, bdf, &stuck_en_cfg, 0, 0x60).unwrap();
+    stuck_en.stuck_enable_on_disable = true;
+    assert!(!disable_and_verify_pci_msi(&mut stuck_en, e_cap));
+
+    let mut stuck_mask = FakeMsiIo::new_pvm_64bit();
+    let stuck_mask_cfg = stuck_mask.cfg;
+    let mut s_m = DriverMsiSlotTable::new();
+    let (m_cap, _, _) =
+        attach_and_verify_pci_msi(&mut stuck_mask, &mut s_m, bdf, &stuck_mask_cfg, 0, 0x60)
+            .unwrap();
+    stuck_mask.stuck_mask_on_disable = true;
+    assert!(!disable_and_verify_pci_msi(&mut stuck_mask, m_cap));
+
+    // 5. Already-enabled MSI or MSI-X rejected with zero PCI config writes.
+    let mut pre_en = FakeMsiIo::new_pvm_64bit();
+    pre_en.cfg[0x82..0x84].copy_from_slice(&(MSI_CTRL_64BIT | MSI_CTRL_ENABLE).to_le_bytes());
+    let pre_cfg = pre_en.cfg;
+    let mut s_pre = DriverMsiSlotTable::new();
+    assert!(matches!(
+        attach_and_verify_pci_msi(&mut pre_en, &mut s_pre, bdf, &pre_cfg, 0, 0x60),
+        Err(MsiAttachError::FailedClean(_))
+    ));
+    assert_eq!(pre_en.writes, 0);
+    assert_eq!((s_pre.active_count(), s_pre.quarantined_count()), (0, 0));
 }

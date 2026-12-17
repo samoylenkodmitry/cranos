@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use cranos_runtime::driver_sdk::{
     DRIVER_ABI_VERSION, DRIVER_STORE_BANKS, DeviceMatch, DriverCapability, DriverManifest,
     DriverPolicyError, DriverRegistry, DriverStoreIo, GRANT_INFO_WIRE_LEN, GRANT_KIND_PCI_DMA,
-    GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM, GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle,
-    GrantInfoEntry, GrantTable, HID_REPORT_WIRE_LEN, HidQueue, HidReport, MAX_DRIVER_DMA_BYTES,
+    GRANT_KIND_PCI_IRQ, GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM, GRANT_KIND_USB_HID,
+    GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, GrantTable, HID_REPORT_WIRE_LEN,
+    HidQueue, HidReport, IrqGrantTarget, MAX_DRIVER_DMA_BYTES,
     MAX_DRIVER_MMIO_BYTES, MAX_DRIVER_RECEIPTS, MAX_PCI_DMA_COPY_LEN, MAX_RECEIPT_DETAIL_BYTES,
     PCI_MMIO_FLAG_ALLOW_WRITE, PciDmaBufHeader, PciDmaInfo, PciMmioReq, SIM_CMD_XOR_MASK,
     SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_COUNT, SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS,
@@ -1170,4 +1171,131 @@ fn pci_mmio_and_dma_grants_enforce_exact_bdf_alignment_bounds_and_persistence() 
         restored.registry.installed("pci-edu-drv"),
         Some(&edu_manifest)
     );
+}
+
+#[test]
+fn pci_irq_capability_enforces_iommu_single_bdf_handle_isolation_and_persistence() {
+    let irq_only = DriverManifest {
+        name: String::from("pci-edu-irq"),
+        abi_version: DRIVER_ABI_VERSION,
+        revision: 1,
+        rollback_revision: None,
+        source_sha256: Some([0x71; 32]),
+        elf_sha256: [0x72; 32],
+        device: DeviceMatch::Pci {
+            vendor_id: 0x1234,
+            device_id: 0x11E8,
+        },
+        capabilities: vec![
+            DriverCapability::PciMmio {
+                bus: 0,
+                dev: 4,
+                func: 0,
+                bar_index: 0,
+                max_bytes: 0x10_0000,
+                allow_write: true,
+            },
+            DriverCapability::PciIrq {
+                bus: 0,
+                dev: 4,
+                func: 0,
+            },
+        ],
+        dma_budget_bytes: 0,
+    };
+
+    // PciIrq requires Bus Master for MSI writes, so it MUST fail closed without IOMMU even when
+    // dma_budget_bytes == 0.
+    assert_eq!(
+        irq_only.validate(false),
+        Err(DriverPolicyError::IommuRequiredForDma)
+    );
+    assert_eq!(irq_only.validate(true), Ok(()));
+
+    // Reject Sim IrqNotify on PCI device, cross-BDF PciIrq, invalid BDF, and duplicate PciIrq.
+    let mut wrong_irq_kind = irq_only.clone();
+    wrong_irq_kind.capabilities[1] = DriverCapability::IrqNotify { device_id: 1 };
+    assert_eq!(
+        wrong_irq_kind.validate(true),
+        Err(DriverPolicyError::CapabilityDeviceMismatch)
+    );
+
+    let mut cross_bdf = irq_only.clone();
+    cross_bdf.capabilities[1] = DriverCapability::PciIrq {
+        bus: 0,
+        dev: 5,
+        func: 0,
+    };
+    assert_eq!(
+        cross_bdf.validate(true),
+        Err(DriverPolicyError::CapabilityDeviceMismatch)
+    );
+
+    let mut bad_bdf = irq_only.clone();
+    bad_bdf.capabilities = vec![DriverCapability::PciIrq {
+        bus: 0,
+        dev: 32,
+        func: 0,
+    }];
+    assert_eq!(
+        bad_bdf.validate(true),
+        Err(DriverPolicyError::CapabilityDeviceMismatch)
+    );
+
+    let mut dup_irq = irq_only.clone();
+    dup_irq.capabilities.push(DriverCapability::PciIrq {
+        bus: 0,
+        dev: 4,
+        func: 0,
+    });
+    assert_eq!(
+        dup_irq.validate(true),
+        Err(DriverPolicyError::DuplicateCapability)
+    );
+
+    // GrantTable encodes GRANT_KIND_PCI_IRQ, reports pci_grant_spec().irq == true, and authorizes
+    // DRV_OP_IRQ_POLL strictly on the PciIrq handle (rejecting PciMmio and revoked handles).
+    let mut grants = GrantTable::from_manifest(&irq_only, true).unwrap();
+    let spec = grants.pci_grant_spec().unwrap();
+    assert_eq!((spec.bus, spec.dev, spec.func), (0, 4, 0));
+    assert_eq!(spec.dma_bytes, None);
+    assert!(spec.irq);
+
+    let encoded = grants.encode_active_grants();
+    let entries: Vec<_> = encoded
+        .chunks_exact(GRANT_INFO_WIRE_LEN)
+        .map(|c| GrantInfoEntry::decode(c).unwrap())
+        .collect();
+    let mmio_h = entries
+        .iter()
+        .find(|e| e.kind == GRANT_KIND_PCI_MMIO)
+        .unwrap()
+        .handle;
+    let irq_h = entries
+        .iter()
+        .find(|e| e.kind == GRANT_KIND_PCI_IRQ)
+        .unwrap();
+    assert_eq!(irq_h.param0, 0x0020);
+
+    assert_eq!(grants.authorize_irq_target(mmio_h), Err(EACCES));
+    assert_eq!(
+        grants.authorize_irq_target(irq_h.handle),
+        Ok(IrqGrantTarget::Pci {
+            bus: 0,
+            dev: 4,
+            func: 0,
+        })
+    );
+    assert!(grants.revoke(irq_h.handle));
+    assert_eq!(grants.authorize_irq_target(irq_h.handle), Err(EACCES));
+
+    // Persistence roundtrip preserves PciMmio + PciIrq cleanly.
+    let mut io = FakeDriverStoreIo::new();
+    let mut reg = DriverRegistry::new();
+    reg.record_trial(&irq_only, true, true, None, String::from("ok"))
+        .unwrap();
+    reg.install(irq_only.clone(), true).unwrap();
+    assert_eq!(persist_registry_to(&mut io, None, &mut reg).unwrap(), 0);
+    let restored = restore_registry_from(&io);
+    assert_eq!(restored.registry.installed("pci-edu-irq"), Some(&irq_only));
 }

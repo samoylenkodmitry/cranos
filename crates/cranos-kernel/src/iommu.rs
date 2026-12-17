@@ -16,13 +16,14 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 pub use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, DmarDrhd, DmarTable, FlrResult,
-    MAX_DRIVER_IOPT_PT_PAGES, MAX_IOPT_PD_PAGES, PciDeviceTarget, PciFuncInfo, QuarantineReason,
-    RamDisposition, TeardownOutcome, TeardownReset, VtdRegSnapshot,
+    MAX_DRIVER_IOPT_PT_PAGES, MAX_IOPT_PD_PAGES, MsiAttachError, PciDeviceTarget, PciFuncInfo,
+    QuarantineReason, RamDisposition, TeardownOutcome, TeardownReset, VtdRegSnapshot,
 };
 use cranos_runtime::iommu_domain::{
-    ADDR_MASK_4K, DTE_FLAG_IR, DTE_FLAG_IW, GUEST_GPU_DOMID, IommuEventLog, IommuHardware,
-    IsolationSession, PAGE_SIZE_4K, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE,
-    PciFunctionReservationTable, branch_iopt_entry, is_io_page_fault_for, isolated_v1_dte,
+    ADDR_MASK_4K, DTE_FLAG_IR, DTE_FLAG_IW, DriverMsiSlotTable, GUEST_GPU_DOMID, IommuEventLog,
+    IommuHardware, IsolationSession, PAGE_SIZE_4K, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE,
+    PciFunctionReservationTable, PciMsiCapability, PciMsiConfigIo, attach_and_verify_pci_msi,
+    branch_iopt_entry, disable_and_verify_pci_msi, is_io_page_fault_for, isolated_v1_dte,
     leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte, quiesce_pci_command,
     validate_driver_dma_span, validate_driver_pci_target,
 };
@@ -30,10 +31,12 @@ use cranos_runtime::iommu_domain::{
 use crate::acpi;
 use crate::cpu;
 use crate::hda;
+use crate::idt;
 use crate::mem;
 use crate::net;
 use crate::pci::{self, pci_read32, pci_write32};
 use crate::ring0;
+use crate::smp;
 use crate::svm::DisposableGuestRam;
 use crate::sync::SpinMutex;
 use crate::xhci;
@@ -109,6 +112,8 @@ static ACTIVE_DRIVER_BDF: AtomicU32 = AtomicU32::new(0);
 static COMPL_SEQ: AtomicU64 = AtomicU64::new(1);
 static PCI_RESERVATIONS: SpinMutex<PciFunctionReservationTable> =
     SpinMutex::new(PciFunctionReservationTable::new());
+static DRIVER_MSI_SLOTS: SpinMutex<DriverMsiSlotTable> =
+    SpinMutex::new(DriverMsiSlotTable::new());
 static mut RINGS: Option<IommuRings> = None;
 
 /// Returns whether an AMD-Vi isolation domain (GPU VM or per-driver PCI) is currently active.
@@ -202,9 +207,154 @@ pub struct GpuIsolationGuard {
 }
 
 /// Active 4 KiB-granular AMD-Vi isolation domain confining one unclaimed PCI function to its
-/// mapped DMA buffer at [`DRIVER_DMA_IOVA_BASE`].
+/// mapped DMA buffer at [`DRIVER_DMA_IOVA_BASE`] (or zero mapped pages for MSI-only drivers).
 pub struct DriverPciIsolationGuard {
+    bdf: (u8, u8, u8),
     session: IsolationSession<BareMetalIommu>,
+}
+
+/// Exclusive kernel-managed PCI MSI interrupt binding tied to an isolated Ring-3 PCI driver.
+///
+/// Requires both an exclusive [`PciFunctionLease`] and an active [`DriverPciIsolationGuard`] at
+/// attach time so `PCI_CMD_BUS_MASTER` + MSI can never be enabled without IOMMU DMA confinement.
+pub struct DriverMsiLease {
+    bdf: (u8, u8, u8),
+    cap: PciMsiCapability,
+    slot: usize,
+    hw_silenced: bool,
+    finished: bool,
+}
+
+struct BareMetalPciMsiIo {
+    bdf: (u8, u8, u8),
+}
+
+impl PciMsiConfigIo for BareMetalPciMsiIo {
+    fn read_cfg16(&mut self, offset: u8) -> u16 {
+        pci_read16(self.bdf.0, self.bdf.1, self.bdf.2, offset)
+    }
+
+    fn read_cfg32(&mut self, offset: u8) -> u32 {
+        pci_read32(self.bdf.0, self.bdf.1, self.bdf.2, offset)
+    }
+
+    fn write_cfg16(&mut self, offset: u8, val: u16) {
+        pci_write16(self.bdf.0, self.bdf.1, self.bdf.2, offset, val);
+        fence(Ordering::SeqCst);
+    }
+
+    fn write_cfg32(&mut self, offset: u8, val: u32) {
+        pci_write32(self.bdf.0, self.bdf.1, self.bdf.2, offset, val);
+        fence(Ordering::SeqCst);
+    }
+
+    fn clear_slot_counter(&mut self, slot: usize) {
+        fence(Ordering::SeqCst);
+        idt::clear_driver_msi_slot(slot);
+    }
+}
+
+impl DriverMsiLease {
+    /// Parses the leased PCI function's MSI/MSI-X state (rejecting already-enabled routes),
+    /// allocates an exclusive host IDT vector slot (`0x60..=0x6F`), programs physical MSI
+    /// targeting the BSP LAPIC, and verifies all register readbacks before reporting success.
+    pub fn attach(
+        lease: &PciFunctionLease,
+        guard: &DriverPciIsolationGuard,
+    ) -> Result<Self, MsiAttachError> {
+        let t = lease.target();
+        let bdf = (t.bus, t.dev, t.func);
+        if guard.bdf() != bdf {
+            return Err(MsiAttachError::FailedClean(format!(
+                "PCI MSI attach BDF {:02x}:{:02x}.{} does not match active IOMMU domain",
+                t.bus, t.dev, t.func
+            )));
+        }
+        let mut cfg = [0u8; 256];
+        for dw in 0..64usize {
+            let val = pci_read32(t.bus, t.dev, t.func, (dw * 4) as u8);
+            cfg[dw * 4..dw * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        let mut io = BareMetalPciMsiIo { bdf };
+        let mut slots = DRIVER_MSI_SLOTS.lock();
+        let (cap, slot, _vector) = attach_and_verify_pci_msi(
+            &mut io,
+            &mut slots,
+            bdf,
+            &cfg,
+            smp::bsp_apic_id(),
+            idt::DRIVER_MSI_VECTOR_BASE,
+        )?;
+        Ok(Self {
+            bdf,
+            cap,
+            slot,
+            hw_silenced: false,
+            finished: false,
+        })
+    }
+
+    pub const fn bdf(&self) -> (u8, u8, u8) {
+        self.bdf
+    }
+
+    /// Atomically drains hardware MSI interrupts delivered to this driver's dedicated IDT slot.
+    pub fn poll_count(&self) -> u32 {
+        idt::take_driver_msi_count(self.slot)
+    }
+
+    fn disable_msi_regs(&mut self) -> bool {
+        if self.hw_silenced {
+            return true;
+        }
+        let mut io = BareMetalPciMsiIo { bdf: self.bdf };
+        let verified = disable_and_verify_pci_msi(&mut io, self.cap);
+        if verified {
+            self.hw_silenced = true;
+        }
+        verified
+    }
+
+    /// Disables PCI MSI delivery in hardware and verifies disable/mask readbacks before IOMMU
+    /// teardown begins. Returns `false` if the device vanished (`0xFFFF`) or disable failed.
+    pub fn silence_hardware(&mut self, _lease: &PciFunctionLease) -> bool {
+        self.disable_msi_regs()
+    }
+
+    /// Completes MSI teardown: verifies MSI is disabled in hardware, clears the latched IDT
+    /// counter, and releases the vector slot ONLY if both `force_quarantine` is false AND hardware
+    /// MSI disable readbacks succeeded; otherwise permanently quarantines the vector slot.
+    pub fn finish(mut self, lease: &PciFunctionLease, force_quarantine: bool) -> bool {
+        let silenced = self.silence_hardware(lease);
+        let quarantine = force_quarantine || !silenced;
+        idt::clear_driver_msi_slot(self.slot);
+        let mut slots = DRIVER_MSI_SLOTS.lock();
+        if quarantine {
+            slots.quarantine(self.slot, self.bdf);
+        } else {
+            slots.release(self.slot, self.bdf);
+        }
+        self.finished = true;
+        !quarantine
+    }
+}
+
+impl Drop for DriverMsiLease {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.disable_msi_regs();
+            idt::clear_driver_msi_slot(self.slot);
+            // Fail closed: if dropped without verified teardown, retire the vector slot until reboot.
+            DRIVER_MSI_SLOTS.lock().quarantine(self.slot, self.bdf);
+            self.finished = true;
+        }
+    }
+}
+
+/// Returns `(active_msi_slots, quarantined_msi_slots)` for `/vm/iommu` and `/drivers` telemetry.
+pub fn driver_msi_slot_counts() -> (usize, usize) {
+    let slots = DRIVER_MSI_SLOTS.lock();
+    (slots.active_count(), slots.quarantined_count())
 }
 
 fn rd_u16(b: &[u8], off: usize) -> u16 {
@@ -564,6 +714,9 @@ unsafe fn build_io_pt_4kib(rings: &IommuRings, dma_hpa: u64, size_bytes: usize) 
     let pages = size_bytes >> 12;
     unsafe {
         zero_io_pt(rings);
+        if pages == 0 {
+            return;
+        }
         write_volatile(
             rings.io_pml4_pa as *mut u64,
             branch_iopt_entry(rings.io_pdpt_pa, 3),
@@ -1147,9 +1300,31 @@ impl DriverPciIsolationGuard {
             on_quarantine,
         };
         let func_info = target.to_func_info();
-        let session = IsolationSession::attach_driver(hw, func_info, dma_hpa, dma_bytes)?;
+        let session = if dma_bytes == 0 {
+            IsolationSession::attach_driver_zero_dma(hw, func_info)?
+        } else {
+            IsolationSession::attach_driver(hw, func_info, dma_hpa, dma_bytes)?
+        };
         ACTIVE_DRIVER_BDF.store(0x8000_0000 | u32::from(func_info.devid()), Ordering::Release);
-        Ok((Self { session }, rings))
+        Ok((
+            Self {
+                bdf: (target.bus, target.dev, target.func),
+                session,
+            },
+            rings,
+        ))
+    }
+
+    pub const fn bdf(&self) -> (u8, u8, u8) {
+        self.bdf
+    }
+
+    /// Isolates an exclusively leased unclaimed PCI function for an MSI-only (`PciIrq` without
+    /// `PciDma`) Ring-3 driver into AMD-Vi domain [`DRIVER_PCI_DOMID`] with ZERO mapped DMA pages.
+    pub fn attach_zero_dma_for_driver(lease: &PciFunctionLease) -> Result<Self, String> {
+        let info = probe_ivrs()?;
+        let (guard, _) = Self::attach_driver_inner(&info, lease.target(), |_| Ok((0, 0)), None)?;
+        Ok(guard)
     }
 
     /// Isolates an exclusively leased unclaimed PCI function for a Ring-3 driver into AMD-Vi
@@ -1356,6 +1531,7 @@ fn vtd_info_json(vtd: &VtdInfo) -> String {
 pub fn status_json() -> String {
     let quarantined = is_quarantined();
     let busy = is_busy();
+    let (msi_active, msi_quarantined) = driver_msi_slot_counts();
     let active_driver = active_driver_domain_bdf().map_or_else(
         || String::from("null"),
         |(b, d, f)| format!("\"{b:02x}:{d:02x}.{f}\""),
@@ -1378,11 +1554,13 @@ pub fn status_json() -> String {
                 })
                 .collect();
             format!(
-                "{{\"ok\":true,\"backend\":\"amd-vi\",\"amd_vi_present\":true,\"intel_vtd_present\":{},\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"ivrs_len\":{},\"ivhd_type\":\"{:#04x}\",\"devid\":\"{:#06x}\",\"cap_off\":\"{:#04x}\",\"mmio_base\":\"{:#x}\",\"va_bits\":{},\"pa_bits\":{},\"efr_sup\":{},\"ctrl\":\"{:#x}\",\"status\":\"{:#x}\",\"efr\":\"{:#x}\",\"gpu_funcs\":[{}],\"intel_vtd\":{}}}\n",
+                "{{\"ok\":true,\"backend\":\"amd-vi\",\"amd_vi_present\":true,\"intel_vtd_present\":{},\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"ivrs_len\":{},\"ivhd_type\":\"{:#04x}\",\"devid\":\"{:#06x}\",\"cap_off\":\"{:#04x}\",\"mmio_base\":\"{:#x}\",\"va_bits\":{},\"pa_bits\":{},\"efr_sup\":{},\"ctrl\":\"{:#x}\",\"status\":\"{:#x}\",\"efr\":\"{:#x}\",\"gpu_funcs\":[{}],\"intel_vtd\":{}}}\n",
                 intel.is_ok(),
                 busy,
                 active_driver,
                 quarantined,
+                msi_active,
+                msi_quarantined,
                 info.ivrs_len,
                 info.ivhd_type,
                 info.devid,
@@ -1400,18 +1578,22 @@ pub fn status_json() -> String {
         }
         Err(amd_err) => match intel {
             Ok(_) => format!(
-                "{{\"ok\":true,\"backend\":\"intel-vtd\",\"amd_vi_present\":false,\"intel_vtd_present\":true,\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"intel_vtd\":{},\"amd_error\":\"{}\"}}\n",
+                "{{\"ok\":true,\"backend\":\"intel-vtd\",\"amd_vi_present\":false,\"intel_vtd_present\":true,\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"intel_vtd\":{},\"amd_error\":\"{}\"}}\n",
                 busy,
                 active_driver,
                 quarantined,
+                msi_active,
+                msi_quarantined,
                 intel_json,
                 amd_err.replace('"', "'")
             ),
             Err(vtd_err) => format!(
-                "{{\"ok\":false,\"backend\":\"none\",\"amd_vi_present\":false,\"intel_vtd_present\":false,\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"intel_vtd\":null,\"error\":\"{}; {}\"}}\n",
+                "{{\"ok\":false,\"backend\":\"none\",\"amd_vi_present\":false,\"intel_vtd_present\":false,\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"intel_vtd\":null,\"error\":\"{}; {}\"}}\n",
                 busy,
                 active_driver,
                 quarantined,
+                msi_active,
+                msi_quarantined,
                 amd_err.replace('"', "'"),
                 vtd_err.replace('"', "'")
             ),

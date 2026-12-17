@@ -36,6 +36,7 @@ pub const GRANT_KIND_PCI_DMA: u8 = 3;
 pub const GRANT_KIND_IRQ: u8 = 4;
 pub const GRANT_KIND_USB_INTERFACE: u8 = 5;
 pub const GRANT_KIND_PCI_MMIO: u8 = 6;
+pub const GRANT_KIND_PCI_IRQ: u8 = 7;
 
 /// `GrantInfoEntry::flags` bitmask for [`DriverCapability::UsbInterface`].
 pub const USB_FLAG_ALLOW_CONTROL: u8 = 1 << 0;
@@ -189,6 +190,16 @@ impl GrantInfoEntry {
                 param1: u16::from(bar_index),
                 param2: max_bytes as u64,
             },
+            DriverCapability::PciIrq { bus, dev, func } => Self {
+                handle,
+                kind: GRANT_KIND_PCI_IRQ,
+                flags: 0,
+                param0: ((u16::from(bus)) << 8)
+                    | (u16::from(dev & 0x1f) << 3)
+                    | u16::from(func & 7),
+                param1: 0,
+                param2: 0,
+            },
         }
     }
 
@@ -329,6 +340,11 @@ pub enum DriverCapability {
         max_bytes: usize,
         allow_write: bool,
     },
+    PciIrq {
+        bus: u8,
+        dev: u8,
+        func: u8,
+    },
     IrqNotify {
         device_id: u32,
     },
@@ -407,6 +423,7 @@ impl DriverManifest {
         let mut total_dma = 0usize;
         let mut pci_bdf: Option<(u8, u8, u8)> = None;
         let mut pci_dma_seen = false;
+        let mut pci_irq_seen = false;
         let mut pci_mmio_bars = [false; 6];
         for (i, cap) in self.capabilities.iter().enumerate() {
             if self.capabilities[..i].contains(cap) {
@@ -560,11 +577,21 @@ impl DriverManifest {
                         vendor_id,
                         device_id,
                     },
-                    DriverCapability::IrqNotify { .. },
+                    DriverCapability::PciIrq { bus, dev, func },
                 ) => {
-                    if vendor_id == 0 || device_id == 0 {
+                    if vendor_id == 0 || device_id == 0 || dev >= 32 || func >= 8 {
                         return Err(DriverPolicyError::CapabilityDeviceMismatch);
                     }
+                    if let Some(prev) = pci_bdf
+                        && prev != (bus, dev, func)
+                    {
+                        return Err(DriverPolicyError::CapabilityDeviceMismatch);
+                    }
+                    pci_bdf = Some((bus, dev, func));
+                    if pci_irq_seen {
+                        return Err(DriverPolicyError::DuplicateCapability);
+                    }
+                    pci_irq_seen = true;
                 }
                 _ => return Err(DriverPolicyError::CapabilityDeviceMismatch),
             }
@@ -575,15 +602,16 @@ impl DriverManifest {
         Ok(())
     }
 
-    /// Validates manifest invariants and enforces mandatory IOMMU isolation before any DMA grant.
+    /// Validates manifest invariants and enforces mandatory IOMMU isolation before any PCI DMA or
+    /// PCI MSI grant (MSI requires `PCI_CMD_BUS_MASTER` and must never enable without IOMMU).
     pub fn validate(&self, iommu_available: bool) -> Result<(), DriverPolicyError> {
         self.validate_structural()?;
-        let requests_dma = self.dma_budget_bytes > 0
+        let requires_iommu = self.dma_budget_bytes > 0
             || self
                 .capabilities
                 .iter()
-                .any(|c| matches!(c, DriverCapability::PciDma { .. }));
-        if requests_dma && !iommu_available {
+                .any(|c| matches!(c, DriverCapability::PciDma { .. } | DriverCapability::PciIrq { .. }));
+        if requires_iommu && !iommu_available {
             return Err(DriverPolicyError::IommuRequiredForDma);
         }
         Ok(())
@@ -1220,6 +1248,14 @@ pub struct PciGrantSpec {
     pub func: u8,
     pub mmio_bars: Vec<(u8, usize, bool)>,
     pub dma_bytes: Option<usize>,
+    pub irq: bool,
+}
+
+/// Authorized target for `DRV_OP_IRQ_POLL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrqGrantTarget {
+    Sim(u32),
+    Pci { bus: u8, dev: u8, func: u8 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1465,6 +1501,26 @@ impl GrantTable {
         }
     }
 
+    /// Authorizes `DRV_OP_IRQ_POLL` for either a simulated interrupt grant (`IrqNotify`/`SimDevice`)
+    /// or a real PCI MSI interrupt grant (`PciIrq`), rejecting MMIO/DMA/USB/revoked handles.
+    pub fn authorize_irq_target(&mut self, handle: GrantHandle) -> Result<IrqGrantTarget, i64> {
+        match self.lookup(handle)? {
+            DriverCapability::IrqNotify { device_id }
+            | DriverCapability::SimDevice { device_id, .. } => {
+                self.granted_ops += 1;
+                Ok(IrqGrantTarget::Sim(device_id))
+            }
+            DriverCapability::PciIrq { bus, dev, func } => {
+                self.granted_ops += 1;
+                Ok(IrqGrantTarget::Pci { bus, dev, func })
+            }
+            _ => {
+                self.unauthorized_attempts += 1;
+                Err(EACCES)
+            }
+        }
+    }
+
     pub fn authorize_hid_poll(&mut self, handle: GrantHandle) -> Result<(u16, u16, u8), i64> {
         match self.lookup(handle)? {
             DriverCapability::UsbHid {
@@ -1540,6 +1596,7 @@ impl GrantTable {
         let mut bdf: Option<(u8, u8, u8)> = None;
         let mut mmio_bars = Vec::new();
         let mut dma_bytes = None;
+        let mut irq = false;
         for entry in self.slots.iter().flatten() {
             if entry.revoked {
                 continue;
@@ -1566,6 +1623,10 @@ impl GrantTable {
                     bdf = Some((bus, dev, func));
                     dma_bytes = Some(max_dma_bytes);
                 }
+                DriverCapability::PciIrq { bus, dev, func } => {
+                    bdf = Some((bus, dev, func));
+                    irq = true;
+                }
                 _ => {}
             }
         }
@@ -1576,6 +1637,7 @@ impl GrantTable {
             func,
             mmio_bars,
             dma_bytes,
+            irq,
         })
     }
 
@@ -2392,6 +2454,12 @@ fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static
                 out.extend_from_slice(&(max_bytes as u64).to_le_bytes());
                 out.push(u8::from(allow_write));
             }
+            DriverCapability::PciIrq { bus, dev, func } => {
+                out.push(GRANT_KIND_PCI_IRQ);
+                out.push(bus);
+                out.push(dev);
+                out.push(func);
+            }
         }
     }
     Ok(())
@@ -2497,6 +2565,11 @@ fn decode_manifest(data: &[u8], pos: &mut usize) -> Result<DriverManifest, &'sta
                     1 => true,
                     _ => return Err("invalid allow_write flag"),
                 },
+            },
+            GRANT_KIND_PCI_IRQ => DriverCapability::PciIrq {
+                bus: read_u8(data, pos)?,
+                dev: read_u8(data, pos)?,
+                func: read_u8(data, pos)?,
             },
             _ => return Err("invalid capability tag"),
         };

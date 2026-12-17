@@ -27,7 +27,7 @@ use crate::npt::NptTable;
 use crate::pci_passthrough::GpuPassthroughRuntime;
 use crate::smp::ApHandle;
 use crate::svm::{
-    EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_CANCEL_ON_DISPLAY, HC_CANCEL_ON_UNMAP,
+    EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_AUDIO_SEND, HC_CANCEL_ON_DISPLAY, HC_CANCEL_ON_UNMAP,
     HC_CLOCK, HC_GPU_SVC_RECV, HC_GPU_SVC_SEND, HC_NET_RECV, HC_NET_SEND, HC_SHUTDOWN,
     HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_WINDOW_MARK, HC_WINDOW_POLL_EVENT,
     HC_WINDOW_PRESENT, HC_WINDOW_PRESENT_GVA, HC_WINDOW_XRGB_GVA, INTERCEPT_XSETBV, LAST_WINDOW_H,
@@ -1839,7 +1839,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
-                        HC_NET_SEND | HC_NET_RECV => {
+                        HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND => {
                             let result = (|| -> Option<u64> {
                                 let Window::Application(id, ..) = shared.window? else {
                                     return None;
@@ -1856,6 +1856,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     regs.rbx,
                                 )?;
                                 let host = shared.ram_layout.host_addr(shared.gbase, gpa, len)?;
+                                if hc == HC_AUDIO_SEND {
+                                    return crate::hda::stream::packet(id, host, len);
+                                }
                                 let page = core::slice::from_raw_parts_mut(host as *mut u8, len);
                                 crate::net::guest::transfer(id, page, hc == HC_NET_SEND)
                                     .map(|n| n as u64)

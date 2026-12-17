@@ -33,7 +33,26 @@ The process writes interleaved signed 16-bit little-endian stereo frames into it
 
 The host gives each authorized process its own output handle. The Intel HDA driver copies the clip into a driver-owned buffer and clears the remaining samples. A second process receives a busy result while the owner plays. The owner can replace its clip. A closed window leaves its process running. Process exit releases its output. The driver checks ownership before stopping the device. A reset by a legacy system sound clears the previous owner.
 
-The current implementation supports a single short clip. A timer poll stops DMA. A host stall longer than the DMA buffer can repeat audio. The existing system sounds can take the device. Continuous music requires refill scheduling and mixing. Physical audio quality and latency still need hardware tests.
+## Continuous speaker output
+
+A native process with the same audio grant can submit STREAM with 1 to 2400 frames. The input format matches PLAY. A successful call appends all samples. BUSY leaves the queue unchanged. STOP or process exit releases that source. The older PLAY operation retains its exclusive short clip contract. It returns BUSY during streaming. Legacy system sounds can still interrupt DMA.
+
+The [mixer](../crates/cranos-runtime/src/audio/mixer.rs) accepts up to eight sources. Each queue holds 160 ms. The process handle or the Linux application instance and surface identify the owner. A closed guest cannot write to a new guest in the same slot. The mixer adds each channel in 32 bits and clamps the result to signed 16 bits. A gap contributes silence. The HDA summary counts underruns once per interrupted source until samples resume.
+
+The desktop poll reads the HDA link position and clears consumed frames. It queues at most 50 ms of mixed audio ahead of that position. An individual stop can leave that much sound in the shared buffer. The last stop clears the buffer on the next poll. The device parks after 200 ms of silence. A poll stall longer than a full DMA lap (about 2.73 s) can repeat samples before recovery. The next poll restarts the stream in that case. Device removal and physical playback still need hardware tests.
+
+The [stream test](../scripts/test_audio_boot.py) records two native processes in one boot. The first saves a file while both play. The test checks both tones through a buffer wrap. It then checks the remaining tone after one exit and silence after both exits. A new process reads the saved pitch.
+
+```sh
+python3 scripts/test_audio_boot.py --efi dist/cranos.efi \
+    --app dist/stream.elf --stream --capture dist/stream-test
+```
+
+## Linux producers
+
+The [Linux installer](linux-window.md#speaker-output) can grant local output. Linux mixes applications within one guest through ALSA dmix and snd-aloop. The unprivileged capture process submits up to 240 frames per call. VMMCALL 0xc4a00011 takes a page-aligned writable user pointer in RBX and a byte length in RCX. RAX returns accepted bytes, zero for a full queue or UINT64_MAX for an invalid request. The writer drops a whole period on backpressure. It makes at most four attempts when page translation fails.
+
+The single-vCPU and SMP handlers derive the binding from the calling VM. The kernel copies samples into its queue. It retains no guest pointer. A guest with a headset route keeps its existing transport. The speaker mixer does not forward streams to the headset. The native recording test covers the common output path. The ALSA capture test uses the null device and replaces VMMCALL. A full Linux guest test requires AMD SVM.
 
 ## Headset playback
 

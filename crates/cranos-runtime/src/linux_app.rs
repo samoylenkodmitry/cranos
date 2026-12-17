@@ -23,6 +23,7 @@ pub struct Entry {
     program: String,
     pub label: String,
     pub web: bool,
+    pub audio: bool,
     pub home: Option<crate::block_volume::Id>,
     pub render: Option<Backend>,
     pub nvenc: bool,
@@ -50,6 +51,11 @@ impl Entry {
     pub fn script(&self) -> String {
         let grant = if self.web {
             "export CRANOS_WEB=1\n"
+        } else {
+            ""
+        };
+        let audio = if self.audio {
+            "test -f /mnt/etc/cran-audio-v1 || exit 78\nexport CRANOS_AUDIO=1\n"
         } else {
             ""
         };
@@ -94,7 +100,7 @@ impl Entry {
             None => "",
         };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{home}{render}{nvenc}{vrbus}{vr}{openvr}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{audio}{home}{render}{nvenc}{vrbus}{vr}{openvr}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
@@ -141,6 +147,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut parameters = program.split('+');
         let program = parameters.next().unwrap_or_default();
         let mut web = false;
+        let mut audio = false;
         let mut home = None;
         let mut extra = None;
         let mut vr_grant = None;
@@ -160,6 +167,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                     .map_err(|_| "invalid application parameter")
             };
             match parameter.split_once('=') {
+                None if parameter == "audio" && !audio => audio = true,
                 None if parameter == "web" && !web => web = true,
                 None if parameter == "nvenc" && !nvenc => nvenc = true,
                 None if parameter == "vrbus" && !vrbus => vrbus = true,
@@ -237,6 +245,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         if vrbus && (!nvenc || render != Some(Backend::Venus)) {
             return Err("vrbus requires render=venus and nvenc");
         }
+        if audio && (vrbus || vr_grant.is_some()) {
+            return Err("choose either local or headset audio");
+        }
         if vrbus && vr_grant.is_some() {
             return Err("vrbus cannot be combined with legacy vr peer grant");
         }
@@ -274,6 +285,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             label: label.into(),
             home,
             web,
+            audio,
             render,
             nvenc,
             vrbus,
@@ -303,6 +315,17 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_is_opt_in_and_excludes_headset_routes() {
+        let entries = parse(b"disk a+audio A\ndisk b+web B").unwrap();
+        assert!(entries[0].audio && !entries[0].web);
+        assert!(entries[0].script().contains("test -f /mnt/etc/cran-audio-v1 || exit 78\nexport CRANOS_AUDIO=1"));
+        assert!(!entries[1].script().contains("CRANOS_AUDIO"));
+        assert!(parse(b"disk a+audio+audio A").is_err());
+        assert!(parse(b"disk a+audio+render=venus+nvenc+vrbus A").is_err());
+        assert!(parse(b"disk a+audio+render=direct+vr=192.168.1.42:9950 A").is_err());
+    }
 
     #[test]
     fn launch_selects_the_installed_image_without_importing_workspace_files() {

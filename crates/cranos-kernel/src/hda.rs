@@ -10,6 +10,8 @@
 //! - Provides both blocking melody synthesis (`play_melody`, `play_tone`) and non-blocking
 //!   fire-and-forget hardware DMA sound effects (`play_sfx_async`) for 60 FPS CranScript apps.
 
+pub mod stream;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -386,6 +388,7 @@ impl HdaController {
             core::hint::spin_loop();
         }
         mmio_w8(sd, SD_STS, 0x1C);
+        stream::RUNNING.store(false, Ordering::Release);
         crate::vr_runtime::stop_host_pcm();
         OWNER.store(0, Ordering::Release);
         ASYNC_STOP_NS.store(0, Ordering::Release);
@@ -774,7 +777,7 @@ pub fn summary_line() -> String {
     unsafe {
         if let Some(c) = (*(&raw const HDA_STATE)).as_ref() {
             format!(
-                "{:02x}:{:02x}.{} {:04x}:{:04x} codec={:#010x} pins={:?} dacs={:?} dma={}",
+                "{:02x}:{:02x}.{} {:04x}:{:04x} codec={:#010x} pins={:?} dacs={:?} dma={} underruns={}",
                 c.pci_loc.0,
                 c.pci_loc.1,
                 c.pci_loc.2,
@@ -783,7 +786,8 @@ pub fn summary_line() -> String {
                 c.codec_vendor,
                 c.pin_nids,
                 c.dac_nids,
-                if c.dma_verified { "ok" } else { "init" }
+                if c.dma_verified { "ok" } else { "init" },
+                stream::underruns()
             )
         } else {
             String::from("none")
@@ -831,7 +835,9 @@ pub fn shutdown() {
 /// Stops any expired non-blocking SFX DMA burst. Called from the kernel idle/present loops.
 pub fn poll() {
     let stop_at = ASYNC_STOP_NS.load(Ordering::Acquire);
-    if stop_at != 0 && cpu::now_nanos() >= stop_at {
+    if stop_at == 0 {
+        stream::poll();
+    } else if cpu::now_nanos() >= stop_at {
         stop();
     }
 }
@@ -1085,7 +1091,12 @@ impl Output {
         Self(NEXT_OUTPUT.fetch_add(1, Ordering::Relaxed))
     }
 
+    pub fn stream(&self, pcm: &[u8]) -> Result<(), OutputError> {
+        stream::submit(self.0, pcm)
+    }
+
     pub fn release(&self) -> Result<(), OutputError> {
+        stream::release(self.0);
         if self.0 != 0 && OWNER.load(Ordering::Acquire) == self.0 {
             stop();
             if OWNER.load(Ordering::Acquire) == self.0 {
@@ -1106,7 +1117,9 @@ impl Output {
             return Err(OutputError::Invalid);
         }
         poll();
-        if ASYNC_STOP_NS.load(Ordering::Acquire) != 0 && OWNER.load(Ordering::Acquire) != self.0 {
+        if stream::RUNNING.load(Ordering::Acquire)
+            || (ASYNC_STOP_NS.load(Ordering::Acquire) != 0 && OWNER.load(Ordering::Acquire) != self.0)
+        {
             return Err(OutputError::Busy);
         }
         // The device sees only its own DMA allocation. A zero tail keeps the

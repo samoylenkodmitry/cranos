@@ -55,6 +55,21 @@ def exercise(port, capture, phase):
     # Only the first installation has a file grant. Its initial read can
     # finish after the second process has already requested playback.
     presented(run)
+    if phase == "streams":
+        time.sleep(0.4)
+        other = app("open", second)
+        presented(other)
+        time.sleep(2.8)  # cross the 512 KiB DMA wrap and the first file save
+        app("stop", other)
+        time.sleep(0.6)
+        app("stop", run)
+        time.sleep(0.4)
+        restored = app("open", first)
+        presented(restored)
+        time.sleep(0.5)
+        app("stop", restored)
+        time.sleep(0.4)
+        return
     if phase == "unavailable":
         color("unavailable", bytes.fromhex("00ffff"))
     if phase == "cut":
@@ -104,6 +119,24 @@ def inspect(path):
         raw = wav.readframes(wav.getnframes())
         left = [v[0] for v in struct.iter_unpack("<hh", raw)]
     active = [i for i, v in enumerate(left) if abs(v) > 10]
+    if path.stem == "streams":
+        assert active, "no stream audio"
+        # Use 50 ms windows. Reject an interrupted first stream during disk
+        # I/O or ring wrap. Check the actual stop and restart at the sink.
+        levels = [tuple(amplitude(left[i:i + 2400], hz) for hz in (480, 960, 1200))
+                  for i in range(active[0], len(left) - 2399, 2400)]
+        mixed = [i for i, (a, b, _) in enumerate(levels) if min(a, b) > 1000]
+        restored = [i for i, (_, _, c) in enumerate(levels) if c > 1000]
+        assert len(mixed) >= 48 and len(restored) >= 6, (mixed, restored)
+        assert all(a > 900 and b < 300 for a, b, _ in levels[:5]), levels[:5]
+        assert all(min(a, b) > 900 for a, b, _ in levels[mixed[0]+1:mixed[-1]]), mixed
+        solo = levels[mixed[-1]+2:mixed[-1]+8]
+        assert len(solo) == 6 and all(a > 1000 and b < 200 for a, b, _ in solo), solo
+        assert any(max(row) < 10 for row in levels[mixed[-1]:restored[0]])
+        assert all(max(a, b) < 200 for a, b, _ in levels[restored[0]:restored[-1]])
+        assert len(left) - active[-1] > 4800, "audible after exit"
+        print(f"PASS mixed 480 and 960 Hz for {len(mixed)*50} ms, solo 480 Hz, silence, saved 1200 Hz")
+        return
     if path.stem == "denied":
         assert not active, len(active)
         print("PASS denied installation produced no signal")
@@ -149,6 +182,12 @@ def run(args):
         image = tmp / "esp.img"
         build_image(str(args.efi), str(image), None, extra_esp_files=files,
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+        if args.stream:
+            path = args.capture / "streams.wav"
+            probe(tmp, image, model_disk=data, audio_capture=path,
+                  exercise=lambda port: exercise(port, args.capture, "streams"))
+            inspect(path)
+            return
         probe(tmp, image, model_disk=data,
               exercise=lambda port: exercise(port, args.capture, "unavailable"))
         print("PASS missing audio device")
@@ -164,6 +203,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for option in ("efi", "app", "capture"):
         p.add_argument("--" + option, required=True, type=Path)
+    p.add_argument("--stream", action="store_true", help="test the stream probe instead of MusicPlayer")
     args = p.parse_args()
     args.capture.mkdir(exist_ok=True)
     run(args)

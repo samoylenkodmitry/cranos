@@ -71,7 +71,8 @@ if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; th
     chown 1000:1000 /tmp/home/prefix
     export WINEPREFIX=/tmp/home/prefix WINEDEBUG=fixme-all WINEDLLOVERRIDES="mscoree,mshtml="
 fi
-if [[ -f /mnt/etc/cran-vr-audio && ( -n ${CRANOS_VR_PORT:-} || ${CRANOS_VR_BUS:-0} == 1 || ${CRANOS_VR_AUDIO:-0} == 1 ) ]]; then
+if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
+   [[ -f /mnt/etc/cran-vr-audio && ( -n ${CRANOS_VR_PORT:-} || ${CRANOS_VR_BUS:-0} == 1 || ${CRANOS_VR_AUDIO:-0} == 1 ) ]]; then
     for mod in soundcore snd snd-timer snd-pcm; do
         insmod "/mnt/$mod.ko"
     done
@@ -81,6 +82,10 @@ if [[ -f /mnt/etc/cran-vr-audio && ( -n ${CRANOS_VR_PORT:-} || ${CRANOS_VR_BUS:-
         chown 1000:1000 "$dev"
         chmod 600 "$dev"
     done
+    if [[ ${CRANOS_AUDIO:-0} == 1 ]]; then
+        [[ -x /mnt/vr_audio && -c /dev/snd/pcmC0D1c ]] || exit 78
+        setpriv --reuid=1000 --regid=1000 --clear-groups /mnt/vr_audio --speakers &
+    fi
 fi
 chown 1000:1000 /tmp/home /tmp/run
 chmod 700 /tmp/home /tmp/run

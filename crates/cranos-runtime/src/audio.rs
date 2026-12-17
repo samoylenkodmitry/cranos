@@ -1,7 +1,9 @@
-//! A process can submit finite playback without exposing its memory to DMA.
+//! A process can submit clips or streams without exposing its memory to DMA.
 use crate::service::{INVALID, Identity, Result};
 use alloc::vec::Vec;
 
+pub mod mixer;
+pub const STREAM: u64 = 0x4352_4155_0003_0000;
 pub const PLAY: u64 = 0x4352_4155_0001_0000;
 pub const STOP: u64 = 0x4352_4155_0002_0000;
 pub const BUSY: u64 = 0x4653_0008_0000_0000;

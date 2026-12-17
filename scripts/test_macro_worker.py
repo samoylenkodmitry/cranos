@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from build_macro_worker import prepare, registrar
+from build_macro_worker import parse_build_script_stdout, prepare, registrar
 from test_macro_worker_boot import decode, encode
 
 
@@ -58,6 +58,28 @@ class MacroWorker(unittest.TestCase):
                       "CRNMAC1\n2\nX", "CRNMAC1\n01\nA", "CRNMAC1\n16385\n" + "x" * 16385):
             with self.subTest(length=len(frame)), self.assertRaises(ValueError):
                 decode(frame)
+
+
+    def test_parse_build_script_stdout(self):
+        flags, env = parse_build_script_stdout(
+            "cargo::rustc-cfg=wrap_proc_macro\n"
+            "cargo:rustc-check-cfg=cfg(wrap_proc_macro)\n"
+            "cargo::rustc-env=CFG_FOO=bar=baz\n"
+            "cargo:rerun-if-changed=build.rs\n"
+            "ignored plain stdout\n"
+        )
+        self.assertEqual(
+            flags,
+            ["--cfg", "wrap_proc_macro", "--check-cfg", "cfg(wrap_proc_macro)"],
+        )
+        self.assertEqual(env, {"CFG_FOO": "bar=baz"})
+        for bad in (
+            "cargo:rustc-link-lib=z\n",
+            "cargo::rustc-link-search=/usr/lib\n",
+            "cargo:rustc-link-arg=-foo\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_build_script_stdout(bad)
 
 
 if __name__ == "__main__":

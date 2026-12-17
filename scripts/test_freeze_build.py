@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check the frozen planner without compiling or running code from a snapshot."""
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -7,7 +8,7 @@ import struct
 import tempfile
 import unittest
 
-from freeze_build import TARGET, project, verified_settings, write_volume
+from freeze_build import TARGET, project, verified_settings, write_inputs, write_volume
 
 
 class Projection(unittest.TestCase):
@@ -36,8 +37,51 @@ class Projection(unittest.TestCase):
         self.graph["units"][0]["dependencies"].append({"index": 1, "extern_crate_name": "renamed"})
         (self.root / "cranos/Cargo.lock").write_text("version = 4\n")
 
-    def project(self):
-        project(self.root, self.dest, "b"*64, "a"*64, self.graph, self.meta)
+    def project(self, *, scoped=False):
+        project(self.root, self.dest, "b"*64, "a"*64, self.graph, self.meta, scoped=scoped)
+
+    def test_scoped_lists_follow_plan_order_and_exclude_nested_packages(self):
+        nested = self.root / "cranos/src/nested"
+        nested.mkdir()
+        (nested / "Cargo.toml").write_text("nested")
+        (nested / "data").write_text("unrelated")
+        (self.root / "vendor/dep/README.md").write_text("dependency docs")
+        self.project(scoped=True)
+        self.assertTrue((self.dest / "plan").read_text().startswith("v5 "))
+        self.assertEqual((self.dest / "inputs/0").read_text(),
+                         "vendor/dep/Cargo.toml\nvendor/dep/README.md\nvendor/dep/src/lib.rs\n")
+        self.assertEqual((self.dest / "inputs/1").read_text(), "cranos/Cargo.toml\ncranos/src/lib.rs\n")
+        self.assertFalse((self.dest / "cranos/src/nested").exists())
+        pin = write_volume(self.dest, self.base / "first")
+        (self.dest / "inputs/0").write_text("vendor/dep/src/lib.rs\n")
+        self.assertNotEqual(pin, write_volume(self.dest, self.base / "second"))
+
+    def test_scoped_totals_can_exceed_one_workspace(self):
+        units = self.graph["units"]
+        for i in range(2, 34):
+            units.append(copy.deepcopy(units[-1]))
+            units[i-1]["dependencies"] = [{"index": i, "extern_crate_name": "next"}]
+        with self.assertRaisesRegex(ValueError, "32 units"):
+            self.project()
+        for package in ["vendor/dep", "cranos"]:
+            for i in range(600):
+                (self.root / package / "src" / f"resource_{i:04d}_component_source.rs").touch()
+        self.project(scoped=True)
+        self.assertTrue((self.dest / "inputs/33").is_file())
+        out = self.base / "large"
+        write_volume(self.dest, out)
+        self.assertGreater(struct.unpack_from("<I", out.read_bytes(), 8)[0], 128 << 10)
+
+    def test_scoped_input_limits(self):
+        for i, files in enumerate([[], ["plan"], ["cranos/../plan"], ["cranos/src/lib.rs"] * 2]):
+            folder = self.base / str(i)
+            folder.mkdir()
+            with self.assertRaises(ValueError):
+                write_inputs(folder, [files])
+        with (self.root / "cranos/src/data").open("wb") as stream:
+            stream.truncate(16 << 20)
+        with self.assertRaisesRegex(ValueError, "oversized unit inputs"):
+            self.project(scoped=True)
 
     def test_aliases_topology_relocation_and_atomic_publish(self):
         self.project()

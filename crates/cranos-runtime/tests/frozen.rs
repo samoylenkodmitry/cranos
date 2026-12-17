@@ -262,16 +262,75 @@ fn compiler_records_belong_to_one_unit() {
     );
     assert_eq!(
         steps[0].env,
-        [("CFG_ITEMS".into(), "[\"a\", \"b=c\"]".into())]
+        [
+            ("CARGO_MANIFEST_DIR".into(), "/vendor/dep/src".into()),
+            ("CARGO_PKG_NAME".into(), "dep".into()),
+            ("CFG_ITEMS".into(), "[\"a\", \"b=c\"]".into()),
+        ]
     );
     assert_eq!(flags(1), ["--cfg=relaxed_coherence"]);
-    assert_eq!(steps[1].env, [("CFG_ITEMS".into(), "x".into())]);
-    assert!(flags(2).is_empty() && steps[2].env.is_empty());
+    assert_eq!(
+        steps[1].env,
+        [
+            ("CARGO_MANIFEST_DIR".into(), "/cranos".into()),
+            ("CARGO_PKG_NAME".into(), "lib".into()),
+            ("CFG_ITEMS".into(), "x".into()),
+        ]
+    );
+    assert!(flags(2).is_empty());
+    assert_eq!(
+        steps[2].env,
+        [
+            ("CARGO_MANIFEST_DIR".into(), "/cranos".into()),
+            ("CARGO_PKG_NAME".into(), "app".into()),
+        ]
+    );
     assert!(
         steps
             .iter()
             .flat_map(|s| &s.args)
             .all(|a| !a.contains("CFG_ITEMS"))
+    );
+}
+
+#[test]
+fn resolves_deterministic_cargo_manifest_dir_from_verified_ancestors() {
+    let (mut disk, pin) = versioned_with_files(
+        "v1",
+        GRAPH,
+        &[
+            ("vendor/dep/Cargo.toml", "644", b"[package]\nname = \"dep\"\n"),
+            ("cranos/Cargo.toml", "644", b"[package]\nname = \"app\"\n"),
+        ],
+    );
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let LoadedFrozen { plan, .. } = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    let steps: Vec<_> = plan.invocations(NativeLayout::Standalone).collect();
+    // vendor/dep/src/lib.rs walks up to vendor/dep/Cargo.toml -> /vendor/dep.
+    assert_eq!(
+        steps[0].env,
+        [
+            ("CARGO_MANIFEST_DIR".into(), "/vendor/dep".into()),
+            ("CARGO_PKG_NAME".into(), "dep".into()),
+        ]
+    );
+    assert_eq!(
+        steps[2].env,
+        [
+            ("CARGO_MANIFEST_DIR".into(), "/cranos".into()),
+            ("CARGO_PKG_NAME".into(), "app".into()),
+        ]
+    );
+    let single = cranos_runtime::source_store::frozen::Plan::single("app.rs")
+        .invocations(NativeLayout::Standalone)
+        .next()
+        .unwrap();
+    assert_eq!(
+        single.env,
+        [
+            ("CARGO_MANIFEST_DIR".into(), "/".into()),
+            ("CARGO_PKG_NAME".into(), "app".into()),
+        ]
     );
 }
 

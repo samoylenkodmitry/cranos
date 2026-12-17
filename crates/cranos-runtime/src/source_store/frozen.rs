@@ -210,10 +210,29 @@ struct Unit {
     name: String,
     edition: String,
     path: String,
+    manifest_dir: String,
     features: Vec<String>,
     deps: Vec<(String, usize)>,
     settings: Settings,
     macros: Vec<MacroExpansion>,
+}
+
+fn resolve_manifest_dir(path: &str, index: Option<&Index>) -> String {
+    let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    if let Some(index) = index {
+        let mut cursor = parent;
+        while !cursor.is_empty() {
+            if index.find(&format!("{cursor}/Cargo.toml")).is_some() {
+                return format!("/{cursor}");
+            }
+            cursor = cursor.rsplit_once('/').map_or("", |(dir, _)| dir);
+        }
+    }
+    if parent.is_empty() {
+        String::from("/")
+    } else {
+        format!("/{parent}")
+    }
 }
 
 /// Only compiler inputs from the pinned plan can reach the invocation.
@@ -415,6 +434,7 @@ impl Plan {
                 name: name.into(),
                 edition: edition.into(),
                 path: path.into(),
+                manifest_dir: resolve_manifest_dir(path, Some(index)),
                 features,
                 deps,
                 settings: Settings::default(),
@@ -470,6 +490,7 @@ impl Plan {
                 name: "app".into(),
                 edition: "2024".into(),
                 path: path.into(),
+                manifest_dir: resolve_manifest_dir(path, None),
                 features: Vec::new(),
                 deps: Vec::new(),
                 settings: Settings::default(),
@@ -530,10 +551,10 @@ impl Plan {
         }
         args.extend(unit.settings.flags.iter().cloned());
         args.extend(["-o".into(), format!("/{output}"), format!("/{}", unit.path)]);
-        Invocation {
-            args,
-            output,
-            env: unit.settings.env.clone(),
-        }
+        let mut env = Vec::with_capacity(unit.settings.env.len() + 2);
+        env.push((String::from("CARGO_MANIFEST_DIR"), unit.manifest_dir.clone()));
+        env.push((String::from("CARGO_PKG_NAME"), unit.name.clone()));
+        env.extend(unit.settings.env.iter().cloned());
+        Invocation { args, output, env }
     }
 }

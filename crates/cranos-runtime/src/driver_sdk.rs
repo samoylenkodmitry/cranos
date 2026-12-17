@@ -67,7 +67,8 @@ pub const USB_MAX_SYSCALL_TIMEOUT_MS: u32 = 25;
 /// Each bank uses a distinct 8.3 stem so `fat32::write_file_safe` on the inactive target bank can
 /// never overwrite or back up over the active known-good generation.
 pub const DRIVER_STORE_BANKS: [&str; 2] = ["/esp/CRANDRV0.DAT", "/esp/CRANDRV1.DAT"];
-pub const DRIVER_STORE_MAGIC: &[u8; 8] = b"CRNDRV02";
+pub const DRIVER_STORE_MAGIC_V2: &[u8; 8] = b"CRNDRV02";
+pub const DRIVER_STORE_MAGIC: &[u8; 8] = b"CRNDRV03";
 pub const MAX_DRIVER_STORE_BYTES: usize = 256 * 1024;
 pub const MAX_INSTALLED_DRIVERS: usize = 32;
 pub const MAX_DRIVER_RECEIPTS: usize = 128;
@@ -246,6 +247,8 @@ pub const DRV_OP_PCI_MMIO_WRITE: u64 = 13;
 pub const DRV_OP_PCI_DMA_INFO: u64 = 14;
 pub const DRV_OP_PCI_DMA_WRITE: u64 = 15;
 pub const DRV_OP_PCI_DMA_READ: u64 = 16;
+pub const DRV_OP_SVC_POLL_REQ: u64 = 17;
+pub const DRV_OP_SVC_REPLY: u64 = 18;
 
 /// Simulated fault-injectable peripheral register map.
 pub const SIM_VENDOR_ID: u32 = 0x4352_5349; // "CRSI"
@@ -367,6 +370,33 @@ pub enum DriverPolicyError {
     DmaBudgetMismatch,
 }
 
+/// Launch lifecycle mode declared by an installed Ring-3 driver manifest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DriverLaunchMode {
+    /// Runs once on boot as a lazy identity-verified hardware probe and exits.
+    #[default]
+    OneShot,
+    /// Runs persistently as a supervised Ring-3 driver service daemon serving live IPC requests.
+    Service,
+}
+
+impl DriverLaunchMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OneShot => "one_shot",
+            Self::Service => "service",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "one_shot" => Some(Self::OneShot),
+            "service" => Some(Self::Service),
+            _ => None,
+        }
+    }
+}
+
 /// Declarative driver package metadata required before trial or installation.
 ///
 /// `source_sha256` is `Some(digest)` when source provenance is pinned, and `None` when trialing or
@@ -382,6 +412,7 @@ pub struct DriverManifest {
     pub device: DeviceMatch,
     pub capabilities: Vec<DriverCapability>,
     pub dma_budget_bytes: usize,
+    pub launch_mode: DriverLaunchMode,
 }
 
 impl DriverManifest {
@@ -2077,9 +2108,11 @@ impl DriverRegistry {
         if raw.len() < 12 || raw.len() > MAX_DRIVER_STORE_BYTES {
             return Err("invalid driver store size");
         }
-        if &raw[0..8] != DRIVER_STORE_MAGIC {
-            return Err("driver store magic mismatch");
-        }
+        let has_launch_mode = match &raw[0..8] {
+            m if m == DRIVER_STORE_MAGIC => true,
+            m if m == DRIVER_STORE_MAGIC_V2 => false,
+            _ => return Err("driver store magic mismatch"),
+        };
         let expected_crc = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
         let payload = &raw[12..];
         if crc32_ieee(payload) != expected_crc {
@@ -2093,7 +2126,7 @@ impl DriverRegistry {
         }
         let mut installed = BTreeMap::new();
         for _ in 0..installed_count {
-            let current = decode_manifest(payload, &mut pos)?;
+            let current = decode_manifest(payload, &mut pos, has_launch_mode)?;
             current
                 .validate_structural()
                 .map_err(|_| "corrupt installed driver manifest")?;
@@ -2101,7 +2134,7 @@ impl DriverRegistry {
             let previous = match has_prev {
                 0 => None,
                 1 => {
-                    let prev = decode_manifest(payload, &mut pos)?;
+                    let prev = decode_manifest(payload, &mut pos, has_launch_mode)?;
                     prev.validate_structural()
                         .map_err(|_| "corrupt rollback driver manifest")?;
                     if prev.name != current.name {
@@ -2462,10 +2495,18 @@ fn encode_manifest(out: &mut Vec<u8>, m: &DriverManifest) -> Result<(), &'static
             }
         }
     }
+    out.push(match m.launch_mode {
+        DriverLaunchMode::OneShot => 0,
+        DriverLaunchMode::Service => 1,
+    });
     Ok(())
 }
 
-fn decode_manifest(data: &[u8], pos: &mut usize) -> Result<DriverManifest, &'static str> {
+fn decode_manifest(
+    data: &[u8],
+    pos: &mut usize,
+    has_launch_mode: bool,
+) -> Result<DriverManifest, &'static str> {
     let name = read_str(data, pos)?;
     let abi_version = read_u64(data, pos)?;
     let revision = read_u32(data, pos)?;
@@ -2575,6 +2616,15 @@ fn decode_manifest(data: &[u8], pos: &mut usize) -> Result<DriverManifest, &'sta
         };
         capabilities.push(cap);
     }
+    let launch_mode = if has_launch_mode {
+        match read_u8(data, pos)? {
+            0 => DriverLaunchMode::OneShot,
+            1 => DriverLaunchMode::Service,
+            _ => return Err("invalid launch_mode flag"),
+        }
+    } else {
+        DriverLaunchMode::OneShot
+    };
     Ok(DriverManifest {
         name,
         abi_version,
@@ -2585,5 +2635,6 @@ fn decode_manifest(data: &[u8], pos: &mut usize) -> Result<DriverManifest, &'sta
         device,
         capabilities,
         dma_budget_bytes,
+        launch_mode,
     })
 }

@@ -14,6 +14,7 @@ use alloc::{
 use core::arch::asm;
 
 use cranos_runtime::driver_sdk::GrantTable;
+use cranos_runtime::driver_service::ServiceChannel;
 use cranos_runtime::process::BASE;
 use cranos_runtime::worker::{
     DEFAULT_MEMORY_LIMIT, EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ELOOP, ENAMETOOLONG, ENOENT,
@@ -97,6 +98,33 @@ struct PendingChild {
     out_cap: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ExecutionBudget {
+    BoundedNs(u64),
+    PersistentService,
+}
+
+impl ExecutionBudget {
+    fn exhausted(self, cpu_ns: u64) -> bool {
+        match self {
+            Self::BoundedNs(limit) => cpu_ns >= limit,
+            Self::PersistentService => false,
+        }
+    }
+}
+
+/// Outcome of one bounded cooperative CPU slice of a persistent Ring-3 driver service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceStepOutcome {
+    Running,
+    IdleYielded,
+    Exited {
+        exit_code: i32,
+        fault_vector: Option<u64>,
+        fault_rip: u64,
+    },
+}
+
 pub struct HeadlessProcess {
     space: Space,
     context: idt::UserContext,
@@ -110,7 +138,7 @@ pub struct HeadlessProcess {
     stderr: Vec<u8>,
     next_mmap_va: u64,
     memory_limit: usize,
-    time_budget_ns: u64,
+    budget: ExecutionBudget,
     depth: u8,
     cpu_ns: u64,
     slices: u64,
@@ -119,6 +147,8 @@ pub struct HeadlessProcess {
     child: Option<PendingChild>,
     driver_grants: Option<GrantTable>,
     pci_binding: Option<crate::driver_host::PciDriverBinding>,
+    service_ipc: Option<ServiceChannel>,
+    yield_slice: bool,
 }
 
 impl Drop for HeadlessProcess {
@@ -204,7 +234,7 @@ impl HeadlessProcess {
             stderr: Vec::new(),
             next_mmap_va: WORKER_MMAP_BASE,
             memory_limit: cfg.memory_limit,
-            time_budget_ns: cfg.time_budget_ns,
+            budget: ExecutionBudget::BoundedNs(cfg.time_budget_ns),
             depth: cfg.depth,
             cpu_ns: 0,
             slices: 0,
@@ -213,6 +243,8 @@ impl HeadlessProcess {
             child: None,
             driver_grants: None,
             pci_binding: None,
+            service_ipc: None,
+            yield_slice: false,
         })
     }
 
@@ -229,8 +261,99 @@ impl HeadlessProcess {
         Ok(proc)
     }
 
+    /// Loads a persistent isolated Ring-3 driver service daemon with a kernel-owned IPC mailbox
+    /// and unbounded lifetime (still preempted per slice by the LAPIC timer).
+    pub fn load_driver_service(
+        elf: &[u8],
+        cfg: WorkerConfig,
+        grants: GrantTable,
+        service_ipc: ServiceChannel,
+    ) -> Result<Self, String> {
+        let mut proc = Self::load_with_grants(elf, cfg, grants)?;
+        proc.budget = ExecutionBudget::PersistentService;
+        proc.service_ipc = Some(service_ipc);
+        Ok(proc)
+    }
+
     pub fn attach_pci_binding(&mut self, binding: Option<crate::driver_host::PciDriverBinding>) {
         self.pci_binding = binding;
+    }
+
+    pub fn service_ipc(&self) -> Option<&ServiceChannel> {
+        self.service_ipc.as_ref()
+    }
+
+    pub fn service_ipc_mut(&mut self) -> Option<&mut ServiceChannel> {
+        self.service_ipc.as_mut()
+    }
+
+    pub fn pci_has_pending_irq(&self) -> bool {
+        self.pci_binding
+            .as_ref()
+            .is_some_and(crate::driver_host::PciDriverBinding::has_pending_irq)
+    }
+
+    pub fn pci_active_iommu(&self) -> bool {
+        self.pci_binding
+            .as_ref()
+            .is_some_and(crate::driver_host::PciDriverBinding::has_active_iommu)
+    }
+
+    pub fn pci_has_iommu_fault(&self) -> bool {
+        self.pci_binding
+            .as_ref()
+            .is_some_and(crate::driver_host::PciDriverBinding::has_iommu_fault)
+    }
+
+    pub fn active_grant_count(&self) -> usize {
+        self.driver_grants.as_ref().map_or(0, GrantTable::active_count)
+    }
+
+    pub fn granted_ops(&self) -> u64 {
+        self.driver_grants.as_ref().map_or(0, |g| g.granted_ops)
+    }
+
+    pub fn unauthorized_attempts(&self) -> u64 {
+        self.driver_grants
+            .as_ref()
+            .map_or(0, |g| g.unauthorized_attempts)
+    }
+
+    pub fn cpu_ns(&self) -> u64 {
+        self.cpu_ns
+    }
+
+    pub fn slices(&self) -> u64 {
+        self.slices
+    }
+
+    pub fn finish_driver_service(
+        self,
+        exit_code: i32,
+        fault_vector: Option<u64>,
+        fault_rip: u64,
+    ) -> DriverRunOutcome {
+        self.finish_driver(exit_code, fault_vector, fault_rip)
+    }
+
+    /// Runs one bounded cooperative slice of a persistent Ring-3 driver service.
+    /// Returns [`ServiceStepOutcome::IdleYielded`] immediately when the daemon polls
+    /// `DRV_OP_SVC_POLL_REQ` with no queued work, avoiding wasted spin time on desktop ticks.
+    pub fn step_service_slice(
+        &mut self,
+        workspace: &mut Workspace,
+        slice_ms: u64,
+    ) -> Result<ServiceStepOutcome, String> {
+        self.yield_slice = false;
+        match self.step(workspace, slice_ms)? {
+            Some((exit_code, fault_vector, fault_rip)) => Ok(ServiceStepOutcome::Exited {
+                exit_code,
+                fault_vector,
+                fault_rip,
+            }),
+            None if self.yield_slice => Ok(ServiceStepOutcome::IdleYielded),
+            None => Ok(ServiceStepOutcome::Running),
+        }
     }
 
     pub fn revoke_all_grants(&mut self) -> usize {
@@ -361,6 +484,7 @@ impl HeadlessProcess {
         let _owner = sandbox::Invocation::acquire().map_err(|_| "runner unavailable")?;
         let host_root = process::current_root();
         let slice_deadline = cpu::now_nanos().saturating_add(slice_ms.saturating_mul(1_000_000));
+        self.yield_slice = false;
         self.slices += 1;
 
         for _ in 0..MAX_SYSCALLS_PER_SLICE {
@@ -382,7 +506,7 @@ impl HeadlessProcess {
                 Err(fault) => return Ok(Some((-1, Some(fault.vector), fault.rip))),
                 Ok(SliceStop::Exited(code)) => return Ok(Some(((code & 0xff) as i32, None, 0))),
                 Ok(SliceStop::Preempted) => {
-                    return if self.cpu_ns >= self.time_budget_ns {
+                    return if self.budget.exhausted(self.cpu_ns) {
                         Ok(Some((-1, Some(0x40), self.context.instruction())))
                     } else {
                         Ok(None)
@@ -396,10 +520,10 @@ impl HeadlessProcess {
                     if let Some(code) = exited {
                         return Ok(Some((code, None, 0)));
                     }
-                    if self.cpu_ns >= self.time_budget_ns {
+                    if self.budget.exhausted(self.cpu_ns) {
                         return Ok(Some((-1, Some(0x40), self.context.instruction())));
                     }
-                    if self.child.is_some() || after_sys >= slice_deadline {
+                    if self.yield_slice || self.child.is_some() || after_sys >= slice_deadline {
                         return Ok(None);
                     }
                 }
@@ -561,6 +685,8 @@ impl HeadlessProcess {
                 Some(grants) => crate::driver_host::handle_syscall(
                     grants,
                     self.pci_binding.as_mut(),
+                    self.service_ipc.as_mut(),
+                    &mut self.yield_slice,
                     &mut self.space,
                     a0,
                     a1,
@@ -746,7 +872,10 @@ impl HeadlessProcess {
             return Some(ENOENT);
         };
         let remaining_mem = self.memory_limit.saturating_sub(self.space.bytes());
-        let remaining_time = self.time_budget_ns.saturating_sub(self.cpu_ns);
+        let ExecutionBudget::BoundedNs(limit_ns) = self.budget else {
+            return Some(EACCES);
+        };
+        let remaining_time = limit_ns.saturating_sub(self.cpu_ns);
         if remaining_time == 0 {
             return Some(EACCES);
         }

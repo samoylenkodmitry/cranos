@@ -1129,6 +1129,13 @@ pub fn take_driver_msi_count(slot: usize) -> u32 {
         .map_or(0, |c| c.swap(0, Ordering::AcqRel))
 }
 
+/// Non-destructively peeks whether any hardware MSI interrupt is latched on driver `slot`.
+pub fn peek_driver_msi_count(slot: usize) -> u32 {
+    DRIVER_MSI_COUNTS
+        .get(slot)
+        .map_or(0, |c| c.load(Ordering::Acquire))
+}
+
 /// Clears any latched count for isolated driver MSI `slot` before enabling or after silencing MSI.
 pub fn clear_driver_msi_slot(slot: usize) {
     if let Some(c) = DRIVER_MSI_COUNTS.get(slot) {

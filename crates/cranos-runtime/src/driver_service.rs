@@ -1,0 +1,408 @@
+//! Persistent Ring-3 driver service IPC mailbox and bounded restart/backoff policy
+//! (Track F Stage 4h, extends #2 and #173).
+//!
+//! Pure `no_std + alloc` state machines shared by the kernel driver service supervisor and host
+//! integration tests:
+//! - [`ServiceChannel`]: bounded kernel <-> Ring-3 request/reply mailbox enforcing peek-before-commit
+//!   delivery (so `EFAULT` / `ENOSPC` never drops a queued request), strict `in_flight` `req_id`
+//!   verification (forged or stale replies return `EINVAL`), explicit request cancellation, and
+//!   unconditional `abort_all` on termination.
+//! - [`ServiceRestartPolicy`]: deterministic restart/backoff supervisor enforcing
+//!   [`MAX_SERVICE_RESTARTS`] crash-loop caps, permanent fail-closed [`ServiceRunState::Quarantined`]
+//!   on hardware/IOMMU quarantine, and zero automatic restarts after explicit stop.
+
+use alloc::{collections::VecDeque, string::String, vec::Vec};
+
+use crate::worker::EINVAL;
+
+/// Fixed 16-byte wire header exchanged over `DRV_OP_SVC_POLL_REQ` and `DRV_OP_SVC_REPLY`.
+///
+/// Layout (little-endian):
+/// - `0..8`: `req_id: u64` (non-zero monotonic kernel-assigned request identifier)
+/// - `8..12`: `status: i32` (`0` on request; driver status code on reply)
+/// - `12..16`: `payload_len: u32` (`0..=SVC_MAX_PAYLOAD_LEN`)
+pub const SVC_IPC_HDR_LEN: usize = 16;
+/// Maximum UTF-8 or binary payload per service IPC request or reply.
+pub const SVC_MAX_PAYLOAD_LEN: usize = 4096;
+/// Maximum queued waiting requests per persistent Ring-3 driver service.
+pub const SVC_MAX_PENDING_REQS: usize = 8;
+/// Maximum retained completed replies per service before evicting the oldest entry.
+pub const SVC_MAX_COMPLETED_REPLIES: usize = 16;
+/// Maximum concurrently managed persistent Ring-3 driver services.
+pub const MAX_DRIVER_SERVICES: usize = 4;
+/// Default maximum automatic crash restarts before transitioning to [`ServiceRunState::Faulted`].
+pub const MAX_SERVICE_RESTARTS: u32 = 3;
+/// Base backoff interval (100 ms) before the first automatic restart.
+pub const SERVICE_BACKOFF_BASE_NS: u64 = 100_000_000;
+/// Maximum backoff interval (1 s) for automatic crash restarts.
+pub const SERVICE_BACKOFF_MAX_NS: u64 = 1_000_000_000;
+
+/// Wire header for `DRV_OP_SVC_POLL_REQ` and `DRV_OP_SVC_REPLY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceIpcHeader {
+    pub req_id: u64,
+    pub status: i32,
+    pub payload_len: u32,
+}
+
+impl ServiceIpcHeader {
+    pub fn encode(self) -> [u8; SVC_IPC_HDR_LEN] {
+        let mut out = [0u8; SVC_IPC_HDR_LEN];
+        out[0..8].copy_from_slice(&self.req_id.to_le_bytes());
+        out[8..12].copy_from_slice(&self.status.to_le_bytes());
+        out[12..16].copy_from_slice(&self.payload_len.to_le_bytes());
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < SVC_IPC_HDR_LEN {
+            return None;
+        }
+        let req_id = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+        let status = i32::from_le_bytes(raw[8..12].try_into().ok()?);
+        let payload_len = u32::from_le_bytes(raw[12..16].try_into().ok()?);
+        if req_id == 0 || (payload_len as usize) > SVC_MAX_PAYLOAD_LEN {
+            return None;
+        }
+        Some(Self {
+            req_id,
+            status,
+            payload_len,
+        })
+    }
+}
+
+/// Completed or aborted reply stored by [`ServiceChannel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceReply {
+    pub req_id: u64,
+    pub instance_id: u64,
+    pub ok: bool,
+    pub status: i32,
+    pub payload: Vec<u8>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct QueuedRequest {
+    req_id: u64,
+    payload: Vec<u8>,
+}
+
+/// Bounded kernel <-> Ring-3 IPC mailbox for one persistent driver service instance.
+#[derive(Clone, Debug)]
+pub struct ServiceChannel {
+    instance_id: u64,
+    pending: VecDeque<QueuedRequest>,
+    in_flight: Option<u64>,
+    completed: VecDeque<ServiceReply>,
+    requests_handled: u64,
+}
+
+impl ServiceChannel {
+    pub fn new(instance_id: u64) -> Self {
+        Self {
+            instance_id,
+            pending: VecDeque::new(),
+            in_flight: None,
+            completed: VecDeque::new(),
+            requests_handled: 0,
+        }
+    }
+
+    pub const fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    pub const fn requests_handled(&self) -> u64 {
+        self.requests_handled
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub const fn in_flight_id(&self) -> Option<u64> {
+        self.in_flight
+    }
+
+    pub fn has_work(&self) -> bool {
+        self.in_flight.is_some() || !self.pending.is_empty()
+    }
+
+    /// Enqueues a client request for the running Ring-3 driver service.
+    pub fn enqueue_request(&mut self, req_id: u64, payload: Vec<u8>) -> Result<(), &'static str> {
+        if req_id == 0 {
+            return Err("invalid zero service request id");
+        }
+        if payload.len() > SVC_MAX_PAYLOAD_LEN {
+            return Err("service request payload exceeds 4096-byte limit");
+        }
+        if self.pending.len() >= SVC_MAX_PENDING_REQS {
+            return Err("driver service request queue full");
+        }
+        self.pending.push_back(QueuedRequest { req_id, payload });
+        Ok(())
+    }
+
+    /// Peeks the next pending request without removing it from the queue.
+    ///
+    /// Returns `None` if an existing request is still in flight or no requests are queued.
+    /// Callers MUST validate and write the frame into Ring-3 memory before calling
+    /// [`Self::commit_in_flight`], ensuring `EFAULT` / `ENOSPC` never drops a request.
+    pub fn peek_next_request(&self) -> Option<(u64, &[u8])> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        self.pending
+            .front()
+            .map(|req| (req.req_id, req.payload.as_slice()))
+    }
+
+    /// Marks the front queued request as in flight after successful Ring-3 buffer copy.
+    pub fn commit_in_flight(&mut self, req_id: u64) -> bool {
+        if self.in_flight.is_some() {
+            return false;
+        }
+        if self.pending.front().is_some_and(|r| r.req_id == req_id) {
+            let _ = self.pending.pop_front();
+            self.in_flight = Some(req_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a Ring-3 reply for the active in-flight request.
+    ///
+    /// Forged, stale, duplicate, or oversized replies fail closed with `EINVAL`.
+    pub fn submit_reply(
+        &mut self,
+        req_id: u64,
+        status: i32,
+        payload: Vec<u8>,
+    ) -> Result<(), i64> {
+        if req_id == 0 || payload.len() > SVC_MAX_PAYLOAD_LEN {
+            return Err(EINVAL);
+        }
+        if self.in_flight != Some(req_id) {
+            return Err(EINVAL);
+        }
+        self.in_flight = None;
+        self.requests_handled = self.requests_handled.saturating_add(1);
+        self.push_completed(ServiceReply {
+            req_id,
+            instance_id: self.instance_id,
+            ok: status == 0,
+            status,
+            payload,
+            error: None,
+        });
+        Ok(())
+    }
+
+    /// Cancels a queued or in-flight request cleanly, recording an explicit cancelled reply.
+    pub fn cancel_request(&mut self, req_id: u64) -> bool {
+        if let Some(pos) = self.pending.iter().position(|r| r.req_id == req_id) {
+            let _ = self.pending.remove(pos);
+            self.push_completed(ServiceReply {
+                req_id,
+                instance_id: self.instance_id,
+                ok: false,
+                status: -1,
+                payload: Vec::new(),
+                error: Some(String::from("request cancelled")),
+            });
+            return true;
+        }
+        if self.in_flight == Some(req_id) {
+            self.in_flight = None;
+            self.push_completed(ServiceReply {
+                req_id,
+                instance_id: self.instance_id,
+                ok: false,
+                status: -1,
+                payload: Vec::new(),
+                error: Some(String::from("request cancelled")),
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Aborts the in-flight request and every queued request when the service exits, crashes,
+    /// stops, or is uninstalled so callers never hang waiting for a dead daemon.
+    pub fn abort_all(&mut self, reason: &str) -> Vec<ServiceReply> {
+        let mut aborted = Vec::new();
+        if let Some(req_id) = self.in_flight.take() {
+            let reply = ServiceReply {
+                req_id,
+                instance_id: self.instance_id,
+                ok: false,
+                status: -1,
+                payload: Vec::new(),
+                error: Some(String::from(reason)),
+            };
+            self.push_completed(reply.clone());
+            aborted.push(reply);
+        }
+        while let Some(req) = self.pending.pop_front() {
+            let reply = ServiceReply {
+                req_id: req.req_id,
+                instance_id: self.instance_id,
+                ok: false,
+                status: -1,
+                payload: Vec::new(),
+                error: Some(String::from(reason)),
+            };
+            self.push_completed(reply.clone());
+            aborted.push(reply);
+        }
+        aborted
+    }
+
+    /// Returns whether `req_id` is still queued or currently executing in Ring 3.
+    pub fn is_pending(&self, req_id: u64) -> bool {
+        self.in_flight == Some(req_id) || self.pending.iter().any(|r| r.req_id == req_id)
+    }
+
+    /// Retrieves a completed reply without removing it (so repeated status polls stay idempotent).
+    pub fn peek_reply(&self, req_id: u64) -> Option<&ServiceReply> {
+        self.completed.iter().find(|r| r.req_id == req_id)
+    }
+
+    /// Transfers retained completed replies into an archive queue when tearing down an instance.
+    pub fn drain_completed(&mut self) -> Vec<ServiceReply> {
+        self.completed.drain(..).collect()
+    }
+
+    fn push_completed(&mut self, reply: ServiceReply) {
+        while self.completed.len() >= SVC_MAX_COMPLETED_REPLIES {
+            let _ = self.completed.pop_front();
+        }
+        self.completed.push_back(reply);
+    }
+}
+
+/// Lifecycle state of one supervised persistent Ring-3 driver service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceRunState {
+    Running,
+    Backoff,
+    Stopped,
+    Faulted,
+    Quarantined,
+}
+
+impl ServiceRunState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Backoff => "backoff",
+            Self::Stopped => "stopped",
+            Self::Faulted => "faulted",
+            Self::Quarantined => "quarantined",
+        }
+    }
+}
+
+/// Decision returned when a running Ring-3 service process terminates unexpectedly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartDecision {
+    ScheduleRestartAt { attempt: u32, restart_at_ns: u64 },
+    GiveUpFaulted,
+    QuarantineForever,
+}
+
+/// Deterministic crash-restart / backoff / quarantine state machine for a persistent service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceRestartPolicy {
+    pub state: ServiceRunState,
+    pub restarts: u32,
+    pub max_restarts: u32,
+    pub faults: u32,
+    pub next_restart_ns: Option<u64>,
+}
+
+impl ServiceRestartPolicy {
+    pub const fn new(max_restarts: u32) -> Self {
+        Self {
+            state: ServiceRunState::Stopped,
+            restarts: 0,
+            max_restarts,
+            faults: 0,
+            next_restart_ns: None,
+        }
+    }
+
+    /// Marks an explicit user or boot start (rejected if permanently quarantined).
+    pub fn on_manual_start(&mut self) -> Result<(), &'static str> {
+        if self.state == ServiceRunState::Quarantined {
+            return Err("driver service is hardware-quarantined until reboot");
+        }
+        self.state = ServiceRunState::Running;
+        self.restarts = 0;
+        self.next_restart_ns = None;
+        Ok(())
+    }
+
+    /// Marks an explicit stop (user stop, upgrade, rollback, or uninstall): never auto-restarts.
+    pub fn on_manual_stop(&mut self, hardware_quarantined: bool) {
+        self.next_restart_ns = None;
+        if hardware_quarantined {
+            self.state = ServiceRunState::Quarantined;
+        } else if self.state != ServiceRunState::Quarantined {
+            self.state = ServiceRunState::Stopped;
+        }
+    }
+
+    /// Evaluates a process exit or fault AFTER all grants have been revoked and hardware torn down.
+    pub fn on_unexpected_exit(
+        &mut self,
+        now_ns: u64,
+        hardware_quarantined: bool,
+    ) -> RestartDecision {
+        self.faults = self.faults.saturating_add(1);
+        if hardware_quarantined {
+            self.state = ServiceRunState::Quarantined;
+            self.next_restart_ns = None;
+            return RestartDecision::QuarantineForever;
+        }
+        if self.restarts >= self.max_restarts {
+            self.state = ServiceRunState::Faulted;
+            self.next_restart_ns = None;
+            return RestartDecision::GiveUpFaulted;
+        }
+        self.restarts = self.restarts.saturating_add(1);
+        let shift = self.restarts.saturating_sub(1).min(4);
+        let delay = SERVICE_BACKOFF_BASE_NS
+            .saturating_mul(1u64 << shift)
+            .min(SERVICE_BACKOFF_MAX_NS);
+        let restart_at_ns = now_ns.saturating_add(delay);
+        self.state = ServiceRunState::Backoff;
+        self.next_restart_ns = Some(restart_at_ns);
+        RestartDecision::ScheduleRestartAt {
+            attempt: self.restarts,
+            restart_at_ns,
+        }
+    }
+
+    /// Returns whether a scheduled backoff restart is now due.
+    pub fn restart_due(&self, now_ns: u64) -> bool {
+        self.state == ServiceRunState::Backoff
+            && self
+                .next_restart_ns
+                .is_some_and(|due| now_ns >= due)
+    }
+
+    /// Transitions from `Backoff` to `Running` once the fresh Ring-3 instance has spawned.
+    pub fn on_restart_launched(&mut self) {
+        self.state = ServiceRunState::Running;
+        self.next_restart_ns = None;
+    }
+
+    /// Handles a failed restart attempt (e.g. hardware unplugged or ESP read error).
+    pub fn on_restart_failed(&mut self, now_ns: u64, hardware_quarantined: bool) -> RestartDecision {
+        self.on_unexpected_exit(now_ns, hardware_quarantined)
+    }
+}

@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
+use cranos_runtime::block_volume::crc32_ieee;
 use cranos_runtime::driver_sdk::{
-    DRIVER_ABI_VERSION, DRIVER_STORE_BANKS, DeviceMatch, DriverCapability, DriverManifest,
-    DriverPolicyError, DriverRegistry, DriverStoreIo, GRANT_INFO_WIRE_LEN, GRANT_KIND_PCI_DMA,
-    GRANT_KIND_PCI_IRQ, GRANT_KIND_PCI_MMIO, GRANT_KIND_SIM, GRANT_KIND_USB_HID,
-    GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry, GrantTable, HID_REPORT_WIRE_LEN,
-    HidQueue, HidReport, IrqGrantTarget, MAX_DRIVER_DMA_BYTES,
+    DRIVER_ABI_VERSION, DRIVER_STORE_BANKS, DRIVER_STORE_MAGIC_V2, DeviceMatch, DriverCapability,
+    DriverLaunchMode, DriverManifest, DriverPolicyError, DriverRegistry, DriverStoreIo,
+    GRANT_INFO_WIRE_LEN, GRANT_KIND_PCI_DMA, GRANT_KIND_PCI_IRQ, GRANT_KIND_PCI_MMIO,
+    GRANT_KIND_SIM, GRANT_KIND_USB_HID, GRANT_KIND_USB_INTERFACE, GrantHandle, GrantInfoEntry,
+    GrantTable, HID_REPORT_WIRE_LEN, HidQueue, HidReport, IrqGrantTarget, MAX_DRIVER_DMA_BYTES,
     MAX_DRIVER_MMIO_BYTES, MAX_DRIVER_RECEIPTS, MAX_PCI_DMA_COPY_LEN, MAX_RECEIPT_DETAIL_BYTES,
     PCI_MMIO_FLAG_ALLOW_WRITE, PciDmaBufHeader, PciDmaInfo, PciMmioReq, SIM_CMD_XOR_MASK,
     SIM_CTRL_ARM_IRQ, SIM_REG_CMD, SIM_REG_COUNT, SIM_REG_CTRL, SIM_REG_DATA0, SIM_REG_STATUS,
@@ -13,6 +14,10 @@ use cranos_runtime::driver_sdk::{
     SimFaultMode, USB_FLAG_ALLOW_BULK, USB_FLAG_ALLOW_CONTROL, USB_MAX_CONTROL_LEN,
     UsbBulkReqHeader, UsbControlReqHeader, UsbEndpointDesc, UsbInterfaceDesc, driver_elf_filename,
     persist_registry_to, restore_registry_from, truncate_utf8_bytes, validate_usb_control_setup,
+};
+use cranos_runtime::driver_service::{
+    MAX_SERVICE_RESTARTS, RestartDecision, SERVICE_BACKOFF_BASE_NS, SVC_MAX_PAYLOAD_LEN,
+    SVC_MAX_PENDING_REQS, ServiceChannel, ServiceIpcHeader, ServiceRestartPolicy, ServiceRunState,
 };
 use cranos_runtime::worker::{EACCES, EINVAL, ENOENT};
 
@@ -32,6 +37,7 @@ fn sample_manifest(
         device: DeviceMatch::Sim { device_id: 1 },
         capabilities: caps,
         dma_budget_bytes: dma,
+        launch_mode: DriverLaunchMode::OneShot,
     }
 }
 
@@ -54,6 +60,7 @@ fn sample_pci_manifest(
         },
         capabilities: caps,
         dma_budget_bytes: dma,
+        launch_mode: DriverLaunchMode::OneShot,
     }
 }
 
@@ -334,6 +341,7 @@ fn grant_info_hid_wire_and_registry_persistence_roundtrip_and_reject_corruption(
             interface: 0,
         }],
         dma_budget_bytes: 0,
+        launch_mode: DriverLaunchMode::OneShot,
     };
     assert_eq!(driver_elf_filename(&usb_v1.elf_sha256), "DEADBEEF.DRV");
     let mut usb_v2 = usb_v1.clone();
@@ -699,6 +707,7 @@ fn usb_interface_manifest_grants_control_validator_and_store_roundtrip() {
             allow_bulk: true,
         }],
         dma_budget_bytes: 0,
+        launch_mode: DriverLaunchMode::OneShot,
     };
     assert!(valid_manifest.validate(false).is_ok());
 
@@ -927,6 +936,7 @@ fn pci_mmio_and_dma_grants_enforce_exact_bdf_alignment_bounds_and_persistence() 
             },
         ],
         dma_budget_bytes: 4096,
+        launch_mode: DriverLaunchMode::OneShot,
     };
     assert_eq!(
         edu_manifest.validate(false),
@@ -1202,6 +1212,7 @@ fn pci_irq_capability_enforces_iommu_single_bdf_handle_isolation_and_persistence
             },
         ],
         dma_budget_bytes: 0,
+        launch_mode: DriverLaunchMode::OneShot,
     };
 
     // PciIrq requires Bus Master for MSI writes, so it MUST fail closed without IOMMU even when
@@ -1298,4 +1309,194 @@ fn pci_irq_capability_enforces_iommu_single_bdf_handle_isolation_and_persistence
     assert_eq!(persist_registry_to(&mut io, None, &mut reg).unwrap(), 0);
     let restored = restore_registry_from(&io);
     assert_eq!(restored.registry.installed("pci-edu-irq"), Some(&irq_only));
+}
+
+#[test]
+fn driver_service_channel_bounds_peek_commit_forgery_cancel_and_abort() {
+    let hdr = ServiceIpcHeader {
+        req_id: 7,
+        status: -2,
+        payload_len: 128,
+    };
+    assert_eq!(ServiceIpcHeader::decode(&hdr.encode()), Some(hdr));
+    assert_eq!(
+        ServiceIpcHeader::decode(
+            &ServiceIpcHeader {
+                req_id: 0,
+                status: 0,
+                payload_len: 4
+            }
+            .encode()
+        ),
+        None
+    );
+    assert_eq!(
+        ServiceIpcHeader::decode(
+            &ServiceIpcHeader {
+                req_id: 1,
+                status: 0,
+                payload_len: (SVC_MAX_PAYLOAD_LEN + 1) as u32
+            }
+            .encode()
+        ),
+        None
+    );
+
+    let mut ch = ServiceChannel::new(42);
+    assert_eq!(
+        ch.enqueue_request(0, b"bad".to_vec()),
+        Err("invalid zero service request id")
+    );
+    assert!(ch.enqueue_request(1, vec![0u8; SVC_MAX_PAYLOAD_LEN + 1]).is_err());
+
+    for id in 1..=(SVC_MAX_PENDING_REQS as u64) {
+        ch.enqueue_request(id, format!("req-{id}").into_bytes())
+            .unwrap();
+    }
+    assert!(ch.enqueue_request(99, b"overflow".to_vec()).is_err());
+
+    // Peek does NOT dequeue (so EFAULT/ENOSPC during Ring-3 write never drops a request).
+    assert_eq!(ch.peek_next_request(), Some((1, b"req-1".as_slice())));
+    assert_eq!(ch.peek_next_request(), Some((1, b"req-1".as_slice())));
+    assert!(!ch.commit_in_flight(2));
+    assert!(ch.commit_in_flight(1));
+    assert_eq!(ch.in_flight_id(), Some(1));
+    assert_eq!(ch.peek_next_request(), None);
+
+    // Forged/wrong req_id and oversized replies fail closed with EINVAL.
+    assert_eq!(ch.submit_reply(2, 0, b"wrong".to_vec()), Err(EINVAL));
+    assert_eq!(ch.submit_reply(0, 0, b"zero".to_vec()), Err(EINVAL));
+    assert_eq!(
+        ch.submit_reply(1, 0, vec![0u8; SVC_MAX_PAYLOAD_LEN + 1]),
+        Err(EINVAL)
+    );
+    assert_eq!(ch.submit_reply(1, 0, b"ok-1".to_vec()), Ok(()));
+    assert_eq!(ch.requests_handled(), 1);
+    assert_eq!(ch.submit_reply(1, 0, b"dup".to_vec()), Err(EINVAL));
+    let r1 = ch.peek_reply(1).unwrap();
+    assert!(r1.ok && r1.instance_id == 42 && r1.payload == b"ok-1");
+
+    // Explicit cancellation works for both queued and in-flight requests.
+    assert!(ch.cancel_request(3));
+    assert!(!ch.is_pending(3));
+    assert_eq!(
+        ch.peek_reply(3).unwrap().error.as_deref(),
+        Some("request cancelled")
+    );
+    assert!(ch.commit_in_flight(2));
+    assert!(ch.cancel_request(2));
+    assert_eq!(ch.in_flight_id(), None);
+    assert_eq!(ch.submit_reply(2, 0, b"late".to_vec()), Err(EINVAL));
+
+    // Abort wakes both in-flight and remaining queued callers cleanly.
+    assert!(ch.commit_in_flight(4));
+    let aborted = ch.abort_all("service crashed");
+    assert_eq!(aborted.len(), 5);
+    assert!(!ch.has_work());
+    assert_eq!(
+        ch.peek_reply(4).unwrap().error.as_deref(),
+        Some("service crashed")
+    );
+}
+
+#[test]
+fn driver_service_restart_policy_and_v2_to_v3_launch_mode_persistence() {
+    let mut policy = ServiceRestartPolicy::new(MAX_SERVICE_RESTARTS);
+    policy.on_manual_start().unwrap();
+    assert_eq!(policy.state, ServiceRunState::Running);
+
+    let mut now = 1_000_000_000u64;
+    for attempt in 1..=MAX_SERVICE_RESTARTS {
+        let dec = policy.on_unexpected_exit(now, false);
+        let expected_delay = SERVICE_BACKOFF_BASE_NS << (attempt - 1);
+        assert_eq!(
+            dec,
+            RestartDecision::ScheduleRestartAt {
+                attempt,
+                restart_at_ns: now + expected_delay,
+            }
+        );
+        assert_eq!(policy.state, ServiceRunState::Backoff);
+        assert!(!policy.restart_due(now + expected_delay - 1));
+        assert!(policy.restart_due(now + expected_delay));
+        now += expected_delay;
+        policy.on_restart_launched();
+        assert_eq!(policy.state, ServiceRunState::Running);
+    }
+
+    assert_eq!(
+        policy.on_unexpected_exit(now, false),
+        RestartDecision::GiveUpFaulted
+    );
+    assert_eq!(policy.state, ServiceRunState::Faulted);
+    assert!(!policy.restart_due(u64::MAX));
+
+    policy.on_manual_start().unwrap();
+    assert_eq!(policy.restarts, 0);
+    policy.on_manual_stop(false);
+    assert_eq!(policy.state, ServiceRunState::Stopped);
+
+    policy.on_manual_start().unwrap();
+    assert_eq!(
+        policy.on_unexpected_exit(now, true),
+        RestartDecision::QuarantineForever
+    );
+    assert_eq!(policy.state, ServiceRunState::Quarantined);
+    assert!(policy.on_manual_start().is_err());
+
+    // Service launch_mode persists across two-bank store encode/decode (CRNDRV03).
+    let mut svc_manifest = sample_manifest(
+        1,
+        0x91,
+        vec![DriverCapability::SimDevice {
+            device_id: 1,
+            max_regs: 16,
+            allow_write: true,
+        }],
+        0,
+    );
+    svc_manifest.launch_mode = DriverLaunchMode::Service;
+    let mut reg = DriverRegistry::new();
+    reg.record_trial(&svc_manifest, false, true, None, String::from("ok"))
+        .unwrap();
+    reg.install(svc_manifest.clone(), false).unwrap();
+    let mut io = FakeDriverStoreIo::new();
+    assert_eq!(persist_registry_to(&mut io, None, &mut reg).unwrap(), 0);
+    let restored = restore_registry_from(&io);
+    assert_eq!(
+        restored.registry.installed("sim-sensor").unwrap().launch_mode,
+        DriverLaunchMode::Service
+    );
+
+    // Construct an exact legacy CRNDRV02 store blob containing an installed Sim driver (no
+    // launch_mode byte) and verify backwards-compatible decode into DriverLaunchMode::OneShot.
+    let mut legacy_payload = Vec::new();
+    legacy_payload.extend_from_slice(&5u64.to_le_bytes()); // generation = 5
+    legacy_payload.extend_from_slice(&1u32.to_le_bytes()); // 1 installed driver
+    legacy_payload.extend_from_slice(&(10u16).to_le_bytes());
+    legacy_payload.extend_from_slice(b"sim-legacy");
+    legacy_payload.extend_from_slice(&DRIVER_ABI_VERSION.to_le_bytes());
+    legacy_payload.extend_from_slice(&1u32.to_le_bytes()); // rev = 1
+    legacy_payload.push(0); // rollback = None
+    legacy_payload.push(0); // source_sha256 = None
+    legacy_payload.extend_from_slice(&[0xAB; 32]); // elf_sha256
+    legacy_payload.push(1); // DeviceMatch::Sim
+    legacy_payload.extend_from_slice(&1u32.to_le_bytes()); // device_id = 1
+    legacy_payload.extend_from_slice(&0u64.to_le_bytes()); // dma_budget = 0
+    legacy_payload.push(1); // 1 capability
+    legacy_payload.push(GRANT_KIND_SIM);
+    legacy_payload.extend_from_slice(&1u32.to_le_bytes());
+    legacy_payload.extend_from_slice(&16u16.to_le_bytes());
+    legacy_payload.push(1); // allow_write = true
+    legacy_payload.push(0); // previous = None
+    legacy_payload.extend_from_slice(&0u32.to_le_bytes()); // 0 receipts
+    let mut legacy_blob = Vec::with_capacity(12 + legacy_payload.len());
+    legacy_blob.extend_from_slice(DRIVER_STORE_MAGIC_V2);
+    legacy_blob.extend_from_slice(&crc32_ieee(&legacy_payload).to_le_bytes());
+    legacy_blob.extend_from_slice(&legacy_payload);
+    let decoded_v2 = DriverRegistry::decode(&legacy_blob).unwrap();
+    assert_eq!(decoded_v2.generation(), 5);
+    let legacy_installed = decoded_v2.installed("sim-legacy").unwrap();
+    assert_eq!(legacy_installed.launch_mode, DriverLaunchMode::OneShot);
+    assert_eq!(legacy_installed.revision, 1);
 }

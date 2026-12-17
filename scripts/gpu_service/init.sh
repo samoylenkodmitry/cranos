@@ -92,20 +92,24 @@ if [[ ! -c /dev/dri/renderD128 ]]; then
     mknod -m 666 /dev/dri/renderD128 c 226 128
 fi
 
-# A diagnostic image can check the render device's own primary node.
-# Never try an unrelated card or turn on scanout when this check succeeds.
+# Inventory is read-only. Never probe a different GPU just because its
+# primary node has a lower number. No inventory is valid on probe failure.
+display_args=()
+primary=
+for card in /dev/dri/card[0-9]*; do
+    [[ -c $card && /sys/class/drm/${card##*/}/device -ef /sys/class/drm/renderD128/device ]] || continue
+    primary=$card
+    if /usr/bin/cranos_display_owner --inventory "$card" > /run/cranos-displays; then
+        display_args=(--display-inventory /run/cranos-displays)
+    fi
+    break
+done
 if [[ -f /mnt/etc/cranos-check-console || -f /etc/cranos-check-console ]]; then
-    check_console() {
-        local card
-        for card in /dev/dri/card[0-9]*; do
-            [[ -c $card && /sys/class/drm/${card##*/}/device -ef /sys/class/drm/renderD128/device ]] || continue
-            /usr/bin/cranos_display_owner --check-console "$card"
-            return $?
-        done
+    if [[ -z $primary ]]; then
         echo "display owner return=unavailable reason=no-matching-primary" >&2
-        return 1
-    }
-    check_console || echo "GPU service continues without display ownership" >&2
+    elif ! /usr/bin/cranos_display_owner --check-console "$primary"; then
+        echo "GPU service continues without display ownership" >&2
+    fi
 fi
 
 if [[ -c /dev/hvc0 ]]; then
@@ -130,7 +134,7 @@ if [[ -c /dev/hvc0 ]]; then
             nvenc_args=(--nvenc-socket /run/cranos-nvenc.sock)
         fi
     fi
-    /usr/bin/cranos_gpu_service --device /dev/hvc0 "${nvenc_args[@]}"
+    /usr/bin/cranos_gpu_service --device /dev/hvc0 "${nvenc_args[@]}" "${display_args[@]}"
     exit $?
 fi
 

@@ -1262,6 +1262,19 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn dev_http_status(code: u16) -> &'static str {
+    match code {
+        400 => "400 Bad Request",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        409 => "409 Conflict",
+        500 => "500 Internal Server Error",
+        501 => "501 Not Implemented",
+        503 => "503 Service Unavailable",
+        _ => "422 Unprocessable Entity",
+    }
+}
+
 fn url_decode(raw: &str) -> String {
     let b = raw.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -3092,30 +3105,16 @@ impl NetStack {
             match crate::dev_loop::set_policy_user_json(body_part) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err((code, err)) => {
-                    let status = match code {
-                        400 => "400 Bad Request",
-                        403 => "403 Forbidden",
-                        500 => "500 Internal Server Error",
-                        503 => "503 Service Unavailable",
-                        _ => "422 Unprocessable Entity",
-                    };
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
-                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                    self.send_api_http_response(conn_idx, dev_http_status(code), "application/json", &body);
                 }
             }
         } else if method == "POST" && path_base == "/dev/cancel" {
             match crate::dev_loop::cancel_json(body_part) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err((code, err)) => {
-                    let status = match code {
-                        400 => "400 Bad Request",
-                        404 => "404 Not Found",
-                        500 => "500 Internal Server Error",
-                        503 => "503 Service Unavailable",
-                        _ => "422 Unprocessable Entity",
-                    };
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
-                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                    self.send_api_http_response(conn_idx, dev_http_status(code), "application/json", &body);
                 }
             }
         } else if method == "POST" && (path_base == "/dev/op" || path_base == "/dev/llm_op") {
@@ -3127,17 +3126,8 @@ impl NetStack {
             match crate::dev_loop::exec_op_json(caller, body_part) {
                 Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
                 Err((code, err)) => {
-                    let status = match code {
-                        400 => "400 Bad Request",
-                        403 => "403 Forbidden",
-                        404 => "404 Not Found",
-                        409 => "409 Conflict",
-                        500 => "500 Internal Server Error",
-                        503 => "503 Service Unavailable",
-                        _ => "422 Unprocessable Entity",
-                    };
                     let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
-                    self.send_api_http_response(conn_idx, status, "application/json", &body);
+                    self.send_api_http_response(conn_idx, dev_http_status(code), "application/json", &body);
                 }
             }
         } else if method == "POST" && path_base == "/vm/probe" {

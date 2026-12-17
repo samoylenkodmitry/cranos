@@ -3859,9 +3859,8 @@ pub async fn run_installed(
     };
     let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
     let requested_vcpus = target.vcpus as u8;
-    let kernel_path = select_guest_kernel_path();
     let res = workspace_job_ex(
-        kernel_path,
+        STOCK_GUEST_KERNEL_PATH,
         "/EFI/cranos/CRANOSBL.CPO",
         Some(&target.disk()),
         target.memory_mib,
@@ -3909,7 +3908,6 @@ pub async fn run_installed(
     })
 }
 
-const FAST_GUEST_KERNEL_PATH: &str = "vol0:/cranos/vmlinuz-fast";
 const STOCK_GUEST_KERNEL_PATH: &str = "vol0:/boot/vmlinuz-linux-lts";
 
 struct CachedBootAsset {
@@ -3921,9 +3919,7 @@ static BOOT_ASSET_CACHE: crate::sync::SpinMutex<Vec<CachedBootAsset>> =
     crate::sync::SpinMutex::new(Vec::new());
 
 fn is_cacheable_boot_asset(path: &str) -> bool {
-    path.ends_with("/vmlinuz-fast")
-        || path.ends_with("/vmlinuz-linux-lts")
-        || path.ends_with("/CRANOSBL.CPO")
+    path.ends_with("/vmlinuz-linux-lts") || path.ends_with("/CRANOSBL.CPO")
 }
 
 async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<Vec<u8>>, bool), String> {
@@ -3963,14 +3959,6 @@ async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<
         }
     }
     Ok((arc, false))
-}
-
-fn select_guest_kernel_path() -> &'static str {
-    if crate::ext4::OpenFile::open(FAST_GUEST_KERNEL_PATH).is_ok() {
-        FAST_GUEST_KERNEL_PATH
-    } else {
-        STOCK_GUEST_KERNEL_PATH
-    }
 }
 
 /// Cooperatively boots the single on-demand Linux GPU-service micro-VM owning the physical RTX

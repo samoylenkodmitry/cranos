@@ -3,7 +3,22 @@ set -eu
 cd "$WINEPREFIX/drive_c/Program Files (x86)/Steam"
 vr_host_pid=
 vr_audio_pid=
+locked_vrpath_dir=
+locked_vrpath_file=
+unlock_vrpath() {
+    local dir="$1"
+    local file="$2"
+    if [[ -n $dir && -d $dir ]]; then
+        chmod u+rwx "$dir" 2>/dev/null || true
+    fi
+    if [[ -n $file && -f $file ]]; then
+        chmod u+rw "$file" 2>/dev/null || true
+    fi
+}
 cleanup() {
+    if [[ -n $locked_vrpath_dir || -n $locked_vrpath_file ]]; then
+        unlock_vrpath "$locked_vrpath_dir" "$locked_vrpath_file"
+    fi
     if [[ -n $vr_audio_pid ]]; then
         kill "$vr_audio_pid" 2>/dev/null || true
         wait "$vr_audio_pid" 2>/dev/null || true
@@ -64,8 +79,18 @@ unblock_steamvr_driver() {
 resolve_vr_user_dir() {
     local users_dir="$WINEPREFIX/drive_c/users"
     local user_dir=""
+    local passwd_user=""
+    if [[ -r /etc/passwd ]]; then
+        local pw_name pw_x pw_uid _rest
+        while IFS=: read -r pw_name pw_x pw_uid _rest; do
+            if [[ $pw_uid == "${UID:-}" && -n $pw_name ]]; then
+                passwd_user="$pw_name"
+                break
+            fi
+        done < /etc/passwd
+    fi
     local cand
-    for cand in "${USER:-}" "${LOGNAME:-}"; do
+    for cand in "${USER:-}" "${LOGNAME:-}" "$passwd_user" app; do
         if [[ -n $cand && -d "$users_dir/$cand" ]]; then
             user_dir="$users_dir/$cand"
             break
@@ -80,21 +105,32 @@ resolve_vr_user_dir() {
         done
     fi
     if [[ -z $user_dir ]]; then
-        user_dir="$users_dir/${USER:-${LOGNAME:-app}}"
+        user_dir="$users_dir/${USER:-${LOGNAME:-${passwd_user:-app}}}"
     fi
     printf '%s' "$user_dir"
 }
 
 write_vrpath_if_changed() {
     local expected="$1"
+    local lock_ro="${2:-0}"
     local user_dir
     user_dir=$(resolve_vr_user_dir)
     if [[ -n $user_dir ]]; then
         local openvr_dir="$user_dir/AppData/Local/openvr"
         local vrpath="$openvr_dir/openvrpaths.vrpath"
+        unlock_vrpath "$openvr_dir" "$vrpath"
         mkdir -p "$openvr_dir"
         if [[ ! -f $vrpath || $(<"$vrpath") != "$expected" ]]; then
             printf '%s' "$expected" > "$vrpath"
+        fi
+        if (( lock_ro )); then
+            chmod 444 "$vrpath"
+            chmod 555 "$openvr_dir"
+            locked_vrpath_dir="$openvr_dir"
+            locked_vrpath_file="$vrpath"
+        else
+            locked_vrpath_dir=
+            locked_vrpath_file=
         fi
     fi
 }
@@ -135,7 +171,9 @@ system_reg_active_runtime_is_basalt() {
 
 register_openxr_direct_runtime() {
     local expected='{"jsonid": "vrpathreg", "runtime": ["C:\\cranvr\\opencomposite"], "version": 1}'
-    write_vrpath_if_changed "$expected"
+    # Steam rewrites openvrpaths.vrpath back to SteamVR at startup when writable.
+    # Lock the file and directory read-only for the OpenComposite session and unlock on exit.
+    write_vrpath_if_changed "$expected" 1
     local sys_reg="$WINEPREFIX/system.reg"
     if ! system_reg_active_runtime_is_basalt "$sys_reg"; then
         wine reg add 'HKLM\SOFTWARE\Khronos\OpenXR\1' /v ActiveRuntime /t REG_SZ \
@@ -149,7 +187,7 @@ register_steamvr_driver() {
     local steamvr_dir="$steam_dir/steamapps/common/SteamVR"
     if [[ -f $driver_manifest && -d $steamvr_dir ]]; then
         local expected='{"config": ["C:\\Program Files (x86)\\Steam\\config"], "external_drivers": ["C:\\cranvr\\steamvr"], "jsonid": "vrpathreg", "log": ["C:\\Program Files (x86)\\Steam\\logs"], "runtime": ["C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR"], "version": 1}'
-        write_vrpath_if_changed "$expected"
+        write_vrpath_if_changed "$expected" 0
         local sys_reg="$WINEPREFIX/system.reg"
         if system_reg_active_runtime_is_basalt "$sys_reg"; then
             if [[ -f "$steamvr_dir/steamxr_win64.json" ]]; then

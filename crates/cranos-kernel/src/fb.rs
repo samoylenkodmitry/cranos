@@ -2,19 +2,24 @@ mod blend;
 
 use alloc::vec::Vec;
 use core::arch::asm;
+#[cfg(feature = "avx2")]
 use core::arch::x86_64::{
-    __m256i, _mm_sfence, _mm256_loadu_si256, _mm256_setr_epi8, _mm256_shuffle_epi8,
-    _mm256_storeu_si256, _mm256_stream_si256,
+    __m256i, _mm256_loadu_si256, _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256,
+    _mm256_stream_si256,
 };
+#[cfg(feature = "avx2")]
+use self::blend::{blend_solid_row_avx2, composite_rgba_row_transparent_avx2};
 use self::blend::{
-    blend_solid_row_avx2, blend_solid_row_scalar, composite_rgba_row_transparent_avx2,
-    composite_rgba_row_transparent_scalar, pack_rgba_px, unpack_rgb_px,
+    blend_solid_row_scalar, composite_rgba_row_transparent_scalar, pack_rgba_px, unpack_rgb_px,
 };
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+#[cfg(feature = "avx2")]
+use core::sync::atomic::AtomicU8;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use cranos_boot_info::{FramebufferInfo, PixelFormat};
+#[cfg(feature = "avx2")]
 use cranos_llm::quant::SimdCaps;
 use cranos_runtime::bar1_console::{
     Bar1AccessState, Bar1ConsoleLifecycle, ConsoleGeometry, PANEL_SAMPLE_COUNT, PanelSnapshot,
@@ -24,7 +29,15 @@ use cranos_runtime::host_desktop::{CursorSnapshot, DesktopPixelFormat};
 
 use crate::sync::SpinMutex;
 
+#[cfg(feature = "avx2")]
 static UI_AVX2_CACHE: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+unsafe fn sfence() {
+    unsafe {
+        asm!("sfence", options(nostack, preserves_flags));
+    }
+}
 static UI_LAST_US: AtomicU64 = AtomicU64::new(0);
 static UI_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static UI_GPU_BLITS: AtomicU64 = AtomicU64::new(0);
@@ -251,7 +264,7 @@ pub(crate) fn bar1_console_diag() -> Bar1ConsoleDiag {
     let ty = 4usize.min(h - 1);
     let mx = (w / 4).min(w - 1);
     let my = (h / 2).min(h - 1);
-    unsafe { _mm_sfence() };
+    unsafe { sfence() };
     Bar1ConsoleDiag {
         writes_allowed,
         shift_bytes,
@@ -293,7 +306,7 @@ pub(crate) fn begin_service_bar1_probe() -> Option<u64> {
         sync_bar1_atomics(&st.lifecycle);
         next_gen
     };
-    unsafe { _mm_sfence() };
+    unsafe { sfence() };
 
     let mut snapshot = None;
     let mut reserved_bytes = 0u64;
@@ -518,7 +531,7 @@ fn verify_post_redraw_bar1_pixel(tag: &str, generation: u64, x: usize, y: usize)
     let y = y.min(h - 1);
     let expected = fb.shadow[y * w + x];
     if let Some(p) = fb.bar1_pixel_ptr(x, y) {
-        unsafe { _mm_sfence() };
+        unsafe { sfence() };
         let got = unsafe { p.read_volatile() };
         crate::kprintln!(
             "[fb] post-redraw BAR1 verify ({} gen={} ({},{}) shadow={:#010x} bar1={:#010x} match={})",
@@ -553,14 +566,21 @@ unsafe fn copy_packed_rows_to_bar1(
         let src_off = (y + row) * src_stride + x + clip.skip_pixels;
         let src_ptr = unsafe { src_base.add(src_off) };
         let dst_ptr = unsafe { fb.ptr.add(clip.bar1_word_offset) };
+        #[cfg(feature = "avx2")]
         if avx2 {
             unsafe { stream_u32_row_avx2(src_ptr, dst_ptr, clip.len_pixels) };
         } else {
             unsafe { core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, clip.len_pixels) };
         }
+        #[cfg(not(feature = "avx2"))]
+        {
+            let _ = avx2;
+            unsafe { core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, clip.len_pixels) };
+        }
     }
+    #[cfg(feature = "avx2")]
     if avx2 {
-        unsafe { sfence_avx2() };
+        unsafe { sfence() };
     }
 }
 
@@ -710,6 +730,11 @@ pub(crate) struct LiveFbInfo {
 
 #[inline]
 pub fn has_avx2() -> bool {
+    #[cfg(not(feature = "avx2"))]
+    {
+        false
+    }
+    #[cfg(feature = "avx2")]
     match UI_AVX2_CACHE.load(Ordering::Relaxed) {
         2 => true,
         1 => false,
@@ -795,6 +820,7 @@ pub(crate) fn write_shadow_pixels(src: &[u32]) {
     fb.mark_content_completed();
 }
 
+#[cfg(feature = "avx2")]
 #[inline]
 unsafe fn clflush_line(addr: usize) {
     unsafe {
@@ -802,6 +828,7 @@ unsafe fn clflush_line(addr: usize) {
     }
 }
 
+#[cfg(feature = "avx2")]
 #[target_feature(enable = "avx2")]
 unsafe fn convert_rgba_row_avx2(
     src: *const u8,
@@ -862,6 +889,7 @@ unsafe fn convert_rgba_row_avx2(
     }
 }
 
+#[cfg(feature = "avx2")]
 #[target_feature(enable = "avx2")]
 unsafe fn stream_u32_row_avx2(src: *const u32, dst: *mut u32, count: usize) {
     let mut i = 0usize;
@@ -878,11 +906,6 @@ unsafe fn stream_u32_row_avx2(src: *const u32, dst: *mut u32, count: usize) {
         unsafe { dst.add(i).write(*src.add(i)) };
         i += 1;
     }
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn sfence_avx2() {
-    _mm_sfence();
 }
 
 /// Measures paired full-screen `shadow -> BAR1` CPU present timings `(scalar_us, avx2_us)`.
@@ -924,14 +947,21 @@ pub(crate) fn bench_cpu_present_bar1(iters: usize) -> Option<(u64, u64)> {
         for y in 0..h {
             let src = unsafe { fb.shadow.as_ptr().add(y * w) };
             let dst = unsafe { fb.ptr.add(y * stride) };
+            #[cfg(feature = "avx2")]
             if avx2 {
                 unsafe { stream_u32_row_avx2(src, dst, w) };
             } else {
                 unsafe { core::ptr::copy_nonoverlapping(src, dst, w) };
             }
+            #[cfg(not(feature = "avx2"))]
+            {
+                let _ = avx2;
+                unsafe { core::ptr::copy_nonoverlapping(src, dst, w) };
+            }
         }
+        #[cfg(feature = "avx2")]
         if avx2 {
-            unsafe { sfence_avx2() };
+            unsafe { sfence() };
         }
     };
 
@@ -1965,7 +1995,7 @@ impl Framebuffer {
                 }
             }
         }
-        unsafe { core::arch::x86_64::_mm_sfence() };
+        unsafe { sfence() };
         self.cursor_drawn = false;
     }
 
@@ -2039,7 +2069,7 @@ impl Framebuffer {
                 }
             }
         }
-        unsafe { core::arch::x86_64::_mm_sfence() };
+        unsafe { sfence() };
         self.cursor_drawn = true;
         record_cursor_state(self.cursor_x, self.cursor_y, true, true);
         self.frame_seq = self.frame_seq.wrapping_add(1);
@@ -2081,10 +2111,13 @@ impl Framebuffer {
             return;
         }
         let bgrx = self.format == PixelFormat::Bgrx8;
+        #[cfg(feature = "avx2")]
         let avx2 = has_avx2();
+        #[cfg(feature = "avx2")]
         let copy_w = x1 - x0;
         for row in y0..y1 {
             let start = row * fb_w + x0;
+            #[cfg(feature = "avx2")]
             if avx2 {
                 unsafe {
                     blend_solid_row_avx2(
@@ -2100,6 +2133,8 @@ impl Framebuffer {
             } else {
                 blend_solid_row_scalar(&mut self.shadow[start..row * fb_w + x1], r, g, b, a, bgrx);
             }
+            #[cfg(not(feature = "avx2"))]
+            blend_solid_row_scalar(&mut self.shadow[start..row * fb_w + x1], r, g, b, a, bgrx);
         }
     }
 
@@ -2191,6 +2226,7 @@ impl Framebuffer {
         let copy_h = (y1 - y0) as usize;
         let stride_bytes = (src_stride_px as usize) * 4;
         let bgrx = self.format == PixelFormat::Bgrx8;
+        #[cfg(feature = "avx2")]
         let avx2 = has_avx2();
         for row in 0..copy_h {
             let sy = src_y as usize + skip_y + row;
@@ -2201,6 +2237,7 @@ impl Framebuffer {
             }
             let sh_off = (y0 as usize + row) * fb_w + x0 as usize;
             if !transparent {
+                #[cfg(feature = "avx2")]
                 if avx2 {
                     unsafe {
                         convert_rgba_row_avx2(
@@ -2211,22 +2248,25 @@ impl Framebuffer {
                             false,
                         );
                     }
-                } else {
-                    let src_row = &rgba[src_off..src_off + copy_w * 4];
-                    for col in 0..copy_w {
-                        self.shadow[sh_off + col] = pack_rgba_px(&src_row[col * 4..], bgrx);
-                    }
+                    continue;
                 }
-            } else if avx2 {
-                unsafe {
-                    composite_rgba_row_transparent_avx2(
-                        rgba.as_ptr().add(src_off),
-                        self.shadow.as_mut_ptr().add(sh_off),
-                        copy_w,
-                        bgrx,
-                    );
+                let src_row = &rgba[src_off..src_off + copy_w * 4];
+                for col in 0..copy_w {
+                    self.shadow[sh_off + col] = pack_rgba_px(&src_row[col * 4..], bgrx);
                 }
             } else {
+                #[cfg(feature = "avx2")]
+                if avx2 {
+                    unsafe {
+                        composite_rgba_row_transparent_avx2(
+                            rgba.as_ptr().add(src_off),
+                            self.shadow.as_mut_ptr().add(sh_off),
+                            copy_w,
+                            bgrx,
+                        );
+                    }
+                    continue;
+                }
                 composite_rgba_row_transparent_scalar(
                     &rgba[src_off..src_off + copy_w * 4],
                     &mut self.shadow[sh_off..sh_off + copy_w],

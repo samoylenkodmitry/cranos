@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["avx2"]
+# Enable 256-bit AVX2 framebuffer and LLM kernels (disable for Cranelift builds).
+avx2 = ["cranos-llm/avx2"]
 # Advertise one virtual output for service-backed Venus guests.
 venus-output = []
 # Embed Cranpose's full `desktop-demo` library crate over `PixelsRenderer` + HDA + TLS 1.3.
@@ -15,7 +17,7 @@ wgpu-custom = ["cranpose/wgpu-custom", "dep:cranpose-render-wgpu", "dep:cranpose
 
 [dependencies]
 cranos-boot-info = { path = "../cranos-boot-info" }
-cranos-llm = { path = "../cranos-llm" }
+cranos-llm = { path = "../cranos-llm", default-features = false }
 cranos-runtime = { path = "../cranos-runtime" }
 cranos-window = { path = "../cranos-window" }
 cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "b2fb7374ca6f1f9dfd1477125c0ab53e4eccfd91" }

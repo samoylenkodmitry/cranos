@@ -1,7 +1,8 @@
 mod bringup;
+mod trampoline;
 
 use alloc::vec::Vec;
-use core::arch::{asm, global_asm};
+use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -80,7 +81,7 @@ static GPU_SERVICE_SLOT: AtomicUsize = AtomicUsize::new(0);
 static GPU_SERVICE_APIC_ID: AtomicU32 = AtomicU32::new(0);
 
 // Fixed physical addresses in conventional low memory (< 1 MiB) for real-mode SIPI startup.
-const TRAMPOLINE_PHYS: u64 = 0x8000; // SIPI vector 0x08
+const TRAMPOLINE_PHYS: u64 = trampoline::PHYS_BASE as u64; // SIPI vector 0x08
 const MAILBOX_PHYS: u64 = 0x7000;
 
 const MAX_WORKERS: usize = 64;
@@ -92,93 +93,6 @@ struct ApMailbox {
     stack_top: u64,        // +16
     worker_id: u32,        // +24
     reply: bringup::Reply, // +28
-}
-
-// 16-bit real mode -> 32-bit protected mode -> 64-bit long mode AP trampoline.
-// Copied verbatim to physical address 0x8000 before sending INIT-SIPI-SIPI.
-global_asm!(
-    ".section .rodata",
-    ".global __ap_trampoline_start",
-    ".global __ap_trampoline_end",
-    "__ap_trampoline_start:",
-    ".code16",
-    "cli",
-    "cld",
-    "xor ax, ax",
-    "mov ds, ax",
-    "mov es, ax",
-    "mov ss, ax",
-    // Load temporary 32/64-bit GDT located at 0x8000 + (__ap_gdt_desc - __ap_trampoline_start)
-    // Encoding of 16-bit `lgdt [disp16]` with DS=0: 0F 01 16 <disp16>
-    ".byte 0x0F, 0x01, 0x16",
-    ".word 0x8000 + (__ap_gdt_desc - __ap_trampoline_start)",
-    // Enter 32-bit protected mode (CR0.PE = 1)
-    "mov eax, cr0",
-    "or eax, 1",
-    "mov cr0, eax",
-    // Far jump to 32-bit code selector 0x08
-    ".byte 0x66, 0xEA",
-    ".long 0x8000 + (__ap_pm32 - __ap_trampoline_start)",
-    ".word 0x0008",
-
-    ".code32",
-    "__ap_pm32:",
-    "mov ax, 0x10",
-    "mov ds, ax",
-    "mov es, ax",
-    "mov ss, ax",
-    "mov fs, ax",
-    "mov gs, ax",
-    // Enable PAE (CR4.PAE = 1 << 5)
-    "mov eax, cr4",
-    "or eax, 0x20",
-    "mov cr4, eax",
-    // Load PML4 physical address from mailbox at 0x7000
-    "mov eax, dword ptr [0x7000]",
-    "mov cr3, eax",
-    // Enable Long Mode (IA32_EFER.LME = 1 << 8)
-    "mov ecx, 0xC0000080",
-    "rdmsr",
-    "or eax, 0x100",
-    "wrmsr",
-    // Enable Paging (CR0.PG = 1 << 31)
-    "mov eax, cr0",
-    "or eax, 0x80000000",
-    "mov cr0, eax",
-    // Far jump to 64-bit code selector 0x18
-    ".byte 0xEA",
-    ".long 0x8000 + (__ap_lm64 - __ap_trampoline_start)",
-    ".word 0x0018",
-
-    ".code64",
-    "__ap_lm64:",
-    "mov ax, 0x10",
-    "mov ds, ax",
-    "mov es, ax",
-    "mov ss, ax",
-    // Load per-AP stack and worker_id from mailbox at 0x7000
-    "mov rsp, qword ptr [0x7010]",
-    "sub rsp, 8",
-    "xor rbp, rbp",
-    "mov edi, dword ptr [0x7018]",
-    "mov rax, qword ptr [0x7008]",
-    "jmp rax",
-
-    ".balign 8",
-    "__ap_gdt:",
-    ".quad 0x0000000000000000", // 0x00 null
-    ".quad 0x00CF9A000000FFFF", // 0x08 32-bit code
-    ".quad 0x00CF92000000FFFF", // 0x10 data
-    ".quad 0x00AF9A000000FFFF", // 0x18 64-bit code
-    "__ap_gdt_desc:",
-    ".word 31",
-    ".long 0x8000 + (__ap_gdt - __ap_trampoline_start)",
-    "__ap_trampoline_end:",
-);
-
-unsafe extern "C" {
-    static __ap_trampoline_start: u8;
-    static __ap_trampoline_end: u8;
 }
 
 type WorkFn = fn(worker_id: usize, total_workers: usize, ctx: *const ());
@@ -612,10 +526,11 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
 
     // Copy 16-bit -> 64-bit trampoline to 0x8000.
     unsafe {
-        let start = &__ap_trampoline_start as *const u8;
-        let end = &__ap_trampoline_end as *const u8;
-        let len = end as usize - start as usize;
-        core::ptr::copy_nonoverlapping(start, TRAMPOLINE_PHYS as *mut u8, len);
+        core::ptr::copy_nonoverlapping(
+            trampoline::BYTES.as_ptr(),
+            TRAMPOLINE_PHYS as *mut u8,
+            trampoline::BYTES.len(),
+        );
     }
 
     let failed = bringup::start(

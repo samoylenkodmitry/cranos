@@ -68,7 +68,7 @@ pub unsafe extern "C" fn sys_rand(recv_buf: *mut u32, words: usize) {
     }
 }
 
-fn cpu_has_rdrand() -> bool {
+pub(crate) fn cpu_has_rdrand() -> bool {
     use core::sync::atomic::{AtomicU8, Ordering};
     static CACHED: AtomicU8 = AtomicU8::new(0);
     match CACHED.load(Ordering::Relaxed) {
@@ -81,11 +81,11 @@ fn cpu_has_rdrand() -> bool {
     supported
 }
 
-fn try_rdrand_u64() -> Option<u64> {
+pub(crate) fn try_rdrand_u64() -> Option<u64> {
     if !cpu_has_rdrand() {
         return None;
     }
-    for _ in 0..10 {
+    for _ in 0..16 {
         let val: u64;
         let ok: u8;
         unsafe {

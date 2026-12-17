@@ -1780,8 +1780,6 @@ fn kernel_main(
     trace.mark("i2c");
     let (devices, pci_buses) = pci::discover(roots);
     trace.mark("pci");
-    let (xhci_ctrls, xhci_hids) = xhci::init(boot_info.pml4_phys_addr, devices);
-    trace.mark("usb");
     let nvme_disks = nvme::init(boot_info.pml4_phys_addr, devices);
     trace.mark("nvme");
     ring0::init(boot_info.pml4_phys_addr);
@@ -1818,10 +1816,10 @@ fn kernel_main(
         || model_cfg.is_some()
         || boot_info.airgap_mode != 0
     {
-        while startup.pending() {
-            startup.step(boot_info, &mut trace);
-        }
+        startup.drain(boot_info, &mut trace);
     }
+    let xhci_ctrls = xhci::controller_count();
+    let xhci_hids = xhci::hid_device_count();
     let ext4_vols = startup.ext4;
     let ntfs_vols = startup.ntfs;
     let discovered_models = core::mem::take(&mut startup.models);
@@ -1928,7 +1926,7 @@ fn kernel_main(
         huge_pages_1g: boot_info.has_1gib_pages != 0,
         barrier_ns,
         gop_res: format!("{}x{}", boot_info.fb.width, boot_info.fb.height),
-        input_summary: format!("{} xHCI ctrl / {} USB HID + PS/2", xhci_ctrls, xhci_hids),
+        input_summary: startup.input_summary(),
         storage_summary: startup.storage_summary(nvme_disks, esp_vols),
         audio_summary: startup.audio_summary(),
         net_summary: if startup.pending() {
@@ -2014,6 +2012,7 @@ fn kernel_main(
     let mut cursor_x = (boot_info.fb.width as f32) * 0.5;
     let mut cursor_y = (boot_info.fb.height as f32) * 0.5;
     let mut cursor_moved = xhci_hids > 0;
+    let mut last_usb_ctrls = xhci_ctrls;
     let mut last_usb_hids = xhci_hids;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
     trace.mark("ui");
@@ -2188,8 +2187,14 @@ fn kernel_main(
 
         // Poll once per pass. Guest state lives in the job, independently of
         // the HTTP connection, model, chat history or foreground window.
-        let guest_busy =
-            tools::poll_guest() | worker::poll_worker() | driver_host::poll() | dev_loop::poll();
+        // Wait for deferred device discovery (SATA, USB xHCI, volumes, audio,
+        // network) before running restored driver boot probes or services.
+        let drivers_busy = if deferred.is_none() {
+            driver_host::poll() | dev_loop::poll()
+        } else {
+            false
+        };
+        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy;
         if terminal_build.as_ref().is_some_and(tools::is_build_complete)
             && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
         {
@@ -3242,20 +3247,21 @@ fn kernel_main(
             }
         }
 
-        // Detect hot-plugged / unplugged USB HID devices and show cursor immediately.
+        // Detect USB controller completion and hot-plugged / unplugged USB HID devices.
+        let cur_usb_ctrls = xhci::controller_count();
         let cur_usb_hids = xhci::hid_device_count();
-        if cur_usb_hids != last_usb_hids {
+        if cur_usb_ctrls != last_usb_ctrls || cur_usb_hids != last_usb_hids {
             if cur_usb_hids > last_usb_hids {
                 cursor_moved = true;
                 hw_fb.draw_cursor(cursor_x as u32, cursor_y as u32);
             }
+            last_usb_ctrls = cur_usb_ctrls;
             last_usb_hids = cur_usb_hids;
             let mut s = shared.borrow_mut();
             s.usb_hid_count = cur_usb_hids;
             s.sys.input_summary = format!(
                 "{} xHCI ctrl / {} USB HID + PS/2",
-                xhci::controller_count(),
-                cur_usb_hids
+                cur_usb_ctrls, cur_usb_hids
             );
             s.notify();
         }
@@ -5260,6 +5266,8 @@ fn kernel_main(
                 let mut s = shared.borrow_mut();
                 s.ext4_count = startup.ext4;
                 s.ntfs_count = startup.ntfs;
+                s.usb_hid_count = xhci::hid_device_count();
+                s.sys.input_summary = startup.input_summary();
                 s.sys.storage_summary = startup.storage_summary(nvme_disks, esp_vols);
                 s.sys.audio_summary = startup.audio_summary();
                 s.sys.net_summary = net::summary_line();

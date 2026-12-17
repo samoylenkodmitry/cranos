@@ -1529,3 +1529,41 @@ fn driver_service_restart_policy_and_v2_to_v3_launch_mode_persistence() {
     assert_eq!(legacy_installed.launch_mode, DriverLaunchMode::OneShot);
     assert_eq!(legacy_installed.revision, 1);
 }
+
+#[test]
+fn driver_service_binary_hex_ipc_roundtrip_and_validation() {
+    use cranos_runtime::driver_service::{decode_hex_bytes, encode_hex_bytes};
+
+    // Lossless roundtrip of an arbitrary non-UTF-8 L2 Ethernet frame containing 0x00/0x80/0xFE/0xFF.
+    let frame: Vec<u8> = vec![
+        0x02, 0x42, 0xAC, 0x11, 0x00, 0x99, // dst MAC
+        0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC, // src MAC
+        0x88, 0xB5, // EtherType 0x88B5
+        0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, // arbitrary binary payload
+    ];
+    let hex = encode_hex_bytes(&frame);
+    assert_eq!(hex, "0242ac110099525400aabbcc88b500017f80feff");
+    assert_eq!(decode_hex_bytes(&hex, SVC_MAX_PAYLOAD_LEN).unwrap(), frame);
+    assert_eq!(
+        decode_hex_bytes(&hex.to_ascii_uppercase(), SVC_MAX_PAYLOAD_LEN).unwrap(),
+        frame
+    );
+    assert_eq!(decode_hex_bytes("", SVC_MAX_PAYLOAD_LEN).unwrap(), Vec::<u8>::new());
+
+    // Negative hex validation: odd length, non-hex char, and exceeding max_bytes.
+    assert!(decode_hex_bytes("abc", SVC_MAX_PAYLOAD_LEN).is_err());
+    assert!(decode_hex_bytes("0g", SVC_MAX_PAYLOAD_LEN).is_err());
+    assert!(decode_hex_bytes("001122", 2).is_err());
+
+    let mut ch = ServiceChannel::new(42);
+    ch.enqueue_request(1, frame.clone()).unwrap();
+    assert_eq!(ch.peek_next_request(), Some((1, frame.as_slice())));
+    assert!(ch.commit_in_flight(1));
+    let mut reply_frame = frame.clone();
+    reply_frame.extend_from_slice(&[0xCA, 0xFE, 0x00, 0xFF]);
+    ch.submit_reply(1, 0, reply_frame.clone()).unwrap();
+    let rep = ch.peek_reply(1).unwrap();
+    assert!(rep.ok);
+    assert_eq!(rep.payload, reply_frame);
+    assert_eq!(encode_hex_bytes(&rep.payload), format!("{hex}cafe00ff"));
+}

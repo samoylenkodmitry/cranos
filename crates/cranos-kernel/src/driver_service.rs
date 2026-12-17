@@ -30,8 +30,9 @@ use cranos_runtime::driver_sdk::{
     driver_elf_filename, truncate_utf8_bytes,
 };
 use cranos_runtime::driver_service::{
-    MAX_DRIVER_SERVICES, MAX_SERVICE_RESTARTS, SVC_MAX_COMPLETED_REPLIES, ServiceChannel,
-    ServiceReply, ServiceRestartPolicy, ServiceRunState,
+    MAX_DRIVER_SERVICES, MAX_SERVICE_RESTARTS, SVC_MAX_COMPLETED_REPLIES, SVC_MAX_PAYLOAD_LEN,
+    ServiceChannel, ServiceReply, ServiceRestartPolicy, ServiceRunState, decode_hex_bytes,
+    encode_hex_bytes,
 };
 use cranos_runtime::worker::{DEFAULT_MEMORY_LIMIT, Workspace};
 
@@ -68,6 +69,8 @@ struct ServiceTeardownSnapshot {
     iommu_io_page_fault: bool,
     iommu_quarantined: bool,
     iommu_ram_reusable: bool,
+    iommu_flr_attempted: usize,
+    iommu_flr_ok: bool,
 }
 
 impl ServiceTeardownSnapshot {
@@ -85,6 +88,8 @@ impl ServiceTeardownSnapshot {
             iommu_io_page_fault: out.pci_teardown.io_page_fault,
             iommu_quarantined: out.pci_teardown.quarantined,
             iommu_ram_reusable: out.pci_teardown.ram_reusable,
+            iommu_flr_attempted: out.pci_teardown.flr_attempted,
+            iommu_flr_ok: out.pci_teardown.flr_ok,
         }
     }
 
@@ -888,7 +893,7 @@ pub fn stop_json(body: &str) -> Result<String, String> {
     );
     let esc = crate::tools::json_escape;
     Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"was_running\":{},\"cancelled_queued\":{},\"instance_id\":{},\"state\":\"{}\",\"exit_code\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"iommu_quarantined\":{},\"allocated_bytes\":{}}}\n",
+        "{{\"ok\":true,\"name\":\"{}\",\"was_running\":{},\"cancelled_queued\":{},\"instance_id\":{},\"state\":\"{}\",\"exit_code\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"iommu_quarantined\":{},\"flr_attempted\":{},\"flr_ok\":{},\"allocated_bytes\":{}}}\n",
         esc(name),
         was_running,
         cancelled_queued,
@@ -899,6 +904,8 @@ pub fn stop_json(body: &str) -> Result<String, String> {
         snap.active_grants_after,
         snap.leaked_bytes,
         hw_quarantined,
+        snap.iommu_flr_attempted,
+        snap.iommu_flr_ok,
         process::allocated()
     ))
 }
@@ -911,7 +918,20 @@ pub fn call_json(body: &str) -> Result<String, String> {
         return Err(String::from("service_call payload must be a JSON object"));
     }
     let name = driver_host::req_str(&parsed, "name")?;
-    let payload = driver_host::req_str(&parsed, "payload")?;
+    let payload_text = driver_host::opt_str(&parsed, "payload")?;
+    let payload_hex = driver_host::opt_str(&parsed, "payload_hex")?;
+    let payload_bytes = match (payload_text, payload_hex) {
+        (Some(text), None) => text.as_bytes().to_vec(),
+        (None, Some(hex)) => decode_hex_bytes(hex, SVC_MAX_PAYLOAD_LEN)?,
+        (Some(_), Some(_)) => {
+            return Err(String::from(
+                "specify either 'payload' or 'payload_hex', not both",
+            ));
+        }
+        (None, None) => {
+            return Err(String::from("'payload' or 'payload_hex' string required"));
+        }
+    };
 
     let mut sup = supervisor();
     let Some(svc) = sup.services.get_mut(name) else {
@@ -928,7 +948,7 @@ pub fn call_json(body: &str) -> Result<String, String> {
         .proc
         .service_ipc_mut()
         .ok_or_else(|| String::from("service IPC channel unavailable"))?;
-    ch.enqueue_request(req_id, payload.as_bytes().to_vec())
+    ch.enqueue_request(req_id, payload_bytes)
         .map_err(String::from)?;
     run.idle_yielded = false;
     let instance_id = run.instance_id;
@@ -944,18 +964,20 @@ pub fn call_json(body: &str) -> Result<String, String> {
 fn format_completed_reply_json(name: &str, rep: &ServiceReply) -> String {
     let esc = crate::tools::json_escape;
     let payload_str = String::from_utf8_lossy(&rep.payload);
+    let payload_hex = encode_hex_bytes(&rep.payload);
     let err_json = match rep.error.as_deref() {
         Some(e) => format!("\"{}\"", esc(e)),
         None => String::from("null"),
     };
     format!(
-        "{{\"ok\":{},\"pending\":false,\"name\":\"{}\",\"req_id\":{},\"instance_id\":{},\"status\":{},\"payload\":\"{}\",\"error\":{}}}\n",
+        "{{\"ok\":{},\"pending\":false,\"name\":\"{}\",\"req_id\":{},\"instance_id\":{},\"status\":{},\"payload\":\"{}\",\"payload_hex\":\"{}\",\"error\":{}}}\n",
         rep.ok,
         esc(name),
         rep.req_id,
         rep.instance_id,
         rep.status,
         esc(&payload_str),
+        payload_hex,
         err_json
     )
 }
@@ -1075,7 +1097,7 @@ pub(crate) fn status_snapshot() -> (usize, usize, Vec<String>) {
                 .fault_vector
                 .map_or_else(|| String::from("null"), |v| format!("{v}"));
             format!(
-                "{{\"name\":\"{}\",\"revision\":{},\"state\":\"{}\",\"running\":{},\"instance_id\":{},\"restarts\":{},\"max_restarts\":{},\"faults\":{},\"requests_handled\":{},\"pending_requests\":{},\"active_grants\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"iommu_active\":{},\"process_bytes\":{},\"cpu_ns\":{},\"slices\":{},\"last_exit_code\":{},\"last_fault_vector\":{},\"last_revoked\":{},\"last_leaked_bytes\":{},\"last_iommu_quarantined\":{},\"last_error\":{}}}",
+                "{{\"name\":\"{}\",\"revision\":{},\"state\":\"{}\",\"running\":{},\"instance_id\":{},\"restarts\":{},\"max_restarts\":{},\"faults\":{},\"requests_handled\":{},\"pending_requests\":{},\"active_grants\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"iommu_active\":{},\"process_bytes\":{},\"cpu_ns\":{},\"slices\":{},\"last_exit_code\":{},\"last_fault_vector\":{},\"last_revoked\":{},\"last_leaked_bytes\":{},\"last_iommu_quarantined\":{},\"last_flr_attempted\":{},\"last_flr_ok\":{},\"last_error\":{}}}",
                 esc(&s.name),
                 s.revision,
                 s.policy.state.as_str(),
@@ -1098,6 +1120,8 @@ pub(crate) fn status_snapshot() -> (usize, usize, Vec<String>) {
                 s.last_teardown.total_revoked,
                 s.last_teardown.leaked_bytes,
                 s.last_teardown.hardware_quarantined(),
+                s.last_teardown.iommu_flr_attempted,
+                s.last_teardown.iommu_flr_ok,
                 err_json
             )
         })

@@ -19,7 +19,8 @@ use cranos_runtime::process::BASE;
 use cranos_runtime::worker::{
     DEFAULT_MEMORY_LIMIT, EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ELOOP, ENAMETOOLONG, ENOENT,
     ENOMEM, ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH, MAX_STDIO_BYTES,
-    SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV, SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_DRV_OP,
+    O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_TRUNC, SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV,
+    SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_DRV_OP,
     SYS_ENVIRON, SYS_EXIT, SYS_FSTAT, SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR,
     SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME,
     SYS_RMDIR, SYS_SEEK, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION,
@@ -39,6 +40,8 @@ const MAX_SPAWN_REQ_BYTES: usize = 64 * 1024;
 const DEFAULT_TIME_BUDGET_NS: u64 = 15_000_000_000;
 const WORKER_SLICE_MS: u64 = 2;
 const MAX_SYSCALLS_PER_SLICE: usize = 256;
+const MACRO_CHILD_MEMORY_LIMIT: usize = 64 << 20;
+const MACRO_CHILD_TIME_BUDGET_NS: u64 = 10_000_000_000;
 
 pub(crate) fn write_sized_reply(space: &mut Space, data: &[u8], out_ptr: u64, out_cap: u64) -> i64 {
     if out_ptr == 0 && out_cap == 0 {
@@ -149,6 +152,7 @@ pub struct HeadlessProcess {
     pci_binding: Option<crate::driver_host::PciDriverBinding>,
     service_ipc: Option<ServiceChannel>,
     yield_slice: bool,
+    readonly: bool,
 }
 
 impl Drop for HeadlessProcess {
@@ -245,6 +249,7 @@ impl HeadlessProcess {
             pci_binding: None,
             service_ipc: None,
             yield_slice: false,
+            readonly: false,
         })
     }
 
@@ -598,13 +603,22 @@ impl HeadlessProcess {
                     }
                 }
             }
-            SYS_OPEN => match self.read_scoped_path(a0, a1) {
-                Ok(path) => match self.fds.open(workspace, &path, a2) {
-                    Ok(fd) => fd as i64,
-                    Err(e) => e,
-                },
-                Err(e) => e,
-            },
+            SYS_OPEN => {
+                if self.readonly
+                    && ((a2 & 3) != O_RDONLY
+                        || (a2 & (O_CREAT | O_EXCL | O_TRUNC | O_APPEND)) != 0)
+                {
+                    EACCES
+                } else {
+                    match self.read_scoped_path(a0, a1) {
+                        Ok(path) => match self.fds.open(workspace, &path, a2) {
+                            Ok(fd) => fd as i64,
+                            Err(e) => e,
+                        },
+                        Err(e) => e,
+                    }
+                }
+            }
             SYS_CLOSE => match self.fds.close(a0) {
                 Ok(()) => 0,
                 Err(e) => e,
@@ -621,13 +635,19 @@ impl HeadlessProcess {
                 Ok(_) => EINVAL,
                 Err(e) => e,
             },
-            SYS_REMOVE => match self.read_scoped_path(a0, a1) {
-                Ok(path) => match workspace.remove(&path) {
-                    Ok(()) => 0,
-                    Err(e) => e,
-                },
-                Err(e) => e,
-            },
+            SYS_REMOVE => {
+                if self.readonly {
+                    EACCES
+                } else {
+                    match self.read_scoped_path(a0, a1) {
+                        Ok(path) => match workspace.remove(&path) {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        },
+                        Err(e) => e,
+                    }
+                }
+            }
             SYS_LIST => match self.read_scoped_path(a0, a1) {
                 Ok(prefix) => match workspace.list_matching(&prefix) {
                     Ok(list) => write_sized_reply(&mut self.space, &list, a2, a3),
@@ -718,27 +738,45 @@ impl HeadlessProcess {
                 },
                 Err(e) => e,
             },
-            SYS_MKDIR => match self.read_scoped_path(a0, a1) {
-                Ok(path) => match workspace.mkdir(&path) {
-                    Ok(()) => 0,
-                    Err(e) => e,
-                },
-                Err(e) => e,
-            },
-            SYS_RMDIR => match self.read_scoped_path(a0, a1) {
-                Ok(path) => match workspace.rmdir(&path) {
-                    Ok(()) => 0,
-                    Err(e) => e,
-                },
-                Err(e) => e,
-            },
-            SYS_RENAME => match (self.read_scoped_path(a0, a1), self.read_scoped_path(a2, a3)) {
-                (Ok(from), Ok(to)) => match workspace.rename(&from, &to) {
-                    Ok(()) => 0,
-                    Err(e) => e,
-                },
-                (Err(e), _) | (_, Err(e)) => e,
-            },
+            SYS_MKDIR => {
+                if self.readonly {
+                    EACCES
+                } else {
+                    match self.read_scoped_path(a0, a1) {
+                        Ok(path) => match workspace.mkdir(&path) {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        },
+                        Err(e) => e,
+                    }
+                }
+            }
+            SYS_RMDIR => {
+                if self.readonly {
+                    EACCES
+                } else {
+                    match self.read_scoped_path(a0, a1) {
+                        Ok(path) => match workspace.rmdir(&path) {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        },
+                        Err(e) => e,
+                    }
+                }
+            }
+            SYS_RENAME => {
+                if self.readonly {
+                    EACCES
+                } else {
+                    match (self.read_scoped_path(a0, a1), self.read_scoped_path(a2, a3)) {
+                        (Ok(from), Ok(to)) => match workspace.rename(&from, &to) {
+                            Ok(()) => 0,
+                            Err(e) => e,
+                        },
+                        (Err(e), _) | (_, Err(e)) => e,
+                    }
+                }
+            }
             SYS_GETCWD => {
                 let cwd_wire = if self.cwd.is_empty() {
                     String::from("/")
@@ -879,21 +917,35 @@ impl HeadlessProcess {
         if remaining_time == 0 {
             return Some(EACCES);
         }
+        let is_macro_worker = req.elf_path.starts_with("macros/");
         let child_cfg = WorkerConfig {
             args: req.args,
             env: req.envs,
             stdin: Vec::new(),
-            memory_limit: remaining_mem,
-            time_budget_ns: remaining_time,
-            depth: self.depth + 1,
+            memory_limit: if is_macro_worker {
+                remaining_mem.min(MACRO_CHILD_MEMORY_LIMIT)
+            } else {
+                remaining_mem
+            },
+            time_budget_ns: if is_macro_worker {
+                remaining_time.min(MACRO_CHILD_TIME_BUDGET_NS)
+            } else {
+                remaining_time
+            },
+            depth: if is_macro_worker {
+                MAX_SPAWN_DEPTH - 1
+            } else {
+                self.depth + 1
+            },
         };
-        let child = match HeadlessProcess::load(elf_bytes, child_cfg) {
+        let mut child = match HeadlessProcess::load(elf_bytes, child_cfg) {
             Ok(proc) => proc,
             Err(msg) => {
                 crate::kprintln!("[worker] child load '{}' failed: {msg}", req.elf_path);
                 return Some(if msg.contains("memory") { ENOMEM } else { EINVAL });
             }
         };
+        child.readonly = is_macro_worker;
         self.peak_bytes = self
             .peak_bytes
             .max(self.space.bytes().saturating_add(child.bytes()));

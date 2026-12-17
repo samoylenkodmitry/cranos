@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -69,15 +70,62 @@ def prepare(rust, work):
     return modules
 
 
-def compile_source_macro(rustc, target, sysroot, remaps, source, work):
+def write_rustc_metadata_obj(rmeta_path, out_obj):
+    """Wrap raw rustc .rmeta bytes in a non-SHF_ALLOC ELF64 .rustc section object.
+
+    rust-lld copies non-alloc sections outside every PT_LOAD segment so the static
+    Ring-3 worker keeps its exact W^X memory image while cranos-rustc can read
+    proc-macro crate metadata via standard ELF `.rustc` section lookup.
+    """
+    rmeta = rmeta_path.read_bytes()
+    if len(rmeta) < 8 or rmeta[:4] != b"rust":
+        raise ValueError(f"invalid rustc metadata header in {rmeta_path}")
+    packed = rmeta[:8] + struct.pack("<Q", len(rmeta)) + rmeta
+    shstrtab = b"\x00.rustc\x00.shstrtab\x00"
+    ehdr_size = 64
+    rustc_off = ehdr_size
+    shstr_off = rustc_off + len(packed)
+    raw_end = shstr_off + len(shstrtab)
+    pad = (-raw_end) & 7
+    shoff = raw_end + pad
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        1,          # ET_REL
+        62,         # EM_X86_64
+        1,          # EV_CURRENT
+        0,          # e_entry
+        0,          # e_phoff
+        shoff,      # e_shoff
+        0,          # e_flags
+        ehdr_size,  # e_ehsize
+        0,          # e_phentsize
+        0,          # e_phnum
+        64,         # e_shentsize
+        3,          # e_shnum
+        2,          # e_shstrndx
+    )
+    sh_null = b"\x00" * 64
+    sh_rustc = struct.pack(
+        "<IIQQQQIIQQ",
+        1, 1, 0, 0, rustc_off, len(packed), 0, 0, 1, 0,
+    )
+    sh_strtab = struct.pack(
+        "<IIQQQQIIQQ",
+        8, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0,
+    )
+    out_obj.write_bytes(ehdr + packed + shstrtab + (b"\x00" * pad) + sh_null + sh_rustc + sh_strtab)
+
+
+def compile_source_macro(rustc, target, sysroot, remaps, source, work, crate_name="macros"):
     obj, meta = work / "macros.o", work / "libmacros.rmeta"
-    common = [*rustc, "--edition=2024", "--crate-name=macros", "--crate-type=proc-macro",
+    common = [*rustc, "--edition=2024", f"--crate-name={crate_name}", "--crate-type=proc-macro",
               "--target", str(target), "--sysroot", str(sysroot), "-Zunstable-options",
               "-Ccodegen-units=1", "-Cpanic=abort", "-Copt-level=2", *remaps, str(source)]
     subprocess.run([*common, f"--emit=obj={obj},metadata={meta}"], check=True)
     root = subprocess.check_output([*rustc, "-Zls=root", str(meta)], text=True)
     expanded = subprocess.check_output([*common, "-Zunpretty=expanded"], text=True)
-    return obj, [], root, expanded
+    return obj, meta, [], root, expanded
 
 
 def parse_build_script_stdout(stdout):
@@ -334,10 +382,10 @@ def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, featu
     build_target_unit(root_idx)
     root = subprocess.check_output([*rustc, "-Zls=root", str(meta)], text=True)
     expanded = subprocess.check_output([*root_common, "-Zunpretty=expanded"], env=root_env, text=True)
-    return obj, dep_rlibs, root, expanded
+    return obj, meta, dep_rlibs, root, expanded
 
 
-def build(rust, source, work, dest, *, manifest=None, package=None, features=None, no_default_features=False):
+def build(rust, source, work, dest, *, manifest=None, package=None, features=None, no_default_features=False, crate_name="macros"):
     rustc = ["rustc", f"+{PINNED_TOOLCHAIN}"]
     if f"commit-hash: {PINNED_COMMIT}" not in subprocess.check_output(rustc + ["-vV"], text=True).splitlines():
         raise ValueError("unexpected rustc revision")
@@ -378,15 +426,23 @@ def build(rust, source, work, dest, *, manifest=None, package=None, features=Non
             if TARGET in p.parts and p.suffix in (".rlib", ".rmeta"):
                 (libs / p.name).symlink_to(p)
     if source is not None:
-        obj, dep_rlibs, root, expanded = compile_source_macro(rustc, target, sysroot, remaps, source, work)
+        obj, meta, dep_rlibs, root, expanded = compile_source_macro(
+            rustc, target, sysroot, remaps, source, work, crate_name=crate_name
+        )
     else:
-        obj, dep_rlibs, root, expanded = compile_cargo_macro(
+        obj, meta, dep_rlibs, root, expanded = compile_cargo_macro(
             rustc, target, sysroot, remaps, manifest, package, features, no_default_features, rust, work
         )
+    meta_obj = work / "rustc_meta.o"
+    write_rustc_metadata_obj(meta, meta_obj)
     registry = work / "registry.rs"
     registry.write_text(registrar(root, expanded))
     env["CRANOS_MACRO_REGISTRY"] = str(registry)
-    link_args = [f"-Clink-arg=-T{ROOT}/crates/cranos-user/app.ld", f"-Clink-arg={obj}"]
+    link_args = [
+        f"-Clink-arg=-T{ROOT}/crates/cranos-user/app.ld",
+        f"-Clink-arg={obj}",
+        f"-Clink-arg={meta_obj}",
+    ]
     if dep_rlibs:
         link_args.append("-Clink-arg=--start-group")
         link_args.extend(f"-Clink-arg={rlib}" for rlib in dep_rlibs)
@@ -436,12 +492,15 @@ if __name__ == "__main__":
     source_kind.add_argument("--source", type=Path, help="Standalone single-file proc-macro crate (.rs)")
     source_kind.add_argument("--manifest-path", type=Path, help="Cargo.toml of a proc-macro crate or workspace")
     parser.add_argument("--package", help="Cargo package name (required with --manifest-path)")
+    parser.add_argument("--crate-name", default="macros", help="Crate name for --source mode (default: macros)")
     parser.add_argument("--features", help="Comma-separated Cargo features for --manifest-path")
     parser.add_argument("--no-default-features", action="store_true")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     if args.manifest_path and not args.package:
         parser.error("--package is required with --manifest-path")
+    if args.manifest_path and args.crate_name != "macros":
+        parser.error("--crate-name is only valid with --source")
     if args.source and (args.package or args.features or args.no_default_features):
         parser.error("--package/--features/--no-default-features require --manifest-path")
     with tempfile.TemporaryDirectory(prefix="cranos-macro-") as temp:
@@ -454,4 +513,5 @@ if __name__ == "__main__":
             package=args.package,
             features=args.features,
             no_default_features=args.no_default_features,
+            crate_name=args.crate_name,
         )

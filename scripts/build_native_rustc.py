@@ -1275,6 +1275,16 @@ pub fn cranos_codegen_backend(name: Option<&str>) -> Result<Box<dyn CodegenBacke
     sub(
         "compiler/rustc_session/src/filesearch.rs",
         (
+            "                if !prefixes.iter().any(|prefix| filename.starts_with(prefix)) {\n"
+            "                    return None;\n"
+            "                }",
+            "                if !prefixes.iter().any(|prefix| filename.starts_with(prefix))\n"
+            '                    && !(cfg!(target_os = "cranos") && filename.ends_with(".elf"))\n'
+            "                {\n"
+            "                    return None;\n"
+            "                }",
+        ),
+        (
             '#[cfg(target_os = "wasi")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Err("dll_path is not supported on WASI".to_string())\n}',
             '#[cfg(target_os = "cranos")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Ok(PathBuf::from("/lib/librustc_driver.so"))\n}\n\n#[cfg(target_os = "wasi")]\npub unsafe fn dll_path(_function: *mut std::ffi::c_void) -> Result<PathBuf, String> {\n    Err("dll_path is not supported on WASI".to_string())\n}',
         ),
@@ -1284,6 +1294,16 @@ pub fn cranos_codegen_backend(name: Option<&str>) -> Result<Box<dyn CodegenBacke
         lambda t: t.replace(
             '    target_os = "wasi",',
             '    target_os = "cranos",\n    target_os = "wasi",',
+        ),
+    )
+    planned["compiler/rustc_expand/src/cranos_proc_macro.rs"] = (
+        root / "tools/native-rustc/cranos_proc_macro.rs"
+    ).read_text()
+    sub(
+        "compiler/rustc_expand/src/lib.rs",
+        (
+            "pub mod proc_macro;",
+            '#[cfg(target_os = "cranos")]\npub mod cranos_proc_macro;\npub mod proc_macro;',
         ),
     )
     patch_tracked(
@@ -1320,23 +1340,167 @@ pub fn cranos_codegen_backend(name: Option<&str>) -> Result<Box<dyn CodegenBacke
             '    ) -> Result<T, DylibError> {\n'
             '        Err(DylibError::DlOpen(\n'
             '            path.display().to_string(),\n'
-            '            String::from("dynamic dylib loading unsupported on CranOS Stage 2"),\n'
+            '            String::from("dynamic dylib loading unsupported on CranOS"),\n'
             '        ))\n'
             '    }\n\n'
             '    pub(crate) fn dlsym_proc_macros(\n'
             '        path: &Path,\n'
             '        _stable_crate_id: StableCrateId,\n'
             '    ) -> Result<&\'static [ProcMacroClient], DylibError> {\n'
-            '        Err(DylibError::DlOpen(\n'
-            '            path.display().to_string(),\n'
-            '            String::from("dynamic proc-macro loading unsupported on CranOS Stage 2"),\n'
-            '        ))\n'
+            '        if path.is_file() {\n'
+            '            Ok(&[])\n'
+            '        } else {\n'
+            '            Err(DylibError::DlOpen(\n'
+            '                path.display().to_string(),\n'
+            '                String::from("missing CranOS proc-macro worker binary"),\n'
+            '            ))\n'
+            '        }\n'
             '    }\n'
             '}\n'
             '#[cfg(not(target_os = "cranos"))]\n'
             'mod imp {\n' + hd_orig + '\n}\n'
             'pub use imp::{DylibError, load_symbol_from_dylib};\n'
             'pub(crate) use imp::dlsym_proc_macros;\n'
+        ),
+    )
+    sub(
+        "compiler/rustc_metadata/src/locator.rs",
+        (
+            "        let mut should_check_staticlibs = true;\n"
+            "        for (prefix, suffix, kind) in [\n"
+            "            (rlib_prefix.as_str(), rlib_suffix, CrateFlavor::Rlib),\n"
+            "            (rmeta_prefix.as_str(), rmeta_suffix, CrateFlavor::Rmeta),\n"
+            "            (dylib_prefix, dylib_suffix, CrateFlavor::Dylib),\n"
+            "            (interface_prefix, interface_suffix, CrateFlavor::SDylib),\n"
+            "        ] {",
+            "        let cranos_macro_prefix = format!(\"{}{}\", self.crate_name, extra_prefix);\n"
+            "        let mut search_patterns = vec![\n"
+            "            (rlib_prefix.as_str(), rlib_suffix, CrateFlavor::Rlib),\n"
+            "            (rmeta_prefix.as_str(), rmeta_suffix, CrateFlavor::Rmeta),\n"
+            "            (dylib_prefix.as_str(), dylib_suffix.as_ref(), CrateFlavor::Dylib),\n"
+            "            (interface_prefix.as_str(), interface_suffix, CrateFlavor::SDylib),\n"
+            "        ];\n"
+            '        if cfg!(target_os = "cranos") && self.is_proc_macro {\n'
+            '            search_patterns.push((cranos_macro_prefix.as_str(), ".elf", CrateFlavor::Dylib));\n'
+            "        }\n"
+            "        let mut should_check_staticlibs = true;\n"
+            "        for (prefix, suffix, kind) in search_patterns {",
+        ),
+        (
+            "            let dll_prefix = self.target.dll_prefix.as_ref();\n"
+            "            let dll_suffix = self.target.dll_suffix.as_ref();\n"
+            "            if file.starts_with(dll_prefix) && file.ends_with(dll_suffix) {",
+            "            let dll_prefix = self.target.dll_prefix.as_ref();\n"
+            "            let dll_suffix = self.target.dll_suffix.as_ref();\n"
+            "            if (file.starts_with(dll_prefix) && file.ends_with(dll_suffix))\n"
+            '                || (cfg!(target_os = "cranos") && self.is_proc_macro && file.ends_with(".elf"))\n'
+            "            {",
+        ),
+        (
+            "        if header.triple != self.tuple {",
+            "        let triple_mismatch = if cfg!(target_os = \"cranos\") && self.is_proc_macro {\n"
+            "            header.triple.tuple() != self.tuple.tuple()\n"
+            "        } else {\n"
+            "            header.triple != self.tuple\n"
+            "        };\n"
+            "        if triple_mismatch {",
+        ),
+    )
+    sub(
+        "compiler/rustc_metadata/src/rmeta/decoder.rs",
+        (
+            "use rustc_expand::proc_macro::{AttrProcMacro, BangProcMacro, DeriveProcMacro};",
+            '#[cfg(target_os = "cranos")]\n'
+            "use rustc_expand::cranos_proc_macro::{CranosAttrProcMacro, CranosBangProcMacro, CranosDeriveProcMacro};\n"
+            '#[cfg(not(target_os = "cranos"))]\n'
+            "use rustc_expand::proc_macro::{AttrProcMacro, BangProcMacro, DeriveProcMacro};",
+        ),
+        (
+            "    fn raw_proc_macro(&self, tcx: TyCtxt<'_>, id: DefIndex) -> (ProcMacroClient, ProcMacroKind) {",
+            '    #[cfg(not(target_os = "cranos"))]\n'
+            "    fn raw_proc_macro(&self, tcx: TyCtxt<'_>, id: DefIndex) -> (ProcMacroClient, ProcMacroKind) {",
+        ),
+        (
+            "    fn load_proc_macro<'tcx>(&self, tcx: TyCtxt<'tcx>, id: DefIndex) -> SyntaxExtension {\n"
+            "        let (name, kind, helper_attrs) = match self.raw_proc_macro(tcx, id) {\n"
+            "            (client, ProcMacroKind::CustomDerive { trait_name, attributes }) => {\n"
+            "                let helper_attrs =\n"
+            "                    attributes.into_iter().map(|attr| Symbol::intern(&attr)).collect();\n"
+            "                (\n"
+            "                    trait_name,\n"
+            "                    SyntaxExtensionKind::Derive(Arc::new(DeriveProcMacro { client })),\n"
+            "                    helper_attrs,\n"
+            "                )\n"
+            "            }\n"
+            "            (client, ProcMacroKind::Attr { name }) => {\n"
+            "                (name, SyntaxExtensionKind::Attr(Arc::new(AttrProcMacro { client })), Vec::new())\n"
+            "            }\n"
+            "            (client, ProcMacroKind::Bang { name }) => {\n"
+            "                (name, SyntaxExtensionKind::Bang(Arc::new(BangProcMacro { client })), Vec::new())\n"
+            "            }\n"
+            "        };",
+            "    fn load_proc_macro<'tcx>(&self, tcx: TyCtxt<'tcx>, id: DefIndex) -> SyntaxExtension {\n"
+            '        #[cfg(target_os = "cranos")]\n'
+            "        let (name, kind, helper_attrs) = {\n"
+            "            let _ = self.raw_proc_macros;\n"
+            "            let (slot, (_id, raw_kind)) = self\n"
+            "                .root\n"
+            "                .proc_macro_data\n"
+            "                .as_ref()\n"
+            "                .unwrap()\n"
+            "                .macros\n"
+            "                .decode((self, tcx))\n"
+            "                .enumerate()\n"
+            "                .find(|(_pos, (i, _))| *i == id)\n"
+            "                .unwrap();\n"
+            "            let worker_path = self\n"
+            "                .source\n"
+            "                .dylib\n"
+            "                .clone()\n"
+            '                .expect("no worker binary for a proc-macro crate");\n'
+            "            match raw_kind.decode((self, tcx)) {\n"
+            "                ProcMacroKind::CustomDerive { trait_name, attributes } => {\n"
+            "                    let helper_attrs =\n"
+            "                        attributes.into_iter().map(|attr| Symbol::intern(&attr)).collect();\n"
+            "                    (\n"
+            "                        trait_name,\n"
+            "                        SyntaxExtensionKind::Derive(Arc::new(CranosDeriveProcMacro {\n"
+            "                            worker_path,\n"
+            "                            slot,\n"
+            "                        })),\n"
+            "                        helper_attrs,\n"
+            "                    )\n"
+            "                }\n"
+            "                ProcMacroKind::Attr { name } => (\n"
+            "                    name,\n"
+            "                    SyntaxExtensionKind::Attr(Arc::new(CranosAttrProcMacro { worker_path, slot })),\n"
+            "                    Vec::new(),\n"
+            "                ),\n"
+            "                ProcMacroKind::Bang { name } => (\n"
+            "                    name,\n"
+            "                    SyntaxExtensionKind::Bang(Arc::new(CranosBangProcMacro { worker_path, slot })),\n"
+            "                    Vec::new(),\n"
+            "                ),\n"
+            "            }\n"
+            "        };\n"
+            '        #[cfg(not(target_os = "cranos"))]\n'
+            "        let (name, kind, helper_attrs) = match self.raw_proc_macro(tcx, id) {\n"
+            "            (client, ProcMacroKind::CustomDerive { trait_name, attributes }) => {\n"
+            "                let helper_attrs =\n"
+            "                    attributes.into_iter().map(|attr| Symbol::intern(&attr)).collect();\n"
+            "                (\n"
+            "                    trait_name,\n"
+            "                    SyntaxExtensionKind::Derive(Arc::new(DeriveProcMacro { client })),\n"
+            "                    helper_attrs,\n"
+            "                )\n"
+            "            }\n"
+            "            (client, ProcMacroKind::Attr { name }) => {\n"
+            "                (name, SyntaxExtensionKind::Attr(Arc::new(AttrProcMacro { client })), Vec::new())\n"
+            "            }\n"
+            "            (client, ProcMacroKind::Bang { name }) => {\n"
+            "                (name, SyntaxExtensionKind::Bang(Arc::new(BangProcMacro { client })), Vec::new())\n"
+            "            }\n"
+            "        };",
         ),
     )
     clif_deps = "\n".join(

@@ -21,8 +21,8 @@ const MAX_MACRO_WORKER_BYTES: usize = 16 << 20;
 const MAX_MACRO_WORKERS_TOTAL: usize = 32 << 20;
 const MAX_MACROS_PER_UNIT: usize = 8;
 const MAX_TOTAL_MACROS: usize = 32;
-pub const MAX_MACRO_REQUEST_BYTES: usize = 8192;
-pub const MAX_MACRO_REPLY_BYTES: usize = 16384;
+pub const MAX_MACRO_REQUEST_BYTES: usize = 128 * 1024;
+pub const MAX_MACRO_REPLY_BYTES: usize = 240 * 1024;
 const PLAN: &str = "plan";
 const LOCK: &str = "cranos/Cargo.lock";
 
@@ -49,7 +49,7 @@ pub fn decode_macro_reply(stdout: &[u8]) -> Result<&str> {
         .split_once('\n')
         .ok_or("missing macro reply length")?;
     if len_str.is_empty()
-        || len_str.len() > 5
+        || len_str.len() > 6
         || !len_str.bytes().all(|b| b.is_ascii_digit())
         || (len_str.len() > 1 && len_str.starts_with('0'))
     {
@@ -211,10 +211,12 @@ struct Unit {
     edition: String,
     path: String,
     manifest_dir: String,
+    out_dir: Option<String>,
     features: Vec<String>,
     deps: Vec<(String, usize)>,
     settings: Settings,
     macros: Vec<MacroExpansion>,
+    proc_macros: Vec<(String, String)>,
 }
 
 fn resolve_manifest_dir(path: &str, index: Option<&Index>) -> String {
@@ -233,6 +235,19 @@ fn resolve_manifest_dir(path: &str, index: Option<&Index>) -> String {
     } else {
         format!("/{parent}")
     }
+}
+
+fn resolve_out_dir(manifest_dir: &str, index: &Index) -> Option<String> {
+    let rel = manifest_dir.trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    let prefix = format!("{rel}/out/");
+    index
+        .files()
+        .iter()
+        .any(|f| !f.executable() && f.path.starts_with(&prefix))
+        .then(|| format!("/{rel}/out"))
 }
 
 /// Only compiler inputs from the pinned plan can reach the invocation.
@@ -313,7 +328,7 @@ impl Plan {
             .map_err(|_| "invalid frozen plan encoding")?
             .lines();
         let header: Vec<_> = rows.next().unwrap_or_default().split(' ').collect();
-        let [version @ ("v1" | "v2" | "v3"), toolchain, snapshot] = header.as_slice() else {
+        let [version @ ("v1" | "v2" | "v3" | "v4"), toolchain, snapshot] = header.as_slice() else {
             return Err("invalid frozen plan header");
         };
         if digest(toolchain)? != compiler {
@@ -325,7 +340,7 @@ impl Plan {
         let mut referenced_workers: BTreeSet<String> = BTreeSet::new();
         let mut total_macros = 0usize;
         for row in rows {
-            if matches!(*version, "v2" | "v3")
+            if matches!(*version, "v2" | "v3" | "v4")
                 && let Some(field) = row.strip_prefix("cargo:")
             {
                 let unit = units
@@ -334,7 +349,7 @@ impl Plan {
                 unit.settings.record(field)?;
                 continue;
             }
-            if *version == "v3"
+            if matches!(*version, "v3" | "v4")
                 && let Some(rest) = row.strip_prefix("macro:")
             {
                 let unit = units
@@ -384,6 +399,37 @@ impl Plan {
                 total_macros += 1;
                 continue;
             }
+            if *version == "v4"
+                && let Some(rest) = row.strip_prefix("proc-macro:")
+            {
+                let unit = units
+                    .last_mut()
+                    .ok_or("proc-macro dependency before first unit")?;
+                if unit.proc_macros.len() >= MAX_MACROS_PER_UNIT
+                    || unit.features.len() + unit.deps.len() + unit.proc_macros.len() >= 32
+                {
+                    return Err("too many frozen proc-macro dependencies");
+                }
+                let fields: Vec<_> = rest.split(' ').collect();
+                let [alias, worker] = fields.as_slice() else {
+                    return Err("invalid frozen proc-macro dependency");
+                };
+                if !ident(alias)
+                    || *alias == "cranos_hosted"
+                    || unit.deps.iter().any(|(a, _)| a == alias)
+                    || unit.proc_macros.iter().any(|(a, _)| a == alias)
+                {
+                    return Err("invalid or duplicate frozen proc-macro alias");
+                }
+                if !is_safe_scoped_path(worker, "macros/", ".elf")
+                    || index.find(worker).is_none_or(|f| !f.executable())
+                {
+                    return Err("invalid frozen macro worker");
+                }
+                referenced_workers.insert(String::from(*worker));
+                unit.proc_macros.push(((*alias).into(), (*worker).into()));
+                continue;
+            }
             let mut parts = row.split(' ');
             let name = parts.next().unwrap_or_default();
             let edition = parts.next().unwrap_or_default();
@@ -430,15 +476,19 @@ impl Plan {
                     return Err("too many frozen compiler arguments");
                 }
             }
+            let manifest_dir = resolve_manifest_dir(path, Some(index));
+            let out_dir = resolve_out_dir(&manifest_dir, index);
             units.push(Unit {
                 name: name.into(),
                 edition: edition.into(),
                 path: path.into(),
-                manifest_dir: resolve_manifest_dir(path, Some(index)),
+                manifest_dir,
+                out_dir,
                 features,
                 deps,
                 settings: Settings::default(),
                 macros: Vec::new(),
+                proc_macros: Vec::new(),
             });
         }
         // Reject any macro worker binary in the volume that is not referenced by a v3 plan.
@@ -478,8 +528,39 @@ impl Plan {
     pub fn referenced_macro_workers(&self) -> BTreeSet<&str> {
         self.units
             .iter()
-            .flat_map(|u| u.macros.iter().map(|m| m.worker.as_str()))
+            .flat_map(|u| {
+                u.macros
+                    .iter()
+                    .map(|m| m.worker.as_str())
+                    .chain(u.proc_macros.iter().map(|(_, w)| w.as_str()))
+            })
             .collect()
+    }
+
+    pub fn inline_macro_workers(&self) -> BTreeSet<&str> {
+        self.units
+            .iter()
+            .flat_map(|u| u.proc_macros.iter().map(|(_, w)| w.as_str()))
+            .collect()
+    }
+
+    fn unit_uses_inline_macros(&self, i: usize) -> bool {
+        let mut stack = vec![i];
+        let mut seen = vec![false; self.units.len()];
+        while let Some(idx) = stack.pop() {
+            if seen[idx] {
+                continue;
+            }
+            seen[idx] = true;
+            let unit = &self.units[idx];
+            if !unit.proc_macros.is_empty() {
+                return true;
+            }
+            for &(_, dep) in &unit.deps {
+                stack.push(dep);
+            }
+        }
+        false
     }
 
     /// The ordinary single-file compiler also uses the same invocation builder.
@@ -491,10 +572,12 @@ impl Plan {
                 edition: "2024".into(),
                 path: path.into(),
                 manifest_dir: resolve_manifest_dir(path, None),
+                out_dir: None,
                 features: Vec::new(),
                 deps: Vec::new(),
                 settings: Settings::default(),
                 macros: Vec::new(),
+                proc_macros: Vec::new(),
             }],
         }
     }
@@ -543,17 +626,26 @@ impl Plan {
         if !unit.deps.is_empty() {
             args.push("-Ldependency=/tmp".into());
         }
+        if self.unit_uses_inline_macros(i) {
+            args.push("-Ldependency=/macros".into());
+        }
         for (alias, dep) in &unit.deps {
             args.push(format!("--extern={alias}=/{}", self.archive(*dep)));
+        }
+        for (alias, worker) in &unit.proc_macros {
+            args.push(format!("--extern={alias}=/{worker}"));
         }
         for feature in &unit.features {
             args.push(format!("--cfg=feature=\"{feature}\""));
         }
         args.extend(unit.settings.flags.iter().cloned());
         args.extend(["-o".into(), format!("/{output}"), format!("/{}", unit.path)]);
-        let mut env = Vec::with_capacity(unit.settings.env.len() + 2);
+        let mut env = Vec::with_capacity(unit.settings.env.len() + 3);
         env.push((String::from("CARGO_MANIFEST_DIR"), unit.manifest_dir.clone()));
         env.push((String::from("CARGO_PKG_NAME"), unit.name.clone()));
+        if let Some(out_dir) = &unit.out_dir {
+            env.push((String::from("OUT_DIR"), out_dir.clone()));
+        }
         env.extend(unit.settings.env.iter().cloned());
         Invocation { args, output, env }
     }

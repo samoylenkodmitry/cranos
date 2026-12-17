@@ -248,7 +248,7 @@ async fn run_native_workspace(
     };
     let is_sandbox = spec.layout == NativeLayout::Sandbox;
     let exec_after = spec.exec && spec.layout == NativeLayout::Standalone;
-    let (mut ws, plan, macro_workers, provenance) = if let Some(source) = spec.frozen {
+    let (mut ws, plan, mut macro_workers, provenance) = if let Some(source) = spec.frozen {
         if !files.is_empty() || is_sandbox {
             return Err("frozen build requires standalone or kernel layout and no RAM inputs".into());
         }
@@ -257,11 +257,14 @@ async fn run_native_workspace(
             .map_err(String::from)?;
         let hex = |id: [u8; 32]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let macro_count = loaded.plan.macro_count();
-        let macro_tag = if macro_count > 0 {
-            format!(" macros={macro_count}")
-        } else {
-            String::new()
-        };
+        let inline_count = loaded.plan.inline_macro_workers().len();
+        let mut macro_tag = String::new();
+        if macro_count > 0 {
+            macro_tag.push_str(&format!(" macros={macro_count}"));
+        }
+        if inline_count > 0 {
+            macro_tag.push_str(&format!(" proc_macros={inline_count}"));
+        }
         let info = format!(
             " frozen={} snapshot={} toolchain={} units={}{macro_tag}",
             hex(source),
@@ -379,6 +382,13 @@ async fn run_native_workspace(
                     expansion.output
                 )
             })?;
+    }
+    for worker_path in plan.inline_macro_workers() {
+        let elf = macro_workers
+            .remove(worker_path)
+            .ok_or_else(|| format!("missing verified inline macro worker '{worker_path}'"))?;
+        ws.insert_input(worker_path, elf)
+            .map_err(|e| format!("inline macro worker '{worker_path}' grant failed (errno={e})"))?;
     }
     drop(macro_workers);
 

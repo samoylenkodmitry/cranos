@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from build_macro_worker import parse_build_script_stdout, prepare, registrar
-from test_macro_worker_boot import decode, encode
+from build_macro_worker import parse_build_script_stdout, prepare, registrar, write_rustc_metadata_obj
+from test_macro_worker_boot import MAX_MACRO_REPLY, decode, encode
 
 
 ROOT = "hash ab stable_crate_id StableCrateId(42)\nproc_macro true\n"
@@ -51,13 +51,47 @@ class MacroWorker(unittest.TestCase):
 
     def test_lengths_are_bytes(self):
         self.assertEqual(encode("attr", "Y", "α"), "CRNMAC1\nattr\n2\nαY")
+        self.assertEqual(encode("#0", "Y", ""), "CRNMAC1\n#0\n0\nY")
         self.assertEqual(decode("CRNMAC1\n2\nα"), "α")
         self.assertEqual(decode("CRNMAC1\n0\n"), "")
-        self.assertEqual(len(decode("CRNMAC1\n16384\n" + "a" * 16384)), 16384)
-        for frame in ("CRNMAC1\n1\nα", "CRNMAC1\n0\ntail", "CRNMAC2\n1\nX",
-                      "CRNMAC1\n2\nX", "CRNMAC1\n01\nA", "CRNMAC1\n16385\n" + "x" * 16385):
+        self.assertEqual(
+            len(decode(f"CRNMAC1\n{MAX_MACRO_REPLY}\n" + "a" * MAX_MACRO_REPLY)),
+            MAX_MACRO_REPLY,
+        )
+        for frame in (
+            "CRNMAC1\n1\nα",
+            "CRNMAC1\n0\ntail",
+            "CRNMAC2\n1\nX",
+            "CRNMAC1\n2\nX",
+            "CRNMAC1\n01\nA",
+            f"CRNMAC1\n{MAX_MACRO_REPLY + 1}\n" + "x" * (MAX_MACRO_REPLY + 1),
+        ):
             with self.subTest(length=len(frame)), self.assertRaises(ValueError):
                 decode(frame)
+
+    def test_write_rustc_metadata_obj(self):
+        import struct
+        with tempfile.TemporaryDirectory() as tmp:
+            rmeta = Path(tmp) / "libmacros.rmeta"
+            obj = Path(tmp) / "rustc_meta.o"
+            payload = b"rust\x00\x00\x00\x0b" + b"payload-bytes-123"
+            rmeta.write_bytes(payload)
+            write_rustc_metadata_obj(rmeta, obj)
+            raw = obj.read_bytes()
+            self.assertEqual(raw[:4], b"\x7fELF")
+            e_type, e_machine = struct.unpack_from("<HH", raw, 16)
+            self.assertEqual((e_type, e_machine), (1, 62))
+            e_shoff = struct.unpack_from("<Q", raw, 40)[0]
+            sh_name, sh_type, sh_flags, sh_addr, sh_off, sh_sz = struct.unpack_from(
+                "<IIQQQQ", raw, e_shoff + 64
+            )
+            self.assertEqual((sh_name, sh_type, sh_flags, sh_addr), (1, 1, 0, 0))
+            expected = payload[:8] + struct.pack("<Q", len(payload)) + payload
+            self.assertEqual(raw[sh_off:sh_off + sh_sz], expected)
+            bad = Path(tmp) / "bad.rmeta"
+            bad.write_bytes(b"nope1234")
+            with self.assertRaises(ValueError):
+                write_rustc_metadata_obj(bad, obj)
 
 
     def test_parse_build_script_stdout(self):

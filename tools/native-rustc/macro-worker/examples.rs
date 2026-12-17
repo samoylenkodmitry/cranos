@@ -28,7 +28,7 @@ pub fn tag(item: TokenStream) -> TokenStream {
 
 #[proc_macro]
 pub fn repeat(_: TokenStream) -> TokenStream {
-    "value ".repeat(4096).parse().unwrap()
+    "value ".repeat(45000).parse().unwrap()
 }
 
 #[proc_macro]

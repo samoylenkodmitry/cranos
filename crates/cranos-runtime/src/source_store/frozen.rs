@@ -548,7 +548,6 @@ impl Plan {
             let path = parts.next().unwrap_or_default();
             if units.len() >= unit_limit
                 || !ident(name)
-                || name == "cranos_hosted"
                 || !matches!(edition, "2015" | "2018" | "2021" | "2024")
                 || !path.ends_with(".rs")
                 || index.find(path).is_none()
@@ -576,9 +575,9 @@ impl Plan {
                         .parse::<usize>()
                         .map_err(|_| "invalid frozen dependency index")?;
                     if !ident(alias)
-                        || alias == "cranos_hosted"
                         || !aliases.insert(alias)
                         || dep >= units.len()
+                        || (alias == "cranos_hosted" && units[dep].name != "cranos_hosted")
                     {
                         return Err("invalid frozen dependency edge");
                     }
@@ -619,7 +618,61 @@ impl Plan {
                 used[dep] = true;
             }
         }
+        let last = units.len() - 1;
+        let mut core_idx: Option<usize> = None;
+        let mut builtins_idx: Option<usize> = None;
+        let mut hosted_idx: Option<usize> = None;
+        for (i, unit) in units.iter().enumerate() {
+            match unit.name.as_str() {
+                "core" => {
+                    if i == last || core_idx.replace(i).is_some() || !unit.deps.is_empty() {
+                        return Err("invalid self-hosted core unit");
+                    }
+                }
+                "compiler_builtins" => {
+                    if i == last || builtins_idx.replace(i).is_some() {
+                        return Err("invalid self-hosted compiler_builtins unit");
+                    }
+                }
+                "cranos_hosted" => {
+                    if i == last || hosted_idx.replace(i).is_some() {
+                        return Err("invalid self-hosted cranos_hosted unit");
+                    }
+                }
+                _ => {}
+            }
+        }
+        match (core_idx, builtins_idx) {
+            (None, None) => {}
+            (Some(c), Some(b)) => {
+                if !units[b].deps.iter().any(|(a, d)| a == "core" && *d == c) {
+                    return Err("self-hosted compiler_builtins must depend on core");
+                }
+            }
+            _ => return Err("incomplete self-hosted sysroot"),
+        }
         Ok(Self { snapshot, units })
+    }
+
+    /// Returns `(core_rlib, compiler_builtins_rlib)` workspace paths when the plan
+    /// compiles its own `core` and `compiler_builtins` from source instead of mounting
+    /// prebuilt target libraries from `CRANBLD1`.
+    pub fn self_hosted_core_archives(&self) -> Option<(String, String)> {
+        let last = self.units.len().checked_sub(1)?;
+        let core = self.units[..last].iter().position(|u| u.name == "core")?;
+        let builtins = self.units[..last]
+            .iter()
+            .position(|u| u.name == "compiler_builtins")?;
+        Some((self.archive(core), self.archive(builtins)))
+    }
+
+    /// Returns `true` when the plan compiles `cranos_hosted` from source instead of
+    /// linking against `CRANBLD1`'s prebuilt `libcranos_hosted` archive.
+    pub fn has_self_hosted_runtime(&self) -> bool {
+        let Some(last) = self.units.len().checked_sub(1) else {
+            return false;
+        };
+        self.units[..last].iter().any(|u| u.name == "cranos_hosted")
     }
 
     fn archive(&self, i: usize) -> String {
@@ -726,12 +779,14 @@ impl Plan {
             "-Cpanic=abort".into(),
             "-Copt-level=2".into(),
             "--sysroot=/".into(),
-            "-Lall=/lib/rustlib/x86_64-unknown-cranos/lib".into(),
         ];
+        if self.self_hosted_core_archives().is_none() {
+            args.push("-Lall=/lib/rustlib/x86_64-unknown-cranos/lib".into());
+        }
         if !root {
             args.push(format!("-Cmetadata=unit{i}"));
         }
-        if root && layout == NativeLayout::Standalone {
+        if root && layout == NativeLayout::Standalone && !self.has_self_hosted_runtime() {
             args.push("--extern=cranos_hosted".into());
         }
         if !unit.deps.is_empty() {

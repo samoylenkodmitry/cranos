@@ -154,16 +154,32 @@ pub struct NativeSysroot {
     pub builtins_rlib: String,
 }
 
+/// Which `CRANBLD1` target sysroot files are mounted into a native worker workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysrootGrant {
+    /// Load only the requested executable (`bin/ld`) with no sysroot files.
+    ExecutableOnly,
+    /// Mount only `x86_64-unknown-cranos.json` (zero prebuilt `.rlib`/`.rmeta` archives)
+    /// for builds that compile their own `core` and `compiler_builtins` from source.
+    TargetSpecOnly,
+    /// Mount `x86_64-unknown-cranos.json` plus `libcore` and `libcompiler_builtins`.
+    SandboxOnly,
+    /// Mount Rust stdlib from `CRANBLD1` while omitting `libcranos_hosted` and
+    /// `libcranos_runtime` so self-hosted platform runtime builds cannot fall back.
+    WithoutHostedRuntime,
+    /// Mount the full verified `CRANBLD1` target sysroot.
+    Full,
+}
+
 /// Re-opens and re-verifies the pinned `CRANBLD1` volume for one native build step,
 /// loading `executable` (`bin/rustc` or `bin/ld`) outside the workspace quota and
-/// optionally granting the verified target sysroot into `workspace`.
+/// mounting the requested verified target sysroot subset into `workspace`.
 pub async fn load_native_step(
     pin: Id,
     commit: &str,
     executable: &str,
     workspace: Workspace,
-    grant_sysroot: bool,
-    sandbox_only: bool,
+    grant: SysrootGrant,
 ) -> Result<(Workspace, Vec<u8>, NativeSysroot)> {
     let (mut disk, catalog) = open(pin).await?;
     if catalog.commit != commit {
@@ -175,6 +191,8 @@ pub async fn load_native_step(
     let lib_prefix = alloc::format!("lib/rustlib/{TARGET}/lib/");
     let core_prefix = alloc::format!("{lib_prefix}libcore-");
     let builtins_prefix = alloc::format!("{lib_prefix}libcompiler_builtins-");
+    let hosted_prefix = alloc::format!("{lib_prefix}libcranos_hosted-");
+    let runtime_prefix = alloc::format!("{lib_prefix}libcranos_runtime-");
     let core_rlib = catalog
         .files
         .iter()
@@ -190,25 +208,37 @@ pub async fn load_native_step(
 
     let mut selected = Vec::new();
     selected.push(String::from(executable));
-    if grant_sysroot {
+    let mount_sysroot = grant != SysrootGrant::ExecutableOnly;
+    if mount_sysroot {
         let spec_name = alloc::format!("{TARGET}.json");
         selected.push(spec_name);
-        for entry in &catalog.files {
-            if !entry.path.starts_with(&lib_prefix) {
-                continue;
+        if grant != SysrootGrant::TargetSpecOnly {
+            for entry in &catalog.files {
+                if !entry.path.starts_with(&lib_prefix) {
+                    continue;
+                }
+                match grant {
+                    SysrootGrant::SandboxOnly
+                        if !entry.path.starts_with(&core_prefix)
+                            && !entry.path.starts_with(&builtins_prefix) =>
+                    {
+                        continue;
+                    }
+                    SysrootGrant::WithoutHostedRuntime
+                        if entry.path.starts_with(&hosted_prefix)
+                            || entry.path.starts_with(&runtime_prefix) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+                selected.push(entry.path.clone());
             }
-            if sandbox_only
-                && !entry.path.starts_with(&core_prefix)
-                && !entry.path.starts_with(&builtins_prefix)
-            {
-                continue;
-            }
-            selected.push(entry.path.clone());
         }
     }
     // The target libraries stay read-only across rustc invocations and ld.
     // Their own grant must fit before any compiler scratch space is available.
-    let (ws, exec) = if grant_sysroot {
+    let (ws, exec) = if mount_sysroot {
         let (libraries, exec) = catalog
             .grant_with_executable(&mut disk, Workspace::default(), &selected, Some(executable))
             .await?;

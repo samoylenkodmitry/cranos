@@ -6,7 +6,9 @@ use core::ptr::{NonNull, null_mut};
 use linked_list_allocator::LockedHeap;
 
 const GROW: usize = 4 << 20;
-const ARENAS: usize = sys::DEFAULT_MEMORY_LIMIT.div_ceil(GROW);
+// Cover up to 1 GiB of heap arenas; the kernel strictly enforces each worker's memory_limit.
+const MAX_HEAP_BYTES: usize = 1 << 30;
+const ARENAS: usize = MAX_HEAP_BYTES.div_ceil(GROW);
 
 pub struct Allocator([LockedHeap; ARENAS]);
 

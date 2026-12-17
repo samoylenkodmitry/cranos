@@ -900,3 +900,70 @@ fn scoped_input_lists_require_exact_coverage_and_canonical_source_paths() {
         assert!(run(Volume::open(&mut disk, pin)).is_err());
     }
 }
+
+#[test]
+fn self_hosted_sysroot_and_runtime_plans_validate_strictly() {
+    let sysroot_graph = "\
+core 2024 vendor/dep/src/lib.rs
+compiler_builtins 2024 cranos/lib.rs core=0
+app 2024 cranos/main.rs core=0 compiler_builtins=1
+";
+    let (mut disk, pin) = versioned_with_files("v4", sysroot_graph, &[]);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    assert_eq!(
+        loaded.plan.self_hosted_core_archives(),
+        Some((
+            "tmp/libcore-0.rlib".into(),
+            "tmp/libcompiler_builtins-1.rlib".into(),
+        ))
+    );
+    assert!(!loaded.plan.has_self_hosted_runtime());
+    let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Kernel).collect();
+    assert_eq!(steps.len(), 3);
+    for step in &steps {
+        assert!(!step
+            .args
+            .iter()
+            .any(|a| a.starts_with("-Lall=/lib/rustlib/")));
+    }
+
+    let hosted_graph = "\
+dep 2024 vendor/dep/src/lib.rs
+cranos_hosted 2024 cranos/lib.rs dep=0
+app 2024 cranos/main.rs cranos_hosted=1
+";
+    let (mut disk, pin) = versioned_with_files("v4", hosted_graph, &[]);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    assert_eq!(loaded.plan.self_hosted_core_archives(), None);
+    assert!(loaded.plan.has_self_hosted_runtime());
+    let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Standalone).collect();
+    assert!(!steps[2].args.contains(&"--extern=cranos_hosted".into()));
+    assert!(
+        steps[2]
+            .args
+            .contains(&"--extern=cranos_hosted=/tmp/libcranos_hosted-1.rlib".into())
+    );
+
+    for bad in [
+        // Incomplete sysroot: core without compiler_builtins.
+        "core 2024 vendor/dep/src/lib.rs\napp 2024 cranos/main.rs core=0\n",
+        // Incomplete sysroot: compiler_builtins without core.
+        "compiler_builtins 2024 cranos/lib.rs\napp 2024 cranos/main.rs compiler_builtins=0\n",
+        // compiler_builtins must depend on core.
+        "core 2024 vendor/dep/src/lib.rs\ncompiler_builtins 2024 cranos/lib.rs\napp 2024 cranos/main.rs core=0 compiler_builtins=1\n",
+        // core as root.
+        "core 2024 cranos/main.rs\n",
+        // cranos_hosted as root.
+        "cranos_hosted 2024 cranos/main.rs\n",
+        // Duplicate cranos_hosted.
+        "cranos_hosted 2024 vendor/dep/src/lib.rs\ncranos_hosted 2024 cranos/lib.rs\napp 2024 cranos/main.rs cranos_hosted=0 h2=1\n",
+        // Aliasing unrelated crate as cranos_hosted.
+        "dep 2024 vendor/dep/src/lib.rs\napp 2024 cranos/main.rs cranos_hosted=0\n",
+    ] {
+        let (mut disk, pin) = versioned_with_files("v4", bad, &[]);
+        let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "accepted: {bad}");
+    }
+}

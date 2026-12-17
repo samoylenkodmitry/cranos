@@ -87,7 +87,7 @@ def main() -> None:
 
             # 4. Verify live VR status endpoint responds cleanly while standalone CranVR is open.
             vr_status = request("/vr/status")
-            assert "connected" in vr_status, vr_status
+            assert "session" in vr_status and "stream_prefs" in vr_status and "protocol_version" in vr_status, vr_status
 
             # 5. Close both CranVR and System Settings cleanly back to idle dock.
             request("/desktop", {"action": "close", "app": "cranvr"})

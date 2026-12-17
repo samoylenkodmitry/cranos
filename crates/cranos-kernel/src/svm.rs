@@ -340,6 +340,7 @@ pub struct GuestRunResult {
     pub serial_out: Vec<u8>,
     pub shared_px: [u8; 4],
     pub arena_bytes_during: usize,
+    pub timed_out: bool,
 }
 
 pub(crate) static LAST_WINDOW_W: AtomicU64 = AtomicU64::new(0);
@@ -1372,6 +1373,7 @@ struct GuestLaunch<'a> {
     mem_mib: usize,
     load_gpa: u64,
     entry_gpa: u64,
+    initial_rdi: u64,
     initial_rsi: u64,
     initial_rsp: u64,
     linux_gdt: bool,
@@ -1381,6 +1383,7 @@ struct GuestLaunch<'a> {
     blk_rw: crate::svm_mmio::BlkBacking<'a>,
     console_rx: &'a [u8],
     max_exits: u32,
+    deadline_ns: Option<u64>,
     gpu_iommu: Option<&'a crate::iommu::IommuInfo>,
     pci_passthrough: Option<PciPassthroughMode<'a>>,
     gpu_service_ctrl: bool,
@@ -2700,6 +2703,7 @@ async unsafe fn run_guest_sliced(
         mem_mib,
         load_gpa,
         entry_gpa,
+        initial_rdi,
         initial_rsi,
         initial_rsp,
         linux_gdt,
@@ -2709,6 +2713,7 @@ async unsafe fn run_guest_sliced(
         blk_rw,
         console_rx,
         max_exits,
+        deadline_ns,
         gpu_iommu,
         pci_passthrough,
         gpu_service_ctrl,
@@ -3024,6 +3029,7 @@ async unsafe fn run_guest_sliced(
     };
 
     let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let mut timed_out = false;
     let (
         mut display_inner_guard,
         mut pci_rt,
@@ -3166,6 +3172,7 @@ async unsafe fn run_guest_sliced(
             timed: cooperative && linux_gdt,
             input_events,
             regs: GuestRegs {
+                rdi: initial_rdi,
                 rsi: initial_rsi,
                 ..Default::default()
             },
@@ -3264,9 +3271,19 @@ async unsafe fn run_guest_sliced(
                 wrmsr(MSR_VM_HSAVE_PA, state.pages.hsave_pa);
                 loop {
                     match state.run_one_exit(false, None) {
-                        StepOutcome::Continue => continue,
+                        StepOutcome::Continue => {
+                            if deadline_ns.is_some_and(|d| crate::cpu::now_nanos() >= d) {
+                                timed_out = true;
+                                break;
+                            }
+                            continue;
+                        }
                         StepOutcome::Exit => break,
                         StepOutcome::Yield => {
+                            if deadline_ns.is_some_and(|d| crate::cpu::now_nanos() >= d) {
+                                timed_out = true;
+                                break;
+                            }
                             let elapsed =
                                 core::arch::x86_64::_rdtsc().wrapping_sub(state.slice_start);
                             let idle_poll = state.yield_reason == YieldReason::Idle;
@@ -3503,6 +3520,129 @@ async unsafe fn run_guest_sliced(
         serial_out,
         shared_px,
         arena_bytes_during,
+        timed_out,
+    })
+}
+
+/// Structured result of booting a candidate CranOS higher-half kernel ELF inside an isolated
+/// disposable AMD SVM test guest before physical Slot B staging.
+#[derive(Clone, Debug)]
+pub struct CandidateKernelGuestReport {
+    pub passed: bool,
+    pub marker_seen: bool,
+    pub exit_code: u64,
+    pub guest_rax: u64,
+    pub guest_rip: u64,
+    pub total_exits: u32,
+    pub elapsed_ms: u64,
+    pub mem_mib: usize,
+    pub arena_reclaimed: bool,
+    pub serial: String,
+    pub failure_reason: Option<String>,
+}
+
+/// Executes a validated candidate CranOS kernel ELF (`x86_64-cranos` higher-half ABI) inside a
+/// disposable AMD SVM test guest with synthetic `BootInfo`, guarded 1 MiB stack, emulated COM1,
+/// cooperative yielding, hard timeout, and guaranteed 100% guest RAM reclaim.
+pub async fn run_candidate_kernel_guest(
+    elf: &[u8],
+    timeout_ms: u64,
+    max_exits: u32,
+) -> Result<CandidateKernelGuestReport, String> {
+    let plan = cranos_runtime::kernel_guest::plan_candidate_kernel(elf).map_err(String::from)?;
+    let _caps = require_svm_caps()?;
+    let baseline = mem::vm_arena_used_bytes();
+    let t0_ns = crate::cpu::now_nanos();
+    let deadline_ns = t0_ns.saturating_add(timeout_ms.clamp(100, 30_000).saturating_mul(1_000_000));
+    let mut setup_err: Option<&'static str> = None;
+
+    let plan_ref = &plan;
+    let setup_err_ref = &mut setup_err;
+    let run_res = unsafe {
+        run_guest_sliced(
+            GuestLaunch {
+                mem_mib: plan.mem_mib,
+                load_gpa: 0x8000,
+                entry_gpa: plan.entry_va,
+                initial_rdi: plan.boot_info_gpa,
+                initial_rsi: 0,
+                initial_rsp: plan.stack_top_va,
+                linux_gdt: false,
+                image: &[],
+                input_events: &[],
+                blk_ro: crate::svm_mmio::BlkBacking::Slice(&[]),
+                blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
+                console_rx: &[],
+                max_exits: max_exits.clamp(64, 500_000),
+                deadline_ns: Some(deadline_ns),
+                gpu_iommu: None,
+                pci_passthrough: None,
+                gpu_service_ctrl: false,
+                direct_gpu: false,
+                dedicated_ap: None,
+                smp_vcpus: None,
+                venus_lease: None,
+                local_venus: None,
+            },
+            move |gbase, ram_bytes| {
+                let ram = core::slice::from_raw_parts_mut(gbase as *mut u8, ram_bytes);
+                if let Err(err) =
+                    cranos_runtime::kernel_guest::populate_guest_memory(plan_ref, elf, ram)
+                {
+                    *setup_err_ref = Some(err);
+                }
+            },
+            |_, _| {},
+            true,
+            None,
+        )
+        .await
+    };
+    let elapsed_ms = crate::cpu::now_nanos().saturating_sub(t0_ns) / 1_000_000;
+    let arena_reclaimed = mem::vm_arena_used_bytes() == baseline;
+
+    if let Some(err) = setup_err {
+        return Err(String::from(err));
+    }
+    let r = run_res?;
+    let serial = String::from_utf8_lossy(&r.serial_out).into_owned();
+    let hit_limit = r.timed_out || r.total_exits >= max_exits.clamp(64, 500_000);
+    let verdict = cranos_runtime::kernel_guest::evaluate_candidate_exit(
+        r.exit_code,
+        r.guest_rax,
+        &serial,
+        hit_limit,
+        arena_reclaimed,
+    );
+    let (passed, marker_seen, failure_reason) = match verdict {
+        cranos_runtime::kernel_guest::CandidateGuestVerdict::Passed { marker_seen } => {
+            (true, marker_seen, None)
+        }
+        cranos_runtime::kernel_guest::CandidateGuestVerdict::Failed { reason } => (
+            false,
+            serial.contains("[CANDIDATE_GUEST_OK]"),
+            Some(if r.timed_out {
+                format!("{reason} (timed out after {elapsed_ms} ms)")
+            } else {
+                format!(
+                    "{reason} (exit={:#x} rax={:#x} rip={:#x})",
+                    r.exit_code, r.guest_rax, r.guest_rip
+                )
+            }),
+        ),
+    };
+    Ok(CandidateKernelGuestReport {
+        passed,
+        marker_seen,
+        exit_code: r.exit_code,
+        guest_rax: r.guest_rax,
+        guest_rip: r.guest_rip,
+        total_exits: r.total_exits,
+        elapsed_ms,
+        mem_mib: plan.mem_mib,
+        arena_reclaimed,
+        serial,
+        failure_reason,
     })
 }
 
@@ -3523,6 +3663,7 @@ pub fn run_guest_64(
                 mem_mib,
                 load_gpa,
                 entry_gpa,
+                initial_rdi: 0,
                 initial_rsi,
                 initial_rsp: 0x000F_F000,
                 linux_gdt: false,
@@ -3532,6 +3673,7 @@ pub fn run_guest_64(
                 blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits,
+                deadline_ns: None,
                 gpu_iommu: None,
                 pci_passthrough: None,
                 gpu_service_ctrl: false,
@@ -3659,6 +3801,7 @@ pub fn boot_linux_bzimage_from_ext4(
                 mem_mib,
                 load_gpa: LOAD_GPA,
                 entry_gpa: LOAD_GPA + 0x200,
+                initial_rdi: 0,
                 initial_rsi: BOOT_PARAMS_GPA,
                 initial_rsp: 0x0009_0000,
                 linux_gdt: true,
@@ -3668,6 +3811,7 @@ pub fn boot_linux_bzimage_from_ext4(
                 blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits,
+                deadline_ns: None,
                 gpu_iommu: iommu_info.as_ref(),
                 pci_passthrough: passthrough_funcs
                     .as_deref()
@@ -4172,6 +4316,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 mem_mib: service_mem_mib,
                 load_gpa: LOAD_GPA,
                 entry_gpa: LOAD_GPA + 0x200,
+                initial_rdi: 0,
                 initial_rsi: BOOT_PARAMS_GPA,
                 initial_rsp: 0x0009_0000,
                 linux_gdt: true,
@@ -4181,6 +4326,7 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits: 8_000_000,
+                deadline_ns: None,
                 gpu_iommu: Some(&info),
                 pci_passthrough: Some(PciPassthroughMode::BareMetal(&passthrough_funcs)),
                 gpu_service_ctrl: true,
@@ -4414,6 +4560,7 @@ async fn workspace_job_ex(
                 mem_mib,
                 load_gpa: LOAD_GPA,
                 entry_gpa: LOAD_GPA + 0x200,
+                initial_rdi: 0,
                 initial_rsi: BOOT_PARAMS_GPA,
                 initial_rsp: 0x0009_0000,
                 linux_gdt: true,
@@ -4423,6 +4570,7 @@ async fn workspace_job_ex(
                 blk_rw: crate::svm_mmio::BlkBacking::RamRw(&mut ws_disk),
                 console_rx: &[],
                 max_exits,
+                deadline_ns: None,
                 gpu_iommu: direct_gpu_hw.as_ref().map(|(info, _)| info),
                 pci_passthrough: direct_gpu_hw
                     .as_ref()
@@ -4556,6 +4704,7 @@ pub fn run_window_probe() -> Result<String, String> {
                 mem_mib: 4,
                 load_gpa: 0x8000,
                 entry_gpa: 0x8000,
+                initial_rdi: 0,
                 initial_rsi: 0,
                 initial_rsp: 0x000F_F000,
                 linux_gdt: false,
@@ -4565,6 +4714,7 @@ pub fn run_window_probe() -> Result<String, String> {
                 blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits: 64,
+                deadline_ns: None,
                 gpu_iommu: None,
                 pci_passthrough: None,
                 gpu_service_ctrl: false,
@@ -4718,6 +4868,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 mem_mib: 4,
                 load_gpa: 0x8000,
                 entry_gpa: 0x8000,
+                initial_rdi: 0,
                 initial_rsi: 0,
                 initial_rsp: 0x000F_F000,
                 linux_gdt: false,
@@ -4727,6 +4878,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: RX_MSG,
                 max_exits: 128,
+                deadline_ns: None,
                 gpu_iommu: None,
                 pci_passthrough: None,
                 gpu_service_ctrl: false,
@@ -4997,6 +5149,7 @@ pub fn run_pci_passthrough_probe() -> Result<String, String> {
                 mem_mib: 4,
                 load_gpa: 0x8000,
                 entry_gpa: 0x8000,
+                initial_rdi: 0,
                 initial_rsi: 0,
                 initial_rsp: 0x000F_F000,
                 linux_gdt: false,
@@ -5006,6 +5159,7 @@ pub fn run_pci_passthrough_probe() -> Result<String, String> {
                 blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits: 128,
+                deadline_ns: None,
                 gpu_iommu: None,
                 pci_passthrough: Some(PciPassthroughMode::Synthetic(alloc::vec![spec])),
                 gpu_service_ctrl: false,
@@ -5406,6 +5560,7 @@ pub fn run_venus_probe() -> Result<String, String> {
                 mem_mib: 4,
                 load_gpa: 0x8000,
                 entry_gpa: 0x8000,
+                initial_rdi: 0,
                 initial_rsi: 0,
                 initial_rsp: 0x000F_F000,
                 linux_gdt: false,
@@ -5415,6 +5570,7 @@ pub fn run_venus_probe() -> Result<String, String> {
                 blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits: 256,
+                deadline_ns: None,
                 gpu_iommu: None,
                 pci_passthrough: None,
                 gpu_service_ctrl: false,

@@ -78,6 +78,7 @@ struct DevBuildReport {
 #[derive(Clone, Debug)]
 struct DevTestReport {
     test_id: u64,
+    kind: &'static str,
     artifact_sha256: [u8; 32],
     caller: DevCaller,
     parent_receipt_id: Option<u64>,
@@ -115,6 +116,7 @@ struct DevLoopState {
     pending_test: Option<(u64, [u8; 32])>,
     pending_driver_trial: Option<PendingDriverTrialLink>,
     verified_trial_receipts: BTreeMap<TrialIdentityKey, u64>,
+    verified_kernel_guest_receipts: BTreeMap<[u8; 32], u64>,
     last_build_id: Option<u64>,
     last_test_id: Option<u64>,
 }
@@ -132,6 +134,7 @@ impl DevLoopState {
             pending_test: None,
             pending_driver_trial: None,
             verified_trial_receipts: BTreeMap::new(),
+            verified_kernel_guest_receipts: BTreeMap::new(),
             last_build_id: None,
             last_test_id: None,
         }
@@ -506,6 +509,24 @@ pub fn poll() -> bool {
         }
         let mut st = DEV_STATE.lock();
         st.pending_test = None;
+        if rep.kind == "kernel_guest"
+            && rep.ok
+            && let Some(rid) = rep.receipt_id
+        {
+            st.verified_kernel_guest_receipts
+                .insert(rep.artifact_sha256, rid);
+            while st.verified_kernel_guest_receipts.len() > MAX_VERIFIED_TRIAL_RECEIPTS {
+                let Some(oldest_key) = st
+                    .verified_kernel_guest_receipts
+                    .iter()
+                    .min_by_key(|(_, rec_id)| **rec_id)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                st.verified_kernel_guest_receipts.remove(&oldest_key);
+            }
+        }
         st.tests.insert(rep.test_id, rep);
         trim_map(&mut st.tests);
     }
@@ -798,6 +819,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                 let sha = DEV_STATE.lock().pending_test.map_or([0; 32], |(_, h)| h);
                 let cancelled = slot.cancel(running_id, || DevTestReport {
                     test_id: running_id,
+                    kind: "worker",
                     artifact_sha256: sha,
                     caller: DevCaller::User,
                     parent_receipt_id: None,
@@ -840,6 +862,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                 id,
                 DevTestReport {
                     test_id: id,
+                    kind: "worker",
                     artifact_sha256: art_sha,
                     caller: DevCaller::User,
                     parent_receipt_id: None,
@@ -995,9 +1018,10 @@ pub fn test_status_json(id: u64) -> String {
         .as_deref()
         .map_or_else(|| String::from("null"), |e| format!("\"{}\"", json_escape(e)));
     format!(
-        "{{\"ok\":{},\"id\":{},\"running\":false,\"exit_code\":{},\"fault_vector\":{},\"artifact_sha256\":\"{}\",\"receipt_id\":{},\"receipt_persisted\":{},\"receipt_error\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"allocated_bytes\":{}}}\n",
+        "{{\"ok\":{},\"id\":{},\"kind\":\"{}\",\"running\":false,\"exit_code\":{},\"fault_vector\":{},\"artifact_sha256\":\"{}\",\"receipt_id\":{},\"receipt_persisted\":{},\"receipt_error\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"allocated_bytes\":{}}}\n",
         rep.ok,
         rep.test_id,
+        rep.kind,
         rep.exit_code,
         fault_json,
         hex_encode_32(&rep.artifact_sha256),
@@ -1533,10 +1557,33 @@ fn handle_test_run(
     }
     check_policy_or_record_denial(caller, DevOp::TestRun, false, "test.run", None, None)?;
 
+    let kind = match opt_str(obj, "kind")?.unwrap_or("worker") {
+        "worker" => "worker",
+        "kernel_guest" => "kernel_guest",
+        other => {
+            return Err((
+                400,
+                format!("unsupported test.run kind '{other}' (expected 'worker' or 'kernel_guest')"),
+            ));
+        }
+    };
+    let is_kernel_guest = kind == "kernel_guest";
+    if is_kernel_guest && !crate::svm::is_supported() {
+        return Err((
+            501,
+            String::from("disposable candidate-kernel test guest requires AMD SVM"),
+        ));
+    }
+
     let build_id = opt_u64_id(obj, "build_id")?;
     let artifact = opt_str(obj, "artifact")?;
     let esp_file = opt_str(obj, "elf")?;
     let expected_sha = opt_hash32(obj, "artifact_sha256")?;
+    let max_elf_bytes = if is_kernel_guest {
+        cranos_boot_info::slots::MAX_IMAGE
+    } else {
+        16 * 1024 * 1024
+    };
     let (elf, parent_receipt_id) = match (build_id, esp_file) {
         (Some(_), Some(_)) => {
             return Err((
@@ -1545,8 +1592,9 @@ fn handle_test_run(
             ));
         }
         (Some(bid), None) => {
-            let (_name, bytes) = build_service::build_output(Some(bid), artifact, false)
-                .map_err(|e| (422, e))?;
+            let (_name, bytes) =
+                build_service::build_output(Some(bid), artifact, is_kernel_guest)
+                    .map_err(|e| (422, e))?;
             let actual_sha = sha256(&bytes);
             let parent = DEV_STATE
                 .lock()
@@ -1560,7 +1608,7 @@ fn handle_test_run(
             if !cranos_runtime::service::valid_filename(esp_name) {
                 return Err((400, format!("invalid ESP test ELF name '{esp_name}'")));
             }
-            let bytes = fat32::read_complete(&format!("/esp/EFI/cranos/{esp_name}"), 16 * 1024 * 1024)
+            let bytes = fat32::read_complete(&format!("/esp/EFI/cranos/{esp_name}"), max_elf_bytes)
                 .map_err(|e| (422, String::from(e)))?;
             (bytes, None)
         }
@@ -1576,6 +1624,12 @@ fn handle_test_run(
             422,
             String::from("declared artifact_sha256 does not match test ELF digest"),
         ));
+    }
+    let timeout_ms = opt_u64_range(obj, "timeout_ms", 100, 30_000)?.unwrap_or(5_000);
+    let max_exits = opt_u64_range(obj, "max_exits", 64, 500_000)?.unwrap_or(200_000) as u32;
+    if is_kernel_guest {
+        cranos_runtime::kernel_guest::plan_candidate_kernel(&elf)
+            .map_err(|e| (422, String::from(e)))?;
     }
     let args: Vec<String> = match obj.get("args") {
         Some(serde_json::Value::Array(arr)) => arr
@@ -1599,6 +1653,58 @@ fn handle_test_run(
             .start(|| {
                 let test_id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
                 (test_id, async move {
+                    if is_kernel_guest {
+                        return match crate::svm::run_candidate_kernel_guest(
+                            &elf, timeout_ms, max_exits,
+                        )
+                        .await
+                        {
+                            Ok(rep) => DevTestReport {
+                                test_id,
+                                kind: "kernel_guest",
+                                artifact_sha256: actual_sha,
+                                caller,
+                                parent_receipt_id,
+                                ok: rep.passed,
+                                exit_code: rep.exit_code as i32,
+                                fault_vector: (!rep.passed
+                                    && (rep.exit_code
+                                        == cranos_runtime::kernel_guest::VMEXIT_EXCP_DF
+                                        || rep.exit_code
+                                            == cranos_runtime::kernel_guest::VMEXIT_SHUTDOWN))
+                                    .then_some(rep.exit_code),
+                                receipt_id: None,
+                                receipt_error: None,
+                                stdout: rep.serial,
+                                stderr: format!(
+                                    "marker={} mem_mib={} exits={} elapsed_ms={} rax={:#x} rip={:#x} arena_reclaimed={}",
+                                    rep.marker_seen,
+                                    rep.mem_mib,
+                                    rep.total_exits,
+                                    rep.elapsed_ms,
+                                    rep.guest_rax,
+                                    rep.guest_rip,
+                                    rep.arena_reclaimed
+                                ),
+                                error: rep.failure_reason,
+                            },
+                            Err(err) => DevTestReport {
+                                test_id,
+                                kind: "kernel_guest",
+                                artifact_sha256: actual_sha,
+                                caller,
+                                parent_receipt_id,
+                                ok: false,
+                                exit_code: -1,
+                                fault_vector: None,
+                                receipt_id: None,
+                                receipt_error: None,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                error: Some(err),
+                            },
+                        };
+                    }
                     let cfg = WorkerConfig {
                         args,
                         ..WorkerConfig::default()
@@ -1609,6 +1715,7 @@ fn handle_test_run(
                                 let ok = out.exit_code == 0 && out.fault_vector.is_none();
                                 DevTestReport {
                                     test_id,
+                                    kind: "worker",
                                     artifact_sha256: actual_sha,
                                     caller,
                                     parent_receipt_id,
@@ -1629,6 +1736,7 @@ fn handle_test_run(
                             }
                             Err(err) => DevTestReport {
                                 test_id,
+                                kind: "worker",
                                 artifact_sha256: actual_sha,
                                 caller,
                                 parent_receipt_id,
@@ -1644,6 +1752,7 @@ fn handle_test_run(
                         },
                         Err(err) => DevTestReport {
                             test_id,
+                            kind: "worker",
                             artifact_sha256: actual_sha,
                             caller,
                             parent_receipt_id,
@@ -1670,7 +1779,8 @@ fn handle_test_run(
     }
 
     Ok(format!(
-        "{{\"ok\":true,\"op\":\"test.run\",\"test_id\":{},\"artifact_sha256\":\"{}\",\"running\":true}}\n",
+        "{{\"ok\":true,\"op\":\"test.run\",\"kind\":\"{}\",\"test_id\":{},\"artifact_sha256\":\"{}\",\"running\":true}}\n",
+        kind,
         test_id,
         hex_encode_32(&actual_sha)
     ))
@@ -1919,6 +2029,7 @@ fn handle_kernel_trial(
     let build_id = opt_u64_id(obj, "build_id")?;
     let artifact = opt_str(obj, "artifact")?;
     let arm_existing = opt_bool(obj, "arm_existing")?.unwrap_or(false);
+    let require_guest_test = opt_bool(obj, "require_guest_test")?.unwrap_or(false);
     let res = match (build_id, arm_existing) {
         (Some(_), true) => {
             return Err((
@@ -1930,15 +2041,37 @@ fn handle_kernel_trial(
             let (_name, bytes) = build_service::build_output(Some(bid), artifact, true)
                 .map_err(|e| (422, e))?;
             let digest = sha256(&bytes);
-            boot_slots::stage_and_arm_slot_b(&bytes, tries).map(|resp| (resp, Some(digest)))
+            let verified_guest = DEV_STATE
+                .lock()
+                .verified_kernel_guest_receipts
+                .get(&digest)
+                .copied();
+            if require_guest_test && verified_guest.is_none() {
+                Err(String::from(
+                    "kernel.trial requires a passing kernel_guest test.run receipt for this candidate SHA-256",
+                ))
+            } else {
+                boot_slots::stage_and_arm_slot_b(&bytes, tries)
+                    .map(|resp| (resp, Some(digest), verified_guest))
+            }
         }
-        (None, true) => boot_slots::arm_slot_b(tries).map(|resp| {
-            let digest = serde_json::from_str::<serde_json::Value>(&resp)
-                .ok()
-                .and_then(|v| v.get("sha256").and_then(|s| s.as_str()).map(String::from))
-                .and_then(|s| hex_decode_32(&s).ok());
-            (resp, digest)
-        }),
+        (None, true) => {
+            let digest = boot_slots::existing_slot_b_sha256();
+            digest.and_then(|d| {
+                let verified_guest = DEV_STATE
+                    .lock()
+                    .verified_kernel_guest_receipts
+                    .get(&d)
+                    .copied();
+                if require_guest_test && verified_guest.is_none() {
+                    Err(String::from(
+                        "kernel.trial requires a passing kernel_guest test.run receipt for this candidate SHA-256",
+                    ))
+                } else {
+                    boot_slots::arm_slot_b(tries).map(|resp| (resp, Some(d), verified_guest))
+                }
+            })
+        }
         (None, false) => {
             return Err((
                 400,
@@ -1947,17 +2080,20 @@ fn handle_kernel_trial(
         }
     };
     match res {
-        Ok((resp, digest)) => match commit_new_receipt(NewReceipt {
+        Ok((resp, digest, verified_guest)) => match commit_new_receipt(NewReceipt {
             timestamp_ns: cpu::now_nanos(),
             op: DevOp::KernelTrial,
             caller,
             ok: true,
             policy_denied: false,
             subject: "kernel:slot_b",
-            input_sha256: None,
+            input_sha256: digest,
             artifact_sha256: digest,
-            parent_receipt_id: None,
-            detail: &format!("staged candidate kernel tries={tries}"),
+            parent_receipt_id: verified_guest,
+            detail: &format!(
+                "staged candidate kernel tries={tries} guest_verified={}",
+                verified_guest.is_some()
+            ),
         }) {
             Ok(receipt) => Ok(inject_receipt_id(&resp, receipt.id)),
             Err((code, err)) => Err((

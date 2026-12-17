@@ -1673,6 +1673,45 @@ fn kernel_main(
     trace.mark("memory");
     fb::diag_strip(2, 0x0038_BDF8, 6);
 
+    if boot_info.active_slot == cranos_boot_info::CANDIDATE_GUEST_SLOT {
+        std::panic::set_hook(std::boxed::Box::new(|info| {
+            kprintln!("CRANOS CANDIDATE PANIC: {}", info);
+            unsafe {
+                asm!(
+                    "vmmcall",
+                    in("rax") cranos_boot_info::CANDIDATE_GUEST_PANIC_VMMCALL,
+                    options(nomem, nostack)
+                );
+                loop {
+                    asm!("cli; hlt", options(nomem, nostack));
+                }
+            }
+        }));
+        let mut probe_vec = Vec::with_capacity(1024);
+        for i in 0..1024u32 {
+            probe_vec.push(i.wrapping_mul(2654435761));
+        }
+        assert_eq!(probe_vec.len(), 1024);
+        assert!(mem_stats.total_bytes >= 32 * 1024 * 1024);
+        let digest = cranos_boot_info::digest::sha256(b"cranos-candidate-guest");
+        assert_ne!(digest, [0u8; 32]);
+        kprintln!(
+            "[CANDIDATE_GUEST_OK] ram_mib={} kernel_size={}",
+            mem_stats.total_bytes / (1024 * 1024),
+            boot_info.kernel_size
+        );
+        unsafe {
+            asm!(
+                "vmmcall",
+                in("rax") cranos_boot_info::CANDIDATE_GUEST_OK_VMMCALL,
+                options(nomem, nostack)
+            );
+            loop {
+                asm!("cli; hlt", options(nomem, nostack));
+            }
+        }
+    }
+
     std::panic::set_hook(std::boxed::Box::new(|info| {
         hda::stop();
         power::restore_auto_fans();

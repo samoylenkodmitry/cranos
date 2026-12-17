@@ -30,6 +30,7 @@ pub fn active_slot_label() -> &'static str {
     match BOOT.get().map(|b| b.slot) {
         Some(CANDIDATE) => "B",
         Some(STABLE) => "Stable",
+        Some(cranos_boot_info::CANDIDATE_GUEST_SLOT) => "GUEST",
         _ => "A",
     }
 }
@@ -164,6 +165,10 @@ pub fn stage_and_arm_slot_b(elf: &[u8], tries: u32) -> Result<String, String> {
     INVALIDATED.store(true, Ordering::Release);
     fat32::replace_verified(&path(TRIAL_IMAGE)?, elf, MAX_IMAGE)?;
     arm(image, tries)
+}
+
+pub fn existing_slot_b_sha256() -> Result<[u8; 32], String> {
+    read_image(TRIAL_IMAGE).map(|(_, img)| img.hash)
 }
 
 pub fn arm_slot_b(tries: u32) -> Result<String, String> {

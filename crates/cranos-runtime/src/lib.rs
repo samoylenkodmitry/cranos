@@ -31,6 +31,7 @@ pub mod hid_mouse;
 pub mod intent;
 pub mod interactive;
 pub mod iommu_domain;
+pub mod kernel_guest;
 pub mod lifecycle;
 pub mod linux_app;
 #[cfg(target_os = "zkvm")]

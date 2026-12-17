@@ -151,7 +151,7 @@ jobs:
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"
           "$RUNNER_TEMP/venus-queue-test"
-          python3 -m py_compile scripts/test_efi_slots.py scripts/test_task_boot.py scripts/make_usb_image.py
+          python3 -m py_compile scripts/test_efi_slots.py scripts/test_task_boot.py scripts/make_usb_image.py scripts/test_candidate_guest_boot.py
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/cranos_display_worker.c -lvulkan -o "$RUNNER_TEMP/display-worker"
           cc -Wall -Wextra -Werror -O2 scripts/venus_test/share.c -pthread -lvulkan -o "$RUNNER_TEMP/share"
           cc -Wall -Wextra -Werror -O2 -DCRANOS_TEST_FLIPS scripts/venus_test/share.c -pthread -lvulkan $(pkg-config --cflags --libs libdrm) -o "$RUNNER_TEMP/share-flips"
@@ -252,6 +252,7 @@ jobs:
             python3 scripts/test_persistent_captures_boot.py --efi dist/cranos.efi
             python3 scripts/test_fastboot_lazy_scan.py --efi dist/cranos.efi
             python3 scripts/test_cranvr_displays_boot.py --efi dist/cranos.efi
+            python3 scripts/test_candidate_guest_boot.py --efi dist/cranos.efi --kernel-elf target/x86_64-cranos/release/cranos-kernel
           else
             python3 scripts/test_worker_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
               --cancel-rounds 10 --skip-timing

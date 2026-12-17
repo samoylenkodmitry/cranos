@@ -6,7 +6,7 @@
 use alloc::format;
 use alloc::string::String;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::cpu;
 use crate::gpu_hal;
@@ -72,7 +72,23 @@ struct VirtioGpuState {
 
 static READY: AtomicBool = AtomicBool::new(false);
 static FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
+static CLAIMED_BDF: AtomicU32 = AtomicU32::new(0);
 static mut STATE: Option<VirtioGpuState> = None;
+
+/// Returns the `(bus, dev, func)` of any `virtio-gpu-pci` device claimed by the kernel driver.
+pub fn claimed_pci_bdf() -> Option<(u8, u8, u8)> {
+    let packed = CLAIMED_BDF.load(Ordering::Acquire);
+    if packed == 0 {
+        None
+    } else {
+        let raw = packed - 1;
+        Some((((raw >> 8) & 0xFF) as u8, ((raw >> 3) & 0x1F) as u8, (raw & 0x7) as u8))
+    }
+}
+
+fn pack_bdf(bus: u8, dev: u8, func: u8) -> u32 {
+    ((u32::from(bus) << 8) | (u32::from(dev) << 3) | u32::from(func & 7)) + 1
+}
 
 #[inline]
 unsafe fn rd8(addr: u64) -> u8 {
@@ -343,8 +359,29 @@ fn ensure_init() -> Result<&'static mut VirtioGpuState, String> {
     }
     let devs = gpu_hal::pci_probe_virtio_gpu();
     let &(bus, dev, func, _) = devs
-        .first()
-        .ok_or_else(|| String::from("no virtio-gpu-pci (0x1AF4:0x1050) device detected"))?;
+        .iter()
+        .find(|&&(b, d, f, _)| !crate::iommu::is_pci_function_reserved_or_quarantined(b, d, f))
+        .ok_or_else(|| {
+            String::from(
+                "no available virtio-gpu-pci (0x1AF4:0x1050) device detected (none present or reserved by Ring-3 driver)",
+            )
+        })?;
+    struct ClaimGuard(bool);
+    impl Drop for ClaimGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                CLAIMED_BDF.store(0, Ordering::Release);
+            }
+        }
+    }
+    CLAIMED_BDF.store(pack_bdf(bus, dev, func), Ordering::Release);
+    let mut claim_guard = ClaimGuard(true);
+    if crate::iommu::is_pci_function_reserved_or_quarantined(bus, dev, func) {
+        return Err(format!(
+            "virtio-gpu-pci {:02x}:{:02x}.{} is reserved or quarantined by Ring-3 driver",
+            bus, dev, func
+        ));
+    }
     let cmd = ring0::pci_read32(bus, dev, func, 0x04);
     crate::pci::pci_write32(bus, dev, func, 0x04, cmd | 0x0406);
     let (c_pa, c_len, n_pa, n_len, n_mult) = find_modern_caps(bus, dev, func)?;
@@ -428,6 +465,7 @@ fn ensure_init() -> Result<&'static mut VirtioGpuState, String> {
         });
     }
     READY.store(true, Ordering::Release);
+    claim_guard.0 = false;
     let st = unsafe { (*(&raw mut STATE)).as_mut().unwrap() };
     let _ = st.query_display_info();
     Ok(st)

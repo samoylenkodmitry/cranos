@@ -28,7 +28,7 @@ use cranos_runtime::iommu_domain::{
     branch_iopt_entry, disable_and_verify_pci_msi, disable_and_verify_pci_msix,
     is_io_page_fault_for_device, isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar,
     parse_pci_interrupt_capability, parse_pci_msix_capability_optional, passthrough_dte,
-    quiesce_pci_command,
+    quiesce_pci_command, select_gop_framebuffer_pci_bdfs,
     select_vtd_drhd_index_for_bdf_with_bridges, validate_driver_dma_span,
     validate_driver_pci_target, validate_vtd_driver_dma_hpa_width,
     validate_vtd_unit_for_driver_isolation, vtd_context_passthrough, vtd_context_slpt,
@@ -39,6 +39,7 @@ use cranos_runtime::iommu_domain::{
 use crate::acpi;
 use crate::ahci;
 use crate::cpu;
+use crate::forensics;
 use crate::hda;
 use crate::idt;
 use crate::mem;
@@ -49,6 +50,7 @@ use crate::ring0;
 use crate::smp;
 use crate::svm::DisposableGuestRam;
 use crate::sync::SpinMutex;
+use crate::virtio_gpu;
 use crate::xhci;
 
 const AMD_VENDOR_ID: u16 = 0x1022;
@@ -162,6 +164,12 @@ static mut VTD_TABLES: Option<VtdTables> = None;
 /// Returns whether an AMD-Vi or Intel VT-d isolation domain (GPU VM or per-driver PCI) is active.
 pub fn is_busy() -> bool {
     IOMMU_BUSY.load(Ordering::Acquire)
+}
+
+/// Returns whether a PCI function is currently reserved by or quarantined from a Ring-3 driver.
+pub fn is_pci_function_reserved_or_quarantined(bus: u8, dev: u8, func: u8) -> bool {
+    let table = PCI_RESERVATIONS.lock();
+    table.is_reserved((bus, dev, func)) || table.is_quarantined((bus, dev, func))
 }
 
 /// Returns whether a previous isolation teardown quarantined the IOMMU domain until reboot.
@@ -1352,6 +1360,34 @@ impl IommuHardware for BareMetalVtd {
     }
 }
 
+fn read_pci_mmio_bar_bases(bus: u8, dev: u8, func: u8) -> Vec<u64> {
+    let mut bases = Vec::new();
+    let mut bar = 0u8;
+    while bar < 6 {
+        let lo = pci_read32(bus, dev, func, 0x10 + bar * 4);
+        if lo == 0 || (lo & 1) != 0 {
+            bar += 1;
+            continue;
+        }
+        let is_64 = ((lo >> 1) & 0x3) == 2;
+        let base_lo = u64::from(lo & !0xFu32);
+        if is_64 && bar < 5 {
+            let hi = u64::from(pci_read32(bus, dev, func, 0x10 + (bar + 1) * 4));
+            let addr = base_lo | (hi << 32);
+            if addr != 0 {
+                bases.push(addr);
+            }
+            bar += 2;
+        } else {
+            if base_lo != 0 {
+                bases.push(base_lo);
+            }
+            bar += 1;
+        }
+    }
+    bases
+}
+
 fn claimed_host_pci_bdfs() -> Vec<(u8, u8, u8)> {
     let mut bdfs = net::claimed_pci_bdfs();
     for loc in nvme::claimed_pci_bdfs() {
@@ -1373,6 +1409,36 @@ fn claimed_host_pci_bdfs() -> Vec<(u8, u8, u8)> {
         && !bdfs.contains(&loc)
     {
         bdfs.push(loc);
+    }
+    if let Some(loc) = virtio_gpu::claimed_pci_bdf()
+        && !bdfs.contains(&loc)
+    {
+        bdfs.push(loc);
+    }
+    // Protect NVIDIA GPU functions managed by the kernel GPU arbiter / nvgpu and the active UEFI
+    // GOP boot framebuffer controller.
+    let mut display_bars = Vec::new();
+    let mut nv_slots = Vec::new();
+    for d in pci::devices() {
+        if d.vendor == NVIDIA_VENDOR_ID && !nv_slots.contains(&(d.bus, d.dev)) {
+            nv_slots.push((d.bus, d.dev));
+        }
+        if d.class == 0x03 {
+            for base in read_pci_mmio_bar_bases(d.bus, d.dev, d.func) {
+                display_bars.push((d.bus, d.dev, d.func, base));
+            }
+        }
+    }
+    for d in pci::devices() {
+        if nv_slots.contains(&(d.bus, d.dev)) && !bdfs.contains(&(d.bus, d.dev, d.func)) {
+            bdfs.push((d.bus, d.dev, d.func));
+        }
+    }
+    let (fb_phys, _, _, _, _, _) = forensics::gop_framebuffer_info();
+    for loc in select_gop_framebuffer_pci_bdfs(fb_phys, &display_bars) {
+        if !bdfs.contains(&loc) {
+            bdfs.push(loc);
+        }
     }
     bdfs
 }
@@ -1851,10 +1917,14 @@ pub struct PciFunctionLease {
 impl PciFunctionLease {
     pub fn acquire(target: PciDeviceTarget) -> Result<Self, String> {
         validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
-        PCI_RESERVATIONS.lock().try_reserve(
-            (target.bus, target.dev, target.func),
-            is_quarantined(),
-        )?;
+        let mut table = PCI_RESERVATIONS.lock();
+        if virtio_gpu::claimed_pci_bdf() == Some((target.bus, target.dev, target.func)) {
+            return Err(format!(
+                "PCI function {:02x}:{:02x}.{} is claimed by the kernel virtio-gpu driver",
+                target.bus, target.dev, target.func
+            ));
+        }
+        table.try_reserve((target.bus, target.dev, target.func), is_quarantined())?;
         Ok(Self {
             target,
             active: true,

@@ -2536,7 +2536,10 @@ impl CranosInstance {
                 transient_saves_memory: Some(false),
                 limit_bucket: None,
             }
-        } else if let Some(&(bus, dev, func, device_id)) = gpu_hal::pci_probe_virtio_gpu().first() {
+        } else if let Some((bus, dev, func, device_id)) = gpu_hal::pci_probe_virtio_gpu()
+            .into_iter()
+            .find(|&(b, d, f, _)| !crate::iommu::is_pci_function_reserved_or_quarantined(b, d, f))
+        {
             wgpu::AdapterInfo {
                 name: format!("CranOS virtio-gpu (1af4:{device_id:04x})"),
                 vendor: 0x1AF4,

@@ -370,7 +370,7 @@ pub fn validate_driver_pci_target(
     }
     let forbidden = match (target.class_code, target.subclass) {
         (0x01, 0x01) => Some("legacy IDE storage controller (boot-critical)"),
-        (0x03, _) => Some("display/GPU controller (managed by GPU arbiter)"),
+        (0x03, 0x00) => Some("VGA-compatible boot display controller"),
         (0x06, _) => Some("PCI/system bridge"),
         (0x08, 0x00..=0x03) => Some("base system peripheral (PIC/DMA/timer/RTC)"),
         (0x08, 0x06) => Some("IOMMU controller"),
@@ -385,6 +385,42 @@ pub fn validate_driver_pci_target(
         ));
     }
     Ok(())
+}
+
+/// Identifies the display PCI function(s) whose non-zero MMIO BAR base is closest `<= fb_phys`
+/// within 512 MiB so the active UEFI GOP boot framebuffer controller can never be delegated to a
+/// Ring-3 driver (without writing to live PCI BAR registers).
+pub fn select_gop_framebuffer_pci_bdfs(
+    fb_phys: u64,
+    display_bar_bases: &[(u8, u8, u8, u64)],
+) -> Vec<(u8, u8, u8)> {
+    const MAX_GOP_BAR_SPAN: u64 = 512 << 20;
+    if fb_phys == 0 {
+        return Vec::new();
+    }
+    let mut best_dist = u64::MAX;
+    for &(_, _, _, bar_base) in display_bar_bases {
+        if bar_base != 0 && bar_base <= fb_phys {
+            let dist = fb_phys - bar_base;
+            if dist < MAX_GOP_BAR_SPAN && dist < best_dist {
+                best_dist = dist;
+            }
+        }
+    }
+    if best_dist == u64::MAX {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &(bus, dev, func, bar_base) in display_bar_bases {
+        if bar_base != 0
+            && bar_base <= fb_phys
+            && fb_phys - bar_base == best_dist
+            && !out.contains(&(bus, dev, func))
+        {
+            out.push((bus, dev, func));
+        }
+    }
+    out
 }
 
 /// Exclusive per-BDF ownership and permanent-quarantine registry shared by DMA drivers, MMIO-only

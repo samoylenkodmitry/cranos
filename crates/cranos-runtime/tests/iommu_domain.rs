@@ -14,7 +14,7 @@ use cranos_runtime::iommu_domain::{
     build_pci_msi_program, classify_driver_drain_evidence, disable_and_verify_pci_msi,
     dmar_rmrr_conflicts_bdf, driver_teardown_action, is_io_page_fault_for, isolated_v1_dte,
     leaf_2m_pde, leaf_4k_pte, parse_dmar, parse_pci_msi_capability, passthrough_dte,
-    quiesce_pci_command,
+    quiesce_pci_command, select_gop_framebuffer_pci_bdfs,
     select_vtd_drhd_index_for_bdf, validate_driver_dma_span, validate_driver_pci_target,
     validate_driver_zero_dma_span, validate_guest_span, validate_vtd_driver_dma_hpa_width,
     validate_vtd_unit_for_driver_isolation, vtd_context_passthrough, vtd_context_slpt,
@@ -687,6 +687,42 @@ fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
     vblk.class_code = 0x01;
     vblk.subclass = 0x00;
     assert!(validate_driver_pci_target(vblk, &[(0, 2, 0), (0, 31, 2)]).is_ok());
+
+    // Unclaimed non-VGA secondary PCIe GPU (e.g., VirtIO-gpu 1af4:1050, class 0x03:0x80) is
+    // permitted, while boot VGA (0x03:0x00), UEFI GOP owner, NVIDIA GPU arbiter devices, and
+    // kernel-claimed virtio-gpu BDFs are rejected.
+    let mut vgpu = edu;
+    vgpu.bus = 1;
+    vgpu.dev = 0;
+    vgpu.func = 0;
+    vgpu.vendor = 0x1AF4;
+    vgpu.device = 0x1050;
+    vgpu.class_code = 0x03;
+    vgpu.subclass = 0x80;
+    assert!(validate_driver_pci_target(vgpu, &[(0, 1, 0), (7, 0, 0)]).is_ok());
+    assert!(validate_driver_pci_target(vgpu, &[(1, 0, 0)]).is_err());
+
+    let mut nv_3d = vgpu;
+    nv_3d.bus = 7;
+    nv_3d.vendor = 0x10DE;
+    nv_3d.device = 0x1F14;
+    nv_3d.subclass = 0x02;
+    assert!(validate_driver_pci_target(nv_3d, &[(7, 0, 0)]).is_err());
+
+    // UEFI GOP framebuffer PCI owner detection selects the closest BAR <= fb_phys within 512 MiB.
+    assert!(select_gop_framebuffer_pci_bdfs(0, &[(0, 1, 0, 0x8000_0000)]).is_empty());
+    assert_eq!(
+        select_gop_framebuffer_pci_bdfs(
+            0x8001_0000,
+            &[
+                (0, 1, 0, 0x8000_0000),
+                (1, 0, 0, 0x8400_0000),
+                (2, 0, 0, 0x7000_0000),
+            ],
+        ),
+        vec![(0, 1, 0)]
+    );
+    assert!(select_gop_framebuffer_pci_bdfs(0xD000_0000, &[(0, 1, 0, 0x8000_0000)]).is_empty());
     let mut boot_nvme = vblk;
     boot_nvme.dev = 2;
     boot_nvme.subclass = 0x08;

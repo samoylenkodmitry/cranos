@@ -39,6 +39,5 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
 fi
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \
     --no-default-browser-check --disable-background-networking \
-    --disable-extensions --disable-default-apps --disable-component-update \
     --disable-sync --ozone-platform="$platform" --window-position=0,0 --window-size="$size" \
     "${gpu_flags[@]}" "$page"

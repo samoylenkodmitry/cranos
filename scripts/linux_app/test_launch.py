@@ -300,6 +300,12 @@ class ImageCatalogTests(unittest.TestCase):
                     venus_window = mode == "CRANOS_VENUS" and wayland
                     self.assertEqual("--double-buffer-compositing" in args, venus_window)
                     self.assertEqual("ForceEnableWebGpuInterop" in result.stdout, venus_window and core)
+                    for forbidden in (
+                        "--disable-extensions",
+                        "--disable-default-apps",
+                        "--disable-component-update",
+                    ):
+                        self.assertNotIn(forbidden, args)
 
     def test_both_renderers_start_steam_from_one_tree(self):
         _, scripts = self.catalog("--direct-gpu", "--venus", ".",

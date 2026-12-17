@@ -47,6 +47,7 @@ pub(crate) const HC_CANCEL_ON_DISPLAY: u64 = 0xC4A0_000E;
 pub(crate) const HC_GPU_SVC_SEND: u64 = 0xC4A0_000F;
 pub(crate) const HC_GPU_SVC_RECV: u64 = 0xC4A0_0010;
 pub(crate) const HC_AUDIO_SEND: u64 = 0xC4A0_0011;
+pub(crate) const HC_VFS_RO: u64 = cranos_runtime::vfs_bridge::HC_VFS_RO;
 pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
 pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -2071,6 +2072,35 @@ impl VmExecState<'_> {
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                     }
+                    HC_VFS_RO => {
+                        let result = (|| -> Option<u64> {
+                            let Window::Application(id, ..) = self.window? else {
+                                return None;
+                            };
+                            if !crate::vfs_ro::is_authorized(id) {
+                                return None;
+                            }
+                            let len = self.regs.rcx as usize;
+                            if !(cranos_runtime::vfs_bridge::HEADER_BYTES
+                                ..=cranos_runtime::vfs_bridge::MAX_VFS_BUF_BYTES)
+                                .contains(&len)
+                            {
+                                return None;
+                            }
+                            let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                            let gpa = unsafe {
+                                crate::svm_mmio::packet_page(gbase, ram_size, cr3, self.regs.rbx)
+                            }?;
+                            let host = self.ram_layout.host_addr(gbase, gpa, len)?;
+                            let page =
+                                unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
+                            Some(crate::vfs_ro::handle_rpc(page))
+                        })();
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
                     HC_USB_NET_SEND | HC_USB_NET_RECV => {
                         let result = (|| -> Option<u64> {
                             let Window::Application(id, ..) = self.window? else {
@@ -3824,6 +3854,11 @@ pub async fn run_installed_with_file(
     }
     let _audio = if target.audio {
         Some(crate::hda::stream::Guest::open(id).ok_or("Audio output unavailable")?)
+    } else {
+        None
+    };
+    let _vfs_ro = if target.vfs_ro {
+        Some(crate::vfs_ro::Lease::open(id)?)
     } else {
         None
     };

@@ -1807,5 +1807,11 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             init_src,
         )
 
+    def test_vfs_ro_launch_hook_requires_marker_and_exports_root(self) -> None:
+        launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
+        self.assertIn('if [[ ${CRANOS_VFS_RO:-0} == 1 ]]; then', launch_src)
+        self.assertIn('[[ -x /mnt/vfs_ro && -f /mnt/etc/cran-vfs-ro-v1 ]] || exit 79', launch_src)
+        self.assertIn('export CRANOS_VFS_ROOT="$vfs_root"', launch_src)
+
 if __name__ == "__main__":
     unittest.main()

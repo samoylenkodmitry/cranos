@@ -331,6 +331,17 @@ def test_merge_catalog_hardening_and_cli_validation():
     ):
         assert_raises(SystemExit, arch_pkg.parse_args, bad_args)
 
+    # 6. --vfs-ro opt-in emits +vfs=ro in LINUX.CFG and parses cleanly.
+    vfs_row = arch_pkg.format_catalog_entry(
+        image="pkg_ranger",
+        program="ranger",
+        label="Ranger",
+        vfs_ro=True,
+    )
+    assert vfs_row == "pkg_ranger ranger+vfs=ro Ranger\n", vfs_row
+    parsed_vfs = arch_pkg.parse_args(["--pkg", "ranger", "--out", "/tmp/unused-out", "--vfs-ro", "6.12.0-lts"])
+    assert parsed_vfs.vfs_ro == "6.12.0-lts"
+
 
 def test_audio_shared_group_and_terminal_wrapper():
     # 1. Terminal=true .desktop (such as ranger) is skipped without --terminal-emu, wrapped with it.

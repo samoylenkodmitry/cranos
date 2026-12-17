@@ -283,6 +283,17 @@ ctl.!default {
         self.write("etc/cran-vr-audio", "1\n")
         self.write("etc/cran-audio-v1", "1\n")
 
+    def vfs_ro(self, build, release):
+        """Build read-only CranOS FUSE VFS bridge and package fuse.ko for +vfs=ro containers."""
+        vfs_bin = build / "vfs_ro"
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "vfs_ro.c",
+            "-o", vfs_bin,
+        ], check=True)
+        self.binary(vfs_bin, "vfs_ro")
+        self.module(release, "fuse")
+        self.write("etc/cran-vfs-ro-v1", "1\n")
+
     def install_dxvk(self, dxvk_dir):
         """Install DXVK Direct3D-over-Vulkan DLLs into the Wine prefix."""
         src = Path(dxvk_dir)

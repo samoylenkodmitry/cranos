@@ -141,6 +141,9 @@ jobs:
           python3 -m py_compile scripts/test_wifi_input_boot.py
           python3 -m py_compile scripts/test_persistent_captures_boot.py
           python3 -m py_compile scripts/test_fastboot_lazy_scan.py
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/vfs_ro.c -o "$RUNNER_TEMP/vfs-ro"
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_ro.c -o "$RUNNER_TEMP/test-vfs-ro"
+          "$RUNNER_TEMP/test-vfs-ro"
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"
           "$RUNNER_TEMP/venus-queue-test"

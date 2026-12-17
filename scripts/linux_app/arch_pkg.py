@@ -333,6 +333,7 @@ def format_catalog_entry(
     label: str,
     web: bool = False,
     audio: bool = False,
+    vfs_ro: bool = False,
     render: str | None = None,
     home: str | None = None,
     ram: int | None = None,
@@ -350,6 +351,8 @@ def format_catalog_entry(
         spec += "+web"
     if audio:
         spec += "+audio"
+    if vfs_ro:
+        spec += "+vfs=ro"
     if ram is not None:
         if ram % 2 or not 256 <= ram <= 8192:
             raise ValueError("--ram needs an even MiB value from 256 through 8192")
@@ -617,6 +620,8 @@ def parse_args(argv=None):
                         help="grant public HTTP/HTTPS network access and include tun.ko for KERNEL_RELEASE")
     parser.add_argument("--audio", metavar="KERNEL_RELEASE",
                         help="grant speaker playback (+audio) and package snd-aloop for KERNEL_RELEASE")
+    parser.add_argument("--vfs-ro", metavar="KERNEL_RELEASE",
+                        help="mount CranOS host volumes read-only at /cranos via FUSE (+vfs=ro) and include fuse.ko")
     parser.add_argument("--venus", type=Path,
                         help="trusted Mesa vulkan-virtio directory for GPU-accelerated Venus + Zink")
     parser.add_argument("--venus-core-driver", type=Path,
@@ -706,6 +711,7 @@ def build_container(args) -> tuple[Path, str]:
         label=label,
         web=bool(args.web),
         audio=bool(args.audio),
+        vfs_ro=bool(args.vfs_ro),
         render=render_mode,
         home=args.home,
         ram=args.ram,
@@ -739,6 +745,8 @@ def build_container(args) -> tuple[Path, str]:
             img.network(temp, args.web, None)
         if args.audio:
             img.audio(temp, args.audio)
+        if args.vfs_ro:
+            img.vfs_ro(temp, args.vfs_ro)
         for rel in all_files:
             src = Path(rel)
             if src.exists() or src.is_symlink():

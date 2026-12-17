@@ -1319,13 +1319,14 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
     };
     let wifi_snap = s.wifi.redacted_snapshot();
     let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{}}},\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
+        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{}}},\"models_scanned\":{},\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
         lay,
         d.active_ws + 1,
         foc,
         d.active_input.as_str(),
         crate::tools::json_escape(&wifi_snap.ssid_input),
         wifi_snap.passphrase_len,
+        s.models_scanned,
         d.launcher_open,
         d.power_menu_open,
         ctx_json,

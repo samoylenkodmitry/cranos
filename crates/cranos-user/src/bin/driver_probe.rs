@@ -10,6 +10,10 @@ mod mem;
 mod pal;
 #[path = "../virtio_blk_driver.rs"]
 mod virtio_blk_driver;
+#[path = "../virtio_gpu_driver.rs"]
+mod virtio_gpu_driver;
+#[path = "../virtio_pci.rs"]
+mod virtio_pci;
 #[path = "../worker_abi.rs"]
 mod sys;
 
@@ -1424,6 +1428,22 @@ fn run_pci_vblk_probe_entry() -> i32 {
     virtio_blk_driver::run_pci_vblk_probe(mmio, dma, irq)
 }
 
+fn run_pci_vgpu_probe_entry() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let (Some(mmio), Some(dma), Some(irq)) = (
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_MMIO).copied(),
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_DMA).copied(),
+        grants.iter().find(|g| g.kind == GRANT_KIND_PCI_IRQ).copied(),
+    ) else {
+        eprintln!("pci_vgpu_probe requires PciMmio + PciDma + PciIrq grants");
+        return 220;
+    };
+    virtio_gpu_driver::run_pci_vgpu_probe(mmio, dma, irq)
+}
+
 fn run_service() -> i32 {
     let grants = match load_grants() {
         Ok(g) => g,
@@ -1440,6 +1460,9 @@ fn run_service() -> i32 {
             let device = ((vid_did >> 16) & 0xFFFF) as u16;
             if vendor == 0x1AF4 && device == 0x1042 {
                 return virtio_blk_driver::run_service_vblk(mmio, dma, irq);
+            }
+            if vendor == 0x1AF4 && device == 0x1050 {
+                return virtio_gpu_driver::run_service_vgpu(mmio, dma, irq);
             }
             if vendor == 0x1234 && device == 0x11E8 {
                 return run_service_pci_edu(mmio, dma, irq);
@@ -1538,6 +1561,7 @@ unsafe extern "C" fn _start(version: u64) -> ! {
         "pci_edu_irq" => run_pci_edu_irq(),
         "pci_igb_probe" => run_pci_igb_probe_entry(),
         "pci_vblk_probe" => run_pci_vblk_probe_entry(),
+        "pci_vgpu_probe" => run_pci_vgpu_probe_entry(),
         "pci_edu_spin" => run_pci_edu_spin(),
         "pci_edu_dma_spin" => run_pci_edu_dma_spin(),
         "fault_crash" => {

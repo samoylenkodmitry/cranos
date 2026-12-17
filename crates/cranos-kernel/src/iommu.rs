@@ -21,16 +21,16 @@ pub use cranos_runtime::iommu_domain::{
     VtdRegSnapshot,
 };
 use cranos_runtime::iommu_domain::{
-    ADDR_MASK_4K, DTE_FLAG_IR, DTE_FLAG_IW, DriverMsiSlotTable, GUEST_GPU_DOMID, IommuEventLog,
-    IommuHardware, IsolationSession, PAGE_SIZE_4K, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE,
-    PciFunctionReservationTable, PciInterruptCap, PciMsiCapability, PciMsiConfigIo,
-    PciMsixTableIo, VtdDriverUnitConfig, attach_and_verify_pci_msi, attach_and_verify_pci_msix,
-    branch_iopt_entry, disable_and_verify_pci_msi, disable_and_verify_pci_msix,
-    is_io_page_fault_for_device, isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar,
-    parse_pci_interrupt_capability, parse_pci_msix_capability_optional, passthrough_dte,
-    quiesce_pci_command,
+    ADDR_MASK_4K, BootDisplayEvidence, DTE_FLAG_IR, DTE_FLAG_IW, DriverMsiSlotTable,
+    GUEST_GPU_DOMID, IommuEventLog, IommuHardware, IsolationSession, PAGE_SIZE_4K,
+    PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE, PciFunctionReservationTable, PciInterruptCap,
+    PciMmioBarInfo, PciMsiCapability, PciMsiConfigIo, PciMsixTableIo, VtdDriverUnitConfig,
+    attach_and_verify_pci_msi, attach_and_verify_pci_msix, branch_iopt_entry,
+    disable_and_verify_pci_msi, disable_and_verify_pci_msix, is_io_page_fault_for_device,
+    isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar, parse_pci_interrupt_capability,
+    parse_pci_msix_capability_optional, passthrough_dte, quiesce_pci_command,
     select_vtd_drhd_index_for_bdf_with_bridges, validate_driver_dma_span,
-    validate_driver_pci_target, validate_vtd_driver_dma_hpa_width,
+    validate_driver_pci_target_with_boot_display, validate_vtd_driver_dma_hpa_width,
     validate_vtd_unit_for_driver_isolation, vtd_context_passthrough, vtd_context_slpt,
     vtd_frcd_matches_devid, vtd_gcmd_base_from_gsts, vtd_root_entry, vtd_slpt_branch,
     vtd_slpt_leaf_4k,
@@ -39,6 +39,7 @@ use cranos_runtime::iommu_domain::{
 use crate::acpi;
 use crate::ahci;
 use crate::cpu;
+use crate::forensics;
 use crate::hda;
 use crate::idt;
 use crate::mem;
@@ -49,6 +50,7 @@ use crate::ring0;
 use crate::smp;
 use crate::svm::DisposableGuestRam;
 use crate::sync::SpinMutex;
+use crate::virtio_gpu;
 use crate::xhci;
 
 const AMD_VENDOR_ID: u16 = 0x1022;
@@ -162,6 +164,12 @@ static mut VTD_TABLES: Option<VtdTables> = None;
 /// Returns whether an AMD-Vi or Intel VT-d isolation domain (GPU VM or per-driver PCI) is active.
 pub fn is_busy() -> bool {
     IOMMU_BUSY.load(Ordering::Acquire)
+}
+
+/// Returns whether a PCI function is currently reserved by or quarantined from a Ring-3 driver.
+pub fn is_pci_function_reserved_or_quarantined(bus: u8, dev: u8, func: u8) -> bool {
+    let table = PCI_RESERVATIONS.lock();
+    table.is_reserved((bus, dev, func)) || table.is_quarantined((bus, dev, func))
 }
 
 /// Returns whether a previous isolation teardown quarantined the IOMMU domain until reboot.
@@ -1352,6 +1360,114 @@ impl IommuHardware for BareMetalVtd {
     }
 }
 
+fn read_all_pci_mmio_bars() -> Vec<PciMmioBarInfo> {
+    let mut bars = Vec::new();
+    for d in pci::devices() {
+        let id = pci_read32(d.bus, d.dev, d.func, 0x00);
+        if id == 0xFFFF_FFFF || (id & 0xFFFF) == 0xFFFF {
+            continue;
+        }
+        let cmd_status = pci_read32(d.bus, d.dev, d.func, 0x04);
+        let hdr_reg = pci_read32(d.bus, d.dev, d.func, 0x0C);
+        if cmd_status == 0xFFFF_FFFF || hdr_reg == 0xFFFF_FFFF {
+            continue;
+        }
+        let header_type = ((hdr_reg >> 16) & 0x7F) as u8;
+        let bar_count: u8 = match header_type {
+            0x00 => 6, // Standard PCI endpoint (BAR0..BAR5)
+            0x01 => 2, // PCI-to-PCI bridge (only BAR0..BAR1; 0x18..0x24 are bus/window regs)
+            _ => 0,
+        };
+        let mem_enabled = (cmd_status & u32::from(PCI_CMD_MEM_SPACE)) != 0;
+        let is_display = d.class == 0x03;
+        let mut bar = 0u8;
+        while bar < bar_count {
+            let lo = pci_read32(d.bus, d.dev, d.func, 0x10 + bar * 4);
+            if lo == 0 || lo == 0xFFFF_FFFF || (lo & 1) != 0 {
+                bar += 1;
+                continue;
+            }
+            let is_64 = ((lo >> 1) & 0x3) == 2;
+            let base_lo = u64::from(lo & !0xFu32);
+            if is_64 && bar + 1 < bar_count {
+                let hi_raw = pci_read32(d.bus, d.dev, d.func, 0x10 + (bar + 1) * 4);
+                if hi_raw != 0xFFFF_FFFF {
+                    let addr = base_lo | (u64::from(hi_raw) << 32);
+                    if addr != 0 {
+                        bars.push(PciMmioBarInfo {
+                            bus: d.bus,
+                            dev: d.dev,
+                            func: d.func,
+                            is_display,
+                            mem_enabled,
+                            is_64: true,
+                            bar_base: addr,
+                            bar_size: None,
+                        });
+                    }
+                }
+                bar += 2;
+            } else {
+                if base_lo != 0 {
+                    bars.push(PciMmioBarInfo {
+                        bus: d.bus,
+                        dev: d.dev,
+                        func: d.func,
+                        is_display,
+                        mem_enabled,
+                        is_64: false,
+                        bar_base: base_lo,
+                        bar_size: None,
+                    });
+                }
+                bar += 1;
+            }
+        }
+    }
+    bars
+}
+
+fn boot_display_evidence() -> BootDisplayEvidence {
+    let (fb_phys, fb_size, _, _, _, _) = forensics::gop_framebuffer_info();
+    let gop_in_ram = if fb_phys != 0 && fb_size != 0 {
+        let fb_end = fb_phys.saturating_add(fb_size);
+        forensics::memory_map_snapshot().iter().any(|&(start, len, kind)| {
+            // MemoryKind: Usable=0, AcpiReclaimable=2, Kernel=4, ModelWeights=5, BootReclaimable=6
+            matches!(kind, 0 | 2 | 4 | 5 | 6)
+                && len != 0
+                && fb_phys < start.saturating_add(len)
+                && start < fb_end
+        })
+    } else {
+        false
+    };
+    BootDisplayEvidence {
+        gop_fb_phys: fb_phys,
+        gop_fb_bytes: fb_size,
+        gop_in_ram,
+    }
+}
+
+fn validate_host_driver_pci_target(target: PciDeviceTarget) -> Result<(), String> {
+    let claimed = claimed_host_pci_bdfs();
+    if target.class_code == 0x03 {
+        let boot = boot_display_evidence();
+        let bars = read_all_pci_mmio_bars();
+        validate_driver_pci_target_with_boot_display(target, &claimed, boot, &bars)
+    } else {
+        validate_driver_pci_target_with_boot_display(
+            target,
+            &claimed,
+            BootDisplayEvidence {
+                gop_fb_phys: 0,
+                gop_fb_bytes: 0,
+                gop_in_ram: false,
+            },
+            &[],
+        )
+    }
+}
+
 fn claimed_host_pci_bdfs() -> Vec<(u8, u8, u8)> {
     let mut bdfs = net::claimed_pci_bdfs();
     for loc in nvme::claimed_pci_bdfs() {
@@ -1373,6 +1489,23 @@ fn claimed_host_pci_bdfs() -> Vec<(u8, u8, u8)> {
         && !bdfs.contains(&loc)
     {
         bdfs.push(loc);
+    }
+    if let Some(loc) = virtio_gpu::claimed_pci_bdf()
+        && !bdfs.contains(&loc)
+    {
+        bdfs.push(loc);
+    }
+    // Protect all NVIDIA GPU slot functions managed by the kernel GPU arbiter / nvgpu.
+    let mut nv_slots = Vec::new();
+    for d in pci::devices() {
+        if d.vendor == NVIDIA_VENDOR_ID && !nv_slots.contains(&(d.bus, d.dev)) {
+            nv_slots.push((d.bus, d.dev));
+        }
+    }
+    for d in pci::devices() {
+        if nv_slots.contains(&(d.bus, d.dev)) && !bdfs.contains(&(d.bus, d.dev, d.func)) {
+            bdfs.push((d.bus, d.dev, d.func));
+        }
     }
     bdfs
 }
@@ -1834,7 +1967,7 @@ pub fn probe_unclaimed_pci_device(
             target.vendor, target.device
         ));
     }
-    validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
+    validate_host_driver_pci_target(target)?;
     Ok(target)
 }
 
@@ -1850,11 +1983,15 @@ pub struct PciFunctionLease {
 
 impl PciFunctionLease {
     pub fn acquire(target: PciDeviceTarget) -> Result<Self, String> {
-        validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
-        PCI_RESERVATIONS.lock().try_reserve(
-            (target.bus, target.dev, target.func),
-            is_quarantined(),
-        )?;
+        validate_host_driver_pci_target(target)?;
+        let mut table = PCI_RESERVATIONS.lock();
+        if virtio_gpu::claimed_pci_bdf() == Some((target.bus, target.dev, target.func)) {
+            return Err(format!(
+                "PCI function {:02x}:{:02x}.{} is claimed by the kernel virtio-gpu driver",
+                target.bus, target.dev, target.func
+            ));
+        }
+        table.try_reserve((target.bus, target.dev, target.func), is_quarantined())?;
         Ok(Self {
             target,
             active: true,
@@ -1898,7 +2035,7 @@ pub fn probe_unclaimed_pci_bar_mmio(
         return Err(format!("invalid PCI BAR index {bar_index}"));
     }
     let target = lease.target();
-    validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
+    validate_host_driver_pci_target(target)?;
     let (bus, dev, func) = (target.bus, target.dev, target.func);
     let mut skip_next = false;
     for i in 0..bar_index {
@@ -2044,7 +2181,7 @@ impl DriverPciIsolationGuard {
                 "IOMMU domain quarantined after previous DMA drain/detach failure; reboot required",
             ));
         }
-        validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
+        validate_host_driver_pci_target(target)?;
         if IOMMU_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -2106,7 +2243,7 @@ impl DriverPciIsolationGuard {
                 "IOMMU domain quarantined after previous DMA drain/detach failure; reboot required",
             ));
         }
-        validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
+        validate_host_driver_pci_target(target)?;
         let cfg = resolve_vtd_unit_for_target(vtd, target)?;
         if IOMMU_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2580,7 +2717,7 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
                 String::from("no QEMU edu (1234:11e8) PCI DMA probe device discovered")
             })?,
     };
-    validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
+    validate_host_driver_pci_target(target)?;
     if target.vendor != QEMU_EDU_VENDOR || target.device != QEMU_EDU_DEVICE {
         return Err(format!(
             "driver_probe supports QEMU edu (1234:11e8), got {:04x}:{:04x} at {:02x}:{:02x}.{}",

@@ -3,17 +3,23 @@ use std::rc::Rc;
 
 use cranos_runtime::iommu_domain::{
     ADDR_MASK_4K, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DRIVER_DMA_IOVA_BASE, DRIVER_MSI_SLOT_COUNT,
-    DRIVER_PCI_DOMID, DriverMsiSlotTable, DriverTeardownAction, FlrResult, IommuEventLog,
-    IommuHardware, IsolationSession, LegacyDrainEvidence, MAX_DRIVER_IOPT_BYTES, MAX_IOPT_BYTES,
-    MSI_CTRL_64BIT, MSI_CTRL_ENABLE, MSI_CTRL_PVM, MSIX_CTRL_ENABLE, MsiAttachError, PAGE_SIZE_2M,
-    PAGE_SIZE_4K, PCI_CAP_ID_MSI, PCI_CAP_ID_MSIX, PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE,
-    PCI_CMD_IO_SPACE, PCI_CMD_MEM_SPACE, PciDeviceTarget, PciFuncInfo, PciFunctionReservationTable,
-    PciMsiConfigIo, QuarantineReason, RamDisposition, TeardownReset, VtdRegSnapshot,
-    attach_and_verify_pci_msi, branch_iopt_entry, build_pci_msi_program,
-    classify_driver_drain_evidence, disable_and_verify_pci_msi, driver_teardown_action,
-    is_io_page_fault_for, isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar,
-    parse_pci_msi_capability, passthrough_dte, quiesce_pci_command, validate_driver_dma_span,
-    validate_driver_pci_target, validate_driver_zero_dma_span, validate_guest_span,
+    DRIVER_PCI_DOMID, DmarDeviceScope, DmarDrhd, DmarRmrr, DmarTable, DriverMsiSlotTable,
+    DriverTeardownAction, FlrResult, IommuEventLog, IommuHardware, IsolationSession,
+    LegacyDrainEvidence, MAX_DRIVER_IOPT_BYTES, MAX_IOPT_BYTES, MSI_CTRL_64BIT, MSI_CTRL_ENABLE,
+    MSI_CTRL_PVM, MSIX_CTRL_ENABLE, MsiAttachError, PAGE_SIZE_2M, PAGE_SIZE_4K, PCI_CAP_ID_MSI,
+    PCI_CAP_ID_MSIX, PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_IO_SPACE,
+    PCI_CMD_MEM_SPACE, PciDeviceTarget, PciFuncInfo, PciFunctionReservationTable, PciMsiConfigIo,
+    QuarantineReason, RamDisposition, TeardownReset, VTD_AW_39BIT, VTD_AW_48BIT,
+    VTD_PASSTHROUGH_DOMID, VtdRegSnapshot, attach_and_verify_pci_msi, branch_iopt_entry,
+    build_pci_msi_program, classify_driver_drain_evidence, disable_and_verify_pci_msi,
+    dmar_rmrr_conflicts_bdf, driver_teardown_action, is_io_page_fault_for, isolated_v1_dte,
+    leaf_2m_pde, leaf_4k_pte, parse_dmar, parse_pci_msi_capability, passthrough_dte,
+    quiesce_pci_command,
+    select_vtd_drhd_index_for_bdf, validate_driver_dma_span, validate_driver_pci_target,
+    validate_driver_zero_dma_span, validate_guest_span, validate_vtd_driver_dma_hpa_width,
+    validate_vtd_unit_for_driver_isolation, vtd_context_passthrough, vtd_context_slpt,
+    vtd_frcd_matches_devid, vtd_gcmd_base_from_gsts, vtd_root_entry, vtd_slpt_branch,
+    vtd_slpt_leaf_4k,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1430,4 +1436,396 @@ fn pci_msi_attach_and_teardown_verify_readbacks_and_quarantine_on_failure() {
     ));
     assert_eq!(pre_en.writes, 0);
     assert_eq!((s_pre.active_count(), s_pre.quarantined_count()), (0, 0));
+}
+
+#[test]
+fn intel_vtd_descriptors_frcd_gcmd_and_unit_validation() {
+    // 1. Root, Context, and SLPT descriptor encodings.
+    assert_eq!(vtd_root_entry(0x0012_3000), [0x0012_3001, 0]);
+    let pt_ctx = vtd_context_passthrough(VTD_AW_39BIT);
+    assert_eq!(pt_ctx[0], (0b10 << 2) | 1);
+    assert_eq!(pt_ctx[1], ((VTD_PASSTHROUGH_DOMID as u64) << 8) | u64::from(VTD_AW_39BIT));
+    let iso_ctx = vtd_context_slpt(0x0045_6000, DRIVER_PCI_DOMID, VTD_AW_48BIT);
+    assert_eq!(iso_ctx[0], 0x0045_6001);
+    assert_eq!(iso_ctx[1], ((DRIVER_PCI_DOMID as u64) << 8) | u64::from(VTD_AW_48BIT));
+    assert_eq!(vtd_slpt_branch(0x00AB_C000), 0x00AB_C003);
+    assert_eq!(vtd_slpt_leaf_4k(0x00DE_F000), 0x00DE_F003);
+
+    // 2. Primary Fault Recording Register (FRCD) matching requires F=1, FR!=0, exact SID.
+    let devid: u16 = (0 << 8) | (3 << 3) | 0; // 00:03.0
+    assert!(vtd_frcd_matches_devid([0x0001_1000, 0, u32::from(devid), (1 << 31) | 0x05], devid));
+    assert!(!vtd_frcd_matches_devid([0x0001_1000, 0, u32::from(devid), 0x05], devid)); // F=0
+    assert!(!vtd_frcd_matches_devid([0x0001_1000, 0, u32::from(devid), 1 << 31], devid)); // FR=0
+    assert!(!vtd_frcd_matches_devid(
+        [0x0001_1000, 0, u32::from(devid + 8), (1 << 31) | 0x05],
+        devid
+    ));
+
+    // 3. GCMD base masks out one-shot status bits (RTPS=30, FLS=29, AFLS=28, WBFS=27, IRTPS=24).
+    let noisy_gsts = (1 << 31) | (1 << 30) | (1 << 27) | (1 << 26) | (1 << 25) | (1 << 24) | (1 << 23);
+    assert_eq!(
+        vtd_gcmd_base_from_gsts(noisy_gsts),
+        (1 << 31) | (1 << 26) | (1 << 25) | (1 << 23)
+    );
+
+    // 4. DRHD capability snapshot validation (48-bit preference, 39-bit fallback, fail-closed rejects).
+    let base_drhd = DmarDrhd {
+        flags: 1,
+        include_pci_all: true,
+        size_bytes: 4096,
+        segment: 0,
+        register_base: 0xFED9_0000,
+        scopes: Vec::new(),
+    };
+    let good_cap = 0x2 // ND=2 -> 256 domains
+        | (1 << 4) // RWBF
+        | (0x06 << 8) // SAGAW: 39-bit + 48-bit
+        | (38 << 16) // MGAW=39
+        | (0x22 << 24) // FRO=0x220
+        | (15 << 40) // NFR=16 regs (0x220..0x320)
+        | (1 << 54) // DWD
+        | (1 << 55); // DRD
+    let good_ecap = (1 << 0) // Coherent
+        | (1 << 6) // PT supported
+        | (0x10 << 8); // IRO=0x100
+    let good_regs = VtdRegSnapshot {
+        ver: 0x10,
+        cap: good_cap,
+        ecap: good_ecap,
+        gsts: 0,
+    };
+    assert!(good_regs.rwbf_required() && good_regs.dwd_supported() && good_regs.drd_supported());
+    assert!(good_regs.coherent_page_walk() && good_regs.pt_supported());
+    assert_eq!(good_regs.fro_bytes(), 0x220);
+    assert_eq!(good_regs.nfr_count(), 16);
+    assert_eq!(good_regs.iro_bytes(), 0x100);
+    assert!(!good_regs.qi_enabled() && !good_regs.ir_enabled());
+
+    let cfg48 = validate_vtd_unit_for_driver_isolation(&base_drhd, good_regs, 39).unwrap();
+    assert_eq!((cfg48.aw, cfg48.slpt_levels), (VTD_AW_48BIT, 4));
+    assert_eq!((cfg48.fro_bytes, cfg48.nfr_count, cfg48.iro_bytes), (0x220, 16, 0x100));
+
+    // 39-bit only SAGAW selects 3-level SLPT.
+    let regs39 = VtdRegSnapshot {
+        cap: (good_cap & !(0x1F << 8)) | (0x02 << 8),
+        ..good_regs
+    };
+    let cfg39 = validate_vtd_unit_for_driver_isolation(&base_drhd, regs39, 39).unwrap();
+    assert_eq!((cfg39.aw, cfg39.slpt_levels), (VTD_AW_39BIT, 3));
+
+    // Rejections: segment != 0, TES=1, QIES=1, !PT, ndoms<=2, bad HAW, unsupported SAGAW, OOB/low FRO/IRO.
+    let mut seg1 = base_drhd.clone();
+    seg1.segment = 1;
+    assert!(validate_vtd_unit_for_driver_isolation(&seg1, good_regs, 39).is_err());
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { gsts: 1 << 31, ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { gsts: 1 << 26, ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    // Active Interrupt Remapping (GSTS.IRES = bit 25) conflicts with physical MSI programming.
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { gsts: 1 << 25, ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { ecap: good_ecap & !(1 << 6), ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { cap: (good_cap & !0x7) | 7, ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    assert!(validate_vtd_unit_for_driver_isolation(&base_drhd, good_regs, 38).is_err());
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { cap: good_cap & !(0x1F << 8), ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    // FRO/IRO below fixed register bank (<0x40) or outside DRHD window rejected.
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { cap: good_cap & !(0x3FF << 24), ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { cap: (good_cap & !(0x3FF << 24)) | (0x100 << 24), ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { ecap: good_ecap & !(0x3FF << 8), ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { ecap: (good_ecap & !(0x3FF << 8)) | (0x100 << 8), ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    // IRO overlapping FRO (exact start 0x220 or inside 0x220..0x320) must be rejected.
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { ecap: (good_ecap & !(0x3FF << 8)) | (0x22 << 8), ..good_regs },
+            39
+        )
+        .is_err()
+    );
+    assert!(
+        validate_vtd_unit_for_driver_isolation(
+            &base_drhd,
+            VtdRegSnapshot { ecap: (good_ecap & !(0x3FF << 8)) | (0x31 << 8), ..good_regs },
+            39
+        )
+        .is_err()
+    );
+
+    // 5. HPA width guard enforces both Intel VT-d HAW and the 52-bit descriptor address width.
+    assert!(validate_vtd_driver_dma_hpa_width(0, 0, 39).is_ok());
+    assert!(validate_vtd_driver_dma_hpa_width((1u64 << 39) - 4096, 4096, 39).is_ok());
+    assert!(validate_vtd_driver_dma_hpa_width((1u64 << 39) - 4096, 8192, 39).is_err());
+    assert!(validate_vtd_driver_dma_hpa_width((1u64 << 52) - 4096, 4096, 64).is_ok());
+    assert!(validate_vtd_driver_dma_hpa_width(1u64 << 52, 4096, 64).is_err());
+    assert!(validate_vtd_driver_dma_hpa_width(u64::MAX - 2048, 4096, 64).is_err());
+    assert!(validate_vtd_driver_dma_hpa_width(0, 4096, 38).is_err());
+}
+
+#[test]
+fn intel_vtd_drhd_selection_and_rmrr_conflict_guards() {
+    let drhd_explicit = DmarDrhd {
+        flags: 0,
+        include_pci_all: false,
+        size_bytes: 4096,
+        segment: 0,
+        register_base: 0xFED9_0000,
+        scopes: vec![DmarDeviceScope {
+            scope_type: 1,
+            enum_id: 0,
+            start_bus: 0,
+            path: vec![(3, 0)],
+        }],
+    };
+    let drhd_all = DmarDrhd {
+        flags: 1,
+        include_pci_all: true,
+        size_bytes: 4096,
+        segment: 0,
+        register_base: 0xFED9_1000,
+        scopes: Vec::new(),
+    };
+    let rmrr_usb = DmarRmrr {
+        segment: 0,
+        base_addr: 0x7F00_0000,
+        limit_addr: 0x7F0F_FFFF,
+        scopes: vec![DmarDeviceScope {
+            scope_type: 1,
+            enum_id: 0,
+            start_bus: 0,
+            path: vec![(0x14, 0)],
+        }],
+    };
+    let table = DmarTable {
+        len: 128,
+        host_addr_width: 39,
+        flags: 0,
+        intr_remap: false,
+        x2apic_opt_out: false,
+        drhds: vec![drhd_explicit.clone(), drhd_all.clone()],
+        rmrrs: vec![rmrr_usb],
+        other_structures: 0,
+    };
+
+    // Explicit endpoint DRHD wins over INCLUDE_PCI_ALL; unrelated bus-0 endpoint uses INCLUDE_PCI_ALL.
+    assert_eq!(select_vtd_drhd_index_for_bdf(&table, 0, 3, 0).unwrap(), 0);
+    assert_eq!(select_vtd_drhd_index_for_bdf(&table, 0, 4, 0).unwrap(), 1);
+    // RMRR-covered endpoint fails closed.
+    assert!(dmar_rmrr_conflicts_bdf(&table, 0, 0x14, 0));
+    assert!(select_vtd_drhd_index_for_bdf(&table, 0, 0x14, 0).is_err());
+
+    // Duplicate INCLUDE_PCI_ALL rejected as ambiguous.
+    let mut dup_all = table.clone();
+    dup_all.drhds.push(drhd_all);
+    assert!(select_vtd_drhd_index_for_bdf(&dup_all, 0, 4, 0).is_err());
+
+    // Non-zero bus with a PCI bridge scope on a non-catch-all DRHD fails closed conservatively.
+    let bridge_table = DmarTable {
+        drhds: vec![
+            DmarDrhd {
+                flags: 0,
+                include_pci_all: false,
+                size_bytes: 4096,
+                segment: 0,
+                register_base: 0xFED9_0000,
+                scopes: vec![DmarDeviceScope {
+                    scope_type: 2,
+                    enum_id: 0,
+                    start_bus: 0,
+                    path: vec![(1, 0)],
+                }],
+            },
+            table.drhds[1].clone(),
+        ],
+        rmrrs: Vec::new(),
+        ..table
+    };
+    assert!(select_vtd_drhd_index_for_bdf(&bridge_table, 3, 0, 0).is_err());
+    // Uncovered BDF without INCLUDE_PCI_ALL rejected.
+    let no_catch_all = DmarTable {
+        drhds: vec![drhd_explicit],
+        rmrrs: Vec::new(),
+        ..bridge_table
+    };
+    assert!(select_vtd_drhd_index_for_bdf(&no_catch_all, 0, 5, 0).is_err());
+}
+
+#[test]
+fn attach_driver_quarantines_ram_if_program_and_enable_fails_while_enabled() {
+    struct StuckEnableHw {
+        state: Rc<RefCell<FakeState>>,
+        leave_enabled: bool,
+    }
+    impl IommuHardware for StuckEnableHw {
+        fn is_enabled(&self) -> bool {
+            self.state.borrow().enabled
+        }
+        fn read_pci_command(&mut self, func: PciFuncInfo) -> u16 {
+            self.state.borrow().cmds[func.func as usize]
+        }
+        fn write_pci_command(&mut self, func: PciFuncInfo, cmd: u16) {
+            self.state.borrow_mut().cmds[func.func as usize] = cmd;
+        }
+        fn quiesce_dma(&mut self, _func: PciFuncInfo) -> bool {
+            true
+        }
+        fn flr_func_silenced(&mut self, func: PciFuncInfo) -> Result<FlrResult, String> {
+            Ok(FlrResult {
+                vendor: func.vendor,
+                device: func.device,
+                elapsed_ms: 0,
+                trans_pending_cleared: true,
+            })
+        }
+        fn program_and_enable(
+            &mut self,
+            _funcs: &[PciFuncInfo],
+            _guest_hpa: u64,
+            _guest_bytes: usize,
+        ) -> Result<(), String> {
+            if self.leave_enabled {
+                self.state.borrow_mut().enabled = true;
+            }
+            Err(String::from("simulated VT-d TES timeout"))
+        }
+        fn flush_devids_sync(&mut self, _devids: &[u16]) -> bool {
+            true
+        }
+        fn write_passthrough_dtes(&mut self, _devids: &[u16]) {}
+        fn read_event_log(&self) -> IommuEventLog {
+            IommuEventLog::default()
+        }
+        fn clear_io_page_tables(&mut self) {}
+        fn restore_iommu_registers(&mut self) {}
+        fn quarantine_ram(&mut self, guest_hpa: u64, guest_bytes: usize, reason: QuarantineReason) {
+            self.state
+                .borrow_mut()
+                .quarantined_spans
+                .push((guest_hpa, guest_bytes, reason));
+        }
+        fn release_busy_lock(&mut self) {
+            self.state.borrow_mut().busy_locked = false;
+        }
+    }
+
+    let edu = PciFuncInfo {
+        bus: 0,
+        dev: 3,
+        func: 0,
+        vendor: 0x1234,
+        device: 0x11E8,
+        flr_supported: false,
+    };
+
+    // Clean program_and_enable error (hardware still disabled): releases lock, keeps driver PCI silenced.
+    let st_clean = Rc::new(RefCell::new(FakeState {
+        busy_locked: true,
+        cmds: [PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER; 8],
+        ..Default::default()
+    }));
+    let err_clean = IsolationSession::attach_driver(
+        StuckEnableHw {
+            state: st_clean.clone(),
+            leave_enabled: false,
+        },
+        edu,
+        0x2000_0000,
+        PAGE_SIZE_4K,
+    )
+    .err()
+    .unwrap();
+    assert!(err_clean.contains("TES timeout"));
+    assert!(!st_clean.borrow().busy_locked);
+    assert!(st_clean.borrow().quarantined_spans.is_empty());
+    assert_eq!(st_clean.borrow().cmds[0], PCI_CMD_INTX_DISABLE);
+
+    // Stuck-enabled program_and_enable error: quarantines RAM and keeps lock held!
+    let st_stuck = Rc::new(RefCell::new(FakeState {
+        busy_locked: true,
+        cmds: [PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER; 8],
+        ..Default::default()
+    }));
+    let _ = IsolationSession::attach_driver(
+        StuckEnableHw {
+            state: st_stuck.clone(),
+            leave_enabled: true,
+        },
+        edu,
+        0x2000_0000,
+        PAGE_SIZE_4K,
+    )
+    .err()
+    .unwrap();
+    assert!(st_stuck.borrow().busy_locked);
+    assert_eq!(
+        st_stuck.borrow().quarantined_spans,
+        vec![(0x2000_0000, PAGE_SIZE_4K, QuarantineReason::AttachRollbackFailed)]
+    );
+    assert_eq!(st_stuck.borrow().cmds[0], PCI_CMD_INTX_DISABLE);
 }

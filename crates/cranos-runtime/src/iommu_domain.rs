@@ -266,7 +266,7 @@ pub fn validate_driver_dma_span(dma_hpa: u64, dma_bytes: usize) -> Result<usize,
     let max_hpa_end = ADDR_MASK_4K + (PAGE_SIZE_4K as u64);
     if end_hpa > max_hpa_end {
         return Err(format!(
-            "driver DMA physical end {end_hpa:#x} exceeds AMD-Vi 52-bit descriptor mask ({max_hpa_end:#x})"
+            "driver DMA physical end {end_hpa:#x} exceeds IOMMU 52-bit descriptor mask ({max_hpa_end:#x})"
         ));
     }
     let Some(end_iova) = DRIVER_DMA_IOVA_BASE.checked_add(dma_bytes as u64) else {
@@ -993,6 +993,336 @@ impl VtdRegSnapshot {
     pub const fn translation_enabled(self) -> bool {
         (self.gsts & (1 << 31)) != 0
     }
+
+    /// Whether Queued Invalidation (`GSTS.QIES`) is currently enabled.
+    pub const fn qi_enabled(self) -> bool {
+        (self.gsts & (1 << 26)) != 0
+    }
+
+    /// Whether Interrupt Remapping (`GSTS.IRES`) is currently enabled.
+    pub const fn ir_enabled(self) -> bool {
+        (self.gsts & (1 << 25)) != 0
+    }
+
+    /// Whether Required Write-Buffer Flushing (`CAP.RWBF`) is set.
+    pub const fn rwbf_required(self) -> bool {
+        (self.cap & (1 << 4)) != 0
+    }
+
+    /// Byte offset of the first Primary Fault-Recording Register (`CAP.FRO * 16`).
+    pub const fn fro_bytes(self) -> u64 {
+        ((self.cap >> 24) & 0x3FF) * 16
+    }
+
+    /// Number of Primary Fault-Recording Registers (`CAP.NFR + 1`, range `1..=256`).
+    pub const fn nfr_count(self) -> usize {
+        (((self.cap >> 40) & 0xFF) as usize) + 1
+    }
+
+    /// Whether Drain Writes (`CAP.DWD`) is supported in IOTLB invalidation.
+    pub const fn dwd_supported(self) -> bool {
+        (self.cap & (1 << 54)) != 0
+    }
+
+    /// Whether Drain Reads (`CAP.DRD`) is supported in IOTLB invalidation.
+    pub const fn drd_supported(self) -> bool {
+        (self.cap & (1 << 55)) != 0
+    }
+
+    /// Whether hardware page-table walks are CPU-cache coherent (`ECAP.C`).
+    pub const fn coherent_page_walk(self) -> bool {
+        (self.ecap & (1 << 0)) != 0
+    }
+
+    /// Whether Pass-Through context translation (`ECAP.PT`) is supported.
+    pub const fn pt_supported(self) -> bool {
+        (self.ecap & (1 << 6)) != 0
+    }
+
+    /// Byte offset of the IOTLB invalidation register pair (`ECAP.IRO * 16`).
+    pub const fn iro_bytes(self) -> u64 {
+        ((self.ecap >> 8) & 0x3FF) * 16
+    }
+}
+
+/// Intel VT-d Domain ID assigned to pass-through Context Entries (distinct from `DRIVER_PCI_DOMID`).
+pub const VTD_PASSTHROUGH_DOMID: u16 = 1;
+/// Intel VT-d Context Entry Address Width encoding for 3-level 39-bit SLPT (`SAGAW` bit 1).
+pub const VTD_AW_39BIT: u8 = 0b001;
+/// Intel VT-d Context Entry Address Width encoding for 4-level 48-bit SLPT (`SAGAW` bit 2).
+pub const VTD_AW_48BIT: u8 = 0b010;
+
+/// Encodes a 128-bit Intel VT-d Root Entry pointing to a 4 KiB-aligned Context Table.
+pub const fn vtd_root_entry(ctx_table_pa: u64) -> [u64; 2] {
+    [(ctx_table_pa & ADDR_MASK_4K) | 1, 0]
+}
+
+/// Encodes a 128-bit Intel VT-d Pass-Through Context Entry (`T = 0b10`, `Present = 1`, `DID = 1`).
+pub const fn vtd_context_passthrough(aw: u8) -> [u64; 2] {
+    [
+        (0b10u64 << 2) | 1,
+        ((VTD_PASSTHROUGH_DOMID as u64) << 8) | ((aw as u64) & 0x07),
+    ]
+}
+
+/// Encodes a 128-bit Intel VT-d isolated Second-Level Page Table Context Entry (`T = 0b00`, `Present = 1`).
+pub const fn vtd_context_slpt(slpt_root_pa: u64, domid: u16, aw: u8) -> [u64; 2] {
+    [
+        (slpt_root_pa & ADDR_MASK_4K) | 1,
+        ((domid as u64) << 8) | ((aw as u64) & 0x07),
+    ]
+}
+
+/// Encodes an Intel VT-d non-leaf Second-Level Page Table branch entry (`R | W`).
+pub const fn vtd_slpt_branch(next_pa: u64) -> u64 {
+    (next_pa & ADDR_MASK_4K) | 0x3
+}
+
+/// Encodes an Intel VT-d 4 KiB Second-Level Page Table leaf PTE (`R | W`).
+pub const fn vtd_slpt_leaf_4k(hpa: u64) -> u64 {
+    (hpa & ADDR_MASK_4K) | 0x3
+}
+
+/// Returns whether a 128-bit Intel VT-d Primary Fault Recording Register (`FRCD`) snapshot records
+/// a fault (`F = 1`, `FR != 0`) raised by requester `expected_devid` (`SID == expected_devid`).
+pub const fn vtd_frcd_matches_devid(frcd: [u32; 4], expected_devid: u16) -> bool {
+    let fault_set = ((frcd[3] >> 31) & 1) != 0;
+    let fault_reason = (frcd[3] & 0xFF) as u8;
+    let source_id = (frcd[2] & 0xFFFF) as u16;
+    fault_set && fault_reason != 0 && source_id == expected_devid
+}
+
+/// Extracts persistent enable bits from Intel VT-d `GSTS` (`TES | QIES | IRES | CFIS`) so writing
+/// `GCMD` never accidentally re-triggers one-shot actions (`SRTP`, `WBF`, `SIRTP`, `SFL`).
+pub const fn vtd_gcmd_base_from_gsts(gsts: u32) -> u32 {
+    gsts & ((1u32 << 31) | (1u32 << 26) | (1u32 << 25) | (1u32 << 23))
+}
+
+/// Validated Intel VT-d DRHD configuration required to isolate a Ring-3 PCI driver function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VtdDriverUnitConfig {
+    pub register_base: u64,
+    pub size_bytes: u64,
+    pub host_addr_width: u8,
+    pub aw: u8,
+    pub slpt_levels: u8,
+    pub fro_bytes: u64,
+    pub nfr_count: usize,
+    pub iro_bytes: u64,
+    pub rwbf: bool,
+    pub coherent: bool,
+    pub dwd: bool,
+    pub drd: bool,
+}
+
+/// Validates that one Intel VT-d DRHD unit and its live MMIO snapshot satisfy every safety
+/// requirement for fail-closed 4 KiB per-driver isolation with pass-through for host devices.
+pub fn validate_vtd_unit_for_driver_isolation(
+    drhd: &DmarDrhd,
+    regs: VtdRegSnapshot,
+    host_addr_width: u8,
+) -> Result<VtdDriverUnitConfig, String> {
+    if drhd.segment != 0 {
+        return Err(format!(
+            "Intel VT-d DRHD segment {} unsupported for per-driver isolation",
+            drhd.segment
+        ));
+    }
+    if regs.ver == 0 || regs.ver == u32::MAX || regs.cap == u64::MAX || regs.ecap == u64::MAX {
+        return Err(String::from("Intel VT-d DRHD MMIO registers unreadable"));
+    }
+    if regs.translation_enabled() {
+        return Err(String::from("Intel VT-d translation already active before attach"));
+    }
+    if regs.qi_enabled() {
+        return Err(String::from(
+            "Intel VT-d Queued Invalidation already active; register invalidation unavailable",
+        ));
+    }
+    if regs.ir_enabled() {
+        return Err(String::from(
+            "Intel VT-d Interrupt Remapping already active; physical MSI path unavailable",
+        ));
+    }
+    if !regs.pt_supported() {
+        return Err(String::from(
+            "Intel VT-d DRHD lacks ECAP.PT pass-through support for host devices",
+        ));
+    }
+    if regs.ndoms() <= u32::from(DRIVER_PCI_DOMID) {
+        return Err(format!(
+            "Intel VT-d DRHD domain count {} too small for driver domain {}",
+            regs.ndoms(),
+            DRIVER_PCI_DOMID
+        ));
+    }
+    if !(39..=64).contains(&host_addr_width) {
+        return Err(format!(
+            "Intel VT-d host address width {host_addr_width} outside supported 39..=64 range"
+        ));
+    }
+    let sagaw = regs.sagaw();
+    let (aw, slpt_levels) = if (sagaw & (1 << 2)) != 0 {
+        (VTD_AW_48BIT, 4)
+    } else if (sagaw & (1 << 1)) != 0 {
+        (VTD_AW_39BIT, 3)
+    } else {
+        return Err(format!(
+            "Intel VT-d DRHD SAGAW {sagaw:#x} lacks 39-bit or 48-bit page-table support"
+        ));
+    };
+    let mapped_window = drhd.size_bytes.min(64 * 1024);
+    let fro_bytes = regs.fro_bytes();
+    let nfr_count = regs.nfr_count();
+    let frcd_end = fro_bytes
+        .checked_add((nfr_count as u64) * 16)
+        .ok_or_else(|| String::from("Intel VT-d FRO/NFR register range overflow"))?;
+    if fro_bytes < 0x40 || frcd_end > mapped_window {
+        return Err(format!(
+            "Intel VT-d fault register range {fro_bytes:#x}..{frcd_end:#x} outside DRHD window ({mapped_window:#x})"
+        ));
+    }
+    let iro_bytes = regs.iro_bytes();
+    let iro_end = iro_bytes
+        .checked_add(16)
+        .ok_or_else(|| String::from("Intel VT-d IRO register range overflow"))?;
+    if iro_bytes < 0x40 || iro_end > mapped_window {
+        return Err(format!(
+            "Intel VT-d IOTLB register range {iro_bytes:#x}..{iro_end:#x} outside DRHD window ({mapped_window:#x})"
+        ));
+    }
+    if fro_bytes < iro_end && iro_bytes < frcd_end {
+        return Err(format!(
+            "Intel VT-d fault register range {fro_bytes:#x}..{frcd_end:#x} overlaps IOTLB range {iro_bytes:#x}..{iro_end:#x}"
+        ));
+    }
+    Ok(VtdDriverUnitConfig {
+        register_base: drhd.register_base,
+        size_bytes: drhd.size_bytes,
+        host_addr_width,
+        aw,
+        slpt_levels,
+        fro_bytes,
+        nfr_count,
+        iro_bytes,
+        rwbf: regs.rwbf_required(),
+        coherent: regs.coherent_page_walk(),
+        dwd: regs.dwd_supported(),
+        drd: regs.drd_supported(),
+    })
+}
+
+/// Returns whether any segment-0 firmware `RMRR` entry covers or conservatively overlaps `(bus, dev, func)`.
+pub fn dmar_rmrr_conflicts_bdf(table: &DmarTable, bus: u8, dev: u8, func: u8) -> bool {
+    for rmrr in &table.rmrrs {
+        if rmrr.segment != 0 {
+            continue;
+        }
+        for scope in &rmrr.scopes {
+            if scope.scope_type == 1 && scope.start_bus == bus && scope.path.as_slice() == [(dev, func)]
+            {
+                return true;
+            }
+            if scope.scope_type == 2 && (scope.start_bus == bus || bus != 0) {
+                return true;
+            }
+            if scope.scope_type == 1 && scope.path.len() > 1 && bus != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Selects the unique segment-0 Intel VT-d `DRHD` index owning PCI `(bus, dev, func)`.
+/// Refuses BDFs covered by firmware `RMRR` regions or ambiguous/unresolvable DRHD scopes.
+pub fn select_vtd_drhd_index_for_bdf(
+    table: &DmarTable,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> Result<usize, String> {
+    if dmar_rmrr_conflicts_bdf(table, bus, dev, func) {
+        return Err(format!(
+            "PCI {bus:02x}:{dev:02x}.{func} is covered by a firmware Intel VT-d RMRR region"
+        ));
+    }
+    let mut explicit: Option<usize> = None;
+    let mut catch_all: Option<usize> = None;
+    for (idx, drhd) in table.drhds.iter().enumerate() {
+        if drhd.segment != 0 {
+            continue;
+        }
+        if drhd.include_pci_all {
+            if catch_all.is_some() {
+                return Err(String::from(
+                    "ambiguous Intel VT-d DMAR: multiple segment-0 INCLUDE_PCI_ALL DRHDs",
+                ));
+            }
+            catch_all = Some(idx);
+            continue;
+        }
+        let mut matched_endpoint = false;
+        for scope in &drhd.scopes {
+            if scope.scope_type == 1
+                && scope.start_bus == bus
+                && scope.path.as_slice() == [(dev, func)]
+            {
+                matched_endpoint = true;
+            } else if (scope.scope_type == 2 && (scope.start_bus == bus || bus != 0))
+                || (scope.scope_type == 1 && scope.path.len() > 1 && bus != 0)
+            {
+                return Err(format!(
+                    "PCI {bus:02x}:{dev:02x}.{func} falls under a PCI bridge/sub-hierarchy DRHD scope unsupported for automatic selection"
+                ));
+            }
+        }
+        if matched_endpoint {
+            if explicit.is_some() {
+                return Err(format!(
+                    "ambiguous Intel VT-d DRHD scope for PCI {bus:02x}:{dev:02x}.{func}"
+                ));
+            }
+            explicit = Some(idx);
+        }
+    }
+    if let Some(idx) = explicit {
+        Ok(idx)
+    } else if let Some(idx) = catch_all {
+        Ok(idx)
+    } else {
+        Err(format!(
+            "no segment-0 Intel VT-d DRHD covers PCI {bus:02x}:{dev:02x}.{func}"
+        ))
+    }
+}
+
+/// Verifies a driver DMA buffer or VT-d table physical span fits within both `host_addr_width`
+/// and the 52-bit descriptor address mask (`ADDR_MASK_4K`).
+pub fn validate_vtd_driver_dma_hpa_width(
+    dma_hpa: u64,
+    dma_bytes: usize,
+    host_addr_width: u8,
+) -> Result<(), String> {
+    if !(39..=64).contains(&host_addr_width) {
+        return Err(format!(
+            "Intel VT-d host address width {host_addr_width} outside supported 39..=64 range"
+        ));
+    }
+    if dma_bytes == 0 {
+        return Ok(());
+    }
+    let end_hpa = dma_hpa
+        .checked_add(dma_bytes as u64)
+        .ok_or_else(|| String::from("Intel VT-d driver DMA physical end overflow"))?;
+    let effective_bits = host_addr_width.min(52);
+    let limit = 1u64 << u32::from(effective_bits);
+    if end_hpa > limit {
+        return Err(format!(
+            "driver DMA physical end {end_hpa:#x} exceeds Intel VT-d {effective_bits}-bit descriptor/HAW limit ({limit:#x})"
+        ));
+    }
+    Ok(())
 }
 
 fn rd_le16(b: &[u8], off: usize) -> u16 {
@@ -1323,7 +1653,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         }
         if hw.is_enabled() {
             hw.release_busy_lock();
-            return Err(String::from("AMD-Vi already active before attach"));
+            return Err(String::from("IOMMU translation already active before attach"));
         }
 
         let mut saved_funcs = Vec::with_capacity(funcs.len());
@@ -1335,7 +1665,7 @@ impl<H: IommuHardware> IsolationSession<H> {
                 }
                 hw.release_busy_lock();
                 return Err(format!(
-                    "PCI {:02x}:{:02x}.{} did not drain DMA transactions before AMD-Vi attach",
+                    "PCI {:02x}:{:02x}.{} did not drain DMA transactions before IOMMU attach",
                     func.bus, func.dev, func.func
                 ));
             }
@@ -1343,10 +1673,22 @@ impl<H: IommuHardware> IsolationSession<H> {
         }
 
         if let Err(err) = hw.program_and_enable(&funcs, guest_hpa, guest_bytes) {
-            for &(func, saved_cmd) in &saved_funcs {
-                hw.write_pci_command(func, saved_cmd);
+            if hw.is_enabled() {
+                for &(func, _) in &saved_funcs {
+                    hw.write_pci_command(func, PCI_CMD_INTX_DISABLE);
+                }
+                hw.quarantine_ram(guest_hpa, guest_bytes, QuarantineReason::AttachRollbackFailed);
+            } else {
+                for &(func, saved_cmd) in &saved_funcs {
+                    let restore_cmd = if domid == DRIVER_PCI_DOMID {
+                        PCI_CMD_INTX_DISABLE
+                    } else {
+                        saved_cmd
+                    };
+                    hw.write_pci_command(func, restore_cmd);
+                }
+                hw.release_busy_lock();
             }
-            hw.release_busy_lock();
             return Err(err);
         }
 
@@ -1363,7 +1705,7 @@ impl<H: IommuHardware> IsolationSession<H> {
                 }
                 hw.release_busy_lock();
                 return Err(String::from(
-                    "AMD-Vi attach COMPLETION_WAIT timed out; domain rolled back",
+                    "IOMMU attach invalidation (COMPLETION_WAIT) timed out; domain rolled back",
                 ));
             }
             for &(func, _) in &saved_funcs {
@@ -1371,7 +1713,7 @@ impl<H: IommuHardware> IsolationSession<H> {
             }
             hw.quarantine_ram(guest_hpa, guest_bytes, QuarantineReason::AttachRollbackFailed);
             return Err(String::from(
-                "AMD-Vi attach and rollback COMPLETION_WAIT timed out; domain and RAM quarantined",
+                "IOMMU attach and rollback invalidation (COMPLETION_WAIT) timed out; domain and RAM quarantined",
             ));
         }
 

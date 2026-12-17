@@ -68,8 +68,9 @@ def run(efi, trace_reads, sata):
                 assert "empty 01:1f.0 @0x0 " in trace, "missing PCI configuration trace"
                 reads = trace.count("empty ff:1f.0 @0x0 ")
                 assert reads == 0, f"unexpected full PCI scan, observed {reads}"
-            phases = [int(boot[name]) for name in ("i2c", "pci", "usb", "nvme")]
+            phases = [int(boot[name]) for name in ("i2c", "pci", "nvme", "frame", "sata", "usb", "volumes")]
             assert phases == sorted(phases), boot
+            assert int(boot["frame"]) < int(boot["usb"]), boot
             print("PASS", "SATA" if sata else "NVMe", len(rows), "devices,", len(controllers), "xHCI controllers, one keyboard and HTTP",
                   phases[1] - phases[0], "us for PCI")
 

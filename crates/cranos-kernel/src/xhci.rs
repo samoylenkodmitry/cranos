@@ -1,3 +1,4 @@
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
@@ -4279,7 +4280,23 @@ impl XhciController {
 
 static mut XHCI_CONTROLLERS: Vec<XhciController> = Vec::new();
 
-fn init_one(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Option<XhciController> {
+struct PendingController {
+    ctrl: XhciController,
+    settle_until_ns: u64,
+    next_port: u8,
+    max_port: u8,
+}
+
+struct XhciInit {
+    controllers: Vec<PciXhci>,
+    next_idx: usize,
+    has_intel_ehci: bool,
+    pending: VecDeque<PendingController>,
+}
+
+static mut XHCI_INIT: Option<XhciInit> = None;
+
+fn start_controller(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Option<XhciController> {
     kprintln!(
         "[xhci] PCI {:02x}:{:02x}.{} [{:04x}:{:04x}] BAR0={:#x}",
         pci.bus,
@@ -4343,7 +4360,7 @@ fn init_one(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Option<XhciCo
     let evt_ring_phys = mem::alloc_dma_zeroed(EVENT_RING_LEN * 16, 4096)?;
     let erst_phys = mem::alloc_dma_zeroed(4096, 4096)?;
 
-    let mut ctrl = XhciController {
+    let ctrl = XhciController {
         pci_loc: (pci.bus, pci.dev, pci.func),
         cap_base,
         op_base,
@@ -4493,46 +4510,107 @@ fn init_one(pci: PciXhci, has_intel_ehci: bool, pml4_phys: u64) -> Option<XhciCo
         max_scratchpads
     );
 
-    // Give connected root hub devices a short settle window, then probe all ports.
-    cpu::busy_wait_us(30_000);
-    for port in 1..=max_ports.min((MAX_PORTS_TRACKED - 1) as u8) {
-        if ctrl.probe_port(port) == ProbeOutcome::NonHid {
-            ctrl.port_probe_attempts[port as usize] = 255;
-        }
-    }
-    kprintln!(
-        "[xhci] {:02x}:{:02x}.{} bound {} HID device(s)",
-        pci.bus,
-        pci.dev,
-        pci.func,
-        ctrl.hid_devices.len()
-    );
     Some(ctrl)
 }
 
-pub fn init(pml4_phys: u64, devices: &[pci::Device]) -> (usize, usize) {
-    let (controllers, has_intel_ehci) = find_all_xhci_pci(devices);
-    if controllers.is_empty() {
-        kprintln!("[xhci] No xHCI controller found on PCI");
-        return (0, 0);
-    }
-    let mut ready = Vec::new();
-    for pci in controllers {
-        if let Some(ctrl) = init_one(pci, has_intel_ehci, pml4_phys) {
-            ready.push(ctrl);
-        }
-    }
-    let active = ready.len();
-    let total_hid: usize = ready.iter().map(|c| c.hid_devices.len()).sum();
+fn finish_init() {
+    let active = controller_count();
+    let total_hid = hid_device_count();
     kprintln!(
         "[xhci] {} active controller(s), {} total HID device(s)",
         active,
         total_hid
     );
     unsafe {
-        XHCI_CONTROLLERS = ready;
+        XHCI_INIT = None;
     }
-    (active, total_hid)
+}
+
+/// Discovers PCI xHCI controllers and prepares incremental startup.
+/// Returns `true` immediately when no xHCI controller is present.
+pub fn begin_init(devices: &[pci::Device]) -> bool {
+    let (controllers, has_intel_ehci) = find_all_xhci_pci(devices);
+    if controllers.is_empty() {
+        kprintln!("[xhci] No xHCI controller found on PCI");
+        unsafe {
+            XHCI_INIT = None;
+        }
+        return true;
+    }
+    unsafe {
+        XHCI_INIT = Some(XhciInit {
+            controllers,
+            next_idx: 0,
+            has_intel_ehci,
+            pending: VecDeque::new(),
+        });
+    }
+    false
+}
+
+/// Advances incremental xHCI startup by one bounded unit (either starting one
+/// controller or probing one connected root port) so desktop input stays live.
+/// Returns `true` once all controllers have been initialized and published.
+pub fn step_init(pml4_phys: u64, blocking_settle: bool) -> bool {
+    let done = {
+        let Some(state) = (unsafe { (*(&raw mut XHCI_INIT)).as_mut() }) else {
+            return true;
+        };
+        if state.next_idx < state.controllers.len() {
+            let pci = state.controllers[state.next_idx];
+            state.next_idx += 1;
+            if let Some(ctrl) = start_controller(pci, state.has_intel_ehci, pml4_phys) {
+                let max_port = ctrl.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
+                state.pending.push_back(PendingController {
+                    ctrl,
+                    settle_until_ns: cpu::now_nanos().saturating_add(30_000_000),
+                    next_port: 1,
+                    max_port,
+                });
+            }
+            state.next_idx >= state.controllers.len() && state.pending.is_empty()
+        } else if let Some(front) = state.pending.front_mut() {
+            let now = cpu::now_nanos();
+            if now < front.settle_until_ns {
+                if blocking_settle {
+                    let rem_us = ((front.settle_until_ns - now) / 1000).clamp(1, 30_000);
+                    cpu::busy_wait_us(rem_us);
+                } else {
+                    return false;
+                }
+            }
+            while front.next_port <= front.max_port {
+                let port = front.next_port;
+                front.next_port += 1;
+                if (front.ctrl.rd32(front.ctrl.portsc_addr(port)) & 1) == 0 {
+                    continue;
+                }
+                if front.ctrl.probe_port(port) == ProbeOutcome::NonHid {
+                    front.ctrl.port_probe_attempts[port as usize] = 255;
+                }
+                return false;
+            }
+            let mut finished = state.pending.pop_front().unwrap().ctrl;
+            finished.last_port_scan_ns = cpu::now_nanos();
+            kprintln!(
+                "[xhci] {:02x}:{:02x}.{} bound {} HID device(s)",
+                finished.pci_loc.0,
+                finished.pci_loc.1,
+                finished.pci_loc.2,
+                finished.hid_devices.len()
+            );
+            unsafe {
+                (*(&raw mut XHCI_CONTROLLERS)).push(finished);
+            }
+            state.pending.is_empty()
+        } else {
+            true
+        }
+    };
+    if done {
+        finish_init();
+    }
+    done
 }
 
 pub fn poll() {
@@ -4543,21 +4621,30 @@ pub fn poll() {
     }
 }
 
+fn halt_controller(ctrl: &XhciController) {
+    let cmd = ctrl.rd32(ctrl.op_base);
+    ctrl.wr32(ctrl.op_base, cmd & !0x05); // clear RS (bit 0) and INTE (bit 2)
+    let dl = cpu::now_nanos().saturating_add(50_000_000);
+    while cpu::now_nanos() < dl {
+        if (ctrl.rd32(ctrl.op_base + 0x04) & 1) != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    pci::pci_disable_bus_master(ctrl.pci_loc.0, ctrl.pci_loc.1, ctrl.pci_loc.2);
+}
+
 /// Halts every initialized xHCI USB controller (`USBCMD.RS = 0`, wait for `HCH`)
 /// and disables PCI bus-master DMA before platform reset.
 pub fn shutdown() {
     unsafe {
         for ctrl in &*(&raw const XHCI_CONTROLLERS) {
-            let cmd = ctrl.rd32(ctrl.op_base);
-            ctrl.wr32(ctrl.op_base, cmd & !0x05); // clear RS (bit 0) and INTE (bit 2)
-            let dl = cpu::now_nanos().saturating_add(50_000_000);
-            while cpu::now_nanos() < dl {
-                if (ctrl.rd32(ctrl.op_base + 0x04) & 1) != 0 {
-                    break;
-                }
-                core::hint::spin_loop();
+            halt_controller(ctrl);
+        }
+        if let Some(init) = &*(&raw const XHCI_INIT) {
+            for p in &init.pending {
+                halt_controller(&p.ctrl);
             }
-            pci::pci_disable_bus_master(ctrl.pci_loc.0, ctrl.pci_loc.1, ctrl.pci_loc.2);
         }
     }
 }

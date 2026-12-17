@@ -2,8 +2,8 @@
 //! between probes. A configured boot can drain the same sequence before use.
 
 use crate::{
-    ahci, boot_trace::Trace, desktop, exfat, ext4, hda, iso9660, kprintln, net, ntfs, ui::UiShared,
-    xhci,
+    ahci, boot_trace::Trace, desktop, exfat, ext4, hda, iso9660, kprintln, net, ntfs, pci,
+    ui::UiShared, xhci,
 };
 use cranos_boot_info::BootInfo;
 
@@ -11,6 +11,9 @@ use cranos_boot_info::BootInfo;
 enum Probe {
     #[default]
     Sata,
+    Usb {
+        started: bool,
+    },
     Volumes,
     Models,
     Audio,
@@ -43,13 +46,34 @@ impl Startup {
     }
 
     pub fn step(&mut self, info: &BootInfo, trace: &mut Trace) {
+        self.step_with(info, trace, false);
+    }
+
+    pub fn drain(&mut self, info: &BootInfo, trace: &mut Trace) {
+        while self.pending() {
+            self.step_with(info, trace, true);
+        }
+    }
+
+    fn step_with(&mut self, info: &BootInfo, trace: &mut Trace, blocking_settle: bool) {
         self.next = match self.next {
             Probe::Sata => {
                 // The block layer numbers SATA before USB. Discover every
                 // controller before a filesystem retains a disk index.
                 ahci::init(info.pml4_phys_addr);
                 trace.mark("sata");
-                Probe::Volumes
+                Probe::Usb { started: false }
+            }
+            Probe::Usb { started } => {
+                if !started && xhci::begin_init(pci::devices()) {
+                    trace.mark("usb");
+                    Probe::Volumes
+                } else if xhci::step_init(info.pml4_phys_addr, blocking_settle) {
+                    trace.mark("usb");
+                    Probe::Volumes
+                } else {
+                    Probe::Usb { started: true }
+                }
             }
             Probe::Volumes => {
                 self.ntfs = ntfs::init();
@@ -92,6 +116,17 @@ impl Startup {
             }
             Probe::Done => return,
         };
+    }
+
+    pub fn input_summary(&self) -> String {
+        if matches!(self.next, Probe::Sata | Probe::Usb { .. }) {
+            return String::from("Scanning USB + PS/2");
+        }
+        format!(
+            "{} xHCI ctrl / {} USB HID + PS/2",
+            xhci::controller_count(),
+            xhci::hid_device_count()
+        )
     }
 
     pub fn storage_summary(&self, nvme: usize, esp: usize) -> String {

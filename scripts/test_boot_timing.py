@@ -16,8 +16,8 @@ from make_usb_image import build_image
 from test_rust_app import Desktop
 from test_task_boot import probe
 
-PHASES = ("entry cpu memory smp barriers ps2 i2c pci usb nvme esp sandbox catalog "
-          "diagnostics ui ui_tests frame dispatch sata volumes discovery audio network archives ready").split()
+PHASES = ("entry cpu memory smp barriers ps2 i2c pci nvme esp sandbox catalog "
+          "diagnostics ui ui_tests frame dispatch sata usb volumes discovery audio network archives ready").split()
 
 
 def record(text, name):
@@ -59,6 +59,7 @@ def check(port, log, cpus=None):
     assert int(boot["loader"]) > 0 and int(boot["hz"]) > 0
     times = [int(boot[key]) for key in PHASES]
     assert sorted(times) == times and times[-1] > 0, boot
+    assert int(boot["frame"]) < int(boot["usb"]), boot
     assert "[BOOT_INPUT_US]" not in text
     d.click((40, 18))
     opened = launcher_pixels(d.screen("open"))

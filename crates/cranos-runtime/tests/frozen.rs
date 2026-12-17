@@ -1,7 +1,7 @@
 use cranos_runtime::{
     builder::NativeBuildSpec,
     checkpoint, drive,
-    source_store::frozen::Volume,
+    source_store::frozen::{LoadedFrozen, MacroExpansion, Volume, decode_macro_reply},
     toolchain::{Id, PAGE, Source},
     worker::EACCES,
 };
@@ -29,22 +29,25 @@ fn volume(graph: &str) -> (Disk, Id) {
     versioned("v1", graph)
 }
 
-fn versioned(version: &str, graph: &str) -> (Disk, Id) {
+fn versioned_with_files(version: &str, graph: &str, extra: &[(&str, &str, &[u8])]) -> (Disk, Id) {
     let plan = format!("{version} {} {}\n{graph}", "aa".repeat(32), "bb".repeat(32));
+    let mut entries: Vec<(&str, &str, &[u8])> = vec![
+        ("cranos/Cargo.lock", "644", b"version = 4"),
+        ("cranos/lib.rs", "644", b"shared input"),
+        ("cranos/main.rs", "644", b"entry"),
+        ("plan", "644", plan.as_bytes()),
+        ("vendor/dep/src/lib.rs", "644", b"shared input"),
+    ];
+    entries.extend_from_slice(extra);
+    entries.sort_by_key(|&(name, _, _)| name);
     let mut bytes = vec![0; 2 * PAGE];
     let mut index = String::new();
     let mut seen = BTreeSet::new();
-    for (name, data) in [
-        ("cranos/Cargo.lock", "version = 4"),
-        ("cranos/lib.rs", "shared input"),
-        ("cranos/main.rs", "entry"),
-        ("plan", &plan),
-        ("vendor/dep/src/lib.rs", "shared input"),
-    ] {
+    for (name, mode, data) in entries {
         let id = Sha256::digest(data);
-        index.push_str(&format!("{id:x} 644 {} {name}\n", data.len()));
+        index.push_str(&format!("{id:x} {mode} {} {name}\n", data.len()));
         if seen.insert(id) {
-            bytes.extend_from_slice(data.as_bytes());
+            bytes.extend_from_slice(data);
             bytes.resize(bytes.len().next_multiple_of(PAGE), 0);
         }
     }
@@ -56,6 +59,10 @@ fn versioned(version: &str, graph: &str) -> (Disk, Id) {
     (Disk(bytes), pin)
 }
 
+fn versioned(version: &str, graph: &str) -> (Disk, Id) {
+    versioned_with_files(version, graph, &[])
+}
+
 fn run<T>(future: impl Future<Output = T>) -> T {
     drive(future, || Ok(()))
 }
@@ -64,7 +71,12 @@ fn run<T>(future: impl Future<Output = T>) -> T {
 fn source_grants_and_intermediate_artifacts_are_immutable() {
     let (mut disk, pin) = volume(GRAPH);
     let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
-    let (mut ws, plan) = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    let LoadedFrozen {
+        workspace: mut ws,
+        plan,
+        macro_workers,
+    } = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    assert!(macro_workers.is_empty());
     assert_eq!(plan.snapshot, [0xbb; 32]);
     assert_eq!(ws.file_count(), 4);
     assert_eq!(ws.get("plan"), None);
@@ -129,14 +141,17 @@ fn verifies_both_pins_and_rechecks_bytes_after_a_cancelled_load() {
         Err("frozen toolchain mismatch")
     ));
     let mut polls = 0;
-    let cancelled = drive(vol.load(&mut disk, [0xaa; 32]), || {
-        polls += 1;
-        if polls == 3 {
-            Err(Err("cancelled"))
-        } else {
-            Ok(())
-        }
-    });
+    let cancelled = drive(
+        async { vol.load(&mut disk, [0xaa; 32]).await.map(|_| ()) },
+        || {
+            polls += 1;
+            if polls == 3 {
+                Err(Err("cancelled"))
+            } else {
+                Ok(())
+            }
+        },
+    );
     assert!(matches!(cancelled, Err("cancelled")));
     assert!(run(vol.load(&mut disk, [0xaa; 32])).is_ok());
     disk.0[3 * PAGE] ^= 1;
@@ -183,7 +198,12 @@ fn published_cargo_projection() {
     let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
     let mut toolchain = [0; 32];
     toolchain[31] = 1;
-    let (ws, plan) = run(vol.load(&mut disk, toolchain)).unwrap();
+    let LoadedFrozen {
+        workspace: ws,
+        plan,
+        macro_workers,
+    } = run(vol.load(&mut disk, toolchain)).unwrap();
+    assert!(macro_workers.is_empty());
     assert_eq!(
         ws.get("cranos/Cargo.lock"),
         Some(include_bytes!("../../../Cargo.lock").as_slice())
@@ -211,7 +231,7 @@ fn compiler_records_belong_to_one_unit() {
     ).replace("renamed=0", "renamed=0\ncargo:rustc-cfg=relaxed_coherence\ncargo:rustc-env=CFG_ITEMS=x");
     let (mut disk, pin) = versioned("v2", &graph);
     let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
-    let (_, plan) = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    let LoadedFrozen { plan, .. } = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
     let steps: Vec<_> = plan.invocations(false).collect();
     let flags = |i: usize| {
         steps[i]
@@ -252,7 +272,7 @@ fn rejects_unscoped_and_unsafe_compiler_records() {
         assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "{graph}");
     };
     rejected("v1", &format!("{GRAPH}cargo:rustc-cfg=fast\n"));
-    rejected("v3", GRAPH);
+    rejected("v4", GRAPH);
     rejected("v2", &format!("cargo:rustc-cfg=fast\n{GRAPH}"));
     for setting in [
         "rustc-flags=-Cpanic=unwind",
@@ -279,4 +299,202 @@ fn rejects_unscoped_and_unsafe_compiler_records() {
         .map(|i| format!("cargo:rustc-cfg=f{i}\n"))
         .collect::<String>();
     rejected("v2", &format!("{GRAPH}{overflow}"));
+}
+
+#[test]
+fn v3_frozen_macro_workers_stay_outside_compiler_workspace_and_verify_pins() {
+    let worker_elf = b"\x7fELFmock-macro-worker-v3";
+    let req_tag = b"CRNMAC1\ntag\n0\nstruct Sample;";
+    let req_twice = b"CRNMAC1\ntwice\n0\n20 + 1";
+    let graph = format!(
+        "{GRAPH}cargo:rustc-cfg=macro_enabled\n\
+         macro:macros/examples.elf cranos/tag.req gen/tag.rs\n\
+         macro:macros/examples.elf cranos/twice.req gen/sub/twice.rs\n"
+    );
+    let (mut disk, pin) = versioned_with_files(
+        "v3",
+        &graph,
+        &[
+            ("cranos/tag.req", "644", req_tag),
+            ("cranos/twice.req", "644", req_twice),
+            ("macros/examples.elf", "755", worker_elf),
+        ],
+    );
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let LoadedFrozen {
+        workspace: ws,
+        plan,
+        macro_workers,
+    } = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    assert_eq!(ws.get("macros/examples.elf"), None);
+    assert_eq!(ws.get("cranos/tag.req"), Some(req_tag.as_slice()));
+    assert_eq!(ws.get("cranos/twice.req"), Some(req_twice.as_slice()));
+    assert_eq!(macro_workers.len(), 1);
+    assert_eq!(
+        macro_workers.get("macros/examples.elf").map(Vec::as_slice),
+        Some(worker_elf.as_slice())
+    );
+    assert_eq!(plan.macro_count(), 2);
+    let expansions: Vec<(usize, MacroExpansion)> = plan
+        .macro_expansions()
+        .map(|(u, m)| (u, m.clone()))
+        .collect();
+    assert_eq!(
+        expansions,
+        vec![
+            (
+                2,
+                MacroExpansion {
+                    worker: "macros/examples.elf".into(),
+                    request: "cranos/tag.req".into(),
+                    output: "gen/tag.rs".into(),
+                }
+            ),
+            (
+                2,
+                MacroExpansion {
+                    worker: "macros/examples.elf".into(),
+                    request: "cranos/twice.req".into(),
+                    output: "gen/sub/twice.rs".into(),
+                }
+            ),
+        ]
+    );
+    let steps: Vec<_> = plan.invocations(false).collect();
+    assert!(steps[2].args.contains(&"--cfg=macro_enabled".into()));
+
+    // Corrupting the pinned worker ELF payload must fail SHA-256 verification on load.
+    let offset = disk
+        .0
+        .windows(worker_elf.len())
+        .position(|w| w == worker_elf)
+        .unwrap();
+    disk.0[offset] ^= 1;
+    assert_eq!(
+        run(vol.load(&mut disk, [0xaa; 32])).err(),
+        Some("invalid source object")
+    );
+}
+
+#[test]
+fn rejects_invalid_v3_macro_records_and_unreferenced_workers() {
+    let worker_elf = b"\x7fELFmock";
+    let req = b"CRNMAC1\ntag\n0\nstruct S;";
+
+    // Non-executable 644 worker or wrong extension is rejected when opening the volume.
+    for (path, mode) in [
+        ("macros/examples.elf", "644"),
+        ("macros/examples.bin", "755"),
+        ("macros/examples.elf", "755"),
+    ] {
+        let data: &[u8] = if path == "macros/examples.elf" && mode == "755" {
+            b""
+        } else {
+            worker_elf
+        };
+        let (mut disk, pin) = versioned_with_files("v3", GRAPH, &[(path, mode, data)]);
+        assert!(run(Volume::open(&mut disk, pin)).is_err(), "{path} {mode}");
+    }
+
+    // Unreferenced worker in v2 or v3 is rejected on load.
+    for version in ["v1", "v2", "v3"] {
+        let (mut disk, pin) =
+            versioned_with_files(version, GRAPH, &[("macros/unused.elf", "755", worker_elf)]);
+        let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+        assert_eq!(
+            run(vol.load(&mut disk, [0xaa; 32])).err(),
+            Some("unreferenced frozen macro worker"),
+            "{version}"
+        );
+    }
+
+    // macro: lines rejected in v1/v2, before first unit, with bad paths, collisions, or over quota.
+    type Entry<'a> = (&'a str, &'a str, &'a [u8]);
+    let big_req = vec![b'x'; 8193];
+    let bad_cases: Vec<(&str, String, Vec<Entry<'_>>)> = vec![
+        (
+            "v2",
+            format!("{GRAPH}macro:macros/a.elf cranos/r.req gen/out.rs\n"),
+            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+        ),
+        (
+            "v3",
+            format!("macro:macros/a.elf cranos/r.req gen/out.rs\n{GRAPH}"),
+            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+        ),
+        (
+            "v3",
+            format!("{GRAPH}macro:macros/missing.elf cranos/r.req gen/out.rs\n"),
+            vec![("cranos/r.req", "644", req)],
+        ),
+        (
+            "v3",
+            format!("{GRAPH}macro:macros/a.elf cranos/big.req gen/out.rs\n"),
+            vec![("cranos/big.req", "644", &big_req), ("macros/a.elf", "755", worker_elf)],
+        ),
+        (
+            "v3",
+            format!("{GRAPH}macro:macros/a.elf cranos/r.req cranos/escape.rs\n"),
+            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+        ),
+        (
+            "v3",
+            format!("{GRAPH}macro:macros/a.elf cranos/r.req gen/../escape.rs\n"),
+            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+        ),
+        (
+            "v3",
+            format!(
+                "{GRAPH}macro:macros/a.elf cranos/r.req gen/dup.rs\nmacro:macros/a.elf cranos/r.req gen/dup.rs\n"
+            ),
+            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+        ),
+        (
+            "v3",
+            format!(
+                "{GRAPH}macro:macros/a.elf cranos/r.req gen/a.rs\nmacro:macros/a.elf cranos/r.req gen/a.rs/b.rs\n"
+            ),
+            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+        ),
+        (
+            "v3",
+            format!(
+                "{GRAPH}{}",
+                (0..9)
+                    .map(|i| format!("macro:macros/a.elf cranos/r.req gen/m{i}.rs\n"))
+                    .collect::<String>()
+            ),
+            vec![("cranos/r.req", "644", req), ("macros/a.elf", "755", worker_elf)],
+        ),
+    ];
+    for (version, graph, extra) in bad_cases {
+        let (mut disk, pin) = versioned_with_files(version, &graph, &extra);
+        let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "{version} {graph}");
+    }
+}
+
+#[test]
+fn decodes_and_validates_crnmac1_replies() {
+    assert_eq!(decode_macro_reply(b"CRNMAC1\n0\n"), Ok(""));
+    assert_eq!(
+        decode_macro_reply("CRNMAC1\n11\n(β + 2)* 2".as_bytes()),
+        Ok("(β + 2)* 2")
+    );
+    let max_body = "a".repeat(16384);
+    let max_frame = format!("CRNMAC1\n16384\n{max_body}");
+    assert_eq!(decode_macro_reply(max_frame.as_bytes()), Ok(max_body.as_str()));
+
+    let over_frame = format!("CRNMAC1\n16385\n{}a", max_body);
+    for bad in [
+        b"CRNMAC2\n0\n".as_slice(),
+        b"CRNMAC1\n00\n",
+        b"CRNMAC1\n01\na",
+        b"CRNMAC1\n5\nabc",
+        b"CRNMAC1\n2\nabc",
+        b"CRNMAC1\n1\n\xff",
+        over_frame.as_bytes(),
+    ] {
+        assert!(decode_macro_reply(bad).is_err(), "{bad:?}");
+    }
 }

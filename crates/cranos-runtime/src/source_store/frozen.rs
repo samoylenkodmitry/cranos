@@ -3,7 +3,7 @@
 use super::{Index, Objects, Result};
 use crate::{
     toolchain::{CHUNK, Id, PAGE, Source, digest, read_index},
-    worker::Workspace,
+    worker::{Workspace, is_valid_rel_path},
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -15,8 +15,64 @@ use alloc::{
 
 const MAX_UNITS: usize = 32;
 const MAX_BYTES: usize = 16 << 20;
+const MAX_MACRO_WORKERS: usize = 8;
+const MAX_MACRO_WORKER_BYTES: usize = 16 << 20;
+const MAX_MACRO_WORKERS_TOTAL: usize = 32 << 20;
+const MAX_MACROS_PER_UNIT: usize = 8;
+const MAX_TOTAL_MACROS: usize = 32;
+pub const MAX_MACRO_REQUEST_BYTES: usize = 8192;
+pub const MAX_MACRO_REPLY_BYTES: usize = 16384;
 const PLAN: &str = "plan";
 const LOCK: &str = "cranos/Cargo.lock";
+
+pub struct LoadedFrozen {
+    pub workspace: Workspace,
+    pub plan: Plan,
+    pub macro_workers: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroExpansion {
+    pub worker: String,
+    pub request: String,
+    pub output: String,
+}
+
+/// Decodes and validates a `CRNMAC1\n<byte_len>\n<body>` proc-macro worker reply.
+pub fn decode_macro_reply(stdout: &[u8]) -> Result<&str> {
+    let text = core::str::from_utf8(stdout).map_err(|_| "macro reply is not valid UTF-8")?;
+    let rest = text
+        .strip_prefix("CRNMAC1\n")
+        .ok_or("invalid macro reply protocol")?;
+    let (len_str, body) = rest
+        .split_once('\n')
+        .ok_or("missing macro reply length")?;
+    if len_str.is_empty()
+        || len_str.len() > 5
+        || !len_str.bytes().all(|b| b.is_ascii_digit())
+        || (len_str.len() > 1 && len_str.starts_with('0'))
+    {
+        return Err("invalid macro reply length");
+    }
+    let len = len_str
+        .parse::<usize>()
+        .map_err(|_| "invalid macro reply length")?;
+    if len > MAX_MACRO_REPLY_BYTES || body.len() != len {
+        return Err("macro reply length mismatch or exceeds limit");
+    }
+    Ok(body)
+}
+
+fn is_safe_scoped_path(path: &str, prefix: &str, suffix: &str) -> bool {
+    path.starts_with(prefix)
+        && path.ends_with(suffix)
+        && path.len() > prefix.len() + suffix.len()
+        && path.len() <= 128
+        && is_valid_rel_path(path)
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+}
 
 pub struct Volume {
     index: Index,
@@ -48,19 +104,39 @@ impl Volume {
             return Ok(None);
         };
         let index = Index::parse(&bytes).await?;
-        if index.total_bytes() > MAX_BYTES
-            || index.find(LOCK).is_none_or(|f| f.size == 0)
+        if index.find(LOCK).is_none_or(|f| f.size == 0)
             || index.find(PLAN).is_none_or(|f| f.size > 32768)
         {
             return Err("invalid frozen source selection");
         }
         let mut offset = PAGE + bytes.len().next_multiple_of(PAGE);
         let mut offsets = BTreeMap::new();
+        let mut source_bytes = 0usize;
+        let mut macro_workers = 0usize;
+        let mut macro_bytes = 0usize;
         for file in index.files() {
-            if file.path != PLAN
-                && !file.path.starts_with("cranos/")
-                && !file.path.starts_with("vendor/")
+            if file.path == PLAN
+                || file.path.starts_with("cranos/")
+                || file.path.starts_with("vendor/")
             {
+                source_bytes = source_bytes
+                    .checked_add(file.size)
+                    .ok_or("invalid frozen source selection")?;
+                if source_bytes > MAX_BYTES {
+                    return Err("invalid frozen source selection");
+                }
+            } else if is_safe_scoped_path(&file.path, "macros/", ".elf") && file.executable() {
+                macro_workers += 1;
+                if macro_workers > MAX_MACRO_WORKERS || file.size == 0 || file.size > MAX_MACRO_WORKER_BYTES {
+                    return Err("invalid frozen macro worker");
+                }
+                macro_bytes = macro_bytes
+                    .checked_add(file.size)
+                    .ok_or("invalid frozen macro worker")?;
+                if macro_bytes > MAX_MACRO_WORKERS_TOTAL {
+                    return Err("invalid frozen macro worker");
+                }
+            } else {
                 return Err("unexpected frozen source path");
             }
             match offsets.entry(file.id) {
@@ -84,7 +160,7 @@ impl Volume {
         &self,
         disk: &mut (impl Source + Send),
         compiler: Id,
-    ) -> Result<(Workspace, Plan)> {
+    ) -> Result<LoadedFrozen> {
         let mut store = Payloads {
             disk,
             offsets: &self.offsets,
@@ -101,13 +177,26 @@ impl Volume {
             .files()
             .iter()
             .map(|f| f.path())
-            .filter(|p| *p != PLAN)
+            .filter(|p| *p != PLAN && !p.starts_with("macros/"))
             .collect();
-        let ws = self
+        let workspace = self
             .index
             .grant(&mut store, Workspace::default(), &paths)
             .await?;
-        Ok((ws, plan))
+        let mut macro_workers = BTreeMap::new();
+        for worker_path in plan.referenced_macro_workers() {
+            let file = self
+                .index
+                .find(worker_path)
+                .ok_or("missing frozen macro worker")?;
+            let elf = file.load(&mut store, MAX_MACRO_WORKER_BYTES).await?;
+            macro_workers.insert(String::from(worker_path), elf);
+        }
+        Ok(LoadedFrozen {
+            workspace,
+            plan,
+            macro_workers,
+        })
     }
 }
 
@@ -123,6 +212,7 @@ struct Unit {
     features: Vec<String>,
     deps: Vec<(String, usize)>,
     settings: Settings,
+    macros: Vec<MacroExpansion>,
 }
 
 /// Only compiler inputs from the pinned plan can reach the invocation.
@@ -203,7 +293,7 @@ impl Plan {
             .map_err(|_| "invalid frozen plan encoding")?
             .lines();
         let header: Vec<_> = rows.next().unwrap_or_default().split(' ').collect();
-        let [version @ ("v1" | "v2"), toolchain, snapshot] = header.as_slice() else {
+        let [version @ ("v1" | "v2" | "v3"), toolchain, snapshot] = header.as_slice() else {
             return Err("invalid frozen plan header");
         };
         if digest(toolchain)? != compiler {
@@ -211,14 +301,67 @@ impl Plan {
         }
         let snapshot = digest(snapshot)?;
         let mut units: Vec<Unit> = Vec::new();
+        let mut macro_outputs: BTreeSet<String> = BTreeSet::new();
+        let mut referenced_workers: BTreeSet<String> = BTreeSet::new();
+        let mut total_macros = 0usize;
         for row in rows {
-            if *version == "v2"
+            if matches!(*version, "v2" | "v3")
                 && let Some(field) = row.strip_prefix("cargo:")
             {
                 let unit = units
                     .last_mut()
                     .ok_or("compiler setting before first unit")?;
                 unit.settings.record(field)?;
+                continue;
+            }
+            if *version == "v3"
+                && let Some(rest) = row.strip_prefix("macro:")
+            {
+                let unit = units
+                    .last_mut()
+                    .ok_or("macro expansion before first unit")?;
+                if unit.macros.len() >= MAX_MACROS_PER_UNIT || total_macros >= MAX_TOTAL_MACROS {
+                    return Err("too many frozen macro expansions");
+                }
+                let fields: Vec<_> = rest.split(' ').collect();
+                let [worker, request, output] = fields.as_slice() else {
+                    return Err("invalid frozen macro expansion");
+                };
+                if !is_safe_scoped_path(worker, "macros/", ".elf")
+                    || index.find(worker).is_none_or(|f| !f.executable())
+                {
+                    return Err("invalid frozen macro worker");
+                }
+                if (!request.starts_with("cranos/") && !request.starts_with("vendor/"))
+                    || index
+                        .find(request)
+                        .is_none_or(|f| f.size == 0 || f.size > MAX_MACRO_REQUEST_BYTES)
+                {
+                    return Err("invalid frozen macro request");
+                }
+                let collides = macro_outputs.iter().any(|existing| {
+                    existing == *output
+                        || existing
+                            .strip_prefix(*output)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                        || output
+                            .strip_prefix(existing.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                });
+                if !is_safe_scoped_path(output, "gen/", ".rs")
+                    || index.find(output).is_some()
+                    || collides
+                {
+                    return Err("invalid or duplicate frozen macro output");
+                }
+                macro_outputs.insert(String::from(*output));
+                referenced_workers.insert(String::from(*worker));
+                unit.macros.push(MacroExpansion {
+                    worker: (*worker).into(),
+                    request: (*request).into(),
+                    output: (*output).into(),
+                });
+                total_macros += 1;
                 continue;
             }
             let mut parts = row.split(' ');
@@ -274,7 +417,14 @@ impl Plan {
                 features,
                 deps,
                 settings: Settings::default(),
+                macros: Vec::new(),
             });
+        }
+        // Reject any macro worker binary in the volume that is not referenced by a v3 plan.
+        for file in index.files() {
+            if file.path.starts_with("macros/") && !referenced_workers.contains(&file.path) {
+                return Err("unreferenced frozen macro worker");
+            }
         }
         let mut used = vec![false; units.len()];
         *used.last_mut().ok_or("empty frozen plan")? = true;
@@ -292,6 +442,25 @@ impl Plan {
     fn archive(&self, i: usize) -> String {
         format!("tmp/lib{}-{i}.rlib", self.units[i].name)
     }
+
+    pub fn macro_count(&self) -> usize {
+        self.units.iter().map(|u| u.macros.len()).sum()
+    }
+
+    pub fn macro_expansions(&self) -> impl Iterator<Item = (usize, &MacroExpansion)> {
+        self.units
+            .iter()
+            .enumerate()
+            .flat_map(|(i, u)| u.macros.iter().map(move |m| (i, m)))
+    }
+
+    pub fn referenced_macro_workers(&self) -> BTreeSet<&str> {
+        self.units
+            .iter()
+            .flat_map(|u| u.macros.iter().map(|m| m.worker.as_str()))
+            .collect()
+    }
+
     /// The ordinary single-file compiler also uses the same invocation builder.
     pub fn single(path: &str) -> Self {
         Self {
@@ -303,6 +472,7 @@ impl Plan {
                 features: Vec::new(),
                 deps: Vec::new(),
                 settings: Settings::default(),
+                macros: Vec::new(),
             }],
         }
     }

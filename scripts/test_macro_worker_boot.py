@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Exercise a statically linked macro worker under the release CranOS EFI."""
 import argparse
+import re
 import shutil
 from pathlib import Path
 import tempfile
 
+from freeze_build import write_volume
 from make_usb_image import build_image
 from test_native_compiler_boot import ROOT, call_tool, wait_scan
 from test_task_boot import probe
@@ -56,7 +58,89 @@ fn app() -> i32 {{
     print("PASS native consumer evaluated both expressions to 42 and printed Sample", flush=True)
 
 
-def exercise(port, pin):
+def compile_frozen_v3(client, compiler_pin, source_pin, bad_pin):
+    hashes = set()
+    for _ in range(3):
+        result = call_tool(
+            client,
+            "vm_exec",
+            action="run",
+            backend="native_process",
+            cmd=f"build --frozen {source_pin} --exec",
+        )
+        assert "backend=native layout=standalone" in result and "exit_status=0" in result, result
+        assert f"frozen={source_pin}" in result and f"toolchain={compiler_pin} units=1 macros=3" in result, result
+        assert "CRANOS_LD_EXEC rc=0 fault=0 stdout=Sample" in result, result
+        assert "worker_allocated_after=0 arena_bytes_after=0" in result, result
+        match = re.search(r"app\.elf .*sha256=([0-9a-f]{64})", result)
+        assert match, result
+        hashes.add(match[1])
+    assert len(hashes) == 1, hashes
+    print("PASS v3 frozen build expanded 3 isolated proc-macros inside CranOS with deterministic ELF hash", flush=True)
+
+    # A failing macro worker in a v3 frozen plan must fail closed with zero leaked allocations.
+    failed = call_tool(
+        client,
+        "vm_exec",
+        action="run",
+        backend="native_process",
+        cmd=f"build --frozen {bad_pin} --exec",
+    )
+    assert failed.startswith("error:") and "macro=macros/examples.elf" in failed, failed
+    assert "CRANOS_LD_EXEC" not in failed, failed
+    assert "worker_allocated_after=0 arena_bytes_after=0" in failed, failed
+    assert get_json(client, "/worker/stats")["allocated_bytes"] == 0
+    print("PASS v3 frozen build rejected panicking proc-macro cleanly with zero leaked memory", flush=True)
+
+
+def build_v3_macro_volume(dest_dir: Path, worker_path: Path, compiler_pin: str, *, bad_macro: bool = False) -> str:
+    stage = dest_dir / ("bad_stage" if bad_macro else "v3_stage")
+    (stage / "cranos").mkdir(parents=True, exist_ok=True)
+    (stage / "macros").mkdir(parents=True, exist_ok=True)
+    (stage / "cranos/Cargo.lock").write_text("version = 4\n", encoding="utf-8")
+    shutil.copyfile(worker_path, stage / "macros/examples.elf")
+    (stage / "macros/examples.elf").chmod(0o755)
+    (stage / "cranos/twice.req").write_text(encode("twice", "20 + 1"), encoding="utf-8")
+    (stage / "cranos/shifted.req").write_text(encode("offset", "const BASE: i32 = 5;", "37"), encoding="utf-8")
+    (stage / "cranos/tag.req").write_text(
+        encode("tag", "enum Bad {}" if bad_macro else "struct Sample;"),
+        encoding="utf-8",
+    )
+    (stage / "cranos/main.rs").write_text(
+        """#![no_std]
+#![no_main]
+extern crate cranos_hosted;
+use cranos_hosted::sys;
+struct Sample;
+include!("/gen/tag.rs");
+include!("/gen/shifted.rs");
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.boot")]
+pub extern "C" fn _start(version: u64) -> ! {
+    unsafe { cranos_hosted::run(version, app) }
+}
+fn app() -> i32 {
+    if (include!("/gen/twice.rs")) != 42 || SHIFTED != 42 { return 1; }
+    sys::write(1, Sample::TAG.as_bytes());
+    0
+}
+""",
+        encoding="utf-8",
+    )
+    snapshot = "bb" * 32
+    plan = (
+        f"v3 {compiler_pin} {snapshot}\n"
+        "app 2024 cranos/main.rs\n"
+        "macro:macros/examples.elf cranos/twice.req gen/twice.rs\n"
+        "macro:macros/examples.elf cranos/shifted.req gen/shifted.rs\n"
+        "macro:macros/examples.elf cranos/tag.req gen/tag.rs\n"
+    )
+    (stage / "plan").write_text(plan, encoding="utf-8")
+    img = dest_dir / ("bad_source.img" if bad_macro else "v3_source.img")
+    return write_volume(stage, img)
+
+
+def exercise(port, pin, v3_pins=None):
     client = CranosClient("127.0.0.1", port)
 
     def start(request):
@@ -108,6 +192,8 @@ def exercise(port, pin):
     print("PASS isolated macro expansion, bounds, panic recovery and cancellation", flush=True)
     if pin:
         compile_consumer(client, pin, first, shifted, tag)
+        if v3_pins:
+            compile_frozen_v3(client, pin, v3_pins[0], v3_pins[1])
 
 
 if __name__ == "__main__":
@@ -125,7 +211,20 @@ if __name__ == "__main__":
         build_image(str(args.efi), str(image), None,
                     extra_esp_files=[("MACRO.ELF", str(args.worker))], net_cfg=NETWORK)
         disk = None
+        extra_volumes = ()
+        v3_pins = None
         if args.volume:
             disk = tmp / "toolchain.img"
             shutil.copyfile(args.volume, disk)
-        probe(tmp, image, model_disk=disk, virtual_clock=True, exercise=lambda port: exercise(port, args.pin))
+            good_pin = build_v3_macro_volume(tmp, args.worker, args.pin, bad_macro=False)
+            bad_pin = build_v3_macro_volume(tmp, args.worker, args.pin, bad_macro=True)
+            v3_pins = (good_pin, bad_pin)
+            extra_volumes = (tmp / "v3_source.img", tmp / "bad_source.img")
+        probe(
+            tmp,
+            image,
+            model_disk=disk,
+            volumes=extra_volumes,
+            virtual_clock=True,
+            exercise=lambda port: exercise(port, args.pin, v3_pins),
+        )

@@ -170,12 +170,21 @@ reject a fault, a cancelled request or a malformed reply. The test checks
 all three macro forms and the result after a panic and cancellation.
 
 The test can omit both compiler arguments for the expansion checks. With a
-verified compiler volume, the test client passes the checked expansions to
-a new native build under CranOS. The resulting program checks two expressions
-and prints the type name from the derive macro. The client still schedules
-each step. This interface transports token text and loses span hygiene.
-The worker cannot provide compiler callbacks or resolve Cargo dependencies.
-Native macro packaging and automatic scheduling remain open.
+verified compiler volume, the test exercises both standalone client-scheduled
+expansion and an end-to-end `v3` frozen build (`build --frozen PIN --exec`)
+that executes pinned `macros/*.elf` workers directly inside CranOS before
+loading `bin/rustc`. In a `v3` frozen plan, each unit may declare up to eight
+`macro:<worker_path> <request_path> <output_path>` records (at most 32 total):
+`worker_path` must be a `755` ELF under `macros/` verified against the
+`CRANSRC1` volume pin and kept outside the `rustc` workspace, `request_path`
+must be a verified `cranos/` or `vendor/` file within 8192 bytes, and
+`output_path` must be a unique `.rs` path under `gen/`. Each expansion runs in
+a fresh 32 MiB / 10 s isolated worker containing only `request`, fails closed
+on any fault, non-zero exit, stderr output, or malformed `CRNMAC1` frame, and
+seals the verified token stream read-only into the compiler workspace at
+`output_path` (dropping all macro worker binaries before `rustc` loads). This
+interface transports token text and loses span hygiene; compiler callbacks and
+automatic Cargo proc-macro discovery remain open.
 
 ## Request contract
 

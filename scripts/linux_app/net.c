@@ -127,9 +127,13 @@ int main(void) {
         return 2;
 
     int mod = open("/mnt/tun.ko", O_RDONLY);
-    if (mod < 0 || (syscall(SYS_finit_module, mod, "", 0) && errno != EEXIST))
+    if (mod >= 0) {
+        if (syscall(SYS_finit_module, mod, "", 0) && errno != EEXIST)
+            fail("tun.ko");
+        close(mod);
+    } else if (errno != ENOENT || access("/dev/net/tun", F_OK) != 0) {
         fail("tun.ko");
-    close(mod);
+    }
 
     // Register all granted interfaces before publishing readiness so launch.sh never races
     // between usb0 and cran0 on a dual-interface VR guest.

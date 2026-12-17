@@ -415,6 +415,28 @@ def test_audio_shared_group_and_terminal_wrapper():
     assert "exec bash /mnt/launch.sh shared\n" in res.stdout, res.stdout
 
 
+def test_builtin_kernel_module_is_skipped_cleanly():
+    import build as linux_build
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        img = linux_build.Image(root)
+        orig_check_output = linux_build.subprocess.check_output
+
+        def fake_check_output(cmd, **kwargs):
+            assert cmd[:4] == ["modinfo", "-k", "6.18.65-1-lts", "-F"], cmd
+            if cmd[-1] == "fuse":
+                return "(builtin)\n"
+            raise AssertionError(f"unexpected module query: {cmd}")
+
+        linux_build.subprocess.check_output = fake_check_output
+        try:
+            img.module("6.18.65-1-lts", "fuse")
+        finally:
+            linux_build.subprocess.check_output = orig_check_output
+        assert not (root / "fuse.ko").exists(), "builtin module must not emit fuse.ko"
+
+
 def main():
     test_desktop_discovery_and_exec_parsing()
     test_path_and_symlink_isolation()
@@ -422,6 +444,7 @@ def main():
     test_catalog_merge_and_runtime_roundtrip()
     test_merge_catalog_hardening_and_cli_validation()
     test_audio_shared_group_and_terminal_wrapper()
+    test_builtin_kernel_module_is_skipped_cleanly()
     print("PASS test_arch_pkg")
 
 

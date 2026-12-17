@@ -60,7 +60,7 @@ if [[ $1 == shared ]]; then
     read -r -a members < /mnt/etc/cran-group
 fi
 if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; then
-    insmod /mnt/overlay.ko
+    [[ ! -f /mnt/overlay.ko ]] || insmod /mnt/overlay.ko
     # Overlayfs requires an empty work directory after a cancelled guest.
     # The upper layer contains the durable prefix. Never remove that layer.
     [[ ! -L /tmp/volume/changes && ! -L /tmp/home/prefix ]] || exit 75
@@ -74,9 +74,9 @@ fi
 if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
    [[ -f /mnt/etc/cran-vr-audio && ( -n ${CRANOS_VR_PORT:-} || ${CRANOS_VR_BUS:-0} == 1 || ${CRANOS_VR_AUDIO:-0} == 1 ) ]]; then
     for mod in soundcore snd snd-timer snd-pcm; do
-        insmod "/mnt/$mod.ko"
+        [[ ! -f "/mnt/$mod.ko" ]] || insmod "/mnt/$mod.ko"
     done
-    insmod /mnt/snd-aloop.ko index=0 id=Loopback enable=1 pcm_substreams=1
+    [[ ! -f /mnt/snd-aloop.ko ]] || insmod /mnt/snd-aloop.ko index=0 id=Loopback enable=1 pcm_substreams=1
     for dev in /dev/snd/*; do
         [[ -c $dev ]] || continue
         chown 1000:1000 "$dev"

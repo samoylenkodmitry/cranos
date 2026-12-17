@@ -10,6 +10,13 @@ pub const BOOT_INFO_MAGIC: u64 = 0x4352_414E_4F53_3031; // "CRANOS01"
 pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_FFFF_8000_0000;
 pub const KERNEL_STACK_TOP: u64 = 0xFFFF_FFFF_9000_0000;
 pub const KERNEL_STACK_PAGES: u64 = 256; // 1 MiB kernel stack for Cranpose + LLM
+/// Synthetic `BootInfo::active_slot` value indicating execution inside a disposable
+/// CranOS AMD SVM candidate-kernel test guest before physical Slot B staging.
+pub const CANDIDATE_GUEST_SLOT: u8 = 3;
+/// `vmmcall` `RAX` status emitted by a candidate kernel after passing its in-guest self-check.
+pub const CANDIDATE_GUEST_OK_VMMCALL: u64 = 0xC4A0_00F0;
+/// `vmmcall` `RAX` status emitted by a candidate kernel panic hook inside a test guest.
+pub const CANDIDATE_GUEST_PANIC_VMMCALL: u64 = 0xC4A0_00F1;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

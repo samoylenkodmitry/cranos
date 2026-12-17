@@ -276,7 +276,7 @@ if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then
             break
         fi
         kill -0 "$network" || exit 11
-        sleep .03
+        if (( i < 20 )); then sleep .005; else sleep .035; fi
     done
     if [[ (! -d /sys/class/net/cran0 && ! -d /sys/class/net/usb0) || (-d /sys/class/net/usb0 && ! -f $net_ready) ]]; then
         kill "$network" 2>/dev/null || true

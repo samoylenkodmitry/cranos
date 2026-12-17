@@ -13,6 +13,32 @@ pub const HIGH_RAM_GPA_BASE: u64 = 0x1_0000_0000;
 /// Maximum guest RAM configurable via `LINUX.CFG` `ram=` (8 GiB: 3 GiB low + 5 GiB high).
 pub const MAX_GUEST_RAM_MIB: usize = 8192;
 
+/// Partitions a byte slab `[0, slab_len)` into disjoint, 4 KiB-aligned slices across `workers`
+/// parallel cores so SMP RAM scrubbing covers every byte exactly once without overlap.
+pub const fn scrub_worker_slice(slab_len: usize, worker: usize, workers: usize) -> Range<usize> {
+    if workers == 0 || worker >= workers || slab_len == 0 {
+        return 0..0;
+    }
+    if workers == 1 {
+        return 0..slab_len;
+    }
+    let pages = slab_len / 4096;
+    if pages == 0 {
+        return if worker == 0 { 0..slab_len } else { 0..0 };
+    }
+    let base_pages = pages / workers;
+    let extra = pages % workers;
+    let start_page = worker * base_pages + if worker < extra { worker } else { extra };
+    let count_pages = base_pages + if worker < extra { 1 } else { 0 };
+    let start = start_page * 4096;
+    let end = if worker + 1 == workers {
+        slab_len
+    } else {
+        (start_page + count_pages) * 4096
+    };
+    start..end
+}
+
 /// Split x86_64 guest physical memory layout mapping a contiguous host arena allocation across:
 /// - Low RAM `[0, low_bytes)` -> backing offset `[0, low_bytes)` (up to 3 GiB, below `0xD000_0000`).
 /// - High RAM `[HIGH_RAM_GPA_BASE, HIGH_RAM_GPA_BASE + high_bytes)` -> backing offset `[low_bytes, total)`.
@@ -320,5 +346,32 @@ mod tests {
         assert!(large.overlaps_guest_ram(&(0xF000_0000..0x1_0000_1000)));
         assert!(large.overlaps_guest_ram(&(HIGH_RAM_GPA_BASE..HIGH_RAM_GPA_BASE + 4096)));
         assert!(!large.overlaps_guest_ram(&(0x4_0000_0000..0x5_0000_0000)));
+    }
+
+    #[test]
+    fn scrub_worker_slice_partitions_every_byte_disjointly_across_cores() {
+        for &(slab_len, workers) in &[
+            (64 << 20, 8),
+            (64 << 20, 7),
+            ((8 << 20) + 123, 3),
+            (4096, 8),
+            (512, 4),
+            (0, 4),
+            (64 << 20, 1),
+        ] {
+            let mut covered = 0usize;
+            for w in 0..workers {
+                let r = scrub_worker_slice(slab_len, w, workers);
+                assert!(r.start <= r.end && r.end <= slab_len, "{slab_len}/{workers}/{w}: {r:?}");
+                if !r.is_empty() {
+                    assert_eq!(r.start, covered, "gap or overlap at {slab_len}/{workers}/{w}");
+                    if r.end < slab_len {
+                        assert_eq!(r.end % 4096, 0, "interior boundary must stay page aligned");
+                    }
+                    covered = r.end;
+                }
+            }
+            assert_eq!(covered, slab_len, "missing tail bytes for {slab_len}/{workers}");
+        }
     }
 }

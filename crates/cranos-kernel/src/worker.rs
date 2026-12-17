@@ -867,21 +867,53 @@ async fn read_worker_elf(elf_name: &str) -> Result<Vec<u8>, String> {
     ))
 }
 
+enum WorkerSource {
+    Esp(String),
+    Tool(String),
+    Artifact(Vec<u8>),
+}
+
+impl WorkerSource {
+    fn resolve(request: &serde_json::Value, has_toolchain: bool) -> Result<Self, String> {
+        let fields = request.as_object().ok_or("expected worker request object")?;
+        if fields.contains_key("build_id") || fields.contains_key("artifact") {
+            if fields.contains_key("elf") {
+                return Err(String::from("worker request mixes elf and build artifact"));
+            }
+            let id = request["build_id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or("expected positive worker build_id")?;
+            let name = request["artifact"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or("expected worker artifact name")?;
+            // Snapshot the exact non-kernel output before queueing. A later build
+            // or unpin must not change which executable this request runs.
+            let (_, bytes) = crate::build_service::build_output(Some(id), Some(name), false)?;
+            return Ok(Self::Artifact(bytes));
+        }
+        let name = match fields.get("elf") {
+            None => "WORKER.ELF",
+            Some(value) => value.as_str().ok_or("invalid worker ELF filename")?,
+        };
+        if has_toolchain && matches!(name, "bin/ld" | "bin/rustc") {
+            Ok(Self::Tool(String::from(name)))
+        } else if cranos_runtime::service::valid_filename(name) {
+            Ok(Self::Esp(String::from(name)))
+        } else {
+            Err(String::from("invalid worker ELF filename"))
+        }
+    }
+}
+
 pub fn start_json(body: &str) -> Result<String, String> {
     let parsed: serde_json::Value =
         serde_json::from_str(body).map_err(|_| String::from("invalid worker JSON payload"))?;
-    let elf_name = parsed
-        .get("elf")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("WORKER.ELF");
     let inputs = parsed
         .get("toolchain")
         .map(crate::toolchain::Selection::parse)
         .transpose()?;
-    let from_volume = inputs.is_some() && matches!(elf_name, "bin/ld" | "bin/rustc");
-    if !from_volume && !cranos_runtime::service::valid_filename(elf_name) {
-        return Err(String::from("invalid worker ELF filename"));
-    }
     let args: Vec<String> = parsed
         .get("args")
         .and_then(serde_json::Value::as_array)
@@ -956,7 +988,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
     if slot.busy() {
         return Err(String::from("worker slot busy"));
     }
-    let elf_name = String::from(elf_name);
+    let source = WorkerSource::resolve(&parsed, inputs.is_some())?;
     let id = NEXT_WORKER_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let receipt = slot
         .start(|| {
@@ -964,19 +996,20 @@ pub fn start_json(body: &str) -> Result<String, String> {
                 let run_result: Result<(WorkerOutcome, Workspace), String> = async {
                     let mut workspace = Workspace::default();
                     let volume_elf = if let Some(inputs) = inputs {
-                        let exec_name = from_volume.then_some(elf_name.as_str());
+                        let exec_name = match &source {
+                            WorkerSource::Tool(name) => Some(name.as_str()),
+                            _ => None,
+                        };
                         let (ws, elf) = inputs.grant_with_executable(workspace, exec_name).await?;
                         workspace = ws;
                         elf
                     } else {
                         None
                     };
-                    // A tool on the volume must have an explicit grant. It
-                    // cannot fall back to a similarly named file on the ESP.
-                    let elf = if from_volume {
-                        volume_elf.ok_or("missing toolchain executable grant")?
-                    } else {
-                        read_worker_elf(&elf_name).await?
+                    let elf = match source {
+                        WorkerSource::Tool(_) => volume_elf.ok_or("missing toolchain executable grant")?,
+                        WorkerSource::Esp(name) => read_worker_elf(&name).await?,
+                        WorkerSource::Artifact(bytes) => bytes,
                     };
                     if seed_self {
                         workspace

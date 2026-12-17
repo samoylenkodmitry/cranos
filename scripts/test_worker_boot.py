@@ -55,6 +55,19 @@ def exercise(port: int, cancel_rounds: int, check_timing: bool):
 
     # 0. Over-budget load must fail during preflight BEFORE allocating any process pages.
     allocs_before = get_json(client, "/worker/stats")["page_allocs"]
+    # WORKER.ELF exists. An incomplete or stale artifact request must never run it.
+    missing = {"build_id": 999, "artifact": "app.elf"}
+    for bad in [
+        {"build_id": 999}, {"artifact": "app.elf"}, missing,
+        dict(missing, build_id=0), dict(missing, build_id="999"),
+        dict(missing, artifact=None), dict(missing, artifact=""),
+        dict(missing, elf="WORKER.ELF"), dict(missing, elf=None), {"elf": False},
+    ]:
+        denied = post_json(client, "/worker/start", bad, expected=422)
+        assert not denied["ok"], denied
+    assert get_json(client, "/worker/stats")["page_allocs"] == allocs_before
+    print("PASS rejected worker selectors without an ESP fallback or page allocations", flush=True)
+
     over = post_json(
         client,
         "/worker/start",

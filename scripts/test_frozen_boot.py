@@ -13,7 +13,7 @@ from cranos_ctl import CranosClient
 from make_usb_image import build_image
 from test_native_compiler_boot import ROOT, call_tool, extract_build_id, wait_scan
 from test_task_boot import probe
-from test_worker_boot import NETWORK, get_json, post_json
+from test_worker_boot import NETWORK, get_json, post_json, wait_worker
 
 
 def run(tmp, args):
@@ -68,6 +68,12 @@ def run(tmp, args):
         assert "cancelled" in cancel, cancel
         assert get_json(client, "/worker/stats")["allocated_bytes"] == 0
         assert f"build_id={ident}:" in call_tool(client, "vm_exec", action="pinned")
+        job = post_json(client, "/worker/start", {"build_id": ident, "artifact": "app.elf"})
+        result = wait_worker(client, job["id"])
+        assert result["exit_code"] == 0 and result["fault_vector"] is None, result
+        assert expect in result["stdout"], result
+        assert not result["workspace_files"] and result["allocated_bytes"] == 0, result
+        print("PASS pinned frozen executable runs without source or compiler grants", flush=True)
         print("PASS frozen build repeatability, input isolation, cancellation and pin retention", flush=True)
 
     probe(tmp, esp, volumes=(compiler, source), virtual_clock=True, memory_mib=4096, exercise=boot)

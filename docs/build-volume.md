@@ -110,6 +110,28 @@ A client can pass a `toolchain` object to `POST /worker/start`. The object requi
 
 The kernel opens the pinned volume for each job and rechecks every selected file during the copy. A prior scan confers no authority. A cancelled job drops its partial workspace. A failed grant prevents process creation. A worker can create writable outputs alongside its inputs.
 
+## Run a built executable in a fresh workspace
+
+A client can submit a successful `vm_exec` output to `POST /worker/start`.
+The request identifies the exact executable through its positive `build_id`
+and `artifact` name. A later build replaces the current outputs. A pin keeps
+an earlier build available.
+
+```json
+{"build_id":7,"artifact":"app.elf","args":["app"]}
+```
+
+The worker service copies the executable before queueing the job. The loader
+checks the worker ABI and the memory budget as usual. The new workspace starts
+empty. The request can supply its own inputs and toolchain grants. For example,
+a build script can receive just `bin/rustc` and a `RUSTC` environment value of
+`/bin/rustc`. The source tree and compiler grants from the build stay private
+to that build.
+
+The service rejects a missing selector field or a request that also sets `elf`.
+It rejects stale IDs and kernel outputs. The default ESP worker remains available
+when the request omits all executable selectors.
+
 ## Volume format
 
 The image occupies one complete raw namespace. Every region starts at a 4096-byte boundary. The first page contains the eight bytes `CRANBLD1`, a little-endian u32 manifest length and a 32-byte SHA-256 digest of the unpadded manifest. The remaining header bytes are zero. The next pages hold the manifest. Its first four lines hold `rustc=`, `commit=`, `target=` and `abi=`. The ABI value uses 16 hexadecimal digits. Each remaining line holds the file SHA-256 in hex, decimal byte length and relative path with one space between fields. Paths follow strict ascending byte order. The payloads follow that order with page padding after each file. Hashes cover the exact file bytes. The reader rejects a volume with extra or missing pages. The manifest has a 128 KiB limit and a maximum of 1024 entries.

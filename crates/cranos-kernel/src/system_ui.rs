@@ -1,7 +1,9 @@
-//! Structured System Configuration, Storage/Container Persistence, VR & Hardware Triage view.
+//! Structured System Configuration, Storage/Container Persistence, Network, Displays & Hardware Triage view.
 //!
-//! Keeps all system-wide hardware storage visibility, per-container persistence defaults,
-//! CranVR runtime/stream/floor settings, and bare-metal hardware triage in one clean surface.
+//! Keeps system-wide hardware storage, per-container persistence defaults, network/Wi-Fi,
+//! connected physical & virtual displays, and bare-metal hardware triage in one clean surface.
+//! CranVR headset streaming, runtime, playspace, and capture controls live in the standalone
+//! `CranVR` app (`AppId::CranVr`) sharing `cranvr-menu-ui` with macOS.
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -10,18 +12,17 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranpose::prelude::*;
+use cranos_runtime::gpu_protocol::displays::DisplayInventory;
 use cranos_runtime::system_config::{
-    LaunchPersistence, MAX_FLOOR_OFFSET_MM, MIN_FLOOR_OFFSET_MM, STORE_PATH, SystemConfig,
-    VrRuntimePref, container_key,
+    LaunchPersistence, STORE_PATH, SystemConfig, container_key,
 };
-use cranos_runtime::vr_bus::Codec;
-use cranos_runtime::vr_presentation::{BITRATE_PRESETS_MBPS, REFRESH_PRESETS, SCALE_PRESETS};
 
-use crate::desktop::InputTarget;
+use crate::desktop::{AppId, InputTarget};
 use crate::desktop_apps::{DeBtn, DeChip, de_txt};
 use crate::net::InterfaceUiSummary;
 use crate::system_config::{ConfigChange, StorageSnapshot};
 use crate::ui::{UiAction, UiShared, WifiUiSnapshot};
+use crate::vr_host::VirtualDisplaySummary;
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,7 +30,7 @@ pub enum SystemTab {
     #[default]
     Storage,
     Network,
-    Vr,
+    Displays,
     Triage,
 }
 
@@ -43,6 +44,8 @@ pub struct SystemViewProps {
     pub power_label: String,
     pub ring0_unlocked: bool,
     pub vr_connected: bool,
+    pub display_outputs: Option<Rc<DisplayInventory>>,
+    pub virtual_displays: Rc<Vec<VirtualDisplaySummary>>,
     pub interfaces: Vec<InterfaceUiSummary>,
     pub wifi_info: WifiInterfaceInfo,
     pub wifi_scans: Vec<WifiScanEntry>,
@@ -66,6 +69,8 @@ pub fn SystemWindowView(
         power_label,
         ring0_unlocked,
         vr_connected,
+        display_outputs,
+        virtual_displays,
         interfaces,
         wifi_info,
         wifi_scans,
@@ -100,7 +105,7 @@ pub fn SystemWindowView(
                             for (t, label) in [
                                 (SystemTab::Storage, "Storage & Containers"),
                                 (SystemTab::Network, "Network & Wi-Fi"),
-                                (SystemTab::Vr, "VR & Display"),
+                                (SystemTab::Displays, "Displays"),
                                 (SystemTab::Triage, "Hardware Triage"),
                             ] {
                                 let st = Rc::clone(&s_tabs);
@@ -117,6 +122,8 @@ pub fn SystemWindowView(
                                     }
                                     if t == SystemTab::Storage {
                                         sh.actions.push(UiAction::RefreshStorage);
+                                    } else if t == SystemTab::Displays {
+                                        sh.actions.push(UiAction::RefreshDisplays);
                                     } else if t == SystemTab::Triage && sh.triage_report.is_empty()
                                     {
                                         sh.actions.push(UiAction::RefreshTriage);
@@ -937,227 +944,186 @@ pub fn SystemWindowView(
                         },
                     );
                 }
-                SystemTab::Vr => {
-                    let vr = cfg.vr;
-                    let sh_v = Rc::clone(&shared);
+                SystemTab::Displays => {
+                    let sh_d = Rc::clone(&shared);
+                    let outputs = display_outputs.clone();
+                    let vdisps = Rc::clone(&virtual_displays);
+                    let (gop_w, gop_h) = crate::fb::screen_dims();
                     Column(
                         body_card,
                         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(10.0)),
                         move || {
-                            Text(
-                                if vr_connected {
-                                    String::from("CranVR Headset: Connected (changes apply live and persist on ESP)")
-                                } else {
-                                    String::from("CranVR Headset: Waiting for Quest 3 (settings persist on ESP)")
-                                },
-                                Modifier::empty(),
-                                de_txt(if vr_connected { accent_green } else { text_muted }, 12.0),
-                            );
-
-                            Text(
-                                String::from("Preferred OpenVR Runtime"),
-                                Modifier::empty(),
-                                de_txt(accent_cyan, 12.5),
-                            );
-                            let sh_rt = Rc::clone(&sh_v);
+                            let sr = Rc::clone(&sh_d);
                             Row(
-                                Modifier::empty(),
-                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
                                 move || {
-                                    for rt in [VrRuntimePref::OpenXrDirect, VrRuntimePref::SteamVr] {
-                                        let s = Rc::clone(&sh_rt);
-                                        DeChip(
-                                            String::from(rt.label()),
-                                            vr.runtime == rt,
-                                            accent_green,
-                                            move || {
-                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
-                                                    ConfigChange::VrRuntime(rt),
-                                                ));
-                                            },
-                                        );
-                                    }
-                                },
-                            );
-
-                            Text(
-                                String::from("Refresh Rate"),
-                                Modifier::empty(),
-                                de_txt(accent_cyan, 12.5),
-                            );
-                            let sh_fps = Rc::clone(&sh_v);
-                            Row(
-                                Modifier::empty(),
-                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
-                                move || {
-                                    for hz in REFRESH_PRESETS {
-                                        let s = Rc::clone(&sh_fps);
-                                        DeChip(
-                                            format!("{hz} Hz"),
-                                            vr.stream.refresh_hz == hz,
-                                            accent_cyan,
-                                            move || {
-                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
-                                                    ConfigChange::VrFps(hz),
-                                                ));
-                                            },
-                                        );
-                                    }
-                                },
-                            );
-
-                            Text(
-                                String::from("Eye Render Scale"),
-                                Modifier::empty(),
-                                de_txt(accent_cyan, 12.5),
-                            );
-                            let sh_sc = Rc::clone(&sh_v);
-                            Row(
-                                Modifier::empty(),
-                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
-                                move || {
-                                    for pct in SCALE_PRESETS {
-                                        let s = Rc::clone(&sh_sc);
-                                        DeChip(
-                                            format!("{pct}%"),
-                                            vr.stream.scale_pct == pct,
-                                            accent_cyan,
-                                            move || {
-                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
-                                                    ConfigChange::VrScale(pct),
-                                                ));
-                                            },
-                                        );
-                                    }
-                                },
-                            );
-
-                            Text(
-                                String::from("Stream Bitrate & Codec"),
-                                Modifier::empty(),
-                                de_txt(accent_cyan, 12.5),
-                            );
-                            let sh_br = Rc::clone(&sh_v);
-                            Row(
-                                Modifier::empty(),
-                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
-                                move || {
-                                    let s_auto = Rc::clone(&sh_br);
-                                    DeChip(
-                                        String::from("Auto"),
-                                        vr.stream.bitrate_mbps.is_none(),
-                                        accent_cyan,
-                                        move || {
-                                            s_auto.borrow_mut().actions.push(UiAction::UpdateConfig(
-                                                ConfigChange::VrBitrate(None),
-                                            ));
-                                        },
+                                    Text(
+                                        String::from("Connected Hardware & Virtual Displays"),
+                                        Modifier::empty(),
+                                        de_txt(accent_cyan, 13.0),
                                     );
-                                    for mbps in BITRATE_PRESETS_MBPS {
-                                        let s = Rc::clone(&sh_br);
-                                        DeChip(
-                                            format!("{mbps}M"),
-                                            vr.stream.bitrate_mbps == Some(mbps),
-                                            accent_cyan,
-                                            move || {
-                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
-                                                    ConfigChange::VrBitrate(Some(mbps)),
-                                                ));
-                                            },
-                                        );
-                                    }
-                                },
-                            );
-
-                            let sh_cc = Rc::clone(&sh_v);
-                            Row(
-                                Modifier::empty(),
-                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
-                                move || {
-                                    for (codec, label) in
-                                        [(Codec::Hevc, "HEVC"), (Codec::H264, "H.264")]
-                                    {
-                                        let s = Rc::clone(&sh_cc);
-                                        DeChip(
-                                            String::from(label),
-                                            vr.stream.preferred_codec == codec,
-                                            accent_cyan,
-                                            move || {
-                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
-                                                    ConfigChange::VrCodec(codec),
-                                                ));
-                                            },
-                                        );
-                                    }
-                                    let s_p = Rc::clone(&sh_cc);
-                                    DeChip(
-                                        if vr.stream.predict_poses {
-                                            String::from("Pose Prediction: ON")
-                                        } else {
-                                            String::from("Pose Prediction: OFF")
-                                        },
-                                        vr.stream.predict_poses,
-                                        accent_amber,
+                                    let s_btns = Rc::clone(&sr);
+                                    Row(
+                                        Modifier::empty(),
+                                        RowSpec::default().horizontal_arrangement(
+                                            LinearArrangement::spaced_by(6.0),
+                                        ),
                                         move || {
-                                            s_p.borrow_mut().actions.push(UiAction::UpdateConfig(
-                                                ConfigChange::VrPredictPoses(
-                                                    !vr.stream.predict_poses,
-                                                ),
-                                            ));
+                                            let s_ref = Rc::clone(&s_btns);
+                                            DeBtn(
+                                                String::from("Refresh Displays"),
+                                                Color::from_rgb_u8(24, 34, 52),
+                                                accent_cyan,
+                                                move || {
+                                                    s_ref
+                                                        .borrow_mut()
+                                                        .actions
+                                                        .push(UiAction::RefreshDisplays);
+                                                },
+                                            );
+                                            let s_vr = Rc::clone(&s_btns);
+                                            DeBtn(
+                                                String::from("Open CranVR"),
+                                                Color::from_rgb_u8(16, 78, 52),
+                                                accent_green,
+                                                move || {
+                                                    s_vr.borrow_mut()
+                                                        .actions
+                                                        .push(UiAction::WinOpen(AppId::CranVr));
+                                                },
+                                            );
                                         },
                                     );
                                 },
                             );
 
+                            Text(
+                                String::from("Primary Boot Framebuffer (UEFI GOP)"),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 12.5),
+                            );
                             Text(
                                 format!(
-                                    "Standing Floor Height Offset: {:+} mm ({:+.2} m)",
-                                    vr.floor_offset_mm,
-                                    vr.floor_offset_meters()
+                                    "GOP-0  |  {}x{}  |  32-bit linear framebuffer  |  Active Desktop",
+                                    gop_w, gop_h
                                 ),
+                                Modifier::empty(),
+                                de_txt(text_primary, 12.0),
+                            );
+
+                            Text(
+                                String::from("Physical GPU Connectors (DRM/KMS)"),
                                 Modifier::empty(),
                                 de_txt(accent_cyan, 12.5),
                             );
-                            let sh_fl = Rc::clone(&sh_v);
-                            Row(
-                                Modifier::empty(),
-                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
-                                move || {
-                                    for (delta, lbl) in [
-                                        (-100i16, "-10 cm"),
-                                        (-20i16, "-2 cm"),
-                                        (20i16, "+2 cm"),
-                                        (100i16, "+10 cm"),
-                                    ] {
-                                        let next = vr
-                                            .floor_offset_mm
-                                            .saturating_add(delta)
-                                            .clamp(MIN_FLOOR_OFFSET_MM, MAX_FLOOR_OFFSET_MM);
-                                        let s = Rc::clone(&sh_fl);
-                                        DeBtn(
-                                            String::from(lbl),
-                                            Color::from_rgb_u8(24, 34, 52),
-                                            text_primary,
-                                            move || {
-                                                s.borrow_mut().actions.push(UiAction::UpdateConfig(
-                                                    ConfigChange::VrFloorOffsetMm(next),
-                                                ));
-                                            },
+                            if let Some(ref inv) = outputs {
+                                if inv.items.is_empty() {
+                                    Text(
+                                        String::from("GPU service reported zero DRM display connectors."),
+                                        Modifier::empty(),
+                                        de_txt(text_muted, 11.5),
+                                    );
+                                } else {
+                                    Text(
+                                        format!(
+                                            "{} connector(s) discovered on active render card:",
+                                            inv.total
+                                        ),
+                                        Modifier::empty(),
+                                        de_txt(text_muted, 11.5),
+                                    );
+                                    for conn in &inv.items {
+                                        let status_str = match conn.connected {
+                                            Some(true) => "Connected",
+                                            Some(false) => "Disconnected",
+                                            None => "Unknown",
+                                        };
+                                        let mode_str = if let Some(ref m) = conn.current {
+                                            format!(
+                                                "active {}x{} @ {} Hz (CRTC {})",
+                                                m.width,
+                                                m.height,
+                                                m.hz_rounded(),
+                                                conn.crtc
+                                            )
+                                        } else if let Some(m) = conn.preferred_mode() {
+                                            format!(
+                                                "preferred {}x{} @ {} Hz ({} modes)",
+                                                m.width,
+                                                m.height,
+                                                m.hz_rounded(),
+                                                conn.mode_count
+                                            )
+                                        } else {
+                                            format!("{} mode(s)", conn.mode_count)
+                                        };
+                                        let color = match conn.connected {
+                                            Some(true) => accent_green,
+                                            Some(false) => text_muted,
+                                            None => accent_amber,
+                                        };
+                                        Text(
+                                            format!(
+                                                "{} (id={})  |  {}  |  {}",
+                                                conn.name(),
+                                                conn.id,
+                                                status_str,
+                                                mode_str
+                                            ),
+                                            Modifier::empty(),
+                                            de_txt(color, 12.0),
                                         );
                                     }
-                                    let s0 = Rc::clone(&sh_fl);
-                                    DeBtn(
-                                        String::from("Reset 0"),
-                                        Color::from_rgb_u8(36, 46, 66),
-                                        accent_amber,
-                                        move || {
-                                            s0.borrow_mut().actions.push(UiAction::UpdateConfig(
-                                                ConfigChange::VrFloorOffsetMm(0),
-                                            ));
-                                        },
-                                    );
-                                },
+                                }
+                            } else {
+                                Text(
+                                    String::from(
+                                        "GPU service is idle — launch a GPU container or CranVR stream, then click Refresh Displays to enumerate physical HDMI / DisplayPort / eDP outputs.",
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 11.5),
+                                );
+                            }
+
+                            Text(
+                                format!("Virtual & Headset Displays ({})", vdisps.len()),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 12.5),
                             );
+                            if vdisps.is_empty() {
+                                Text(
+                                    if vr_connected {
+                                        String::from(
+                                            "CranVR headset is connected with no active virtual desktop panels.",
+                                        )
+                                    } else {
+                                        String::from(
+                                            "No virtual displays active. Open the standalone CranVR app to pair Quest 3, configure OpenXR Direct / floor height, and manage captures.",
+                                        )
+                                    },
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 11.5),
+                                );
+                            } else {
+                                for vd in vdisps.iter() {
+                                    Text(
+                                        format!(
+                                            "{}  |  {}x{} @ {} Hz  |  stream #{} ({})",
+                                            vd.label,
+                                            vd.width,
+                                            vd.height,
+                                            vd.fps,
+                                            vd.stream_id,
+                                            vd.transport
+                                        ),
+                                        Modifier::empty(),
+                                        de_txt(accent_green, 12.0),
+                                    );
+                                }
+                            }
                         },
                     );
                 }

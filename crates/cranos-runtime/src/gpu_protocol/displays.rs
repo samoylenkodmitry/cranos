@@ -12,13 +12,13 @@ const MODE_BYTES: usize = 16;
 const OUTPUT_BYTES: usize = 24 + (1 + MAX_MODES) * MODE_BYTES;
 const REPORT_BYTES: usize = 8 + MAX_OUTPUTS * OUTPUT_BYTES;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayInventory {
     pub total: u32,
     pub items: Vec<Connector>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connector {
     pub id: u32,
     pub kind: u32,
@@ -30,7 +30,7 @@ pub struct Connector {
     pub modes: Vec<Mode>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mode {
     pub width: u32,
     pub height: u32,
@@ -38,7 +38,57 @@ pub struct Mode {
     pub flags: u32,
 }
 
+const CONNECTOR_TYPES: [&str; 21] = [
+    "Unknown",
+    "VGA",
+    "DVI-I",
+    "DVI-D",
+    "DVI-A",
+    "Composite",
+    "SVIDEO",
+    "LVDS",
+    "Component",
+    "DIN",
+    "DP",
+    "HDMI-A",
+    "HDMI-B",
+    "TV",
+    "eDP",
+    "Virtual",
+    "DSI",
+    "DPI",
+    "Writeback",
+    "SPI",
+    "USB",
+];
+
+impl Connector {
+    /// Returns the fixed DRM connector type name (no EDID text).
+    pub fn kind_name(&self) -> &'static str {
+        CONNECTOR_TYPES.get(self.kind as usize).copied().unwrap_or("Unknown")
+    }
+
+    /// Formats the DRM connector identifier (`eDP-1`, `HDMI-A-1`, `DP-1`, etc.).
+    pub fn name(&self) -> String {
+        alloc::format!("{}-{}", self.kind_name(), self.index)
+    }
+
+    /// Returns the preferred mode advertised by this connector, if present.
+    pub fn preferred_mode(&self) -> Option<&Mode> {
+        self.modes.iter().find(|m| m.is_preferred())
+    }
+}
+
 impl Mode {
+    /// Returns `true` when DRM marks this mode as the connector's preferred timing.
+    pub const fn is_preferred(&self) -> bool {
+        (self.flags & 1) != 0
+    }
+
+    /// Returns the refresh rate rounded to the nearest integer Hz.
+    pub const fn hz_rounded(&self) -> u32 {
+        (self.millihz + 500) / 1000
+    }
     fn decode(raw: &[u8]) -> Result<Self, String> {
         let mode = Self {
             width: read_u32(raw, 0),
@@ -124,36 +174,13 @@ impl DisplayInventory {
 
     /// Emit only numbers and fixed strings. No EDID text crosses the bridge.
     pub fn json(&self) -> String {
-        const TYPES: [&str; 21] = [
-            "Unknown",
-            "VGA",
-            "DVI-I",
-            "DVI-D",
-            "DVI-A",
-            "Composite",
-            "SVIDEO",
-            "LVDS",
-            "Component",
-            "DIN",
-            "DP",
-            "HDMI-A",
-            "HDMI-B",
-            "TV",
-            "eDP",
-            "Virtual",
-            "DSI",
-            "DPI",
-            "Writeback",
-            "SPI",
-            "USB",
-        ];
         let mut out = String::new();
         write!(out, r#"{{"total":{},"items":["#, self.total).unwrap();
         for (i, c) in self.items.iter().enumerate() {
             if i != 0 {
                 out.push(',');
             }
-            let kind = TYPES.get(c.kind as usize).unwrap_or(&"Unknown");
+            let kind = c.kind_name();
             let state = match c.connected {
                 Some(true) => "true",
                 Some(false) => "false",

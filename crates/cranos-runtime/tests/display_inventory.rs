@@ -127,10 +127,13 @@ fn counts_report_truncation_without_requesting_extra_memory() {
     let inventory = DisplayInventory::decode(&bytes).unwrap();
     assert_eq!(inventory.total, 100_000);
     assert_eq!(inventory.items.len(), 8);
+    assert_eq!(inventory.clone(), inventory);
     for item in &inventory.items {
         assert_eq!(item.connected, None);
+        assert_eq!(item.name(), "Unknown-0");
         assert_eq!(item.mode_count, 100_000);
         assert_eq!(item.modes.len(), 16);
+        assert_eq!(item.modes[0].hz_rounded(), 60);
     }
     put(&mut bytes, 4, &[0]);
     assert_eq!(

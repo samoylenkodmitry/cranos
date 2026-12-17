@@ -101,6 +101,9 @@ pub enum UiAction {
     ToggleTriage,
     RefreshTriage,
     RefreshStorage,
+    RefreshDisplays,
+    RefreshVrMenu,
+    VrMenuRequest(cranvr_common::menu::Request),
     UpdateConfig(crate::system_config::ConfigChange),
     DiagnoseTriageWithLlm,
     NetworkDhcpRefresh,
@@ -247,6 +250,10 @@ pub struct UiShared {
     pub triage_report: String,
     pub system_tab: crate::system_ui::SystemTab,
     pub storage_snapshot: crate::system_config::StorageSnapshot,
+    pub display_outputs: Option<Rc<cranos_runtime::gpu_protocol::displays::DisplayInventory>>,
+    pub virtual_displays: Rc<Vec<crate::vr_host::VirtualDisplaySummary>>,
+    pub vr_menu: Rc<crate::vr_host::LocalVrMenuSnapshot>,
+    pub vr_page_id: String,
     pub wifi: WifiUiState,
     pub airgap_mode: bool,
     pub loading_progress: Option<ModelLoadProgress>,
@@ -311,6 +318,10 @@ impl UiShared {
             triage_report: String::new(),
             system_tab: crate::system_ui::SystemTab::default(),
             storage_snapshot: crate::system_config::StorageSnapshot::default(),
+            display_outputs: None,
+            virtual_displays: Rc::new(Vec::new()),
+            vr_menu: Rc::new(crate::vr_host::LocalVrMenuSnapshot::default()),
+            vr_page_id: String::from("cranos"),
             wifi: WifiUiState::default(),
             airgap_mode: false,
             loading_progress: None,
@@ -1274,10 +1285,13 @@ pub fn CranosApp(handle: UiHandle) {
     let sc7 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc8 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc9 = remember(|| ScrollState::new(0.0)).with(|s| *s);
+    let sc10 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_kw_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_fs_prev = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc_ed_list = remember(|| ScrollState::new(0.0)).with(|s| *s);
-    let win_scrolls: [ScrollState; APP_COUNT] = [sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, sc8, sc9];
+    let win_scrolls: [ScrollState; APP_COUNT] = [
+        sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, sc8, sc9, sc10,
+    ];
 
     {
         let mut s = shared.borrow_mut();
@@ -1933,10 +1947,17 @@ pub fn CranosApp(handle: UiHandle) {
                             AppId::Models => {
                                 format!("{} GGUF | {}", models_ws.len(), gstat_ws)
                             }
-                            AppId::Triage => String::from("Storage, Containers, VR & Hardware"),
+                            AppId::Triage => String::from("Storage, Network, Displays & Hardware"),
                             AppId::Terminal => String::from("CranScript & Ring-3 Sandbox"),
                             AppId::Guest => crate::live_window::subtitle(),
                             AppId::ComposeApp => crate::compose_rt::active_app_name(),
+                            AppId::CranVr => {
+                                if crate::vr_runtime::is_connected() {
+                                    String::from("Quest Connected")
+                                } else {
+                                    String::from("Waiting for Headset")
+                                }
+                            }
                         };
 
                         let s_win = Rc::clone(&s_ws);
@@ -2138,11 +2159,13 @@ pub fn CranosApp(handle: UiHandle) {
                                 let tr = tri_ws.clone();
                                 let hm = sys_ws.has_model;
                                 let pl = pwr_ws.clone();
-                                let (sys_tab, stor_snap, wifi_ui, cur_input) = {
+                                let (sys_tab, stor_snap, disp_out, virt_disp, wifi_ui, cur_input) = {
                                     let sh_b = s_ws.borrow();
                                     (
                                         sh_b.system_tab,
                                         sh_b.storage_snapshot.clone(),
+                                        sh_b.display_outputs.clone(),
+                                        Rc::clone(&sh_b.virtual_displays),
                                         sh_b.wifi.redacted_snapshot(),
                                         sh_b.desktop.active_input,
                                     )
@@ -2156,6 +2179,8 @@ pub fn CranosApp(handle: UiHandle) {
                                     power_label: pl,
                                     ring0_unlocked,
                                     vr_connected: crate::vr_runtime::is_connected(),
+                                    display_outputs: disp_out,
+                                    virtual_displays: virt_disp,
                                     interfaces: crate::net::interface_summaries(),
                                     wifi_info: crate::wifi::status_info(),
                                     wifi_scans: crate::wifi::scan_results(),
@@ -2216,6 +2241,30 @@ pub fn CranosApp(handle: UiHandle) {
                                     s_win,
                                     move || {
                                         crate::compose_rt::ComposeAppsView(win_accent, rev.get());
+                                    },
+                                );
+                            }
+                            AppId::CranVr => {
+                                let (vr_snap, page_id) = {
+                                    let sh_b = s_ws.borrow();
+                                    (Rc::clone(&sh_b.vr_menu), sh_b.vr_page_id.clone())
+                                };
+                                let sh = Rc::clone(&s_ws);
+                                WindowFrame(
+                                    id,
+                                    rect,
+                                    subtitle,
+                                    is_foc,
+                                    floating,
+                                    is_max,
+                                    s_win,
+                                    move || {
+                                        crate::cranvr_ui::CranVrWindowView(
+                                            Rc::clone(&vr_snap),
+                                            page_id.clone(),
+                                            sc,
+                                            Rc::clone(&sh),
+                                        );
                                     },
                                 );
                             }

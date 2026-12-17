@@ -2571,6 +2571,20 @@ fn opt_u32_json(v: Option<u32>) -> String {
     }
 }
 
+/// Returns an owned snapshot of the GPU service's physical DRM display connectors, if active.
+///
+/// Callers cache this snapshot on explicit refresh/open rather than invoking it during UI repaints.
+pub fn display_outputs_snapshot() -> Option<cranos_runtime::gpu_protocol::displays::DisplayInventory> {
+    let guard = lock_state_ro();
+    match &*guard {
+        ServiceState::Active(svc) => svc
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.displays().cloned()),
+        ServiceState::Idle => None,
+    }
+}
+
 /// JSON diagnostic summary of the on-demand GPU-service micro-VM and Venus bridge.
 pub fn status_json() -> String {
     let bar1 = crate::fb::bar1_console_diag();

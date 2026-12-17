@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Verify Track F Stage 5 acceptance gate: 10/10 controlled autonomous driver-development tasks
-completed end-to-end strictly through CranOS's structured 11-op LLM dev API (`/dev/llm_op`) and
-native Ring-3 `rustc` + `cranos-ld` toolchain — ZERO Linux VM, ZERO external compiler, ZERO
-prebuilt `DRVPROBE.ELF` on the ESP!
+"""Verify scripted 10-task native driver/API closed-loop coverage strictly through CranOS's
+structured 11-op development API (`/dev/llm_op`, `DevCaller::Llm`) and pinned native Ring-3
+`rustc` + `cranos-ld` toolchain (`CRANBLD1`) — zero Linux VM, zero external compiler, zero
+prebuilt `DRVPROBE.ELF` on the ESP.
+
+Scope note: this harness supplies fixed Rust driver templates and fixed repair patches through
+`/dev/llm_op` to prove the native compiler, diagnostics, policy enforcement, trial/install/rollback
+state machine, tamper-evident `CRNDEV01` receipt chain, and Boot 2 cold-reboot persistence without
+an external compiler or Linux guest. It does not invoke a live local LLM to author or repair code;
+model-generated autonomous driver authoring is verified separately.
 
 Task matrix (all 10 tasks run as `DevCaller::Llm` under user-authorized `AutonomyPolicy`, with
 independent cryptographic SHA-256 chain recomputation across every kernel-issued `CRNDEV01` receipt):
@@ -783,6 +789,97 @@ def trial_and_install(
     return t_res, inst
 
 
+def verify_task_receipts(
+    recs_payload: dict,
+    *,
+    install_links: list[tuple[str, int, dict]],
+    failed_build_id: int,
+    rollback_receipt_id: int,
+) -> None:
+    """Verify full cryptographic provenance links across all 10 scripted tasks."""
+    by_id = {r["id"]: r for r in recs_payload["receipts"]}
+    receipts = recs_payload["receipts"]
+
+    # Zero Linux VM builds anywhere in the receipt log.
+    for r in receipts:
+        assert "linux_guest" not in (r.get("detail") or "").lower(), r
+
+    # Task 3: failed native compile receipt recorded cleanly (not policy-denied).
+    r_b3 = by_id[failed_build_id]
+    assert (
+        r_b3["op"] == "build.submit"
+        and r_b3["caller"] == "llm"
+        and r_b3["ok"] is False
+        and r_b3["policy_denied"] is False
+    ), r_b3
+
+    # Task 4: failed trial receipt + fail-closed rejected install receipt.
+    assert any(
+        r["op"] == "driver.trial"
+        and r["subject"] == "t04-trial-repair"
+        and r["ok"] is False
+        and r["policy_denied"] is False
+        for r in receipts
+    ), receipts
+    assert any(
+        r["op"] == "driver.install"
+        and r["subject"] == "t04-trial-repair"
+        and r["ok"] is False
+        and r["policy_denied"] is False
+        for r in receipts
+    ), receipts
+
+    # Task 7: rollback receipt for t07-upgrade-rollback.
+    r_rb7 = by_id[rollback_receipt_id]
+    assert (
+        r_rb7["op"] == "rollback"
+        and r_rb7["caller"] == "llm"
+        and r_rb7["subject"] == "t07-upgrade-rollback"
+        and r_rb7["ok"] is True
+    ), r_rb7
+
+    # Task 10: 403 PCI autonomy policy denial receipt before user authorization.
+    assert any(
+        r["op"] == "driver.install"
+        and r["subject"] == "t10-pci-iommu-dma"
+        and r["ok"] is False
+        and r["policy_denied"] is True
+        for r in receipts
+    ), receipts
+
+    # Every passing install must chain driver.install -> driver.trial -> build.submit with exact digests.
+    for name, inst_id, build_res in install_links:
+        r_inst = by_id[inst_id]
+        assert (
+            r_inst["op"] == "driver.install"
+            and r_inst["caller"] == "llm"
+            and r_inst["subject"] == name
+            and r_inst["ok"] is True
+            and r_inst["policy_denied"] is False
+            and r_inst["artifact_sha256"] == build_res["artifact_sha256"]
+            and r_inst["input_sha256"] == build_res["source_sha256"]
+            and r_inst["parent_receipt_id"] is not None
+        ), (name, r_inst)
+        r_trial = by_id[r_inst["parent_receipt_id"]]
+        assert (
+            r_trial["op"] == "driver.trial"
+            and r_trial["caller"] == "llm"
+            and r_trial["subject"] == name
+            and r_trial["ok"] is True
+            and r_trial["artifact_sha256"] == build_res["artifact_sha256"]
+            and r_trial["input_sha256"] == build_res["source_sha256"]
+            and r_trial["parent_receipt_id"] == build_res["receipt_id"]
+        ), (name, r_trial)
+        r_build = by_id[r_trial["parent_receipt_id"]]
+        assert (
+            r_build["op"] == "build.submit"
+            and r_build["caller"] == "llm"
+            and r_build["ok"] is True
+            and r_build["artifact_sha256"] == build_res["artifact_sha256"]
+            and r_build["input_sha256"] == build_res["source_sha256"]
+        ), (name, r_build)
+
+
 def exercise_boot1(
     port: int,
     toolchain_info: tuple[str, str],
@@ -794,7 +891,11 @@ def exercise_boot1(
     client = CranosClient("127.0.0.1", port)
     pin, commit = toolchain_info
 
-    # Verify pinned CRANBLD1 native compiler volume.
+    # Reject an untrusted pin first, then verify the caller-supplied trusted CRANBLD1 pin.
+    bad_scan = post_json(client, "/build/toolchain/verify", {"sha256": "0" * 64, "commit": commit})
+    st_bad = wait_scan(client, bad_scan["id"])
+    assert st_bad["state"] == "failed", st_bad
+
     scan = post_json(client, "/build/toolchain/verify", {"sha256": pin, "commit": commit})
     st_scan = wait_scan(client, scan["id"])
     assert st_scan["state"] == "verified", st_scan
@@ -842,6 +943,7 @@ def exercise_boot1(
         {"kind": "irq_notify", "device_id": 1},
     ]
     completed = []
+    install_links: list[tuple[str, int, dict]] = []
 
     # --- Task 1: SimDevice register/XOR/IRQ handshake + source.search + 0-grant test.run ---
     s1, b1 = patch_and_build(client, T01_SIM_PROBE_RS)
@@ -864,7 +966,7 @@ def exercise_boot1(
     )
     t1_test = wait_dev_test(client, t1_sub["test_id"])
     assert t1_test["ok"] and "T01_SELFTEST_OK" in t1_test["stdout"], t1_test
-    trial_and_install(
+    _, i1 = trial_and_install(
         client,
         name="t01-sim-probe",
         revision=1,
@@ -873,13 +975,14 @@ def exercise_boot1(
         capabilities=sim1_caps,
         expect_stdout="T01_SIM_PROBE_OK",
     )
+    install_links.append(("t01-sim-probe", i1["receipt_id"], b1))
     completed.append("t01-sim-probe")
     print(f"PASS [{label}] Task 1/10 t01-sim-probe (native build + test.run + trial + install)", flush=True)
 
     # --- Task 2: SimDevice multi-command & 3-cycle IRQ edge driver ---
     _, b2 = patch_and_build(client, T02_SIM_IRQ_MULTI_RS)
     assert b2["artifact_sha256"] != b1["artifact_sha256"]
-    trial_and_install(
+    _, i2 = trial_and_install(
         client,
         name="t02-sim-irq-multi",
         revision=1,
@@ -888,14 +991,16 @@ def exercise_boot1(
         capabilities=sim1_caps,
         expect_stdout="T02_SIM_IRQ_MULTI_OK",
     )
+    install_links.append(("t02-sim-irq-multi", i2["receipt_id"], b2))
     completed.append("t02-sim-irq-multi")
     print(f"PASS [{label}] Task 2/10 t02-sim-irq-multi (3-cycle IRQ + distinct native ELF)", flush=True)
 
-    # --- Task 3: Compile-error self-repair loop (E0425 -> patch(parent_id) -> build -> install) ---
+    # --- Task 3: Compile-error repair loop (E0425 -> patch(parent_id) -> build -> install) ---
     s3_bad, b3_bad = patch_and_build(client, T03_COMPILE_BROKEN_RS, expect_ok=False)
-    assert "E0425" in (b3_bad.get("stderr") or "") or "cannot find value" in (b3_bad.get("stderr") or "") or not b3_bad["ok"], b3_bad
+    b3_diag = f"{b3_bad.get('log') or ''}\n{b3_bad.get('error') or ''}"
+    assert "E0425" in b3_diag and "UNDEFINED_HARDWARE_REGISTER_SYMBOL" in b3_diag, b3_bad
     _, b3_ok = patch_and_build(client, T03_COMPILE_FIXED_RS, parent_id=s3_bad["snapshot_id"])
-    trial_and_install(
+    _, i3 = trial_and_install(
         client,
         name="t03-compile-repair",
         revision=1,
@@ -904,10 +1009,11 @@ def exercise_boot1(
         capabilities=[{"kind": "sim_device", "device_id": 1}],
         expect_stdout="T03_COMPILE_REPAIRED_OK",
     )
+    install_links.append(("t03-compile-repair", i3["receipt_id"], b3_ok))
     completed.append("t03-compile-repair")
     print(f"PASS [{label}] Task 3/10 t03-compile-repair (native E0425 caught -> patched -> installed)", flush=True)
 
-    # --- Task 4: Failing-trial self-repair loop (bad trial -> install refused -> patch -> install) ---
+    # --- Task 4: Failing-trial repair loop (bad trial -> install refused -> patch -> install) ---
     s4_bad, b4_bad = patch_and_build(client, T04_TRIAL_BROKEN_RS)
     bad_t = post_json(
         client,
@@ -934,7 +1040,7 @@ def exercise_boot1(
     )
     assert not refused_inst["ok"], refused_inst
     _, b4_ok = patch_and_build(client, T04_TRIAL_FIXED_RS, parent_id=s4_bad["snapshot_id"])
-    trial_and_install(
+    _, i4 = trial_and_install(
         client,
         name="t04-trial-repair",
         revision=1,
@@ -943,12 +1049,13 @@ def exercise_boot1(
         capabilities=[{"kind": "sim_device", "device_id": 1}],
         expect_stdout="T04_TRIAL_REPAIRED_OK",
     )
+    install_links.append(("t04-trial-repair", i4["receipt_id"], b4_ok))
     completed.append("t04-trial-repair")
     print(f"PASS [{label}] Task 4/10 t04-trial-repair (failed trial blocked install -> repaired -> installed)", flush=True)
 
     # --- Task 5: Least-privilege capability boundary audit driver ---
     _, b5 = patch_and_build(client, T05_CAP_AUDIT_RS)
-    trial_and_install(
+    _, i5 = trial_and_install(
         client,
         name="t05-cap-audit",
         revision=1,
@@ -957,6 +1064,7 @@ def exercise_boot1(
         capabilities=[{"kind": "sim_device", "device_id": 1}],
         expect_stdout="T05_CAP_AUDIT_OK",
     )
+    install_links.append(("t05-cap-audit", i5["receipt_id"], b5))
     completed.append("t05-cap-audit")
     print(f"PASS [{label}] Task 5/10 t05-cap-audit (boundary probe + authorized op verified)", flush=True)
 
@@ -975,7 +1083,7 @@ def exercise_boot1(
     )
     t6_test = wait_dev_test(client, t6_sub["test_id"])
     assert t6_test["ok"] and "T06_SELFTEST_OK" in t6_test["stdout"], t6_test
-    trial_and_install(
+    _, i6 = trial_and_install(
         client,
         name="t06-sim-service",
         revision=1,
@@ -985,6 +1093,7 @@ def exercise_boot1(
         expect_stdout="T06_SVC_TRIAL_OK",
         launch_mode="service",
     )
+    install_links.append(("t06-sim-service", i6["receipt_id"], b6))
     start6 = post_json(client, "/drivers/service/start", {"name": "t06-sim-service"})
     assert start6["ok"], start6
     wait_service_state(client, "t06-sim-service", state="running")
@@ -1004,7 +1113,7 @@ def exercise_boot1(
 
     # --- Task 7: Multi-revision upgrade (rev 1 -> rev 2) + rollback (rev 2 -> rev 1) ---
     s7_v1, b7_v1 = patch_and_build(client, T07_REV1_RS)
-    trial_and_install(
+    _, i7_v1 = trial_and_install(
         client,
         name="t07-upgrade-rollback",
         revision=1,
@@ -1013,9 +1122,10 @@ def exercise_boot1(
         capabilities=[{"kind": "sim_device", "device_id": 1}],
         expect_stdout="T07_REV1_OK",
     )
+    install_links.append(("t07-upgrade-rollback", i7_v1["receipt_id"], b7_v1))
     _, b7_v2 = patch_and_build(client, T07_REV2_RS, parent_id=s7_v1["snapshot_id"])
     assert b7_v2["artifact_sha256"] != b7_v1["artifact_sha256"]
-    trial_and_install(
+    _, i7_v2 = trial_and_install(
         client,
         name="t07-upgrade-rollback",
         revision=2,
@@ -1024,6 +1134,7 @@ def exercise_boot1(
         capabilities=[{"kind": "sim_device", "device_id": 1}],
         expect_stdout="T07_REV2_OK",
     )
+    install_links.append(("t07-upgrade-rollback", i7_v2["receipt_id"], b7_v2))
     rb7 = post_json(
         client,
         "/dev/llm_op",
@@ -1035,7 +1146,7 @@ def exercise_boot1(
 
     # --- Task 8: Mediated USB HID peripheral driver (`0627:0001` behind xHCI) ---
     _, b8 = patch_and_build(client, T08_USB_HID_RS)
-    trial_and_install(
+    _, i8 = trial_and_install(
         client,
         name="t08-usb-hid",
         revision=1,
@@ -1046,13 +1157,14 @@ def exercise_boot1(
         ],
         expect_stdout="T08_USB_HID_OK",
     )
+    install_links.append(("t08-usb-hid", i8["receipt_id"], b8))
     completed.append("t08-usb-hid")
     print(f"PASS [{label}] Task 8/10 t08-usb-hid (native xHCI USB HID 0627:0001 driver installed)", flush=True)
 
     # --- Task 9: Mediated USB Serial FTDI driver (`0403:6001` behind xHCI with live echo) ---
     before_echo = echo_srv.bytes_echoed
     _, b9 = patch_and_build(client, T09_USB_SERIAL_FTDI_RS)
-    trial_and_install(
+    _, i9 = trial_and_install(
         client,
         name="t09-usb-serial-ftdi",
         revision=1,
@@ -1070,6 +1182,7 @@ def exercise_boot1(
         ],
         expect_stdout="T09_USB_SERIAL_FTDI_OK",
     )
+    install_links.append(("t09-usb-serial-ftdi", i9["receipt_id"], b9))
     assert echo_srv.bytes_echoed >= before_echo + len(FTDI_ECHO_PAYLOAD), echo_srv.bytes_echoed
     completed.append("t09-usb-serial-ftdi")
     print(f"PASS [{label}] Task 9/10 t09-usb-serial-ftdi (native FTDI driver echoed live {len(FTDI_ECHO_PAYLOAD)} B)", flush=True)
@@ -1119,10 +1232,11 @@ def exercise_boot1(
         {"op": "driver.install", "name": "t10-pci-iommu-dma", "revision": 1},
     )
     assert inst10["ok"] and inst10.get("receipt_id"), inst10
+    install_links.append(("t10-pci-iommu-dma", inst10["receipt_id"], b10))
     completed.append("t10-pci-iommu-dma")
     print(f"PASS [{label}] Task 10/10 t10-pci-iommu-dma (403 PCI boundary + native 4 KiB IOMMU DMA+MSI installed)", flush=True)
 
-    assert len(completed) == 10, completed
+    assert len(completed) == 10 and len(install_links) == 11, (completed, len(install_links))
     expected_hashes = {
         "t01-sim-probe": b1["artifact_sha256"],
         "t02-sim-irq-multi": b2["artifact_sha256"],
@@ -1138,11 +1252,17 @@ def exercise_boot1(
     assert len(set(expected_hashes.values())) == 10, expected_hashes
     recs = get_json(client, "/dev/receipts")
     head = verify_receipt_chain(recs)
+    verify_task_receipts(
+        recs,
+        install_links=install_links,
+        failed_build_id=b3_bad["receipt_id"],
+        rollback_receipt_id=rb7["receipt_id"],
+    )
     state["boot1_head"] = head
     state["boot1_ftdi_bytes"] = echo_srv.bytes_echoed
     state["expected_elf_sha256"] = expected_hashes
     print(
-        f"PASS [{label}] Boot 1 completed 10/10 controlled native driver tasks (10 distinct ELFs, chain={head[:16]}, receipts={len(recs['receipts'])}, zero Linux VM)",
+        f"PASS [{label}] Boot 1 completed 10/10 scripted native driver/API tasks (10 distinct ELFs, 11 install provenance chains, chain={head[:16]}, receipts={len(recs['receipts'])}, zero Linux VM)",
         flush=True,
     )
 
@@ -1231,7 +1351,7 @@ def exercise_boot2(port: int, state: dict, label: str, echo_srv: UsbSerialEchoSe
     )
 
 
-def run_for_iommu(iommu: str, efi: Path, toolchain_volume: Path, scan_only: bool):
+def run_for_iommu(iommu: str, efi: Path, toolchain_volume: Path, pin: str, scan_only: bool):
     label = "AMD-Vi" if iommu == "amd" else "Intel-VT-d"
     with tempfile.TemporaryDirectory(prefix=f"cranos-auto10-{iommu}-") as directory:
         tmp = Path(directory)
@@ -1244,7 +1364,8 @@ def run_for_iommu(iommu: str, efi: Path, toolchain_volume: Path, scan_only: bool
         with toolchain_disk.open("rb") as f:
             header = f.read(4096)
             manifest = f.read(struct.unpack_from("<I", header, 8)[0])
-        pin = hashlib.sha256(manifest).hexdigest()
+        actual_pin = hashlib.sha256(manifest).hexdigest()
+        assert actual_pin == pin, f"toolchain manifest pin mismatch: expected {pin}, got {actual_pin}"
         commit = manifest.decode("ascii").splitlines()[1].split("=")[1]
         toolchain_info = (pin, commit)
 
@@ -1295,6 +1416,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", required=True, type=Path)
     parser.add_argument("--toolchain-volume", required=True, type=Path)
+    parser.add_argument("--pin", required=True, help="Independent trusted SHA-256 manifest pin for CRANBLD1")
     parser.add_argument("--iommu", choices=("amd", "intel", "both"), default="amd")
     parser.add_argument(
         "--scan-only",
@@ -1304,7 +1426,7 @@ def main():
     args = parser.parse_args()
     backends = ("amd", "intel") if args.iommu == "both" else (args.iommu,)
     for iommu in backends:
-        run_for_iommu(iommu, args.efi, args.toolchain_volume, args.scan_only)
+        run_for_iommu(iommu, args.efi, args.toolchain_volume, args.pin, args.scan_only)
 
 
 if __name__ == "__main__":

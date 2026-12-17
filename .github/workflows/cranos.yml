@@ -217,7 +217,7 @@ jobs:
             python3 scripts/test_toolchain_boot.py --efi dist/cranos.efi --volume "$volume" --pin "$pin" --worker "$worker"
             python3 scripts/test_native_offline_boot.py --efi dist/cranos.efi --volume "$volume" --pin "$pin" --scan-only
             python3 scripts/test_native_driver_boot.py --efi dist/cranos.efi --volume "$volume" --pin "$pin" --scan-only
-            python3 scripts/test_autonomous_drivers_boot.py --efi dist/cranos.efi --toolchain-volume "$volume" --iommu both --scan-only
+            python3 scripts/test_autonomous_drivers_boot.py --efi dist/cranos.efi --toolchain-volume "$volume" --pin "$pin" --iommu both --scan-only
             python3 scripts/test_native_linker_boot.py --efi dist/cranos.efi --linker dist/cranos-ld.elf
             python3 scripts/test_audio_boot.py --efi dist/cranos.efi --app dist/music.elf \
               --capture "$RUNNER_TEMP/audio"

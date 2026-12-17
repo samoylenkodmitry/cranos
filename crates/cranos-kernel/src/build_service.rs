@@ -247,10 +247,10 @@ async fn run_native_workspace(
         return Err(native_unavailable_error());
     };
     let is_sandbox = spec.layout == NativeLayout::Sandbox;
-    let exec_after = spec.exec && !is_sandbox;
+    let exec_after = spec.exec && spec.layout == NativeLayout::Standalone;
     let (mut ws, plan, macro_workers, provenance) = if let Some(source) = spec.frozen {
         if !files.is_empty() || is_sandbox {
-            return Err("frozen build requires standalone layout and no RAM inputs".into());
+            return Err("frozen build requires standalone or kernel layout and no RAM inputs".into());
         }
         let loaded = toolchain::load_frozen(source, pin)
             .await
@@ -267,25 +267,39 @@ async fn run_native_workspace(
             hex(source),
             hex(loaded.plan.snapshot),
             hex(pin),
-            loaded.plan.invocations(false).len()
+            loaded.plan.invocations(spec.layout).len()
         );
         (loaded.workspace, loaded.plan, loaded.macro_workers, info)
     } else {
-        let entry_path = if is_sandbox {
-            files
+        let entry_path = match spec.layout {
+            NativeLayout::Sandbox => files
                 .iter()
                 .find(|(p, _)| *p == "app.rs")
                 .map(|(p, _)| *p)
-                .ok_or_else(|| String::from("native sandbox build requires app.rs in workspace"))?
-        } else {
-            ["src/main.rs", "src/app.rs", "main.rs", "app.rs"]
+                .ok_or_else(|| String::from("native sandbox build requires app.rs in workspace"))?,
+            NativeLayout::Kernel => [
+                "src/main.rs",
+                "src/kernel.rs",
+                "main.rs",
+                "kernel.rs",
+                "src/app.rs",
+                "app.rs",
+            ]
             .into_iter()
             .find(|cand| files.iter().any(|(p, _)| p == cand))
             .ok_or_else(|| {
                 String::from(
-                    "native build requires src/main.rs, src/app.rs, main.rs, or app.rs in workspace",
+                    "native kernel build requires src/main.rs, src/kernel.rs, main.rs, kernel.rs, src/app.rs, or app.rs in workspace",
                 )
-            })?
+            })?,
+            NativeLayout::Standalone => ["src/main.rs", "src/app.rs", "main.rs", "app.rs"]
+                .into_iter()
+                .find(|cand| files.iter().any(|(p, _)| p == cand))
+                .ok_or_else(|| {
+                    String::from(
+                        "native build requires src/main.rs, src/app.rs, main.rs, or app.rs in workspace",
+                    )
+                })?,
         };
 
         let mut ws = Workspace::default();
@@ -376,7 +390,7 @@ async fn run_native_workspace(
     let mut rustc_slices = 0u64;
     let mut rustc_peak = 0usize;
     let mut compiler_log = String::new();
-    for (i, step) in plan.invocations(is_sandbox).enumerate() {
+    for (i, step) in plan.invocations(spec.layout).enumerate() {
         let output = step.output;
         let mut env = step.env;
         env.push((String::from("RUSTC_BOOTSTRAP"), String::from("1")));
@@ -448,8 +462,8 @@ async fn run_native_workspace(
         ld_args.push(String::from("--exec"));
     }
     ld_args.push(String::from("-o"));
-    ld_args.push(String::from("out/app.elf"));
-    ld_args.push(String::from(Plan::output(is_sandbox)));
+    ld_args.push(format!("out/{}", spec.layout.output_name()));
+    ld_args.push(String::from(Plan::output(spec.layout)));
     ld_args.push(sysroot.core_rlib);
     ld_args.push(sysroot.builtins_rlib);
 

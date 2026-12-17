@@ -1,5 +1,5 @@
 use cranos_runtime::{
-    builder::NativeBuildSpec,
+    builder::{NativeBuildSpec, NativeLayout},
     checkpoint, drive,
     source_store::frozen::{LoadedFrozen, MacroExpansion, Volume, decode_macro_reply},
     toolchain::{Id, PAGE, Source},
@@ -82,7 +82,7 @@ fn source_grants_and_intermediate_artifacts_are_immutable() {
     assert_eq!(ws.get("plan"), None);
     assert_eq!(ws.get("vendor/dep/src/lib.rs"), ws.get("cranos/lib.rs"));
     assert_eq!(ws.insert("cranos/lib.rs", vec![1]), Err(EACCES));
-    let steps = plan.invocations(false).collect::<Vec<_>>();
+    let steps = plan.invocations(NativeLayout::Standalone).collect::<Vec<_>>();
     assert_eq!(steps.len(), 3);
     assert!(steps[0].args.contains(&"--cfg=feature=\"alloc\"".into()));
     assert!(
@@ -97,6 +97,11 @@ fn source_grants_and_intermediate_artifacts_are_immutable() {
     );
     assert!(!steps[2].args.iter().any(|a| a.contains("renamed")));
     assert!(steps[2].args.contains(&"--crate-type=staticlib".into()));
+    assert!(steps[2].args.contains(&"--extern=cranos_hosted".into()));
+    let ksteps = plan.invocations(NativeLayout::Kernel).collect::<Vec<_>>();
+    assert_eq!(ksteps.len(), 3);
+    assert!(ksteps[2].args.contains(&"--crate-type=staticlib".into()));
+    assert!(!ksteps[2].args.contains(&"--extern=cranos_hosted".into()));
     assert!(ws.clone().seal_output("cranos/lib.rs").is_err());
     assert!(ws.clone().seal_output("tmp/missing").is_err());
     let old = ws.total_bytes();
@@ -177,11 +182,17 @@ fn frozen_commands_require_explicit_pins_and_execution() {
     assert_eq!(spec.frozen, Some([0xaf; 32]));
     assert!(!spec.exec);
     assert!(parse(&format!("{cmd} --exec")).unwrap().exec);
+    let kspec = parse(&format!("{cmd} --kernel")).unwrap();
+    assert_eq!(kspec.frozen, Some([0xaf; 32]));
+    assert_eq!(kspec.layout, NativeLayout::Kernel);
+    assert!(!kspec.exec);
     for s in [
         "build --frozen",
         "build --frozen 1234",
         "build --frozen --exec",
         &format!("{cmd} --sandbox"),
+        &format!("{cmd} --kernel --exec"),
+        &format!("{cmd} --exec --kernel"),
         &format!("{cmd} # --exec"),
     ] {
         assert!(parse(s).is_err());
@@ -208,7 +219,7 @@ fn published_cargo_projection() {
         ws.get("cranos/Cargo.lock"),
         Some(include_bytes!("../../../Cargo.lock").as_slice())
     );
-    let steps = plan.invocations(false).collect::<Vec<_>>();
+    let steps = plan.invocations(NativeLayout::Standalone).collect::<Vec<_>>();
     assert_eq!(steps.len(), 3);
     let root = &steps[2].args;
     assert!(
@@ -232,7 +243,7 @@ fn compiler_records_belong_to_one_unit() {
     let (mut disk, pin) = versioned("v2", &graph);
     let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
     let LoadedFrozen { plan, .. } = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
-    let steps: Vec<_> = plan.invocations(false).collect();
+    let steps: Vec<_> = plan.invocations(NativeLayout::Standalone).collect();
     let flags = |i: usize| {
         steps[i]
             .args
@@ -360,7 +371,7 @@ fn v3_frozen_macro_workers_stay_outside_compiler_workspace_and_verify_pins() {
             ),
         ]
     );
-    let steps: Vec<_> = plan.invocations(false).collect();
+    let steps: Vec<_> = plan.invocations(NativeLayout::Standalone).collect();
     assert!(steps[2].args.contains(&"--cfg=macro_enabled".into()));
 
     // Corrupting the pinned worker ELF payload must fail SHA-256 verification on load.

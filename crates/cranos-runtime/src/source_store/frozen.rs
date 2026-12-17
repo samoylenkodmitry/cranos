@@ -2,6 +2,7 @@
 //! index covers the plan and every byte the compiler can read from it.
 use super::{Index, Objects, Result};
 use crate::{
+    builder::NativeLayout,
     toolchain::{CHUNK, Id, PAGE, Source, digest, read_index},
     worker::{Workspace, is_valid_rel_path},
 };
@@ -477,30 +478,29 @@ impl Plan {
         }
     }
 
-    pub fn invocations(&self, sandbox: bool) -> impl ExactSizeIterator<Item = Invocation> {
-        (0..self.units.len()).map(move |i| self.invocation(i, sandbox))
+    pub fn invocations(&self, layout: NativeLayout) -> impl ExactSizeIterator<Item = Invocation> {
+        (0..self.units.len()).map(move |i| self.invocation(i, layout))
     }
 
-    pub fn output(sandbox: bool) -> &'static str {
-        if sandbox {
-            "tmp/libapp.rlib"
-        } else {
-            "tmp/libapp.a"
+    pub fn output(layout: NativeLayout) -> &'static str {
+        match layout {
+            NativeLayout::Sandbox => "tmp/libapp.rlib",
+            NativeLayout::Standalone | NativeLayout::Kernel => "tmp/libapp.a",
         }
     }
 
-    fn invocation(&self, i: usize, sandbox: bool) -> Invocation {
+    fn invocation(&self, i: usize, layout: NativeLayout) -> Invocation {
         let root = i + 1 == self.units.len();
         let unit = &self.units[i];
         let output = if !root {
             self.archive(i)
         } else {
-            Self::output(sandbox).into()
+            Self::output(layout).into()
         };
         let mut args = vec![
             "/bin/rustc".into(),
             format!("--edition={}", unit.edition),
-            if root && !sandbox {
+            if root && layout != NativeLayout::Sandbox {
                 "--crate-type=staticlib".into()
             } else {
                 "--crate-type=rlib".into()
@@ -516,7 +516,7 @@ impl Plan {
         if !root {
             args.push(format!("-Cmetadata=unit{i}"));
         }
-        if root && !sandbox {
+        if root && layout == NativeLayout::Standalone {
             args.push("--extern=cranos_hosted".into());
         }
         if !unit.deps.is_empty() {

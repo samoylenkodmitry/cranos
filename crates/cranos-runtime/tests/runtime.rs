@@ -418,11 +418,38 @@ fn build_backend_selection_and_substitution_preserve_artifact_identity() {
         NativeBuildSpec::parse_command("build --sandbox"),
         Ok(NativeBuildSpec::sandbox())
     );
+    assert_eq!(
+        NativeBuildSpec::parse_command("build --kernel"),
+        Ok(NativeBuildSpec::kernel())
+    );
+    assert_eq!(NativeLayout::Standalone.output_name(), "app.elf");
+    assert_eq!(NativeLayout::Sandbox.output_name(), "app.elf");
+    assert_eq!(NativeLayout::Kernel.output_name(), "kernel.elf");
+    assert_eq!(
+        NativeBuildSpec::kernel().resolve_kernel_output(None),
+        Ok(Some(String::from("kernel.elf")))
+    );
+    assert_eq!(
+        NativeBuildSpec::kernel().resolve_kernel_output(Some(String::from("kernel.elf"))),
+        Ok(Some(String::from("kernel.elf")))
+    );
+    assert!(
+        NativeBuildSpec::kernel()
+            .resolve_kernel_output(Some(String::from("other.elf")))
+            .is_err()
+    );
+    assert!(
+        NativeBuildSpec::default()
+            .resolve_kernel_output(Some(String::from("kernel.elf")))
+            .is_err()
+    );
+    assert_eq!(NativeBuildSpec::default().resolve_kernel_output(None), Ok(None));
     for invalid in [
         "",
         "echo --exec",
         "build --execute-disabled",
         "build --sandbox --exec",
+        "build --kernel --exec",
         "rustc app.rs && ld -T sandbox.ld",
         "build --exec extra",
     ] {

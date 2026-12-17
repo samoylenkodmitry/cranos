@@ -70,6 +70,8 @@ pub enum NativeLayout {
     Standalone,
     /// Ring-3 sandbox interactive app (`0x80_0000_1010`, `core` + `compiler_builtins`).
     Sandbox,
+    /// Higher-half bare-metal CranOS kernel (`0xFFFF_FFFF_8000_0000`, `core` + `alloc` + `compiler_builtins`).
+    Kernel,
 }
 
 impl NativeLayout {
@@ -77,6 +79,14 @@ impl NativeLayout {
         match self {
             Self::Standalone => "standalone",
             Self::Sandbox => "sandbox",
+            Self::Kernel => "kernel",
+        }
+    }
+
+    pub const fn output_name(self) -> &'static str {
+        match self {
+            Self::Standalone | Self::Sandbox => "app.elf",
+            Self::Kernel => "kernel.elf",
         }
     }
 }
@@ -107,13 +117,23 @@ impl NativeBuildSpec {
         }
     }
 
+    /// Typed preset for higher-half bare-metal CranOS kernel images.
+    pub const fn kernel() -> Self {
+        Self {
+            layout: NativeLayout::Kernel,
+            exec: false,
+            frozen: None,
+        }
+    }
+
     /// Parses an exact `vm_exec(backend="native", cmd=...)` command string.
     ///
     /// Accepted forms:
     /// - `"build"` / `"build --standalone"` -> compile+link `out/app.elf` (compile-only default)
     /// - `"build --exec"` / `"build --standalone --exec"` -> compile+link and execute in child worker
     /// - `"build --sandbox"` -> compile+link Ring-3 sandbox `out/app.elf` (compile-only)
-    /// - `"build --frozen SHA256 [--exec]"` -> use only the named source volume
+    /// - `"build --kernel"` -> compile+link higher-half `out/kernel.elf` (compile-only)
+    /// - `"build --frozen SHA256 [--exec|--kernel]"` -> use only the named source volume
     pub fn parse_command(raw: &str) -> Result<Self, String> {
         let tokens: Vec<&str> = raw.split_whitespace().collect();
         match tokens.as_slice() {
@@ -122,6 +142,15 @@ impl NativeBuildSpec {
                 exec: tokens.len() == 4,
                 frozen: Some(crate::toolchain::digest(pin).map_err(String::from)?),
             }),
+            ["build", "--frozen", pin, "--kernel"] => Ok(Self {
+                layout: NativeLayout::Kernel,
+                exec: false,
+                frozen: Some(crate::toolchain::digest(pin).map_err(String::from)?),
+            }),
+            ["build", "--frozen", _, "--kernel", "--exec"]
+            | ["build", "--frozen", _, "--exec", "--kernel"] => Err(String::from(
+                "native_process: --exec is only supported with standalone layout",
+            )),
             ["build"] | ["build", "--standalone"] => Ok(Self {
                 layout: NativeLayout::Standalone,
                 exec: false,
@@ -137,13 +166,38 @@ impl NativeBuildSpec {
                 exec: false,
                 frozen: None,
             }),
-            ["build", "--sandbox", "--exec"] => Err(String::from(
+            ["build", "--kernel"] => Ok(Self::kernel()),
+            ["build", "--sandbox", "--exec"] | ["build", "--kernel", "--exec"] => Err(String::from(
                 "native_process: --exec is only supported with standalone layout",
             )),
             _ => Err(format!(
-                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', or 'build --frozen SHA256 [--exec]')",
+                "native_process: unsupported cmd '{}' (expected 'build', 'build --exec', 'build --sandbox', 'build --kernel', or 'build --frozen SHA256 [--exec|--kernel]')",
                 raw.trim()
             )),
+        }
+    }
+
+    /// Resolves and validates `kernel_output` for [`BuildBackend::NativeProcess`].
+    pub fn resolve_kernel_output(
+        self,
+        kernel_output: Option<String>,
+    ) -> Result<Option<String>, String> {
+        if self.layout == NativeLayout::Kernel {
+            let expected = NativeLayout::Kernel.output_name();
+            if let Some(ref name) = kernel_output
+                && name != expected
+            {
+                return Err(format!(
+                    "native_process kernel layout always publishes '{expected}'"
+                ));
+            }
+            Ok(Some(String::from(expected)))
+        } else if kernel_output.is_some() {
+            Err(String::from(
+                "kernel_output requires kernel layout on native_process",
+            ))
+        } else {
+            Ok(None)
         }
     }
 

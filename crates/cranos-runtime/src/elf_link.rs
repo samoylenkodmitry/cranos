@@ -8,6 +8,10 @@
 //! - [`LinkLayout::Standalone`]: page-separated `RX` `.text` at `0x80_0020_0000`, `R` (`NX`)
 //!   `.rodata`, and `RW` (`NX`) `.got`/`.init_array`/`.data`/`.bss` (matching `process::image` and
 //!   `worker::worker_image`).
+//! - [`LinkLayout::Kernel`]: higher-half page-separated `RX` `.text` at `0xFFFF_FFFF_8000_0000`,
+//!   `R` (`NX`) `.rodata`, and `RW` (`NX`) `.got`/`.init_array`/`.data`/`.bss` with `__bss_start`
+//!   and `__bss_end` (matching `crates/cranos-kernel/linker.ld`, `cranos-boot`, and
+//!   `kernel_guest::plan_candidate_kernel`).
 
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -88,6 +92,9 @@ const SANDBOX_DATA_VA: u64 = 0x80_0001_2000;
 const SANDBOX_DATA_LIMIT: u64 = 0x80_0002_2000;
 const STANDALONE_CODE_VA: u64 = 0x80_0020_0000;
 const STANDALONE_IMAGE_END: u64 = 0x80_2000_0000;
+const KERNEL_CODE_VA: u64 = cranos_boot_info::KERNEL_VIRT_BASE;
+const KERNEL_IMAGE_END: u64 =
+    cranos_boot_info::KERNEL_VIRT_BASE + cranos_boot_info::slots::MAX_IMAGE as u64;
 
 /// Target memory layout for the emitted static ELF64 executable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +103,8 @@ pub enum LinkLayout {
     Sandbox,
     /// Standalone Ring-3 process/worker image (`0x80_0020_0000` RX, separate R and RW NX pages).
     Standalone,
+    /// Higher-half CranOS kernel image (`0xFFFF_FFFF_8000_0000` RX, separate R and RW NX pages).
+    Kernel,
 }
 
 /// Static link configuration.
@@ -759,6 +768,7 @@ fn is_linker_synthesized(name: &str) -> bool {
             | "__init_array_end"
             | "__ehdr_start"
             | "__bss_start"
+            | "__bss_end"
             | "_edata"
             | "_end"
             | "__dso_handle"
@@ -1105,18 +1115,28 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                 init_array_end = rx_end;
             }
         }
-        LinkLayout::Standalone => {
-            // Segment 0 (RX): .text.boot + .text at STANDALONE_CODE_VA.
+        LinkLayout::Standalone | LinkLayout::Kernel => {
+            let (code_base, image_limit, label) = match config.layout {
+                LinkLayout::Standalone => (STANDALONE_CODE_VA, STANDALONE_IMAGE_END, "standalone"),
+                LinkLayout::Kernel => (KERNEL_CODE_VA, KERNEL_IMAGE_END, "kernel"),
+                LinkLayout::Sandbox => unreachable!(),
+            };
+            // Segment 0 (RX): .text.boot + .text at code_base.
             let mut rx_bytes = Vec::new();
-            place_list(&boot_text, STANDALONE_CODE_VA, &mut rx_bytes, &objects, &mut sec_vas)?;
-            let rx_end = place_list(&text, STANDALONE_CODE_VA, &mut rx_bytes, &objects, &mut sec_vas)?;
+            place_list(&boot_text, code_base, &mut rx_bytes, &objects, &mut sec_vas)?;
+            let rx_end = place_list(&text, code_base, &mut rx_bytes, &objects, &mut sec_vas)?;
             code_bytes = rx_bytes.len();
             if rx_bytes.is_empty() {
                 return Err(String::from("linked executable has no executable code"));
             }
+            if rx_end > image_limit {
+                return Err(format!(
+                    "{label} code segment end {rx_end:#x} exceeds image limit {image_limit:#x}"
+                ));
+            }
             out_segs.push(OutSeg {
                 flags: PF_R | PF_X,
-                vaddr: STANDALONE_CODE_VA,
+                vaddr: code_base,
                 bytes: rx_bytes,
                 memsz: code_bytes as u64,
             });
@@ -1128,6 +1148,11 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                 let mut ro_bytes = Vec::new();
                 let ro_end = place_list(&rodata, next_va, &mut ro_bytes, &objects, &mut sec_vas)?;
                 rodata_bytes = ro_bytes.len();
+                if ro_end > image_limit {
+                    return Err(format!(
+                        "{label} rodata segment end {ro_end:#x} exceeds image limit {image_limit:#x}"
+                    ));
+                }
                 out_segs.push(OutSeg {
                     flags: PF_R,
                     vaddr: next_va,
@@ -1190,9 +1215,9 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                         cur = cur.checked_add(*size).ok_or("common overflow")?;
                     }
                 }
-                if cur > STANDALONE_IMAGE_END {
+                if cur > image_limit {
                     return Err(format!(
-                        "standalone image end {cur:#x} exceeds worker image limit {STANDALONE_IMAGE_END:#x}"
+                        "{label} image end {cur:#x} exceeds image limit {image_limit:#x}"
                     ));
                 }
                 bss_bytes = (cur - edata_va) as usize;
@@ -1222,6 +1247,7 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
             "__init_array_end" => return Ok(init_array_end),
             "__ehdr_start" => return Ok(ehdr_va),
             "__bss_start" => return Ok(bss_start_va),
+            "__bss_end" => return Ok(end_va),
             "_edata" => return Ok(edata_va),
             "_end" => return Ok(end_va),
             "__dso_handle" => return Ok(0),
@@ -1357,8 +1383,9 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
                     patch_seg(&mut out_segs, p_va, &v.to_le_bytes())?;
                 }
                 R_X86_64_32S => {
-                    let v = i32::try_from(s + a).map_err(|_| {
-                        format!("R_X86_64_32S overflow for '{sym_name}' (val={:#x})", s + a)
+                    let val = (s_va as i64 as i128) + a;
+                    let v = i32::try_from(val).map_err(|_| {
+                        format!("R_X86_64_32S overflow for '{sym_name}' (val={val:#x})")
                     })?;
                     patch_seg(&mut out_segs, p_va, &v.to_le_bytes())?;
                 }
@@ -1474,8 +1501,14 @@ pub fn link(inputs: &[LinkInput<'_>], config: &LinkConfig) -> Result<LinkOutput,
 
     // Validate output through CranOS's own ELF parser before returning.
     let _ = crate::elf::parse(&elf)?;
-    if config.layout == LinkLayout::Standalone {
-        let _ = crate::worker::worker_image(&elf)?;
+    match config.layout {
+        LinkLayout::Standalone => {
+            let _ = crate::worker::worker_image(&elf)?;
+        }
+        LinkLayout::Kernel => {
+            let _ = crate::kernel_guest::plan_candidate_kernel(&elf)?;
+        }
+        LinkLayout::Sandbox => {}
     }
 
     Ok(LinkOutput {

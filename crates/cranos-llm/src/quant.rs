@@ -728,7 +728,7 @@ fn dot_bf16_scalar(w_row: &[u8], x: &[f32]) -> f32 {
 // x86_64 AVX2 + FMA + F16C + AVX-VNNI SIMD Kernels
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "avx2"))]
 #[allow(unsafe_op_in_unsafe_fn)]
 mod simd_x86 {
     use core::arch::x86_64::*;
@@ -2137,7 +2137,7 @@ pub fn matvec_row_range(
     let row_stride = ty.row_bytes(cols);
     let mut r = row_start;
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
         let use_vnni = caps.avx_vnni;
         match ty {
@@ -2412,7 +2412,7 @@ pub unsafe fn matmul_batch_row_range_ptr(
 
     let _row_stride = ty.row_bytes(cols);
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2
         && caps.fma
         && caps.f16c
@@ -2549,7 +2549,7 @@ pub fn matmul_batch_row_range(
 
 /// Fast F16 <-> F32 attention helpers (AVX2+F16C accelerated when available).
 pub fn dot_f16_vec(a_f16: &[u16], b_f32: &[f32], caps: SimdCaps) -> f32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
         return unsafe { simd_x86::dot_f16_f32(a_f16.as_ptr(), b_f32.as_ptr(), b_f32.len()) };
     }
@@ -2562,7 +2562,7 @@ pub fn dot_f16_vec(a_f16: &[u16], b_f32: &[f32], caps: SimdCaps) -> f32 {
 }
 
 pub fn axpy_f16_vec(dst: &mut [f32], src_f16: &[u16], scale: f32, caps: SimdCaps) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
         unsafe { simd_x86::axpy_f16_f32(dst.as_mut_ptr(), src_f16.as_ptr(), scale, dst.len()) };
         return;
@@ -2574,7 +2574,7 @@ pub fn axpy_f16_vec(dst: &mut [f32], src_f16: &[u16], scale: f32, caps: SimdCaps
 }
 
 pub fn f32_to_f16_slice(src: &[f32], dst: &mut [u16], caps: SimdCaps) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
         unsafe { simd_x86::convert_f32_to_f16_slice(src.as_ptr(), dst.as_mut_ptr(), src.len()) };
         return;
@@ -2587,7 +2587,7 @@ pub fn f32_to_f16_slice(src: &[f32], dst: &mut [u16], caps: SimdCaps) {
 
 /// Fast F32 dot product (AVX2+FMA accelerated when available).
 pub fn dot_f32_vec(a: &[f32], b: &[f32], caps: SimdCaps) -> f32 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
         return unsafe { simd_x86::dot_f32_avx2(a.as_ptr(), b.as_ptr(), a.len().min(b.len())) };
     }

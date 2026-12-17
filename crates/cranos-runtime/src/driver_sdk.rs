@@ -249,6 +249,7 @@ pub const DRV_OP_PCI_DMA_WRITE: u64 = 15;
 pub const DRV_OP_PCI_DMA_READ: u64 = 16;
 pub const DRV_OP_SVC_POLL_REQ: u64 = 17;
 pub const DRV_OP_SVC_REPLY: u64 = 18;
+pub const DRV_OP_PCI_CFG_READ: u64 = 19;
 
 /// Simulated fault-injectable peripheral register map.
 pub const SIM_VENDOR_ID: u32 = 0x4352_5349; // "CRSI"
@@ -1723,6 +1724,29 @@ impl GrantTable {
                 self.granted_ops += 1;
                 Ok((bus, dev, func))
             }
+            _ => {
+                self.unauthorized_attempts += 1;
+                Err(EACCES)
+            }
+        }
+    }
+
+    pub fn check_pci_cfg_read(
+        &mut self,
+        handle: GrantHandle,
+        offset: u32,
+    ) -> Result<(u8, u8, u8), i64> {
+        if offset > 0xFC || (offset & 3) != 0 {
+            return Err(EINVAL);
+        }
+        // Forbid BAR0..BAR5, Cardbus CIS (`0x10..=0x28`), and Expansion ROM BAR (`0x30`) so
+        // physical MMIO base addresses (HPAs) are never exposed to Ring-3 drivers.
+        if (0x10..=0x28).contains(&offset) || offset == 0x30 {
+            self.unauthorized_attempts += 1;
+            return Err(EACCES);
+        }
+        match self.lookup(handle)? {
+            DriverCapability::PciMmio { bus, dev, func, .. } => Ok((bus, dev, func)),
             _ => {
                 self.unauthorized_attempts += 1;
                 Err(EACCES)

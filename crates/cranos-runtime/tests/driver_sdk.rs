@@ -1567,3 +1567,51 @@ fn driver_service_binary_hex_ipc_roundtrip_and_validation() {
     assert_eq!(rep.payload, reply_frame);
     assert_eq!(encode_hex_bytes(&rep.payload), format!("{hex}cafe00ff"));
 }
+
+#[test]
+fn pci_cfg_read_allows_caps_and_blocks_bar_rom_hpas() {
+    // Read-only PCI config checks allow ID/Class/CapPtr/Capability space while blocking BAR/ROM
+    // HPAs (`0x10..=0x28`, `0x30`), unaligned/OOB offsets, and non-PciMmio handles.
+    let mut pci_manifest = sample_manifest(
+        1,
+        0xA5,
+        vec![
+            DriverCapability::PciMmio {
+                bus: 0,
+                dev: 9,
+                func: 0,
+                bar_index: 4,
+                max_bytes: 0x4000,
+                allow_write: true,
+            },
+            DriverCapability::PciIrq {
+                bus: 0,
+                dev: 9,
+                func: 0,
+            },
+        ],
+        0,
+    );
+    pci_manifest.device = DeviceMatch::Pci {
+        vendor_id: 0x1AF4,
+        device_id: 0x1042,
+    };
+    let mut grants = GrantTable::from_manifest(&pci_manifest, true).unwrap();
+    let encoded = grants.encode_active_grants();
+    let infos: Vec<GrantInfoEntry> = encoded
+        .chunks_exact(GRANT_INFO_WIRE_LEN)
+        .map(|c| GrantInfoEntry::decode(c).unwrap())
+        .collect();
+    let mmio_h = infos.iter().find(|e| e.kind == GRANT_KIND_PCI_MMIO).unwrap().handle;
+    let irq_h = infos.iter().find(|e| e.kind == GRANT_KIND_PCI_IRQ).unwrap().handle;
+    assert_eq!(grants.check_pci_cfg_read(mmio_h, 0x00), Ok((0, 9, 0)));
+    assert_eq!(grants.check_pci_cfg_read(mmio_h, 0x34), Ok((0, 9, 0)));
+    assert_eq!(grants.check_pci_cfg_read(mmio_h, 0x40), Ok((0, 9, 0)));
+    assert_eq!(grants.check_pci_cfg_read(mmio_h, 0xFC), Ok((0, 9, 0)));
+    for blocked in [0x10u32, 0x14, 0x18, 0x1C, 0x20, 0x24, 0x28, 0x30] {
+        assert_eq!(grants.check_pci_cfg_read(mmio_h, blocked), Err(EACCES));
+    }
+    assert_eq!(grants.check_pci_cfg_read(mmio_h, 0x02), Err(EINVAL));
+    assert_eq!(grants.check_pci_cfg_read(mmio_h, 0x100), Err(EINVAL));
+    assert_eq!(grants.check_pci_cfg_read(irq_h, 0x00), Err(EACCES));
+}

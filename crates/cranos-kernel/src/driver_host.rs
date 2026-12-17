@@ -22,10 +22,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use cranos_boot_info::digest::sha256;
 use cranos_runtime::driver_sdk::{
     DRIVER_ABI_VERSION, DRV_OP_DMA_REQUEST, DRV_OP_HID_POLL, DRV_OP_INFO, DRV_OP_IRQ_POLL,
-    DRV_OP_PCI_DMA_INFO, DRV_OP_PCI_DMA_READ, DRV_OP_PCI_DMA_WRITE, DRV_OP_PCI_MMIO_READ,
-    DRV_OP_PCI_MMIO_WRITE, DRV_OP_REG_READ, DRV_OP_REG_WRITE, DRV_OP_SVC_POLL_REQ,
-    DRV_OP_SVC_REPLY, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT, DRV_OP_USB_CONTROL,
-    DRV_OP_USB_DESC, DRV_OP_USB_RESET_EP, DeviceMatch, DriverCapability, DriverLaunchMode,
+    DRV_OP_PCI_CFG_READ, DRV_OP_PCI_DMA_INFO, DRV_OP_PCI_DMA_READ, DRV_OP_PCI_DMA_WRITE,
+    DRV_OP_PCI_MMIO_READ, DRV_OP_PCI_MMIO_WRITE, DRV_OP_REG_READ, DRV_OP_REG_WRITE,
+    DRV_OP_SVC_POLL_REQ, DRV_OP_SVC_REPLY, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT,
+    DRV_OP_USB_CONTROL, DRV_OP_USB_DESC, DRV_OP_USB_RESET_EP, DeviceMatch, DriverCapability, DriverLaunchMode,
     DriverManifest, DriverRegistry, DriverStoreIo, GrantHandle, GrantTable, HID_REPORT_WIRE_LEN,
     HidQueue, HidReport, IrqGrantTarget, MAX_PCI_DMA_COPY_LEN, MAX_RECEIPT_DETAIL_BYTES,
     PCI_DMA_BUF_HDR_LEN, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader, PciDmaInfo, PciGrantSpec,
@@ -436,6 +436,7 @@ pub struct PciDriverBinding {
     target: PciDeviceTarget,
     pcie_cap_present: bool,
     bars: Vec<MappedPciBar>,
+    msix_guard: Option<iommu::PciMsixCapability>,
     dma_buf: Option<DriverDmaBuffer>,
     iommu_guard: Option<iommu::DriverPciIsolationGuard>,
     msi_lease: Option<iommu::DriverMsiLease>,
@@ -461,8 +462,11 @@ impl PciDriverBinding {
         let target = iommu::probe_unclaimed_pci_device(
             spec.bus, spec.dev, spec.func, vendor_id, device_id,
         )?;
-        // Reserve exclusive BDF ownership BEFORE touching PCI_COMMAND, BARs, or AMD-Vi.
+        // Reserve exclusive BDF ownership BEFORE touching PCI_COMMAND, BARs, or IOMMU.
         let mut pci_lease = iommu::PciFunctionLease::acquire(target)?;
+        // Always discover any PCIe MSI-X Table/PBA BAR layout independently of `spec.irq` or MSI
+        // selection so no Ring-3 PciMmio binding can ever map or touch kernel-owned MSI-X regions.
+        let msix_guard = iommu::probe_pci_msix_capability(&pci_lease)?;
         let mut bars = Vec::with_capacity(spec.mmio_bars.len());
         for (bar_index, max_bytes, allow_write) in spec.mmio_bars {
             let probed = iommu::probe_unclaimed_pci_bar_mmio(&pci_lease, bar_index)?;
@@ -471,6 +475,14 @@ impl PciDriverBinding {
             if effective_len < 4 {
                 return Err(format!(
                     "PCI {:02x}:{:02x}.{} BAR{bar_index} effective length {effective_len} too small",
+                    target.bus, target.dev, target.func
+                ));
+            }
+            if let Some(msix) = msix_guard
+                && msix.overlaps_bar_range(bar_index, 0, effective_len as u64)
+            {
+                return Err(format!(
+                    "PCI {:02x}:{:02x}.{} PciMmio BAR{bar_index} ({effective_len:#x} B) overlaps kernel-managed MSI-X table/PBA",
                     target.bus, target.dev, target.func
                 ));
             }
@@ -575,6 +587,7 @@ impl PciDriverBinding {
             target,
             pcie_cap_present,
             bars,
+            msix_guard,
             dma_buf,
             iommu_guard,
             msi_lease,
@@ -632,11 +645,24 @@ impl PciDriverBinding {
         self.bars.iter().copied().find(|b| b.bar_index == bar_index)
     }
 
+    fn cfg_read32(&self, bus: u8, dev: u8, func: u8, offset: u32) -> Result<u32, i64> {
+        if self.torn_down || (self.target.bus, self.target.dev, self.target.func) != (bus, dev, func)
+        {
+            return Err(EACCES);
+        }
+        Ok(iommu::read_leased_pci_cfg32(&self.pci_lease, offset as u8))
+    }
+
     fn mmio_read(&self, bus: u8, dev: u8, func: u8, bar_index: u8, req: PciMmioReq) -> Result<u64, i64> {
         let Some(bar) = self.find_bar(bus, dev, func, bar_index) else {
             return Err(EACCES);
         };
         if !req.valid_bounds(bar.effective_len) {
+            return Err(EACCES);
+        }
+        if let Some(msix) = self.msix_guard
+            && msix.overlaps_bar_range(bar_index, u64::from(req.offset), u64::from(req.width))
+        {
             return Err(EACCES);
         }
         let addr = bar.phys_base.checked_add(u64::from(req.offset)).ok_or(EACCES)?;
@@ -664,6 +690,11 @@ impl PciDriverBinding {
             return Err(EACCES);
         };
         if !bar.allow_write || !req.valid_bounds(bar.effective_len) {
+            return Err(EACCES);
+        }
+        if let Some(msix) = self.msix_guard
+            && msix.overlaps_bar_range(bar_index, u64::from(req.offset), u64::from(req.width))
+        {
             return Err(EACCES);
         }
         let addr = bar.phys_base.checked_add(u64::from(req.offset)).ok_or(EACCES)?;
@@ -795,6 +826,17 @@ impl PciDriverBinding {
             }
             if let Some(msi) = msi_lease {
                 let _ = msi.finish(&self.pci_lease, quarantined);
+            }
+            if outcome.summary.evt_count > 0 {
+                kprintln!(
+                    "[iommu] PCI {:02x}:{:02x}.{} teardown evt_count={} io_page_fault={} first_evt={:x?}",
+                    self.target.bus,
+                    self.target.dev,
+                    self.target.func,
+                    outcome.summary.evt_count,
+                    io_page_fault,
+                    outcome.summary.first_evt
+                );
             }
             PciTeardownTelemetry {
                 had_iommu: true,
@@ -1349,6 +1391,35 @@ pub fn handle_syscall(
                     EACCES
                 }
                 Err(e) => e,
+            }
+        }
+        DRV_OP_PCI_CFG_READ => {
+            if arg1 != 0 {
+                return EINVAL;
+            }
+            let Ok(offset) = u32::try_from(arg0) else {
+                return EINVAL;
+            };
+            let (bus, dev, func) = match grants.check_pci_cfg_read(GrantHandle(handle_raw), offset)
+            {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(pci) = pci_binding else {
+                grants.record_unauthorized();
+                return EACCES;
+            };
+            match pci.cfg_read32(bus, dev, func, offset) {
+                Ok(val) => {
+                    grants.record_granted();
+                    i64::from(val)
+                }
+                Err(e) => {
+                    if e == EACCES {
+                        grants.record_unauthorized();
+                    }
+                    e
+                }
             }
         }
         DRV_OP_PCI_MMIO_READ => {

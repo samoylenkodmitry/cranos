@@ -791,6 +791,14 @@ pub fn summary_line() -> String {
     }
 }
 
+/// Returns the PCI `(bus, dev, func)` of the initialized HDA audio controller, if any.
+pub fn claimed_pci_bdf() -> Option<(u8, u8, u8)> {
+    if !is_ready() {
+        return None;
+    }
+    unsafe { (*(&raw const HDA_STATE)).as_ref().map(|c| c.pci_loc) }
+}
+
 /// Immediately halts active HDA output DMA (safe to invoke on reboot/panic/ESC).
 pub fn stop() {
     ASYNC_STOP_NS.store(0, Ordering::Release);

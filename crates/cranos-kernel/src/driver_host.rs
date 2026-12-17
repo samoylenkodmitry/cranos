@@ -355,15 +355,14 @@ fn driver_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<Driver
     DRIVER_SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Returns whether ACPI AMD-Vi IOMMU hardware is present and not quarantined.
+/// Returns whether ACPI AMD-Vi or Intel VT-d IOMMU hardware is present and not quarantined.
 pub fn iommu_hw_present() -> bool {
-    !iommu::is_quarantined() && iommu::probe_ivrs().is_ok()
+    iommu::hw_present()
 }
 
-/// Returns whether a dedicated per-driver hardware IOMMU DMA isolation domain is active.
-/// Always fails closed (`false`) until per-driver PCI IOMMU domain isolation is attached.
+/// Returns whether a dedicated per-driver hardware IOMMU DMA isolation domain is currently active.
 pub fn iommu_driver_domain_active() -> bool {
-    false
+    iommu::active_driver_domain_bdf().is_some()
 }
 
 /// Enqueues a mediated nonessential USB HID report from kernel xHCI without exposing raw MMIO/DMA.

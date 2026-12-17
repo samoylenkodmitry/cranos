@@ -2,10 +2,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cranos_runtime::iommu_domain::{
-    FlrResult, IommuEventLog, IommuHardware, IsolationSession, MAX_IOPT_BYTES, PAGE_SIZE_2M,
-    PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_IO_SPACE, PCI_CMD_MEM_SPACE, PciFuncInfo,
-    QuarantineReason, RamDisposition, TeardownReset, isolated_v1_dte, leaf_2m_pde,
-    passthrough_dte, quiesce_pci_command, validate_guest_span,
+    ADDR_MASK_4K, DMAR_TYPE_DRHD, DMAR_TYPE_RMRR, DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID,
+    FlrResult, IommuEventLog, IommuHardware, IsolationSession, MAX_DRIVER_IOPT_BYTES,
+    MAX_IOPT_BYTES, PAGE_SIZE_2M, PAGE_SIZE_4K, PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE,
+    PCI_CMD_IO_SPACE, PCI_CMD_MEM_SPACE, PciDeviceTarget, PciFuncInfo, QuarantineReason,
+    RamDisposition, TeardownReset, VtdRegSnapshot, branch_iopt_entry, is_io_page_fault_for,
+    isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte, quiesce_pci_command,
+    validate_driver_dma_span, validate_driver_pci_target, validate_guest_span,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -494,4 +497,233 @@ fn primary_flr_passthrough_excludes_non_flr_siblings_and_fails_closed_without_fl
     let err = primary_flr_passthrough_funcs(&no_flr_slot)
         .expect_err("non-FLR primary function must be rejected");
     assert!(err.contains("FLReset+"));
+}
+
+fn finalize_acpi_checksum(tbl: &mut [u8]) {
+    let len = tbl.len() as u32;
+    tbl[4..8].copy_from_slice(&len.to_le_bytes());
+    tbl[9] = 0;
+    let sum = tbl.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    tbl[9] = 0u8.wrapping_sub(sum);
+}
+
+#[test]
+fn parse_dmar_decodes_drhd_rmrr_scopes_and_rejects_malformed_tables() {
+    let mut tbl = vec![0u8; 48];
+    tbl[0..4].copy_from_slice(b"DMAR");
+    tbl[36] = 38; // HAW = 39-bit
+    tbl[37] = 0x03; // INTR_REMAP | X2APIC_OPT_OUT
+
+    // DRHD entry (include_pci_all = true, reg_base = 0xfed9_0000, 1 IOAPIC device scope)
+    let mut drhd = vec![0u8; 16 + 8];
+    drhd[0..2].copy_from_slice(&DMAR_TYPE_DRHD.to_le_bytes());
+    let drhd_len = drhd.len() as u16;
+    drhd[2..4].copy_from_slice(&drhd_len.to_le_bytes());
+    drhd[4] = 0x01; // INCLUDE_PCI_ALL
+    drhd[5] = 0x00; // 4 KiB
+    drhd[6..8].copy_from_slice(&0u16.to_le_bytes());
+    drhd[8..16].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+    // Device scope: type=3 (IOAPIC), len=8, enum_id=0, start_bus=0, path=[(31, 0)]
+    drhd[16] = 3;
+    drhd[17] = 8;
+    drhd[20] = 0;
+    drhd[21] = 0;
+    drhd[22] = 31;
+    drhd[23] = 0;
+    tbl.extend_from_slice(&drhd);
+
+    // RMRR entry with PCI endpoint scope [(0x14, 0)]
+    let mut rmrr = vec![0u8; 24 + 8];
+    rmrr[0..2].copy_from_slice(&DMAR_TYPE_RMRR.to_le_bytes());
+    let rmrr_len = rmrr.len() as u16;
+    rmrr[2..4].copy_from_slice(&rmrr_len.to_le_bytes());
+    rmrr[6..8].copy_from_slice(&0u16.to_le_bytes());
+    rmrr[8..16].copy_from_slice(&0x7F00_0000u64.to_le_bytes());
+    rmrr[16..24].copy_from_slice(&0x7F0F_FFFFu64.to_le_bytes());
+    rmrr[24] = 1;
+    rmrr[25] = 8;
+    rmrr[29] = 0;
+    rmrr[30] = 0x14;
+    rmrr[31] = 0;
+    tbl.extend_from_slice(&rmrr);
+    finalize_acpi_checksum(&mut tbl);
+
+    let dmar = parse_dmar(&tbl).expect("valid DMAR parses");
+    assert_eq!(dmar.len, tbl.len());
+    assert_eq!(dmar.host_addr_width, 39);
+    assert!(dmar.intr_remap && dmar.x2apic_opt_out);
+    assert_eq!(dmar.drhds.len(), 1);
+    assert!(dmar.drhds[0].include_pci_all);
+    assert_eq!(dmar.drhds[0].size_bytes, 4096);
+    assert_eq!(dmar.drhds[0].register_base, 0xFED9_0000);
+    assert_eq!(dmar.drhds[0].scopes[0].path, vec![(31, 0)]);
+    assert_eq!(dmar.rmrrs.len(), 1);
+    assert_eq!(dmar.rmrrs[0].base_addr, 0x7F00_0000);
+    assert_eq!(dmar.rmrrs[0].limit_addr, 0x7F0F_FFFF);
+    assert_eq!(dmar.rmrrs[0].scopes[0].path, vec![(0x14, 0)]);
+
+    // VT-d MMIO register snapshot decoding
+    let regs = VtdRegSnapshot {
+        ver: 0x10,
+        cap: 0x2 | (0x04 << 8) | (47 << 16), // ND=2 -> 256 domains, SAGAW=48-bit, MGAW=48-bit
+        ecap: (1 << 1) | (1 << 3),           // QI | IR
+        gsts: 1 << 31,                       // TES
+    };
+    assert_eq!((regs.ver_major(), regs.ver_minor()), (1, 0));
+    assert_eq!(regs.ndoms(), 256);
+    assert_eq!(regs.sagaw(), 0x04);
+    assert_eq!(regs.mgaw(), 48);
+    assert!(regs.qi_supported() && regs.ir_supported() && regs.translation_enabled());
+
+    // Bad checksum rejected
+    let mut bad_ck = tbl.clone();
+    bad_ck[9] ^= 1;
+    assert!(parse_dmar(&bad_ck).is_err());
+
+    // Bad signature rejected
+    let mut bad_sig = tbl.clone();
+    bad_sig[0..4].copy_from_slice(b"IVRS");
+    finalize_acpi_checksum(&mut bad_sig);
+    assert!(parse_dmar(&bad_sig).is_err());
+
+    // Unaligned DRHD MMIO base rejected
+    let mut bad_base = tbl.clone();
+    bad_base[48 + 8..48 + 16].copy_from_slice(&0xFED9_0004u64.to_le_bytes());
+    finalize_acpi_checksum(&mut bad_base);
+    assert!(parse_dmar(&bad_base).is_err());
+
+    // Inverted RMRR range rejected
+    let mut bad_rmrr = tbl.clone();
+    let r_off = 48 + drhd.len();
+    bad_rmrr[r_off + 8..r_off + 16].copy_from_slice(&0x8000_0000u64.to_le_bytes());
+    bad_rmrr[r_off + 16..r_off + 24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+    finalize_acpi_checksum(&mut bad_rmrr);
+    assert!(parse_dmar(&bad_rmrr).is_err());
+
+    // Empty DMAR (no DRHD units) rejected
+    let mut no_drhd = vec![0u8; 48];
+    no_drhd[0..4].copy_from_slice(b"DMAR");
+    no_drhd[36] = 38;
+    finalize_acpi_checksum(&mut no_drhd);
+    assert!(parse_dmar(&no_drhd).is_err());
+}
+
+#[test]
+fn driver_4k_domain_descriptors_target_filter_and_fault_silencing() {
+    assert_eq!(validate_driver_dma_span(0x2000_0000, PAGE_SIZE_4K).unwrap(), 1);
+    assert_eq!(
+        validate_driver_dma_span(0x2000_0000, MAX_DRIVER_IOPT_BYTES).unwrap(),
+        MAX_DRIVER_IOPT_BYTES / PAGE_SIZE_4K
+    );
+    assert_eq!(validate_driver_dma_span(ADDR_MASK_4K, PAGE_SIZE_4K), Ok(1));
+    assert_eq!(leaf_4k_pte(ADDR_MASK_4K) & ADDR_MASK_4K, ADDR_MASK_4K);
+    assert!(validate_driver_dma_span(ADDR_MASK_4K + PAGE_SIZE_4K as u64, PAGE_SIZE_4K).is_err());
+    assert!(validate_driver_dma_span(ADDR_MASK_4K, 2 * PAGE_SIZE_4K).is_err());
+    assert!(validate_driver_dma_span(0x2000_0100, PAGE_SIZE_4K).is_err());
+    assert!(validate_driver_dma_span(0x2000_0000, 0).is_err());
+    assert!(validate_driver_dma_span(0x2000_0000, 2048).is_err());
+    assert!(validate_driver_dma_span(0x2000_0000, MAX_DRIVER_IOPT_BYTES + PAGE_SIZE_4K).is_err());
+    assert!(validate_driver_dma_span(u64::MAX - 0xFFF, PAGE_SIZE_4K).is_err());
+    assert_ne!(DRIVER_DMA_IOVA_BASE, 0);
+
+    // IO_PAGE_FAULT matcher requires exact event code 0x02 AND matching requester DeviceID.
+    assert!(is_io_page_fault_for([0x0020, 0x200a_0000, 0, 0], 0x0020));
+    assert!(!is_io_page_fault_for([0x0020, 0x100a_0000, 0, 0], 0x0020));
+    assert!(!is_io_page_fault_for([0x0028, 0x200a_0000, 0, 0], 0x0020));
+
+    let br = branch_iopt_entry(0x0012_3000, 1);
+    assert_eq!(br & 0x000F_FFFF_FFFF_F000, 0x0012_3000);
+    assert_eq!((br >> 9) & 0x7, 1);
+    let pte = leaf_4k_pte(0x0045_6000);
+    assert_eq!(pte & 0x000F_FFFF_FFFF_F000, 0x0045_6000);
+    assert_eq!((pte >> 9) & 0x7, 0);
+    assert_ne!(pte & (1 << 60), 0); // FC
+    assert_ne!(pte & (1 << 61), 0); // IR
+    assert_ne!(pte & (1 << 62), 0); // IW
+
+    // QEMU edu (class 0x00/0xFF misc) is accepted when unclaimed; boot-critical/host classes rejected.
+    let edu = PciDeviceTarget {
+        bus: 0,
+        dev: 4,
+        func: 0,
+        vendor: 0x1234,
+        device: 0x11E8,
+        class_code: 0x00,
+        subclass: 0xFF,
+        prog_if: 0,
+        flr_supported: false,
+    };
+    assert!(validate_driver_pci_target(edu, &[(0, 2, 0)]).is_ok());
+    assert!(validate_driver_pci_target(edu, &[(0, 4, 0)]).is_err());
+    for (cls, sub) in [
+        (0x01, 0x08), // NVMe
+        (0x03, 0x00), // VGA/GPU
+        (0x06, 0x04), // PCI bridge
+        (0x08, 0x06), // IOMMU
+        (0x0C, 0x03), // xHCI
+        (0x0C, 0x05), // SMBus
+    ] {
+        let mut forbidden = edu;
+        forbidden.class_code = cls;
+        forbidden.subclass = sub;
+        assert!(validate_driver_pci_target(forbidden, &[]).is_err());
+    }
+
+    // Per-driver attach_driver uses DRIVER_PCI_DOMID, enables isolated Bus Master, and leaves the
+    // offending device silenced on teardown if an AMD-Vi IO_PAGE_FAULT event was recorded.
+    let state = Rc::new(RefCell::new(FakeState {
+        cmds: [PCI_CMD_MEM_SPACE; 8],
+        ..Default::default()
+    }));
+    let mut guard = IsolationSession::attach_driver(
+        FakeHw::acquire(state.clone()).unwrap(),
+        edu.to_func_info(),
+        0x2000_0000,
+        PAGE_SIZE_4K * 2,
+    )
+    .expect("driver 4 KiB attach succeeds");
+    guard.enable_isolated_bus_master();
+    assert_eq!(state.borrow().cmds[0] & PCI_CMD_BUS_MASTER, PCI_CMD_BUS_MASTER);
+
+    // Simulate a hardware IO_PAGE_FAULT captured in the AMD-Vi event log.
+    let fault_evt = [edu.to_func_info().devid() as u32, 0x200a_0000, 0x0020_0000, 0];
+    assert!(is_io_page_fault_for(fault_evt, edu.to_func_info().devid()));
+    state.borrow_mut().event_log = IommuEventLog {
+        count: 1,
+        first: Some(fault_evt),
+    };
+    assert_eq!(guard.read_event_log().count, 1);
+    let outcome = guard.release_with_reset(TeardownReset::QuiesceOnly);
+    assert_eq!(outcome.summary.domid, DRIVER_PCI_DOMID);
+    assert_eq!(outcome.summary.evt_count, 1);
+    assert!(!outcome.summary.cmd_restored, "faulted driver device must stay silenced");
+    assert_eq!(outcome.summary.ram_disposition, RamDisposition::Reusable);
+    assert_eq!(state.borrow().cmds[0], PCI_CMD_INTX_DISABLE);
+    assert!(!state.borrow().busy_locked);
+
+    // Unverified DMA timeout must quarantine both domain and RAM, leaving PCI_COMMAND silenced.
+    let state2 = Rc::new(RefCell::new(FakeState {
+        cmds: [PCI_CMD_MEM_SPACE; 8],
+        ..Default::default()
+    }));
+    let mut guard2 = IsolationSession::attach_driver(
+        FakeHw::acquire(state2.clone()).unwrap(),
+        edu.to_func_info(),
+        0x2000_0000,
+        PAGE_SIZE_4K,
+    )
+    .expect("driver 4 KiB attach succeeds");
+    guard2.enable_isolated_bus_master();
+    let q_outcome = guard2.quarantine_unverified_drain();
+    assert!(!q_outcome.summary.quiesce_ok);
+    assert!(!q_outcome.summary.cmd_restored);
+    assert_eq!(q_outcome.summary.ram_disposition, RamDisposition::Quarantine);
+    assert_eq!(
+        q_outcome.summary.quarantine_reason,
+        Some(QuarantineReason::TeardownQuiesceFailed)
+    );
+    assert_eq!(state2.borrow().cmds[0], PCI_CMD_INTX_DISABLE);
+    assert!(state2.borrow().enabled);
+    assert!(state2.borrow().busy_locked);
+    assert_eq!(state2.borrow().quarantined_spans.len(), 1);
 }

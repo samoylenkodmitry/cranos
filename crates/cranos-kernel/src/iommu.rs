@@ -1,8 +1,10 @@
-//! Bare-metal AMD-Vi (`IOMMU`) discovery, v1 4-level I/O page-table isolation, and exclusive
-//! NVIDIA PCIe Function-Level Reset (FLR) handoff for disposable `SVM` micro-VMs.
+//! Bare-metal AMD-Vi (`IVRS`) and Intel VT-d (`DMAR`) IOMMU discovery, v1 4-level I/O page-table
+//! isolation (2 MiB guest GPU domains + 4 KiB per-driver PCI domains), and exclusive PCIe
+//! Function-Level Reset (FLR) handoff.
 //!
 //! Register offsets, command ring encodings, and Device Table Entry (DTE) flags follow the
-//! AMD I/O Virtualization Technology (IOMMU) specification and Linux `drivers/iommu/amd/`.
+//! AMD I/O Virtualization Technology (IOMMU) specification, Intel VT-d specification Chapters 8 & 10,
+//! and Linux `drivers/iommu/{amd,intel}/`.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -10,24 +12,29 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 pub use cranos_runtime::iommu_domain::{
-    FlrResult, MAX_IOPT_PD_PAGES, PciFuncInfo, QuarantineReason, RamDisposition, TeardownOutcome,
-    TeardownReset,
+    DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, DmarDrhd, DmarTable, FlrResult,
+    MAX_DRIVER_IOPT_PT_PAGES, MAX_IOPT_PD_PAGES, PciDeviceTarget, PciFuncInfo, QuarantineReason,
+    RamDisposition, TeardownOutcome, TeardownReset, VtdRegSnapshot,
 };
 use cranos_runtime::iommu_domain::{
     ADDR_MASK_4K, DTE_FLAG_IR, DTE_FLAG_IW, GUEST_GPU_DOMID, IommuEventLog, IommuHardware,
-    IsolationSession, PCI_CMD_INTX_DISABLE, isolated_v1_dte, leaf_2m_pde, passthrough_dte,
-    quiesce_pci_command,
+    IsolationSession, PAGE_SIZE_4K, PCI_CMD_INTX_DISABLE, branch_iopt_entry, is_io_page_fault_for,
+    isolated_v1_dte, leaf_2m_pde, leaf_4k_pte, parse_dmar, passthrough_dte, quiesce_pci_command,
+    validate_driver_pci_target,
 };
 
 use crate::acpi;
 use crate::cpu;
+use crate::hda;
 use crate::mem;
-use crate::pci::{pci_read32, pci_write32};
+use crate::net;
+use crate::pci::{self, pci_read32, pci_write32};
 use crate::ring0;
 use crate::svm::DisposableGuestRam;
+use crate::xhci;
 
 const AMD_VENDOR_ID: u16 = 0x1022;
 const NVIDIA_VENDOR_ID: u16 = 0x10DE;
@@ -64,6 +71,23 @@ const CMD_INV_PAGES_SIZE_PDE: u32 = 0x03;
 
 const NV_PMC_BOOT_0: u64 = 0x0000_0000;
 
+const VTD_REG_VER: u64 = 0x00;
+const VTD_REG_CAP: u64 = 0x08;
+const VTD_REG_ECAP: u64 = 0x10;
+const VTD_REG_GSTS: u64 = 0x1C;
+
+const QEMU_EDU_VENDOR: u16 = 0x1234;
+const QEMU_EDU_DEVICE: u16 = 0x11E8;
+const EDU_REG_ID: u64 = 0x00;
+const EDU_REG_LIVENESS: u64 = 0x04;
+const EDU_REG_DMA_SRC: u64 = 0x80;
+const EDU_REG_DMA_DST: u64 = 0x88;
+const EDU_REG_DMA_CNT: u64 = 0x90;
+const EDU_REG_DMA_CMD: u64 = 0x98;
+const EDU_DMA_BUF_OFFSET: u64 = 0x4_0000;
+const EDU_DMA_CMD_START: u64 = 1 << 0;
+const EDU_DMA_CMD_FROM_DEV: u64 = 1 << 1;
+
 struct IommuRings {
     dev_table_pa: u64,
     cmd_buf_pa: u64,
@@ -72,24 +96,59 @@ struct IommuRings {
     io_pml4_pa: u64,
     io_pdpt_pa: u64,
     io_pd_pas: [u64; MAX_IOPT_PD_PAGES],
+    io_driver_pts: [u64; MAX_DRIVER_IOPT_PT_PAGES],
+    driver_probe_mapped_pa: u64,
+    driver_probe_canary_pa: u64,
 }
 
 static IOMMU_BUSY: AtomicBool = AtomicBool::new(false);
 static IOMMU_QUARANTINED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_DRIVER_BDF: AtomicU32 = AtomicU32::new(0);
 static COMPL_SEQ: AtomicU64 = AtomicU64::new(1);
 static mut RINGS: Option<IommuRings> = None;
 
-/// Returns whether an AMD-Vi GPU isolation domain is currently active.
+/// Returns whether an AMD-Vi isolation domain (GPU VM or per-driver PCI) is currently active.
 pub fn is_busy() -> bool {
     IOMMU_BUSY.load(Ordering::Acquire)
 }
 
-/// Returns whether a previous GPU isolation teardown quarantined the AMD-Vi domain until reboot.
+/// Returns whether a previous isolation teardown quarantined the AMD-Vi domain until reboot.
 pub fn is_quarantined() -> bool {
     IOMMU_QUARANTINED.load(Ordering::Acquire)
 }
 
+/// Returns whether ACPI AMD-Vi (`IVRS`) or Intel VT-d (`DMAR`) hardware is present and unquarantined.
+pub fn hw_present() -> bool {
+    !is_quarantined() && (probe_ivrs().is_ok() || probe_dmar().is_ok())
+}
+
+/// Returns the PCI `(bus, dev, func)` currently confined by an active per-driver IOMMU domain.
+pub fn active_driver_domain_bdf() -> Option<(u8, u8, u8)> {
+    let raw = ACTIVE_DRIVER_BDF.load(Ordering::Acquire);
+    if (raw & 0x8000_0000) == 0 {
+        return None;
+    }
+    let bus = ((raw >> 8) & 0xFF) as u8;
+    let dev = ((raw >> 3) & 0x1F) as u8;
+    let func = (raw & 0x7) as u8;
+    Some((bus, dev, func))
+}
+
 type QuarantineCallback = Box<dyn FnOnce(u64, usize, QuarantineReason) + Send + 'static>;
+
+/// Hardware summary of one Intel VT-d `DRHD` remapping unit probed from ACPI `DMAR`.
+#[derive(Clone, Debug)]
+pub struct VtdUnitInfo {
+    pub drhd: DmarDrhd,
+    pub regs: VtdRegSnapshot,
+}
+
+/// Hardware summary of firmware Intel VT-d ACPI `DMAR` discovery and MMIO register snapshots.
+#[derive(Clone, Debug)]
+pub struct VtdInfo {
+    pub table: DmarTable,
+    pub units: Vec<VtdUnitInfo>,
+}
 
 /// Hardware summary of the first ACPI `IVRS` `IVHD` AMD-Vi unit.
 #[derive(Clone, Debug)]
@@ -108,9 +167,17 @@ pub struct IommuInfo {
     pub gpu_funcs: Vec<PciFuncInfo>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IoptMapping {
+    Guest2Mib,
+    Driver4Kib,
+}
+
 struct BareMetalIommu {
     mmio_base: u64,
     rings: &'static IommuRings,
+    domid: u16,
+    mapping: IoptMapping,
     cmd_tail: u32,
     saved_devtab: u64,
     saved_cmd: u64,
@@ -121,6 +188,12 @@ struct BareMetalIommu {
 
 /// Active AMD-Vi isolation domain confining the NVIDIA GPU slot to one disposable guest RAM span.
 pub struct GpuIsolationGuard {
+    session: IsolationSession<BareMetalIommu>,
+}
+
+/// Active 4 KiB-granular AMD-Vi isolation domain confining one unclaimed PCI function to its
+/// mapped DMA buffer at [`DRIVER_DMA_IOVA_BASE`].
+pub struct DriverPciIsolationGuard {
     session: IsolationSession<BareMetalIommu>,
 }
 
@@ -143,6 +216,16 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
         b[off + 6],
         b[off + 7],
     ])
+}
+
+#[inline]
+unsafe fn mmio_rd32(base: u64, off: u64) -> u32 {
+    unsafe { read_volatile((base + off) as *const u32) }
+}
+
+#[inline]
+unsafe fn mmio_wr32(base: u64, off: u64, val: u32) {
+    unsafe { write_volatile((base + off) as *mut u32, val) }
 }
 
 #[inline]
@@ -314,6 +397,53 @@ pub fn probe_ivrs() -> Result<IommuInfo, String> {
     Err(String::from("ACPI IVRS contains no supported IVHD entry"))
 }
 
+/// Probes the firmware ACPI `DMAR` table (Intel VT-d) and snapshots MMIO capabilities for every DRHD.
+pub fn probe_dmar() -> Result<VtdInfo, String> {
+    let tbl = acpi::find_table_bytes(b"DMAR")
+        .ok_or_else(|| String::from("ACPI DMAR table not advertised (Intel VT-d unavailable)"))?;
+    let table = parse_dmar(&tbl)?;
+    let mut units = Vec::with_capacity(table.drhds.len());
+    for drhd in &table.drhds {
+        let map_len = drhd.size_bytes.clamp(4096, 64 * 1024);
+        ring0::map_mmio_uc(drhd.register_base, map_len)
+            .map_err(|e| format!("map Intel VT-d DRHD MMIO {:#x}: {e}", drhd.register_base))?;
+        let regs = unsafe {
+            VtdRegSnapshot {
+                ver: mmio_rd32(drhd.register_base, VTD_REG_VER),
+                cap: mmio_rd64(drhd.register_base, VTD_REG_CAP),
+                ecap: mmio_rd64(drhd.register_base, VTD_REG_ECAP),
+                gsts: mmio_rd32(drhd.register_base, VTD_REG_GSTS),
+            }
+        };
+        if regs.ver == 0 || regs.ver == 0xFFFF_FFFF || regs.cap == u64::MAX {
+            return Err(format!(
+                "Intel VT-d DRHD @{:#x} unresponsive (ver={:#x} cap={:#x})",
+                drhd.register_base, regs.ver, regs.cap
+            ));
+        }
+        units.push(VtdUnitInfo {
+            drhd: drhd.clone(),
+            regs,
+        });
+    }
+    Ok(VtdInfo { table, units })
+}
+
+fn claimed_host_pci_bdfs() -> Vec<(u8, u8, u8)> {
+    let mut bdfs = net::claimed_pci_bdfs();
+    for (bus, dev, func, _, _, _) in xhci::controllers_info() {
+        if !bdfs.contains(&(bus, dev, func)) {
+            bdfs.push((bus, dev, func));
+        }
+    }
+    if let Some(loc) = hda::claimed_pci_bdf()
+        && !bdfs.contains(&loc)
+    {
+        bdfs.push(loc);
+    }
+    bdfs
+}
+
 fn get_or_alloc_rings() -> Result<&'static IommuRings, String> {
     let slot = core::ptr::addr_of_mut!(RINGS);
     if let Some(r) = unsafe { (*slot).as_ref() } {
@@ -336,6 +466,15 @@ fn get_or_alloc_rings() -> Result<&'static IommuRings, String> {
         *entry = mem::alloc_dma_zeroed(4096, 4096)
             .ok_or_else(|| String::from("alloc AMD-Vi IO PD failed"))?;
     }
+    let mut io_driver_pts = [0u64; MAX_DRIVER_IOPT_PT_PAGES];
+    for entry in &mut io_driver_pts {
+        *entry = mem::alloc_dma_zeroed(4096, 4096)
+            .ok_or_else(|| String::from("alloc AMD-Vi 4 KiB driver IO PT failed"))?;
+    }
+    let driver_probe_mapped_pa = mem::alloc_dma_zeroed(PAGE_SIZE_4K, 4096)
+        .ok_or_else(|| String::from("alloc driver probe mapped DMA page failed"))?;
+    let driver_probe_canary_pa = mem::alloc_dma_zeroed(PAGE_SIZE_4K, 4096)
+        .ok_or_else(|| String::from("alloc driver probe canary DMA page failed"))?;
     unsafe {
         *slot = Some(IommuRings {
             dev_table_pa,
@@ -345,6 +484,9 @@ fn get_or_alloc_rings() -> Result<&'static IommuRings, String> {
             io_pml4_pa,
             io_pdpt_pa,
             io_pd_pas,
+            io_driver_pts,
+            driver_probe_mapped_pa,
+            driver_probe_canary_pa,
         });
         Ok((*slot).as_ref().unwrap())
     }
@@ -408,12 +550,50 @@ unsafe fn build_io_pt_2mib(rings: &IommuRings, guest_hpa: u64, size_bytes: usize
     }
 }
 
+unsafe fn build_io_pt_4kib(rings: &IommuRings, dma_hpa: u64, size_bytes: usize) {
+    let pages = size_bytes >> 12;
+    unsafe {
+        zero_io_pt(rings);
+        write_volatile(
+            rings.io_pml4_pa as *mut u64,
+            branch_iopt_entry(rings.io_pdpt_pa, 3),
+        );
+        write_volatile(
+            rings.io_pdpt_pa as *mut u64,
+            branch_iopt_entry(rings.io_pd_pas[0], 2),
+        );
+        let mut pt_enabled = [false; MAX_DRIVER_IOPT_PT_PAGES];
+        for i in 0..pages {
+            let iova = DRIVER_DMA_IOVA_BASE + (i as u64) * (PAGE_SIZE_4K as u64);
+            let pd_slot = ((iova >> 21) & 0x1FF) as usize;
+            let pt_slot = ((iova >> 12) & 0x1FF) as usize;
+            if pd_slot >= MAX_DRIVER_IOPT_PT_PAGES {
+                break;
+            }
+            let pt_pa = rings.io_driver_pts[pd_slot];
+            if !pt_enabled[pd_slot] {
+                write_volatile(
+                    (rings.io_pd_pas[0] as *mut u64).add(pd_slot),
+                    branch_iopt_entry(pt_pa, 1),
+                );
+                pt_enabled[pd_slot] = true;
+            }
+            let hpa = dma_hpa + (i as u64) * (PAGE_SIZE_4K as u64);
+            write_volatile((pt_pa as *mut u64).add(pt_slot), leaf_4k_pte(hpa));
+        }
+    }
+    fence(Ordering::SeqCst);
+}
+
 unsafe fn zero_io_pt(rings: &IommuRings) {
     unsafe {
         core::ptr::write_bytes(rings.io_pml4_pa as *mut u8, 0, 4096);
         core::ptr::write_bytes(rings.io_pdpt_pa as *mut u8, 0, 4096);
         for &pd_pa in &rings.io_pd_pas {
             core::ptr::write_bytes(pd_pa as *mut u8, 0, 4096);
+        }
+        for &pt_pa in &rings.io_driver_pts {
+            core::ptr::write_bytes(pt_pa as *mut u8, 0, 4096);
         }
     }
     fence(Ordering::SeqCst);
@@ -459,14 +639,17 @@ impl IommuHardware for BareMetalIommu {
         guest_bytes: usize,
     ) -> Result<(), String> {
         let pt_dte = passthrough_dte();
-        let gpu_dte = isolated_v1_dte(self.rings.io_pml4_pa, GUEST_GPU_DOMID);
+        let iso_dte = isolated_v1_dte(self.rings.io_pml4_pa, self.domid);
         unsafe {
-            build_io_pt_2mib(self.rings, guest_hpa, guest_bytes);
+            match self.mapping {
+                IoptMapping::Guest2Mib => build_io_pt_2mib(self.rings, guest_hpa, guest_bytes),
+                IoptMapping::Driver4Kib => build_io_pt_4kib(self.rings, guest_hpa, guest_bytes),
+            }
             for id in 0..=u16::MAX {
                 write_dte(self.rings.dev_table_pa, id, pt_dte);
             }
             for func in funcs {
-                write_dte(self.rings.dev_table_pa, func.devid(), gpu_dte);
+                write_dte(self.rings.dev_table_pa, func.devid(), iso_dte);
             }
             fence(Ordering::SeqCst);
             self.saved_devtab = mmio_rd64(self.mmio_base, MMIO_DEV_TABLE_OFFSET);
@@ -497,7 +680,7 @@ impl IommuHardware for BareMetalIommu {
         }
         self.push_cmd([
             0,
-            (CMD_INV_IOMMU_PAGES << 28) | (GUEST_GPU_DOMID as u32),
+            (CMD_INV_IOMMU_PAGES << 28) | (self.domid as u32),
             (CMD_INV_ALL_ADDR as u32) | CMD_INV_PAGES_SIZE_PDE,
             (CMD_INV_ALL_ADDR >> 32) as u32,
         ]);
@@ -536,9 +719,11 @@ impl IommuHardware for BareMetalIommu {
                 (mmio_rd64(self.mmio_base, MMIO_EVT_TAIL_OFFSET) & 0x7FF0) as u32,
             )
         };
-        let count = evt_tail.wrapping_sub(evt_head).min(RING_BYTES as u32) / 16;
+        let ring_mask = (RING_BYTES as u32) - 1;
+        let count = (evt_tail.wrapping_sub(evt_head) & ring_mask) / 16;
         let first = if count > 0 {
-            let p = (self.rings.evt_buf_pa + evt_head as u64) as *const u32;
+            let off = evt_head & ring_mask;
+            let p = (self.rings.evt_buf_pa + off as u64) as *const u32;
             Some(unsafe {
                 [
                     read_volatile(p),
@@ -551,6 +736,33 @@ impl IommuHardware for BareMetalIommu {
             None
         };
         IommuEventLog { count, first }
+    }
+
+    fn has_io_page_fault_for(&self, expected_devid: u16) -> bool {
+        let (evt_head, evt_tail) = unsafe {
+            (
+                (mmio_rd64(self.mmio_base, MMIO_EVT_HEAD_OFFSET) & 0x7FF0) as u32,
+                (mmio_rd64(self.mmio_base, MMIO_EVT_TAIL_OFFSET) & 0x7FF0) as u32,
+            )
+        };
+        let ring_mask = (RING_BYTES as u32) - 1;
+        let count = (evt_tail.wrapping_sub(evt_head) & ring_mask) / 16;
+        for i in 0..count {
+            let off = evt_head.wrapping_add(i * 16) & ring_mask;
+            let p = (self.rings.evt_buf_pa + off as u64) as *const u32;
+            let evt = unsafe {
+                [
+                    read_volatile(p),
+                    read_volatile(p.add(1)),
+                    read_volatile(p.add(2)),
+                    read_volatile(p.add(3)),
+                ]
+            };
+            if is_io_page_fault_for(evt, expected_devid) {
+                return true;
+            }
+        }
+        false
     }
 
     fn clear_io_page_tables(&mut self) {
@@ -568,6 +780,9 @@ impl IommuHardware for BareMetalIommu {
     }
 
     fn quarantine_ram(&mut self, guest_hpa: u64, guest_bytes: usize, reason: QuarantineReason) {
+        if self.domid == DRIVER_PCI_DOMID {
+            ACTIVE_DRIVER_BDF.store(0, Ordering::Release);
+        }
         IOMMU_QUARANTINED.store(true, Ordering::Release);
         if let Some(hook) = self.on_quarantine.take() {
             hook(guest_hpa, guest_bytes, reason);
@@ -575,6 +790,9 @@ impl IommuHardware for BareMetalIommu {
     }
 
     fn release_busy_lock(&mut self) {
+        if self.domid == DRIVER_PCI_DOMID {
+            ACTIVE_DRIVER_BDF.store(0, Ordering::Release);
+        }
         IOMMU_BUSY.store(false, Ordering::Release);
     }
 }
@@ -621,6 +839,8 @@ impl GpuIsolationGuard {
         let hw = BareMetalIommu {
             mmio_base: info.mmio_base,
             rings,
+            domid: GUEST_GPU_DOMID,
+            mapping: IoptMapping::Guest2Mib,
             cmd_tail: 0,
             saved_devtab: 0,
             saved_cmd: 0,
@@ -642,6 +862,84 @@ impl GpuIsolationGuard {
     /// returns telemetry.
     pub fn release_with_reset(self, reset: TeardownReset) -> TeardownOutcome {
         self.session.release_with_reset(reset)
+    }
+}
+
+impl DriverPciIsolationGuard {
+    /// Acquires `IOMMU_BUSY` before exposing the dedicated probe scratch pages (`mapped_pa`,
+    /// `canary_pa`) and attaches `target` into `DRIVER_PCI_DOMID` with `PCI_COMMAND` still silenced.
+    fn attach_probe_scratch(
+        info: &IommuInfo,
+        target: PciDeviceTarget,
+    ) -> Result<(Self, u64, u64), String> {
+        if is_quarantined() {
+            return Err(String::from(
+                "AMD-Vi domain quarantined after previous DMA drain/detach failure; reboot required",
+            ));
+        }
+        validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
+        if IOMMU_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(String::from("AMD-Vi isolation domain already in use"));
+        }
+        let rings = match get_or_alloc_rings() {
+            Ok(r) => r,
+            Err(e) => {
+                IOMMU_BUSY.store(false, Ordering::Release);
+                return Err(e);
+            }
+        };
+        let mapped_pa = rings.driver_probe_mapped_pa;
+        let canary_pa = rings.driver_probe_canary_pa;
+        if canary_pa >= DRIVER_DMA_IOVA_BASE && canary_pa < DRIVER_DMA_IOVA_BASE + PAGE_SIZE_4K as u64
+        {
+            IOMMU_BUSY.store(false, Ordering::Release);
+            return Err(String::from(
+                "canary DMA page overlaps mapped driver IOVA window",
+            ));
+        }
+        let hw = BareMetalIommu {
+            mmio_base: info.mmio_base,
+            rings,
+            domid: DRIVER_PCI_DOMID,
+            mapping: IoptMapping::Driver4Kib,
+            cmd_tail: 0,
+            saved_devtab: 0,
+            saved_cmd: 0,
+            saved_evt: 0,
+            saved_ctrl: 0,
+            on_quarantine: None,
+        };
+        let func_info = target.to_func_info();
+        let session = IsolationSession::attach_driver(hw, func_info, mapped_pa, PAGE_SIZE_4K)?;
+        ACTIVE_DRIVER_BDF.store(0x8000_0000 | u32::from(func_info.devid()), Ordering::Release);
+        Ok((Self { session }, mapped_pa, canary_pa))
+    }
+
+    pub fn enable_bus_master(&mut self) {
+        self.session.enable_isolated_bus_master();
+    }
+
+    pub const fn iova_base(&self) -> u64 {
+        DRIVER_DMA_IOVA_BASE
+    }
+
+    pub fn read_event_log(&self) -> IommuEventLog {
+        self.session.read_event_log()
+    }
+
+    pub fn has_io_page_fault_for(&self, expected_devid: u16) -> bool {
+        self.session.has_io_page_fault_for(expected_devid)
+    }
+
+    pub fn release_with_reset(self, reset: TeardownReset) -> TeardownOutcome {
+        self.session.release_with_reset(reset)
+    }
+
+    pub fn quarantine_unverified_drain(self) -> TeardownOutcome {
+        self.session.quarantine_unverified_drain()
     }
 }
 
@@ -710,10 +1008,78 @@ pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
     Ok(res)
 }
 
-/// Formats firmware AMD-Vi `IVRS` capability and NVIDIA GPU `FLReset+` state as JSON.
+fn vtd_info_json(vtd: &VtdInfo) -> String {
+    let units: Vec<String> = vtd
+        .units
+        .iter()
+        .map(|u| {
+            let scopes: Vec<String> = u
+                .drhd
+                .scopes
+                .iter()
+                .map(|s| {
+                    let path: Vec<String> = s
+                        .path
+                        .iter()
+                        .map(|&(d, f)| format!("\"{d:02x}.{f}\""))
+                        .collect();
+                    format!(
+                        "{{\"type\":{},\"enum_id\":{},\"start_bus\":{},\"path\":[{}]}}",
+                        s.scope_type,
+                        s.enum_id,
+                        s.start_bus,
+                        path.join(",")
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"segment\":{},\"register_base\":\"{:#x}\",\"size_bytes\":{},\"include_pci_all\":{},\"ver\":\"{}.{}\",\"cap\":\"{:#x}\",\"ecap\":\"{:#x}\",\"gsts\":\"{:#x}\",\"ndoms\":{},\"sagaw\":\"{:#x}\",\"mgaw\":{},\"qi_sup\":{},\"ir_sup\":{},\"translation_enabled\":{},\"scopes\":[{}]}}",
+                u.drhd.segment,
+                u.drhd.register_base,
+                u.drhd.size_bytes,
+                u.drhd.include_pci_all,
+                u.regs.ver_major(),
+                u.regs.ver_minor(),
+                u.regs.cap,
+                u.regs.ecap,
+                u.regs.gsts,
+                u.regs.ndoms(),
+                u.regs.sagaw(),
+                u.regs.mgaw(),
+                u.regs.qi_supported(),
+                u.regs.ir_supported(),
+                u.regs.translation_enabled(),
+                scopes.join(",")
+            )
+        })
+        .collect();
+    format!(
+        "{{\"dmar_len\":{},\"host_addr_width\":{},\"flags\":\"{:#x}\",\"intr_remap\":{},\"x2apic_opt_out\":{},\"rmrr_count\":{},\"other_structures\":{},\"units\":[{}]}}",
+        vtd.table.len,
+        vtd.table.host_addr_width,
+        vtd.table.flags,
+        vtd.table.intr_remap,
+        vtd.table.x2apic_opt_out,
+        vtd.table.rmrrs.len(),
+        vtd.table.other_structures,
+        units.join(",")
+    )
+}
+
+/// Formats firmware AMD-Vi (`IVRS`) and Intel VT-d (`DMAR`) IOMMU capability state as JSON.
 pub fn status_json() -> String {
     let quarantined = is_quarantined();
-    match probe_ivrs() {
+    let busy = is_busy();
+    let active_driver = active_driver_domain_bdf().map_or_else(
+        || String::from("null"),
+        |(b, d, f)| format!("\"{b:02x}:{d:02x}.{f}\""),
+    );
+    let amd = probe_ivrs();
+    let intel = probe_dmar();
+    let intel_json = intel
+        .as_ref()
+        .map_or_else(|_| String::from("null"), vtd_info_json);
+    match amd {
         Ok(info) => {
             let funcs: Vec<String> = info
                 .gpu_funcs
@@ -726,7 +1092,10 @@ pub fn status_json() -> String {
                 })
                 .collect();
             format!(
-                "{{\"ok\":true,\"quarantined\":{},\"ivrs_len\":{},\"ivhd_type\":\"{:#04x}\",\"devid\":\"{:#06x}\",\"cap_off\":\"{:#04x}\",\"mmio_base\":\"{:#x}\",\"va_bits\":{},\"pa_bits\":{},\"efr_sup\":{},\"ctrl\":\"{:#x}\",\"status\":\"{:#x}\",\"efr\":\"{:#x}\",\"gpu_funcs\":[{}]}}\n",
+                "{{\"ok\":true,\"backend\":\"amd-vi\",\"amd_vi_present\":true,\"intel_vtd_present\":{},\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"ivrs_len\":{},\"ivhd_type\":\"{:#04x}\",\"devid\":\"{:#06x}\",\"cap_off\":\"{:#04x}\",\"mmio_base\":\"{:#x}\",\"va_bits\":{},\"pa_bits\":{},\"efr_sup\":{},\"ctrl\":\"{:#x}\",\"status\":\"{:#x}\",\"efr\":\"{:#x}\",\"gpu_funcs\":[{}],\"intel_vtd\":{}}}\n",
+                intel.is_ok(),
+                busy,
+                active_driver,
                 quarantined,
                 info.ivrs_len,
                 info.ivhd_type,
@@ -739,15 +1108,258 @@ pub fn status_json() -> String {
                 info.ctrl,
                 info.status,
                 info.efr,
-                funcs.join(",")
+                funcs.join(","),
+                intel_json
             )
         }
-        Err(err) => format!(
-            "{{\"ok\":false,\"quarantined\":{},\"error\":\"{}\"}}\n",
-            quarantined,
-            err.replace('"', "'")
-        ),
+        Err(amd_err) => match intel {
+            Ok(_) => format!(
+                "{{\"ok\":true,\"backend\":\"intel-vtd\",\"amd_vi_present\":false,\"intel_vtd_present\":true,\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"intel_vtd\":{},\"amd_error\":\"{}\"}}\n",
+                busy,
+                active_driver,
+                quarantined,
+                intel_json,
+                amd_err.replace('"', "'")
+            ),
+            Err(vtd_err) => format!(
+                "{{\"ok\":false,\"backend\":\"none\",\"amd_vi_present\":false,\"intel_vtd_present\":false,\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"intel_vtd\":null,\"error\":\"{}; {}\"}}\n",
+                busy,
+                active_driver,
+                quarantined,
+                amd_err.replace('"', "'"),
+                vtd_err.replace('"', "'")
+            ),
+        },
     }
+}
+
+fn read_pci_target(bus: u8, dev: u8, func: u8) -> Option<PciDeviceTarget> {
+    let id = pci_read32(bus, dev, func, 0x00);
+    let vendor = (id & 0xFFFF) as u16;
+    if vendor == 0 || vendor == 0xFFFF {
+        return None;
+    }
+    let device = (id >> 16) as u16;
+    let class_reg = pci_read32(bus, dev, func, 0x08);
+    let class_code = ((class_reg >> 24) & 0xFF) as u8;
+    let subclass = ((class_reg >> 16) & 0xFF) as u8;
+    let prog_if = ((class_reg >> 8) & 0xFF) as u8;
+    let flr_supported = find_pci_cap(bus, dev, func, PCI_CAP_ID_PCIE)
+        .is_some_and(|c| (pci_read32(bus, dev, func, c + 4) & (1 << 28)) != 0);
+    Some(PciDeviceTarget {
+        bus,
+        dev,
+        func,
+        vendor,
+        device,
+        class_code,
+        subclass,
+        prog_if,
+        flr_supported,
+    })
+}
+
+fn read_pci_bar0_mmio(bus: u8, dev: u8, func: u8) -> Result<u64, String> {
+    let lo = pci_read32(bus, dev, func, 0x10);
+    if (lo & 1) != 0 {
+        return Err(format!("PCI {bus:02x}:{dev:02x}.{func} BAR0 is I/O space, not MMIO"));
+    }
+    let mut base = u64::from(lo & !0xFu32);
+    if ((lo >> 1) & 0x3) == 0x2 {
+        let hi = pci_read32(bus, dev, func, 0x14);
+        base |= u64::from(hi) << 32;
+    }
+    if base == 0 {
+        return Err(format!("PCI {bus:02x}:{dev:02x}.{func} BAR0 is unassigned"));
+    }
+    Ok(base)
+}
+
+fn wait_edu_dma_idle(bar0: u64, timeout_ms: u64) -> bool {
+    let start = cpu::now_nanos();
+    let limit = timeout_ms.saturating_mul(1_000_000);
+    while cpu::now_nanos().saturating_sub(start) < limit {
+        let cmd = unsafe { mmio_rd64(bar0, EDU_REG_DMA_CMD) };
+        if (cmd & EDU_DMA_CMD_START) == 0 {
+            return true;
+        }
+        cpu::busy_wait_us(200);
+    }
+    false
+}
+
+/// Exercises live hardware 4 KiB-granular AMD-Vi per-driver isolation on an unclaimed PCI DMA
+/// device (QEMU `edu` `1234:11e8`):
+/// 1. Validates target safety filter (`validate_driver_pci_target` rejects boot/host devices).
+/// 2. Attaches `DRIVER_PCI_DOMID = 2` mapping ONLY one 4 KiB page at `DRIVER_DMA_IOVA_BASE`.
+/// 3. Proves positive Bus-Master DMA roundtrip through 4 KiB IOVA translation (`evt_count == 0`).
+/// 4. Proves negative out-of-bounds Bus-Master DMA to an unmapped canary page is hardware-blocked
+///    (`canary` intact and AMD-Vi logs `evt_count >= 1`).
+/// 5. Releases the domain cleanly, leaving the faulted device silenced (`cmd_restored == false`).
+pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result<String, String> {
+    if is_quarantined() {
+        return Err(String::from(
+            "AMD-Vi domain quarantined after previous DMA drain/detach failure; reboot required",
+        ));
+    }
+    let info = probe_ivrs()?;
+    let target = match target_bdf {
+        Some((bus, dev, func)) => read_pci_target(bus, dev, func)
+            .ok_or_else(|| format!("no PCI device present at {bus:02x}:{dev:02x}.{func}"))?,
+        None => pci::devices()
+            .iter()
+            .find(|d| d.vendor == QEMU_EDU_VENDOR && d.device == QEMU_EDU_DEVICE)
+            .and_then(|d| read_pci_target(d.bus, d.dev, d.func))
+            .ok_or_else(|| {
+                String::from("no QEMU edu (1234:11e8) PCI DMA probe device discovered")
+            })?,
+    };
+    validate_driver_pci_target(target, &claimed_host_pci_bdfs())?;
+    if target.vendor != QEMU_EDU_VENDOR || target.device != QEMU_EDU_DEVICE {
+        return Err(format!(
+            "driver_probe supports QEMU edu (1234:11e8), got {:04x}:{:04x} at {:02x}:{:02x}.{}",
+            target.vendor, target.device, target.bus, target.dev, target.func
+        ));
+    }
+
+    let bar0 = read_pci_bar0_mmio(target.bus, target.dev, target.func)?;
+    ring0::map_mmio_uc(bar0, 0x10_0000)
+        .map_err(|e| format!("map edu BAR0 {bar0:#x}: {e}"))?;
+
+    // Acquire IOMMU_BUSY and attach domain BEFORE touching either global scratch page.
+    let (mut guard, mapped_pa, canary_pa) =
+        DriverPciIsolationGuard::attach_probe_scratch(&info, target)?;
+
+    let mut expected = [0u8; 256];
+    for (i, b) in expected.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(0x11);
+    }
+    // Bus Master is still disabled here while IOMMU_BUSY protects scratch initialization.
+    unsafe {
+        core::ptr::write_bytes(mapped_pa as *mut u8, 0, PAGE_SIZE_4K);
+        core::ptr::copy_nonoverlapping(expected.as_ptr(), mapped_pa as *mut u8, expected.len());
+        core::ptr::write_bytes(canary_pa as *mut u8, 0xA5, PAGE_SIZE_4K);
+    }
+    fence(Ordering::SeqCst);
+    guard.enable_bus_master();
+
+    let edu_id = unsafe { mmio_rd32(bar0, EDU_REG_ID) };
+    unsafe { mmio_wr32(bar0, EDU_REG_LIVENESS, 0x1234_5678) };
+    let liveness_ok = unsafe { mmio_rd32(bar0, EDU_REG_LIVENESS) } == !0x1234_5678u32;
+
+    let iova = guard.iova_base();
+    let expected_devid = target.to_func_info().devid();
+    let mut dma_from_dev_ok = false;
+    let mut mapped_dma_ok = false;
+    let mut evts_after_mapped = 0u32;
+    let mut oob_dma_idle = false;
+    let mut canary_intact = false;
+    let mut oob_fault_for_target = false;
+    let mut evts_after_oob = 0u32;
+
+    // 1. Positive DMA through 4 KiB AMD-Vi IOVA translation: mapped IOVA -> edu -> mapped IOVA+256.
+    //    Stop immediately and quarantine pages on any timeout; never queue another transaction
+    //    or inspect DMA memory after an unverified drain.
+    unsafe {
+        mmio_wr64(bar0, EDU_REG_DMA_SRC, iova);
+        mmio_wr64(bar0, EDU_REG_DMA_DST, EDU_DMA_BUF_OFFSET);
+        mmio_wr64(bar0, EDU_REG_DMA_CNT, expected.len() as u64);
+        fence(Ordering::SeqCst);
+        mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START);
+    }
+    let dma_to_dev_ok = wait_edu_dma_idle(bar0, 500);
+    if dma_to_dev_ok {
+        unsafe {
+            mmio_wr64(bar0, EDU_REG_DMA_SRC, EDU_DMA_BUF_OFFSET);
+            mmio_wr64(bar0, EDU_REG_DMA_DST, iova + 256);
+            mmio_wr64(bar0, EDU_REG_DMA_CNT, expected.len() as u64);
+            fence(Ordering::SeqCst);
+            mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START | EDU_DMA_CMD_FROM_DEV);
+        }
+        dma_from_dev_ok = wait_edu_dma_idle(bar0, 500);
+    }
+    if dma_to_dev_ok && dma_from_dev_ok {
+        fence(Ordering::SeqCst);
+        let rx_slice =
+            unsafe { core::slice::from_raw_parts((mapped_pa + 256) as *const u8, expected.len()) };
+        mapped_dma_ok = rx_slice == expected;
+        evts_after_mapped = guard.read_event_log().count;
+
+        // 2. Negative DMA isolation test: attempt Bus-Master write to UNMAPPED host canary page.
+        unsafe {
+            mmio_wr64(bar0, EDU_REG_DMA_SRC, EDU_DMA_BUF_OFFSET);
+            mmio_wr64(bar0, EDU_REG_DMA_DST, canary_pa);
+            mmio_wr64(bar0, EDU_REG_DMA_CNT, 64);
+            fence(Ordering::SeqCst);
+            mmio_wr64(bar0, EDU_REG_DMA_CMD, EDU_DMA_CMD_START | EDU_DMA_CMD_FROM_DEV);
+        }
+        oob_dma_idle = wait_edu_dma_idle(bar0, 500);
+        if oob_dma_idle {
+            fence(Ordering::SeqCst);
+            let canary_slice = unsafe { core::slice::from_raw_parts(canary_pa as *const u8, 64) };
+            canary_intact = canary_slice.iter().all(|&b| b == 0xA5);
+            evts_after_oob = guard.read_event_log().count;
+            oob_fault_for_target = guard.has_io_page_fault_for(expected_devid);
+        }
+    }
+
+    let dma_timed_out = !dma_to_dev_ok || !dma_from_dev_ok || !oob_dma_idle;
+    let outcome = if dma_timed_out {
+        guard.quarantine_unverified_drain()
+    } else {
+        guard.release_with_reset(TeardownReset::QuiesceOnly)
+    };
+    let summary = outcome.summary;
+    let oob_fault_logged = oob_fault_for_target && evts_after_oob >= 1 && summary.evt_count >= 1;
+    let ok = !dma_timed_out
+        && liveness_ok
+        && mapped_dma_ok
+        && evts_after_mapped == 0
+        && oob_dma_idle
+        && canary_intact
+        && oob_fault_logged
+        && summary.attach_wait_ok
+        && summary.detach_wait_ok
+        && summary.quiesce_ok
+        && !summary.cmd_restored
+        && summary.ram_disposition == RamDisposition::Reusable
+        && !is_quarantined()
+        && active_driver_domain_bdf().is_none();
+    let evt_s = match summary.first_evt {
+        Some(e) => format!("[\"{:#x}\",\"{:#x}\",\"{:#x}\",\"{:#x}\"]", e[0], e[1], e[2], e[3]),
+        None => String::from("null"),
+    };
+    Ok(format!(
+        "{{\"ok\":{},\"bdf\":\"{:02x}:{:02x}.{}\",\"id\":\"{:04x}:{:04x}\",\"bar0\":\"{:#x}\",\"edu_id\":\"{:#010x}\",\"liveness_ok\":{},\"domid\":{},\"iova_base\":\"{:#x}\",\"mapped_pa\":\"{:#x}\",\"canary_pa\":\"{:#x}\",\"dma_to_dev_ok\":{},\"dma_from_dev_ok\":{},\"mapped_dma_ok\":{},\"evts_after_mapped\":{},\"oob_dma_idle\":{},\"canary_intact\":{},\"oob_fault_logged\":{},\"evt_count\":{},\"first_evt\":{},\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{}}}\n",
+        ok,
+        target.bus,
+        target.dev,
+        target.func,
+        target.vendor,
+        target.device,
+        bar0,
+        edu_id,
+        liveness_ok,
+        summary.domid,
+        DRIVER_DMA_IOVA_BASE,
+        mapped_pa,
+        canary_pa,
+        dma_to_dev_ok,
+        dma_from_dev_ok,
+        mapped_dma_ok,
+        evts_after_mapped,
+        oob_dma_idle,
+        canary_intact,
+        oob_fault_logged,
+        summary.evt_count,
+        evt_s,
+        summary.attach_wait_ok,
+        summary.detach_wait_ok,
+        summary.quiesce_ok,
+        summary.cmd_restored,
+        summary.ram_disposition == RamDisposition::Reusable,
+        is_quarantined()
+    ))
 }
 
 /// Exercises exclusive RTX GPU handoff end-to-end: unloads active LLM/GSP state, quiesces and

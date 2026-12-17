@@ -8,7 +8,7 @@ Scope note: this harness supplies fixed Rust driver templates and fixed repair p
 `/dev/llm_op` to prove the native compiler, diagnostics, policy enforcement, trial/install/rollback
 state machine, tamper-evident `CRNDEV01` receipt chain, and Boot 2 cold-reboot persistence without
 an external compiler or Linux guest. It does not invoke a live local LLM to author or repair code;
-model-generated autonomous driver authoring is verified separately.
+model-generated driver authoring remains unverified by this suite.
 
 Task matrix (all 10 tasks run as `DevCaller::Llm` under user-authorized `AutonomyPolicy`, with
 independent cryptographic SHA-256 chain recomputation across every kernel-issued `CRNDEV01` receipt):
@@ -792,23 +792,46 @@ def trial_and_install(
 def verify_task_receipts(
     recs_payload: dict,
     *,
+    patch_build_links: list[tuple[dict, dict]],
     install_links: list[tuple[str, int, dict]],
     failed_build_id: int,
     rollback_receipt_id: int,
 ) -> None:
-    """Verify full cryptographic provenance links across all 10 scripted tasks."""
-    by_id = {r["id"]: r for r in recs_payload["receipts"]}
+    """Verify 56 fresh consecutive LLM receipts and full cryptographic provenance across all 10 tasks."""
     receipts = recs_payload["receipts"]
+    assert recs_payload["chain_anchor_id"] == 0, recs_payload
+    assert len(receipts) == 56, len(receipts)
+    assert [r["id"] for r in receipts] == list(range(1, 57)), [r["id"] for r in receipts]
+    assert all(r["caller"] == "llm" for r in receipts), receipts
+    by_id = {r["id"]: r for r in receipts}
 
     # Zero Linux VM builds anywhere in the receipt log.
     for r in receipts:
         assert "linux_guest" not in (r.get("detail") or "").lower(), r
 
+    # Every source.patch -> build.submit pair must match receipt IDs, parent links, and digests.
+    for snap, build_res in patch_build_links:
+        r_patch = by_id[snap["receipt_id"]]
+        assert (
+            r_patch["op"] == "source.patch"
+            and r_patch["ok"] is True
+            and r_patch["policy_denied"] is False
+            and r_patch["artifact_sha256"] == snap["source_sha256"]
+        ), (snap, r_patch)
+        r_build = by_id[build_res["receipt_id"]]
+        assert (
+            r_build["op"] == "build.submit"
+            and r_build["ok"] is build_res["ok"]
+            and r_build["policy_denied"] is False
+            and r_build["input_sha256"] == snap["source_sha256"]
+            and r_build["artifact_sha256"] == build_res["artifact_sha256"]
+            and r_build["parent_receipt_id"] == snap["receipt_id"]
+        ), (snap, build_res, r_build)
+
     # Task 3: failed native compile receipt recorded cleanly (not policy-denied).
     r_b3 = by_id[failed_build_id]
     assert (
         r_b3["op"] == "build.submit"
-        and r_b3["caller"] == "llm"
         and r_b3["ok"] is False
         and r_b3["policy_denied"] is False
     ), r_b3
@@ -943,10 +966,16 @@ def exercise_boot1(
         {"kind": "irq_notify", "device_id": 1},
     ]
     completed = []
+    patch_build_links: list[tuple[dict, dict]] = []
     install_links: list[tuple[str, int, dict]] = []
 
+    def build_step(src: str, *, parent_id: int | None = None, expect_ok: bool = True):
+        snap, build_res = patch_and_build(client, src, parent_id=parent_id, expect_ok=expect_ok)
+        patch_build_links.append((snap, build_res))
+        return snap, build_res
+
     # --- Task 1: SimDevice register/XOR/IRQ handshake + source.search + 0-grant test.run ---
-    s1, b1 = patch_and_build(client, T01_SIM_PROBE_RS)
+    s1, b1 = build_step(T01_SIM_PROBE_RS)
     srch = post_json(
         client,
         "/dev/llm_op",
@@ -980,7 +1009,7 @@ def exercise_boot1(
     print(f"PASS [{label}] Task 1/10 t01-sim-probe (native build + test.run + trial + install)", flush=True)
 
     # --- Task 2: SimDevice multi-command & 3-cycle IRQ edge driver ---
-    _, b2 = patch_and_build(client, T02_SIM_IRQ_MULTI_RS)
+    _, b2 = build_step(T02_SIM_IRQ_MULTI_RS)
     assert b2["artifact_sha256"] != b1["artifact_sha256"]
     _, i2 = trial_and_install(
         client,
@@ -996,10 +1025,10 @@ def exercise_boot1(
     print(f"PASS [{label}] Task 2/10 t02-sim-irq-multi (3-cycle IRQ + distinct native ELF)", flush=True)
 
     # --- Task 3: Compile-error repair loop (E0425 -> patch(parent_id) -> build -> install) ---
-    s3_bad, b3_bad = patch_and_build(client, T03_COMPILE_BROKEN_RS, expect_ok=False)
+    s3_bad, b3_bad = build_step(T03_COMPILE_BROKEN_RS, expect_ok=False)
     b3_diag = f"{b3_bad.get('log') or ''}\n{b3_bad.get('error') or ''}"
     assert "E0425" in b3_diag and "UNDEFINED_HARDWARE_REGISTER_SYMBOL" in b3_diag, b3_bad
-    _, b3_ok = patch_and_build(client, T03_COMPILE_FIXED_RS, parent_id=s3_bad["snapshot_id"])
+    _, b3_ok = build_step(T03_COMPILE_FIXED_RS, parent_id=s3_bad["snapshot_id"])
     _, i3 = trial_and_install(
         client,
         name="t03-compile-repair",
@@ -1014,7 +1043,7 @@ def exercise_boot1(
     print(f"PASS [{label}] Task 3/10 t03-compile-repair (native E0425 caught -> patched -> installed)", flush=True)
 
     # --- Task 4: Failing-trial repair loop (bad trial -> install refused -> patch -> install) ---
-    s4_bad, b4_bad = patch_and_build(client, T04_TRIAL_BROKEN_RS)
+    s4_bad, b4_bad = build_step(T04_TRIAL_BROKEN_RS)
     bad_t = post_json(
         client,
         "/dev/llm_op",
@@ -1039,7 +1068,7 @@ def exercise_boot1(
         expected=422,
     )
     assert not refused_inst["ok"], refused_inst
-    _, b4_ok = patch_and_build(client, T04_TRIAL_FIXED_RS, parent_id=s4_bad["snapshot_id"])
+    _, b4_ok = build_step(T04_TRIAL_FIXED_RS, parent_id=s4_bad["snapshot_id"])
     _, i4 = trial_and_install(
         client,
         name="t04-trial-repair",
@@ -1054,7 +1083,7 @@ def exercise_boot1(
     print(f"PASS [{label}] Task 4/10 t04-trial-repair (failed trial blocked install -> repaired -> installed)", flush=True)
 
     # --- Task 5: Least-privilege capability boundary audit driver ---
-    _, b5 = patch_and_build(client, T05_CAP_AUDIT_RS)
+    _, b5 = build_step(T05_CAP_AUDIT_RS)
     _, i5 = trial_and_install(
         client,
         name="t05-cap-audit",
@@ -1069,7 +1098,7 @@ def exercise_boot1(
     print(f"PASS [{label}] Task 5/10 t05-cap-audit (boundary probe + authorized op verified)", flush=True)
 
     # --- Task 6: Native persistent Ring-3 driver service daemon (`launch_mode="service"`, sim dev 1) ---
-    _, b6 = patch_and_build(client, T06_SIM_SERVICE_RS)
+    _, b6 = build_step(T06_SIM_SERVICE_RS)
     t6_sub = post_json(
         client,
         "/dev/llm_op",
@@ -1112,7 +1141,7 @@ def exercise_boot1(
     print(f"PASS [{label}] Task 6/10 t06-sim-service (native Ring-3 persistent daemon live IPC + clean stop ok)", flush=True)
 
     # --- Task 7: Multi-revision upgrade (rev 1 -> rev 2) + rollback (rev 2 -> rev 1) ---
-    s7_v1, b7_v1 = patch_and_build(client, T07_REV1_RS)
+    s7_v1, b7_v1 = build_step(T07_REV1_RS)
     _, i7_v1 = trial_and_install(
         client,
         name="t07-upgrade-rollback",
@@ -1123,7 +1152,7 @@ def exercise_boot1(
         expect_stdout="T07_REV1_OK",
     )
     install_links.append(("t07-upgrade-rollback", i7_v1["receipt_id"], b7_v1))
-    _, b7_v2 = patch_and_build(client, T07_REV2_RS, parent_id=s7_v1["snapshot_id"])
+    _, b7_v2 = build_step(T07_REV2_RS, parent_id=s7_v1["snapshot_id"])
     assert b7_v2["artifact_sha256"] != b7_v1["artifact_sha256"]
     _, i7_v2 = trial_and_install(
         client,
@@ -1135,17 +1164,28 @@ def exercise_boot1(
         expect_stdout="T07_REV2_OK",
     )
     install_links.append(("t07-upgrade-rollback", i7_v2["receipt_id"], b7_v2))
+    # Confirm rev 2 actually became the active installed driver before rolling back to rev 1.
+    drv7_pre = {d["name"]: d for d in get_json(client, "/drivers")["installed"]}
+    assert (
+        drv7_pre["t07-upgrade-rollback"]["revision"] == 2
+        and drv7_pre["t07-upgrade-rollback"]["elf_sha256"] == b7_v2["artifact_sha256"]
+    ), drv7_pre["t07-upgrade-rollback"]
     rb7 = post_json(
         client,
         "/dev/llm_op",
         {"op": "rollback", "target": "driver", "name": "t07-upgrade-rollback"},
     )
     assert rb7["ok"] and rb7.get("receipt_id"), rb7
+    drv7_post = {d["name"]: d for d in get_json(client, "/drivers")["installed"]}
+    assert (
+        drv7_post["t07-upgrade-rollback"]["revision"] == 1
+        and drv7_post["t07-upgrade-rollback"]["elf_sha256"] == b7_v1["artifact_sha256"]
+    ), drv7_post["t07-upgrade-rollback"]
     completed.append("t07-upgrade-rollback")
     print(f"PASS [{label}] Task 7/10 t07-upgrade-rollback (native rev 1->2 upgrade + rollback to rev 1)", flush=True)
 
     # --- Task 8: Mediated USB HID peripheral driver (`0627:0001` behind xHCI) ---
-    _, b8 = patch_and_build(client, T08_USB_HID_RS)
+    _, b8 = build_step(T08_USB_HID_RS)
     _, i8 = trial_and_install(
         client,
         name="t08-usb-hid",
@@ -1163,7 +1203,7 @@ def exercise_boot1(
 
     # --- Task 9: Mediated USB Serial FTDI driver (`0403:6001` behind xHCI with live echo) ---
     before_echo = echo_srv.bytes_echoed
-    _, b9 = patch_and_build(client, T09_USB_SERIAL_FTDI_RS)
+    _, b9 = build_step(T09_USB_SERIAL_FTDI_RS)
     _, i9 = trial_and_install(
         client,
         name="t09-usb-serial-ftdi",
@@ -1188,7 +1228,7 @@ def exercise_boot1(
     print(f"PASS [{label}] Task 9/10 t09-usb-serial-ftdi (native FTDI driver echoed live {len(FTDI_ECHO_PAYLOAD)} B)", flush=True)
 
     # --- Task 10: Policy-gated PCIe IOMMU DMA + physical MSI driver (`1234:11e8`) ---
-    _, b10 = patch_and_build(client, T10_PCI_IOMMU_DMA_RS)
+    _, b10 = build_step(T10_PCI_IOMMU_DMA_RS)
     edu_dev = {"kind": "pci", "vendor_id": 0x1234, "device_id": 0x11E8}
     edu_caps = [
         {
@@ -1236,7 +1276,11 @@ def exercise_boot1(
     completed.append("t10-pci-iommu-dma")
     print(f"PASS [{label}] Task 10/10 t10-pci-iommu-dma (403 PCI boundary + native 4 KiB IOMMU DMA+MSI installed)", flush=True)
 
-    assert len(completed) == 10 and len(install_links) == 11, (completed, len(install_links))
+    assert len(completed) == 10 and len(patch_build_links) == 13 and len(install_links) == 11, (
+        completed,
+        len(patch_build_links),
+        len(install_links),
+    )
     expected_hashes = {
         "t01-sim-probe": b1["artifact_sha256"],
         "t02-sim-irq-multi": b2["artifact_sha256"],
@@ -1254,6 +1298,7 @@ def exercise_boot1(
     head = verify_receipt_chain(recs)
     verify_task_receipts(
         recs,
+        patch_build_links=patch_build_links,
         install_links=install_links,
         failed_build_id=b3_bad["receipt_id"],
         rollback_receipt_id=rb7["receipt_id"],
@@ -1309,7 +1354,10 @@ def exercise_boot2(port: int, state: dict, label: str, echo_srv: UsbSerialEchoSe
         time.sleep(0.1)
     restored = {b["name"]: b for b in (drv or {}).get("boot_restored", [])}
     installed = {d["name"]: d for d in (drv or {}).get("installed", [])}
-    assert len(installed) == 10, installed
+    assert set(installed.keys()) == set(state["expected_elf_sha256"].keys()), installed
+    for name, exp_sha in state["expected_elf_sha256"].items():
+        entry = installed[name]
+        assert entry["revision"] == 1 and entry["elf_sha256"] == exp_sha, (name, entry)
     for name, rev in expected_oneshot.items():
         assert name in restored, (name, restored)
         b = restored[name]
@@ -1412,18 +1460,203 @@ def run_for_iommu(iommu: str, efi: Path, toolchain_volume: Path, pin: str, scan_
             echo_srv.close()
 
 
+def run_self_test() -> None:
+    """Host-only negative regression checks for `verify_task_receipts` & `verify_receipt_chain`."""
+    from test_dev_loop_boot import CALLER_CODE, OP_CODE
+
+    zero = "00" * 32
+
+    def seal(rows: list[dict], anchor_id: int = 0) -> dict:
+        prev = zero
+        out = []
+        for r in rows:
+            rec = dict(r)
+            rec["prev_hash"] = prev
+            h = hashlib.sha256()
+            h.update(
+                b"CRNDEV_R1"
+                + struct.pack(
+                    "<QQ4B",
+                    rec["id"],
+                    rec["timestamp_ns"],
+                    OP_CODE[rec["op"]],
+                    CALLER_CODE[rec["caller"]],
+                    int(rec["ok"]),
+                    int(rec["policy_denied"]),
+                )
+                + bytes.fromhex(prev)
+            )
+            for k in ("input_sha256", "artifact_sha256"):
+                val = rec[k]
+                h.update(b"\x01" + bytes.fromhex(val) if val is not None else b"\x00")
+            pid = rec["parent_receipt_id"]
+            h.update(b"\x01" + struct.pack("<Q", pid) if pid is not None else b"\x00")
+            for k in ("subject", "detail"):
+                raw = rec[k].encode("utf-8")
+                h.update(struct.pack("<I", len(raw)) + raw)
+            prev = rec["entry_hash"] = h.hexdigest()
+            out.append(rec)
+        return {
+            "ok": True,
+            "chain_valid": True,
+            "chain_anchor_hash": zero,
+            "chain_anchor_id": anchor_id,
+            "chain_head_hash": prev,
+            "receipts": out,
+        }
+
+    rows: list[dict] = []
+
+    def add(op: str, subject: str, *, src=None, elf=None, parent=None, ok=True, denied=False, detail="ok") -> int:
+        rid = len(rows) + 1
+        rows.append(
+            {
+                "id": rid,
+                "timestamp_ns": rid * 1000,
+                "op": op,
+                "caller": "llm",
+                "ok": ok,
+                "policy_denied": denied,
+                "subject": subject,
+                "input_sha256": src,
+                "artifact_sha256": elf,
+                "parent_receipt_id": parent,
+                "detail": detail,
+            }
+        )
+        return rid
+
+    add("hardware.inspect", "hardware")
+    patch_build_links: list[tuple[dict, dict]] = []
+    install_links: list[tuple[str, int, dict]] = []
+    failed_build_id = 0
+    rollback_id = 0
+
+    def add_build(tag: str, ok: bool = True) -> tuple[dict, dict]:
+        src = hashlib.sha256(f"src:{tag}".encode()).hexdigest()
+        elf = hashlib.sha256(f"elf:{tag}".encode()).hexdigest() if ok else None
+        p_id = add("source.patch", f"snap:{tag}", elf=src)
+        b_id = add("build.submit", f"build:{tag}", src=src, elf=elf, parent=p_id, ok=ok)
+        snap = {"receipt_id": p_id, "source_sha256": src}
+        bres = {"receipt_id": b_id, "source_sha256": src, "artifact_sha256": elf, "ok": ok}
+        patch_build_links.append((snap, bres))
+        return snap, bres
+
+    def add_install(name: str, bres: dict) -> None:
+        t_id = add(
+            "driver.trial",
+            name,
+            src=bres["source_sha256"],
+            elf=bres["artifact_sha256"],
+            parent=bres["receipt_id"],
+        )
+        i_id = add(
+            "driver.install",
+            name,
+            src=bres["source_sha256"],
+            elf=bres["artifact_sha256"],
+            parent=t_id,
+        )
+        install_links.append((name, i_id, bres))
+
+    _, b1 = add_build("t01")
+    add("source.search", "T01_SIM_PROBE_OK")
+    add("test.run", "t01", src=b1["artifact_sha256"], elf=b1["artifact_sha256"], parent=b1["receipt_id"])
+    add_install("t01-sim-probe", b1)
+    _, b2 = add_build("t02")
+    add_install("t02-sim-irq-multi", b2)
+    _, b3_bad = add_build("t03-bad", ok=False)
+    failed_build_id = b3_bad["receipt_id"]
+    _, b3_ok = add_build("t03-ok")
+    add_install("t03-compile-repair", b3_ok)
+    _, b4_bad = add_build("t04-bad")
+    add("driver.trial", "t04-trial-repair", src=b4_bad["source_sha256"], elf=b4_bad["artifact_sha256"], parent=b4_bad["receipt_id"], ok=False)
+    add("driver.install", "t04-trial-repair", ok=False)
+    _, b4_ok = add_build("t04-ok")
+    add_install("t04-trial-repair", b4_ok)
+    _, b5 = add_build("t05")
+    add_install("t05-cap-audit", b5)
+    _, b6 = add_build("t06")
+    add("test.run", "t06", src=b6["artifact_sha256"], elf=b6["artifact_sha256"], parent=b6["receipt_id"])
+    add_install("t06-sim-service", b6)
+    _, b7_v1 = add_build("t07-v1")
+    add_install("t07-upgrade-rollback", b7_v1)
+    _, b7_v2 = add_build("t07-v2")
+    add_install("t07-upgrade-rollback", b7_v2)
+    rollback_id = add("rollback", "t07-upgrade-rollback")
+    _, b8 = add_build("t08")
+    add_install("t08-usb-hid", b8)
+    _, b9 = add_build("t09")
+    add_install("t09-usb-serial-ftdi", b9)
+    _, b10 = add_build("t10")
+    t10_id = add("driver.trial", "t10-pci-iommu-dma", src=b10["source_sha256"], elf=b10["artifact_sha256"], parent=b10["receipt_id"])
+    add("driver.install", "t10-pci-iommu-dma", src=b10["source_sha256"], elf=b10["artifact_sha256"], ok=False, denied=True)
+    i10_id = add("driver.install", "t10-pci-iommu-dma", src=b10["source_sha256"], elf=b10["artifact_sha256"], parent=t10_id)
+    install_links.append(("t10-pci-iommu-dma", i10_id, b10))
+    assert len(rows) == 56, len(rows)
+
+    def check(mutated_rows: list[dict], *, anchor_id: int = 0, break_hash: bool = False) -> None:
+        payload = seal(mutated_rows, anchor_id=anchor_id)
+        if break_hash:
+            payload["receipts"][0]["entry_hash"] = zero
+        verify_receipt_chain(payload)
+        verify_task_receipts(
+            payload,
+            patch_build_links=patch_build_links,
+            install_links=install_links,
+            failed_build_id=failed_build_id,
+            rollback_receipt_id=rollback_id,
+        )
+
+    # Positive control must pass.
+    check(rows)
+
+    # Negative controls: every mutation MUST be rejected!
+    negatives: list[tuple[str, object]] = [
+        ("empty", lambda: check([])),
+        ("nonzero-anchor", lambda: check(rows, anchor_id=1)),
+        ("broken-chain", lambda: check(rows, break_hash=True)),
+        ("wrong-caller", lambda: check([dict(r, caller="user") if r["id"] == 5 else r for r in rows])),
+        ("wrong-patch-digest", lambda: check([dict(r, artifact_sha256=zero) if r["op"] == "source.patch" and r["id"] == 2 else r for r in rows])),
+        ("wrong-build-parent", lambda: check([dict(r, parent_receipt_id=1) if r["op"] == "build.submit" and r["id"] == 3 else r for r in rows])),
+        ("wrong-trial-parent", lambda: check([dict(r, parent_receipt_id=1) if r["op"] == "driver.trial" and r["id"] == 6 else r for r in rows])),
+        ("wrong-install-parent", lambda: check([dict(r, parent_receipt_id=1) if r["op"] == "driver.install" and r["id"] == 7 else r for r in rows])),
+        ("wrong-install-digest", lambda: check([dict(r, artifact_sha256=zero) if r["op"] == "driver.install" and r["id"] == 7 else r for r in rows])),
+        ("wrong-install-subject", lambda: check([dict(r, subject="other") if r["op"] == "driver.install" and r["id"] == 7 else r for r in rows])),
+        ("missing-pci-denial", lambda: check([dict(r, policy_denied=False) if r["policy_denied"] else r for r in rows])),
+        ("linux-guest-leak", lambda: check([dict(r, detail="linux_guest build") if r["id"] == 3 else r for r in rows])),
+    ]
+    for label, fn in negatives:
+        try:
+            fn()
+        except (AssertionError, KeyError):
+            continue
+        raise AssertionError(f"negative self-test case '{label}' unexpectedly passed")
+    print(f"PASS self-test: 1 positive + {len(negatives)} negative receipt/provenance cases", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--efi", required=True, type=Path)
-    parser.add_argument("--toolchain-volume", required=True, type=Path)
-    parser.add_argument("--pin", required=True, help="Independent trusted SHA-256 manifest pin for CRANBLD1")
+    parser.add_argument("--efi", type=Path)
+    parser.add_argument("--toolchain-volume", type=Path)
+    parser.add_argument("--pin", help="Independent trusted SHA-256 manifest pin for CRANBLD1")
     parser.add_argument("--iommu", choices=("amd", "intel", "both"), default="amd")
     parser.add_argument(
         "--scan-only",
         action="store_true",
         help="Validate pinned toolchain scan, hardware discovery, and 10 task specs without compiling",
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run host-only positive/negative regression checks on receipt and provenance assertions",
+    )
     args = parser.parse_args()
+    if args.self_test:
+        run_self_test()
+        return
+    if not (args.efi and args.toolchain_volume and args.pin):
+        parser.error("--efi, --toolchain-volume, and --pin are required unless --self-test is given")
     backends = ("amd", "intel") if args.iommu == "both" else (args.iommu,)
     for iommu in backends:
         run_for_iommu(iommu, args.efi, args.toolchain_volume, args.pin, args.scan_only)

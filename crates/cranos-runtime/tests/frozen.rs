@@ -101,10 +101,20 @@ fn source_grants_and_intermediate_artifacts_are_immutable() {
     assert!(!steps[2].args.iter().any(|a| a.contains("renamed")));
     assert!(steps[2].args.contains(&"--crate-type=staticlib".into()));
     assert!(steps[2].args.contains(&"--extern=cranos_hosted".into()));
+    assert!(
+        steps
+            .iter()
+            .all(|s| !s.args.contains(&"-Cno-redzone=yes".into()))
+    );
     let ksteps = plan.invocations(NativeLayout::Kernel).collect::<Vec<_>>();
     assert_eq!(ksteps.len(), 3);
     assert!(ksteps[2].args.contains(&"--crate-type=staticlib".into()));
     assert!(!ksteps[2].args.contains(&"--extern=cranos_hosted".into()));
+    assert!(
+        ksteps
+            .iter()
+            .all(|s| s.args.contains(&"-Cno-redzone=yes".into()))
+    );
     assert!(ws.clone().seal_output("cranos/lib.rs").is_err());
     assert!(ws.clone().seal_output("tmp/missing").is_err());
     let old = ws.total_bytes();

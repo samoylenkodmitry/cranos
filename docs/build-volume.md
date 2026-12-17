@@ -219,12 +219,17 @@ a 64 MiB memory ceiling, and a 10 s CPU limit. This interface transports token t
 128 KiB request / 240 KiB reply) with call-site hygiene; full compiler callbacks remain open.
 
 The build service keeps the verified toolchain pin on the immutable `CRANBLD1`
-volume. For Stage 6 self-hosting linker bootstrap without mutating that volume,
-any native `build` command may also pass `--linker-build ID` referencing a
-deliberately pinned `native_process` build's `app.elf` artifact; the kernel
-loads that candidate linker in the same isolated Ring-3 worker sandbox, records
+volume. For Stage 6 self-hosting compiler and linker bootstrap without mutating
+that volume, any native `build` command may also pass `--compiler-build ID`
+and/or `--linker-build ID` referencing a deliberately pinned `native_process`
+build's `app.elf` artifact; the kernel loads the candidate compiler or linker in
+the same isolated Ring-3 worker sandbox, mounts only the verified target sysroot
+without reading `CRANBLD1`'s `bin/rustc` when `--compiler-build` is active,
+records `compiler_build=ID compiler_sha256=HEX` and/or
 `linker_build=ID linker_sha256=HEX` in the build metrics, and keeps the
-immutable `bin/ld` intact for immediate fallback if the candidate fails.
+immutable `bin/rustc` and `bin/ld` intact for immediate recovery if a candidate
+fails. All `NativeLayout::Kernel` compilations pass `-Cno-redzone=yes` so
+Ring-0 interrupts never clobber the x86-64 red zone.
 Frozen plans may also compile their own `core`, `compiler_builtins`, and Rust
 `std` sysroot crates from source (recording `sysroot=self-hosted`, mounting only
 the target specification from `CRANBLD1` with zero prebuilt `.rlib`/`.rmeta`

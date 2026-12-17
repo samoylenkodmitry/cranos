@@ -181,6 +181,35 @@ pub async fn load_native_step(
     workspace: Workspace,
     grant: SysrootGrant,
 ) -> Result<(Workspace, Vec<u8>, NativeSysroot)> {
+    let (ws, exec, sysroot) =
+        load_native_assets(pin, commit, Some(executable), workspace, grant).await?;
+    let exec = exec.ok_or("missing toolchain executable grant")?;
+    Ok((ws, exec, sysroot))
+}
+
+/// Re-opens and re-verifies the pinned `CRANBLD1` volume to mount only the requested
+/// target sysroot subset into `workspace` (used when `--compiler-build ID` supplies
+/// the compiler executable from a deliberately pinned native build).
+pub async fn load_native_sysroot(
+    pin: Id,
+    commit: &str,
+    workspace: Workspace,
+    grant: SysrootGrant,
+) -> Result<(Workspace, NativeSysroot)> {
+    if grant == SysrootGrant::ExecutableOnly {
+        return Err("invalid sysroot grant");
+    }
+    let (ws, _, sysroot) = load_native_assets(pin, commit, None, workspace, grant).await?;
+    Ok((ws, sysroot))
+}
+
+async fn load_native_assets(
+    pin: Id,
+    commit: &str,
+    executable: Option<&str>,
+    workspace: Workspace,
+    grant: SysrootGrant,
+) -> Result<(Workspace, Option<Vec<u8>>, NativeSysroot)> {
     let (mut disk, catalog) = open(pin).await?;
     if catalog.commit != commit {
         return Err("incompatible rustc commit");
@@ -207,7 +236,9 @@ pub async fn load_native_step(
         .ok_or("missing libcompiler_builtins archive")?;
 
     let mut selected = Vec::new();
-    selected.push(String::from(executable));
+    if let Some(exec_path) = executable {
+        selected.push(String::from(exec_path));
+    }
     let mount_sysroot = grant != SysrootGrant::ExecutableOnly;
     if mount_sysroot {
         let spec_name = alloc::format!("{TARGET}.json");
@@ -240,7 +271,7 @@ pub async fn load_native_step(
     // Their own grant must fit before any compiler scratch space is available.
     let (ws, exec) = if mount_sysroot {
         let (libraries, exec) = catalog
-            .grant_with_executable(&mut disk, Workspace::default(), &selected, Some(executable))
+            .grant_with_executable(&mut disk, Workspace::default(), &selected, executable)
             .await?;
         let ws = workspace
             .mount_inputs(libraries)
@@ -248,10 +279,9 @@ pub async fn load_native_step(
         (ws, exec)
     } else {
         catalog
-            .grant_with_executable(&mut disk, workspace, &selected, Some(executable))
+            .grant_with_executable(&mut disk, workspace, &selected, executable)
             .await?
     };
-    let exec = exec.ok_or("missing toolchain executable grant")?;
     Ok((
         ws,
         exec,

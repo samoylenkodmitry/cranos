@@ -926,6 +926,9 @@ impl Plan {
             "-Copt-level=2".into(),
             "--sysroot=/".into(),
         ];
+        if layout == NativeLayout::Kernel {
+            args.push("-Cno-redzone=yes".into());
+        }
         let std_sysroot_unit =
             self.self_hosted_core_archives().is_some() && is_std_sysroot_unit(unit);
         if self.self_hosted_core_archives().is_none() {

@@ -43,12 +43,39 @@ rejects other working directories and unsupported stream redirections.
 Asynchronous process creation remains unsupported. The application sysroot
 packaged by `pack_toolchain.py` still uses its existing standard library.
 
+## Assembly in the hosted compiler
+
+Cranelift emits assembly for Rust `global_asm!` and for wrappers around inline
+`asm!`. The hosted compiler encodes these functions in its own worker. The
+assembler writes a relocatable x86-64 ELF object to the compiler workspace.
+The usual archive and link steps consume that object. The worker needs no
+additional executable grant. Existing volumes retain their original compiler.
+A new compiler volume has a new manifest pin. Frozen builds need that new pin.
+
+The assembler accepts Intel instructions in self-contained text sections.
+It supports named labels and local relative branches. The ELF directives
+include `.text`, `.section .text.name,"ax",@progbits`, `.global` or `.globl`,
+function `.type` and `.size name, .-name`. The encoder uses `asm-kit` with AVX
+and adds four-register FMA4 forms. The assembler rejects AT&T instructions,
+absolute symbol fixups and references outside the section. It accepts one
+statement per line with limits of 512 KiB of source and 1 MiB of text per
+compilation unit. Unsupported input produces a compiler diagnostic.
+
+The host test runs with
+`cargo +nightly test --locked --manifest-path tools/native-rustc/assembler/Cargo.toml`.
+The boot test exercises an exported function and an inline square root. It also
+compiles the FMA forms without executing them. The test checks that a failed
+assembly leaves the previous pinned executable runnable.
+
+## Building and testing the compiler volume
+
 The following test uses a fresh disposable Rust checkout at
 `0abfedbc7cd4e725f126913880c95800394f7c37` with its library sources available.
 The patcher checks that revision and refuses unrelated changes. Run the
 commands from the CranOS checkout with `RUST_TREE` set to the disposable
 checkout. The example needs the cached dependencies and rust-src for the
-pinned nightly.
+pinned nightly. The compiler also needs the dependencies from
+`tools/native-rustc/assembler/Cargo.lock` in its Cargo cache.
 
 ```sh
 set -eu

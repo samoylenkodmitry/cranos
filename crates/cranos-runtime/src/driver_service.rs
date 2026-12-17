@@ -89,12 +89,18 @@ struct QueuedRequest {
     payload: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InFlightRequest {
+    req_id: u64,
+    cancelled: bool,
+}
+
 /// Bounded kernel <-> Ring-3 IPC mailbox for one persistent driver service instance.
 #[derive(Clone, Debug)]
 pub struct ServiceChannel {
     instance_id: u64,
     pending: VecDeque<QueuedRequest>,
-    in_flight: Option<u64>,
+    in_flight: Option<InFlightRequest>,
     completed: VecDeque<ServiceReply>,
     requests_handled: u64,
 }
@@ -122,8 +128,13 @@ impl ServiceChannel {
         self.pending.len()
     }
 
+    /// Returns the `req_id` currently executing inside the Ring-3 daemon, even after caller-side
+    /// cancellation, until the matching reply arrives or the daemon exits/tears down.
     pub const fn in_flight_id(&self) -> Option<u64> {
-        self.in_flight
+        match self.in_flight {
+            Some(req) => Some(req.req_id),
+            None => None,
+        }
     }
 
     pub fn has_work(&self) -> bool {
@@ -147,9 +158,10 @@ impl ServiceChannel {
 
     /// Peeks the next pending request without removing it from the queue.
     ///
-    /// Returns `None` if an existing request is still in flight or no requests are queued.
-    /// Callers MUST validate and write the frame into Ring-3 memory before calling
-    /// [`Self::commit_in_flight`], ensuring `EFAULT` / `ENOSPC` never drops a request.
+    /// Returns `None` if an existing request is still physically in flight (including a cancelled
+    /// request awaiting its late reply) or no requests are queued. Callers MUST validate and write
+    /// the frame into Ring-3 memory before calling [`Self::commit_in_flight`], ensuring `EFAULT` /
+    /// `ENOSPC` never drops a request.
     pub fn peek_next_request(&self) -> Option<(u64, &[u8])> {
         if self.in_flight.is_some() {
             return None;
@@ -166,7 +178,10 @@ impl ServiceChannel {
         }
         if self.pending.front().is_some_and(|r| r.req_id == req_id) {
             let _ = self.pending.pop_front();
-            self.in_flight = Some(req_id);
+            self.in_flight = Some(InFlightRequest {
+                req_id,
+                cancelled: false,
+            });
             true
         } else {
             false
@@ -175,7 +190,10 @@ impl ServiceChannel {
 
     /// Records a Ring-3 reply for the active in-flight request.
     ///
-    /// Forged, stale, duplicate, or oversized replies fail closed with `EINVAL`.
+    /// If the matching in-flight request was previously cancelled by the caller, releases physical
+    /// in-flight ownership and discards the late reply with `Ok(())` without overwriting the
+    /// caller's terminal cancelled reply or crashing the healthy daemon. Forged, stale, duplicate,
+    /// or oversized replies fail closed with `EINVAL`.
     pub fn submit_reply(
         &mut self,
         req_id: u64,
@@ -185,10 +203,16 @@ impl ServiceChannel {
         if req_id == 0 || payload.len() > SVC_MAX_PAYLOAD_LEN {
             return Err(EINVAL);
         }
-        if self.in_flight != Some(req_id) {
+        let Some(active) = self.in_flight else {
+            return Err(EINVAL);
+        };
+        if active.req_id != req_id {
             return Err(EINVAL);
         }
         self.in_flight = None;
+        if active.cancelled {
+            return Ok(());
+        }
         self.requests_handled = self.requests_handled.saturating_add(1);
         self.push_completed(ServiceReply {
             req_id,
@@ -201,7 +225,10 @@ impl ServiceChannel {
         Ok(())
     }
 
-    /// Cancels a queued or in-flight request cleanly, recording an explicit cancelled reply.
+    /// Cancels a queued or in-flight request cleanly, recording an immediate terminal cancelled
+    /// reply for the caller. For an in-flight request, physical in-flight ownership is retained
+    /// until the daemon finishes and submits the matching late reply (or terminates), preventing
+    /// premature teardown misclassification or healthy-daemon `EINVAL` crashes.
     pub fn cancel_request(&mut self, req_id: u64) -> bool {
         if let Some(pos) = self.pending.iter().position(|r| r.req_id == req_id) {
             let _ = self.pending.remove(pos);
@@ -215,8 +242,11 @@ impl ServiceChannel {
             });
             return true;
         }
-        if self.in_flight == Some(req_id) {
-            self.in_flight = None;
+        if let Some(active) = self.in_flight.as_mut()
+            && active.req_id == req_id
+            && !active.cancelled
+        {
+            active.cancelled = true;
             self.push_completed(ServiceReply {
                 req_id,
                 instance_id: self.instance_id,
@@ -230,13 +260,16 @@ impl ServiceChannel {
         false
     }
 
-    /// Aborts the in-flight request and every queued request when the service exits, crashes,
-    /// stops, or is uninstalled so callers never hang waiting for a dead daemon.
+    /// Aborts any uncancelled in-flight request and every queued request when the service exits,
+    /// crashes, stops, or is uninstalled so callers never hang waiting for a dead daemon. An
+    /// already-cancelled in-flight request is cleared without recording a second abort reply.
     pub fn abort_all(&mut self, reason: &str) -> Vec<ServiceReply> {
         let mut aborted = Vec::new();
-        if let Some(req_id) = self.in_flight.take() {
+        if let Some(active) = self.in_flight.take()
+            && !active.cancelled
+        {
             let reply = ServiceReply {
-                req_id,
+                req_id: active.req_id,
                 instance_id: self.instance_id,
                 ok: false,
                 status: -1,
@@ -261,9 +294,11 @@ impl ServiceChannel {
         aborted
     }
 
-    /// Returns whether `req_id` is still queued or currently executing in Ring 3.
+    /// Returns whether `req_id` is still awaiting a reply from the caller's perspective.
     pub fn is_pending(&self, req_id: u64) -> bool {
-        self.in_flight == Some(req_id) || self.pending.iter().any(|r| r.req_id == req_id)
+        self.in_flight
+            .is_some_and(|r| r.req_id == req_id && !r.cancelled)
+            || self.pending.iter().any(|r| r.req_id == req_id)
     }
 
     /// Retrieves a completed reply without removing it (so repeated status polls stay idempotent).

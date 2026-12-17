@@ -26,8 +26,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_boot_info::digest::sha256;
 use cranos_runtime::driver_sdk::{
-    DriverLaunchMode, DriverManifest, GrantTable, MAX_RECEIPT_DETAIL_BYTES, driver_elf_filename,
-    truncate_utf8_bytes,
+    DriverLaunchMode, DriverManifest, GrantTable, MAX_INSTALLED_DRIVERS, MAX_RECEIPT_DETAIL_BYTES,
+    driver_elf_filename, truncate_utf8_bytes,
 };
 use cranos_runtime::driver_service::{
     MAX_DRIVER_SERVICES, MAX_SERVICE_RESTARTS, SVC_MAX_COMPLETED_REPLIES, ServiceChannel,
@@ -45,6 +45,7 @@ use crate::{cpu, fat32, kprintln, xhci};
 const SERVICE_SLICE_MS: u64 = 1;
 const SERVICE_IDLE_POLL_NS: u64 = 10_000_000; // 100 Hz background hardware poll when idle
 const SERVICE_STARTUP_BURST_SLICES: u32 = 8;
+const MAX_RETIRED_REPLIES: usize = 64;
 
 #[derive(Clone, Debug)]
 struct BootServiceTarget {
@@ -222,7 +223,8 @@ fn validate_can_start(sup: &ServiceSupervisor, name: &str) -> Result<(), String>
                 "driver service '{name}' is hardware-quarantined until reboot"
             ));
         }
-    } else if sup.services.len() >= MAX_DRIVER_SERVICES {
+    }
+    if sup.active_or_reserved_count(Some(name)) >= MAX_DRIVER_SERVICES {
         return Err(format!(
             "maximum persistent driver services ({MAX_DRIVER_SERVICES}) reached"
         ));
@@ -267,6 +269,7 @@ fn handle_iommu_fault_if_detected(svc: &mut ManagedService, name: &str, now_ns: 
 struct ServiceSupervisor {
     services: BTreeMap<String, ManagedService>,
     boot_queue: VecDeque<BootServiceTarget>,
+    retired_replies: VecDeque<(String, ServiceReply)>,
     rr_cursor: usize,
 }
 
@@ -275,8 +278,60 @@ impl ServiceSupervisor {
         Self {
             services: BTreeMap::new(),
             boot_queue: VecDeque::new(),
+            retired_replies: VecDeque::new(),
             rr_cursor: 0,
         }
+    }
+
+    fn push_retired_reply(&mut self, name: &str, reply: ServiceReply) {
+        while self.retired_replies.len() >= MAX_RETIRED_REPLIES {
+            let _ = self.retired_replies.pop_front();
+        }
+        self.retired_replies
+            .push_back((String::from(name), reply));
+    }
+
+    fn find_retired_reply(&self, name: &str, req_id: u64) -> Option<ServiceReply> {
+        self.retired_replies
+            .iter()
+            .rev()
+            .find(|(n, r)| n == name && r.req_id == req_id)
+            .map(|(_, r)| r.clone())
+    }
+
+    fn prune_inactive_history(&mut self, preserve_name: Option<&str>) {
+        while self.services.len() >= MAX_INSTALLED_DRIVERS {
+            let evict_key = self
+                .services
+                .iter()
+                .find(|(n, s)| {
+                    preserve_name != Some(n.as_str())
+                        && s.running.is_none()
+                        && matches!(
+                            s.policy.state,
+                            ServiceRunState::Stopped | ServiceRunState::Faulted
+                        )
+                })
+                .map(|(n, _)| n.clone());
+            let Some(key) = evict_key else {
+                break;
+            };
+            if let Some(old) = self.services.remove(&key) {
+                for rep in old.archived_replies {
+                    self.push_retired_reply(&key, rep);
+                }
+            }
+        }
+    }
+
+    fn active_or_reserved_count(&self, exclude_name: Option<&str>) -> usize {
+        self.services
+            .iter()
+            .filter(|(n, s)| {
+                exclude_name != Some(n.as_str())
+                    && (s.running.is_some() || s.policy.state == ServiceRunState::Backoff)
+            })
+            .count()
     }
 
     fn check_usb_free(
@@ -316,8 +371,25 @@ fn supervisor() -> std::sync::MutexGuard<'static, ServiceSupervisor> {
     SERVICES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn default_service_args() -> Vec<String> {
-    vec![String::from("drvprobe"), String::from("service")]
+fn default_service_args(name: &str) -> Vec<String> {
+    vec![String::from(name), String::from("service")]
+}
+
+fn load_verified_service_elf(manifest: &DriverManifest) -> Result<Vec<u8>, String> {
+    let iommu_ok = driver_host::iommu_pci_isolatable();
+    manifest
+        .validate(iommu_ok)
+        .map_err(|e| format!("service manifest policy rejected: {e:?}"))?;
+    let elf_path = format!(
+        "/esp/EFI/cranos/{}",
+        driver_elf_filename(&manifest.elf_sha256)
+    );
+    let elf = fat32::read_complete(&elf_path, MAX_DRIVER_ELF_BYTES)
+        .map_err(|e| format!("service driver binary {elf_path} unreadable: {e}"))?;
+    if sha256(&elf) != manifest.elf_sha256 {
+        return Err(format!("SHA-256 mismatch on {elf_path}"));
+    }
+    Ok(elf)
 }
 
 fn load_verified_service_manifest_and_elf(
@@ -338,19 +410,7 @@ fn load_verified_service_manifest_and_elf(
             "installed identity for '{name}' changed before service start"
         ));
     }
-    let iommu_ok = driver_host::iommu_pci_isolatable();
-    manifest
-        .validate(iommu_ok)
-        .map_err(|e| format!("service manifest policy rejected: {e:?}"))?;
-    let elf_path = format!(
-        "/esp/EFI/cranos/{}",
-        driver_elf_filename(&manifest.elf_sha256)
-    );
-    let elf = fat32::read_complete(&elf_path, MAX_DRIVER_ELF_BYTES)
-        .map_err(|e| format!("service driver binary {elf_path} unreadable: {e}"))?;
-    if sha256(&elf) != manifest.elf_sha256 {
-        return Err(format!("SHA-256 mismatch on {elf_path}"));
-    }
+    let elf = load_verified_service_elf(&manifest)?;
     Ok((manifest, elf))
 }
 
@@ -442,8 +502,12 @@ pub(crate) fn stop_for_lifecycle_change(name: &str, reason: &str) {
             s.leaked_bytes
         );
     }
-    if svc.policy.state != ServiceRunState::Quarantined {
-        sup.services.remove(name);
+    if svc.policy.state != ServiceRunState::Quarantined
+        && let Some(removed) = sup.services.remove(name)
+    {
+        for rep in removed.archived_replies {
+            sup.push_retired_reply(name, rep);
+        }
     }
 }
 
@@ -457,64 +521,66 @@ pub(crate) fn poll() -> bool {
 
     // 1. Lazy boot autostart: launch at most one persisted service per tick after first frame.
     if let Some(target) = sup.boot_queue.pop_front() {
-        if sup.services.len() < MAX_DRIVER_SERVICES || sup.services.contains_key(&target.name) {
-            match load_verified_service_manifest_and_elf(
-                &target.name,
-                Some((target.revision, target.elf_sha256)),
-            ) {
-                Ok((manifest, elf)) => {
-                    let args = default_service_args();
-                    let spawn_res = spawn_service_process(&sup, &manifest, &elf, args.clone());
-                    let entry = sup
-                        .services
-                        .entry(manifest.name.clone())
-                        .or_insert_with(|| ManagedService::new(&manifest, args.clone()));
-                    entry.revision = manifest.revision;
-                    entry.elf_sha256 = manifest.elf_sha256;
-                    entry.args = args;
-                    match spawn_res {
-                        Ok(run) => {
-                            let inst = run.instance_id;
-                            if entry.policy.on_manual_start().is_ok() {
-                                entry.last_instance_id = inst;
-                                entry.last_error = None;
-                                entry.running = Some(run);
-                                kprintln!(
-                                    "[driver] Persistent service '{}' rev={} started (boot autostart, instance={})",
-                                    manifest.name,
-                                    manifest.revision,
-                                    inst
-                                );
-                                driver_host::record_service_receipt(
-                                    "boot_service_start",
-                                    &manifest,
-                                    true,
-                                    None,
-                                    format!("persistent service started (instance={inst})"),
-                                );
-                                busy = true;
-                            }
-                        }
-                        Err(err) => {
-                            entry.last_error = Some(err.clone());
-                            entry.policy.state = ServiceRunState::Faulted;
-                            kprintln!(
-                                "[driver] Persistent service '{}' boot autostart failed: {}",
-                                manifest.name,
-                                err
-                            );
-                            driver_host::record_service_receipt(
-                                "boot_service_start",
-                                &manifest,
-                                false,
-                                None,
-                                truncate_utf8_bytes(&err, MAX_RECEIPT_DETAIL_BYTES),
-                            );
-                        }
+        // Distinguish genuinely stale targets (uninstalled/upgraded/rolled back before dequeue)
+        // from real boot failures on a verified current identity (slot cap, unreadable/corrupt
+        // ELF, SHA-256 mismatch, policy rejection, or spawn failure).
+        if let Some(manifest) = driver_host::installed_manifest_for_service(&target.name)
+            && manifest.launch_mode == DriverLaunchMode::Service
+            && manifest.revision == target.revision
+            && manifest.elf_sha256 == target.elf_sha256
+        {
+            let args = default_service_args(&manifest.name);
+            let launch_res = validate_can_start(&sup, &manifest.name)
+                .and_then(|()| load_verified_service_elf(&manifest))
+                .and_then(|elf| spawn_service_process(&sup, &manifest, &elf, args.clone()));
+            sup.prune_inactive_history(Some(&manifest.name));
+            let entry = sup
+                .services
+                .entry(manifest.name.clone())
+                .or_insert_with(|| ManagedService::new(&manifest, args.clone()));
+            entry.revision = manifest.revision;
+            entry.elf_sha256 = manifest.elf_sha256;
+            entry.args = args;
+            match launch_res {
+                Ok(run) => {
+                    let inst = run.instance_id;
+                    if entry.policy.on_manual_start().is_ok() {
+                        entry.last_instance_id = inst;
+                        entry.last_error = None;
+                        entry.running = Some(run);
+                        kprintln!(
+                            "[driver] Persistent service '{}' rev={} started (boot autostart, instance={})",
+                            manifest.name,
+                            manifest.revision,
+                            inst
+                        );
+                        driver_host::record_service_receipt(
+                            "boot_service_start",
+                            &manifest,
+                            true,
+                            None,
+                            format!("persistent service started (instance={inst})"),
+                        );
+                        busy = true;
                     }
                 }
-                Err(_) => {
-                    // Driver was uninstalled, upgraded, or rolled back before autostart dequeued.
+                Err(err) => {
+                    entry.last_error = Some(err.clone());
+                    if entry.policy.state != ServiceRunState::Quarantined {
+                        entry.policy.state = ServiceRunState::Faulted;
+                    }
+                    kprintln!(
+                        "[driver] Persistent service '{}' boot autostart failed: {}",
+                        manifest.name,
+                        err
+                    );
+                    driver_host::record_service_receipt(
+                        "boot_service_start",
+                        &manifest,
+                        false,
+                        None,
+                        truncate_utf8_bytes(&err, MAX_RECEIPT_DETAIL_BYTES),
+                    );
                 }
             }
         }
@@ -707,7 +773,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
     }
     let name = driver_host::req_str(&parsed, "name")?;
     let explicit_args = driver_host::opt_string_array(&parsed, "args")?;
-    let args = explicit_args.unwrap_or_else(default_service_args);
+    let args = explicit_args.unwrap_or_else(|| default_service_args(name));
 
     validate_can_start(&supervisor(), name)?;
     let (manifest, elf) = load_verified_service_manifest_and_elf(name, None)?;
@@ -717,6 +783,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
     let run = spawn_service_process(&sup, &manifest, &elf, args.clone())?;
     let instance_id = run.instance_id;
     let active_grants = run.proc.active_grant_count();
+    sup.prune_inactive_history(Some(&manifest.name));
     let entry = sup
         .services
         .entry(manifest.name.clone())
@@ -766,18 +833,35 @@ pub fn stop_json(body: &str) -> Result<String, String> {
     let name = driver_host::req_str(&parsed, "name")?;
 
     let mut sup = supervisor();
+    let before_q = sup.boot_queue.len();
     sup.boot_queue.retain(|t| t.name != name);
-    let Some(svc) = sup.services.get_mut(name) else {
-        return Err(format!("driver service '{name}' is not registered"));
-    };
-    let was_running = svc.running.is_some();
-    let snap = svc
-        .teardown_running(0, None, 0, "service stopped")
-        .unwrap_or_default();
-    let hw_quarantined = snap.hardware_quarantined();
-    svc.policy.on_manual_stop(hw_quarantined);
-    let final_state = svc.policy.state.as_str();
-    let inst = svc.last_instance_id;
+    let cancelled_queued = sup.boot_queue.len() < before_q;
+    let (was_running, snap, hw_quarantined, final_state, inst) =
+        if let Some(svc) = sup.services.get_mut(name) {
+            let was_running = svc.running.is_some();
+            let snap = svc
+                .teardown_running(0, None, 0, "service stopped")
+                .unwrap_or_default();
+            let hw_quarantined = snap.hardware_quarantined();
+            svc.policy.on_manual_stop(hw_quarantined);
+            (
+                was_running,
+                snap,
+                hw_quarantined,
+                svc.policy.state.as_str(),
+                svc.last_instance_id,
+            )
+        } else if cancelled_queued {
+            (
+                false,
+                ServiceTeardownSnapshot::default(),
+                false,
+                ServiceRunState::Stopped.as_str(),
+                0,
+            )
+        } else {
+            return Err(format!("driver service '{name}' is not registered"));
+        };
     drop(sup);
 
     if let Some(manifest) = driver_host::installed_manifest_for_service(name) {
@@ -787,15 +871,16 @@ pub fn stop_json(body: &str) -> Result<String, String> {
             true,
             None,
             format!(
-                "stopped (was_running={was_running} revoked={} active_grants={} leaked={} state={final_state})",
+                "stopped (was_running={was_running} cancelled_queued={cancelled_queued} revoked={} active_grants={} leaked={} state={final_state})",
                 snap.total_revoked, snap.active_grants_after, snap.leaked_bytes
             ),
         );
     }
     kprintln!(
-        "[driver] service '{}' stopped (was_running={} revoked={} active_grants_after={} leaked={} state={})",
+        "[driver] service '{}' stopped (was_running={} cancelled_queued={} revoked={} active_grants_after={} leaked={} state={})",
         name,
         was_running,
+        cancelled_queued,
         snap.total_revoked,
         snap.active_grants_after,
         snap.leaked_bytes,
@@ -803,11 +888,13 @@ pub fn stop_json(body: &str) -> Result<String, String> {
     );
     let esc = crate::tools::json_escape;
     Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"was_running\":{},\"instance_id\":{},\"state\":\"{}\",\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"iommu_quarantined\":{},\"allocated_bytes\":{}}}\n",
+        "{{\"ok\":true,\"name\":\"{}\",\"was_running\":{},\"cancelled_queued\":{},\"instance_id\":{},\"state\":\"{}\",\"exit_code\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"iommu_quarantined\":{},\"allocated_bytes\":{}}}\n",
         esc(name),
         was_running,
+        cancelled_queued,
         inst,
         final_state,
+        snap.exit_code,
         snap.total_revoked,
         snap.active_grants_after,
         snap.leaked_bytes,
@@ -854,45 +941,55 @@ pub fn call_json(body: &str) -> Result<String, String> {
     ))
 }
 
+fn format_completed_reply_json(name: &str, rep: &ServiceReply) -> String {
+    let esc = crate::tools::json_escape;
+    let payload_str = String::from_utf8_lossy(&rep.payload);
+    let err_json = match rep.error.as_deref() {
+        Some(e) => format!("\"{}\"", esc(e)),
+        None => String::from("null"),
+    };
+    format!(
+        "{{\"ok\":{},\"pending\":false,\"name\":\"{}\",\"req_id\":{},\"instance_id\":{},\"status\":{},\"payload\":\"{}\",\"error\":{}}}\n",
+        rep.ok,
+        esc(name),
+        rep.req_id,
+        rep.instance_id,
+        rep.status,
+        esc(&payload_str),
+        err_json
+    )
+}
+
 /// Polls the status or completed reply for an IPC request previously submitted via `service_call`.
 pub fn reply_json(name: &str, req_id: u64) -> String {
     let esc = crate::tools::json_escape;
     let sup = supervisor();
-    let Some(svc) = sup.services.get(name) else {
+    if let Some(svc) = sup.services.get(name) {
+        if let Some(rep) = svc.find_reply(req_id) {
+            return format_completed_reply_json(name, &rep);
+        }
+        if svc.is_req_pending(req_id) {
+            let inst = svc
+                .running
+                .as_ref()
+                .map_or(svc.last_instance_id, |r| r.instance_id);
+            return format!(
+                "{{\"ok\":true,\"pending\":true,\"name\":\"{}\",\"req_id\":{},\"instance_id\":{},\"state\":\"{}\"}}\n",
+                esc(name),
+                req_id,
+                inst,
+                svc.policy.state.as_str()
+            );
+        }
+    }
+    if let Some(rep) = sup.find_retired_reply(name, req_id) {
+        return format_completed_reply_json(name, &rep);
+    }
+    if !sup.services.contains_key(name) {
         return format!(
             "{{\"ok\":false,\"pending\":false,\"error\":\"unknown driver service '{}'\",\"req_id\":{}}}\n",
             esc(name),
             req_id
-        );
-    };
-    if let Some(rep) = svc.find_reply(req_id) {
-        let payload_str = String::from_utf8_lossy(&rep.payload);
-        let err_json = match rep.error.as_deref() {
-            Some(e) => format!("\"{}\"", esc(e)),
-            None => String::from("null"),
-        };
-        return format!(
-            "{{\"ok\":{},\"pending\":false,\"name\":\"{}\",\"req_id\":{},\"instance_id\":{},\"status\":{},\"payload\":\"{}\",\"error\":{}}}\n",
-            rep.ok,
-            esc(name),
-            rep.req_id,
-            rep.instance_id,
-            rep.status,
-            esc(&payload_str),
-            err_json
-        );
-    }
-    if svc.is_req_pending(req_id) {
-        let inst = svc
-            .running
-            .as_ref()
-            .map_or(svc.last_instance_id, |r| r.instance_id);
-        return format!(
-            "{{\"ok\":true,\"pending\":true,\"name\":\"{}\",\"req_id\":{},\"instance_id\":{},\"state\":\"{}\"}}\n",
-            esc(name),
-            req_id,
-            inst,
-            svc.policy.state.as_str()
         );
     }
     format!(

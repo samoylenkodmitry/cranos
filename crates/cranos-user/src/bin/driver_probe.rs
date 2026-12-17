@@ -1183,6 +1183,16 @@ fn run_service_sim(sim: GrantInfoEntry) -> i32 {
             if let Err(rc) = svc_send_reply(req_id, st, reply.as_bytes()) {
                 return rc;
             }
+        } else if let Some(ms_str) = cmd.strip_prefix("delay:") {
+            let ms = ms_str.parse::<u64>().unwrap_or(100).min(5_000);
+            let deadline = sys::clock_nanos().saturating_add(ms.saturating_mul(1_000_000));
+            while sys::clock_nanos() < deadline {
+                core::hint::spin_loop();
+            }
+            let reply = format!("SIM_DELAY_OK ms={ms}");
+            if let Err(rc) = svc_send_reply(req_id, 0, reply.as_bytes()) {
+                return rc;
+            }
         } else if cmd == "crash" {
             unsafe {
                 asm!("ud2", options(noreturn));
@@ -1262,6 +1272,16 @@ fn run_service_usb_serial(usb: GrantInfoEntry) -> i32 {
                         return r;
                     }
                 }
+            }
+        } else if let Some(ms_str) = cmd.strip_prefix("delay:") {
+            let ms = ms_str.parse::<u64>().unwrap_or(100).min(5_000);
+            let deadline = sys::clock_nanos().saturating_add(ms.saturating_mul(1_000_000));
+            while sys::clock_nanos() < deadline {
+                core::hint::spin_loop();
+            }
+            let reply = format!("USB_DELAY_OK ms={ms}");
+            if let Err(rc) = svc_send_reply(req_id, 0, reply.as_bytes()) {
+                return rc;
             }
         } else if cmd == "crash" {
             unsafe {

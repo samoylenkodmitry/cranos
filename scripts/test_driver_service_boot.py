@@ -90,6 +90,16 @@ def wait_service_state(
     raise AssertionError(f"service {name!r} did not reach state={state} min_inst={min_instance_id}: {last}")
 
 
+def wait_inflight(client: CranosClient, name: str, timeout_s: float = 5.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        svc = find_service(get_json(client, "/drivers"), name)
+        if svc is not None and svc.get("pending_requests", 1) == 0:
+            return
+        time.sleep(0.005)
+    raise AssertionError(f"service {name!r} did not dequeue pending request into in_flight")
+
+
 def service_call_and_wait(
     client: CranosClient,
     name: str,
@@ -253,6 +263,34 @@ def exercise_boot1(port: int, label: str, echo_server: UsbSerialEchoServer):
     r_x2 = service_call_and_wait(client, "svc-sim", "xor:deadbeef")
     assert "SIM_XOR_OK data0=0x7b08e4b5 irq=1" in r_x2["payload"] and r_x2["instance_id"] == inst1, r_x2
 
+    # Cancel a finite delayed in-flight call while a 2nd caller is queued behind it:
+    # - 1st caller immediately sees terminal "request cancelled".
+    # - Daemon finishes delayed work, late reply is discarded cleanly (Ok(())), zero restarts!
+    # - 2nd caller succeeds on the EXACT SAME instance_id, and 1st caller stays "request cancelled".
+    delay_call = post_json(client, "/drivers/service/call", {"name": "svc-sim", "payload": "delay:250"})
+    wait_inflight(client, "svc-sim")
+    queued_call = post_json(client, "/drivers/service/call", {"name": "svc-sim", "payload": "xor:0000beef"})
+    cancel_delay = post_json(
+        client,
+        "/drivers/service/cancel_call",
+        {"name": "svc-sim", "id": delay_call["req_id"]},
+    )
+    assert cancel_delay["ok"] and cancel_delay["cancelled"], cancel_delay
+    rep_cancelled = get_json(client, f"/drivers/service/reply?name=svc-sim&id={delay_call['req_id']}")
+    assert not rep_cancelled["pending"] and not rep_cancelled["ok"] and rep_cancelled["error"] == "request cancelled", rep_cancelled
+    deadline = time.monotonic() + 15.0
+    rep_queued = None
+    while time.monotonic() < deadline:
+        rep_queued = get_json(client, f"/drivers/service/reply?name=svc-sim&id={queued_call['req_id']}")
+        if not rep_queued.get("pending", False):
+            break
+        time.sleep(0.02)
+    assert rep_queued and rep_queued["ok"] and "SIM_XOR_OK" in rep_queued["payload"] and rep_queued["instance_id"] == inst1, rep_queued
+    svc_no_restart = find_service(get_json(client, "/drivers"), "svc-sim")
+    assert svc_no_restart["restarts"] == 0 and svc_no_restart["instance_id"] == inst1, svc_no_restart
+    rep_still_cancelled = get_json(client, f"/drivers/service/reply?name=svc-sim&id={delay_call['req_id']}")
+    assert not rep_still_cancelled["ok"] and rep_still_cancelled["error"] == "request cancelled", rep_still_cancelled
+
     # Inject Ring-3 #UD crash -> aborts in-flight call, revokes grants, auto-restarts with inst1 + 1.
     r_crash = service_call_and_wait(client, "svc-sim", "crash", expect_ok=False)
     assert not r_crash["ok"] and "fault vector 6" in (r_crash.get("error") or ""), r_crash
@@ -294,9 +332,15 @@ def exercise_boot1(port: int, label: str, echo_server: UsbSerialEchoServer):
     )
     assert cancel_req["ok"] and cancel_req["cancelled"], cancel_req
     stop_sim = post_json(client, "/drivers/service/stop", {"name": "svc-sim"})
-    assert stop_sim["ok"] and stop_sim["was_running"] and stop_sim["active_grants_after"] == 0 and stop_sim["leaked_bytes"] == 0, stop_sim
+    assert (
+        stop_sim["ok"]
+        and stop_sim["was_running"]
+        and stop_sim["exit_code"] == -1
+        and stop_sim["active_grants_after"] == 0
+        and stop_sim["leaked_bytes"] == 0
+    ), stop_sim
     print(
-        f"PASS [{label}] svc-sim persistent IPC, #UD crash-restart cap (3/3), spin p99={p99_ms:.2f}ms & clean stop",
+        f"PASS [{label}] svc-sim persistent IPC, delayed-cancel+queued-caller (0 restarts), #UD cap (3/3), spin p99={p99_ms:.2f}ms & abnormal stop",
         flush=True,
     )
 
@@ -394,17 +438,80 @@ def exercise_boot1(port: int, label: str, echo_server: UsbSerialEchoServer):
     st_end = get_json(client, "/drivers")
     assert not st_end["iommu_driver_domain_active"], st_end
     assert st_end["services_running"] == 0 and st_end["allocated_bytes"] == 0, st_end
+
+    # 6. Stopped history entries MUST NOT consume the 4 active service slots (stop A..D, start E).
+    for extra_name in ("svc-extra1", "svc-extra2"):
+        tr = post_json(
+            client,
+            "/drivers/trial",
+            {
+                "name": extra_name,
+                "revision": 1,
+                "launch_mode": "service",
+                "elf": "DRVPROBE.ELF",
+                "device": {"kind": "sim", "device_id": 1},
+                "capabilities": [{"kind": "sim_device", "device_id": 1, "max_regs": 16, "allow_write": True}],
+                "args": ["drvprobe", "sim_probe", "1"],
+            },
+        )
+        assert wait_driver_job(client, tr["id"])["passed"]
+        post_json(client, "/drivers/install", {"name": extra_name, "revision": 1})
+    # Start & stop 4th distinct service (svc-extra1) so 4 stopped entries exist in history,
+    # then verify starting 5th distinct service (svc-extra2) succeeds cleanly!
+    post_json(client, "/drivers/service/start", {"name": "svc-extra1"})
+    post_json(client, "/drivers/service/stop", {"name": "svc-extra1"})
+    st_4_stopped = get_json(client, "/drivers")
+    assert st_4_stopped["services_running"] == 0 and len(st_4_stopped["services"]) >= 4, st_4_stopped
+    start_5th = post_json(client, "/drivers/service/start", {"name": "svc-extra2"})
+    assert start_5th["ok"], start_5th
+    r5 = service_call_and_wait(client, "svc-extra2", "ping")
+    assert r5["payload"] == "SIM_SVC_PONG", r5
+    stop_5th = post_json(client, "/drivers/service/stop", {"name": "svc-extra2"})
+    assert stop_5th["ok"] and stop_5th["leaked_bytes"] == 0 and stop_5th["allocated_bytes"] == 0, stop_5th
+    post_json(client, "/drivers/uninstall", {"name": "svc-extra1"})
+    post_json(client, "/drivers/uninstall", {"name": "svc-extra2"})
+
+    # 7. Install a 4th persistent service backed by a distinct ELF (`BADPROBE.ELF`) that we will
+    #    corrupt on disk before Boot 2 to verify boot autostart records an explicit failure receipt.
+    bad_trial = post_json(
+        client,
+        "/drivers/trial",
+        {
+            "name": "svc-bad-elf",
+            "revision": 1,
+            "launch_mode": "service",
+            "elf": "BADPROBE.ELF",
+            "device": {"kind": "sim", "device_id": 1},
+            "capabilities": [{"kind": "sim_device", "device_id": 1, "max_regs": 16, "allow_write": True}],
+            "args": ["drvprobe", "sim_probe", "1"],
+        },
+    )
+    assert wait_driver_job(client, bad_trial["id"])["passed"]
+    post_json(client, "/drivers/install", {"name": "svc-bad-elf", "revision": 1})
     print(
-        f"PASS [{label}] svc-edu persistent PCI IOMMU+MSI daemon ({edu_bdf}, 2 DMA+MSI calls, zero leaks)",
+        f"PASS [{label}] svc-edu persistent PCI IOMMU+MSI daemon ({edu_bdf}, 2 DMA+MSI calls, 5th-service start after 4 stops, zero leaks)",
         flush=True,
     )
 
 
 def exercise_boot2(port: int, label: str, echo_server: UsbSerialEchoServer):
     client = CranosClient("127.0.0.1", port)
-    # Wait for all 3 persistent services to auto-start lazily after cold reboot without LLM.
+    # Wait for all 3 valid persistent services to auto-start and `svc-bad-elf` to fail explicitly.
     for name in ("svc-sim", "svc-ftdi", "svc-edu"):
         wait_service_state(client, name, state="running", timeout_s=20.0)
+    bad_svc = wait_service_state(client, "svc-bad-elf", state="faulted", timeout_s=20.0)
+    assert "SHA-256 mismatch" in (bad_svc.get("last_error") or ""), bad_svc
+    receipts = get_json(client, "/drivers/receipts")["receipts"]
+    bad_receipts = [
+        r
+        for r in receipts
+        if r.get("action") == "boot_service_start"
+        and r.get("driver") == "svc-bad-elf"
+        and not r.get("ok", True)
+        and "SHA-256 mismatch" in r.get("detail", "")
+    ]
+    assert bad_receipts, f"missing boot_service_start failure receipt for svc-bad-elf: {receipts[-8:]}"
+
     st = get_json(client, "/drivers")
     assert st["service_autostart_pending"] == 0 and st["services_running"] == 3, st
     assert st["iommu_driver_domain_active"], st
@@ -421,15 +528,23 @@ def exercise_boot2(port: int, label: str, echo_server: UsbSerialEchoServer):
     r_edu = service_call_and_wait(client, "svc-edu", "dma:a7")
     assert "PCI_DMA_OK" in r_edu["payload"] and "seed=0xa7 bytes=64 irqs=2" in r_edu["payload"], r_edu
     print(
-        f"PASS [{label}] Boot 2 cold-reboot autostart: all 3 persistent services live without LLM (Sim + FTDI + PCI IOMMU+MSI)",
+        f"PASS [{label}] Boot 2 cold-reboot autostart: 3 valid services live + corrupt-ELF boot failure receipt recorded",
         flush=True,
     )
 
-    # Uninstalling a running persistent service MUST tear it down cleanly FIRST.
+    # Uninstalling a running persistent service with an in-flight call MUST tear it down cleanly
+    # AND preserve the caller's terminal "driver uninstalled" reply instead of "unknown driver service".
+    inflight_uninst = post_json(client, "/drivers/service/call", {"name": "svc-ftdi", "payload": "delay:600"})
+    wait_inflight(client, "svc-ftdi")
     uninst = post_json(client, "/drivers/uninstall", {"name": "svc-ftdi"})
     assert uninst["ok"], uninst
+    rep_uninst = get_json(client, f"/drivers/service/reply?name=svc-ftdi&id={inflight_uninst['req_id']}")
+    assert not rep_uninst["pending"] and not rep_uninst["ok"] and rep_uninst["error"] == "driver uninstalled", rep_uninst
     st_after_uninst = get_json(client, "/drivers")
     assert find_service(st_after_uninst, "svc-ftdi") is None and st_after_uninst["services_running"] == 2, st_after_uninst
+
+    # Clean up `svc-bad-elf` so Boot 3 exercises clean `svc-edu` cancel-before-late-reply teardown.
+    post_json(client, "/drivers/uninstall", {"name": "svc-bad-elf"})
 
     # Hostile persistent PCI service fires 4 KiB OOB DMA and refuses to exit -> kernel proactive
     # hardware IOMMU fault detector kills it, aborts IPC, and permanently quarantines it!
@@ -445,7 +560,45 @@ def exercise_boot2(port: int, label: str, echo_server: UsbSerialEchoServer):
     st_final = get_json(client, "/drivers")
     assert st_final["services_running"] == 0 and st_final["allocated_bytes"] == 0, st_final
     print(
-        f"PASS [{label}] Boot 2 live uninstall teardown + proactive hostile OOB DMA IOMMU quarantine (allocated_bytes=0)",
+        f"PASS [{label}] Boot 2 live uninstall preserved abort reply + proactive hostile OOB DMA IOMMU quarantine (allocated_bytes=0)",
+        flush=True,
+    )
+
+
+def exercise_boot3_cancel_stop_quarantine(port: int, label: str):
+    """Boot 3: verify cancelling an active legacy PCI DMA call followed immediately by service_stop
+    before the late reply retains physical in-flight ownership and forces abnormal fail-closed
+    IOMMU quarantine."""
+    client = CranosClient("127.0.0.1", port)
+    wait_service_state(client, "svc-edu", state="running", timeout_s=20.0)
+    wait_service_state(client, "svc-sim", state="running", timeout_s=20.0)
+    dma_call = post_json(client, "/drivers/service/call", {"name": "svc-edu", "payload": "dma:cc"})
+    # Confirm Ring-3 dequeued `dma:cc` into physical `in_flight` (QEMU `edu` takes 100 ms per DMA).
+    wait_inflight(client, "svc-edu")
+    time.sleep(0.015)
+    cancel = post_json(
+        client,
+        "/drivers/service/cancel_call",
+        {"name": "svc-edu", "id": dma_call["req_id"]},
+    )
+    assert cancel["ok"] and cancel["cancelled"], cancel
+    stop_edu = post_json(client, "/drivers/service/stop", {"name": "svc-edu"})
+    assert (
+        stop_edu["ok"]
+        and stop_edu["was_running"]
+        and stop_edu["exit_code"] == -1
+        and stop_edu["iommu_quarantined"]
+        and stop_edu["state"] == "quarantined"
+        and stop_edu["active_grants_after"] == 0
+        and stop_edu["leaked_bytes"] == 0
+    ), stop_edu
+    # Caller retains single terminal "request cancelled" reply (no duplicate abort overwrite).
+    rep = get_json(client, f"/drivers/service/reply?name=svc-edu&id={dma_call['req_id']}")
+    assert not rep["pending"] and not rep["ok"] and rep["error"] == "request cancelled", rep
+    post_json(client, "/drivers/service/stop", {"name": "svc-sim"})
+    assert get_json(client, "/drivers")["allocated_bytes"] == 0
+    print(
+        f"PASS [{label}] Boot 3 cancel+stop before late reply forced abnormal teardown & legacy PCI IOMMU quarantine",
         flush=True,
     )
 
@@ -454,12 +607,16 @@ def run_backend(tmp: Path, efi: Path, driver: Path, iommu: str):
     label = "amd-vi" if iommu == "amd" else "intel-vtd"
     sub = tmp / label
     sub.mkdir()
+    bad_marker = b"CRANOS_BAD_ELF_TEST_MARKER_01\x00"
+    corrupt_marker = b"CRANOS_BAD_ELF_CORRUPTED___01\x00"
+    bad_elf = sub / "badprobe.elf"
+    bad_elf.write_bytes(driver.read_bytes() + bad_marker)
     image = sub / f"{label}.img"
     build_image(
         str(efi),
         str(image),
         None,
-        extra_esp_files=[("DRVPROBE.ELF", str(driver))],
+        extra_esp_files=[("DRVPROBE.ELF", str(driver)), ("BADPROBE.ELF", str(bad_elf))],
         net_cfg=NETWORK,
     )
     ser_sock = sub / "usbser.sock"
@@ -486,6 +643,20 @@ def run_backend(tmp: Path, efi: Path, driver: Path, iommu: str):
             extra_devices=devices,
             exercise=lambda port: exercise_boot1(port, label, echo_server),
         )
+        # Corrupt the persisted `.DRV` copy of `BADPROBE.ELF` on the ESP before Boot 2.
+        raw_img = bytearray(image.read_bytes())
+        occurrences = 0
+        pos = 0
+        while True:
+            idx = raw_img.find(bad_marker, pos)
+            if idx < 0:
+                break
+            raw_img[idx : idx + len(bad_marker)] = corrupt_marker
+            occurrences += 1
+            pos = idx + len(bad_marker)
+        assert occurrences >= 2, f"expected BADPROBE.ELF + installed .DRV copy in ESP, found {occurrences}"
+        image.write_bytes(raw_img)
+
         boot2 = sub / "boot2"
         boot2.mkdir()
         probe(
@@ -493,6 +664,14 @@ def run_backend(tmp: Path, efi: Path, driver: Path, iommu: str):
             image,
             extra_devices=devices,
             exercise=lambda port: exercise_boot2(port, label, echo_server),
+        )
+        boot3 = sub / "boot3"
+        boot3.mkdir()
+        probe(
+            boot3,
+            image,
+            extra_devices=devices,
+            exercise=lambda port: exercise_boot3_cancel_stop_quarantine(port, label),
         )
     finally:
         echo_server.close()

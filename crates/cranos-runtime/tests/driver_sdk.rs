@@ -1377,6 +1377,8 @@ fn driver_service_channel_bounds_peek_commit_forgery_cancel_and_abort() {
     assert!(r1.ok && r1.instance_id == 42 && r1.payload == b"ok-1");
 
     // Explicit cancellation works for both queued and in-flight requests.
+    // For an in-flight request, physical ownership stays held until the matching late reply
+    // arrives (discarded with Ok(()) without overwriting the caller's terminal cancelled reply).
     assert!(ch.cancel_request(3));
     assert!(!ch.is_pending(3));
     assert_eq!(
@@ -1385,16 +1387,43 @@ fn driver_service_channel_bounds_peek_commit_forgery_cancel_and_abort() {
     );
     assert!(ch.commit_in_flight(2));
     assert!(ch.cancel_request(2));
+    assert!(!ch.cancel_request(2));
+    assert!(!ch.is_pending(2));
+    assert_eq!(ch.in_flight_id(), Some(2));
+    assert_eq!(ch.peek_next_request(), None);
+    assert_eq!(
+        ch.peek_reply(2).unwrap().error.as_deref(),
+        Some("request cancelled")
+    );
+    // Forged replies remain rejected while #2 is physically in flight; the matching late reply
+    // succeeds cleanly, releases in_flight, preserves "request cancelled", and rejects duplicates.
+    assert_eq!(ch.submit_reply(4, 0, b"forged".to_vec()), Err(EINVAL));
+    assert_eq!(ch.submit_reply(2, 0, b"late".to_vec()), Ok(()));
     assert_eq!(ch.in_flight_id(), None);
-    assert_eq!(ch.submit_reply(2, 0, b"late".to_vec()), Err(EINVAL));
+    assert_eq!(ch.requests_handled(), 1);
+    assert_eq!(
+        ch.peek_reply(2).unwrap().error.as_deref(),
+        Some("request cancelled")
+    );
+    assert_eq!(ch.submit_reply(2, 0, b"dup-late".to_vec()), Err(EINVAL));
+    // Next queued request (#4) now dispatches immediately.
+    assert_eq!(ch.peek_next_request(), Some((4, b"req-4".as_slice())));
 
-    // Abort wakes both in-flight and remaining queued callers cleanly.
+    // Cancelling #4 in flight followed by abort_all clears physical in_flight WITHOUT recording a
+    // second abort reply for #4, while still aborting remaining queued requests (#5..#8).
     assert!(ch.commit_in_flight(4));
+    assert!(ch.cancel_request(4));
+    assert_eq!(ch.in_flight_id(), Some(4));
     let aborted = ch.abort_all("service crashed");
-    assert_eq!(aborted.len(), 5);
+    assert_eq!(aborted.len(), 4);
     assert!(!ch.has_work());
+    assert_eq!(ch.in_flight_id(), None);
     assert_eq!(
         ch.peek_reply(4).unwrap().error.as_deref(),
+        Some("request cancelled")
+    );
+    assert_eq!(
+        ch.peek_reply(5).unwrap().error.as_deref(),
         Some("service crashed")
     );
 }

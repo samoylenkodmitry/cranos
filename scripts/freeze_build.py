@@ -30,6 +30,51 @@ def check_pin(value):
     return value
 
 
+def verified_settings(stdout, expected_sha256, package):
+    """Project one successful worker's exact stdout into v2 compiler records.
+
+    The caller supplies an independent digest and the frozen package directory.
+    The runtime checks the settings again when it loads the pinned volume.
+    """
+    if len(stdout) > 32768 or hashlib.sha256(stdout).hexdigest() != check_pin(expected_sha256):
+        raise ValueError("unexpected build script output")
+    if stdout and not stdout.endswith(b"\n"):
+        raise ValueError("incomplete build script line")
+    fields = []
+    seen = set()
+    for line in stdout.decode("ascii").split("\n")[:-1]:
+        key, sep, val = line.partition("=")
+        if not sep:
+            raise ValueError("invalid build script line")
+        if key == "cargo:rerun-if-changed":
+            if not re.fullmatch(r"[a-zA-Z_0-9][a-zA-Z_0-9.-]{0,127}", val):
+                raise ValueError("invalid tracked file name")
+            source = package / val
+            if source.is_symlink() or not source.is_file():
+                raise ValueError("missing tracked file in frozen package")
+            continue
+        if key == "cargo:rustc-env":
+            name, sep, value = val.partition("=")
+            if (not sep or not re.fullmatch(r"CFG_[A-Z0-9_]{1,60}", name)
+                    or not re.fullmatch(r"[ -~]{0,256}", value)):
+                raise ValueError("invalid compiler environment")
+        else:
+            if key == "cargo:rustc-cfg":
+                name = val
+            elif key == "cargo:rustc-check-cfg" and val.startswith("cfg(") and val.endswith(")"):
+                name = val[4:-1]
+            else:
+                raise ValueError("unsupported build script output")
+            if (not re.fullmatch(r"[a-z][a-zA-Z0-9_]{0,63}", name)
+                    or name in ("test", "debug_assertions", "feature", "proc_macro")):
+                raise ValueError("invalid cfg name")
+        if (key, name) in seen or len(fields) >= 32:
+            raise ValueError("duplicate or excessive compiler settings")
+        seen.add((key, name))
+        fields.append(line)
+    return fields
+
+
 def project(root, dest, snapshot, toolchain, graph, metadata):
     """Normalize paths and edge indices. Never forward Cargo command lines to a worker."""
     if graph["version"] != 1 or len(graph["roots"]) != 1 or not 1 <= len(graph["units"]) <= 32:

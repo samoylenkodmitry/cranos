@@ -10,10 +10,54 @@ import tempfile
 import time
 
 from cranos_ctl import CranosClient
+from freeze_build import verified_settings, write_volume
 from make_usb_image import build_image
+from pack_source_store import pack
 from test_native_compiler_boot import ROOT, call_tool, extract_build_id, wait_scan
 from test_task_boot import probe
 from test_worker_boot import NETWORK, get_json, post_json, wait_worker
+
+
+def settings_volume(tmp, compiler_pin):
+    """Exercise two different build script results with one compiler and one source."""
+    tree = tmp / "settings"
+    package = tree / "cranos"
+    package.mkdir(parents=True)
+    (package / "Cargo.lock").write_text("version = 4\n")
+    (package / "lib.rs").write_text("""#![no_std]
+#[cfg(any(all(first, second), not(any(first, second))))]
+compile_error!("expected exactly one cfg");
+pub fn value() -> &'static str {
+    concat!(env!("CFG_LABEL"), "\\n")
+}
+""")
+    (package / "main.rs").write_text("""#![no_std]
+#![no_main]
+extern crate cranos_hosted;
+#[cfg(any(first, second))]
+compile_error!("dependency settings leaked");
+const _: () = assert!(option_env!("CFG_LABEL").is_none());
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.boot")]
+pub extern "C" fn _start(version: u64) -> ! {
+    unsafe { cranos_hosted::run(version, entry) }
+}
+fn entry() -> i32 {
+    cranos_hosted::sys::write(1, one::value().as_bytes());
+    cranos_hosted::sys::write(1, two::value().as_bytes());
+    0
+}
+""")
+    snapshot = pack(tree, tmp / "settings-store")
+    plan = [f"v2 {compiler_pin} {snapshot}"]
+    for name, cfg, label in [("one", "first", "first value=1"), ("two", "second", "second value=2")]:
+        plan.append(f"{name} 2024 cranos/lib.rs")
+        output = f"cargo:rustc-cfg={cfg}\ncargo:rustc-env=CFG_LABEL={label}\n".encode()
+        plan.extend(verified_settings(output, hashlib.sha256(output).hexdigest(), package))
+    plan.append("app 2024 cranos/main.rs one=0 two=1")
+    (tree / "plan").write_text("\n".join(plan) + "\n")
+    disk = tmp / "settings.img"
+    return disk, write_volume(tree, disk)
 
 
 def run(tmp, args):
@@ -101,6 +145,17 @@ def run(tmp, args):
         image.seek(offset)
         image.write(bytes([byte ^ 1]))
     rejection((source,), "invalid source object")
+
+    settings, settings_pin = settings_volume(tmp, args.compiler_pin)
+
+    def check_settings(port):
+        _, build = activate(port)
+        result = build(f"build --frozen {settings_pin} --exec")
+        assert "exit_status=0" in result and "worker_allocated_after=0 arena_bytes_after=0" in result, result
+        assert "CRANOS_LD_EXEC rc=0 fault=0 stdout=first value=1\nsecond value=2" in result, result
+        print("PASS frozen compiler settings stayed local to each dependency", flush=True)
+
+    probe(tmp, esp, volumes=(compiler, settings), virtual_clock=True, memory_mib=4096, exercise=check_settings)
 
 
 if __name__ == "__main__":

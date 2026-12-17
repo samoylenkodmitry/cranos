@@ -304,10 +304,13 @@ async fn run_native_workspace(
     let mut rustc_slices = 0u64;
     let mut rustc_peak = 0usize;
     let mut compiler_log = String::new();
-    for (i, (rustc_args, output)) in plan.invocations(is_sandbox).enumerate() {
+    for (i, step) in plan.invocations(is_sandbox).enumerate() {
+        let output = step.output;
+        let mut env = step.env;
+        env.push((String::from("RUSTC_BOOTSTRAP"), String::from("1")));
         let rustc_cfg = WorkerConfig {
-            args: rustc_args,
-            env: alloc::vec![(String::from("RUSTC_BOOTSTRAP"), String::from("1"))],
+            args: step.args,
+            env,
             stdin: Vec::new(),
             memory_limit: 768 << 20,
             time_budget_ns: 120_000_000_000,

@@ -122,6 +122,72 @@ struct Unit {
     path: String,
     features: Vec<String>,
     deps: Vec<(String, usize)>,
+    settings: Settings,
+}
+
+/// Only compiler inputs from the pinned plan can reach the invocation.
+/// An environment value is always a single value, never an argument string.
+#[derive(Default)]
+struct Settings {
+    flags: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+pub struct Invocation {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub output: String,
+}
+
+impl Settings {
+    fn record(&mut self, field: &str) -> Result<()> {
+        if self.flags.len() + self.env.len() >= 32 {
+            return Err("too many frozen compiler settings");
+        }
+        if let Some(pair) = field.strip_prefix("rustc-env=") {
+            let (key, value) = pair.split_once('=').ok_or("invalid frozen environment")?;
+            // Allow configuration data only. No rustc, loader or process controls.
+            if !key.starts_with("CFG_")
+                || !(5..=64).contains(&key.len())
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                || value.len() > 256
+                || !value.bytes().all(|b| (b' '..=b'~').contains(&b))
+                || self.env.iter().any(|(k, _)| k == key)
+            {
+                return Err("invalid or repeated frozen environment key or value");
+            }
+            self.env.push((key.into(), value.into()));
+            return Ok(());
+        }
+        let (name, check) = if let Some(name) = field.strip_prefix("rustc-cfg=") {
+            (name, false)
+        } else if let Some(name) = field
+            .strip_prefix("rustc-check-cfg=cfg(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            (name, true)
+        } else {
+            return Err("unsupported frozen compiler setting");
+        };
+        if !ident(name)
+            || !name.as_bytes()[0].is_ascii_lowercase()
+            || matches!(name, "test" | "debug_assertions" | "feature" | "proc_macro")
+        {
+            return Err("invalid frozen cfg name");
+        }
+        let flag = if check {
+            format!("--check-cfg=cfg({name})")
+        } else {
+            format!("--cfg={name}")
+        };
+        if self.flags.contains(&flag) {
+            return Err("duplicate frozen cfg");
+        }
+        self.flags.push(flag);
+        Ok(())
+    }
 }
 
 fn ident(s: &str) -> bool {
@@ -137,15 +203,24 @@ impl Plan {
             .map_err(|_| "invalid frozen plan encoding")?
             .lines();
         let header: Vec<_> = rows.next().unwrap_or_default().split(' ').collect();
-        let ["v1", toolchain, snapshot] = header.as_slice() else {
+        let [version @ ("v1" | "v2"), toolchain, snapshot] = header.as_slice() else {
             return Err("invalid frozen plan header");
         };
         if digest(toolchain)? != compiler {
             return Err("frozen toolchain mismatch");
         }
         let snapshot = digest(snapshot)?;
-        let mut units = Vec::new();
+        let mut units: Vec<Unit> = Vec::new();
         for row in rows {
+            if *version == "v2"
+                && let Some(field) = row.strip_prefix("cargo:")
+            {
+                let unit = units
+                    .last_mut()
+                    .ok_or("compiler setting before first unit")?;
+                unit.settings.record(field)?;
+                continue;
+            }
             let mut parts = row.split(' ');
             let name = parts.next().unwrap_or_default();
             let edition = parts.next().unwrap_or_default();
@@ -198,6 +273,7 @@ impl Plan {
                 path: path.into(),
                 features,
                 deps,
+                settings: Settings::default(),
             });
         }
         let mut used = vec![false; units.len()];
@@ -226,14 +302,12 @@ impl Plan {
                 path: path.into(),
                 features: Vec::new(),
                 deps: Vec::new(),
+                settings: Settings::default(),
             }],
         }
     }
 
-    pub fn invocations(
-        &self,
-        sandbox: bool,
-    ) -> impl ExactSizeIterator<Item = (Vec<String>, String)> {
+    pub fn invocations(&self, sandbox: bool) -> impl ExactSizeIterator<Item = Invocation> {
         (0..self.units.len()).map(move |i| self.invocation(i, sandbox))
     }
 
@@ -245,7 +319,7 @@ impl Plan {
         }
     }
 
-    fn invocation(&self, i: usize, sandbox: bool) -> (Vec<String>, String) {
+    fn invocation(&self, i: usize, sandbox: bool) -> Invocation {
         let root = i + 1 == self.units.len();
         let unit = &self.units[i];
         let output = if !root {
@@ -284,7 +358,12 @@ impl Plan {
         for feature in &unit.features {
             args.push(format!("--cfg=feature=\"{feature}\""));
         }
+        args.extend(unit.settings.flags.iter().cloned());
         args.extend(["-o".into(), format!("/{output}"), format!("/{}", unit.path)]);
-        (args, output)
+        Invocation {
+            args,
+            output,
+            env: unit.settings.env.clone(),
+        }
     }
 }

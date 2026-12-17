@@ -26,7 +26,11 @@ impl Source for Disk {
 const GRAPH: &str = "dep 2021 vendor/dep/src/lib.rs +alloc\nlib 2024 cranos/lib.rs renamed=0\napp 2024 cranos/main.rs lib=1\n";
 
 fn volume(graph: &str) -> (Disk, Id) {
-    let plan = format!("v1 {} {}\n{graph}", "aa".repeat(32), "bb".repeat(32));
+    versioned("v1", graph)
+}
+
+fn versioned(version: &str, graph: &str) -> (Disk, Id) {
+    let plan = format!("{version} {} {}\n{graph}", "aa".repeat(32), "bb".repeat(32));
     let mut bytes = vec![0; 2 * PAGE];
     let mut index = String::new();
     let mut seen = BTreeSet::new();
@@ -68,25 +72,25 @@ fn source_grants_and_intermediate_artifacts_are_immutable() {
     assert_eq!(ws.insert("cranos/lib.rs", vec![1]), Err(EACCES));
     let steps = plan.invocations(false).collect::<Vec<_>>();
     assert_eq!(steps.len(), 3);
-    assert!(steps[0].0.contains(&"--cfg=feature=\"alloc\"".into()));
+    assert!(steps[0].args.contains(&"--cfg=feature=\"alloc\"".into()));
     assert!(
         steps[1]
-            .0
-            .contains(&format!("--extern=renamed=/{}", steps[0].1))
+            .args
+            .contains(&format!("--extern=renamed=/{}", steps[0].output))
     );
     assert!(
         steps[2]
-            .0
-            .contains(&format!("--extern=lib=/{}", steps[1].1))
+            .args
+            .contains(&format!("--extern=lib=/{}", steps[1].output))
     );
-    assert!(!steps[2].0.iter().any(|a| a.contains("renamed")));
-    assert!(steps[2].0.contains(&"--crate-type=staticlib".into()));
+    assert!(!steps[2].args.iter().any(|a| a.contains("renamed")));
+    assert!(steps[2].args.contains(&"--crate-type=staticlib".into()));
     assert!(ws.clone().seal_output("cranos/lib.rs").is_err());
     assert!(ws.clone().seal_output("tmp/missing").is_err());
     let old = ws.total_bytes();
     ws.insert("out/unexpected", vec![0; 4096]).unwrap();
     ws.mkdir("empty").unwrap();
-    let lib = &steps[0].1;
+    let lib = &steps[0].output;
     ws.insert(lib, vec![1; 20]).unwrap();
     let mut sealed = ws.seal_output(lib).unwrap();
     assert!(!sealed.is_dir("empty"));
@@ -186,7 +190,7 @@ fn published_cargo_projection() {
     );
     let steps = plan.invocations(false).collect::<Vec<_>>();
     assert_eq!(steps.len(), 3);
-    let root = &steps[2].0;
+    let root = &steps[2].args;
     assert!(
         root.iter()
             .any(|arg| arg.starts_with("--extern=cranos_boot_info="))
@@ -195,6 +199,84 @@ fn published_cargo_projection() {
     assert!(
         steps
             .iter()
-            .any(|(args, _)| args.contains(&"--cfg=feature=\"alloc\"".into()))
+            .any(|step| step.args.contains(&"--cfg=feature=\"alloc\"".into()))
     );
+}
+
+#[test]
+fn compiler_records_belong_to_one_unit() {
+    let graph = GRAPH.replace(
+        "+alloc",
+        "+alloc\ncargo:rustc-check-cfg=cfg(arch_enabled)\ncargo:rustc-cfg=arch_enabled\ncargo:rustc-env=CFG_ITEMS=[\"a\", \"b=c\"]",
+    ).replace("renamed=0", "renamed=0\ncargo:rustc-cfg=relaxed_coherence\ncargo:rustc-env=CFG_ITEMS=x");
+    let (mut disk, pin) = versioned("v2", &graph);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let (_, plan) = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    let steps: Vec<_> = plan.invocations(false).collect();
+    let flags = |i: usize| {
+        steps[i]
+            .args
+            .iter()
+            .filter(|s| s.starts_with("--cfg=") || s.starts_with("--check-cfg="))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        flags(0),
+        [
+            "--cfg=feature=\"alloc\"",
+            "--check-cfg=cfg(arch_enabled)",
+            "--cfg=arch_enabled"
+        ]
+    );
+    assert_eq!(
+        steps[0].env,
+        [("CFG_ITEMS".into(), "[\"a\", \"b=c\"]".into())]
+    );
+    assert_eq!(flags(1), ["--cfg=relaxed_coherence"]);
+    assert_eq!(steps[1].env, [("CFG_ITEMS".into(), "x".into())]);
+    assert!(flags(2).is_empty() && steps[2].env.is_empty());
+    assert!(
+        steps
+            .iter()
+            .flat_map(|s| &s.args)
+            .all(|a| !a.contains("CFG_ITEMS"))
+    );
+}
+
+#[test]
+fn rejects_unscoped_and_unsafe_compiler_records() {
+    let rejected = |version, graph: &str| {
+        let (mut disk, pin) = versioned(version, graph);
+        let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "{graph}");
+    };
+    rejected("v1", &format!("{GRAPH}cargo:rustc-cfg=fast\n"));
+    rejected("v3", GRAPH);
+    rejected("v2", &format!("cargo:rustc-cfg=fast\n{GRAPH}"));
+    for setting in [
+        "rustc-flags=-Cpanic=unwind",
+        "rustc-cfg=test",
+        "rustc-cfg=feature=\"injected\"",
+        "rustc-cfg=a --extern=other",
+        "rustc-cfg=flag\ncargo:rustc-cfg=flag",
+        "rustc-check-cfg=cfg()",
+        "rustc-check-cfg=cfg(foo) --cfg=bar",
+        "rustc-env=RUSTC_BOOTSTRAP=0",
+        "rustc-env=CFG_=bad",
+        "rustc-env=CFG_A=bad\0value",
+        "rustc-env=CFG_A=one\ncargo:rustc-env=CFG_A=two",
+        "rustc-link-arg=foo",
+        "rerun-if-changed=build.rs",
+    ] {
+        rejected("v2", &format!("{GRAPH}cargo:{setting}\n"));
+    }
+    rejected(
+        "v2",
+        &format!("{GRAPH}cargo:rustc-env=CFG_A={}\n", "x".repeat(257)),
+    );
+    let overflow = (0..33)
+        .map(|i| format!("cargo:rustc-cfg=f{i}\n"))
+        .collect::<String>();
+    rejected("v2", &format!("{GRAPH}{overflow}"));
 }

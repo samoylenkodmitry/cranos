@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Check the frozen planner without compiling or running code from a snapshot."""
+import hashlib
 import json
 from pathlib import Path
 import struct
 import tempfile
 import unittest
 
-from freeze_build import TARGET, project, write_volume
+from freeze_build import TARGET, project, verified_settings, write_volume
 
 
 class Projection(unittest.TestCase):
@@ -55,6 +56,41 @@ class Projection(unittest.TestCase):
             write_volume(self.dest, out)
         self.assertEqual(out.read_bytes(), data)
         self.assertNotEqual(pin, write_volume(self.dest, self.base / "other"))
+
+    def test_verified_settings(self):
+        package = self.root / "vendor/dep"
+        script = package / "build.rs"
+        script.write_text("fn main() {}\n")
+        tracked = b"cargo:rerun-if-changed=build.rs\n"
+        fields = (b"cargo:rustc-check-cfg=cfg(optimize)\ncargo:rustc-cfg=optimize\n"
+                  b'cargo:rustc-env=CFG_LIST=["a", "b=c"]\n')
+        stdout = tracked + fields
+        digest = hashlib.sha256(stdout).hexdigest()
+        self.assertEqual(verified_settings(stdout, digest, package), fields.decode().splitlines())
+        self.assertEqual(verified_settings(b"", hashlib.sha256(b"").hexdigest(), package), [])
+        with self.assertRaises(ValueError):
+            verified_settings(stdout + b"cargo:rustc-cfg=extra\n", digest, package)
+        script.unlink()
+        with self.assertRaises(ValueError):
+            verified_settings(stdout, digest, package)
+        script.symlink_to(package / "Cargo.toml")
+        with self.assertRaises(ValueError):
+            verified_settings(stdout, digest, package)
+
+    def test_rejects_untyped_directives_even_when_pinned(self):
+        for output in [
+            b"cargo:rustc-cfg=valid",
+            b"cargo:rustc-cfg=one\ncargo:rustc-cfg=one\n",
+            b"cargo:rustc-check-cfg=cfg(one) --extern=other\n",
+            b"cargo:rustc-cfg=test\n", b"cargo:rustc-env=RUSTC_BOOTSTRAP=1\n",
+            b"cargo:rustc-env=CFG_NAME=a\rcargo:rustc-cfg=b\n",
+            b"cargo:rustc-env=CFG_NAME=one\ncargo:rustc-env=CFG_NAME=two\n",
+            b"cargo:rerun-if-changed=../Cargo.lock\n", b"cargo:rustc-link-arg=argument\n",
+            b"cargo:rustc-env=CFG_A=" + b"x"*257 + b"\n",
+            b"".join(f"cargo:rustc-cfg=f{i}\n".encode() for i in range(33)),
+        ]:
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                verified_settings(output, hashlib.sha256(output).hexdigest(), self.root)
 
     def test_rejects_non_target_units_and_bad_edges(self):
         base = json.dumps(self.graph)

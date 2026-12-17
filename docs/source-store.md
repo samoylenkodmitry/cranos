@@ -79,3 +79,43 @@ The publisher rejects build scripts and procedural macros. The first format cove
 The first 4096-byte page holds `CRANSRC1`, a little-endian u32 index length and the index SHA-256. The remaining header bytes are zero. The next pages contain a source index of at most 128 KiB in the format above. Each distinct object starts on a page boundary in order of first appearance. The reader derives offsets from the verified index. The final page ends at the namespace boundary.
 
 The `plan` object starts with `v1 COMPILER_PIN SNAPSHOT_PIN`. Each subsequent row contains a crate name, edition and source path. Optional fields use `+feature` or `alias=earlier_unit_number` with zero-based indices. Every dependency must contribute to the last unit. The kernel constructs the compiler arguments from these typed fields.
+
+### Frozen compiler settings
+
+A publisher can use `v2 COMPILER_PIN SNAPSHOT_PIN` for a graph with previously
+verified build script output. Each compiler record follows its owning unit.
+The next unit starts with fresh settings. Existing v1 plans keep their original
+syntax.
+
+```text
+library 2021 vendor/library/src/lib.rs +std
+cargo:rustc-check-cfg=cfg(fast_path)
+cargo:rustc-cfg=fast_path
+cargo:rustc-env=CFG_LABEL=sample value=1
+app 2024 cranos/main.rs library=0
+```
+
+The publisher checks the script exit status and fault status first. It passes
+the exact stdout bytes to `freeze_build.verified_settings` with the expected
+SHA-256 from an independent reference and the frozen package directory.
+The function accepts at most 32 KiB of complete ASCII lines. Each
+`cargo:rerun-if-changed` line must name a regular file in that directory.
+The publisher includes those files in the source projection. The function
+returns only compiler records. The publisher appends them to the unit before
+`write_volume` computes the volume pin.
+
+The runtime validates up to 32 records per unit within the existing 32 KiB
+plan limit. A cfg name starts with a lowercase ASCII letter. It can contain
+up to 64 ASCII letters, digits or underscores. The reader reserves `feature`,
+`test`, `debug_assertions` and `proc_macro`. A check accepts the single-name
+form `cfg(name)`. A configuration variable uses the `CFG_` prefix with one
+to 60 uppercase ASCII letters, digits or underscores. Its value can contain
+up to 256 printable ASCII bytes. Spaces and equals signs remain part of the
+value. The reader rejects duplicate records of the same kind and name.
+It rejects raw compiler flags and linker arguments.
+
+The source volume pin covers the final plan. The runtime trusts the publisher
+for the association between a script result and its unit. The Cargo exporter
+still rejects host steps. Automatic script execution needs a separate scheduler.
+The [frozen boot test](../scripts/test_frozen_boot.py) compiles one library
+source twice with distinct settings. The root checks for leaks at compile time.

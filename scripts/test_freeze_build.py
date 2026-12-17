@@ -107,6 +107,10 @@ class Projection(unittest.TestCase):
         script.write_text("fn main() {}\n")
         tracked = b"cargo:rerun-if-changed=build.rs\n"
         fields = (b"cargo:rustc-check-cfg=cfg(optimize)\ncargo:rustc-cfg=optimize\n"
+                  b'cargo:rustc-check-cfg=cfg(getrandom_backend, values(none(), "custom"))\n'
+                  b'cargo:rustc-cfg=getrandom_backend="custom"\n'
+                  b"cargo:rustc-env=STD_ENV_ARCH=x86_64\n"
+                  b"cargo:rustc-env=CARGO_PKG_VERSION=0.4.4\n"
                   b'cargo:rustc-env=CFG_LIST=["a", "b=c"]\n')
         stdout = tracked + fields
         digest = hashlib.sha256(stdout).hexdigest()
@@ -127,6 +131,10 @@ class Projection(unittest.TestCase):
             b"cargo:rustc-cfg=one\ncargo:rustc-cfg=one\n",
             b"cargo:rustc-check-cfg=cfg(one) --extern=other\n",
             b"cargo:rustc-cfg=test\n", b"cargo:rustc-env=RUSTC_BOOTSTRAP=1\n",
+            b'cargo:rustc-cfg=getrandom_backend="bad value"\n',
+            b'cargo:rustc-cfg=test="custom"\n',
+            b'cargo:rustc-check-cfg=cfg(getrandom_backend, values())\n',
+            b"cargo:rustc-env=CARGO_PKG_NAME=evil\n",
             b"cargo:rustc-env=CFG_NAME=a\rcargo:rustc-cfg=b\n",
             b"cargo:rustc-env=CFG_NAME=one\ncargo:rustc-env=CFG_NAME=two\n",
             b"cargo:rerun-if-changed=../Cargo.lock\n", b"cargo:rustc-link-arg=argument\n",

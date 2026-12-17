@@ -951,6 +951,8 @@ app 2024 cranos/main.rs cranos_hosted=1
         "core 2024 vendor/dep/src/lib.rs\napp 2024 cranos/main.rs core=0\n",
         // Incomplete sysroot: compiler_builtins without core.
         "compiler_builtins 2024 cranos/lib.rs\napp 2024 cranos/main.rs compiler_builtins=0\n",
+        // Incomplete sysroot: std without core + compiler_builtins.
+        "std 2024 vendor/dep/src/lib.rs\napp 2024 cranos/main.rs std=0\n",
         // compiler_builtins must depend on core.
         "core 2024 vendor/dep/src/lib.rs\ncompiler_builtins 2024 cranos/lib.rs\napp 2024 cranos/main.rs core=0 compiler_builtins=1\n",
         // core as root.
@@ -965,5 +967,67 @@ app 2024 cranos/main.rs cranos_hosted=1
         let (mut disk, pin) = versioned_with_files("v4", bad, &[]);
         let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
         assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "accepted: {bad}");
+    }
+}
+
+#[test]
+fn key_value_cfg_package_metadata_and_std_private_edges_work_and_prune() {
+    let graph = "\
+core 2024 vendor/dep/src/lib.rs
+compiler_builtins 2024 vendor/dep/src/lib.rs core=0
+cfg_if 2018 vendor/dep/src/lib.rs +rustc-dep-of-std core=0
+std 2024 vendor/dep/src/lib.rs core=0 priv:compiler_builtins=1 priv:cfg_if=2
+cargo:rustc-env=STD_ENV_ARCH=x86_64
+cargo:rustc-cfg=backtrace_in_libstd
+cfg_if 2018 vendor/dep/src/lib.rs noprelude:core=0
+cranos_hosted 2024 cranos/lib.rs noprelude:core=0 std=3 cfg_if=4
+cargo:rustc-cfg=getrandom_backend=\"custom\"
+cargo:rustc-check-cfg=cfg(getrandom_backend, values(none(), \"custom\"))
+cargo:rustc-env=CARGO_PKG_VERSION=0.4.4
+app 2024 cranos/main.rs core=0 std=3 cranos_hosted=5
+";
+    let (mut disk, pin) = versioned_with_files("v4", graph, &[]);
+    let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+    let mut loaded = run(vol.load(&mut disk, [0xaa; 32])).unwrap();
+    let steps: Vec<_> = loaded.plan.invocations(NativeLayout::Standalone).collect();
+    assert_eq!(steps.len(), 7);
+    assert!(steps[0].args.contains(&"-Zforce-unstable-if-unmarked".into()));
+    assert!(steps[0].args.contains(&"--cap-lints=allow".into()));
+    // std-internal cfg_if (+rustc-dep-of-std) gets -Zforce-unstable-if-unmarked; crates.io cfg_if does not.
+    assert!(steps[2].args.contains(&"-Zforce-unstable-if-unmarked".into()));
+    assert!(!steps[4].args.contains(&"-Zforce-unstable-if-unmarked".into()));
+    assert!(steps[4].args.contains(&"--cap-lints=allow".into()));
+    assert!(steps[3].args.contains(&"--extern=priv:compiler_builtins=/tmp/libcompiler_builtins-1.rlib".into()));
+    assert!(steps[3].env.contains(&("STD_ENV_ARCH".into(), "x86_64".into())));
+    assert!(steps[5].args.contains(&"--extern=noprelude:core=/tmp/libcore-0.rlib".into()));
+    assert!(steps[5].args.contains(&"--cfg=getrandom_backend=\"custom\"".into()));
+    assert!(steps[5].args.contains(&"--check-cfg=cfg(getrandom_backend, values(none(), \"custom\"))".into()));
+    assert!(steps[5].env.contains(&("CARGO_PKG_VERSION".into(), "0.4.4".into())));
+    assert!(!steps[5].args.contains(&"-Zforce-unstable-if-unmarked".into()));
+
+    // Link-time pruning reclaims intermediate rlibs/sysroot files while keeping link inputs & user files.
+    loaded.workspace.insert("tmp/libstd-2.rlib", vec![9; 1024]).unwrap();
+    loaded.workspace.insert("tmp/libapp.a", vec![7; 512]).unwrap();
+    loaded.workspace.insert("tmp/libcore-0.rlib", vec![3; 256]).unwrap();
+    loaded.workspace.prune_for_link(&["tmp/libapp.a", "tmp/libcore-0.rlib"]);
+    assert!(loaded.workspace.get("tmp/libstd-2.rlib").is_none());
+    assert!(loaded.workspace.get("tmp/libapp.a").is_some());
+    assert!(loaded.workspace.get("tmp/libcore-0.rlib").is_some());
+    assert!(loaded.workspace.get("cranos/main.rs").is_some());
+
+    // Invalid key-value cfgs and disallowed env vars fail closed.
+    for bad_setting in [
+        "rustc-cfg=getrandom_backend=\"bad value\"",
+        "rustc-cfg=test=\"custom\"",
+        "rustc-cfg=getrandom_backend=unquoted",
+        "rustc-check-cfg=cfg(getrandom_backend, values())",
+        "rustc-check-cfg=cfg(getrandom_backend, values(\"a b\"))",
+        "rustc-env=CARGO_PKG_NAME=spoof",
+        "rustc-env=RUSTC_WRAPPER=/evil",
+    ] {
+        let bad = format!("{GRAPH}cargo:{bad_setting}\n");
+        let (mut disk, pin) = versioned_with_files("v2", &bad, &[]);
+        let vol = run(Volume::open(&mut disk, pin)).unwrap().unwrap();
+        assert!(run(vol.load(&mut disk, [0xaa; 32])).is_err(), "accepted: {bad_setting}");
     }
 }

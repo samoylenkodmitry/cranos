@@ -1450,7 +1450,8 @@ impl<'a> Model<'a> {
                 Ok(())
             }
             ModelBackend::Dense(dense) => {
-                let fast_batch = tokens.len() >= 2
+                let fast_batch = cfg!(feature = "avx2")
+                    && tokens.len() >= 2
                     && logits_mode != LogitsMode::All
                     && self.caps.avx2
                     && self.caps.fma

@@ -79,18 +79,8 @@ unblock_steamvr_driver() {
 resolve_vr_user_dir() {
     local users_dir="$WINEPREFIX/drive_c/users"
     local user_dir=""
-    local passwd_user=""
-    if [[ -r /etc/passwd ]]; then
-        local pw_name pw_x pw_uid _rest
-        while IFS=: read -r pw_name pw_x pw_uid _rest; do
-            if [[ $pw_uid == "${UID:-}" && -n $pw_name ]]; then
-                passwd_user="$pw_name"
-                break
-            fi
-        done < /etc/passwd
-    fi
     local cand
-    for cand in "${USER:-}" "${LOGNAME:-}" "$passwd_user" app; do
+    for cand in "${USER:-}" "${LOGNAME:-}" app; do
         if [[ -n $cand && -d "$users_dir/$cand" ]]; then
             user_dir="$users_dir/$cand"
             break
@@ -105,7 +95,7 @@ resolve_vr_user_dir() {
         done
     fi
     if [[ -z $user_dir ]]; then
-        user_dir="$users_dir/${USER:-${LOGNAME:-${passwd_user:-app}}}"
+        user_dir="$users_dir/${USER:-${LOGNAME:-app}}"
     fi
     printf '%s' "$user_dir"
 }

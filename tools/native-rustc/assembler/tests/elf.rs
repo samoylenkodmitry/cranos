@@ -215,3 +215,226 @@ fn fma4_matches_gnu_as() {
     assert_eq!(text(&code).len(), 512 * 6);
     assert_eq!(text(&code), text(&reference));
 }
+
+#[test]
+fn numeric_local_labels_and_portable_atomic_patterns() {
+    let source = r#"
+.globl cas_loop
+.type cas_loop,@function
+.section .text.cas_loop,"ax",@progbits
+cas_loop:
+.intel_syntax noprefix
+    xchg rsi, rbx
+    mov rax, qword ptr [rdi]
+    mov rdx, qword ptr [rdi + 8]
+2:
+    lock cmpxchg16b xmmword ptr [rdi]
+    jne 2b
+    mov rbx, rsi
+    cmp r8, rax
+    mov rcx, r9
+    sbb rcx, rdx
+    cmovl rcx, rdx
+    cmovb rbx, rax
+    cmovge rcx, rdx
+    cmovae rbx, rax
+    setne cl
+    vmovdqa xmm0, xmmword ptr [rdi]
+    vmovdqa xmmword ptr [rdi], xmm0
+    xchg qword ptr [rdi], rcx
+    lock not byte ptr [rdi]
+    lock neg qword ptr [rdi]
+    cpuid
+    xgetbv
+    ret
+.att_syntax
+.size cas_loop, .-cas_loop
+
+.globl multi_reuse
+.type multi_reuse,@function
+.section .text.multi_reuse,"ax",@progbits
+multi_reuse:
+.intel_syntax noprefix
+    test rdi, rdi
+    je 1f
+    cmp rdi, 0x2b
+    je 1f
+    mov r8b, 0b101
+    mov r12b, 0x1f
+2:
+    dec rdi
+    jne 2b
+1:
+    test rsi, rsi
+    je 1f
+2:
+    dec rsi
+    jne 2b
+1:
+0:
+    dec rdx
+    jne 0b
+10:
+    jmp 10f
+    nop
+10:
+    ret
+.att_syntax
+.size multi_reuse, .-multi_reuse
+"#;
+    let bytes = assemble(source).unwrap();
+    assert_eq!(bytes, assemble(source).unwrap());
+    let elf = object::File::parse(&*bytes).unwrap();
+    assert!(elf.symbol_by_name("cas_loop").is_some());
+    assert!(elf.symbol_by_name("multi_reuse").is_some());
+    for sym in elf.symbols() {
+        let name = sym.name().unwrap_or("");
+        assert!(
+            !name.starts_with("__cranos_asm_"),
+            "internal synthetic label leaked into ELF symtab: {name}"
+        );
+        assert!(
+            !name.starts_with(|c: char| c.is_ascii_digit()),
+            "numeric label leaked into ELF symtab: {name}"
+        );
+    }
+    let cas_sec = elf.section_by_name(".text.cas_loop").unwrap();
+    assert!(!cas_sec.data().unwrap().is_empty());
+    assert_eq!(
+        elf.symbol_by_name("cas_loop").unwrap().size(),
+        cas_sec.size()
+    );
+
+    let reuse_sec = elf.section_by_name(".text.multi_reuse").unwrap();
+    assert_eq!(
+        elf.symbol_by_name("multi_reuse").unwrap().size(),
+        reuse_sec.size()
+    );
+
+    // Exact machine-code offset verification for forward + backward + reused numeric labels.
+    let exact = assemble(
+        ".intel_syntax noprefix
+.globl loop_pair
+loop_pair:
+    jmp 1f
+2:
+    pause
+    jne 2b
+1:
+2:
+    nop
+    jne 2b
+    ret
+.att_syntax",
+    )
+    .unwrap();
+    let exact_code = object::File::parse(&*exact)
+        .unwrap()
+        .section_by_name(".text")
+        .unwrap()
+        .data()
+        .unwrap()
+        .to_vec();
+    // jmp 1f (+4 -> skips 2B pause + 2B jne), 2: pause (f3 90), jne 2b (-4 = 0xfc),
+    // 1: 2: nop (90), jne 2b (-3 = 0xfd), ret (c3).
+    assert_eq!(
+        exact_code,
+        &[0xeb, 0x04, 0xf3, 0x90, 0x75, 0xfc, 0x90, 0x75, 0xfd, 0xc3]
+    );
+}
+
+#[test]
+fn numeric_local_labels_fail_closed() {
+    for bad in [
+        "jne 2b",
+        "je 2f",
+        "2:\nje 2f",
+        "2:\nret\n.section .text.other,\"ax\",@progbits\nother:\njne 2b",
+        "je 2f\nret\n.section .text.other,\"ax\",@progbits\nother:\n2:\nret",
+        ".global 2\n2:\nret",
+        "2:\nret\n.size 2, .-2",
+        "2b:\nret",
+        "__cranos_asm_num_2_1:\nret",
+        "99999999999999999999:\nret",
+    ] {
+        let source = format!(".intel_syntax noprefix\n.global f\nf:\n{bad}\nret");
+        assert!(
+            assemble(&source).is_err(),
+            "accepted invalid numeric label case: {bad}"
+        );
+    }
+    // Exceeding MAX_LABELS with numeric labels must fail closed.
+    let mut too_many = String::from(".intel_syntax noprefix\n.global f\nf:\n");
+    for _ in 0..4096 {
+        too_many.push_str("1:\n");
+    }
+    too_many.push_str("ret\n");
+    assert!(assemble(&too_many).is_err());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn numeric_labels_and_atomics_match_gnu_as() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let source = r#".intel_syntax noprefix
+.globl atomic_ref
+atomic_ref:
+    mov rax, qword ptr [rdi]
+    mov rdx, qword ptr [rdi + 8]
+2:
+    lock cmpxchg16b xmmword ptr [rdi]
+    jne 2b
+    test rsi, rsi
+    je 1f
+2:
+    dec rsi
+    jne 2b
+1:
+    vmovdqa xmm0, xmmword ptr [rdi]
+    vmovdqa xmmword ptr [rdi], xmm0
+    lock not byte ptr [rdi]
+    lock neg qword ptr [rdi]
+    cpuid
+    xgetbv
+    ret
+.att_syntax
+"#;
+    let dir = std::env::temp_dir().join(format!("cranos-asm-num-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("reference.o");
+    let mut child = Command::new("as")
+        .args(["--64", "-o"])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let reference = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+
+    let code = assemble(source).unwrap();
+    let got = object::File::parse(&*code)
+        .unwrap()
+        .section_by_name(".text")
+        .unwrap()
+        .data()
+        .unwrap()
+        .to_vec();
+    let expected = object::File::parse(&*reference)
+        .unwrap()
+        .section_by_name(".text")
+        .unwrap()
+        .data()
+        .unwrap()
+        .to_vec();
+    assert_eq!(got, expected);
+}

@@ -60,13 +60,14 @@ additional executable grant. Existing volumes retain their original compiler.
 A new compiler volume has a new manifest pin. Frozen builds need that new pin.
 
 The assembler accepts Intel instructions in self-contained text sections.
-It supports named labels and local relative branches. The ELF directives
-include `.text`, `.section .text.name,"ax",@progbits`, `.global` or `.globl`,
-function `.type` and `.size name, .-name`. The encoder uses `asm-kit` with AVX
-and adds four-register FMA4 forms. The assembler rejects AT&T instructions,
-absolute symbol fixups and references outside the section. It accepts one
-statement per line with limits of 512 KiB of source and 1 MiB of text per
-compilation unit. Unsupported input produces a compiler diagnostic.
+It supports named labels, GNU numeric local labels (`N:`, `Nb`, `Nf`), and local
+relative branches. The ELF directives include `.text`,
+`.section .text.name,"ax",@progbits`, `.global` or `.globl`, function `.type`
+and `.size name, .-name`. The encoder uses `asm-kit` with AVX and adds
+four-register FMA4 forms. The assembler rejects AT&T instructions, absolute
+symbol fixups and references outside the section. It accepts one statement per
+line with limits of 512 KiB of source and 1 MiB of text per compilation unit.
+Unsupported input produces a compiler diagnostic.
 
 The host test runs with
 `cargo +nightly test --locked --manifest-path tools/native-rustc/assembler/Cargo.toml`.

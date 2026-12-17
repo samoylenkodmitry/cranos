@@ -6,17 +6,21 @@ use object::write::{Object, Symbol, SymbolSection};
 use object::{
     Architecture, BinaryFormat, Endianness, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 const MAX_SOURCE: usize = 512 * 1024;
 const MAX_LABELS: usize = 4096;
 const MAX_TEXT: usize = 1024 * 1024;
+const RESERVED: &str = "__cranos_asm_";
 const END: &str = "__cranos_asm_end_";
+const LOCAL: &str = "__cranos_asm_num_";
 
 fn name(s: &str) -> Result<&str, String> {
     let s = s.trim();
     if s.is_empty()
-        || s.starts_with(END)
+        || s.starts_with(RESERVED)
         || s.starts_with(|c: char| c.is_ascii_digit())
         || !s
             .bytes()
@@ -27,10 +31,33 @@ fn name(s: &str) -> Result<&str, String> {
     Ok(s)
 }
 
+fn numeric_label(s: &str) -> Option<u32> {
+    let s = s.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn numeric_ref(token: &str) -> Option<(u32, bool)> {
+    let (digits, forward) = if let Some(d) = token.strip_suffix('f') {
+        (d, true)
+    } else {
+        (token.strip_suffix('b')?, false)
+    };
+    Some((numeric_label(digits)?, forward))
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$')
+}
+
 struct Text<'a> {
     encoder: Assembler,
     labels: Vec<&'a str>,
     sized: BTreeSet<&'a str>,
+    numeric_counts: BTreeMap<u32, usize>,
+    pending_forward: BTreeMap<u32, usize>,
 }
 
 impl Default for Text<'_> {
@@ -46,6 +73,63 @@ impl Default for Text<'_> {
             encoder,
             labels: Vec::new(),
             sized: BTreeSet::new(),
+            numeric_counts: BTreeMap::new(),
+            pending_forward: BTreeMap::new(),
+        }
+    }
+}
+
+impl Text<'_> {
+    fn define_numeric(&mut self, n: u32) -> usize {
+        let entry = self.numeric_counts.entry(n).or_insert(0);
+        *entry += 1;
+        let occ = *entry;
+        if self.pending_forward.get(&n) == Some(&occ) {
+            self.pending_forward.remove(&n);
+        }
+        occ
+    }
+
+    fn resolve_numeric_refs<'a>(&mut self, args: &'a str) -> Result<Cow<'a, str>, &'static str> {
+        let bytes = args.as_bytes();
+        let mut i = 0;
+        let mut copied = 0;
+        let mut out = String::new();
+        while i < bytes.len() {
+            if !is_word_byte(bytes[i]) {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && is_word_byte(bytes[i]) {
+                i += 1;
+            }
+            let Some((n, forward)) = numeric_ref(&args[start..i]) else {
+                continue;
+            };
+            let count = self.numeric_counts.get(&n).copied().unwrap_or(0);
+            let occ = if forward {
+                let next = count + 1;
+                self.pending_forward.insert(n, next);
+                next
+            } else {
+                if count == 0 {
+                    return Err("undefined backward numeric label");
+                }
+                count
+            };
+            if out.is_empty() {
+                out.reserve(args.len() + 32);
+            }
+            out.push_str(&args[copied..start]);
+            let _ = write!(out, "{LOCAL}{n}_{occ}");
+            copied = i;
+        }
+        if copied == 0 {
+            Ok(Cow::Borrowed(args))
+        } else {
+            out.push_str(&args[copied..]);
+            Ok(Cow::Owned(out))
         }
     }
 }
@@ -59,6 +143,7 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
     let mut globals = BTreeSet::new();
     let mut defined = BTreeSet::new();
     let mut functions = BTreeSet::new();
+    let mut total_numeric = 0usize;
     let mut intel = false;
     for (index, raw) in source.lines().enumerate() {
         let line = raw
@@ -119,13 +204,26 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                     .map_err(|e| fail(&e.to_string()))?;
             }
             _ if line.ends_with(':') => {
-                let id = name(&line[..line.len() - 1])?;
-                if !defined.insert(id) || defined.len() > MAX_LABELS {
-                    return Err(fail("duplicate label or too many labels"));
+                let raw_label = &line[..line.len() - 1];
+                if let Some(n) = numeric_label(raw_label) {
+                    total_numeric += 1;
+                    if defined.len() + total_numeric > MAX_LABELS {
+                        return Err(fail("duplicate label or too many labels"));
+                    }
+                    let text = sections.entry(section).or_default();
+                    let occ = text.define_numeric(n);
+                    text.encoder
+                        .label(&format!("{LOCAL}{n}_{occ}"))
+                        .map_err(|e| fail(&e.to_string()))?;
+                } else {
+                    let id = name(raw_label)?;
+                    if !defined.insert(id) || defined.len() + total_numeric > MAX_LABELS {
+                        return Err(fail("duplicate label or too many labels"));
+                    }
+                    let text = sections.entry(section).or_default();
+                    text.encoder.label(id).map_err(|e| fail(&e.to_string()))?;
+                    text.labels.push(id);
                 }
-                let text = sections.entry(section).or_default();
-                text.encoder.label(id).map_err(|e| fail(&e.to_string()))?;
-                text.labels.push(id);
             }
             _ => {
                 // Only instruction lines go through the encoder's parser. Do not
@@ -141,11 +239,14 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
                 {
                     return Err(fail("expected Intel instruction or supported directive"));
                 }
-                let encoder = &mut sections.entry(section).or_default().encoder;
-                if let Some(bytes) = fma4(op, args).map_err(fail)? {
-                    encoder.db(&bytes)
+                let text = sections.entry(section).or_default();
+                let resolved = text.resolve_numeric_refs(args).map_err(fail)?;
+                if let Some(bytes) = fma4(op, &resolved).map_err(fail)? {
+                    text.encoder.db(&bytes)
+                } else if matches!(resolved, Cow::Borrowed(_)) {
+                    text.encoder.emit(line)
                 } else {
-                    encoder.emit(line)
+                    text.encoder.emit(&format!("{op} {resolved}"))
                 }
                 .map_err(|e| fail(&e.to_string()))?;
             }
@@ -157,6 +258,9 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, String> {
     let mut elf = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
     let mut remaining = MAX_TEXT;
     for (section, text) in sections {
+        if !text.pending_forward.is_empty() {
+            return Err("undefined forward numeric label".into());
+        }
         let code = text.encoder.finish().map_err(|e| e.to_string())?;
         if code.is_empty() || code.len() > remaining {
             return Err("empty or oversized text".into());

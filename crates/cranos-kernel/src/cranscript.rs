@@ -102,6 +102,33 @@ pub fn ram_write(path: &str, content: &str) -> Result<usize, &'static str> {
     Ok(content.len())
 }
 
+pub fn ram_append(path: &str, content: &str) -> Result<usize, &'static str> {
+    let norm = norm_ram_path(path);
+    if norm == "/ram/" {
+        return Err("filename cannot be empty");
+    }
+    unsafe {
+        let files = &mut *(&raw mut RAM_FILES);
+        if let Some((_, body)) = files.iter_mut().find(|(p, _)| p == &norm) {
+            if body.len().saturating_add(content.len()) > MAX_RAM_FILE_BYTES {
+                return Err("file exceeds 256 KiB /ram limit");
+            }
+            body.push_str(content);
+            RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
+            return Ok(body.len());
+        }
+        if content.len() > MAX_RAM_FILE_BYTES {
+            return Err("file exceeds 256 KiB /ram limit");
+        }
+        if files.len() >= MAX_RAM_FILES {
+            return Err("/ram directory full (max 128 files)");
+        }
+        files.push((norm, String::from(content)));
+    }
+    RAM_FILES_REV.fetch_add(1, Ordering::AcqRel);
+    Ok(content.len())
+}
+
 pub fn ram_read(path: &str) -> Option<String> {
     let norm = norm_ram_path(path);
     unsafe {

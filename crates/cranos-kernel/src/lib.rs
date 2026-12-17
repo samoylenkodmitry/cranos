@@ -3291,8 +3291,18 @@ fn kernel_main(
                                     }
                                     desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
                                 };
-                                if let Some(b) = buf
-                                    && b.len() < 512
+                                if active_input == desktop::InputTarget::TerminalCmd {
+                                    if s.terminal.input_overflow
+                                        || s.terminal.input.len().saturating_add(c.len_utf8()) > 2048
+                                    {
+                                        s.terminal.input_overflow = true;
+                                    } else {
+                                        s.terminal.input.push(c);
+                                        s.caret_visible = true;
+                                        s.notify();
+                                    }
+                                } else if let Some(b) = buf
+                                    && b.len().saturating_add(c.len_utf8()) <= 512
                                 {
                                     b.push(c);
                                     s.caret_visible = true;
@@ -3324,6 +3334,11 @@ fn kernel_main(
                                 if let Some(b) = buf
                                     && b.pop().is_some()
                                 {
+                                    if active_input == desktop::InputTarget::TerminalCmd
+                                        && s.terminal.input.is_empty()
+                                    {
+                                        s.terminal.input_overflow = false;
+                                    }
                                     s.caret_visible = true;
                                     s.notify();
                                 }
@@ -3355,9 +3370,11 @@ fn kernel_main(
                                 shared.borrow_mut().actions.push(UiAction::WebGo);
                             }
                             desktop::InputTarget::TerminalCmd => {
-                                let cmd = shared.borrow().terminal.input.clone();
-                                if !cmd.trim().is_empty() {
-                                    shared.borrow_mut().actions.push(UiAction::TerminalExec(cmd));
+                                let mut s = shared.borrow_mut();
+                                match s.terminal.take_submission() {
+                                    Some(Ok(cmd)) => s.actions.push(UiAction::TerminalExec(cmd)),
+                                    Some(Err(())) => s.actions.push(UiAction::TerminalOverflow),
+                                    None => {}
                                 }
                             }
                             desktop::InputTarget::WifiSsid
@@ -4389,18 +4406,25 @@ fn kernel_main(
                         }
                     }
                 }
+                UiAction::TerminalOverflow => {
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.terminal.push(3, String::from("error: terminal command exceeds 2048-byte limit"));
+                        s.scroll_app_to_end(desktop::AppId::Terminal);
+                        s.notify();
+                    }
+                    kprintln!("[terminal] error: command exceeds 2048-byte limit");
+                }
                 UiAction::TerminalExec(cmd) => {
                     let trimmed = cmd.trim();
                     if trimmed.eq_ignore_ascii_case("clear") {
                         let mut s = shared.borrow_mut();
                         s.terminal.lines.clear();
-                        s.terminal.input.clear();
                         s.notify();
                     } else if !trimmed.is_empty() {
                         {
                             let mut s = shared.borrow_mut();
                             s.terminal.push(1, format!("> {}", trimmed));
-                            s.terminal.input.clear();
                         }
                         let (kind, out, drew, inter) = match tools::terminal_command(trimmed, &mut terminal_build) {
                             Some((kind, out)) => (kind, out, false, false),

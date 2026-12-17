@@ -1955,6 +1955,13 @@ pub fn trial_json(body: &str) -> Result<String, String> {
             })
         })
         .map_err(String::from)?;
+    kprintln!(
+        "[driver] trial queued id={} name={} rev={} elf_sha256={}",
+        receipt.id,
+        name,
+        revision,
+        &elf_hex_resp[..12]
+    );
     Ok(format!(
         "{{\"ok\":true,\"id\":{},\"elf_sha256\":\"{}\",\"allocated_bytes\":{}}}\n",
         receipt.id,
@@ -1991,6 +1998,22 @@ async fn run_single_trial(
                 out.leaked_bytes,
                 out.pci_teardown.evt_count
             );
+            let safe_out: String = truncate_utf8_bytes(stdout.trim(), 160)
+                .chars()
+                .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { ' ' })
+                .collect();
+            kprintln!(
+                "[driver] trial finished name={} rev={} passed={} exit={} fault={:?} ops={} active_grants_after={} leaked={} out={}",
+                manifest.name,
+                manifest.revision,
+                passed,
+                out.worker.exit_code,
+                out.worker.fault_vector,
+                out.granted_ops,
+                out.active_grants_after,
+                out.leaked_bytes,
+                safe_out,
+            );
             HOST.lock().record_trial_outcome(
                 &manifest,
                 elf,
@@ -2002,6 +2025,16 @@ async fn run_single_trial(
             DriverJobReport::from_outcome(manifest, elf_hex, passed, out, stdout)
         }
         Err(err) => {
+            let safe_err: String = truncate_utf8_bytes(&err, 160)
+                .chars()
+                .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { ' ' })
+                .collect();
+            kprintln!(
+                "[driver] trial failed name={} rev={} err={}",
+                manifest.name,
+                manifest.revision,
+                safe_err,
+            );
             HOST.lock().record_trial_outcome(
                 &manifest,
                 Vec::new(),
@@ -2263,6 +2296,14 @@ pub fn install_json(body: &str) -> Result<String, String> {
         }
     }
     persist_staged_registry(staged_registry, Some(name))?;
+    let elf_hex = hex_encode(&pending.manifest.elf_sha256);
+    kprintln!(
+        "[driver] installed name={} rev={} elf_file={} elf_sha256={}",
+        pending.manifest.name,
+        pending.manifest.revision,
+        elf_name,
+        &elf_hex[..12],
+    );
 
     let esc = crate::tools::json_escape;
     Ok(format!(
@@ -2270,7 +2311,7 @@ pub fn install_json(body: &str) -> Result<String, String> {
         esc(&pending.manifest.name),
         pending.manifest.revision,
         esc(&elf_name),
-        hex_encode(&pending.manifest.elf_sha256)
+        elf_hex
     ))
 }
 
@@ -2290,7 +2331,7 @@ pub fn rollback_json(body: &str) -> Result<String, String> {
         .ok_or_else(|| String::from("missing restored driver manifest"))?
         .clone();
     restored
-        .validate(iommu_driver_domain_active())
+        .validate(iommu_pci_isolatable())
         .map_err(|e| format!("rollback manifest policy rejected: {e:?}"))?;
     let elf_path = format!(
         "/esp/EFI/cranos/{}",

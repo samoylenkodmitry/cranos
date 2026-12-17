@@ -151,6 +151,7 @@ pub enum UiAction {
     WebGo,
     WebFetch(String),
     TerminalExec(String),
+    TerminalOverflow,
     AskAiAbout {
         title: String,
         excerpt: String,

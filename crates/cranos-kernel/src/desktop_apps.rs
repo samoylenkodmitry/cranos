@@ -1669,9 +1669,11 @@ pub fn TerminalView(
                         Color::from_rgb_u8(15, 118, 110),
                         text_primary,
                         move || {
-                            let cmd = sr.borrow().terminal.input.clone();
-                            if !cmd.trim().is_empty() {
-                                sr.borrow_mut().actions.push(UiAction::TerminalExec(cmd));
+                            let mut s = sr.borrow_mut();
+                            match s.terminal.take_submission() {
+                                Some(Ok(cmd)) => s.actions.push(UiAction::TerminalExec(cmd)),
+                                Some(Err(())) => s.actions.push(UiAction::TerminalOverflow),
+                                None => {}
                             }
                         },
                     );

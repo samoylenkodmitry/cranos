@@ -20,6 +20,7 @@ import socket
 import tempfile
 import threading
 import time
+import urllib.request
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
@@ -797,10 +798,43 @@ def exercise_boot1(port: int, qmp_path: Path, fault_rounds: int, check_timing: b
     assert any(r["action"] == "install" and r["driver"] == "usb-tablet-drv" and r["ok"] for r in receipts), receipts
     assert any(r["action"] == "trial" and r["driver"] == "crash-drv" and not r["ok"] and r["fault_vector"] == 6 for r in receipts), receipts
 
-    # Verify structured LLM tool endpoint works cleanly.
+    # Verify structured LLM tool endpoint works cleanly (driver + strict write_file retention).
     tool_reply = post_json(client, "/tool", {"name": "driver", "args": {"action": "status"}})
     assert tool_reply["ok"] and "usb-tablet-drv" in tool_reply["result"], tool_reply
-    print("PASS trial-gated install, crash rejection, upgrade rev 1->2, and LLM driver tool", flush=True)
+
+    wf_ok = post_json(client, "/tool", {"name": "write_file", "args": {"path": "/ram/tool_check.txt", "content": "keep-v1"}})
+    assert wf_ok["ok"] and not wf_ok["result"].startswith("error:"), wf_ok
+    wf_app = post_json(
+        client,
+        "/tool",
+        {"name": "write_file", "args": {"path": "/ram/tool_check.txt", "content": "+v2", "append": True}},
+    )
+    assert wf_app["ok"] and not wf_app["result"].startswith("error:"), wf_app
+    for bad_args in (
+        {"path": "/ram/tool_check.txt", "content": "BAD", "append": None},
+        {"path": "/ram/tool_check.txt", "content": "BAD", "append": "true"},
+        {"path": "/ram/tool_check.txt", "content": "BAD", "append": 1},
+        {"path": "/ram/tool_check.txt"},
+    ):
+        bad_rep = post_json(client, "/tool", {"name": "write_file", "args": bad_args})
+        assert bad_rep["result"].startswith("error:"), (bad_args, bad_rep)
+    # Raw malformed JSON to non-Terminal /tool must also fail without truncating `/ram/tool_check.txt`.
+    raw_req = urllib.request.Request(
+        client.base + "/tool",
+        data=b'{"name":"write_file","path":"/ram/tool_check.txt","content":"BAD","append":true',
+        headers=client._headers({"Content-Type": "application/json"}),
+        method="POST",
+    )
+    with urllib.request.urlopen(raw_req, timeout=30) as r:
+        raw_code, raw_body = r.status, r.read().decode("utf-8", errors="replace")
+    assert raw_code == 200 and json.loads(raw_body)["result"].startswith("error:"), (raw_code, raw_body)
+    rd_keep = post_json(client, "/tool", {"name": "read_file", "args": {"path": "/ram/tool_check.txt"}})
+    assert rd_keep["result"] == "keep-v1+v2", rd_keep
+    wf_empty = post_json(client, "/tool", {"name": "write_file", "args": {"path": "/ram/tool_check.txt", "content": ""}})
+    assert wf_empty["ok"] and not wf_empty["result"].startswith("error:"), wf_empty
+    rd_empty = post_json(client, "/tool", {"name": "read_file", "args": {"path": "/ram/tool_check.txt"}})
+    assert rd_empty["result"] == "", rd_empty
+    print("PASS trial-gated install, crash rejection, upgrade rev 1->2, LLM driver tool, and strict write_file retention", flush=True)
 
 
 def wait_boot_restored(client: CranosClient, expected_count: int, timeout_s: float = 20.0):

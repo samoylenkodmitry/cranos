@@ -74,7 +74,7 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Fetch an http:// or https:// URL over bare-metal TLS 1.3 (Mozilla root CA verified) and extract clean Markdown text.","name":"web_fetch","parameters":{"properties":{"max_chars":{"type":"integer"},"url":{"type":"string"}},"required":["url"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search the live web over bare-metal TLS 1.3. engine: auto (default), ddg, wikipedia, github, or searxng.","name":"web_search","parameters":{"properties":{"engine":{"type":"string"},"limit":{"type":"integer"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Manage bare-metal Wi-Fi interface (Intel AX200). action: status (default), scan, connect (ssid with saved=true or open=true; WPA2 passphrases are entered via the masked Network Settings UI or POST /wifi/connect, never in LLM transcripts), disconnect, forget (ssid). Strictly redacted; never returns passphrases or keys.","name":"wifi","parameters":{"properties":{"action":{"type":"string","enum":["status","scan","connect","disconnect","forget"]},"auto_connect":{"type":"boolean"},"open":{"type":"boolean"},"save":{"type":"boolean"},"saved":{"type":"boolean"},"ssid":{"type":"string"}},"type":"object"},"type":"function"}"#,
-    r#"{"description":"Create or overwrite a text/script file in /ram workspace (e.g. /ram/probe.cs).","name":"write_file","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
+    r#"{"description":"Create, overwrite, or append to a text/script/Rust file in /ram workspace (e.g. /ram/src/main.rs).","name":"write_file","parameters":{"properties":{"append":{"type":"boolean"},"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"},"type":"function"}"#,
     r#"{"description":"List all offline Kiwix .zim archives discovered on mounted NVMe/SATA ext4 and NTFS disks.","name":"zim_list","parameters":{"properties":{"rescan":{"type":"boolean"}},"type":"object"},"type":"function"}"#,
     r#"{"description":"Read an article from an offline Kiwix .zim archive as clean Markdown (supports offset pagination, Zstd and XZ/LZMA2 decompression).","name":"zim_read","parameters":{"properties":{"archive":{"type":"string"},"max_chars":{"type":"integer"},"offset":{"type":"integer"},"path":{"type":"string"}},"required":["archive","path"],"type":"object"},"type":"function"}"#,
     r#"{"description":"Search offline Kiwix .zim archives (Wikipedia, StackOverflow, ArchWiki, medicine, math, etc.) via embedded Xapian Glass B-tree or title binary search. archive: name/substring like 'wikipedia', 'stackoverflow', 'archlinux', or 'all'. mode: auto (default), fulltext, or prefix.","name":"zim_search","parameters":{"properties":{"archive":{"type":"string"},"limit":{"type":"integer"},"mode":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
@@ -1081,42 +1081,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 ),
             }
         }
-        "driver" => {
-            let action =
-                extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("status"));
-            let res: Result<String, String> = match action.trim().to_ascii_lowercase().as_str() {
-                "status" | "inspect" => Ok(crate::driver_host::status_json()),
-                "receipts" => Ok(crate::driver_host::receipts_json()),
-                "job_status" => {
-                    let id = extract_json_u64(json_payload, "id").unwrap_or(0);
-                    Ok(crate::driver_host::job_status_json(id))
-                }
-                "trial" => crate::driver_host::trial_json(json_payload),
-                "cancel" => {
-                    let id = extract_json_u64(json_payload, "id").unwrap_or(0);
-                    Ok(crate::driver_host::cancel_json(id))
-                }
-                "install" => crate::driver_host::install_json(json_payload),
-                "rollback" => crate::driver_host::rollback_json(json_payload),
-                "uninstall" => crate::driver_host::uninstall_json(json_payload),
-                "fault" => crate::driver_host::fault_json(json_payload),
-                _ => Err(String::from(
-                    "unknown driver action (use status|receipts|trial|job_status|cancel|install|rollback|uninstall|fault)",
-                )),
-            };
-            match res {
-                Ok(out) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool driver({action}) -> ok]"),
-                    out,
-                ),
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool driver({action}) -> error]"),
-                    format!("error: {e}"),
-                ),
-            }
-        }
+        "driver" => exec_driver_tool(json_payload),
         "wifi" => {
             let action =
                 extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("status"));
@@ -2308,24 +2273,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 ),
             }
         }
-        "write_file" => {
-            let path = extract_json_str(json_payload, "path")
-                .or_else(|| extract_json_str(json_payload, "file"))
-                .unwrap_or_default();
-            let content = extract_json_str(json_payload, "content").unwrap_or_default();
-            match cranscript::ram_write(&path, &content) {
-                Ok(n) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool write_file({}) -> {} B written]", path, n),
-                    format!("wrote {} bytes to /ram workspace ('{}')", n, path),
-                ),
-                Err(e) => ToolOutcome::plain(
-                    resolved,
-                    format!("[tool write_file({}) -> error: {}]", path, e),
-                    format!("error: {}", e),
-                ),
-            }
-        }
+        "write_file" => exec_write_file_tool(json_payload),
         "run_script" => {
             let arg = extract_json_str(json_payload, "arg");
             let code = if let Some(c) = extract_json_str(json_payload, "code")
@@ -2716,6 +2664,114 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
 }
 
 
+fn exec_write_file_tool(json_payload: &str) -> ToolOutcome {
+    let resolved = String::from("write_file");
+    let parsed: Result<(String, String, bool), String> =
+        match serde_json::from_str::<serde_json::Value>(json_payload) {
+            Ok(serde_json::Value::Object(map)) => (|| {
+                let path = map
+                    .get("path")
+                    .or_else(|| map.get("file"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| String::from("missing or non-string 'path'"))?
+                    .to_owned();
+                let content = map
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| String::from("missing or non-string 'content'"))?
+                    .to_owned();
+                let append = match map.get("append") {
+                    None => false,
+                    Some(v) => v
+                        .as_bool()
+                        .ok_or_else(|| String::from("'append' must be a boolean"))?,
+                };
+                Ok((path, content, append))
+            })(),
+            Ok(_) => Err(String::from("write_file payload must be a JSON object")),
+            Err(_) => Err(String::from("invalid write_file JSON")),
+        };
+    let (path, content, append) = match parsed {
+        Ok(v) => v,
+        Err(e) => {
+            return ToolOutcome::plain(
+                resolved,
+                format!("[tool write_file -> error: {e}]"),
+                format!("error: {e}"),
+            );
+        }
+    };
+    let op = if append {
+        cranscript::ram_append(&path, &content)
+    } else {
+        cranscript::ram_write(&path, &content)
+    };
+    match op {
+        Ok(n) => ToolOutcome::plain(
+            resolved,
+            format!("[tool write_file({}) -> {} B {}]", path, n, if append { "total" } else { "written" }),
+            format!("wrote {} bytes to /ram workspace ('{}')", n, path),
+        ),
+        Err(e) => ToolOutcome::plain(
+            resolved,
+            format!("[tool write_file({}) -> error: {}]", path, e),
+            format!("error: {}", e),
+        ),
+    }
+}
+
+fn exec_driver_tool(json_payload: &str) -> ToolOutcome {
+    let resolved = String::from("driver");
+    let (action, top_id) = match serde_json::from_str::<serde_json::Value>(json_payload) {
+        Ok(serde_json::Value::Object(map)) => {
+            let action = match map.get("action") {
+                None => String::from("status"),
+                Some(v) => match v.as_str() {
+                    Some(s) => String::from(s),
+                    None => {
+                        return ToolOutcome::plain(
+                            resolved,
+                            String::from("[tool driver -> error]"),
+                            String::from("error: 'action' must be a string"),
+                        );
+                    }
+                },
+            };
+            (action, map.get("id").and_then(|v| v.as_u64()))
+        }
+        _ => {
+            return ToolOutcome::plain(
+                resolved,
+                String::from("[tool driver -> error]"),
+                String::from("error: invalid driver JSON object"),
+            );
+        }
+    };
+    let res: Result<String, String> = match action.trim().to_ascii_lowercase().as_str() {
+        "status" | "inspect" => Ok(crate::driver_host::status_json()),
+        "receipts" => Ok(crate::driver_host::receipts_json()),
+        "job_status" => Ok(crate::driver_host::job_status_json(top_id.unwrap_or(0))),
+        "trial" => crate::driver_host::trial_json(json_payload),
+        "cancel" => Ok(crate::driver_host::cancel_json(top_id.unwrap_or(0))),
+        "install" => crate::driver_host::install_json(json_payload),
+        "rollback" => crate::driver_host::rollback_json(json_payload),
+        "uninstall" => crate::driver_host::uninstall_json(json_payload),
+        "fault" => crate::driver_host::fault_json(json_payload),
+        _ => Err(String::from(
+            "unknown driver action (use status|receipts|trial|job_status|cancel|install|rollback|uninstall|fault)",
+        )),
+    };
+    match res {
+        Ok(out) => ToolOutcome::plain(resolved, format!("[tool driver({action}) -> ok]"), out),
+        Err(e) => ToolOutcome::plain(
+            resolved,
+            format!("[tool driver({action}) -> error]"),
+            format!("error: {e}"),
+        ),
+    }
+}
+
 // Terminal shares the build slot and completion tickets with HTTP and chat.
 // Report only the command and status here. The full reply belongs in Terminal.
 pub(crate) fn terminal_result(outcome: ToolOutcome) -> (u8, String) {
@@ -2739,6 +2795,22 @@ pub(crate) fn terminal_command(
             Ok(body) => (2, body),
             Err(e) => (3, format!("error: {e}")),
         }),
+        "write_file" => {
+            let Ok(inv) = try_begin_invocation() else {
+                return Some((3, "tool queue full".into()));
+            };
+            let outcome = exec_write_file_tool(args);
+            let _ = commit_outcome(inv, &outcome);
+            return Some(terminal_result(outcome));
+        }
+        "driver" => {
+            let Ok(inv) = try_begin_invocation() else {
+                return Some((3, "tool queue full".into()));
+            };
+            let outcome = exec_driver_tool(args);
+            let _ = commit_outcome(inv, &outcome);
+            return Some(terminal_result(outcome));
+        }
         "rust_app" | "vm_exec" => {}
         _ => return None,
     }
@@ -2953,6 +3025,11 @@ fn submit_build(json: &str) -> ToolOutcome {
                 Ok(r) => r,
                 Err(msg) => return error(msg),
             };
+            crate::kprintln!(
+                "[tool] vm_exec({}) -> queued build_id={}",
+                backend.as_str(),
+                receipt.id
+            );
             let mut accepted = ToolOutcome::plain(
                 "vm_exec".into(), format!("[vm_exec {} queued]", receipt.id),
                 format!("build_id={} queued", receipt.id),

@@ -1066,6 +1066,7 @@ pub struct TermLine {
 #[derive(Clone)]
 pub struct TerminalUiState {
     pub input: String,
+    pub input_overflow: bool,
     pub lines: Vec<TermLine>,
 }
 
@@ -1073,6 +1074,7 @@ impl Default for TerminalUiState {
     fn default() -> Self {
         Self {
             input: String::new(),
+            input_overflow: false,
             lines: vec![
                 TermLine {
                     text: String::from("CranOS Bare-Metal Terminal: type `help`, shell commands, `asm <x86>`, or CranScript."),
@@ -1084,6 +1086,20 @@ impl Default for TerminalUiState {
 }
 
 impl TerminalUiState {
+    /// Atomically drains the buffered command and overflow state on Enter / Run so a batched
+    /// double-Enter can never submit a truncated command a second time.
+    pub fn take_submission(&mut self) -> Option<Result<String, ()>> {
+        let overflow = core::mem::replace(&mut self.input_overflow, false);
+        let cmd = core::mem::take(&mut self.input);
+        if overflow {
+            Some(Err(()))
+        } else if cmd.trim().is_empty() {
+            None
+        } else {
+            Some(Ok(cmd))
+        }
+    }
+
     pub fn push(&mut self, kind: u8, text: String) {
         for ln in text.lines() {
             self.lines.push(TermLine {
@@ -1261,7 +1277,7 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         return (
             2,
             String::from(
-                "Commands: help | clear | sys | smart | zims | adb <cmd> | ls <path> | cat <path> | ping <host> | asm <x86_64> | toolchain verify <sha256> [commit] | toolchain status/cancel <id> | rust_app <json> | vm_exec <json> | <CranScript code>",
+                "Commands: help | clear | sys | smart | zims | adb <cmd> | ls <path> | cat <path> | ping <host> | asm <x86_64> | toolchain verify <sha256> [commit] | toolchain status/cancel <id> | write_file <json> | rust_app <json> | vm_exec <json> | driver <json> | <CranScript code>",
             ),
             false,
             false,

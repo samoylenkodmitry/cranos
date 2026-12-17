@@ -1163,6 +1163,18 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
             })
             .collect());
     }
+    if p.starts_with("/data") {
+        let list = crate::fat32::list_dir(p).map_err(String::from)?;
+        return Ok(list
+            .into_iter()
+            .map(|(name, is_dir, sz)| FsDirEntry {
+                name,
+                inode: 0,
+                is_dir,
+                size: sz as u64,
+            })
+            .collect());
+    }
     if p.starts_with("/esp") {
         let rel = p
             .strip_prefix("/esp0")
@@ -1186,8 +1198,13 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
 
 pub fn parent_dir(path: &str) -> String {
     let trimmed = path.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "/ram" || trimmed == "/esp0" {
+    if trimmed.is_empty() || trimmed == "/ram" || trimmed == "/esp0" || trimmed == "/data" {
         return String::from(path);
+    }
+    if (trimmed.starts_with("/data") || trimmed.starts_with("/esp"))
+        && trimmed.matches('/').count() <= 1
+    {
+        return alloc::format!("{}/", trimmed);
     }
     if let Some((vol, rel)) = trimmed.split_once(':') {
         let r = rel.trim_end_matches('/');
@@ -1216,6 +1233,12 @@ pub fn read_any_text(path: &str) -> Result<String, String> {
     }
     if p.starts_with("/ntfs") {
         return crate::ntfs::read_text_file(p, 1, 160, 12_000).map_err(String::from);
+    }
+    if p.starts_with("/data") {
+        let bytes = crate::fat32::read_file(p, 12_000).map_err(String::from)?;
+        return core::str::from_utf8(&bytes)
+            .map(String::from)
+            .map_err(|_| String::from("binary file on CranOS storage"));
     }
     if p.starts_with("/esp") {
         let rel = p

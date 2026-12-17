@@ -760,6 +760,30 @@ pub(crate) fn live_fb_info() -> Option<LiveFbInfo> {
     })
 }
 
+/// Copies the live desktop RAM shadow buffer into a packed byte buffer for PNG capture.
+pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFormat, Vec<u8>)> {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    let fb = unsafe { &*ptr };
+    if fb.width == 0 || fb.height == 0 || fb.shadow.is_empty() {
+        return None;
+    }
+    let stride_bytes = (fb.width as usize).saturating_mul(4);
+    let total_bytes = stride_bytes.saturating_mul(fb.height as usize);
+    let mut out = Vec::with_capacity(total_bytes);
+    for &px in fb.shadow.iter().take((fb.width as usize).saturating_mul(fb.height as usize)) {
+        out.extend_from_slice(&px.to_le_bytes());
+    }
+    let fmt = if fb.format == PixelFormat::Bgrx8 {
+        DesktopPixelFormat::Bgrx8
+    } else {
+        DesktopPixelFormat::Rgbx8
+    };
+    Some((fb.width, fb.height, stride_bytes, fmt, out))
+}
+
 pub(crate) fn write_shadow_pixels(src: &[u32]) {
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {

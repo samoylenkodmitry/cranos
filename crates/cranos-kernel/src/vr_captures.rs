@@ -14,6 +14,10 @@ use alloc::vec::Vec;
 use std::io::Cursor;
 use std::sync::{Mutex, MutexGuard};
 
+use cranos_runtime::capture_storage::{
+    RECORDINGS_SUBDIR, SCREENSHOTS_SUBDIR, choose_capture_target, classify_capture_file,
+    is_safe_capture_filename,
+};
 use cranos_runtime::host_desktop::DesktopPixelFormat;
 use cranvr_host_core::{
     CutoutOutput, Mp4Summary, Mp4VideoCodec, Mp4Writer, PackedImage, PixelFormat, cut_from_packed,
@@ -22,7 +26,7 @@ use cranvr_proto::identity::{Identity, KEY_LEN, from_hex, to_hex};
 use cranvr_proto::message::{CaptureKind, CaptureOrigin, ClientCaptureEvent};
 use cranvr_proto::wire::Codec;
 
-use crate::{cpu, fat32, kprintln, power};
+use crate::{cpu, fat32, fb, kprintln, power};
 
 const IDENTITY_ESP_PATH: &str = "/esp/CRANVR.ID";
 const PAIRED_ESP_PATH: &str = "/esp/CRANVR.KEY";
@@ -103,29 +107,56 @@ pub fn save_paired_keys(keys: &[[u8; KEY_LEN]]) {
 }
 
 // ============================================================================
-// Bounded In-Memory Capture Store (/vr/captures)
+// Persistent Capture Store (/data/Pictures/Screenshots, /data/Videos/Recordings)
+// with Bounded RAM Staging/Cache (/vr/captures)
 // ============================================================================
+
+/// Outcome of storing a capture: distinguishes confirmed durable persistence from RAM-only fallback.
+#[derive(Clone, Debug)]
+pub struct SavedCapture {
+    pub name: String,
+    pub bytes: usize,
+    pub persisted_path: Option<String>,
+    pub persist_error: Option<String>,
+}
+
+impl SavedCapture {
+    pub fn user_note(&self, verb: &str) -> String {
+        if let Some(ref path) = self.persisted_path {
+            format!("{verb}: {path}")
+        } else if let Some(ref err) = self.persist_error {
+            format!("RAM only ({err}): {}", self.name)
+        } else {
+            format!("RAM only: {}", self.name)
+        }
+    }
+}
 
 struct StoredCapture {
     name: String,
     content_type: &'static str,
     kind: &'static str,
-    bytes: Vec<u8>,
+    size_bytes: usize,
+    bytes: Option<Vec<u8>>,
+    persisted_path: Option<String>,
+    persist_error: Option<String>,
     created_ns: u64,
 }
 
 struct CaptureStoreState {
     entries: VecDeque<StoredCapture>,
-    total_bytes: usize,
+    ram_bytes: usize,
     seq: u32,
+    hydrated: bool,
 }
 
 impl CaptureStoreState {
     const fn new() -> Self {
         Self {
             entries: VecDeque::new(),
-            total_bytes: 0,
+            ram_bytes: 0,
             seq: 0,
+            hydrated: false,
         }
     }
 }
@@ -149,15 +180,95 @@ fn unique_name(prefix: &str, ext: &str, seq: u32) -> String {
     }
 }
 
-/// Inserts a finished PNG, JPEG, or MP4 capture into the bounded 128 MiB store and returns its
-/// sanitized filename.
+fn try_persist_bytes(kind: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
+    let data_vols = fat32::data_volume_infos();
+    let esp_free = fat32::esp_free_bytes();
+    let target = choose_capture_target(&data_vols, esp_free, kind, name, bytes.len() as u64)
+        .map_err(String::from)?;
+    fat32::write_file_verified(
+        &target.full_path,
+        bytes,
+        MAX_SINGLE_CAPTURE_BYTES,
+        target.min_free_reserve,
+    )
+    .map_err(String::from)?;
+    Ok(target.full_path)
+}
+
+/// Scans persisted `Pictures/Screenshots` and `Videos/Recordings` on mounted writable storage
+/// once lazily so captures survive reboot without loading multi-megabyte media into RAM.
+pub fn ensure_hydrated() {
+    {
+        let st = store_lock();
+        if st.hydrated {
+            return;
+        }
+    }
+    let mut roots = Vec::new();
+    for vol in fat32::data_volume_infos() {
+        roots.push(vol.mount);
+    }
+    roots.push(String::from("/esp/CRANOS"));
+
+    let mut discovered = Vec::new();
+    for root in roots {
+        for (subdir, is_video_dir) in [(SCREENSHOTS_SUBDIR, false), (RECORDINGS_SUBDIR, true)] {
+            let dir = format!("{root}/{subdir}");
+            let Ok(items) = fat32::list_dir(&dir) else {
+                continue;
+            };
+            for (name, is_dir, size) in items {
+                if is_dir || size == 0 {
+                    continue;
+                }
+                let Some((kind, content_type)) = classify_capture_file(&name, is_video_dir) else {
+                    continue;
+                };
+                discovered.push(StoredCapture {
+                    persisted_path: Some(format!("{dir}/{name}")),
+                    name,
+                    content_type,
+                    kind,
+                    size_bytes: size as usize,
+                    bytes: None,
+                    persist_error: None,
+                    created_ns: 0,
+                });
+            }
+        }
+    }
+
+    let mut st = store_lock();
+    if st.hydrated {
+        return;
+    }
+    st.hydrated = true;
+    for item in discovered {
+        if !st.entries.iter().any(|e| e.name.eq_ignore_ascii_case(&item.name)) {
+            st.entries.push_back(item);
+        }
+    }
+}
+
+/// Returns the active CranOS storage root description (or `None` when RAM-only).
+pub fn active_storage_root() -> Option<String> {
+    let data_vols = fat32::data_volume_infos();
+    let esp_free = fat32::esp_free_bytes();
+    choose_capture_target(&data_vols, esp_free, "screenshot", "probe.png", 1024)
+        .ok()
+        .map(|t| t.root_dir)
+}
+
+/// Inserts a finished PNG, JPEG, or MP4 capture, writes it durably to CranOS storage with
+/// readback verification when writable headroom exists, and retains a bounded RAM cache.
+/// If durable persistence fails, the capture stays intact in RAM and `persisted_path` is `None`.
 pub fn save_capture(
     prefix: &str,
     ext: &str,
     content_type: &'static str,
     kind: &'static str,
     bytes: Vec<u8>,
-) -> Result<String, String> {
+) -> Result<SavedCapture, String> {
     if bytes.is_empty() {
         return Err(String::from("Capture produced no bytes."));
     }
@@ -167,38 +278,147 @@ pub fn save_capture(
             MAX_SINGLE_CAPTURE_BYTES / (1024 * 1024)
         ));
     }
+    ensure_hydrated();
+    let name = {
+        let mut st = store_lock();
+        loop {
+            st.seq = st.seq.wrapping_add(1);
+            let cand = unique_name(prefix, ext, st.seq);
+            if !st.entries.iter().any(|e| e.name.eq_ignore_ascii_case(&cand)) {
+                break cand;
+            }
+        }
+    };
+
+    let size_bytes = bytes.len();
+    let (persisted_path, persist_error) = match try_persist_bytes(kind, &name, &bytes) {
+        Ok(path) => {
+            kprintln!("[vr] persisted capture: {path} ({size_bytes} B)");
+            (Some(path), None)
+        }
+        Err(err) => {
+            kprintln!("[vr] capture kept in RAM only ({err}): {name} ({size_bytes} B)");
+            (None, Some(err))
+        }
+    };
+
     let mut st = store_lock();
-    st.seq = st.seq.wrapping_add(1);
-    let name = unique_name(prefix, ext, st.seq);
-    while st.total_bytes.saturating_add(bytes.len()) > MAX_STORE_BYTES {
+    // First evict RAM caches of already-persisted entries so unsaved RAM-only captures are kept.
+    while st.ram_bytes.saturating_add(size_bytes) > MAX_STORE_BYTES {
+        if let Some(entry) = st
+            .entries
+            .iter_mut()
+            .find(|e| e.persisted_path.is_some() && e.bytes.is_some())
+        {
+            if let Some(buf) = entry.bytes.take() {
+                st.ram_bytes = st.ram_bytes.saturating_sub(buf.len());
+            }
+            continue;
+        }
         let Some(old) = st.entries.pop_front() else {
             break;
         };
-        st.total_bytes = st.total_bytes.saturating_sub(old.bytes.len());
+        if let Some(buf) = old.bytes {
+            st.ram_bytes = st.ram_bytes.saturating_sub(buf.len());
+        }
     }
-    st.total_bytes = st.total_bytes.saturating_add(bytes.len());
+    st.ram_bytes = st.ram_bytes.saturating_add(size_bytes);
     st.entries.push_back(StoredCapture {
         name: name.clone(),
         content_type,
         kind,
-        bytes,
+        size_bytes,
+        bytes: Some(bytes),
+        persisted_path: persisted_path.clone(),
+        persist_error: persist_error.clone(),
         created_ns: cpu::now_nanos(),
     });
-    Ok(name)
+    Ok(SavedCapture {
+        name,
+        bytes: size_bytes,
+        persisted_path,
+        persist_error,
+    })
 }
 
-/// Returns a JSON listing of all stored captures for `GET /vr/captures`.
+/// Captures the live desktop shadow framebuffer immediately as a lossless PNG and stores it.
+pub fn capture_desktop_screenshot_now() -> Result<SavedCapture, String> {
+    let (w, h, stride, fmt, pixels) =
+        fb::snapshot_shadow_bytes().ok_or_else(|| String::from("Desktop framebuffer unavailable."))?;
+    let png = encode_desktop_screenshot_png(w, h, stride, fmt, &pixels)?;
+    save_capture("cranvr-screenshot", "png", "image/png", "screenshot", png)
+}
+
+/// Retries durable persistence for all captures currently held only in RAM.
+pub fn retry_persist_pending_json() -> String {
+    ensure_hydrated();
+    let pending: Vec<(String, &'static str, Vec<u8>)> = {
+        let st = store_lock();
+        st.entries
+            .iter()
+            .filter_map(|e| {
+                if e.persisted_path.is_none()
+                    && let Some(ref bytes) = e.bytes
+                {
+                    Some((e.name.clone(), e.kind, bytes.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    let mut persisted_now = 0usize;
+    let mut failed_now = 0usize;
+    for (name, kind, bytes) in pending {
+        match try_persist_bytes(kind, &name, &bytes) {
+            Ok(path) => {
+                persisted_now += 1;
+                let mut st = store_lock();
+                if let Some(entry) = st.entries.iter_mut().find(|e| e.name == name) {
+                    entry.persisted_path = Some(path);
+                    entry.persist_error = None;
+                }
+            }
+            Err(err) => {
+                failed_now += 1;
+                let mut st = store_lock();
+                if let Some(entry) = st.entries.iter_mut().find(|e| e.name == name) {
+                    entry.persist_error = Some(err);
+                }
+            }
+        }
+    }
+    serde_json::json!({
+        "ok": failed_now == 0,
+        "persisted": persisted_now,
+        "failed": failed_now,
+        "storage_root": active_storage_root(),
+    })
+    .to_string()
+}
+
+/// Returns a JSON listing of all stored captures (both durable and RAM-only) for `GET /vr/captures`.
 pub fn list_captures_json() -> String {
+    ensure_hydrated();
+    let storage_root = active_storage_root();
     let st = store_lock();
+    let mut ram_only_count = 0usize;
     let items: Vec<serde_json::Value> = st
         .entries
         .iter()
         .map(|e| {
+            if e.persisted_path.is_none() {
+                ram_only_count += 1;
+            }
             serde_json::json!({
                 "name": e.name,
                 "kind": e.kind,
                 "content_type": e.content_type,
-                "bytes": e.bytes.len(),
+                "bytes": e.size_bytes,
+                "persisted": e.persisted_path.is_some(),
+                "path": e.persisted_path,
+                "persist_error": e.persist_error,
                 "created_ns": e.created_ns,
                 "url": format!("/vr/captures/{}", e.name),
             })
@@ -206,7 +426,9 @@ pub fn list_captures_json() -> String {
         .collect();
     serde_json::json!({
         "count": items.len(),
-        "total_bytes": st.total_bytes,
+        "ram_only_count": ram_only_count,
+        "storage_root": storage_root,
+        "total_bytes": st.ram_bytes,
         "limit_bytes": MAX_STORE_BYTES,
         "captures": items,
     })
@@ -216,19 +438,42 @@ pub fn list_captures_json() -> String {
 /// Retrieves one stored capture by exact sanitized filename for `GET /vr/captures/<name>`.
 pub fn read_capture(name: &str) -> Option<(&'static str, Vec<u8>)> {
     let clean = name.trim().trim_start_matches('/');
-    if clean.is_empty() || clean.contains('/') || clean.contains("..") {
+    if !is_safe_capture_filename(clean) {
         return None;
     }
-    let st = store_lock();
-    st.entries
-        .iter()
-        .rev()
-        .find(|e| e.name == clean)
-        .map(|e| (e.content_type, e.bytes.clone()))
+    ensure_hydrated();
+    let (content_type, cached, persisted_path, size_bytes) = {
+        let st = store_lock();
+        let entry = st.entries.iter().rev().find(|e| e.name == clean)?;
+        (
+            entry.content_type,
+            entry.bytes.clone(),
+            entry.persisted_path.clone(),
+            entry.size_bytes,
+        )
+    };
+    if let Some(bytes) = cached {
+        return Some((content_type, bytes));
+    }
+    let path = persisted_path?;
+    let limit = size_bytes.max(1).min(MAX_SINGLE_CAPTURE_BYTES);
+    fat32::read_complete(&path, limit)
+        .ok()
+        .map(|bytes| (content_type, bytes))
 }
 
 pub fn capture_count() -> usize {
+    ensure_hydrated();
     store_lock().entries.len()
+}
+
+pub fn ram_only_capture_count() -> usize {
+    ensure_hydrated();
+    store_lock()
+        .entries
+        .iter()
+        .filter(|e| e.persisted_path.is_none())
+        .count()
 }
 
 // ============================================================================
@@ -479,13 +724,13 @@ impl ActiveMp4Recording {
         }
     }
 
-    /// Finalizes `moov`, stores the MP4 in the bounded capture store, and returns `(filename, summary)`.
-    pub fn finish_and_store(self) -> Result<(String, Mp4Summary), String> {
+    /// Finalizes `moov`, persists the MP4 when writable storage exists, and returns `(saved, summary)`.
+    pub fn finish_and_store(self) -> Result<(SavedCapture, Mp4Summary), String> {
         let prefix = self.prefix;
         let (summary, cursor) = self.writer.finish()?;
         let bytes = cursor.into_inner();
-        let name = save_capture(prefix, "mp4", "video/mp4", "video", bytes)?;
-        Ok((name, summary))
+        let saved = save_capture(prefix, "mp4", "video/mp4", "video", bytes)?;
+        Ok((saved, summary))
     }
 }
 
@@ -513,7 +758,7 @@ pub enum ClientCaptureNotice {
     Saved {
         kind: CaptureKind,
         origin: CaptureOrigin,
-        name: String,
+        saved: SavedCapture,
     },
 }
 
@@ -635,10 +880,10 @@ impl BareMetalClientCaptureReceiver {
                     CaptureKind::Video => "video",
                 };
                 match save_capture(tx.prefix, tx.ext, tx.content_type, kind_str, tx.data) {
-                    Ok(name) => Some(ClientCaptureNotice::Saved {
+                    Ok(saved) => Some(ClientCaptureNotice::Saved {
                         kind: tx.kind,
                         origin: tx.origin,
-                        name,
+                        saved,
                     }),
                     Err(message) => Some(ClientCaptureNotice::Error {
                         kind: tx.kind,

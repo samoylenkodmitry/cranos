@@ -1028,6 +1028,17 @@ pub fn FilesView(
                             sn.borrow_mut().actions.push(UiAction::FilesNavigate(r_c.clone()));
                         });
                     }
+                    let data_count = crate::fat32::data_count();
+                    for di in 0..data_count {
+                        let root = format!("/data{}/", di);
+                        let active = cur.starts_with(&format!("/data{}", di))
+                            || (di == 0 && (cur == "/data" || cur.starts_with("/data/")));
+                        let sn = Rc::clone(&s_nav);
+                        let r_c = root.clone();
+                        DeChip(format!("data{}", di), active, accent, move || {
+                            sn.borrow_mut().actions.push(UiAction::FilesNavigate(r_c.clone()));
+                        });
+                    }
                     if esp_count > 0 {
                         let active = cur.starts_with("/esp");
                         let sn = Rc::clone(&s_nav);

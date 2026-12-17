@@ -319,6 +319,12 @@ impl CatalogItem {
     }
 }
 
+/// Horizontal/vertical stabilization radius in `0..=32767` normalized screen units while a VR
+/// pointer button is held before entering drag mode (~28 px on a 1920x1080 display). Absorbs
+/// 6DoF controller trigger-squeeze recoil so clicks are not cancelled by touch/drag slop.
+const PRESS_STABILIZE_X: u16 = 480;
+const PRESS_STABILIZE_Y: u16 = 850;
+
 /// Capability state, generation-checked window table, and held-input safety guard for CranOS's
 /// bare-metal CranVR desktop session.
 pub struct HostDesktopPolicy {
@@ -326,6 +332,9 @@ pub struct HostDesktopPolicy {
     active_grant_id: Option<u64>,
     held_buttons: u8,
     held_modifiers: u8,
+    press_anchor: Option<(u16, u16)>,
+    drag_unlocked: bool,
+    last_abs: Option<(u16, u16)>,
     next_window_id: u32,
     windows: Vec<TrackedWindow>,
 }
@@ -343,6 +352,9 @@ impl HostDesktopPolicy {
             active_grant_id: None,
             held_buttons: 0,
             held_modifiers: 0,
+            press_anchor: None,
+            drag_unlocked: false,
+            last_abs: None,
             next_window_id: 0,
             windows: Vec::new(),
         }
@@ -460,18 +472,63 @@ impl HostDesktopPolicy {
         }
         let x = (u.clamp(0.0, 1.0) * 32767.0 + 0.5) as u16;
         let y = (v.clamp(0.0, 1.0) * 32767.0 + 0.5) as u16;
-        actions.push(HostInputAction::MouseAbs { x, y });
 
         let masked = buttons & BTN_MASK;
-        let changed = self.held_buttons ^ masked;
-        for bit in 0..3u8 {
-            let flag = 1u8 << bit;
-            if changed & flag != 0 {
-                actions.push(HostInputAction::MouseButton {
-                    button: bit,
-                    pressed: masked & flag != 0,
-                });
+        let was_held = self.held_buttons;
+        let changed = was_held ^ masked;
+
+        let emit_button_changes = |out: &mut Vec<HostInputAction>| {
+            for bit in 0..3u8 {
+                let flag = 1u8 << bit;
+                if changed & flag != 0 {
+                    out.push(HostInputAction::MouseButton {
+                        button: bit,
+                        pressed: masked & flag != 0,
+                    });
+                }
             }
+        };
+
+        if was_held == 0 && masked != 0 {
+            // Fresh button press: move to press location, pin anchor, then press.
+            actions.push(HostInputAction::MouseAbs { x, y });
+            self.last_abs = Some((x, y));
+            self.press_anchor = Some((x, y));
+            self.drag_unlocked = false;
+            emit_button_changes(&mut actions);
+        } else if was_held != 0 && masked != 0 {
+            // Button held: absorb trigger-squeeze ray recoil inside stabilization radius;
+            // unlock smooth 1:1 dragging as soon as the pointer moves past it.
+            if !self.drag_unlocked
+                && let Some((ax, ay)) = self.press_anchor
+                && (x.abs_diff(ax) > PRESS_STABILIZE_X || y.abs_diff(ay) > PRESS_STABILIZE_Y)
+            {
+                self.drag_unlocked = true;
+            }
+            if self.drag_unlocked {
+                actions.push(HostInputAction::MouseAbs { x, y });
+                self.last_abs = Some((x, y));
+            }
+            emit_button_changes(&mut actions);
+        } else if was_held != 0 && masked == 0 {
+            // Final release: if still within click stabilization, release at the pinned
+            // press anchor first so clicks never cancel on recoil, then move to `(x, y)`.
+            if self.drag_unlocked {
+                actions.push(HostInputAction::MouseAbs { x, y });
+                self.last_abs = Some((x, y));
+                emit_button_changes(&mut actions);
+            } else {
+                emit_button_changes(&mut actions);
+                if self.last_abs != Some((x, y)) {
+                    actions.push(HostInputAction::MouseAbs { x, y });
+                    self.last_abs = Some((x, y));
+                }
+            }
+            self.press_anchor = None;
+            self.drag_unlocked = false;
+        } else {
+            actions.push(HostInputAction::MouseAbs { x, y });
+            self.last_abs = Some((x, y));
         }
         self.held_buttons = masked;
 
@@ -520,6 +577,8 @@ impl HostDesktopPolicy {
     fn release_mouse_buttons(&mut self) -> Vec<HostInputAction> {
         let mut actions = Vec::new();
         let held = self.held_buttons;
+        self.press_anchor = None;
+        self.drag_unlocked = false;
         if held != 0 {
             for bit in 0..3u8 {
                 if held & (1u8 << bit) != 0 {
@@ -535,6 +594,7 @@ impl HostDesktopPolicy {
     }
 
     fn release_all_inputs(&mut self) -> Vec<HostInputAction> {
+        self.last_abs = None;
         let mut actions = self.release_mouse_buttons();
         if self.held_modifiers != 0 {
             self.held_modifiers = 0;

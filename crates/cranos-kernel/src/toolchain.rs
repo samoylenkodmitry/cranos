@@ -193,9 +193,21 @@ pub async fn load_native_step(
             selected.push(entry.path.clone());
         }
     }
-    let (ws, exec) = catalog
-        .grant_with_executable(&mut disk, workspace, &selected, Some(executable))
-        .await?;
+    // The target libraries stay read-only across rustc invocations and ld.
+    // Their own grant must fit before any compiler scratch space is available.
+    let (ws, exec) = if grant_sysroot {
+        let (libraries, exec) = catalog
+            .grant_with_executable(&mut disk, Workspace::default(), &selected, Some(executable))
+            .await?;
+        let ws = workspace
+            .mount_inputs(libraries)
+            .map_err(|_| "native sysroot conflicts with workspace or exceeds quota")?;
+        (ws, exec)
+    } else {
+        catalog
+            .grant_with_executable(&mut disk, workspace, &selected, Some(executable))
+            .await?
+    };
     let exec = exec.ok_or("missing toolchain executable grant")?;
     Ok((
         ws,

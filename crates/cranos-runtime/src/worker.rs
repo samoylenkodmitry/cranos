@@ -283,6 +283,7 @@ pub struct Workspace {
     total_bytes: usize,
     max_files: usize,
     max_bytes: usize,
+    has_mount: bool,
 }
 
 impl Default for Workspace {
@@ -300,6 +301,7 @@ impl Workspace {
             total_bytes: 0,
             max_files,
             max_bytes,
+            has_mount: false,
         }
     }
 
@@ -313,6 +315,32 @@ impl Workspace {
 
     pub fn remaining_files(&self) -> usize {
         self.max_files - self.files.len()
+    }
+
+    /// Attach one independently bounded set of read-only files. The two
+    /// sets share the file count limit. Only bytes permanently held by the
+    /// mount increase the combined limit. The writable budget stays fixed.
+    /// A failed attachment drops both workspaces, including partial grants.
+    pub fn mount_inputs(mut self, inputs: Self) -> Result<Self, i64> {
+        if self.has_mount
+            || inputs.has_mount
+            || !inputs.dirs.is_empty()
+            || inputs.files.len() != inputs.inputs.len()
+        {
+            return Err(EINVAL);
+        }
+        if inputs.total_bytes > self.max_bytes || inputs.file_count() > self.remaining_files() {
+            return Err(ENOSPC);
+        }
+        self.max_bytes = self
+            .max_bytes
+            .checked_add(inputs.total_bytes)
+            .ok_or(ENOSPC)?;
+        for (name, bytes) in inputs.files {
+            self.insert_input(&name, bytes)?;
+        }
+        self.has_mount = true;
+        Ok(self)
     }
 
     /// Immutable inputs count against the same quota as writable files. They

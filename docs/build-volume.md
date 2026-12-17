@@ -2,7 +2,14 @@
 
 The build volume holds a Rust sysroot for `x86_64-unknown-cranos`. The packer selects target outputs from one Cargo invocation. Each archive has a matching metadata file. The volume also contains the target specification and two linker scripts. The `cranos-hosted` library gives a standalone Rust program the headless process entry point and syscall wrappers.
 
-The kernel reads the volume through the asynchronous NVMe queue. A scan hashes one file at a time in chunks of at most 128 KiB. A large sysroot consumes disk space outside the 16 MiB application scratch store. A worker receives only selected files. Their snapshots count against its 128 MiB workspace limit. A larger toolchain will need demand paging or a streaming file interface before a worker can consume the entire volume at once.
+The kernel reads the volume through the asynchronous NVMe queue. A scan hashes one file at a time in chunks of at most 128 KiB. A large sysroot consumes disk space outside the 16 MiB application scratch store. A worker receives only selected files. Ordinary grants count toward the 128 MiB workspace limit.
+
+The native compiler mounts its verified target libraries and target specification once.
+The mount has a separate 128 MiB limit. The build keeps its 128 MiB allowance for
+source files, intermediate files and outputs. Both sets share the 1,024-file limit.
+The compiler cannot write to the mount or use its spare capacity. Each compiler step
+drops scratch files and keeps only its declared output alongside the read-only inputs.
+The linker reuses the same mount. A collision or a quota error discards the entire grant.
 
 ## Build and test
 

@@ -59,14 +59,17 @@ The usual archive and link steps consume that object. The worker needs no
 additional executable grant. Existing volumes retain their original compiler.
 A new compiler volume has a new manifest pin. Frozen builds need that new pin.
 
-The assembler accepts Intel instructions in text sections.
-It supports named labels, GNU numeric local labels (`N:`, `Nb`, `Nf`), local
+The assembler accepts Intel instructions in text sections (with `//`, `#`, and
+`/* ... */` comments). It supports named labels, GNU numeric local labels (`N:`, `Nb`, `Nf`), local
 relative branches, semicolon-separated Intel instructions on a single line
 (for example `cli; hlt` or `pushfq; pop rax; cli`), and cross-section or
 external PC-relative references (`[rip + sym]`, `call`/`jmp`/`jcc sym`)
 emitted as ELF `R_X86_64_PC32` / `R_X86_64_PLT32` relocations. The ELF
-directives include `.text`, `.section .text.name,"ax",@progbits`, `.global` or
-`.globl`, function `.type` and `.size name, .-name`. The encoder uses `asm-kit`
+directives include `.text`, `.section`/`.pushsection .text.name,"ax",@progbits`
+with `.popsection`, `.balign` / `.p2align` (power-of-two up to 4096), `.global`
+or `.globl`, `.weak`, `.hidden`, `.protected`, function `.type`,
+`.size name, .-name` (with optional spaces around `-`), and no-op DWARF `.cfi_*`
+unwind annotations (discarded on CranOS `panic=abort` targets). The encoder uses `asm-kit`
 with AVX and adds four-register FMA4 forms plus x86-64 system and AMD SVM
 instructions (`retfq`, `lgdt`, `lidt`, `invlpg`, `ltr`, `mov` to/from
 `cr0`/`cr2`/`cr3`/`cr4`/`cr8`, `vmrun`, `vmmcall`, `vmload`, `vmsave`, `stgi`,

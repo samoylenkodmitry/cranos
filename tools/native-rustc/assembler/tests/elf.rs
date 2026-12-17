@@ -854,3 +854,212 @@ idt_and_svm:
         };
     assert_eq!(collect(&got_elf, &got_sec), collect(&ref_elf, &ref_sec));
 }
+
+#[test]
+fn naked_asm_wrapper_and_cfi_directives() {
+    use object::ObjectSymbol;
+
+    let source = r#"
+.intel_syntax noprefix
+.pushsection .text.__rust_probestack,"ax", @progbits
+.balign 4
+.globl __rust_probestack
+.hidden __rust_probestack
+.type __rust_probestack, @function
+__rust_probestack:
+    .cfi_startproc
+    push rbp
+    .cfi_adjust_cfa_offset 8
+    .cfi_offset rbp, -16
+    mov rbp, rsp
+    .cfi_def_cfa_register rbp
+    mov r11, rax
+    cmp r11, 0x1000
+    jna 3f
+2:
+    sub rsp, 0x1000
+    test qword ptr [rsp + 8], rsp
+    sub r11, 0x1000
+    cmp r11, 0x1000
+    ja 2b
+3:
+    sub rsp, r11
+    test qword ptr [rsp + 8], rsp
+    add rsp, rax
+    leave
+    .cfi_def_cfa_register rsp
+    .cfi_adjust_cfa_offset -8
+    ret
+    .cfi_endproc
+.Lfunc_end___rust_probestack:
+.size __rust_probestack, . - __rust_probestack
+.popsection
+.att_syntax
+
+.intel_syntax noprefix
+.p2align 4
+.weak weak_helper
+.protected weak_helper
+.type weak_helper, @function
+weak_helper:
+    nop
+.balign 8
+aligned_tail:
+    ret
+.size weak_helper, . - weak_helper
+.att_syntax
+"#;
+    let bytes = assemble(source).unwrap();
+    let parsed = object::File::parse(&*bytes).unwrap();
+    let sec = parsed.section_by_name(".text.__rust_probestack").unwrap();
+    assert!(!sec.data().unwrap().is_empty());
+    assert_eq!(sec.align(), 4);
+    let sym = parsed.symbol_by_name("__rust_probestack").unwrap();
+    assert_eq!(sym.size(), sec.size());
+    assert_eq!(sym.scope(), object::SymbolScope::Linkage);
+    assert!(!sym.is_weak());
+
+    let text_sec = parsed.section_by_name(".text").unwrap();
+    assert_eq!(text_sec.align(), 16);
+    let weak_sym = parsed.symbol_by_name("weak_helper").unwrap();
+    assert!(weak_sym.is_weak());
+    assert_eq!(weak_sym.size(), text_sec.size());
+    assert!(matches!(
+        weak_sym.flags(),
+        object::SymbolFlags::Elf { st_other, .. } if st_other == object::elf::STV_PROTECTED
+    ));
+    let tail_sym = parsed.symbol_by_name("aligned_tail").unwrap();
+    assert_eq!(tail_sym.address(), 8);
+
+    // Block comments (`/*eax*/`, multi-line) used as compiler barriers in crates like `zmij`.
+    let commented = assemble(
+        ".intel_syntax noprefix\n.globl barrier\nbarrier:\n/*eax*/\n    nop /* inline\n    comment */\n    ret\n.att_syntax\n",
+    )
+    .unwrap();
+    let commented_elf = object::File::parse(&*commented).unwrap();
+    assert_eq!(
+        commented_elf
+            .section_by_name(".text")
+            .unwrap()
+            .data()
+            .unwrap(),
+        &[0x90, 0xc3]
+    );
+    assert!(assemble(".intel_syntax noprefix\n.globl f\nf:\n/* unterminated\nret\n").is_err());
+
+    for bad in [
+        ".cfi_startproc extra",
+        ".cfi_endproc extra",
+        ".cfi_offset",
+        ".cfi_offset rbp, (1)",
+        ".cfi_startproc; nop",
+        ".popsection",
+        ".popsection extra",
+        ".pushsection .data,\"aw\",@progbits",
+        ".balign 0",
+        ".balign 3",
+        ".balign 8192",
+        ".p2align 13",
+        ".hidden f\n.protected f",
+        ".weak missing_sym",
+        ".hidden missing_sym",
+    ] {
+        let src = format!(".intel_syntax noprefix\n.globl f\nf:\n{bad}\nret");
+        assert!(
+            assemble(&src).is_err(),
+            "accepted invalid naked/CFI directive: {bad}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn probestack_and_compiler_builtins_mem_match_gnu_as() {
+    use object::ObjectSymbol;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let source = r#".intel_syntax noprefix
+.pushsection .text.__rust_probestack,"ax", @progbits
+.balign 4
+.globl __rust_probestack
+.hidden __rust_probestack
+.type __rust_probestack, @function
+__rust_probestack:
+    .cfi_startproc
+    push rbp
+    .cfi_adjust_cfa_offset 8
+    .cfi_offset rbp, -16
+    mov rbp, rsp
+    .cfi_def_cfa_register rbp
+    mov r11, rax
+    cmp r11, 0x1000
+    jna 3f
+2:
+    sub rsp, 0x1000
+    test qword ptr [rsp + 8], rsp
+    sub r11, 0x1000
+    cmp r11, 0x1000
+    ja 2b
+3:
+    sub rsp, r11
+    test qword ptr [rsp + 8], rsp
+    add rsp, rax
+    leave
+    .cfi_def_cfa_register rsp
+    .cfi_adjust_cfa_offset -8
+    ret
+    .cfi_endproc
+.Lfunc_end___rust_probestack:
+.size __rust_probestack, . - __rust_probestack
+.popsection
+
+.globl mem_ops
+mem_ops:
+    std
+    rep movsb
+    rep movsq
+    cld
+    rep stosb
+    rep stosq
+    movdqa xmm0, [rdi]
+    div rcx
+    ret
+.att_syntax
+"#;
+
+    let dir = std::env::temp_dir().join(format!("cranos-asm-cfi-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("reference.o");
+    let mut child = Command::new("as")
+        .args(["--64", "-o"])
+        .arg(&path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let reference = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+
+    let code = assemble(source).unwrap();
+    let got_elf = object::File::parse(&*code).unwrap();
+    let ref_elf = object::File::parse(&*reference).unwrap();
+    for sec in [".text.__rust_probestack", ".text"] {
+        assert_eq!(
+            got_elf.section_by_name(sec).unwrap().data().unwrap(),
+            ref_elf.section_by_name(sec).unwrap().data().unwrap(),
+            "byte mismatch in {sec}"
+        );
+    }
+    let got_probe = got_elf.symbol_by_name("__rust_probestack").unwrap();
+    let ref_probe = ref_elf.symbol_by_name("__rust_probestack").unwrap();
+    assert_eq!(got_probe.size(), ref_probe.size());
+    assert_eq!(got_probe.scope(), ref_probe.scope());
+}

@@ -2,6 +2,9 @@
 // both colors from the local page. A process, window or splash is insufficient.
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#ifdef PROBE_AUDIO
+#include <X11/extensions/XTest.h>
+#endif
 #include <stdio.h>
 #include <unistd.h>
 
@@ -24,6 +27,16 @@ int main(void) {
         seen |= hit;
         if (seen == 3) {
             puts("PROBE-CHANGED");
+#ifdef PROBE_AUDIO
+            fflush(stdout);
+            // Trigger Web Audio through a real input event. The browser keeps
+            // the normal autoplay and sandbox settings.
+            XTestFakeMotionEvent(d, 0, 450, 380, CurrentTime);
+            XTestFakeButtonEvent(d, 1, True, CurrentTime);
+            XTestFakeButtonEvent(d, 1, False, CurrentTime);
+            XSync(d, False);
+            for (;;) pause();
+#endif
             return 0;
         }
         usleep(10000);

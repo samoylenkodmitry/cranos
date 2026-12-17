@@ -76,6 +76,17 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(probe.feed(b"ED\r\n", 53),
                          {"init_ms": 13, "ready_ms": 13, "paint_ms": 27, "changed_ms": 53})
 
+    def test_audio_requires_stereo_after_both_paints(self):
+        prelude = b"PROBE-INIT 2\nPROBE-READY 8\nPROBE-PAINT\nPROBE-CHANGED\n"
+        probe = Probe(False, False, audio=True)
+        self.assertIsNone(probe.feed(prelude + b"PROBE-AU", 51))
+        self.assertEqual(probe.feed(b"DIO\r\n", 1051)["audio_ms"], 1051)
+        for record in (b"PROBE-AUDIO-extra", b"PROBE-FAIL missing audio support", b"PROBE-CHANGED"):
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                Probe(False, False, audio=True).feed(prelude + record + b"\n", 2)
+        with self.assertRaises(ValueError):
+            Probe(False, False, audio=True).feed(b"PROBE-INIT 2\nPROBE-READY 8\nPROBE-AUDIO\n", 1)
+
     def test_reject_false_success(self):
         for record in (b"PROBE-CHANGED", b"PROBE-PAINT.extra", b"Kernel panic",
                        b"PROBE-FAIL launcher status=1"):

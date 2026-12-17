@@ -53,8 +53,9 @@ def build_output(build):
 
 
 class Image:
-    def __init__(self, root):
+    def __init__(self, root, modules_root=None):
         self.root = root
+        self.modules_root = modules_root.resolve() if modules_root else None
 
     def target(self, name):
         dst = self.root / str(name).lstrip("/")
@@ -359,10 +360,20 @@ ctl.!default {
             self.write("apps/steam.x11", "")
 
     def module(self, release, name):
+        query = ["modinfo"]
+        if self.modules_root:
+            if not re.fullmatch(r"[0-9][a-zA-Z0-9._+-]*", release):
+                raise ValueError("invalid module release")
+            tree = (self.modules_root / "lib/modules" / release).resolve()
+            if not tree.is_relative_to(self.modules_root) or not tree.is_dir():
+                raise ValueError(f"missing or invalid guest module tree: {release}")
+            query.extend(["-b", str(self.modules_root)])
         module = subprocess.check_output(
-            ["modinfo", "-k", release, "-F", "filename", name], text=True).strip()
+            [*query, "-k", release, "-F", "filename", name], text=True).strip()
         if module == "(builtin)":
             return
+        if self.modules_root and not Path(module).resolve().is_relative_to(tree):
+            raise ValueError(f"module outside the requested guest tree: {name}")
         target = self.root / (name + ".ko")
         if module.endswith(".zst"):
             subprocess.run(["zstd", "-dq", module, "-o", target], check=True)
@@ -602,6 +613,8 @@ def parse_args(argv=None):
     parser.add_argument("--share-steam-ports", action="store_true",
                         help="also grant every member of the Steam group ports 27015 through 27050")
     parser.add_argument("--calculator", action="store_true", help="include XCalc as a second client")
+    parser.add_argument("--modules-root", type=Path,
+                        help="private root with lib/modules/<release> for guest drivers")
     parser.add_argument("--audio", metavar="KERNEL_RELEASE",
                         help="include ALSA loopback and grant local speaker output to non-headset entries")
     parser.add_argument("--web", metavar="KERNEL_RELEASE",
@@ -654,6 +667,8 @@ def parse_args(argv=None):
     parser.add_argument("--game", type=Path, action="append", default=[],
                         help="one appmanifest file in a trusted Windows library (repeatable, e.g. SteamVR + game)")
     args = parser.parse_args(argv)
+    if args.modules_root and args.direct_gpu is not None:
+        parser.error("--direct-gpu requires the installed NVIDIA module tree")
     if args.audio and any(r and r != args.audio for r in (args.web, args.wine, args.vr_net, args.direct_gpu)):
         parser.error("--audio needs the same kernel release as the other guest modules")
     if args.ram is not None and (args.ram % 2 or not 256 <= args.ram <= 8192):
@@ -766,7 +781,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.out.parent) as temporary:
         temp = Path(temporary)
         tree = temp / "tree"
-        image = Image(tree)
+        image = Image(tree, args.modules_root)
         image.base(temp)
         if args.venus or args.direct_gpu:
             image.gpu_graphics(temp)

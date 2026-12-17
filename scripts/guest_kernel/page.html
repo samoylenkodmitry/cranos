@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Guest stereo test</title>
+<script>
+let second = false;
+function paint() {
+    document.documentElement.style.background = second ? '#d77a31' : '#12ab34';
+    second = !second;
+}
+paint();
+setInterval(paint, 150);
+
+let context;
+document.addEventListener("click", () => {
+    context = new AudioContext({sampleRate: 48000});
+    const stereo = context.createChannelMerger(2);
+    for (let channel = 0; channel < 2; channel++) {
+        const oscillator = context.createOscillator();
+        oscillator.frequency.value = channel ? 500 : 1000;
+        oscillator.connect(stereo, 0, channel);
+        oscillator.start();
+    }
+    stereo.connect(context.destination);
+    context.resume();
+}, {once: true});
+</script>

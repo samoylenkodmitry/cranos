@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 LAUNCH_SH = (HERE / "launch.sh").read_text(encoding="utf-8")
@@ -75,6 +76,34 @@ class ImageCatalogTests(unittest.TestCase):
         scripts = [script for script in parsed.stdout.split("#!/usr/bin/bash\n")
                    if script.endswith("/mnt/launch.sh steam\n")]
         return text.splitlines(), scripts
+
+    def test_guest_modules_stay_in_the_matching_release(self):
+        from build import Image, parse_args
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            modules = root / "guest"
+            tree = modules / "lib/modules/6.18-lts"
+            tree.mkdir(parents=True)
+            driver = tree / "tun.ko"
+            driver.write_bytes(b"guest")
+            image = Image(root / "app", modules)
+            with patch("build.subprocess.check_output", return_value=str(driver)) as info:
+                image.module("6.18-lts", "tun")
+                self.assertEqual((root / "app/tun.ko").read_bytes(), b"guest")
+                info.assert_called_once_with(
+                    ["modinfo", "-b", str(modules), "-k", "6.18-lts", "-F", "filename", "tun"], text=True)
+                info.return_value = "(builtin)"
+                image.module("6.18-lts", "snd-aloop")
+                self.assertFalse((root / "app/snd-aloop.ko").exists())
+                (tree.parent / "6.19").symlink_to(root)
+                for release in ("../other", "6.19", "6.20"):
+                    with self.subTest(release=release), self.assertRaises(ValueError):
+                        image.module(release, "tun")
+                info.return_value = str(root / "host.ko")
+                with self.assertRaisesRegex(ValueError, "outside"):
+                    image.module("6.18-lts", "tun")
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args(["--out", "unused", "--modules-root", td, "--direct-gpu", "6.18-lts"])
 
     def test_audio_modules_require_an_audio_consumer(self):
         sys.path.insert(0, str(HERE))
@@ -278,13 +307,14 @@ class ImageCatalogTests(unittest.TestCase):
             chrome = (HERE / "chrome.sh").read_text().replace("/mnt/", td + "/")
             chrome = chrome.replace("/dev/dri/renderD128", "/dev/null")
             chrome = chrome.replace("/opt/google/chrome/chrome", "echo")
-            for mode, wayland, core in (
-                ("CRANOS_DIRECT_GPU", True, True),
-                ("CRANOS_VENUS", True, True),
-                ("CRANOS_VENUS", False, True),
-                ("CRANOS_VENUS", True, False),
+            for mode, wayland, core, opaque in (
+                ("CRANOS_DIRECT_GPU", True, True, True),
+                ("CRANOS_VENUS", True, True, True),
+                ("CRANOS_VENUS", True, True, False),
+                ("CRANOS_VENUS", False, True, True),
+                ("CRANOS_VENUS", True, False, True),
             ):
-                with self.subTest(mode=mode, wayland=wayland, core=core):
+                with self.subTest(mode=mode, wayland=wayland, core=core, opaque=opaque):
                     marker = root / "etc/cran-venus-core"
                     if core:
                         marker.touch()
@@ -292,14 +322,18 @@ class ImageCatalogTests(unittest.TestCase):
                         marker.unlink(missing_ok=True)
                     result = subprocess.run(
                         ["bash", "-c", chrome], text=True, capture_output=True, check=True,
-                        env={"HOME": td, "CRANOS_WAYLAND": str(int(wayland)), mode: "1"},
+                        env={"HOME": td, "CRANOS_WAYLAND": str(int(wayland)), mode: "1",
+                             "CRANOS_VENUS_OPAQUE_FD": str(int(opaque))},
                     )
                     args = result.stdout.split()
                     self.assertIn("--ozone-platform=wayland" if wayland else "--ozone-platform=x11", args)
                     self.assertIn("--use-angle=vulkan", args)
                     venus_window = mode == "CRANOS_VENUS" and wayland
                     self.assertEqual("--double-buffer-compositing" in args, venus_window)
-                    self.assertEqual("ForceEnableWebGpuInterop" in result.stdout, venus_window and core)
+                    interop = venus_window and core and opaque
+                    self.assertEqual("ForceEnableWebGpuInterop" in result.stdout, interop)
+                    self.assertEqual("--use-webgpu-adapter=opengles" in args,
+                                     mode == "CRANOS_VENUS" and not interop)
                     for forbidden in (
                         "--disable-extensions",
                         "--disable-default-apps",
@@ -397,6 +431,38 @@ time.sleep(12)
 
 
 class DisplayStartupTests(unittest.TestCase):
+    def test_venus_session_uses_only_current_device_capabilities(self):
+        session = (HERE / "session.sh").read_text().replace('test "$UID" = 1000', ':')
+        session = session.replace("/dev/dri/renderD128", "/dev/null").replace("/usr/bin/bash", "/bin/bash")
+        if sys.platform == "darwin":
+            session = session.replace('wait -n ', 'wait "$client" || rc=$? # ')
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            root = Path(td)
+            (root / "etc").mkdir()
+            (root / "etc/cran-venus-core").touch()
+            compositor = root / "wl_headless"
+            compositor.write_text(f"#!{sys.executable}\n" + """
+import os, socket, time
+from pathlib import Path
+if os.environ["EXCHANGE"] == "1":
+    Path(os.environ["CRANOS_WL_OPAQUE_FD_FILE"]).touch()
+s = socket.socket(socket.AF_UNIX)
+s.bind(os.environ["WAYLAND_DISPLAY"])
+time.sleep(10)
+""")
+            compositor.chmod(0o755)
+            session = session.replace("/mnt/", td + "/").replace("/tmp/output", td + "/output")
+            for name, exchange in (("shared.sh", "1"), ("chrome.sh", "0")):
+                # The second session must ignore the first session's positive marker.
+                client = root / name
+                client.write_text('echo "$CRANOS_VENUS_OPAQUE_FD"\n')
+                result = subprocess.run(
+                    ["bash", "-c", session, "session", str(client)], check=True,
+                    env={"HOME": td, "XDG_RUNTIME_DIR": td, "EXCHANGE": exchange,
+                         "CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1"},
+                    text=True, capture_output=True, timeout=6)
+                self.assertEqual(result.stdout.strip(), exchange)
+
     def test_display_needs_a_live_process_and_socket(self):
         session = (HERE / "session.sh").read_text(encoding="utf-8")
         start = session.index("wait_for_display() {")

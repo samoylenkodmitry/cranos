@@ -486,8 +486,18 @@ signals. Simulated synchronization and timeline semaphores omit this capability.
 The patch also forwards Vulkan optimal image queries for opaque handles to
 the renderer. A dma-buf scanout still needs an explicit modifier.
 
-The guest image builder selects GL compositing with Vulkan WebGPU interop
-for this driver on native Wayland. Chrome 158 needs the explicit
+The Wayland compositor checks the selected Vulkan device before it opens
+the display socket. The check requires import and export of binary
+OPAQUE_FD semaphores and optimal BGRA8 images with the usage flags from
+the `share optimal` test. Each session reports that result to its clients.
+Chrome uses the OpenGL ES compatibility adapter over ANGLE and Venus
+when either capability is missing. An Intel UHD 730 KVM comparison
+reproduced a blank canvas despite a successful core WebGPU matrix readback.
+The compatibility path passed the visible canvas and scroll checks.
+The `--require-core` test still rejects compatibility mode.
+
+Chrome selects GL compositing with Vulkan WebGPU interop when the patched
+driver and both capabilities are present. Chrome 158 needs the explicit
 `ForceEnableWebGpuInterop` feature on Venus. It opts into this specific
 interop path despite Chrome's automatic restriction on the virtual adapter.
 The launcher leaves the other GPU blocklist checks intact. Forcing Vulkan

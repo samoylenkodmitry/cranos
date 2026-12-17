@@ -4036,6 +4036,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "wl_headless: Vulkan init failed\n");
         return 1;
     }
+    // Publish capabilities before the session can observe the Wayland socket.
+    const char *opaque = getenv("CRANOS_WL_OPAQUE_FD_FILE");
+    if (opaque && srv.vk.initialized &&
+        supports_opaque_images(srv.vk.phys, vkGetPhysicalDeviceExternalSemaphoreProperties,
+                               vkGetPhysicalDeviceImageFormatProperties2)) {
+        int fd = open(opaque, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0)
+            close(fd);
+    }
     if (init_format_table(&srv) != 0) {
         perror("wl_headless: format_table");
         return 1;

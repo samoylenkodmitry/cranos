@@ -77,6 +77,37 @@ every 10 ms in place of the CranOS X11 bridge. The first matching color marks
 `paint_ms`. A second color from the local page marks `changed_ms`.
 The host page cache can stay warm across launches.
 
+## Chrome audio in a packaged image
+
+The stereo test uses a trusted application image with Chrome and the
+`--audio` option. Each kernel needs its own matching image. The builder
+accepts a private module tree for both built-in and loadable drivers.
+The stock example uses the extracted package and index from the previous
+section. The test host also needs the ALSA and XTest development files.
+
+```sh
+python3 -B scripts/linux_app/build.py --out "$out/browser" \
+  --modules-root "$out" --audio 6.18.65-cranos-app
+python3 -B scripts/linux_app/build.py --out "$stock/browser" \
+  --modules-root "$stock" --audio "$release"
+python3 -B scripts/guest_kernel/test_boot.py --kernel "$out/bzImage" \
+  --chrome-audio "$out/browser/desktop.img" --runs 6 \
+  --compare-kernel "$stock/lib/modules/$release/vmlinuz" \
+  --modules-root "$stock" --compare-release "$release" \
+  --compare-chrome-audio "$stock/browser/desktop.img"
+```
+
+A single run needs only `--kernel` and `--chrome-audio` for a built-in
+kernel. A modular kernel also needs `--release` and its module tree.
+QEMU attaches the application disk read-only. Guest init grants speaker
+access for this test. The regular launcher loads the packaged audio drivers.
+The observer clicks the page after both colors appear. Web Audio sends
+1 kHz to the left channel and 500 Hz to the right. The capture helper
+reports `audio_ms` after 100 matching five-millisecond periods.
+The measurement ends at the speaker hypercall boundary. CranOS still
+needs a separate check of the catalog grant and physical speaker output.
+The local page excludes DNS and network time.
+
 ## CranOS integration
 
 The QEMU probe replaces guest PID 1 and uses QEMU's virtual devices.

@@ -557,6 +557,15 @@ fn find_tu106m_pci() -> Result<GpuDeviceInfo, String> {
     ))
 }
 
+pub(crate) fn find_tu106m_pci_bar0() -> Option<u64> {
+    let d = find_tu106m_pci().ok()?;
+    let cmd = ring0::pci_read32(d.bus, d.dev, d.func, 0x04) & 0xFFFF;
+    if (cmd & 0x0002) == 0 {
+        return None;
+    }
+    Some(d.bar0)
+}
+
 fn find_tu106m() -> Result<GpuDeviceInfo, String> {
     let d = find_tu106m_pci()?;
     let boot0 = rd32(d.bar0, NV_PMC_BOOT_0);

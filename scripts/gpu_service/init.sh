@@ -93,13 +93,21 @@ if [[ ! -c /dev/dri/renderD128 ]]; then
 fi
 
 # Inventory is read-only. Never probe a different GPU just because its
-# primary node has a lower number. No inventory is valid on probe failure.
+# primary node has a lower number. On nvidia-drm with fbdev=0, opening and
+# closing /dev/dri/card* triggers nvkms ownership takeover + nv_drm_lastclose(),
+# detaching the active UEFI GOP SOR/head and blanking the physical display.
+nvidia_fbdev_off=0
+if [[ -r /sys/module/nvidia_drm/parameters/fbdev ]] \
+    && [[ $(cat /sys/module/nvidia_drm/parameters/fbdev 2>/dev/null || true) == [0Nn]* ]]; then
+    nvidia_fbdev_off=1
+fi
 display_args=()
 primary=
 for card in /dev/dri/card[0-9]*; do
     [[ -c $card && /sys/class/drm/${card##*/}/device -ef /sys/class/drm/renderD128/device ]] || continue
     primary=$card
-    if /usr/bin/cranos_display_owner --inventory "$card" > /run/cranos-displays; then
+    if [[ $nvidia_fbdev_off == 0 ]] \
+        && /usr/bin/cranos_display_owner --inventory "$card" > /run/cranos-displays; then
         display_args=(--display-inventory /run/cranos-displays)
     fi
     break

@@ -1358,11 +1358,15 @@ pub fn verify_and_restore_host_bar1_aperture(
             unsafe { write_volatile((bar0 + NV_PBUS_BAR1_BLOCK) as *mut u32, saved) };
             bar1_blk = unsafe { read_volatile((bar0 + NV_PBUS_BAR1_BLOCK) as *const u32) };
         }
+        let pdisp = crate::nvgpu_ui::probe_turing_head_on_bar0(bar0);
         crate::kprintln!(
-            "[fb] post-FLR GFW devinit ok ({}ms) bar1_blk={:#010x} (from={:#010x})",
+            "[fb] post-FLR GFW devinit ok ({}ms) bar1_blk={:#010x} (from={:#010x}) pdisp_head={:?} vtotal={} pclk={}",
             gfw_ms,
             bar1_blk,
             restored_from.unwrap_or(bar1_blk),
+            pdisp.map(|p| p.head),
+            pdisp.map_or(0, |p| p.vtotal),
+            pdisp.map_or(0, |p| p.pixel_clock_hz),
         );
         let ok = bar1_blk == saved;
         (ok, Some(bar1_blk), restored_from)

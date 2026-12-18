@@ -1008,7 +1008,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                 if !halted {
                     crate::power::note_guest_activity(
                         shared.direct_gpu
-                            || shared.gpu_service_ctrl
+                            || (shared.gpu_service_ctrl && crate::gpu_bridge::has_active_clients())
                             || shared.venus_grant.is_some(),
                     );
                 }

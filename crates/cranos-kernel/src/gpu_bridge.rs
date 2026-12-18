@@ -223,6 +223,7 @@ static SERVICE_HC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SERVICE_HC_WAKE_ARMED: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAITING_FENCES_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING_HINT: AtomicBool = AtomicBool::new(false);
+static SERVICE_ACTIVE_CLIENTS_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_GEN_HINT: AtomicU64 = AtomicU64::new(0);
 static GUEST_VENUS_READY_GENS: [AtomicU64; MAX_VENUS_CLIENTS] =
     [const { AtomicU64::new(0) }; MAX_VENUS_CLIENTS];
@@ -283,6 +284,7 @@ fn sync_atomic_hints(state: &ServiceState) {
             SERVICE_HC_WAKE_ARMED.store(false, Ordering::SeqCst);
             SERVICE_TX_HINT.store(false, Ordering::SeqCst);
             SERVICE_STOPPING_HINT.store(false, Ordering::SeqCst);
+            SERVICE_ACTIVE_CLIENTS_HINT.store(false, Ordering::Release);
         }
         ServiceState::Active(svc) => {
             let ready = svc.service_vm_alive
@@ -351,6 +353,10 @@ fn sync_atomic_hints(state: &ServiceState) {
             );
             SERVICE_TX_HINT.store(has_tx, Ordering::SeqCst);
             SERVICE_STOPPING_HINT.store(svc.stopping, Ordering::SeqCst);
+            SERVICE_ACTIVE_CLIENTS_HINT.store(
+                svc.service_vm_alive && !svc.stopping && svc.refcount > 0,
+                Ordering::Release,
+            );
         }
     }
 }
@@ -1406,6 +1412,12 @@ pub fn desktop_status() -> crate::gpu_status::GpuStatus {
 #[inline]
 pub fn is_service_ready() -> bool {
     SERVICE_READY_HINT.load(Ordering::Acquire)
+}
+
+/// Returns `true` while the GPU-service VM has at least one active Venus or host-VR lease.
+#[inline]
+pub fn has_active_clients() -> bool {
+    SERVICE_ACTIVE_CLIENTS_HINT.load(Ordering::Acquire)
 }
 
 /// The dedicated GPU VM reads this port on VM exits, including timer wakes
@@ -2603,7 +2615,7 @@ pub fn status_json() -> String {
     );
     match &*guard {
         ServiceState::Idle => format!(
-            r#"{{"active":false,"ready":false,"clients":0,"active_spans":0,"pending_unmaps":0,"display_outputs":null{bar1_fields}}}"#,
+            r#"{{"active":false,"ready":false,"resident_idle":false,"clients":0,"active_spans":0,"pending_unmaps":0,"display_outputs":null{bar1_fields}}}"#,
         ),
         ServiceState::Active(svc) => {
             let cancel = match svc.last_unmap_cancel {
@@ -2664,8 +2676,9 @@ pub fn status_json() -> String {
                 };
             let host_nvenc_pins = svc.host_nvenc.pinned_span_count();
             let host_nvenc_frames = svc.host_nvenc.total_completed_frames();
+            let resident_idle = svc.service_vm_alive && !svc.stopping && svc.refcount == 0;
             format!(
-                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_outputs":{display_outputs},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"fence_clients":[{fence_clients}],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
+                r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"resident_idle":{resident_idle},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"refcount":{},"clients":{},"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_outputs":{display_outputs},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"fence_clients":[{fence_clients}],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel}{bar1_fields}}}"#,
                 svc.service_vm_alive,
                 svc.stopping,
                 ready,
@@ -2745,6 +2758,59 @@ fn release_host_vr_ref() {
     release_client_ref();
 }
 
+fn begin_service_stop(svc: &mut ActiveService) -> (bool, Option<u64>) {
+    if svc.stopping {
+        return (false, None);
+    }
+    let now_ns = crate::cpu::now_nanos();
+    svc.host_teardown_start_ns = Some(now_ns);
+    let suspend_gen = if svc.service_vm_alive {
+        let generation = crate::fb::active_service_bar1_generation();
+        if svc.host_nvenc.has_any_live_state() {
+            svc.host_nvenc.begin_teardown_all();
+            svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+        } else if let Some(bridge) = svc.bridge.as_mut() {
+            bridge.begin_renderer_drain(now_ns);
+            svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+        }
+        generation
+    } else {
+        None
+    };
+    svc.stopping = true;
+    (true, suspend_gen)
+}
+
+/// Explicitly stops an idle resident GPU-service micro-VM when zero clients remain attached.
+pub fn stop_idle_service() -> Result<bool, String> {
+    let (started_stopping, suspend_gen) = {
+        let mut guard = lock_state();
+        let (started, gen_opt, should_reset) = match &mut *guard {
+            ServiceState::Idle => return Ok(false),
+            ServiceState::Active(svc) => {
+                if svc.refcount > 0 {
+                    return Err(String::from(
+                        "GPU service has active clients; close them first",
+                    ));
+                }
+                let (started, gen_opt) = begin_service_stop(svc);
+                (started, gen_opt, !svc.service_vm_alive)
+            }
+        };
+        if should_reset {
+            *guard = ServiceState::Idle;
+        }
+        (started, gen_opt)
+    };
+    if started_stopping {
+        notify_service_tx_ready();
+        if let Some(generation) = suspend_gen {
+            crate::fb::suspend_bar1_for_teardown_generation(generation);
+        }
+    }
+    Ok(started_stopping)
+}
+
 fn release_client_ref() {
     let mut started_stopping = false;
     let mut suspend_gen = None;
@@ -2754,22 +2820,21 @@ fn release_client_ref() {
             ServiceState::Active(svc) => {
                 svc.refcount = svc.refcount.saturating_sub(1);
                 if svc.refcount == 0 {
-                    if !svc.stopping {
-                        started_stopping = true;
-                        let now_ns = crate::cpu::now_nanos();
-                        svc.host_teardown_start_ns = Some(now_ns);
-                        if svc.service_vm_alive {
-                            suspend_gen = crate::fb::active_service_bar1_generation();
-                            if svc.host_nvenc.has_any_live_state() {
-                                svc.host_nvenc.begin_teardown_all();
-                                svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
-                            } else if let Some(bridge) = svc.bridge.as_mut() {
-                                bridge.begin_renderer_drain(now_ns);
-                                svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
-                            }
-                        }
+                    // Keep a healthy GPU-service VM resident when it owns the host's verified
+                    // physical display GPU: PCIe FLR on Turing resets PDISP (eDP/HDMI scanout)
+                    // and leaves the panel dark even after GFW devinit restores CPU BAR1 writes.
+                    // Keeping the idle service resident preserves physical scanout and eliminates
+                    // cold GPU-service boot latency on the next app launch.
+                    let keep_resident = svc.service_vm_alive
+                        && svc.failed.is_none()
+                        && svc.bridge.as_ref().is_some_and(VenusBridge::is_service_ready)
+                        && crate::fb::active_service_bar1_generation().is_some()
+                        && crate::fb::bar1_writes_allowed();
+                    if !keep_resident {
+                        let (started, gen_opt) = begin_service_stop(svc);
+                        started_stopping = started;
+                        suspend_gen = gen_opt;
                     }
-                    svc.stopping = true;
                 }
                 svc.refcount == 0 && !svc.service_vm_alive
             }

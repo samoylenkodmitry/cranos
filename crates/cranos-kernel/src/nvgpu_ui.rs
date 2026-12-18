@@ -119,6 +119,19 @@ fn probe_active_head(bar0: u64) -> Option<u32> {
     None
 }
 
+pub(crate) fn probe_turing_head_on_bar0(bar0: u64) -> Option<RasterHeadPos> {
+    let head = probe_active_head(bar0)?;
+    read_head_pos(bar0, head)
+}
+
+pub(crate) fn probe_pci_display_head() -> Option<RasterHeadPos> {
+    if crate::iommu::is_quarantined() || crate::gpu_bridge::is_service_stopping() {
+        return None;
+    }
+    let bar0 = nvgpu::find_tu106m_pci_bar0()?;
+    probe_turing_head_on_bar0(bar0)
+}
+
 /// Reads the live Turing display raster position without blocking.
 pub fn raster_head_pos() -> Option<RasterHeadPos> {
     if !UI_GPU_READY.load(Ordering::Acquire) {
@@ -152,18 +165,23 @@ pub fn is_safe_to_flip_now() -> bool {
 pub fn vsync_status_json() -> String {
     let presents = PRESENT_COUNT.load(Ordering::Acquire);
     let deferred = VSYNC_DEFERRED_COUNT.load(Ordering::Acquire);
-    let Some(a) = raster_head_pos() else {
-        return format!(
-            "{{\"ok\":false,\"hw_head\":false,\"presents\":{},\"vsync_deferred\":{}}}\n",
-            presents, deferred
-        );
-    };
+    let (source, a, read_b): (&str, RasterHeadPos, fn() -> Option<RasterHeadPos>) =
+        if let Some(pos) = raster_head_pos() {
+            ("nvgpu", pos, raster_head_pos)
+        } else if let Some(pos) = probe_pci_display_head() {
+            ("pci_bar0", pos, probe_pci_display_head)
+        } else {
+            return format!(
+                "{{\"ok\":false,\"hw_head\":false,\"source\":\"none\",\"presents\":{},\"vsync_deferred\":{}}}\n",
+                presents, deferred
+            );
+        };
     cpu::busy_wait_us(2000);
-    let b = raster_head_pos().unwrap_or(a);
+    let b = read_b().unwrap_or(a);
     let moving = a.vline != b.vline || a.hline != b.hline;
     format!(
-        "{{\"ok\":true,\"hw_head\":true,\"head\":{},\"vline_a\":{},\"hline_a\":{},\"vline_b\":{},\"hline_b\":{},\"moving\":{},\"vtotal\":{},\"vblanks\":{},\"vblanke\":{},\"pixel_clock_hz\":{},\"in_vblank\":{},\"presents\":{},\"vsync_deferred\":{}}}\n",
-        a.head, a.vline, a.hline, b.vline, b.hline, moving, a.vtotal, a.vblanks, a.vblanke, a.pixel_clock_hz, b.in_vblank, presents, deferred
+        "{{\"ok\":true,\"hw_head\":true,\"source\":\"{}\",\"head\":{},\"vline_a\":{},\"hline_a\":{},\"vline_b\":{},\"hline_b\":{},\"moving\":{},\"vtotal\":{},\"vblanks\":{},\"vblanke\":{},\"pixel_clock_hz\":{},\"in_vblank\":{},\"presents\":{},\"vsync_deferred\":{}}}\n",
+        source, a.head, a.vline, a.hline, b.vline, b.hline, moving, a.vtotal, a.vblanks, a.vblanke, a.pixel_clock_hz, b.in_vblank, presents, deferred
     )
 }
 

@@ -3173,6 +3173,17 @@ impl NetStack {
         } else if method == "GET" && path_base == "/gpu/service/status" {
             let body = format!("{}\n", crate::gpu_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/service/stop" {
+            match crate::gpu_bridge::stop_idle_service() {
+                Ok(stopping) => {
+                    let body = format!("{{\"ok\":true,\"stopping\":{stopping}}}\n");
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+                }
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "409 Conflict", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/usb/net/status" {
             let body = format!("{}\n", crate::net::usb::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

@@ -171,7 +171,21 @@ def exercise(port, pin, v3_pins=None):
     assert shifted == "const BASE : i32 = 5 ; const SHIFTED : i32 = BASE + (37);", shifted
     assert tag == """impl Sample {const TAG : &'static str = "Sample";}""", tag
     assert invoke(encode("twice", "β + 2")) == "(β + 2)* 2"
-    invoke("CRNMAC2\ntwice\n0\n5", "invalid protocol")
+    v2_req = "CRNMAC2\nwrap_caller\n0\n20 + 1"
+    v2_res = wait_worker(client, start(v2_req))
+    assert v2_res["fault_vector"] is None and v2_res["allocated_bytes"] == 0, v2_res
+    assert v2_res["exit_code"] == 0 and not v2_res["stderr"], v2_res
+    v2_ver, v2_len, v2_body = v2_res["stdout"].split("\n", 2)
+    assert v2_ver == "CRNMAC2" and v2_len == str(len(v2_body.encode())), v2_res["stdout"]
+    assert (
+        "G 0 1 1 3\n" in v2_body
+        and "L 4 2 0 2 0\n20\n" in v2_body
+        and "P 4 43 0\n" in v2_body
+        and "P 1 42 0\n" in v2_body
+        and "L 3 2 0 1 0\n2\n" in v2_body
+    ), v2_body
+    print("PASS CRNMAC2 preserves distinct caller (4), call_site (1), and mixed_site (3) spans", flush=True)
+    invoke("CRNMAC9\ntwice\n0\n5", "invalid protocol")
     invoke(encode("missing", "x"), "unknown macro")
     invoke(encode("twice", "x", "abc"), "unexpected attributes")
     invoke("CRNMAC1\ntwice\n00\nx", "invalid length")

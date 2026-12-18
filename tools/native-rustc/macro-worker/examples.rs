@@ -1,6 +1,6 @@
 //! Test crate for scripts/test_macro_worker_boot.py.
 extern crate proc_macro;
-use proc_macro::{TokenStream, TokenTree};
+use proc_macro::{Delimiter, Group, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 
 #[proc_macro]
 pub fn twice(input: TokenStream) -> TokenStream {
@@ -34,6 +34,17 @@ pub fn repeat(_: TokenStream) -> TokenStream {
     }
     ident.push(' ');
     ident.repeat(4100).parse().unwrap()
+}
+
+#[proc_macro]
+pub fn wrap_caller(input: TokenStream) -> TokenStream {
+    let mut two = Literal::i32_unsuffixed(2);
+    two.set_span(Span::mixed_site());
+    TokenStream::from_iter([
+        TokenTree::Group(Group::new(Delimiter::Parenthesis, input)),
+        TokenTree::Punct(Punct::new('*', Spacing::Alone)),
+        TokenTree::Literal(two),
+    ])
 }
 
 #[proc_macro]

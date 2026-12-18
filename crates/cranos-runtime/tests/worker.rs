@@ -3,9 +3,10 @@ use cranos_runtime::worker::{
     EACCES, EBADF, EEXIST, EINVAL, EISDIR, EMFILE, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, FdTable,
     MAX_OPEN_FDS, MAX_STDIO_BYTES, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
     SEEK_CUR, SEEK_END, SEEK_SET, STAT_FLAG_DIR, StatInfo, WORKER_IMAGE_START, WORKER_PAGE,
-    WORKER_STACK_LEN, Workspace, append_bounded_stdio, decode_spawn_reply, decode_spawn_request,
-    encode_spawn_reply, encode_spawn_request, is_valid_rel_path, is_valid_tls_base,
-    resolve_scoped_path, worker_image, worker_image_min_bytes,
+    WORKER_STACK_LEN, WORKER_STACK_MAX_LEN, Workspace, append_bounded_stdio, decode_spawn_reply,
+    decode_spawn_request, encode_spawn_reply, encode_spawn_request, is_valid_rel_path,
+    is_valid_tls_base, resolve_scoped_path, worker_image, worker_image_min_bytes,
+    worker_image_min_bytes_with_stack,
 };
 
 #[test]
@@ -232,6 +233,25 @@ fn worker_image_min_bytes_accounts_segments_stack_trampoline_and_tables() {
     let expected_regions = WORKER_PAGE + 12_288 + (3 << 20) + WORKER_STACK_LEN;
     // Page tables: PML4 + PDPT + PD0 (3) + PTs: trampoline (1) + code (1) + data (2) + stack (4) = 11.
     assert_eq!(required, expected_regions + 11 * WORKER_PAGE);
+
+    // Configurable large stack (64 MiB) accounts for 28 extra 2 MiB leaf PTs and rejects invalid bounds.
+    let large_required =
+        worker_image_min_bytes_with_stack(&img, WORKER_STACK_MAX_LEN).expect("64 MiB stack");
+    let extra_stack = WORKER_STACK_MAX_LEN - WORKER_STACK_LEN;
+    let extra_pts = extra_stack >> 21;
+    assert_eq!(large_required, required + extra_stack + extra_pts * WORKER_PAGE);
+    assert_eq!(
+        worker_image_min_bytes_with_stack(&img, WORKER_STACK_LEN - WORKER_PAGE),
+        None
+    );
+    assert_eq!(
+        worker_image_min_bytes_with_stack(&img, WORKER_STACK_MAX_LEN + WORKER_PAGE),
+        None
+    );
+    assert_eq!(
+        worker_image_min_bytes_with_stack(&img, WORKER_STACK_LEN + 1),
+        None
+    );
 
     // Overflowing segment length is rejected before mapping.
     let overflow = elf::Image {

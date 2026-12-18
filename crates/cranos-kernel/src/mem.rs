@@ -288,8 +288,10 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
         let other_bytes = inner.total_bytes.saturating_sub(largest_len);
         let desired_heap: usize = if inner.total_bytes >= 32usize << 30 {
             12usize << 30 // keep 12 GiB heap on >= 32 GiB hosts (leaves 52 GiB arena on 64 GiB)
+        } else if inner.total_bytes >= 20usize << 30 {
+            10usize << 30 // keep 10 GiB heap on 20-31 GiB hosts
         } else if inner.total_bytes >= 16usize << 30 {
-            8usize << 30 // keep 8 GiB heap on 16-31 GiB hosts
+            8usize << 30 // keep 8 GiB heap on 16-19 GiB hosts
         } else if inner.total_bytes >= 12usize << 30 {
             6usize << 30 // keep 6 GiB heap on 12-15 GiB hosts
         } else if inner.total_bytes >= 6usize << 30 {

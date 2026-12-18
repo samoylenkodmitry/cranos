@@ -24,10 +24,10 @@ use cranos_runtime::worker::{
     SYS_ENVIRON, SYS_EXIT, SYS_FSTAT, SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR,
     SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME,
     SYS_RMDIR, SYS_SEEK, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION,
-    WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_BASE,
-    WORKER_STACK_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio, decode_spawn_request,
+    WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_LEN,
+    WORKER_STACK_MAX_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio, decode_spawn_request,
     encode_spawn_reply, is_valid_rel_path, is_valid_tls_base, resolve_scoped_path, worker_image,
-    worker_image_min_bytes,
+    worker_image_min_bytes_with_stack,
 };
 
 use crate::idt::{self, SliceStop};
@@ -38,7 +38,7 @@ const EXIT_TRAMPOLINE_VA: u64 = BASE + PAGE as u64;
 const MAX_IO_CHUNK: usize = 1024 * 1024;
 const MAX_SPAWN_REQ_BYTES: usize = 64 * 1024;
 const DEFAULT_TIME_BUDGET_NS: u64 = 15_000_000_000;
-const WORKER_SLICE_MS: u64 = 2;
+const WORKER_SLICE_MS: u64 = 5;
 const MAX_SYSCALLS_PER_SLICE: usize = 256;
 const MACRO_CHILD_MEMORY_LIMIT: usize = 128 << 20;
 const MACRO_CHILD_TIME_BUDGET_NS: u64 = 60_000_000_000;
@@ -65,6 +65,7 @@ pub struct WorkerConfig {
     pub env: Vec<(String, String)>,
     pub stdin: Vec<u8>,
     pub memory_limit: usize,
+    pub stack_len: usize,
     pub time_budget_ns: u64,
     pub depth: u8,
 }
@@ -76,6 +77,7 @@ impl Default for WorkerConfig {
             env: Vec::new(),
             stdin: Vec::new(),
             memory_limit: DEFAULT_MEMORY_LIMIT,
+            stack_len: WORKER_STACK_LEN,
             time_budget_ns: DEFAULT_TIME_BUDGET_NS,
             depth: 0,
         }
@@ -190,7 +192,14 @@ impl HeadlessProcess {
             return Err("worker spawn depth limit exceeded".into());
         }
         let image = worker_image(elf)?;
-        let required = worker_image_min_bytes(&image)
+        let stack_len = cfg.stack_len;
+        if !(WORKER_STACK_LEN..=WORKER_STACK_MAX_LEN).contains(&stack_len)
+            || stack_len % WORKER_PAGE != 0
+        {
+            return Err(String::from("worker stack size out of range or unaligned"));
+        }
+        let stack_base = WORKER_STACK_TOP - stack_len as u64;
+        let required = worker_image_min_bytes_with_stack(&image, stack_len)
             .ok_or_else(|| String::from("worker initial image size overflow"))?;
         if required > cfg.memory_limit {
             return Err(format!(
@@ -213,8 +222,8 @@ impl HeadlessProcess {
             space.region_bytes_mut(idx)[..s.file_len]
                 .copy_from_slice(&elf[s.file..s.file + s.file_len]);
         }
-        let stack = space.map(WORKER_STACK_BASE, WORKER_STACK_LEN, WRITE | NX)?;
-        space.region_bytes_mut(stack)[WORKER_STACK_LEN - 8..]
+        let stack = space.map(stack_base, stack_len, WRITE | NX)?;
+        space.region_bytes_mut(stack)[stack_len - 8..]
             .copy_from_slice(&EXIT_TRAMPOLINE_VA.to_ne_bytes());
         let peak_bytes = space.bytes();
         if peak_bytes > cfg.memory_limit {
@@ -511,7 +520,17 @@ impl HeadlessProcess {
             self.cpu_ns = self.cpu_ns.saturating_add(now.saturating_sub(start));
 
             match stop {
-                Err(fault) => return Ok(Some((-1, Some(fault.vector), fault.rip))),
+                Err(fault) => {
+                    crate::kprintln!(
+                        "[worker] fault={} rip={:#x} cr2={:#x} err={:#x} rsp={:#x}",
+                        fault.vector,
+                        fault.rip,
+                        fault.cr2,
+                        fault.error_code,
+                        fault.rsp
+                    );
+                    return Ok(Some((-1, Some(fault.vector), fault.rip)));
+                }
                 Ok(SliceStop::Exited(code)) => return Ok(Some(((code & 0xff) as i32, None, 0))),
                 Ok(SliceStop::Preempted) => {
                     return if self.budget.exhausted(self.cpu_ns) {
@@ -928,6 +947,7 @@ impl HeadlessProcess {
             } else {
                 remaining_mem
             },
+            stack_len: WORKER_STACK_LEN,
             time_budget_ns: if is_macro_worker {
                 remaining_time.min(MACRO_CHILD_TIME_BUDGET_NS)
             } else {
@@ -1217,6 +1237,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
                         env,
                         stdin: Vec::new(),
                         memory_limit,
+                        stack_len: WORKER_STACK_LEN,
                         time_budget_ns,
                         depth: 0,
                     };

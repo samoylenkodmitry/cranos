@@ -215,8 +215,15 @@ expands a `#[proc_macro]`, `#[proc_macro_attribute]`, or `#[proc_macro_derive]` 
 reads `.rustc` metadata directly without `dlopen` and dispatches the expansion via
 `SYS_SPAWN_WAIT` to the verified worker binary. The kernel confines every `macros/*` child
 to a fresh Ring-3 address space with read-only workspace access, no nested child spawning,
-a 64 MiB memory ceiling, and a 10 s CPU limit. This interface transports token text (up to
-128 KiB request / 240 KiB reply) with call-site hygiene; full compiler callbacks remain open.
+a 64 MiB memory ceiling, and a 10 s CPU limit. Inline workers speak `CRNMAC2` (up to
+512 KiB request / 4 MiB reply), transporting a structured UTF-8 token tree tagged with
+distinct `call_site`, `def_site`, `mixed_site`, and caller-input spans (with automatic
+`CRNMAC1` fallback for legacy workers) so cross-edition procedural macros preserve
+hygiene and stability attributes; compiler diagnostic/file-tracking callbacks remain open.
+Large multi-unit builds (such as full-kernel and Stage 6 self-hosted compiler builds)
+provision a 64 MiB Ring-3 worker stack (`WORKER_STACK_MAX_LEN`, vs 8 MiB default), up to
+6 GiB worker memory ceiling, 5 ms cooperative slices, and a 10 GiB kernel heap tier on
+hosts with at least 20 GiB RAM.
 
 The build service keeps the verified toolchain pin on the immutable `CRANBLD1`
 volume. For Stage 6 self-hosting compiler and linker bootstrap without mutating

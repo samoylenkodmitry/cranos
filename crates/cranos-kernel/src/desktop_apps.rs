@@ -11,11 +11,11 @@ use alloc::string::String;
 use core::cell::RefCell;
 
 use cranpose::{
-    WindowConfig, WindowModifierExt, WindowResizeDirection, prelude::*, rememberWindowStateAt,
-    text::TextUnit,
+    CornerRadii, Stroke, WindowConfig, WindowModifierExt, WindowResizeDirection, prelude::*,
+    rememberWindowStateAt, text::TextUnit,
 };
 use cranpose_foundation::PointerButton;
-use cranpose_ui::{Point, Size};
+use cranpose_ui::{Point, Rect, Size};
 
 use crate::desktop::{
     AppId, EDITOR_TEMPLATES, EditorUiState, FilesUiState, InputTarget, KiwixUiState, MIN_WIN_H,
@@ -91,6 +91,97 @@ pub fn DeChip(label: String, active: bool, accent: Color, on_click: impl FnMut()
         on_click,
         move || {
             Text(label.clone(), Modifier::empty(), de_txt(fg, 11.5));
+        },
+    );
+}
+
+#[composable]
+pub fn DeCheckbox(
+    label: String,
+    checked: bool,
+    accent: Color,
+    on_toggle: impl FnMut() + 'static,
+) {
+    let bg = if checked {
+        accent.with_alpha(0.16)
+    } else {
+        Color::from_rgb_u8(18, 27, 43)
+    };
+    let border = if checked {
+        accent.with_alpha(0.75)
+    } else {
+        Color::from_rgb_u8(44, 59, 86)
+    };
+    let fg = if checked {
+        Color::from_rgb_u8(238, 244, 252)
+    } else {
+        Color::from_rgb_u8(168, 184, 208)
+    };
+    Button(
+        Modifier::empty()
+            .background(bg)
+            .rounded_corners(6.0)
+            .border(1.0, border, RoundedCornerShape::uniform(6.0))
+            .padding_symmetric(8.0, 4.5),
+        ButtonSpec::default(),
+        on_toggle,
+        move || {
+            let lbl = label.clone();
+            Row(
+                Modifier::empty(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    Box(
+                        Modifier::empty()
+                            .size_points(15.0, 15.0)
+                            .draw_behind(move |scope| {
+                                let rect = Rect {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: 15.0,
+                                    height: 15.0,
+                                };
+                                if checked {
+                                    scope.draw_round_rect_at(
+                                        rect,
+                                        Brush::solid(accent),
+                                        CornerRadii::uniform(3.5),
+                                    );
+                                    let mark = Brush::solid(Color::from_rgb_u8(11, 17, 29));
+                                    scope.draw_line(
+                                        mark.clone(),
+                                        Point::new(3.2, 7.8),
+                                        Point::new(6.3, 10.9),
+                                        Stroke::new(2.0),
+                                    );
+                                    scope.draw_line(
+                                        mark,
+                                        Point::new(6.3, 10.9),
+                                        Point::new(11.8, 4.2),
+                                        Stroke::new(2.0),
+                                    );
+                                } else {
+                                    scope.draw_round_rect_at(
+                                        rect,
+                                        Brush::solid(Color::from_rgb_u8(11, 17, 29)),
+                                        CornerRadii::uniform(3.5),
+                                    );
+                                    scope.draw_round_rect_at_stroked(
+                                        rect,
+                                        Brush::solid(Color::from_rgb_u8(100, 116, 139)),
+                                        CornerRadii::uniform(3.5),
+                                        Stroke::new(1.4),
+                                    );
+                                }
+                            }),
+                        BoxSpec::default(),
+                        || {},
+                    );
+                    Text(lbl.clone(), Modifier::empty(), de_txt(fg, 11.5));
+                },
+            );
         },
     );
 }

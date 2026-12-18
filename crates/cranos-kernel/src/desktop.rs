@@ -206,6 +206,39 @@ impl AppId {
             }
         }
     }
+
+    pub const fn to_builtin_boot_app(self) -> Option<cranos_runtime::system_config::BuiltinBootApp> {
+        use cranos_runtime::system_config::BuiltinBootApp;
+        match self {
+            Self::Chat => Some(BuiltinBootApp::Chat),
+            Self::Kiwix => Some(BuiltinBootApp::Kiwix),
+            Self::Files => Some(BuiltinBootApp::Files),
+            Self::Editor => Some(BuiltinBootApp::Editor),
+            Self::Web => Some(BuiltinBootApp::Web),
+            Self::Models => Some(BuiltinBootApp::Models),
+            Self::Triage => Some(BuiltinBootApp::Triage),
+            Self::Terminal => Some(BuiltinBootApp::Terminal),
+            Self::ComposeApp => Some(BuiltinBootApp::ComposeApp),
+            Self::CranVr => Some(BuiltinBootApp::CranVr),
+            Self::Guest => None,
+        }
+    }
+
+    pub const fn from_builtin_boot_app(app: cranos_runtime::system_config::BuiltinBootApp) -> Self {
+        use cranos_runtime::system_config::BuiltinBootApp;
+        match app {
+            BuiltinBootApp::Chat => Self::Chat,
+            BuiltinBootApp::Kiwix => Self::Kiwix,
+            BuiltinBootApp::Files => Self::Files,
+            BuiltinBootApp::Editor => Self::Editor,
+            BuiltinBootApp::Web => Self::Web,
+            BuiltinBootApp::Models => Self::Models,
+            BuiltinBootApp::Triage => Self::Triage,
+            BuiltinBootApp::Terminal => Self::Terminal,
+            BuiltinBootApp::ComposeApp => Self::ComposeApp,
+            BuiltinBootApp::CranVr => Self::CranVr,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -50,7 +50,9 @@ def exercise_boot1(port, home_id, capture):
     calc_row = cfg["catalog"][0]
     scratch_row = cfg["catalog"][1]
     assert calc_row["key"] == "desktop/calc" and calc_row["default_persistence"] == "saved", calc_row
+    assert calc_row["boot_on_start"] is False, calc_row
     assert scratch_row["key"] == "desktop/notes" and scratch_row["default_persistence"] == "temporary", scratch_row
+    assert cfg["boot_apps"] == [], cfg["boot_apps"]
 
     # Reject unknown fields and out-of-range values without mutating config.
     code, err = post_raw(port, "/config", {"unknown_field": 1})
@@ -58,6 +60,10 @@ def exercise_boot1(port, home_id, capture):
     code, err = post_raw(port, "/config", {"vr_fps": 60})
     assert code == 400 and err.get("ok") is False, (code, err)
     code, err = post_raw(port, "/config", {"vr_floor_offset_mm": 2500})
+    assert code == 400 and err.get("ok") is False, (code, err)
+    code, err = post_raw(port, "/config", {"boot_app": "builtin:files"})
+    assert code == 400 and err.get("ok") is False, (code, err)
+    code, err = post_raw(port, "/config", {"boot_app": "builtin:nope", "boot_on_start": True})
     assert code == 400 and err.get("ok") is False, (code, err)
 
     # Persist VR runtime/stream/floor settings + container persistence override to /esp/CRANCFG.DAT.
@@ -74,6 +80,8 @@ def exercise_boot1(port, home_id, capture):
             "vr_floor_offset_mm": -120,
             "container_key": "desktop/calc",
             "persistence": "temporary",
+            "boot_app": "builtin:files",
+            "boot_on_start": True,
         },
     )
     assert code == 200, (code, updated)
@@ -85,16 +93,32 @@ def exercise_boot1(port, home_id, capture):
     assert updated["vr"]["predict_poses"] is True, updated["vr"]
     assert updated["vr"]["floor_offset_mm"] == -120, updated["vr"]
     assert updated["catalog"][0]["default_persistence"] == "temporary", updated["catalog"][0]
+    assert "builtin:files" in updated["boot_apps"], updated["boot_apps"]
 
-    # Also persist a stale/unloaded container override and verify it stays preserved until cleared.
+    # Also enable boot-on-start for the catalog container and persist a stale override.
+    code, with_boot_container = post_raw(
+        port,
+        "/config",
+        {"boot_app": "container:desktop/calc", "boot_on_start": True},
+    )
+    assert code == 200, (code, with_boot_container)
+    assert with_boot_container["catalog"][0]["boot_on_start"] is True, with_boot_container["catalog"][0]
+    assert "container:desktop/calc" in with_boot_container["boot_apps"], with_boot_container["boot_apps"]
+
     code, with_stale = post_raw(
         port,
         "/config",
-        {"container_key": "retired/app", "persistence": "temporary"},
+        {
+            "container_key": "retired/app",
+            "persistence": "temporary",
+            "boot_app": "container:retired/app",
+            "boot_on_start": True,
+        },
     )
     assert code == 200, (code, with_stale)
     stale_rows = [p for p in with_stale["container_prefs"] if p["key"] == "retired/app"]
     assert len(stale_rows) == 1 and stale_rows[0]["in_catalog"] is False, stale_rows
+    assert "container:retired/app" in with_stale["boot_apps"], with_stale["boot_apps"]
 
     # Live vr_host stream config must immediately reflect the persisted changes.
     vr_stream = json.loads(client.get("/vr/stream")[0].decode("utf-8"))
@@ -102,7 +126,7 @@ def exercise_boot1(port, home_id, capture):
     assert prefs["fps"] == 90 and prefs["scale_pct"] == 85 and prefs["bitrate_mbps"] == 100, prefs
     assert prefs["codec"] == "h264" and prefs["predict_poses"] is True, prefs
 
-    # Open System & Triage window and confirm UI renders cleanly.
+    # Open System & Triage window and Guest launcher and confirm UI renders cleanly.
     code, _ = post_raw(port, "/desktop", {"action": "open", "app": "triage"})
     assert code == 200
     bmp = client.get("/screen.bmp?scale=1")[0]
@@ -110,6 +134,18 @@ def exercise_boot1(port, home_id, capture):
     if capture is not None:
         capture.mkdir(parents=True, exist_ok=True)
         (capture / "system_storage.bmp").write_bytes(bmp)
+    code, _ = post_raw(port, "/desktop", {"action": "open", "app": "guest"})
+    assert code == 200
+    gbmp = client.get("/screen.bmp?scale=1")[0]
+    assert gbmp[:2] == b"BM" and len(gbmp) > 1024
+    if capture is not None:
+        (capture / "guest_apps.bmp").write_bytes(gbmp)
+    code, _ = post_raw(port, "/desktop", {"action": "launcher"})
+    assert code == 200
+    lbmp = client.get("/screen.bmp?scale=1")[0]
+    assert lbmp[:2] == b"BM" and len(lbmp) > 1024
+    if capture is not None:
+        (capture / "launcher_apps.bmp").write_bytes(lbmp)
     print("PASS Boot 1: GPT CRANVOL1 discovery, validation, live VR sync, and ESP persist", flush=True)
 
 
@@ -124,31 +160,58 @@ def exercise_boot2_persisted(port):
     assert cfg["vr"]["predict_poses"] is True, cfg["vr"]
     assert cfg["vr"]["floor_offset_mm"] == -120, cfg["vr"]
     assert cfg["catalog"][0]["default_persistence"] == "temporary", cfg["catalog"][0]
+    assert cfg["catalog"][0]["boot_on_start"] is True, cfg["catalog"][0]
+    assert "builtin:files" in cfg["boot_apps"], cfg["boot_apps"]
+    assert "container:desktop/calc" in cfg["boot_apps"], cfg["boot_apps"]
+    assert "container:retired/app" in cfg["boot_apps"], cfg["boot_apps"]
+
+    # Persisted built-in boot-on-start app (Files) must have auto-opened on boot.
+    desktop = json.loads(client.get("/desktop")[0].decode("utf-8"))
+    files_wins = [w for w in desktop.get("windows", []) if w.get("app") == "files"]
+    assert files_wins and files_wins[0].get("open") is True, desktop
 
     vr_stream = json.loads(client.get("/vr/stream")[0].decode("utf-8"))
     prefs = vr_stream["stream_prefs"]
     assert prefs["fps"] == 90 and prefs["scale_pct"] == 85 and prefs["bitrate_mbps"] == 100, prefs
     assert prefs["codec"] == "h264" and prefs["predict_poses"] is True, prefs
 
-    # Absent/unloaded container override must survive reboot until explicitly cleared.
+    # Absent/unloaded container override & boot-on-start entries must survive reboot until cleared.
     stale_rows = [p for p in cfg["container_prefs"] if p["key"] == "retired/app"]
     assert len(stale_rows) == 1 and stale_rows[0]["in_catalog"] is False, stale_rows
     code, cleared = post_raw(
         port,
         "/config",
-        {"container_key": "retired/app", "persistence": "default"},
+        {
+            "container_key": "retired/app",
+            "persistence": "default",
+            "boot_app": "container:retired/app",
+            "boot_on_start": False,
+        },
     )
     assert code == 200, (code, cleared)
     assert not any(p["key"] == "retired/app" for p in cleared["container_prefs"]), cleared["container_prefs"]
+    assert "container:retired/app" not in cleared["boot_apps"], cleared["boot_apps"]
     code, reset_calc = post_raw(
         port,
         "/config",
-        {"container_key": "desktop/calc", "persistence": None},
+        {
+            "container_key": "desktop/calc",
+            "persistence": None,
+            "boot_app": "container:desktop/calc",
+            "boot_on_start": False,
+        },
     )
     assert code == 200, (code, reset_calc)
     assert reset_calc["catalog"][0]["default_persistence"] == "saved", reset_calc["catalog"][0]
     assert reset_calc["catalog"][0]["override"] is None, reset_calc["catalog"][0]
-    print("PASS Boot 2: Persisted VR + container settings survived reboot and explicit clear freed slots", flush=True)
+    assert reset_calc["catalog"][0]["boot_on_start"] is False, reset_calc["catalog"][0]
+    code, reset_files = post_raw(
+        port,
+        "/config",
+        {"boot_app": "builtin:files", "boot_on_start": False},
+    )
+    assert code == 200 and reset_files["boot_apps"] == [], (code, reset_files)
+    print("PASS Boot 2: Persisted VR + container + boot-on-start settings survived reboot, autostarted, and cleared", flush=True)
 
 
 def exercise_boot3_corrupt_and_readonly_store(port):
@@ -229,6 +292,10 @@ def main():
         b2 = tmp / "b2"
         b2.mkdir()
         probe(b2, esp, volumes=(gpt_disk,), virtual_clock=True, exercise=exercise_boot2_persisted)
+        serial2 = (b2 / "serial.log").read_text(errors="replace")
+        assert "[autostart] Opened built-in app files" in serial2, serial2[-1500:]
+        assert "[autostart] Started container 'Calculator'" in serial2, serial2[-1500:]
+        assert "[autostart] Container 'retired/app' not found in LINUX.CFG" in serial2, serial2[-1500:]
 
         corrupt_crancfg_in_esp(esp)
         b3 = tmp / "b3"

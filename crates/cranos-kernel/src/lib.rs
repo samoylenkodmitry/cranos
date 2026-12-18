@@ -1024,6 +1024,127 @@ fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: de
     }
 }
 
+struct BootAutostart {
+    pending: Vec<cranos_runtime::system_config::BootApp>,
+    net_deadline_ns: Option<u64>,
+}
+
+impl BootAutostart {
+    fn new(enabled: bool) -> Self {
+        Self {
+            pending: if enabled {
+                system_config::boot_apps()
+            } else {
+                Vec::new()
+            },
+            net_deadline_ns: None,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        shared: &Rc<core::cell::RefCell<ui::UiShared>>,
+        ui: &mut CranposeHost,
+    ) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        let now = cpu::now_nanos();
+        let deadline = *self
+            .net_deadline_ns
+            .get_or_insert(now.saturating_add(20_000_000_000));
+        let catalog = live_window::catalog();
+        let mut still_pending = Vec::new();
+        let mut triggered_render = false;
+        for app in core::mem::take(&mut self.pending) {
+            match app {
+                cranos_runtime::system_config::BootApp::Builtin(b) => {
+                    let id = desktop::AppId::from_builtin_boot_app(b);
+                    refresh_app_open_state(shared, id);
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.open_or_focus(id);
+                        s.notify();
+                    }
+                    let _ = raise_builtin_window(ui, id);
+                    kprintln!(
+                        "[autostart] Opened built-in app {} at {}ms",
+                        b.id(),
+                        now / 1_000_000
+                    );
+                    triggered_render = true;
+                }
+                cranos_runtime::system_config::BootApp::Container(key) => {
+                    let Some(index) = catalog
+                        .iter()
+                        .position(|e| cranos_runtime::system_config::container_key(e) == key)
+                    else {
+                        kprintln!(
+                            "[autostart] Container '{}' not found in LINUX.CFG; skipping",
+                            key
+                        );
+                        continue;
+                    };
+                    if live_window::is_app_running(index) {
+                        continue;
+                    }
+                    let entry = &catalog[index];
+                    if entry.web || entry.vr_grant.is_some() {
+                        if net::is_airgap() {
+                            let msg = format!("Autostart '{}' skipped: air-gap mode", entry.label);
+                            kprintln!("[autostart] {msg}");
+                            let mut s = shared.borrow_mut();
+                            s.desktop.show_toast(msg, now);
+                            s.notify();
+                            continue;
+                        }
+                        if !net::guest::can_open(entry.web, entry.vr_grant) {
+                            if now < deadline {
+                                still_pending
+                                    .push(cranos_runtime::system_config::BootApp::Container(key));
+                                continue;
+                            }
+                            let msg =
+                                format!("Autostart '{}' skipped: network unavailable", entry.label);
+                            kprintln!("[autostart] {msg}");
+                            let mut s = shared.borrow_mut();
+                            s.desktop.show_toast(msg, now);
+                            s.notify();
+                            continue;
+                        }
+                    }
+                    let temporary = system_config::default_temporary(entry);
+                    let res = tools::start_guest(Some(index), temporary);
+                    if res.starts_with("error:") {
+                        kprintln!("[autostart] Container '{}' failed: {res}", entry.label);
+                        let mut s = shared.borrow_mut();
+                        s.desktop
+                            .show_toast(format!("Autostart '{}' failed: {res}", entry.label), now);
+                        s.notify();
+                    } else {
+                        kprintln!(
+                            "[autostart] Started container '{}' ({}, {}) at {}ms",
+                            entry.label,
+                            if temporary { "temporary" } else { "saved" },
+                            res,
+                            now / 1_000_000
+                        );
+                        {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.open_or_focus(desktop::AppId::Guest);
+                            s.notify();
+                        }
+                        let _ = raise_builtin_window(ui, desktop::AppId::Guest);
+                        triggered_render = true;
+                    }
+                }
+            }
+        }
+        self.pending = still_pending;
+        triggered_render
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_discovered_model(
     idx: usize,
@@ -2156,6 +2277,7 @@ fn kernel_main(
     let mut api_req_seq = 0u64;
     let mut active_api: Option<ActiveApiStream> = None;
     let mut terminal_build: Option<tools::BuildReceipt> = None;
+    let mut boot_autostart = BootAutostart::new(!diagnostics && external_app.is_none());
 
     loop {
         let mut input_triggered_render = false;
@@ -2168,6 +2290,7 @@ fn kernel_main(
         if deferred.is_none() {
             net::poll();
             vr_host::poll();
+            input_triggered_render |= boot_autostart.poll(&shared, &mut ui);
         }
 
         if defer_zims && deferred.is_none() && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {

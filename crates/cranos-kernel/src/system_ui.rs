@@ -14,11 +14,11 @@ use core::cell::RefCell;
 use cranpose::prelude::*;
 use cranos_runtime::gpu_protocol::displays::DisplayInventory;
 use cranos_runtime::system_config::{
-    LaunchPersistence, STORE_PATH, SystemConfig, container_key,
+    BootApp, LaunchPersistence, STORE_PATH, SystemConfig, container_key,
 };
 
 use crate::desktop::{AppId, InputTarget};
-use crate::desktop_apps::{DeBtn, DeChip, de_txt};
+use crate::desktop_apps::{DeBtn, DeCheckbox, DeChip, de_txt};
 use crate::net::InterfaceUiSummary;
 use crate::system_config::{ConfigChange, StorageSnapshot};
 use crate::ui::{UiAction, UiShared, WifiUiSnapshot};
@@ -346,6 +346,8 @@ pub fn SystemWindowView(
                                     let has_home = entry.home.is_some();
                                     let def_temp = cfg_s.default_temporary(entry);
                                     let has_override = cfg_s.container_persistence(&key).is_some();
+                                    let boot_checked =
+                                        cfg_s.boot_on_start(&BootApp::Container(key.clone()));
                                     let sh_row = Rc::clone(&sh_s);
                                     let mem = entry.memory_mib;
                                     let vcpus = entry.vcpus;
@@ -368,19 +370,44 @@ pub fn SystemWindowView(
                                                 Modifier::empty(),
                                                 de_txt(text_primary, 11.5),
                                             );
-                                            if has_home {
-                                                let k_saved = key.clone();
-                                                let k_temp = key.clone();
-                                                let k_clear = key.clone();
-                                                let s1 = Rc::clone(&sh_row);
-                                                let s2 = Rc::clone(&sh_row);
-                                                let s3 = Rc::clone(&sh_row);
-                                                Row(
-                                                    Modifier::empty(),
-                                                    RowSpec::default().horizontal_arrangement(
+                                            let k_boot = key.clone();
+                                            let s_boot = Rc::clone(&sh_row);
+                                            let k_saved = key.clone();
+                                            let k_temp = key.clone();
+                                            let k_clear = key.clone();
+                                            let s1 = Rc::clone(&sh_row);
+                                            let s2 = Rc::clone(&sh_row);
+                                            let s3 = Rc::clone(&sh_row);
+                                            Row(
+                                                Modifier::empty(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(
                                                         LinearArrangement::spaced_by(6.0),
+                                                    )
+                                                    .vertical_alignment(
+                                                        VerticalAlignment::CenterVertically,
                                                     ),
-                                                    move || {
+                                                move || {
+                                                    let kb = k_boot.clone();
+                                                    let sb = Rc::clone(&s_boot);
+                                                    DeCheckbox(
+                                                        String::from("Boot on start"),
+                                                        boot_checked,
+                                                        accent_cyan,
+                                                        move || {
+                                                            sb.borrow_mut().actions.push(
+                                                                UiAction::UpdateConfig(
+                                                                    ConfigChange::SetBootOnStart {
+                                                                        app: BootApp::Container(
+                                                                            kb.clone(),
+                                                                        ),
+                                                                        enabled: !boot_checked,
+                                                                    },
+                                                                ),
+                                                            );
+                                                        },
+                                                    );
+                                                    if has_home {
                                                         let ks = k_saved.clone();
                                                         let s_a = Rc::clone(&s1);
                                                         DeChip(
@@ -433,15 +460,15 @@ pub fn SystemWindowView(
                                                                 },
                                                             );
                                                         }
-                                                    },
-                                                );
-                                            } else {
-                                                Text(
-                                                    String::from("Temporary only"),
-                                                    Modifier::empty(),
-                                                    de_txt(text_muted, 11.0),
-                                                );
-                                            }
+                                                    } else {
+                                                        Text(
+                                                            String::from("Temporary only"),
+                                                            Modifier::empty(),
+                                                            de_txt(text_muted, 11.0),
+                                                        );
+                                                    }
+                                                },
+                                            );
                                         },
                                     );
                                 }
@@ -490,6 +517,64 @@ pub fn SystemWindowView(
                                                         UiAction::UpdateConfig(
                                                             ConfigChange::ClearContainerPersistence {
                                                                 key: kc.clone(),
+                                                            },
+                                                        ),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                            }
+
+                            let stale_boot: alloc::vec::Vec<String> = cfg_s
+                                .boot_apps
+                                .iter()
+                                .filter_map(|app| match app {
+                                    BootApp::Container(k)
+                                        if !catalog.iter().any(|e| container_key(e) == *k) =>
+                                    {
+                                        Some(k.clone())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if !stale_boot.is_empty() {
+                                Text(
+                                    format!(
+                                        "Boot-on-Start Entries for Unloaded Containers ({})",
+                                        stale_boot.len()
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(accent_amber, 12.5),
+                                );
+                                for pkey in stale_boot {
+                                    let s_clr = Rc::clone(&sh_s);
+                                    Row(
+                                        Modifier::empty().fill_max_width(),
+                                        RowSpec::default()
+                                            .horizontal_arrangement(
+                                                LinearArrangement::SpaceBetween,
+                                            )
+                                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                                        move || {
+                                            Text(
+                                                format!("{}  (boot on start)", pkey),
+                                                Modifier::empty(),
+                                                de_txt(text_muted, 11.5),
+                                            );
+                                            let kc = pkey.clone();
+                                            let sc = Rc::clone(&s_clr);
+                                            DeBtn(
+                                                String::from("Clear"),
+                                                Color::from_rgb_u8(54, 28, 38),
+                                                accent_rose,
+                                                move || {
+                                                    sc.borrow_mut().actions.push(
+                                                        UiAction::UpdateConfig(
+                                                            ConfigChange::SetBootOnStart {
+                                                                app: BootApp::Container(kc.clone()),
+                                                                enabled: false,
                                                             },
                                                         ),
                                                     );

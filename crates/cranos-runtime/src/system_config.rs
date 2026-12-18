@@ -40,6 +40,7 @@ pub const STORE_PATH: &str = "/esp/CRANCFG.DAT";
 pub const MAGIC: &[u8; 8] = b"CRNCFG01";
 pub const MAX_BYTES: usize = 8192;
 pub const MAX_CONTAINER_PREFS: usize = 32;
+pub const MAX_BOOT_APPS: usize = 32;
 pub const MAX_KEY_BYTES: usize = 128;
 pub const MIN_FLOOR_OFFSET_MM: i16 = -1000;
 pub const MAX_FLOOR_OFFSET_MM: i16 = 1000;
@@ -103,6 +104,88 @@ pub struct ContainerPref {
     pub persistence: LaunchPersistence,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinBootApp {
+    Chat,
+    Kiwix,
+    Files,
+    Editor,
+    Web,
+    Models,
+    Triage,
+    Terminal,
+    ComposeApp,
+    CranVr,
+}
+
+impl BuiltinBootApp {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Kiwix => "kiwix",
+            Self::Files => "files",
+            Self::Editor => "editor",
+            Self::Web => "web",
+            Self::Models => "models",
+            Self::Triage => "triage",
+            Self::Terminal => "terminal",
+            Self::ComposeApp => "compose",
+            Self::CranVr => "cranvr",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "chat" => Some(Self::Chat),
+            "kiwix" => Some(Self::Kiwix),
+            "files" => Some(Self::Files),
+            "editor" => Some(Self::Editor),
+            "web" => Some(Self::Web),
+            "models" => Some(Self::Models),
+            "triage" => Some(Self::Triage),
+            "terminal" => Some(Self::Terminal),
+            "compose" => Some(Self::ComposeApp),
+            "cranvr" => Some(Self::CranVr),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootApp {
+    Builtin(BuiltinBootApp),
+    Container(String),
+}
+
+impl BootApp {
+    pub fn encode(&self) -> Result<String, &'static str> {
+        match self {
+            Self::Builtin(app) => Ok(format!("builtin:{}", app.id())),
+            Self::Container(key) => {
+                if !valid_container_key(key) {
+                    return Err("invalid boot app container key");
+                }
+                Ok(format!("container:{key}"))
+            }
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, &'static str> {
+        if let Some(id) = s.strip_prefix("builtin:") {
+            return BuiltinBootApp::parse(id)
+                .map(Self::Builtin)
+                .ok_or("unknown builtin boot app");
+        }
+        if let Some(key) = s.strip_prefix("container:") {
+            if !valid_container_key(key) {
+                return Err("invalid boot app container key");
+            }
+            return Ok(Self::Container(String::from(key)));
+        }
+        Err("invalid boot app identifier")
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VrConfig {
     pub runtime: VrRuntimePref,
@@ -158,6 +241,7 @@ pub struct SystemConfig {
     pub vr: VrConfig,
     pub containers: Vec<ContainerPref>,
     pub intents: Vec<IntentBinding>,
+    pub boot_apps: Vec<BootApp>,
 }
 
 /// Canonical container identity key matching `linux_app::Entry` uniqueness semantics.
@@ -301,6 +385,37 @@ impl SystemConfig {
         self.intents.len() != before
     }
 
+    pub fn boot_on_start(&self, app: &BootApp) -> bool {
+        self.boot_apps.iter().any(|existing| existing == app)
+    }
+
+    pub fn container_boot_on_start(&self, entry: &Entry) -> bool {
+        let key = container_key(entry);
+        self.boot_on_start(&BootApp::Container(key))
+    }
+
+    pub fn set_boot_on_start(&mut self, app: BootApp, enabled: bool) -> Result<bool, &'static str> {
+        if let BootApp::Container(ref key) = app
+            && !valid_container_key(key)
+        {
+            return Err("invalid boot app container key");
+        }
+        if enabled {
+            if self.boot_on_start(&app) {
+                return Ok(false);
+            }
+            if self.boot_apps.len() >= MAX_BOOT_APPS {
+                return Err("too many boot-on-start apps");
+            }
+            self.boot_apps.push(app);
+            Ok(true)
+        } else {
+            let before = self.boot_apps.len();
+            self.boot_apps.retain(|existing| existing != &app);
+            Ok(self.boot_apps.len() != before)
+        }
+    }
+
     /// Selects the catalog index matching the user's preferred VR runtime among VR-bus entries.
     pub fn preferred_vr_entry(&self, catalog: &[Entry]) -> Option<usize> {
         let want = match self.vr.runtime {
@@ -320,6 +435,9 @@ impl SystemConfig {
         }
         if self.intents.len() > MAX_INTENT_BINDINGS {
             return Err("too many intent bindings");
+        }
+        if self.boot_apps.len() > MAX_BOOT_APPS {
+            return Err("too many boot-on-start apps");
         }
         let bitrate = match self.vr.stream.bitrate_mbps {
             Some(mbps) => format!("{mbps}"),
@@ -362,6 +480,22 @@ impl SystemConfig {
                 binding.verb.as_str(),
                 encoded
             ));
+        }
+        for (i, app) in self.boot_apps.iter().enumerate() {
+            if self.boot_apps[..i].iter().any(|prev| prev == app) {
+                return Err("duplicate boot-on-start app");
+            }
+            match app {
+                BootApp::Builtin(b) => {
+                    body.push_str(&format!("boot_app.builtin.{}=on\n", b.id()));
+                }
+                BootApp::Container(key) => {
+                    if !valid_container_key(key) {
+                        return Err("invalid boot app container key");
+                    }
+                    body.push_str(&format!("boot_app.container.{key}=on\n"));
+                }
+            }
         }
         let payload = body.as_bytes();
         if 12 + payload.len() > MAX_BYTES {
@@ -468,6 +602,31 @@ impl SystemConfig {
                         verb,
                         target,
                     });
+                }
+                _ if key.starts_with("boot_app.") => {
+                    if value != "on" {
+                        return Err("invalid boot_app value");
+                    }
+                    let rest = &key["boot_app.".len()..];
+                    let app = if let Some(id) = rest.strip_prefix("builtin.") {
+                        BootApp::Builtin(
+                            BuiltinBootApp::parse(id).ok_or("unknown builtin boot app")?,
+                        )
+                    } else if let Some(ckey) = rest.strip_prefix("container.") {
+                        if !valid_container_key(ckey) {
+                            return Err("invalid boot app container key");
+                        }
+                        BootApp::Container(String::from(ckey))
+                    } else {
+                        return Err("malformed boot_app config key");
+                    };
+                    if cfg.boot_apps.iter().any(|existing| existing == &app) {
+                        return Err("duplicate boot-on-start app");
+                    }
+                    if cfg.boot_apps.len() >= MAX_BOOT_APPS {
+                        return Err("too many boot-on-start apps");
+                    }
+                    cfg.boot_apps.push(app);
                 }
                 _ => return Err("unknown system config key"),
             }

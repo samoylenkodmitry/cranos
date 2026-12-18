@@ -1,13 +1,14 @@
 //! Independent Linux sessions share a foreground viewport. Only the desktop thread
 //! consumes pixels. Dropping the producer retires its input and pending frame.
 use crate::desktop::{AppId, DesktopState, TITLE_BAR_H};
-use crate::desktop_apps::{DeBtn, de_txt};
+use crate::desktop_apps::{DeBtn, DeCheckbox, de_txt};
 use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
+use cranos_runtime::system_config::{BootApp, container_key};
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
 use std::sync::OnceLock;
@@ -29,6 +30,10 @@ pub fn restore_catalog() {
 
 pub fn catalog() -> &'static [linux_app::Entry] {
     CATALOG.get().map(Vec::as_slice).unwrap_or_default()
+}
+
+pub fn is_app_running(index: usize) -> bool {
+    windows().items.iter().any(|w| w.app == Some(index))
 }
 
 struct Windows {
@@ -837,6 +842,7 @@ pub fn GuestView(
     scroll: ScrollState,
     start: impl Fn(Option<usize>, bool) + Clone + 'static,
     resume: impl Fn(u64, u64) + Clone + 'static,
+    toggle_boot: impl Fn(String, bool) + Clone + 'static,
 ) {
     let _ = revision;
     let (view, running, from) = {
@@ -913,6 +919,11 @@ pub fn GuestView(
                     let launch = start.clone();
                     let saved = entry.home.is_some();
                     let label = entry.label.clone();
+                    let boot_key = container_key(entry);
+                    let boot_checked =
+                        crate::system_config::boot_on_start(&BootApp::Container(boot_key.clone()));
+                    let boot_cb = toggle_boot.clone();
+                    let boot_accent = Color::from_rgb_u8(56, 189, 248);
                     // Resume already owns the saved home (including sibling GPU modes of the same
                     // installation). Only offer a fresh session until its writer has closed.
                     if saved
@@ -920,18 +931,37 @@ pub fn GuestView(
                             .iter()
                             .any(|&(app, _, owns)| owns && linux_app::saved_home_conflict(entries, app, index))
                     {
-                        DeBtn(
-                            format!("{label}    Temporary"),
-                            Color::from_rgb_u8(67, 78, 98),
-                            ink,
-                            move || launch(Some(index), true),
+                        Row(
+                            Modifier::empty(),
+                            RowSpec::default()
+                                .horizontal_arrangement(LinearArrangement::spaced_by(10.))
+                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                            move || {
+                                let open = launch.clone();
+                                DeBtn(
+                                    format!("{label}    Temporary"),
+                                    Color::from_rgb_u8(67, 78, 98),
+                                    ink,
+                                    move || open(Some(index), true),
+                                );
+                                let tb = boot_cb.clone();
+                                let bk = boot_key.clone();
+                                DeCheckbox(
+                                    String::from("Boot on start"),
+                                    boot_checked,
+                                    boot_accent,
+                                    move || tb(bk.clone(), !boot_checked),
+                                );
+                            },
                         );
                         continue;
                     }
                     let prefer_temp = saved && crate::system_config::default_temporary(entry);
                     Row(
                         Modifier::empty(),
-                        RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(10.)),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::spaced_by(10.))
+                            .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
                             let open = launch.clone();
                             let primary_label = if saved {
@@ -958,6 +988,14 @@ pub fn GuestView(
                                     move || alt(Some(index), !prefer_temp),
                                 );
                             }
+                            let tb = boot_cb.clone();
+                            let bk = boot_key.clone();
+                            DeCheckbox(
+                                String::from("Boot on start"),
+                                boot_checked,
+                                boot_accent,
+                                move || tb(bk.clone(), !boot_checked),
+                            );
                         },
                     );
                 }

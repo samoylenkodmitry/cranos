@@ -3,8 +3,8 @@ use cranos_runtime::block_volume::{
 };
 use cranos_runtime::linux_app;
 use cranos_runtime::system_config::{
-    LaunchPersistence, MAX_CONTAINER_PREFS, SystemConfig, VrConfig, VrRuntimePref, container_key,
-    stream_save_outcome,
+    BootApp, BuiltinBootApp, LaunchPersistence, MAX_BOOT_APPS, MAX_CONTAINER_PREFS, SystemConfig,
+    VrConfig, VrRuntimePref, container_key, stream_save_outcome,
 };
 use cranos_runtime::vr_bus::Codec;
 use cranos_runtime::vr_presentation::StreamPreferences;
@@ -25,7 +25,15 @@ fn system_config_roundtrip_and_corruption_rejection() {
         },
         containers: Vec::new(),
         intents: Vec::new(),
+        boot_apps: Vec::new(),
     };
+    cfg.set_boot_on_start(BootApp::Builtin(BuiltinBootApp::Files), true)
+        .unwrap();
+    cfg.set_boot_on_start(
+        BootApp::Container(String::from("venus/chrome+venus")),
+        true,
+    )
+    .unwrap();
     cfg.set_container_persistence("chrome/chrome", LaunchPersistence::Temporary)
         .unwrap();
     cfg.set_container_persistence(
@@ -241,4 +249,78 @@ fn discover_all_volumes_lists_raw_gpt_and_flags_duplicates() {
     assert!(!vols[1].duplicate);
     assert_eq!(vols[2].id, id_raw);
     assert!(vols[2].duplicate);
+}
+
+#[test]
+fn boot_on_start_roundtrip_limits_and_rejection() {
+    let catalog = linux_app::parse(
+        b"venus chrome+web+render=venus Google Chrome (Web)\n\
+          desktop calc Calculator\n",
+    )
+    .unwrap();
+    let chrome_key = container_key(&catalog[0]);
+    assert_eq!(chrome_key, "venus/chrome+venus");
+
+    let mut cfg = SystemConfig::default();
+    assert!(!cfg.container_boot_on_start(&catalog[0]));
+    assert!(!cfg.boot_on_start(&BootApp::Builtin(BuiltinBootApp::Files)));
+
+    assert_eq!(
+        cfg.set_boot_on_start(BootApp::Container(chrome_key.clone()), true),
+        Ok(true)
+    );
+    assert_eq!(
+        cfg.set_boot_on_start(BootApp::Container(chrome_key.clone()), true),
+        Ok(false)
+    );
+    assert_eq!(
+        cfg.set_boot_on_start(BootApp::Builtin(BuiltinBootApp::Files), true),
+        Ok(true)
+    );
+    assert!(cfg.container_boot_on_start(&catalog[0]));
+    assert!(!cfg.container_boot_on_start(&catalog[1]));
+    assert!(cfg.boot_on_start(&BootApp::Builtin(BuiltinBootApp::Files)));
+
+    let encoded = cfg.encode().unwrap();
+    let mut decoded = SystemConfig::decode(&encoded).unwrap();
+    assert_eq!(decoded, cfg);
+    assert!(decoded.container_boot_on_start(&catalog[0]));
+    assert!(decoded.boot_on_start(&BootApp::Builtin(BuiltinBootApp::Files)));
+
+    // Unchecking removes the entry cleanly and persists empty list.
+    assert_eq!(
+        decoded.set_boot_on_start(BootApp::Container(chrome_key.clone()), false),
+        Ok(true)
+    );
+    assert_eq!(
+        decoded.set_boot_on_start(BootApp::Container(chrome_key.clone()), false),
+        Ok(false)
+    );
+    let redecoded = SystemConfig::decode(&decoded.encode().unwrap()).unwrap();
+    assert!(!redecoded.container_boot_on_start(&catalog[0]));
+    assert!(redecoded.boot_on_start(&BootApp::Builtin(BuiltinBootApp::Files)));
+
+    // Invalid keys and parse errors fail closed.
+    assert!(BootApp::parse("unknown:foo").is_err());
+    assert!(BootApp::parse("builtin:nope").is_err());
+    assert!(BootApp::parse("container:bad key").is_err());
+    assert!(
+        cfg.set_boot_on_start(BootApp::Container(String::from("bad key")), true)
+            .is_err()
+    );
+
+    // Capacity limit MAX_BOOT_APPS is enforced.
+    let mut full = SystemConfig::default();
+    for i in 0..MAX_BOOT_APPS {
+        full.set_boot_on_start(BootApp::Container(format!("pkg{i}/app")), true)
+            .unwrap();
+    }
+    assert_eq!(
+        full.set_boot_on_start(BootApp::Builtin(BuiltinBootApp::Chat), true),
+        Err("too many boot-on-start apps")
+    );
+    assert_eq!(
+        SystemConfig::decode(&full.encode().unwrap()).unwrap(),
+        full
+    );
 }

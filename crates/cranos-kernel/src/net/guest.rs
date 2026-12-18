@@ -44,6 +44,53 @@ fn vr_grants_conflict(a: VrPeerGrant, b: VrPeerGrant) -> bool {
     false
 }
 
+fn select_egress_link(
+    st: &NetStack,
+    web: bool,
+    vr_grant: Option<VrPeerGrant>,
+) -> Option<(IfaceId, Link)> {
+    let selected_iface = if let Some(grant) = vr_grant {
+        st.router
+            .select_egress(None, grant.peer)
+            .map(|r| r.iface)
+            .or_else(|| st.router.primary_interface().filter(|i| i.is_routable()).map(|i| i.id))
+    } else if web {
+        st.router
+            .interfaces()
+            .iter()
+            .filter(|i| {
+                i.is_routable()
+                    && i.ipv4
+                        .is_some_and(|l| l.has_gateway() && l.dns != [0; 4])
+            })
+            .min_by_key(|i| (i.priority, i.id))
+            .map(|i| i.id)
+    } else {
+        st.router
+            .primary_interface()
+            .filter(|i| i.is_routable())
+            .map(|i| i.id)
+    }?;
+    let cur_link = link_for(st, selected_iface)?;
+    if web && (cur_link.gateway == [0; 4] || cur_link.dns == [0; 4]) {
+        return None;
+    }
+    Some((selected_iface, cur_link))
+}
+
+/// Returns `true` when host networking currently has a routable interface satisfying
+/// the requested guest grants (`web` requires an IPv4 lease with gateway and DNS).
+pub fn can_open(web: bool, vr_grant: Option<VrPeerGrant>) -> bool {
+    if is_airgap() || !is_ready() {
+        return false;
+    }
+    let guard = NET_STATE.lock();
+    let Some(st) = guard.as_ref() else {
+        return false;
+    };
+    select_egress_link(st, web, vr_grant).is_some()
+}
+
 pub struct Lease(Binding);
 impl Lease {
     pub fn open_with_grants(
@@ -57,33 +104,8 @@ impl Lease {
         }
         let mut guard = NET_STATE.lock();
         let st = guard.as_mut().ok_or("Network unavailable")?;
-        let selected_iface = if let Some(grant) = vr_grant {
-            st.router
-                .select_egress(None, grant.peer)
-                .map(|r| r.iface)
-                .or_else(|| st.router.primary_interface().filter(|i| i.is_routable()).map(|i| i.id))
-        } else if web {
-            st.router
-                .interfaces()
-                .iter()
-                .filter(|i| {
-                    i.is_routable()
-                        && i.ipv4
-                            .is_some_and(|l| l.has_gateway() && l.dns != [0; 4])
-                })
-                .min_by_key(|i| (i.priority, i.id))
-                .map(|i| i.id)
-        } else {
-            st.router
-                .primary_interface()
-                .filter(|i| i.is_routable())
-                .map(|i| i.id)
-        }
-        .ok_or("Missing network configuration")?;
-        let cur_link = link_for(st, selected_iface).ok_or("Missing network configuration")?;
-        if web && (cur_link.gateway == [0; 4] || cur_link.dns == [0; 4]) {
-            return Err("Missing network configuration".into());
-        }
+        let (selected_iface, cur_link) =
+            select_egress_link(st, web, vr_grant).ok_or("Missing network configuration")?;
         let mut routers = active();
         if routers.iter().flatten().any(|(owner, _, _, _)| *owner == id) {
             return Err("duplicate guest network lease".into());

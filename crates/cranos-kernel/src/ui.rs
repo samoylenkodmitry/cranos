@@ -24,8 +24,8 @@ use crate::desktop::{
 const DESKTOP_BG_RGB: (u8, u8, u8) = (6, 10, 18);
 const DESKTOP_GLOW_RGBS: [(u8, u8, u8); 3] = [(14, 116, 144), (16, 128, 92), (99, 102, 241)];
 use crate::desktop_apps::{
-    DeBtn, DeChip, DeInput, DePill, EditorView, FilesView, KiwixView, TerminalView, WebView,
-    WindowFrame, de_txt, fmt_size_compact,
+    DeBtn, DeCheckbox, DeChip, DeInput, DePill, EditorView, FilesView, KiwixView, TerminalView,
+    WebView, WindowFrame, de_txt, fmt_size_compact,
 };
 use crate::desktop_md::MarkdownView;
 use crate::ext4::DiscoveredModel;
@@ -1973,11 +1973,33 @@ pub fn CranosApp(handle: UiHandle) {
                                     move || {
                                         let controls = Rc::clone(&controls);
                                         let select = Rc::clone(&controls);
-                                        crate::live_window::GuestView(rev.get(), sc, move |entry, temporary| {
-                                            controls.borrow_mut().actions.push(UiAction::StartGuest(entry, temporary));
-                                        }, move |from, to| {
-                                            select.borrow_mut().actions.push(UiAction::SelectGuest(from, to));
-                                        });
+                                        let toggle_boot = Rc::clone(&controls);
+                                        crate::live_window::GuestView(
+                                            rev.get(),
+                                            sc,
+                                            move |entry, temporary| {
+                                                controls
+                                                    .borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::StartGuest(entry, temporary));
+                                            },
+                                            move |from, to| {
+                                                select
+                                                    .borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SelectGuest(from, to));
+                                            },
+                                            move |key, enabled| {
+                                                toggle_boot.borrow_mut().actions.push(
+                                                    UiAction::UpdateConfig(
+                                                        crate::system_config::ConfigChange::SetBootOnStart {
+                                                            app: cranos_runtime::system_config::BootApp::Container(key),
+                                                            enabled,
+                                                        },
+                                                    ),
+                                                );
+                                            },
+                                        );
                                     },
                                 );
                             }
@@ -2282,10 +2304,16 @@ pub fn CranosApp(handle: UiHandle) {
                             .into_iter()
                             .filter(|item| item.pinned)
                             .collect();
-                        let container_count = crate::live_window::catalog().len();
+                        let container_catalog = crate::live_window::catalog();
+                        let container_count = container_catalog.len();
+                        let boot_cfg = crate::system_config::snapshot();
+                        let container_boot_count = container_catalog
+                            .iter()
+                            .filter(|e| boot_cfg.container_boot_on_start(e))
+                            .count();
                         let menu_scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
                         let height = (620.0 + 40.0 * saved.len() as f32).min(ws_h - 16.0);
-                        let launcher_cfg = WindowConfig::borderless("__launcher", 326.0, height)
+                        let launcher_cfg = WindowConfig::borderless("__launcher", 404.0, height)
                             .with_position(12.0, TOP_BAR_H + 8.0)
                             .with_transparent(true)
                             .with_shadow(false)
@@ -2293,7 +2321,7 @@ pub fn CranosApp(handle: UiHandle) {
                         Column(
                             Modifier::empty()
                                 .window(launcher_cfg)
-                                .width(326.0)
+                                .width(404.0)
                                 .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
                                 .rounded_corners(12.0)
                                 .border(
@@ -2365,7 +2393,9 @@ pub fn CranosApp(handle: UiHandle) {
                                     let ac = Color::from_rgb_u8(r, g, b);
                                     let is_open = win_flags[id.index()].0;
                                     let sm = Rc::clone(&s_menu);
-                                    let sub = if container_count > 0 {
+                                    let sub = if container_count > 0 && container_boot_count > 0 {
+                                        format!("{container_count} installed ({container_boot_count} boot on start)")
+                                    } else if container_count > 0 {
                                         format!("{container_count} installed — Saved / Temporary sessions")
                                     } else {
                                         String::from("Isolated Linux application launcher")
@@ -2476,102 +2506,136 @@ pub fn CranosApp(handle: UiHandle) {
                                         let (r, g, b) = id.accent_rgb();
                                         let ac = Color::from_rgb_u8(r, g, b);
                                         let is_open = win_flags[id.index()].0;
+                                        let boot_app = id.to_builtin_boot_app();
+                                        let boot_checked = boot_app.is_some_and(|b| {
+                                            boot_cfg.boot_on_start(
+                                                &cranos_runtime::system_config::BootApp::Builtin(b),
+                                            )
+                                        });
                                         let sm = Rc::clone(&s_menu);
-                                        Button(
-                                            Modifier::empty()
-                                                .fill_max_width()
-                                                .background(Color::from_rgb_u8(19, 28, 46))
-                                                .rounded_corners(8.0)
-                                                .padding_symmetric(10.0, 7.0),
-                                            ButtonSpec::default(),
+                                        let sb = Rc::clone(&s_menu);
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
                                             move || {
-                                                sm.borrow_mut().actions.push(UiAction::WinOpen(id));
-                                            },
-                                            move || {
-                                                Row(
-                                                    Modifier::empty().fill_max_width(),
-                                                    RowSpec::default()
-                                                        .horizontal_arrangement(
-                                                            LinearArrangement::SpaceBetween,
-                                                        )
-                                                        .vertical_alignment(
-                                                            VerticalAlignment::CenterVertically,
-                                                        ),
+                                                let sm = Rc::clone(&sm);
+                                                Button(
+                                                    Modifier::empty()
+                                                        .weight(1.0)
+                                                        .background(Color::from_rgb_u8(19, 28, 46))
+                                                        .rounded_corners(8.0)
+                                                        .padding_symmetric(10.0, 7.0),
+                                                    ButtonSpec::default(),
+                                                    move || {
+                                                        sm.borrow_mut().actions.push(UiAction::WinOpen(id));
+                                                    },
                                                     move || {
                                                         Row(
-                                                            Modifier::empty(),
+                                                            Modifier::empty().fill_max_width(),
                                                             RowSpec::default()
                                                                 .horizontal_arrangement(
-                                                                    LinearArrangement::spaced_by(
-                                                                        10.0,
-                                                                    ),
+                                                                    LinearArrangement::SpaceBetween,
                                                                 )
                                                                 .vertical_alignment(
                                                                     VerticalAlignment::CenterVertically,
                                                                 ),
                                                             move || {
-                                                                Box(
-                                                                    Modifier::empty()
-                                                                        .size_points(28.0, 26.0)
-                                                                        .background(
-                                                                            ac.with_alpha(0.22),
-                                                                        )
-                                                                        .rounded_corners(6.0)
-                                                                        .border(
-                                                                            1.0,
-                                                                            ac.with_alpha(0.65),
-                                                                            RoundedCornerShape::uniform(
-                                                                                6.0,
-                                                                            ),
-                                                                        ),
-                                                                    BoxSpec::default()
-                                                                        .content_alignment(
-                                                                            Alignment::CENTER,
-                                                                        ),
-                                                                    move || {
-                                                                        Text(
-                                                                            id.badge(),
-                                                                            Modifier::empty(),
-                                                                            de_txt(ac, 10.5),
-                                                                        );
-                                                                    },
-                                                                );
-                                                                Column(
+                                                                Row(
                                                                     Modifier::empty(),
-                                                                    ColumnSpec::default(),
+                                                                    RowSpec::default()
+                                                                        .horizontal_arrangement(
+                                                                            LinearArrangement::spaced_by(
+                                                                                10.0,
+                                                                            ),
+                                                                        )
+                                                                        .vertical_alignment(
+                                                                            VerticalAlignment::CenterVertically,
+                                                                        ),
                                                                     move || {
-                                                                        Text(
-                                                                            id.title(),
-                                                                            Modifier::empty(),
-                                                                            de_txt(
-                                                                                text_primary,
-                                                                                12.5,
-                                                                            ),
+                                                                        Box(
+                                                                            Modifier::empty()
+                                                                                .size_points(28.0, 26.0)
+                                                                                .background(
+                                                                                    ac.with_alpha(0.22),
+                                                                                )
+                                                                                .rounded_corners(6.0)
+                                                                                .border(
+                                                                                    1.0,
+                                                                                    ac.with_alpha(0.65),
+                                                                                    RoundedCornerShape::uniform(
+                                                                                        6.0,
+                                                                                    ),
+                                                                                ),
+                                                                            BoxSpec::default()
+                                                                                .content_alignment(
+                                                                                    Alignment::CENTER,
+                                                                                ),
+                                                                            move || {
+                                                                                Text(
+                                                                                    id.badge(),
+                                                                                    Modifier::empty(),
+                                                                                    de_txt(ac, 10.5),
+                                                                                );
+                                                                            },
                                                                         );
-                                                                        Text(
-                                                                            id.summary(),
+                                                                        Column(
                                                                             Modifier::empty(),
-                                                                            de_txt(
-                                                                                text_muted,
-                                                                                10.5,
-                                                                            ),
+                                                                            ColumnSpec::default(),
+                                                                            move || {
+                                                                                Text(
+                                                                                    id.title(),
+                                                                                    Modifier::empty(),
+                                                                                    de_txt(
+                                                                                        text_primary,
+                                                                                        12.5,
+                                                                                    ),
+                                                                                );
+                                                                                Text(
+                                                                                    id.summary(),
+                                                                                    Modifier::empty(),
+                                                                                    de_txt(
+                                                                                        text_muted,
+                                                                                        10.5,
+                                                                                    ),
+                                                                                );
+                                                                            },
                                                                         );
                                                                     },
                                                                 );
+                                                                if is_open {
+                                                                    Box(
+                                                                        Modifier::empty()
+                                                                            .size_points(7.0, 7.0)
+                                                                            .background(ac)
+                                                                            .rounded_corners(4.0),
+                                                                        BoxSpec::default(),
+                                                                        || {},
+                                                                    );
+                                                                }
                                                             },
                                                         );
-                                                        if is_open {
-                                                            Box(
-                                                                Modifier::empty()
-                                                                    .size_points(7.0, 7.0)
-                                                                    .background(ac)
-                                                                    .rounded_corners(4.0),
-                                                                BoxSpec::default(),
-                                                                || {},
-                                                            );
-                                                        }
                                                     },
                                                 );
+                                                if let Some(bapp) = boot_app {
+                                                    let sb = Rc::clone(&sb);
+                                                    DeCheckbox(
+                                                        String::from("Boot"),
+                                                        boot_checked,
+                                                        ac,
+                                                        move || {
+                                                            sb.borrow_mut().actions.push(
+                                                                UiAction::UpdateConfig(
+                                                                    crate::system_config::ConfigChange::SetBootOnStart {
+                                                                        app: cranos_runtime::system_config::BootApp::Builtin(bapp),
+                                                                        enabled: !boot_checked,
+                                                                    },
+                                                                ),
+                                                            );
+                                                        },
+                                                    );
+                                                }
                                             },
                                         );
                                     }

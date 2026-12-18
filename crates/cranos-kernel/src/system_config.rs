@@ -13,7 +13,7 @@ use cranos_runtime::capture_storage::WritableVolumeInfo;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::system_config::{
-    LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig, VrRuntimePref, codec_as_str,
+    BootApp, LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig, VrRuntimePref, codec_as_str,
     container_key, parse_codec,
 };
 use cranos_runtime::vr_presentation::StreamPreferences;
@@ -29,6 +29,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     },
     containers: Vec::new(),
     intents: Vec::new(),
+    boot_apps: Vec::new(),
 });
 
 #[derive(Clone, Debug)]
@@ -81,6 +82,10 @@ pub enum ConfigChange {
         media: MediaType,
         verb: IntentVerb,
     },
+    SetBootOnStart {
+        app: BootApp,
+        enabled: bool,
+    },
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -92,13 +97,14 @@ pub fn restore() {
     match SystemConfig::decode(&raw) {
         Ok(cfg) => {
             kprintln!(
-                "[config] Restored {} (vr={} {}Hz scale={}% floor={}mm, {} container pref(s))",
+                "[config] Restored {} (vr={} {}Hz scale={}% floor={}mm, {} container pref(s), {} boot app(s))",
                 STORE_PATH,
                 cfg.vr.runtime.as_str(),
                 cfg.vr.stream.refresh_hz,
                 cfg.vr.stream.scale_pct,
                 cfg.vr.floor_offset_mm,
-                cfg.containers.len()
+                cfg.containers.len(),
+                cfg.boot_apps.len()
             );
             *CONFIG.lock() = cfg.clone();
             vr_host::sync_from_system_config(&cfg.vr);
@@ -120,6 +126,14 @@ pub fn snapshot() -> SystemConfig {
 
 pub fn default_temporary(entry: &Entry) -> bool {
     CONFIG.lock().default_temporary(entry)
+}
+
+pub fn boot_on_start(app: &BootApp) -> bool {
+    CONFIG.lock().boot_on_start(app)
+}
+
+pub fn boot_apps() -> Vec<BootApp> {
+    CONFIG.lock().boot_apps.clone()
 }
 
 pub fn apply_vr_floor(raw_y: f32) -> f32 {
@@ -161,6 +175,9 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             }
             ConfigChange::ClearIntent { media, verb } => {
                 cfg.clear_intent_binding(media, verb);
+            }
+            ConfigChange::SetBootOnStart { app, enabled } => {
+                cfg.set_boot_on_start(app, enabled)?;
             }
         }
         cfg.vr.validate()
@@ -288,6 +305,7 @@ pub fn status_json() -> String {
                 "home_id": entry.home.map(|id| id.to_hex()),
                 "default_persistence": default_mode,
                 "override": cfg.container_persistence(&key).map(|p| p.as_str()),
+                "boot_on_start": cfg.boot_on_start(&BootApp::Container(key.clone())),
                 "web": entry.web,
                 "vrbus": entry.vrbus,
                 "memory_mib": entry.memory_mib,
@@ -335,6 +353,11 @@ pub fn status_json() -> String {
             })
         })
         .collect();
+    let boot_apps_json: Vec<String> = cfg
+        .boot_apps
+        .iter()
+        .filter_map(|app| app.encode().ok())
+        .collect();
     serde_json::json!({
         "store_path": STORE_PATH,
         "cranos_storage": {
@@ -355,6 +378,7 @@ pub fn status_json() -> String {
             "predict_poses": cfg.vr.stream.predict_poses,
             "floor_offset_mm": cfg.vr.floor_offset_mm,
         },
+        "boot_apps": boot_apps_json,
         "container_prefs": prefs_json,
         "intents": intents_json,
         "catalog": catalog_json,
@@ -386,6 +410,8 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
                 | "vr_floor_offset_mm"
                 | "container_key"
                 | "persistence"
+                | "boot_app"
+                | "boot_on_start"
         ) {
             return Err(format!("unknown config field: {key}"));
         }
@@ -393,6 +419,11 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
     if obj.contains_key("container_key") != obj.contains_key("persistence") {
         return Err(String::from(
             "container_key and persistence must be provided together",
+        ));
+    }
+    if obj.contains_key("boot_app") != obj.contains_key("boot_on_start") {
+        return Err(String::from(
+            "boot_app and boot_on_start must be provided together",
         ));
     }
 
@@ -439,6 +470,12 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
                 let mode = LaunchPersistence::parse(pstr).ok_or("invalid persistence")?;
                 cfg.set_container_persistence(ckey, mode)?;
             }
+        }
+        if let (Some(app_val), Some(en_val)) = (obj.get("boot_app"), obj.get("boot_on_start")) {
+            let app_str = app_val.as_str().ok_or("invalid boot_app")?;
+            let enabled = en_val.as_bool().ok_or("invalid boot_on_start")?;
+            let app = BootApp::parse(app_str)?;
+            cfg.set_boot_on_start(app, enabled)?;
         }
         cfg.vr.validate()
     })?;

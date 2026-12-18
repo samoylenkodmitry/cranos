@@ -26,9 +26,11 @@ pub const WORKER_IMAGE_START: u64 = BASE + (2 << 20);
 pub const WORKER_IMAGE_END: u64 = BASE + (512 << 20);
 pub const WORKER_IMAGE_LIMIT: usize = 448 << 20;
 pub const WORKER_STACK_LEN: usize = 8 << 20;
-pub const WORKER_STACK_BASE: u64 = BASE + (512 << 20) + (8 << 20);
-pub const WORKER_STACK_TOP: u64 = WORKER_STACK_BASE + WORKER_STACK_LEN as u64;
-pub const WORKER_MMAP_BASE: u64 = BASE + (544 << 20);
+pub const WORKER_STACK_MAX_LEN: usize = 64 << 20;
+pub const WORKER_STACK_TOP: u64 =
+    BASE + (512 << 20) + (8 << 20) + (WORKER_STACK_MAX_LEN as u64);
+pub const WORKER_STACK_BASE: u64 = WORKER_STACK_TOP - WORKER_STACK_LEN as u64;
+pub const WORKER_MMAP_BASE: u64 = BASE + (640 << 20);
 pub const WORKER_MMAP_END: u64 = BASE + (64 << 30);
 pub const WORKER_USER_END: u64 = BASE + (512u64 << 30);
 
@@ -179,10 +181,22 @@ pub fn worker_image(bytes: &[u8]) -> Result<elf::Image, String> {
     Ok(image)
 }
 
-/// Computes the exact checked minimum physical bytes required to load `image` (base page tables,
-/// distinct 2 MiB leaf page tables + PDs, exit trampoline, all ELF segments, and worker stack)
-/// before allocating any pages.
+/// Computes the exact checked minimum physical bytes required to load `image` with the default
+/// stack size before allocating any pages.
 pub fn worker_image_min_bytes(image: &elf::Image) -> Option<usize> {
+    worker_image_min_bytes_with_stack(image, WORKER_STACK_LEN)
+}
+
+/// Computes the exact checked minimum physical bytes required to load `image` (base page tables,
+/// distinct 2 MiB leaf page tables + PDs, exit trampoline, all ELF segments, and `stack_len`
+/// worker stack) before allocating any pages.
+pub fn worker_image_min_bytes_with_stack(image: &elf::Image, stack_len: usize) -> Option<usize> {
+    if !(WORKER_STACK_LEN..=WORKER_STACK_MAX_LEN).contains(&stack_len)
+        || stack_len % WORKER_PAGE != 0
+    {
+        return None;
+    }
+    let stack_base = WORKER_STACK_TOP.checked_sub(stack_len as u64)?;
     let mut pds = BTreeSet::new();
     let mut pts = BTreeSet::new();
     pds.insert(0u64);
@@ -214,7 +228,7 @@ pub fn worker_image_min_bytes(image: &elf::Image) -> Option<usize> {
     for seg in &image.segments {
         account_range(seg.start, seg.len)?;
     }
-    account_range(WORKER_STACK_BASE, WORKER_STACK_LEN)?;
+    account_range(stack_base, stack_len)?;
 
     let table_pages = pds.len().checked_add(pts.len())?.checked_add(2)?;
     let table_bytes = table_pages.checked_mul(WORKER_PAGE)?;

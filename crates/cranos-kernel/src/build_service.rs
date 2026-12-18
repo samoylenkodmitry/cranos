@@ -363,6 +363,7 @@ async fn run_native_workspace(
             env: Vec::new(),
             stdin: Vec::new(),
             memory_limit: 128 << 20,
+            stack_len: cranos_runtime::worker::WORKER_STACK_LEN,
             time_budget_ns: 60_000_000_000,
             depth: 0,
         };
@@ -485,12 +486,17 @@ async fn run_native_workspace(
     let rustc_memory_limit = if large_build {
         free_heap
             .saturating_sub(512 << 20)
-            .clamp(768 << 20, 4096 << 20)
+            .clamp(768 << 20, 6144 << 20)
     } else {
         768 << 20
     };
+    let rustc_stack_len = if large_build {
+        cranos_runtime::worker::WORKER_STACK_MAX_LEN
+    } else {
+        cranos_runtime::worker::WORKER_STACK_LEN
+    };
     let rustc_time_budget_ns = if large_build {
-        600_000_000_000
+        1_800_000_000_000
     } else {
         120_000_000_000
     };
@@ -503,6 +509,7 @@ async fn run_native_workspace(
             env,
             stdin: Vec::new(),
             memory_limit: rustc_memory_limit,
+            stack_len: rustc_stack_len,
             time_budget_ns: rustc_time_budget_ns,
             depth: 0,
         };
@@ -510,15 +517,24 @@ async fn run_native_workspace(
             ws = source.grant(&plan, i, ws).await
                 .map_err(|err| format!("native source grant for unit {i} failed: {err}"))?;
         }
+        let unit_start = crate::cpu::now_nanos();
         let rustc_proc = HeadlessProcess::load(&rustc_elf, rustc_cfg)?;
         let (comp, next) = worker::run_loaded_worker(rustc_proc, ws).await?;
+        let unit_ms = crate::cpu::now_nanos().saturating_sub(unit_start) / 1_000_000;
+        if large_build && (unit_ms >= 2000 || i % 32 == 0 || i + 1 == unit_count) {
+            crate::kprintln!(
+                "[native-build] unit={i}/{unit_count} out={output} ms={unit_ms} slices={} peak_mib={}",
+                comp.slices,
+                comp.peak_bytes >> 20
+            );
+        }
         let comp_err = String::from_utf8_lossy(&comp.stderr).into_owned();
         let comp_out = String::from_utf8_lossy(&comp.stdout).into_owned();
         if comp.fault_vector.is_some() || comp.exit_code != 0 {
             let detail = if comp_err.trim().is_empty() {
                 format!(
-                    "native rustc failed exit={} fault={:?}",
-                    comp.exit_code, comp.fault_vector
+                    "native rustc failed exit={} fault={:?} rip={:#x}",
+                    comp.exit_code, comp.fault_vector, comp.fault_rip
                 )
             } else {
                 comp_err.trim().into()
@@ -613,6 +629,7 @@ async fn run_native_workspace(
         env: Vec::new(),
         stdin: Vec::new(),
         memory_limit: ld_memory_limit,
+        stack_len: cranos_runtime::worker::WORKER_STACK_LEN,
         time_budget_ns: ld_time_budget_ns,
         depth: 0,
     };

@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import tomllib
 
 from build_native_rustc import PINNED_COMMIT, PINNED_TOOLCHAIN, _replace_once_str
 
@@ -55,7 +56,7 @@ def prepare(rust, work):
             replace("pub(crate) mod rust_analyzer_span;", "use crate::rustc_lexer;")
         if name == "token_id.rs":
             name = "server_impl/token_id.rs"
-            (work / "server_impl").mkdir()
+            (work / "server_impl").mkdir(exist_ok=True)
             replace("    ProcMacroClientHandle,\n", "")
             replace("    pub callback: Option<ProcMacroClientHandle<'a>>,\n", "")
             replace("SpanIdServer<'a>", "SpanIdServer")
@@ -64,9 +65,19 @@ def prepare(rust, work):
             replace("fn emit_diagnostic(&mut self, _: Diagnostic<Self::Span>) {}",
                     'fn emit_diagnostic(&mut self, _: Diagnostic<Self::Span>) { panic!("macro diagnostic") }')
             replace("Ok(self_.clone())", "let _ = self_; Err(())")
-        (work / name).write_text(text)
+            replace("fn span_resolved_at(&mut self, _span: Self::Span, _at: Self::Span) -> Self::Span {\n        self.call_site\n    }",
+                    "fn span_resolved_at(&mut self, _span: Self::Span, at: Self::Span) -> Self::Span {\n        at\n    }")
+            replace("fn span_end(&mut self, _self_: Self::Span) -> Self::Span {\n        self.call_site\n    }",
+                    "fn span_end(&mut self, self_: Self::Span) -> Self::Span {\n        self_\n    }")
+            replace("fn span_start(&mut self, _self_: Self::Span) -> Self::Span {\n        self.call_site\n    }",
+                    "fn span_start(&mut self, self_: Self::Span) -> Self::Span {\n        self_\n    }")
+        dst = work / name
+        if not dst.is_file() or dst.read_text() != text:
+            dst.write_text(text)
     modules = work / "modules.rs"
-    modules.write_text("#[allow(dead_code, unused_imports)] mod rustc_lexer;\nmod bridge;\nmod server_impl;\n#[allow(dead_code)] mod token_stream;\n")
+    mod_src = "#[allow(dead_code, unused_imports)] mod rustc_lexer;\nmod bridge;\nmod server_impl;\n#[allow(dead_code)] mod token_stream;\n"
+    if not modules.is_file() or modules.read_text() != mod_src:
+        modules.write_text(mod_src)
     return modules
 
 
@@ -158,13 +169,6 @@ def parse_build_script_stdout(stdout):
 def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, features, no_default_features, rust, work):
     """Cross-compile a Cargo proc-macro crate and its locked dependency DAG for x86_64-unknown-cranos."""
     offline = ["--offline"] if rust is not None else []
-    meta_json = json.loads(subprocess.check_output(
-        ["cargo", f"+{PINNED_TOOLCHAIN}", "metadata", "--locked", "--format-version=1",
-         "--manifest-path", str(manifest), *offline],
-        text=True,
-    ))
-    packages = {p["id"]: p for p in meta_json["packages"]}
-
     graph_cmd = [
         "cargo", f"+{PINNED_TOOLCHAIN}", "rustc", "--locked", "--release",
         "--manifest-path", str(manifest), "--package", package, "--lib",
@@ -177,6 +181,36 @@ def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, featu
         graph_cmd.extend(["--features", features])
     graph = json.loads(subprocess.check_output(graph_cmd, text=True))
     units = graph["units"]
+    packages = {}
+    for unit in units:
+        pid = unit["pkg_id"]
+        if pid in packages:
+            continue
+        cur = Path(unit["target"]["src_path"]).resolve().parent
+        mf = None
+        while cur != cur.parent:
+            if (cur / "Cargo.toml").is_file():
+                mf = cur / "Cargo.toml"
+                break
+            cur = cur.parent
+        pkg = (tomllib.loads(mf.read_text(encoding="utf-8", errors="replace")).get("package") or {}) if mf else {}
+        ver = pkg.get("version")
+        if not isinstance(ver, str):
+            ver = pid.rsplit("@", 1)[-1] if "@" in pid else "0.0.0"
+        packages[pid] = {
+            "id": pid,
+            "name": pkg.get("name") or unit["target"]["name"],
+            "version": ver,
+            "manifest_path": str(mf) if mf else str(manifest),
+            "authors": pkg.get("authors") if isinstance(pkg.get("authors"), list) else [],
+            "description": pkg.get("description") if isinstance(pkg.get("description"), str) else "",
+            "homepage": pkg.get("homepage") if isinstance(pkg.get("homepage"), str) else "",
+            "repository": pkg.get("repository") if isinstance(pkg.get("repository"), str) else "",
+            "license": pkg.get("license") if isinstance(pkg.get("license"), str) else "",
+            "license_file": pkg.get("license_file") if isinstance(pkg.get("license_file"), str) else "",
+            "rust_version": pkg.get("rust-version") if isinstance(pkg.get("rust-version"), str) else "",
+        }
+    workspace_root = manifest.parent.resolve()
     if len(graph["roots"]) != 1:
         raise ValueError(f"expected single proc-macro root unit, got {graph['roots']}")
     root_idx = graph["roots"][0]
@@ -187,7 +221,6 @@ def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, featu
         for line in subprocess.check_output([*rustc, "-vV"], text=True).splitlines()
         if line.startswith("host: ")
     )
-    workspace_root = Path(meta_json["workspace_root"]).resolve()
     remaps = [*remaps, f"--remap-path-prefix={workspace_root}=/macros"]
     target_deps_dir = work / "cargo-target-deps"
     host_deps_dir = work / "cargo-host-deps"
@@ -202,6 +235,7 @@ def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, featu
         parts = (base_ver.split(".") + ["0", "0", "0"])[:3]
         manifest_dir = str(Path(pkg["manifest_path"]).parent)
         e = dict(os.environ)
+        e["RUSTC_BOOTSTRAP"] = "1"
         e.update({
             "CARGO_MANIFEST_DIR": manifest_dir,
             "CARGO_MANIFEST_PATH": pkg["manifest_path"],
@@ -261,14 +295,18 @@ def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, featu
         pkg = packages[u["pkg_id"]]
         crate_name = t["name"].replace("-", "_")
         is_bin = "custom-build" in t["kind"] or "bin" in t["kind"]
-        out_path = host_deps_dir / (f"{crate_name}_{idx}" if is_bin else f"lib{crate_name}-h{idx}.rlib")
-        extra_flags = []
+        is_pm = "proc-macro" in t["kind"]
+        out_path = host_deps_dir / (
+            f"{crate_name}_{idx}" if is_bin
+            else (f"lib{crate_name}-h{idx}.so" if is_pm else f"lib{crate_name}-h{idx}.rlib")
+        )
+        extra_flags = ["--extern", "proc_macro"] if is_pm else []
         extra_env = {}
         out_dir = out_root / f"host_{idx}"
         out_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
             *rustc, f"--edition={t['edition']}", f"--crate-name={crate_name}",
-            "--crate-type=bin" if is_bin else "--crate-type=rlib",
+            "--crate-type=bin" if is_bin else ("--crate-type=proc-macro" if is_pm else "--crate-type=rlib"),
             f"-Cmetadata=h{idx}", "-Copt-level=0", "--cap-lints=allow",
             "-L", f"dependency={host_deps_dir}",
         ]
@@ -326,7 +364,7 @@ def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, featu
         if is_root and "proc-macro" not in t["kind"]:
             raise ValueError(f"package {package!r} is not a proc-macro crate (kind={t['kind']})")
         if not is_root and "proc-macro" in t["kind"]:
-            raise ValueError(f"nested proc-macro dependency {crate_name!r} inside proc-macro crate is unsupported")
+            return build_host_unit(idx)
 
         extra_flags = []
         extra_env = {}
@@ -352,6 +390,7 @@ def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, featu
             "-Zunstable-options", "-Cpanic=abort", "-Copt-level=2",
             "--cap-lints=allow",
             "-L", f"dependency={target_deps_dir}",
+            "-L", f"dependency={host_deps_dir}",
             *remaps,
         ]
         if is_root:
@@ -385,7 +424,7 @@ def compile_cargo_macro(rustc, target, sysroot, remaps, manifest, package, featu
     return obj, meta, dep_rlibs, root, expanded
 
 
-def build(rust, source, work, dest, *, manifest=None, package=None, features=None, no_default_features=False, crate_name="macros"):
+def build(rust, source, work, dest, *, manifest=None, package=None, features=None, no_default_features=False, crate_name="macros", target_dir=None):
     rustc = ["rustc", f"+{PINNED_TOOLCHAIN}"]
     if f"commit-hash: {PINNED_COMMIT}" not in subprocess.check_output(rustc + ["-vV"], text=True).splitlines():
         raise ValueError("unexpected rustc revision")
@@ -393,7 +432,9 @@ def build(rust, source, work, dest, *, manifest=None, package=None, features=Non
         raise ValueError("output would replace the macro source")
     if manifest is not None and manifest == dest.resolve():
         raise ValueError("output would replace the Cargo manifest")
-    target = work / f"{TARGET}.json"
+    worker_dir = (target_dir / "worker-src") if target_dir is not None else work
+    worker_dir.mkdir(parents=True, exist_ok=True)
+    target = worker_dir / f"{TARGET}.json"
     spec = json.loads((ROOT / target.name).read_bytes())
     # rustc only accepts proc-macro crates on a dylib-capable target. We request
     # object and metadata only. The final process uses the static worker script.
@@ -403,11 +444,12 @@ def build(rust, source, work, dest, *, manifest=None, package=None, features=Non
     macro_root = source.parent if source is not None else manifest.parent
     paths = [(Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")), "/cargo"),
              (toolchain, "/rust"), (ROOT, "/cranos"), (macro_root, "/macros"),
-             (work, "/worker")]
+             (worker_dir, "/worker")]
     remaps = [f"--remap-path-prefix={path}={name}" for path, name in paths]
     flags = ['--cfg=getrandom_backend="custom"', *remaps]
-    env = dict(os.environ, CRANOS_MACRO_MODULES=str(prepare(rust, work)),
-               CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags), CARGO_TARGET_DIR=str(work / "target"))
+    env = dict(os.environ, CRANOS_MACRO_MODULES=str(prepare(rust, worker_dir)),
+               CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags),
+               CARGO_TARGET_DIR=str(target_dir if target_dir is not None else work / "target"))
     env.pop("RUSTFLAGS", None)
     cargo = ["cargo", f"+{PINNED_TOOLCHAIN}", "rustc", "--locked", "--release",
              "--manifest-path", str(PACKAGE / "Cargo.toml"), "--target", str(target),
@@ -495,6 +537,7 @@ if __name__ == "__main__":
     parser.add_argument("--crate-name", default="macros", help="Crate name for --source mode (default: macros)")
     parser.add_argument("--features", help="Comma-separated Cargo features for --manifest-path")
     parser.add_argument("--no-default-features", action="store_true")
+    parser.add_argument("--target-dir", type=Path, help="Optional shared Cargo target dir for cranos-macro-worker")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     if args.manifest_path and not args.package:
@@ -514,4 +557,5 @@ if __name__ == "__main__":
             features=args.features,
             no_default_features=args.no_default_features,
             crate_name=args.crate_name,
+            target_dir=args.target_dir.resolve() if args.target_dir else None,
         )

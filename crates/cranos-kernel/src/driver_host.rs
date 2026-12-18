@@ -958,6 +958,7 @@ async fn run_driver_once(
         env: Vec::new(),
         stdin: Vec::new(),
         memory_limit: DEFAULT_MEMORY_LIMIT,
+        stack_len: cranos_runtime::worker::WORKER_STACK_LEN,
         time_budget_ns,
         depth: 0,
     };

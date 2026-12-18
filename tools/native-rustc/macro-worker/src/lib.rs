@@ -68,6 +68,88 @@ fn resolve_slot(name: &str, slots: &[(&str, bool)]) -> Result<usize, &'static st
     }
 }
 
+const SPAN_CALL_SITE: u32 = 1;
+const SPAN_DEF_SITE: u32 = 2;
+const SPAN_MIXED_SITE: u32 = 3;
+const SPAN_CALLER: u32 = 4;
+
+fn span_code(span: SpanId) -> u8 {
+    match span.0 {
+        1..=4 => span.0 as u8,
+        _ => SPAN_CALL_SITE as u8,
+    }
+}
+
+fn encode_v2_items(stream: &TokenStream<SpanId>, out: &mut Output) -> Result<(), &'static str> {
+    for tt in stream.iter() {
+        match tt {
+            bridge::TokenTree::Group(g) => {
+                let delim = match g.delimiter {
+                    rustc_proc_macro::Delimiter::Parenthesis => 0u8,
+                    rustc_proc_macro::Delimiter::Brace => 1,
+                    rustc_proc_macro::Delimiter::Bracket => 2,
+                    rustc_proc_macro::Delimiter::None => 3,
+                };
+                let open = span_code(g.span.open);
+                let close = span_code(g.span.close);
+                match &g.stream {
+                    Some(inner) => {
+                        writeln!(out, "G {delim} {open} {close} {}", inner.len())
+                            .map_err(|_| "reply too large")?;
+                        encode_v2_items(inner, out)?;
+                    }
+                    None => {
+                        writeln!(out, "G {delim} {open} {close} 0")
+                            .map_err(|_| "reply too large")?;
+                    }
+                }
+            }
+            bridge::TokenTree::Ident(id) => {
+                let sp = span_code(id.span);
+                let kind = match id.kind {
+                    bridge::IdentKind::Normal => 0u8,
+                    bridge::IdentKind::Raw => 1,
+                    bridge::IdentKind::ForcedKeyword => 2,
+                };
+                let sym = id.sym.as_str();
+                writeln!(out, "I {sp} {kind} {}\n{sym}", sym.len())
+                    .map_err(|_| "reply too large")?;
+            }
+            bridge::TokenTree::Punct(p) => {
+                let sp = span_code(p.span);
+                let joint = u8::from(p.joint);
+                writeln!(out, "P {sp} {} {joint}", p.ch).map_err(|_| "reply too large")?;
+            }
+            bridge::TokenTree::Literal(lit) => {
+                let sp = span_code(lit.span);
+                let (kind_tag, hashes) = match lit.kind {
+                    bridge::LitKind::Byte => (0u8, 0u8),
+                    bridge::LitKind::Char => (1, 0),
+                    bridge::LitKind::Integer => (2, 0),
+                    bridge::LitKind::Float => (3, 0),
+                    bridge::LitKind::Str => (4, 0),
+                    bridge::LitKind::StrRaw(n) => (5, n),
+                    bridge::LitKind::ByteStr => (6, 0),
+                    bridge::LitKind::ByteStrRaw(n) => (7, n),
+                    bridge::LitKind::CStr => (8, 0),
+                    bridge::LitKind::CStrRaw(n) => (9, n),
+                    bridge::LitKind::ErrWithGuar => return Err("error literal"),
+                };
+                let sym = lit.symbol.as_str();
+                let suf = lit.suffix.as_ref().map_or("", Symbol::as_str);
+                writeln!(
+                    out,
+                    "L {sp} {kind_tag} {hashes} {} {}\n{sym}{suf}",
+                    sym.len(),
+                    suf.len()
+                )
+                .map_err(|_| "reply too large")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn expand(
     request: &[u8],
     slots: &[(&str, bool)],
@@ -77,9 +159,13 @@ pub fn expand(
         return Err("invalid request or registry");
     }
     let request = str::from_utf8(request).map_err(|_| "invalid UTF-8")?;
-    let request = request
-        .strip_prefix("CRNMAC1\n")
-        .ok_or("invalid protocol")?;
+    let (v2, request) = if let Some(rest) = request.strip_prefix("CRNMAC2\n") {
+        (true, rest)
+    } else if let Some(rest) = request.strip_prefix("CRNMAC1\n") {
+        (false, rest)
+    } else {
+        return Err("invalid protocol");
+    };
     let (name, body) = request.split_once('\n').ok_or("missing name")?;
     let (count, body) = body.split_once('\n').ok_or("missing length")?;
     if count.is_empty()
@@ -95,11 +181,12 @@ pub fn expand(
         .ok_or("invalid attribute length")?;
     let i = resolve_slot(name, slots)?;
     let server = SpanIdServer {
-        call_site: SpanId(1),
-        def_site: SpanId(2),
-        mixed_site: SpanId(3),
+        call_site: SpanId(SPAN_CALL_SITE),
+        def_site: SpanId(SPAN_DEF_SITE),
+        mixed_site: SpanId(SPAN_MIXED_SITE),
     };
-    let parse = |s| TokenStream::from_str(s, SpanId(1)).map_err(|_| "invalid tokens");
+    let input_span = SpanId(if v2 { SPAN_CALLER } else { SPAN_CALL_SITE });
+    let parse = |s| TokenStream::from_str(s, input_span).map_err(|_| "invalid tokens");
     let stream = if slots[i].1 {
         clients[i].run2(&SAME_THREAD, server, parse(attr)?, parse(input)?, false)
     } else {
@@ -110,6 +197,12 @@ pub fn expand(
     }
     .map_err(|_| "macro panic")?;
     let mut out = Output(String::new());
-    write!(out, "{stream}").map_err(|_| "reply too large")?;
-    Ok(format!("CRNMAC1\n{}\n{}", out.0.len(), out.0))
+    if v2 {
+        writeln!(out, "{}", stream.len()).map_err(|_| "reply too large")?;
+        encode_v2_items(&stream, &mut out)?;
+        Ok(format!("CRNMAC2\n{}\n{}", out.0.len(), out.0))
+    } else {
+        write!(out, "{stream}").map_err(|_| "reply too large")?;
+        Ok(format!("CRNMAC1\n{}\n{}", out.0.len(), out.0))
+    }
 }

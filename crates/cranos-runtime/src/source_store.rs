@@ -18,26 +18,35 @@ type Result<T> = core::result::Result<T, &'static str>;
 
 /// The backend must reject oversized objects before allocating their data.
 /// The reader also checks the bytes returned by the backend on every load.
-pub trait Objects {
+pub trait Objects: Send {
     fn read(&mut self, id: Id, limit: usize) -> impl Future<Output = Result<Vec<u8>>> + Send;
 }
 
-async fn checked(store: &mut impl Objects, id: Id, limit: usize) -> Result<Vec<u8>> {
-    let bytes = store.read(id, limit).await?;
-    if bytes.len() > limit {
-        return Err("oversized source object");
-    }
-    let mut hash = Sha256::new();
-    for (i, chunk) in bytes.chunks(HASH_CHUNK).enumerate() {
-        if i > 0 {
-            crate::checkpoint().await;
+fn checked(
+    store: &mut impl Objects,
+    id: Id,
+    limit: usize,
+) -> impl Future<Output = Result<Vec<u8>>> + Send {
+    async move {
+        let bytes = store.read(id, limit).await?;
+        if bytes.len() > limit {
+            return Err("oversized source object");
         }
-        hash.update(chunk);
+        let mut hash = Sha256::new();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            if pos > 0 {
+                crate::checkpoint().await;
+            }
+            let end = (pos + HASH_CHUNK).min(bytes.len());
+            hash.update(&bytes[pos..end]);
+            pos = end;
+        }
+        if Id::from(hash.finalize()) != id {
+            return Err("invalid source object");
+        }
+        Ok(bytes)
     }
-    if Id::from(hash.finalize()) != id {
-        return Err("invalid source object");
-    }
-    Ok(bytes)
 }
 
 #[derive(Debug)]
@@ -57,15 +66,21 @@ impl File {
         self.executable
     }
 
-    pub async fn load(&self, store: &mut impl Objects, budget: usize) -> Result<Vec<u8>> {
-        if self.size > budget {
-            return Err("source file exceeds budget");
+    pub fn load(
+        &self,
+        store: &mut impl Objects,
+        budget: usize,
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send {
+        async move {
+            if self.size > budget {
+                return Err("source file exceeds budget");
+            }
+            let bytes = checked(store, self.id, self.size).await?;
+            if bytes.len() != self.size {
+                return Err("source file length mismatch");
+            }
+            Ok(bytes)
         }
-        let bytes = checked(store, self.id, self.size).await?;
-        if bytes.len() != self.size {
-            return Err("source file length mismatch");
-        }
-        Ok(bytes)
     }
 }
 
@@ -149,63 +164,72 @@ impl Index {
         self.total
     }
 
-    pub fn find(&self, path: &str) -> Option<&File> {
+    pub fn find_index(&self, path: &str) -> Option<usize> {
         self.files
             .binary_search_by_key(&path, |f| f.path.as_str())
             .ok()
-            .map(|i| &self.files[i])
+    }
+
+    pub fn find(&self, path: &str) -> Option<&File> {
+        self.find_index(path).map(|i| &self.files[i])
     }
 
     /// Validate the whole selection before any reads. Dropping the future
     /// discards the owned workspace, including any partial input grants.
-    pub async fn grant(
+    pub fn grant(
         &self,
         store: &mut impl Objects,
         mut workspace: Workspace,
         paths: &[&str],
-    ) -> Result<Workspace> {
-        if paths.is_empty() || paths.len() > self.files.len() {
-            return Err("invalid source selection");
-        }
-        if paths.len() > workspace.remaining_files() {
-            return Err("source file count exceeds quota");
-        }
-        let mut selected = BTreeSet::new();
-        let mut remaining = workspace.remaining_bytes();
-        for (i, &path) in paths.iter().enumerate() {
-            if i > 0 && i % BATCH_FILES == 0 {
-                crate::checkpoint().await;
+    ) -> impl Future<Output = Result<Workspace>> + Send {
+        async move {
+            if paths.is_empty() || paths.len() > self.files.len() {
+                return Err("invalid source selection");
             }
-            let file = self.find(path).ok_or("unknown source path")?;
-            if !selected.insert(path) || workspace.get(path).is_some() {
-                return Err("duplicate source selection");
+            if paths.len() > workspace.remaining_files() {
+                return Err("source file count exceeds quota");
             }
-            if workspace.is_dir(path)
-                || path
-                    .match_indices('/')
-                    .any(|(n, _)| workspace.get(&path[..n]).is_some())
-            {
-                return Err("source path conflicts with workspace");
+            let mut selected = BTreeSet::new();
+            let mut remaining = workspace.remaining_bytes();
+            for idx in 0..paths.len() {
+                if idx > 0 && idx % BATCH_FILES == 0 {
+                    crate::checkpoint().await;
+                }
+                let path = paths[idx];
+                let file_idx = self.find_index(path).ok_or("unknown source path")?;
+                let file = &self.files[file_idx];
+                if !selected.insert(file_idx) || workspace.get(path).is_some() {
+                    return Err("duplicate source selection");
+                }
+                if workspace.is_dir(path)
+                    || path
+                        .match_indices('/')
+                        .any(|(n, _)| workspace.get(&path[..n]).is_some())
+                {
+                    return Err("source path conflicts with workspace");
+                }
+                remaining = remaining
+                    .checked_sub(file.size)
+                    .ok_or("source inputs exceed quota")?;
             }
-            remaining = remaining
-                .checked_sub(file.size)
-                .ok_or("source inputs exceed quota")?;
+            // Cached reads can complete without yielding, including empty files.
+            // Bound both the work on paths and the bytes hashed between polls.
+            let mut bytes_since_yield = 0;
+            for (i, file_idx) in selected.into_iter().enumerate() {
+                let size = self.files[file_idx].size;
+                if i > 0 && (i % BATCH_FILES == 0 || size > HASH_CHUNK - bytes_since_yield) {
+                    crate::checkpoint().await;
+                    bytes_since_yield = 0;
+                }
+                let bytes = self.files[file_idx]
+                    .load(store, workspace.remaining_bytes())
+                    .await?;
+                bytes_since_yield += bytes.len().min(HASH_CHUNK);
+                workspace
+                    .insert_input(self.files[file_idx].path(), bytes)
+                    .map_err(|_| "source grant failed")?;
+            }
+            Ok(workspace)
         }
-        // Cached reads can complete without yielding, including empty files.
-        // Bound both the work on paths and the bytes hashed between polls.
-        let mut bytes_since_yield = 0;
-        for (i, path) in selected.into_iter().enumerate() {
-            let file = self.find(path).unwrap();
-            if i > 0 && (i % BATCH_FILES == 0 || file.size > HASH_CHUNK - bytes_since_yield) {
-                crate::checkpoint().await;
-                bytes_since_yield = 0;
-            }
-            let bytes = file.load(store, workspace.remaining_bytes()).await?;
-            bytes_since_yield += bytes.len().min(HASH_CHUNK);
-            workspace
-                .insert_input(path, bytes)
-                .map_err(|_| "source grant failed")?;
-        }
-        Ok(workspace)
     }
 }

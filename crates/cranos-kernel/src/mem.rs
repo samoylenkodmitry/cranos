@@ -228,12 +228,20 @@ pub struct MemoryStats {
 static MODEL_ARENA_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MODEL_ARENA_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static MODEL_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-use cranos_runtime::guest_memory::{Arena, Lease};
+use cranos_runtime::frame_pool::{ContiguousLease, FramePool};
 
-static GUEST_RAM: std::sync::Mutex<Arena> = std::sync::Mutex::new(Arena::new());
+static GUEST_RAM: std::sync::Mutex<Option<FramePool>> = std::sync::Mutex::new(None);
 
-fn guest_ram() -> std::sync::MutexGuard<'static, Arena> {
-    GUEST_RAM.lock().unwrap_or_else(|e| e.into_inner())
+fn guest_ram() -> std::sync::MutexGuard<'static, Option<FramePool>> {
+    let mut guard = GUEST_RAM.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let base = MODEL_ARENA_BASE.load(Ordering::Acquire);
+        let cap = MODEL_ARENA_CAP.load(Ordering::Acquire);
+        if base != 0 && cap > 0 {
+            *guard = Some(FramePool::new(base, cap));
+        }
+    }
+    guard
 }
 
 #[cfg(feature = "wgpu-custom")]
@@ -359,7 +367,8 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
         return Err("no model arena reserved (insufficient RAM)");
     }
     let guests = guest_ram();
-    if size_bytes > guests.model_limit(cap) {
+    let limit = guests.as_ref().map_or(cap, FramePool::model_limit_bytes);
+    if size_bytes > limit {
         return Err("model exceeds available physical RAM arena");
     }
     MODEL_ARENA_USED.store(size_bytes, Ordering::Release);
@@ -376,7 +385,8 @@ pub unsafe fn reserve_dense_kv(elements: usize) -> Result<&'static mut [u16], &'
     let guests = guest_ram();
     let (base, capacity) = model_arena_cap_range();
     let used = MODEL_ARENA_USED.load(Ordering::Acquire);
-    let vm = capacity - guests.model_limit(capacity);
+    let limit = guests.as_ref().map_or(capacity, FramePool::model_limit_bytes);
+    let vm = capacity.saturating_sub(limit);
     let range = cranos_runtime::dense_kv_range(used, elements, capacity, vm)
         .ok_or("insufficient model arena for dense KV cache")?;
     MODEL_ARENA_USED.store(range.end, Ordering::Release);
@@ -393,34 +403,43 @@ pub fn release_model_arena() {
     MODEL_ARENA_USED.store(0, Ordering::Release);
 }
 
-/// Model growth and guest reservations share a single admission lock.
-pub fn acquire_vm_arena(size_bytes: usize) -> Result<(u64, Lease), &'static str> {
+/// Model growth and guest reservations share a single unified 2 MiB frame pool lock.
+pub fn acquire_vm_arena(size_bytes: usize) -> Result<(u64, ContiguousLease), &'static str> {
     let mut guests = guest_ram();
-    let (base, cap) = model_arena_cap_range();
-    if base == 0 { return Err("no physical arena for micro-VM"); }
-    let lease = guests.reserve(cap, MODEL_ARENA_USED.load(Ordering::Acquire), size_bytes)?;
-    Ok((base + lease.offset() as u64, lease))
+    let Some(pool) = guests.as_mut() else {
+        return Err("no physical arena for micro-VM");
+    };
+    let lease = pool.reserve_contiguous(MODEL_ARENA_USED.load(Ordering::Acquire), size_bytes)?;
+    Ok((pool.base_hpa() + lease.offset() as u64, lease))
 }
 
-pub fn vm_arena_accessible(lease: Lease) -> bool {
-    guest_ram().accessible(lease)
+pub fn vm_arena_accessible(lease: ContiguousLease) -> bool {
+    guest_ram()
+        .as_ref()
+        .is_some_and(|pool| pool.accessible_contiguous(lease))
 }
 
-pub fn vm_arena_reserved(lease: Lease) -> bool {
-    guest_ram().contains(lease)
+pub fn vm_arena_reserved(lease: ContiguousLease) -> bool {
+    guest_ram()
+        .as_ref()
+        .is_some_and(|pool| pool.contains_contiguous(lease))
 }
 
-pub fn release_vm_arena(lease: Lease) -> bool {
-    guest_ram().release(lease)
+pub fn release_vm_arena(lease: ContiguousLease) -> bool {
+    guest_ram()
+        .as_mut()
+        .is_some_and(|pool| pool.release_contiguous(lease))
 }
 
-pub fn quarantine_vm_arena(lease: Lease) {
-    guest_ram().quarantine(lease);
+pub fn quarantine_vm_arena(lease: ContiguousLease) {
+    if let Some(pool) = guest_ram().as_mut() {
+        pool.quarantine_contiguous(lease);
+    }
 }
 
-/// Actual reserved bytes, including any quarantined DMA memory.
+/// Actual reserved guest RAM bytes across contiguous leases, sparse demand frames, and quarantine.
 pub fn vm_arena_used_bytes() -> usize {
-    guest_ram().used()
+    guest_ram().as_ref().map_or(0, FramePool::used_bytes)
 }
 
 /// Returns `(phys_base, capacity_bytes)` of the 2 MiB-aligned Model Arena (`(0, 0)` if unreserved).

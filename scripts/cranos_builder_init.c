@@ -491,7 +491,7 @@ void _start(void) {
     long mod_fd = sc4(SYS_openat, AT_FDCWD, (long)"/virtio_mmio.ko", O_RDONLY, 0);
     long rc_mod = -1;
     if (mod_fd >= 0) {
-        rc_mod = sc3(SYS_finit_module, mod_fd, (long)"device=4K@0xd0001000:5 device=4K@0xd0002000:6 device=4K@0xd0003000:7 device=4K@0xd0004000:3 device=4K@0xd0005000:3 device=4K@0xd0006000:3", 0);
+        rc_mod = sc3(SYS_finit_module, mod_fd, (long)"device=4K@0xd0001000:5 device=4K@0xd0002000:6 device=4K@0xd0003000:7 device=4K@0xd0004000:3 device=4K@0xd0005000:3 device=4K@0xd0006000:3 device=4K@0xd0007000:3", 0);
         sc1(SYS_close, mod_fd);
     }
     puts_raw("VIRTIO_MMIO_MOD fd="); put_num(mod_fd);

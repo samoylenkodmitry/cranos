@@ -15,7 +15,7 @@ class BuilderTest(unittest.TestCase):
     def test_transport_layout(self):
         init = (build.HERE.parent / "cranos_builder_init.c").read_text()
         expected = re.findall(r"\bdevice=(4K@0x[0-9a-f]+:[0-9]+)", init)
-        self.assertEqual(len(expected), 6)
+        self.assertEqual(len(expected), 7)
         command = re.search(r'^CONFIG_CMDLINE="(.+)"$', self.fragment, re.M)[1]
         self.assertEqual(re.findall(r"virtio_mmio\.device=(\S+)", command), expected)
         for param in ("index=0", "id=Loopback", "pcm_substreams=1"):

@@ -23,7 +23,7 @@ use cranos_runtime::vlapic::{
 };
 
 use crate::mem;
-use crate::npt::NptTable;
+use crate::npt::{DemandRamBitmap, NptTable};
 use crate::pci_passthrough::GpuPassthroughRuntime;
 use crate::smp::ApHandle;
 use crate::svm::{
@@ -69,23 +69,32 @@ struct VcpuDmaPages {
     host_vmcb_pa: u64,
 }
 
-/// Independent SMP VM slot ownership so the shared GPU-service micro-VM and one
-/// multi-vCPU app guest (e.g. 6-vCPU VR game) can run concurrently on disjoint physical APs.
+/// Maximum concurrent multi-vCPU Linux application VMs running simultaneously on disjoint
+/// physical AP cores alongside the dedicated GPU-service VM.
+pub const MAX_SMP_APP_SLOTS: usize = 4;
+
+/// Independent SMP VM slot ownership so the shared GPU-service micro-VM and up to
+/// [`MAX_SMP_APP_SLOTS`] multi-vCPU app guests (e.g. Chrome + Steam VR simultaneously)
+/// run concurrently on disjoint physical APs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SmpSlot {
-    App,
+    App(usize),
     GpuService,
 }
 
-static SMP_APP_PAGES: SpinMutex<Option<[VcpuDmaPages; MAX_VM_VCPUS]>> = SpinMutex::new(None);
+static SMP_APP_PAGES: [SpinMutex<Option<[VcpuDmaPages; MAX_VM_VCPUS]>>; MAX_SMP_APP_SLOTS] =
+    [const { SpinMutex::new(None) }; MAX_SMP_APP_SLOTS];
 static SMP_SVC_PAGES: SpinMutex<Option<[VcpuDmaPages; GPU_SERVICE_MAX_VCPUS]>> =
     SpinMutex::new(None);
-static SMP_APP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SMP_APP_ACTIVE: [AtomicBool; MAX_SMP_APP_SLOTS] =
+    [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
 static SMP_SVC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SMP_SVC_DONE: AtomicBool = AtomicBool::new(true);
 static SMP_SVC_STATS_READY: AtomicBool = AtomicBool::new(false);
-static SMP_APP_INSTANCE: AtomicU64 = AtomicU64::new(0);
-pub static SMP_APP_BLK_CHANNEL: ApBlkChannel = ApBlkChannel::new();
+static SMP_APP_INSTANCES: [AtomicU64; MAX_SMP_APP_SLOTS] =
+    [const { AtomicU64::new(0) }; MAX_SMP_APP_SLOTS];
+pub static SMP_APP_BLK_CHANNELS: [ApBlkChannel; MAX_SMP_APP_SLOTS] =
+    [const { ApBlkChannel::new() }; MAX_SMP_APP_SLOTS];
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -193,29 +202,38 @@ pub(crate) fn is_smp_service_active() -> bool {
 pub(crate) fn is_smp_service_done() -> bool {
     SMP_SVC_DONE.load(Ordering::Acquire)
 }
-pub static SMP_APP_VOL_CHANNEL: ApBlkChannel = ApBlkChannel::new();
-static SMP_PROXY_PENDING: AtomicBool = AtomicBool::new(false);
+pub static SMP_APP_VOL_CHANNELS: [ApBlkChannel; MAX_SMP_APP_SLOTS] =
+    [const { ApBlkChannel::new() }; MAX_SMP_APP_SLOTS];
+static SMP_PROXY_PENDING: [AtomicBool; MAX_SMP_APP_SLOTS] =
+    [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
 
-/// Returns the running instance ID of an active SMP AP app that needs an immediate BSP tick.
-pub fn smp_app_pending_instance() -> Option<u64> {
-    if !SMP_APP_ACTIVE.load(Ordering::Acquire) {
-        return None;
+/// Returns all active SMP AP app instance IDs that need an immediate BSP tick.
+pub fn smp_app_pending_instances() -> ([u64; MAX_SMP_APP_SLOTS], usize) {
+    let mut out = [0u64; MAX_SMP_APP_SLOTS];
+    let mut count = 0usize;
+    for i in 0..MAX_SMP_APP_SLOTS {
+        if !SMP_APP_ACTIVE[i].load(Ordering::Acquire) {
+            continue;
+        }
+        if SMP_APP_BLK_CHANNELS[i].has_pending()
+            || SMP_APP_VOL_CHANNELS[i].has_pending()
+            || SMP_PROXY_PENDING[i].load(Ordering::Acquire)
+        {
+            let id = SMP_APP_INSTANCES[i].load(Ordering::Acquire);
+            if id != 0 {
+                out[count] = id;
+                count += 1;
+            }
+        }
     }
-    if SMP_APP_BLK_CHANNEL.has_pending()
-        || SMP_APP_VOL_CHANNEL.has_pending()
-        || SMP_PROXY_PENDING.load(Ordering::Acquire)
-    {
-        let id = SMP_APP_INSTANCE.load(Ordering::Acquire);
-        (id != 0).then_some(id)
-    } else {
-        None
-    }
+    (out, count)
 }
 
-/// Acquires an independent multi-vCPU AP VM slot (`App` or `GpuService`).
+/// Acquires an independent multi-vCPU AP VM slot (`App(i)` or `GpuService`).
 pub(crate) fn try_acquire_smp_slot_for(slot: SmpSlot) -> bool {
     let flag = match slot {
-        SmpSlot::App => &SMP_APP_ACTIVE,
+        SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => &SMP_APP_ACTIVE[i],
+        SmpSlot::App(_) => return false,
         SmpSlot::GpuService => &SMP_SVC_ACTIVE,
     };
     flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -224,11 +242,12 @@ pub(crate) fn try_acquire_smp_slot_for(slot: SmpSlot) -> bool {
 
 pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
     match slot {
-        SmpSlot::App => {
-            SMP_APP_INSTANCE.store(0, Ordering::Release);
-            SMP_PROXY_PENDING.store(false, Ordering::Release);
-            SMP_APP_ACTIVE.store(false, Ordering::Release);
+        SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => {
+            SMP_APP_INSTANCES[i].store(0, Ordering::Release);
+            SMP_PROXY_PENDING[i].store(false, Ordering::Release);
+            SMP_APP_ACTIVE[i].store(false, Ordering::Release);
         }
+        SmpSlot::App(_) => {}
         SmpSlot::GpuService => {
             SMP_SVC_DONE.store(true, Ordering::Release);
             SMP_SVC_ACTIVE.store(false, Ordering::Release);
@@ -236,13 +255,13 @@ pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
     }
 }
 
-/// Acquires the single multi-vCPU AP app slot. A second concurrent app falls back to 1 vCPU.
-pub fn try_acquire_smp_slot() -> bool {
-    try_acquire_smp_slot_for(SmpSlot::App)
+/// Acquires any free multi-vCPU AP app slot (`0..MAX_SMP_APP_SLOTS`).
+pub fn try_acquire_smp_app_slot() -> Option<usize> {
+    (0..MAX_SMP_APP_SLOTS).find(|&i| try_acquire_smp_slot_for(SmpSlot::App(i)))
 }
 
-pub fn release_smp_slot() {
-    release_smp_slot_for(SmpSlot::App);
+pub fn release_smp_app_slot(slot_idx: usize) {
+    release_smp_slot_for(SmpSlot::App(slot_idx));
 }
 
 /// RAII reservation of unstarted dedicated AP cores and one SMP VM slot.
@@ -254,10 +273,6 @@ pub(crate) struct SmpVcpuReservation {
 }
 
 impl SmpVcpuReservation {
-    pub fn new(handles: Vec<ApHandle>) -> Self {
-        Self::new_for_slot(SmpSlot::App, handles)
-    }
-
     pub fn new_for_slot(slot: SmpSlot, handles: Vec<ApHandle>) -> Self {
         Self { slot, handles }
     }
@@ -316,7 +331,10 @@ fn alloc_vcpu_dma_array<const N: usize>(
 
 fn ensure_vcpu_dma_pages(slot: SmpSlot, count: usize) -> Result<Vec<VcpuDmaPages>, String> {
     match slot {
-        SmpSlot::App => Ok(alloc_vcpu_dma_array(&SMP_APP_PAGES)?[..count].to_vec()),
+        SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => {
+            Ok(alloc_vcpu_dma_array(&SMP_APP_PAGES[i])?[..count].to_vec())
+        }
+        SmpSlot::App(_) => Err(String::from("invalid SMP app slot index")),
         SmpSlot::GpuService => Ok(alloc_vcpu_dma_array(&SMP_SVC_PAGES)?[..count].to_vec()),
     }
 }
@@ -427,6 +445,7 @@ enum ProxyRequest {
 }
 
 struct BspVmProxy {
+    app_slot_idx: Option<usize>,
     caller_lock: SpinMutex<()>,
     mailbox: ApBlkMailbox,
     caller_apic_id: AtomicU32,
@@ -438,8 +457,12 @@ unsafe impl Sync for BspVmProxy {}
 unsafe impl Send for BspVmProxy {}
 
 impl BspVmProxy {
-    fn new() -> Self {
+    fn new(slot: SmpSlot) -> Self {
         Self {
+            app_slot_idx: match slot {
+                SmpSlot::App(i) => Some(i),
+                SmpSlot::GpuService => None,
+            },
             caller_lock: SpinMutex::new(()),
             mailbox: ApBlkMailbox::new(),
             caller_apic_id: AtomicU32::new(0),
@@ -448,9 +471,16 @@ impl BspVmProxy {
         }
     }
 
+    #[inline]
+    fn set_pending(&self, val: bool) {
+        if let Some(i) = self.app_slot_idx {
+            SMP_PROXY_PENDING[i].store(val, Ordering::Release);
+        }
+    }
+
     fn abort(&self) {
         self.mailbox.abort();
-        SMP_PROXY_PENDING.store(false, Ordering::Release);
+        self.set_pending(false);
     }
 
     /// Executes `req` synchronously on BSP and returns `Some(val)` or `None` if aborted.
@@ -467,7 +497,7 @@ impl BspVmProxy {
         if !self.mailbox.submit() {
             return None;
         }
-        SMP_PROXY_PENDING.store(true, Ordering::Release);
+        self.set_pending(true);
         crate::smp::wake_bsp();
         loop {
             // Once submitted, wait for BSP to either complete `service_once` or abort on
@@ -485,7 +515,7 @@ impl BspVmProxy {
     /// Services one pending proxy request on BSP. Returns `true` if a request was serviced.
     fn service_once(&self) -> bool {
         if !self.mailbox.has_pending() {
-            SMP_PROXY_PENDING.store(false, Ordering::Relaxed);
+            self.set_pending(false);
             return false;
         }
         let req = unsafe { core::mem::replace(&mut *self.req.get(), ProxyRequest::None) };
@@ -535,7 +565,7 @@ impl BspVmProxy {
         unsafe {
             *self.reply_u64.get() = out_val;
         }
-        SMP_PROXY_PENDING.store(false, Ordering::Release);
+        self.set_pending(false);
         let _ = self.mailbox.complete(true);
         crate::smp::wake_ap(self.caller_apic_id.load(Ordering::Acquire));
         true
@@ -598,6 +628,7 @@ struct SmpShared<'a> {
     // Drop order matches `svm.rs`: `devices` (`pci_rt`) drops before `npt`.
     pub(crate) devices: SpinMutex<SmpDevices<'a>>,
     pub(crate) npt: SpinMutex<Option<NptTable>>,
+    pub(crate) demand_bitmap: Option<alloc::sync::Arc<DemandRamBitmap>>,
     pub(crate) npt_gen: AtomicU64,
     pub(crate) vcpu0_pit_unmasked: AtomicBool,
     pub(crate) vcpu0_dev_irq_hint: AtomicBool,
@@ -611,7 +642,7 @@ impl<'a> SmpShared<'a> {
     #[inline]
     fn exit_stats(&self) -> &'static AtomicExitStats {
         match self.slot {
-            SmpSlot::App => &SMP_EXIT_STATS,
+            SmpSlot::App(_) => &SMP_EXIT_STATS,
             SmpSlot::GpuService => &SMP_SVC_EXIT_STATS,
         }
     }
@@ -713,9 +744,9 @@ impl Drop for DedicatedApGroupGuard<'_, '_> {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         match self.shared.slot {
-            SmpSlot::App => {
-                SMP_APP_BLK_CHANNEL.abort();
-                SMP_APP_VOL_CHANNEL.abort();
+            SmpSlot::App(i) => {
+                SMP_APP_BLK_CHANNELS[i].abort();
+                SMP_APP_VOL_CHANNELS[i].abort();
                 self.shared.proxy.abort();
             }
             SmpSlot::GpuService => {
@@ -735,8 +766,8 @@ impl Drop for DedicatedApGroupGuard<'_, '_> {
             crate::smp::release_dedicated_ap_handle(h);
         }
         match self.shared.slot {
-            SmpSlot::App => {
-                crate::gpu_bridge::set_smp_client_wake_apic(None);
+            SmpSlot::App(i) => {
+                crate::gpu_bridge::set_smp_client_wake_apic(i, None);
             }
             SmpSlot::GpuService => {
                 crate::gpu_bridge::set_service_wake_apic(None);
@@ -1215,11 +1246,14 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     }
                     let poll_budget = halt_poll.poll_cycles();
                     if poll_budget > 0 {
-                        let is_venus_vcpu0 = vcpu_id == 0 && shared.venus_grant.is_some();
+                        let venus_app_slot = match shared.slot {
+                            SmpSlot::App(i) if vcpu_id == 0 && shared.venus_grant.is_some() => Some(i),
+                            _ => None,
+                        };
                         let is_service_vcpu0 = vcpu_id == 0 && shared.gpu_service_ctrl;
                         notify.polling.store(true, Ordering::Release);
-                        if is_venus_vcpu0 {
-                            crate::gpu_bridge::set_smp_client_polling(true);
+                        if let Some(slot_i) = venus_app_slot {
+                            crate::gpu_bridge::set_smp_client_polling(slot_i, true);
                         }
                         if is_service_vcpu0 {
                             crate::gpu_bridge::set_service_polling(true);
@@ -1250,8 +1284,8 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                         // has already made its IRR bit or Venus/NVENC/service hint visible
                         // before the next `check_wake` or `hlt`.
                         notify.polling.store(false, Ordering::SeqCst);
-                        if is_venus_vcpu0 {
-                            crate::gpu_bridge::set_smp_client_polling(false);
+                        if let Some(slot_i) = venus_app_slot {
+                            crate::gpu_bridge::set_smp_client_polling(slot_i, false);
                         }
                         if is_service_vcpu0 {
                             crate::gpu_bridge::set_service_polling(false);
@@ -1658,6 +1692,20 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     wr_u64(v, SAVE_RIP, exit_info2);
                 }
                 VMEXIT_NPF => {
+                    if shared.demand_bitmap.is_some()
+                        && shared.ram_layout.gpa_to_offset(exit_info2, 1).is_some()
+                    {
+                        let handled = {
+                            let mut npt_guard = shared.npt.lock();
+                            npt_guard
+                                .as_mut()
+                                .and_then(|npt| npt.fault_demand_ram(exit_info2).ok())
+                                .unwrap_or(false)
+                        };
+                        if handled {
+                            continue;
+                        }
+                    }
                     let cr3 = rd_u64(v, SAVE_CR3);
                     let rip = rd_u64(v, SAVE_RIP);
                     let mut rax = rd_u64(v, SAVE_RAX);
@@ -1779,16 +1827,27 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             dev.mmio_exits = dev.mmio_exits.saturating_add(1);
                             wr_u64(v, SAVE_RAX, rax);
                             wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
-                        } else if let Some(ilen) = crate::svm_mmio::emulate_npf(
-                            &mut dev.mmio_bus,
-                            shared.gbase,
-                            shared.ram_size,
-                            cr3,
-                            rip,
-                            exit_info2,
-                            &mut rax,
-                            &mut regs,
-                        ) {
+                        } else if let Some(ilen) = {
+                            let mut ensure_ram = |gpa: u64, len: usize| {
+                                if let Some(ref bm) = shared.demand_bitmap
+                                    && !bm.is_range_mapped(gpa, len)
+                                    && let Some(npt) = shared.npt.lock().as_mut()
+                                {
+                                    let _ = npt.ensure_ram_range_mapped(gpa, len);
+                                }
+                            };
+                            crate::svm_mmio::emulate_npf_with_ram(
+                                &mut dev.mmio_bus,
+                                shared.gbase,
+                                shared.ram_size,
+                                cr3,
+                                rip,
+                                exit_info2,
+                                &mut rax,
+                                &mut regs,
+                                &mut ensure_ram,
+                            )
+                        } {
                             local_exits.inc(ExitStat::NpfMmio);
                             dev.mmio_exits = dev.mmio_exits.saturating_add(1);
                             wr_u64(v, SAVE_RAX, rax);
@@ -1812,8 +1871,36 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     }
                                 }
                             }
+                            if dev.mmio_bus.has_balloon_reclaims() {
+                                let mut npt_guard = shared.npt.lock();
+                                if let Some(npt) = npt_guard.as_mut() {
+                                    let mut flushed = false;
+                                    for chunk_gpa in dev.mmio_bus.drain_balloon_reclaims() {
+                                        let _ = npt.reclaim_demand_chunk(chunk_gpa, || {
+                                            flushed = true;
+                                            wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                            vmcb_clean &= !VMCB_CLEAN_NP;
+                                        });
+                                    }
+                                    if flushed {
+                                        shared.bump_npt_gen(vcpu_id);
+                                    }
+                                }
+                            }
                             if dev.mmio_bus.has_gpu_ctrl() {
-                                let _ = dev.mmio_bus.pump_gpu_ctrl(shared.gbase, shared.ram_size);
+                                let mut ensure_ram = |gpa: u64, len: usize| {
+                                    if let Some(ref bm) = shared.demand_bitmap
+                                        && !bm.is_range_mapped(gpa, len)
+                                        && let Some(npt) = shared.npt.lock().as_mut()
+                                    {
+                                        let _ = npt.ensure_ram_range_mapped(gpa, len);
+                                    }
+                                };
+                                let _ = dev.mmio_bus.pump_gpu_ctrl_with_ram(
+                                    shared.gbase,
+                                    shared.ram_size,
+                                    &mut ensure_ram,
+                                );
                             }
                             let mut peek = dev.next_device_irq;
                             let dev_irq_pending =
@@ -2346,7 +2433,7 @@ pub(crate) async fn run_smp_guest<'a>(
     let slot = args.reservation.slot();
     let vcpu_count = args.reservation.len();
     let max_vcpus = match slot {
-        SmpSlot::App => MAX_VM_VCPUS,
+        SmpSlot::App(_) => MAX_VM_VCPUS,
         SmpSlot::GpuService => GPU_SERVICE_MAX_VCPUS,
     };
     if !(2..=max_vcpus).contains(&vcpu_count) {
@@ -2361,10 +2448,10 @@ pub(crate) async fn run_smp_guest<'a>(
     }
 
     match slot {
-        SmpSlot::App => {
+        SmpSlot::App(i) => {
             SMP_EXIT_STATS.reset();
-            SMP_APP_BLK_CHANNEL.reset();
-            SMP_APP_VOL_CHANNEL.reset();
+            SMP_APP_BLK_CHANNELS[i].reset();
+            SMP_APP_VOL_CHANNELS[i].reset();
         }
         SmpSlot::GpuService => {
             SMP_SVC_EXIT_STATS.reset();
@@ -2374,6 +2461,7 @@ pub(crate) async fn run_smp_guest<'a>(
         }
     }
     let has_gpu_ctrl = args.devices.mmio_bus.has_gpu_ctrl();
+    let demand_bitmap = args.npt.as_ref().and_then(NptTable::demand_bitmap);
     let shared = Box::new(SmpShared {
         slot,
         gbase: args.gbase,
@@ -2391,6 +2479,7 @@ pub(crate) async fn run_smp_guest<'a>(
         has_gpu_ctrl,
         venus_grant: args.venus_grant,
         npt: SpinMutex::new(args.npt),
+        demand_bitmap,
         npt_gen: AtomicU64::new(0),
         vcpu0_pit_unmasked: AtomicBool::new(false),
         vcpu0_dev_irq_hint: AtomicBool::new(true),
@@ -2398,18 +2487,18 @@ pub(crate) async fn run_smp_guest<'a>(
         stop: AtomicBool::new(false),
         live_vcpus: AtomicU32::new(vcpu_count as u32),
         notify: [const { VcpuNotify::new() }; MAX_VM_VCPUS],
-        proxy: BspVmProxy::new(),
+        proxy: BspVmProxy::new(slot),
     });
     for (i, h) in handles.iter().enumerate() {
         shared.notify[i].host_apic_id.store(h.apic_id, Ordering::Release);
     }
     match slot {
-        SmpSlot::App => {
+        SmpSlot::App(i) => {
             if let Some(id) = args.surface {
-                SMP_APP_INSTANCE.store(id.instance, Ordering::Release);
+                SMP_APP_INSTANCES[i].store(id.instance, Ordering::Release);
             }
             if args.venus_grant.is_some() {
-                crate::gpu_bridge::set_smp_client_wake_apic(Some(handles[0].apic_id));
+                crate::gpu_bridge::set_smp_client_wake_apic(i, Some(handles[0].apic_id));
             }
         }
         SmpSlot::GpuService => {
@@ -2484,15 +2573,15 @@ pub(crate) async fn run_smp_guest<'a>(
                     shared.wake_all_aps();
                 }
             }
-            SmpSlot::App => loop {
+            SmpSlot::App(i) => loop {
                 let mut did_work = false;
                 if let Some(ref mut file) = bsp_blk_file
-                    && SMP_APP_BLK_CHANNEL.service_once(file)
+                    && SMP_APP_BLK_CHANNELS[i].service_once(file)
                 {
                     did_work = true;
                 }
                 if let Some(ref mut vol) = bsp_vol
-                    && SMP_APP_VOL_CHANNEL.service_volume_once(vol)
+                    && SMP_APP_VOL_CHANNELS[i].service_volume_once(vol)
                 {
                     did_work = true;
                 }

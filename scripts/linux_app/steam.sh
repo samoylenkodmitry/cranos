@@ -350,20 +350,23 @@ fi
 register_host_steam_library_vdf() {
     local vdf="$1"
     local win_path="$2"
-    mkdir -p "$(dirname "$vdf")"
+    mkdir -p "${vdf%/*}"
     if [[ ! -f $vdf ]]; then
         printf '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"C:\\\\Program Files (x86)\\\\Steam"\n\t\t"label"\t\t""\n\t}\n\t"1"\n\t{\n\t\t"path"\t\t"%s"\n\t\t"label"\t\t"Host NTFS"\n\t}\n}\n' "$win_path" > "$vdf"
         return 0
     fi
-    if grep -Fq "$win_path" "$vdf"; then
+    local content
+    content=$(<"$vdf")
+    if [[ $content == *"$win_path"* ]]; then
         return 0
     fi
     local next_idx=1
-    while grep -Eq "^[[:space:]]*\"${next_idx}\"[[:space:]]*$" "$vdf"; do
+    local re
+    while true; do
+        re="(^|$'\n')[[:space:]]*\"${next_idx}\"[[:space:]]*($'\n'|$)"
+        [[ $content =~ $re ]] || break
         next_idx=$((next_idx + 1))
     done
-    local content
-    content=$(<"$vdf")
     local trimmed="${content%\}*}"
     if [[ $trimmed == "$content" ]]; then
         return 0
@@ -373,7 +376,7 @@ register_host_steam_library_vdf() {
 }
 
 mount_host_steam_libraries() {
-    local host_root="${CRANOS_HOST_MOUNTS_ROOT:-/mnt/host}"
+    local host_root="${CRANOS_HOST_MOUNTS_ROOT:-/host}"
     [[ -d $host_root ]] || return 0
     local steam_dir="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
     local letters=(d e f g h i j k)

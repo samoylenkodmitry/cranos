@@ -1876,7 +1876,7 @@ static int is_safe_open_name(const char *name, size_t len) {
 }
 
 static int is_safe_grant_path(const char *path, size_t len) {
-    static const char prefix[] = "/mnt/grants/";
+    static const char prefix[] = "/grants/";
     size_t plen = sizeof(prefix) - 1;
     if (len <= plen || len > OPEN_INBOX_MAX_NAME)
         return 0;
@@ -1924,7 +1924,7 @@ static void poll_open_inbox(struct server_state *srv) {
     char name[OPEN_INBOX_MAX_NAME + 1];
     for (size_t i = 0; i < sizeof(name); ++i)
         ((volatile char *)name)[i] = 0;
-    uint64_t caps = (access("/mnt/grants", R_OK | X_OK) == 0) ? 1ULL : 0ULL;
+    uint64_t caps = (access("/grants", R_OK | X_OK) == 0) ? 1ULL : 0ULL;
     uint64_t info = cranos_vmmcall(HC_OPEN_INBOX_POLL, (uint64_t)(uintptr_t)name, sizeof(name), caps);
     if (!info || info == UINT64_MAX)
         return;

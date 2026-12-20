@@ -64,9 +64,16 @@ members=("$1")
 if [[ $1 == shared ]]; then
     read -r -a members < /mnt/etc/cran-group
 fi
+has_fs() {
+    local a b
+    while read -r a b || [[ -n ${a:-} ]]; do
+        [[ $a == "$1" || $b == "$1" ]] && return 0
+    done < /proc/filesystems
+    return 1
+}
 if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; then
-    if ! grep -q $'\toverlay$' /proc/filesystems 2>/dev/null; then
-        [[ ! -f /mnt/overlay.ko ]] || insmod /mnt/overlay.ko
+    if ! has_fs overlay && [[ -r /proc/modules && -f /mnt/overlay.ko ]]; then
+        insmod /mnt/overlay.ko
     fi
     # Overlayfs requires an empty work directory after a cancelled guest.
     # The upper layer contains the durable prefix. Never remove that layer.
@@ -80,7 +87,7 @@ if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; th
 fi
 if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
    [[ -f /mnt/etc/cran-vr-audio && ( -n ${CRANOS_VR_PORT:-} || ${CRANOS_VR_BUS:-0} == 1 || ${CRANOS_VR_AUDIO:-0} == 1 ) ]]; then
-    if [[ ! -c /dev/snd/pcmC0D1c ]]; then
+    if [[ ! -c /dev/snd/pcmC0D1c && -r /proc/modules ]]; then
         for mod in soundcore snd snd-timer snd-pcm; do
             [[ ! -f "/mnt/$mod.ko" ]] || insmod "/mnt/$mod.ko"
         done
@@ -98,7 +105,7 @@ if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
 fi
 if [[ ${CRANOS_VFS_RO:-0} == 1 ]]; then
     [[ -x /mnt/vfs_ro && -f /mnt/etc/cran-vfs-ro-v1 ]] || exit 79
-    if [[ ! -c /dev/fuse && -f /mnt/fuse.ko ]]; then
+    if [[ ! -c /dev/fuse && -r /proc/modules && -f /mnt/fuse.ko ]]; then
         insmod /mnt/fuse.ko
     fi
     vfs_root="${CRANOS_VFS_ROOT:-/cranos}"
@@ -123,7 +130,7 @@ chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0
 export XDG_CONFIG_HOME=/tmp/home/config XDG_CACHE_HOME=/tmp/home/cache
 ip link set lo up
-# Scoped live VFS grants (/mnt/grants) and per-container configured host mounts (/mnt/host/<alias>).
+# Scoped live VFS grants (/grants) and per-container configured host mounts (/host/<alias>).
 vfs_base=
 if [[ ${CRANOS_VFS_RO:-0} == 1 && -n ${CRANOS_VFS_ROOT:-} && -d ${CRANOS_VFS_ROOT:-} ]]; then
     vfs_base="$CRANOS_VFS_ROOT"
@@ -131,7 +138,7 @@ elif [[ -n ${CRANOS_MOUNTS:-} ]] || ( [[ ${CRANOS_GRANTS:-1} == 1 ]] && [[ -x /m
     if [[ -n ${CRANOS_MOUNTS:-} ]]; then
         [[ -x /mnt/vfs_ro ]] || exit 79
     fi
-    if [[ ! -c /dev/fuse && -f /mnt/fuse.ko ]]; then
+    if [[ ! -c /dev/fuse && -r /proc/modules && -f /mnt/fuse.ko ]]; then
         insmod /mnt/fuse.ko
     fi
     vfs_base=/run/cranos-vfs
@@ -155,8 +162,8 @@ elif [[ -n ${CRANOS_MOUNTS:-} ]] || ( [[ ${CRANOS_GRANTS:-1} == 1 ]] && [[ -x /m
 fi
 if [[ -n $vfs_base ]]; then
     if [[ ${CRANOS_GRANTS:-1} == 1 && -d "$vfs_base/grants" ]]; then
-        mkdir -p /mnt/grants
-        mount -n --bind "$vfs_base/grants" /mnt/grants
+        mkdir -p /grants
+        mount -n --bind "$vfs_base/grants" /grants
     fi
     if [[ -n ${CRANOS_MOUNTS:-} ]]; then
         IFS=',' read -r -a cranos_mount_specs <<< "$CRANOS_MOUNTS"
@@ -166,14 +173,14 @@ if [[ -n $vfs_base ]]; then
             mode="${spec#*:}"
             [[ $alias =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ && $mode =~ ^(ro|cow|rw)$ ]] || exit 79
             src="$vfs_base/mounts/$alias"
-            dst="/mnt/host/$alias"
+            dst="/host/$alias"
             [[ -d $src ]] || exit 79
             mkdir -p "$dst"
             if [[ $mode == ro ]]; then
                 mount -n --bind "$src" "$dst"
             else
-                if ! grep -q $'\toverlay$' /proc/filesystems 2>/dev/null; then
-                    [[ ! -f /mnt/overlay.ko ]] || insmod /mnt/overlay.ko
+                if ! has_fs overlay && [[ -r /proc/modules && -f /mnt/overlay.ko ]]; then
+                    insmod /mnt/overlay.ko
                 fi
                 if [[ ${CRANOS_HOME:-0} == 1 ]]; then
                     cow_root="/tmp/volume/cow/$alias"
@@ -191,7 +198,7 @@ if [[ -n $vfs_base ]]; then
     fi
 fi
 if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then
-    if [[ $CRANOS_OPEN_FILE == /mnt/grants/* && $CRANOS_OPEN_FILE != *..* && -e $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
+    if [[ $CRANOS_OPEN_FILE == /grants/* && $CRANOS_OPEN_FILE != *..* && -e $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
         export CRANOS_OPEN_FILE="$CRANOS_OPEN_FILE"
     elif [[ -f $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
         open_base=${CRANOS_OPEN_FILE##*/}

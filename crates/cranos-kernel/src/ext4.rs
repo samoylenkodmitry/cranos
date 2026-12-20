@@ -1581,7 +1581,7 @@ fn inspect_container_image(
 }
 
 /// Returns `true` when the nested ext4 container image at `disk_path` ships `/vfs_ro`
-/// (capable of mounting `/mnt/grants` and `/mnt/host/<alias>` via `HC_VFS_RO`).
+/// (capable of mounting `/grants` and `/host/<alias>` via `HC_VFS_RO`).
 pub fn container_image_has_vfs_ro(disk_path: &str) -> bool {
     let Ok(mut file) = OpenFile::open(disk_path) else {
         return false;

@@ -2040,16 +2040,16 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
         self.assertIn('[[ $base == machine-id ]] || ln -sfn "$f" "/etc/$base"', launch_src)
         # Trimmed built-in guest kernel compatibility: skip insmod when kernel already provides
-        # overlay, ALSA loopback, or virtio-gpu DRM render node.
-        self.assertIn("grep -q $'\\toverlay$' /proc/filesystems", launch_src)
-        self.assertIn("if [[ ! -c /dev/snd/pcmC0D1c ]]; then", launch_src)
+        # overlay, ALSA loopback, or virtio-gpu DRM render node (pure bash, no grep dependency).
+        self.assertIn("has_fs overlay", launch_src)
+        self.assertIn("if [[ ! -c /dev/snd/pcmC0D1c && -r /proc/modules ]]; then", launch_src)
         render_src = (HERE / "render.sh").read_text(encoding="utf-8")
         self.assertIn("if [[ ! -c /dev/dri/renderD128 ]]; then", render_src)
 
     def test_live_grant_passthrough_and_host_steam_library_registration(self) -> None:
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
-        self.assertIn("if [[ $CRANOS_OPEN_FILE == /mnt/grants/*", launch_src)
-        self.assertIn("mount -n --bind \"$vfs_base/grants\" /mnt/grants", launch_src)
+        self.assertIn("if [[ $CRANOS_OPEN_FILE == /grants/*", launch_src)
+        self.assertIn("mount -n --bind \"$vfs_base/grants\" /grants", launch_src)
         self.assertIn("mount -n -t overlay -o \"lowerdir=$src,upperdir=$cow_upper,workdir=$cow_work\"", launch_src)
 
         steam_src = (HERE / "steam.sh").read_text(encoding="utf-8")

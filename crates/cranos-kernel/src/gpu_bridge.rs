@@ -215,8 +215,10 @@ static SERVICE_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
 static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
 static SERVICE_IPI_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static PENDING_FB_UPDATES_HINT: AtomicBool = AtomicBool::new(false);
-static SMP_CLIENT_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
-static SMP_CLIENT_POLLING: AtomicBool = AtomicBool::new(false);
+static SMP_CLIENT_WAKE_APICS: [AtomicU32; crate::svm_smp::MAX_SMP_APP_SLOTS] =
+    [const { AtomicU32::new(u32::MAX) }; crate::svm_smp::MAX_SMP_APP_SLOTS];
+static SMP_CLIENT_POLLING: [AtomicBool; crate::svm_smp::MAX_SMP_APP_SLOTS] =
+    [const { AtomicBool::new(false) }; crate::svm_smp::MAX_SMP_APP_SLOTS];
 static SERVICE_READY_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_TX_HINT: AtomicBool = AtomicBool::new(false);
 static SERVICE_HC_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -409,19 +411,25 @@ pub fn acquire_direct_gpu(binding: Binding) -> Result<DirectGpuLease, String> {
     Ok(DirectGpuLease { binding })
 }
 
-/// Registers or clears the physical APIC ID of an SMP Venus guest's vCPU 0 so `gpu_service`
-/// wakes it directly via IPI when Venus or NVENC completions arrive.
-pub fn set_smp_client_wake_apic(apic_id: Option<u32>) {
-    if apic_id.is_none() {
-        SMP_CLIENT_POLLING.store(false, Ordering::Release);
+/// Registers or clears the physical APIC ID of an SMP Venus guest's vCPU 0 for `slot_idx` so
+/// `gpu_service` wakes every active SMP client directly via IPI when completions arrive.
+pub fn set_smp_client_wake_apic(slot_idx: usize, apic_id: Option<u32>) {
+    if slot_idx >= crate::svm_smp::MAX_SMP_APP_SLOTS {
+        return;
     }
-    SMP_CLIENT_WAKE_APIC.store(apic_id.unwrap_or(u32::MAX), Ordering::Release);
+    if apic_id.is_none() {
+        SMP_CLIENT_POLLING[slot_idx].store(false, Ordering::Release);
+    }
+    SMP_CLIENT_WAKE_APICS[slot_idx].store(apic_id.unwrap_or(u32::MAX), Ordering::Release);
 }
 
-/// Announces whether the active SMP Venus guest's vCPU 0 is currently halt-polling lock-free hints.
+/// Announces whether SMP app `slot_idx`'s vCPU 0 is currently halt-polling lock-free hints.
 #[inline]
-pub fn set_smp_client_polling(polling: bool) {
-    SMP_CLIENT_POLLING.store(
+pub fn set_smp_client_polling(slot_idx: usize, polling: bool) {
+    if slot_idx >= crate::svm_smp::MAX_SMP_APP_SLOTS {
+        return;
+    }
+    SMP_CLIENT_POLLING[slot_idx].store(
         polling,
         if polling {
             Ordering::Release
@@ -432,13 +440,22 @@ pub fn set_smp_client_polling(polling: bool) {
 }
 
 #[inline]
+fn has_any_smp_client_apic() -> bool {
+    SMP_CLIENT_WAKE_APICS
+        .iter()
+        .any(|slot| slot.load(Ordering::Acquire) != u32::MAX)
+}
+
+#[inline]
 fn notify_smp_client_reply_ready() {
-    let apic = SMP_CLIENT_WAKE_APIC.load(Ordering::Acquire);
-    if apic != u32::MAX {
-        if SMP_CLIENT_POLLING.load(Ordering::SeqCst) {
-            crate::svm_smp::record_ipi_skipped();
-        } else {
-            crate::smp::wake_ap(apic);
+    for (i, slot) in SMP_CLIENT_WAKE_APICS.iter().enumerate() {
+        let apic = slot.load(Ordering::Acquire);
+        if apic != u32::MAX {
+            if SMP_CLIENT_POLLING[i].load(Ordering::SeqCst) {
+                crate::svm_smp::record_ipi_skipped();
+            } else {
+                crate::smp::wake_ap(apic);
+            }
         }
     }
 }
@@ -2040,7 +2057,7 @@ pub fn push_guest_vr_bus_rx(grant: ClientGrant, bytes: &[u8]) -> Result<(), Stri
             ServiceState::Idle => Err(String::from("GPU-service micro-VM not active")),
         }
     };
-    if SMP_CLIENT_WAKE_APIC.load(Ordering::Acquire) != u32::MAX {
+    if has_any_smp_client_apic() {
         crate::smp::wake_bsp();
     }
     res

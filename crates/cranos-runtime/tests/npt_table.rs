@@ -381,3 +381,123 @@ fn split_high_ram_maps_above_4gib_and_rejects_overlap() {
     assert_eq!(walk_npt_gpa(npt.root_pa(), GUEST_SHM), Some(SVC_RAM_HPA));
     assert_eq!(npt.dynamic_hpa(GUEST_SHM), Some(SVC_RAM_HPA));
 }
+
+#[test]
+fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    let total_bytes = 6 * (PAGE_2M as usize); // 12 MiB guest RAM
+    let init_bytes = 2 * (PAGE_2M as usize); // 4 MiB mapped upfront
+    let layout = Layout::from_size_align(total_bytes, PAGE_2M as usize).unwrap();
+    let raw = unsafe { System.alloc(layout) };
+    assert!(!raw.is_null());
+    struct Guard(*mut u8, Layout);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe { System.dealloc(self.0, self.1) };
+        }
+    }
+    let _buf = Guard(raw, layout);
+    let mem = unsafe { std::slice::from_raw_parts_mut(raw, total_bytes) };
+    mem.fill(0xA5);
+
+    let guest_hpa = raw as u64;
+    let mut npt = npt::NptTable::new_guest_ram_demand(guest_hpa, total_bytes, init_bytes).unwrap();
+    let bitmap = npt.demand_bitmap().expect("demand bitmap must exist");
+
+    // Chunks 0..2 mapped upfront; chunks 2..6 unmapped and untouched.
+    assert!(bitmap.is_chunk_mapped(0));
+    assert!(bitmap.is_chunk_mapped(1));
+    assert!(!bitmap.is_chunk_mapped(2));
+    assert!(!bitmap.is_chunk_mapped(4));
+    assert_eq!(walk_npt_gpa(npt.root_pa(), 0), Some(guest_hpa));
+    assert_eq!(
+        walk_npt_gpa(npt.root_pa(), PAGE_2M + 0x100),
+        Some(guest_hpa + PAGE_2M + 0x100)
+    );
+    assert_eq!(walk_npt_gpa(npt.root_pa(), 2 * PAGE_2M), None);
+    assert_eq!(walk_npt_gpa(npt.root_pa(), 4 * PAGE_2M), None);
+    assert!(mem[init_bytes..].iter().all(|&b| b == 0xA5));
+
+    // Lazy fault in chunk 4 must perform zero heap allocations, zero ONLY chunk 4, and map it.
+    FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+    let faulted = npt.fault_demand_ram(4 * PAGE_2M + 0x1234).unwrap();
+    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    assert!(faulted);
+    assert!(bitmap.is_chunk_mapped(4));
+    assert_eq!(npt.demand_fault_count(), 1);
+    assert_eq!(
+        walk_npt_gpa(npt.root_pa(), 4 * PAGE_2M + 0x1234),
+        Some(guest_hpa + 4 * PAGE_2M + 0x1234)
+    );
+    let c4_start = 4 * (PAGE_2M as usize);
+    let c4_end = 5 * (PAGE_2M as usize);
+    assert!(mem[c4_start..c4_end].iter().all(|&b| b == 0));
+    assert!(mem[init_bytes..c4_start].iter().all(|&b| b == 0xA5));
+    assert!(mem[c4_end..].iter().all(|&b| b == 0xA5));
+
+    // Re-faulting an already-mapped chunk is idempotent and must NOT clobber guest data.
+    mem[c4_start + 77] = 0x5A;
+    assert!(npt.fault_demand_ram(4 * PAGE_2M + 77).unwrap());
+    assert_eq!(mem[c4_start + 77], 0x5A);
+    assert_eq!(npt.demand_fault_count(), 1);
+
+    // Out-of-RAM GPA returns Ok(false).
+    assert!(!npt.fault_demand_ram(0xFEE0_0000).unwrap());
+
+    // Host DMA range helper zeroes+maps chunks 2 and 3 spanning a 2 MiB boundary while leaving chunk 5 untouched.
+    assert!(!bitmap.is_range_mapped(2 * PAGE_2M + 4096, (2 * PAGE_2M) as usize));
+    npt.ensure_ram_range_mapped(2 * PAGE_2M + 4096, (2 * PAGE_2M) as usize)
+        .unwrap();
+    assert!(bitmap.is_range_mapped(2 * PAGE_2M + 4096, (2 * PAGE_2M) as usize));
+    assert_eq!(npt.demand_fault_count(), 3);
+    assert_eq!(mem[c4_start + 77], 0x5A);
+    assert!(mem[(2 * PAGE_2M as usize)..c4_start].iter().all(|&b| b == 0));
+    assert!(mem[c4_end..].iter().all(|&b| b == 0xA5));
+    assert!(!bitmap.is_chunk_mapped(5));
+
+    // Dynamic unmap in the same 1 GiB window must NOT prune the pre-allocated RAM PD page.
+    let dyn_gpa = 0x2000_0000u64;
+    npt.apply_diff(
+        &NptDiff {
+            map_spans: vec![leaf_4k(dyn_gpa, SVC_RAM_HPA)],
+            unmap_guest_ranges: Vec::new(),
+        },
+        || {},
+    )
+    .unwrap();
+    npt.apply_diff(
+        &NptDiff {
+            map_spans: Vec::new(),
+            unmap_guest_ranges: vec![dyn_gpa..(dyn_gpa + PAGE_4K)],
+        },
+        || {},
+    )
+    .unwrap();
+    FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+    let faulted5 = npt.fault_demand_ram(5 * PAGE_2M).unwrap();
+    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    assert!(faulted5);
+    assert!(mem[c4_end..].iter().all(|&b| b == 0));
+    assert_eq!(npt.demand_fault_count(), 4);
+
+    // Balloon reclaim unmaps a 2 MiB demand chunk, flushes TLB, clears bitmap, and re-faulting zeroes it fresh.
+    mem[c4_start + 99] = 0x7E;
+    let mut flushes = 0usize;
+    let reclaimed_hpa = npt
+        .reclaim_demand_chunk(4 * PAGE_2M, || flushes += 1)
+        .expect("mapped chunk 4 must reclaim");
+    assert_eq!(reclaimed_hpa, guest_hpa + 4 * PAGE_2M);
+    assert_eq!(flushes, 1);
+    assert!(!bitmap.is_chunk_mapped(4));
+    assert_eq!(walk_npt_gpa(npt.root_pa(), 4 * PAGE_2M), None);
+    // Double reclaim is a no-op with zero redundant TLB flushes.
+    assert_eq!(npt.reclaim_demand_chunk(4 * PAGE_2M, || flushes += 1), None);
+    assert_eq!(flushes, 1);
+    // Next guest fault re-zeroes and remaps chunk 4 cleanly with zero heap allocs.
+    FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+    assert!(npt.fault_demand_ram(4 * PAGE_2M + 99).unwrap());
+    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    assert!(bitmap.is_chunk_mapped(4));
+    assert_eq!(mem[c4_start + 99], 0);
+    assert_eq!(npt.demand_fault_count(), 5);
+}

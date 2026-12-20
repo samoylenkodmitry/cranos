@@ -492,7 +492,7 @@ pub fn resolve_scoped_path(
     }
 }
 
-/// Sanitizes a file or directory basename for use as a live `/mnt/grants/<id>/<name>` entry.
+/// Sanitizes a file or directory basename for use as a live `/grants/<id>/<name>` entry.
 pub fn sanitize_grant_display_name(host_path: &str, is_dir: bool) -> String {
     let trimmed = host_path.trim().trim_end_matches('/');
     let raw_base = trimmed

@@ -3240,6 +3240,104 @@ fn kernel_main(
                         }
                     }
                 }
+                net::PendingHttpAction::VmSnapshotCapture { conn_idx, payload } => {
+                    let parsed = serde_json::from_str::<serde_json::Value>(&payload).ok();
+                    let name = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("name").and_then(|x| x.as_str()))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("linux-snap");
+                    let kernel_path = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("kernel").and_then(|x| x.as_str()));
+                    let initrd_path = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("initrd").and_then(|x| x.as_str()));
+                    let blk_ro_path = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("blk_ro").and_then(|x| x.as_str()));
+                    let mem_mib = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("mem_mib").and_then(|x| x.as_u64()))
+                        .unwrap_or(256) as usize;
+                    let timeout_ms = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("timeout_ms").and_then(|x| x.as_u64()))
+                        .unwrap_or(60_000);
+                    let reply = match cranos_runtime::drive(
+                        svm::capture_linux_snapshot_http(
+                            name,
+                            kernel_path,
+                            initrd_path,
+                            blk_ro_path,
+                            mem_mib,
+                            timeout_ms,
+                        ),
+                        || {
+                            net::poll();
+                            Ok(())
+                        },
+                    ) {
+                        Ok(json) => json,
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                    };
+                    net::finish_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        reply.as_bytes(),
+                    );
+                }
+                net::PendingHttpAction::VmSnapshotRestore { conn_idx, payload } => {
+                    let parsed = serde_json::from_str::<serde_json::Value>(&payload).ok();
+                    let name = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("name").and_then(|x| x.as_str()))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("linux-snap");
+                    let open_url = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("open_url").and_then(|x| x.as_str()))
+                        .unwrap_or("");
+                    let open_file = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("open_file").and_then(|x| x.as_str()))
+                        .unwrap_or("");
+                    let blk_ro_path = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("blk_ro").and_then(|x| x.as_str()));
+                    let disk_roundtrip = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("disk_roundtrip").and_then(|x| x.as_bool()))
+                        .unwrap_or(false);
+                    let timeout_ms = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("timeout_ms").and_then(|x| x.as_u64()))
+                        .unwrap_or(30_000);
+                    let reply = match cranos_runtime::drive(
+                        svm::restore_linux_snapshot_http(
+                            name,
+                            open_url,
+                            open_file,
+                            blk_ro_path,
+                            disk_roundtrip,
+                            timeout_ms,
+                        ),
+                        || {
+                            net::poll();
+                            Ok(())
+                        },
+                    ) {
+                        Ok(json) => json,
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                    };
+                    net::finish_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        reply.as_bytes(),
+                    );
+                }
                 net::PendingHttpAction::SystemConfig { conn_idx, payload } => {
                     match system_config::apply_json_patch(&payload) {
                         Ok(json_body) => {

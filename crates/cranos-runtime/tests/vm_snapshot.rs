@@ -1,6 +1,8 @@
 use cranos_runtime::vm_snapshot::{
-    DeviceSnapshot, SegmentSnapshot, SnapshotChunkDesc, SnapshotManifest, VcpuSnapshot,
-    decode_manifest, encode_manifest,
+    DeviceSnapshot, LapicSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
+    SnapshotChunkDesc, SnapshotCookie, SnapshotManifest, VcpuSnapshot, VirtioDevSnapshot,
+    VirtioQueueSnapshot, decode_disk_header, decode_manifest, encode_disk_snapshot,
+    encode_manifest, sha256_chunk, verify_disk_chunk,
 };
 
 #[test]
@@ -51,6 +53,7 @@ fn cransnp1_manifest_round_trips_and_detects_corruption() {
                 sha256: [0x22; 32],
             },
         ],
+        platform: None,
     };
 
     let bytes = encode_manifest(&manifest).unwrap();
@@ -64,4 +67,141 @@ fn cransnp1_manifest_round_trips_and_detects_corruption() {
 
     // Truncation must fail.
     assert!(decode_manifest(&bytes[..bytes.len() - 5]).is_err());
+}
+
+#[test]
+fn cransnp2_platform_cookie_and_disk_container_round_trip() {
+    let chunk0 = vec![0x5Au8; 4096];
+    let chunk1 = vec![0xC3u8; 4096];
+    let manifest = SnapshotManifest {
+        name: String::from("linux/chrome-warm"),
+        mem_mib: 2048,
+        tsc_hz: 3_500_000_000,
+        vcpus: vec![VcpuSnapshot {
+            vcpu_id: 0,
+            rax: 1,
+            rip: 0x0000_7FFF_0001_2345,
+            rsp: 0x0000_7FFF_F000_0F00,
+            rflags: 0x246,
+            cr0: 0x8005_0033,
+            cr3: 0x0000_0000_0820_0000,
+            cr4: 0x0000_06F8,
+            efer: 0x0000_0D01,
+            xcr0: 0x7,
+            xsave: vec![0x33; 832],
+            ..VcpuSnapshot::default()
+        }],
+        device: DeviceSnapshot {
+            pic_master_imr: 0xEC,
+            pic_slave_imr: 0xFF,
+            pic_master_vec: 0x30,
+            pic_slave_vec: 0x38,
+            uart_ier: 0x01,
+            uart_lcr: 0x03,
+        },
+        chunks: vec![
+            SnapshotChunkDesc {
+                chunk_idx: 0,
+                gpa: 0,
+                byte_len: chunk0.len() as u32,
+                sha256: sha256_chunk(&chunk0),
+            },
+            SnapshotChunkDesc {
+                chunk_idx: 3,
+                gpa: 6 << 20,
+                byte_len: chunk1.len() as u32,
+                sha256: sha256_chunk(&chunk1),
+            },
+        ],
+        platform: Some(PlatformSnapshot {
+            pic_icw_step: 0,
+            pic_has_icw4: true,
+            uart_mcr: 0x0B,
+            uart_scr: 0x42,
+            pit_access: 3,
+            pit_periodic: true,
+            pit_period: 14_000_000,
+            capture_tsc: 0x0000_0123_4567_89AB,
+            lapic: LapicSnapshot {
+                apic_base: 0xFEE0_0900,
+                tpr: 0,
+                ldr: 0x0100_0000,
+                dfr: 0xFFFF_FFFF,
+                svr: 0x0000_01FF,
+                icr_lo: 0,
+                icr_hi: 0,
+                lvt: [0x20, 0x10000, 0x10000, 0x10000, 0x10000, 0x10000],
+                timer_init: 100_000,
+                timer_dcr: 0x03,
+            },
+            cookie_gpa: 0x0000_0000_0412_3000,
+            cookie_gva: 0x0000_7F00_0001_0000,
+            virtio_devs: vec![VirtioDevSnapshot {
+                base_gpa: 0xD000_1000,
+                device_id: 2,
+                feat_lo: 1 << 5,
+                queue_count: 1,
+                dev_feat_sel: 1,
+                drv_feat_sel: 1,
+                drv_feat: [1 << 5, 1],
+                queue_sel: 0,
+                status: 0x0F,
+                irq_status: 0,
+                queues: [
+                    VirtioQueueSnapshot {
+                        num: 64,
+                        ready: true,
+                        desc: 0x0120_0000,
+                        driver: 0x0120_1000,
+                        device: 0x0120_2000,
+                        last_avail: 17,
+                        used_idx: 17,
+                    },
+                    VirtioQueueSnapshot::default(),
+                    VirtioQueueSnapshot::default(),
+                ],
+            }],
+        }),
+    };
+
+    let v2_bytes = encode_manifest(&manifest).unwrap();
+    let decoded = decode_manifest(&v2_bytes).unwrap();
+    assert_eq!(decoded, manifest);
+
+    let disk = encode_disk_snapshot(&manifest, &[&chunk0, &chunk1]).unwrap();
+    let hdr = decode_disk_header(&disk).unwrap();
+    assert_eq!(hdr.manifest, manifest);
+    assert_eq!(hdr.chunk_offsets.len(), 2);
+    for (i, desc) in hdr.manifest.chunks.iter().enumerate() {
+        let off = hdr.chunk_offsets[i] as usize;
+        let end = off + desc.byte_len as usize;
+        verify_disk_chunk(desc, &disk[off..end]).unwrap();
+    }
+
+    // Corrupting a payload byte must fail per-chunk verification.
+    let mut bad_chunk = chunk1.clone();
+    bad_chunk[17] ^= 0xFF;
+    assert!(verify_disk_chunk(&hdr.manifest.chunks[1], &bad_chunk).is_err());
+
+    // Corrupting the header must fail container header verification.
+    let mut bad_disk = disk.clone();
+    bad_disk[12] ^= 0x01;
+    assert!(decode_disk_header(&bad_disk).is_err());
+
+    // SnapshotCookie round-trip and validation.
+    let cookie = SnapshotCookie {
+        flags: 3,
+        restore_gen: 7,
+        epoch_secs: 1_797_800_000,
+        rng64: [0x1111, 0x2222, 0x3333, 0x4444],
+        open_url: String::from("https://www.google.com"),
+        open_file: String::from("/grants/doc.pdf"),
+    };
+    let raw = cookie.encode().unwrap();
+    assert_eq!(raw.len(), SNAPSHOT_COOKIE_BYTES);
+    assert_eq!(SnapshotCookie::decode(&raw).unwrap(), cookie);
+
+    let mut bad_cookie = raw;
+    bad_cookie[0] = b'X';
+    assert!(SnapshotCookie::decode(&bad_cookie).is_err());
 }

@@ -46,7 +46,14 @@ grow_tmpfs() {
 }
 grow_tmpfs
 chmod 1777 /tmp /tmp/.X11-unix
-if ! grep -q ' /dev/pts ' /proc/mounts 2>/dev/null; then
+has_mount() {
+    local _dev mp _rest
+    while read -r _dev mp _rest || [[ -n ${_dev:-} ]]; do
+        [[ $mp == "$1" ]] && return 0
+    done < /proc/mounts
+    return 1
+}
+if ! has_mount /dev/pts; then
     mount -n -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts 2>/dev/null \
         || mount -n -t devpts devpts /dev/pts 2>/dev/null || true
 fi
@@ -133,10 +140,10 @@ if [[ ${CRANOS_VFS_RO:-0} == 1 ]]; then
     fi
     /mnt/vfs_ro "${vfs_args[@]}" &
     vfs_pid=$!
-    for ((i=0;i<100;i++)); do
+    for ((i=0;i<500;i++)); do
         [[ -f $vfs_ready ]] && break
         kill -0 "$vfs_pid" 2>/dev/null || exit 79
-        sleep .02
+        if (( i < 40 )); then sleep .002; else sleep .02; fi
     done
     if [[ ! -f $vfs_ready ]] || ! kill -0 "$vfs_pid" 2>/dev/null; then
         kill "$vfs_pid" 2>/dev/null || true
@@ -170,10 +177,10 @@ elif [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]] || ( [[ ${CRANOS_
     fi
     /mnt/vfs_ro "${vfs_scoped_args[@]}" &
     vfs_scoped_pid=$!
-    for ((i=0;i<100;i++)); do
+    for ((i=0;i<500;i++)); do
         [[ -f $vfs_scoped_ready ]] && break
         kill -0 "$vfs_scoped_pid" 2>/dev/null || break
-        sleep .02
+        if (( i < 40 )); then sleep .002; else sleep .02; fi
     done
     if [[ ! -f $vfs_scoped_ready ]] || ! kill -0 "$vfs_scoped_pid" 2>/dev/null; then
         kill "$vfs_scoped_pid" 2>/dev/null || true
@@ -414,7 +421,7 @@ if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then
             break
         fi
         kill -0 "$network" || exit 11
-        if (( i < 20 )); then sleep .005; else sleep .035; fi
+        if (( i < 50 )); then sleep .001; else sleep .025; fi
     done
     if [[ (! -d /sys/class/net/cran0 && ! -d /sys/class/net/usb0) || (-d /sys/class/net/usb0 && ! -f $net_ready) ]]; then
         kill "$network" 2>/dev/null || true
@@ -437,6 +444,9 @@ if [[ ${1:-} == zygote ]]; then
     exec /mnt/cranos_zygote
 fi
 session=(/usr/bin/bash /mnt/session.sh "/mnt/apps/$1.sh")
+if [[ ${CRANOS_SNAPSHOT_PREPARE:-0} == 1 && -x /mnt/cranos_snap_wait ]]; then
+    session=(/mnt/cranos_snap_wait -- "${session[@]}")
+fi
 if [[ ${CRANOS_VENUS:-0} == 1 && ${CRANOS_WAYLAND:-0} == 1 && -c /dev/dri/card0 ]]; then
     owner=/mnt/venus-output
     if [[ -x /venus-output ]]; then owner=/venus-output; fi

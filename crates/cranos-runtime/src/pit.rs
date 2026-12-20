@@ -120,6 +120,22 @@ impl Timer {
         }
     }
 
+    /// Captures `(access, periodic, period)` for VM snapshot serialization.
+    pub fn snapshot_state(&self) -> (u8, bool, u64) {
+        (self.access, self.periodic, self.period)
+    }
+
+    /// Restores PIT channel 0 configuration and arms the next tick from `now`.
+    pub fn restore_state(&mut self, access: u8, periodic: bool, period: u64, now: u64) {
+        self.access = access;
+        self.periodic = periodic;
+        self.period = period;
+        self.low = None;
+        self.high = None;
+        self.latched = None;
+        self.deadline = (access != 0 && period > 0).then(|| now.wrapping_add(period));
+    }
+
     /// Invokes `deliver` when a configured timer deadline has expired, advancing
     /// the deadline only if the guest PIC accepted IRQ 0.
     pub fn deliver_if_due(&mut self, now: u64, deliver: impl FnOnce() -> bool) -> bool {

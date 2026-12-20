@@ -7,10 +7,21 @@ use sha2::{Digest, Sha256};
 
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION_V2: u32 = 2;
+pub const DISK_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK2";
+pub const SNAPSHOT_COOKIE_MAGIC: &[u8; 8] = b"CRNSCKY1";
+pub const SNAPSHOT_COOKIE_VERSION: u32 = 1;
+pub const SNAPSHOT_COOKIE_BYTES: usize = 1024;
+pub const SNAPSHOT_COOKIE_STR_BYTES: usize = 384;
 pub const HC_SNAPSHOT_READY: u64 = 0xC4A0_001B;
+/// Flag passed in `rcx` to `HC_SNAPSHOT_READY` asking the host to shut down the
+/// template VM immediately after capturing the snapshot.
+pub const SNAP_FLAG_EXIT_AFTER_CAPTURE: u64 = 1 << 0;
 pub const MAX_SNAPSHOT_VCPUS: usize = 16;
 pub const MAX_SNAPSHOT_CHUNKS: usize = 8192; // up to 16 GiB sparse RAM
+pub const MAX_SNAPSHOT_VIRTIO_DEVS: usize = 16;
 pub const MAX_XSAVE_BYTES: usize = 4096;
+pub const DISK_SNAPSHOT_ALIGN: usize = 4096;
 
 /// Computes the SHA-256 digest of a guest memory chunk for `CRANSNP1` integrity verification.
 pub fn sha256_chunk(bytes: &[u8]) -> [u8; 32] {
@@ -142,6 +153,176 @@ pub struct DeviceSnapshot {
     pub uart_lcr: u8,
 }
 
+/// Emulated xAPIC / LAPIC register state for full 64-bit Linux snapshot restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LapicSnapshot {
+    pub apic_base: u64,
+    pub tpr: u32,
+    pub ldr: u32,
+    pub dfr: u32,
+    pub svr: u32,
+    pub icr_lo: u32,
+    pub icr_hi: u32,
+    pub lvt: [u32; 6],
+    pub timer_init: u32,
+    pub timer_dcr: u32,
+}
+
+impl Default for LapicSnapshot {
+    fn default() -> Self {
+        Self {
+            apic_base: 0xFEE0_0900,
+            tpr: 0,
+            ldr: 0,
+            dfr: 0xFFFF_FFFF,
+            svr: 0x0000_01FF,
+            icr_lo: 0,
+            icr_hi: 0,
+            lvt: [0x0001_0000; 6],
+            timer_init: 0,
+            timer_dcr: 0,
+        }
+    }
+}
+
+/// Split-virtqueue ring pointers and indices for one VirtIO 1.2 MMIO queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VirtioQueueSnapshot {
+    pub num: u16,
+    pub ready: bool,
+    pub desc: u64,
+    pub driver: u64,
+    pub device: u64,
+    pub last_avail: u16,
+    pub used_idx: u16,
+}
+
+/// Register and virtqueue state for one `virtio-mmio` v2 device at `base_gpa`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VirtioDevSnapshot {
+    pub base_gpa: u64,
+    pub device_id: u32,
+    pub feat_lo: u32,
+    pub queue_count: u8,
+    pub dev_feat_sel: u32,
+    pub drv_feat_sel: u32,
+    pub drv_feat: [u32; 2],
+    pub queue_sel: u32,
+    pub status: u32,
+    pub irq_status: u32,
+    pub queues: [VirtioQueueSnapshot; 3],
+}
+
+/// Extended v2 platform state required to resume a live 64-bit Linux kernel cleanly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlatformSnapshot {
+    pub pic_icw_step: u8,
+    pub pic_has_icw4: bool,
+    pub uart_mcr: u8,
+    pub uart_scr: u8,
+    pub pit_access: u8,
+    pub pit_periodic: bool,
+    pub pit_period: u64,
+    pub capture_tsc: u64,
+    pub lapic: LapicSnapshot,
+    pub cookie_gpa: u64,
+    pub cookie_gva: u64,
+    pub virtio_devs: Vec<VirtioDevSnapshot>,
+}
+
+/// Per-clone metadata injected by the hypervisor into the guest's `HC_SNAPSHOT_READY`
+/// cookie page right before `VMRUN` so each restored clone receives fresh wall-clock time,
+/// unique cryptographic entropy, and its own target URL / file path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotCookie {
+    pub flags: u32,
+    pub restore_gen: u64,
+    pub epoch_secs: u64,
+    pub rng64: [u64; 4],
+    pub open_url: String,
+    pub open_file: String,
+}
+
+impl Default for SnapshotCookie {
+    fn default() -> Self {
+        Self {
+            flags: 0,
+            restore_gen: 0,
+            epoch_secs: 0,
+            rng64: [0; 4],
+            open_url: String::new(),
+            open_file: String::new(),
+        }
+    }
+}
+
+impl SnapshotCookie {
+    /// Serializes this cookie into the fixed 1024-byte wire layout shared with `cranos_snap_wait.c`.
+    pub fn encode(&self) -> Result<[u8; SNAPSHOT_COOKIE_BYTES], &'static str> {
+        if self.open_url.len() >= SNAPSHOT_COOKIE_STR_BYTES {
+            return Err("snapshot cookie open_url exceeds 383 bytes");
+        }
+        if self.open_file.len() >= SNAPSHOT_COOKIE_STR_BYTES {
+            return Err("snapshot cookie open_file exceeds 383 bytes");
+        }
+        let mut out = [0u8; SNAPSHOT_COOKIE_BYTES];
+        out[0..8].copy_from_slice(SNAPSHOT_COOKIE_MAGIC);
+        out[8..12].copy_from_slice(&SNAPSHOT_COOKIE_VERSION.to_le_bytes());
+        out[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        out[16..24].copy_from_slice(&self.restore_gen.to_le_bytes());
+        out[24..32].copy_from_slice(&self.epoch_secs.to_le_bytes());
+        for (i, w) in self.rng64.iter().enumerate() {
+            let off = 32 + i * 8;
+            out[off..off + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        // Reserved bytes 64..256 remain zeroed for forward-compatible fields.
+        let url_bytes = self.open_url.as_bytes();
+        out[256..256 + url_bytes.len()].copy_from_slice(url_bytes);
+        let file_bytes = self.open_file.as_bytes();
+        out[640..640 + file_bytes.len()].copy_from_slice(file_bytes);
+        Ok(out)
+    }
+
+    /// Validates and decodes a fixed 1024-byte `CRNSCKY1` cookie buffer.
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() < SNAPSHOT_COOKIE_BYTES {
+            return Err("snapshot cookie buffer too short");
+        }
+        if &bytes[0..8] != SNAPSHOT_COOKIE_MAGIC {
+            return Err("bad snapshot cookie magic");
+        }
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if version != SNAPSHOT_COOKIE_VERSION {
+            return Err("unsupported snapshot cookie version");
+        }
+        let mut pos = 12usize;
+        let flags = rd_u32(bytes, &mut pos)?;
+        let restore_gen = rd_u64(bytes, &mut pos)?;
+        let epoch_secs = rd_u64(bytes, &mut pos)?;
+        let mut rng64 = [0u64; 4];
+        for slot in &mut rng64 {
+            *slot = rd_u64(bytes, &mut pos)?;
+        }
+        let open_url = read_nul_utf8(&bytes[256..256 + SNAPSHOT_COOKIE_STR_BYTES])?;
+        let open_file = read_nul_utf8(&bytes[640..640 + SNAPSHOT_COOKIE_STR_BYTES])?;
+        Ok(Self {
+            flags,
+            restore_gen,
+            epoch_secs,
+            rng64,
+            open_url,
+            open_file,
+        })
+    }
+}
+
+fn read_nul_utf8(field: &[u8]) -> Result<String, &'static str> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    core::str::from_utf8(&field[..end])
+        .map(String::from)
+        .map_err(|_| "non-utf8 snapshot cookie string")
+}
+
 /// Descriptor for one populated 2 MiB sparse RAM chunk in a `CRANSNP1` snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotChunkDesc {
@@ -151,7 +332,7 @@ pub struct SnapshotChunkDesc {
     pub sha256: [u8; 32],
 }
 
-/// Portable, integrity-checked `CRANSNP1` VM snapshot manifest.
+/// Portable, integrity-checked `CRANSNP1` (v1 / v2) VM snapshot manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotManifest {
     pub name: String,
@@ -160,6 +341,7 @@ pub struct SnapshotManifest {
     pub vcpus: Vec<VcpuSnapshot>,
     pub device: DeviceSnapshot,
     pub chunks: Vec<SnapshotChunkDesc>,
+    pub platform: Option<PlatformSnapshot>,
 }
 
 fn push_u16(out: &mut Vec<u8>, v: u16) {
@@ -212,7 +394,8 @@ fn rd_seg(b: &[u8], pos: &mut usize) -> Result<SegmentSnapshot, &'static str> {
     })
 }
 
-/// Validates and serializes a [`SnapshotManifest`] into `CRANSNP1` wire format with a trailing SHA-256 digest.
+/// Validates and serializes a [`SnapshotManifest`] into `CRANSNP1` wire format (v1 when
+/// `platform` is `None`, v2 when `platform` is `Some`) with a trailing SHA-256 digest.
 pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
     if m.name.is_empty() || m.name.len() > 64 {
         return Err("invalid snapshot name length");
@@ -223,9 +406,19 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
     if m.chunks.len() > MAX_SNAPSHOT_CHUNKS {
         return Err("too many snapshot chunks");
     }
-    let mut out = Vec::with_capacity(512 + m.vcpus.len() * 512 + m.chunks.len() * 48);
+    if let Some(ref p) = m.platform
+        && p.virtio_devs.len() > MAX_SNAPSHOT_VIRTIO_DEVS
+    {
+        return Err("too many snapshot virtio devices");
+    }
+    let version = if m.platform.is_some() {
+        SNAPSHOT_VERSION_V2
+    } else {
+        SNAPSHOT_VERSION
+    };
+    let mut out = Vec::with_capacity(1024 + m.vcpus.len() * 512 + m.chunks.len() * 48);
     out.extend_from_slice(SNAPSHOT_MAGIC);
-    push_u32(&mut out, SNAPSHOT_VERSION);
+    push_u32(&mut out, version);
     push_u32(&mut out, m.mem_mib);
     push_u64(&mut out, m.tsc_hz);
     push_u16(&mut out, m.name.len() as u16);
@@ -293,12 +486,60 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
         push_u32(&mut out, c.byte_len);
         out.extend_from_slice(&c.sha256);
     }
+    if let Some(ref p) = m.platform {
+        out.push(p.pic_icw_step);
+        out.push(u8::from(p.pic_has_icw4));
+        out.push(p.uart_mcr);
+        out.push(p.uart_scr);
+        out.push(p.pit_access);
+        out.push(u8::from(p.pit_periodic));
+        push_u64(&mut out, p.pit_period);
+        push_u64(&mut out, p.capture_tsc);
+        push_u64(&mut out, p.lapic.apic_base);
+        push_u32(&mut out, p.lapic.tpr);
+        push_u32(&mut out, p.lapic.ldr);
+        push_u32(&mut out, p.lapic.dfr);
+        push_u32(&mut out, p.lapic.svr);
+        push_u32(&mut out, p.lapic.icr_lo);
+        push_u32(&mut out, p.lapic.icr_hi);
+        for v in p.lapic.lvt {
+            push_u32(&mut out, v);
+        }
+        push_u32(&mut out, p.lapic.timer_init);
+        push_u32(&mut out, p.lapic.timer_dcr);
+        push_u64(&mut out, p.cookie_gpa);
+        push_u64(&mut out, p.cookie_gva);
+        push_u16(&mut out, p.virtio_devs.len() as u16);
+        for d in &p.virtio_devs {
+            push_u64(&mut out, d.base_gpa);
+            push_u32(&mut out, d.device_id);
+            push_u32(&mut out, d.feat_lo);
+            out.push(d.queue_count);
+            push_u32(&mut out, d.dev_feat_sel);
+            push_u32(&mut out, d.drv_feat_sel);
+            push_u32(&mut out, d.drv_feat[0]);
+            push_u32(&mut out, d.drv_feat[1]);
+            push_u32(&mut out, d.queue_sel);
+            push_u32(&mut out, d.status);
+            push_u32(&mut out, d.irq_status);
+            for q in d.queues {
+                push_u16(&mut out, q.num);
+                out.push(u8::from(q.ready));
+                push_u64(&mut out, q.desc);
+                push_u64(&mut out, q.driver);
+                push_u64(&mut out, q.device);
+                push_u16(&mut out, q.last_avail);
+                push_u16(&mut out, q.used_idx);
+            }
+        }
+    }
     let digest = Sha256::digest(&out);
     out.extend_from_slice(&digest);
     Ok(out)
 }
 
-/// Verifies the `CRANSNP1` magic, version, and trailing SHA-256 checksum, returning the decoded manifest.
+/// Verifies the `CRANSNP1` magic, version (`1` or `2`), and trailing SHA-256 checksum,
+/// returning the decoded manifest.
 pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
     if bytes.len() < 8 + 4 + 32 {
         return Err("snapshot manifest too short");
@@ -313,7 +554,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
     }
     let mut pos = 8usize;
     let ver = rd_u32(body, &mut pos)?;
-    if ver != SNAPSHOT_VERSION {
+    if ver != SNAPSHOT_VERSION && ver != SNAPSHOT_VERSION_V2 {
         return Err("unsupported snapshot version");
     }
     let mem_mib = rd_u32(body, &mut pos)?;
@@ -463,6 +704,119 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
             sha256,
         });
     }
+    let platform = if ver == SNAPSHOT_VERSION_V2 {
+        if pos + 6 > body.len() {
+            return Err("truncated v2 platform header");
+        }
+        let pic_icw_step = body[pos];
+        let pic_has_icw4 = body[pos + 1] != 0;
+        let uart_mcr = body[pos + 2];
+        let uart_scr = body[pos + 3];
+        let pit_access = body[pos + 4];
+        let pit_periodic = body[pos + 5] != 0;
+        pos += 6;
+        let pit_period = rd_u64(body, &mut pos)?;
+        let capture_tsc = rd_u64(body, &mut pos)?;
+        let apic_base = rd_u64(body, &mut pos)?;
+        let tpr = rd_u32(body, &mut pos)?;
+        let ldr = rd_u32(body, &mut pos)?;
+        let dfr = rd_u32(body, &mut pos)?;
+        let svr = rd_u32(body, &mut pos)?;
+        let icr_lo = rd_u32(body, &mut pos)?;
+        let icr_hi = rd_u32(body, &mut pos)?;
+        let mut lvt = [0u32; 6];
+        for slot in &mut lvt {
+            *slot = rd_u32(body, &mut pos)?;
+        }
+        let timer_init = rd_u32(body, &mut pos)?;
+        let timer_dcr = rd_u32(body, &mut pos)?;
+        let cookie_gpa = rd_u64(body, &mut pos)?;
+        let cookie_gva = rd_u64(body, &mut pos)?;
+        let vdev_count = rd_u16(body, &mut pos)? as usize;
+        if vdev_count > MAX_SNAPSHOT_VIRTIO_DEVS {
+            return Err("too many snapshot virtio devices");
+        }
+        let mut virtio_devs = Vec::with_capacity(vdev_count);
+        for _ in 0..vdev_count {
+            let base_gpa = rd_u64(body, &mut pos)?;
+            let device_id = rd_u32(body, &mut pos)?;
+            let feat_lo = rd_u32(body, &mut pos)?;
+            if pos >= body.len() {
+                return Err("truncated virtio device snapshot");
+            }
+            let queue_count = body[pos];
+            pos += 1;
+            let dev_feat_sel = rd_u32(body, &mut pos)?;
+            let drv_feat_sel = rd_u32(body, &mut pos)?;
+            let drv_feat = [rd_u32(body, &mut pos)?, rd_u32(body, &mut pos)?];
+            let queue_sel = rd_u32(body, &mut pos)?;
+            let status = rd_u32(body, &mut pos)?;
+            let irq_status = rd_u32(body, &mut pos)?;
+            let mut queues = [VirtioQueueSnapshot::default(); 3];
+            for q in &mut queues {
+                let num = rd_u16(body, &mut pos)?;
+                if pos >= body.len() {
+                    return Err("truncated virtio queue snapshot");
+                }
+                let ready = body[pos] != 0;
+                pos += 1;
+                let desc = rd_u64(body, &mut pos)?;
+                let driver = rd_u64(body, &mut pos)?;
+                let device = rd_u64(body, &mut pos)?;
+                let last_avail = rd_u16(body, &mut pos)?;
+                let used_idx = rd_u16(body, &mut pos)?;
+                *q = VirtioQueueSnapshot {
+                    num,
+                    ready,
+                    desc,
+                    driver,
+                    device,
+                    last_avail,
+                    used_idx,
+                };
+            }
+            virtio_devs.push(VirtioDevSnapshot {
+                base_gpa,
+                device_id,
+                feat_lo,
+                queue_count,
+                dev_feat_sel,
+                drv_feat_sel,
+                drv_feat,
+                queue_sel,
+                status,
+                irq_status,
+                queues,
+            });
+        }
+        Some(PlatformSnapshot {
+            pic_icw_step,
+            pic_has_icw4,
+            uart_mcr,
+            uart_scr,
+            pit_access,
+            pit_periodic,
+            pit_period,
+            capture_tsc,
+            lapic: LapicSnapshot {
+                apic_base,
+                tpr,
+                ldr,
+                dfr,
+                svr,
+                icr_lo,
+                icr_hi,
+                lvt,
+                timer_init,
+                timer_dcr,
+            },
+            cookie_gpa,
+            cookie_gva,
+            virtio_devs,
+        })
+    } else {
+        None
+    };
     if pos != body.len() {
         return Err("trailing bytes in snapshot manifest");
     }
@@ -473,5 +827,146 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
         vcpus,
         device,
         chunks,
+        platform,
     })
+}
+
+/// Decoded header of a `CRANDSK2` persistent NVMe/disk VM snapshot container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskSnapshotHeader {
+    pub header_bytes: usize,
+    pub manifest: SnapshotManifest,
+    pub chunk_offsets: Vec<u64>,
+}
+
+/// Encodes the 4 KiB-aligned `CRANDSK2` disk snapshot header (magic, lengths, SHA-256-verified
+/// `CRANSNP1` manifest, per-chunk 4 KiB-aligned file offsets, and header SHA-256) and returns
+/// `(header_bytes, chunk_offsets)` so the caller can stream raw 2 MiB chunks sequentially to disk.
+pub fn encode_disk_header(m: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
+    let manifest_bytes = encode_manifest(m)?;
+    let chunk_count = m.chunks.len();
+    // Fixed prefix (24 B) + manifest + offset table (chunk_count * 8) + trailing SHA-256 (32 B).
+    let raw_len = 24usize
+        .checked_add(manifest_bytes.len())
+        .and_then(|v| v.checked_add(chunk_count.checked_mul(8)?))
+        .and_then(|v| v.checked_add(32))
+        .ok_or("disk snapshot header overflow")?;
+    let aligned_header_len = raw_len.div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
+    let mut offsets = Vec::with_capacity(chunk_count);
+    let mut cur_off = aligned_header_len as u64;
+    for c in &m.chunks {
+        offsets.push(cur_off);
+        let padded = (c.byte_len as u64)
+            .div_ceil(DISK_SNAPSHOT_ALIGN as u64)
+            .checked_mul(DISK_SNAPSHOT_ALIGN as u64)
+            .ok_or("disk snapshot chunk offset overflow")?;
+        cur_off = cur_off
+            .checked_add(padded)
+            .ok_or("disk snapshot total size overflow")?;
+    }
+
+    let mut out = Vec::with_capacity(aligned_header_len);
+    out.extend_from_slice(DISK_SNAPSHOT_MAGIC);
+    push_u32(&mut out, aligned_header_len as u32);
+    push_u32(&mut out, manifest_bytes.len() as u32);
+    push_u32(&mut out, chunk_count as u32);
+    push_u32(&mut out, 0);
+    out.extend_from_slice(&manifest_bytes);
+    for &off in &offsets {
+        push_u64(&mut out, off);
+    }
+    let digest = Sha256::digest(&out);
+    out.extend_from_slice(&digest);
+    out.resize(aligned_header_len, 0);
+    Ok((out, offsets))
+}
+
+/// Validates and decodes the `CRANDSK2` header prefix of a persistent disk snapshot image.
+pub fn decode_disk_header(bytes: &[u8]) -> Result<DiskSnapshotHeader, &'static str> {
+    if bytes.len() < 24 + 32 {
+        return Err("disk snapshot header too short");
+    }
+    if &bytes[0..8] != DISK_SNAPSHOT_MAGIC {
+        return Err("bad disk snapshot magic");
+    }
+    let mut pos = 8usize;
+    let header_len = rd_u32(bytes, &mut pos)? as usize;
+    let manifest_len = rd_u32(bytes, &mut pos)? as usize;
+    let chunk_count = rd_u32(bytes, &mut pos)? as usize;
+    let reserved = rd_u32(bytes, &mut pos)?;
+    if reserved != 0 {
+        return Err("unsupported disk snapshot flags");
+    }
+    if chunk_count > MAX_SNAPSHOT_CHUNKS {
+        return Err("too many disk snapshot chunks");
+    }
+    let hash_pos = 24usize
+        .checked_add(manifest_len)
+        .and_then(|v| v.checked_add(chunk_count.checked_mul(8)?))
+        .ok_or("disk snapshot length overflow")?;
+    if header_len < hash_pos + 32 || !header_len.is_multiple_of(DISK_SNAPSHOT_ALIGN) {
+        return Err("invalid disk snapshot header alignment");
+    }
+    if bytes.len() < hash_pos + 32 {
+        return Err("truncated disk snapshot header");
+    }
+    let computed = Sha256::digest(&bytes[..hash_pos]);
+    if computed.as_slice() != &bytes[hash_pos..hash_pos + 32] {
+        return Err("disk snapshot header SHA-256 mismatch");
+    }
+    let manifest = decode_manifest(&bytes[24..24 + manifest_len])?;
+    if manifest.chunks.len() != chunk_count {
+        return Err("disk snapshot chunk count mismatch");
+    }
+    pos = 24 + manifest_len;
+    let mut chunk_offsets = Vec::with_capacity(chunk_count);
+    for (i, c) in manifest.chunks.iter().enumerate() {
+        let off = rd_u64(bytes, &mut pos)?;
+        if off < header_len as u64 || !off.is_multiple_of(DISK_SNAPSHOT_ALIGN as u64) {
+            return Err("invalid disk snapshot chunk offset");
+        }
+        if i > 0 && off <= chunk_offsets[i - 1] {
+            return Err("non-monotonic disk snapshot chunk offset");
+        }
+        let _ = c;
+        chunk_offsets.push(off);
+    }
+    Ok(DiskSnapshotHeader {
+        header_bytes: header_len,
+        manifest,
+        chunk_offsets,
+    })
+}
+
+/// Verifies a chunk read from a `CRANDSK2` disk image against its manifest descriptor.
+pub fn verify_disk_chunk(desc: &SnapshotChunkDesc, bytes: &[u8]) -> Result<(), &'static str> {
+    if bytes.len() != desc.byte_len as usize {
+        return Err("disk snapshot chunk length mismatch");
+    }
+    if sha256_chunk(bytes) != desc.sha256 {
+        return Err("disk snapshot chunk SHA-256 mismatch");
+    }
+    Ok(())
+}
+
+/// Packages a complete `CRANDSK2` container image in memory from a manifest and raw chunk slices.
+pub fn encode_disk_snapshot(
+    m: &SnapshotManifest,
+    chunk_payloads: &[&[u8]],
+) -> Result<Vec<u8>, &'static str> {
+    if chunk_payloads.len() != m.chunks.len() {
+        return Err("disk snapshot payload count mismatch");
+    }
+    let (mut out, offsets) = encode_disk_header(m)?;
+    for (idx, (desc, payload)) in m.chunks.iter().zip(chunk_payloads.iter()).enumerate() {
+        verify_disk_chunk(desc, payload)?;
+        let expected_off = offsets[idx] as usize;
+        if out.len() < expected_off {
+            out.resize(expected_off, 0);
+        }
+        out.extend_from_slice(payload);
+        let pad = out.len().div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
+        out.resize(pad, 0);
+    }
+    Ok(out)
 }

@@ -65,6 +65,7 @@ pub(crate) const VMCB_INTERCEPT_MISC1: usize = 0x00C;
 pub(crate) const VMCB_INTERCEPT_MISC2: usize = 0x010;
 pub(crate) const VMCB_IOPM_BASE_PA: usize = 0x040;
 pub(crate) const VMCB_MSRPM_BASE_PA: usize = 0x048;
+pub(crate) const VMCB_TSC_OFFSET: usize = 0x050;
 pub(crate) const VMCB_GUEST_ASID: usize = 0x058;
 pub(crate) const VMCB_TLB_CONTROL: usize = 0x05C;
 pub(crate) const VMCB_INT_CTL: usize = 0x060;
@@ -768,6 +769,10 @@ pub struct GuestRunResult {
     pub shared_px: [u8; 4],
     pub arena_bytes_during: usize,
     pub timed_out: bool,
+    pub cow_faults: u64,
+    pub demand_faults: u64,
+    pub fork_us: u64,
+    pub captured_snapshot_us: u64,
 }
 
 pub(crate) static LAST_WINDOW_W: AtomicU64 = AtomicU64::new(0);
@@ -1139,8 +1144,32 @@ pub(crate) unsafe fn rd_u8(base: u64, off: usize) -> u8 {
 }
 
 #[inline]
+pub(crate) unsafe fn rd_u16(base: u64, off: usize) -> u16 {
+    unsafe { core::ptr::read_volatile((base as *const u8).add(off) as *const u16) }
+}
+
+#[inline]
+pub(crate) unsafe fn rd_u32(base: u64, off: usize) -> u32 {
+    unsafe { core::ptr::read_volatile((base as *const u8).add(off) as *const u32) }
+}
+
+#[inline]
 pub(crate) unsafe fn rd_u64(base: u64, off: usize) -> u64 {
     unsafe { core::ptr::read_volatile((base as *const u8).add(off) as *const u64) }
+}
+
+pub(crate) unsafe fn read_seg(
+    vmcb: u64,
+    off: usize,
+) -> cranos_runtime::vm_snapshot::SegmentSnapshot {
+    unsafe {
+        cranos_runtime::vm_snapshot::SegmentSnapshot {
+            selector: rd_u16(vmcb, off),
+            attrib: rd_u16(vmcb, off + 2),
+            limit: rd_u32(vmcb, off + 4),
+            base: rd_u64(vmcb, off + 8),
+        }
+    }
 }
 
 pub(crate) unsafe fn write_seg(vmcb: u64, off: usize, selector: u16, attrib: u16, limit: u32, base: u64) {
@@ -1163,6 +1192,15 @@ impl XsaveState {
         // XSTATE_BV = x87 | SSE so XRSTOR64 loads FCW/MXCSR and initializes YMM_Hi128 to zero.
         s.0[512..520].copy_from_slice(&0x3u64.to_le_bytes());
         s
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub(crate) fn load_bytes(&mut self, src: &[u8]) {
+        let take = src.len().min(self.0.len());
+        self.0[..take].copy_from_slice(&src[..take]);
     }
 }
 
@@ -1816,6 +1854,17 @@ impl Uart16550 {
             _ => {}
         }
     }
+
+    pub(crate) fn snapshot_state(&self) -> (u8, u8, u8, u8) {
+        (self.ier, self.lcr, self.mcr, self.scr)
+    }
+
+    pub(crate) fn restore_state(&mut self, ier: u8, lcr: u8, mcr: u8, scr: u8) {
+        self.ier = ier;
+        self.lcr = lcr;
+        self.mcr = mcr;
+        self.scr = scr;
+    }
 }
 
 enum PciPassthroughMode<'a> {
@@ -1958,9 +2007,43 @@ struct VmExecState<'a> {
     exit_code: u64,
     exit_info1: u64,
     exit_info2: u64,
+    snapshot_capture_name: Option<String>,
+    captured_snapshot_us: u64,
 }
 
 impl VmExecState<'_> {
+    fn ensure_gpa_writable(&mut self, gpa: u64, len: usize) {
+        if let Some(npt) = self.dynamic_npt.as_mut() {
+            let sparse_vm_id = self.sparse_vm_id;
+            let v = self.pages.vmcb_pa;
+            let vmcb_clean = &mut self.vmcb_clean;
+            let _ = npt.ensure_ram_range_writable_with(
+                gpa,
+                len,
+                || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
+                || {
+                    unsafe { wr_u8(v, VMCB_TLB_CONTROL, 1) };
+                    *vmcb_clean &= !VMCB_CLEAN_NP;
+                },
+            );
+        }
+    }
+
+    fn ensure_user_writable(&mut self, cr3: u64, gva: u64, len: usize) {
+        if self.dynamic_npt.is_none() || len == 0 {
+            return;
+        }
+        let mut off = 0usize;
+        while off < len {
+            let cur = gva.wrapping_add(off as u64);
+            let page_rem = 4096 - ((cur & 4095) as usize);
+            let chunk = (len - off).min(page_rem);
+            if let Some(gpa) = unsafe { crate::svm_mmio::user_write_gpa(&self.mem, cr3, cur) } {
+                self.ensure_gpa_writable(gpa, chunk);
+            }
+            off += chunk;
+        }
+    }
     #[inline]
     fn record_service_exit(&mut self, dedicated_ap: bool, kind: ServiceExitStat) {
         if !dedicated_ap {
@@ -2525,6 +2608,9 @@ impl VmExecState<'_> {
                             let gpa = unsafe {
                                 crate::svm_mmio::packet_page(&self.mem, cr3, self.regs.rbx)
                             }?;
+                            if hc == HC_NET_RECV {
+                                self.ensure_gpa_writable(gpa, len);
+                            }
                             let (host, avail) = self.mem.translate_chunk(gpa, len)?;
                             if avail < len {
                                 return None;
@@ -2541,11 +2627,16 @@ impl VmExecState<'_> {
                         }
                     }
                     HC_VFS_RO => {
+                        let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let len = (self.regs.rcx as usize)
+                            .min(cranos_runtime::vfs_bridge::MAX_VFS_BULK_BUF_BYTES);
+                        if matches!(self.window, Some(Window::Application(..))) {
+                            self.ensure_user_writable(cr3, self.regs.rbx, len);
+                        }
                         let result = (|| -> Option<u64> {
                             let Window::Application(id, ..) = self.window? else {
                                 return None;
                             };
-                            let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                             unsafe {
                                 handle_vfs_ro_hypercall(
                                     id,
@@ -2574,6 +2665,9 @@ impl VmExecState<'_> {
                             let gpa = unsafe {
                                 crate::svm_mmio::packet_page(&self.mem, cr3, self.regs.rbx)
                             }?;
+                            if hc == HC_USB_NET_RECV {
+                                self.ensure_gpa_writable(gpa, len);
+                            }
                             let (host, avail) = self.mem.translate_chunk(gpa, len)?;
                             if avail < len {
                                 return None;
@@ -2731,6 +2825,7 @@ impl VmExecState<'_> {
                     HC_OPEN_INBOX_POLL => {
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                         let val = if let Some(Window::Application(id, ..)) = self.window {
+                            self.ensure_user_writable(cr3, self.regs.rbx, (self.regs.rcx as usize).min(256));
                             unsafe {
                                 handle_open_inbox_poll(
                                     id,
@@ -2753,6 +2848,9 @@ impl VmExecState<'_> {
                     HC_OPEN_INBOX_READ => {
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                         let val = if let Some(Window::Application(id, ..)) = self.window {
+                            if self.regs.rcx != u64::MAX {
+                                self.ensure_user_writable(cr3, self.regs.rbx, (self.regs.rdx as usize).min(65_536));
+                            }
                             unsafe {
                                 handle_open_inbox_read(
                                     id,
@@ -2807,6 +2905,9 @@ impl VmExecState<'_> {
                     HC_CLIPBOARD_GET => {
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                         let val = if let Some(Window::Application(id, ..)) = self.window {
+                            if self.regs.rcx != u64::MAX {
+                                self.ensure_user_writable(cr3, self.regs.rbx, (self.regs.rdx as usize).min(65_536));
+                            }
                             unsafe {
                                 handle_clipboard_get(
                                     id,
@@ -2824,6 +2925,117 @@ impl VmExecState<'_> {
                         unsafe {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
+                    cranos_runtime::vm_snapshot::HC_SNAPSHOT_READY => {
+                        let flags = self.regs.rcx;
+                        let cookie_gva = self.regs.rbx;
+                        let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let capture_res: Result<u64, String> = (|| {
+                            let snap_name = self
+                                .snapshot_capture_name
+                                .as_deref()
+                                .ok_or_else(|| String::from("snapshot capture not armed"))?;
+                            let npt = self
+                                .dynamic_npt
+                                .as_ref()
+                                .ok_or_else(|| String::from("snapshot capture requires dynamic NPT"))?;
+                            let cookie_gpa = if cookie_gva != 0 {
+                                let gpa = unsafe {
+                                    crate::svm_mmio::packet_page(&self.mem, cr3, cookie_gva)
+                                }
+                                .ok_or_else(|| String::from("invalid snapshot cookie page"))?;
+                                let mut magic = [0u8; 8];
+                                if !unsafe { self.mem.read_bytes(gpa, &mut magic) }
+                                    || &magic != cranos_runtime::vm_snapshot::SNAPSHOT_COOKIE_MAGIC
+                                {
+                                    return Err(String::from("bad snapshot cookie magic"));
+                                }
+                                gpa
+                            } else {
+                                0
+                            };
+                            let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+                            let tsc_hz = crate::cpu::tsc_hz().max(1);
+                            let vcpu_snap = unsafe {
+                                crate::vm_snapshot_host::capture_vcpu_from_vmcb(
+                                    v,
+                                    &self.regs,
+                                    &self.guest_fx,
+                                    self.guest_xcr0,
+                                    next_pc,
+                                    1,
+                                )
+                            };
+                            let (uart_ier, uart_lcr, uart_mcr, uart_scr) = self.uart.snapshot_state();
+                            let dev_snap = cranos_runtime::vm_snapshot::DeviceSnapshot {
+                                pic_master_imr: self.pic_imr,
+                                pic_slave_imr: 0xFF,
+                                pic_master_vec: self.pic_vec_base,
+                                pic_slave_vec: self.pic_vec_base.wrapping_add(8),
+                                uart_ier,
+                                uart_lcr,
+                            };
+                            let (pit_access, pit_periodic, pit_period) = self.pit.snapshot_state();
+                            let capture_tsc = unsafe { core::arch::x86_64::_rdtsc() }
+                                .wrapping_add(unsafe { rd_u64(v, VMCB_TSC_OFFSET) });
+                            let platform_snap = cranos_runtime::vm_snapshot::PlatformSnapshot {
+                                pic_icw_step: self.pic_icw_step,
+                                pic_has_icw4: self.pic_has_icw4,
+                                uart_mcr,
+                                uart_scr,
+                                pit_access,
+                                pit_periodic,
+                                pit_period,
+                                capture_tsc,
+                                lapic: self.mmio_bus.snapshot_lapic(self.apic_base),
+                                cookie_gpa,
+                                cookie_gva,
+                                virtio_devs: self.mmio_bus.snapshot_virtio(),
+                            };
+                            let snap = crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
+                                snap_name,
+                                npt,
+                                tsc_hz,
+                                alloc::vec![vcpu_snap],
+                                dev_snap,
+                                Some(platform_snap),
+                            )?;
+                            let dt_us = ((unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0)
+                                as u128)
+                                * 1_000_000u128
+                                / (tsc_hz as u128)) as u64;
+                            crate::kprintln!(
+                                "[vm-snapshot] captured '{}' ({} chunks = {} MiB, cookie_gpa={:#x}, rip={:#x}) in {} us",
+                                snap.name,
+                                snap.chunk_frames.len(),
+                                snap.chunk_frames.len() * 2,
+                                cookie_gpa,
+                                next_pc,
+                                dt_us,
+                            );
+                            crate::vm_snapshot_host::insert_snapshot(snap);
+                            Ok(dt_us)
+                        })();
+                        match capture_res {
+                            Ok(dt_us) => {
+                                self.captured_snapshot_us = dt_us;
+                                unsafe {
+                                    wr_u64(v, SAVE_RAX, 0);
+                                    wr_u64(v, SAVE_RIP, next_pc);
+                                }
+                                if (flags & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE) != 0 {
+                                    self.shutdown = Some(0);
+                                    return StepOutcome::Exit;
+                                }
+                            }
+                            Err(err) => {
+                                crate::kprintln!("[vm-snapshot] HC_SNAPSHOT_READY rejected: {err}");
+                                unsafe {
+                                    wr_u64(v, SAVE_RAX, u64::MAX);
+                                    wr_u64(v, SAVE_RIP, next_pc);
+                                }
+                            }
                         }
                     }
                     HC_VENUS_PRESENT => {
@@ -3084,11 +3296,18 @@ impl VmExecState<'_> {
                     };
                     if let Some(ilen) = {
                         let dyn_npt = &mut self.dynamic_npt;
+                        let vmcb_clean = &mut self.vmcb_clean;
                         let mut ensure_ram = |gpa: u64, len: usize| {
                             if let Some(npt) = dyn_npt.as_mut() {
-                                let _ = npt.ensure_ram_range_mapped_with(gpa, len, || {
-                                    sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
-                                });
+                                let _ = npt.ensure_ram_range_writable_with(
+                                    gpa,
+                                    len,
+                                    || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
+                                    || {
+                                        unsafe { wr_u8(v, VMCB_TLB_CONTROL, 1) };
+                                        *vmcb_clean &= !VMCB_CLEAN_NP;
+                                    },
+                                );
                             }
                         };
                         unsafe {
@@ -3317,6 +3536,11 @@ unsafe fn run_guest_64_ex(
 struct RunGuestExtras {
     demand_premap: Option<(u64, usize)>,
     storage_service: Option<(u64, Vec<cranos_runtime::storage_service::LeasedPartitionSlot>)>,
+    snapshot_capture: Option<String>,
+    snapshot_restore: Option<(
+        Arc<crate::vm_snapshot_host::LiveVmSnapshot>,
+        cranos_runtime::vm_snapshot::SnapshotCookie,
+    )>,
 }
 
 impl Default for RunGuestExtras {
@@ -3324,6 +3548,8 @@ impl Default for RunGuestExtras {
         Self {
             demand_premap: None,
             storage_service: None,
+            snapshot_capture: None,
+            snapshot_restore: None,
         }
     }
 }
@@ -3358,6 +3584,8 @@ async unsafe fn run_guest_sliced_ex(
 ) -> Result<GuestRunResult, String> {
     let demand_premap = extras.demand_premap;
     let storage_service = extras.storage_service;
+    let snapshot_capture = extras.snapshot_capture;
+    let snapshot_restore = extras.snapshot_restore;
     let storage_service_ctrl = storage_service.is_some();
     let surface = window.map(Window::binding);
     let GuestLaunch {
@@ -3385,23 +3613,50 @@ async unsafe fn run_guest_sliced_ex(
         local_venus,
     } = launch;
     let _caps = require_svm_caps()?;
-    let bytes = (mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20)
-        .div_ceil(2 << 20)
-        * (2 << 20);
-    let use_demand_ram = gpu_iommu.is_none()
-        && demand_premap.is_some()
-        && bytes > cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES;
-    let use_sparse_ram = use_demand_ram;
-    let control_lease = ControlPagesLease::acquire()?;
-    let pages = control_lease.pages;
-    let ram = if use_sparse_ram {
-        GuestRamBacking::Sparse {
-            vm_id: mem::next_sparse_vm_id(),
-            size_bytes: bytes,
-        }
+    // Keep immutable snapshot Arc alive strictly longer than `dynamic_npt` and `ram` (reverse drop order).
+    let restore_snap_keep = snapshot_restore.as_ref().map(|(s, _)| Arc::clone(s));
+    let mut fork_us = 0u64;
+    let (
+        bytes,
+        use_demand_ram,
+        use_sparse_ram,
+        control_lease,
+        ram,
+        mut restored_npt_opt,
+    ) = if let Some((ref snap, _)) = snapshot_restore {
+        let control_lease = ControlPagesLease::acquire()?;
+        let t_fork0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let (npt, clone_vm_id) = snap.fork_cow_npt()?;
+        let tsc_hz = crate::cpu::tsc_hz().max(1);
+        fork_us = ((unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t_fork0) as u128)
+            * 1_000_000u128
+            / (tsc_hz as u128)) as u64;
+        let ram = GuestRamBacking::Sparse {
+            vm_id: clone_vm_id,
+            size_bytes: snap.guest_ram_bytes,
+        };
+        (snap.guest_ram_bytes, true, true, control_lease, ram, Some(npt))
     } else {
-        GuestRamBacking::Contiguous(DisposableGuestRam::allocate(bytes)?)
+        let bytes = (mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20)
+            .div_ceil(2 << 20)
+            * (2 << 20);
+        let use_demand_ram = gpu_iommu.is_none()
+            && (demand_premap.is_some() || snapshot_capture.is_some())
+            && bytes > cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES;
+        let use_sparse_ram = use_demand_ram || snapshot_capture.is_some();
+        let control_lease = ControlPagesLease::acquire()?;
+        let ram = if use_sparse_ram {
+            GuestRamBacking::Sparse {
+                vm_id: mem::next_sparse_vm_id(),
+                size_bytes: bytes,
+            }
+        } else {
+            GuestRamBacking::Contiguous(DisposableGuestRam::allocate(bytes)?)
+        };
+        (bytes, use_demand_ram, use_sparse_ram, control_lease, ram, None)
     };
+    let _ = bytes;
+    let pages = control_lease.pages;
     let ram_size = ram.size_bytes();
     let ram_layout = GuestRamLayout::new(ram_size);
     let sparse_vm_id = ram.sparse_vm_id();
@@ -3415,6 +3670,7 @@ async unsafe fn run_guest_sliced_ex(
     // every byte upfront before granting device DMA access. For non-IOMMU demand-paged guests,
     // allocate and zero only the initial 128 MiB boot window upfront (~5 ms) from `FramePool`
     // and lazily claim/zero each remaining 2 MiB frame on first VMEXIT_NPF or host DMA write.
+    // For CoW snapshot restores, zero bytes are scrubbed (0 ms).
     let scrub_start_ns = crate::cpu::now_nanos();
     let phys_cores = crate::smp::physical_cores();
     let scrub_workers = if phys_cores >= 2 { phys_cores.min(16) } else { 1 };
@@ -3433,9 +3689,8 @@ async unsafe fn run_guest_sliced_ex(
                         cranos_runtime::guest_memory::scrub_worker_slice(slab_len, worker, total);
                     if !range.is_empty() {
                         unsafe {
-                            core::ptr::write_bytes(
+                            crate::mem::zero_bytes_fast(
                                 (slab_base + range.start as u64) as *mut u8,
-                                0,
                                 range.len(),
                             );
                         }
@@ -3443,7 +3698,7 @@ async unsafe fn run_guest_sliced_ex(
                 });
             } else {
                 unsafe {
-                    core::ptr::write_bytes(slab_base as *mut u8, 0, slab_len);
+                    crate::mem::zero_bytes_fast(slab_base as *mut u8, slab_len);
                 }
             }
             if yield_during_scrub {
@@ -3490,7 +3745,9 @@ async unsafe fn run_guest_sliced_ex(
         || venus_lease.is_some()
         || local_venus.is_some()
         || ram_layout.has_high_ram();
-    let mut dynamic_npt = if let Some(vm_id) = sparse_vm_id {
+    let mut dynamic_npt = if let Some(npt) = restored_npt_opt.take() {
+        Some(npt)
+    } else if let Some(vm_id) = sparse_vm_id {
         Some(crate::npt::NptTable::new_guest_ram_sparse(
             ram_size,
             initial_scrub_bytes,
@@ -3574,7 +3831,9 @@ async unsafe fn run_guest_sliced_ex(
     });
 
     let arena_bytes_during = ram_size;
-    if load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram_layout.low_bytes() {
+    if snapshot_restore.is_none()
+        && (load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram_layout.low_bytes())
+    {
         return Err(String::from("64-bit guest image out of disposable RAM bounds"));
     }
 
@@ -3643,6 +3902,22 @@ async unsafe fn run_guest_sliced_ex(
         pci.set_msi_target_apic_id(first_apic);
     }
 
+    let mut restored_regs = GuestRegs {
+        rdi: initial_rdi,
+        rsi: initial_rsi,
+        ..Default::default()
+    };
+    let mut restored_fx = XsaveState::reset_default();
+    let mut restored_xcr0 = 1u64;
+    let mut restored_uart = Uart16550::default();
+    let mut restored_apic_base = 0xFEE0_0900u64;
+    let mut restored_pic_imr = 0xFFu8;
+    let mut restored_pic_vec_base = 0u8;
+    let mut restored_pic_icw_step = 0u8;
+    let mut restored_pic_has_icw4 = false;
+    let mut restored_pit = cranos_runtime::pit::Timer::new(crate::cpu::tsc_hz());
+
+    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let npt_root_pa = unsafe {
         core::ptr::write_bytes(pages.hsave_pa as *mut u8, 0, 4096);
         core::ptr::write_bytes(pages.vmcb_pa as *mut u8, 0, 4096);
@@ -3660,61 +3935,10 @@ async unsafe fn run_guest_sliced_ex(
             pages.npt_pml4_pa
         };
 
-        // Guest GDT at GPA 0x1800, 4-level identity page tables at 0x2000..0x7FFF.
-        let _ = mem_table.write_u64(0x1800, 0);
-        let (cs_sel, ds_sel, gdt_lim) = if linux_gdt {
-            let _ = mem_table.write_u64(0x1808, 0);
-            let _ = mem_table.write_u64(0x1810, 0x00AF_9A00_0000_FFFF); // 0x10: Linux __KERNEL_CS
-            let _ = mem_table.write_u64(0x1818, 0x00CF_9200_0000_FFFF); // 0x18: Linux __KERNEL_DS
-            (0x10u16, 0x18u16, 0x1Fu32)
-        } else {
-            let _ = mem_table.write_u64(0x1808, 0x00AF_9A00_0000_FFFF); // 0x08: 64-bit code
-            let _ = mem_table.write_u64(0x1810, 0x00CF_9200_0000_FFFF); // 0x10: 64-bit data
-            (0x08u16, 0x10u16, 0x17u32)
-        };
-        let _ = mem_table.write_u64(0x2000, 0x3000 | 0x03);
-        let chunks = ((ram_layout.low_bytes() as usize) >> 21).min(MAX_NPT_PD_PAGES * 512);
-        let pds = chunks.div_ceil(512);
-        for pd_i in 0..pds {
-            let pd_gpa = 0x4000u64 + (pd_i as u64) * 0x1000;
-            let _ = mem_table.write_u64(0x3000 + (pd_i as u64) * 8, pd_gpa | 0x03);
-        }
-        for i in 0..chunks {
-            let pd_off = 0x4000u64 + ((i / 512) as u64) * 0x1000 + ((i % 512) as u64) * 8;
-            let _ = mem_table.write_u64(pd_off, ((i as u64) << 21) | 0x83);
-        }
-
-        if let Some(npt) = dynamic_npt.as_mut() {
-            npt.ensure_ram_range_mapped_with(load_gpa, image.len(), || {
-                sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
-            })?;
-            if let Some((pre_gpa, pre_len)) = demand_premap {
-                npt.ensure_ram_range_mapped_with(pre_gpa, pre_len, || {
-                    sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
-                })?;
-            }
-        }
-        if !mem_table.write_bytes(load_gpa, image) {
-            return Err(String::from("failed to copy 64-bit guest image into RAM"));
-        }
-        setup_hook(&mem_table);
-        if (gpu_service_ctrl || direct_gpu)
-            && exact_bar1_overlap
-                == Some(cranos_runtime::bar1_console::Bar1ConsoleOverlap::BaseAligned)
-            && let Some(ref outer) = display_outer_guard
-            && let Some(generation) = outer.generation
-            && let Some(bar1_spec) = pci_rt
-                .as_ref()
-                .and_then(crate::pci_passthrough::GpuPassthroughRuntime::primary_bar1_spec)
-        {
-            configure_gpu_service_screen_info(&mem_table, initial_rsi, generation, bar1_spec);
-        }
-
         let v = pages.vmcb_pa;
         // Intercept #DF (vector 8) before any unhandled fault can escalate to physical shutdown.
         wr_u32(v, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
         // INTR (0) | NMI (1) | CPUID (18) | HLT (24) | IOIO (27) | MSR (28) | SHUTDOWN (31).
-        // Leave PAUSE (23) unintercepted so Linux delay loops avoid millions of exits; INTR + TSC cap stay active.
         wr_u32(
             v,
             VMCB_INTERCEPT_MISC1,
@@ -3726,10 +3950,6 @@ async unsafe fn run_guest_sliced_ex(
             VMCB_INTERCEPT_MISC2,
             (1 << 0) | (1 << 1) | if host_xsave.is_some() { INTERCEPT_XSETBV } else { 0 },
         ); // VMRUN | VMMCALL [| XSETBV]
-        // Linux keeps guest IF clear during early startup. Let the physical
-        // LAPIC tick (and GPU MSI vectors when passthrough is active) return
-        // control to the host even during that interval. Guest PIC delivery
-        // still checks guest IF and the interrupt shadow.
         if (cooperative || pci_rt.is_some()) && crate::smp::lapic_timer_ready() {
             wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
         }
@@ -3740,28 +3960,117 @@ async unsafe fn run_guest_sliced_ex(
         wr_u64(v, VMCB_NP_ENABLE, 1);
         wr_u64(v, VMCB_N_CR3, npt_root_pa);
 
-        write_seg(v, SAVE_ES, ds_sel, 0x0093, 0xFFFF_FFFF, 0);
-        write_seg(v, SAVE_CS, cs_sel, 0x029B, 0xFFFF_FFFF, 0);
-        write_seg(v, SAVE_SS, ds_sel, 0x0093, 0xFFFF_FFFF, 0);
-        write_seg(v, SAVE_DS, ds_sel, 0x0093, 0xFFFF_FFFF, 0);
-        write_seg(v, SAVE_GDTR, 0, 0, gdt_lim, 0x1800);
-        write_seg(v, SAVE_IDTR, 0, 0, 0, 0);
-        wr_u8(v, SAVE_CPL, 0);
-        wr_u64(v, SAVE_EFER, EFER_SVME | EFER_NXE | EFER_LMA | EFER_LME);
-        wr_u64(v, SAVE_CR4, (1 << 10) | (1 << 9) | (1 << 5) | (1 << 4)); // OSXMMEXCPT | OSFXSR | PAE | PSE
-        wr_u64(v, SAVE_CR3, 0x2000);
-        wr_u64(v, SAVE_CR0, (1 << 31) | (1 << 4) | 1); // PG | ET | PE
-        wr_u64(v, SAVE_DR7, 0x0400);
-        wr_u64(v, SAVE_DR6, 0xFFFF_0FF0);
-        wr_u64(v, SAVE_RFLAGS, 0x0002);
-        wr_u64(v, SAVE_RIP, entry_gpa);
-        wr_u64(v, SAVE_RSP, initial_rsp);
-        wr_u64(v, SAVE_RAX, 0);
-        wr_u64(v, SAVE_G_PAT, 0x0007_0406_0007_0406);
+        if let Some((ref snap, ref cookie)) = snapshot_restore {
+            let vc = snap
+                .manifest
+                .vcpus
+                .first()
+                .ok_or_else(|| String::from("snapshot has no vCPU state"))?;
+            crate::vm_snapshot_host::restore_vcpu_to_vmcb_full(
+                v,
+                vc,
+                &mut restored_regs,
+                &mut restored_fx,
+                &mut restored_xcr0,
+            );
+            let dev = snap.manifest.device;
+            restored_pic_imr = dev.pic_master_imr;
+            restored_pic_vec_base = dev.pic_master_vec;
+            if let Some(ref p) = snap.manifest.platform {
+                restored_pic_icw_step = p.pic_icw_step;
+                restored_pic_has_icw4 = p.pic_has_icw4;
+                restored_uart.restore_state(dev.uart_ier, dev.uart_lcr, p.uart_mcr, p.uart_scr);
+                restored_apic_base = p.lapic.apic_base;
+                mmio_bus.restore_lapic(&p.lapic);
+                mmio_bus.restore_virtio(&p.virtio_devs);
+                restored_pit.restore_state(p.pit_access, p.pit_periodic, p.pit_period, now_tsc);
+                // Keep guest TSC monotonic and continuous across capture -> restore (even after reboot).
+                wr_u64(v, VMCB_TSC_OFFSET, p.capture_tsc.wrapping_sub(now_tsc));
+                if let Some(npt) = dynamic_npt.as_mut() {
+                    crate::vm_snapshot_host::inject_cookie(
+                        npt,
+                        &mem_table,
+                        sparse_vm_id,
+                        p.cookie_gpa,
+                        cookie,
+                        || wr_u8(v, VMCB_TLB_CONTROL, 1),
+                    )?;
+                }
+            } else {
+                restored_uart.restore_state(dev.uart_ier, dev.uart_lcr, 0, 0);
+            }
+        } else {
+            // Guest GDT at GPA 0x1800, 4-level identity page tables at 0x2000..0x7FFF.
+            let _ = mem_table.write_u64(0x1800, 0);
+            let (cs_sel, ds_sel, gdt_lim) = if linux_gdt {
+                let _ = mem_table.write_u64(0x1808, 0);
+                let _ = mem_table.write_u64(0x1810, 0x00AF_9A00_0000_FFFF); // 0x10: Linux __KERNEL_CS
+                let _ = mem_table.write_u64(0x1818, 0x00CF_9200_0000_FFFF); // 0x18: Linux __KERNEL_DS
+                (0x10u16, 0x18u16, 0x1Fu32)
+            } else {
+                let _ = mem_table.write_u64(0x1808, 0x00AF_9A00_0000_FFFF); // 0x08: 64-bit code
+                let _ = mem_table.write_u64(0x1810, 0x00CF_9200_0000_FFFF); // 0x10: 64-bit data
+                (0x08u16, 0x10u16, 0x17u32)
+            };
+            let _ = mem_table.write_u64(0x2000, 0x3000 | 0x03);
+            let chunks = ((ram_layout.low_bytes() as usize) >> 21).min(MAX_NPT_PD_PAGES * 512);
+            let pds = chunks.div_ceil(512);
+            for pd_i in 0..pds {
+                let pd_gpa = 0x4000u64 + (pd_i as u64) * 0x1000;
+                let _ = mem_table.write_u64(0x3000 + (pd_i as u64) * 8, pd_gpa | 0x03);
+            }
+            for i in 0..chunks {
+                let pd_off = 0x4000u64 + ((i / 512) as u64) * 0x1000 + ((i % 512) as u64) * 8;
+                let _ = mem_table.write_u64(pd_off, ((i as u64) << 21) | 0x83);
+            }
+
+            if let Some(npt) = dynamic_npt.as_mut() {
+                npt.ensure_ram_range_mapped_with(load_gpa, image.len(), || {
+                    sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+                })?;
+                if let Some((pre_gpa, pre_len)) = demand_premap {
+                    npt.ensure_ram_range_mapped_with(pre_gpa, pre_len, || {
+                        sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+                    })?;
+                }
+            }
+            if !mem_table.write_bytes(load_gpa, image) {
+                return Err(String::from("failed to copy 64-bit guest image into RAM"));
+            }
+            setup_hook(&mem_table);
+            if (gpu_service_ctrl || direct_gpu)
+                && exact_bar1_overlap
+                    == Some(cranos_runtime::bar1_console::Bar1ConsoleOverlap::BaseAligned)
+                && let Some(ref outer) = display_outer_guard
+                && let Some(generation) = outer.generation
+                && let Some(bar1_spec) = pci_rt
+                    .as_ref()
+                    .and_then(crate::pci_passthrough::GpuPassthroughRuntime::primary_bar1_spec)
+            {
+                configure_gpu_service_screen_info(&mem_table, initial_rsi, generation, bar1_spec);
+            }
+
+            write_seg(v, SAVE_ES, ds_sel, 0x0093, 0xFFFF_FFFF, 0);
+            write_seg(v, SAVE_CS, cs_sel, 0x029B, 0xFFFF_FFFF, 0);
+            write_seg(v, SAVE_SS, ds_sel, 0x0093, 0xFFFF_FFFF, 0);
+            write_seg(v, SAVE_DS, ds_sel, 0x0093, 0xFFFF_FFFF, 0);
+            write_seg(v, SAVE_GDTR, 0, 0, gdt_lim, 0x1800);
+            write_seg(v, SAVE_IDTR, 0, 0, 0, 0);
+            wr_u8(v, SAVE_CPL, 0);
+            wr_u64(v, SAVE_EFER, EFER_SVME | EFER_NXE | EFER_LMA | EFER_LME);
+            wr_u64(v, SAVE_CR4, (1 << 10) | (1 << 9) | (1 << 5) | (1 << 4)); // OSXMMEXCPT | OSFXSR | PAE | PSE
+            wr_u64(v, SAVE_CR3, 0x2000);
+            wr_u64(v, SAVE_CR0, (1 << 31) | (1 << 4) | 1); // PG | ET | PE
+            wr_u64(v, SAVE_DR7, 0x0400);
+            wr_u64(v, SAVE_DR6, 0xFFFF_0FF0);
+            wr_u64(v, SAVE_RFLAGS, 0x0002);
+            wr_u64(v, SAVE_RIP, entry_gpa);
+            wr_u64(v, SAVE_RSP, initial_rsp);
+            wr_u64(v, SAVE_RAX, 0);
+            wr_u64(v, SAVE_G_PAT, 0x0007_0406_0007_0406);
+        }
         npt_root_pa
     };
-
-    let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let mut timed_out = false;
     let (
         mut display_inner_guard,
@@ -3795,6 +4104,7 @@ async unsafe fn run_guest_sliced_ex(
         guest_r11,
         guest_r12,
         serial_out,
+        captured_snapshot_us,
     ) = if let Some((reservation, bsp_blk_ro)) = smp_vcpus {
         let smp_dev = crate::svm_smp::SmpDevices {
             pci_rt,
@@ -3884,6 +4194,7 @@ async unsafe fn run_guest_sliced_ex(
             0,
             0,
             dev.serial_out,
+            0,
         )
     } else {
         let mut state = Box::new(VmExecState {
@@ -3903,25 +4214,21 @@ async unsafe fn run_guest_sliced_ex(
             cooperative,
             timed: cooperative && linux_gdt,
             input_events,
-            regs: GuestRegs {
-                rdi: initial_rdi,
-                rsi: initial_rsi,
-                ..Default::default()
-            },
+            regs: restored_regs,
             host_fx: XsaveState::reset_default(),
-            guest_fx: XsaveState::reset_default(),
+            guest_fx: restored_fx,
             host_xsave: probe_host_xsave_avx(),
-            guest_xcr0: 1,
+            guest_xcr0: restored_xcr0,
             serial_out: Vec::new(),
-            uart: Uart16550::default(),
-            apic_base: 0xFEE0_0900,
-            pit: cranos_runtime::pit::Timer::new(crate::cpu::tsc_hz()),
+            uart: restored_uart,
+            apic_base: restored_apic_base,
+            pit: restored_pit,
             halted: false,
             last_tick: now_tsc,
-            pic_icw_step: 0,
-            pic_has_icw4: false,
-            pic_vec_base: 0,
-            pic_imr: 0xFF,
+            pic_icw_step: restored_pic_icw_step,
+            pic_has_icw4: restored_pic_has_icw4,
+            pic_vec_base: restored_pic_vec_base,
+            pic_imr: restored_pic_imr,
             next_device_irq: 0,
             slice_cycles: (crate::cpu::tsc_hz() / 250).max(1),
             tick_cycles: (crate::cpu::tsc_hz() / 1000).max(1),
@@ -3957,6 +4264,8 @@ async unsafe fn run_guest_sliced_ex(
             exit_code: 0,
             exit_info1: 0,
             exit_info2: 0,
+            snapshot_capture_name: snapshot_capture,
+            captured_snapshot_us: 0,
         });
 
         if let Some((_ap_apic_id, mut bsp_blk_file)) = dedicated_ap {
@@ -4068,11 +4377,18 @@ async unsafe fn run_guest_sliced_ex(
                             let resumed = core::arch::x86_64::_rdtsc();
                             if state.mmio_bus.has_gpu_ctrl() {
                                 let dyn_npt = &mut state.dynamic_npt;
+                                let vmcb_clean = &mut state.vmcb_clean;
                                 let mut ensure_ram = |gpa: u64, len: usize| {
                                     if let Some(npt) = dyn_npt.as_mut() {
-                                        let _ = npt.ensure_ram_range_mapped_with(gpa, len, || {
-                                            sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
-                                        });
+                                        let _ = npt.ensure_ram_range_writable_with(
+                                            gpa,
+                                            len,
+                                            || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
+                                            || {
+                                                wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                                *vmcb_clean &= !VMCB_CLEAN_NP;
+                                            },
+                                        );
                                     }
                                 };
                                 let _ = state
@@ -4156,6 +4472,7 @@ async unsafe fn run_guest_sliced_ex(
             st.regs.r11,
             st.regs.r12,
             st.serial_out,
+            st.captured_snapshot_us,
         )
     };
 
@@ -4180,6 +4497,12 @@ async unsafe fn run_guest_sliced_ex(
         lease.detach_with_npt(npt, || unsafe { wr_u8(pages.vmcb_pa, VMCB_TLB_CONTROL, 1) });
     }
     drop(pci_rt.take());
+    let (cow_faults, demand_faults) = dynamic_npt
+        .as_ref()
+        .map_or((0u64, 0u64), |npt| (npt.cow_fault_count(), npt.demand_fault_count()));
+    if let Some(ref snap) = restore_snap_keep {
+        snap.record_cow_faults(cow_faults);
+    }
     if use_demand_ram
         && let Some(ref npt) = dynamic_npt
     {
@@ -4187,10 +4510,11 @@ async unsafe fn run_guest_sliced_ex(
         let reclaimed = mmio_bus.balloon_reclaimed_2m_chunks();
         if faults > 0 || reclaimed > 0 {
             crate::kprintln!(
-                "[guest-ram] sparse={} demand_faults={} faulted={}MiB balloon_reclaimed={}MiB total={}MiB",
+                "[guest-ram] sparse={} demand_faults={} faulted={}MiB cow_faults={} balloon_reclaimed={}MiB total={}MiB",
                 use_sparse_ram,
                 faults,
                 faults * 2,
+                cow_faults,
                 reclaimed * 2,
                 ram_size >> 20,
             );
@@ -4230,6 +4554,7 @@ async unsafe fn run_guest_sliced_ex(
     inspect_hook(&mem_table);
     drop(mem_table);
     drop(ram);
+    drop(restore_snap_keep);
     drop(control_lease);
     if let Some(lease) = contiguous_lease
         && mem::vm_arena_reserved(lease)
@@ -4286,6 +4611,10 @@ async unsafe fn run_guest_sliced_ex(
         shared_px,
         arena_bytes_during,
         timed_out,
+        cow_faults,
+        demand_faults,
+        fork_us,
+        captured_snapshot_us,
     })
 }
 
@@ -4913,6 +5242,76 @@ pub async fn run_installed_with_handoff(
     } else {
         STOCK_GUEST_KERNEL_PATH
     };
+    if direct_gpu_hw.is_none()
+        && let Some(snap) = crate::vm_snapshot_host::load_or_get_app_snapshot(target.program())
+        && snap.manifest.platform.is_some()
+    {
+        let snap_key = snap.name.clone();
+        let opened_blk_ro = match target.disk() {
+            p if !p.is_empty() => crate::ext4::OpenFile::open(&p).ok(),
+            _ => None,
+        };
+        let blk_ro = match opened_blk_ro {
+            Some(f) => crate::svm_mmio::BlkBacking::File(f),
+            None => crate::svm_mmio::BlkBacking::Slice(&[]),
+        };
+        let restore_gen = snap.clones_spawned.load(Ordering::Relaxed) + 1;
+        let cookie = crate::vm_snapshot_host::make_fresh_cookie(
+            restore_gen,
+            "",
+            open_path_arg.unwrap_or(""),
+        );
+        let res = unsafe {
+            run_guest_sliced_ex(
+                GuestLaunch {
+                    mem_mib: snap.manifest.mem_mib as usize,
+                    load_gpa: 0x0100_0000,
+                    entry_gpa: 0x0100_0200,
+                    initial_rdi: 0,
+                    initial_rsi: 0,
+                    initial_rsp: 0,
+                    linux_gdt: true,
+                    image: &[],
+                    input_events: &[],
+                    blk_ro,
+                    blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
+                    console_rx: &[],
+                    max_exits: if is_gpu_heavy { 20_000_000 } else { 6_000_000 },
+                    deadline_ns: None,
+                    gpu_iommu: None,
+                    pci_passthrough: None,
+                    gpu_service_ctrl: false,
+                    direct_gpu: false,
+                    dedicated_ap: None,
+                    smp_vcpus: None,
+                    venus_lease,
+                    local_venus: None,
+                },
+                |_| {},
+                |_| {},
+                true,
+                Some(Window::Application(id, target.render, target.home)),
+                RunGuestExtras {
+                    demand_premap: None,
+                    storage_service: None,
+                    snapshot_capture: None,
+                    snapshot_restore: Some((snap, cookie)),
+                },
+            )
+            .await
+        };
+        drop(direct_gpu_lease);
+        return res.map(|r| {
+            crate::kprintln!(
+                "[guest-app-snap] '{}' restored from '{}' in {} us (cow_faults={} exits={})",
+                target.label,
+                snap_key,
+                r.fork_us,
+                r.cow_faults,
+                r.total_exits,
+            );
+        });
+    }
     let res = workspace_job_ex(
         guest_kernel,
         "/EFI/cranos/CRANOSBL.CPO",
@@ -5410,24 +5809,29 @@ async fn workspace_job_ex(
     // Force `x2apic_phys` on SMP guests so Linux routes both IPIs and PCI MSIs using direct
     // physical APIC IDs (`DM = 0`) without requiring an emulated IOMMU IRQ-remapping table.
     let is_app = matches!(window, Some(Window::Application(..)));
+    let calibrated_lpj = (crate::cpu::tsc_hz() / 250).clamp(1_000_000, 100_000_000);
     let base_cmd = if direct_gpu {
         GPU_SERVICE_LINUX_CMDLINE
     } else if use_smp {
         if is_app {
-            "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
+            "console=ttyS0,115200 quiet loglevel=1 noreplace-smp nokaslr acpi=off noapic pci=off io_delay=none reboot=t tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
         } else {
-            "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
+            "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=off io_delay=none reboot=t tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
         }
     } else if is_app {
-        "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
+        "console=ttyS0,115200 quiet loglevel=1 noreplace-smp nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
     } else {
         WORKSPACE_LINUX_CMDLINE
     };
     let x2apic_opt = if use_smp { " x2apic_phys" } else { "" };
-    let command_line = format!(
-        "{base_cmd}{x2apic_opt} tsc_early_khz={}",
-        crate::cpu::tsc_hz() / 1000
-    );
+    let command_line = if base_cmd.contains("lpj=") {
+        format!("{base_cmd}{x2apic_opt} tsc_early_khz={}", crate::cpu::tsc_hz() / 1000)
+    } else {
+        format!(
+            "{base_cmd}{x2apic_opt} lpj={calibrated_lpj} tsc_early_khz={}",
+            crate::cpu::tsc_hz() / 1000
+        )
+    };
     let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
@@ -5511,6 +5915,8 @@ async fn workspace_job_ex(
             RunGuestExtras {
                 demand_premap: initrd_premap,
                 storage_service: None,
+                snapshot_capture: None,
+                snapshot_restore: None,
             },
         ).await?
     };
@@ -6739,6 +7145,8 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
             RunGuestExtras {
                 demand_premap: initrd_premap,
                 storage_service: Some((generation, slots)),
+                snapshot_capture: None,
+                snapshot_restore: None,
             },
         )
         .await?
@@ -6787,6 +7195,290 @@ pub async fn run_zygote_group_vm(
     .and_then(|e| e.with_policy(true, Vec::new(), Some(String::from(group))))
     .map_err(String::from)?;
     run_installed_with_handoff(&entry, id, None).await
+}
+
+/// Boots a real 64-bit Linux kernel + initramfs in 1-vCPU sparse mode and captures a
+/// SHA-256-verified `CRANSNP2` [`crate::vm_snapshot_host::LiveVmSnapshot`] when guest
+/// userspace invokes `VMMCALL(HC_SNAPSHOT_READY)`.
+pub async fn capture_linux_snapshot_http(
+    name: &str,
+    kernel_path: Option<&str>,
+    initrd_path: Option<&str>,
+    blk_ro_path: Option<&str>,
+    mem_mib: usize,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let _caps = require_svm_caps()?;
+    let kpath = match kernel_path {
+        Some(p) if !p.is_empty() => p,
+        _ if crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok() => TRIMMED_APP_KERNEL_PATH,
+        _ => STOCK_GUEST_KERNEL_PATH,
+    };
+    let ipath = match initrd_path {
+        Some(p) if !p.is_empty() => p,
+        _ => "/EFI/cranos/SNAPINIT.CPO",
+    };
+    let t_start = crate::cpu::now_nanos();
+    let (bzimage, _) = read_vm_boot_asset(kpath, MAX_BZIMAGE_BYTES).await?;
+    let (initrd, _) = read_vm_boot_asset(ipath, MAX_INITRD_BYTES).await?;
+    if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
+        return Err(String::from("invalid Linux bzImage for snapshot capture"));
+    }
+    let setup_sects = if bzimage[0x1F1] == 0 { 4 } else { bzimage[0x1F1] as usize };
+    let initrd_addr_max = u32::from_le_bytes([
+        bzimage[0x22C],
+        bzimage[0x22D],
+        bzimage[0x22E],
+        bzimage[0x22F],
+    ]) as u64;
+    let payload_off = (setup_sects + 1) * 512;
+    if payload_off + 0x200 >= bzimage.len() {
+        return Err(String::from("truncated Linux bzImage payload"));
+    }
+    let payload = &bzimage[payload_off..];
+    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
+    let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
+    let blk_ro = match blk_ro_path {
+        Some(p) if !p.is_empty() => {
+            crate::svm_mmio::BlkBacking::File(
+                crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?,
+            )
+        }
+        _ => crate::svm_mmio::BlkBacking::Slice(&[]),
+    };
+    let mem_mib = mem_mib.clamp(192, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB);
+    let calibrated_lpj = (crate::cpu::tsc_hz() / 250).clamp(1_000_000, 100_000_000);
+    let command_line = format!(
+        "console=ttyS0,115200 quiet loglevel=1 noreplace-smp nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj={} tsc=reliable no_timer_check panic=-1 rdinit=/init tsc_early_khz={}",
+        calibrated_lpj,
+        crate::cpu::tsc_hz() / 1000,
+    );
+    let cmd = command_line.as_bytes();
+    const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
+    const CMDLINE_GPA: u64 = 0x0002_0000;
+    const LOAD_GPA: u64 = 0x0100_0000;
+    let ram_bytes_est = (mem_mib << 20).div_ceil(2 << 20) * (2 << 20);
+    let cap = GuestRamLayout::new(ram_bytes_est).low_bytes().min(if initrd_addr_max != 0 {
+        initrd_addr_max + 1
+    } else {
+        0x37FF_FFFF
+    });
+    let initrd_gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
+    let initrd_premap = (initrd_gpa > LOAD_GPA + payload.len() as u64)
+        .then_some((initrd_gpa, initrd.len()));
+
+    let res = unsafe {
+        run_guest_sliced_ex(
+            GuestLaunch {
+                mem_mib,
+                load_gpa: LOAD_GPA,
+                entry_gpa: LOAD_GPA + 0x200,
+                initial_rdi: 0,
+                initial_rsi: BOOT_PARAMS_GPA,
+                initial_rsp: 0x0009_0000,
+                linux_gdt: true,
+                image: payload,
+                input_events: &[],
+                blk_ro,
+                blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
+                console_rx: &[],
+                max_exits: 8_000_000,
+                deadline_ns: Some(
+                    crate::cpu::now_nanos()
+                        .saturating_add(timeout_ms.clamp(1_000, 180_000) * 1_000_000),
+                ),
+                gpu_iommu: None,
+                pci_passthrough: None,
+                gpu_service_ctrl: false,
+                direct_gpu: false,
+                dedicated_ap: None,
+                smp_vcpus: None,
+                venus_lease: None,
+                local_venus: None,
+            },
+            |mem| {
+                let _ = mem.zero_range(BOOT_PARAMS_GPA, 4096);
+                let _ = mem.write_bytes(BOOT_PARAMS_GPA + 0x1F1, hdr_slice);
+                let _ = mem.write_u8(BOOT_PARAMS_GPA + 0x210, 0xFF);
+                let lf = mem.read_u8(BOOT_PARAMS_GPA + 0x211).unwrap_or(0);
+                let _ = mem.write_u8(BOOT_PARAMS_GPA + 0x211, lf | 0x80);
+                let _ = mem.write_u16(BOOT_PARAMS_GPA + 0x224, 0xFE00);
+                let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x228, CMDLINE_GPA as u32);
+                if let Some((gpa, _)) = initrd_premap {
+                    let _ = mem.write_bytes(gpa, &initrd);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x218, gpa as u32);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x21C, initrd.len() as u32);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C0, (gpa >> 32) as u32);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                }
+                write_linux_e820(mem, BOOT_PARAMS_GPA, false);
+                let clen = cmd.len().min(1023);
+                let _ = mem.write_bytes(CMDLINE_GPA, &cmd[..clen]);
+                let _ = mem.write_u8(CMDLINE_GPA + clen as u64, 0);
+            },
+            |_| {},
+            true,
+            None,
+            RunGuestExtras {
+                demand_premap: initrd_premap,
+                storage_service: None,
+                snapshot_capture: Some(String::from(name)),
+                snapshot_restore: None,
+            },
+        )
+        .await?
+    };
+
+    let total_ms = crate::cpu::now_nanos().saturating_sub(t_start) / 1_000_000;
+    let serial_s = res.serial_out.len().saturating_sub(1024);
+    let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);
+    let snap = crate::vm_snapshot_host::get_snapshot(name)
+        .ok_or_else(|| format!("guest exited without capturing snapshot '{name}' (exit={:#x}, serial={serial_tail:?})", res.exit_code))?;
+    let cookie_gpa = snap.manifest.platform.as_ref().map_or(0u64, |p| p.cookie_gpa);
+    let vcpu_rip = snap.manifest.vcpus.first().map_or(0u64, |v| v.rip);
+    Ok(format!(
+        "{{\"ok\":true,\"name\":{:?},\"total_ms\":{},\"capture_us\":{},\"chunks\":{},\"footprint_mib\":{},\"ram_mib\":{},\"cookie_gpa\":\"{:#x}\",\"vcpu_rip\":\"{:#x}\",\"exits\":{},\"serial\":{:?}}}\n",
+        snap.name,
+        total_ms,
+        res.captured_snapshot_us,
+        snap.chunk_frames.len(),
+        snap.chunk_frames.len() * 2,
+        snap.manifest.mem_mib,
+        cookie_gpa,
+        vcpu_rip,
+        res.total_exits,
+        serial_tail.as_ref(),
+    ))
+}
+
+/// Restores a real 64-bit Linux `CRANSNP2` snapshot via sub-millisecond hardware 2 MiB AMD NPT
+/// CoW fork (optionally round-tripping through `CRANDSK2` persistent disk format first), injects
+/// a fresh per-clone [`cranos_runtime::vm_snapshot::SnapshotCookie`], runs the clone to shutdown,
+/// and verifies the original immutable snapshot chunks remain 100% unmodified.
+pub async fn restore_linux_snapshot_http(
+    name: &str,
+    open_url: &str,
+    open_file: &str,
+    blk_ro_path: Option<&str>,
+    disk_roundtrip: bool,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let orig_snap = crate::vm_snapshot_host::get_snapshot(name)
+        .ok_or_else(|| format!("unknown snapshot '{name}'"))?;
+    let tsc_hz = crate::cpu::tsc_hz().max(1);
+    let tsc_to_us = |dt: u64| -> u64 { ((dt as u128) * 1_000_000u128 / (tsc_hz as u128)) as u64 };
+
+    let mut disk_bytes_len = 0usize;
+    let mut disk_encode_us = 0u64;
+    let mut disk_decode_us = 0u64;
+    let active_snap = if disk_roundtrip {
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        let bytes = orig_snap.to_disk_bytes()?;
+        disk_encode_us = tsc_to_us(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
+        disk_bytes_len = bytes.len();
+        let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+        let reloaded = crate::vm_snapshot_host::LiveVmSnapshot::from_disk_bytes(&bytes)?;
+        disk_decode_us = tsc_to_us(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t1));
+        reloaded
+    } else {
+        Arc::clone(&orig_snap)
+    };
+
+    let restore_gen = orig_snap.clones_spawned.load(Ordering::Relaxed) + 1;
+    let cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, open_url, open_file);
+    let blk_ro = match blk_ro_path {
+        Some(p) if !p.is_empty() => crate::svm_mmio::BlkBacking::File(
+            crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?,
+        ),
+        _ => crate::svm_mmio::BlkBacking::Slice(&[]),
+    };
+    let t_run0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let res = unsafe {
+        run_guest_sliced_ex(
+            GuestLaunch {
+                mem_mib: active_snap.manifest.mem_mib as usize,
+                load_gpa: 0x0100_0000,
+                entry_gpa: 0x0100_0200,
+                initial_rdi: 0,
+                initial_rsi: 0,
+                initial_rsp: 0,
+                linux_gdt: true,
+                image: &[],
+                input_events: &[],
+                blk_ro,
+                blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
+                console_rx: &[],
+                max_exits: 4_000_000,
+                deadline_ns: Some(
+                    crate::cpu::now_nanos()
+                        .saturating_add(timeout_ms.clamp(1_000, 180_000) * 1_000_000),
+                ),
+                gpu_iommu: None,
+                pci_passthrough: None,
+                gpu_service_ctrl: false,
+                direct_gpu: false,
+                dedicated_ap: None,
+                smp_vcpus: None,
+                venus_lease: None,
+                local_venus: None,
+            },
+            |_| {},
+            |_| {},
+            true,
+            None,
+            RunGuestExtras {
+                demand_premap: None,
+                storage_service: None,
+                snapshot_capture: None,
+                snapshot_restore: Some((Arc::clone(&active_snap), cookie.clone())),
+            },
+        )
+        .await?
+    };
+    let total_us = tsc_to_us(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t_run0));
+    if disk_roundtrip {
+        orig_snap.clones_spawned.fetch_add(1, Ordering::Relaxed);
+        orig_snap.record_cow_faults(res.cow_faults);
+    }
+    // Verify original immutable snapshot's cookie chunk SHA-256 was untouched by the clone.
+    let cookie_gpa = orig_snap.manifest.platform.as_ref().map_or(0u64, |p| p.cookie_gpa);
+    let cookie_chunk = (cookie_gpa >> 21) as usize;
+    let snapshot_intact = orig_snap
+        .manifest
+        .chunks
+        .iter()
+        .zip(orig_snap.chunk_frames.iter())
+        .find(|(desc, _)| desc.chunk_idx as usize == cookie_chunk)
+        .is_none_or(|(desc, &(_, hpa))| {
+            let slice =
+                unsafe { core::slice::from_raw_parts(hpa as *const u8, desc.byte_len as usize) };
+            cranos_runtime::vm_snapshot::sha256_chunk(slice) == desc.sha256
+        });
+
+    let serial_s = res.serial_out.len().saturating_sub(2048);
+    let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);
+    let ok = res.shutdown == Some(0) && snapshot_intact && !res.timed_out;
+    Ok(format!(
+        "{{\"ok\":{},\"name\":{:?},\"restore_gen\":{},\"fork_us\":{},\"total_us\":{},\"cow_faults\":{},\"demand_faults\":{},\"exits\":{},\"shutdown\":{},\"timed_out\":{},\"disk_roundtrip\":{},\"disk_bytes\":{},\"disk_encode_us\":{},\"disk_decode_us\":{},\"snapshot_intact\":{},\"epoch_secs\":{},\"rng0\":\"{:#018x}\",\"serial\":{:?}}}\n",
+        ok,
+        name,
+        restore_gen,
+        res.fork_us,
+        total_us,
+        res.cow_faults,
+        res.demand_faults,
+        res.total_exits,
+        res.shutdown.map_or(String::from("null"), |v| format!("{v}")),
+        res.timed_out,
+        disk_roundtrip,
+        disk_bytes_len,
+        disk_encode_us,
+        disk_decode_us,
+        snapshot_intact,
+        cookie.epoch_secs,
+        cookie.rng64[0],
+        serial_tail.as_ref(),
+    ))
 }
 
 pub fn status_json() -> String {

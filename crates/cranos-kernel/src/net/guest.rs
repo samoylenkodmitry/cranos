@@ -7,8 +7,37 @@ use cranos_runtime::{
     surface::Binding,
 };
 
-type Routers =
-    [Option<(Binding, IfaceId, Router, Option<VrPeerGrant>)>; cranos_runtime::guest_memory::SLOTS];
+enum GuestNetSlot {
+    Bound {
+        id: Binding,
+        iface: IfaceId,
+        router: Router,
+        vr_grant: Option<VrPeerGrant>,
+    },
+    Pending {
+        id: Binding,
+        web: bool,
+        extra: Option<Ports>,
+        vr_grant: Option<VrPeerGrant>,
+        slot_idx: usize,
+    },
+}
+
+impl GuestNetSlot {
+    fn id(&self) -> Binding {
+        match self {
+            Self::Bound { id, .. } | Self::Pending { id, .. } => *id,
+        }
+    }
+
+    fn vr_grant(&self) -> Option<VrPeerGrant> {
+        match self {
+            Self::Bound { vr_grant, .. } | Self::Pending { vr_grant, .. } => *vr_grant,
+        }
+    }
+}
+
+type Routers = [Option<GuestNetSlot>; cranos_runtime::guest_memory::SLOTS];
 static ACTIVE: SpinMutex<Routers> =
     SpinMutex::new([const { None }; cranos_runtime::guest_memory::SLOTS]);
 fn active() -> SpinMutexGuard<'static, Routers> {
@@ -78,8 +107,58 @@ fn select_egress_link(
     Some((selected_iface, cur_link))
 }
 
+fn bind_slot(
+    st: &mut NetStack,
+    id: Binding,
+    web: bool,
+    extra: Option<Ports>,
+    vr_grant: Option<VrPeerGrant>,
+    index: usize,
+) -> Option<GuestNetSlot> {
+    let (selected_iface, cur_link) = select_egress_link(st, web, vr_grant)?;
+    let lease = st.router.interface(selected_iface).and_then(|i| i.ipv4)?;
+    if web {
+        for hop in [cur_link.gateway, lease.next_hop(cur_link.dns)] {
+            let known = st
+                .router
+                .interface(selected_iface)
+                .and_then(|i| i.neighbors.lookup(hop))
+                .is_some();
+            if !known {
+                st.send_arp_on(selected_iface, 1, [0; 6], hop, [0xff; 6]);
+            }
+        }
+    }
+    if let Some(grant) = vr_grant {
+        let hop = lease.next_hop(grant.peer);
+        let known = st
+            .router
+            .interface(selected_iface)
+            .and_then(|i| i.neighbors.lookup(hop))
+            .is_some();
+        if !known {
+            st.send_arp_on(selected_iface, 1, [0; 6], hop, [0xff; 6]);
+        }
+    }
+    let router = Router::for_slot_with_grants(
+        cur_link,
+        cpu::now_nanos() as u16,
+        web,
+        extra,
+        vr_grant,
+        index,
+    )?;
+    Some(GuestNetSlot::Bound {
+        id,
+        iface: selected_iface,
+        router,
+        vr_grant,
+    })
+}
+
 /// Returns `true` when host networking currently has a routable interface satisfying
-/// the requested guest grants (`web` requires an IPv4 lease with gateway and DNS).
+/// the requested guest grants, or has a physical link up awaiting DHCP so the guest VM
+/// can boot/restore in parallel without stalling on DHCP.
 pub fn can_open(web: bool, vr_grant: Option<VrPeerGrant>) -> bool {
     if is_airgap() || !is_ready() {
         return false;
@@ -89,6 +168,7 @@ pub fn can_open(web: bool, vr_grant: Option<VrPeerGrant>) -> bool {
         return false;
     };
     select_egress_link(st, web, vr_grant).is_some()
+        || st.router.interfaces().iter().any(|i| i.link_up)
 }
 
 pub struct Lease(Binding);
@@ -104,17 +184,15 @@ impl Lease {
         }
         let mut guard = NET_STATE.lock();
         let st = guard.as_mut().ok_or("Network unavailable")?;
-        let (selected_iface, cur_link) =
-            select_egress_link(st, web, vr_grant).ok_or("Missing network configuration")?;
         let mut routers = active();
-        if routers.iter().flatten().any(|(owner, _, _, _)| *owner == id) {
+        if routers.iter().flatten().any(|slot| slot.id() == id) {
             return Err("duplicate guest network lease".into());
         }
         if let Some(grant) = vr_grant
             && routers
                 .iter()
                 .flatten()
-                .filter_map(|(_, _, _, existing)| *existing)
+                .filter_map(GuestNetSlot::vr_grant)
                 .any(|existing| vr_grants_conflict(existing, grant))
         {
             return Err("conflicting VR streaming port grant already active".into());
@@ -123,52 +201,30 @@ impl Lease {
             .iter()
             .position(Option::is_none)
             .ok_or("no free network slot")?;
-        let lease = st
-            .router
-            .interface(selected_iface)
-            .and_then(|i| i.ipv4)
-            .ok_or("Missing network configuration")?;
-        if web {
-            for hop in [cur_link.gateway, lease.next_hop(cur_link.dns)] {
-                let known = st
-                    .router
-                    .interface(selected_iface)
-                    .and_then(|i| i.neighbors.lookup(hop))
-                    .is_some();
-                if !known {
-                    st.send_arp_on(selected_iface, 1, [0; 6], hop, [0xff; 6]);
-                }
-            }
+        if let Some(bound) = bind_slot(st, id, web, extra, vr_grant, index) {
+            routers[index] = Some(bound);
+            return Ok(Self(id));
         }
-        if let Some(grant) = vr_grant {
-            let hop = lease.next_hop(grant.peer);
-            let known = st
-                .router
-                .interface(selected_iface)
-                .and_then(|i| i.neighbors.lookup(hop))
-                .is_some();
-            if !known {
-                st.send_arp_on(selected_iface, 1, [0; 6], hop, [0xff; 6]);
-            }
+        // Physical link is already up while DHCP is completing: admit a pending lease so
+        // Chrome / autostart VMs boot in parallel with DHCP and bind on the first packet.
+        if st.router.interfaces().iter().any(|i| i.link_up) {
+            routers[index] = Some(GuestNetSlot::Pending {
+                id,
+                web,
+                extra,
+                vr_grant,
+                slot_idx: index,
+            });
+            return Ok(Self(id));
         }
-        let router = Router::for_slot_with_grants(
-            cur_link,
-            cpu::now_nanos() as u16,
-            web,
-            extra,
-            vr_grant,
-            index,
-        )
-        .ok_or("invalid network grant or slot")?;
-        routers[index] = Some((id, selected_iface, router, vr_grant));
-        Ok(Self(id))
+        Err("Missing network configuration".into())
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Some(slot) = active()
             .iter_mut()
-            .find(|s| s.as_ref().is_some_and(|(id, _, _, _)| *id == self.0))
+            .find(|s| s.as_ref().is_some_and(|slot| slot.id() == self.0))
         {
             *slot = None;
         }
@@ -177,21 +233,25 @@ impl Drop for Lease {
 
 pub fn status(id: Binding) -> String {
     let slot = active();
-    if let Some((_, _, r, _)) = slot.iter().flatten().find(|(owner, _, _, _)| *owner == id) {
-        format!(
-            r#"{{"sent":{},"received":{},"denied":{},"dropped":{},"peak_queued":{}}}"#,
-            r.sent, r.received, r.denied, r.dropped, r.high_water
-        )
+    if let Some(entry) = slot.iter().flatten().find(|entry| entry.id() == id) {
+        match entry {
+            GuestNetSlot::Bound { router: r, .. } => format!(
+                r#"{{"sent":{},"received":{},"denied":{},"dropped":{},"peak_queued":{}}}"#,
+                r.sent, r.received, r.denied, r.dropped, r.high_water
+            ),
+            GuestNetSlot::Pending { .. } => {
+                String::from(r#"{"pending":true,"sent":0,"received":0,"denied":0,"dropped":0,"peak_queued":0}"#)
+            }
+        }
     } else {
         "null".into()
     }
 }
 
 pub fn readable(id: Binding) -> bool {
-    active()
-        .iter()
-        .flatten()
-        .any(|(owner, _, router, _)| *owner == id && router.readable())
+    active().iter().flatten().any(|entry| {
+        matches!(entry, GuestNetSlot::Bound { id: owner, router, .. } if *owner == id && router.readable())
+    })
 }
 
 pub(super) fn incoming(st: &NetStack, iface: IfaceId, packet: &[u8]) -> bool {
@@ -202,7 +262,12 @@ pub(super) fn incoming(st: &NetStack, iface: IfaceId, packet: &[u8]) -> bool {
     let cur = link_for(st, iface);
     let mut routers = active();
     for slot in routers.iter_mut() {
-        let Some((_, slot_iface, router, _)) = slot.as_mut() else {
+        let Some(GuestNetSlot::Bound {
+            iface: slot_iface,
+            router,
+            ..
+        }) = slot.as_mut()
+        else {
             continue;
         };
         if *slot_iface != iface {
@@ -221,20 +286,28 @@ fn pop_packet(id: Binding, st: Option<&NetStack>, page: &mut [u8]) -> Option<usi
     let mut routers = active();
     let slot = routers
         .iter_mut()
-        .find(|s| s.as_ref().is_some_and(|(owner, _, _, _)| *owner == id))?;
-    let (_, slot_iface, r, _) = slot.as_mut()?;
-    if let Some(st) = st
-        && link_for(st, *slot_iface) != Some(r.link)
-    {
-        *slot = None;
-        return None;
-    }
-    match r.pop() {
-        Some(packet) => {
-            page.get_mut(..packet.len())?.copy_from_slice(&packet);
-            Some(packet.len())
+        .find(|s| s.as_ref().is_some_and(|entry| entry.id() == id))?;
+    match slot.as_mut()? {
+        GuestNetSlot::Pending { .. } => Some(0),
+        GuestNetSlot::Bound {
+            iface: slot_iface,
+            router: r,
+            ..
+        } => {
+            if let Some(st) = st
+                && link_for(st, *slot_iface) != Some(r.link)
+            {
+                *slot = None;
+                return None;
+            }
+            match r.pop() {
+                Some(packet) => {
+                    page.get_mut(..packet.len())?.copy_from_slice(&packet);
+                    Some(packet.len())
+                }
+                None => Some(0),
+            }
         }
-        None => Some(0),
     }
 }
 
@@ -267,8 +340,29 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
     let mut routers = active();
     let slot = routers
         .iter_mut()
-        .find(|s| s.as_ref().is_some_and(|(owner, _, _, _)| *owner == id))?;
-    let (_, slot_iface, r, _) = slot.as_mut()?;
+        .find(|s| s.as_ref().is_some_and(|entry| entry.id() == id))?;
+    if let Some(GuestNetSlot::Pending {
+        id,
+        web,
+        extra,
+        vr_grant,
+        slot_idx,
+    }) = slot.as_ref()
+    {
+        if let Some(bound) = bind_slot(st, *id, *web, *extra, *vr_grant, *slot_idx) {
+            *slot = Some(bound);
+        } else {
+            return Some(0);
+        }
+    }
+    let Some(GuestNetSlot::Bound {
+        iface: slot_iface,
+        router: r,
+        ..
+    }) = slot.as_mut()
+    else {
+        return Some(0);
+    };
     let bound_iface = *slot_iface;
     if link_for(st, bound_iface) != Some(r.link) {
         *slot = None;

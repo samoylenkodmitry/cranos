@@ -18,18 +18,21 @@ use cranos_runtime::npt_plan::PAGE_2M;
 use crate::svm::{
     EFER_SVME, GuestRegs, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3,
     SAVE_CR4, SAVE_CS, SAVE_CSTAR, SAVE_DR6, SAVE_DR7, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS,
-    SAVE_GDTR, SAVE_GS, SAVE_G_PAT, SAVE_IDTR, SAVE_KERNEL_GS_BASE, SAVE_LDTR, SAVE_LSTAR,
+    SAVE_G_PAT, SAVE_GDTR, SAVE_GS, SAVE_IDTR, SAVE_KERNEL_GS_BASE, SAVE_LDTR, SAVE_LSTAR,
     SAVE_RAX, SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SFMASK, SAVE_SS, SAVE_STAR, SAVE_TR,
     VMCB_EXITCODE, VMCB_EXITINFO1, VMCB_EXITINFO2, VMCB_GUEST_ASID, VMCB_INTERCEPT_EXCEPTIONS,
-    VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_NP_ENABLE, VMCB_N_CR3, VMCB_TLB_CONTROL,
+    VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_N_CR3, VMCB_NP_ENABLE, VMCB_TLB_CONTROL,
     VMEXIT_INTR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_VMMCALL, XsaveState, execute_vmrun_regs,
-    get_or_alloc_pages, rd_u64, rdmsr, require_svm_caps, wr_u32, wr_u64, wr_u8, write_seg, wrmsr,
+    get_or_alloc_pages, rd_u64, rdmsr, read_seg, require_svm_caps, wr_u8, wr_u32, wr_u64,
+    write_seg, wrmsr,
 };
 use cranos_runtime::frame_pool::SparseVmId;
+use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::SLOTS;
 use cranos_runtime::vm_snapshot::{
-    DeviceSnapshot, SegmentSnapshot, SnapshotChunkDesc, SnapshotManifest, VcpuSnapshot,
-    decode_manifest, encode_manifest, sha256_chunk,
+    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
+    SnapshotChunkDesc, SnapshotCookie, SnapshotManifest, VcpuSnapshot, decode_disk_header,
+    decode_manifest, encode_disk_header, encode_manifest, sha256_chunk, verify_disk_chunk,
 };
 
 /// Immutable live VM snapshot holding dedicated 2 MiB physical frames mapped read-only into
@@ -55,7 +58,7 @@ impl Drop for LiveVmSnapshot {
 
 impl LiveVmSnapshot {
     /// Captures all populated 2 MiB chunks of `npt` into dedicated immutable physical frames,
-    /// computes SHA-256 digests per chunk, and validates `CRANSNP1` encode/decode round-trip.
+    /// computes SHA-256 digests per chunk, and validates `CRANSNP1` v1 encode/decode round-trip.
     pub fn capture_from_npt(
         name: &str,
         npt: &NptTable,
@@ -63,35 +66,79 @@ impl LiveVmSnapshot {
         vcpus: Vec<VcpuSnapshot>,
         device: DeviceSnapshot,
     ) -> Result<Arc<Self>, String> {
+        Self::capture_from_npt_v2(name, npt, tsc_hz, vcpus, device, None)
+    }
+
+    /// Captures all populated 2 MiB chunks of `npt` with optional v2 [`PlatformSnapshot`]
+    /// (LAPIC, PIT, TSC anchor, cookie GPA, VirtIO rings) for live 64-bit Linux restores.
+    pub fn capture_from_npt_v2(
+        name: &str,
+        npt: &NptTable,
+        tsc_hz: u64,
+        vcpus: Vec<VcpuSnapshot>,
+        device: DeviceSnapshot,
+        platform: Option<PlatformSnapshot>,
+    ) -> Result<Arc<Self>, String> {
         let guest_ram_bytes = npt.total_ram_bytes();
         let mem_mib = (guest_ram_bytes / (1024 * 1024)) as u32;
         let mapped = npt.mapped_chunks();
         let sparse_vm_id = mem::next_sparse_vm_id();
         let mut chunk_frames = Vec::with_capacity(mapped.len());
-        let mut chunk_descs = Vec::with_capacity(mapped.len());
-
-        for (chunk_idx, gpa, src_hpa) in mapped {
+        for &(chunk_idx, _, _) in &mapped {
             let Some(dst_hpa) = mem::alloc_sparse_guest_frame(sparse_vm_id) else {
                 let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
                 return Err(format!(
                     "out of 2 MiB frames while capturing snapshot '{name}' chunk {chunk_idx}"
                 ));
             };
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src_hpa as *const u8,
-                    dst_hpa as *mut u8,
-                    PAGE_2M as usize,
-                );
-            }
-            let slice = unsafe { core::slice::from_raw_parts(dst_hpa as *const u8, PAGE_2M as usize) };
-            let sha256 = sha256_chunk(slice);
             chunk_frames.push((chunk_idx, dst_hpa));
+        }
+
+        // Copy + SHA-256 every 2 MiB chunk in parallel across all physical cores.
+        let mut hashes = vec![[0u8; 32]; mapped.len()];
+        let workers = crate::smp::physical_cores().clamp(1, 16).min(mapped.len().max(1));
+        let hashes_addr = hashes.as_mut_ptr() as usize;
+        if workers >= 2 && mapped.len() >= 2 {
+            crate::smp::parallel_run(workers, &|worker, total| {
+                let mut i = worker;
+                while i < mapped.len() {
+                    let (_, _, src_hpa) = mapped[i];
+                    let (_, dst_hpa) = chunk_frames[i];
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src_hpa as *const u8,
+                            dst_hpa as *mut u8,
+                            PAGE_2M as usize,
+                        );
+                        let slice = core::slice::from_raw_parts(dst_hpa as *const u8, PAGE_2M as usize);
+                        let digest = sha256_chunk(slice);
+                        *((hashes_addr as *mut [u8; 32]).add(i)) = digest;
+                    }
+                    i += total;
+                }
+            });
+        } else {
+            for (i, &(_, _, src_hpa)) in mapped.iter().enumerate() {
+                let (_, dst_hpa) = chunk_frames[i];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_hpa as *const u8,
+                        dst_hpa as *mut u8,
+                        PAGE_2M as usize,
+                    );
+                    let slice = core::slice::from_raw_parts(dst_hpa as *const u8, PAGE_2M as usize);
+                    hashes[i] = sha256_chunk(slice);
+                }
+            }
+        }
+
+        let mut chunk_descs = Vec::with_capacity(mapped.len());
+        for (i, &(chunk_idx, gpa, _)) in mapped.iter().enumerate() {
             chunk_descs.push(SnapshotChunkDesc {
                 chunk_idx: chunk_idx as u32,
                 gpa,
                 byte_len: PAGE_2M as u32,
-                sha256,
+                sha256: hashes[i],
             });
         }
 
@@ -102,6 +149,7 @@ impl LiveVmSnapshot {
             vcpus,
             device,
             chunks: chunk_descs,
+            platform,
         };
         let encoded = match encode_manifest(&manifest) {
             Ok(bytes) => bytes,
@@ -131,6 +179,211 @@ impl LiveVmSnapshot {
         }))
     }
 
+    /// Serializes this live snapshot into a portable, SHA-256-verified `CRANDSK2` container
+    /// (4 KiB-aligned header + manifest + chunk offset table + 2 MiB chunk payloads).
+    pub fn to_disk_bytes(&self) -> Result<Vec<u8>, String> {
+        let (mut out, offsets) =
+            encode_disk_header(&self.manifest).map_err(|e| format!("encode CRANDSK2 header: {e}"))?;
+        let total_size = offsets
+            .last()
+            .zip(self.manifest.chunks.last())
+            .map_or(out.len(), |(&off, desc)| {
+                (off as usize).saturating_add(desc.byte_len as usize)
+            });
+        out.reserve(total_size.saturating_sub(out.len()));
+        for (i, (desc, &(_, hpa))) in self
+            .manifest
+            .chunks
+            .iter()
+            .zip(self.chunk_frames.iter())
+            .enumerate()
+        {
+            let slice =
+                unsafe { core::slice::from_raw_parts(hpa as *const u8, desc.byte_len as usize) };
+            verify_disk_chunk(desc, slice)
+                .map_err(|e| format!("snapshot chunk {i} integrity check failed: {e}"))?;
+            let expected_off = offsets[i] as usize;
+            if out.len() < expected_off {
+                out.resize(expected_off, 0);
+            }
+            out.extend_from_slice(slice);
+            let pad = out.len().div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
+            out.resize(pad, 0);
+        }
+        Ok(out)
+    }
+
+    /// Reconstructs an immutable [`LiveVmSnapshot`] directly from an in-memory `CRANDSK2`
+    /// container, verifying the header and every 2 MiB chunk's SHA-256 in parallel across
+    /// physical CPU cores into dedicated `FramePool` frames.
+    pub fn from_disk_bytes(bytes: &[u8]) -> Result<Arc<Self>, String> {
+        let hdr = decode_disk_header(bytes).map_err(|e| format!("decode CRANDSK2 header: {e}"))?;
+        let guest_ram_bytes = (hdr.manifest.mem_mib as usize) * 1024 * 1024;
+        let sparse_vm_id = mem::next_sparse_vm_id();
+        let n = hdr.manifest.chunks.len();
+        let mut chunk_frames = Vec::with_capacity(n);
+        for (i, (desc, &off)) in hdr
+            .manifest
+            .chunks
+            .iter()
+            .zip(hdr.chunk_offsets.iter())
+            .enumerate()
+        {
+            let start = off as usize;
+            let len = desc.byte_len as usize;
+            if len != PAGE_2M as usize || start.saturating_add(len) > bytes.len() {
+                let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
+                return Err(format!("CRANDSK2 chunk {i} out of bounds or invalid size {len}"));
+            }
+            let Some(dst_hpa) = mem::alloc_sparse_guest_frame(sparse_vm_id) else {
+                let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
+                return Err(format!("out of 2 MiB frames loading CRANDSK2 chunk {i}"));
+            };
+            chunk_frames.push((desc.chunk_idx as usize, dst_hpa));
+        }
+
+        let failed = AtomicBool::new(false);
+        let workers = crate::smp::physical_cores().clamp(1, 16).min(n.max(1));
+        if workers >= 2 && n >= 2 {
+            crate::smp::parallel_run(workers, &|worker, total| {
+                let mut i = worker;
+                while i < n {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let desc = &hdr.manifest.chunks[i];
+                    let start = hdr.chunk_offsets[i] as usize;
+                    let src = &bytes[start..start + PAGE_2M as usize];
+                    if verify_disk_chunk(desc, src).is_err() {
+                        failed.store(true, Ordering::Release);
+                        return;
+                    }
+                    let (_, dst_hpa) = chunk_frames[i];
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src.as_ptr(),
+                            dst_hpa as *mut u8,
+                            PAGE_2M as usize,
+                        );
+                    }
+                    i += total;
+                }
+            });
+        } else {
+            for i in 0..n {
+                let desc = &hdr.manifest.chunks[i];
+                let start = hdr.chunk_offsets[i] as usize;
+                let src = &bytes[start..start + PAGE_2M as usize];
+                if verify_disk_chunk(desc, src).is_err() {
+                    failed.store(true, Ordering::Release);
+                    break;
+                }
+                let (_, dst_hpa) = chunk_frames[i];
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src.as_ptr(),
+                        dst_hpa as *mut u8,
+                        PAGE_2M as usize,
+                    );
+                }
+            }
+        }
+        if failed.load(Ordering::Acquire) {
+            let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
+            return Err(String::from("CRANDSK2 chunk SHA-256 verification failed"));
+        }
+        let manifest_bytes = encode_manifest(&hdr.manifest).map_or(0, |v| v.len());
+        Ok(Arc::new(Self {
+            name: hdr.manifest.name.clone(),
+            guest_ram_bytes,
+            manifest: hdr.manifest,
+            manifest_bytes,
+            sparse_vm_id,
+            chunk_frames,
+            created_ms: crate::cpu::now_nanos() / 1_000_000,
+            clones_spawned: AtomicU64::new(0),
+            total_cow_faults: AtomicU64::new(0),
+        }))
+    }
+
+    /// Streams a persistent `CRANDSK2` snapshot file from ext4/NVMe straight into dedicated
+    /// 2 MiB `FramePool` frames (zero intermediate heap copy of chunk payloads), verifying
+    /// the container header and every chunk's SHA-256 in place.
+    #[allow(dead_code)]
+    pub fn from_disk_file(path: &str) -> Result<Arc<Self>, String> {
+        let mut file =
+            crate::ext4::OpenFile::open(path).map_err(|e| format!("open snapshot '{path}': {e}"))?;
+        let mut probe = [0u8; 24];
+        let mut got = 0usize;
+        while got < probe.len() {
+            match file.read_at(got as u64, &mut probe[got..]) {
+                Ok(0) | Err(_) => return Err(format!("short read on CRANDSK2 prefix '{path}'")),
+                Ok(n) => got += n,
+            }
+        }
+        let hdr_len = u32::from_le_bytes([probe[8], probe[9], probe[10], probe[11]]) as usize;
+        if !(4096..=4 * 1024 * 1024).contains(&hdr_len) {
+            return Err(format!("invalid CRANDSK2 header length {hdr_len}"));
+        }
+        let mut hdr_buf = vec![0u8; hdr_len];
+        hdr_buf[..24].copy_from_slice(&probe);
+        let mut pos = 24usize;
+        while pos < hdr_len {
+            match file.read_at(pos as u64, &mut hdr_buf[pos..]) {
+                Ok(0) | Err(_) => return Err(format!("short read on CRANDSK2 header '{path}'")),
+                Ok(n) => pos += n,
+            }
+        }
+        let hdr = decode_disk_header(&hdr_buf).map_err(|e| format!("decode CRANDSK2 header: {e}"))?;
+        let guest_ram_bytes = (hdr.manifest.mem_mib as usize) * 1024 * 1024;
+        let sparse_vm_id = mem::next_sparse_vm_id();
+        let mut chunk_frames = Vec::with_capacity(hdr.manifest.chunks.len());
+        for (i, (desc, &off)) in hdr
+            .manifest
+            .chunks
+            .iter()
+            .zip(hdr.chunk_offsets.iter())
+            .enumerate()
+        {
+            if desc.byte_len as usize != PAGE_2M as usize {
+                let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
+                return Err(format!("unsupported CRANDSK2 chunk {i} size {}", desc.byte_len));
+            }
+            let Some(dst_hpa) = mem::alloc_sparse_guest_frame(sparse_vm_id) else {
+                let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
+                return Err(format!("out of 2 MiB frames streaming CRANDSK2 chunk {i}"));
+            };
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_hpa as *mut u8, PAGE_2M as usize) };
+            let mut done = 0usize;
+            while done < dst.len() {
+                match file.read_at(off + done as u64, &mut dst[done..]) {
+                    Ok(0) | Err(_) => {
+                        let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
+                        return Err(format!("short read streaming CRANDSK2 chunk {i} from '{path}'"));
+                    }
+                    Ok(n) => done += n,
+                }
+            }
+            if let Err(e) = verify_disk_chunk(desc, dst) {
+                let _ = mem::release_all_sparse_guest_frames(sparse_vm_id);
+                return Err(format!("CRANDSK2 chunk {i} SHA-256 mismatch: {e}"));
+            }
+            chunk_frames.push((desc.chunk_idx as usize, dst_hpa));
+        }
+        let manifest_bytes = encode_manifest(&hdr.manifest).map_or(0, |v| v.len());
+        Ok(Arc::new(Self {
+            name: hdr.manifest.name.clone(),
+            guest_ram_bytes,
+            manifest: hdr.manifest,
+            manifest_bytes,
+            sparse_vm_id,
+            chunk_frames,
+            created_ms: crate::cpu::now_nanos() / 1_000_000,
+            clones_spawned: AtomicU64::new(0),
+            total_cow_faults: AtomicU64::new(0),
+        }))
+    }
+
     /// Creates a new isolated VM [`NptTable`] backed read-only by this snapshot's immutable
     /// 2 MiB frames (zero 2 MiB memory copies) plus a fresh [`SparseVmId`] for private CoW writes.
     pub fn fork_cow_npt(&self) -> Result<(NptTable, SparseVmId), String> {
@@ -145,6 +398,32 @@ impl LiveVmSnapshot {
             self.total_cow_faults.fetch_add(count, Ordering::Relaxed);
         }
     }
+}
+
+/// Returns a cached live RAM snapshot for `program` (`app:<program>`), or lazily streams
+/// and SHA-256-verifies a persisted `CRANDSK2` image from `vol0:/cranos/snapshots/<program>.cransnp2`
+/// into `FramePool` on cold boot and caches it for subsequent sub-ms restores.
+pub fn load_or_get_app_snapshot(program: &str) -> Option<Arc<LiveVmSnapshot>> {
+    let key = format!("app:{program}");
+    if let Some(snap) = get_snapshot(&key) {
+        return Some(snap);
+    }
+    let disk_path = format!("vol0:/cranos/snapshots/{program}.cransnp2");
+    if let Ok(mut snap) = LiveVmSnapshot::from_disk_file(&disk_path) {
+        if let Some(inner) = Arc::get_mut(&mut snap) {
+            inner.name = key;
+        }
+        crate::kprintln!(
+            "[vm-snapshot] cold-loaded '{}' from {} ({} chunks = {} MiB)",
+            snap.name,
+            disk_path,
+            snap.chunk_frames.len(),
+            snap.chunk_frames.len() * 2,
+        );
+        insert_snapshot(Arc::clone(&snap));
+        return Some(snap);
+    }
+    None
 }
 
 static SNAPSHOTS: SpinMutex<Vec<Arc<LiveVmSnapshot>>> = SpinMutex::new(Vec::new());
@@ -180,9 +459,15 @@ pub fn status_json() -> String {
     let mut items = Vec::with_capacity(list.len());
     for s in list.iter() {
         let footprint_mib = s.chunk_frames.len() * 2;
+        let has_platform = s.manifest.platform.is_some();
+        let version = if has_platform { 2u32 } else { 1u32 };
+        let cookie_gpa = s.manifest.platform.as_ref().map_or(0u64, |p| p.cookie_gpa);
         items.push(format!(
-            "{{\"name\":{:?},\"ram_mib\":{},\"chunks\":{},\"footprint_mib\":{},\"manifest_bytes\":{},\"vcpus\":{},\"clones_spawned\":{},\"total_cow_faults\":{},\"created_ms\":{}}}",
+            "{{\"name\":{:?},\"version\":{},\"has_platform\":{},\"cookie_gpa\":\"{:#x}\",\"ram_mib\":{},\"chunks\":{},\"footprint_mib\":{},\"manifest_bytes\":{},\"vcpus\":{},\"clones_spawned\":{},\"total_cow_faults\":{},\"created_ms\":{}}}",
             s.name,
+            version,
+            has_platform,
+            cookie_gpa,
             s.manifest.mem_mib,
             s.chunk_frames.len(),
             footprint_mib,
@@ -202,7 +487,68 @@ pub fn status_json() -> String {
     )
 }
 
-unsafe fn restore_vcpu_to_vmcb(v: u64, vc: &VcpuSnapshot, regs: &mut GuestRegs) {
+/// Captures the full architectural state of one running AMD SVM vCPU from its VMCB save area
+/// and host-saved [`GuestRegs`]/[`XsaveState`]. Sets `rip = next_pc` and `rax = resume_rax` so
+/// restored CoW clones resume immediately after `HC_SNAPSHOT_READY` with `rax = 1`.
+pub(crate) unsafe fn capture_vcpu_from_vmcb(
+    v: u64,
+    regs: &GuestRegs,
+    guest_fx: &XsaveState,
+    guest_xcr0: u64,
+    next_pc: u64,
+    resume_rax: u64,
+) -> VcpuSnapshot {
+    unsafe {
+        VcpuSnapshot {
+            vcpu_id: 0,
+            rax: resume_rax,
+            rbx: regs.rbx,
+            rcx: regs.rcx,
+            rdx: regs.rdx,
+            rsi: regs.rsi,
+            rdi: regs.rdi,
+            rbp: regs.rbp,
+            rsp: rd_u64(v, SAVE_RSP),
+            r8: regs.r8,
+            r9: regs.r9,
+            r10: regs.r10,
+            r11: regs.r11,
+            r12: regs.r12,
+            r13: regs.r13,
+            r14: regs.r14,
+            r15: regs.r15,
+            rip: next_pc,
+            rflags: rd_u64(v, SAVE_RFLAGS),
+            cr0: rd_u64(v, SAVE_CR0),
+            cr2: rd_u64(v, SAVE_CR2),
+            cr3: rd_u64(v, SAVE_CR3),
+            cr4: rd_u64(v, SAVE_CR4),
+            efer: rd_u64(v, SAVE_EFER),
+            g_pat: rd_u64(v, SAVE_G_PAT),
+            star: rd_u64(v, SAVE_STAR),
+            lstar: rd_u64(v, SAVE_LSTAR),
+            cstar: rd_u64(v, SAVE_CSTAR),
+            sfmask: rd_u64(v, SAVE_SFMASK),
+            kernel_gs_base: rd_u64(v, SAVE_KERNEL_GS_BASE),
+            dr6: rd_u64(v, SAVE_DR6),
+            dr7: rd_u64(v, SAVE_DR7),
+            es: read_seg(v, SAVE_ES),
+            cs: read_seg(v, SAVE_CS),
+            ss: read_seg(v, SAVE_SS),
+            ds: read_seg(v, SAVE_DS),
+            fs: read_seg(v, SAVE_FS),
+            gs: read_seg(v, SAVE_GS),
+            gdtr: read_seg(v, SAVE_GDTR),
+            idtr: read_seg(v, SAVE_IDTR),
+            ldtr: read_seg(v, SAVE_LDTR),
+            tr: read_seg(v, SAVE_TR),
+            xcr0: guest_xcr0,
+            xsave: guest_fx.as_bytes().to_vec(),
+        }
+    }
+}
+
+pub(crate) unsafe fn restore_vcpu_to_vmcb(v: u64, vc: &VcpuSnapshot, regs: &mut GuestRegs) {
     regs.rbx = vc.rbx;
     regs.rcx = vc.rcx;
     regs.rdx = vc.rdx;
@@ -217,6 +563,7 @@ unsafe fn restore_vcpu_to_vmcb(v: u64, vc: &VcpuSnapshot, regs: &mut GuestRegs) 
     regs.r13 = vc.r13;
     regs.r14 = vc.r14;
     regs.r15 = vc.r15;
+    let cpl = ((vc.cs.attrib >> 5) & 3) as u8;
     unsafe {
         write_seg(v, SAVE_ES, vc.es.selector, vc.es.attrib, vc.es.limit, vc.es.base);
         write_seg(v, SAVE_CS, vc.cs.selector, vc.cs.attrib, vc.cs.limit, vc.cs.base);
@@ -228,7 +575,7 @@ unsafe fn restore_vcpu_to_vmcb(v: u64, vc: &VcpuSnapshot, regs: &mut GuestRegs) 
         write_seg(v, SAVE_IDTR, vc.idtr.selector, vc.idtr.attrib, vc.idtr.limit, vc.idtr.base);
         write_seg(v, SAVE_LDTR, vc.ldtr.selector, vc.ldtr.attrib, vc.ldtr.limit, vc.ldtr.base);
         write_seg(v, SAVE_TR, vc.tr.selector, vc.tr.attrib, vc.tr.limit, vc.tr.base);
-        wr_u8(v, SAVE_CPL, 0);
+        wr_u8(v, SAVE_CPL, cpl);
         wr_u64(v, SAVE_EFER, vc.efer | EFER_SVME);
         wr_u64(v, SAVE_CR4, vc.cr4);
         wr_u64(v, SAVE_CR3, vc.cr3);
@@ -247,6 +594,93 @@ unsafe fn restore_vcpu_to_vmcb(v: u64, vc: &VcpuSnapshot, regs: &mut GuestRegs) 
         wr_u64(v, SAVE_SFMASK, vc.sfmask);
         wr_u64(v, SAVE_KERNEL_GS_BASE, vc.kernel_gs_base);
     }
+}
+
+/// Restores VMCB, GPRs, XSAVE/FXSAVE state, and guest `XCR0` from `vc`.
+pub(crate) unsafe fn restore_vcpu_to_vmcb_full(
+    v: u64,
+    vc: &VcpuSnapshot,
+    regs: &mut GuestRegs,
+    guest_fx: &mut XsaveState,
+    guest_xcr0: &mut u64,
+) {
+    unsafe { restore_vcpu_to_vmcb(v, vc, regs) };
+    if !vc.xsave.is_empty() {
+        guest_fx.load_bytes(&vc.xsave);
+    }
+    *guest_xcr0 = vc.xcr0.max(1);
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Constructs a per-clone [`SnapshotCookie`] seeded with live UTC epoch seconds and fresh
+/// 256-bit entropy so every CoW clone gets unique TLS/UUID/machine-id state and target URL/file.
+pub(crate) fn make_fresh_cookie(
+    restore_gen: u64,
+    open_url: &str,
+    open_file: &str,
+) -> SnapshotCookie {
+    let rtc = crate::power::rtc_utc();
+    let epoch_secs = crate::openai::rtc_to_unix_secs(
+        rtc.year,
+        rtc.month,
+        rtc.day,
+        rtc.hour,
+        rtc.minute,
+        rtc.second,
+    );
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let mut seed = tsc
+        ^ restore_gen.wrapping_mul(0xD1B5_4A32_D192_ED03)
+        ^ epoch_secs.wrapping_shl(17);
+    let rng64 = [
+        splitmix64(&mut seed),
+        splitmix64(&mut seed),
+        splitmix64(&mut seed),
+        splitmix64(&mut seed),
+    ];
+    SnapshotCookie {
+        flags: 0,
+        restore_gen,
+        epoch_secs,
+        rng64,
+        open_url: String::from(open_url),
+        open_file: String::from(open_file),
+    }
+}
+
+/// Privatizes the 2 MiB CoW chunk containing `cookie_gpa` and writes the encoded 1024-byte
+/// `CRNSCKY1` cookie into the clone's private guest RAM before `VMRUN`.
+pub(crate) fn inject_cookie(
+    npt: &mut NptTable,
+    mem_table: &GuestMemTable,
+    sparse_vm_id: Option<SparseVmId>,
+    cookie_gpa: u64,
+    cookie: &SnapshotCookie,
+    flush_tlb: impl FnMut(),
+) -> Result<(), String> {
+    if cookie_gpa == 0 {
+        return Ok(());
+    }
+    let encoded = cookie
+        .encode()
+        .map_err(|e| format!("encode snapshot cookie failed: {e}"))?;
+    npt.ensure_ram_range_writable_with(
+        cookie_gpa,
+        SNAPSHOT_COOKIE_BYTES,
+        || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
+        flush_tlb,
+    )?;
+    if !unsafe { mem_table.write_bytes(cookie_gpa, &encoded) } {
+        return Err(format!("failed to inject snapshot cookie at GPA {cookie_gpa:#x}"));
+    }
+    Ok(())
 }
 
 struct CloneRunReport {

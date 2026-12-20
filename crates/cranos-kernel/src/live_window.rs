@@ -268,6 +268,7 @@ struct Window {
     render: Option<(Backend, Stats)>,
     inbox_supported: bool,
     live_grants_supported: bool,
+    shared_title: Option<String>,
     open_inbox: VecDeque<OpenInboxItem>,
 }
 
@@ -276,6 +277,10 @@ fn windows() -> SpinMutexGuard<'static, Windows> {
 }
 
 impl Window {
+    fn is_app_window(&self) -> bool {
+        self.app.is_some() || self.shared_title.is_some()
+    }
+
     fn focus(&mut self, focused: bool, now: u64) {
         if self.focused == focused { return; }
         self.focused = focused;
@@ -304,7 +309,7 @@ impl Windows {
 pub fn select(from: u64, to: u64) -> bool {
     let mut slots = windows();
     let Some(w) = slots.items.last() else { return false };
-    if w.channel.id.surface != from || w.app.is_none() { return false; }
+    if w.channel.id.surface != from || !w.is_app_window() { return false; }
     if to == 0 {
         slots.blur();
         slots.menu = !slots.menu;
@@ -326,7 +331,22 @@ pub fn select(from: u64, to: u64) -> bool {
 }
 
 pub fn has_apps() -> bool {
-    windows().items.last().is_some_and(|w| w.app.is_some())
+    windows().items.last().is_some_and(Window::is_app_window)
+}
+
+/// Brings an existing live guest surface (e.g. a shared Zygote group host) to the foreground.
+pub fn focus_surface(target_surface: u64) -> bool {
+    let mut slots = windows();
+    let Some(i) = slots.items.iter().position(|w| w.channel.id.surface == target_surface) else {
+        return false;
+    };
+    slots.blur();
+    let mut next = slots.items.remove(i);
+    next.opening = true;
+    next.drawn = 0;
+    slots.items.push(next);
+    slots.menu = false;
+    true
 }
 
 /// Metadata for one live Linux or remote window surface, keyed by its monotonic [`Binding`].
@@ -474,16 +494,27 @@ pub struct Lease(pub Binding, Option<String>);
 impl Lease {
     // Instance zero belongs to the CRNW connection. Build and application IDs are nonzero.
     pub fn attach(instance: u64, origin: Option<(u32, u32)>) -> Result<Self, &'static str> {
-        Self::open(instance, origin, None, false)
+        Self::open(instance, origin, None, false, None)
     }
 
     pub fn application(instance: u64, index: usize, saved: bool) -> Result<Self, &'static str> {
-        Self::open(instance, None, Some(index), saved)
+        Self::open(instance, None, Some(index), saved, None)
     }
 
-    fn open(instance: u64, origin: Option<(u32, u32)>, app: Option<usize>, saved: bool) -> Result<Self, &'static str> {
+    pub fn shared_group(instance: u64, title: String) -> Result<Self, &'static str> {
+        Self::open(instance, None, None, false, Some(title))
+    }
+
+    fn open(
+        instance: u64,
+        origin: Option<(u32, u32)>,
+        app: Option<usize>,
+        saved: bool,
+        shared_title: Option<String>,
+    ) -> Result<Self, &'static str> {
         let mut slots = windows();
-        if slots.items.iter().any(|w| w.app.is_none() || app.is_none())
+        let is_multi = app.is_some() || shared_title.is_some();
+        if slots.items.iter().any(|w| !w.is_app_window() || !is_multi)
             || slots.items.len() >= crate::tools::APP_SLOTS
         {
             return Err("guest window busy");
@@ -539,6 +570,7 @@ impl Lease {
             render: None,
             inbox_supported: false,
             live_grants_supported: false,
+            shared_title,
             open_inbox: VecDeque::new(),
         });
         Ok(Self(id, None))
@@ -579,7 +611,7 @@ pub fn close(surface: u64) {
         .items
         .iter()
         .find(|w| w.channel.id.surface == surface)
-        .map(|w| (w.channel.id, w.app.is_some()));
+        .map(|w| (w.channel.id, w.is_app_window()));
     if let Some((id, app)) = target {
         if id.instance == 0 {
             crate::remote_window::close_active(true);
@@ -595,7 +627,7 @@ pub fn close_binding(binding: Binding) -> bool {
         .items
         .iter()
         .find(|w| w.channel.id == binding)
-        .map(|w| w.app.is_some());
+        .map(Window::is_app_window);
     let Some(app) = target else {
         return false;
     };
@@ -710,7 +742,7 @@ pub fn sleeping(instance: u64, app: bool) -> bool {
         let Some(w) = slots
             .items
             .iter()
-            .find(|w| w.channel.id.instance == instance && w.app.is_some() == app)
+            .find(|w| w.channel.id.instance == instance && w.is_app_window() == app)
         else {
             return false;
         };
@@ -1145,7 +1177,11 @@ pub fn subtitle() -> String {
         Some(w) if w.front.is_none() => "Starting Linux".into(),
         Some(w) => {
             let cat = catalog();
-            let label = w.app.and_then(|i| cat.get(i)).map_or("Linux", |a| a.label.as_str());
+            let label = w
+                .shared_title
+                .as_deref()
+                .or_else(|| w.app.and_then(|i| cat.get(i)).map(|a| a.label.as_str()))
+                .unwrap_or("Linux");
             format!("{label}    {}    {} x {}", if w.saved { "Saved" } else { "Temporary" }, w.size.0, w.size.1)
         }
     }

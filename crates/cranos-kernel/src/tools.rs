@@ -3008,6 +3008,43 @@ pub fn start_guest_with_file(
     start_guest_inner(entry, temporary, open_file, None)
 }
 
+/// Boots a warm Shared Container Host VM for `share_group` (e.g. `desktop`) running `/mnt/cranos_zygote`.
+pub fn start_zygote_group_vm(
+    group: &str,
+    image: &str,
+    venus: bool,
+    web: bool,
+) -> Result<u64, String> {
+    if !cranos_runtime::linux_app::valid_share_group(group) {
+        return Err(String::from("invalid zygote share group name"));
+    }
+    if let Some(existing) = crate::zygote_bridge::find_ready_group(group, image) {
+        return Ok(existing.surface);
+    }
+    let mut jobs = guests();
+    let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
+        return Err(String::from("all Linux application slots are in use"));
+    };
+    let id = cranos_runtime::lifecycle::allocate_id();
+    let mut lease = crate::live_window::Lease::shared_group(id, format!("Shared: {group}"))
+        .map_err(String::from)?;
+    let surface = lease.0.surface;
+    let group_s = String::from(group);
+    let image_s = String::from(image);
+    slot.start(|| {
+        (id, async move {
+            if let Err(err) =
+                crate::svm::run_zygote_group_vm(&group_s, &image_s, venus, web, lease.0).await
+            {
+                crate::kprintln!("[zygote] group '{group_s}' failed: {err}");
+                lease.failed(&err);
+            }
+        })
+    })
+    .map_err(String::from)?;
+    Ok(surface)
+}
+
 fn start_guest_inner(
     entry: Option<usize>,
     temporary: bool,
@@ -3023,6 +3060,27 @@ fn start_guest_inner(
     if temporary {
         target.home = None;
         target.home_dir = None;
+    }
+    if let Some(ref group) = target.share_group
+        && let Some(host_binding) = crate::zygote_bridge::find_ready_group(group, target.image())
+    {
+        let grant_path = if let Some((ref host_path, is_dir)) = live_grant {
+            crate::vfs_ro::add_live_grant(host_binding, host_path, is_dir).ok()
+        } else {
+            None
+        };
+        if let Ok((binding, app_id)) = crate::zygote_bridge::enqueue_spawn_entry(
+            group,
+            Some(index),
+            &target,
+            grant_path.as_deref(),
+        ) {
+            let _ = crate::live_window::focus_surface(binding.surface);
+            return format!(
+                "zygote_group={group} app_id={app_id} surface_id={}",
+                binding.surface
+            );
+        }
     }
     let mut jobs = guests();
     let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {

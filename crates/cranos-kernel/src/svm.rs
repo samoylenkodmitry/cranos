@@ -474,6 +474,46 @@ pub(crate) unsafe fn handle_storage_svc_send(
     Some(if crate::storage_bridge::handle_send(&hdr, payload) { 0 } else { u64::MAX })
 }
 
+pub(crate) fn handle_zygote_hello(binding: cranos_runtime::surface::Binding, caps: u32) -> u64 {
+    crate::zygote_bridge::handle_hello(binding, caps)
+}
+
+pub(crate) unsafe fn handle_zygote_recv(
+    binding: cranos_runtime::surface::Binding,
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    cap: usize,
+) -> Option<u64> {
+    if !(cranos_runtime::zygote::ZYGOTE_HEADER_BYTES..=cranos_runtime::zygote::MAX_ZYGOTE_MSG_BYTES)
+        .contains(&cap)
+    {
+        return None;
+    }
+    let Some(bytes) = crate::zygote_bridge::handle_recv(binding, cap) else {
+        return Some(0);
+    };
+    unsafe { write_guest_user_bytes(mem, cr3, gva, &bytes)? };
+    Some(bytes.len() as u64)
+}
+
+pub(crate) unsafe fn handle_zygote_event(
+    binding: cranos_runtime::surface::Binding,
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    len: usize,
+) -> Option<u64> {
+    if !(cranos_runtime::zygote::ZYGOTE_HEADER_BYTES..=cranos_runtime::zygote::MAX_ZYGOTE_MSG_BYTES)
+        .contains(&len)
+    {
+        return None;
+    }
+    let mut buf = alloc::vec![0u8; len];
+    unsafe { read_guest_user_bytes(mem, cr3, gva, &mut buf)? };
+    Some(crate::zygote_bridge::handle_event(binding, &buf))
+}
+
 pub(crate) unsafe fn handle_open_inbox_poll(
     id: cranos_runtime::surface::Binding,
     mem: &GuestMemTable,
@@ -6590,6 +6630,42 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
     Ok(())
 }
 
+/// Boots a warm Shared Container Host VM for `share_group` running `/mnt/cranos_zygote`
+/// so apps configured with `+share=<group>` spawn via Linux CoW `fork()` in `<50 ms`.
+pub async fn run_zygote_group_vm(
+    group: &str,
+    image: &str,
+    use_venus: bool,
+    use_web: bool,
+    id: cranos_runtime::surface::Binding,
+) -> Result<(), String> {
+    let _guard = crate::zygote_bridge::register_group_vm(group, image, id)?;
+    let entry = cranos_runtime::linux_app::Entry::new(
+        String::from(image),
+        String::from("zygote"),
+        format!("Shared: {group}"),
+        use_web,
+        false,
+        false,
+        None,
+        if use_venus {
+            Some(cranos_runtime::render::Backend::Venus)
+        } else {
+            None
+        },
+        false,
+        false,
+        None,
+        None,
+        None,
+        0, // dynamic auto RAM
+        0, // dynamic auto vCPUs
+    )
+    .and_then(|e| e.with_policy(true, Vec::new(), Some(String::from(group))))
+    .map_err(String::from)?;
+    run_installed_with_handoff(&entry, id, None).await
+}
+
 pub fn status_json() -> String {
     let c = probe();
     let vendor = core::str::from_utf8(&c.vendor).unwrap_or("unknown");
@@ -6597,8 +6673,9 @@ pub fn status_json() -> String {
     let service_exits = service_exit_stats_json();
     let vcpu_pool = crate::svm_smp::vcpu_pool_stats_json();
     let storage_service = crate::storage_bridge::status_json();
+    let zygote = crate::zygote_bridge::status_json();
     format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{},\"vcpu_pool\":{},\"storage_service\":{}}}\n",
+        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{},\"vcpu_pool\":{},\"storage_service\":{},\"zygote\":{}}}\n",
         vendor,
         c.is_amd,
         c.svm_supported,
@@ -6624,6 +6701,7 @@ pub fn status_json() -> String {
         smp_exits,
         service_exits,
         vcpu_pool,
-        storage_service
+        storage_service,
+        zygote
     )
 }

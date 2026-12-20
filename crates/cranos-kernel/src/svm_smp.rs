@@ -54,12 +54,14 @@ use crate::svm::{
     Window, XsaveState, fill_alpha_opaque_swar, handle_gpu_svc_recv, handle_gpu_svc_send,
     handle_guest_xsetbv, handle_open_inbox_poll, handle_open_inbox_read,
     handle_storage_svc_hello, handle_storage_svc_recv, handle_storage_svc_send,
-    handle_vfs_ro_hypercall, pending_device_irq, probe_host_xsave_avx, rd_u64, rdmsr,
+    handle_vfs_ro_hypercall, handle_zygote_event, handle_zygote_hello, handle_zygote_recv,
+    pending_device_irq, probe_host_xsave_avx, rd_u64, rdmsr,
     run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, wrmsr,
 };
 use crate::storage_bridge::{
     HC_STORAGE_SVC_HELLO, HC_STORAGE_SVC_RECV, HC_STORAGE_SVC_SEND, STORAGE_PART_BLK_CHANNEL,
 };
+use crate::zygote_bridge::{HC_ZYGOTE_EVENT, HC_ZYGOTE_HELLO, HC_ZYGOTE_RECV};
 use crate::svm_mmio::{ApBlkChannel, MmioBus, MmioOp};
 use crate::sync::SpinMutex;
 
@@ -2522,6 +2524,43 @@ pub(super) unsafe fn run_vcpu_slice(
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
+                        HC_ZYGOTE_HELLO => {
+                            let val = if let Some(Window::Application(id, ..)) = shared.window
+                                && crate::zygote_bridge::is_zygote_host(id)
+                            {
+                                handle_zygote_hello(id, regs.rbx as u32)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_ZYGOTE_RECV => {
+                            let val = if let Some(Window::Application(id, ..)) = shared.window
+                                && crate::zygote_bridge::is_zygote_host(id)
+                            {
+                                let cr3 = rd_u64(v, SAVE_CR3);
+                                handle_zygote_recv(id, &shared.mem, cr3, regs.rbx, regs.rcx as usize)
+                                    .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_ZYGOTE_EVENT => {
+                            let val = if let Some(Window::Application(id, ..)) = shared.window
+                                && crate::zygote_bridge::is_zygote_host(id)
+                            {
+                                let cr3 = rd_u64(v, SAVE_CR3);
+                                handle_zygote_event(id, &shared.mem, cr3, regs.rbx, regs.rcx as usize)
+                                    .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
                         HC_VFS_RO => {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
@@ -3014,6 +3053,11 @@ pub(crate) async fn run_smp_guest<'a>(
         }
         if args.storage_service_ctrl {
             crate::storage_bridge::set_service_wake_target(Some(slot_idx), None);
+        }
+        if let Some(Window::Application(id, ..)) = args.window
+            && crate::zygote_bridge::is_zygote_host(id)
+        {
+            crate::zygote_bridge::set_group_pooled_slot(id, Some(slot_idx));
         }
 
         let vcpus: Box<[UnsafeCell<VcpuExecContext>]> = (0..vcpu_count)

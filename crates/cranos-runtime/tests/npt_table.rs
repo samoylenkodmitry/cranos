@@ -479,4 +479,25 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
     assert!(faulted5);
     assert!(mem[c4_end..].iter().all(|&b| b == 0));
     assert_eq!(npt.demand_fault_count(), 4);
+
+    // Balloon reclaim unmaps a 2 MiB demand chunk, flushes TLB, clears bitmap, and re-faulting zeroes it fresh.
+    mem[c4_start + 99] = 0x7E;
+    let mut flushes = 0usize;
+    let reclaimed_hpa = npt
+        .reclaim_demand_chunk(4 * PAGE_2M, || flushes += 1)
+        .expect("mapped chunk 4 must reclaim");
+    assert_eq!(reclaimed_hpa, guest_hpa + 4 * PAGE_2M);
+    assert_eq!(flushes, 1);
+    assert!(!bitmap.is_chunk_mapped(4));
+    assert_eq!(walk_npt_gpa(npt.root_pa(), 4 * PAGE_2M), None);
+    // Double reclaim is a no-op with zero redundant TLB flushes.
+    assert_eq!(npt.reclaim_demand_chunk(4 * PAGE_2M, || flushes += 1), None);
+    assert_eq!(flushes, 1);
+    // Next guest fault re-zeroes and remaps chunk 4 cleanly with zero heap allocs.
+    FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+    assert!(npt.fault_demand_ram(4 * PAGE_2M + 99).unwrap());
+    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    assert!(bitmap.is_chunk_mapped(4));
+    assert_eq!(mem[c4_start + 99], 0);
+    assert_eq!(npt.demand_fault_count(), 5);
 }

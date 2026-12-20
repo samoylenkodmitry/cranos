@@ -19,7 +19,8 @@ use crate::mem;
 use crate::ring0;
 pub(crate) use cranos_runtime::guest::Window;
 use cranos_runtime::guest::Budget;
-use cranos_runtime::guest_memory::{GuestRamLayout, Lease, SLOTS};
+use cranos_runtime::frame_pool::ContiguousLease;
+use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 
 pub(crate) const MSR_EFER: u32 = 0xC000_0080;
 const MSR_VM_CR: u32 = 0xC001_0114;
@@ -408,7 +409,7 @@ pub(crate) fn pending_device_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8
         (VIRTIO_BLK_PIC_IRQ, bus.blk_irq_pending()),
         (VIRTIO_BLK_RW_PIC_IRQ, bus.blk_rw_irq_pending()),
         (7, bus.render_irq_pending()),
-        (3, bus.volume_irq_pending() || bus.gpu_ctrl_irq_pending()),
+        (3, bus.volume_irq_pending() || bus.gpu_ctrl_irq_pending() || bus.balloon_irq_pending()),
     ];
     for _ in 0..lines.len() {
         let (line, pending) = lines[*next];
@@ -454,7 +455,7 @@ pub struct GuestRegs {
 
 /// One disjoint reservation. The matching control slot stays pinned across polls.
 pub struct DisposableGuestRam {
-    lease: Lease,
+    lease: ContiguousLease,
     pub phys_base: u64,
     pub size_bytes: usize,
 }
@@ -2777,6 +2778,17 @@ impl VmExecState<'_> {
                                 )
                             };
                         }
+                        if let Some(npt) = self.dynamic_npt.as_mut()
+                            && self.mmio_bus.has_balloon_reclaims()
+                        {
+                            let vmcb_clean = &mut self.vmcb_clean;
+                            for chunk_gpa in self.mmio_bus.drain_balloon_reclaims() {
+                                let _ = npt.reclaim_demand_chunk(chunk_gpa, || unsafe {
+                                    wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                    *vmcb_clean &= !VMCB_CLEAN_NP;
+                                });
+                            }
+                        }
                         if self.mmio_bus.has_gpu_ctrl() {
                             let dyn_npt = &mut self.dynamic_npt;
                             let mut ensure_ram = |gpa: u64, len: usize| {
@@ -3135,6 +3147,9 @@ async unsafe fn run_guest_sliced_ex(
 
     let gbase = ram.phys_base;
     let mut mmio_bus = crate::svm_mmio::MmioBus::new_with_rw(blk_ro, blk_rw, console_rx);
+    if use_demand_ram {
+        mmio_bus.enable_balloon(ram.size_bytes, initial_scrub_bytes);
+    }
     let mut local_venus_pump: Option<&mut (dyn FnMut(&mut cranos_runtime::venus_bridge::VenusBridge) + Send)> = None;
     let _service_backing_guard = if gpu_service_ctrl {
         mmio_bus.enable_gpu_ctrl();
@@ -3718,11 +3733,13 @@ async unsafe fn run_guest_sliced_ex(
         && let Some(ref npt) = dynamic_npt
     {
         let faults = npt.demand_fault_count();
-        if faults > 0 {
+        let reclaimed = mmio_bus.balloon_reclaimed_2m_chunks();
+        if faults > 0 || reclaimed > 0 {
             crate::kprintln!(
-                "[guest-ram] demand_faults={} faulted={}MiB total={}MiB",
+                "[guest-ram] demand_faults={} faulted={}MiB balloon_reclaimed={}MiB total={}MiB",
                 faults,
                 faults * 2,
+                reclaimed * 2,
                 ram.size_bytes >> 20,
             );
         }
@@ -4366,7 +4383,17 @@ pub async fn run_installed_with_handoff(
         None
     };
     let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
-    let requested_vcpus = target.vcpus as u8;
+    let (_, arena_cap) = crate::mem::model_arena_cap_range();
+    let avail_aps = crate::smp::available_dedicated_aps();
+    let sized = cranos_runtime::frame_pool::auto_guest_resources(
+        arena_cap,
+        avail_aps,
+        is_gpu_heavy,
+        target.memory_mib,
+        target.vcpus as u8,
+    );
+    let requested_vcpus = sized.vcpus;
+    let guest_mem_mib = sized.virtual_ram_mib;
     let open_path_arg = match (&initial_grant_path, &handoff) {
         (Some(p), _) => Some(p.as_str()),
         (None, Some(OpenHandoff::CopiedFile(rel, _))) => Some(*rel),
@@ -4398,7 +4425,7 @@ pub async fn run_installed_with_handoff(
         guest_kernel,
         "/EFI/cranos/CRANOSBL.CPO",
         Some(&target.disk()),
-        target.memory_mib,
+        guest_mem_mib,
         disk_mib,
         if is_gpu_heavy { 20_000_000 } else { 6_000_000 },
         &ws_files,

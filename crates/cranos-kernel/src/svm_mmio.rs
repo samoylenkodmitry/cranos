@@ -18,6 +18,10 @@ use cranos_runtime::guest_memory::GuestRamLayout;
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
 use cranos_runtime::venus_bridge::VenusBridge;
+use cranos_runtime::virtio_balloon::{
+    BALLOON_NUM_QUEUES, BALLOON_VQ_DEFLATE, BALLOON_VQ_INFLATE, BALLOON_VQ_REPORTING,
+    BalloonTracker, VIRTIO_BALLOON_FEATURES_LO, VIRTIO_DEV_BALLOON,
+};
 
 mod render_queue;
 mod venus_queue;
@@ -42,6 +46,9 @@ const GPU_CTRL_END: u64 = GPU_CTRL_BASE + 0x200;
 /// Base GPA of the opt-in VR app-guest `virtio-console` `"CVRB"` VR session bus (`IRQ 3`).
 pub const VR_BUS_BASE: u64 = 0xD000_6000;
 const VR_BUS_END: u64 = VR_BUS_BASE + 0x200;
+/// Base GPA of the `virtio-balloon` MMIO v2 free-page reporting & reclaim device (`IRQ 3`).
+pub const BALLOON_BASE: u64 = 0xD000_7000;
+const BALLOON_END: u64 = BALLOON_BASE + 0x200;
 
 const IOAPIC_BASE: u64 = 0xFEC0_0000;
 const IOAPIC_END: u64 = IOAPIC_BASE + 0x1000;
@@ -139,7 +146,7 @@ struct VirtioMmioDev {
     queue_sel: u32,
     status: u32,
     irq_status: u32,
-    queues: [SplitQueue; 2],
+    queues: [SplitQueue; 3],
     notifies: u32,
 }
 
@@ -148,14 +155,14 @@ impl VirtioMmioDev {
         Self {
             device_id,
             feat_lo,
-            queue_count,
+            queue_count: queue_count.min(3),
             dev_feat_sel: 0,
             drv_feat_sel: 0,
             drv_feat: [0; 2],
             queue_sel: 0,
             status: 0,
             irq_status: 0,
-            queues: [SplitQueue::default(); 2],
+            queues: [SplitQueue::default(); 3],
             notifies: 0,
         }
     }
@@ -500,6 +507,8 @@ pub struct MmioBus<'a> {
     local_venus_bridge: Option<&'a mut VenusBridge>,
     gpu_ctrl: Option<(VirtioMmioDev, GpuCtrlRole)>,
     vr_bus: Option<(VirtioMmioDev, ClientGrant)>,
+    balloon: Option<(VirtioMmioDev, BalloonTracker)>,
+    balloon_reclaims: Vec<u64>,
     console_out: Vec<u8>,
     console_rx: &'a [u8],
     console_rx_pos: usize,
@@ -534,6 +543,8 @@ impl<'a> MmioBus<'a> {
             local_venus_bridge: None,
             gpu_ctrl: None,
             vr_bus: None,
+            balloon: None,
+            balloon_reclaims: Vec::new(),
             console: VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
             blk: VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_RO, 1),
             volume: None,
@@ -558,6 +569,7 @@ impl<'a> MmioBus<'a> {
             || (RENDER_BASE..RENDER_END).contains(&gpa)
             || (GPU_CTRL_BASE..GPU_CTRL_END).contains(&gpa)
             || (VR_BUS_BASE..VR_BUS_END).contains(&gpa)
+            || (BALLOON_BASE..BALLOON_END).contains(&gpa)
             || (IOAPIC_BASE..IOAPIC_END).contains(&gpa)
             || (FCH_PM_BASE..FCH_PM_END).contains(&gpa)
             || (LAPIC_BASE..LAPIC_END).contains(&gpa)
@@ -604,6 +616,41 @@ impl<'a> MmioBus<'a> {
 
     pub fn enable_guest_vr_bus(&mut self, grant: ClientGrant) {
         self.vr_bus = Some((VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2), grant));
+    }
+
+    /// Attaches the `virtio-balloon` (`0xD000_7000`, IRQ 3) free-page reporting & reclaim device.
+    pub fn enable_balloon(&mut self, ram_bytes: usize, protected_low_bytes: usize) {
+        self.balloon = Some((
+            VirtioMmioDev::new(
+                VIRTIO_DEV_BALLOON,
+                VIRTIO_BALLOON_FEATURES_LO,
+                BALLOON_NUM_QUEUES,
+            ),
+            BalloonTracker::new(ram_bytes, protected_low_bytes),
+        ));
+    }
+
+    pub fn balloon_irq_pending(&self) -> bool {
+        self.balloon
+            .as_ref()
+            .is_some_and(|(dev, _)| (dev.irq_status & 1) != 0)
+    }
+
+    /// Returns whether `virtio-balloon` has queued 2 MiB GPA chunks ready for NPT reclaim.
+    pub fn has_balloon_reclaims(&self) -> bool {
+        !self.balloon_reclaims.is_empty()
+    }
+
+    /// Drains all newly-reported 2 MiB GPA chunks from `virtio-balloon` for NPT unmap & return.
+    pub fn drain_balloon_reclaims(&mut self) -> alloc::vec::Drain<'_, u64> {
+        self.balloon_reclaims.drain(..)
+    }
+
+    /// Total 2 MiB chunks reported/reclaimed by `virtio-balloon` over this VM's lifetime.
+    pub fn balloon_reclaimed_2m_chunks(&self) -> u64 {
+        self.balloon
+            .as_ref()
+            .map_or(0, |(_, t)| t.reclaimed_2m_chunks())
     }
 
     pub fn has_gpu_ctrl(&self) -> bool {
@@ -729,6 +776,14 @@ impl<'a> MmioBus<'a> {
                 .vr_bus
                 .as_ref()
                 .map_or(0, |(dev, _)| dev.read32((gpa - VR_BUS_BASE) as u32, 0));
+        }
+        if (BALLOON_BASE..BALLOON_END).contains(&gpa) {
+            return self.balloon.as_ref().map_or(0, |(dev, tracker)| {
+                let off = (gpa - BALLOON_BASE) as u32;
+                let cfg = u64::from(tracker.read_config32(0x00))
+                    | (u64::from(tracker.read_config32(0x04)) << 32);
+                dev.read32(off, cfg)
+            });
         }
         if (RENDER_BASE..RENDER_END).contains(&gpa) {
             if let Some(venus) = self.venus.as_ref() {
@@ -885,6 +940,26 @@ impl<'a> MmioBus<'a> {
                         unsafe {
                             let _ = pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram);
                         }
+                    }
+                }
+            }
+            return;
+        }
+        if (BALLOON_BASE..BALLOON_END).contains(&gpa) {
+            if let Some((dev, tracker)) = self.balloon.as_mut() {
+                let off = (gpa - BALLOON_BASE) as u32;
+                if off >= 0x100 {
+                    tracker.write_config32(u64::from(off - 0x100), val);
+                } else if let Some(qidx) = dev.write32(off, val) {
+                    unsafe {
+                        service_balloon_queue(
+                            dev,
+                            tracker,
+                            &mut self.balloon_reclaims,
+                            qidx,
+                            gbase,
+                            ram_bytes,
+                        );
                     }
                 }
             }
@@ -1170,6 +1245,74 @@ unsafe fn service_gpu_ctrl_tx(
             idx = next;
         }
         if unsafe { dev.queues[1].push_used(gbase, ram_bytes, head, 0) } {
+            dev.irq_status |= 1;
+        }
+    }
+}
+
+unsafe fn service_balloon_queue(
+    dev: &mut VirtioMmioDev,
+    tracker: &mut BalloonTracker,
+    reclaims: &mut Vec<u64>,
+    qidx: usize,
+    gbase: u64,
+    ram_bytes: usize,
+) {
+    if qidx >= BALLOON_NUM_QUEUES {
+        return;
+    }
+    let layout = GuestRamLayout::new(ram_bytes);
+    let mut pfn_buf = [0u32; 256];
+    let mut budget = MAX_QUEUE_SIZE;
+    while budget > 0 {
+        budget -= 1;
+        let Some(head) = (unsafe { dev.queues[qidx].pop_avail(gbase, ram_bytes) }) else {
+            break;
+        };
+        let mut idx = head;
+        for _ in 0..MAX_QUEUE_SIZE {
+            let Some((addr, len, flags, next)) =
+                (unsafe { dev.queues[qidx].read_desc(gbase, ram_bytes, idx) })
+            else {
+                break;
+            };
+            match qidx {
+                BALLOON_VQ_INFLATE | BALLOON_VQ_DEFLATE if (flags & VRING_DESC_F_WRITE) == 0 => {
+                    let count = (len as usize) / 4;
+                    if count > 0
+                        && let Some(host) = layout.host_addr(gbase, addr, count * 4)
+                    {
+                        let bytes =
+                            unsafe { core::slice::from_raw_parts(host as *const u8, count * 4) };
+                        let mut off = 0usize;
+                        while off < count {
+                            let batch = (count - off).min(pfn_buf.len());
+                            for (dst, chunk) in pfn_buf[..batch]
+                                .iter_mut()
+                                .zip(bytes[off * 4..(off + batch) * 4].chunks_exact(4))
+                            {
+                                *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            }
+                            if qidx == BALLOON_VQ_INFLATE {
+                                tracker.inflate_pfns(&pfn_buf[..batch], reclaims);
+                            } else {
+                                tracker.deflate_pfns(&pfn_buf[..batch]);
+                            }
+                            off += batch;
+                        }
+                    }
+                }
+                BALLOON_VQ_REPORTING => {
+                    tracker.report_free_range(addr, u64::from(len), reclaims);
+                }
+                _ => {}
+            }
+            if (flags & VRING_DESC_F_NEXT) == 0 {
+                break;
+            }
+            idx = next;
+        }
+        if unsafe { dev.queues[qidx].push_used(gbase, ram_bytes, head, 0) } {
             dev.irq_status |= 1;
         }
     }

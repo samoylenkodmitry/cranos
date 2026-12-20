@@ -1,0 +1,316 @@
+//! Unified 2 MiB physical frame pool and dynamic guest resource sizing.
+//!
+//! Coexists safely on CranOS's physical `MODEL_ARENA`:
+//! - GGUF models and dense KV caches grow upward from offset `0`.
+//! - IOMMU passthrough VMs reserve contiguous top-down [`ContiguousLease`] ranges.
+//! - Demand-paged VMs allocate individual 2 MiB physical frames top-down on `VMEXIT_NPF`
+//!   and immediately return reclaimed frames via `virtio-balloon` free-page reporting or teardown.
+//! - Failed DMA teardown permanently quarantines the affected frames so neither models nor
+//!   future guests can ever touch them.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::guest_memory::{MAX_GUEST_RAM_MIB, SLOTS};
+
+/// Physical frame granule managed by [`FramePool`] (matches AMD NPT 2 MiB huge pages).
+pub const FRAME_2M: usize = 2 << 20;
+
+/// Unique owner token for a demand-paged VM's sparse 2 MiB frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SparseVmId(pub u64);
+
+/// Contiguous reservation lease for IOMMU passthrough or legacy linear-backing VMs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContiguousLease {
+    slot: usize,
+    generation: u64,
+    first_frame: usize,
+    frame_count: usize,
+}
+
+impl ContiguousLease {
+    pub const fn slot(self) -> usize {
+        self.slot
+    }
+
+    pub const fn offset(self) -> usize {
+        self.first_frame * FRAME_2M
+    }
+
+    pub const fn bytes(self) -> usize {
+        self.frame_count * FRAME_2M
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameState {
+    Free,
+    Contiguous(u64),
+    Sparse(SparseVmId),
+    Quarantined,
+}
+
+/// Unified physical 2 MiB frame allocator sharing one contiguous arena with upward-growing models.
+pub struct FramePool {
+    base_hpa: u64,
+    frames: Vec<FrameState>,
+    contiguous_slots: [Option<ContiguousLease>; SLOTS],
+    generation: u64,
+    contiguous_count: usize,
+    sparse_count: usize,
+    quarantined_count: usize,
+}
+
+impl FramePool {
+    /// Creates an empty pool over `[base_hpa, base_hpa + capacity_bytes)` aligned down to 2 MiB.
+    pub fn new(base_hpa: u64, capacity_bytes: usize) -> Self {
+        let count = capacity_bytes / FRAME_2M;
+        Self {
+            base_hpa,
+            frames: vec![FrameState::Free; count],
+            contiguous_slots: [None; SLOTS],
+            generation: 0,
+            contiguous_count: 0,
+            sparse_count: 0,
+            quarantined_count: 0,
+        }
+    }
+
+    pub fn base_hpa(&self) -> u64 {
+        self.base_hpa
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
+        self.frames.len() * FRAME_2M
+    }
+
+    pub fn total_frames(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        (self.contiguous_count + self.sparse_count + self.quarantined_count) * FRAME_2M
+    }
+
+    pub fn sparse_bytes(&self) -> usize {
+        self.sparse_count * FRAME_2M
+    }
+
+    pub fn contiguous_bytes(&self) -> usize {
+        self.contiguous_count * FRAME_2M
+    }
+
+    pub fn quarantined_bytes(&self) -> usize {
+        self.quarantined_count * FRAME_2M
+    }
+
+    /// Highest byte offset a model growing upward from `0` may safely occupy without colliding
+    /// with any active contiguous lease, sparse VM frame, or quarantined DMA frame.
+    pub fn model_limit_bytes(&self) -> usize {
+        for (idx, &state) in self.frames.iter().enumerate() {
+            if state != FrameState::Free {
+                return idx * FRAME_2M;
+            }
+        }
+        self.capacity_bytes()
+    }
+
+    /// Number of 2 MiB frames currently available above `model_used_bytes`.
+    pub fn free_frames_above(&self, model_used_bytes: usize) -> usize {
+        let model_frames = model_used_bytes.div_ceil(FRAME_2M).min(self.frames.len());
+        self.frames[model_frames..]
+            .iter()
+            .filter(|&&s| s == FrameState::Free)
+            .count()
+    }
+
+    /// Reserves a contiguous top-down run of 2 MiB frames above `model_used_bytes`.
+    pub fn reserve_contiguous(
+        &mut self,
+        model_used_bytes: usize,
+        bytes: usize,
+    ) -> Result<ContiguousLease, &'static str> {
+        let slot = self
+            .contiguous_slots
+            .iter()
+            .position(Option::is_none)
+            .ok_or("no free guest slot")?;
+        let short = "insufficient contiguous arena RAM for micro-VM";
+        let need = bytes.max(1).div_ceil(FRAME_2M);
+        let model_frames = model_used_bytes.div_ceil(FRAME_2M);
+        if need == 0 || model_frames.saturating_add(need) > self.frames.len() {
+            return Err(short);
+        }
+
+        // Scan top-down for the highest contiguous Free run of length `need`.
+        let mut run = 0usize;
+        let mut found_start = None;
+        for idx in (model_frames..self.frames.len()).rev() {
+            if self.frames[idx] == FrameState::Free {
+                run += 1;
+                if run == need {
+                    found_start = Some(idx);
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        let first_frame = found_start.ok_or(short)?;
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or("guest generation exhausted")?;
+        let lease = ContiguousLease {
+            slot,
+            generation: self.generation,
+            first_frame,
+            frame_count: need,
+        };
+        for frame in &mut self.frames[first_frame..first_frame + need] {
+            *frame = FrameState::Contiguous(lease.generation);
+        }
+        self.contiguous_count += need;
+        self.contiguous_slots[slot] = Some(lease);
+        Ok(lease)
+    }
+
+    pub fn contains_contiguous(&self, lease: ContiguousLease) -> bool {
+        lease.slot < SLOTS && self.contiguous_slots[lease.slot] == Some(lease)
+    }
+
+    pub fn accessible_contiguous(&self, lease: ContiguousLease) -> bool {
+        if !self.contains_contiguous(lease) {
+            return false;
+        }
+        self.frames[lease.first_frame..lease.first_frame + lease.frame_count]
+            .iter()
+            .all(|&s| s == FrameState::Contiguous(lease.generation))
+    }
+
+    /// Permanently quarantines a contiguous lease's physical frames and control slot after a
+    /// failed DMA detach so no model or future VM can touch those pages.
+    pub fn quarantine_contiguous(&mut self, lease: ContiguousLease) -> bool {
+        if !self.accessible_contiguous(lease) {
+            return false;
+        }
+        for frame in &mut self.frames[lease.first_frame..lease.first_frame + lease.frame_count] {
+            *frame = FrameState::Quarantined;
+        }
+        self.contiguous_count -= lease.frame_count;
+        self.quarantined_count += lease.frame_count;
+        true
+    }
+
+    /// Releases a non-quarantined contiguous lease back to the unified frame pool.
+    pub fn release_contiguous(&mut self, lease: ContiguousLease) -> bool {
+        if !self.accessible_contiguous(lease) {
+            return false;
+        }
+        for frame in &mut self.frames[lease.first_frame..lease.first_frame + lease.frame_count] {
+            *frame = FrameState::Free;
+        }
+        self.contiguous_count -= lease.frame_count;
+        self.contiguous_slots[lease.slot] = None;
+        true
+    }
+
+    /// Allocates one 2 MiB physical frame top-down above `model_used_bytes` for `vm_id`.
+    pub fn alloc_sparse_frame(&mut self, vm_id: SparseVmId, model_used_bytes: usize) -> Option<u64> {
+        let model_frames = model_used_bytes.div_ceil(FRAME_2M);
+        if model_frames >= self.frames.len() {
+            return None;
+        }
+        for idx in (model_frames..self.frames.len()).rev() {
+            if self.frames[idx] == FrameState::Free {
+                self.frames[idx] = FrameState::Sparse(vm_id);
+                self.sparse_count += 1;
+                return Some(self.base_hpa + (idx as u64) * (FRAME_2M as u64));
+            }
+        }
+        None
+    }
+
+    /// Frees a single sparse 2 MiB physical frame back to the pool (e.g. from `virtio-balloon`).
+    pub fn free_sparse_frame(&mut self, vm_id: SparseVmId, hpa: u64) -> bool {
+        if hpa < self.base_hpa {
+            return false;
+        }
+        let delta = hpa - self.base_hpa;
+        if !(delta as usize).is_multiple_of(FRAME_2M) {
+            return false;
+        }
+        let idx = (delta as usize) / FRAME_2M;
+        if idx >= self.frames.len() || self.frames[idx] != FrameState::Sparse(vm_id) {
+            return false;
+        }
+        self.frames[idx] = FrameState::Free;
+        self.sparse_count -= 1;
+        true
+    }
+
+    /// Releases all sparse 2 MiB frames owned by `vm_id` on VM exit or cancellation.
+    pub fn release_all_sparse(&mut self, vm_id: SparseVmId) -> usize {
+        let mut freed = 0usize;
+        for frame in &mut self.frames {
+            if *frame == FrameState::Sparse(vm_id) {
+                *frame = FrameState::Free;
+                freed += 1;
+            }
+        }
+        self.sparse_count -= freed;
+        freed
+    }
+}
+
+/// Automatically resolved guest virtual RAM ceiling and vCPU concurrency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoGuestResources {
+    /// Virtual RAM ceiling exposed in E820 (2 MiB aligned, demand-paged physically).
+    pub virtual_ram_mib: usize,
+    /// Number of guest vCPUs to spawn (`1` = BSP sliced, `2..=8` = AP SMP).
+    pub vcpus: u8,
+}
+
+/// Computes dynamic guest virtual RAM and vCPU sizing when a container omits manual `ram=`/`vcpus=`
+/// (passing `0`) or requests more vCPUs than currently free AP cores.
+pub fn auto_guest_resources(
+    arena_cap_bytes: usize,
+    available_aps: usize,
+    gpu_heavy: bool,
+    configured_ram_mib: usize,
+    configured_vcpus: u8,
+) -> AutoGuestResources {
+    let arena_mib = arena_cap_bytes >> 20;
+    let virtual_ram_mib = if configured_ram_mib > 0 {
+        configured_ram_mib.clamp(64, MAX_GUEST_RAM_MIB)
+    } else {
+        // Demand-paged VMs only consume physical 2 MiB frames they actually touch, so give
+        // apps a generous virtual ceiling scaled to host memory without upfront RAM waste.
+        let target = if gpu_heavy {
+            (arena_mib / 2).clamp(1024, MAX_GUEST_RAM_MIB)
+        } else {
+            (arena_mib / 4).clamp(512, 4096)
+        };
+        target & !1 // 2 MiB aligned
+    };
+
+    let desired_vcpus = if configured_vcpus > 0 {
+        configured_vcpus as usize
+    } else if gpu_heavy {
+        6
+    } else {
+        4
+    };
+    let vcpus = if available_aps < 2 || desired_vcpus <= 1 {
+        1
+    } else {
+        desired_vcpus.min(available_aps).min(8) as u8
+    };
+
+    AutoGuestResources {
+        virtual_ram_mib,
+        vcpus,
+    }
+}

@@ -96,6 +96,13 @@ impl DemandRamBitmap {
         }
     }
 
+    #[inline]
+    fn clear_chunk_mapped(&self, chunk_idx: usize) {
+        if chunk_idx < self.chunk_count {
+            self.bits[chunk_idx >> 6].fetch_and(!(1u64 << (chunk_idx & 63)), Ordering::Release);
+        }
+    }
+
     /// Returns `true` when every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is already
     /// zeroed and mapped in NPT. Out-of-RAM GPAs return `true` (not demand-paged RAM).
     #[inline]
@@ -217,6 +224,43 @@ impl NptTable {
     /// Number of 2 MiB guest RAM chunks lazily zeroed and mapped after boot.
     pub fn demand_fault_count(&self) -> u64 {
         self.demand_faults
+    }
+
+    /// Reclaims one 2 MiB demand-paged guest RAM chunk (e.g. reported free by `virtio-balloon`):
+    /// clears its 2 MiB NPT leaf, clears its demand bitmap bit, issues a full memory fence, and
+    /// invokes `flush_tlb` so any future guest touch cleanly re-faults a freshly zeroed chunk.
+    /// Returns the reclaimed host physical address `Some(hpa)` when a mapped chunk was unmapped.
+    pub fn reclaim_demand_chunk(
+        &mut self,
+        chunk_gpa: u64,
+        mut flush_tlb: impl FnMut(),
+    ) -> Option<u64> {
+        if !chunk_gpa.is_multiple_of(PAGE_2M) {
+            return None;
+        }
+        let off = self.ram.gpa_to_offset(chunk_gpa, PAGE_2M as usize)?;
+        let chunk_idx = off >> 21;
+        {
+            let bitmap = self.demand.as_ref()?;
+            if !bitmap.is_chunk_mapped(chunk_idx) {
+                return None;
+            }
+        }
+        let pd_pa = self.lookup_pd_pa(chunk_gpa)?;
+        let i2 = ((chunk_gpa >> 21) & 0x1FF) as usize;
+        let old = self.pages.get(&pd_pa)?.0[i2];
+        if (old & NPT_PRESENT) == 0 || (old & NPT_PS_HUGE) == 0 {
+            return None;
+        }
+        if let Some(pd) = self.pages.get_mut(&pd_pa) {
+            pd.0[i2] = 0;
+        }
+        if let Some(ref bitmap) = self.demand {
+            bitmap.clear_chunk_mapped(chunk_idx);
+        }
+        fence(Ordering::SeqCst);
+        flush_tlb();
+        Some(old & 0x000F_FFFF_FFE0_0000)
     }
 
     /// Lazily zeroes and maps the 2 MiB guest RAM chunk containing `gpa`.

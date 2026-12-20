@@ -1871,6 +1871,22 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     }
                                 }
                             }
+                            if dev.mmio_bus.has_balloon_reclaims() {
+                                let mut npt_guard = shared.npt.lock();
+                                if let Some(npt) = npt_guard.as_mut() {
+                                    let mut flushed = false;
+                                    for chunk_gpa in dev.mmio_bus.drain_balloon_reclaims() {
+                                        let _ = npt.reclaim_demand_chunk(chunk_gpa, || {
+                                            flushed = true;
+                                            wr_u8(v, VMCB_TLB_CONTROL, 1);
+                                            vmcb_clean &= !VMCB_CLEAN_NP;
+                                        });
+                                    }
+                                    if flushed {
+                                        shared.bump_npt_gen(vcpu_id);
+                                    }
+                                }
+                            }
                             if dev.mmio_bus.has_gpu_ctrl() {
                                 let mut ensure_ram = |gpa: u64, len: usize| {
                                     if let Some(ref bm) = shared.demand_bitmap

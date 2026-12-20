@@ -273,11 +273,13 @@ pub fn validate_entry(entry: &Entry) -> Result<(), &'static str> {
     {
         return Err("invalid Linux entry");
     }
-    if !(256..=MAX_GUEST_RAM_MIB).contains(&entry.memory_mib) || !entry.memory_mib.is_multiple_of(2)
+    if entry.memory_mib != 0
+        && (!(256..=MAX_GUEST_RAM_MIB).contains(&entry.memory_mib)
+            || !entry.memory_mib.is_multiple_of(2))
     {
         return Err("invalid guest memory size");
     }
-    if !(1..=crate::mp_table::MAX_VM_VCPUS).contains(&entry.vcpus) {
+    if entry.vcpus > crate::mp_table::MAX_VM_VCPUS {
         return Err("invalid guest vCPU count");
     }
     if entry.extra.is_some() && !entry.web {
@@ -342,10 +344,14 @@ pub fn format_entry(entry: &Entry) -> String {
     if let Some(ports) = entry.extra {
         spec.push_str(&format!("+ports={}-{}", ports.first(), ports.last()));
     }
-    if entry.memory_mib != 1344 {
+    if entry.memory_mib == 0 {
+        spec.push_str("+ram=auto");
+    } else if entry.memory_mib != 1344 {
         spec.push_str(&format!("+ram={}", entry.memory_mib));
     }
-    if entry.vcpus != 1 {
+    if entry.vcpus == 0 {
+        spec.push_str("+vcpus=auto");
+    } else if entry.vcpus != 1 {
         spec.push_str(&format!("+vcpus={}", entry.vcpus));
     }
     if let Some(render) = entry.render {
@@ -547,6 +553,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 Some(("openvr", "steamvr")) if openvr.is_none() => {
                     openvr = Some(OpenVrRuntime::SteamVr);
                 }
+                Some(("ram", "auto")) if memory.is_none() => {
+                    memory = Some(0);
+                }
                 Some(("ram", value)) if memory.is_none() => {
                     let mib = decimal(value)? as usize;
                     // Low RAM sits below 0xD000_0000 (up to 3 GiB); extra RAM maps above 4 GiB.
@@ -554,6 +563,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                         return Err("invalid guest memory size");
                     }
                     memory = Some(mib);
+                }
+                Some(("vcpus", "auto")) if vcpus.is_none() => {
+                    vcpus = Some(0);
                 }
                 Some(("vcpus", value)) if vcpus.is_none() => {
                     let count = decimal(value)? as usize;
@@ -1035,5 +1047,14 @@ mod tests {
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }
+
+        // Dynamic auto RAM and vCPU sizing round-trips cleanly.
+        let auto_raw = b"venus chrome+web+render=venus+ram=auto+vcpus=auto Chrome Auto\n";
+        let auto_entries = parse(auto_raw).unwrap();
+        assert_eq!(auto_entries[0].memory_mib, 0);
+        assert_eq!(auto_entries[0].vcpus, 0);
+        let auto_fmt = format_catalog(&auto_entries).unwrap();
+        assert!(auto_fmt.contains("+ram=auto+vcpus=auto"));
+        assert_eq!(parse(auto_fmt.as_bytes()).unwrap(), auto_entries);
     }
 }

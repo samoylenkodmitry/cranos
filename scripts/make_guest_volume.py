@@ -28,7 +28,7 @@ def _format_ext4(path: Path, offset: int, size: int) -> None:
             "-m",
             "0",
             "-E",
-            f"offset={offset},lazy_itable_init=0,lazy_journal_init=0",
+            f"offset={offset},lazy_itable_init=0,lazy_journal_init=0,nodiscard",
             str(path),
             str(size // 4096),
         ],
@@ -36,31 +36,51 @@ def _format_ext4(path: Path, offset: int, size: int) -> None:
     )
 
 
+def _materialize_dense_copy(src: Path, dst: Path) -> None:
+    # Write every logical block sequentially via plain write() after mkfs.ext4 so
+    # e2fsprogs's FALLOC_FL_PUNCH_HOLE / FALLOC_FL_ZERO_RANGE calls cannot leave
+    # sparse holes or unwritten ext4 extents behind.
+    buf_size = 4 * MIB
+    with src.open("rb") as fin, dst.open("xb") as fout:
+        os.fchmod(fout.fileno(), 0o600)
+        while True:
+            chunk = fin.read(buf_size)
+            if not chunk:
+                break
+            fout.write(chunk)
+        fout.flush()
+        os.fsync(fout.fileno())
+
+
 def create(path, mib, *, allocate=False):
     if not 64 <= mib <= 65536:
         raise ValueError("volume size must be 64 to 65536 MiB")
     disk_id = secrets.token_bytes(16)
     size = mib << 20
-    # Exclusive creation prevents overwriting existing images and device nodes.
-    with path.open("xb") as f:
-        os.fchmod(f.fileno(), 0o600)
-        header = struct.pack("<8s16sQ", b"CRANVOL1", disk_id, size).ljust(HEADER, b"\0")
-        if allocate:
-            # Write initialized zero blocks so host ext4 has zero sparse holes or unwritten
-            # extents (required for safe direct extent-mapped NVMe block I/O under CranOS).
-            f.write(header)
-            zeros = b"\0" * (4 * MIB)
-            rem = size
-            while rem > 0:
-                chunk = zeros if rem >= len(zeros) else b"\0" * rem
-                f.write(chunk)
-                rem -= len(chunk)
-            f.flush()
-            os.fsync(f.fileno())
-        else:
+    header = struct.pack("<8s16sQ", b"CRANVOL1", disk_id, size).ljust(HEADER, b"\0")
+    if allocate:
+        if path.exists():
+            raise FileExistsError(path)
+        stage = path.with_name(f".{path.name}.mkfs.{os.getpid()}.tmp")
+        try:
+            with stage.open("xb") as f:
+                os.fchmod(f.fileno(), 0o600)
+                f.truncate(HEADER + size)
+                f.write(header)
+            _format_ext4(stage, HEADER, size)
+            _materialize_dense_copy(stage, path)
+        finally:
+            try:
+                stage.unlink()
+            except FileNotFoundError:
+                pass
+    else:
+        # Exclusive creation prevents overwriting existing images and device nodes.
+        with path.open("xb") as f:
+            os.fchmod(f.fileno(), 0o600)
             f.truncate(HEADER + size)
             f.write(header)
-    _format_ext4(path, HEADER, size)
+        _format_ext4(path, HEADER, size)
     return disk_id.hex()
 
 

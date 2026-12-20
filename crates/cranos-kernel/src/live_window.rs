@@ -11,6 +11,7 @@ use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESI
 use cranos_runtime::system_config::{BootApp, container_key};
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 
 static CATALOG: SpinMutex<Option<Arc<[linux_app::Entry]>>> = SpinMutex::new(None);
@@ -71,6 +72,94 @@ pub fn is_app_running(index: usize) -> bool {
     windows().items.iter().any(|w| w.app == Some(index))
 }
 
+/// Returns the foreground-most active [`Binding`] for catalog entry `index`, if running.
+pub fn running_binding_for_app(index: usize) -> Option<Binding> {
+    windows()
+        .items
+        .iter()
+        .rev()
+        .find(|w| w.app == Some(index))
+        .map(|w| w.channel.id)
+}
+
+/// Polls the live open-file inbox for `id`, marking this surface as inbox-capable.
+pub fn poll_open_inbox_meta(id: Binding) -> Option<(String, usize)> {
+    let mut slot = windows();
+    let w = slot.find(id)?;
+    w.inbox_supported = true;
+    w.open_inbox.front().map(|(name, bytes)| (name.clone(), bytes.len()))
+}
+
+/// Reads the next chunk of the head live open-file inbox item for `id`, popping it on completion
+/// or when `offset == usize::MAX` (guest abort/0-byte acknowledgement).
+pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Option<(Vec<u8>, bool)> {
+    let mut slot = windows();
+    let w = slot.find(id)?;
+    if offset == usize::MAX {
+        w.open_inbox.pop_front();
+        return Some((Vec::new(), true));
+    }
+    let total = w.open_inbox.front()?.1.len();
+    if offset >= total {
+        w.open_inbox.pop_front();
+        return Some((Vec::new(), true));
+    }
+    let end = offset.saturating_add(max_len).min(total);
+    let chunk = w.open_inbox.front()?.1[offset..end].to_vec();
+    let done = end >= total;
+    if done {
+        w.open_inbox.pop_front();
+    }
+    Some((chunk, done))
+}
+
+/// Delivers an open-file payload directly to an already-running inbox-capable container for
+/// `app_index` (<50 ms new tab in Chrome) instead of cold-booting a duplicate Linux VM.
+pub fn deliver_open_file_to_running(
+    app_index: usize,
+    rel_path: &str,
+    bytes: Vec<u8>,
+) -> Result<Binding, Vec<u8>> {
+    let name = rel_path.strip_prefix("open/").unwrap_or(rel_path);
+    if name.is_empty() || name.len() > 96 || name.contains('/') {
+        return Err(bytes);
+    }
+    let binding = {
+        let mut slot = windows();
+        let Some(pos) = slot
+            .items
+            .iter()
+            .rposition(|w| w.app == Some(app_index) && w.inbox_supported && w.open_inbox.len() < 4)
+        else {
+            return Err(bytes);
+        };
+        let last = slot.items.len() - 1;
+        if pos != last {
+            slot.blur();
+            let mut target = slot.items.remove(pos);
+            target.opening = true;
+            target.drawn = 0;
+            target.open_inbox.push_back((String::from(name), bytes));
+            let binding = target.channel.id;
+            slot.items.push(target);
+            slot.menu = false;
+            binding
+        } else {
+            let was_menu = slot.menu;
+            slot.menu = false;
+            let target = &mut slot.items[pos];
+            target.open_inbox.push_back((String::from(name), bytes));
+            if was_menu {
+                target.opening = true;
+                target.drawn = 0;
+            }
+            target.channel.id
+        }
+    };
+    crate::gpu_bridge::wake_smp_client_vcpu();
+    Ok(binding)
+}
+
 struct Windows {
     // Last entry owns the desktop viewport. The other channels keep only
     // their last displayed image and the newest pending frame.
@@ -90,6 +179,8 @@ struct Window {
     app: Option<usize>,
     channel: Channel,
     front: Option<ImageBitmap>,
+    raw_rgba: Option<Vec<u8>>,
+    front_seq: u64,
     size: (u32, u32),
     viewport: (u32, u32),
     opening: bool,
@@ -109,8 +200,11 @@ struct Window {
     gpu_imports: u64,
     cpu_imports: u64,
     venus_imports: u64,
+    fast_blits: u64,
     import_us: u64,
     render: Option<(Backend, Stats)>,
+    inbox_supported: bool,
+    open_inbox: VecDeque<(String, Vec<u8>)>,
 }
 
 fn windows() -> SpinMutexGuard<'static, Windows> {
@@ -150,11 +244,17 @@ pub fn select(from: u64, to: u64) -> bool {
     if to == 0 {
         slots.blur();
         slots.menu = !slots.menu;
+        if !slots.menu
+            && let Some(cur) = slots.items.last_mut()
+        {
+            cur.drawn = 0;
+        }
     } else {
         let Some(i) = slots.items.iter().position(|w| w.channel.id.surface == to) else { return false };
         slots.blur();
         let mut next = slots.items.remove(i);
         next.opening = true;
+        next.drawn = 0;
         slots.items.push(next);
         slots.menu = false;
     }
@@ -226,9 +326,16 @@ pub fn focus_live_surface(binding: Binding) -> bool {
         slot.blur();
         let mut next = slot.items.remove(i);
         next.opening = true;
+        next.drawn = 0;
         slot.items.push(next);
-    } else if let Some(w) = slot.items.last_mut() {
-        w.opening = true;
+    } else {
+        let was_menu = slot.menu;
+        if let Some(w) = slot.items.last_mut() {
+            w.opening = true;
+            if was_menu {
+                w.drawn = 0;
+            }
+        }
     }
     slot.menu = false;
     true
@@ -237,23 +344,63 @@ pub fn focus_live_surface(binding: Binding) -> bool {
 /// Returns an `Arc`-cloned isolated RGBA8 `ImageBitmap` for `binding` if its frame sequence
 /// exceeds `after_seq`, preventing overlapping windows from leaking pixels into lifted VR panels.
 pub fn capture_live_surface(binding: Binding, after_seq: u64) -> LiveSurfaceCapture {
-    let slot = windows();
-    let Some(w) = slot.items.iter().find(|w| w.channel.id == binding) else {
-        return LiveSurfaceCapture::Missing;
+    let stale_raw = {
+        let slot = windows();
+        let Some(w) = slot.items.iter().find(|w| w.channel.id == binding) else {
+            return LiveSurfaceCapture::Missing;
+        };
+        if w.seq == 0 || w.size.0 == 0 || w.size.1 == 0 {
+            return LiveSurfaceCapture::Unchanged;
+        }
+        if w.seq <= after_seq {
+            return LiveSurfaceCapture::Unchanged;
+        }
+        if w.front_seq == w.seq
+            && let Some(bitmap) = w.front.clone()
+        {
+            return LiveSurfaceCapture::Ready {
+                seq: w.seq,
+                width: w.size.0,
+                height: w.size.1,
+                bitmap,
+            };
+        }
+        match w.raw_rgba.as_ref() {
+            Some(raw) => Some((w.seq, w.size, raw.clone())),
+            None => match w.front.clone() {
+                Some(bitmap) => {
+                    return LiveSurfaceCapture::Ready {
+                        seq: w.seq,
+                        width: w.size.0,
+                        height: w.size.1,
+                        bitmap,
+                    };
+                }
+                None => return LiveSurfaceCapture::Unchanged,
+            },
+        }
     };
-    if w.seq == 0 || w.size.0 == 0 || w.size.1 == 0 {
-        return LiveSurfaceCapture::Unchanged;
-    }
-    if w.seq <= after_seq {
-        return LiveSurfaceCapture::Unchanged;
-    }
-    let Some(bitmap) = w.front.clone() else {
+    let Some((seq, (width, height), raw)) = stale_raw else {
         return LiveSurfaceCapture::Unchanged;
     };
+    let Ok(bitmap) = ImageBitmap::from_rgba8(width, height, raw) else {
+        return LiveSurfaceCapture::Unchanged;
+    };
+    {
+        let mut slot = windows();
+        if let Some(w) = slot
+            .items
+            .iter_mut()
+            .find(|w| w.channel.id == binding && w.seq == seq)
+        {
+            w.front = Some(bitmap.clone());
+            w.front_seq = seq;
+        }
+    }
     LiveSurfaceCapture::Ready {
-        seq: w.seq,
-        width: w.size.0,
-        height: w.size.1,
+        seq,
+        width,
+        height,
         bitmap,
     }
 }
@@ -302,6 +449,8 @@ impl Lease {
             app,
             channel: Channel::new(id),
             front: None,
+            raw_rgba: None,
+            front_seq: 0,
             size: (0, 0),
             viewport: (0, 0),
             opening: true,
@@ -321,8 +470,11 @@ impl Lease {
             gpu_imports: 0,
             cpu_imports: 0,
             venus_imports: 0,
+            fast_blits: 0,
             import_us: 0,
             render: None,
+            inbox_supported: false,
+            open_inbox: VecDeque::new(),
         });
         Ok(Self(id, None))
     }
@@ -497,7 +649,7 @@ pub fn sleeping(instance: u64, app: bool) -> bool {
         else {
             return false;
         };
-        if w.channel.queued() != 0 || cpu::now_nanos() >= w.idle_until {
+        if w.channel.queued() != 0 || !w.open_inbox.is_empty() || cpu::now_nanos() >= w.idle_until {
             return false;
         }
         w.channel.id
@@ -587,6 +739,8 @@ pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
     if down {
         w.channel.push(id, KEY, code, 1, now);
     }
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
     true
 }
 
@@ -627,10 +781,21 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
     if let Some(pressed) = button {
         w.channel.push(id, BUTTON, 272, pressed, now);
     }
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
 }
 
 /// Apply lifecycle transitions and consume only the latest complete frame.
-pub fn sync(s: &mut UiShared) -> bool {
+/// When the active 1:1 Guest viewport is unobstructed and already mounted in Cranpose,
+/// fast-blits the frame directly into the window cache and GOP framebuffer (~0.4 ms),
+/// bypassing `ImageBitmap` hashing and Cranpose recomposition.
+pub fn sync(
+    s: &mut UiShared,
+    hw_fb: &mut crate::fb::Framebuffer,
+    ui: &mut crate::cranpose_host::CranposeHost,
+    show_cursor: bool,
+    allow_fast_blit: bool,
+) -> bool {
     let mut slot = windows();
     let closed = slot.closed.take();
     if let Some(message) = closed.as_ref().filter(|s| !s.is_empty()) {
@@ -655,6 +820,8 @@ pub fn sync(s: &mut UiShared) -> bool {
     }
     w.focus(!menu && focused(d), now);
     let mut pending_frame = None;
+    let mut can_fast_blit = false;
+    let prev_size = w.size;
     if !menu && d.is_visible(AppId::Guest) {
         let host = d.windows[AppId::Guest.index()];
         let rect = if d.layout == crate::desktop::LayoutMode::Floating && !host.maximized {
@@ -672,13 +839,49 @@ pub fn sync(s: &mut UiShared) -> bool {
                 w.channel.push(id, RESIZE, size.0, size.1, now);
             }
         }
+        can_fast_blit = allow_fast_blit
+            && !changed
+            && w.front.is_some()
+            && w.drawn > 0
+            && w.origin.is_none()
+            && w.focused
+            && d.is_focused(AppId::Guest)
+            && !d.has_popover()
+            && d.toast_text.is_empty();
         pending_frame = w.channel.take();
     }
     drop(slot);
     if let Some(frame) = pending_frame {
+        if can_fast_blit
+            && prev_size == (frame.width, frame.height)
+            && ui.fast_blit_window_body(
+                AppId::Guest.title(),
+                TITLE_BAR_H as u32 + 1,
+                2,
+                11,
+                frame.width,
+                frame.height,
+                &frame.pixels,
+                hw_fb,
+                show_cursor,
+            )
+        {
+            {
+                let mut slot = windows();
+                if let Some(w) = slot.items.last_mut().filter(|w| w.channel.id == id) {
+                    w.raw_rgba = Some(frame.pixels);
+                    w.seq = frame.seq;
+                    w.drawn = frame.seq;
+                    w.fast_blits = w.fast_blits.saturating_add(1);
+                    w.input_ns = w.input_ns.or(frame.input_ns);
+                }
+            }
+            presented();
+            return false;
+        }
         // Hash and scan the RGBA buffer outside the `WINDOWS` spinlock so AP vCPUs
         // calling `poll`/`publish_*` never contend with bitmap construction on BSP.
-        let built = ImageBitmap::from_rgba8(frame.width, frame.height, frame.pixels);
+        let built = ImageBitmap::from_rgba8(frame.width, frame.height, frame.pixels.clone());
         let mut slot = windows();
         if let Some(w) = slot.items.last_mut().filter(|w| w.channel.id == id) {
             if let Ok(image) = built {
@@ -692,7 +895,9 @@ pub fn sync(s: &mut UiShared) -> bool {
                     );
                 }
                 w.size = (frame.width, frame.height);
+                w.raw_rgba = Some(frame.pixels);
                 w.front = Some(image);
+                w.front_seq = frame.seq;
                 w.seq = frame.seq;
                 w.input_ns = w.input_ns.or(frame.input_ns);
                 changed = true;
@@ -741,6 +946,8 @@ pub fn status_json() -> String {
         gpu_imports,
         cpu_imports,
         venus_imports,
+        fast_blits,
+        inbox_supported,
         import_us,
         render,
         input_frames,
@@ -816,6 +1023,8 @@ pub fn status_json() -> String {
             w.gpu_imports,
             w.cpu_imports,
             w.venus_imports,
+            w.fast_blits,
+            w.inbox_supported,
             w.import_us,
             render,
             w.input_frames,
@@ -829,7 +1038,7 @@ pub fn status_json() -> String {
         concat!(
             r#"{{"active":true,"sessions":[{}],"menu":{},"saved":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
             r#""frames":{},"rejected":{},"presented":{},"pending":{},"frame_bytes":{},"queued":{},"consumed":{},"dropped":{},"#,
-            r#""gpu_imports":{},"cpu_imports":{},"venus_imports":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{},"frame_timing":{}}}"#
+            r#""gpu_imports":{},"cpu_imports":{},"venus_imports":{},"fast_blits":{},"inbox_supported":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{},"frame_timing":{}}}"#
         ),
         sessions.join(","),
         menu,
@@ -852,6 +1061,8 @@ pub fn status_json() -> String {
         gpu_imports,
         cpu_imports,
         venus_imports,
+        fast_blits,
+        inbox_supported,
         import_us,
         render,
         web,
@@ -886,14 +1097,28 @@ pub fn GuestView(
     configure: impl Fn(Option<usize>) + Clone + 'static,
 ) {
     let _ = revision;
-    let (view, running, from) = {
+    let (mut view, running, from, stale_raw) = {
         let slot = windows();
         let current = slot.items.last();
         let from = current.map_or(0, |w| w.channel.id.surface);
         let view = current.filter(|_| !slot.menu).map(|w| (w.channel.id, w.seq, w.front.clone()));
+        let stale_raw = current
+            .filter(|_| !slot.menu)
+            .filter(|w| w.seq > w.front_seq && w.size.0 > 0 && w.size.1 > 0)
+            .and_then(|w| w.raw_rgba.as_ref().map(|r| (w.channel.id, w.seq, w.size, r.clone())));
         let running: Vec<_> = slot.items.iter().filter_map(|w| Some((w.app?, w.channel.id.surface, w.saved))).collect();
-        (view, running, from)
+        (view, running, from, stale_raw)
     };
+    if let Some((id, seq, (fw, fh), raw)) = stale_raw
+        && let Ok(image) = ImageBitmap::from_rgba8(fw, fh, raw)
+    {
+        let mut slot = windows();
+        if let Some(w) = slot.items.last_mut().filter(|w| w.channel.id == id && w.seq == seq) {
+            w.front = Some(image.clone());
+            w.front_seq = seq;
+        }
+        view = Some((id, seq, Some(image)));
+    }
     if let Some((id, seq, Some(image))) = view {
         Box(
             Modifier::empty()

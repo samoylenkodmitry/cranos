@@ -3,7 +3,12 @@
 set -euo pipefail
 test -r /mnt/etc/cran-guest
 [[ $# -eq 1 && $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$ && -f /mnt/apps/$1.sh ]] || exit 64
-cp -R /mnt/etc /etc
+mkdir -p /etc
+for f in /mnt/etc/* /mnt/etc/.[!.]*; do
+    [[ -e $f || -L $f ]] || continue
+    base=${f##*/}
+    [[ $base == machine-id ]] || ln -sfn "$f" "/etc/$base"
+done
 read -r uuid < /proc/sys/kernel/random/uuid
 printf '%s\n' "${uuid//-/}" >/etc/machine-id
 mkdir -p /var/tmp /var/cache /run
@@ -121,7 +126,7 @@ if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then
             mkdir -p /tmp/open
             cp -- "$CRANOS_OPEN_FILE" "/tmp/open/$open_base"
             chown 1000:1000 /tmp/open "/tmp/open/$open_base"
-            chmod 555 /tmp/open
+            chmod 755 /tmp/open
             chmod 444 "/tmp/open/$open_base"
             export CRANOS_OPEN_FILE="/tmp/open/$open_base"
         else

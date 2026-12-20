@@ -21,17 +21,21 @@ elif [[ ${CRANOS_WEB:-0} == 1 && -s /mnt/url ]]; then
     page=$(< /mnt/url)
 fi
 gpu_flags=()
-size=1120,700
+size=1280,720
 platform=x11
 if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri/renderD128 ]]; then
-    # Use a 256-byte aligned row for the linear Xwayland presentation buffer.
-    size=1024,640
+    # 1280x720 (5120 B/row = 20 * 256 B) keeps 256-byte alignment for linear Venus buffers
+    # and matches the host Guest viewport 1:1 with zero CPU scaling.
+    size=1280,720
     if [[ ${CRANOS_WAYLAND:-0} == 1 ]]; then
         platform=wayland
     fi
-    # Keep Skia on GL. Core WebGPU also needs optimal image exchange
-    # between Dawn and ANGLE on the current device.
-    gpu_flags=(--use-gl=angle --use-angle=vulkan)
+    # Keep Skia on GL/ANGLE Vulkan with hardware rasterization enabled. Core WebGPU also
+    # needs optimal image exchange between Dawn and ANGLE on the current device.
+    gpu_flags=(
+        --use-gl=angle --use-angle=vulkan
+        --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy
+    )
     # Chrome can cycle through a blank third buffer on Venus at some
     # Wayland window sizes. Keep both compositor buffers GPU-backed.
     if [[ ${CRANOS_VENUS:-0} == 1 && $platform == wayland ]]; then
@@ -44,7 +48,28 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         gpu_flags+=(--use-webgpu-adapter=opengles)
     fi
 fi
+if [[ -n ${CRANOS_OPEN_HANDLER:-} ]]; then
+    cat >"$CRANOS_OPEN_HANDLER" <<'OPENSH'
+#!/bin/bash
+set -euo pipefail
+[[ $# -eq 1 && -r $1 ]] || exit 0
+encoded=$1
+encoded=${encoded//%/%25}
+encoded=${encoded//#/%23}
+encoded=${encoded//\?/%3F}
+encoded=${encoded// /%20}
+platform=x11
+if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+    platform=wayland
+fi
+exec /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --ozone-platform="$platform" "file://$encoded"
+OPENSH
+    chmod 700 "$CRANOS_OPEN_HANDLER"
+fi
+rm -f "$HOME/profile/SingletonLock" "$HOME/profile/SingletonSocket" "$HOME/profile/SingletonCookie"
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \
     --no-default-browser-check --disable-background-networking \
-    --disable-sync --ozone-platform="$platform" --window-position=0,0 --window-size="$size" \
+    --disable-sync --disable-features=Translate,OptimizationHints,MediaRouter \
+    --no-pings --metrics-recording-only \
+    --ozone-platform="$platform" --window-position=0,0 --window-size="$size" \
     ${gpu_flags[@]+"${gpu_flags[@]}"} "$page"

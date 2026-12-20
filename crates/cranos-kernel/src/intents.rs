@@ -238,16 +238,33 @@ pub fn dispatch_open(
                     MAX_INTENT_FILE_BYTES >> 20
                 ));
             }
-            let temporary = system_config::default_temporary(entry);
-            let launch = tools::start_guest_with_file(Some(idx), temporary, Some((rel.clone(), bytes)));
-            if let Some(err) = launch.strip_prefix("error: ") {
-                return Err(String::from(err));
+            match live_window::deliver_open_file_to_running(idx, &rel, bytes) {
+                Ok(_binding) => {
+                    let mut s = shared.borrow_mut();
+                    s.files.status = format!("Opened {rel} in running {}", entry.label);
+                    s.desktop.open_or_focus(AppId::Guest);
+                    s.actions.push(UiAction::WinOpen(AppId::Guest));
+                    s.notify();
+                    format!("opened /tmp/{rel} in running {}", entry.label)
+                }
+                Err(bytes) => {
+                    let temporary = system_config::default_temporary(entry);
+                    let launch = tools::start_guest_with_file(
+                        Some(idx),
+                        temporary,
+                        Some((rel.clone(), bytes)),
+                    );
+                    if let Some(err) = launch.strip_prefix("error: ") {
+                        return Err(String::from(err));
+                    }
+                    let mut s = shared.borrow_mut();
+                    s.files.status = format!("Launched {} with {rel} ({launch})", entry.label);
+                    s.desktop.open_or_focus(AppId::Guest);
+                    s.actions.push(UiAction::WinOpen(AppId::Guest));
+                    s.notify();
+                    format!("launched {} ({launch}) with /tmp/{rel}", entry.label)
+                }
             }
-            let mut s = shared.borrow_mut();
-            s.files.status = format!("Launched {} with {rel} ({launch})", entry.label);
-            s.desktop.open_or_focus(AppId::Guest);
-            s.notify();
-            format!("launched {} ({launch}) with /tmp/{rel}", entry.label)
         }
     };
 

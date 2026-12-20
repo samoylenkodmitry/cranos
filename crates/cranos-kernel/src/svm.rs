@@ -317,24 +317,74 @@ pub(crate) unsafe fn handle_vfs_ro_hypercall(
     {
         return None;
     }
-    let req_bytes = len.min(
-        cranos_runtime::vfs_bridge::HEADER_BYTES + cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES,
-    );
-    let mut req_buf = [0u8; cranos_runtime::vfs_bridge::HEADER_BYTES
-        + cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES];
-    unsafe {
-        read_guest_user_bytes(mem, cr3, gva, &mut req_buf[..req_bytes])?;
-    }
     let max_payload = len - cranos_runtime::vfs_bridge::HEADER_BYTES;
-    let (op, status, arg0, arg1, payload) = match cranos_runtime::vfs_bridge::decode_request_with_max(
-        &req_buf[..req_bytes],
-        max_payload,
-    ) {
-        Ok(req) => crate::vfs_ro::handle_rpc_bulk(id, req, max_payload),
-        Err(status) => (0, status, 0, 0, alloc::vec::Vec::new()),
+    let mut hdr_in = [0u8; cranos_runtime::vfs_bridge::HEADER_BYTES];
+    unsafe {
+        read_guest_user_bytes(mem, cr3, gva, &mut hdr_in)?;
+    }
+    let magic_in = u32::from_le_bytes([hdr_in[0], hdr_in[1], hdr_in[2], hdr_in[3]]);
+    let reply_magic = if magic_in == cranos_runtime::vfs_bridge::VFS2_MAGIC {
+        cranos_runtime::vfs_bridge::VFS2_MAGIC
+    } else {
+        cranos_runtime::vfs_bridge::VFS_MAGIC
+    };
+    let req_payload_len = u32::from_le_bytes([hdr_in[20], hdr_in[21], hdr_in[22], hdr_in[23]]) as usize;
+    let req_total = cranos_runtime::vfs_bridge::HEADER_BYTES.saturating_add(req_payload_len);
+
+    let decoded = if req_payload_len <= cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES
+        && req_total <= len
+    {
+        let mut stack_buf = [0u8; cranos_runtime::vfs_bridge::HEADER_BYTES
+            + cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES];
+        stack_buf[..cranos_runtime::vfs_bridge::HEADER_BYTES].copy_from_slice(&hdr_in);
+        if req_payload_len > 0 {
+            unsafe {
+                read_guest_user_bytes(
+                    mem,
+                    cr3,
+                    gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
+                    &mut stack_buf[cranos_runtime::vfs_bridge::HEADER_BYTES..req_total],
+                )?;
+            }
+        }
+        cranos_runtime::vfs_bridge::decode_request_v2(&stack_buf[..req_total], max_payload)
+    } else if req_payload_len <= max_payload && req_total <= len {
+        let mut heap_buf = alloc::vec![0u8; req_total];
+        heap_buf[..cranos_runtime::vfs_bridge::HEADER_BYTES].copy_from_slice(&hdr_in);
+        unsafe {
+            read_guest_user_bytes(
+                mem,
+                cr3,
+                gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
+                &mut heap_buf[cranos_runtime::vfs_bridge::HEADER_BYTES..req_total],
+            )?;
+        }
+        cranos_runtime::vfs_bridge::decode_request_v2(&heap_buf, max_payload)
+    } else {
+        Err(cranos_runtime::vfs_bridge::STATUS_EINVAL)
+    };
+
+    let (out_magic, op, status, arg0, arg1, aux0, aux1, payload) = match decoded {
+        Ok((m, req)) => {
+            let (op, status, arg0, arg1, aux0, aux1, payload) =
+                crate::vfs_ro::handle_rpc_v2(id, req, max_payload);
+            (m, op, status, arg0, arg1, aux0, aux1, payload)
+        }
+        Err(status) => (reply_magic, 0, status, 0, 0, 0, 0, alloc::vec::Vec::new()),
     };
     let take = payload.len().min(max_payload);
-    let hdr = cranos_runtime::vfs_bridge::encode_reply_header(op, status, arg0, arg1, take);
+    let hdr = cranos_runtime::vfs_bridge::encode_reply_header_v2(
+        cranos_runtime::vfs_bridge::VfsReplyHeader {
+            magic: out_magic,
+            op,
+            status,
+            arg0,
+            arg1,
+            payload_len: take,
+            aux0,
+            aux1,
+        },
+    );
     unsafe {
         write_guest_user_bytes(mem, cr3, gva, &hdr)?;
         if take > 0 {
@@ -347,6 +397,81 @@ pub(crate) unsafe fn handle_vfs_ro_hypercall(
         }
     }
     Some(0)
+}
+
+pub(crate) unsafe fn handle_storage_svc_hello(
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    len: usize,
+) -> Option<u64> {
+    if len > 4096 {
+        return None;
+    }
+    let mut buf = alloc::vec![0u8; len];
+    if len > 0 {
+        unsafe { read_guest_user_bytes(mem, cr3, gva, &mut buf)? };
+    }
+    Some(crate::storage_bridge::handle_hello(&buf))
+}
+
+pub(crate) unsafe fn handle_storage_svc_recv(
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    cap: usize,
+) -> Option<u64> {
+    if !(cranos_runtime::vfs_bridge::HEADER_BYTES
+        ..=cranos_runtime::vfs_bridge::MAX_VFS_BULK_BUF_BYTES)
+        .contains(&cap)
+    {
+        return None;
+    }
+    let Some((payload, hdr)) = crate::storage_bridge::handle_recv(cap) else {
+        return Some(0);
+    };
+    unsafe {
+        write_guest_user_bytes(mem, cr3, gva, &hdr)?;
+        if !payload.is_empty() {
+            write_guest_user_bytes(
+                mem,
+                cr3,
+                gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
+                &payload,
+            )?;
+        }
+    }
+    Some((cranos_runtime::vfs_bridge::HEADER_BYTES + payload.len()) as u64)
+}
+
+pub(crate) unsafe fn handle_storage_svc_send(
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    len: usize,
+) -> Option<u64> {
+    if !(cranos_runtime::vfs_bridge::HEADER_BYTES
+        ..=cranos_runtime::vfs_bridge::MAX_VFS_BULK_BUF_BYTES)
+        .contains(&len)
+    {
+        return None;
+    }
+    let mut hdr = [0u8; cranos_runtime::vfs_bridge::HEADER_BYTES];
+    unsafe { read_guest_user_bytes(mem, cr3, gva, &mut hdr)? };
+    let pay_len = (u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize)
+        .min(len - cranos_runtime::vfs_bridge::HEADER_BYTES);
+    let mut payload = alloc::vec![0u8; pay_len];
+    if pay_len > 0 {
+        unsafe {
+            read_guest_user_bytes(
+                mem,
+                cr3,
+                gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
+                &mut payload,
+            )?;
+        }
+    }
+    Some(if crate::storage_bridge::handle_send(&hdr, payload) { 0 } else { u64::MAX })
 }
 
 pub(crate) unsafe fn handle_open_inbox_poll(
@@ -3026,6 +3151,20 @@ unsafe fn run_guest_64_ex(
     )
 }
 
+struct RunGuestExtras {
+    demand_premap: Option<(u64, usize)>,
+    storage_service: Option<(u64, Vec<cranos_runtime::storage_service::LeasedPartitionSlot>)>,
+}
+
+impl Default for RunGuestExtras {
+    fn default() -> Self {
+        Self {
+            demand_premap: None,
+            storage_service: None,
+        }
+    }
+}
+
 async unsafe fn run_guest_sliced(
     launch: GuestLaunch<'_>,
     setup_hook: impl FnOnce(u64, usize),
@@ -3040,7 +3179,7 @@ async unsafe fn run_guest_sliced(
             |mem| inspect_hook(mem.linear_base().expect("contiguous guest RAM"), mem.ram_bytes()),
             cooperative,
             window,
-            None,
+            RunGuestExtras::default(),
         )
         .await
     }
@@ -3052,8 +3191,11 @@ async unsafe fn run_guest_sliced_ex(
     inspect_hook: impl FnOnce(&GuestMemTable),
     cooperative: bool,
     window: Option<Window>,
-    demand_premap: Option<(u64, usize)>,
+    extras: RunGuestExtras,
 ) -> Result<GuestRunResult, String> {
+    let demand_premap = extras.demand_premap;
+    let storage_service = extras.storage_service;
+    let storage_service_ctrl = storage_service.is_some();
     let surface = window.map(Window::binding);
     let GuestLaunch {
         mem_mib,
@@ -3307,6 +3449,9 @@ async unsafe fn run_guest_sliced_ex(
         mmio_bus.enable_venus_local(grant, shm, bridge);
         local_venus_pump = Some(pump);
     }
+    if let Some((generation, ref slots)) = storage_service {
+        mmio_bus.attach_storage_partitions(generation, slots);
+    }
     let mut bsp_volume = None;
     if let Some(Window::Application(owner, render, volume)) = window {
         if let Some(backend) = render
@@ -3536,6 +3681,7 @@ async unsafe fn run_guest_sliced_ex(
             surface,
             direct_gpu,
             gpu_service_ctrl,
+            storage_service_ctrl,
             venus_grant,
             npt: dynamic_npt,
             devices: smp_dev,
@@ -5167,7 +5313,10 @@ async fn workspace_job_ex(
             |_| {},
             true,
             window,
-            initrd_premap,
+            RunGuestExtras {
+                demand_premap: initrd_premap,
+                storage_service: None,
+            },
         ).await?
     };
     let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown).map_err(|e| {
@@ -6259,14 +6408,165 @@ pub fn run_venus_probe() -> Result<String, String> {
     ))
 }
 
+const STORAGE_GUEST_KERNEL_PATH: &str = "vol0:/cranos/vmlinuz-cranos-storage";
+const STORAGE_GUEST_INITRD_PATH: &str = "vol0:/cranos/initrd-storage.cpio";
+const STORAGE_GUEST_INITRD_ESP_PATH: &str = "/EFI/cranos/STORAGE.CPO";
+
+struct StorageSessionGuard(u64);
+
+impl Drop for StorageSessionGuard {
+    fn drop(&mut self) {
+        crate::storage_bridge::end_service_session(self.0);
+    }
+}
+
+/// Cooperatively boots the isolated single-owner multi-FS `storage-service` micro-VM on the
+/// shared AP vCPU pool, leasing physical partitions exclusively and serving POSIX `VFS2` RPCs.
+pub async fn run_storage_service_vm() -> Result<(), String> {
+    if !crate::smp::lapic_timer_ready() {
+        return Err(String::from("storage-service requires host LAPIC preemption timer"));
+    }
+    let (bzimage, k_cached) = match read_vm_boot_asset(STORAGE_GUEST_KERNEL_PATH, MAX_BZIMAGE_BYTES).await {
+        Ok(b) => b,
+        Err(_) => read_vm_boot_asset(STOCK_GUEST_KERNEL_PATH, MAX_BZIMAGE_BYTES).await?,
+    };
+    let (initrd, i_cached) = match read_vm_boot_asset(STORAGE_GUEST_INITRD_PATH, MAX_INITRD_BYTES).await {
+        Ok(b) => b,
+        Err(_) => read_vm_boot_asset(STORAGE_GUEST_INITRD_ESP_PATH, MAX_INITRD_BYTES).await?,
+    };
+    if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
+        return Err(String::from("invalid storage-service bzImage"));
+    }
+    let setup_sects = if bzimage[0x1F1] == 0 { 4 } else { bzimage[0x1F1] as usize };
+    let initrd_addr_max =
+        u32::from_le_bytes([bzimage[0x22C], bzimage[0x22D], bzimage[0x22E], bzimage[0x22F]]) as u64;
+    let payload_off = (setup_sects + 1) * 512;
+    if payload_off + 0x200 >= bzimage.len() {
+        return Err(String::from("truncated storage-service bzImage payload"));
+    }
+    let payload = &bzimage[payload_off..];
+    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
+    let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
+
+    let (generation, slots) = crate::storage_bridge::begin_service_session();
+    let _session_guard = StorageSessionGuard(generation);
+    if slots.is_empty() {
+        return Err(String::from("no eligible physical partitions for storage-service"));
+    }
+    let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot() else {
+        return Err(String::from("all SMP pool slots are busy"));
+    };
+    let vcpu_count = 2usize;
+    let reservation = crate::svm_smp::SmpVcpuReservation::new_pooled(slot_idx, vcpu_count);
+    let leaf1 = ring0::cpuid_read(1, 0);
+    let mp_tables = cranos_runtime::mp_table::build_mp_tables(vcpu_count, leaf1.0, leaf1.3 | (1 << 9))?;
+
+    let mut command_line = format!(
+        "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on rdinit=/init x2apic_phys tsc_early_khz={} virtio_mmio.device=4K@0xd0007000:3",
+        crate::cpu::tsc_hz() / 1000
+    );
+    for s in &slots {
+        command_line.push_str(&format!(" virtio_mmio.device=4K@{:#x}:3", s.mmio_base));
+    }
+    crate::kprintln!(
+        "[storage-service] launching gen={} parts={} k_cached={} i_cached={} pool_slot={}",
+        generation,
+        slots.len(),
+        k_cached,
+        i_cached,
+        slot_idx,
+    );
+
+    const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
+    const CMDLINE_GPA: u64 = 0x0002_0000;
+    const LOAD_GPA: u64 = 0x0100_0000;
+    let mem_mib = 512usize;
+    let ram_bytes = (mem_mib << 20) as u64;
+    let initrd_cap = ram_bytes.min(if initrd_addr_max != 0 {
+        initrd_addr_max + 1
+    } else {
+        0x37FF_FFFF
+    });
+    let initrd_gpa = initrd_cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
+    let initrd_premap = (initrd_gpa > LOAD_GPA + payload.len() as u64).then_some((initrd_gpa, initrd.len()));
+    let cmd = command_line.as_bytes();
+
+    let res = unsafe {
+        run_guest_sliced_ex(
+            GuestLaunch {
+                mem_mib,
+                load_gpa: LOAD_GPA,
+                entry_gpa: LOAD_GPA + 0x200,
+                initial_rdi: 0,
+                initial_rsi: BOOT_PARAMS_GPA,
+                initial_rsp: 0x0009_0000,
+                linux_gdt: true,
+                image: payload,
+                input_events: &[],
+                blk_ro: crate::svm_mmio::BlkBacking::Slice(&[]),
+                blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
+                console_rx: &[],
+                max_exits: u32::MAX,
+                deadline_ns: None,
+                gpu_iommu: None,
+                pci_passthrough: None,
+                gpu_service_ctrl: false,
+                direct_gpu: false,
+                dedicated_ap: None,
+                smp_vcpus: Some((reservation, None)),
+                venus_lease: None,
+                local_venus: None,
+            },
+            |mem| {
+                let _ = mem.zero_range(BOOT_PARAMS_GPA, 4096);
+                let _ = mem.write_bytes(BOOT_PARAMS_GPA + 0x1F1, hdr_slice);
+                let _ = mem.write_u8(BOOT_PARAMS_GPA + 0x210, 0xFF);
+                let lf = mem.read_u8(BOOT_PARAMS_GPA + 0x211).unwrap_or(0);
+                let _ = mem.write_u8(BOOT_PARAMS_GPA + 0x211, lf | 0x80);
+                let _ = mem.write_u16(BOOT_PARAMS_GPA + 0x224, 0xFE00);
+                let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x228, CMDLINE_GPA as u32);
+                if let Some((gpa, _)) = initrd_premap {
+                    let _ = mem.write_bytes(gpa, &initrd);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x218, gpa as u32);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x21C, initrd.len() as u32);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C0, (gpa >> 32) as u32);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                }
+                write_mp_tables_to_guest(mem, &mp_tables);
+                write_linux_e820(mem, BOOT_PARAMS_GPA, false);
+                let clen = cmd.len().min(1023);
+                let _ = mem.write_bytes(CMDLINE_GPA, &cmd[..clen]);
+                let _ = mem.write_u8(CMDLINE_GPA + clen as u64, 0);
+            },
+            |_| {},
+            true,
+            None,
+            RunGuestExtras {
+                demand_premap: initrd_premap,
+                storage_service: Some((generation, slots)),
+            },
+        )
+        .await?
+    };
+    let tail_s = res.serial_out.len().saturating_sub(1024);
+    crate::kprintln!(
+        "[storage-service] exited gen={} exit={:#x} serial='{}'",
+        generation,
+        res.exit_code,
+        alloc::string::String::from_utf8_lossy(&res.serial_out[tail_s..]).trim_end(),
+    );
+    Ok(())
+}
+
 pub fn status_json() -> String {
     let c = probe();
     let vendor = core::str::from_utf8(&c.vendor).unwrap_or("unknown");
     let smp_exits = crate::svm_smp::exit_stats_json();
     let service_exits = service_exit_stats_json();
     let vcpu_pool = crate::svm_smp::vcpu_pool_stats_json();
+    let storage_service = crate::storage_bridge::status_json();
     format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{},\"vcpu_pool\":{}}}\n",
+        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{},\"vcpu_pool\":{},\"storage_service\":{}}}\n",
         vendor,
         c.is_amd,
         c.svm_supported,
@@ -6291,6 +6591,7 @@ pub fn status_json() -> String {
         LAST_WINDOW_PRESENTS.load(Ordering::Relaxed),
         smp_exits,
         service_exits,
-        vcpu_pool
+        vcpu_pool,
+        storage_service
     )
 }

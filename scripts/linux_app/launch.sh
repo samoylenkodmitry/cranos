@@ -114,7 +114,11 @@ if [[ ${CRANOS_VFS_RO:-0} == 1 ]]; then
     vfs_ready="${CRANOS_VFS_READY:-/tmp/cranos-vfs.ready}"
     mkdir -p "$vfs_root"
     rm -f "$vfs_ready"
-    /mnt/vfs_ro "$vfs_root" "$vfs_ready" &
+    vfs_args=("$vfs_root" "$vfs_ready")
+    if [[ ${CRANOS_DIR_HOME:-0} == 1 || ",${CRANOS_MOUNTS:-}," == *":rw,"* ]]; then
+        vfs_args=(--rw "${vfs_args[@]}")
+    fi
+    /mnt/vfs_ro "${vfs_args[@]}" &
     vfs_pid=$!
     for ((i=0;i<100;i++)); do
         [[ -f $vfs_ready ]] && break
@@ -136,8 +140,8 @@ ip link set lo up
 vfs_base=
 if [[ ${CRANOS_VFS_RO:-0} == 1 && -n ${CRANOS_VFS_ROOT:-} && -d ${CRANOS_VFS_ROOT:-} ]]; then
     vfs_base="$CRANOS_VFS_ROOT"
-elif [[ -n ${CRANOS_MOUNTS:-} ]] || ( [[ ${CRANOS_GRANTS:-1} == 1 ]] && [[ -x /mnt/vfs_ro ]] && ( [[ -c /dev/fuse || -f /mnt/fuse.ko ]] ) ); then
-    if [[ -n ${CRANOS_MOUNTS:-} ]]; then
+elif [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]] || ( [[ ${CRANOS_GRANTS:-1} == 1 ]] && [[ -x /mnt/vfs_ro ]] && ( [[ -c /dev/fuse || -f /mnt/fuse.ko ]] ) ); then
+    if [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]]; then
         [[ -x /mnt/vfs_ro ]] || exit 79
     fi
     if [[ ! -c /dev/fuse && -r /proc/modules && -f /mnt/fuse.ko ]]; then
@@ -147,7 +151,11 @@ elif [[ -n ${CRANOS_MOUNTS:-} ]] || ( [[ ${CRANOS_GRANTS:-1} == 1 ]] && [[ -x /m
     vfs_scoped_ready=/tmp/cranos-vfs-scoped.ready
     mkdir -p -m 700 "$vfs_base"
     rm -f "$vfs_scoped_ready"
-    /mnt/vfs_ro "$vfs_base" "$vfs_scoped_ready" &
+    vfs_scoped_args=("$vfs_base" "$vfs_scoped_ready")
+    if [[ ${CRANOS_DIR_HOME:-0} == 1 || ",${CRANOS_MOUNTS:-}," == *":rw,"* ]]; then
+        vfs_scoped_args=(--rw "${vfs_scoped_args[@]}")
+    fi
+    /mnt/vfs_ro "${vfs_scoped_args[@]}" &
     vfs_scoped_pid=$!
     for ((i=0;i<100;i++)); do
         [[ -f $vfs_scoped_ready ]] && break
@@ -156,13 +164,17 @@ elif [[ -n ${CRANOS_MOUNTS:-} ]] || ( [[ ${CRANOS_GRANTS:-1} == 1 ]] && [[ -x /m
     done
     if [[ ! -f $vfs_scoped_ready ]] || ! kill -0 "$vfs_scoped_pid" 2>/dev/null; then
         kill "$vfs_scoped_pid" 2>/dev/null || true
-        if [[ -n ${CRANOS_MOUNTS:-} ]]; then
+        if [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]]; then
             exit 79
         fi
         vfs_base=
     fi
 fi
 if [[ -n $vfs_base ]]; then
+    if [[ ${CRANOS_DIR_HOME:-0} == 1 && ${CRANOS_HOME:-0} != 1 ]]; then
+        [[ -d "$vfs_base/home" ]] || exit 79
+        mount -n --bind "$vfs_base/home" /tmp/home
+    fi
     if [[ ${CRANOS_GRANTS:-1} == 1 && -d "$vfs_base/grants" ]]; then
         mkdir -p /grants
         mount -n --bind "$vfs_base/grants" /grants
@@ -178,7 +190,7 @@ if [[ -n $vfs_base ]]; then
             dst="/host/$alias"
             [[ -d $src ]] || exit 79
             mkdir -p "$dst"
-            if [[ $mode == ro ]]; then
+            if [[ $mode == ro || $mode == rw ]]; then
                 mount -n --bind "$src" "$dst"
             else
                 if ! has_fs overlay && [[ -r /proc/modules && -f /mnt/overlay.ko ]]; then

@@ -7,6 +7,7 @@
 //! - `0xD000_2000`: optional read-write `virtio-blk` workspace disk (device ID `2`, queue `0`)
 //! - `0xD000_4000`: optional writable block volume (IRQ 3)
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 
@@ -17,6 +18,9 @@ use cranos_runtime::gpu_service::{ClientGrant, ShmWindow};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
+use cranos_runtime::storage_service::{
+    LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, STORAGE_PART_MMIO_BASE, STORAGE_PART_MMIO_STRIDE,
+};
 use cranos_runtime::venus_bridge::VenusBridge;
 use cranos_runtime::virtio_balloon::{
     BALLOON_NUM_QUEUES, BALLOON_VQ_DEFLATE, BALLOON_VQ_INFLATE, BALLOON_VQ_REPORTING,
@@ -49,6 +53,9 @@ const VR_BUS_END: u64 = VR_BUS_BASE + 0x200;
 /// Base GPA of the `virtio-balloon` MMIO v2 free-page reporting & reclaim device (`IRQ 3`).
 pub const BALLOON_BASE: u64 = 0xD000_7000;
 const BALLOON_END: u64 = BALLOON_BASE + 0x200;
+/// Exclusive end GPA of the `storage-service` partition `virtio-blk` windows (`0xD000_8000..0xD001_0000`).
+const STORAGE_PARTS_END: u64 =
+    STORAGE_PART_MMIO_BASE + (MAX_STORAGE_PARTITIONS as u64) * STORAGE_PART_MMIO_STRIDE;
 
 const IOAPIC_BASE: u64 = 0xFEC0_0000;
 const IOAPIC_END: u64 = IOAPIC_BASE + 0x1000;
@@ -408,6 +415,12 @@ pub enum BlkBacking<'a> {
         len: u64,
         channel: &'a ApBlkChannel,
     },
+    StoragePartProxy {
+        generation: u64,
+        slot: usize,
+        len: u64,
+        rw: bool,
+    },
 }
 
 impl BlkBacking<'_> {
@@ -418,12 +431,20 @@ impl BlkBacking<'_> {
             Self::RamRw(s) => s.len() as u64,
             Self::File(f) => f.size(),
             Self::Volume(v) => v.len,
-            Self::ApProxy { len, .. } | Self::ApVolumeProxy { len, .. } => *len,
+            Self::ApProxy { len, .. }
+            | Self::ApVolumeProxy { len, .. }
+            | Self::StoragePartProxy { len, .. } => *len,
         }
     }
 
     fn is_writable(&self) -> bool {
-        matches!(self, Self::RamRw(_) | Self::Volume(_) | Self::ApVolumeProxy { .. })
+        matches!(
+            self,
+            Self::RamRw(_)
+                | Self::Volume(_)
+                | Self::ApVolumeProxy { .. }
+                | Self::StoragePartProxy { rw: true, .. }
+        )
     }
 
     fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> bool {
@@ -456,6 +477,16 @@ impl BlkBacking<'_> {
             Self::ApProxy { channel, .. } | Self::ApVolumeProxy { channel, .. } => {
                 channel.read_exact_blocking(offset, dst)
             }
+            Self::StoragePartProxy {
+                generation, slot, ..
+            } => crate::storage_bridge::STORAGE_PART_BLK_CHANNEL.transfer_blocking(
+                *generation,
+                *slot,
+                offset,
+                dst.as_mut_ptr(),
+                dst.len(),
+                false,
+            ),
         }
     }
 
@@ -468,6 +499,19 @@ impl BlkBacking<'_> {
             Self::ApVolumeProxy { len, channel } if end <= *len => {
                 channel.write_exact_blocking(offset, src)
             }
+            Self::StoragePartProxy {
+                generation,
+                slot,
+                len,
+                rw: true,
+            } if end <= *len => crate::storage_bridge::STORAGE_PART_BLK_CHANNEL.transfer_blocking(
+                *generation,
+                *slot,
+                offset,
+                src.as_ptr() as *mut u8,
+                src.len(),
+                true,
+            ),
             Self::RamRw(s) if end <= s.len() as u64 => {
                 s[offset as usize..end as usize].copy_from_slice(src);
                 true
@@ -509,6 +553,7 @@ pub struct MmioBus<'a> {
     vr_bus: Option<(VirtioMmioDev, ClientGrant)>,
     balloon: Option<(VirtioMmioDev, BalloonTracker)>,
     balloon_reclaims: Vec<u64>,
+    storage_parts: Vec<(VirtioMmioDev, BlkBacking<'a>, String)>,
     console_out: Vec<u8>,
     console_rx: &'a [u8],
     console_rx_pos: usize,
@@ -545,6 +590,7 @@ impl<'a> MmioBus<'a> {
             vr_bus: None,
             balloon: None,
             balloon_reclaims: Vec::new(),
+            storage_parts: Vec::new(),
             console: VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
             blk: VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_RO, 1),
             volume: None,
@@ -570,6 +616,8 @@ impl<'a> MmioBus<'a> {
             || (GPU_CTRL_BASE..GPU_CTRL_END).contains(&gpa)
             || (VR_BUS_BASE..VR_BUS_END).contains(&gpa)
             || (BALLOON_BASE..BALLOON_END).contains(&gpa)
+            || ((STORAGE_PART_MMIO_BASE..STORAGE_PARTS_END).contains(&gpa)
+                && ((gpa - STORAGE_PART_MMIO_BASE) % STORAGE_PART_MMIO_STRIDE) < 0x200)
             || (IOAPIC_BASE..IOAPIC_END).contains(&gpa)
             || (FCH_PM_BASE..FCH_PM_END).contains(&gpa)
             || (LAPIC_BASE..LAPIC_END).contains(&gpa)
@@ -735,8 +783,26 @@ impl<'a> MmioBus<'a> {
         ));
     }
 
+    pub fn attach_storage_partitions(&mut self, generation: u64, slots: &[LeasedPartitionSlot]) {
+        self.storage_parts.clear();
+        for s in slots.iter().take(MAX_STORAGE_PARTITIONS) {
+            let feat = if s.rw { 0 } else { VIRTIO_BLK_F_RO };
+            self.storage_parts.push((
+                VirtioMmioDev::new(VIRTIO_DEV_BLK, feat, 1),
+                BlkBacking::StoragePartProxy {
+                    generation,
+                    slot: s.slot,
+                    len: s.desc.byte_len,
+                    rw: s.rw,
+                },
+                s.serial.clone(),
+            ));
+        }
+    }
+
     pub fn volume_irq_pending(&self) -> bool {
         self.volume.as_ref().is_some_and(|(dev, _)| dev.irq_status & 1 != 0)
+            || self.storage_parts.iter().any(|(dev, _, _)| (dev.irq_status & 1) != 0)
     }
 
     pub fn volume_failed(&self) -> bool {
@@ -748,6 +814,17 @@ impl<'a> MmioBus<'a> {
     }
 
     fn read32(&self, gpa: u64) -> u32 {
+        if (STORAGE_PART_MMIO_BASE..STORAGE_PARTS_END).contains(&gpa) {
+            let rel = gpa - STORAGE_PART_MMIO_BASE;
+            let idx = (rel / STORAGE_PART_MMIO_STRIDE) as usize;
+            let off = (rel % STORAGE_PART_MMIO_STRIDE) as u32;
+            if off < 0x200 {
+                return self.storage_parts.get(idx).map_or(0, |(dev, backing, _)| {
+                    dev.read32(off, backing.len() / 512)
+                });
+            }
+            return 0;
+        }
         if (VOLUME_BASE..VOLUME_END).contains(&gpa) {
             return self.volume.as_ref().map_or(0, |(dev, backing)| {
                 dev.read32((gpa - VOLUME_BASE) as u32, backing.len()/512)
@@ -872,6 +949,32 @@ impl<'a> MmioBus<'a> {
         mem: &GuestMemTable,
         ensure_ram: &mut impl FnMut(u64, usize),
     ) {
+        if (STORAGE_PART_MMIO_BASE..STORAGE_PARTS_END).contains(&gpa) {
+            let rel = gpa - STORAGE_PART_MMIO_BASE;
+            let idx = (rel / STORAGE_PART_MMIO_STRIDE) as usize;
+            let off = (rel % STORAGE_PART_MMIO_STRIDE) as u32;
+            if off < 0x200
+                && let Some((dev, backing, serial)) = self.storage_parts.get_mut(idx)
+                && dev.write32(off, val).is_some()
+            {
+                let mut id_bytes = Vec::with_capacity(serial.len() + 1);
+                id_bytes.extend_from_slice(serial.as_bytes());
+                id_bytes.push(0);
+                unsafe {
+                    service_blk_dev(
+                        dev,
+                        backing,
+                        &id_bytes,
+                        &mut self.blk_reads,
+                        &mut self.blk_writes,
+                        &mut self.blk_writes_rejected,
+                        mem,
+                        ensure_ram,
+                    );
+                }
+            }
+            return;
+        }
         if (VOLUME_BASE..VOLUME_END).contains(&gpa) {
             if let Some((dev, backing)) = &mut self.volume
                 && dev.write32((gpa - VOLUME_BASE) as u32, val).is_some()

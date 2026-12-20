@@ -235,6 +235,8 @@ static GUESTS: std::sync::Mutex<GuestJobs> = std::sync::Mutex::new(GuestJobs {
 // GPU-service micro-VM during its poll slice without deadlocking `GUESTS`.
 static GPU_SERVICE_SLOT: std::sync::Mutex<crate::build_job::Slot<()>> =
     std::sync::Mutex::new(crate::build_job::Slot::new());
+static STORAGE_SERVICE_SLOT: std::sync::Mutex<crate::build_job::Slot<()>> =
+    std::sync::Mutex::new(crate::build_job::Slot::new());
 
 fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
     GUESTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -242,6 +244,28 @@ fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
 
 fn gpu_service_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<()>> {
     GPU_SERVICE_SLOT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn storage_service_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<()>> {
+    STORAGE_SERVICE_SLOT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Spawns the single isolated multi-FS `storage-service` micro-VM on the shared AP pool.
+pub fn start_storage_service_vm() -> Result<(), String> {
+    let mut slot = storage_service_slot();
+    if slot.busy() {
+        return Ok(());
+    }
+    let id = cranos_runtime::lifecycle::allocate_id();
+    slot.start(|| {
+        (id, async move {
+            if let Err(err) = crate::svm::run_storage_service_vm().await {
+                crate::kprintln!("[storage-service] failed: {err}");
+            }
+        })
+    })
+    .map(|_| ())
+    .map_err(String::from)
 }
 
 /// Spawns the single on-demand Linux GPU-service micro-VM in the reserved 4th arena slot.
@@ -280,6 +304,17 @@ pub fn poll_guest() -> bool {
                 serviced_ap_bsp = true;
             }
         } else if !crate::gpu_bridge::is_service_ready() {
+            serviced_ap_bsp = true;
+        }
+    }
+    {
+        let mut storage = storage_service_slot();
+        if storage.busy()
+            && (crate::storage_bridge::STORAGE_PART_BLK_CHANNEL.has_pending()
+                || !crate::storage_bridge::is_service_ready()
+                || crate::storage_bridge::is_service_stopping())
+        {
+            storage.tick(cpu::now_nanos);
             serviced_ap_bsp = true;
         }
     }

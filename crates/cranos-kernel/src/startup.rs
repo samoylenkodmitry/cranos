@@ -79,6 +79,7 @@ impl Startup {
                 self.ntfs = ntfs::init();
                 self.ext4 = ext4::init();
                 self.usb_disk_start = block::disk_count();
+                crate::storage_bridge::refresh_partitions();
                 trace.mark("core_volumes");
                 Probe::Audio
             }
@@ -111,6 +112,7 @@ impl Startup {
                 }
                 let exfat = exfat::init();
                 let iso = iso9660::init(info);
+                crate::storage_bridge::refresh_partitions();
                 kprintln!(
                     "[storage] usb_disks={} exfat={} iso={} ventoy={}",
                     xhci::disk_count(),

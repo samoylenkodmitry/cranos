@@ -1,9 +1,11 @@
 use cranos_runtime::vfs_bridge::{
     ContainerMount, DynamicGrant, HEADER_BYTES, HostVfsTarget, MAX_VFS_BULK_PAYLOAD_BYTES,
-    MountMode, OP_READ, OP_READDIR, OP_STAT, STATUS_EACCES, STATUS_EINVAL, STATUS_ENOENT,
-    STATUS_ENOTDIR, STATUS_EROFS, STATUS_OK, ScopedVfsTarget, VFS_MAGIC, VfsDirEntry, VfsRequest,
-    decode_request, decode_request_with_max, encode_reply, map_guest_vfs_path, pack_readdir_page,
-    parse_host_path, resolve_scoped_path, sanitize_grant_display_name, unpack_readdir_page,
+    MountMode, OP_FALLOCATE, OP_READ, OP_READDIR, OP_RENAME, OP_STAT, OP_SYMLINK, OP_WRITE,
+    STATUS_EACCES, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_EXDEV,
+    STATUS_OK, ScopedVfsTarget, VFS_MAGIC, VFS2_MAGIC, Vfs2Request, VfsDirEntry, VfsRequest,
+    VfsStatFs, decode_request, decode_request_v2, decode_request_with_max, encode_reply,
+    map_guest_vfs_path, pack_readdir_page, parse_host_path, resolve_scoped_access,
+    resolve_scoped_path, resolve_scoped_rename, sanitize_grant_display_name, unpack_readdir_page,
 };
 
 fn build_request(op: u16, arg0: u64, arg1: u32, path: &str) -> Vec<u8> {
@@ -192,12 +194,14 @@ fn bulk_vfs_decodes_1mib_reads_and_scoped_mounts_isolate_subtrees() {
             display_name: String::from("big_movie.mp4"),
             target: parse_host_path("/ntfs2/Videos/big_movie.mp4").unwrap(),
             is_dir: false,
+            writable: false,
         },
         DynamicGrant {
             id: 2,
             display_name: String::from("Album"),
             target: parse_host_path("/ntfs2/Photos/Album").unwrap(),
             is_dir: true,
+            writable: false,
         },
     ];
 
@@ -251,4 +255,190 @@ fn bulk_vfs_decodes_1mib_reads_and_scoped_mounts_isolate_subtrees() {
         sanitize_grant_display_name("/ntfs2/Videos/My Movie 4K.mp4", false),
         "My Movie 4K.mp4"
     );
+}
+
+#[test]
+fn vfs2_decodes_rw_ops_enforces_mount_modes_and_maps_all_multi_fs_roots() {
+    // All multi-FS partition roots normalize cleanly into `(vol_name, rel_path)`.
+    assert_eq!(
+        parse_host_path("/btrfs0/subvol/a.txt").unwrap().service_path(),
+        Some((String::from("btrfs0"), String::from("/subvol/a.txt")))
+    );
+    assert_eq!(
+        parse_host_path("/xfs1/games/save.bin").unwrap().service_path(),
+        Some((String::from("xfs1"), String::from("/games/save.bin")))
+    );
+    assert_eq!(
+        parse_host_path("/vfat0/DCIM/1.jpg").unwrap().service_path(),
+        Some((String::from("vfat0"), String::from("/DCIM/1.jpg")))
+    );
+    assert_eq!(
+        parse_host_path("/f2fs0/work").unwrap().service_path(),
+        Some((String::from("f2fs0"), String::from("/work")))
+    );
+    assert_eq!(
+        parse_host_path("vol0:/cranos/homes/chrome").unwrap().service_path(),
+        Some((String::from("vol0"), String::from("/cranos/homes/chrome")))
+    );
+
+    // Encode VFS2 OP_WRITE (`aux0 = path_len`), OP_RENAME, OP_SYMLINK, OP_FALLOCATE.
+    let path = b"/home/state.db";
+    let body = b"hello-vfs2";
+    let mut wbuf = vec![0u8; HEADER_BYTES + path.len() + body.len()];
+    wbuf[0..4].copy_from_slice(&VFS2_MAGIC.to_le_bytes());
+    wbuf[4..6].copy_from_slice(&OP_WRITE.to_le_bytes());
+    wbuf[8..16].copy_from_slice(&128u64.to_le_bytes());
+    wbuf[20..24].copy_from_slice(&((path.len() + body.len()) as u32).to_le_bytes());
+    wbuf[24..28].copy_from_slice(&(path.len() as u32).to_le_bytes());
+    wbuf[HEADER_BYTES..HEADER_BYTES + path.len()].copy_from_slice(path);
+    wbuf[HEADER_BYTES + path.len()..].copy_from_slice(body);
+    assert_eq!(
+        decode_request_v2(&wbuf, MAX_VFS_BULK_PAYLOAD_BYTES),
+        Ok((
+            VFS2_MAGIC,
+            Vfs2Request::Write {
+                path: String::from("/home/state.db"),
+                offset: 128,
+                flags: 0,
+                data: body.to_vec(),
+            }
+        ))
+    );
+
+    let p1 = b"/home/a";
+    let p2 = b"/home/b";
+    let mut rbuf = vec![0u8; HEADER_BYTES + p1.len() + p2.len()];
+    rbuf[0..4].copy_from_slice(&VFS2_MAGIC.to_le_bytes());
+    rbuf[4..6].copy_from_slice(&OP_RENAME.to_le_bytes());
+    rbuf[20..24].copy_from_slice(&((p1.len() + p2.len()) as u32).to_le_bytes());
+    rbuf[24..28].copy_from_slice(&(p1.len() as u32).to_le_bytes());
+    rbuf[HEADER_BYTES..HEADER_BYTES + p1.len()].copy_from_slice(p1);
+    rbuf[HEADER_BYTES + p1.len()..].copy_from_slice(p2);
+    assert_eq!(
+        decode_request_v2(&rbuf, MAX_VFS_BULK_PAYLOAD_BYTES),
+        Ok((
+            VFS2_MAGIC,
+            Vfs2Request::Rename {
+                old_path: String::from("/home/a"),
+                new_path: String::from("/home/b"),
+                flags: 0,
+            }
+        ))
+    );
+
+    let lpath = b"/home/link";
+    let ltarget = b"target.txt";
+    let mut sbuf = vec![0u8; HEADER_BYTES + lpath.len() + ltarget.len()];
+    sbuf[0..4].copy_from_slice(&VFS2_MAGIC.to_le_bytes());
+    sbuf[4..6].copy_from_slice(&OP_SYMLINK.to_le_bytes());
+    sbuf[20..24].copy_from_slice(&((lpath.len() + ltarget.len()) as u32).to_le_bytes());
+    sbuf[24..28].copy_from_slice(&(lpath.len() as u32).to_le_bytes());
+    sbuf[HEADER_BYTES..HEADER_BYTES + lpath.len()].copy_from_slice(lpath);
+    sbuf[HEADER_BYTES + lpath.len()..].copy_from_slice(ltarget);
+    assert_eq!(
+        decode_request_v2(&sbuf, MAX_VFS_BULK_PAYLOAD_BYTES),
+        Ok((
+            VFS2_MAGIC,
+            Vfs2Request::Symlink {
+                link_path: String::from("/home/link"),
+                target: String::from("target.txt"),
+            }
+        ))
+    );
+
+    let fpath = b"/home/big.pak";
+    let mut fbuf = vec![0u8; HEADER_BYTES + fpath.len() + 8];
+    fbuf[0..4].copy_from_slice(&VFS2_MAGIC.to_le_bytes());
+    fbuf[4..6].copy_from_slice(&OP_FALLOCATE.to_le_bytes());
+    fbuf[8..16].copy_from_slice(&4096u64.to_le_bytes());
+    fbuf[20..24].copy_from_slice(&((fpath.len() + 8) as u32).to_le_bytes());
+    fbuf[24..28].copy_from_slice(&(fpath.len() as u32).to_le_bytes());
+    fbuf[HEADER_BYTES..HEADER_BYTES + fpath.len()].copy_from_slice(fpath);
+    fbuf[HEADER_BYTES + fpath.len()..].copy_from_slice(&(65536u64).to_le_bytes());
+    assert_eq!(
+        decode_request_v2(&fbuf, MAX_VFS_BULK_PAYLOAD_BYTES),
+        Ok((
+            VFS2_MAGIC,
+            Vfs2Request::Fallocate {
+                path: String::from("/home/big.pak"),
+                offset: 4096,
+                len: 65536,
+                mode: 0,
+            }
+        ))
+    );
+
+    // Scoped RW enforcement: `:rw` mount and `/home` dir-home allow writes; `:ro` and `:cow` reject direct host writes.
+    let dir_home = parse_host_path("vol0:/cranos/homes/chrome").unwrap();
+    let mounts = vec![
+        ContainerMount {
+            alias: String::from("steamwin"),
+            host_path: String::from("/ntfs2/steamwin"),
+            mode: MountMode::ReadWrite,
+        },
+        ContainerMount {
+            alias: String::from("docs"),
+            host_path: String::from("vol0:/home/docs"),
+            mode: MountMode::ReadOnly,
+        },
+    ];
+    assert!(
+        resolve_scoped_access("/home/Profile/Cookies", false, false, &mounts, &[], Some(&dir_home))
+            .unwrap()
+            .writable
+    );
+    assert!(
+        resolve_scoped_access("/mounts/steamwin/app.acf", false, false, &mounts, &[], Some(&dir_home))
+            .unwrap()
+            .writable
+    );
+    assert!(
+        !resolve_scoped_access("/mounts/docs/notes.txt", false, false, &mounts, &[], Some(&dir_home))
+            .unwrap()
+            .writable
+    );
+    // Same-volume RW rename succeeds; RO destination fails EROFS; cross-volume fails EXDEV.
+    assert_eq!(
+        resolve_scoped_rename("/home/a", "/home/b", false, false, &mounts, &[], Some(&dir_home)),
+        Ok((
+            String::from("vol0"),
+            String::from("/cranos/homes/chrome/a"),
+            String::from("/cranos/homes/chrome/b"),
+        ))
+    );
+    assert_eq!(
+        resolve_scoped_rename(
+            "/home/a",
+            "/mounts/docs/b",
+            false,
+            false,
+            &mounts,
+            &[],
+            Some(&dir_home)
+        ),
+        Err(STATUS_EROFS)
+    );
+    assert_eq!(
+        resolve_scoped_rename(
+            "/home/a",
+            "/mounts/steamwin/b",
+            false,
+            false,
+            &mounts,
+            &[],
+            Some(&dir_home)
+        ),
+        Err(STATUS_EXDEV)
+    );
+
+    // StatFs roundtrip.
+    let st = VfsStatFs {
+        blocks: 1000,
+        bfree: 400,
+        bavail: 350,
+        files: 50000,
+        ffree: 49000,
+        bsize: 4096,
+    };
+    assert_eq!(VfsStatFs::from_le_bytes(&st.to_le_bytes()), Some(st));
 }

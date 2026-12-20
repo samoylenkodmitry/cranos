@@ -187,6 +187,17 @@ pub struct Volume {
     backing: VolumeBacking,
     pub len: u64,
     failed: bool,
+    legacy_claim: Option<(usize, u64, u64)>,
+}
+
+fn backing_physical_claim(backing: &VolumeBacking) -> Option<(usize, u64, u64)> {
+    match backing {
+        VolumeBacking::Range(r) => Some((r.disk, r.base_byte, r.len)),
+        VolumeBacking::Extents(map) => {
+            let (start, len) = map.physical_bounds()?;
+            Some((map.disk, start, len))
+        }
+    }
 }
 
 impl Volume {
@@ -209,11 +220,21 @@ impl Volume {
         }
         let backing = selected.ok_or("Linux home volume unavailable")?;
         let len = backing.len();
-        WRITERS.lock().acquire_backing(backing.clone())?;
+        let legacy_claim = backing_physical_claim(&backing);
+        if let Some((disk, start, claim_len)) = legacy_claim {
+            crate::storage_bridge::claim_legacy_range(disk, start, claim_len)?;
+        }
+        if let Err(err) = WRITERS.lock().acquire_backing(backing.clone()) {
+            if let Some((disk, start, claim_len)) = legacy_claim {
+                crate::storage_bridge::release_legacy_range(disk, start, claim_len);
+            }
+            return Err(err);
+        }
         Ok(Self {
             backing,
             len,
             failed: false,
+            legacy_claim,
         })
     }
 
@@ -281,5 +302,8 @@ impl Volume {
 impl Drop for Volume {
     fn drop(&mut self) {
         WRITERS.lock().release_backing(&self.backing);
+        if let Some((disk, start, claim_len)) = self.legacy_claim.take() {
+            crate::storage_bridge::release_legacy_range(disk, start, claim_len);
+        }
     }
 }

@@ -1089,6 +1089,13 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    VrMenu {
+        conn_idx: usize,
+    },
+    VrMenuRequest {
+        conn_idx: usize,
+        payload: String,
+    },
 }
 
 mod dhcp;
@@ -4378,6 +4385,16 @@ impl NetStack {
         } else if method == "GET" && path_base == "/vr/status" {
             let body = format!("{}\n", crate::vr_host::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/vr/menu" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions
+                .push(PendingHttpAction::VrMenu { conn_idx });
+        } else if method == "POST" && path_base == "/vr/menu/request" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::VrMenuRequest {
+                conn_idx,
+                payload: String::from(body_part),
+            });
         } else if method == "GET" && path_base == "/vr/stream" {
             let body = format!("{}\n", crate::vr_host::stream_config_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -4699,6 +4716,7 @@ impl NetStack {
                 from_dhcp,
             }),
         );
+        self.sync_primary_ipv4_cache();
         NET_IFACE_REV.fetch_add(1, Ordering::Release);
         let name = self
             .router
@@ -4782,6 +4800,16 @@ impl NetStack {
         true
     }
 
+    fn sync_primary_ipv4_cache(&self) {
+        let bits = self
+            .router
+            .primary_interface()
+            .map(|i| i.ip())
+            .filter(|ip| *ip != [0; 4])
+            .map_or(0u32, u32::from_be_bytes);
+        PRIMARY_IPV4_BITS.store(bits, Ordering::Release);
+    }
+
     fn begin_address(&mut self, idx: usize, now: u64, interval: u64) {
         let salt = self.ifaces[idx].id.0 as u32;
         self.ifaces[idx].acquiring = Some(dhcp::Client::start_for(now, interval, salt));
@@ -4792,6 +4820,7 @@ impl NetStack {
         self.ifaces[idx].acquiring = None;
         self.ifaces[idx].next_probe = now.saturating_add(200_000_000);
         self.router.set_ipv4(id, None);
+        self.sync_primary_ipv4_cache();
         NET_IFACE_REV.fetch_add(1, Ordering::Release);
         let mut closed = 0usize;
         for ci in 0..MAX_TCP_CONNS {
@@ -5799,6 +5828,13 @@ pub struct InterfaceUiSummary {
 }
 
 static NET_IFACE_REV: AtomicU64 = AtomicU64::new(1);
+static PRIMARY_IPV4_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the active primary IPv4 address without acquiring `NET_STATE`.
+pub fn primary_ipv4() -> Option<[u8; 4]> {
+    let bits = PRIMARY_IPV4_BITS.load(Ordering::Acquire);
+    (bits != 0).then(|| bits.to_be_bytes())
+}
 
 pub fn interfaces_revision() -> u64 {
     NET_IFACE_REV.load(Ordering::Acquire)

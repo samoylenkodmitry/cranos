@@ -34,6 +34,7 @@
 #include "xdg-shell-server-protocol.h"
 #include "frame_probe.h"
 #include "desktop_mirror.h"
+#include "clipboard_wire.h"
 #include "wl_startup.h"
 #include "wl_timing.h"
 #include "wl_late_buffer.h"
@@ -244,8 +245,15 @@ struct server_state {
     const char *clipboard_path;
     int clip_fd;
     struct wl_event_source *clip_src;
-    char *clip_buf;
+    unsigned char *clip_buf;
     size_t clip_len;
+    size_t clip_cap;
+    struct wl_resource *clip_source;
+    struct wl_listener clip_source_destroy;
+    struct clip_bundle clip_capture;
+    unsigned clip_capture_idx;
+    struct clip_bundle host_clip;
+    struct wl_list data_devices;
     uint64_t frame_count;
     uint64_t last_activity_ns;
     const char *open_handler;
@@ -1474,6 +1482,8 @@ static void present_canvas(struct server_state *srv) {
 
 /* ---- Seat focus and XKB input delivery ---- */
 
+static void send_selection_to_client(struct server_state *srv, struct wl_client *client);
+
 static void send_keyboard_enter(struct server_state *srv, struct surface_state *target) {
     if (!target || !target->resource)
         return;
@@ -1491,6 +1501,7 @@ static void send_keyboard_enter(struct server_state *srv, struct surface_state *
                                    srv->mods_locked, srv->mods_group);
     }
     wl_array_release(&keys);
+    send_selection_to_client(srv, client);
 }
 
 static void send_keyboard_leave(struct server_state *srv, struct surface_state *target) {
@@ -2021,10 +2032,13 @@ static int drain_hypercall_input(struct server_state *srv) {
     return any;
 }
 
+static void poll_host_clipboard(struct server_state *srv);
+
 static int on_input_timer(void *data) {
     struct server_state *srv = data;
     (void)drain_hypercall_input(srv);
     poll_open_inbox(srv);
+    poll_host_clipboard(srv);
 
     retry_mirror(srv);
     wl_display_flush_clients(srv->display);
@@ -3245,15 +3259,155 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
         wl_seat_send_name(res, "seat0");
 }
 
-/* ---- wl_data_device_manager (clipboard selection capture + DnD globals) ---- */
+/* ---- wl_data_device_manager (multi-MIME bidirectional clipboard + DnD globals) ---- */
 
 struct data_source_state {
-    char mime[64];
-    int has_utf8;
-    int has_plain;
+    unsigned mime_count;
+    char mimes[CLIP_MAX_OFFERINGS][CLIP_MAX_MIME + 1];
 };
 
-static void clip_cancel(struct server_state *srv) {
+struct data_device_resource {
+    struct server_state *server;
+    struct wl_resource *res;
+    struct wl_list link;
+};
+
+static void data_device_destroy(struct wl_resource *res) {
+    struct data_device_resource *ddr = wl_resource_get_user_data(res);
+    if (!ddr)
+        return;
+    wl_list_remove(&ddr->link);
+    free(ddr);
+}
+
+static void data_offer_accept(struct wl_client *c, struct wl_resource *r, uint32_t ser, const char *mime) {
+    (void)c; (void)r; (void)ser; (void)mime;
+}
+
+static void data_offer_receive(struct wl_client *c, struct wl_resource *r, const char *mime, int32_t fd) {
+    (void)c;
+    struct server_state *srv = wl_resource_get_user_data(r);
+    if (fd < 0)
+        return;
+    if (srv) {
+        const struct clip_offering *off = clip_bundle_find(&srv->host_clip, mime);
+        if (off && off->data && off->len > 0) {
+            size_t sent = 0;
+            while (sent < off->len) {
+                ssize_t w = write(fd, off->data + sent, off->len - sent);
+                if (w > 0) {
+                    sent += (size_t)w;
+                } else if (w < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    close(fd);
+}
+
+static void data_offer_finish(struct wl_client *c, struct wl_resource *r) {
+    (void)c; (void)r;
+}
+
+static void data_offer_set_actions(struct wl_client *c, struct wl_resource *r, uint32_t dnd, uint32_t pref) {
+    (void)c; (void)r; (void)dnd; (void)pref;
+}
+
+static const struct wl_data_offer_interface data_offer_impl = {
+    .accept = data_offer_accept,
+    .receive = data_offer_receive,
+    .destroy = destroy_resource_cb,
+    .finish = data_offer_finish,
+    .set_actions = data_offer_set_actions,
+};
+
+static void send_selection_to_device(struct server_state *srv, struct wl_resource *dd) {
+    if (!srv || !dd)
+        return;
+    if (srv->host_clip.count == 0) {
+        wl_data_device_send_selection(dd, NULL);
+        return;
+    }
+    struct wl_client *client = wl_resource_get_client(dd);
+    struct wl_resource *offer = wl_resource_create(client, &wl_data_offer_interface,
+                                                   wl_resource_get_version(dd), 0);
+    if (!offer)
+        return;
+    wl_resource_set_implementation(offer, &data_offer_impl, srv, NULL);
+    wl_data_device_send_data_offer(dd, offer);
+    for (unsigned i = 0; i < srv->host_clip.count; ++i)
+        wl_data_offer_send_offer(offer, srv->host_clip.items[i].mime);
+    wl_data_device_send_selection(dd, offer);
+}
+
+static void send_selection_to_client(struct server_state *srv, struct wl_client *client) {
+    if (!srv || !client || !srv->data_devices.next || srv->host_clip.count == 0)
+        return;
+    struct data_device_resource *ddr;
+    wl_list_for_each(ddr, &srv->data_devices, link) {
+        if (wl_resource_get_client(ddr->res) == client)
+            send_selection_to_device(srv, ddr->res);
+    }
+}
+
+static void broadcast_host_clipboard(struct server_state *srv) {
+    if (!srv || !srv->data_devices.next)
+        return;
+    struct data_device_resource *ddr;
+    wl_list_for_each(ddr, &srv->data_devices, link) {
+        send_selection_to_device(srv, ddr->res);
+    }
+    wl_display_flush_clients(srv->display);
+}
+
+static void poll_host_clipboard(struct server_state *srv) {
+    if (!srv || !srv->hypercall)
+        return;
+    uint64_t info = cranos_vmmcall(HC_CLIPBOARD_POLL, 0, 0, 0);
+    if (!info || info == UINT64_MAX)
+        return;
+    size_t total = (size_t)(info >> 32);
+    if (total < 8 || total > CLIP_MAX_BYTES) {
+        (void)cranos_vmmcall(HC_CLIPBOARD_GET, 0, UINT64_MAX, 0);
+        return;
+    }
+    unsigned char *wire = malloc(total);
+    if (!wire)
+        return;
+    for (size_t p = 0; p < total; p += 4096)
+        ((volatile unsigned char *)wire)[p] = 0;
+    ((volatile unsigned char *)wire)[total - 1] = 0;
+    size_t off = 0;
+    int ok = 1;
+    while (off < total) {
+        size_t want = total - off;
+        if (want > 65536)
+            want = 65536;
+        uint64_t got = cranos_vmmcall(HC_CLIPBOARD_GET, (uint64_t)(uintptr_t)(wire + off),
+                                      (uint64_t)off, (uint64_t)want);
+        if (!got || got == UINT64_MAX || got > want) {
+            ok = 0;
+            break;
+        }
+        off += (size_t)got;
+    }
+    (void)cranos_vmmcall(HC_CLIPBOARD_GET, 0, UINT64_MAX, 0);
+    if (ok) {
+        struct clip_bundle decoded;
+        memset(&decoded, 0, sizeof(decoded));
+        if (clip_decode_wire(wire, total, &decoded) == 0) {
+            clip_bundle_clear(&srv->host_clip);
+            srv->host_clip = decoded;
+            broadcast_host_clipboard(srv);
+        }
+    }
+    free(wire);
+}
+
+static void clip_cancel_pipe(struct server_state *srv) {
     if (srv->clip_src) {
         wl_event_source_remove(srv->clip_src);
         srv->clip_src = NULL;
@@ -3265,18 +3419,80 @@ static void clip_cancel(struct server_state *srv) {
     free(srv->clip_buf);
     srv->clip_buf = NULL;
     srv->clip_len = 0;
+    srv->clip_cap = 0;
 }
+
+static void clip_cancel(struct server_state *srv) {
+    clip_cancel_pipe(srv);
+    if (srv->clip_source) {
+        wl_list_remove(&srv->clip_source_destroy.link);
+        srv->clip_source = NULL;
+    }
+    clip_bundle_clear(&srv->clip_capture);
+    srv->clip_capture_idx = 0;
+}
+
+static void clip_finish_capture(struct server_state *srv) {
+    if (srv->clip_capture.count > 0) {
+        if (srv->clipboard_path) {
+            const struct clip_offering *txt = clip_bundle_find(&srv->clip_capture, "text/plain;charset=utf-8");
+            if (txt) {
+                char tmp[512];
+                int n = snprintf(tmp, sizeof(tmp), "%s.tmp", srv->clipboard_path);
+                if (n > 0 && (size_t)n < sizeof(tmp)) {
+                    FILE *f = fopen(tmp, "wb");
+                    if (f) {
+                        if (txt->len > 0)
+                            (void)fwrite(txt->data, 1, txt->len, f);
+                        fclose(f);
+                        (void)rename(tmp, srv->clipboard_path);
+                    }
+                }
+            }
+        }
+        if (srv->hypercall) {
+            size_t wlen = 0;
+            unsigned char *wire = clip_encode_wire(&srv->clip_capture, &wlen);
+            if (wire && wlen >= 8) {
+                for (size_t p = 0; p < wlen; p += 4096)
+                    (void)((const volatile unsigned char *)wire)[p];
+                (void)((const volatile unsigned char *)wire)[wlen - 1];
+                (void)cranos_vmmcall(HC_CLIPBOARD_PUT, (uint64_t)(uintptr_t)wire, (uint64_t)wlen, 0);
+                free(wire);
+            }
+        }
+        /* Keep the latest copied bundle available to sibling clients in this container too. */
+        clip_bundle_clear(&srv->host_clip);
+        srv->host_clip = srv->clip_capture;
+        memset(&srv->clip_capture, 0, sizeof(srv->clip_capture));
+        broadcast_host_clipboard(srv);
+    }
+    clip_cancel(srv);
+}
+
+static int clip_start_next_mime(struct server_state *srv);
 
 static int on_clip_readable(int fd, uint32_t mask, void *data) {
     struct server_state *srv = data;
-    const size_t max_bytes = 65536;
     int done = 0;
     for (;;) {
-        if (srv->clip_len >= max_bytes) {
+        if (srv->clip_len >= CLIP_MAX_BYTES) {
             done = 1;
             break;
         }
-        ssize_t n = read(fd, srv->clip_buf + srv->clip_len, max_bytes - srv->clip_len);
+        if (srv->clip_len == srv->clip_cap) {
+            size_t next_cap = srv->clip_cap ? srv->clip_cap * 2 : 65536;
+            if (next_cap > CLIP_MAX_BYTES)
+                next_cap = CLIP_MAX_BYTES;
+            unsigned char *grown = realloc(srv->clip_buf, next_cap);
+            if (!grown) {
+                done = 1;
+                break;
+            }
+            srv->clip_buf = grown;
+            srv->clip_cap = next_cap;
+        }
+        ssize_t n = read(fd, srv->clip_buf + srv->clip_len, srv->clip_cap - srv->clip_len);
         if (n > 0) {
             srv->clip_len += (size_t)n;
         } else if (n == 0) {
@@ -3292,36 +3508,71 @@ static int on_clip_readable(int fd, uint32_t mask, void *data) {
         }
     }
     if (done || (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
-        if (srv->clipboard_path) {
-            char tmp[512];
-            int n = snprintf(tmp, sizeof(tmp), "%s.tmp", srv->clipboard_path);
-            if (n > 0 && (size_t)n < sizeof(tmp)) {
-                FILE *f = fopen(tmp, "wb");
-                if (f) {
-                    if (srv->clip_len > 0)
-                        fwrite(srv->clip_buf, 1, srv->clip_len, f);
-                    fclose(f);
-                    rename(tmp, srv->clipboard_path);
-                }
+        if (srv->clip_source) {
+            struct data_source_state *ds = wl_resource_get_user_data(srv->clip_source);
+            if (ds && srv->clip_capture_idx < ds->mime_count) {
+                (void)clip_bundle_add(&srv->clip_capture,
+                                      ds->mimes[srv->clip_capture_idx],
+                                      srv->clip_buf, srv->clip_len);
             }
         }
-        clip_cancel(srv);
+        clip_cancel_pipe(srv);
+        ++srv->clip_capture_idx;
+        if (!clip_start_next_mime(srv))
+            clip_finish_capture(srv);
     }
     return 0;
+}
+
+static int clip_start_next_mime(struct server_state *srv) {
+    if (!srv->clip_source)
+        return 0;
+    struct data_source_state *ds = wl_resource_get_user_data(srv->clip_source);
+    if (!ds || srv->clip_capture_idx >= ds->mime_count)
+        return 0;
+    int pfd[2];
+    if (pipe2(pfd, O_NONBLOCK | O_CLOEXEC) != 0)
+        return 0;
+    srv->clip_buf = malloc(65536);
+    if (!srv->clip_buf) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return 0;
+    }
+    srv->clip_len = 0;
+    srv->clip_cap = 65536;
+    srv->clip_fd = pfd[0];
+    struct wl_event_loop *loop = wl_display_get_event_loop(srv->display);
+    srv->clip_src = wl_event_loop_add_fd(loop, pfd[0], WL_EVENT_READABLE | WL_EVENT_HANGUP,
+                                         on_clip_readable, srv);
+    if (!srv->clip_src) {
+        close(pfd[1]);
+        clip_cancel_pipe(srv);
+        return 0;
+    }
+    wl_data_source_send_send(srv->clip_source, ds->mimes[srv->clip_capture_idx], pfd[1]);
+    close(pfd[1]);
+    wl_display_flush_clients(srv->display);
+    return 1;
+}
+
+static void on_clip_source_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server_state *srv = wl_container_of(listener, srv, clip_source_destroy);
+    srv->clip_source = NULL;
+    clip_finish_capture(srv);
 }
 
 static void data_source_offer(struct wl_client *c, struct wl_resource *r, const char *mime) {
     (void)c;
     struct data_source_state *ds = wl_resource_get_user_data(r);
-    if (!ds || !mime)
+    if (!ds || !clip_is_valid_mime(mime) || ds->mime_count >= CLIP_MAX_OFFERINGS)
         return;
-    if (!strcmp(mime, "text/plain;charset=utf-8") || !strcmp(mime, "UTF8_STRING")) {
-        snprintf(ds->mime, sizeof(ds->mime), "%s", mime);
-        ds->has_utf8 = 1;
-    } else if (!ds->has_utf8 && !strcmp(mime, "text/plain")) {
-        snprintf(ds->mime, sizeof(ds->mime), "%s", mime);
-        ds->has_plain = 1;
+    for (unsigned i = 0; i < ds->mime_count; ++i) {
+        if (!strcmp(ds->mimes[i], mime))
+            return;
     }
+    snprintf(ds->mimes[ds->mime_count++], CLIP_MAX_MIME + 1, "%s", mime);
 }
 
 static void data_source_set_actions(struct wl_client *c, struct wl_resource *r, uint32_t acts) {
@@ -3347,35 +3598,22 @@ static void data_device_start_drag(struct wl_client *c, struct wl_resource *r,
 static void data_device_set_selection(struct wl_client *c, struct wl_resource *r,
                                       struct wl_resource *src, uint32_t ser) {
     (void)c; (void)ser;
-    struct server_state *srv = wl_resource_get_user_data(r);
-    if (!srv || !srv->clipboard_path || !src)
-        return;
-    struct data_source_state *ds = wl_resource_get_user_data(src);
-    if (!ds || (!ds->has_utf8 && !ds->has_plain))
+    struct data_device_resource *ddr = wl_resource_get_user_data(r);
+    struct server_state *srv = ddr ? ddr->server : NULL;
+    if (!srv || (!srv->clipboard_path && !srv->hypercall))
         return;
     clip_cancel(srv);
-    int pfd[2];
-    if (pipe2(pfd, O_NONBLOCK | O_CLOEXEC) != 0)
+    if (!src)
         return;
-    srv->clip_buf = malloc(65536);
-    if (!srv->clip_buf) {
-        close(pfd[0]);
-        close(pfd[1]);
+    struct data_source_state *ds = wl_resource_get_user_data(src);
+    if (!ds || ds->mime_count == 0)
         return;
-    }
-    srv->clip_len = 0;
-    srv->clip_fd = pfd[0];
-    struct wl_event_loop *loop = wl_display_get_event_loop(srv->display);
-    srv->clip_src = wl_event_loop_add_fd(loop, pfd[0], WL_EVENT_READABLE | WL_EVENT_HANGUP,
-                                         on_clip_readable, srv);
-    if (!srv->clip_src) {
-        close(pfd[1]);
+    srv->clip_source = src;
+    srv->clip_source_destroy.notify = on_clip_source_destroy;
+    wl_resource_add_destroy_listener(src, &srv->clip_source_destroy);
+    srv->clip_capture_idx = 0;
+    if (!clip_start_next_mime(srv))
         clip_cancel(srv);
-        return;
-    }
-    wl_data_source_send_send(src, ds->mime, pfd[1]);
-    close(pfd[1]);
-    wl_display_flush_clients(srv->display);
 }
 
 static const struct wl_data_device_interface data_device_impl = {
@@ -3406,8 +3644,23 @@ static void ddm_get_data_device(struct wl_client *c, struct wl_resource *r,
     struct server_state *srv = wl_resource_get_user_data(r);
     struct wl_resource *dd = wl_resource_create(c, &wl_data_device_interface,
                                                 wl_resource_get_version(r), id);
-    if (dd)
-        wl_resource_set_implementation(dd, &data_device_impl, srv, NULL);
+    if (!dd)
+        return;
+    struct data_device_resource *ddr = calloc(1, sizeof(*ddr));
+    if (!ddr) {
+        wl_client_post_no_memory(c);
+        wl_resource_destroy(dd);
+        return;
+    }
+    ddr->server = srv;
+    ddr->res = dd;
+    if (srv->data_devices.next)
+        wl_list_insert(&srv->data_devices, &ddr->link);
+    else
+        wl_list_init(&ddr->link);
+    wl_resource_set_implementation(dd, &data_device_impl, ddr, data_device_destroy);
+    if (srv->host_clip.count > 0)
+        send_selection_to_device(srv, dd);
 }
 
 static const struct wl_data_device_manager_interface ddm_impl = {
@@ -4231,6 +4484,7 @@ int main(int argc, char **argv) {
     wl_list_init(&srv.outputs);
     wl_list_init(&srv.pointers);
     wl_list_init(&srv.keyboards);
+    wl_list_init(&srv.data_devices);
 
     if (ensure_canvas(&srv, srv.width, srv.height) != 0)
         return 1;
@@ -4324,6 +4578,7 @@ int main(int argc, char **argv) {
 
     srv.shutting_down = 1;
     clip_cancel(&srv);
+    clip_bundle_clear(&srv.host_clip);
     if (srv.event_fifo_src)
         wl_event_source_remove(srv.event_fifo_src);
     if (srv.event_fifo_fd >= 0)

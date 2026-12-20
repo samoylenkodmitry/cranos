@@ -573,6 +573,8 @@ pub fn SystemWindowView(
                                         let d_audio = draft.audio;
                                         let d_vfs = draft.vfs_ro;
                                         let d_grants = draft.allow_grants;
+                                        let d_clip_auto = draft.clipboard_policy
+                                            == cranos_runtime::clipboard::ClipboardPolicy::Auto;
                                         let d_shared = draft.share_group.is_some();
                                         let d_nvenc = draft.nvenc;
                                         let d_vrbus = draft.vrbus;
@@ -641,6 +643,25 @@ pub fn SystemWindowView(
                                                         let mut sh = sg_grant.borrow_mut();
                                                         if let Some(d) = sh.container_editor.as_mut() {
                                                             d.allow_grants = !d.allow_grants;
+                                                            sh.notify();
+                                                        }
+                                                    },
+                                                );
+                                                let s_clip = Rc::clone(&s_cap);
+                                                DeCheckbox(
+                                                    String::from("Auto Clipboard"),
+                                                    d_clip_auto,
+                                                    accent_amber,
+                                                    move || {
+                                                        let mut sh = s_clip.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut() {
+                                                            d.clipboard_policy = if d.clipboard_policy
+                                                                == cranos_runtime::clipboard::ClipboardPolicy::Auto
+                                                            {
+                                                                cranos_runtime::clipboard::ClipboardPolicy::Manual
+                                                            } else {
+                                                                cranos_runtime::clipboard::ClipboardPolicy::Auto
+                                                            };
                                                             sh.notify();
                                                         }
                                                     },

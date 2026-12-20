@@ -1,5 +1,6 @@
 //! A boot-owned list of Linux launch targets. Names carry no authority.
 //! Each entry selects a read-only image and one entry point inside that image.
+use crate::clipboard::ClipboardPolicy;
 use crate::guest_memory::MAX_GUEST_RAM_MIB;
 use crate::guest_net::{Ports, VrPeerGrant};
 use crate::render::Backend;
@@ -29,6 +30,7 @@ pub struct Entry {
     pub audio: bool,
     pub vfs_ro: bool,
     pub allow_grants: bool,
+    pub clipboard_policy: ClipboardPolicy,
     pub mounts: Vec<ContainerMount>,
     pub share_group: Option<String>,
     pub home: Option<crate::block_volume::Id>,
@@ -72,6 +74,7 @@ impl Entry {
             audio,
             vfs_ro,
             allow_grants: true,
+            clipboard_policy: ClipboardPolicy::Manual,
             mounts: Vec::new(),
             share_group: None,
             home,
@@ -87,6 +90,12 @@ impl Entry {
         };
         validate_entry(&entry)?;
         Ok(entry)
+    }
+
+    /// Sets the host-to-container clipboard transfer policy (`Manual` vs `Auto`).
+    pub fn with_clipboard_policy(mut self, policy: ClipboardPolicy) -> Self {
+        self.clipboard_policy = policy;
+        self
     }
 
     /// Applies and validates per-container mount, on-demand grant, and sharing policy.
@@ -387,6 +396,9 @@ pub fn format_entry(entry: &Entry) -> String {
     if !entry.allow_grants {
         spec.push_str("+grants=off");
     }
+    if entry.clipboard_policy == ClipboardPolicy::Auto {
+        spec.push_str("+clip=auto");
+    }
     for m in &entry.mounts {
         spec.push_str(&format!("+mount={}={}:{}", m.alias, m.host_path, m.mode.as_str()));
     }
@@ -501,6 +513,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut vfs_ro = false;
         let mut allow_grants = true;
         let mut saw_grants_opt = false;
+        let mut clipboard_policy = None;
         let mut mounts: Vec<ContainerMount> = Vec::new();
         let mut share_group: Option<String> = None;
         let mut home = None;
@@ -533,6 +546,10 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 Some(("grants", "on")) if !saw_grants_opt => {
                     allow_grants = true;
                     saw_grants_opt = true;
+                }
+                Some(("clip", val)) if clipboard_policy.is_none() => {
+                    clipboard_policy =
+                        Some(ClipboardPolicy::parse(val).ok_or("invalid clipboard policy")?);
                 }
                 Some(("mount", value)) => {
                     if mounts.len() >= MAX_CONTAINER_MOUNTS {
@@ -696,6 +713,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             audio,
             vfs_ro,
             allow_grants,
+            clipboard_policy: clipboard_policy.unwrap_or(ClipboardPolicy::Manual),
             mounts,
             share_group,
             render,
@@ -979,6 +997,36 @@ mod tests {
         assert!(script.contains("CRANOS_VR_BUS=1"));
         assert!(!script.contains("CRANOS_WEB=1"));
         assert!(!script.contains("CRANOS_VR_PORT="));
+    }
+
+    #[test]
+    fn clipboard_policy_grant_round_trips_and_rejects_duplicates() {
+        use crate::clipboard::ClipboardPolicy;
+        let entries = parse(
+            b"venus chrome+web+clip=auto Chrome Auto\n\
+              venus calc+clip=manual Calc Manual\n\
+              venus notes Notes Default\n",
+        )
+        .unwrap();
+        assert_eq!(entries[0].clipboard_policy, ClipboardPolicy::Auto);
+        assert_eq!(entries[1].clipboard_policy, ClipboardPolicy::Manual);
+        assert_eq!(entries[2].clipboard_policy, ClipboardPolicy::Manual);
+
+        let updated = entries[2].clone().with_clipboard_policy(ClipboardPolicy::Auto);
+        assert_eq!(updated.clipboard_policy, ClipboardPolicy::Auto);
+        let serialized = format_catalog(&[entries[0].clone(), entries[1].clone(), updated]).unwrap();
+        let reparsed = parse(serialized.as_bytes()).unwrap();
+        assert_eq!(reparsed[0].clipboard_policy, ClipboardPolicy::Auto);
+        assert_eq!(reparsed[1].clipboard_policy, ClipboardPolicy::Manual);
+        assert_eq!(reparsed[2].clipboard_policy, ClipboardPolicy::Auto);
+
+        for bad in [
+            "venus a+clip=invalid A",
+            "venus a+clip=auto+clip=manual A",
+            "venus a+clip= A",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -186,6 +186,11 @@ pub enum UiAction {
         title: String,
         excerpt: String,
     },
+    ApproveClipboard(cranos_runtime::surface::Binding),
+    ToggleContainerClipboardPolicy(cranos_runtime::surface::Binding),
+    SelectClipboardEntry(u64),
+    DeleteClipboardEntry(u64),
+    ClearClipboard,
     Reboot,
 }
 
@@ -215,6 +220,7 @@ pub struct ContainerEditorDraft {
     pub audio: bool,
     pub vfs_ro: bool,
     pub allow_grants: bool,
+    pub clipboard_policy: cranos_runtime::clipboard::ClipboardPolicy,
     pub mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
     pub share_group: Option<String>,
     pub nvenc: bool,
@@ -240,6 +246,7 @@ impl ContainerEditorDraft {
             audio: entry.audio,
             vfs_ro: entry.vfs_ro,
             allow_grants: entry.allow_grants,
+            clipboard_policy: entry.clipboard_policy,
             mounts: entry.mounts.clone(),
             share_group: entry.share_group.clone(),
             nvenc: entry.nvenc,
@@ -285,6 +292,7 @@ impl ContainerEditorDraft {
             audio: has_audio,
             vfs_ro: has_vfs_ro,
             allow_grants: true,
+            clipboard_policy: cranos_runtime::clipboard::ClipboardPolicy::Manual,
             mounts: Vec::new(),
             share_group: None,
             nvenc: false,
@@ -320,6 +328,7 @@ impl ContainerEditorDraft {
             self.mounts.clone(),
             self.share_group.clone(),
         )?
+        .with_clipboard_policy(self.clipboard_policy)
         .with_home_dir(self.home_dir.clone())
     }
 }
@@ -1453,6 +1462,13 @@ pub fn CranosApp(handle: UiHandle) {
         }
     }
     let _ = rev.get();
+    cranpose::remember(|| {
+        crate::clipboard::install_cranpose_clipboard();
+    });
+    let clip_snap = Rc::new(crate::clipboard::ui_snapshot(
+        crate::live_window::active_binding(),
+    ));
+    let clipboard_open = shared.borrow().desktop.clipboard_open;
 
     // Snapshot lightweight shared state in a single short RefCell borrow
     let (
@@ -1674,6 +1690,7 @@ pub fn CranosApp(handle: UiHandle) {
         move || {
             // ===== 1. TOP PANEL BAR (38 px) =====
             let s_top = Rc::clone(&shared);
+            let clip_top_bar = Rc::clone(&clip_snap);
             let st_lbl = status_label.clone();
             let model_nm = sys.model_name.clone();
             let th_pill = thermal_pill.clone();
@@ -1722,6 +1739,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     let mut sh = s_app.borrow_mut();
                                     sh.desktop.launcher_open = !sh.desktop.launcher_open;
                                     sh.desktop.power_menu_open = false;
+                                    sh.desktop.clipboard_open = false;
                                     sh.desktop.dock_overflow_open = false;
                                     sh.desktop.context_menu = None;
                                     sh.notify();
@@ -1803,6 +1821,7 @@ pub fn CranosApp(handle: UiHandle) {
 
                     // Top-right: Float/Tile switch + LLM perf + thermal + clock + power popover
                     let s_r = Rc::clone(&s_top);
+                    let clip_r = Rc::clone(&clip_top_bar);
                     let thp = th_pill.clone();
                     let cl = clk.clone();
                     Row(
@@ -1844,6 +1863,62 @@ pub fn CranosApp(handle: UiHandle) {
                                     s_lay.borrow_mut().actions.push(UiAction::ToggleLayout);
                                 },
                             );
+                            let s_clip_top = Rc::clone(&s_r);
+                            let clip_top = Rc::clone(&clip_r);
+                            let clip_lbl = if clip_top.focused_needs_approval {
+                                format!("Clip ({}) *", clip_top.entry_count)
+                            } else if clip_top.entry_count > 0 {
+                                format!("Clip ({})", clip_top.entry_count)
+                            } else {
+                                String::from("Clip")
+                            };
+                            Button(
+                                Modifier::empty()
+                                    .background(if clipboard_open {
+                                        accent_cyan.with_alpha(0.28)
+                                    } else if clip_top.focused_needs_approval {
+                                        Color::from_rgb_u8(120, 72, 16)
+                                    } else {
+                                        Color::from_rgb_u8(18, 28, 46)
+                                    })
+                                    .rounded_corners(6.0)
+                                    .border(
+                                        1.0,
+                                        if clip_top.focused_needs_approval {
+                                            accent_amber
+                                        } else if clipboard_open {
+                                            accent_cyan
+                                        } else {
+                                            Color::from_rgb_u8(36, 52, 78)
+                                        },
+                                        RoundedCornerShape::uniform(6.0),
+                                    )
+                                    .padding_symmetric(8.0, 3.5),
+                                ButtonSpec::default(),
+                                move || {
+                                    let mut sh = s_clip_top.borrow_mut();
+                                    sh.desktop.clipboard_open = !sh.desktop.clipboard_open;
+                                    sh.desktop.power_menu_open = false;
+                                    sh.desktop.launcher_open = false;
+                                    sh.desktop.dock_overflow_open = false;
+                                    sh.desktop.context_menu = None;
+                                    sh.notify();
+                                },
+                                move || {
+                                    Text(
+                                        clip_lbl.clone(),
+                                        Modifier::empty(),
+                                        de_txt(
+                                            if clip_top.focused_needs_approval {
+                                                Color::from_rgb_u8(254, 240, 138)
+                                            } else {
+                                                text_primary
+                                            },
+                                            11.5,
+                                        ),
+                                    );
+                                },
+                            );
                             if !thp.is_empty() {
                                 let s_pw = Rc::clone(&s_r);
                                 let thp_btn = thp.clone();
@@ -1856,6 +1931,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     move || {
                                         let mut sh = s_pw.borrow_mut();
                                         sh.desktop.power_menu_open = !sh.desktop.power_menu_open;
+                                        sh.desktop.clipboard_open = false;
                                         sh.desktop.launcher_open = false;
                                         sh.desktop.dock_overflow_open = false;
                                         sh.desktop.context_menu = None;
@@ -1881,6 +1957,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 move || {
                                     let mut sh = s_clk.borrow_mut();
                                     sh.desktop.power_menu_open = !sh.desktop.power_menu_open;
+                                    sh.desktop.clipboard_open = false;
                                     sh.desktop.launcher_open = false;
                                     sh.desktop.dock_overflow_open = false;
                                     sh.desktop.context_menu = None;
@@ -1927,6 +2004,7 @@ pub fn CranosApp(handle: UiHandle) {
             let toast_ws = toast_text.clone();
             let ov_apps_ws = overflow_apps.clone();
             let ov_native_ws = overflow_native.clone();
+            let clip_ws = Rc::clone(&clip_snap);
             let glows = DESKTOP_GLOW_RGBS;
 
             let s_bg = Rc::clone(&s_ws);
@@ -2971,6 +3049,254 @@ pub fn CranosApp(handle: UiHandle) {
                         );
                     }
 
+                    // Floating Clipboard Manager Popover (top-right, AlwaysOnTop window surface)
+                    if clipboard_open {
+                        let s_cb = Rc::clone(&s_ws);
+                        let snap = Rc::clone(&clip_ws);
+                        let cb_h = (150.0 + (snap.entries.len().min(8) as f32) * 52.0).min(520.0);
+                        let cb_cfg = WindowConfig::borderless("__clipboard_manager", 420.0, cb_h)
+                            .with_position((ws_w - 436.0).max(12.0), TOP_BAR_H + 8.0)
+                            .with_transparent(true)
+                            .with_shadow(false)
+                            .with_level(WindowLevel::AlwaysOnTop);
+                        Column(
+                            Modifier::empty()
+                                .window(cb_cfg)
+                                .width(420.0)
+                                .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
+                                .rounded_corners(12.0)
+                                .border(
+                                    1.0,
+                                    Color::from_rgb_u8(52, 68, 98),
+                                    RoundedCornerShape::uniform(12.0),
+                                )
+                                .padding(12.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+                            move || {
+                                let s_hdr = Rc::clone(&s_cb);
+                                let entry_cnt = snap.entry_count;
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        Text(
+                                            format!("CLIPBOARD MANAGER ({entry_cnt})"),
+                                            Modifier::empty(),
+                                            de_txt(accent_cyan, 11.0),
+                                        );
+                                        if entry_cnt > 0 {
+                                            let s_clr = Rc::clone(&s_hdr);
+                                            DeBtn(
+                                                String::from("Clear All"),
+                                                Color::from_rgb_u8(74, 24, 34),
+                                                accent_rose,
+                                                move || {
+                                                    s_clr
+                                                        .borrow_mut()
+                                                        .actions
+                                                        .push(UiAction::ClearClipboard);
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
+                                if let Some(binding) = snap.focused_binding {
+                                    let s_ctr = Rc::clone(&s_cb);
+                                    let lbl = snap.focused_label.clone();
+                                    let is_auto = snap.focused_policy
+                                        == cranos_runtime::clipboard::ClipboardPolicy::Auto;
+                                    let needs = snap.focused_needs_approval;
+                                    Row(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(Color::from_rgb_u8(18, 28, 46))
+                                            .rounded_corners(8.0)
+                                            .padding_symmetric(8.0, 6.0),
+                                        RowSpec::default()
+                                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                                        move || {
+                                            Text(
+                                                format!("Container: {lbl}"),
+                                                Modifier::empty(),
+                                                de_txt(text_primary, 11.5),
+                                            );
+                                            let s_b = Rc::clone(&s_ctr);
+                                            Row(
+                                                Modifier::empty(),
+                                                RowSpec::default().horizontal_arrangement(
+                                                    LinearArrangement::spaced_by(6.0),
+                                                ),
+                                                move || {
+                                                    let s_send = Rc::clone(&s_b);
+                                                    DeBtn(
+                                                        if needs {
+                                                            String::from("Approve & Send")
+                                                        } else {
+                                                            String::from("Send Now")
+                                                        },
+                                                        if needs {
+                                                            Color::from_rgb_u8(120, 72, 16)
+                                                        } else {
+                                                            Color::from_rgb_u8(20, 72, 52)
+                                                        },
+                                                        if needs {
+                                                            Color::from_rgb_u8(254, 240, 138)
+                                                        } else {
+                                                            accent_green
+                                                        },
+                                                        move || {
+                                                            s_send.borrow_mut().actions.push(
+                                                                UiAction::ApproveClipboard(binding),
+                                                            );
+                                                        },
+                                                    );
+                                                    let s_pol = Rc::clone(&s_b);
+                                                    DeBtn(
+                                                        if is_auto {
+                                                            String::from("Auto")
+                                                        } else {
+                                                            String::from("Manual")
+                                                        },
+                                                        Color::from_rgb_u8(28, 40, 62),
+                                                        if is_auto { accent_green } else { text_muted },
+                                                        move || {
+                                                            s_pol.borrow_mut().actions.push(
+                                                                UiAction::ToggleContainerClipboardPolicy(
+                                                                    binding,
+                                                                ),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                                if snap.entries.is_empty() {
+                                    Text(
+                                        String::from(
+                                            "Clipboard is empty. Copies from any container arrive here immediately; CranOS -> container requires manual approval unless set to Auto.",
+                                        ),
+                                        Modifier::empty(),
+                                        de_txt(text_muted, 11.5),
+                                    );
+                                } else {
+                                    for (idx, item) in snap.entries.iter().take(8).enumerate() {
+                                        let s_row = Rc::clone(&s_cb);
+                                        let gen_id = item.generation;
+                                        let active = idx == 0;
+                                        let meta = format!(
+                                            "{} · {} · {} B",
+                                            item.source, item.mime_summary, item.total_bytes
+                                        );
+                                        let prev = item.preview.clone();
+                                        let foc_b = snap.focused_binding;
+                                        Row(
+                                            Modifier::empty()
+                                                .fill_max_width()
+                                                .background(if active {
+                                                    Color::from_rgb_u8(20, 34, 56)
+                                                } else {
+                                                    Color::from_rgb_u8(16, 24, 40)
+                                                })
+                                                .rounded_corners(7.0)
+                                                .padding_symmetric(8.0, 6.0),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(
+                                                    LinearArrangement::SpaceBetween,
+                                                )
+                                                .vertical_alignment(
+                                                    VerticalAlignment::CenterVertically,
+                                                ),
+                                            move || {
+                                                let meta_l = meta.clone();
+                                                let prev_l = prev.clone();
+                                                Column(
+                                                    Modifier::empty().weight(1.0),
+                                                    ColumnSpec::default().vertical_arrangement(
+                                                        LinearArrangement::spaced_by(2.0),
+                                                    ),
+                                                    move || {
+                                                        Text(
+                                                            prev_l.clone(),
+                                                            Modifier::empty(),
+                                                            de_txt(
+                                                                if active {
+                                                                    text_primary
+                                                                } else {
+                                                                    Color::from_rgb_u8(190, 204, 224)
+                                                                },
+                                                                11.5,
+                                                            ),
+                                                        );
+                                                        Text(
+                                                            meta_l.clone(),
+                                                            Modifier::empty(),
+                                                            de_txt(text_muted, 10.0),
+                                                        );
+                                                    },
+                                                );
+                                                let s_act = Rc::clone(&s_row);
+                                                Row(
+                                                    Modifier::empty(),
+                                                    RowSpec::default().horizontal_arrangement(
+                                                        LinearArrangement::spaced_by(4.0),
+                                                    ),
+                                                    move || {
+                                                        if !active {
+                                                            let su = Rc::clone(&s_act);
+                                                            DeBtn(
+                                                                String::from("Use"),
+                                                                Color::from_rgb_u8(24, 38, 60),
+                                                                accent_cyan,
+                                                                move || {
+                                                                    su.borrow_mut().actions.push(
+                                                                        UiAction::SelectClipboardEntry(
+                                                                            gen_id,
+                                                                        ),
+                                                                    );
+                                                                },
+                                                            );
+                                                        } else if let Some(b) = foc_b {
+                                                            let ss = Rc::clone(&s_act);
+                                                            DeBtn(
+                                                                String::from("Send"),
+                                                                Color::from_rgb_u8(20, 72, 52),
+                                                                accent_green,
+                                                                move || {
+                                                                    ss.borrow_mut().actions.push(
+                                                                        UiAction::ApproveClipboard(b),
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                        let sd = Rc::clone(&s_act);
+                                                        DeBtn(
+                                                            String::from("x"),
+                                                            Color::from_rgb_u8(54, 22, 32),
+                                                            accent_rose,
+                                                            move || {
+                                                                sd.borrow_mut().actions.push(
+                                                                    UiAction::DeleteClipboardEntry(
+                                                                        gen_id,
+                                                                    ),
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    }
+                                }
+                            },
+                        );
+                    }
+
                     // Floating Quick Settings / Power Popover (top-right, AlwaysOnTop window surface)
                     if power_menu_open {
                         let s_pm = Rc::clone(&s_ws);
@@ -3436,6 +3762,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     let mut sh = s_al.borrow_mut();
                                     sh.desktop.launcher_open = !sh.desktop.launcher_open;
                                     sh.desktop.power_menu_open = false;
+                                    sh.desktop.clipboard_open = false;
                                     sh.desktop.dock_overflow_open = false;
                                     sh.desktop.context_menu = None;
                                     sh.notify();

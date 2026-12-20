@@ -539,6 +539,20 @@ impl Lease {
             instance,
             surface: cranos_runtime::lifecycle::allocate_id(),
         };
+        let (clip_label, clip_policy) = if let Some(idx) = app {
+            let cat = catalog();
+            cat.get(idx).map_or_else(
+                || (String::from("Container"), cranos_runtime::clipboard::ClipboardPolicy::Manual),
+                |e| (e.label.clone(), e.clipboard_policy),
+            )
+        } else {
+            (
+                shared_title
+                    .clone()
+                    .unwrap_or_else(|| String::from("Container")),
+                cranos_runtime::clipboard::ClipboardPolicy::Manual,
+            )
+        };
         slots.items.push(Window {
             saved,
             app,
@@ -573,6 +587,8 @@ impl Lease {
             shared_title,
             open_inbox: VecDeque::new(),
         });
+        drop(slots);
+        crate::clipboard::register_container(id, clip_label, clip_policy);
         Ok(Self(id, None))
     }
 
@@ -599,11 +615,18 @@ impl Drop for Lease {
             if let Some(next) = slots.items.last_mut() { next.opening = true; }
         }
         slots.closed = Some(self.1.take().unwrap_or_default());
+        drop(slots);
+        crate::clipboard::unregister_container(self.0);
     }
 }
 
 pub fn surface() -> u64 {
     windows().items.last().map_or(0, |w| w.channel.id.surface)
+}
+
+/// Returns the active (frontmost) live guest container binding, if any.
+pub fn active_binding() -> Option<Binding> {
+    windows().items.last().map(|w| w.channel.id)
 }
 
 pub fn close(surface: u64) {

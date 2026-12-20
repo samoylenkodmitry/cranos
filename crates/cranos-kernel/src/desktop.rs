@@ -365,6 +365,7 @@ pub struct DesktopState {
     pub layout: LayoutMode,
     pub launcher_open: bool,
     pub power_menu_open: bool,
+    pub clipboard_open: bool,
     pub dock_overflow_open: bool,
     pub context_menu: Option<(f32, f32)>,
     pub snap_preview: Option<SnapZone>,
@@ -442,6 +443,7 @@ impl DesktopState {
             layout: LayoutMode::Floating,
             launcher_open: false,
             power_menu_open: false,
+            clipboard_open: false,
             dock_overflow_open: false,
             context_menu: None,
             snap_preview: None,
@@ -539,6 +541,7 @@ impl DesktopState {
     pub fn has_popover(&self) -> bool {
         self.launcher_open
             || self.power_menu_open
+            || self.clipboard_open
             || self.dock_overflow_open
             || self.context_menu.is_some()
     }
@@ -546,6 +549,7 @@ impl DesktopState {
     pub fn close_popovers(&mut self) {
         self.launcher_open = false;
         self.power_menu_open = false;
+        self.clipboard_open = false;
         self.dock_overflow_open = false;
         self.context_menu = None;
     }
@@ -553,6 +557,7 @@ impl DesktopState {
     pub fn open_context_menu(&mut self, sx: f32, sy: f32) {
         self.launcher_open = false;
         self.power_menu_open = false;
+        self.clipboard_open = false;
         self.dock_overflow_open = false;
         let wx = sx.clamp(8.0, (self.workspace_w() - 246.0).max(8.0));
         let wy = (sy - TOP_BAR_H).clamp(8.0, (self.workspace_h() - 320.0).max(8.0));
@@ -1430,7 +1435,7 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         .display_text(wifi_live.as_live_status())
         .unwrap_or_default();
     let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{},\"notice\":\"{}\"}},\"models_scanned\":{},\"launcher\":{},\"power_menu\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
+        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{},\"notice\":\"{}\"}},\"models_scanned\":{},\"launcher\":{},\"power_menu\":{},\"clipboard_open\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
         lay,
         d.active_ws + 1,
         foc,
@@ -1441,6 +1446,7 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         s.models_scanned,
         d.launcher_open,
         d.power_menu_open,
+        d.clipboard_open,
         ctx_json,
         d.gpu.label()
     );

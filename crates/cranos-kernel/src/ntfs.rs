@@ -626,9 +626,14 @@ pub fn summary_line() -> String {
 }
 
 fn parse_ntfs_path(raw: &str) -> Result<(Option<usize>, String), &'static str> {
-    let t = raw.trim();
+    let mut t = raw.trim();
     if t == "/ntfs" || t == "/ntfs/" || t == "ntfs" || t == "ntfs:" {
         return Ok((None, String::from("/")));
+    }
+    if let Some(sub) = t.strip_prefix("/ntfs/") {
+        if sub.starts_with("ntfs") {
+            t = sub;
+        }
     }
     let after = t
         .strip_prefix("/ntfs")
@@ -695,6 +700,47 @@ pub fn read_file_range(path: &str, offset: u64, max_len: usize) -> Result<(Vec<u
         return Err("cannot read NTFS directory as file");
     }
     vol.read_file_range_mft(mft_ref, offset, max_len)
+}
+
+/// Reads up to `max_bytes` of a regular NTFS file in 4 MiB chunks without silent 4 MiB truncation.
+/// Returns `(bytes, total_file_size)`.
+pub fn read_file_all(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), &'static str> {
+    let vols = unsafe { &*(&raw const NTFS_VOLUMES) };
+    if vols.is_empty() {
+        return Err("no NTFS volumes mounted");
+    }
+    let (vol_opt, rel) = parse_ntfs_path(path)?;
+    let idx = vol_opt.ok_or("specify /ntfs0/... file path")?;
+    let vol = vols.get(idx).ok_or("NTFS volume index out of range")?;
+    let (mft_ref, is_dir) = vol.resolve_path(&rel)?;
+    if is_dir {
+        return Err("cannot read NTFS directory as file");
+    }
+    let mut out = Vec::new();
+    let mut offset = 0u64;
+    let mut total_size = 0u64;
+    loop {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let want = remaining.min(4 * 1024 * 1024);
+        let (chunk, total) = vol.read_file_range_mft(mft_ref, offset, want)?;
+        total_size = total;
+        if out.is_empty() {
+            let cap = (total as usize).min(max_bytes);
+            out.reserve(cap);
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        offset = offset.saturating_add(chunk.len() as u64);
+        out.extend_from_slice(&chunk);
+        if offset >= total {
+            break;
+        }
+    }
+    Ok((out, total_size))
 }
 
 pub fn read_text_file(

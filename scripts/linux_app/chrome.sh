@@ -2,7 +2,14 @@
 # Optional offline content. The archive server binds only to guest loopback.
 set -euo pipefail
 page=about:blank
-if [[ -f /mnt/library.zim ]]; then
+if [[ -n ${CRANOS_OPEN_FILE:-} && -r $CRANOS_OPEN_FILE ]]; then
+    encoded_path=$CRANOS_OPEN_FILE
+    encoded_path=${encoded_path//%/%25}
+    encoded_path=${encoded_path//#/%23}
+    encoded_path=${encoded_path//\?/%3F}
+    encoded_path=${encoded_path// /%20}
+    page="file://$encoded_path"
+elif [[ -f /mnt/library.zim ]]; then
     kiwix-serve --address=127.0.0.1 --port=8088 --threads=2 /mnt/library.zim >/tmp/library.log 2>&1 &
     server=$!
     trap 'kill "$server" 2>/dev/null || true' EXIT
@@ -10,12 +17,8 @@ if [[ -f /mnt/library.zim ]]; then
     if [[ -s /mnt/article ]]; then
         page="http://127.0.0.1:8088/content/library/$(< /mnt/article)"
     fi
-fi
-if [[ ${CRANOS_WEB:-0} == 1 && -s /mnt/url ]]; then
+elif [[ ${CRANOS_WEB:-0} == 1 && -s /mnt/url ]]; then
     page=$(< /mnt/url)
-fi
-if [[ -n ${CRANOS_OPEN_FILE:-} && -r $CRANOS_OPEN_FILE ]]; then
-    page="file://$CRANOS_OPEN_FILE"
 fi
 gpu_flags=()
 size=1120,700
@@ -44,4 +47,4 @@ fi
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \
     --no-default-browser-check --disable-background-networking \
     --disable-sync --ozone-platform="$platform" --window-position=0,0 --window-size="$size" \
-    "${gpu_flags[@]}" "$page"
+    ${gpu_flags[@]+"${gpu_flags[@]}"} "$page"

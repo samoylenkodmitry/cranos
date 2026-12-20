@@ -11,7 +11,7 @@ use crate::linux_app::Entry;
 use crate::system_config::{container_key, valid_container_key};
 
 /// Maximum single-file payload copied into a Linux container workspace for an open intent.
-pub const MAX_INTENT_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_INTENT_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum persisted `intent.<mime>.<verb>=...` bindings in `SystemConfig`.
 pub const MAX_INTENT_BINDINGS: usize = 64;
 /// Maximum sanitized filename length placed under `open/<name>` in `CRWS0001`.
@@ -29,13 +29,17 @@ pub enum MediaType {
     ImageJpeg,
     ImageBmp,
     ImageWebp,
+    ImageGif,
+    ImageSvg,
     VideoMp4,
     VideoMkv,
     VideoWebm,
+    VideoAvi,
     AudioFlac,
     AudioMp3,
     AudioWav,
     AudioOgg,
+    AudioAac,
     Pdf,
     ElfBinary,
     DiskImage,
@@ -62,13 +66,17 @@ impl MediaType {
                 "jpg" | "jpeg" => return Self::ImageJpeg,
                 "bmp" => return Self::ImageBmp,
                 "webp" => return Self::ImageWebp,
+                "gif" => return Self::ImageGif,
+                "svg" => return Self::ImageSvg,
                 "mp4" | "m4v" | "mov" => return Self::VideoMp4,
                 "mkv" => return Self::VideoMkv,
                 "webm" => return Self::VideoWebm,
+                "avi" => return Self::VideoAvi,
                 "flac" => return Self::AudioFlac,
                 "mp3" => return Self::AudioMp3,
                 "wav" => return Self::AudioWav,
                 "ogg" | "opus" => return Self::AudioOgg,
+                "m4a" | "aac" => return Self::AudioAac,
                 "pdf" => return Self::Pdf,
                 "elf" | "efi" => return Self::ElfBinary,
                 "img" | "iso" | "raw" | "qcow2" => return Self::DiskImage,
@@ -99,6 +107,12 @@ impl MediaType {
         }
         if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
             return Some(Self::AudioWav);
+        }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
+            return Some(Self::VideoAvi);
+        }
+        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            return Some(Self::ImageGif);
         }
         if bytes.starts_with(b"BM") && bytes.len() >= 26 {
             return Some(Self::ImageBmp);
@@ -145,13 +159,17 @@ impl MediaType {
             Self::ImageJpeg => "image/jpeg",
             Self::ImageBmp => "image/bmp",
             Self::ImageWebp => "image/webp",
+            Self::ImageGif => "image/gif",
+            Self::ImageSvg => "image/svg+xml",
             Self::VideoMp4 => "video/mp4",
             Self::VideoMkv => "video/x-matroska",
             Self::VideoWebm => "video/webm",
+            Self::VideoAvi => "video/x-msvideo",
             Self::AudioFlac => "audio/flac",
             Self::AudioMp3 => "audio/mpeg",
             Self::AudioWav => "audio/wav",
             Self::AudioOgg => "audio/ogg",
+            Self::AudioAac => "audio/aac",
             Self::Pdf => "application/pdf",
             Self::ElfBinary => "application/x-elf",
             Self::DiskImage => "application/x-disk-image",
@@ -171,13 +189,17 @@ impl MediaType {
             "image/jpeg" => Some(Self::ImageJpeg),
             "image/bmp" => Some(Self::ImageBmp),
             "image/webp" => Some(Self::ImageWebp),
+            "image/gif" => Some(Self::ImageGif),
+            "image/svg+xml" => Some(Self::ImageSvg),
             "video/mp4" => Some(Self::VideoMp4),
             "video/x-matroska" => Some(Self::VideoMkv),
             "video/webm" => Some(Self::VideoWebm),
+            "video/x-msvideo" => Some(Self::VideoAvi),
             "audio/flac" => Some(Self::AudioFlac),
             "audio/mpeg" => Some(Self::AudioMp3),
             "audio/wav" => Some(Self::AudioWav),
             "audio/ogg" => Some(Self::AudioOgg),
+            "audio/aac" => Some(Self::AudioAac),
             "application/pdf" => Some(Self::Pdf),
             "application/x-elf" => Some(Self::ElfBinary),
             "application/x-disk-image" => Some(Self::DiskImage),
@@ -193,9 +215,16 @@ impl MediaType {
             Self::Html => "Web",
             Self::KiwixZim => "Knowledge",
             Self::GgufModel => "Model",
-            Self::ImagePng | Self::ImageJpeg | Self::ImageBmp | Self::ImageWebp => "Image",
-            Self::VideoMp4 | Self::VideoMkv | Self::VideoWebm => "Video",
-            Self::AudioFlac | Self::AudioMp3 | Self::AudioWav | Self::AudioOgg => "Audio",
+            Self::ImagePng
+            | Self::ImageJpeg
+            | Self::ImageBmp
+            | Self::ImageWebp
+            | Self::ImageGif
+            | Self::ImageSvg => "Image",
+            Self::VideoMp4 | Self::VideoMkv | Self::VideoWebm | Self::VideoAvi => "Video",
+            Self::AudioFlac | Self::AudioMp3 | Self::AudioWav | Self::AudioOgg | Self::AudioAac => {
+                "Audio"
+            }
             Self::Pdf => "Document",
             Self::ElfBinary | Self::DiskImage | Self::Binary => "Binary",
         }
@@ -211,19 +240,27 @@ impl MediaType {
     pub fn is_image(self) -> bool {
         matches!(
             self,
-            Self::ImagePng | Self::ImageJpeg | Self::ImageBmp | Self::ImageWebp
+            Self::ImagePng
+                | Self::ImageJpeg
+                | Self::ImageBmp
+                | Self::ImageWebp
+                | Self::ImageGif
+                | Self::ImageSvg
         )
     }
 
     pub fn is_audio(self) -> bool {
         matches!(
             self,
-            Self::AudioFlac | Self::AudioMp3 | Self::AudioWav | Self::AudioOgg
+            Self::AudioFlac | Self::AudioMp3 | Self::AudioWav | Self::AudioOgg | Self::AudioAac
         )
     }
 
     pub fn is_video(self) -> bool {
-        matches!(self, Self::VideoMp4 | Self::VideoMkv | Self::VideoWebm)
+        matches!(
+            self,
+            Self::VideoMp4 | Self::VideoMkv | Self::VideoWebm | Self::VideoAvi
+        )
     }
 }
 
@@ -597,6 +634,8 @@ fn container_affinity(media: MediaType, verb: IntentVerb, entry: &Entry) -> u8 {
 }
 
 /// Sanitizes a host path into a workspace-safe relative path `open/<name>` for `CRWS0001`.
+/// Guarantees a leading ASCII alphanumeric character (matching `launch.sh`) and preserves
+/// valid file extensions even when truncating long filenames to `MAX_OPEN_FILENAME_LEN`.
 pub fn sanitize_open_filename(path: &str) -> Result<String, &'static str> {
     let trimmed = path.trim().trim_end_matches('/');
     let base = trimmed
@@ -607,20 +646,53 @@ pub fn sanitize_open_filename(path: &str) -> Result<String, &'static str> {
     if base.is_empty() {
         return Err("intent path has no filename");
     }
-    let mut safe = String::with_capacity(base.len().min(MAX_OPEN_FILENAME_LEN));
-    for ch in base.chars() {
-        if safe.len() >= MAX_OPEN_FILENAME_LEN {
-            break;
+
+    let (raw_stem, ext_suffix) = match base.rsplit_once('.') {
+        Some((s, e))
+            if !s.is_empty()
+                && !e.is_empty()
+                && e.len() <= 16
+                && e.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (s, Some(e))
         }
+        _ => (base, None),
+    };
+
+    let mut stem = String::with_capacity(raw_stem.len().min(MAX_OPEN_FILENAME_LEN));
+    for ch in raw_stem.chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
-            safe.push(ch);
+            stem.push(ch);
         } else {
-            safe.push('_');
+            stem.push('_');
         }
     }
-    while safe.starts_with('.') {
-        safe.remove(0);
+    while stem.starts_with('.') {
+        stem.remove(0);
     }
+    if stem.is_empty() {
+        stem.push_str("file");
+    } else if !stem.as_bytes()[0].is_ascii_alphanumeric() {
+        stem.insert_str(0, "f_");
+    }
+
+    let safe = if let Some(ext) = ext_suffix {
+        let ext_budget = ext.len() + 1; // '.' + ext
+        let stem_max = MAX_OPEN_FILENAME_LEN.saturating_sub(ext_budget).max(1);
+        if stem.len() > stem_max {
+            stem.truncate(stem_max);
+        }
+        while stem.ends_with('.') && stem.len() > 1 {
+            stem.pop();
+        }
+        format!("{stem}.{ext}")
+    } else {
+        if stem.len() > MAX_OPEN_FILENAME_LEN {
+            stem.truncate(MAX_OPEN_FILENAME_LEN);
+        }
+        stem
+    };
+
     if safe.is_empty() || safe == "." || safe == ".." {
         return Err("sanitized filename is empty");
     }

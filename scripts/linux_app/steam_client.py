@@ -122,8 +122,38 @@ def install_game(manifest, steam):
     if (source_dir.parent.is_symlink() or source_dir.is_symlink() or not source_dir.is_dir()
             or any(f.is_symlink() or not (f.is_dir() or f.is_file()) for f in source_dir.rglob("*"))):
         raise ValueError("A game needs a regular directory without links")
+    validate_unity_openvr_plugins(source_dir)
     shutil.copytree(source_dir, dest_dir)
     dest_manifest.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def validate_unity_openvr_plugins(game_dir):
+    """Fail closed when a Unity OpenVR game is missing Plugins/.../openvr_api.dll.
+
+    Without openvr_api.dll, Unity silently ignores vr-enabled=1 in boot.config and
+    launches flat instead of initializing OpenComposite/SteamVR.
+    """
+    for data_dir in sorted(game_dir.iterdir()):
+        if not data_dir.is_dir() or not data_dir.name.lower().endswith("_data"):
+            continue
+        boot_cfg = data_dir / "boot.config"
+        if not boot_cfg.is_file():
+            continue
+        cfg_text = boot_cfg.read_text(encoding="utf-8", errors="ignore")
+        vr_enabled = re.search(r"^\s*vr-enabled\s*=\s*1\s*$", cfg_text, re.M | re.I)
+        vr_devices = re.search(r"^\s*vr-device-list\s*=\s*(.+)$", cfg_text, re.M | re.I)
+        if not vr_enabled or not vr_devices or "openvr" not in vr_devices.group(1).lower():
+            continue
+        plugins_dir = data_dir / "Plugins"
+        has_openvr = plugins_dir.is_dir() and any(
+            p.is_file() and p.name.lower() == "openvr_api.dll"
+            for p in plugins_dir.rglob("*")
+        )
+        if not has_openvr:
+            raise ValueError(
+                f"Unity OpenVR game '{game_dir.name}' declares vr-enabled=1/OpenVR in "
+                f"{data_dir.name}/boot.config but is missing {data_dir.name}/Plugins/.../openvr_api.dll"
+            )
 
 
 if __name__ == "__main__":

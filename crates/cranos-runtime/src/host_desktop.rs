@@ -202,7 +202,7 @@ impl CatalogItem {
             (None, ContainerPersistence::SavedAvailable) => "Saved home available",
             (None, ContainerPersistence::SavedInUse) => "Saved home in use - Temporary available",
             (None, ContainerPersistence::TemporaryOnly) => {
-                "Temporary only (no saved disk configured)"
+                "Temporary only (bind home in System -> Storage)"
             }
         }
     }

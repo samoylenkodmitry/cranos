@@ -4060,10 +4060,13 @@ pub async fn run_installed_with_file(
     ws_files.push((".cmd.sh", script.as_bytes()));
     let disk_mib = if let Some((rel, bytes)) = open_file {
         if bytes.len() > cranos_runtime::intent::MAX_INTENT_FILE_BYTES {
-            return Err(String::from("open file exceeds 16 MiB container handoff limit"));
+            return Err(format!(
+                "open file exceeds {} MiB container handoff limit",
+                cranos_runtime::intent::MAX_INTENT_FILE_BYTES >> 20
+            ));
         }
         ws_files.push((rel, bytes));
-        (bytes.len() >> 20).saturating_add(4).clamp(8, 24)
+        (bytes.len() >> 20).saturating_add(4).clamp(8, 72)
     } else {
         8
     };
@@ -4458,7 +4461,7 @@ async fn workspace_job_ex(
     let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
     let mem_mib = mem_mib.clamp(min_mib, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB);
     let max_exits = max_exits.clamp(10_000, 20_000_000);
-    let disk_bytes = disk_mib.clamp(2, 32) << 20;
+    let disk_bytes = disk_mib.clamp(2, 72) << 20;
     let mut ws_disk = alloc::vec![0u8; disk_bytes];
     pack_crws_disk(files, &mut ws_disk)?;
     cranos_runtime::checkpoint().await;

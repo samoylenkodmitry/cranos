@@ -1,13 +1,190 @@
-//! Writable block grant for one provisioned NVMe namespace or verified GPT partition.
-//! This path never formats media and never interprets guest filesystem structures.
+//! Writable block grant for one provisioned NVMe namespace, verified GPT partition,
+//! or verified non-sparse extent-mapped `CRANVOL1` file under `volN:/cranos/homes/*.img`.
+//! This path never formats media and never mutates host ext4 filesystem metadata.
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::ext4;
 use crate::nvme;
 use crate::sync::SpinMutex;
-use cranos_runtime::block_volume::{Id, Reservations, VolumeRange, discover_unique_volume};
+use cranos_runtime::block_volume::{
+    ExtentMap, HEADER, Id, Reservations, VolumeBacking, discover_all_volumes,
+    discover_unique_volume, parse_header,
+};
 
 static WRITERS: SpinMutex<Reservations> = SpinMutex::new(Reservations::new());
 
+/// Physical origin of one discovered verified `CRANVOL1` writable guest home volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HomeSource {
+    Raw { disk: usize },
+    Gpt { disk: usize, part: usize },
+    File { disk: usize, path: String },
+}
+
+impl HomeSource {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Raw { .. } => "raw",
+            Self::Gpt { .. } => "gpt",
+            Self::File { .. } => "file",
+        }
+    }
+
+    pub fn disk_idx(&self) -> usize {
+        match self {
+            Self::Raw { disk } | Self::Gpt { disk, .. } | Self::File { disk, .. } => *disk,
+        }
+    }
+
+    pub fn gpt_part(&self) -> Option<usize> {
+        match self {
+            Self::Gpt { part, .. } => Some(*part),
+            _ => None,
+        }
+    }
+
+    pub fn file_path(&self) -> Option<&str> {
+        match self {
+            Self::File { path, .. } => Some(path.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn display_location(&self) -> String {
+        match self {
+            Self::Raw { disk } => format!("nvme{disk} (raw)"),
+            Self::Gpt { disk, part } => format!("nvme{disk}p{part} (GPT)"),
+            Self::File { path, .. } => format!("{path} (file)"),
+        }
+    }
+
+    pub fn short_name(&self) -> String {
+        match self {
+            Self::Raw { disk } => format!("nvme{disk}"),
+            Self::Gpt { disk, part } => format!("nvme{disk}p{part}"),
+            Self::File { path, .. } => path
+                .rsplit('/')
+                .next()
+                .unwrap_or(path.as_str())
+                .strip_suffix(".img")
+                .unwrap_or(path.as_str())
+                .into(),
+        }
+    }
+}
+
+/// Summary of one discovered verified `CRANVOL1` home volume across raw, GPT, and file backing.
+#[derive(Clone, Debug)]
+pub struct DiscoveredHome {
+    pub id: Id,
+    pub source: HomeSource,
+    pub size_mib: u64,
+    pub duplicate: bool,
+}
+
+fn scan_file_backed_homes() -> Vec<(Id, VolumeBacking, HomeSource)> {
+    let mut found = Vec::new();
+    for vol_idx in ext4::nvme_vol_indices() {
+        let dir = format!("vol{vol_idx}:/cranos/homes");
+        let Ok(entries) = ext4::list_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            if entry.is_dir || !entry.name.ends_with(".img") {
+                continue;
+            }
+            let full_path = format!("{dir}/{}", entry.name);
+            let Ok(mut file) = ext4::OpenFile::open(&full_path) else {
+                continue;
+            };
+            let file_size = file.size();
+            if file_size < (HEADER as u64) + (64 << 20) {
+                continue;
+            }
+            let mut hdr = [0u8; HEADER];
+            if file.read_at(0, &mut hdr).ok() != Some(HEADER) {
+                continue;
+            }
+            let Some((_, cap)) = parse_header(&hdr, file_size) else {
+                continue;
+            };
+            let Some(required) = (HEADER as u64).checked_add(cap) else {
+                continue;
+            };
+            let Ok((nvme_disk, sector_size, raw_extents)) = file.verified_nvme_extents(required)
+            else {
+                continue;
+            };
+            let Some((id, map)) = ExtentMap::new(nvme_disk, &hdr, file_size, sector_size, &raw_extents)
+            else {
+                continue;
+            };
+            found.push((
+                id,
+                VolumeBacking::Extents(map),
+                HomeSource::File {
+                    disk: nvme_disk,
+                    path: full_path,
+                },
+            ));
+        }
+    }
+    found
+}
+
+/// Lists all verified `CRANVOL1` home volumes (raw NVMe, GPT partitions, and non-sparse
+/// extent-mapped files under `volN:/cranos/homes/*.img`), marking duplicate UUIDs across all sources.
+pub fn discover_all_homes() -> Vec<DiscoveredHome> {
+    let count = nvme::disk_count();
+    let mut raw_specs = Vec::with_capacity(count);
+    for idx in 0..count {
+        if let Some(info) = nvme::disk_info(idx) {
+            raw_specs.push((info.sector_size, info.total_sectors));
+        } else {
+            raw_specs.push((0, 0));
+        }
+    }
+
+    let mut out: Vec<DiscoveredHome> = discover_all_volumes(&raw_specs, nvme::read_bytes)
+        .into_iter()
+        .map(|v| DiscoveredHome {
+            id: v.id,
+            source: match v.gpt_part {
+                Some(part) => HomeSource::Gpt {
+                    disk: v.range.disk,
+                    part,
+                },
+                None => HomeSource::Raw { disk: v.range.disk },
+            },
+            size_mib: v.range.len >> 20,
+            duplicate: v.duplicate,
+        })
+        .collect();
+
+    for (id, backing, source) in scan_file_backed_homes() {
+        out.push(DiscoveredHome {
+            id,
+            source,
+            size_mib: backing.len() >> 20,
+            duplicate: false,
+        });
+    }
+
+    for i in 0..out.len() {
+        for j in (i + 1)..out.len() {
+            if out[i].id == out[j].id {
+                out[i].duplicate = true;
+                out[j].duplicate = true;
+            }
+        }
+    }
+    out
+}
+
 pub struct Volume {
-    range: VolumeRange,
+    backing: VolumeBacking,
     pub len: u64,
     failed: bool,
 }
@@ -20,32 +197,80 @@ impl Volume {
             let info = nvme::disk_info(disk).ok_or("missing NVMe namespace")?;
             disks.push((info.sector_size, info.total_sectors));
         }
-        let range = discover_unique_volume(id, &disks, nvme::read_bytes)?;
-        WRITERS.lock().acquire(range)?;
+        let mut selected: Option<VolumeBacking> = match discover_unique_volume(id, &disks, nvme::read_bytes) {
+            Ok(range) => Some(VolumeBacking::Range(range)),
+            Err("Linux home volume unavailable") => None,
+            Err(err) => return Err(err),
+        };
+        for (file_id, backing, _) in scan_file_backed_homes() {
+            if file_id == id && selected.replace(backing).is_some() {
+                return Err("duplicate Linux home volume");
+            }
+        }
+        let backing = selected.ok_or("Linux home volume unavailable")?;
+        let len = backing.len();
+        WRITERS.lock().acquire_backing(backing.clone())?;
         Ok(Self {
-            range,
-            len: range.len,
+            backing,
+            len,
             failed: false,
         })
     }
 
     pub fn read(&mut self, offset: u64, dst: &mut [u8]) -> bool {
-        let Some(off) = self.range.translate(offset, dst.len()) else {
-            return false;
-        };
-        nvme::read_bytes(self.range.disk, off, dst).is_ok()
+        match &self.backing {
+            VolumeBacking::Range(range) => {
+                let Some(off) = range.translate(offset, dst.len()) else {
+                    return false;
+                };
+                nvme::read_bytes(range.disk, off, dst).is_ok()
+            }
+            VolumeBacking::Extents(map) => {
+                let Some(slices) = map.translate_slices(offset, dst.len()) else {
+                    return false;
+                };
+                let mut pos = 0usize;
+                for (phys, chunk_len) in slices {
+                    if nvme::read_bytes(map.disk, phys, &mut dst[pos..pos + chunk_len]).is_err() {
+                        return false;
+                    }
+                    pos += chunk_len;
+                }
+                pos == dst.len()
+            }
+        }
     }
 
     // NVMe write_bytes waits for namespace flush before acknowledging the
     // write. A failed write leaves the device read-only until the next open.
     pub fn write(&mut self, offset: u64, src: &[u8]) -> bool {
-        let Some(off) = self.range.translate(offset, src.len()) else {
-            return false;
-        };
-        if !self.failed {
-            self.failed = nvme::write_bytes(self.range.disk, off, src).is_err();
+        match &self.backing {
+            VolumeBacking::Range(range) => {
+                let Some(off) = range.translate(offset, src.len()) else {
+                    return false;
+                };
+                if !self.failed {
+                    self.failed = nvme::write_bytes(range.disk, off, src).is_err();
+                }
+                !self.failed
+            }
+            VolumeBacking::Extents(map) => {
+                let Some(slices) = map.translate_slices(offset, src.len()) else {
+                    return false;
+                };
+                if !self.failed {
+                    let mut pos = 0usize;
+                    for (phys, chunk_len) in slices {
+                        if nvme::write_bytes(map.disk, phys, &src[pos..pos + chunk_len]).is_err() {
+                            self.failed = true;
+                            break;
+                        }
+                        pos += chunk_len;
+                    }
+                }
+                !self.failed
+            }
         }
-        !self.failed
     }
 
     pub fn failed(&self) -> bool {
@@ -55,6 +280,6 @@ impl Volume {
 
 impl Drop for Volume {
     fn drop(&mut self) {
-        WRITERS.lock().release(self.range);
+        WRITERS.lock().release_backing(&self.backing);
     }
 }

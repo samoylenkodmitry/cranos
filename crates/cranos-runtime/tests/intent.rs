@@ -142,12 +142,46 @@ fn sanitizes_open_filenames_and_guards_launch_script_injection() {
         sanitize_open_filename("/ram/a;rm -rf /.html").unwrap(),
         "open/html"
     );
+    // Leading '_', '-', punctuation, spaces, and non-ASCII (e.g. Cyrillic) must always produce
+    // an ASCII-alphanumeric leading character so launch.sh accepts CRANOS_OPEN_FILE.
+    assert_eq!(
+        sanitize_open_filename("/ntfs0/_DSC1234.jpg").unwrap(),
+        "open/f__DSC1234.jpg"
+    );
+    assert_eq!(
+        sanitize_open_filename("/ntfs0/-report.pdf").unwrap(),
+        "open/f_-report.pdf"
+    );
+    assert_eq!(
+        sanitize_open_filename("/ntfs0/(2026) photo.png").unwrap(),
+        "open/f__2026__photo.png"
+    );
+    let cyrillic = sanitize_open_filename("/ntfs0/Снимок экрана.png").unwrap();
+    assert!(cyrillic.starts_with("open/f_") && cyrillic.ends_with(".png"), "{cyrillic}");
+
+    // Long filenames > 96 chars must preserve the file extension for MIME handling in Chrome.
+    let long_name = format!("/ntfs2/{}.pdf", "a".repeat(120));
+    let sanitized_long = sanitize_open_filename(&long_name).unwrap();
+    let base_long = sanitized_long.strip_prefix("open/").unwrap();
+    assert!(base_long.len() <= cranos_runtime::intent::MAX_OPEN_FILENAME_LEN);
+    assert!(base_long.ends_with(".pdf"), "{sanitized_long}");
+
     assert!(sanitize_open_filename("/ram/..").is_err());
     assert!(sanitize_open_filename("vol0:/").is_err());
 
     let catalog = parse_catalog(b"venus chrome+web+render=venus Chrome\n").unwrap();
-    let script_ok = catalog[0].script_with_open_file(Some("open/shot_1.png"));
-    assert!(script_ok.contains("export CRANOS_OPEN_FILE=/work/open/shot_1.png\n"));
+    for sample in [
+        "open/shot_1.png",
+        "open/f__DSC1234.jpg",
+        &cyrillic,
+        &sanitized_long,
+    ] {
+        let script = catalog[0].script_with_open_file(Some(sample));
+        assert!(
+            script.contains(&format!("export CRANOS_OPEN_FILE=/work/{sample}\n")),
+            "expected launch script to export {sample}, got:\n{script}"
+        );
+    }
     let script_bad = catalog[0].script_with_open_file(Some("open/bad;id"));
     assert!(!script_bad.contains("CRANOS_OPEN_FILE"));
     let script_trav = catalog[0].script_with_open_file(Some("../etc/passwd"));

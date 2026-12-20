@@ -154,10 +154,210 @@ impl VolumeRange {
     }
 }
 
-/// Active exclusive writer reservations across all disks and volume spans.
+/// One verified contiguous physical extent of a file-backed `CRANVOL1` home volume.
+/// Both `log_start`, `phys_start`, and `len` are strictly 4 KiB-aligned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PhysicalExtent {
+    pub log_start: u64,
+    pub phys_start: u64,
+    pub len: u64,
+}
+
+/// Verified non-sparse, non-overlapping extent map backing a file-stored `CRANVOL1` volume
+/// (e.g. `vol0:/cranos/homes/chrome.img`) directly via raw NVMe block I/O without mutating
+/// host ext4 filesystem metadata.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ExtentMap {
+    pub disk: usize,
+    pub len: u64,
+    extents: Vec<PhysicalExtent>,
+}
+
+impl ExtentMap {
+    /// Validates a file-backed `CRANVOL1` header and its full extent coverage of `[0, HEADER + len)`.
+    /// Fails closed on sparse holes, truncation, unaligned offsets, overflow, or physical overlap.
+    pub fn new(
+        disk: usize,
+        header: &[u8; HEADER],
+        file_size: u64,
+        sector_size: usize,
+        raw_extents: &[PhysicalExtent],
+    ) -> Option<(Id, Self)> {
+        if !matches!(sector_size, 512 | 4096) {
+            return None;
+        }
+        let ss = sector_size as u64;
+        let (id, len) = parse_header(header, file_size)?;
+        let required = (HEADER as u64).checked_add(len)?;
+        if required > file_size || raw_extents.is_empty() {
+            return None;
+        }
+        let mut extents: Vec<PhysicalExtent> = Vec::with_capacity(raw_extents.len());
+        let mut cursor = 0u64;
+        for &ext in raw_extents {
+            if cursor >= required {
+                break;
+            }
+            if ext.len == 0
+                || ext.log_start != cursor
+                || !ext.log_start.is_multiple_of(HEADER as u64)
+                || !ext.len.is_multiple_of(HEADER as u64)
+                || !ext.phys_start.is_multiple_of(HEADER as u64)
+                || !ext.phys_start.is_multiple_of(ss)
+            {
+                return None;
+            }
+            let take = ext.len.min(required - cursor);
+            if !take.is_multiple_of(HEADER as u64) {
+                return None;
+            }
+            ext.phys_start.checked_add(take)?;
+            cursor = cursor.checked_add(take)?;
+            if let Some(prev) = extents.last_mut()
+                && prev.phys_start.checked_add(prev.len) == Some(ext.phys_start)
+            {
+                prev.len = prev.len.checked_add(take)?;
+            } else {
+                extents.push(PhysicalExtent {
+                    log_start: ext.log_start,
+                    phys_start: ext.phys_start,
+                    len: take,
+                });
+            }
+        }
+        if cursor != required {
+            return None;
+        }
+        // Reject any physical block aliasing inside the extent list.
+        let mut phys_spans: Vec<(u64, u64)> = extents
+            .iter()
+            .map(|e| (e.phys_start, e.phys_start + e.len))
+            .collect();
+        phys_spans.sort_unstable_by_key(|&(start, _)| start);
+        for pair in phys_spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return None;
+            }
+        }
+        Some((id, Self { disk, len, extents }))
+    }
+
+    pub fn extents(&self) -> &[PhysicalExtent] {
+        &self.extents
+    }
+
+    /// Translates guest byte range `[offset, offset + len)` (sector-aligned within `[0, self.len)`)
+    /// into one or more `(phys_byte_start, chunk_len)` slices inside verified physical extents.
+    pub fn translate_slices(&self, offset: u64, len: usize) -> Option<Vec<(u64, usize)>> {
+        let mut rel = translate(self.len, offset, len)?;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let mut rem = len;
+        let mut out = Vec::with_capacity(2);
+        let mut idx = match self
+            .extents
+            .binary_search_by_key(&rel, |e| e.log_start)
+        {
+            Ok(i) => i,
+            Err(i) => i.checked_sub(1)?,
+        };
+        while rem > 0 {
+            let ext = *self.extents.get(idx)?;
+            let ext_end = ext.log_start.checked_add(ext.len)?;
+            if rel < ext.log_start || rel >= ext_end {
+                return None;
+            }
+            let inner = rel - ext.log_start;
+            let take = ((ext_end - rel) as usize).min(rem);
+            let phys = ext.phys_start.checked_add(inner)?;
+            out.push((phys, take));
+            rel = rel.checked_add(take as u64)?;
+            rem -= take;
+            idx += 1;
+        }
+        Some(out)
+    }
+
+    pub fn overlaps_range(&self, other: &VolumeRange) -> bool {
+        if self.disk != other.disk {
+            return false;
+        }
+        let Some(o_end) = other.end_byte() else {
+            return true;
+        };
+        self.extents.iter().any(|e| {
+            let Some(e_end) = e.phys_start.checked_add(e.len) else {
+                return true;
+            };
+            e.phys_start < o_end && other.base_byte < e_end
+        })
+    }
+
+    pub fn overlaps_extents(&self, other: &Self) -> bool {
+        if self.disk != other.disk {
+            return false;
+        }
+        for a in &self.extents {
+            let Some(a_end) = a.phys_start.checked_add(a.len) else {
+                return true;
+            };
+            for b in &other.extents {
+                let Some(b_end) = b.phys_start.checked_add(b.len) else {
+                    return true;
+                };
+                if a.phys_start < b_end && b.phys_start < a_end {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Physical storage backing one verified `CRANVOL1` writable guest home volume.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum VolumeBacking {
+    Range(VolumeRange),
+    Extents(ExtentMap),
+}
+
+impl VolumeBacking {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Range(r) => r.len,
+            Self::Extents(e) => e.len,
+        }
+    }
+
+    pub fn disk(&self) -> usize {
+        match self {
+            Self::Range(r) => r.disk,
+            Self::Extents(e) => e.disk,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Range(r) => r.end_byte().is_some(),
+            Self::Extents(e) => !e.extents.is_empty(),
+        }
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Range(a), Self::Range(b)) => a.overlaps(b),
+            (Self::Extents(a), Self::Range(b)) => a.overlaps_range(b),
+            (Self::Range(a), Self::Extents(b)) => b.overlaps_range(a),
+            (Self::Extents(a), Self::Extents(b)) => a.overlaps_extents(b),
+        }
+    }
+}
+
+/// Active exclusive writer reservations across all disks, partitions, and extent-mapped homes.
 #[derive(Default, Debug)]
 pub struct Reservations {
-    active: Vec<VolumeRange>,
+    active: Vec<VolumeBacking>,
 }
 
 impl Reservations {
@@ -166,18 +366,26 @@ impl Reservations {
     }
 
     pub fn acquire(&mut self, range: VolumeRange) -> Result<(), &'static str> {
-        if range.end_byte().is_none() {
-            return Err("invalid Linux home range");
-        }
-        if self.active.iter().any(|existing| existing.overlaps(&range)) {
-            return Err("Linux home already in use");
-        }
-        self.active.push(range);
-        Ok(())
+        self.acquire_backing(VolumeBacking::Range(range))
     }
 
     pub fn release(&mut self, range: VolumeRange) {
-        if let Some(pos) = self.active.iter().position(|existing| *existing == range) {
+        self.release_backing(&VolumeBacking::Range(range));
+    }
+
+    pub fn acquire_backing(&mut self, backing: VolumeBacking) -> Result<(), &'static str> {
+        if !backing.is_valid() {
+            return Err("invalid Linux home range");
+        }
+        if self.active.iter().any(|existing| existing.overlaps(&backing)) {
+            return Err("Linux home already in use");
+        }
+        self.active.push(backing);
+        Ok(())
+    }
+
+    pub fn release_backing(&mut self, backing: &VolumeBacking) {
+        if let Some(pos) = self.active.iter().position(|existing| existing == backing) {
             self.active.swap_remove(pos);
         }
     }
@@ -994,5 +1202,70 @@ mod tests {
             discover_unique_volume(id_a, &disks_raw_then_gpt, io_err_lba1),
             Err("lba1 read error")
         );
+    }
+
+    #[test]
+    fn extent_map_validates_coverage_translates_across_extents_and_blocks_overlap() {
+        let id = Id::parse("abcdef1234567890abcdef1234567890").unwrap();
+        let cap = 64 * MIB;
+        let file_size = HEADER as u64 + cap;
+        let hdr = id.header(cap);
+
+        // Split across two non-adjacent physical extents (first covers HEADER + 32 MiB, second 32 MiB).
+        let ext1 = PhysicalExtent {
+            log_start: 0,
+            phys_start: 100 * MIB,
+            len: HEADER as u64 + 32 * MIB,
+        };
+        let ext2 = PhysicalExtent {
+            log_start: HEADER as u64 + 32 * MIB,
+            phys_start: 300 * MIB,
+            len: 32 * MIB,
+        };
+        let (parsed_id, map) = ExtentMap::new(0, &hdr, file_size, 512, &[ext1, ext2]).unwrap();
+        assert_eq!(parsed_id, id);
+        assert_eq!(map.len, cap);
+
+        // Read straddling the extent boundary at guest offset 32 MiB - 2048 for 4096 bytes.
+        let slices = map.translate_slices(32 * MIB - 2048, 4096).unwrap();
+        assert_eq!(
+            slices,
+            vec![
+                (100 * MIB + HEADER as u64 + 32 * MIB - 2048, 2048),
+                (300 * MIB, 2048),
+            ]
+        );
+        // Out-of-bounds or unaligned requests fail closed.
+        assert!(map.translate_slices(cap, 512).is_none());
+        assert!(map.translate_slices(3, 512).is_none());
+        assert!(map.translate_slices(0, 100).is_none());
+
+        // Sparse hole between ext1 and ext2 must be rejected.
+        let hole_ext2 = PhysicalExtent {
+            log_start: ext2.log_start + 4096,
+            phys_start: ext2.phys_start,
+            len: ext2.len - 4096,
+        };
+        assert!(ExtentMap::new(0, &hdr, file_size, 512, &[ext1, hole_ext2]).is_none());
+
+        // Physically overlapping extents must be rejected.
+        let overlap_ext2 = PhysicalExtent {
+            log_start: ext2.log_start,
+            phys_start: 100 * MIB + 16 * MIB,
+            len: ext2.len,
+        };
+        assert!(ExtentMap::new(0, &hdr, file_size, 512, &[ext1, overlap_ext2]).is_none());
+
+        // Reservations prevent concurrent open of the same extent map or an overlapping range.
+        let mut res = Reservations::new();
+        let backing = VolumeBacking::Extents(map.clone());
+        res.acquire_backing(backing.clone()).unwrap();
+        assert!(res.acquire_backing(backing.clone()).is_err());
+        let overlapping_range = VolumeRange::new(0, 100 * MIB, 128 * MIB, 64 * MIB, 512).unwrap();
+        assert!(res.acquire(overlapping_range).is_err());
+        let disjoint_range = VolumeRange::new(0, 500 * MIB, 128 * MIB, 64 * MIB, 512).unwrap();
+        res.acquire(disjoint_range).unwrap();
+        res.release_backing(&backing);
+        res.acquire_backing(backing).unwrap();
     }
 }

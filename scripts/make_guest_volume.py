@@ -36,7 +36,7 @@ def _format_ext4(path: Path, offset: int, size: int) -> None:
     )
 
 
-def create(path, mib):
+def create(path, mib, *, allocate=False):
     if not 64 <= mib <= 65536:
         raise ValueError("volume size must be 64 to 65536 MiB")
     disk_id = secrets.token_bytes(16)
@@ -44,8 +44,22 @@ def create(path, mib):
     # Exclusive creation prevents overwriting existing images and device nodes.
     with path.open("xb") as f:
         os.fchmod(f.fileno(), 0o600)
-        f.truncate(HEADER + size)
-        f.write(struct.pack("<8s16sQ", b"CRANVOL1", disk_id, size))
+        header = struct.pack("<8s16sQ", b"CRANVOL1", disk_id, size).ljust(HEADER, b"\0")
+        if allocate:
+            # Write initialized zero blocks so host ext4 has zero sparse holes or unwritten
+            # extents (required for safe direct extent-mapped NVMe block I/O under CranOS).
+            f.write(header)
+            zeros = b"\0" * (4 * MIB)
+            rem = size
+            while rem > 0:
+                chunk = zeros if rem >= len(zeros) else b"\0" * rem
+                f.write(chunk)
+                rem -= len(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        else:
+            f.truncate(HEADER + size)
+            f.write(header)
     _format_ext4(path, HEADER, size)
     return disk_id.hex()
 
@@ -165,6 +179,11 @@ if __name__ == "__main__":
     parser.add_argument("file", type=Path)
     parser.add_argument("--mib", type=int, action="append", default=None)
     parser.add_argument("--gpt", action="store_true", help="create a GPT disk with CRANVOL1 partitions")
+    parser.add_argument(
+        "--allocate",
+        action="store_true",
+        help="zero-fill every block (non-sparse, initialized extents) for file-backed homes in /cranos/homes/",
+    )
     parser.add_argument("--sector-size", type=int, choices=(512, 4096), default=512)
     args = parser.parse_args()
     sizes = args.mib or [1024]
@@ -174,4 +193,4 @@ if __name__ == "__main__":
     else:
         if len(sizes) != 1:
             parser.error("raw volume mode accepts a single --mib value")
-        print("+home=" + create(args.file, sizes[0]))
+        print("+home=" + create(args.file, sizes[0], allocate=args.allocate))

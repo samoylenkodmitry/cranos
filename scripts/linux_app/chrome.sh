@@ -66,6 +66,7 @@ exec /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --ozone-platform=
 OPENSH
     chmod 700 "$CRANOS_OPEN_HANDLER"
 fi
+rm -f "$HOME/profile/SingletonLock" "$HOME/profile/SingletonSocket" "$HOME/profile/SingletonCookie"
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \
     --no-default-browser-check --disable-background-networking \
     --disable-sync --disable-features=Translate,OptimizationHints,MediaRouter \

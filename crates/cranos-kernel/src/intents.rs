@@ -243,6 +243,7 @@ pub fn dispatch_open(
                     let mut s = shared.borrow_mut();
                     s.files.status = format!("Opened {rel} in running {}", entry.label);
                     s.desktop.open_or_focus(AppId::Guest);
+                    s.actions.push(UiAction::WinOpen(AppId::Guest));
                     s.notify();
                     format!("opened /tmp/{rel} in running {}", entry.label)
                 }
@@ -259,6 +260,7 @@ pub fn dispatch_open(
                     let mut s = shared.borrow_mut();
                     s.files.status = format!("Launched {} with {rel} ({launch})", entry.label);
                     s.desktop.open_or_focus(AppId::Guest);
+                    s.actions.push(UiAction::WinOpen(AppId::Guest));
                     s.notify();
                     format!("launched {} ({launch}) with /tmp/{rel}", entry.label)
                 }

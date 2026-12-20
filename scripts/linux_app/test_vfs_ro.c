@@ -21,20 +21,35 @@ static uint64_t mock_vfs_call(unsigned char *page, size_t len);
 static unsigned char g_big_file[200000];
 static int g_call_count = 0;
 
-static void write_mock_reply(unsigned char *page, uint16_t op, int16_t status,
-                             uint64_t arg0, uint32_t arg1,
-                             const unsigned char *payload, size_t plen) {
-    put_le32(page + 0, VFS_MAGIC);
+static void write_mock_reply_v2(unsigned char *page, uint32_t magic, uint16_t op,
+                                int16_t status, uint64_t arg0, uint32_t arg1,
+                                uint32_t aux0, uint32_t aux1,
+                                const unsigned char *payload, size_t plen) {
+    put_le32(page + 0, magic);
     put_le16(page + 4, op);
     put_le16(page + 6, (uint16_t)status);
     put_le64(page + 8, arg0);
     put_le32(page + 16, arg1);
     put_le32(page + 20, (uint32_t)plen);
-    memset(page + 24, 0, 8);
+    put_le32(page + 24, aux0);
+    put_le32(page + 28, aux1);
     if (plen > 0) {
         memcpy(page + VFS_HEADER_BYTES, payload, plen);
     }
 }
+
+static void write_mock_reply(unsigned char *page, uint16_t op, int16_t status,
+                             uint64_t arg0, uint32_t arg1,
+                             const unsigned char *payload, size_t plen) {
+    write_mock_reply_v2(page, VFS_MAGIC, op, status, arg0, arg1, 0, 0, payload, plen);
+}
+
+static unsigned char g_rw_file[4096];
+static size_t g_rw_file_len = 0;
+static int g_rw_created = 0;
+static int g_rw_renamed = 0;
+static int g_rw_mkdir_ok = 0;
+static int g_rw_unlinked = 0;
 
 static size_t append_wire_dirent(unsigned char *dst, int is_dir, uint64_t size,
                                  const char *name) {
@@ -50,14 +65,97 @@ static size_t append_wire_dirent(unsigned char *dst, int is_dir, uint64_t size,
 static uint64_t mock_vfs_call(unsigned char *page, size_t len) {
     assert(len >= VFS_BUF_BYTES && len <= VFS_BULK_BUF_BYTES && (len & 4095u) == 0);
     assert(((uintptr_t)page & 4095u) == 0);
-    assert(get_le32(page + 0) == VFS_MAGIC);
+    uint32_t magic = get_le32(page + 0);
+    assert(magic == VFS_MAGIC || magic == VFS2_MAGIC);
     g_call_count++;
 
     uint16_t op = get_le16(page + 4);
     uint64_t arg0 = get_le64(page + 8);
     uint32_t arg1 = get_le32(page + 16);
     uint32_t plen = get_le32(page + 20);
-    assert(plen > 0 && plen <= VFS_MAX_PATH);
+    uint32_t aux0 = get_le32(page + 24);
+    assert(plen > 0 && plen <= len - VFS_HEADER_BYTES);
+
+    if (magic == VFS2_MAGIC) {
+        if (op == VFS_OP_STAT) {
+            char path[VFS_MAX_PATH + 1];
+            assert(plen <= VFS_MAX_PATH);
+            memcpy(path, page + VFS_HEADER_BYTES, plen);
+            path[plen] = '\0';
+            if (strcmp(path, "/home") == 0) {
+                write_mock_reply_v2(page, magic, op, 0, 0,
+                                    VFS_FLAG_IS_DIR | VFS_FLAG_WRITABLE,
+                                    (uint32_t)(S_IFDIR | 0755), 1700000000u, NULL, 0);
+                return 0;
+            }
+            if (strcmp(path, "/home/note.txt") == 0 && g_rw_created && !g_rw_renamed) {
+                write_mock_reply_v2(page, magic, op, 0, g_rw_file_len, VFS_FLAG_WRITABLE,
+                                    (uint32_t)(S_IFREG | 0644), 1700000001u, NULL, 0);
+                return 0;
+            }
+            if (strcmp(path, "/home/note2.txt") == 0 && g_rw_renamed && !g_rw_unlinked) {
+                write_mock_reply_v2(page, magic, op, 0, g_rw_file_len, VFS_FLAG_WRITABLE,
+                                    (uint32_t)(S_IFREG | 0644), 1700000002u, NULL, 0);
+                return 0;
+            }
+            write_mock_reply_v2(page, magic, op, -ENOENT, 0, 0, 0, 0, NULL, 0);
+            return 0;
+        }
+        if (op == VFS_OP_CREATE) {
+            g_rw_created = 1;
+            g_rw_file_len = 0;
+            write_mock_reply_v2(page, magic, op, 0, 0, VFS_FLAG_WRITABLE,
+                                (uint32_t)(S_IFREG | 0644), 1700000001u, NULL, 0);
+            return 0;
+        }
+        if (op == VFS_OP_WRITE) {
+            assert(aux0 > 0 && aux0 <= plen);
+            size_t dlen = plen - aux0;
+            assert(arg0 + dlen <= sizeof(g_rw_file));
+            memcpy(g_rw_file + arg0, page + VFS_HEADER_BYTES + aux0, dlen);
+            if (arg0 + dlen > g_rw_file_len) {
+                g_rw_file_len = (size_t)(arg0 + dlen);
+            }
+            write_mock_reply_v2(page, magic, op, 0, dlen, 0, 0, 0, NULL, 0);
+            return 0;
+        }
+        if (op == VFS_OP_TRUNCATE) {
+            if (arg0 < g_rw_file_len) g_rw_file_len = (size_t)arg0;
+            write_mock_reply_v2(page, magic, op, 0, 0, 0, 0, 0, NULL, 0);
+            return 0;
+        }
+        if (op == VFS_OP_MKDIR) {
+            g_rw_mkdir_ok = 1;
+            write_mock_reply_v2(page, magic, op, 0, 0, VFS_FLAG_IS_DIR | VFS_FLAG_WRITABLE,
+                                (uint32_t)(S_IFDIR | 0755), 1700000001u, NULL, 0);
+            return 0;
+        }
+        if (op == VFS_OP_RENAME) {
+            g_rw_renamed = 1;
+            write_mock_reply_v2(page, magic, op, 0, 0, 0, 0, 0, NULL, 0);
+            return 0;
+        }
+        if (op == VFS_OP_UNLINK) {
+            g_rw_unlinked = 1;
+            write_mock_reply_v2(page, magic, op, 0, 0, 0, 0, 0, NULL, 0);
+            return 0;
+        }
+        if (op == VFS_OP_STATFS) {
+            unsigned char sb[48];
+            put_le64(sb + 0, 1000000u);
+            put_le64(sb + 8, 500000u);
+            put_le64(sb + 16, 450000u);
+            put_le64(sb + 24, 200000u);
+            put_le64(sb + 32, 190000u);
+            put_le64(sb + 40, 4096u);
+            write_mock_reply_v2(page, magic, op, 0, 0, 0, 0, 0, sb, 48u);
+            return 0;
+        }
+        write_mock_reply_v2(page, magic, op, -ENOSYS, 0, 0, 0, 0, NULL, 0);
+        return 0;
+    }
+
+    assert(plen <= VFS_MAX_PATH);
 
     char path[VFS_MAX_PATH + 1];
     memcpy(path, page + VFS_HEADER_BYTES, plen);
@@ -276,8 +374,81 @@ int main(void) {
     /* 7. FUSE_DESTROY sets destroyed flag cleanly. */
     send_msg(&st, FUSE_DESTROY, 14, 0, NULL, 0, resp, sizeof(resp));
     assert(st.destroyed == 1);
-
     vfs_state_free(&st);
-    printf("test_vfs_ro: all assertions passed (%d RPC calls)\n", g_call_count);
+
+    /* 8. VFS2 RW mode: create, write, truncate, mkdir, rename, statfs, unlink. */
+    VfsState rw;
+    assert(vfs_state_init(&rw) == 0);
+    rw.rw_enabled = 1;
+
+    n = send_msg(&rw, FUSE_LOOKUP, 20, FUSE_ROOT_ID, "home", 5, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0);
+    memcpy(&ent, resp + sizeof(out_hdr), sizeof(ent));
+    uint64_t home_ino = ent.nodeid;
+    assert((ent.attr.mode & 0777u) == 0755u);
+
+    uint8_t cbody[sizeof(struct fuse_create_in) + 16];
+    struct fuse_create_in cr;
+    memset(&cr, 0, sizeof(cr));
+    cr.mode = 0644;
+    memcpy(cbody, &cr, sizeof(cr));
+    memcpy(cbody + sizeof(cr), "note.txt", 9);
+    n = send_msg(&rw, FUSE_CREATE, 21, home_ino, cbody, sizeof(cr) + 9, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0 && g_rw_created == 1);
+    memcpy(&ent, resp + sizeof(out_hdr), sizeof(ent));
+    uint64_t note_ino = ent.nodeid;
+
+    uint8_t wbody[sizeof(struct fuse_write_in) + 16];
+    struct fuse_write_in wr;
+    memset(&wr, 0, sizeof(wr));
+    wr.fh = note_ino;
+    wr.offset = 0;
+    wr.size = 11;
+    memcpy(wbody, &wr, sizeof(wr));
+    memcpy(wbody + sizeof(wr), "cranos-vfs2", 11);
+    n = send_msg(&rw, FUSE_WRITE, 22, note_ino, wbody, sizeof(wr) + 11, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0 && g_rw_file_len == 11 && memcmp(g_rw_file, "cranos-vfs2", 11) == 0);
+
+    struct fuse_setattr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.valid = FATTR_SIZE;
+    sa.size = 6;
+    send_msg(&rw, FUSE_SETATTR, 23, note_ino, &sa, sizeof(sa), resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0 && g_rw_file_len == 6);
+
+    uint8_t mbody[sizeof(struct fuse_mkdir_in) + 16];
+    struct fuse_mkdir_in mk = {0755, 022};
+    memcpy(mbody, &mk, sizeof(mk));
+    memcpy(mbody + sizeof(mk), "sub", 4);
+    send_msg(&rw, FUSE_MKDIR, 24, home_ino, mbody, sizeof(mk) + 4, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0 && g_rw_mkdir_ok == 1);
+
+    uint8_t rbody[sizeof(struct fuse_rename_in) + 32];
+    struct fuse_rename_in rn = {home_ino};
+    memcpy(rbody, &rn, sizeof(rn));
+    memcpy(rbody + sizeof(rn), "note.txt", 9);
+    memcpy(rbody + sizeof(rn) + 9, "note2.txt", 10);
+    send_msg(&rw, FUSE_RENAME, 25, home_ino, rbody, sizeof(rn) + 19, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0 && g_rw_renamed == 1);
+
+    send_msg(&rw, FUSE_STATFS, 26, home_ino, NULL, 0, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0);
+    struct fuse_statfs_out sfo;
+    memcpy(&sfo, resp + sizeof(out_hdr), sizeof(sfo));
+    assert(sfo.st.blocks == 1000000u && sfo.st.bavail == 450000u);
+
+    send_msg(&rw, FUSE_UNLINK, 27, home_ino, "note2.txt", 10, resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(out_hdr.error == 0 && g_rw_unlinked == 1);
+
+    vfs_state_free(&rw);
+    printf("test_vfs_ro: all RO + VFS2 RW assertions passed (%d RPC calls)\n", g_call_count);
     return 0;
 }

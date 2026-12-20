@@ -4040,6 +4040,19 @@ impl NetStack {
                     String::new()
                 },
             });
+        } else if method == "GET" && path_base == "/storage/service" {
+            let body = format!("{}\n", crate::storage_bridge::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/storage/service/start" {
+            let body = match crate::tools::start_storage_service_vm() {
+                Ok(()) => format!("{{\"ok\":true,\"storage_service\":{}}}\n", crate::storage_bridge::status_json()),
+                Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/storage/service/stop" {
+            crate::storage_bridge::sync_and_unmount_all();
+            let body = format!("{{\"ok\":true,\"storage_service\":{}}}\n", crate::storage_bridge::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/config" {
             let body = format!("{}\n", crate::system_config::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

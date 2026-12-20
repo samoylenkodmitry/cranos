@@ -9,9 +9,26 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::storage_service::{FsKind, detect_fs_from_probe};
+
 use crate::ahci;
 use crate::nvme;
 use crate::xhci;
+
+/// Standard UEFI GPT Partition Type GUID for EFI System Partition (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`).
+const GPT_ESP_TYPE_GUID: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
+    0x3B,
+];
+
+/// Partition entry discovered from GPT or MBR on a physical block device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskPartition {
+    pub part_num: usize,
+    pub byte_start: u64,
+    pub byte_len: u64,
+    pub is_esp: bool,
+}
 
 #[derive(Clone, Debug)]
 pub struct BlockDiskInfo {
@@ -66,6 +83,58 @@ pub fn read_bytes(disk_idx: usize, byte_offset: u64, dst: &mut [u8]) -> Result<(
     xhci::read_bytes(rem - n_sata, byte_offset, dst)
 }
 
+/// Returns `true` when `disk_idx` has a verified bare-metal block write driver (`nvme`).
+pub fn is_writable(disk_idx: usize) -> bool {
+    disk_idx < nvme::disk_count()
+}
+
+/// Writes `src` bytes at `byte_offset` on a writable physical block device (`nvme`).
+/// Callers must hold an exclusive partition lease from [`crate::storage_bridge`] or
+/// [`crate::guest_volume`] before mutating physical sectors.
+pub fn write_bytes(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), &'static str> {
+    let n_nvme = nvme::disk_count();
+    if disk_idx < n_nvme {
+        return nvme::write_bytes(disk_idx, byte_offset, src);
+    }
+    Err("block device backend is read-only")
+}
+
+/// Probes standard superblock offsets (`0`, `1 KiB`, `32 KiB`, `64 KiB`) inside a partition
+/// to classify `ext4`, `ntfs`, `btrfs`, `xfs`, `exfat`, `vfat`, `f2fs`, or `iso9660`.
+pub fn probe_partition_fs(disk_idx: usize, byte_start: u64, byte_len: u64) -> FsKind {
+    let mut off_0 = [0u8; 512];
+    let mut off_1024 = [0u8; 128];
+    let mut off_32768 = [0u8; 16];
+    let mut off_65536 = [0u8; 128];
+    let s0 = if byte_len >= 512 && read_bytes(disk_idx, byte_start, &mut off_0).is_ok() {
+        &off_0[..]
+    } else {
+        &[]
+    };
+    let s1k = if byte_len >= 1024 + 128
+        && read_bytes(disk_idx, byte_start + 1024, &mut off_1024).is_ok()
+    {
+        &off_1024[..]
+    } else {
+        &[]
+    };
+    let s32k = if byte_len >= 32768 + 16
+        && read_bytes(disk_idx, byte_start + 32768, &mut off_32768).is_ok()
+    {
+        &off_32768[..]
+    } else {
+        &[]
+    };
+    let s64k = if byte_len >= 65536 + 128
+        && read_bytes(disk_idx, byte_start + 65536, &mut off_65536).is_ok()
+    {
+        &off_65536[..]
+    } else {
+        &[]
+    };
+    detect_fs_from_probe(s0, s1k, s32k, s64k)
+}
+
 pub fn read_bytes_phys(
     disk_idx: usize,
     byte_offset: u64,
@@ -84,8 +153,8 @@ pub fn read_bytes_phys(
     xhci::read_bytes_phys(rem - n_sata, byte_offset, dst_phys, len)
 }
 
-/// Returns `(part_num, byte_start, byte_len)` for GPT or MBR primary partitions on `disk_idx`.
-pub fn disk_partitions(disk_idx: usize) -> Vec<(usize, u64, u64)> {
+/// Returns detailed GPT or MBR partitions (including ESP flag) on `disk_idx`.
+pub fn disk_partitions_detailed(disk_idx: usize) -> Vec<DiskPartition> {
     let Some(info) = disk_info(disk_idx) else {
         return Vec::new();
     };
@@ -112,7 +181,13 @@ pub fn disk_partitions(disk_idx: usize) -> Vec<(usize, u64, u64)> {
                 if first_lba == 0 || last_lba <= first_lba {
                     continue;
                 }
-                parts.push((p + 1, first_lba.saturating_mul(ss), (last_lba - first_lba + 1).saturating_mul(ss)));
+                let is_esp = table[off..off + 16] == GPT_ESP_TYPE_GUID;
+                parts.push(DiskPartition {
+                    part_num: p + 1,
+                    byte_start: first_lba.saturating_mul(ss),
+                    byte_len: (last_lba - first_lba + 1).saturating_mul(ss),
+                    is_esp,
+                });
             }
         }
         return parts;
@@ -132,10 +207,23 @@ pub fn disk_partitions(disk_idx: usize) -> Vec<(usize, u64, u64)> {
             if first_lba == 0 || sectors == 0 {
                 continue;
             }
-            parts.push((p + 1, first_lba.saturating_mul(ss), sectors.saturating_mul(ss)));
+            parts.push(DiskPartition {
+                part_num: p + 1,
+                byte_start: first_lba.saturating_mul(ss),
+                byte_len: sectors.saturating_mul(ss),
+                is_esp: ptype == 0xEF,
+            });
         }
     }
     parts
+}
+
+/// Returns `(part_num, byte_start, byte_len)` for GPT or MBR primary partitions on `disk_idx`.
+pub fn disk_partitions(disk_idx: usize) -> Vec<(usize, u64, u64)> {
+    disk_partitions_detailed(disk_idx)
+        .into_iter()
+        .map(|p| (p.part_num, p.byte_start, p.byte_len))
+        .collect()
 }
 
 pub fn read_raw_sectors(disk_idx: usize, lba: u64, count: usize) -> Result<Vec<u8>, &'static str> {

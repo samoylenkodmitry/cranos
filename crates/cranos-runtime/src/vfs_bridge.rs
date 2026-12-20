@@ -13,11 +13,13 @@ use alloc::{format, string::String, vec::Vec};
 
 use crate::wifi::storage::is_restricted_secret_path;
 
-/// VMMCALL hypercall number for host VFS RPC.
+/// VMMCALL hypercall number for host VFS RPC (`VFS1` RO and `VFS2` POSIX RO+RW).
 pub const HC_VFS_RO: u64 = 0xC4A0_0012;
-/// Magic word `"VFS1"` in little-endian (`0x5646_5331`).
+/// Magic word `"VFS1"` in little-endian (`0x5646_5331`, legacy read-only framing).
 pub const VFS_MAGIC: u32 = 0x5646_5331;
-/// Fixed wire header size in bytes.
+/// Magic word `"VFS2"` in little-endian (`0x5646_5332`, full POSIX RO+RW framing).
+pub const VFS2_MAGIC: u32 = 0x5646_5332;
+/// Fixed wire header size in bytes (`magic`, `op`, `status`, `arg0`, `arg1`, `payload_len`, `aux0`, `aux1`).
 pub const HEADER_BYTES: usize = 32;
 /// Legacy single-page request/response buffer size (4 KiB).
 pub const MAX_VFS_BUF_BYTES: usize = 4096;
@@ -37,17 +39,41 @@ pub const MAX_DYNAMIC_GRANTS: usize = 64;
 pub const OP_STAT: u16 = 1;
 pub const OP_READDIR: u16 = 2;
 pub const OP_READ: u16 = 3;
+pub const OP_WRITE: u16 = 4;
+pub const OP_CREATE: u16 = 5;
+pub const OP_MKDIR: u16 = 6;
+pub const OP_UNLINK: u16 = 7;
+pub const OP_RMDIR: u16 = 8;
+pub const OP_RENAME: u16 = 9;
+pub const OP_TRUNCATE: u16 = 10;
+pub const OP_CHMOD: u16 = 11;
+pub const OP_SYMLINK: u16 = 12;
+pub const OP_READLINK: u16 = 13;
+pub const OP_STATFS: u16 = 14;
+pub const OP_FSYNC: u16 = 15;
+pub const OP_UTIMENS: u16 = 16;
+pub const OP_FALLOCATE: u16 = 17;
+/// Service-internal opcode instructing `storage-service` to `sync()` and cleanly `umount` all volumes.
+pub const OP_SYNC_UNMOUNT: u16 = 250;
 
 pub const STATUS_OK: i16 = 0;
+pub const STATUS_EPERM: i16 = -1;
 pub const STATUS_ENOENT: i16 = -2;
 pub const STATUS_EIO: i16 = -5;
 pub const STATUS_EACCES: i16 = -13;
+pub const STATUS_EEXIST: i16 = -17;
+pub const STATUS_EXDEV: i16 = -18;
 pub const STATUS_ENOTDIR: i16 = -20;
 pub const STATUS_EISDIR: i16 = -21;
 pub const STATUS_EINVAL: i16 = -22;
+pub const STATUS_ENOSPC: i16 = -28;
 pub const STATUS_EROFS: i16 = -30;
+pub const STATUS_ENOTEMPTY: i16 = -39;
+pub const STATUS_ENOSYS: i16 = -38;
 
 pub const FLAG_IS_DIR: u32 = 1 << 0;
+pub const FLAG_IS_SYMLINK: u32 = 1 << 1;
+pub const FLAG_WRITABLE: u32 = 1 << 2;
 
 /// Access mode for a configured container host mount (`+mount=<alias>=<host_path>:<mode>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +152,7 @@ pub struct DynamicGrant {
     pub display_name: String,
     pub target: HostVfsTarget,
     pub is_dir: bool,
+    pub writable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +160,101 @@ pub enum VfsRequest {
     Stat { path: String },
     ReadDir { path: String, cursor: u64 },
     Read { path: String, offset: u64, max_len: u32 },
+}
+
+/// Full POSIX RO+RW request decoded from a `VFS2` (or legacy `VFS1`) shared-memory RPC buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Vfs2Request {
+    Stat { path: String },
+    ReadDir { path: String, cursor: u64 },
+    Read { path: String, offset: u64, max_len: u32 },
+    Write { path: String, offset: u64, flags: u32, data: Vec<u8> },
+    Create { path: String, mode: u32, flags: u32 },
+    Mkdir { path: String, mode: u32 },
+    Unlink { path: String },
+    Rmdir { path: String },
+    Rename { old_path: String, new_path: String, flags: u32 },
+    Truncate { path: String, size: u64 },
+    Chmod { path: String, mode: u32 },
+    Symlink { link_path: String, target: String },
+    Readlink { path: String },
+    StatFs { path: String },
+    Fsync { path: String },
+    Utimens { path: String, mtime_sec: u64, mtime_nsec: u32 },
+    Fallocate { path: String, offset: u64, len: u64, mode: u32 },
+}
+
+impl Vfs2Request {
+    pub const fn opcode(&self) -> u16 {
+        match self {
+            Self::Stat { .. } => OP_STAT,
+            Self::ReadDir { .. } => OP_READDIR,
+            Self::Read { .. } => OP_READ,
+            Self::Write { .. } => OP_WRITE,
+            Self::Create { .. } => OP_CREATE,
+            Self::Mkdir { .. } => OP_MKDIR,
+            Self::Unlink { .. } => OP_UNLINK,
+            Self::Rmdir { .. } => OP_RMDIR,
+            Self::Rename { .. } => OP_RENAME,
+            Self::Truncate { .. } => OP_TRUNCATE,
+            Self::Chmod { .. } => OP_CHMOD,
+            Self::Symlink { .. } => OP_SYMLINK,
+            Self::Readlink { .. } => OP_READLINK,
+            Self::StatFs { .. } => OP_STATFS,
+            Self::Fsync { .. } => OP_FSYNC,
+            Self::Utimens { .. } => OP_UTIMENS,
+            Self::Fallocate { .. } => OP_FALLOCATE,
+        }
+    }
+
+    pub const fn is_mutating(&self) -> bool {
+        !matches!(
+            self,
+            Self::Stat { .. }
+                | Self::ReadDir { .. }
+                | Self::Read { .. }
+                | Self::Readlink { .. }
+                | Self::StatFs { .. }
+        )
+    }
+}
+
+/// Filesystem capacity summary returned by `OP_STATFS` (48 bytes LE).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VfsStatFs {
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub bsize: u64,
+}
+
+impl VfsStatFs {
+    pub fn to_le_bytes(self) -> [u8; 48] {
+        let mut out = [0u8; 48];
+        out[0..8].copy_from_slice(&self.blocks.to_le_bytes());
+        out[8..16].copy_from_slice(&self.bfree.to_le_bytes());
+        out[16..24].copy_from_slice(&self.bavail.to_le_bytes());
+        out[24..32].copy_from_slice(&self.files.to_le_bytes());
+        out[32..40].copy_from_slice(&self.ffree.to_le_bytes());
+        out[40..48].copy_from_slice(&self.bsize.to_le_bytes());
+        out
+    }
+
+    pub fn from_le_bytes(src: &[u8]) -> Option<Self> {
+        if src.len() < 48 {
+            return None;
+        }
+        Some(Self {
+            blocks: u64::from_le_bytes(src[0..8].try_into().ok()?),
+            bfree: u64::from_le_bytes(src[8..16].try_into().ok()?),
+            bavail: u64::from_le_bytes(src[16..24].try_into().ok()?),
+            files: u64::from_le_bytes(src[24..32].try_into().ok()?),
+            ffree: u64::from_le_bytes(src[32..40].try_into().ok()?),
+            bsize: u64::from_le_bytes(src[40..48].try_into().ok()?),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +269,10 @@ pub enum HostVfsTarget {
     VirtualRoot,
     Ext4 { path: String, is_root: bool },
     Ntfs { path: String, is_root: bool },
+    Btrfs { path: String, is_root: bool },
+    Xfs { path: String, is_root: bool },
+    Vfat { path: String, is_root: bool },
+    F2fs { path: String, is_root: bool },
     Esp { rel: String, is_root: bool },
     Data { rel: String, is_root: bool },
     Exfat { path: String, is_root: bool },
@@ -154,10 +280,54 @@ pub enum HostVfsTarget {
     Ram { path: String, is_root: bool },
 }
 
+impl HostVfsTarget {
+    /// Decomposes a physical-partition host target into `(vol_name, rel_path)` for
+    /// routing through the isolated `storage-service` VM (e.g. `("ntfs2", "/steamwin")`).
+    /// Returns `None` for virtual/host-only targets (`VirtualRoot`, `Esp`, `Data`, `Ram`).
+    pub fn service_path(&self) -> Option<(String, String)> {
+        match self {
+            Self::Ext4 { path, .. } => {
+                let (vol, rest) = path.split_once(':')?;
+                let rel = if rest.is_empty() || rest == "/" {
+                    String::from("/")
+                } else if rest.starts_with('/') {
+                    String::from(rest)
+                } else {
+                    format!("/{rest}")
+                };
+                Some((String::from(vol), rel))
+            }
+            Self::Ntfs { path, .. }
+            | Self::Btrfs { path, .. }
+            | Self::Xfs { path, .. }
+            | Self::Vfat { path, .. }
+            | Self::F2fs { path, .. }
+            | Self::Exfat { path, .. }
+            | Self::Iso { path, .. } => {
+                let trimmed = path.trim_start_matches('/');
+                let (vol, rest) = match trimmed.split_once('/') {
+                    Some((v, r)) => (v, r),
+                    None => (trimmed, ""),
+                };
+                if vol.is_empty() {
+                    return None;
+                }
+                let rel = if rest.is_empty() {
+                    String::from("/")
+                } else {
+                    format!("/{rest}")
+                };
+                Some((String::from(vol), rel))
+            }
+            Self::VirtualRoot | Self::Esp { .. } | Self::Data { .. } | Self::Ram { .. } => None,
+        }
+    }
+}
+
 /// Resolved target inside a container's scoped VFS namespace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScopedVfsTarget {
-    /// Container VFS root (`/`) showing only granted namespaces (`grants`, `mounts`, and ambient roots if `full_ro`).
+    /// Container VFS root (`/`) showing only granted namespaces (`home`, `grants`, `mounts`, and ambient roots if `full_ro`).
     ScopedRoot,
     /// Dynamic Files-open grant directory (`/grants`).
     GrantsRoot,
@@ -167,6 +337,13 @@ pub enum ScopedVfsTarget {
     MountsRoot,
     /// Resolved host filesystem object (file or directory).
     Host(HostVfsTarget),
+}
+
+/// Resolved scoped VFS target paired with its effective container write permission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedAccess {
+    pub target: ScopedVfsTarget,
+    pub writable: bool,
 }
 
 fn split_clean_segments(raw: &str) -> Result<Vec<&str>, i16> {
@@ -276,6 +453,58 @@ fn map_mount_and_tail(mount: &str, tail: &[&str]) -> Result<HostVfsTarget, i16> 
             is_root: joined_tail.is_empty(),
         });
     }
+    if let Some(num) = mount.strip_prefix("btrfs")
+        && is_ascii_digits(num)
+    {
+        let path = if joined_tail.is_empty() {
+            format!("/btrfs{num}/")
+        } else {
+            format!("/btrfs{num}/{joined_tail}")
+        };
+        return Ok(HostVfsTarget::Btrfs {
+            path,
+            is_root: joined_tail.is_empty(),
+        });
+    }
+    if let Some(num) = mount.strip_prefix("xfs")
+        && is_ascii_digits(num)
+    {
+        let path = if joined_tail.is_empty() {
+            format!("/xfs{num}/")
+        } else {
+            format!("/xfs{num}/{joined_tail}")
+        };
+        return Ok(HostVfsTarget::Xfs {
+            path,
+            is_root: joined_tail.is_empty(),
+        });
+    }
+    if let Some(num) = mount.strip_prefix("vfat")
+        && is_ascii_digits(num)
+    {
+        let path = if joined_tail.is_empty() {
+            format!("/vfat{num}/")
+        } else {
+            format!("/vfat{num}/{joined_tail}")
+        };
+        return Ok(HostVfsTarget::Vfat {
+            path,
+            is_root: joined_tail.is_empty(),
+        });
+    }
+    if let Some(num) = mount.strip_prefix("f2fs")
+        && is_ascii_digits(num)
+    {
+        let path = if joined_tail.is_empty() {
+            format!("/f2fs{num}/")
+        } else {
+            format!("/f2fs{num}/{joined_tail}")
+        };
+        return Ok(HostVfsTarget::F2fs {
+            path,
+            is_root: joined_tail.is_empty(),
+        });
+    }
     if mount == "esp0" {
         let rel = if joined_tail.is_empty() {
             String::from("/")
@@ -375,6 +604,50 @@ pub fn join_host_subpath(base: &HostVfsTarget, tail: &[&str]) -> Result<HostVfsT
                 is_root: false,
             })
         }
+        HostVfsTarget::Btrfs { path, is_root } => {
+            let joined = if *is_root || path.ends_with('/') {
+                format!("{path}{suffix}")
+            } else {
+                format!("{path}/{suffix}")
+            };
+            Ok(HostVfsTarget::Btrfs {
+                path: joined,
+                is_root: false,
+            })
+        }
+        HostVfsTarget::Xfs { path, is_root } => {
+            let joined = if *is_root || path.ends_with('/') {
+                format!("{path}{suffix}")
+            } else {
+                format!("{path}/{suffix}")
+            };
+            Ok(HostVfsTarget::Xfs {
+                path: joined,
+                is_root: false,
+            })
+        }
+        HostVfsTarget::Vfat { path, is_root } => {
+            let joined = if *is_root || path.ends_with('/') {
+                format!("{path}{suffix}")
+            } else {
+                format!("{path}/{suffix}")
+            };
+            Ok(HostVfsTarget::Vfat {
+                path: joined,
+                is_root: false,
+            })
+        }
+        HostVfsTarget::F2fs { path, is_root } => {
+            let joined = if *is_root || path.ends_with('/') {
+                format!("{path}{suffix}")
+            } else {
+                format!("{path}/{suffix}")
+            };
+            Ok(HostVfsTarget::F2fs {
+                path: joined,
+                is_root: false,
+            })
+        }
         HostVfsTarget::Esp { rel, is_root } => {
             let joined = if *is_root || rel == "/" {
                 format!("/{suffix}")
@@ -436,23 +709,53 @@ pub fn resolve_scoped_path(
     mounts: &[ContainerMount],
     grants: &[DynamicGrant],
 ) -> Result<ScopedVfsTarget, i16> {
+    resolve_scoped_access(raw, full_ro, allow_grants, mounts, grants, None).map(|a| a.target)
+}
+
+/// Resolves a guest VFS path alongside its exact container write authorization (`writable`),
+/// supporting native directory container homes (`/home`), `:rw` mounts, and writable grants.
+pub fn resolve_scoped_access(
+    raw: &str,
+    full_ro: bool,
+    allow_grants: bool,
+    mounts: &[ContainerMount],
+    grants: &[DynamicGrant],
+    dir_home: Option<&HostVfsTarget>,
+) -> Result<ScopedAccess, i16> {
     let parts = split_clean_segments(raw)?;
     if parts.is_empty() {
-        return Ok(ScopedVfsTarget::ScopedRoot);
+        return Ok(ScopedAccess {
+            target: ScopedVfsTarget::ScopedRoot,
+            writable: false,
+        });
     }
 
     match parts[0] {
+        "home" => {
+            let base = dir_home.ok_or(STATUS_ENOENT)?;
+            let target = join_host_subpath(base, &parts[1..])?;
+            Ok(ScopedAccess {
+                target: ScopedVfsTarget::Host(target),
+                writable: true,
+            })
+        }
         "grants" => {
             if !allow_grants && grants.is_empty() {
                 return Err(STATUS_EACCES);
             }
             if parts.len() == 1 {
-                return Ok(ScopedVfsTarget::GrantsRoot);
+                return Ok(ScopedAccess {
+                    target: ScopedVfsTarget::GrantsRoot,
+                    writable: false,
+                });
             }
             let id = parts[1].parse::<u64>().map_err(|_| STATUS_ENOENT)?;
             let grant = grants.iter().find(|g| g.id == id).ok_or(STATUS_ENOENT)?;
             if parts.len() == 2 {
-                return Ok(ScopedVfsTarget::GrantIdDir { id });
+                return Ok(ScopedAccess {
+                    target: ScopedVfsTarget::GrantIdDir { id },
+                    writable: false,
+                });
             }
             if parts[2] != grant.display_name {
                 return Err(STATUS_ENOENT);
@@ -462,14 +765,20 @@ pub fn resolve_scoped_path(
                 return Err(STATUS_ENOTDIR);
             }
             let target = join_host_subpath(&grant.target, sub)?;
-            Ok(ScopedVfsTarget::Host(target))
+            Ok(ScopedAccess {
+                target: ScopedVfsTarget::Host(target),
+                writable: grant.writable,
+            })
         }
         "mounts" => {
             if mounts.is_empty() {
                 return Err(STATUS_ENOENT);
             }
             if parts.len() == 1 {
-                return Ok(ScopedVfsTarget::MountsRoot);
+                return Ok(ScopedAccess {
+                    target: ScopedVfsTarget::MountsRoot,
+                    writable: false,
+                });
             }
             let alias = parts[1];
             let m = mounts
@@ -478,18 +787,50 @@ pub fn resolve_scoped_path(
                 .ok_or(STATUS_ENOENT)?;
             let base = parse_host_path(&m.host_path)?;
             let target = join_host_subpath(&base, &parts[2..])?;
-            Ok(ScopedVfsTarget::Host(target))
+            Ok(ScopedAccess {
+                target: ScopedVfsTarget::Host(target),
+                writable: m.mode == MountMode::ReadWrite,
+            })
         }
         _ => {
             if !full_ro {
                 return Err(STATUS_EACCES);
             }
-            Ok(ScopedVfsTarget::Host(map_mount_and_tail(
-                parts[0],
-                &parts[1..],
-            )?))
+            Ok(ScopedAccess {
+                target: ScopedVfsTarget::Host(map_mount_and_tail(parts[0], &parts[1..])?),
+                writable: false,
+            })
         }
     }
+}
+
+/// Validates a POSIX rename across two guest paths, requiring both to resolve inside writable
+/// host subtrees on the same physical volume (`EXDEV` across volumes, `EROFS` if either is RO).
+pub fn resolve_scoped_rename(
+    old_raw: &str,
+    new_raw: &str,
+    full_ro: bool,
+    allow_grants: bool,
+    mounts: &[ContainerMount],
+    grants: &[DynamicGrant],
+    dir_home: Option<&HostVfsTarget>,
+) -> Result<(String, String, String), i16> {
+    let old_acc = resolve_scoped_access(old_raw, full_ro, allow_grants, mounts, grants, dir_home)?;
+    let new_acc = resolve_scoped_access(new_raw, full_ro, allow_grants, mounts, grants, dir_home)?;
+    if !old_acc.writable || !new_acc.writable {
+        return Err(STATUS_EROFS);
+    }
+    let (ScopedVfsTarget::Host(old_host), ScopedVfsTarget::Host(new_host)) =
+        (old_acc.target, new_acc.target)
+    else {
+        return Err(STATUS_EROFS);
+    };
+    let (old_vol, old_rel) = old_host.service_path().ok_or(STATUS_EROFS)?;
+    let (new_vol, new_rel) = new_host.service_path().ok_or(STATUS_EROFS)?;
+    if old_vol != new_vol {
+        return Err(STATUS_EXDEV);
+    }
+    Ok((old_vol, old_rel, new_rel))
 }
 
 /// Sanitizes a file or directory basename for use as a live `/grants/<id>/<name>` entry.
@@ -572,6 +913,195 @@ pub fn decode_request_with_max(buf: &[u8], max_payload: usize) -> Result<VfsRequ
     }
 }
 
+/// Decodes a `VFS2` (or backward-compatible `VFS1`) request up to `max_payload` bytes.
+pub fn decode_request_v2(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2Request), i16> {
+    if buf.len() < HEADER_BYTES {
+        return Err(STATUS_EINVAL);
+    }
+    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if magic == VFS_MAGIC {
+        let req = decode_request_with_max(buf, max_payload)?;
+        return Ok((
+            VFS_MAGIC,
+            match req {
+                VfsRequest::Stat { path } => Vfs2Request::Stat { path },
+                VfsRequest::ReadDir { path, cursor } => Vfs2Request::ReadDir { path, cursor },
+                VfsRequest::Read {
+                    path,
+                    offset,
+                    max_len,
+                } => Vfs2Request::Read {
+                    path,
+                    offset,
+                    max_len,
+                },
+            },
+        ));
+    }
+    if magic != VFS2_MAGIC {
+        return Err(STATUS_EINVAL);
+    }
+    let op = u16::from_le_bytes([buf[4], buf[5]]);
+    let arg0 = u64::from_le_bytes(buf[8..16].try_into().map_err(|_| STATUS_EINVAL)?);
+    let arg1 = u32::from_le_bytes(buf[16..20].try_into().map_err(|_| STATUS_EINVAL)?);
+    let payload_len =
+        u32::from_le_bytes(buf[20..24].try_into().map_err(|_| STATUS_EINVAL)?) as usize;
+    let aux0 = u32::from_le_bytes(buf[24..28].try_into().map_err(|_| STATUS_EINVAL)?) as usize;
+    let cap = max_payload.min(MAX_VFS_BULK_PAYLOAD_BYTES);
+    if payload_len == 0 || payload_len > cap || HEADER_BYTES + payload_len > buf.len() {
+        return Err(STATUS_EINVAL);
+    }
+    let payload = &buf[HEADER_BYTES..HEADER_BYTES + payload_len];
+    let single_path = || -> Result<String, i16> {
+        if payload_len > MAX_VFS_PATH_BYTES {
+            return Err(STATUS_EINVAL);
+        }
+        core::str::from_utf8(payload)
+            .map(String::from)
+            .map_err(|_| STATUS_EINVAL)
+    };
+    let req = match op {
+        OP_STAT => Vfs2Request::Stat {
+            path: single_path()?,
+        },
+        OP_READDIR => Vfs2Request::ReadDir {
+            path: single_path()?,
+            cursor: arg0,
+        },
+        OP_READ => Vfs2Request::Read {
+            path: single_path()?,
+            offset: arg0,
+            max_len: arg1.min(cap as u32),
+        },
+        OP_WRITE => {
+            if aux0 == 0 || aux0 > MAX_VFS_PATH_BYTES || aux0 > payload_len {
+                return Err(STATUS_EINVAL);
+            }
+            let path = core::str::from_utf8(&payload[..aux0]).map_err(|_| STATUS_EINVAL)?;
+            Vfs2Request::Write {
+                path: String::from(path),
+                offset: arg0,
+                flags: arg1,
+                data: payload[aux0..].to_vec(),
+            }
+        }
+        OP_CREATE => Vfs2Request::Create {
+            path: single_path()?,
+            mode: arg1,
+            flags: aux0 as u32,
+        },
+        OP_MKDIR => Vfs2Request::Mkdir {
+            path: single_path()?,
+            mode: arg1,
+        },
+        OP_UNLINK => Vfs2Request::Unlink {
+            path: single_path()?,
+        },
+        OP_RMDIR => Vfs2Request::Rmdir {
+            path: single_path()?,
+        },
+        OP_RENAME => {
+            if aux0 == 0
+                || aux0 > MAX_VFS_PATH_BYTES
+                || aux0 >= payload_len
+                || (payload_len - aux0) > MAX_VFS_PATH_BYTES
+            {
+                return Err(STATUS_EINVAL);
+            }
+            let old_path = core::str::from_utf8(&payload[..aux0]).map_err(|_| STATUS_EINVAL)?;
+            let new_path = core::str::from_utf8(&payload[aux0..]).map_err(|_| STATUS_EINVAL)?;
+            Vfs2Request::Rename {
+                old_path: String::from(old_path),
+                new_path: String::from(new_path),
+                flags: arg1,
+            }
+        }
+        OP_TRUNCATE => Vfs2Request::Truncate {
+            path: single_path()?,
+            size: arg0,
+        },
+        OP_CHMOD => Vfs2Request::Chmod {
+            path: single_path()?,
+            mode: arg1,
+        },
+        OP_SYMLINK => {
+            if aux0 == 0
+                || aux0 > MAX_VFS_PATH_BYTES
+                || aux0 >= payload_len
+                || (payload_len - aux0) > MAX_VFS_PATH_BYTES
+            {
+                return Err(STATUS_EINVAL);
+            }
+            let link_path = core::str::from_utf8(&payload[..aux0]).map_err(|_| STATUS_EINVAL)?;
+            let target = core::str::from_utf8(&payload[aux0..]).map_err(|_| STATUS_EINVAL)?;
+            if target.bytes().any(|b| b == 0) {
+                return Err(STATUS_EINVAL);
+            }
+            Vfs2Request::Symlink {
+                link_path: String::from(link_path),
+                target: String::from(target),
+            }
+        }
+        OP_READLINK => Vfs2Request::Readlink {
+            path: single_path()?,
+        },
+        OP_STATFS => Vfs2Request::StatFs {
+            path: single_path()?,
+        },
+        OP_FSYNC => Vfs2Request::Fsync {
+            path: single_path()?,
+        },
+        OP_UTIMENS => Vfs2Request::Utimens {
+            path: single_path()?,
+            mtime_sec: arg0,
+            mtime_nsec: arg1,
+        },
+        OP_FALLOCATE => {
+            if aux0 == 0 || aux0 > MAX_VFS_PATH_BYTES || aux0 + 8 != payload_len {
+                return Err(STATUS_EINVAL);
+            }
+            let path = core::str::from_utf8(&payload[..aux0]).map_err(|_| STATUS_EINVAL)?;
+            let len =
+                u64::from_le_bytes(payload[aux0..aux0 + 8].try_into().map_err(|_| STATUS_EINVAL)?);
+            Vfs2Request::Fallocate {
+                path: String::from(path),
+                offset: arg0,
+                len,
+                mode: arg1,
+            }
+        }
+        _ => return Err(STATUS_ENOSYS),
+    };
+    Ok((VFS2_MAGIC, req))
+}
+
+/// Fields for a 32-byte `VFS1`/`VFS2` wire reply header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfsReplyHeader {
+    pub magic: u32,
+    pub op: u16,
+    pub status: i16,
+    pub arg0: u64,
+    pub arg1: u32,
+    pub payload_len: usize,
+    pub aux0: u32,
+    pub aux1: u32,
+}
+
+/// Encodes a 32-byte wire reply header for `VFS1` or `VFS2` (including `aux0`/`aux1` metadata).
+pub fn encode_reply_header_v2(h: VfsReplyHeader) -> [u8; HEADER_BYTES] {
+    let mut hdr = [0u8; HEADER_BYTES];
+    hdr[0..4].copy_from_slice(&h.magic.to_le_bytes());
+    hdr[4..6].copy_from_slice(&h.op.to_le_bytes());
+    hdr[6..8].copy_from_slice(&h.status.to_le_bytes());
+    hdr[8..16].copy_from_slice(&h.arg0.to_le_bytes());
+    hdr[16..20].copy_from_slice(&h.arg1.to_le_bytes());
+    hdr[20..24].copy_from_slice(&(h.payload_len as u32).to_le_bytes());
+    hdr[24..28].copy_from_slice(&h.aux0.to_le_bytes());
+    hdr[28..32].copy_from_slice(&h.aux1.to_le_bytes());
+    hdr
+}
+
 /// Encodes a 32-byte wire reply header for `HC_VFS_RO`.
 pub fn encode_reply_header(
     op: u16,
@@ -580,14 +1110,16 @@ pub fn encode_reply_header(
     arg1: u32,
     payload_len: usize,
 ) -> [u8; HEADER_BYTES] {
-    let mut hdr = [0u8; HEADER_BYTES];
-    hdr[0..4].copy_from_slice(&VFS_MAGIC.to_le_bytes());
-    hdr[4..6].copy_from_slice(&op.to_le_bytes());
-    hdr[6..8].copy_from_slice(&status.to_le_bytes());
-    hdr[8..16].copy_from_slice(&arg0.to_le_bytes());
-    hdr[16..20].copy_from_slice(&arg1.to_le_bytes());
-    hdr[20..24].copy_from_slice(&(payload_len as u32).to_le_bytes());
-    hdr
+    encode_reply_header_v2(VfsReplyHeader {
+        magic: VFS_MAGIC,
+        op,
+        status,
+        arg0,
+        arg1,
+        payload_len,
+        aux0: 0,
+        aux1: 0,
+    })
 }
 
 /// Encodes a reply header + optional payload into `buf`, returning total written bytes.

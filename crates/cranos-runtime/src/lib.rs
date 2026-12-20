@@ -51,6 +51,7 @@ pub mod saved_apps;
 pub mod scheduler;
 pub mod service;
 pub mod source_store;
+pub mod storage_service;
 pub mod surface;
 pub mod svm_msrpm;
 pub mod svm_xstate;

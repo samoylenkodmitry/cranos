@@ -52,9 +52,13 @@ use crate::svm::{
     VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMEXIT_CPUID, VMEXIT_HLT, VMEXIT_INTR,
     VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL, VMEXIT_XSETBV,
     Window, XsaveState, fill_alpha_opaque_swar, handle_gpu_svc_recv, handle_gpu_svc_send,
-    handle_guest_xsetbv, handle_open_inbox_poll, handle_open_inbox_read, handle_vfs_ro_hypercall,
-    pending_device_irq, probe_host_xsave_avx, rd_u64, rdmsr, run_vmrun_with_state, wr_u8, wr_u32,
-    wr_u64, write_seg, wrmsr,
+    handle_guest_xsetbv, handle_open_inbox_poll, handle_open_inbox_read,
+    handle_storage_svc_hello, handle_storage_svc_recv, handle_storage_svc_send,
+    handle_vfs_ro_hypercall, pending_device_irq, probe_host_xsave_avx, rd_u64, rdmsr,
+    run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, wrmsr,
+};
+use crate::storage_bridge::{
+    HC_STORAGE_SVC_HELLO, HC_STORAGE_SVC_RECV, HC_STORAGE_SVC_SEND, STORAGE_PART_BLK_CHANNEL,
 };
 use crate::svm_mmio::{ApBlkChannel, MmioBus, MmioOp};
 use crate::sync::SpinMutex;
@@ -682,6 +686,7 @@ pub(super) struct SmpShared<'a> {
     pub(crate) surface: Option<Binding>,
     pub(crate) direct_gpu: bool,
     pub(crate) gpu_service_ctrl: bool,
+    pub(crate) storage_service_ctrl: bool,
     pub(crate) has_gpu_ctrl: bool,
     pub(crate) venus_grant: Option<crate::gpu_bridge::VenusGuestInfo>,
     // Drop order matches `svm.rs`: `devices` (`pci_rt`) drops before `npt`.
@@ -1385,8 +1390,9 @@ pub(super) unsafe fn run_vcpu_slice(
                 }
             }
             if vcpu_id == 0
-                && shared.gpu_service_ctrl
-                && crate::gpu_bridge::is_service_stopping()
+                && ((shared.gpu_service_ctrl && crate::gpu_bridge::is_service_stopping())
+                    || (shared.storage_service_ctrl
+                        && crate::storage_bridge::is_service_stopping()))
             {
                 shared.stop.store(true, Ordering::Release);
                 shared.wake_all_aps();
@@ -1591,6 +1597,9 @@ pub(super) unsafe fn run_vcpu_slice(
                                     || (shared.gpu_service_ctrl
                                         && (crate::gpu_bridge::is_service_stopping()
                                             || crate::gpu_bridge::service_vcpu0_needs_wake()))
+                                    || (shared.storage_service_ctrl
+                                        && (crate::storage_bridge::is_service_stopping()
+                                            || crate::storage_bridge::has_pending_rpc_for_service()))
                                     || shared.venus_grant.is_some_and(
                                         crate::gpu_bridge::has_guest_work_for_grant,
                                     )))
@@ -1621,12 +1630,16 @@ pub(super) unsafe fn run_vcpu_slice(
                             _ => None,
                         };
                         let is_service_vcpu0 = vcpu_id == 0 && shared.gpu_service_ctrl;
+                        let is_storage_vcpu0 = vcpu_id == 0 && shared.storage_service_ctrl;
                         notify.polling.store(true, Ordering::Release);
                         if let Some(slot_i) = venus_app_slot {
                             crate::gpu_bridge::set_smp_client_polling(slot_i, true);
                         }
                         if is_service_vcpu0 {
                             crate::gpu_bridge::set_service_polling(true);
+                        }
+                        if is_storage_vcpu0 {
+                            crate::storage_bridge::set_service_polling(true);
                         }
                         let mut hit = false;
                         loop {
@@ -1659,6 +1672,9 @@ pub(super) unsafe fn run_vcpu_slice(
                         }
                         if is_service_vcpu0 {
                             crate::gpu_bridge::set_service_polling(false);
+                        }
+                        if is_storage_vcpu0 {
+                            crate::storage_bridge::set_service_polling(false);
                         }
                         if hit
                             || shared.stop.load(Ordering::Acquire)
@@ -2473,6 +2489,39 @@ pub(super) unsafe fn run_vcpu_slice(
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
+                        HC_STORAGE_SVC_HELLO => {
+                            let val = if shared.storage_service_ctrl {
+                                let cr3 = rd_u64(v, SAVE_CR3);
+                                handle_storage_svc_hello(&shared.mem, cr3, regs.rbx, regs.rcx as usize)
+                                    .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_STORAGE_SVC_RECV => {
+                            let val = if shared.storage_service_ctrl {
+                                let cr3 = rd_u64(v, SAVE_CR3);
+                                handle_storage_svc_recv(&shared.mem, cr3, regs.rbx, regs.rcx as usize)
+                                    .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_STORAGE_SVC_SEND => {
+                            let val = if shared.storage_service_ctrl {
+                                let cr3 = rd_u64(v, SAVE_CR3);
+                                handle_storage_svc_send(&shared.mem, cr3, regs.rbx, regs.rcx as usize)
+                                    .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
                         HC_VFS_RO => {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
@@ -2874,6 +2923,7 @@ pub(crate) struct SmpRunArgs<'a> {
     pub surface: Option<Binding>,
     pub direct_gpu: bool,
     pub gpu_service_ctrl: bool,
+    pub storage_service_ctrl: bool,
     pub venus_grant: Option<crate::gpu_bridge::VenusGuestInfo>,
     pub npt: Option<NptTable>,
     pub devices: SmpDevices<'a>,
@@ -2937,6 +2987,7 @@ pub(crate) async fn run_smp_guest<'a>(
         surface: args.surface,
         direct_gpu: args.direct_gpu,
         gpu_service_ctrl: args.gpu_service_ctrl,
+        storage_service_ctrl: args.storage_service_ctrl,
         has_gpu_ctrl,
         venus_grant: args.venus_grant,
         npt: SpinMutex::new(args.npt),
@@ -2960,6 +3011,9 @@ pub(crate) async fn run_smp_guest<'a>(
         if args.venus_grant.is_some() {
             // Non-sentinel value marks slot active so `gpu_bridge` dispatches to `wake_app_vcpu0`.
             crate::gpu_bridge::set_smp_client_wake_apic(slot_idx, Some(0));
+        }
+        if args.storage_service_ctrl {
+            crate::storage_bridge::set_service_wake_target(Some(slot_idx), None);
         }
 
         let vcpus: Box<[UnsafeCell<VcpuExecContext>]> = (0..vcpu_count)
@@ -3006,6 +3060,9 @@ pub(crate) async fn run_smp_guest<'a>(
                 if let Some(ref mut vol) = bsp_vol
                     && SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(vol)
                 {
+                    did_work = true;
+                }
+                if shared.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.service_once() {
                     did_work = true;
                 }
                 if shared.proxy.service_once() {
@@ -3131,6 +3188,9 @@ pub(crate) async fn run_smp_guest<'a>(
                 if let Some(ref mut vol) = bsp_vol
                     && SMP_APP_VOL_CHANNELS[i].service_volume_once(vol)
                 {
+                    did_work = true;
+                }
+                if shared.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.service_once() {
                     did_work = true;
                 }
                 if shared.proxy.service_once() {

@@ -202,6 +202,74 @@ struct fuse_statfs_out {
     struct fuse_kstatfs st;
 };
 
+struct fuse_write_in {
+    uint64_t fh;
+    uint64_t offset;
+    uint32_t size;
+    uint32_t write_flags;
+    uint64_t lock_owner;
+    uint32_t flags;
+    uint32_t padding;
+};
+
+struct fuse_write_out {
+    uint32_t size;
+    uint32_t padding;
+};
+
+struct fuse_create_in {
+    uint32_t flags;
+    uint32_t mode;
+    uint32_t umask;
+    uint32_t open_flags;
+};
+
+struct fuse_mkdir_in {
+    uint32_t mode;
+    uint32_t umask;
+};
+
+struct fuse_rename_in {
+    uint64_t newdir;
+};
+
+struct fuse_rename2_in {
+    uint64_t newdir;
+    uint32_t flags;
+    uint32_t padding;
+};
+
+struct fuse_setattr_in {
+    uint32_t valid;
+    uint32_t padding;
+    uint64_t fh;
+    uint64_t size;
+    uint64_t lock_owner;
+    uint64_t atime;
+    uint64_t mtime;
+    uint64_t ctime;
+    uint32_t atimensec;
+    uint32_t mtimensec;
+    uint32_t ctimensec;
+    uint32_t mode;
+    uint32_t unused4;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t unused5;
+};
+
+struct fuse_fallocate_in {
+    uint64_t fh;
+    uint64_t offset;
+    uint64_t length;
+    uint32_t mode;
+    uint32_t padding;
+};
+
+#define FATTR_MODE  (1U << 0)
+#define FATTR_SIZE  (1U << 3)
+#define FATTR_MTIME (1U << 5)
+
 struct fuse_dirent {
     uint64_t ino;
     uint64_t off;
@@ -224,6 +292,7 @@ struct fuse_dirent {
 
 #define VFS_HC_NUM 0xc4a00012ULL
 #define VFS_MAGIC 0x56465331U
+#define VFS2_MAGIC 0x56465332U
 #define VFS_HEADER_BYTES 32U
 #define VFS_BUF_BYTES 4096U
 #define VFS_BULK_BUF_BYTES (1024U * 1024U)
@@ -231,12 +300,30 @@ struct fuse_dirent {
 #define VFS_READDIR_BUF_BYTES 65536U
 #define VFS_MAX_PATH 512U
 
-#define VFS_OP_STAT 1U
-#define VFS_OP_READDIR 2U
-#define VFS_OP_READ 3U
-#define VFS_FLAG_IS_DIR 1U
+#define VFS_OP_STAT      1U
+#define VFS_OP_READDIR   2U
+#define VFS_OP_READ      3U
+#define VFS_OP_WRITE     4U
+#define VFS_OP_CREATE    5U
+#define VFS_OP_MKDIR     6U
+#define VFS_OP_UNLINK    7U
+#define VFS_OP_RMDIR     8U
+#define VFS_OP_RENAME    9U
+#define VFS_OP_TRUNCATE  10U
+#define VFS_OP_CHMOD     11U
+#define VFS_OP_SYMLINK   12U
+#define VFS_OP_READLINK  13U
+#define VFS_OP_STATFS    14U
+#define VFS_OP_FSYNC     15U
+#define VFS_OP_UTIMENS   16U
+#define VFS_OP_FALLOCATE 17U
+
+#define VFS_FLAG_IS_DIR     (1U << 0)
+#define VFS_FLAG_IS_SYMLINK (1U << 1)
+#define VFS_FLAG_WRITABLE   (1U << 2)
 
 #define VFS_MAX_READ_REPLY (1024U * 1024U)
+#define VFS_MAX_WRITE_REQ  (512U * 1024U)
 #define VFS_MAX_INODES 65536U
 
 #ifndef FUSE_MAX_PAGES
@@ -316,33 +403,46 @@ static uint64_t get_le64(const unsigned char *p) {
     return (uint64_t)get_le32(p) | ((uint64_t)get_le32(p + 4) << 32);
 }
 
-static int vfs_rpc(uint16_t op, uint64_t arg0, uint32_t arg1, const char *path,
-                   uint64_t *out_arg0, uint32_t *out_arg1,
-                   unsigned char *out_payload, size_t out_cap,
-                   size_t *out_payload_len) {
+static int vfs_rpc_ex(uint32_t magic, uint16_t op, uint64_t arg0, uint32_t arg1,
+                      uint32_t aux0, const char *path,
+                      const unsigned char *extra_in, size_t extra_in_len,
+                      uint64_t *out_arg0, uint32_t *out_arg1,
+                      uint32_t *out_aux0, uint32_t *out_aux1,
+                      unsigned char *out_payload, size_t out_cap,
+                      size_t *out_payload_len) {
     size_t path_len = strlen(path);
     if (path_len == 0 || path_len > VFS_MAX_PATH) {
         return -EINVAL;
     }
+    if (extra_in_len > VFS_MAX_PAYLOAD - path_len) {
+        return -EINVAL;
+    }
+    size_t req_pay_len = path_len + extra_in_len;
 
     size_t call_len = VFS_BUF_BYTES;
+    if (VFS_HEADER_BYTES + req_pay_len > call_len) {
+        call_len = ((VFS_HEADER_BYTES + req_pay_len) + 4095u) & ~4095u;
+    }
     if (op == VFS_OP_READ && arg1 > 0) {
         size_t need = VFS_HEADER_BYTES + (size_t)arg1;
-        call_len = (need + 4095u) & ~4095u;
-        if (call_len < VFS_BUF_BYTES) {
-            call_len = VFS_BUF_BYTES;
-        }
-        if (call_len > VFS_BULK_BUF_BYTES) {
-            call_len = VFS_BULK_BUF_BYTES;
+        size_t rd_len = (need + 4095u) & ~4095u;
+        if (rd_len > call_len) {
+            call_len = rd_len;
         }
     } else if (op == VFS_OP_READDIR) {
-        call_len = VFS_READDIR_BUF_BYTES;
-        if (out_cap > 0 && VFS_HEADER_BYTES + out_cap < call_len) {
-            call_len = ((VFS_HEADER_BYTES + out_cap) + 4095u) & ~4095u;
-            if (call_len < VFS_BUF_BYTES) {
-                call_len = VFS_BUF_BYTES;
-            }
+        size_t dir_len = VFS_READDIR_BUF_BYTES;
+        if (out_cap > 0 && VFS_HEADER_BYTES + out_cap < dir_len) {
+            dir_len = ((VFS_HEADER_BYTES + out_cap) + 4095u) & ~4095u;
         }
+        if (dir_len > call_len) {
+            call_len = dir_len;
+        }
+    }
+    if (call_len < VFS_BUF_BYTES) {
+        call_len = VFS_BUF_BYTES;
+    }
+    if (call_len > VFS_BULK_BUF_BYTES) {
+        call_len = VFS_BULK_BUF_BYTES;
     }
     if (call_len > g_rpc_faulted_len) {
         prefault_rpc_buf(call_len);
@@ -351,13 +451,17 @@ static int vfs_rpc(uint16_t op, uint64_t arg0, uint32_t arg1, const char *path,
     uint64_t rc = UINT64_MAX;
     for (int attempt = 0; attempt < 4; ++attempt) {
         memset(g_rpc_page, 0, VFS_HEADER_BYTES);
-        put_le32(g_rpc_page + 0, VFS_MAGIC);
+        put_le32(g_rpc_page + 0, magic);
         put_le16(g_rpc_page + 4, op);
         put_le16(g_rpc_page + 6, 0);
         put_le64(g_rpc_page + 8, arg0);
         put_le32(g_rpc_page + 16, arg1);
-        put_le32(g_rpc_page + 20, (uint32_t)path_len);
+        put_le32(g_rpc_page + 20, (uint32_t)req_pay_len);
+        put_le32(g_rpc_page + 24, aux0);
         memcpy(g_rpc_page + VFS_HEADER_BYTES, path, path_len);
+        if (extra_in && extra_in_len > 0) {
+            memcpy(g_rpc_page + VFS_HEADER_BYTES + path_len, extra_in, extra_in_len);
+        }
 
         rc = CRANOS_VFS_RO_CALL(g_rpc_page, call_len);
         if (rc != UINT64_MAX) {
@@ -370,7 +474,7 @@ static int vfs_rpc(uint16_t op, uint64_t arg0, uint32_t arg1, const char *path,
         return -EIO;
     }
 
-    if (get_le32(g_rpc_page + 0) != VFS_MAGIC) {
+    if (get_le32(g_rpc_page + 0) != magic) {
         return -EIO;
     }
     int16_t status = (int16_t)get_le16(g_rpc_page + 6);
@@ -387,6 +491,12 @@ static int vfs_rpc(uint16_t op, uint64_t arg0, uint32_t arg1, const char *path,
     if (out_arg1) {
         *out_arg1 = get_le32(g_rpc_page + 16);
     }
+    if (out_aux0) {
+        *out_aux0 = get_le32(g_rpc_page + 24);
+    }
+    if (out_aux1) {
+        *out_aux1 = get_le32(g_rpc_page + 28);
+    }
     if (out_payload_len) {
         *out_payload_len = payload_len;
     }
@@ -399,12 +509,25 @@ static int vfs_rpc(uint16_t op, uint64_t arg0, uint32_t arg1, const char *path,
     return 0;
 }
 
+static int vfs_rpc(uint16_t op, uint64_t arg0, uint32_t arg1, const char *path,
+                   uint64_t *out_arg0, uint32_t *out_arg1,
+                   unsigned char *out_payload, size_t out_cap,
+                   size_t *out_payload_len) {
+    return vfs_rpc_ex(VFS_MAGIC, op, arg0, arg1, 0, path, NULL, 0,
+                      out_arg0, out_arg1, NULL, NULL,
+                      out_payload, out_cap, out_payload_len);
+}
+
 typedef struct {
     uint64_t ino;
     uint64_t parent;
     uint64_t nlookup;
     uint64_t size;
+    uint32_t mode;
+    uint32_t mtime;
     int is_dir;
+    int is_symlink;
+    int writable;
     int used;
     char path[VFS_MAX_PATH + 1];
 } VfsInode;
@@ -413,6 +536,7 @@ typedef struct {
     VfsInode *nodes;
     size_t cap;
     uint64_t next_ino;
+    int rw_enabled;
     int destroyed;
 } VfsState;
 
@@ -526,17 +650,49 @@ static uint64_t synthetic_child_ino(const char *parent_path, const char *name,
     return (h & 0x3fffffffffffffffULL) | 0x4000000000000000ULL;
 }
 
-static void fill_attr(struct fuse_attr *a, uint64_t ino, int is_dir,
-                      uint64_t size) {
+static void fill_attr_ex(struct fuse_attr *a, const VfsInode *node) {
     memset(a, 0, sizeof(*a));
-    a->ino = ino;
-    a->size = is_dir ? 0 : size;
-    a->blocks = is_dir ? 0 : ((size + 511ULL) / 512ULL);
-    a->mode = is_dir ? (uint32_t)(S_IFDIR | 0555) : (uint32_t)(S_IFREG | 0444);
-    a->nlink = is_dir ? 2u : 1u;
+    a->ino = node->ino;
+    a->size = node->is_dir ? 0 : node->size;
+    a->blocks = node->is_dir ? 0 : ((node->size + 511ULL) / 512ULL);
+    if (node->mode != 0) {
+        a->mode = node->mode;
+    } else if (node->is_symlink) {
+        a->mode = (uint32_t)(S_IFLNK | 0777);
+    } else if (node->is_dir) {
+        a->mode = (uint32_t)(S_IFDIR | (node->writable ? 0755 : 0555));
+    } else {
+        a->mode = (uint32_t)(S_IFREG | (node->writable ? 0644 : 0444));
+    }
+    a->mtime = node->mtime;
+    a->atime = node->mtime;
+    a->ctime = node->mtime;
+    a->nlink = node->is_dir ? 2u : 1u;
     a->uid = 1000u;
     a->gid = 1000u;
     a->blksize = 4096u;
+}
+
+static void inode_remove_path(VfsState *st, const char *path) {
+    for (size_t i = 1; i < st->cap; ++i) {
+        if (st->nodes[i].used && strcmp(st->nodes[i].path, path) == 0) {
+            st->nodes[i].used = 0;
+            st->nodes[i].nlookup = 0;
+            return;
+        }
+    }
+}
+
+static void inode_rename_path(VfsState *st, const char *old_path, uint64_t new_parent,
+                              const char *new_path) {
+    inode_remove_path(st, new_path);
+    for (size_t i = 1; i < st->cap; ++i) {
+        if (st->nodes[i].used && strcmp(st->nodes[i].path, old_path) == 0) {
+            st->nodes[i].parent = new_parent;
+            snprintf(st->nodes[i].path, sizeof(st->nodes[i].path), "%s", new_path);
+            return;
+        }
+    }
 }
 
 static void write_reply(uint8_t *resp_buf, size_t resp_cap, uint64_t unique,
@@ -626,7 +782,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         out.flags = (init_in.flags & FUSE_MAX_PAGES);
         out.max_background = 4;
         out.congestion_threshold = 2;
-        out.max_write = 4096u;
+        out.max_write = st->rw_enabled ? VFS_MAX_WRITE_REQ : 4096u;
         out.time_gran = 1u;
         out.max_pages = 256u;
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out),
@@ -691,8 +847,11 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         }
         uint64_t size = 0;
         uint32_t flags = 0;
-        err = vfs_rpc(VFS_OP_STAT, 0, 0, child_path, &size, &flags, NULL, 0,
-                      NULL);
+        uint32_t mode = 0;
+        uint32_t mtime = 0;
+        uint32_t magic = st->rw_enabled ? VFS2_MAGIC : VFS_MAGIC;
+        err = vfs_rpc_ex(magic, VFS_OP_STAT, 0, 0, 0, child_path, NULL, 0,
+                         &size, &flags, &mode, &mtime, NULL, 0, NULL);
         if (err < 0) {
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0,
                         resp_len_out);
@@ -706,13 +865,17 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
                         resp_len_out);
             return;
         }
+        child->is_symlink = (flags & VFS_FLAG_IS_SYMLINK) != 0;
+        child->writable = st->rw_enabled && ((flags & VFS_FLAG_WRITABLE) != 0);
+        child->mode = st->rw_enabled ? mode : 0;
+        child->mtime = mtime;
         struct fuse_entry_out out;
         memset(&out, 0, sizeof(out));
         out.nodeid = child->ino;
         out.generation = 1;
         out.entry_valid = 1;
         out.attr_valid = 1;
-        fill_attr(&out.attr, child->ino, child->is_dir, child->size);
+        fill_attr_ex(&out.attr, child);
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out),
                     resp_len_out);
         return;
@@ -727,19 +890,26 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         }
         uint64_t size = 0;
         uint32_t flags = 0;
-        int err = vfs_rpc(VFS_OP_STAT, 0, 0, node->path, &size, &flags, NULL, 0,
-                          NULL);
+        uint32_t mode = 0;
+        uint32_t mtime = 0;
+        uint32_t magic = st->rw_enabled ? VFS2_MAGIC : VFS_MAGIC;
+        int err = vfs_rpc_ex(magic, VFS_OP_STAT, 0, 0, 0, node->path, NULL, 0,
+                             &size, &flags, &mode, &mtime, NULL, 0, NULL);
         if (err < 0) {
             write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0,
                         resp_len_out);
             return;
         }
         node->is_dir = (flags & VFS_FLAG_IS_DIR) != 0;
+        node->is_symlink = (flags & VFS_FLAG_IS_SYMLINK) != 0;
+        node->writable = st->rw_enabled && ((flags & VFS_FLAG_WRITABLE) != 0);
+        node->mode = st->rw_enabled ? mode : 0;
+        node->mtime = mtime;
         node->size = size;
         struct fuse_attr_out out;
         memset(&out, 0, sizeof(out));
         out.attr_valid = 1;
-        fill_attr(&out.attr, node->ino, node->is_dir, node->size);
+        fill_attr_ex(&out.attr, node);
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out),
                     resp_len_out);
         return;
@@ -886,11 +1056,22 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         struct fuse_open_in op;
         memcpy(&op, body, sizeof(op));
         int acc = (int)(op.flags & O_ACCMODE);
-        if (acc != O_RDONLY ||
-            (op.flags & (O_CREAT | O_TRUNC | O_APPEND)) != 0) {
+        int wants_write =
+            (acc != O_RDONLY) || ((op.flags & (O_CREAT | O_TRUNC | O_APPEND)) != 0);
+        if (wants_write && (!st->rw_enabled || !node->writable)) {
             write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0,
                         resp_len_out);
             return;
+        }
+        if (wants_write && (op.flags & O_TRUNC) != 0) {
+            int terr = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_TRUNCATE, 0, 0, 0, node->path,
+                                  NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, NULL);
+            if (terr < 0) {
+                write_reply(resp_buf, resp_cap, in.unique, terr, NULL, 0,
+                            resp_len_out);
+                return;
+            }
+            node->size = 0;
         }
         struct fuse_open_out out;
         memset(&out, 0, sizeof(out));
@@ -967,10 +1148,11 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
     }
 
     case FUSE_ACCESS: {
+        VfsInode *node = inode_find_by_id(st, in.nodeid);
         if (body_len >= sizeof(struct fuse_access_in)) {
             struct fuse_access_in acc;
             memcpy(&acc, body, sizeof(acc));
-            if ((acc.mask & W_OK) != 0) {
+            if ((acc.mask & W_OK) != 0 && (!st->rw_enabled || !node || !node->writable)) {
                 write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0,
                             resp_len_out);
                 return;
@@ -986,27 +1168,449 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         out.st.bsize = 4096u;
         out.st.frsize = 4096u;
         out.st.namelen = 255u;
+        if (st->rw_enabled) {
+            VfsInode *node = inode_find_by_id(st, in.nodeid);
+            const char *p = node ? node->path : "/";
+            unsigned char sbuf[48];
+            size_t slen = 0;
+            if (vfs_rpc_ex(VFS2_MAGIC, VFS_OP_STATFS, 0, 0, 0, p, NULL, 0,
+                           NULL, NULL, NULL, NULL, sbuf, sizeof(sbuf), &slen) == 0 &&
+                slen == 48u) {
+                out.st.blocks = get_le64(sbuf + 0);
+                out.st.bfree = get_le64(sbuf + 8);
+                out.st.bavail = get_le64(sbuf + 16);
+                out.st.files = get_le64(sbuf + 24);
+                out.st.ffree = get_le64(sbuf + 32);
+                uint64_t bs = get_le64(sbuf + 40);
+                if (bs >= 512u && bs <= 1048576u) {
+                    out.st.bsize = (uint32_t)bs;
+                    out.st.frsize = (uint32_t)bs;
+                }
+            }
+        }
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out),
                     resp_len_out);
         return;
     }
 
-    case FUSE_SETATTR:
-    case FUSE_SYMLINK:
-    case FUSE_MKNOD:
-    case FUSE_MKDIR:
+    case FUSE_WRITE: {
+        if (!st->rw_enabled) {
+            write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0, resp_len_out);
+            return;
+        }
+        if (body_len < sizeof(struct fuse_write_in)) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *node = inode_find_by_id(st, in.nodeid);
+        if (!node) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
+            return;
+        }
+        struct fuse_write_in wr;
+        memcpy(&wr, body, sizeof(wr));
+        if (wr.size > body_len - sizeof(wr)) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        const unsigned char *src = body + sizeof(wr);
+        size_t path_len = strlen(node->path);
+        uint64_t written = 0;
+        int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_WRITE, wr.offset, wr.flags,
+                             (uint32_t)path_len, node->path, src, wr.size,
+                             &written, NULL, NULL, NULL, NULL, 0, NULL);
+        if (err < 0) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        if (wr.offset + written > node->size) {
+            node->size = wr.offset + written;
+        }
+        struct fuse_write_out out;
+        memset(&out, 0, sizeof(out));
+        out.size = (uint32_t)written;
+        write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out), resp_len_out);
+        return;
+    }
+
+    case FUSE_CREATE: {
+        if (!st->rw_enabled) {
+            write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0, resp_len_out);
+            return;
+        }
+        if (body_len <= sizeof(struct fuse_create_in)) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *parent = inode_find_by_id(st, in.nodeid);
+        if (!parent || !parent->is_dir) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
+            return;
+        }
+        struct fuse_create_in cr;
+        memcpy(&cr, body, sizeof(cr));
+        const char *name = (const char *)(body + sizeof(cr));
+        if (!memchr(name, '\0', body_len - sizeof(cr))) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        char child_path[VFS_MAX_PATH + 1];
+        int err = build_child_path(parent->path, name, child_path, sizeof(child_path));
+        if (err < 0) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        uint64_t size = 0;
+        uint32_t flags = 0, mode = 0, mtime = 0;
+        err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_CREATE, 0, cr.mode, cr.flags, child_path,
+                         NULL, 0, &size, &flags, &mode, &mtime, NULL, 0, NULL);
+        if (err < 0) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *child = inode_intern(st, parent->ino, child_path, 0, size);
+        if (!child) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOMEM, NULL, 0, resp_len_out);
+            return;
+        }
+        child->writable = 1;
+        child->mode = mode;
+        child->mtime = mtime;
+        struct {
+            struct fuse_entry_out ent;
+            struct fuse_open_out op;
+        } out;
+        memset(&out, 0, sizeof(out));
+        out.ent.nodeid = child->ino;
+        out.ent.generation = 1;
+        out.ent.entry_valid = 1;
+        out.ent.attr_valid = 1;
+        fill_attr_ex(&out.ent.attr, child);
+        out.op.fh = child->ino;
+        write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out), resp_len_out);
+        return;
+    }
+
+    case FUSE_MKDIR: {
+        if (!st->rw_enabled) {
+            write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0, resp_len_out);
+            return;
+        }
+        if (body_len <= sizeof(struct fuse_mkdir_in)) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *parent = inode_find_by_id(st, in.nodeid);
+        if (!parent || !parent->is_dir) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
+            return;
+        }
+        struct fuse_mkdir_in mk;
+        memcpy(&mk, body, sizeof(mk));
+        const char *name = (const char *)(body + sizeof(mk));
+        if (!memchr(name, '\0', body_len - sizeof(mk))) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        char child_path[VFS_MAX_PATH + 1];
+        int err = build_child_path(parent->path, name, child_path, sizeof(child_path));
+        if (err < 0) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        uint32_t flags = 0, mode = 0;
+        err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_MKDIR, 0, mk.mode, 0, child_path,
+                         NULL, 0, NULL, &flags, &mode, NULL, NULL, 0, NULL);
+        if (err < 0) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *child = inode_intern(st, parent->ino, child_path, 1, 0);
+        if (!child) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOMEM, NULL, 0, resp_len_out);
+            return;
+        }
+        child->writable = 1;
+        child->mode = mode;
+        struct fuse_entry_out out;
+        memset(&out, 0, sizeof(out));
+        out.nodeid = child->ino;
+        out.generation = 1;
+        out.entry_valid = 1;
+        out.attr_valid = 1;
+        fill_attr_ex(&out.attr, child);
+        write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out), resp_len_out);
+        return;
+    }
+
     case FUSE_UNLINK:
-    case FUSE_RMDIR:
+    case FUSE_RMDIR: {
+        if (!st->rw_enabled) {
+            write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *parent = inode_find_by_id(st, in.nodeid);
+        if (!parent || !parent->is_dir || !memchr(body, '\0', body_len)) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
+            return;
+        }
+        char child_path[VFS_MAX_PATH + 1];
+        int err = build_child_path(parent->path, (const char *)body, child_path, sizeof(child_path));
+        if (err < 0) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        uint16_t op = (in.opcode == FUSE_RMDIR) ? VFS_OP_RMDIR : VFS_OP_UNLINK;
+        err = vfs_rpc_ex(VFS2_MAGIC, op, 0, 0, 0, child_path, NULL, 0,
+                         NULL, NULL, NULL, NULL, NULL, 0, NULL);
+        if (err == 0) {
+            inode_remove_path(st, child_path);
+        }
+        write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+        return;
+    }
+
     case FUSE_RENAME:
-    case FUSE_LINK:
-    case FUSE_WRITE:
+    case FUSE_RENAME2: {
+        if (!st->rw_enabled) {
+            write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0, resp_len_out);
+            return;
+        }
+        size_t hdr_sz = (in.opcode == FUSE_RENAME2) ? sizeof(struct fuse_rename2_in)
+                                                    : sizeof(struct fuse_rename_in);
+        if (body_len <= hdr_sz) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        uint64_t newdir_ino = 0;
+        uint32_t rflags = 0;
+        if (in.opcode == FUSE_RENAME2) {
+            struct fuse_rename2_in r2;
+            memcpy(&r2, body, sizeof(r2));
+            newdir_ino = r2.newdir;
+            rflags = r2.flags;
+        } else {
+            struct fuse_rename_in r1;
+            memcpy(&r1, body, sizeof(r1));
+            newdir_ino = r1.newdir;
+        }
+        VfsInode *old_dir = inode_find_by_id(st, in.nodeid);
+        VfsInode *new_dir = inode_find_by_id(st, newdir_ino);
+        if (!old_dir || !new_dir || !old_dir->is_dir || !new_dir->is_dir) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
+            return;
+        }
+        const char *old_name = (const char *)(body + hdr_sz);
+        const char *nul1 = memchr(old_name, '\0', body_len - hdr_sz);
+        if (!nul1) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        const char *new_name = nul1 + 1;
+        size_t rem_after = body_len - (size_t)(new_name - (const char *)body);
+        if (rem_after == 0 || !memchr(new_name, '\0', rem_after)) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        char old_path[VFS_MAX_PATH + 1];
+        char new_path[VFS_MAX_PATH + 1];
+        int e1 = build_child_path(old_dir->path, old_name, old_path, sizeof(old_path));
+        int e2 = build_child_path(new_dir->path, new_name, new_path, sizeof(new_path));
+        if (e1 < 0 || e2 < 0) {
+            write_reply(resp_buf, resp_cap, in.unique, e1 < 0 ? e1 : e2, NULL, 0, resp_len_out);
+            return;
+        }
+        size_t old_len = strlen(old_path);
+        int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_RENAME, 0, rflags, (uint32_t)old_len,
+                             old_path, (const unsigned char *)new_path, strlen(new_path),
+                             NULL, NULL, NULL, NULL, NULL, 0, NULL);
+        if (err == 0) {
+            inode_rename_path(st, old_path, new_dir->ino, new_path);
+        }
+        write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+        return;
+    }
+
+    case FUSE_SETATTR: {
+        if (!st->rw_enabled) {
+            write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0, resp_len_out);
+            return;
+        }
+        if (body_len < sizeof(struct fuse_setattr_in)) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *node = inode_find_by_id(st, in.nodeid);
+        if (!node) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
+            return;
+        }
+        struct fuse_setattr_in sa;
+        memcpy(&sa, body, sizeof(sa));
+        if ((sa.valid & FATTR_SIZE) != 0) {
+            int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_TRUNCATE, sa.size, 0, 0, node->path,
+                                 NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, NULL);
+            if (err < 0) {
+                write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+                return;
+            }
+            node->size = sa.size;
+        }
+        if ((sa.valid & FATTR_MODE) != 0) {
+            int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_CHMOD, 0, sa.mode & 07777u, 0, node->path,
+                                 NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, NULL);
+            if (err < 0) {
+                write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+                return;
+            }
+        }
+        if ((sa.valid & FATTR_MTIME) != 0) {
+            int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_UTIMENS, sa.mtime, sa.mtimensec, 0, node->path,
+                                 NULL, 0, NULL, NULL, NULL, NULL, NULL, 0, NULL);
+            if (err < 0) {
+                write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+                return;
+            }
+        }
+        uint64_t size = node->size;
+        uint32_t flags = 0, mode = node->mode, mtime = node->mtime;
+        if (vfs_rpc_ex(VFS2_MAGIC, VFS_OP_STAT, 0, 0, 0, node->path, NULL, 0,
+                       &size, &flags, &mode, &mtime, NULL, 0, NULL) == 0) {
+            node->size = size;
+            node->mode = mode;
+            node->mtime = mtime;
+            node->writable = (flags & VFS_FLAG_WRITABLE) != 0;
+        }
+        struct fuse_attr_out out;
+        memset(&out, 0, sizeof(out));
+        out.attr_valid = 1;
+        fill_attr_ex(&out.attr, node);
+        write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out), resp_len_out);
+        return;
+    }
+
+    case FUSE_SYMLINK: {
+        if (!st->rw_enabled) {
+            write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *parent = inode_find_by_id(st, in.nodeid);
+        if (!parent || !parent->is_dir) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
+            return;
+        }
+        const char *name = (const char *)body;
+        const char *nul1 = memchr(name, '\0', body_len);
+        if (!nul1) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        const char *target = nul1 + 1;
+        size_t rem_after = body_len - (size_t)(target - (const char *)body);
+        if (rem_after == 0 || !memchr(target, '\0', rem_after)) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        char link_path[VFS_MAX_PATH + 1];
+        int err = build_child_path(parent->path, name, link_path, sizeof(link_path));
+        if (err < 0) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_SYMLINK, 0, 0, (uint32_t)strlen(link_path),
+                         link_path, (const unsigned char *)target, strlen(target),
+                         NULL, NULL, NULL, NULL, NULL, 0, NULL);
+        if (err < 0) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *child = inode_intern(st, parent->ino, link_path, 0, strlen(target));
+        if (!child) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOMEM, NULL, 0, resp_len_out);
+            return;
+        }
+        child->is_symlink = 1;
+        child->writable = 1;
+        child->mode = (uint32_t)(S_IFLNK | 0777);
+        struct fuse_entry_out out;
+        memset(&out, 0, sizeof(out));
+        out.nodeid = child->ino;
+        out.generation = 1;
+        out.entry_valid = 1;
+        out.attr_valid = 1;
+        fill_attr_ex(&out.attr, child);
+        write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out), resp_len_out);
+        return;
+    }
+
+    case FUSE_READLINK: {
+        VfsInode *node = inode_find_by_id(st, in.nodeid);
+        if (!node) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
+            return;
+        }
+        if (!st->rw_enabled) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        unsigned char tbuf[VFS_MAX_PATH + 1];
+        size_t tlen = 0;
+        int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_READLINK, 0, 0, 0, node->path, NULL, 0,
+                             NULL, NULL, NULL, NULL, tbuf, VFS_MAX_PATH, &tlen);
+        if (err < 0) {
+            write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+            return;
+        }
+        write_reply(resp_buf, resp_cap, in.unique, 0, tbuf, tlen, resp_len_out);
+        return;
+    }
+
     case FUSE_FSYNC:
+    case FUSE_FSYNCDIR: {
+        if (!st->rw_enabled) {
+            write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *node = inode_find_by_id(st, in.nodeid);
+        if (!node) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
+            return;
+        }
+        int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FSYNC, 0, 0, 0, node->path, NULL, 0,
+                             NULL, NULL, NULL, NULL, NULL, 0, NULL);
+        write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+        return;
+    }
+
+    case FUSE_FALLOCATE: {
+        if (!st->rw_enabled) {
+            write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0, resp_len_out);
+            return;
+        }
+        if (body_len < sizeof(struct fuse_fallocate_in)) {
+            write_reply(resp_buf, resp_cap, in.unique, -EINVAL, NULL, 0, resp_len_out);
+            return;
+        }
+        VfsInode *node = inode_find_by_id(st, in.nodeid);
+        if (!node) {
+            write_reply(resp_buf, resp_cap, in.unique, -ENOENT, NULL, 0, resp_len_out);
+            return;
+        }
+        struct fuse_fallocate_in fa;
+        memcpy(&fa, body, sizeof(fa));
+        unsigned char len_le[8];
+        put_le64(len_le, fa.length);
+        int err = vfs_rpc_ex(VFS2_MAGIC, VFS_OP_FALLOCATE, fa.offset, fa.mode,
+                             (uint32_t)strlen(node->path), node->path, len_le, 8u,
+                             NULL, NULL, NULL, NULL, NULL, 0, NULL);
+        write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0, resp_len_out);
+        return;
+    }
+
+    case FUSE_MKNOD:
+    case FUSE_LINK:
     case FUSE_SETXATTR:
     case FUSE_REMOVEXATTR:
-    case FUSE_FSYNCDIR:
-    case FUSE_CREATE:
-    case FUSE_FALLOCATE:
-    case FUSE_RENAME2:
     case FUSE_COPY_FILE_RANGE: {
         write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0,
                     resp_len_out);
@@ -1045,12 +1649,25 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2 || argc > 3) {
-        fprintf(stderr, "usage: %s <mountpoint> [ready-file]\n", argv[0]);
+    int rw_mode = 0;
+    const char *mountpoint = NULL;
+    const char *ready_path = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--rw") == 0) {
+            rw_mode = 1;
+        } else if (!mountpoint) {
+            mountpoint = argv[i];
+        } else if (!ready_path) {
+            ready_path = argv[i];
+        } else {
+            fprintf(stderr, "usage: %s [--rw] <mountpoint> [ready-file]\n", argv[0]);
+            return 2;
+        }
+    }
+    if (!mountpoint) {
+        fprintf(stderr, "usage: %s [--rw] <mountpoint> [ready-file]\n", argv[0]);
         return 2;
     }
-    const char *mountpoint = argv[1];
-    const char *ready_path = argc == 3 ? argv[2] : NULL;
 
     int fuse_fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
     if (fuse_fd < 0 && errno == ENOENT) {
@@ -1067,9 +1684,9 @@ int main(int argc, char **argv) {
     snprintf(opts, sizeof(opts),
              "fd=%d,rootmode=40000,user_id=1000,group_id=1000,allow_other",
              fuse_fd);
-    unsigned long mflags = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC;
-    if (mount("cranos-vfs-ro", mountpoint, "fuse.cranos-vfs-ro", mflags,
-              opts) != 0) {
+    unsigned long mflags = MS_NOSUID | MS_NODEV | (rw_mode ? 0UL : (MS_RDONLY | MS_NOEXEC));
+    const char *fstype = rw_mode ? "fuse.cranos-vfs" : "fuse.cranos-vfs-ro";
+    if (mount("cranos-vfs", mountpoint, fstype, mflags, opts) != 0) {
         perror("vfs_ro: mount fuse");
         close(fuse_fd);
         return 1;
@@ -1106,6 +1723,7 @@ int main(int argc, char **argv) {
         close(fuse_fd);
         return 1;
     }
+    st.rw_enabled = rw_mode;
 
     const size_t io_cap = VFS_MAX_READ_REPLY + 65536u;
     uint8_t *req_buf = malloc(io_cap);

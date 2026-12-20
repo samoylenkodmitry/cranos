@@ -4423,6 +4423,9 @@ pub fn sync_from_system_config(vr: &cranos_runtime::system_config::VrConfig) {
         let stream_changed = st.stream_prefs != vr.stream;
         st.stream_prefs = vr.stream;
         vr_menu::sync_stream_prefs_to_settings(vr.stream, &mut st.vr_settings);
+        if stream_changed {
+            let _ = vr_menu::save_vr_settings(&st.vr_settings);
+        }
         let notice = if stream_changed {
             st.apply_stream_prefs().ok()
         } else {

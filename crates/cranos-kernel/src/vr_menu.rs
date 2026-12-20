@@ -110,7 +110,9 @@ pub fn sync_settings_to_stream_prefs(settings: &AppSettings, prefs: &mut StreamP
     } else {
         Some(settings.mbps.clamp(50, 300))
     };
-    prefs.preferred_codec = BusCodec::Hevc;
+    if matches!(settings.stream_codec, StreamCodec::Hevc) {
+        prefs.preferred_codec = BusCodec::Hevc;
+    }
     prefs.predict_poses = settings.predict_poses;
 }
 

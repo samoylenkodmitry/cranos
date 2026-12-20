@@ -1417,7 +1417,9 @@ pub(super) unsafe fn run_vcpu_slice(
             }
             if now.wrapping_sub(slice_start) >= slice_cycles {
                 crate::power::sync_current_core_policy(&mut policy_epoch);
-                if !halted {
+                if !halted
+                    && (!shared.gpu_service_ctrl || crate::gpu_bridge::has_active_clients())
+                {
                     crate::power::note_guest_activity(
                         shared.direct_gpu
                             || (shared.gpu_service_ctrl && crate::gpu_bridge::has_active_clients())
@@ -1581,8 +1583,11 @@ pub(super) unsafe fn run_vcpu_slice(
                 }
             }
 
+            let gpu_ctrl_needs_1ms = shared.has_gpu_ctrl
+                && (!shared.gpu_service_ctrl
+                    || !crate::gpu_bridge::is_service_hypercall_active());
             let need_1ms_poll = vcpu_id == 0
-                && (shared.has_gpu_ctrl || shared.vcpu0_pit_unmasked.load(Ordering::Acquire));
+                && (gpu_ctrl_needs_1ms || shared.vcpu0_pit_unmasked.load(Ordering::Acquire));
 
             if halted {
                 if (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0 {
@@ -1714,7 +1719,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         false,
                         &mut host_timer,
                     );
-                    asm!("sti; hlt; cli", options(nomem, nostack));
+                    crate::smp::enter_deep_idle_sti();
                     if let ApHostTimer::Oneshot {
                         expired_possible, ..
                     } = &mut host_timer

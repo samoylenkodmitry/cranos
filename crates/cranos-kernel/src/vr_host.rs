@@ -385,6 +385,10 @@ struct VrHostState {
     lease_error: Option<String>,
     channels: [ChannelPhase; HOST_NVENC_CHANNELS],
     channel_retry_after_ns: [u64; HOST_NVENC_CHANNELS],
+    // When the desktop NVENC channel has been idle for 5 s, shut down its CUDA/NVENC
+    // session so the RTX GPU drops to P8 (~15 W) instead of staying locked in P2/P0;
+    // reopen immediately whenever `fb::content_seq()` advances or a keyframe is requested.
+    desktop_idle_slept_seq: u64,
 
     // Persistent reusable pixel & NAL scratch buffers (zero steady-state frame allocations).
     capture_scratch: Vec<u8>,
@@ -420,6 +424,7 @@ impl VrHostState {
                 ChannelPhase::Idle,
             ],
             channel_retry_after_ns: [0; HOST_NVENC_CHANNELS],
+            desktop_idle_slept_seq: 0,
             capture_scratch: Vec::new(),
             scale_scratch: Vec::new(),
             nal_scratch: Vec::new(),
@@ -457,6 +462,45 @@ impl VrHostState {
 
     fn any_channel_active(&self) -> bool {
         self.channels.iter().any(|c| !c.is_idle())
+    }
+
+    /// Returns `true` only when NVENC setup, teardown, an in-flight encode slot, or a
+    /// pending framebuffer change requires immediate BSP polling. An idle connected Quest 3
+    /// desktop session returns `false` so Core 0 enters hardware CC6 between 4 ms ticks.
+    fn has_active_nvenc_work(&self) -> bool {
+        if self.lease_acquiring.is_some() {
+            return true;
+        }
+        let fb_seq = fb::content_seq();
+        for (ch, phase) in self.channels.iter().enumerate() {
+            match phase {
+                ChannelPhase::Idle => {
+                    if ch == 0
+                        && self.desktop_idle_slept_seq != 0
+                        && fb_seq != self.desktop_idle_slept_seq
+                    {
+                        return true;
+                    }
+                }
+                ChannelPhase::InitPending { .. }
+                | ChannelPhase::AllocSlot { .. }
+                | ChannelPhase::Closing { .. } => return true,
+                ChannelPhase::Ready {
+                    in_flight,
+                    last_content_seq,
+                    force_idr,
+                    ..
+                } => {
+                    if in_flight[0] || in_flight[1] || *force_idr {
+                        return true;
+                    }
+                    if ch == 0 && fb_seq != *last_content_seq {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn any_nvenc_demand(&self) -> bool {
@@ -650,6 +694,7 @@ impl VrHostState {
         for ch in 0..HOST_NVENC_CHANNELS {
             self.begin_channel_close(ch);
         }
+        self.desktop_idle_slept_seq = 0;
         self.lease_acquiring = None;
     }
 
@@ -1137,6 +1182,9 @@ impl VrHostState {
                 if stream == 0 {
                     vr_runtime::request_eye_keyframe();
                 } else {
+                    if stream == DESKTOP_STREAM {
+                        self.desktop_idle_slept_seq = 0;
+                    }
                     for ch in &mut self.channels {
                         if let ChannelPhase::Ready { cfg, force_idr, .. } = ch
                             && cfg.stream == stream
@@ -1416,6 +1464,7 @@ impl VrHostState {
                     self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
                 }
             }
+            self.desktop_idle_slept_seq = 0;
             if !wish.enabled {
                 self.begin_channel_close(0);
             }
@@ -2002,6 +2051,7 @@ impl VrHostState {
                 stream.codec,
             )
         } else if sess.desktop_wish.enabled {
+            self.desktop_idle_slept_seq = 0;
             let (w, h, fps, codec) = match &mut self.channels[0] {
                 ChannelPhase::Ready { cfg, force_idr, .. } => {
                     *force_idr = true;
@@ -2710,6 +2760,12 @@ impl VrHostState {
             if !sess.desktop_wish.enabled {
                 return None;
             }
+            if self.desktop_idle_slept_seq != 0
+                && sess.active_recording.is_none()
+                && fb::content_seq() == self.desktop_idle_slept_seq
+            {
+                return None;
+            }
             let (w, h) = target_desktop_dims(disp_w, disp_h, sess.desktop_wish.max_width);
             return Some(ChannelConfig {
                 stream: DESKTOP_STREAM,
@@ -2782,6 +2838,37 @@ impl VrHostState {
             Some(g) => g,
             None => return,
         };
+
+        const DESKTOP_NVENC_IDLE_SLEEP_NS: u64 = 5_000_000_000;
+        let recording_active = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.active_recording.is_some());
+        let cur_fb_seq = fb::content_seq();
+        if self.desktop_idle_slept_seq != 0
+            && (recording_active || cur_fb_seq != self.desktop_idle_slept_seq)
+        {
+            self.desktop_idle_slept_seq = 0;
+        }
+        if !recording_active
+            && let ChannelPhase::Ready {
+                in_flight,
+                last_content_seq,
+                last_submit_ns,
+                force_idr,
+                ..
+            } = self.channels[0]
+            && !in_flight[0]
+            && !in_flight[1]
+            && !force_idr
+            && last_submit_ns != 0
+            && last_content_seq != 0
+            && cur_fb_seq == last_content_seq
+            && now_ns.saturating_sub(last_submit_ns) >= DESKTOP_NVENC_IDLE_SLEEP_NS
+        {
+            self.desktop_idle_slept_seq = last_content_seq;
+            self.begin_channel_close(0);
+        }
 
         for ch in 0..HOST_NVENC_CHANNELS {
             let desired = self.desired_channel_config(ch);
@@ -3432,7 +3519,9 @@ pub fn poll() {
     gpu_bridge::pump_vr_bus(cpu::now_nanos());
 }
 
-/// Returns `true` when bare-metal CranVR has active streaming or GPU-service acquisition work.
+/// Returns `true` when bare-metal CranVR has immediate streaming, in-flight NVENC, or
+/// GPU-service acquisition work. Idle connected desktop sessions return `false` so Core 0
+/// can enter deep sleep between 4 ms LAPIC ticks.
 pub fn is_busy() -> bool {
     if vr_runtime::is_connected() && gpu_bridge::has_vr_bus_clients() {
         return true;
@@ -3441,7 +3530,7 @@ pub fn is_busy() -> bool {
     let Some(st) = guard.as_ref() else {
         return false;
     };
-    st.lease_acquiring.is_some() || st.any_nvenc_demand() || st.any_channel_active()
+    st.has_active_nvenc_work()
 }
 
 /// Approves a pending Quest 3 pairing request (if `expected_code` is provided, verifies exact

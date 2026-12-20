@@ -1085,13 +1085,18 @@ pub fn is_live_cursor_active() -> bool {
 /// updates the GOP hardware cursor smoothly (~60-120 Hz) and thermal/fan control tracks
 /// die temperature every 200 ms even during long prefill or NVMe model loading.
 pub fn pump_live_mid_inference() {
-    pump_live_without_net();
+    pump_live_without_net_inner(true);
     crate::net::poll();
 }
 
 /// Same cooperative cursor, audio, and thermal pump without polling `net::poll()`,
 /// safe to call from blocking NIC loops that already hold `NET_STATE`.
+/// Passes `busy = false` so ordinary network/HTTP waits never promote idle cores out of `P2`.
 pub fn pump_live_without_net() {
+    pump_live_without_net_inner(false);
+}
+
+fn pump_live_without_net_inner(llm_busy: bool) {
     crate::xhci::poll_transfers_only();
     crate::ps2::poll();
     let (dx, dy, abs) = crate::input::take_live_pointer_delta();
@@ -1121,7 +1126,7 @@ pub fn pump_live_without_net() {
         }
     }
     crate::hda::poll();
-    crate::power::tick(true);
+    crate::power::tick(llm_busy);
     crate::tasks::sample();
 }
 

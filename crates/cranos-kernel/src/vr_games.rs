@@ -244,11 +244,27 @@ pub fn list() -> Vec<DiscoveredVrGame> {
 /// Steam silently in background and launch `<game>.exe` directly with `SteamAppId`,
 /// `CRANVR_VK_LAYER=1`, `CRANVR_DXVK_SLOTS=1`, `BASALT_CONTROL`, and `XR_RUNTIME_JSON`.
 pub fn launch_vr_game(app_id: &str, eye_per_pass: bool) -> Result<String, String> {
+    let mut opts = cranvr_host_core::launch::GameOptions::default();
+    opts.eye_per_pass = eye_per_pass;
+    launch_vr_game_with_options(
+        app_id,
+        &opts,
+        &cranvr_host_core::launch::WineOptions::default(),
+    )
+}
+
+/// Launches a discovered VR game honoring per-game [`GameOptions`] and global [`WineOptions`]
+/// from the unified `cranvr-host-core` menu.
+pub fn launch_vr_game_with_options(
+    app_id: &str,
+    opts: &cranvr_host_core::launch::GameOptions,
+    wine: &cranvr_host_core::launch::WineOptions,
+) -> Result<String, String> {
     let games = list();
     let game = games
         .iter()
-        .find(|g| g.app_id == app_id)
-        .ok_or_else(|| format!("VR game app_id '{app_id}' not found in Steam libraries"))?;
+        .find(|g| g.app_id == app_id || g.exe_rel.eq_ignore_ascii_case(app_id))
+        .ok_or_else(|| format!("VR game '{app_id}' not found in Steam libraries"))?;
 
     let catalog = live_window::catalog();
     let sys_cfg = crate::system_config::snapshot();
@@ -256,15 +272,38 @@ pub fn launch_vr_game(app_id: &str, eye_per_pass: bool) -> Result<String, String
         .preferred_vr_entry(&catalog)
         .ok_or_else(|| String::from("No VR Steam container configured in LINUX.CFG"))?;
 
-    let effective_eye_per_pass = eye_per_pass || game.eye_per_pass_recommended;
-    let env_body = format!(
+    let effective_eye_per_pass = opts.eye_per_pass || game.eye_per_pass_recommended;
+    let effective_appid = if opts.steam_app_id.trim().is_empty() {
+        game.app_id.as_str()
+    } else {
+        opts.steam_app_id.trim()
+    };
+    let mut env_body = format!(
         "CRANVR_LAUNCH_APPID={}\nCRANVR_LAUNCH_NAME={}\nCRANVR_LAUNCH_INSTALLDIR={}\nCRANVR_LAUNCH_EXE={}\nCRANVR_EYE_PER_PASS={}\n",
-        game.app_id,
+        effective_appid.replace('\n', " "),
         game.name.replace('\n', " "),
         game.install_dir.replace('\n', " "),
         game.exe_rel.replace('\n', " "),
         if effective_eye_per_pass { "1" } else { "0" },
     );
+    if !opts.args.trim().is_empty() {
+        env_body.push_str(&format!(
+            "CRANVR_LAUNCH_ARGS={}\n",
+            opts.args.trim().replace('\n', " ")
+        ));
+    }
+    if !opts.dll_overrides.trim().is_empty() {
+        env_body.push_str(&format!(
+            "CRANVR_DLL_OVERRIDES={}\n",
+            opts.dll_overrides.trim().replace('\n', " ")
+        ));
+    }
+    if let Some(scale) = opts.render_scale {
+        env_body.push_str(&format!("CRANVR_RENDER_SCALE={scale}\n"));
+    }
+    if let Some(openvr) = opts.openvr.or(Some(wine.openvr)) {
+        env_body.push_str(&format!("CRANVR_OPENVR={}\n", openvr.key()));
+    }
 
     let temporary = sys_cfg.default_temporary(&catalog[vr_idx]);
     let started = crate::tools::start_guest_with_file(
@@ -282,6 +321,73 @@ pub fn launch_vr_game(app_id: &str, eye_per_pass: bool) -> Result<String, String
         "Launching {} (AppID {}) in CranVR",
         game.name, game.app_id
     ))
+}
+
+/// Opens the configured Steam VR container directly without staging a single game (for `Steam` tab).
+pub fn open_steam_container() -> Result<String, String> {
+    clear_staged_launch();
+    let catalog = live_window::catalog();
+    let sys_cfg = crate::system_config::snapshot();
+    let vr_idx = sys_cfg
+        .preferred_vr_entry(&catalog)
+        .ok_or_else(|| String::from("No VR Steam container configured in LINUX.CFG"))?;
+    let temporary = sys_cfg.default_temporary(&catalog[vr_idx]);
+    let started = crate::tools::start_guest_with_file(Some(vr_idx), temporary, None);
+    if started.starts_with("error:") {
+        return Err(format!("Failed to open Steam container: {started}"));
+    }
+    Ok(String::from("Opening Steam container..."))
+}
+
+/// Stops any active VR / Steam container cleanly (for `Play` / `Steam` Stop button).
+pub fn stop_vr_container() -> Result<String, String> {
+    let rt = crate::vr_runtime::summary();
+    let catalog = crate::desktop_bridge::local_catalog();
+    if let Some((_, binding)) =
+        cranos_runtime::host_desktop::CatalogItem::active_vr_stop_target(&catalog, rt.game_owner)
+    {
+        let subject = cranos_runtime::host_desktop::CatalogItem::format_binding_subject(binding);
+        return crate::desktop_bridge::run_local_catalog_action("cranos.close", Some(&subject))
+            .map_err(|e| format!("Failed to stop VR container ({e:?})"));
+    }
+    for item in &catalog {
+        if let cranos_runtime::host_desktop::CatalogKind::Container {
+            running: Some(live),
+            ..
+        } = item.kind
+        {
+            if item.title.to_ascii_lowercase().contains("steam")
+                || item.title.to_ascii_lowercase().contains("vr")
+            {
+                let subject =
+                    cranos_runtime::host_desktop::CatalogItem::format_binding_subject(live.binding);
+                return crate::desktop_bridge::run_local_catalog_action(
+                    "cranos.close",
+                    Some(&subject),
+                )
+                .map_err(|e| format!("Failed to stop Steam container ({e:?})"));
+            }
+        }
+    }
+    Ok(String::from("No Steam or VR container is running."))
+}
+
+/// Returns `(steam_configured, steam_running)` for `cranvr_host_core::app_model::AppModel`.
+pub fn steam_container_status() -> (bool, bool) {
+    let catalog = live_window::catalog();
+    let sys_cfg = crate::system_config::snapshot();
+    let configured = sys_cfg.preferred_vr_entry(&catalog).is_some();
+    let running = crate::desktop_bridge::local_catalog().iter().any(|item| {
+        matches!(
+            item.kind,
+            cranos_runtime::host_desktop::CatalogKind::Container {
+                running: Some(_),
+                ..
+            }
+        ) && (item.title.to_ascii_lowercase().contains("steam")
+            || item.title.to_ascii_lowercase().contains("vr"))
+    });
+    (configured, running)
 }
 
 /// Clears any staged direct-launch env file so plain Steam UI opens normally when desired.

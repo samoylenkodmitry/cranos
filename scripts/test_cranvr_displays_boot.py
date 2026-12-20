@@ -85,9 +85,54 @@ def main() -> None:
             )
             assert "cranvr" in vr_state["dock_apps"], vr_state
 
-            # 4. Verify live VR status endpoint responds cleanly while standalone CranVR is open.
+            # 4. Verify live VR status and unified cranvr-host-core menu endpoints respond cleanly.
             vr_status = request("/vr/status")
-            assert "session" in vr_status and "stream_prefs" in vr_status and "protocol_version" in vr_status, vr_status
+            assert (
+                "session" in vr_status
+                and "stream_prefs" in vr_status
+                and "protocol_version" in vr_status
+                and "recommend" in vr_status
+            ), vr_status
+
+            vr_menu = request("/vr/menu")
+            listed_ids = [p["id"] for p in vr_menu.get("pages", []) if p.get("listed")]
+            for expected_id in (
+                "play",
+                "steam",
+                "stream",
+                "connection",
+                "desktop",
+                "recording",
+                "sound",
+                "wine",
+                "headset",
+                "host",
+                "log",
+            ):
+                assert expected_id in listed_ids, (expected_id, listed_ids)
+            stream_page = next(p for p in vr_menu["pages"] if p["id"] == "stream")
+            shapes = {item.get("shape") for item in stream_page["items"] if item.get("shape")}
+            assert "arc" in shapes and "gems" in shapes, shapes
+            has_recommend_btn = any(
+                (b.get("press") or {}).get("id") == "stream.recommend.test"
+                for item in stream_page["items"]
+                if item.get("kind") == "buttons"
+                for b in item.get("buttons", [])
+            )
+            assert has_recommend_btn, stream_page
+
+            # 4b. Apply a unified menu setting request and verify live update + ESP persistence.
+            set_resp = request(
+                "/vr/menu/request",
+                {"action": "set", "id": "mbps", "value": "200"},
+            )
+            assert set_resp.get("ok") is True, set_resp
+            vr_status_after = request("/vr/status")
+            assert vr_status_after["stream_prefs"]["bitrate_mbps"] == 200, vr_status_after
+            vr_menu_after = request("/vr/menu")
+            stream_after = next(p for p in vr_menu_after["pages"] if p["id"] == "stream")
+            mbps_item = next(i for i in stream_after["items"] if i.get("id") == "mbps")
+            assert mbps_item["value"] == "200", mbps_item
 
             # 5. Close both CranVR and System Settings cleanly back to idle dock.
             request("/desktop", {"action": "close", "app": "cranvr"})

@@ -1,0 +1,370 @@
+//! Unified CranVR menu model, ESP settings persistence, and `cranvr-host-core::pages` bridge.
+//!
+//! Ensures the Quest 3 VR hand console and the standalone CranOS `CranVR` desktop window execute
+//! the exact same canonical pages, 3D hologram `ChoiceShape`s, per-game options, Steam tab, and
+//! hardware recommendation presets as macOS `cranvr-app`.
+
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use std::net::Ipv4Addr;
+
+use cranos_runtime::system_config::VrConfig;
+use cranos_runtime::vr_bus::Codec as BusCodec;
+use cranos_runtime::vr_presentation::StreamPreferences;
+use cranvr_common::codec::StreamCodec;
+use cranvr_common::menu::{Button, Buttons, Item, Page, Style};
+use cranvr_host_core::app_model::{
+    AppModel, AppSettings, GameEntry, HeadsetInfo, HostPlatform, NativeStatus, PairedHeadset,
+    RecordingControls, SteamState, UsbStatus,
+};
+use cranvr_host_core::launch::{Engine, UNITY, UNREAL};
+use cranvr_host_core::pages::{pages as core_pages, vr_menu_json as core_vr_menu_json};
+use cranvr_host_core::recommend::{LinkSnapshot, RecommendState, StreamPath};
+use cranvr_host_core::DesktopWindowEntry;
+use cranvr_proto::discovery::DEFAULT_PORT;
+use cranvr_proto::identity::{KEY_LEN, to_hex};
+
+use crate::{desktop_bridge, fat32, fb, kprintln, net, vr_captures, vr_games, vr_runtime};
+
+/// Crash-safe JSON settings file on ESP matching macOS `app.json` field-for-field.
+pub const VR_SETTINGS_ESP_PATH: &str = "/esp/CRANVR.JSN";
+const MAX_VR_SETTINGS_BYTES: usize = 64 * 1024;
+
+/// Live CranVR session summary passed from `vr_host` into [`build_app_model`].
+pub struct SessionMenuView<'a> {
+    pub connected: bool,
+    pub is_cable: bool,
+    pub headset_name: Option<&'a str>,
+    pub link_kbps: Option<u32>,
+    pub desktop_enabled: Option<bool>,
+    pub lifted_window_ids: Vec<u32>,
+    pub recording_running: bool,
+    pub pending_approval: Option<(String, String)>,
+}
+
+/// Loads `/esp/CRANVR.JSN` via `AppSettings::read()`, falling back to defaults hydrated from
+/// `system_config::VrConfig` when first upgrading an installation.
+pub fn load_vr_settings(sys_vr: &VrConfig) -> AppSettings {
+    if let Ok(raw) = fat32::read_file(VR_SETTINGS_ESP_PATH, MAX_VR_SETTINGS_BYTES)
+        && let Ok(text) = core::str::from_utf8(&raw)
+    {
+        let reading = AppSettings::read(text);
+        if reading.broken.is_none() {
+            if !reading.unreadable.is_empty() {
+                kprintln!(
+                    "[vr] Restored {} with {} fallback field(s)",
+                    VR_SETTINGS_ESP_PATH,
+                    reading.unreadable.len()
+                );
+            }
+            return reading.settings;
+        }
+        kprintln!(
+            "[vr] Ignoring unreadable {} ({:?}); using defaults",
+            VR_SETTINGS_ESP_PATH,
+            reading.broken
+        );
+    }
+    let mut settings = AppSettings::default();
+    sync_stream_prefs_to_settings(sys_vr.stream, &mut settings);
+    if sys_vr.floor_offset_mm != 0 {
+        settings.floor_height_cm = Some((175 + sys_vr.floor_offset_mm / 10).clamp(120, 220));
+    }
+    settings
+}
+
+/// Crash-safely persists `settings` to `/esp/CRANVR.JSN` preserving unknown/unreadable entries.
+pub fn save_vr_settings(settings: &AppSettings) -> Result<(), String> {
+    let existing = fat32::read_file(VR_SETTINGS_ESP_PATH, MAX_VR_SETTINGS_BYTES)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let text = settings.file_text(existing.as_deref())?;
+    fat32::write_file_safe(VR_SETTINGS_ESP_PATH, text.as_bytes())
+        .map(|_| ())
+        .map_err(|e| format!("ESP CranVR settings write failed: {e}"))
+}
+
+/// Maps `AppSettings` stream preferences into CranOS's bare-metal `StreamPreferences`.
+pub fn sync_settings_to_stream_prefs(settings: &AppSettings, prefs: &mut StreamPreferences) {
+    prefs.refresh_hz = match settings.fps {
+        72 => 72,
+        80 => 80,
+        90 => 90,
+        _ => 120,
+    };
+    let pct = (settings.game_scale * 100.0 + 0.5) as u8;
+    prefs.scale_pct = if pct <= 65 {
+        60
+    } else if pct <= 77 {
+        70
+    } else if pct <= 92 {
+        85
+    } else {
+        100
+    };
+    prefs.bitrate_mbps = if settings.mbps == 0 {
+        None
+    } else {
+        Some(settings.mbps.clamp(50, 300))
+    };
+    prefs.preferred_codec = BusCodec::Hevc;
+    prefs.predict_poses = settings.predict_poses;
+}
+
+/// Maps CranOS's `StreamPreferences` back into `AppSettings` (e.g. after `/vr/stream` HTTP updates).
+pub fn sync_stream_prefs_to_settings(prefs: StreamPreferences, settings: &mut AppSettings) {
+    settings.fps = prefs.refresh_hz;
+    settings.game_scale = f32::from(prefs.scale_pct) / 100.0;
+    if let Some(mbps) = prefs.bitrate_mbps {
+        settings.mbps = mbps;
+    }
+    settings.stream_codec = match prefs.preferred_codec {
+        BusCodec::Hevc => StreamCodec::Hevc,
+        BusCodec::H264 => StreamCodec::Auto,
+    };
+    settings.predict_poses = prefs.predict_poses;
+}
+
+fn detect_game_engine(game: &vr_games::DiscoveredVrGame) -> Option<Engine> {
+    let lower = game.exe_rel.to_ascii_lowercase();
+    if lower.contains("beat saber")
+        || lower.contains("boneworks")
+        || lower.contains("bonelab")
+        || lower.contains("pistol whip")
+        || lower.contains("vrchat")
+    {
+        Some(UNITY)
+    } else if lower.contains("pavlov") {
+        Some(UNREAL)
+    } else {
+        None
+    }
+}
+
+fn host_lan_ipv4s() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    if let Some([a, b, c, d]) = net::primary_ipv4() {
+        out.push(Ipv4Addr::new(a, b, c, d));
+    }
+    out
+}
+
+/// Builds the canonical [`AppModel`] for `HostPlatform::CranOs` fed directly into
+/// `cranvr_host_core::pages::{pages, apply, vr_menu_json}`.
+pub fn build_app_model(
+    sess: &SessionMenuView<'_>,
+    paired_keys: &[[u8; KEY_LEN]],
+    recommend: &RecommendState,
+    log: &VecDeque<String>,
+    log_watching: bool,
+) -> AppModel {
+    let rt = vr_runtime::summary();
+    let (disp_w, disp_h) = fb::screen_dims();
+    let tracked_windows = desktop_bridge::local_windows();
+    let desktop_windows: Vec<DesktopWindowEntry> = tracked_windows
+        .iter()
+        .map(|w| DesktopWindowEntry {
+            window_id: w.window_id,
+            title: w.title.clone(),
+            owner: w.owner.clone(),
+            size_px: [w.bounds.width, w.bounds.height],
+            lifted: sess.lifted_window_ids.contains(&w.window_id),
+            liftable: sess.connected,
+        })
+        .collect();
+
+    let discovered = vr_games::list();
+    let mut game_program: Option<String> = None;
+    let games: Vec<GameEntry> = discovered
+        .iter()
+        .map(|g| {
+            let is_running = rt.game_runs
+                && rt
+                    .game_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&g.name));
+            if is_running {
+                game_program = Some(g.exe_rel.clone());
+            }
+            GameEntry {
+                app_id: g.app_id.clone(),
+                name: g.name.clone(),
+                program: Some(g.exe_rel.clone()),
+                playable: true,
+                engine: detect_game_engine(g),
+            }
+        })
+        .collect();
+    if rt.game_runs && game_program.is_none() {
+        game_program = rt.game_name.clone();
+    }
+
+    let (steam_configured, steam_running) = vr_games::steam_container_status();
+    let paired: Vec<PairedHeadset> = paired_keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let hex = to_hex(key);
+            let name = if i == 0
+                && let Some(live_name) = sess.headset_name
+            {
+                String::from(live_name)
+            } else {
+                format!("Quest Headset ({})", &hex[..hex.len().min(8)])
+            };
+            PairedHeadset { key: hex, name }
+        })
+        .collect();
+
+    let captures_root = vr_captures::active_storage_root()
+        .unwrap_or_else(|| String::from("RAM-only (no writable FAT32 storage)"));
+
+    let mut model = AppModel {
+        platform: HostPlatform::CranOs,
+        running: true,
+        headset: sess.connected.then(|| HeadsetInfo {
+            path: Some(StreamPath::of(sess.is_cable)),
+            link_kbps: sess.link_kbps,
+            codec: Some(StreamCodec::Hevc),
+        }),
+        game: if rt.game_runs {
+            rt.game_name.clone().or_else(|| Some(String::from("VR Game")))
+        } else {
+            None
+        },
+        game_program,
+        game_drew_frame: rt.eye_frames_submitted > 0,
+        desktop: Some((
+            sess.desktop_enabled.unwrap_or(true),
+            format!("Bare-metal CranOS desktop ({disp_w}x{disp_h})"),
+        )),
+        desktop_display_label: format!("Primary desktop: {disp_w}x{disp_h} px"),
+        desktop_windows,
+        desktop_layout_controls: true,
+        audio: Some((true, String::from("Bare-metal HDA & VR audio bus"))),
+        native: Some(NativeStatus {
+            port: DEFAULT_PORT,
+            paired,
+        }),
+        default_native_port: DEFAULT_PORT,
+        lan: host_lan_ipv4s(),
+        usb: UsbStatus {
+            adb_found: true,
+            looked: true,
+            blocked: None,
+            unauthorized: false,
+            ..Default::default()
+        },
+        log: log.clone(),
+        log_watching,
+        permissions: [true, true, true],
+        steam: if steam_configured {
+            SteamState::Ready
+        } else {
+            SteamState::NotInstalled
+        },
+        steamvr_installed: steam_configured,
+        rosetta: true,
+        steam_running,
+        steam_signed_in: !games.is_empty(),
+        games,
+        wine_engine_label: String::from("Bare-metal CranOS Venus + DXVK + Direct OpenXR"),
+        wine_prefix_label: String::from("Configured Steam VR container"),
+        recording_controls: Some(RecordingControls {
+            recording_running: sess.recording_running,
+            storage_detail: format!("Saves to {captures_root}/Pictures/Screenshots & Videos/Recordings"),
+            footer_note: String::from(
+                "Bare-metal CranOS records headset eye captures or zero-reencode RTX NVENC HEVC with zero Linux networking.",
+            ),
+        }),
+        recommend: recommend.clone(),
+        ..Default::default()
+    };
+    if let Some(ip) = model.lan.first() {
+        model.network.push(format!("Ethernet / LAN: {ip}:{DEFAULT_PORT}"));
+    }
+    model
+}
+
+/// Builds all canonical CranVR pages via `cranvr_host_core::pages::pages`, injecting only a
+/// temporary pairing-approval banner at the top of `play` while a new headset awaits approval.
+pub fn build_pages(
+    settings: &AppSettings,
+    model: &AppModel,
+    pending_approval: Option<&(String, String)>,
+) -> Vec<Page> {
+    let mut pages = core_pages(settings, model);
+    if let Some((headset_name, code)) = pending_approval
+        && let Some(play) = pages.iter_mut().find(|p| p.id == cranvr_host_core::pages::PLAY)
+    {
+        play.items.insert(
+            0,
+            Item::Buttons(Buttons {
+                title: format!("{headset_name} · Code {code}"),
+                detail: String::from("Verify this code matches the headset before approving."),
+                hint: String::new(),
+                buttons: vec![
+                    Button::run("Approve Headset", "vr.approve").styled(Style::Primary),
+                    Button::run("Deny", "vr.deny").styled(Style::Danger),
+                ],
+            }),
+        );
+        play.items.insert(
+            0,
+            Item::Heading {
+                text: String::from("Headset Pairing Request"),
+            },
+        );
+    }
+    pages
+}
+
+/// Builds the canonical `vr-menu.json` string sent to Quest 3 and served by `GET /vr/menu`.
+pub fn build_menu_json(
+    settings: &AppSettings,
+    model: &AppModel,
+    pending_approval: Option<&(String, String)>,
+    notice: Option<&str>,
+) -> String {
+    let mut val = core_vr_menu_json(settings, model, notice, None);
+    if pending_approval.is_some() {
+        let pages = build_pages(settings, model, pending_approval);
+        if let Ok(pages_val) = serde_json::to_value(pages) {
+            val["pages"] = pages_val;
+        }
+    }
+    val.to_string()
+}
+
+/// Builds a [`LinkSnapshot`] from live session state for [`crate::vr_bench::RecommendBench`].
+pub fn build_link_snapshot(
+    connected: bool,
+    is_cable: bool,
+    link_kbps: Option<u32>,
+    refresh_rates: &[f32],
+    eye_size: Option<[u32; 2]>,
+    stream_fps: Option<f32>,
+    decode_ms: Option<f32>,
+    mbps_set: Option<u64>,
+) -> LinkSnapshot {
+    LinkSnapshot {
+        connected,
+        path: connected.then(|| StreamPath::of(is_cable)),
+        link_kbps,
+        supports_eac: false,
+        supports_foveation: true,
+        refresh_rates: refresh_rates.iter().map(|&r| (r + 0.5) as u32).collect(),
+        eye: eye_size.map(|[w, h]| (w, h)),
+        stream_fps: stream_fps.map(f64::from),
+        rtt_ms: None,
+        network_ms: None,
+        decode_ms: decode_ms.map(f64::from),
+        loss_pct: None,
+        sent_mbps: None,
+        mbps_active: None,
+        mbps_set,
+    }
+}

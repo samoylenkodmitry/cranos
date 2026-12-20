@@ -110,8 +110,10 @@ mod render_bench;
 mod virtio_gpu;
 mod vfs_ro;
 mod wifi;
+mod vr_bench;
 mod vr_captures;
 mod vr_host;
+mod vr_menu;
 mod vr_runtime;
 mod vram_arbiter;
 mod vulkan_host;
@@ -3177,6 +3179,45 @@ fn kernel_main(
                 net::PendingHttpAction::VrSetStream { conn_idx, payload } => {
                     match vr_host::update_stream_config(&payload) {
                         Ok(json_body) => {
+                            let body = format!("{json_body}\n");
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => {
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&err)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                net::PendingHttpAction::VrMenu { conn_idx } => {
+                    let body = format!("{}\n", vr_host::menu_json());
+                    net::finish_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        body.as_bytes(),
+                    );
+                }
+                net::PendingHttpAction::VrMenuRequest { conn_idx, payload } => {
+                    match vr_host::apply_menu_request_json(&payload) {
+                        Ok(json_body) => {
+                            let menu = Rc::new(vr_host::local_menu_snapshot());
+                            let mut s = shared.borrow_mut();
+                            s.vr_menu = menu;
+                            s.notify();
+                            drop(s);
                             let body = format!("{json_body}\n");
                             net::finish_http_response(
                                 conn_idx,

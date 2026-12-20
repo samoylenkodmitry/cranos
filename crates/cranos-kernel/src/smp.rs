@@ -4,7 +4,7 @@ mod trampoline;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::acpi;
 use crate::cpu;
@@ -51,7 +51,153 @@ static LAPIC_TIMER_READY: AtomicBool = AtomicBool::new(false);
 static LAPIC_TICKS_PER_MS: AtomicU32 = AtomicU32::new(0);
 static BSP_APIC_ID: AtomicU32 = AtomicU32::new(0);
 static USE_MWAIT_IDLE: AtomicBool = AtomicBool::new(false);
+/// AMD Zen C2/CC6 ACPI I/O port (`MSR_AMD_CSTATE_BASE_ADDR[15:0] + 1`, e.g. `0x414` on Ryzen 9 3950X).
+static AMD_CC6_IO_PORT: AtomicU16 = AtomicU16::new(0);
+static AMD_CSTATE_BASE_MSR: AtomicU64 = AtomicU64::new(0);
+static AMD_CSTATE_CFG_MSR: AtomicU64 = AtomicU64::new(0);
+static AMD_IDLE_MAX_PSTATE: AtomicU32 = AtomicU32::new(u32::MAX);
+static AP_CSTATE_SYNCED: AtomicU32 = AtomicU32::new(0);
+static AP_IN_CC6: [AtomicBool; MAX_WORKERS] = [const { AtomicBool::new(false) }; MAX_WORKERS];
 static PRIMARY_APIC_IDS: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
+
+const MSR_AMD_CSTATE_BASE_ADDR: u32 = 0xC001_0073;
+const MSR_AMD_CSTATE_CFG: u32 = 0xC001_0296;
+const MSR_AMD_HWCR: u32 = 0xC001_0015;
+const MSR_AMD_PSTATE_CTL: u32 = 0xC001_0062;
+const MSR_AMD_PSTATE_DEF_BASE: u32 = 0xC001_0064;
+const HWCR_CPB_DIS: u64 = 1 << 25;
+const AP_IDLE_SPINS: u32 = 16_000;
+
+/// Ensures an AP or SMT sibling matches BSP's AMD Zen C-state MSRs and starts at the
+/// quietest idle P-state (`max_p`, boost off) so parked SMT siblings never vote for P0/boost
+/// and every physical core can power-gate into hardware CC6.
+fn sync_amd_idle_msrs_on_ap() {
+    let want_base = AMD_CSTATE_BASE_MSR.load(Ordering::Acquire);
+    if want_base != 0
+        && let Ok(cur) = crate::ring0::safe_rdmsr(MSR_AMD_CSTATE_BASE_ADDR)
+        && cur != want_base
+    {
+        unsafe { cpu::wrmsr(MSR_AMD_CSTATE_BASE_ADDR, want_base) };
+        AP_CSTATE_SYNCED.fetch_add(1, Ordering::Relaxed);
+    }
+    let want_cfg = AMD_CSTATE_CFG_MSR.load(Ordering::Acquire);
+    if want_cfg != 0
+        && let Ok(cur) = crate::ring0::safe_rdmsr(MSR_AMD_CSTATE_CFG)
+        && cur != want_cfg
+    {
+        unsafe { cpu::wrmsr(MSR_AMD_CSTATE_CFG, want_cfg) };
+    }
+    let max_p = AMD_IDLE_MAX_PSTATE.load(Ordering::Acquire);
+    if max_p != u32::MAX {
+        if let Ok(hwcr) = crate::ring0::safe_rdmsr(MSR_AMD_HWCR) {
+            let next = hwcr | HWCR_CPB_DIS;
+            if next != hwcr {
+                unsafe { cpu::wrmsr(MSR_AMD_HWCR, next) };
+            }
+        }
+        unsafe { cpu::wrmsr(MSR_AMD_PSTATE_CTL, u64::from(max_p)) };
+    }
+}
+
+/// Enters hardware AMD CC6 deep sleep (I/O C2 trigger port) when available on bare metal,
+/// otherwise falls back to architectural `sti; hlt; cli`.
+///
+/// The `sti` interrupt shadow guarantees the immediately following `in al, dx` or `hlt`
+/// executes atomically before any pending maskable interrupt fires, preventing missed wakeups.
+#[inline]
+pub fn enter_deep_idle_sti() {
+    let port = AMD_CC6_IO_PORT.load(Ordering::Acquire);
+    if port != 0 {
+        unsafe {
+            asm!(
+                "sti",
+                "in al, dx",
+                "in al, 0x80",
+                "cli",
+                in("dx") port,
+                out("al") _,
+                options(nomem, nostack),
+            );
+        }
+    } else {
+        unsafe { asm!("sti; hlt; cli", options(nomem, nostack)) };
+    }
+}
+
+/// Permanently parks an unused SMT sibling or late AP in the deepest available sleep state.
+/// On AMD Zen 2/3/4, both SMT siblings must request CC6 for the physical core to power-gate.
+fn park_forever_deep() -> ! {
+    if let Some(lapic) = current_lapic() {
+        lapic.mask_non_timer_lvts();
+        lapic.stop_timer(crate::idt::AP_SVM_WAKE_VECTOR as u32);
+    }
+    let port = AMD_CC6_IO_PORT.load(Ordering::Acquire);
+    loop {
+        if port != 0 {
+            unsafe {
+                asm!(
+                    "cli",
+                    "in al, dx",
+                    "in al, 0x80",
+                    in("dx") port,
+                    out("al") _,
+                    options(nomem, nostack),
+                );
+            }
+        } else {
+            unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+        }
+    }
+}
+
+fn probe_amd_cc6_port(is_hypervisor: bool) -> u16 {
+    if is_hypervisor {
+        return 0;
+    }
+    let leaf0 = __cpuid(0);
+    let mut vendor = [0u8; 12];
+    vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+    vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+    vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+    if &vendor != b"AuthenticAMD" {
+        return 0;
+    }
+    let leaf1 = __cpuid(1);
+    let base_fam = (leaf1.eax >> 8) & 0xF;
+    let ext_fam = (leaf1.eax >> 20) & 0xFF;
+    let family = if base_fam == 0xF {
+        base_fam + ext_fam
+    } else {
+        base_fam
+    };
+    if !matches!(family, 0x17 | 0x19 | 0x1A) {
+        return 0;
+    }
+    let Ok(msr) = crate::ring0::safe_rdmsr(MSR_AMD_CSTATE_BASE_ADDR) else {
+        return 0;
+    };
+    let base = (msr & 0xFFFF) as u16;
+    if (0x100..=0xFFFE).contains(&base) {
+        AMD_CSTATE_BASE_MSR.store(msr, Ordering::Release);
+        if let Ok(cfg) = crate::ring0::safe_rdmsr(MSR_AMD_CSTATE_CFG) {
+            AMD_CSTATE_CFG_MSR.store(cfg, Ordering::Release);
+        }
+        let mut valid_max = u32::MAX;
+        for p in 0u32..8 {
+            if let Ok(def) = crate::ring0::safe_rdmsr(MSR_AMD_PSTATE_DEF_BASE + p)
+                && (def & (1u64 << 63)) != 0
+            {
+                valid_max = p;
+            }
+        }
+        if valid_max != u32::MAX {
+            AMD_IDLE_MAX_PSTATE.store(valid_max, Ordering::Release);
+        }
+        base + 1
+    } else {
+        0
+    }
+}
 
 struct DedicatedSlot {
     gate: cranos_runtime::ap_service::DedicatedApGate,
@@ -158,28 +304,41 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     cpu::enable_simd_on_current_core();
     cpu::enable_nxe_on_current_core();
     cpu::configure_pat_wc();
+    sync_amd_idle_msrs_on_ap();
 
     let primary_slot = worker_id as usize;
     let primary = !is_smt_secondary_thread();
     let use_mwait = USE_MWAIT_IDLE.load(Ordering::Acquire);
+    let cc6_port = AMD_CC6_IO_PORT.load(Ordering::Acquire);
     // Snapshot the epoch before reporting readiness. The bootstrap processor
     // may dispatch its first job as soon as it sees the last reply.
     let mut last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
     let reply = unsafe { &(*(MAILBOX_PHYS as *const ApMailbox)).reply };
     if !reply.report(primary) || !primary {
-        // Park both SMT siblings and processors that missed the deadline.
-        loop {
-            unsafe { asm!("cli; hlt", options(nomem, nostack)) };
-        }
+        // Park both SMT siblings and processors that missed the deadline in CC6/HLT.
+        park_forever_deep();
+    }
+
+    if let Some(ref l) = current_lapic() {
+        l.enable();
+        l.mask_non_timer_lvts();
     }
 
     let mut idle_spins: u32 = 0;
     loop {
         let cur = DISPATCH.epoch.load(Ordering::Acquire);
         if cur == last_epoch {
-            if idle_spins < 80_000 {
+            if idle_spins < AP_IDLE_SPINS {
                 idle_spins += 1;
                 core::hint::spin_loop();
+            } else if cc6_port != 0 && primary_slot < MAX_WORKERS {
+                // Dekker SeqCst pair with `parallel_run` / `start_dedicated_aps`:
+                // guarantees an IPI wakeup whenever this AP enters hardware CC6.
+                AP_IN_CC6[primary_slot].store(true, Ordering::SeqCst);
+                if DISPATCH.epoch.load(Ordering::SeqCst) == last_epoch {
+                    enter_deep_idle_sti();
+                }
+                AP_IN_CC6[primary_slot].store(false, Ordering::Release);
             } else if use_mwait {
                 let addr = &DISPATCH.epoch as *const AtomicU64 as u64;
                 unsafe {
@@ -235,7 +394,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 // include this AP in a new `parallel_run` or dedicated launch first.
                 last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
                 let _ = slot.gate.acknowledge_handback();
-                idle_spins = 80_000;
+                idle_spins = AP_IDLE_SPINS;
             }
             continue;
         }
@@ -249,10 +408,10 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
                 f(primary_slot, total, ctx);
             }
             DONE.count.fetch_add(1, Ordering::Release);
-        } else if use_mwait {
+        } else if cc6_port != 0 || use_mwait {
             // Unused core for this dispatch (e.g. cores 8..15 during 8-core decode):
-            // return straight to MWAIT C1 sleep so it burns ~0 W instead of spinning!
-            idle_spins = 80_000;
+            // return straight to CC6/MWAIT sleep so it burns ~0 W instead of spinning.
+            idle_spins = AP_IDLE_SPINS;
         }
     }
 }
@@ -470,23 +629,25 @@ pub fn bsp_apic_id() -> u32 {
     BSP_APIC_ID.load(Ordering::Acquire)
 }
 
-/// Puts Core 0 (BSP) into low-power C1/C1E HLT until the next 4 ms LAPIC timer tick
-/// when idle between prompts. Falls back to `pause` if the LAPIC timer is unavailable.
+/// Puts Core 0 (BSP) into hardware CC6 deep sleep (or C1/C1E HLT) until the next
+/// 4 ms LAPIC timer tick or IPI when idle. Falls back to `pause` if LAPIC timer is unavailable.
 #[inline]
 pub fn idle_wait_tick() {
     if LAPIC_TIMER_READY.load(Ordering::Acquire) {
-        unsafe { asm!("sti; hlt; cli", options(nomem, nostack)) };
+        enter_deep_idle_sti();
     } else {
         cpu_relax();
     }
 }
 
 pub fn init(rsdp_addr: u64, pml4_phys: u64) {
-    // Enable hardware MONITOR/MWAIT C1 idle for APs on bare metal (skip in hypervisors).
+    // Enable hardware MONITOR/MWAIT C1 and AMD Zen CC6 deep sleep on bare metal (skip in VMs).
     let leaf1 = __cpuid(1);
     let has_monitor = (leaf1.ecx & (1 << 3)) != 0;
     let is_hypervisor = (leaf1.ecx & (1 << 31)) != 0;
     USE_MWAIT_IDLE.store(has_monitor && !is_hypervisor, Ordering::Release);
+    let cc6_port = probe_amd_cc6_port(is_hypervisor);
+    AMD_CC6_IO_PORT.store(cc6_port, Ordering::Release);
 
     let Some(madt) = acpi::parse_madt(rsdp_addr) else {
         kprintln!("[smp] ACPI MADT not found; running single-core");
@@ -579,13 +740,28 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
         kprintln!("[smp] Startup timed out at APIC ID {}. Stopping further starts.", id);
     }
 
+    let cc6_sleep_us = if LAPIC_TIMER_READY.load(Ordering::Relaxed)
+        && AMD_CC6_IO_PORT.load(Ordering::Relaxed) != 0
+    {
+        // Drain any LAPIC timer tick that pended during AP bringup, then time one clean CC6 sleep.
+        enter_deep_idle_sti();
+        let t0 = cpu::now_nanos();
+        enter_deep_idle_sti();
+        cpu::now_nanos().saturating_sub(t0) / 1_000
+    } else {
+        0
+    };
     kprintln!(
-        "[smp] Online: {} logical cores ({} physical cores), BSP apic_id={}, x2apic={}, mwait={}, bsp_hlt_timer={}",
+        "[smp] Online: {} logical cores ({} physical cores), BSP apic_id={}, x2apic={}, mwait={}, cc6_port={:#x}, cc6_cfg={:#x}, cc6_sleep_us={}, ap_cstate_synced={}, bsp_hlt_timer={}",
         online_cores(),
         physical_cores(),
         bsp_id,
         lapic.x2apic,
         USE_MWAIT_IDLE.load(Ordering::Relaxed),
+        AMD_CC6_IO_PORT.load(Ordering::Relaxed),
+        AMD_CSTATE_CFG_MSR.load(Ordering::Acquire),
+        cc6_sleep_us,
+        AP_CSTATE_SYNCED.load(Ordering::Acquire),
         LAPIC_TIMER_READY.load(Ordering::Relaxed)
     );
 }
@@ -657,9 +833,16 @@ pub unsafe fn start_dedicated_aps(tasks: &[(ApHandle, extern "C" fn(*mut ()), *m
             slot.fn_ptr.store(f as usize, Ordering::Release);
         }
     }
-    // Wake reserved APs from MWAIT without dispatching WorkFn on pooled APs.
+    // Wake reserved APs from MWAIT or hardware CC6 without dispatching WorkFn on pooled APs.
     DISPATCH.active_workers.store(0, Ordering::Relaxed);
-    DISPATCH.epoch.fetch_add(1, Ordering::Release);
+    DISPATCH.epoch.fetch_add(1, Ordering::SeqCst);
+    if AMD_CC6_IO_PORT.load(Ordering::Acquire) != 0 {
+        for &(handle, _, _) in tasks {
+            if handle.slot < MAX_WORKERS && AP_IN_CC6[handle.slot].load(Ordering::SeqCst) {
+                wake_ap(handle.apic_id);
+            }
+        }
+    }
 }
 
 /// Returns `true` once the AP owned by `handle` has exited its function and stopped its timer.
@@ -780,8 +963,18 @@ pub fn parallel_run<F: Fn(usize, usize) + Sync>(max_workers: usize, f: &F) {
         .ctx_ptr
         .store(f as *const F as *mut (), Ordering::Relaxed);
 
-    // Release fence via epoch increment wakes all APs within tens of nanoseconds.
-    DISPATCH.epoch.fetch_add(1, Ordering::Release);
+    // SeqCst epoch increment wakes spinning/MWAIT APs immediately; IPI wakes any CC6-parked APs.
+    DISPATCH.epoch.fetch_add(1, Ordering::SeqCst);
+    if AMD_CC6_IO_PORT.load(Ordering::Acquire) != 0 {
+        for slot in 1..workers {
+            if AP_IN_CC6[slot].load(Ordering::SeqCst) {
+                let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+                if apic_id != u32::MAX {
+                    wake_ap(apic_id);
+                }
+            }
+        }
+    }
 
     // Execute worker 0 on BSP immediately.
     f(0, workers);

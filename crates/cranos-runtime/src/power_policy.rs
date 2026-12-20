@@ -1,12 +1,22 @@
-//! Pure CPU P-state, thermal hysteresis, and fan-curve selection policy.
+//! Pure CPU P-state, thermal hysteresis, activity-rate gating, and fan-curve selection policy.
 //!
-//! Shared between bare-metal `cranos-kernel::power` and host-side tests so
-//! idle desktop silence, active LLM inference, and active Linux/GPU/VR guests
-//! follow one verified policy.
+//! Shared between bare-metal `cranos-kernel::power` and host-side tests so idle desktop silence,
+//! light apps, sustained GPU/VR workloads, and bare-metal LLM inference follow one verified policy.
 
-/// Hold duration after the most recent CPU or GPU workload activity before
-/// dropping back to silent idle P-state and fan curves.
+/// Hold duration after sustained CPU or GPU workload activity before dropping back to silent idle.
 pub const ACTIVE_HOLD_NS: u64 = 1_500_000_000;
+
+/// Sliding window duration used to separate real sustained load from sparse background wakeups
+/// (such as idle browser timers or low-rate desktop keepalive frames).
+pub const ACTIVITY_WINDOW_NS: u64 = 500_000_000;
+
+/// Minimum non-halted CPU activity samples within [`ACTIVITY_WINDOW_NS`] required to leave
+/// silent idle `P2` clocks (`~16` active slices/sec).
+pub const SUSTAINED_CPU_HITS: u32 = 8;
+
+/// Minimum GPU/Venus/NVENC submission samples within [`ACTIVITY_WINDOW_NS`] required to treat
+/// the GPU as actively loaded (`~24` submits/sec; ignores 2-3 FPS idle desktop refreshes).
+pub const SUSTAINED_GPU_HITS: u32 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -64,13 +74,14 @@ pub enum FanCurve {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkloadState {
+    pub llm_busy: bool,
     pub cpu_active: bool,
     pub gpu_active: bool,
 }
 
 impl WorkloadState {
     pub const fn is_active(self) -> bool {
-        self.cpu_active || self.gpu_active
+        self.llm_busy || self.cpu_active || self.gpu_active
     }
 }
 
@@ -81,8 +92,8 @@ pub const fn is_within_hold(now_ns: u64, last_ns: u64, hold_ns: u64) -> bool {
     last_ns != 0 && now_ns >= last_ns && (now_ns - last_ns) < hold_ns
 }
 
-/// Evaluates whether CPU and GPU workloads are currently active given live
-/// LLM busy state and the most recent recorded CPU/GPU activity timestamps.
+/// Evaluates whether CPU, GPU, and LLM workloads are currently active given live
+/// LLM busy state and the most recent sustained CPU/GPU activity timestamps.
 #[inline]
 pub const fn evaluate_workload(
     now_ns: u64,
@@ -93,35 +104,36 @@ pub const fn evaluate_workload(
     let gpu_active = is_within_hold(now_ns, last_gpu_busy_ns, ACTIVE_HOLD_NS);
     let cpu_active = llm_busy || gpu_active || is_within_hold(now_ns, last_busy_ns, ACTIVE_HOLD_NS);
     WorkloadState {
+        llm_busy,
         cpu_active,
         gpu_active,
     }
 }
 
-/// Advances the CPU thermal throttle tier (`0..=3`) with hysteresis for an effective
-/// temperature aligned to a 95 C target (`eff_cpu_c`):
-/// - Tier 0 (`< 93 C`, recover `<= 89 C`): P0 + CPB boost ON
-/// - Tier 1 (`93..95 C`, recover `<= 93 C`): P0 + CPB boost OFF
-/// - Tier 2 (`96..97 C`, recover `<= 95 C`): P1 + CPB boost OFF
-/// - Tier 3 (`>= 98 C`): P2 + CPB boost OFF
+/// Advances the CPU thermal throttle tier (`0..=3`) with hysteresis aligned to quiet-first
+/// desktop laptops (`eff_cpu_c` = smoothed temperature shifted for `target_temp_c`):
+/// - Tier 0 (`< 84 C`, recover `<= 80 C`): P0 + CPB boost ON (cool bursts only)
+/// - Tier 1 (`84..87 C`, recover `<= 83 C`): P0 + CPB boost OFF (base clock, ~50 W cooler)
+/// - Tier 2 (`88..91 C`, recover `<= 86 C`): P1 + CPB boost OFF
+/// - Tier 3 (`>= 92 C`, recover `<= 88 C`): P2 + CPB boost OFF
 pub const fn advance_thermal_tier(current_tier: u8, eff_cpu_c: u8) -> u8 {
     let mut tier = current_tier;
-    if eff_cpu_c >= 98 {
+    if eff_cpu_c >= 92 {
         tier = 3;
-    } else if eff_cpu_c >= 96 {
+    } else if eff_cpu_c >= 88 {
         if tier < 2 {
             tier = 2;
         }
-    } else if eff_cpu_c >= 93 && tier < 1 {
+    } else if eff_cpu_c >= 84 && tier < 1 {
         tier = 1;
     }
-    if tier == 3 && eff_cpu_c <= 95 {
+    if tier == 3 && eff_cpu_c <= 88 {
         tier = 2;
     }
-    if tier == 2 && eff_cpu_c <= 93 {
+    if tier == 2 && eff_cpu_c <= 86 {
         tier = 1;
     }
-    if tier == 1 && eff_cpu_c <= 89 {
+    if tier == 1 && eff_cpu_c <= 80 {
         tier = 0;
     }
     tier
@@ -160,10 +172,10 @@ pub const fn select_pstate(
 
 /// Selects the `(cpu_curve, gpu_curve)` pair for dual-sensor fan control.
 ///
-/// Active GPU workloads (Venus/NVENC/VR) switch the GPU fan curve to proactive
-/// `Turbo` cooling in `Auto` mode so discrete GPUs stay below thermal throttle
-/// limits instead of baking on the silent idle curve, while idle desktops and
-/// explicit `Quiet` mode stay on the silent curve.
+/// `Auto` keeps the quiet laptop curve (`QUIET-90-84`, with firm safety clamps at 96/98 C CPU
+/// and 89/90 C GPU) for idle desktop, browsers, and GPU/VR workloads so fans stay whisper-quiet
+/// whenever temperatures remain in range. Bare-metal LLM inference engages `ActiveCpu`; explicit
+/// `Turbo` enables aggressive cooling on both fans.
 pub const fn select_fan_curves(
     profile: PowerProfile,
     workload: WorkloadState,
@@ -172,9 +184,7 @@ pub const fn select_fan_curves(
         PowerProfile::Turbo => (FanCurve::Turbo, FanCurve::Turbo),
         PowerProfile::Quiet => (FanCurve::Quiet, FanCurve::Quiet),
         PowerProfile::Auto => {
-            if workload.gpu_active {
-                (FanCurve::ActiveCpu, FanCurve::Turbo)
-            } else if workload.is_active() {
+            if workload.llm_busy {
                 (FanCurve::ActiveCpu, FanCurve::Quiet)
             } else {
                 (FanCurve::Quiet, FanCurve::Quiet)

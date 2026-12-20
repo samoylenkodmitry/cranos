@@ -493,7 +493,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                             expired_possible: true,
                         };
                     }
-                    asm!("sti; hlt; cli", options(nomem, nostack));
+                    crate::smp::enter_deep_idle_sti();
                 }
                 (
                     PickDecision::Run {

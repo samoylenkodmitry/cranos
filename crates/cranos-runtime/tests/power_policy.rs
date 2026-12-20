@@ -16,25 +16,27 @@ fn idle_boot_never_treats_zero_timestamp_as_active() {
 }
 
 #[test]
-fn active_gpu_guest_boosts_cpu_pstate_and_enables_proactive_gpu_cooling() {
+fn sustained_gpu_guest_boosts_cpu_pstate_while_keeping_quiet_auto_fan_curve() {
     let t0 = 10_000_000_000u64;
     let state = evaluate_workload(t0 + 200_000_000, false, t0, t0);
     assert!(state.cpu_active);
     assert!(state.gpu_active);
+    assert!(!state.llm_busy);
     assert_eq!(select_pstate(PowerProfile::Auto, state, 0, 2), (0, true));
     assert_eq!(select_pstate(PowerProfile::Auto, state, 1, 2), (0, false));
     assert_eq!(select_pstate(PowerProfile::Auto, state, 2, 2), (1, false));
     assert_eq!(select_pstate(PowerProfile::Auto, state, 3, 2), (2, false));
     assert_eq!(
         select_fan_curves(PowerProfile::Auto, state),
-        (FanCurve::ActiveCpu, FanCurve::Turbo)
+        (FanCurve::Quiet, FanCurve::Quiet)
     );
 }
 
 #[test]
-fn cpu_only_guest_or_llm_keeps_gpu_fan_quiet_while_boosting_cpu() {
+fn bare_metal_llm_engages_active_cpu_fan_while_keeping_gpu_fan_quiet() {
     let t0 = 10_000_000_000u64;
-    let state = evaluate_workload(t0 + 200_000_000, false, t0, 0);
+    let state = evaluate_workload(t0 + 200_000_000, true, t0, 0);
+    assert!(state.llm_busy);
     assert!(state.cpu_active);
     assert!(!state.gpu_active);
     assert_eq!(select_pstate(PowerProfile::Auto, state, 0, 2), (0, true));
@@ -59,6 +61,7 @@ fn guest_returns_to_silent_idle_after_hold_window_expires() {
 #[test]
 fn quiet_and_turbo_profiles_preserve_explicit_user_choice() {
     let active_gpu = WorkloadState {
+        llm_busy: false,
         cpu_active: true,
         gpu_active: true,
     };
@@ -70,6 +73,7 @@ fn quiet_and_turbo_profiles_preserve_explicit_user_choice() {
     );
 
     let idle = WorkloadState {
+        llm_busy: false,
         cpu_active: false,
         gpu_active: false,
     };
@@ -81,26 +85,25 @@ fn quiet_and_turbo_profiles_preserve_explicit_user_choice() {
 }
 
 #[test]
-fn thermal_tier_keeps_cpb_boost_until_93c_and_preserves_safety_clamps() {
-    // 86..92 C remains tier 0 (CPB boost ON) so warm Zen laptops stay at full single-thread boost.
+fn thermal_tier_gates_cpb_boost_at_84c_and_steps_down_quietly_with_hysteresis() {
     let mut tier = 0;
-    for t in [75u8, 86, 88, 92] {
+    for t in [55u8, 72, 80, 83] {
         tier = advance_thermal_tier(tier, t);
         assert_eq!(tier, 0, "expected tier 0 at {t} C");
     }
-    // 93 C enters tier 1 (P0 without boost), hysteresis holds until <= 89 C.
-    tier = advance_thermal_tier(tier, 93);
+    // 84 C disables CPB boost (tier 1: P0 base clock), hysteresis holds until <= 80 C.
+    tier = advance_thermal_tier(tier, 84);
     assert_eq!(tier, 1);
-    assert_eq!(advance_thermal_tier(tier, 90), 1);
-    assert_eq!(advance_thermal_tier(tier, 89), 0);
+    assert_eq!(advance_thermal_tier(tier, 81), 1);
+    assert_eq!(advance_thermal_tier(tier, 80), 0);
 
-    // 96 C enters tier 2 (P1), 98 C enters tier 3 (P2), stepping down cleanly with hysteresis.
-    tier = advance_thermal_tier(1, 96);
+    // 88 C enters tier 2 (P1), 92 C enters tier 3 (P2), stepping down cleanly with hysteresis.
+    tier = advance_thermal_tier(1, 88);
     assert_eq!(tier, 2);
-    assert_eq!(advance_thermal_tier(tier, 94), 2);
-    assert_eq!(advance_thermal_tier(tier, 93), 1);
-    tier = advance_thermal_tier(2, 98);
+    assert_eq!(advance_thermal_tier(tier, 87), 2);
+    assert_eq!(advance_thermal_tier(tier, 86), 1);
+    tier = advance_thermal_tier(2, 92);
     assert_eq!(tier, 3);
-    assert_eq!(advance_thermal_tier(tier, 96), 3);
-    assert_eq!(advance_thermal_tier(tier, 95), 2);
+    assert_eq!(advance_thermal_tier(tier, 89), 3);
+    assert_eq!(advance_thermal_tier(tier, 88), 2);
 }

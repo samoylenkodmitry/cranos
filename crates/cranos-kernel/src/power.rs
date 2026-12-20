@@ -23,8 +23,8 @@ use crate::pci::{pci_read32, pci_write32};
 use crate::serial::{inb, outb};
 use crate::smp;
 use cranos_runtime::power_policy::{
-    ACTIVE_HOLD_NS, FanCurve, advance_thermal_tier, evaluate_workload, is_within_hold,
-    select_fan_curves, select_pstate,
+    ACTIVE_HOLD_NS, ACTIVITY_WINDOW_NS, FanCurve, SUSTAINED_CPU_HITS, SUSTAINED_GPU_HITS,
+    advance_thermal_tier, evaluate_workload, is_within_hold, select_fan_curves, select_pstate,
 };
 pub use cranos_runtime::power_policy::PowerProfile;
 
@@ -134,9 +134,53 @@ static LAST_TICK_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_GPU_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_GPU_POLL_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_PILL_UPDATE_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_PILL_CPU_C: AtomicU8 = AtomicU8::new(0);
+static LAST_PILL_GPU_C: AtomicU8 = AtomicU8::new(0);
+static LAST_PILL_DUTY: AtomicU8 = AtomicU8::new(0);
+static ACTIVITY_WIN_START_NS: AtomicU64 = AtomicU64::new(0);
+static ACTIVITY_CPU_HITS: AtomicU32 = AtomicU32::new(0);
+static ACTIVITY_GPU_HITS: AtomicU32 = AtomicU32::new(0);
 static FORCE_TICK: AtomicBool = AtomicBool::new(false);
 // 0 = P0+boost, 1 = P0 no-boost, 2 = P1 no-boost, 3 = P2 no-boost
 static THERMAL_TIER: AtomicU8 = AtomicU8::new(0);
+
+// 10-sample moving average ring buffers (`SMOOTH_SAMPLES=10`)
+// so single-sample Tctl spikes never rev fans or jitter the header pill.
+const SMOOTH_SAMPLES: usize = 10;
+static CPU_HIST: [AtomicU8; SMOOTH_SAMPLES] = [const { AtomicU8::new(0) }; SMOOTH_SAMPLES];
+static CPU_HIST_IDX: AtomicU8 = AtomicU8::new(0);
+static CPU_HIST_LEN: AtomicU8 = AtomicU8::new(0);
+static SMOOTH_CPU_C: AtomicU8 = AtomicU8::new(0);
+
+static GPU_HIST: [AtomicU8; SMOOTH_SAMPLES] = [const { AtomicU8::new(0) }; SMOOTH_SAMPLES];
+static GPU_HIST_IDX: AtomicU8 = AtomicU8::new(0);
+static GPU_HIST_LEN: AtomicU8 = AtomicU8::new(0);
+static SMOOTH_GPU_C: AtomicU8 = AtomicU8::new(0);
+
+fn record_smoothed(
+    hist: &[AtomicU8; SMOOTH_SAMPLES],
+    idx_atom: &AtomicU8,
+    len_atom: &AtomicU8,
+    out_atom: &AtomicU8,
+    sample: u8,
+) -> u8 {
+    let idx = (idx_atom.load(Ordering::Relaxed) as usize) % SMOOTH_SAMPLES;
+    hist[idx].store(sample, Ordering::Relaxed);
+    idx_atom.store(((idx + 1) % SMOOTH_SAMPLES) as u8, Ordering::Relaxed);
+    let len = len_atom
+        .load(Ordering::Relaxed)
+        .saturating_add(1)
+        .min(SMOOTH_SAMPLES as u8);
+    len_atom.store(len, Ordering::Relaxed);
+    let mut sum = 0u32;
+    for slot in &hist[..len as usize] {
+        sum += slot.load(Ordering::Relaxed) as u32;
+    }
+    let avg = (sum / (len as u32).max(1)) as u8;
+    out_atom.store(avg, Ordering::Release);
+    avg
+}
 
 fn ec_wait_ibf_clear() -> bool {
     for _ in 0..40_000 {
@@ -506,7 +550,10 @@ pub fn init() {
         if let Some(gt) = init_gpu_t {
             LAST_GPU_TEMP_C.store(gt, Ordering::Release);
         }
-        let init_cpu = interpolate_curve_shifted(init_cpu_t, &QUIET95_CPU_T, &QUIET95_CPU_D, 0);
+        // Cap initial boot fan duty against transient single-sample UEFI POST thermal spikes;
+        // real sustained heat >= 96 C still triggers the immediate emergency clamp on tick 1.
+        let init_cpu =
+            interpolate_curve_shifted(init_cpu_t.min(93), &QUIET95_CPU_T, &QUIET95_CPU_D, 0);
         let init_gpu = match init_gpu_t {
             Some(gt) => interpolate_curve_shifted(gt, &QUIET95_GPU_T, &QUIET95_GPU_D, 0),
             None => GPU_FAIL_DUTY_IDLE,
@@ -595,55 +642,75 @@ pub fn thermal_cooldown_ms() -> u64 {
 
 fn pre_spin_fans(include_gpu: bool) {
     let now = cpu::now_nanos().max(1);
-    LAST_BUSY_NS.store(now, Ordering::Relaxed);
-    if include_gpu {
-        LAST_GPU_BUSY_NS.store(now, Ordering::Relaxed);
-    }
     let prof = profile();
-    if HAS_CLEVO_EC.load(Ordering::Acquire) && prof != PowerProfile::Quiet {
-        let m_cpu = MANUAL_CPU_FAN.load(Ordering::Acquire);
-        let m_gpu = MANUAL_GPU_FAN.load(Ordering::Acquire);
-        let cpu_floor: u8 = if prof == PowerProfile::Turbo { 215 } else { 185 };
-        let gpu_floor: u8 = if include_gpu {
-            if prof == PowerProfile::Turbo { 210 } else { 175 }
-        } else {
-            45
-        };
-        let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
-        let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed);
-        let next_cpu = if m_cpu > 0 { m_cpu } else { cur_cpu.max(cpu_floor) };
-        let next_gpu = if m_gpu > 0 { m_gpu } else { cur_gpu.max(gpu_floor) };
-        if next_cpu != cur_cpu || next_gpu != cur_gpu {
-            LAST_CPU_DUTY.store(next_cpu, Ordering::Release);
-            LAST_GPU_DUTY.store(next_gpu, Ordering::Release);
-            let _ = clevo_write_fan_duties(next_cpu, next_gpu);
+    if prof == PowerProfile::Turbo {
+        LAST_BUSY_NS.store(now, Ordering::Relaxed);
+        if include_gpu {
+            LAST_GPU_BUSY_NS.store(now, Ordering::Relaxed);
         }
+        if HAS_CLEVO_EC.load(Ordering::Acquire) {
+            let m_cpu = MANUAL_CPU_FAN.load(Ordering::Acquire);
+            let m_gpu = MANUAL_GPU_FAN.load(Ordering::Acquire);
+            let cpu_floor: u8 = 215;
+            let gpu_floor: u8 = if include_gpu { 210 } else { 45 };
+            let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
+            let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed);
+            let next_cpu = if m_cpu > 0 { m_cpu } else { cur_cpu.max(cpu_floor) };
+            let next_gpu = if m_gpu > 0 { m_gpu } else { cur_gpu.max(gpu_floor) };
+            if next_cpu != cur_cpu || next_gpu != cur_gpu {
+                LAST_CPU_DUTY.store(next_cpu, Ordering::Release);
+                LAST_GPU_DUTY.store(next_gpu, Ordering::Release);
+                let _ = clevo_write_fan_duties(next_cpu, next_gpu);
+            }
+        }
+        LAST_TICK_NS.store(0, Ordering::Relaxed);
+        tick(!include_gpu);
+    } else if !include_gpu {
+        // Bare-metal LLM inference starts: promote CPU P-state immediately while letting the
+        // smooth curve ramp fans organically without an abrupt jet-engine pre-spin blast.
+        LAST_BUSY_NS.store(now, Ordering::Relaxed);
+        LAST_TICK_NS.store(0, Ordering::Relaxed);
+        tick(true);
     }
-    LAST_TICK_NS.store(0, Ordering::Relaxed);
-    tick(!include_gpu);
 }
 
-/// Pre-spins the Clevo CPU fan immediately when an LLM prefill/generation starts in Auto
-/// or Turbo mode so the heatsink clears heat before Tctl reaches the 95-97 C step-down
-/// threshold instead of reacting 3-4 seconds late after P2 throttling already latched.
+/// Promotes clocks when a bare-metal LLM prefill/generation starts (and pre-spins fans in Turbo).
 pub fn pre_spin_for_workload() {
     pre_spin_fans(false);
 }
 
-/// Pre-spins CPU and GPU fans before launching a heavy Direct-GPU or Shared-Venus guest
-/// so the discrete GPU heatsink cools proactively before shaders and VR rendering start.
+/// Pre-spins CPU and GPU fans in explicit `Turbo` mode before launching a GPU guest; in `Auto`
+/// and `Quiet` modes, leaves the silent laptop fan curve undisturbed.
 pub fn pre_spin_for_gpu_workload() {
     pre_spin_fans(true);
 }
 
-/// Records non-idle CPU (and optionally GPU/Venus/NVENC) work from a running guest VM so
-/// Auto mode boosts out of silent idle P2 and engages proactive GPU cooling without waking
-/// on idle `VMEXIT_HLT` polls.
+/// Records one non-idle CPU (and optionally GPU/Venus/NVENC) activity sample from a guest VM.
+/// Sparse background wakeups (idle browser timers or 2-3 FPS VR desktop refreshes) stay below the
+/// sliding-window threshold so idle desktops remain locked in silent `P2` + quiet fan curves.
 pub fn note_guest_activity(gpu_active: bool) {
     let now = cpu::now_nanos().max(1);
-    let prev_cpu = LAST_BUSY_NS.swap(now, Ordering::Relaxed);
-    let mut woke = !is_within_hold(now, prev_cpu, ACTIVE_HOLD_NS);
-    if gpu_active {
+    let win_start = ACTIVITY_WIN_START_NS.load(Ordering::Relaxed);
+    if win_start == 0 || now.saturating_sub(win_start) >= ACTIVITY_WINDOW_NS {
+        ACTIVITY_WIN_START_NS.store(now, Ordering::Relaxed);
+        ACTIVITY_CPU_HITS.store(1, Ordering::Relaxed);
+        ACTIVITY_GPU_HITS.store(u32::from(gpu_active), Ordering::Relaxed);
+        return;
+    }
+    let cpu_hits = ACTIVITY_CPU_HITS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    let gpu_hits = if gpu_active {
+        ACTIVITY_GPU_HITS.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    } else {
+        0
+    };
+    let mut woke = false;
+    if cpu_hits >= SUSTAINED_CPU_HITS {
+        let prev_cpu = LAST_BUSY_NS.swap(now, Ordering::Relaxed);
+        if !is_within_hold(now, prev_cpu, ACTIVE_HOLD_NS) {
+            woke = true;
+        }
+    }
+    if gpu_active && gpu_hits >= SUSTAINED_GPU_HITS {
         let prev_gpu = LAST_GPU_BUSY_NS.swap(now, Ordering::Relaxed);
         if !is_within_hold(now, prev_gpu, ACTIVE_HOLD_NS) {
             woke = true;
@@ -682,10 +749,8 @@ pub fn tick(busy: bool) -> bool {
     };
     LAST_TICK_NS.store(now, Ordering::Relaxed);
 
-    let prev_temp = LAST_TEMP_C.load(Ordering::Relaxed);
     let prev_pstate = TARGET_PSTATE.load(Ordering::Relaxed);
     let prev_boost = TARGET_BOOST.load(Ordering::Relaxed);
-    let prev_cpu_duty = LAST_CPU_DUTY.load(Ordering::Relaxed);
     let temp_opt = read_cpu_temp_c();
     if let Some(t) = temp_opt {
         LAST_TEMP_C.store(t, Ordering::Release);
@@ -699,30 +764,40 @@ pub fn tick(busy: bool) -> bool {
             INTEL_CUR_MHZ.store(mhz, Ordering::Release);
         }
     }
-    let cpu_t = temp_opt.unwrap_or(prev_temp);
+    let cpu_t = temp_opt.unwrap_or(LAST_TEMP_C.load(Ordering::Relaxed));
+    let smooth_cpu_t = if cpu_t > 0 {
+        record_smoothed(&CPU_HIST, &CPU_HIST_IDX, &CPU_HIST_LEN, &SMOOTH_CPU_C, cpu_t)
+    } else {
+        0
+    };
 
-    // Poll live EC GPU temp every 1.0 s (every 400 ms when warm >= 80 C)
+    // Poll live EC GPU temp every 2.0 s (every 500 ms when warm >= 80 C)
     let prev_gpu_t = LAST_GPU_TEMP_C.load(Ordering::Relaxed);
     if HAS_CLEVO_EC.load(Ordering::Acquire) {
         let gpu_iv = if prev_gpu_t >= 80 {
-            400_000_000
+            500_000_000
         } else {
-            1_000_000_000
+            2_000_000_000
         };
         if now.saturating_sub(LAST_GPU_POLL_NS.load(Ordering::Relaxed)) >= gpu_iv {
             LAST_GPU_POLL_NS.store(now, Ordering::Relaxed);
             if let Some(gt) = read_clevo_ec_gpu_temp_c() {
                 LAST_GPU_TEMP_C.store(gt, Ordering::Release);
+                let _ = record_smoothed(&GPU_HIST, &GPU_HIST_IDX, &GPU_HIST_LEN, &SMOOTH_GPU_C, gt);
             }
         }
     }
     let gpu_t = LAST_GPU_TEMP_C.load(Ordering::Acquire);
+    let smooth_gpu_t = {
+        let s = SMOOTH_GPU_C.load(Ordering::Acquire);
+        if s >= 25 { s } else { gpu_t }
+    };
 
     let target_c = TARGET_TEMP_C.load(Ordering::Acquire);
     let shift_down = 95u8.saturating_sub(target_c);
 
-    // Load-aware P-state thresholds aligned to target_c (default 95 C) via `advance_thermal_tier`.
-    let eff_cpu = cpu_t.saturating_add(shift_down);
+    // Load-aware P-state thresholds use smoothed CPU temp (raw safety clamps stay instant below).
+    let eff_cpu = smooth_cpu_t.max(cpu_t.saturating_sub(4)).saturating_add(shift_down);
     let tier = advance_thermal_tier(THERMAL_TIER.load(Ordering::Relaxed), eff_cpu);
     THERMAL_TIER.store(tier, Ordering::Relaxed);
 
@@ -735,8 +810,8 @@ pub fn tick(busy: bool) -> bool {
     }
 
     // Dual-sensor Clevo EC fan control:
-    // - Idle (or explicit Quiet mode): exact samarch QUIET-95 silent curve up to 95 C!
-    // - Active LLM/guest Auto mode: proactive CPU cooling (and active GPU cooling under GPU/VR load).
+    // - Auto / Quiet: quiet laptop fan curve using 10-sample smoothed temperatures.
+    // - Raw instantaneous temperatures still drive immediate 96/98 C CPU and 89/90 C GPU clamps.
     if HAS_CLEVO_EC.load(Ordering::Acquire) {
         let (cpu_curve, gpu_curve) = select_fan_curves(prof, workload);
         let (cpu_ts, cpu_ds) = match cpu_curve {
@@ -754,12 +829,12 @@ pub fn tick(busy: bool) -> bool {
         let target_cpu = if m_cpu > 0 {
             m_cpu
         } else {
-            interpolate_curve_shifted(cpu_t.max(40), cpu_ts, cpu_ds, shift_down)
+            interpolate_curve_shifted(smooth_cpu_t.max(40), cpu_ts, cpu_ds, shift_down)
         };
         let target_gpu = if m_gpu > 0 {
             m_gpu
-        } else if gpu_t >= 25 {
-            interpolate_curve_shifted(gpu_t, gpu_ts, gpu_ds, 0)
+        } else if smooth_gpu_t >= 25 {
+            interpolate_curve_shifted(smooth_gpu_t, gpu_ts, gpu_ds, 0)
         } else if is_active || cpu_t >= 90 {
             GPU_FAIL_DUTY_ACTIVE
         } else {
@@ -769,26 +844,35 @@ pub fn tick(busy: bool) -> bool {
         let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
         let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed);
 
-        // Fast ramp-up (+110/s) under active LLM load; gentle silent ramp (+20/s up, -7/s down) at idle.
-        let up_rate: u64 = if is_active && prof != PowerProfile::Quiet {
-            110
+        // Gentle silent ramp (+20/s up, -7/s down) matching thermal-throttle; faster in LLM/Turbo.
+        let up_rate: u64 = if (workload.llm_busy && prof != PowerProfile::Quiet)
+            || prof == PowerProfile::Turbo
+        {
+            80
         } else {
             20
         };
-        let slew = |cur: u8, target: u8| -> u8 {
+        let slew = |cur: u8, target: u8, cooled_c: u8| -> u8 {
             if target > cur {
                 let step = ((up_rate * dt_ms) / 1000).max(2) as u8;
                 cur.saturating_add(step).min(target)
             } else if target < cur {
-                let step = ((7u64 * dt_ms) / 1000).max(1) as u8;
+                // Step down briskly (-25/s) when far above target and already cool,
+                // then glide smoothly (-7/s) once near steady-state silence.
+                let down_rate: u64 = if cur.saturating_sub(target) > 30 && cooled_c < 93 {
+                    25
+                } else {
+                    7
+                };
+                let step = ((down_rate * dt_ms) / 1000).max(1) as u8;
                 cur.saturating_sub(step).max(target)
             } else {
                 cur
             }
         };
 
-        let mut next_cpu = slew(cur_cpu, target_cpu);
-        let mut next_gpu = slew(cur_gpu, target_gpu);
+        let mut next_cpu = slew(cur_cpu, target_cpu, cpu_t);
+        let mut next_gpu = slew(cur_gpu, target_gpu, gpu_t);
 
         // Fast firm clamps (bypass gentle up-slew): CPU >= 96 C -> 190, GPU >= 89 C -> 185
         let cpu_high_t = 96u8.saturating_sub(shift_down);
@@ -831,12 +915,27 @@ pub fn tick(busy: bool) -> bool {
     let cur_pstate = TARGET_PSTATE.load(Ordering::Relaxed);
     let cur_boost = TARGET_BOOST.load(Ordering::Relaxed);
     let cur_cpu_duty = LAST_CPU_DUTY.load(Ordering::Relaxed);
-    prev_temp != cpu_t
-        || prev_gpu_t != gpu_t
-        || prev_pstate != cur_pstate
+    let pill_cpu = LAST_PILL_CPU_C.load(Ordering::Relaxed);
+    let pill_gpu = LAST_PILL_GPU_C.load(Ordering::Relaxed);
+    let pill_duty = LAST_PILL_DUTY.load(Ordering::Relaxed);
+    let pill_age_ns = now.saturating_sub(LAST_PILL_UPDATE_NS.load(Ordering::Relaxed));
+    // Avoid idle top-bar repaint loops that bump `fb::content_seq()` and wake VR NVENC.
+    let pill_changed = prev_pstate != cur_pstate
         || prev_boost != cur_boost
-        || prev_cpu_duty != cur_cpu_duty
         || last == 0
+        || pill_cpu.abs_diff(smooth_cpu_t) >= 4
+        || pill_gpu.abs_diff(smooth_gpu_t) >= 4
+        || (pill_age_ns >= 30_000_000_000
+            && (pill_cpu.abs_diff(smooth_cpu_t) >= 2
+                || pill_gpu.abs_diff(smooth_gpu_t) >= 2
+                || pill_duty.abs_diff(cur_cpu_duty) >= 12));
+    if pill_changed {
+        LAST_PILL_UPDATE_NS.store(now, Ordering::Relaxed);
+        LAST_PILL_CPU_C.store(smooth_cpu_t, Ordering::Relaxed);
+        LAST_PILL_GPU_C.store(smooth_gpu_t, Ordering::Relaxed);
+        LAST_PILL_DUTY.store(cur_cpu_duty, Ordering::Relaxed);
+    }
+    pill_changed
 }
 
 pub fn snapshot() -> PowerSnapshot {
@@ -885,8 +984,12 @@ pub fn snapshot() -> PowerSnapshot {
 
 pub fn format_header_pill() -> String {
     let s = snapshot();
-    if let Some(t) = s.temp_c {
-        let gpu_part = if let Some(gt) = s.gpu_temp_c {
+    let smooth_cpu = SMOOTH_CPU_C.load(Ordering::Acquire);
+    let smooth_gpu = SMOOTH_GPU_C.load(Ordering::Acquire);
+    let display_cpu = if smooth_cpu > 0 { Some(smooth_cpu) } else { s.temp_c };
+    let display_gpu = if smooth_gpu >= 25 { Some(smooth_gpu) } else { s.gpu_temp_c };
+    if let Some(t) = display_cpu {
+        let gpu_part = if let Some(gt) = display_gpu {
             format!(" GPU {}C", gt)
         } else {
             String::new()

@@ -250,6 +250,11 @@ fn storage_service_slot() -> std::sync::MutexGuard<'static, crate::build_job::Sl
     STORAGE_SERVICE_SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Returns `true` while the isolated `storage-service` VM job slot is active.
+pub fn is_storage_service_running() -> bool {
+    storage_service_slot().busy()
+}
+
 /// Spawns the single isolated multi-FS `storage-service` micro-VM on the shared AP pool.
 pub fn start_storage_service_vm() -> Result<(), String> {
     let mut slot = storage_service_slot();
@@ -3015,13 +3020,16 @@ fn start_guest_inner(
     let Some(mut target) = crate::live_window::catalog().get(index).cloned() else {
         return "error: unknown Linux application".into();
     };
-    if temporary { target.home = None; }
+    if temporary {
+        target.home = None;
+        target.home_dir = None;
+    }
     let mut jobs = guests();
     let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
         return "error: all Linux application slots are in use".into();
     };
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = match crate::live_window::Lease::application(id, index, target.home.is_some()) {
+    let mut lease = match crate::live_window::Lease::application(id, index, target.has_persistent_home()) {
         Ok(lease) => lease,
         Err(reason) => return format!("error: {reason}"),
     };

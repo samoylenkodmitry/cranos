@@ -198,8 +198,13 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         unsigned long mflags = MS_NOATIME | MS_NODEV | MS_NOSUID | (want_rw ? 0UL : MS_RDONLY);
         const char *opts = "";
         const char *ro_opts = "";
-        if (strcmp(fs, "ext4") == 0 && want_rw) {
-            opts = "commit=1,errors=remount-ro";
+        if (strcmp(fs, "ext4") == 0) {
+            if (want_rw) {
+                opts = "commit=1,errors=remount-ro";
+            } else {
+                opts = "noload";
+            }
+            ro_opts = "noload";
         } else if (strcmp(fs, "ntfs3") == 0) {
             opts = "iocharset=utf8";
             ro_opts = "iocharset=utf8";
@@ -586,6 +591,7 @@ int main(void) {
 
     uint64_t confirmed = vmcall2(HC_STORAGE_SVC_HELLO, (uint64_t)(uintptr_t)report, strlen(report));
     fprintf(stderr, "[storage-svc] HELLO confirmed=%llu\n", (unsigned long long)confirmed);
+    fflush(stderr);
 
     uint8_t *buf = NULL;
     if (posix_memalign((void **)&buf, 4096, VFS_BUF_BYTES) != 0 || !buf) {

@@ -269,6 +269,65 @@ pub fn SystemWindowView(
                                 );
                             }
 
+                            let stor_svc = crate::storage_bridge::snapshot_status();
+                            let sh_svc = Rc::clone(&sh_s);
+                            let svc_running = stor_svc.state != "stopped";
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    Text(
+                                        format!(
+                                            "Multi-FS Storage Service (state={}, {} partition(s))",
+                                            stor_svc.state,
+                                            stor_svc.partitions.len()
+                                        ),
+                                        Modifier::empty(),
+                                        de_txt(accent_cyan, 13.0),
+                                    );
+                                    let sh_btn = Rc::clone(&sh_svc);
+                                    if svc_running {
+                                        DeBtn(
+                                            String::from("Sync & Unmount"),
+                                            Color::from_rgb_u8(74, 34, 24),
+                                            accent_amber,
+                                            move || {
+                                                sh_btn.borrow_mut().actions.push(UiAction::StopStorageService);
+                                            },
+                                        );
+                                    } else {
+                                        DeBtn(
+                                            String::from("Start Multi-FS Service"),
+                                            Color::from_rgb_u8(20, 78, 56),
+                                            accent_green,
+                                            move || {
+                                                sh_btn.borrow_mut().actions.push(UiAction::StartStorageService);
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+                            for p in &crate::storage_bridge::snapshot_status().partitions {
+                                let mode_lbl = if p.rw { "RW" } else { "RO" };
+                                let col = if p.owner == "storage_service" && p.rw {
+                                    accent_green
+                                } else if p.owner == "legacy_cranvol" {
+                                    accent_amber
+                                } else {
+                                    text_primary
+                                };
+                                Text(
+                                    format!(
+                                        "/{}  ({})  |  {} MiB  |  owner={} [{}]",
+                                        p.vol, p.fs, p.mib, p.owner, mode_lbl
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(col, 11.5),
+                                );
+                            }
+
                             Text(
                                 format!("NVMe Storage ({} namespace(s))", stor_s.disks.len()),
                                 Modifier::empty(),
@@ -416,10 +475,15 @@ pub fn SystemWindowView(
                                                     Modifier::empty(),
                                                     de_txt(text_muted, 11.5),
                                                 );
-                                                for mib in [512usize, 1344, 2048, 4096, 6144, 8192] {
+                                                for mib in [0usize, 512, 1344, 2048, 4096, 6144, 8192] {
                                                     let sr = Rc::clone(&s_ram);
+                                                    let lbl = if mib == 0 {
+                                                        String::from("Auto")
+                                                    } else {
+                                                        format!("{mib} MiB")
+                                                    };
                                                     DeChip(
-                                                        format!("{mib} MiB"),
+                                                        lbl,
                                                         cur_ram == mib,
                                                         accent_cyan,
                                                         move || {
@@ -449,10 +513,15 @@ pub fn SystemWindowView(
                                                     Modifier::empty(),
                                                     de_txt(text_muted, 11.5),
                                                 );
-                                                for n in [1usize, 2, 4, 6, 8] {
+                                                for n in [0usize, 1, 2, 4, 6, 8] {
                                                     let sc = Rc::clone(&s_cpu);
+                                                    let lbl = if n == 0 {
+                                                        String::from("Auto")
+                                                    } else {
+                                                        format!("{n}")
+                                                    };
                                                     DeChip(
-                                                        format!("{n}"),
+                                                        lbl,
                                                         cur_vcpus == n,
                                                         accent_cyan,
                                                         move || {
@@ -676,7 +745,7 @@ pub fn SystemWindowView(
                                         let cur_mounts = draft.mounts.clone();
                                         Text(
                                             format!(
-                                                "Host Folder Mounts ({}/{} — click to remove or add presets):",
+                                                "Host Folder Mounts ({}/{} — click mode to cycle ro/cow/rw, x to remove):",
                                                 cur_mounts.len(),
                                                 MAX_CONTAINER_MOUNTS
                                             ),
@@ -690,15 +759,35 @@ pub fn SystemWindowView(
                                                 .vertical_alignment(VerticalAlignment::CenterVertically),
                                             move || {
                                                 for (mi, m) in cur_mounts.iter().enumerate() {
-                                                    let sm = Rc::clone(&s_mnt);
+                                                    let sm_mode = Rc::clone(&s_mnt);
+                                                    let next_mode = match m.mode {
+                                                        MountMode::ReadOnly => MountMode::CopyOnWrite,
+                                                        MountMode::CopyOnWrite => MountMode::ReadWrite,
+                                                        MountMode::ReadWrite => MountMode::ReadOnly,
+                                                    };
+                                                    let mode_col = match m.mode {
+                                                        MountMode::ReadWrite => accent_amber,
+                                                        MountMode::CopyOnWrite => accent_green,
+                                                        MountMode::ReadOnly => accent_cyan,
+                                                    };
                                                     let lbl = format!(
-                                                        "x {}={} ({})",
+                                                        "{}={} [{}]",
                                                         m.alias,
                                                         m.host_path,
                                                         m.mode.as_str()
                                                     );
-                                                    DeChip(lbl, true, accent_green, move || {
-                                                        let mut sh = sm.borrow_mut();
+                                                    DeChip(lbl, true, mode_col, move || {
+                                                        let mut sh = sm_mode.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut()
+                                                            && mi < d.mounts.len()
+                                                        {
+                                                            d.mounts[mi].mode = next_mode;
+                                                            sh.notify();
+                                                        }
+                                                    });
+                                                    let sm_rm = Rc::clone(&s_mnt);
+                                                    DeChip(String::from("x"), false, accent_rose, move || {
+                                                        let mut sh = sm_rm.borrow_mut();
                                                         if let Some(d) = sh.container_editor.as_mut()
                                                             && mi < d.mounts.len()
                                                         {
@@ -709,8 +798,8 @@ pub fn SystemWindowView(
                                                 }
                                                 let presets: [(&str, &str, MountMode); 4] = [
                                                     ("steamwin", "/ntfs2/steamwin", MountMode::CopyOnWrite),
-                                                    ("ntfs2", "/ntfs2", MountMode::ReadOnly),
-                                                    ("vol0", "/vol0", MountMode::ReadOnly),
+                                                    ("ntfs2", "/ntfs2", MountMode::ReadWrite),
+                                                    ("vol0", "/vol0", MountMode::ReadWrite),
                                                     ("data", "/data", MountMode::ReadOnly),
                                                 ];
                                                 for (alias, path, mode) in presets {
@@ -743,12 +832,28 @@ pub fn SystemWindowView(
                                             },
                                         );
 
-                                        // Persistent CRANVOL1 Home Volume picker
+                                        // Persistent Home Backing picker (Native Directory or Legacy CRANVOL1)
                                         let s_home = Rc::clone(&sh_ed);
                                         let cur_home = draft.home;
+                                        let cur_home_dir = draft.home_dir.clone();
+                                        let home_slug = draft.program.clone();
                                         let v_pick = vols_ed.clone();
+                                        let dir_candidates: Vec<String> = crate::storage_bridge::snapshot_status()
+                                            .partitions
+                                            .into_iter()
+                                            .filter(|p| {
+                                                !p.esp
+                                                    && p.mib >= 2048
+                                                    && (p.fs == "ext4"
+                                                        || p.fs == "ntfs3"
+                                                        || p.fs == "btrfs"
+                                                        || p.fs == "xfs")
+                                            })
+                                            .take(3)
+                                            .map(|p| format!("/{}/cranos/homes/{}", p.vol, home_slug))
+                                            .collect();
                                         Text(
-                                            String::from("Persistent Home Disk (CRANVOL1):"),
+                                            String::from("Persistent Home Storage (Native Directory or Legacy .img):"),
                                             Modifier::empty(),
                                             de_txt(text_muted, 11.5),
                                         );
@@ -761,16 +866,31 @@ pub fn SystemWindowView(
                                                 let s0 = Rc::clone(&s_home);
                                                 DeChip(
                                                     String::from("Temporary (no disk)"),
-                                                    cur_home.is_none(),
+                                                    cur_home.is_none() && cur_home_dir.is_none(),
                                                     accent_amber,
                                                     move || {
                                                         let mut sh = s0.borrow_mut();
                                                         if let Some(d) = sh.container_editor.as_mut() {
                                                             d.home = None;
+                                                            d.home_dir = None;
                                                             sh.notify();
                                                         }
                                                     },
                                                 );
+                                                for dir_path in &dir_candidates {
+                                                    let sd = Rc::clone(&s_home);
+                                                    let dp = dir_path.clone();
+                                                    let selected = cur_home_dir.as_deref() == Some(dir_path.as_str());
+                                                    let chip_lbl = format!("Dir: {dir_path}");
+                                                    DeChip(chip_lbl, selected, accent_cyan, move || {
+                                                        let mut sh = sd.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut() {
+                                                            d.home = None;
+                                                            d.home_dir = Some(dp.clone());
+                                                            sh.notify();
+                                                        }
+                                                    });
+                                                }
                                                 for v in &v_pick {
                                                     if v.duplicate {
                                                         continue;
@@ -779,7 +899,7 @@ pub fn SystemWindowView(
                                                         continue;
                                                     };
                                                     let sv = Rc::clone(&s_home);
-                                                    let selected = cur_home == Some(vid);
+                                                    let selected = cur_home == Some(vid) && cur_home_dir.is_none();
                                                     let chip_lbl = format!(
                                                         "{} ({} MiB, {})",
                                                         v.short_name, v.size_mib, v.kind
@@ -788,6 +908,7 @@ pub fn SystemWindowView(
                                                         let mut sh = sv.borrow_mut();
                                                         if let Some(d) = sh.container_editor.as_mut() {
                                                             d.home = Some(vid);
+                                                            d.home_dir = None;
                                                             sh.notify();
                                                         }
                                                     });
@@ -863,18 +984,22 @@ pub fn SystemWindowView(
                                 for (idx, entry) in catalog.iter().enumerate() {
                                     let key = container_key(entry);
                                     let label = entry.label.clone();
-                                    let has_home = entry.home.is_some();
-                                    let home_tag = match entry.home {
-                                        Some(hid) => {
-                                            let hhex = hid.to_hex();
-                                            stor_s
-                                                .volumes
-                                                .iter()
-                                                .find(|v| v.id_hex == hhex)
-                                                .map(|v| format!(", home={}", v.short_name))
-                                                .unwrap_or_else(|| String::from(", CRANVOL1 (missing)"))
+                                    let has_home = entry.has_persistent_home();
+                                    let home_tag = if let Some(ref dir) = entry.home_dir {
+                                        format!(", dir={dir}")
+                                    } else {
+                                        match entry.home {
+                                            Some(hid) => {
+                                                let hhex = hid.to_hex();
+                                                stor_s
+                                                    .volumes
+                                                    .iter()
+                                                    .find(|v| v.id_hex == hhex)
+                                                    .map(|v| format!(", home={}", v.short_name))
+                                                    .unwrap_or_else(|| String::from(", CRANVOL1 (missing)"))
+                                            }
+                                            None => String::from(", no disk"),
                                         }
-                                        None => String::from(", no disk"),
                                     };
                                     let def_temp = cfg_s.default_temporary(entry);
                                     let has_override = cfg_s.container_persistence(&key).is_some();

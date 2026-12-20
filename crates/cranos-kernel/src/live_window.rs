@@ -1269,7 +1269,7 @@ pub fn GuestView(
                 if running.len() >= crate::tools::APP_SLOTS { return; }
                 for (index, entry) in entries.iter().enumerate() {
                     let launch = start.clone();
-                    let saved = entry.home.is_some();
+                    let saved = entry.has_persistent_home();
                     let label = entry.label.clone();
                     let boot_key = container_key(entry);
                     let boot_checked =

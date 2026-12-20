@@ -292,10 +292,11 @@ pub fn parse_codec(s: &str) -> Option<Codec> {
 impl SystemConfig {
     /// Returns whether a catalog entry should default to a temporary launch.
     ///
-    /// Entries without a bound `CRANVOL1` home volume always launch temporary.
-    /// Entries with a bound home default to `Saved` unless overridden to `Temporary`.
+    /// Entries without a persistent home (native directory or legacy `CRANVOL1`) always launch
+    /// temporary. Entries with a persistent home default to `Saved` unless overridden to
+    /// `Temporary`.
     pub fn default_temporary(&self, entry: &Entry) -> bool {
-        if entry.home.is_none() {
+        if !entry.has_persistent_home() {
             return true;
         }
         let key = container_key(entry);

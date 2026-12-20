@@ -64,9 +64,16 @@ members=("$1")
 if [[ $1 == shared ]]; then
     read -r -a members < /mnt/etc/cran-group
 fi
+has_fs() {
+    local a b
+    while read -r a b || [[ -n ${a:-} ]]; do
+        [[ $a == "$1" || $b == "$1" ]] && return 0
+    done < /proc/filesystems
+    return 1
+}
 if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; then
-    if ! grep -q $'\toverlay$' /proc/filesystems 2>/dev/null; then
-        [[ ! -f /mnt/overlay.ko ]] || insmod /mnt/overlay.ko
+    if ! has_fs overlay && [[ -r /proc/modules && -f /mnt/overlay.ko ]]; then
+        insmod /mnt/overlay.ko
     fi
     # Overlayfs requires an empty work directory after a cancelled guest.
     # The upper layer contains the durable prefix. Never remove that layer.
@@ -80,7 +87,7 @@ if [[ " ${members[*]} " == *" wine "* || " ${members[*]} " == *" steam "* ]]; th
 fi
 if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
    [[ -f /mnt/etc/cran-vr-audio && ( -n ${CRANOS_VR_PORT:-} || ${CRANOS_VR_BUS:-0} == 1 || ${CRANOS_VR_AUDIO:-0} == 1 ) ]]; then
-    if [[ ! -c /dev/snd/pcmC0D1c ]]; then
+    if [[ ! -c /dev/snd/pcmC0D1c && -r /proc/modules ]]; then
         for mod in soundcore snd snd-timer snd-pcm; do
             [[ ! -f "/mnt/$mod.ko" ]] || insmod "/mnt/$mod.ko"
         done
@@ -98,7 +105,7 @@ if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
 fi
 if [[ ${CRANOS_VFS_RO:-0} == 1 ]]; then
     [[ -x /mnt/vfs_ro && -f /mnt/etc/cran-vfs-ro-v1 ]] || exit 79
-    if [[ ! -c /dev/fuse && -f /mnt/fuse.ko ]]; then
+    if [[ ! -c /dev/fuse && -r /proc/modules && -f /mnt/fuse.ko ]]; then
         insmod /mnt/fuse.ko
     fi
     vfs_root="${CRANOS_VFS_ROOT:-/cranos}"
@@ -131,7 +138,7 @@ elif [[ -n ${CRANOS_MOUNTS:-} ]] || ( [[ ${CRANOS_GRANTS:-1} == 1 ]] && [[ -x /m
     if [[ -n ${CRANOS_MOUNTS:-} ]]; then
         [[ -x /mnt/vfs_ro ]] || exit 79
     fi
-    if [[ ! -c /dev/fuse && -f /mnt/fuse.ko ]]; then
+    if [[ ! -c /dev/fuse && -r /proc/modules && -f /mnt/fuse.ko ]]; then
         insmod /mnt/fuse.ko
     fi
     vfs_base=/run/cranos-vfs
@@ -172,8 +179,8 @@ if [[ -n $vfs_base ]]; then
             if [[ $mode == ro ]]; then
                 mount -n --bind "$src" "$dst"
             else
-                if ! grep -q $'\toverlay$' /proc/filesystems 2>/dev/null; then
-                    [[ ! -f /mnt/overlay.ko ]] || insmod /mnt/overlay.ko
+                if ! has_fs overlay && [[ -r /proc/modules && -f /mnt/overlay.ko ]]; then
+                    insmod /mnt/overlay.ko
                 fi
                 if [[ ${CRANOS_HOME:-0} == 1 ]]; then
                     cow_root="/tmp/volume/cow/$alias"

@@ -4153,6 +4153,34 @@ impl NetStack {
                 Err(_) => String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "GET" && path_base == "/vm/snapshots" {
+            let body = format!("{}\n", crate::vm_snapshot_host::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/snapshot/bench" {
+            let keep = serde_json::from_str::<serde_json::Value>(body_part)
+                .ok()
+                .and_then(|v| v.get("keep").and_then(|x| x.as_bool()))
+                .unwrap_or(true);
+            let reply = match crate::vm_snapshot_host::run_cow_snapshot_hardware_bench(keep) {
+                Ok(json) => json,
+                Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "DELETE" && path_base == "/vm/snapshots" {
+            let cleared = if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_part)
+                && let Some(name) = v.get("name").and_then(|x| x.as_str())
+                && !name.is_empty()
+            {
+                usize::from(crate::vm_snapshot_host::delete_snapshot(name))
+            } else {
+                crate::vm_snapshot_host::clear_snapshots()
+            };
+            let body = format!(
+                "{{\"ok\":true,\"removed\":{},\"snapshots\":{}}}\n",
+                cleared,
+                crate::vm_snapshot_host::status_json()
+            );
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/config" {
             let body = format!("{}\n", crate::system_config::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

@@ -2022,12 +2022,13 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             staged.write_bytes(b"%PDF-1.4")
             handler_out = subprocess.run(
                 ["bash", str(handler_path), str(staged)],
-                env={"HOME": td, "PATH": "/usr/bin:/bin"},
+                env={"HOME": td, "PATH": "/usr/bin:/bin", "WAYLAND_DISPLAY": "wayland-0"},
                 text=True,
                 capture_output=True,
                 check=True,
             )
             self.assertIn(f"--user-data-dir={td}/profile", handler_out.stdout)
+            self.assertIn("--ozone-platform=wayland", handler_out.stdout)
             self.assertIn(f"file://{root}/doc%20%232.pdf", handler_out.stdout)
 
         # session.sh configures 1280x720 Wayland + CRANOS_OPEN_HANDLER for chrome.sh.

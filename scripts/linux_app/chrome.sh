@@ -58,7 +58,11 @@ encoded=${encoded//%/%25}
 encoded=${encoded//#/%23}
 encoded=${encoded//\?/%3F}
 encoded=${encoded// /%20}
-exec /opt/google/chrome/chrome --user-data-dir="$HOME/profile" "file://$encoded"
+platform=x11
+if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+    platform=wayland
+fi
+exec /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --ozone-platform="$platform" "file://$encoded"
 OPENSH
     chmod 700 "$CRANOS_OPEN_HANDLER"
 fi

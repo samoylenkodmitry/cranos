@@ -1878,7 +1878,8 @@ static void poll_open_inbox(struct server_state *srv) {
     if (!srv->hypercall || !srv->open_handler || !srv->open_handler[0])
         return;
     char name[OPEN_INBOX_MAX_NAME + 1];
-    memset(name, 0, sizeof(name));
+    for (size_t i = 0; i < sizeof(name); ++i)
+        ((volatile char *)name)[i] = 0;
     uint64_t info = cranos_vmmcall(HC_OPEN_INBOX_POLL, (uint64_t)(uintptr_t)name, sizeof(name), 0);
     if (!info || info == UINT64_MAX)
         return;
@@ -1901,10 +1902,14 @@ static void poll_open_inbox(struct server_state *srv) {
     (void)unlink(full_path);
     int fd = open(full_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
+        fprintf(stderr, "wl_headless: open-inbox create %s failed: %s\n", full_path, strerror(errno));
         (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
         return;
     }
-    unsigned char buf[65536];
+    static unsigned char buf[65536] __attribute__((aligned(4096)));
+    for (size_t p = 0; p < sizeof(buf); p += 4096)
+        ((volatile unsigned char *)buf)[p] = 0;
+    ((volatile unsigned char *)buf)[sizeof(buf) - 1] = 0;
     uint64_t off = 0;
     int ok = 1;
     if (total_len == 0) {
@@ -1916,6 +1921,8 @@ static void poll_open_inbox(struct server_state *srv) {
                 want = sizeof(buf);
             uint64_t got = cranos_vmmcall(HC_OPEN_INBOX_READ, (uint64_t)(uintptr_t)buf, off, want);
             if (!got || got == UINT64_MAX || got > want) {
+                fprintf(stderr, "wl_headless: open-inbox read %s off=%llu got=%llu failed\n",
+                    name, (unsigned long long)off, (unsigned long long)got);
                 ok = 0;
                 break;
             }

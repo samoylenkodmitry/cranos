@@ -173,6 +173,8 @@ jobs:
           "$RUNNER_TEMP/test-display-scanout"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_console.c $(pkg-config --cflags --libs libdrm) -o "$RUNNER_TEMP/test-display-console"
           "$RUNNER_TEMP/test-display-console"
+          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_sysfs.c -o "$RUNNER_TEMP/test-display-sysfs"
+          "$RUNNER_TEMP/test-display-sysfs"
           bash -n scripts/gpu_service/init.sh
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_render_device.c -o "$RUNNER_TEMP/test-render-device"
           "$RUNNER_TEMP/test-render-device"

@@ -9,6 +9,22 @@ read -r -a members < /mnt/etc/cran-group
 (( ${#members[@]} >= 2 )) || exit 64
 export NO_AT_BRIDGE=1
 
+# Wire Chrome/Chromium KeePassXC-Browser Native Messaging when present in this shared container.
+if [[ -f /etc/opt/chrome/native-messaging-hosts/org.keepassxc.keepassxc_browser.json ]]; then
+    for nm_dir in \
+        "$HOME/.config/google-chrome/NativeMessagingHosts" \
+        "$HOME/.config/chromium/NativeMessagingHosts"; do
+        mkdir -p "$nm_dir"
+        ln -sfn /etc/opt/chrome/native-messaging-hosts/org.keepassxc.keepassxc_browser.json \
+            "$nm_dir/org.keepassxc.keepassxc_browser.json"
+    done
+    if [[ ! -f "$HOME/.config/keepassxc/keepassxc.ini" ]]; then
+        mkdir -p "$HOME/.config/keepassxc"
+        printf '[Browser]\nEnabled=true\nUpdateBinaryPath=false\n' \
+            > "$HOME/.config/keepassxc/keepassxc.ini"
+    fi
+fi
+
 # Wayland clients use the guest compositor directly. X11-only clients
 # share one X server and window manager. Older images use X11 for all.
 declare -A backend=() clients=()

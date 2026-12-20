@@ -3,8 +3,8 @@ use cranos_runtime::block_volume::{
 };
 use cranos_runtime::linux_app;
 use cranos_runtime::system_config::{
-    BootApp, BuiltinBootApp, LaunchPersistence, MAX_BOOT_APPS, MAX_CONTAINER_PREFS, SystemConfig,
-    VrConfig, VrRuntimePref, container_key, stream_save_outcome,
+    BootApp, BuiltinBootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, MAX_BOOT_APPS,
+    MAX_CONTAINER_PREFS, SystemConfig, VrConfig, VrRuntimePref, container_key, stream_save_outcome,
 };
 use cranos_runtime::vr_bus::Codec;
 use cranos_runtime::vr_presentation::StreamPreferences;
@@ -26,6 +26,7 @@ fn system_config_roundtrip_and_corruption_rejection() {
         containers: Vec::new(),
         intents: Vec::new(),
         boot_apps: Vec::new(),
+        displays: Vec::new(),
     };
     cfg.set_boot_on_start(BootApp::Builtin(BuiltinBootApp::Files), true)
         .unwrap();
@@ -322,5 +323,45 @@ fn boot_on_start_roundtrip_limits_and_rejection() {
     assert_eq!(
         SystemConfig::decode(&full.encode().unwrap()).unwrap(),
         full
+    );
+}
+
+#[test]
+fn display_output_preferences_roundtrip_and_reject_invalid_connectors() {
+    let mut cfg = SystemConfig::default();
+    cfg.set_display_pref(DisplayOutputPref {
+        name: String::from("HDMI-A-1"),
+        enabled: true,
+        width: 3840,
+        height: 2160,
+        millihz: 60000,
+        layout: DisplayLayout::ExtendRight,
+    })
+    .unwrap();
+    cfg.set_display_pref(DisplayOutputPref {
+        name: String::from("eDP-1"),
+        enabled: true,
+        width: 1920,
+        height: 1080,
+        millihz: 144014,
+        layout: DisplayLayout::Mirror,
+    })
+    .unwrap();
+    let decoded = SystemConfig::decode(&cfg.encode().unwrap()).unwrap();
+    assert_eq!(decoded, cfg);
+    assert_eq!(
+        decoded.display_pref("HDMI-A-1").unwrap().layout,
+        DisplayLayout::ExtendRight
+    );
+    assert!(
+        cfg.set_display_pref(DisplayOutputPref {
+            name: String::from("BOGUS-1"),
+            enabled: true,
+            width: 1920,
+            height: 1080,
+            millihz: 60000,
+            layout: DisplayLayout::Mirror,
+        })
+        .is_err()
     );
 }

@@ -44,6 +44,7 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_ALLOC_HOST_SLOT     = 29,
     CRANOS_GPU_OP_ENCODE_HOST_SLOT    = 30,
     CRANOS_GPU_OP_FREE_HOST_SLOT      = 31,
+    CRANOS_GPU_OP_DISPLAY_SET_MODE    = 32,
 };
 
 enum cranos_gpu_status {
@@ -262,6 +263,17 @@ struct cranos_gpu_nvenc_chunk_req {
     uint64_t frame_index;
     uint32_t offset;
     uint32_t max_len;
+};
+
+/* Service-level (client_generation=0) DRM modeset control for physical connectors.
+ * flags bit 0 = enable (0 disables output), bits 1..2 = layout (0=Mirror, 1=ExtendRight, 2=ExtendLeft). */
+struct cranos_gpu_display_set_mode_req {
+    uint32_t connector_type;
+    uint32_t connector_index;
+    uint32_t width;
+    uint32_t height;
+    uint32_t millihz;
+    uint32_t flags;
 };
 
 #endif /* CRANOS_GPU_SERVICE_PROTOCOL_H */

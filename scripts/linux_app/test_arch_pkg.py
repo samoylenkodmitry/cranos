@@ -437,6 +437,22 @@ def test_builtin_kernel_module_is_skipped_cleanly():
         assert not (root / "fuse.ko").exists(), "builtin module must not emit fuse.ko"
 
 
+def test_keepassxc_native_messaging_manifest():
+    import json
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        arch_pkg.install_keepassxc_native_messaging(root)
+        for rel in (
+            "etc/opt/chrome/native-messaging-hosts/org.keepassxc.keepassxc_browser.json",
+            "etc/chromium/native-messaging-hosts/org.keepassxc.keepassxc_browser.json",
+        ):
+            data = json.loads((root / rel).read_text(encoding="utf-8"))
+            assert data["name"] == "org.keepassxc.keepassxc_browser", data
+            assert data["path"] == "/usr/bin/keepassxc-proxy", data
+            assert "chrome-extension://oboonakemofpalcgghocfoadofidjkkk/" in data["allowed_origins"]
+
+
 def main():
     test_desktop_discovery_and_exec_parsing()
     test_path_and_symlink_isolation()
@@ -445,6 +461,7 @@ def main():
     test_merge_catalog_hardening_and_cli_validation()
     test_audio_shared_group_and_terminal_wrapper()
     test_builtin_kernel_module_is_skipped_cleanly()
+    test_keepassxc_native_messaging_manifest()
     print("PASS test_arch_pkg")
 
 

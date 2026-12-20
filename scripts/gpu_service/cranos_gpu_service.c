@@ -51,6 +51,7 @@
 #include "nvenc_protocol.h"
 #include "protocol.h"
 #include "display_inventory.h"
+#include "display_modeset.h"
 #include "host_slots.h"
 #include "venus_display.h"
 #include "display_link.h"
@@ -1753,7 +1754,9 @@ int main(int argc, char **argv) {
     int in_fd = STDIN_FILENO;
     int out_fd = STDOUT_FILENO;
     const char *device_path = NULL;
+    const char *drm_card_path = NULL;
     struct display_inventory displays = {0};
+    struct persistent_display_state disp_state = {.drm_fd = -1};
     bool have_displays = false;
     bool self_test = false;
 
@@ -1774,6 +1777,8 @@ int main(int argc, char **argv) {
             if (v < 100) v = 100;
             if (v > 60000) v = 60000;
             g_worker_reply_timeout_ms = v;
+        } else if (!strcmp(argv[i], "--drm-card") && i + 1 < argc) {
+            drm_card_path = argv[++i];
         } else if (!strcmp(argv[i], "--display-inventory") && i + 1 < argc) {
             FILE *file = fopen(argv[++i], "rb");
             have_displays = file && fread(&displays, sizeof(displays), 1, file) == 1 &&
@@ -1905,6 +1910,29 @@ int main(int argc, char **argv) {
                 size += sizeof(displays);
             }
             if (!send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, 0, hdr.seq, resp_buf, size)) break;
+            continue;
+        }
+
+        if (hdr.opcode == CRANOS_GPU_OP_DISPLAY_SET_MODE) {
+            uint32_t status = CRANOS_GPU_ERR_INVALID;
+            size_t out_len = 0;
+            if (!hdr.client_generation && hdr.seq && !hdr.status_or_flags &&
+                hdr.payload_len == sizeof(struct cranos_gpu_display_set_mode_req)) {
+                struct cranos_gpu_display_set_mode_req mreq;
+                memcpy(&mreq, req_buf, sizeof(mreq));
+                if (!drm_card_path) {
+                    status = CRANOS_GPU_ERR_UNSUPPORTED;
+                } else {
+                    status = display_apply_mode(&disp_state, drm_card_path, &mreq,
+                                                &displays, &have_displays);
+                    if (status == CRANOS_GPU_OK && have_displays) {
+                        memcpy(resp_buf, &displays, sizeof(displays));
+                        out_len = sizeof(displays);
+                    }
+                }
+            }
+            if (!send_msg(out_fd, hdr.opcode, status, 0, hdr.seq,
+                          out_len ? resp_buf : NULL, out_len)) break;
             continue;
         }
 

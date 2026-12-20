@@ -14,8 +14,8 @@ use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
 use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
-    BootApp, LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig, VrRuntimePref, codec_as_str,
-    container_key, parse_codec,
+    BootApp, DisplayOutputPref, LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig,
+    VrRuntimePref, codec_as_str, container_key, parse_codec,
 };
 use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
 use cranos_runtime::vr_presentation::StreamPreferences;
@@ -34,6 +34,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     containers: Vec::new(),
     intents: Vec::new(),
     boot_apps: Vec::new(),
+    displays: Vec::new(),
 });
 
 #[derive(Clone, Debug)]
@@ -95,6 +96,7 @@ pub enum ConfigChange {
         app: BootApp,
         enabled: bool,
     },
+    SetDisplayMode(DisplayOutputPref),
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -187,6 +189,9 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             }
             ConfigChange::SetBootOnStart { app, enabled } => {
                 cfg.set_boot_on_start(app, enabled)?;
+            }
+            ConfigChange::SetDisplayMode(pref) => {
+                cfg.set_display_pref(pref)?;
             }
         }
         cfg.vr.validate()

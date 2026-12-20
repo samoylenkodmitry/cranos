@@ -33,6 +33,7 @@ use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
 pub enum SystemTab {
     #[default]
     Storage,
+    Installer,
     Network,
     Displays,
     Triage,
@@ -44,6 +45,8 @@ pub struct SystemViewProps {
     pub cfg: SystemConfig,
     pub storage: StorageSnapshot,
     pub container_editor: Option<ContainerEditorDraft>,
+    pub installer_query: String,
+    pub installer: Rc<crate::app_installer::InstallerSnapshot>,
     pub report: String,
     pub has_model: bool,
     pub power_label: String,
@@ -70,6 +73,8 @@ pub fn SystemWindowView(
         cfg,
         storage,
         container_editor,
+        installer_query,
+        installer,
         report,
         has_model,
         power_label,
@@ -110,6 +115,7 @@ pub fn SystemWindowView(
                         move || {
                             for (t, label) in [
                                 (SystemTab::Storage, "Storage & Containers"),
+                                (SystemTab::Installer, "Install Apps"),
                                 (SystemTab::Network, "Network & Wi-Fi"),
                                 (SystemTab::Displays, "Displays"),
                                 (SystemTab::Triage, "Hardware Triage"),
@@ -128,6 +134,11 @@ pub fn SystemWindowView(
                                     }
                                     if t != SystemTab::Storage
                                         && sh.desktop.active_input == InputTarget::ContainerLabel
+                                    {
+                                        sh.desktop.active_input = InputTarget::None;
+                                    }
+                                    if t != SystemTab::Installer
+                                        && sh.desktop.active_input == InputTarget::InstallerQuery
                                     {
                                         sh.desktop.active_input = InputTarget::None;
                                     }
@@ -1812,10 +1823,330 @@ pub fn SystemWindowView(
                         },
                     );
                 }
+                SystemTab::Installer => {
+                    let sh_i = Rc::clone(&shared);
+                    let q_text = installer_query.clone();
+                    let inst = Rc::clone(&installer);
+                    let q_focused = active_input == InputTarget::InstallerQuery;
+                    Column(
+                        body_card,
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+                        move || {
+                            Text(
+                                String::from("Install Arch Linux & AUR Applications as Isolated Containers"),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 13.0),
+                            );
+                            Text(
+                                String::from(
+                                    "Search official Arch repos and AUR directly from CranOS. Choose Standalone or Shared with Chrome (enables KeePassXC-Browser Native Messaging).",
+                                ),
+                                Modifier::empty(),
+                                de_txt(text_muted, 11.0),
+                            );
+                            let s_bar = Rc::clone(&sh_i);
+                            let q_disp = q_text.clone();
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    let s_in = Rc::clone(&s_bar);
+                                    let q_show = if q_disp.is_empty() {
+                                        String::from("Search Arch & AUR (e.g. keepassxc, firefox, gimp)...")
+                                    } else if q_focused {
+                                        format!("{q_disp}|")
+                                    } else {
+                                        q_disp.clone()
+                                    };
+                                    let q_col = if q_disp.is_empty() { text_muted } else { text_primary };
+                                    Button(
+                                        Modifier::empty()
+                                            .weight(1.0)
+                                            .background(Color::from_rgb_u8(10, 16, 28))
+                                            .rounded_corners(6.0)
+                                            .border(
+                                                1.0,
+                                                if q_focused {
+                                                    accent_cyan
+                                                } else {
+                                                    Color::from_rgb_u8(44, 62, 92)
+                                                },
+                                                RoundedCornerShape::uniform(6.0),
+                                            )
+                                            .padding_symmetric(10.0, 6.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            let mut sh = s_in.borrow_mut();
+                                            sh.desktop.active_input = InputTarget::InstallerQuery;
+                                            sh.notify();
+                                        },
+                                        move || {
+                                            Text(q_show.clone(), Modifier::empty(), de_txt(q_col, 12.0));
+                                        },
+                                    );
+                                    let s_go = Rc::clone(&s_bar);
+                                    DeBtn(
+                                        String::from("Search"),
+                                        Color::from_rgb_u8(16, 68, 92),
+                                        accent_cyan,
+                                        move || {
+                                            s_go.borrow_mut().actions.push(UiAction::InstallerSearch);
+                                        },
+                                    );
+                                },
+                            );
+                            let s_qp = Rc::clone(&sh_i);
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                move || {
+                                    for quick in ["keepassxc", "firefox", "vlc", "gimp", "obsidian"] {
+                                        let sq = Rc::clone(&s_qp);
+                                        let qname = String::from(quick);
+                                        DeChip(String::from(quick), false, accent_cyan, move || {
+                                            let mut sh = sq.borrow_mut();
+                                            sh.installer_query = qname.clone();
+                                            sh.actions.push(UiAction::InstallerSearch);
+                                            sh.notify();
+                                        });
+                                    }
+                                },
+                            );
+                            if !inst.status.is_empty() {
+                                Text(inst.status.clone(), Modifier::empty(), de_txt(accent_green, 11.5));
+                            }
+                            if let Some(ref err) = inst.error {
+                                Text(err.clone(), Modifier::empty(), de_txt(accent_amber, 11.0));
+                            }
+                            if let Some(ref sel) = inst.selected_pkg {
+                                let s_opt = Rc::clone(&sh_i);
+                                let sel_name = sel.clone();
+                                let share_ch = inst.share_with_chrome;
+                                let opt_web = inst.web;
+                                let opt_gpu = inst.gpu;
+                                let opt_aud = inst.audio;
+                                let opt_home = inst.persistent_home;
+                                let opt_clip = inst.auto_clipboard;
+                                let busy = inst.installing.is_some();
+                                Column(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(Color::from_rgb_u8(18, 28, 46))
+                                        .rounded_corners(8.0)
+                                        .border(
+                                            1.0,
+                                            accent_cyan.with_alpha(0.55),
+                                            RoundedCornerShape::uniform(8.0),
+                                        )
+                                        .padding(10.0),
+                                    ColumnSpec::default()
+                                        .vertical_arrangement(LinearArrangement::spaced_by(6.0)),
+                                    move || {
+                                        Text(
+                                            format!("Selected Package: {sel_name}"),
+                                            Modifier::empty(),
+                                            de_txt(text_primary, 12.5),
+                                        );
+                                        let s1 = Rc::clone(&s_opt);
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default().horizontal_arrangement(
+                                                LinearArrangement::spaced_by(8.0),
+                                            ),
+                                            move || {
+                                                let sa = Rc::clone(&s1);
+                                                DeCheckbox(
+                                                    String::from("Share with Chrome"),
+                                                    share_ch,
+                                                    accent_cyan,
+                                                    move || {
+                                                        sa.borrow_mut().actions.push(
+                                                            UiAction::InstallerToggleOption(
+                                                                "share_chrome",
+                                                            ),
+                                                        );
+                                                    },
+                                                );
+                                                let sb = Rc::clone(&s1);
+                                                DeCheckbox(
+                                                    String::from("Network"),
+                                                    opt_web,
+                                                    accent_cyan,
+                                                    move || {
+                                                        sb.borrow_mut().actions.push(
+                                                            UiAction::InstallerToggleOption("web"),
+                                                        );
+                                                    },
+                                                );
+                                                let sc = Rc::clone(&s1);
+                                                DeCheckbox(
+                                                    String::from("GPU"),
+                                                    opt_gpu,
+                                                    accent_green,
+                                                    move || {
+                                                        sc.borrow_mut().actions.push(
+                                                            UiAction::InstallerToggleOption("gpu"),
+                                                        );
+                                                    },
+                                                );
+                                                let sd = Rc::clone(&s1);
+                                                DeCheckbox(
+                                                    String::from("Audio"),
+                                                    opt_aud,
+                                                    accent_cyan,
+                                                    move || {
+                                                        sd.borrow_mut().actions.push(
+                                                            UiAction::InstallerToggleOption(
+                                                                "audio",
+                                                            ),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                        let s2 = Rc::clone(&s_opt);
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(
+                                                    LinearArrangement::SpaceBetween,
+                                                )
+                                                .vertical_alignment(
+                                                    VerticalAlignment::CenterVertically,
+                                                ),
+                                            move || {
+                                                let sl = Rc::clone(&s2);
+                                                Row(
+                                                    Modifier::empty(),
+                                                    RowSpec::default().horizontal_arrangement(
+                                                        LinearArrangement::spaced_by(8.0),
+                                                    ),
+                                                    move || {
+                                                        let sh1 = Rc::clone(&sl);
+                                                        DeCheckbox(
+                                                            String::from("Persistent Home"),
+                                                            opt_home,
+                                                            accent_cyan,
+                                                            move || {
+                                                                sh1.borrow_mut().actions.push(
+                                                                    UiAction::InstallerToggleOption(
+                                                                        "home",
+                                                                    ),
+                                                                );
+                                                            },
+                                                        );
+                                                        let sh2 = Rc::clone(&sl);
+                                                        DeCheckbox(
+                                                            String::from("Auto Clipboard"),
+                                                            opt_clip,
+                                                            accent_amber,
+                                                            move || {
+                                                                sh2.borrow_mut().actions.push(
+                                                                    UiAction::InstallerToggleOption(
+                                                                        "clipboard",
+                                                                    ),
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                                let si = Rc::clone(&s2);
+                                                DeBtn(
+                                                    if busy {
+                                                        String::from("Installing...")
+                                                    } else if share_ch {
+                                                        String::from("Install Shared with Chrome")
+                                                    } else {
+                                                        String::from("Install Container")
+                                                    },
+                                                    Color::from_rgb_u8(16, 78, 52),
+                                                    accent_green,
+                                                    move || {
+                                                        si.borrow_mut()
+                                                            .actions
+                                                            .push(UiAction::InstallerInstall);
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                            for hit in inst.results.iter().take(12) {
+                                let s_row = Rc::clone(&sh_i);
+                                let hname = hit.name.clone();
+                                let hsrc = hit.source;
+                                let hbadge = hit.source.label();
+                                let hver = hit.version.clone();
+                                let hdesc = hit.description.clone();
+                                let is_sel = inst.selected_pkg.as_deref() == Some(hit.name.as_str());
+                                Row(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(if is_sel {
+                                            Color::from_rgb_u8(20, 42, 66)
+                                        } else {
+                                            Color::from_rgb_u8(14, 22, 38)
+                                        })
+                                        .rounded_corners(6.0)
+                                        .padding_symmetric(8.0, 6.0),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        let nm = hname.clone();
+                                        let ver = hver.clone();
+                                        let desc = hdesc.clone();
+                                        Column(
+                                            Modifier::empty().weight(1.0),
+                                            ColumnSpec::default(),
+                                            move || {
+                                                Text(
+                                                    format!("[{hbadge}] {nm}  {ver}"),
+                                                    Modifier::empty(),
+                                                    de_txt(
+                                                        if hsrc == crate::app_installer::PackageSource::Aur {
+                                                            accent_amber
+                                                        } else {
+                                                            accent_cyan
+                                                        },
+                                                        12.0,
+                                                    ),
+                                                );
+                                                if !desc.is_empty() {
+                                                    Text(desc.clone(), Modifier::empty(), de_txt(text_muted, 10.5));
+                                                }
+                                            },
+                                        );
+                                        let s_sel = Rc::clone(&s_row);
+                                        let nm_btn = hname.clone();
+                                        DeBtn(
+                                            if is_sel {
+                                                String::from("Selected")
+                                            } else {
+                                                String::from("Select")
+                                            },
+                                            Color::from_rgb_u8(24, 38, 60),
+                                            if is_sel { accent_green } else { accent_cyan },
+                                            move || {
+                                                s_sel.borrow_mut().actions.push(
+                                                    UiAction::InstallerSelect(nm_btn.clone(), hsrc),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                        },
+                    );
+                }
                 SystemTab::Displays => {
                     let sh_d = Rc::clone(&shared);
                     let outputs = display_outputs.clone();
                     let vdisps = Rc::clone(&virtual_displays);
+                    let cfg_d = cfg.clone();
                     let (gop_w, gop_h) = crate::fb::screen_dims();
                     Column(
                         body_card,
@@ -1904,11 +2235,13 @@ pub fn SystemWindowView(
                                         de_txt(text_muted, 11.5),
                                     );
                                     for conn in &inv.items {
+                                        let conn_name = conn.name();
                                         let status_str = match conn.connected {
                                             Some(true) => "Connected",
                                             Some(false) => "Disconnected",
                                             None => "Unknown",
                                         };
+                                        let saved_pref = cfg_d.display_pref(&conn_name).cloned();
                                         let mode_str = if let Some(ref m) = conn.current {
                                             format!(
                                                 "active {}x{} @ {} Hz (CRTC {})",
@@ -1936,7 +2269,7 @@ pub fn SystemWindowView(
                                         Text(
                                             format!(
                                                 "{} (id={})  |  {}  |  {}",
-                                                conn.name(),
+                                                conn_name,
                                                 conn.id,
                                                 status_str,
                                                 mode_str
@@ -1944,6 +2277,119 @@ pub fn SystemWindowView(
                                             Modifier::empty(),
                                             de_txt(color, 12.0),
                                         );
+                                        if conn.connected == Some(true) && !conn.modes.is_empty() {
+                                            let active_layout = saved_pref
+                                                .as_ref()
+                                                .map_or(
+                                                    cranos_runtime::system_config::DisplayLayout::Mirror,
+                                                    |p| p.layout,
+                                                );
+                                            let active_w = conn
+                                                .current
+                                                .as_ref()
+                                                .map(|m| m.width)
+                                                .or_else(|| saved_pref.as_ref().map(|p| p.width))
+                                                .or_else(|| conn.preferred_mode().map(|m| m.width))
+                                                .unwrap_or(1920);
+                                            let active_h = conn
+                                                .current
+                                                .as_ref()
+                                                .map(|m| m.height)
+                                                .or_else(|| saved_pref.as_ref().map(|p| p.height))
+                                                .or_else(|| conn.preferred_mode().map(|m| m.height))
+                                                .unwrap_or(1080);
+                                            let active_mhz = conn
+                                                .current
+                                                .as_ref()
+                                                .map(|m| m.millihz)
+                                                .or_else(|| saved_pref.as_ref().map(|p| p.millihz))
+                                                .or_else(|| conn.preferred_mode().map(|m| m.millihz))
+                                                .unwrap_or(60000);
+                                            let modes_slice: Vec<_> =
+                                                conn.modes.iter().take(6).cloned().collect();
+                                            let s_m = Rc::clone(&sh_d);
+                                            let cname_m = conn_name.clone();
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default().horizontal_arrangement(
+                                                    LinearArrangement::spaced_by(6.0),
+                                                ),
+                                                move || {
+                                                    for m in &modes_slice {
+                                                        let sm = Rc::clone(&s_m);
+                                                        let nm = cname_m.clone();
+                                                        let mw = m.width;
+                                                        let mh = m.height;
+                                                        let mmhz = m.millihz;
+                                                        let is_cur = mw == active_w
+                                                            && mh == active_h
+                                                            && m.hz_rounded()
+                                                                == (active_mhz + 500) / 1000;
+                                                        let lbl = if m.is_preferred() {
+                                                            format!("{}x{} {}Hz*", mw, mh, m.hz_rounded())
+                                                        } else {
+                                                            format!("{}x{} {}Hz", mw, mh, m.hz_rounded())
+                                                        };
+                                                        DeChip(lbl, is_cur, accent_cyan, move || {
+                                                            sm.borrow_mut().actions.push(
+                                                                UiAction::ApplyDisplayMode {
+                                                                    name: nm.clone(),
+                                                                    enabled: true,
+                                                                    width: mw,
+                                                                    height: mh,
+                                                                    millihz: mmhz,
+                                                                    layout: active_layout,
+                                                                },
+                                                            );
+                                                        });
+                                                    }
+                                                },
+                                            );
+                                            if !conn_name.starts_with("eDP-") {
+                                                let s_l = Rc::clone(&sh_d);
+                                                let cname_l = conn_name.clone();
+                                                Row(
+                                                    Modifier::empty().fill_max_width(),
+                                                    RowSpec::default().horizontal_arrangement(
+                                                        LinearArrangement::spaced_by(6.0),
+                                                    ),
+                                                    move || {
+                                                        use cranos_runtime::system_config::DisplayLayout;
+                                                        for lay in [
+                                                            DisplayLayout::Mirror,
+                                                            DisplayLayout::ExtendRight,
+                                                            DisplayLayout::ExtendLeft,
+                                                            DisplayLayout::Off,
+                                                        ] {
+                                                            let sl = Rc::clone(&s_l);
+                                                            let nm = cname_l.clone();
+                                                            let is_cur = active_layout == lay;
+                                                            DeChip(
+                                                                String::from(lay.label()),
+                                                                is_cur,
+                                                                if lay == DisplayLayout::Off {
+                                                                    accent_rose
+                                                                } else {
+                                                                    accent_green
+                                                                },
+                                                                move || {
+                                                                    sl.borrow_mut().actions.push(
+                                                                        UiAction::ApplyDisplayMode {
+                                                                            name: nm.clone(),
+                                                                            enabled: lay != DisplayLayout::Off,
+                                                                            width: active_w,
+                                                                            height: active_h,
+                                                                            millihz: active_mhz,
+                                                                            layout: lay,
+                                                                        },
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             } else {

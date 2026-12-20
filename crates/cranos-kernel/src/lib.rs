@@ -5,6 +5,7 @@ extern crate alloc;
 mod acpi;
 mod adb;
 mod ahci;
+mod app_installer;
 mod block;
 mod boot_slots;
 mod boot_trace;
@@ -33,6 +34,7 @@ mod fb;
 mod forensics;
 mod gdt;
 mod gpu_bridge;
+mod vr_games;
 mod gpu_hal;
 mod gpu_status;
 mod hda;
@@ -2316,6 +2318,27 @@ fn kernel_main(
         }
         if deferred.is_none() {
             vr_host::poll();
+            if let Some(res) = gpu_bridge::take_display_mode_result() {
+                let mut s = shared.borrow_mut();
+                match res {
+                    Ok(inv) => {
+                        if let Some(inv) = inv {
+                            s.display_outputs = Some(Rc::new(inv));
+                        }
+                        s.desktop
+                            .show_toast(String::from("Display mode applied"), cpu::now_nanos());
+                    }
+                    Err(err) => {
+                        s.desktop.show_toast(err, cpu::now_nanos());
+                    }
+                }
+                s.notify();
+            }
+            if let Some(msg) = app_installer::poll_install_completion() {
+                let mut s = shared.borrow_mut();
+                s.desktop.show_toast(msg, cpu::now_nanos());
+                s.notify();
+            }
         }
 
         if defer_zims && deferred.is_none() && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {
@@ -3731,6 +3754,9 @@ fn kernel_main(
                                     desktop::InputTarget::ContainerLabel => {
                                         s.container_editor.as_mut().map(|d| &mut d.label)
                                     }
+                                    desktop::InputTarget::InstallerQuery => {
+                                        Some(&mut s.installer_query)
+                                    }
                                     desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
                                 };
                                 if active_input == desktop::InputTarget::TerminalCmd {
@@ -3773,6 +3799,9 @@ fn kernel_main(
                                     }
                                     desktop::InputTarget::ContainerLabel => {
                                         s.container_editor.as_mut().map(|d| &mut d.label)
+                                    }
+                                    desktop::InputTarget::InstallerQuery => {
+                                        Some(&mut s.installer_query)
                                     }
                                     desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
                                 };
@@ -3829,6 +3858,9 @@ fn kernel_main(
                             desktop::InputTarget::ContainerLabel => {
                                 shared.borrow_mut().actions.push(UiAction::SaveContainerDraft);
                             }
+                            desktop::InputTarget::InstallerQuery => {
+                                shared.borrow_mut().actions.push(UiAction::InstallerSearch);
+                            }
                             desktop::InputTarget::None => {}
                         },
                         KeyCode::Escape => {
@@ -3839,7 +3871,9 @@ fn kernel_main(
                                 s.notify();
                             } else if matches!(
                                 s.desktop.active_input,
-                                desktop::InputTarget::WifiSsid | desktop::InputTarget::ContainerLabel
+                                desktop::InputTarget::WifiSsid
+                                    | desktop::InputTarget::ContainerLabel
+                                    | desktop::InputTarget::InstallerQuery
                             ) {
                                 s.desktop.active_input = desktop::InputTarget::None;
                                 s.notify();
@@ -4245,11 +4279,111 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::RefreshDisplays => {
-                    let outputs = gpu_bridge::display_outputs_snapshot().map(Rc::new);
+                    let mut outputs = gpu_bridge::display_outputs_snapshot().map(Rc::new);
+                    let warmed = if outputs.is_none() {
+                        gpu_bridge::prewarm_service_if_idle()
+                    } else {
+                        false
+                    };
+                    if outputs.is_none() {
+                        outputs = gpu_bridge::display_outputs_snapshot().map(Rc::new);
+                    }
                     let vdisps = Rc::new(vr_host::virtual_displays_summary());
                     let mut s = shared.borrow_mut();
                     s.display_outputs = outputs;
                     s.virtual_displays = vdisps;
+                    if warmed {
+                        s.desktop.show_toast(
+                            String::from("Starting GPU service to discover physical displays..."),
+                            cpu::now_nanos(),
+                        );
+                    }
+                    s.notify();
+                }
+                UiAction::ApplyDisplayMode {
+                    name,
+                    enabled,
+                    width,
+                    height,
+                    millihz,
+                    layout,
+                } => {
+                    let pref = cranos_runtime::system_config::DisplayOutputPref {
+                        name: name.clone(),
+                        enabled,
+                        width,
+                        height,
+                        millihz,
+                        layout,
+                    };
+                    let save_err =
+                        system_config::apply_change(system_config::ConfigChange::SetDisplayMode(
+                            pref,
+                        ))
+                        .err();
+                    let msg = match gpu_bridge::request_display_mode(
+                        &name, enabled, width, height, millihz, layout,
+                    ) {
+                        Ok(()) => {
+                            let base = if enabled {
+                                format!(
+                                    "Applying {name}: {width}x{height} @ {} Hz ({})",
+                                    (millihz + 500) / 1000,
+                                    layout.label()
+                                )
+                            } else {
+                                format!("Disabling {name}...")
+                            };
+                            if let Some(e) = save_err {
+                                format!("{base} (ESP save warning: {e})")
+                            } else {
+                                base
+                            }
+                        }
+                        Err(e) => e,
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.notify();
+                }
+                UiAction::OpenAppInstaller => {
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.launcher_open = false;
+                        s.desktop.open_or_focus(desktop::AppId::Triage);
+                        s.system_tab = system_ui::SystemTab::Installer;
+                        s.desktop.active_input = desktop::InputTarget::InstallerQuery;
+                        s.notify();
+                    }
+                    let _ = raise_builtin_window(&mut ui, desktop::AppId::Triage);
+                }
+                UiAction::InstallerSearch => {
+                    let q = shared.borrow().installer_query.clone();
+                    let note = match app_installer::search_packages(&q) {
+                        Ok(hits) => format!("Found {} Arch/AUR package(s)", hits.len()),
+                        Err(e) => format!("Search error: {e}"),
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.desktop.show_toast(note, cpu::now_nanos());
+                    s.notify();
+                }
+                UiAction::InstallerSelect(name, src) => {
+                    app_installer::select_package(&name, src);
+                    shared.borrow_mut().notify();
+                }
+                UiAction::InstallerToggleOption(opt) => {
+                    app_installer::toggle_option(opt);
+                    shared.borrow_mut().notify();
+                }
+                UiAction::InstallerInstall => {
+                    let msg = match app_installer::selected_options() {
+                        Some(opts) => match app_installer::start_install(opts) {
+                            Ok(m) | Err(m) => m,
+                        },
+                        None => String::from("Select an Arch or AUR package first."),
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
                 }
                 UiAction::RefreshVrMenu => {

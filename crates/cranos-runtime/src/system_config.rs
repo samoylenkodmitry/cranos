@@ -41,6 +41,7 @@ pub const MAGIC: &[u8; 8] = b"CRNCFG01";
 pub const MAX_BYTES: usize = 8192;
 pub const MAX_CONTAINER_PREFS: usize = 32;
 pub const MAX_BOOT_APPS: usize = 32;
+pub const MAX_DISPLAY_PREFS: usize = 8;
 pub const MAX_KEY_BYTES: usize = 128;
 pub const MIN_FLOOR_OFFSET_MM: i16 = -1000;
 pub const MAX_FLOOR_OFFSET_MM: i16 = 1000;
@@ -236,12 +237,70 @@ impl VrConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayLayout {
+    Mirror,
+    ExtendRight,
+    ExtendLeft,
+    Off,
+}
+
+impl DisplayLayout {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mirror => "mirror",
+            Self::ExtendRight => "extend_right",
+            Self::ExtendLeft => "extend_left",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mirror => "Mirror",
+            Self::ExtendRight => "Extend Right",
+            Self::ExtendLeft => "Extend Left",
+            Self::Off => "Off",
+        }
+    }
+
+    pub const fn wire_bits(self) -> u32 {
+        match self {
+            Self::Mirror => 0,
+            Self::ExtendRight => 1,
+            Self::ExtendLeft => 2,
+            Self::Off => 3,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "mirror" => Some(Self::Mirror),
+            "extend_right" | "right" => Some(Self::ExtendRight),
+            "extend_left" | "left" => Some(Self::ExtendLeft),
+            "off" | "disabled" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayOutputPref {
+    pub name: String,
+    pub enabled: bool,
+    pub width: u32,
+    pub height: u32,
+    pub millihz: u32,
+    pub layout: DisplayLayout,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SystemConfig {
     pub vr: VrConfig,
     pub containers: Vec<ContainerPref>,
     pub intents: Vec<IntentBinding>,
     pub boot_apps: Vec<BootApp>,
+    pub displays: Vec<DisplayOutputPref>,
 }
 
 /// Canonical container identity key matching `linux_app::Entry` uniqueness semantics.
@@ -429,6 +488,28 @@ impl SystemConfig {
             .or_else(|| catalog.iter().position(|e| e.vrbus))
     }
 
+    pub fn display_pref(&self, name: &str) -> Option<&DisplayOutputPref> {
+        self.displays.iter().find(|d| d.name == name)
+    }
+
+    pub fn set_display_pref(&mut self, pref: DisplayOutputPref) -> Result<(), &'static str> {
+        if crate::gpu_protocol::displays::parse_connector_name(&pref.name).is_none() {
+            return Err("invalid display connector name");
+        }
+        if pref.enabled && (pref.width == 0 || pref.height == 0 || pref.width > 16384 || pref.height > 16384) {
+            return Err("invalid display mode dimensions");
+        }
+        if let Some(existing) = self.displays.iter_mut().find(|d| d.name == pref.name) {
+            *existing = pref;
+            return Ok(());
+        }
+        if self.displays.len() >= MAX_DISPLAY_PREFS {
+            return Err("too many display preferences");
+        }
+        self.displays.push(pref);
+        Ok(())
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
         self.vr.validate()?;
         if self.containers.len() > MAX_CONTAINER_PREFS {
@@ -497,6 +578,23 @@ impl SystemConfig {
                     body.push_str(&format!("boot_app.container.{key}=on\n"));
                 }
             }
+        }
+        for (i, disp) in self.displays.iter().enumerate() {
+            if crate::gpu_protocol::displays::parse_connector_name(&disp.name).is_none() {
+                return Err("invalid display connector name");
+            }
+            if self.displays[..i].iter().any(|prev| prev.name == disp.name) {
+                return Err("duplicate display preference");
+            }
+            body.push_str(&format!(
+                "display.{}={},{}x{}@{},{}\n",
+                disp.name,
+                if disp.enabled { "on" } else { "off" },
+                disp.width,
+                disp.height,
+                disp.millihz,
+                disp.layout.as_str(),
+            ));
         }
         let payload = body.as_bytes();
         if 12 + payload.len() > MAX_BYTES {
@@ -628,6 +726,37 @@ impl SystemConfig {
                         return Err("too many boot-on-start apps");
                     }
                     cfg.boot_apps.push(app);
+                }
+                _ if key.starts_with("display.") => {
+                    let name = &key["display.".len()..];
+                    if crate::gpu_protocol::displays::parse_connector_name(name).is_none() {
+                        return Err("invalid display connector name");
+                    }
+                    let mut parts = value.split(',');
+                    let enabled = match parts.next() {
+                        Some("on") => true,
+                        Some("off") => false,
+                        _ => return Err("invalid display enabled flag"),
+                    };
+                    let mode_spec = parts.next().ok_or("missing display mode")?;
+                    let (wh, mhz_str) = mode_spec.split_once('@').ok_or("invalid display mode")?;
+                    let (w_str, h_str) = wh.split_once('x').ok_or("invalid display dims")?;
+                    let width: u32 = w_str.parse().map_err(|_| "invalid display width")?;
+                    let height: u32 = h_str.parse().map_err(|_| "invalid display height")?;
+                    let millihz: u32 = mhz_str.parse().map_err(|_| "invalid display millihz")?;
+                    let layout_str = parts.next().ok_or("missing display layout")?;
+                    if parts.next().is_some() {
+                        return Err("extra display config fields");
+                    }
+                    let layout = DisplayLayout::parse(layout_str).ok_or("invalid display layout")?;
+                    cfg.set_display_pref(DisplayOutputPref {
+                        name: String::from(name),
+                        enabled,
+                        width,
+                        height,
+                        millihz,
+                        layout,
+                    })?;
                 }
                 _ => return Err("unknown system config key"),
             }

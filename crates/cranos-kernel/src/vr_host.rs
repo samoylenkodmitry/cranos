@@ -1741,7 +1741,28 @@ impl VrHostState {
                         let _ = desktop_bridge::focus_window(grant, win_id);
                     }
                 }
+                "vr.play_game" => {
+                    if let Some(app_id) = subject.as_deref() {
+                        notice = Some(match crate::vr_games::launch_vr_game(app_id, false) {
+                            Ok(m) | Err(m) => m,
+                        });
+                    }
+                }
+                "vr.play_game_ep" => {
+                    if let Some(app_id) = subject.as_deref() {
+                        notice = Some(match crate::vr_games::launch_vr_game(app_id, true) {
+                            Ok(m) | Err(m) => m,
+                        });
+                    }
+                }
+                "vr.rescan_games" => {
+                    let count = crate::vr_games::scan().len();
+                    notice = Some(format!("Found {count} Steam VR game(s)."));
+                }
                 other => {
+                    if other == "cranos.open" || other == "cranos.open_temp" {
+                        crate::vr_games::clear_staged_launch();
+                    }
                     if let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) {
                         match desktop_bridge::run_catalog_action(grant, other, subject.as_deref()) {
                             Ok(msg) => notice = Some(msg),
@@ -3824,6 +3845,20 @@ pub fn apply_local_menu_request(req: Request) -> Option<String> {
             "vr.deny" => match deny_pending_pairing() {
                 Ok(msg) | Err(msg) => Some(msg),
             },
+            "vr.play_game" => subject.as_deref().map(|app_id| {
+                match crate::vr_games::launch_vr_game(app_id, false) {
+                    Ok(m) | Err(m) => m,
+                }
+            }),
+            "vr.play_game_ep" => subject.as_deref().map(|app_id| {
+                match crate::vr_games::launch_vr_game(app_id, true) {
+                    Ok(m) | Err(m) => m,
+                }
+            }),
+            "vr.rescan_games" => {
+                let count = crate::vr_games::scan().len();
+                Some(format!("Found {count} Steam VR game(s)."))
+            }
             "screenshot.take" => {
                 let connected = is_session_connected();
                 if connected {
@@ -4304,6 +4339,33 @@ fn build_menu_pages(
                     Button::run(format!("Stop {}", owner_item.title), "cranos.close")
                         .of(CatalogItem::format_binding_subject(owner_binding))
                         .styled(Style::Danger),
+                ],
+            }));
+        }
+    }
+
+    let vr_games = crate::vr_games::list();
+    if !vr_games.is_empty() {
+        app_items.push(Item::Heading {
+            text: format!("VR Games ({})", vr_games.len()),
+        });
+        for game in &vr_games {
+            app_items.push(Item::Buttons(Buttons {
+                title: game.name.clone(),
+                detail: format!(
+                    "Steam App {} · Direct OpenXR ({})",
+                    game.app_id, game.exe_rel
+                ),
+                hint: String::from(
+                    "Starts the game directly into CranVR without clicking through Steam desktop.",
+                ),
+                buttons: vec![
+                    Button::run("Play", "vr.play_game")
+                        .of(game.app_id.clone())
+                        .styled(Style::Primary),
+                    Button::run("Each Eye", "vr.play_game_ep")
+                        .of(game.app_id.clone())
+                        .styled(Style::Normal),
                 ],
             }));
         }

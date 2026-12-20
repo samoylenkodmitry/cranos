@@ -2654,6 +2654,69 @@ pub fn display_outputs_snapshot() -> Option<cranos_runtime::gpu_protocol::displa
     }
 }
 
+/// Enqueues a non-blocking DRM/KMS mode change on the active GPU service (`OP_DISPLAY_SET_MODE`).
+pub fn request_display_mode(
+    name: &str,
+    enabled: bool,
+    width: u32,
+    height: u32,
+    millihz: u32,
+    layout: cranos_runtime::system_config::DisplayLayout,
+) -> Result<(), String> {
+    let (conn_type, conn_index) =
+        cranos_runtime::gpu_protocol::displays::parse_connector_name(name)
+            .ok_or_else(|| format!("invalid display connector name '{name}'"))?;
+    let mut wake = false;
+    let res = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Active(svc) => {
+                if !svc.service_vm_alive || svc.stopping {
+                    Err(String::from("GPU service is stopping"))
+                } else if let Some(bridge) = svc.bridge.as_mut() {
+                    if !bridge.is_service_ready() {
+                        Err(String::from("GPU service is still initializing"))
+                    } else {
+                        let before = bridge.service_tx_len();
+                        let r = bridge.request_display_set_mode(
+                            conn_type,
+                            conn_index,
+                            width,
+                            height,
+                            millihz,
+                            enabled,
+                            layout.wire_bits(),
+                        );
+                        if bridge.service_tx_len() > before {
+                            svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                            wake = true;
+                        }
+                        r.map(|_| ())
+                    }
+                } else {
+                    Err(String::from("GPU bridge unavailable"))
+                }
+            }
+            ServiceState::Idle => Err(String::from(
+                "GPU service is idle — click Refresh Displays to start it first",
+            )),
+        }
+    };
+    if wake {
+        notify_service_tx_ready();
+    }
+    res
+}
+
+/// Drains the completed `OP_DISPLAY_SET_MODE` reply from the GPU service, if ready.
+pub fn take_display_mode_result(
+) -> Option<Result<Option<cranos_runtime::gpu_protocol::displays::DisplayInventory>, String>> {
+    match &mut *lock_state() {
+        ServiceState::Active(svc) => svc.bridge.as_mut()?.take_display_modeset_result(),
+        ServiceState::Idle => None,
+    }
+}
+
 /// JSON diagnostic summary of the on-demand GPU-service micro-VM and Venus bridge.
 pub fn status_json() -> String {
     let bar1 = crate::fb::bar1_console_diag();

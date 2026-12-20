@@ -4535,7 +4535,7 @@ pub async fn run_installed_with_handoff(
     };
     let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
-    let avail_aps = crate::smp::available_dedicated_aps();
+    let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
     let sized = cranos_runtime::frame_pool::auto_guest_resources(
         arena_cap,
         avail_aps,
@@ -4737,8 +4737,11 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     } else {
         1024
     };
-    let avail_aps = crate::smp::available_dedicated_aps();
-    let target_svc_vcpus = cranos_runtime::mp_table::gpu_service_vcpu_count(avail_aps);
+    let total_aps = crate::svm_smp::shared_pool_capacity_aps();
+    let target_svc_vcpus = cranos_runtime::mp_table::gpu_service_vcpu_count(total_aps);
+    if target_svc_vcpus >= 1 {
+        crate::svm_smp::reclaim_pool_aps_for_dedicated(target_svc_vcpus);
+    }
     let svc_smp_handles: Vec<crate::smp::ApHandle> = if target_svc_vcpus >= 2
         && crate::svm_smp::try_acquire_smp_slot_for(crate::svm_smp::SmpSlot::GpuService)
     {
@@ -4972,44 +4975,69 @@ async fn workspace_job_ex(
     pack_crws_disk(files, &mut ws_disk)?;
     cranos_runtime::checkpoint().await;
 
-    // Reserve dedicated physical AP cores when `vcpus >= 2` is requested and available.
+    // Non-IOMMU multi-vCPU containers run on the shared preemptive AP vCPU pool across all
+    // `MAX_SMP_APP_SLOTS` concurrent containers; Direct-GPU containers reserve pinned APs for
+    // physical RTX MSI routing (reclaiming from the pool if needed).
     let direct_gpu = direct_gpu_hw.is_some();
-    let smp_claim: Option<(usize, Vec<crate::smp::ApHandle>)> = if requested_vcpus >= 2
+    let smp_reservation: Option<crate::svm_smp::SmpVcpuReservation> = if requested_vcpus >= 2
         && let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot()
     {
-        let avail = crate::smp::available_dedicated_aps();
-        let target_n = cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, avail);
-        let mut handles = Vec::new();
-        if target_n >= 2 {
-            for _ in 0..target_n {
-                if let Some(h) = crate::smp::alloc_dedicated_ap() {
-                    handles.push(h);
-                } else {
-                    break;
+        if direct_gpu {
+            crate::svm_smp::reclaim_pool_aps_for_dedicated(requested_vcpus as usize);
+            let avail = crate::smp::available_dedicated_aps();
+            let target_n = cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, avail);
+            let mut handles = Vec::new();
+            if target_n >= 2 {
+                for _ in 0..target_n {
+                    if let Some(h) = crate::smp::alloc_dedicated_ap() {
+                        handles.push(h);
+                    } else {
+                        break;
+                    }
                 }
             }
-        }
-        if handles.len() >= 2 {
-            crate::kprintln!(
-                "[guest-smp] slot={} launching {}-vCPU Linux guest on dedicated APs (direct_gpu={}, vcpu0_apic={})",
-                slot_idx,
-                handles.len(),
-                direct_gpu,
-                handles[0].apic_id,
-            );
-            Some((slot_idx, handles))
-        } else {
-            for h in handles {
-                crate::smp::cancel_unstarted_ap(h);
+            if handles.len() >= 2 {
+                crate::kprintln!(
+                    "[guest-smp] slot={} launching {}-vCPU Direct-GPU guest on dedicated APs (vcpu0_apic={})",
+                    slot_idx,
+                    handles.len(),
+                    handles[0].apic_id,
+                );
+                Some(crate::svm_smp::SmpVcpuReservation::new_for_slot(
+                    crate::svm_smp::SmpSlot::App(slot_idx),
+                    handles,
+                ))
+            } else {
+                for h in handles {
+                    crate::smp::cancel_unstarted_ap(h);
+                }
+                crate::svm_smp::release_smp_app_slot(slot_idx);
+                None
             }
-            crate::svm_smp::release_smp_app_slot(slot_idx);
-            None
+        } else {
+            let pool_cap = crate::svm_smp::shared_pool_capacity_aps();
+            let target_n = cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, pool_cap);
+            if target_n >= 2 {
+                crate::kprintln!(
+                    "[guest-smp] slot={} launching {}-vCPU Linux guest on shared AP pool (pool_cap={})",
+                    slot_idx,
+                    target_n,
+                    pool_cap,
+                );
+                Some(crate::svm_smp::SmpVcpuReservation::new_pooled(slot_idx, target_n))
+            } else {
+                crate::svm_smp::release_smp_app_slot(slot_idx);
+                None
+            }
         }
     } else {
         None
     };
-    let use_smp = smp_claim.is_some();
-    let (blk_ro, smp_vcpus) = if let Some((slot_idx, smp_handles)) = smp_claim {
+    let use_smp = smp_reservation.is_some();
+    let (blk_ro, smp_vcpus) = if let Some(reservation) = smp_reservation {
+        let crate::svm_smp::SmpSlot::App(slot_idx) = reservation.slot() else {
+            unreachable!("app reservation uses App slot");
+        };
         let blk = match opened_blk_ro.as_ref() {
             Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
                 len: f.size(),
@@ -5017,16 +5045,7 @@ async fn workspace_job_ex(
             },
             None => crate::svm_mmio::BlkBacking::Slice(&[]),
         };
-        (
-            blk,
-            Some((
-                crate::svm_smp::SmpVcpuReservation::new_for_slot(
-                    crate::svm_smp::SmpSlot::App(slot_idx),
-                    smp_handles,
-                ),
-                opened_blk_ro.take(),
-            )),
-        )
+        (blk, Some((reservation, opened_blk_ro.take())))
     } else {
         let blk = match opened_blk_ro.take() {
             Some(f) => crate::svm_mmio::BlkBacking::File(f),
@@ -6245,8 +6264,9 @@ pub fn status_json() -> String {
     let vendor = core::str::from_utf8(&c.vendor).unwrap_or("unknown");
     let smp_exits = crate::svm_smp::exit_stats_json();
     let service_exits = service_exit_stats_json();
+    let vcpu_pool = crate::svm_smp::vcpu_pool_stats_json();
     format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{}}}\n",
+        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{},\"vcpu_pool\":{}}}\n",
         vendor,
         c.is_amd,
         c.svm_supported,
@@ -6270,6 +6290,7 @@ pub fn status_json() -> String {
         LAST_WINDOW_H.load(Ordering::Relaxed),
         LAST_WINDOW_PRESENTS.load(Ordering::Relaxed),
         smp_exits,
-        service_exits
+        service_exits,
+        vcpu_pool
     )
 }

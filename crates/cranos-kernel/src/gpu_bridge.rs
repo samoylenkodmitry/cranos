@@ -453,7 +453,7 @@ fn notify_smp_client_reply_ready() {
         if apic != u32::MAX {
             if SMP_CLIENT_POLLING[i].load(Ordering::SeqCst) {
                 crate::svm_smp::record_ipi_skipped();
-            } else {
+            } else if !crate::svm_smp::wake_app_vcpu0(i) {
                 crate::smp::wake_ap(apic);
             }
         }

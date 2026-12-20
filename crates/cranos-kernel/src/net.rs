@@ -1053,6 +1053,10 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    ContainersConfig {
+        conn_idx: usize,
+        payload: String,
+    },
     IntentsDefault {
         conn_idx: usize,
         payload: String,
@@ -4032,6 +4036,13 @@ impl NetStack {
                 conn_idx,
                 payload: String::from(body_part),
             });
+        } else if method == "POST" && path_base == "/config/containers" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions
+                .push(PendingHttpAction::ContainersConfig {
+                    conn_idx,
+                    payload: String::from(body_part),
+                });
         } else if method == "GET" && path_base == "/intents" {
             let target_path = query_param(path, "path");
             let verb = query_param(path, "verb")

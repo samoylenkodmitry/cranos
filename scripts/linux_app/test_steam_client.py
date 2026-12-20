@@ -136,6 +136,46 @@ class Export(unittest.TestCase):
         with self.assertRaises(ValueError):
             install_game(colliding, self.out)
 
+    def test_unity_openvr_game_requires_openvr_api_dll_under_plugins(self):
+        game_dir = self.root / "common/Beat Saber"
+        data_dir = game_dir / "Beat Saber_Data"
+        data_dir.mkdir(parents=True)
+        (game_dir / "Beat Saber.exe").write_bytes(b"MZ")
+        (data_dir / "boot.config").write_text(
+            "vr-enabled=1\nvr-device-list=OpenVR,Oculus\n",
+            encoding="utf-8",
+        )
+        manifest = self.root / "appmanifest_620980.acf"
+        manifest.write_text(
+            '''"AppState"
+{
+"appid" "620980"
+"Universe" "1"
+"name" "Beat Saber"
+"StateFlags" "4"
+"installdir" "Beat Saber"
+"SizeOnDisk" "1024"
+"buildid" "100"
+"InstalledDepots" { "620981" { "manifest" "123" "size" "1024" } }
+}
+''',
+            encoding="utf-8",
+        )
+        # Missing Beat Saber_Data/Plugins/.../openvr_api.dll must fail closed before staging.
+        with self.assertRaisesRegex(ValueError, "openvr_api.dll"):
+            install_game(manifest, self.out)
+        self.assertFalse((self.out / "steamapps/common/Beat Saber").exists())
+
+        # Restoring Plugins/x86_64/openvr_api.dll allows staging cleanly.
+        plugin = data_dir / "Plugins/x86_64/openvr_api.dll"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_bytes(b"MZ-openvr")
+        install_game(manifest, self.out)
+        self.assertEqual(
+            (self.out / "steamapps/common/Beat Saber/Beat Saber_Data/Plugins/x86_64/openvr_api.dll").read_bytes(),
+            b"MZ-openvr",
+        )
+
 
 class SteamOpenXrRuntime(unittest.TestCase):
     def test_opencomposite_locks_vrpath_against_steam_overwrite_and_prefers_app_user(self):

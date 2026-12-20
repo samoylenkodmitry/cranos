@@ -5,12 +5,16 @@ and safe CRC32 fallback on corrupted /esp/CRANCFG.DAT."""
 import argparse
 import json
 from pathlib import Path
+import secrets
+import shutil
+import struct
+import subprocess
 import tempfile
 import urllib.error
 import urllib.request
 
 from cranos_ctl import CranosClient
-from make_guest_volume import create_gpt
+from make_guest_volume import HEADER, MIB, create_gpt
 from make_usb_image import build_image
 from test_task_boot import probe
 
@@ -29,7 +33,7 @@ def post_raw(port, path, payload):
         return err.code, json.loads(err.read().decode("utf-8"))
 
 
-def exercise_boot1(port, home_id, capture):
+def exercise_boot1(port, home_id, file_home_id, capture):
     client = CranosClient("127.0.0.1", port)
     cfg = json.loads(client.get("/config")[0].decode("utf-8"))
     assert cfg["vr"]["runtime"] == "openxr", cfg["vr"]
@@ -43,8 +47,19 @@ def exercise_boot1(port, home_id, capture):
     assert len(cfg["disks"]) >= 2, cfg["disks"]
     gpt_vols = [v for v in cfg["volumes"] if v["id"] == home_id]
     assert len(gpt_vols) == 1, cfg["volumes"]
-    assert gpt_vols[0]["kind"] == "gpt" and gpt_vols[0]["gpt_part"] == 1, gpt_vols[0]
+    expected_part = 2 if file_home_id else 1
+    assert gpt_vols[0]["kind"] == "gpt" and gpt_vols[0]["gpt_part"] == expected_part, gpt_vols[0]
     assert gpt_vols[0]["duplicate"] is False and gpt_vols[0]["bound_apps"] == ["Calculator"], gpt_vols[0]
+
+    if file_home_id is not None:
+        file_vols = [v for v in cfg["volumes"] if v["id"] == file_home_id]
+        assert len(file_vols) == 1, cfg["volumes"]
+        assert file_vols[0]["kind"] == "file" and file_vols[0]["short_name"] == "chrome", file_vols[0]
+        assert file_vols[0]["size_mib"] == 64 and file_vols[0]["duplicate"] is False, file_vols[0]
+        imgs = [i for i in cfg["discovered_images"] if i["image"] == "demo"]
+        assert len(imgs) == 1, cfg["discovered_images"]
+        assert imgs[0]["programs"] == ["browser"], imgs[0]
+        assert imgs[0]["has_venus_core"] is True and imgs[0]["has_audio"] is True, imgs[0]
 
     assert len(cfg["catalog"]) == 2, cfg["catalog"]
     calc_row = cfg["catalog"][0]
@@ -126,6 +141,66 @@ def exercise_boot1(port, home_id, capture):
     assert prefs["fps"] == 90 and prefs["scale_pct"] == 85 and prefs["bitrate_mbps"] == 100, prefs
     assert prefs["codec"] == "h264" and prefs["predict_poses"] is True, prefs
 
+    # Test dynamic container management (POST /config/containers): reject invalid, add, edit, persist!
+    code, bad_c = post_raw(
+        port,
+        "/config/containers",
+        {
+            "action": "upsert",
+            "index": None,
+            "image": "desktop",
+            "program": "bad",
+            "label": "Bad",
+            "audio": True,
+            "render": "venus",
+            "nvenc": True,
+            "vrbus": True,
+            "memory_mib": 2048,
+            "vcpus": 2,
+        },
+    )
+    assert code == 400 and bad_c.get("ok") is False, (code, bad_c)
+
+    # Add a third container dynamically and optionally bind it to the discovered file-backed home.
+    code, added_c = post_raw(
+        port,
+        "/config/containers",
+        {
+            "action": "upsert",
+            "index": None,
+            "image": "demo" if file_home_id else "desktop",
+            "program": "browser" if file_home_id else "editor",
+            "label": "Dynamic Editor",
+            "web": True,
+            "vfs_ro": True,
+            "home_id": file_home_id,
+            "memory_mib": 2048,
+            "vcpus": 2,
+        },
+    )
+    assert code == 200 and len(added_c["catalog"]) == 3, (code, added_c)
+    assert added_c["catalog"][2]["label"] == "Dynamic Editor", added_c["catalog"][2]
+    assert added_c["catalog"][2]["memory_mib"] == 2048 and added_c["catalog"][2]["vfs_ro"] is True, added_c["catalog"][2]
+    if file_home_id is not None:
+        assert added_c["catalog"][2]["home_id"] == file_home_id, added_c["catalog"][2]
+        bound_file_vols = [v for v in added_c["volumes"] if v["id"] == file_home_id]
+        assert bound_file_vols and bound_file_vols[0]["bound_apps"] == ["Dynamic Editor"], bound_file_vols
+
+    # Edit Scratch Notes in place (index 1): rename + raise RAM to 2048.
+    code, edited_c = post_raw(
+        port,
+        "/config/containers",
+        {
+            "action": "upsert",
+            "index": 1,
+            "label": "Configured Notes",
+            "memory_mib": 2048,
+            "vcpus": 2,
+        },
+    )
+    assert code == 200 and edited_c["catalog"][1]["label"] == "Configured Notes", (code, edited_c)
+    assert edited_c["catalog"][1]["memory_mib"] == 2048 and edited_c["catalog"][1]["vcpus"] == 2, edited_c["catalog"][1]
+
     # Open System & Triage window and Guest launcher and confirm UI renders cleanly.
     code, _ = post_raw(port, "/desktop", {"action": "open", "app": "triage"})
     assert code == 200
@@ -161,6 +236,13 @@ def exercise_boot2_persisted(port):
     assert cfg["vr"]["floor_offset_mm"] == -120, cfg["vr"]
     assert cfg["catalog"][0]["default_persistence"] == "temporary", cfg["catalog"][0]
     assert cfg["catalog"][0]["boot_on_start"] is True, cfg["catalog"][0]
+    assert len(cfg["catalog"]) == 3, cfg["catalog"]
+    assert cfg["catalog"][1]["label"] == "Configured Notes", cfg["catalog"][1]
+    assert cfg["catalog"][1]["memory_mib"] == 2048 and cfg["catalog"][1]["vcpus"] == 2, cfg["catalog"][1]
+    assert cfg["catalog"][2]["label"] == "Dynamic Editor" and cfg["catalog"][2]["vfs_ro"] is True, cfg["catalog"][2]
+    # Remove the dynamically added third container and verify live reload.
+    code, removed_c = post_raw(port, "/config/containers", {"action": "remove", "index": 2})
+    assert code == 200 and len(removed_c["catalog"]) == 2, (code, removed_c)
     assert "builtin:files" in cfg["boot_apps"], cfg["boot_apps"]
     assert "container:desktop/calc" in cfg["boot_apps"], cfg["boot_apps"]
     assert "container:retired/app" in cfg["boot_apps"], cfg["boot_apps"]
@@ -263,7 +345,57 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         gpt_disk = tmp / "home-gpt.img"
-        home_id, _, _ = create_gpt(gpt_disk, [64], format_fs=False)[0]
+        has_mkfs = shutil.which("mkfs.ext4") is not None
+        file_home_id = None
+        if has_mkfs:
+            # Partition 1 (96 MiB ext4 at offset 1 MiB) holds /cranos/homes/chrome.img (64 MiB
+            # non-sparse CRANVOL1) and /cranos/demo.img (nested ext4 container image).
+            home_id, _, _ = create_gpt(gpt_disk, [64], neighbor_mib=96, format_fs=False)[0]
+            stage = tmp / "ext4_stage"
+            (stage / "cranos/homes").mkdir(parents=True)
+            file_home_bytes = secrets.token_bytes(16)
+            file_home_id = file_home_bytes.hex()
+            home_file = stage / "cranos/homes/chrome.img"
+            with home_file.open("wb") as hf:
+                hf.write(struct.pack("<8s16sQ", b"CRANVOL1", file_home_bytes, 64 * MIB).ljust(HEADER, b"\0"))
+                # Fill payload with non-zero bytes so mkfs.ext4 -d allocates initialized extents.
+                chunk = b"\x5a" * MIB
+                for _ in range(64):
+                    hf.write(chunk)
+            demo_stage = tmp / "demo_stage"
+            (demo_stage / "etc").mkdir(parents=True)
+            (demo_stage / "apps").mkdir(parents=True)
+            (demo_stage / "etc/cran-guest").write_text("1\n", encoding="utf-8")
+            (demo_stage / "etc/cran-venus-core").write_text("1\n", encoding="utf-8")
+            (demo_stage / "etc/cran-audio-v1").write_text("1\n", encoding="utf-8")
+            (demo_stage / "apps/browser.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            demo_img = stage / "cranos/demo.img"
+            with demo_img.open("wb") as df:
+                df.truncate(4 * MIB)
+            subprocess.run(
+                ["mkfs.ext4", "-q", "-F", "-b", "4096", "-m", "0", "-d", str(demo_stage), str(demo_img)],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "mkfs.ext4",
+                    "-q",
+                    "-F",
+                    "-b",
+                    "4096",
+                    "-m",
+                    "0",
+                    "-E",
+                    f"offset={MIB},lazy_itable_init=0,lazy_journal_init=0",
+                    "-d",
+                    str(stage),
+                    str(gpt_disk),
+                    str((96 * MIB) // 4096),
+                ],
+                check=True,
+            )
+        else:
+            home_id, _, _ = create_gpt(gpt_disk, [64], format_fs=False)[0]
         cfg_file = tmp / "LINUX.CFG"
         cfg_file.write_text(
             f"desktop calc+home={home_id} Calculator\n"
@@ -286,7 +418,7 @@ def main():
             esp,
             volumes=(gpt_disk,),
             virtual_clock=True,
-            exercise=lambda port: exercise_boot1(port, home_id, args.capture),
+            exercise=lambda port: exercise_boot1(port, home_id, file_home_id, args.capture),
         )
 
         b2 = tmp / "b2"

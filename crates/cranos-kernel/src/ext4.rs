@@ -1252,4 +1252,345 @@ impl OpenFile {
         }
         Ok(done)
     }
+
+    /// Resolves and strictly verifies non-sparse, initialized physical NVMe extents covering
+    /// `[0, required_bytes)` for a file-backed `CRANVOL1` writable guest home image.
+    /// Fails closed on non-NVMe volumes, non-extent inodes, sparse holes, unwritten extents,
+    /// unaligned partition offsets, or excessive fragmentation.
+    pub fn verified_nvme_extents(
+        &mut self,
+        required_bytes: u64,
+    ) -> Result<(usize, usize, Vec<cranos_runtime::block_volume::PhysicalExtent>), &'static str> {
+        const MAX_HOME_EXTENTS: usize = 4096;
+        if required_bytes == 0 || !required_bytes.is_multiple_of(4096) {
+            return Err("home image size not 4 KiB-aligned");
+        }
+        if self.inode.size < required_bytes {
+            return Err("home image smaller than CRANVOL1 header capacity");
+        }
+        if (self.inode.flags & EXT4_EXTENTS_FL) == 0 {
+            return Err("home image does not use ext4 extents");
+        }
+        let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+        let vol = vols.get(self.vol_idx).ok_or("invalid ext4 volume")?;
+        if vol.disk_idx >= crate::nvme::disk_count() {
+            return Err("home image is not on an NVMe namespace");
+        }
+        let info = crate::nvme::disk_info(vol.disk_idx).ok_or("missing NVMe namespace")?;
+        if vol.sb.block_size < 4096 || !vol.part_byte_start.is_multiple_of(4096) {
+            return Err("ext4 partition not 4 KiB-aligned");
+        }
+
+        let mut extents: Vec<cranos_runtime::block_volume::PhysicalExtent> = Vec::new();
+        let mut pos = 0u64;
+        while pos < required_bytes {
+            let (es, ee, phys_rel, unwritten) = self.lookup_extent(vol, pos)?;
+            if unwritten || ee <= pos || es > pos {
+                return Err("home image contains sparse hole or unwritten extent");
+            }
+            let take = (ee - pos).min(required_bytes - pos);
+            if take == 0 || !take.is_multiple_of(4096) {
+                return Err("home image extent not 4 KiB-aligned");
+            }
+            let inner = pos - es;
+            let rel_phys = phys_rel.checked_add(inner).ok_or("extent offset overflow")?;
+            let rel_end = rel_phys.checked_add(take).ok_or("extent end overflow")?;
+            if rel_end > vol.part_bytes {
+                return Err("home image extent escapes ext4 partition");
+            }
+            let abs_phys = vol
+                .part_byte_start
+                .checked_add(rel_phys)
+                .ok_or("NVMe physical offset overflow")?;
+            if !abs_phys.is_multiple_of(4096) {
+                return Err("home image physical offset not 4 KiB-aligned");
+            }
+            if let Some(prev) = extents.last_mut()
+                && prev.phys_start.checked_add(prev.len) == Some(abs_phys)
+            {
+                prev.len = prev.len.checked_add(take).ok_or("extent length overflow")?;
+            } else {
+                if extents.len() >= MAX_HOME_EXTENTS {
+                    return Err("home image exceeds maximum extent count");
+                }
+                extents.push(cranos_runtime::block_volume::PhysicalExtent {
+                    log_start: pos,
+                    phys_start: abs_phys,
+                    len: take,
+                });
+            }
+            pos = pos.checked_add(take).ok_or("extent cursor overflow")?;
+        }
+        Ok((vol.disk_idx, info.sector_size, extents))
+    }
+}
+
+/// Returns ext4 volume indices backed by writable bare-metal NVMe disks.
+pub fn nvme_vol_indices() -> Vec<usize> {
+    let n_nvme = crate::nvme::disk_count();
+    let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
+    vols.iter()
+        .filter(|v| v.disk_idx < n_nvme)
+        .map(|v| v.vol_idx)
+        .collect()
+}
+
+/// Metadata discovered from an installed read-only ext4 container image under `vol0:/cranos/*.img`.
+#[derive(Clone, Debug)]
+pub struct DiscoveredContainerImage {
+    pub image: String,
+    pub path: String,
+    pub size_mib: u64,
+    pub programs: Vec<String>,
+    pub has_home: bool,
+    pub has_audio: bool,
+    pub has_vfs_ro: bool,
+    pub has_venus_core: bool,
+    pub has_vr_audio: bool,
+}
+
+fn valid_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+fn nested_parse_super(file: &mut OpenFile) -> Option<Ext4Super> {
+    let mut sb = [0u8; 1024];
+    if file.read_at(1024, &mut sb).ok()? != 1024 {
+        return None;
+    }
+    if le16(&sb, 0x38) != EXT4_SUPER_MAGIC {
+        return None;
+    }
+    let log_bs = le32(&sb, 0x18);
+    if log_bs > 6 {
+        return None;
+    }
+    let block_size = 1024u64 << log_bs;
+    let inodes_per_group = le32(&sb, 0x28);
+    if inodes_per_group == 0 {
+        return None;
+    }
+    let rev = le32(&sb, 0x4C);
+    let inode_size = if rev >= 1 { le16(&sb, 0x58) } else { 128 };
+    let incompat = le32(&sb, 0x60);
+    let is_64bit = (incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0;
+    let desc_size = if is_64bit {
+        let d = le16(&sb, 0xFE);
+        if d >= 64 { d } else { 64 }
+    } else {
+        32
+    };
+    Some(Ext4Super {
+        block_size,
+        inodes_per_group,
+        inode_size,
+        desc_size,
+        is_64bit,
+    })
+}
+
+fn nested_read_inode(file: &mut OpenFile, sb: &Ext4Super, ino: u32) -> Option<Inode> {
+    if ino == 0 {
+        return None;
+    }
+    let group = (ino - 1) / sb.inodes_per_group;
+    let index = (ino - 1) % sb.inodes_per_group;
+    let bgdt_block = if sb.block_size == 1024 { 2u64 } else { 1u64 };
+    let desc_off = bgdt_block * sb.block_size + (group as u64) * (sb.desc_size as u64);
+    let mut desc = [0u8; 64];
+    let want_d = (sb.desc_size as usize).min(64);
+    if file.read_at(desc_off, &mut desc[..want_d]).ok()? != want_d {
+        return None;
+    }
+    let mut inode_table_blk = le32(&desc, 8) as u64;
+    if sb.is_64bit && sb.desc_size >= 64 {
+        inode_table_blk |= (le32(&desc, 40) as u64) << 32;
+    }
+    let inode_off = inode_table_blk * sb.block_size + (index as u64) * (sb.inode_size as u64);
+    let mut raw = [0u8; 256];
+    let to_read = (sb.inode_size as usize).min(256);
+    if file.read_at(inode_off, &mut raw[..to_read]).ok()? != to_read {
+        return None;
+    }
+    let mode = le16(&raw, 0x00);
+    let size_lo = le32(&raw, 0x04) as u64;
+    let size_hi = if (mode & 0xF000) == 0x8000 {
+        le32(&raw, 0x6C) as u64
+    } else {
+        0
+    };
+    let flags = le32(&raw, 0x20);
+    let mut block_data = [0u8; 60];
+    block_data.copy_from_slice(&raw[0x28..0x64]);
+    Some(Inode {
+        mode,
+        size: size_lo | (size_hi << 32),
+        flags,
+        block_data,
+    })
+}
+
+fn nested_read_dir_bytes(file: &mut OpenFile, sb: &Ext4Super, inode: &Inode) -> Option<Vec<u8>> {
+    if !inode.is_dir() {
+        return None;
+    }
+    let total = (inode.size as usize).min(256 * 1024);
+    let mut out = vec![0u8; total];
+    let bs = sb.block_size;
+    if (inode.flags & EXT4_EXTENTS_FL) != 0 {
+        let node = &inode.block_data;
+        if le16(node, 0) != EXT4_EXT_MAGIC || le16(node, 6) != 0 {
+            return None;
+        }
+        let entries = (le16(node, 2) as usize).min(4);
+        for i in 0..entries {
+            let off = 12 + i * 12;
+            let ee_block = le32(node, off) as u64;
+            let raw_len = le16(node, off + 4);
+            if raw_len > 32768 {
+                continue;
+            }
+            let ee_len = raw_len as u64;
+            let phys_blk = (le32(node, off + 8) as u64) | ((le16(node, off + 6) as u64) << 32);
+            let dst_start = (ee_block * bs) as usize;
+            if dst_start >= total {
+                continue;
+            }
+            let len = ((ee_len * bs) as usize).min(total - dst_start);
+            let _ = file.read_at(phys_blk * bs, &mut out[dst_start..dst_start + len]);
+        }
+        Some(out)
+    } else {
+        for i in 0..12usize {
+            let dst_start = i * (bs as usize);
+            if dst_start >= total {
+                break;
+            }
+            let blk = le32(&inode.block_data, i * 4) as u64;
+            if blk == 0 {
+                continue;
+            }
+            let len = (bs as usize).min(total - dst_start);
+            let _ = file.read_at(blk * bs, &mut out[dst_start..dst_start + len]);
+        }
+        Some(out)
+    }
+}
+
+fn nested_list_dir(file: &mut OpenFile, sb: &Ext4Super, dir_ino: u32) -> Option<Vec<(String, u32)>> {
+    let inode = nested_read_inode(file, sb, dir_ino)?;
+    let data = nested_read_dir_bytes(file, sb, &inode)?;
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let entry_ino = le32(&data, pos);
+        let rec_len = le16(&data, pos + 4) as usize;
+        let name_len = data[pos + 6] as usize;
+        if rec_len < 8 || pos + rec_len > data.len() {
+            break;
+        }
+        if entry_ino != 0 && name_len > 0 && pos + 8 + name_len <= data.len() {
+            if let Ok(name) = core::str::from_utf8(&data[pos + 8..pos + 8 + name_len])
+                && name != "."
+                && name != ".."
+            {
+                out.push((String::from(name), entry_ino));
+            }
+        }
+        pos += rec_len;
+    }
+    Some(out)
+}
+
+fn inspect_container_image(
+    image: String,
+    path: String,
+    size_bytes: u64,
+) -> Option<DiscoveredContainerImage> {
+    let mut file = OpenFile::open(&path).ok()?;
+    let sb = nested_parse_super(&mut file)?;
+    let root = nested_list_dir(&mut file, &sb, ROOT_INO)?;
+    let apps_ino = root.iter().find(|(n, _)| n == "apps").map(|(_, i)| *i);
+    let etc_ino = root.iter().find(|(n, _)| n == "etc").map(|(_, i)| *i);
+
+    let mut programs: Vec<String> = Vec::new();
+    if let Some(aino) = apps_ino
+        && let Some(entries) = nested_list_dir(&mut file, &sb, aino)
+    {
+        for (name, _) in entries {
+            if let Some(stem) = name.strip_suffix(".sh")
+                && valid_ident(stem)
+                && !programs.iter().any(|p| p == stem)
+            {
+                programs.push(String::from(stem));
+            }
+        }
+    }
+    programs.sort();
+
+    let mut is_guest = false;
+    let mut has_home = false;
+    let mut has_audio = false;
+    let mut has_vfs_ro = false;
+    let mut has_venus_core = false;
+    let mut has_vr_audio = false;
+    if let Some(eino) = etc_ino
+        && let Some(entries) = nested_list_dir(&mut file, &sb, eino)
+    {
+        for (name, _) in entries {
+            match name.as_str() {
+                "cran-guest" => is_guest = true,
+                "cran-home-v1" => has_home = true,
+                "cran-audio-v1" => has_audio = true,
+                "cran-vfs-ro-v1" => has_vfs_ro = true,
+                "cran-venus-core" => has_venus_core = true,
+                "cran-vr-audio" => has_vr_audio = true,
+                _ => {}
+            }
+        }
+    }
+    if !is_guest && programs.is_empty() {
+        return None;
+    }
+    Some(DiscoveredContainerImage {
+        image,
+        path,
+        size_mib: size_bytes >> 20,
+        programs,
+        has_home,
+        has_audio,
+        has_vfs_ro,
+        has_venus_core,
+        has_vr_audio,
+    })
+}
+
+/// Scans `vol0:/cranos/*.img` for installed CranOS Linux container ext4 images and inspects
+/// their `/apps/*.sh` entrypoints and `/etc/cran-*` capability markers read-only.
+pub fn discover_container_images() -> Vec<DiscoveredContainerImage> {
+    let Ok(entries) = list_dir("vol0:/cranos") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.is_dir {
+            continue;
+        }
+        let Some(stem) = entry.name.strip_suffix(".img") else {
+            continue;
+        };
+        if !valid_ident(stem) {
+            continue;
+        }
+        let path = format!("vol0:/cranos/{}", entry.name);
+        if let Some(info) = inspect_container_image(String::from(stem), path, entry.size) {
+            out.push(info);
+        }
+    }
+    out.sort_by(|a, b| a.image.cmp(&b.image));
+    out
 }

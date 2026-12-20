@@ -3176,6 +3176,37 @@ fn kernel_main(
                         }
                     }
                 }
+                net::PendingHttpAction::ContainersConfig { conn_idx, payload } => {
+                    match system_config::apply_container_json(&payload) {
+                        Ok(json_body) => {
+                            let storage = system_config::discover_storage_snapshot();
+                            {
+                                let mut s = shared.borrow_mut();
+                                s.storage_snapshot = storage;
+                                s.notify();
+                            }
+                            let body = format!("{json_body}\n");
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => {
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&err)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                    }
+                }
                 net::PendingHttpAction::IntentsDefault { conn_idx, payload } => {
                     match intents::apply_default_json(&payload) {
                         Ok(json_body) => {
@@ -3672,6 +3703,9 @@ fn kernel_main(
                                     desktop::InputTarget::WifiPassphrase => {
                                         Some(&mut s.wifi.passphrase_input)
                                     }
+                                    desktop::InputTarget::ContainerLabel => {
+                                        s.container_editor.as_mut().map(|d| &mut d.label)
+                                    }
                                     desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
                                 };
                                 if active_input == desktop::InputTarget::TerminalCmd {
@@ -3711,6 +3745,9 @@ fn kernel_main(
                                     desktop::InputTarget::WifiSsid => Some(&mut s.wifi.ssid_input),
                                     desktop::InputTarget::WifiPassphrase => {
                                         Some(&mut s.wifi.passphrase_input)
+                                    }
+                                    desktop::InputTarget::ContainerLabel => {
+                                        s.container_editor.as_mut().map(|d| &mut d.label)
                                     }
                                     desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
                                 };
@@ -3764,6 +3801,9 @@ fn kernel_main(
                             | desktop::InputTarget::WifiPassphrase => {
                                 shared.borrow_mut().actions.push(UiAction::WifiConnect);
                             }
+                            desktop::InputTarget::ContainerLabel => {
+                                shared.borrow_mut().actions.push(UiAction::SaveContainerDraft);
+                            }
                             desktop::InputTarget::None => {}
                         },
                         KeyCode::Escape => {
@@ -3772,7 +3812,10 @@ fn kernel_main(
                                 s.wifi.clear_passphrase();
                                 s.desktop.active_input = desktop::InputTarget::None;
                                 s.notify();
-                            } else if s.desktop.active_input == desktop::InputTarget::WifiSsid {
+                            } else if matches!(
+                                s.desktop.active_input,
+                                desktop::InputTarget::WifiSsid | desktop::InputTarget::ContainerLabel
+                            ) {
                                 s.desktop.active_input = desktop::InputTarget::None;
                                 s.notify();
                             } else {
@@ -4297,6 +4340,105 @@ fn kernel_main(
                         }
                     }
                 }
+                UiAction::OpenContainerEditor(idx_opt) => {
+                    let storage = system_config::discover_storage_snapshot();
+                    let draft = idx_opt.and_then(|idx| {
+                        live_window::catalog()
+                            .get(idx)
+                            .map(|e| ui::ContainerEditorDraft::from_entry(idx, e))
+                    });
+                    let mut s = shared.borrow_mut();
+                    s.storage_snapshot = storage;
+                    s.system_tab = system_ui::SystemTab::Storage;
+                    s.container_editor = draft;
+                    s.desktop.open_or_focus(desktop::AppId::Triage);
+                    s.notify();
+                    drop(s);
+                    let _ = raise_builtin_window(&mut ui, desktop::AppId::Triage);
+                }
+                UiAction::StartAddContainer {
+                    image,
+                    program,
+                    has_venus,
+                    has_audio,
+                    has_vfs_ro,
+                } => {
+                    let mut s = shared.borrow_mut();
+                    s.container_editor = Some(ui::ContainerEditorDraft::new_discovered(
+                        image,
+                        program,
+                        has_venus,
+                        has_audio,
+                        has_vfs_ro,
+                    ));
+                    s.desktop.active_input = desktop::InputTarget::ContainerLabel;
+                    s.notify();
+                }
+                UiAction::SaveContainerDraft => {
+                    let draft_opt = shared.borrow().container_editor.clone();
+                    if let Some(draft) = draft_opt {
+                        let res = draft
+                            .into_entry()
+                            .map_err(String::from)
+                            .and_then(|entry| system_config::upsert_container_entry(draft.index, entry));
+                        match res {
+                            Ok(()) => {
+                                let storage = system_config::discover_storage_snapshot();
+                                let mut s = shared.borrow_mut();
+                                s.storage_snapshot = storage;
+                                s.container_editor = None;
+                                if s.desktop.active_input == desktop::InputTarget::ContainerLabel {
+                                    s.desktop.active_input = desktop::InputTarget::None;
+                                }
+                                s.desktop.show_toast(
+                                    format!("Saved container '{}' to LINUX.CFG", draft.label),
+                                    cpu::now_nanos(),
+                                );
+                                s.notify();
+                            }
+                            Err(err) => {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.show_toast(
+                                    format!("Container save failed: {err}"),
+                                    cpu::now_nanos(),
+                                );
+                                s.notify();
+                            }
+                        }
+                    }
+                }
+                UiAction::RemoveContainer(idx) => match system_config::remove_container_entry(idx) {
+                    Ok(()) => {
+                        let storage = system_config::discover_storage_snapshot();
+                        let mut s = shared.borrow_mut();
+                        s.storage_snapshot = storage;
+                        s.container_editor = None;
+                        if s.desktop.active_input == desktop::InputTarget::ContainerLabel {
+                            s.desktop.active_input = desktop::InputTarget::None;
+                        }
+                        s.desktop.show_toast(
+                            String::from("Removed container from LINUX.CFG"),
+                            cpu::now_nanos(),
+                        );
+                        s.notify();
+                    }
+                    Err(err) => {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.show_toast(
+                            format!("Remove container failed: {err}"),
+                            cpu::now_nanos(),
+                        );
+                        s.notify();
+                    }
+                },
+                UiAction::CancelContainerEditor => {
+                    let mut s = shared.borrow_mut();
+                    s.container_editor = None;
+                    if s.desktop.active_input == desktop::InputTarget::ContainerLabel {
+                        s.desktop.active_input = desktop::InputTarget::None;
+                    }
+                    s.notify();
+                }
                 UiAction::DiagnoseTriageWithLlm => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) && session.is_some() {
                         let report = {
@@ -4547,6 +4689,7 @@ fn kernel_main(
                     if let Err(e) = intents::dispatch_open(&path, None, None, &shared) {
                         let mut s = shared.borrow_mut();
                         s.files.status = format!("Open error: {}", e);
+                        s.desktop.show_toast(format!("Open failed: {e}"), cpu::now_nanos());
                         s.notify();
                     }
                 }
@@ -4554,6 +4697,7 @@ fn kernel_main(
                     if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {
                         let mut s = shared.borrow_mut();
                         s.files.status = format!("Open With error: {}", e);
+                        s.desktop.show_toast(format!("Open failed: {e}"), cpu::now_nanos());
                         s.notify();
                     }
                 }

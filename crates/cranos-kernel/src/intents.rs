@@ -33,7 +33,7 @@ pub fn resolve_for_path(path: &str, verb: Option<IntentVerb>) -> IntentResolutio
     let head = desktop::read_any_bytes(path, 512).ok().map(|(b, _)| b);
     let cfg = system_config::snapshot();
     let catalog = live_window::catalog();
-    resolve_intent(path, head.as_deref(), verb, &cfg.intents, catalog)
+    resolve_intent(path, head.as_deref(), verb, &cfg.intents, &catalog)
 }
 
 /// Formats a full JSON intent resolution payload for `GET /intents?path=...`.

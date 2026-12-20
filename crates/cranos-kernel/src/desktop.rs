@@ -315,6 +315,7 @@ pub enum InputTarget {
     TerminalCmd,
     WifiSsid,
     WifiPassphrase,
+    ContainerLabel,
 }
 
 impl InputTarget {
@@ -330,6 +331,7 @@ impl InputTarget {
             Self::TerminalCmd => "terminal_cmd",
             Self::WifiSsid => "wifi_ssid",
             Self::WifiPassphrase => "wifi_passphrase",
+            Self::ContainerLabel => "container_label",
         }
     }
 }
@@ -1330,7 +1332,10 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
         return Ok((raw[..take].to_vec(), total));
     }
     if p.starts_with("/ntfs") {
-        return crate::ntfs::read_file_range(p, 0, max_bytes).map_err(String::from);
+        if max_bytes <= 4 * 1024 * 1024 {
+            return crate::ntfs::read_file_range(p, 0, max_bytes).map_err(String::from);
+        }
+        return crate::ntfs::read_file_all(p, max_bytes).map_err(String::from);
     }
     if p.starts_with("/data") {
         let bytes = crate::fat32::read_file(p, max_bytes).map_err(String::from)?;

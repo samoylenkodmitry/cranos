@@ -4208,7 +4208,7 @@ fn build_menu_pages(
 
     if !container_items.is_empty() {
         let live_catalog = crate::live_window::catalog();
-        let preferred_vr_idx = sys_cfg.preferred_vr_entry(live_catalog);
+        let preferred_vr_idx = sys_cfg.preferred_vr_entry(&live_catalog);
         let mut ordered = container_items;
         if let Some(pref_idx) = preferred_vr_idx {
             let pref_id = format!("container:{pref_idx}");

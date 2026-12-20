@@ -12,7 +12,10 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranpose::prelude::*;
+use cranos_runtime::block_volume::Id;
 use cranos_runtime::gpu_protocol::displays::DisplayInventory;
+use cranos_runtime::linux_app::OpenVrRuntime;
+use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
     BootApp, LaunchPersistence, STORE_PATH, SystemConfig, container_key,
 };
@@ -21,7 +24,7 @@ use crate::desktop::{AppId, InputTarget};
 use crate::desktop_apps::{DeBtn, DeCheckbox, DeChip, de_txt};
 use crate::net::InterfaceUiSummary;
 use crate::system_config::{ConfigChange, StorageSnapshot};
-use crate::ui::{UiAction, UiShared, WifiUiSnapshot};
+use crate::ui::{ContainerEditorDraft, UiAction, UiShared, WifiUiSnapshot};
 use crate::vr_host::VirtualDisplaySummary;
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
 
@@ -39,6 +42,7 @@ pub struct SystemViewProps {
     pub tab: SystemTab,
     pub cfg: SystemConfig,
     pub storage: StorageSnapshot,
+    pub container_editor: Option<ContainerEditorDraft>,
     pub report: String,
     pub has_model: bool,
     pub power_label: String,
@@ -64,6 +68,7 @@ pub fn SystemWindowView(
         tab,
         cfg,
         storage,
+        container_editor,
         report,
         has_model,
         power_label,
@@ -117,6 +122,11 @@ pub fn SystemWindowView(
                                             sh.desktop.active_input,
                                             InputTarget::WifiSsid | InputTarget::WifiPassphrase
                                         )
+                                    {
+                                        sh.desktop.active_input = InputTarget::None;
+                                    }
+                                    if t != SystemTab::Storage
+                                        && sh.desktop.active_input == InputTarget::ContainerLabel
                                     {
                                         sh.desktop.active_input = InputTarget::None;
                                     }
@@ -178,6 +188,7 @@ pub fn SystemWindowView(
                 SystemTab::Storage => {
                     let cfg_s = cfg.clone();
                     let stor_s = storage.clone();
+                    let ed_s = container_editor.clone();
                     let sh_s = Rc::clone(&shared);
                     Column(
                         body_card,
@@ -191,13 +202,16 @@ pub fn SystemWindowView(
                                     .vertical_alignment(VerticalAlignment::CenterVertically),
                                 move || {
                                     Text(
-                                        format!("Persisted config: {} (atomic CoW + CRC32)", STORE_PATH),
+                                        format!(
+                                            "Configs: {} + /esp/EFI/cranos/LINUX.CFG (atomic CoW)",
+                                            STORE_PATH
+                                        ),
                                         Modifier::empty(),
                                         de_txt(text_muted, 11.5),
                                     );
                                     let sref = Rc::clone(&sr);
                                     DeBtn(
-                                        String::from("Rescan Volumes"),
+                                        String::from("Rescan Volumes & Images"),
                                         Color::from_rgb_u8(24, 34, 52),
                                         accent_cyan,
                                         move || {
@@ -296,17 +310,13 @@ pub fn SystemWindowView(
                             if stor_s.volumes.is_empty() {
                                 Text(
                                     String::from(
-                                        "No verified GPT or raw CRANVOL1 home partitions detected.",
+                                        "No verified GPT, raw, or vol0:/cranos/homes/*.img CRANVOL1 home volumes detected.",
                                     ),
                                     Modifier::empty(),
                                     de_txt(text_muted, 11.5),
                                 );
                             } else {
                                 for v in &stor_s.volumes {
-                                    let loc = match v.gpt_part {
-                                        Some(p) => format!("nvme{}p{} (GPT)", v.disk_idx, p),
-                                        None => format!("nvme{} (raw)", v.disk_idx),
-                                    };
                                     let bound = if v.bound_apps.is_empty() {
                                         String::from("unbound")
                                     } else {
@@ -316,7 +326,7 @@ pub fn SystemWindowView(
                                     Text(
                                         format!(
                                             "{}  |  {} MiB  |  uuid={}  |  bound: {}{}",
-                                            loc, v.size_mib, v.id_hex, bound, warn
+                                            v.location, v.size_mib, v.id_hex, bound, warn
                                         ),
                                         Modifier::empty(),
                                         de_txt(
@@ -327,23 +337,440 @@ pub fn SystemWindowView(
                                 }
                             }
 
+                            // Inline Container Configuration Editor (when Configure or + Add is active)
+                            if let Some(draft) = ed_s.clone() {
+                                let sh_ed = Rc::clone(&sh_s);
+                                let vols_ed = stor_s.volumes.clone();
+                                let lbl_foc = active_input == InputTarget::ContainerLabel;
+                                Column(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(Color::from_rgb_u8(18, 28, 46))
+                                        .rounded_corners(8.0)
+                                        .border(
+                                            1.0,
+                                            accent_cyan,
+                                            RoundedCornerShape::uniform(8.0),
+                                        )
+                                        .padding(10.0),
+                                    ColumnSpec::default()
+                                        .vertical_arrangement(LinearArrangement::spaced_by(6.0)),
+                                    move || {
+                                        let hdr = match draft.index {
+                                            Some(idx) => format!(
+                                                "Configure Container #{}  ({}.img  /  {})",
+                                                idx + 1,
+                                                draft.image,
+                                                draft.program
+                                            ),
+                                            None => format!(
+                                                "Add Container  ({}.img  /  {})",
+                                                draft.image, draft.program
+                                            ),
+                                        };
+                                        Text(hdr, Modifier::empty(), de_txt(accent_cyan, 13.0));
+
+                                        // Label editable chip
+                                        let s_lbl = Rc::clone(&sh_ed);
+                                        let cur_lbl = draft.label.clone();
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            move || {
+                                                Text(
+                                                    String::from("Display label:"),
+                                                    Modifier::empty(),
+                                                    de_txt(text_muted, 11.5),
+                                                );
+                                                let shown = if lbl_foc {
+                                                    format!("{cur_lbl}_")
+                                                } else if cur_lbl.is_empty() {
+                                                    String::from("(click to type label)")
+                                                } else {
+                                                    cur_lbl.clone()
+                                                };
+                                                let sl = Rc::clone(&s_lbl);
+                                                DeChip(shown, lbl_foc, accent_cyan, move || {
+                                                    let mut sh = sl.borrow_mut();
+                                                    sh.desktop.active_input =
+                                                        InputTarget::ContainerLabel;
+                                                    sh.notify();
+                                                });
+                                            },
+                                        );
+
+                                        // RAM selector
+                                        let s_ram = Rc::clone(&sh_ed);
+                                        let cur_ram = draft.memory_mib;
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            move || {
+                                                Text(
+                                                    String::from("RAM:"),
+                                                    Modifier::empty(),
+                                                    de_txt(text_muted, 11.5),
+                                                );
+                                                for mib in [512usize, 1344, 2048, 4096, 6144, 8192] {
+                                                    let sr = Rc::clone(&s_ram);
+                                                    DeChip(
+                                                        format!("{mib} MiB"),
+                                                        cur_ram == mib,
+                                                        accent_cyan,
+                                                        move || {
+                                                            let mut sh = sr.borrow_mut();
+                                                            if let Some(d) = sh.container_editor.as_mut() {
+                                                                d.memory_mib = mib;
+                                                                sh.notify();
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                        );
+
+                                        // vCPU & GPU selector
+                                        let s_cpu = Rc::clone(&sh_ed);
+                                        let cur_vcpus = draft.vcpus;
+                                        let cur_render = draft.render;
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            move || {
+                                                Text(
+                                                    String::from("vCPUs:"),
+                                                    Modifier::empty(),
+                                                    de_txt(text_muted, 11.5),
+                                                );
+                                                for n in [1usize, 2, 4, 6, 8] {
+                                                    let sc = Rc::clone(&s_cpu);
+                                                    DeChip(
+                                                        format!("{n}"),
+                                                        cur_vcpus == n,
+                                                        accent_cyan,
+                                                        move || {
+                                                            let mut sh = sc.borrow_mut();
+                                                            if let Some(d) = sh.container_editor.as_mut() {
+                                                                d.vcpus = n;
+                                                                sh.notify();
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                                Text(
+                                                    String::from("  GPU:"),
+                                                    Modifier::empty(),
+                                                    de_txt(text_muted, 11.5),
+                                                );
+                                                for (label, backend) in [
+                                                    ("CPU", None),
+                                                    ("Venus GPU", Some(Backend::Venus)),
+                                                    ("Direct GPU", Some(Backend::DirectGpu)),
+                                                ] {
+                                                    let sg = Rc::clone(&s_cpu);
+                                                    DeChip(
+                                                        String::from(label),
+                                                        cur_render == backend,
+                                                        accent_green,
+                                                        move || {
+                                                            let mut sh = sg.borrow_mut();
+                                                            if let Some(d) = sh.container_editor.as_mut() {
+                                                                d.render = backend;
+                                                                if backend != Some(Backend::Venus) {
+                                                                    d.nvenc = false;
+                                                                    d.vrbus = false;
+                                                                    if d.vr_grant.is_none() {
+                                                                        d.openvr = None;
+                                                                    }
+                                                                }
+                                                                sh.notify();
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                        );
+
+                                        // Capability checkboxes
+                                        let s_cap = Rc::clone(&sh_ed);
+                                        let d_web = draft.web;
+                                        let d_audio = draft.audio;
+                                        let d_vfs = draft.vfs_ro;
+                                        let d_nvenc = draft.nvenc;
+                                        let d_vrbus = draft.vrbus;
+                                        let d_openvr = draft.openvr;
+                                        let is_venus = draft.render == Some(Backend::Venus);
+                                        let has_vr_transport = draft.vrbus || draft.vr_grant.is_some();
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            move || {
+                                                let sw = Rc::clone(&s_cap);
+                                                DeCheckbox(
+                                                    String::from("Web"),
+                                                    d_web,
+                                                    accent_cyan,
+                                                    move || {
+                                                        let mut sh = sw.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut() {
+                                                            d.web = !d.web;
+                                                            if !d.web {
+                                                                d.extra = None;
+                                                            }
+                                                            sh.notify();
+                                                        }
+                                                    },
+                                                );
+                                                let sa = Rc::clone(&s_cap);
+                                                DeCheckbox(
+                                                    String::from("Audio"),
+                                                    d_audio,
+                                                    accent_cyan,
+                                                    move || {
+                                                        let mut sh = sa.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut() {
+                                                            d.audio = !d.audio;
+                                                            if d.audio {
+                                                                d.vrbus = false;
+                                                                d.vr_grant = None;
+                                                                d.openvr = None;
+                                                            }
+                                                            sh.notify();
+                                                        }
+                                                    },
+                                                );
+                                                let sv = Rc::clone(&s_cap);
+                                                DeCheckbox(
+                                                    String::from("Host Files (ro)"),
+                                                    d_vfs,
+                                                    accent_cyan,
+                                                    move || {
+                                                        let mut sh = sv.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut() {
+                                                            d.vfs_ro = !d.vfs_ro;
+                                                            sh.notify();
+                                                        }
+                                                    },
+                                                );
+                                                if is_venus {
+                                                    let sn = Rc::clone(&s_cap);
+                                                    DeCheckbox(
+                                                        String::from("NVENC"),
+                                                        d_nvenc,
+                                                        accent_amber,
+                                                        move || {
+                                                            let mut sh = sn.borrow_mut();
+                                                            if let Some(d) = sh.container_editor.as_mut() {
+                                                                d.nvenc = !d.nvenc;
+                                                                if !d.nvenc {
+                                                                    d.vrbus = false;
+                                                                    d.openvr = None;
+                                                                }
+                                                                sh.notify();
+                                                            }
+                                                        },
+                                                    );
+                                                    let sb = Rc::clone(&s_cap);
+                                                    DeCheckbox(
+                                                        String::from("VR Bus"),
+                                                        d_vrbus,
+                                                        accent_amber,
+                                                        move || {
+                                                            let mut sh = sb.borrow_mut();
+                                                            if let Some(d) = sh.container_editor.as_mut() {
+                                                                d.vrbus = !d.vrbus;
+                                                                if d.vrbus {
+                                                                    d.nvenc = true;
+                                                                    d.audio = false;
+                                                                    d.vr_grant = None;
+                                                                } else if d.vr_grant.is_none() {
+                                                                    d.openvr = None;
+                                                                }
+                                                                sh.notify();
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                        );
+
+                                        if has_vr_transport {
+                                            let s_ovr = Rc::clone(&sh_ed);
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                                move || {
+                                                    Text(
+                                                        String::from("OpenVR:"),
+                                                        Modifier::empty(),
+                                                        de_txt(text_muted, 11.5),
+                                                    );
+                                                    for (lbl, rt) in [
+                                                        ("None", None),
+                                                        ("OpenComposite (Direct)", Some(OpenVrRuntime::OpenComposite)),
+                                                        ("SteamVR", Some(OpenVrRuntime::SteamVr)),
+                                                    ] {
+                                                        let so = Rc::clone(&s_ovr);
+                                                        DeChip(
+                                                            String::from(lbl),
+                                                            d_openvr == rt,
+                                                            accent_amber,
+                                                            move || {
+                                                                let mut sh = so.borrow_mut();
+                                                                if let Some(d) = sh.container_editor.as_mut() {
+                                                                    d.openvr = rt;
+                                                                    sh.notify();
+                                                                }
+                                                            },
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        }
+
+                                        // Persistent CRANVOL1 Home Volume picker
+                                        let s_home = Rc::clone(&sh_ed);
+                                        let cur_home = draft.home;
+                                        let v_pick = vols_ed.clone();
+                                        Text(
+                                            String::from("Persistent Home Disk (CRANVOL1):"),
+                                            Modifier::empty(),
+                                            de_txt(text_muted, 11.5),
+                                        );
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            move || {
+                                                let s0 = Rc::clone(&s_home);
+                                                DeChip(
+                                                    String::from("Temporary (no disk)"),
+                                                    cur_home.is_none(),
+                                                    accent_amber,
+                                                    move || {
+                                                        let mut sh = s0.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut() {
+                                                            d.home = None;
+                                                            sh.notify();
+                                                        }
+                                                    },
+                                                );
+                                                for v in &v_pick {
+                                                    if v.duplicate {
+                                                        continue;
+                                                    }
+                                                    let Some(vid) = Id::parse(&v.id_hex) else {
+                                                        continue;
+                                                    };
+                                                    let sv = Rc::clone(&s_home);
+                                                    let selected = cur_home == Some(vid);
+                                                    let chip_lbl = format!(
+                                                        "{} ({} MiB, {})",
+                                                        v.short_name, v.size_mib, v.kind
+                                                    );
+                                                    DeChip(chip_lbl, selected, accent_green, move || {
+                                                        let mut sh = sv.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut() {
+                                                            d.home = Some(vid);
+                                                            sh.notify();
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                        );
+
+                                        // Save / Cancel / Remove actions
+                                        let s_act = Rc::clone(&sh_ed);
+                                        let edit_idx = draft.index;
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            move || {
+                                                let ss = Rc::clone(&s_act);
+                                                DeBtn(
+                                                    String::from("Save Container"),
+                                                    Color::from_rgb_u8(20, 78, 56),
+                                                    accent_green,
+                                                    move || {
+                                                        ss.borrow_mut()
+                                                            .actions
+                                                            .push(UiAction::SaveContainerDraft);
+                                                    },
+                                                );
+                                                let sc = Rc::clone(&s_act);
+                                                DeBtn(
+                                                    String::from("Cancel"),
+                                                    Color::from_rgb_u8(34, 44, 62),
+                                                    text_primary,
+                                                    move || {
+                                                        sc.borrow_mut()
+                                                            .actions
+                                                            .push(UiAction::CancelContainerEditor);
+                                                    },
+                                                );
+                                                if let Some(rm_idx) = edit_idx {
+                                                    let srm = Rc::clone(&s_act);
+                                                    DeBtn(
+                                                        String::from("Remove Container"),
+                                                        Color::from_rgb_u8(74, 24, 34),
+                                                        accent_rose,
+                                                        move || {
+                                                            srm.borrow_mut()
+                                                                .actions
+                                                                .push(UiAction::RemoveContainer(rm_idx));
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+
                             let catalog = crate::live_window::catalog();
                             Text(
-                                format!("Container Launch Persistence ({} app(s))", catalog.len()),
+                                format!("Configured Containers ({} app(s))", catalog.len()),
                                 Modifier::empty(),
                                 de_txt(accent_cyan, 13.0),
                             );
                             if catalog.is_empty() {
                                 Text(
-                                    String::from("No Linux containers listed in LINUX.CFG."),
+                                    String::from(
+                                        "No Linux containers configured in LINUX.CFG yet. Add one below from /cranos/*.img.",
+                                    ),
                                     Modifier::empty(),
                                     de_txt(text_muted, 11.5),
                                 );
                             } else {
-                                for entry in catalog {
+                                for (idx, entry) in catalog.iter().enumerate() {
                                     let key = container_key(entry);
                                     let label = entry.label.clone();
                                     let has_home = entry.home.is_some();
+                                    let home_tag = match entry.home {
+                                        Some(hid) => {
+                                            let hhex = hid.to_hex();
+                                            stor_s
+                                                .volumes
+                                                .iter()
+                                                .find(|v| v.id_hex == hhex)
+                                                .map(|v| format!(", home={}", v.short_name))
+                                                .unwrap_or_else(|| String::from(", CRANVOL1 (missing)"))
+                                        }
+                                        None => String::from(", no disk"),
+                                    };
                                     let def_temp = cfg_s.default_temporary(entry);
                                     let has_override = cfg_s.container_persistence(&key).is_some();
                                     let boot_checked =
@@ -362,10 +789,7 @@ pub fn SystemWindowView(
                                             Text(
                                                 format!(
                                                     "{}  ({} MiB, {} vCPU{})",
-                                                    label,
-                                                    mem,
-                                                    vcpus,
-                                                    if has_home { ", CRANVOL1" } else { ", no volume" }
+                                                    label, mem, vcpus, home_tag
                                                 ),
                                                 Modifier::empty(),
                                                 de_txt(text_primary, 11.5),
@@ -378,6 +802,7 @@ pub fn SystemWindowView(
                                             let s1 = Rc::clone(&sh_row);
                                             let s2 = Rc::clone(&sh_row);
                                             let s3 = Rc::clone(&sh_row);
+                                            let s_cfg = Rc::clone(&sh_row);
                                             Row(
                                                 Modifier::empty(),
                                                 RowSpec::default()
@@ -411,7 +836,7 @@ pub fn SystemWindowView(
                                                         let ks = k_saved.clone();
                                                         let s_a = Rc::clone(&s1);
                                                         DeChip(
-                                                            String::from("Default: Saved"),
+                                                            String::from("Saved"),
                                                             !def_temp,
                                                             accent_green,
                                                             move || {
@@ -428,7 +853,7 @@ pub fn SystemWindowView(
                                                         let kt = k_temp.clone();
                                                         let s_b = Rc::clone(&s2);
                                                         DeChip(
-                                                            String::from("Default: Temporary"),
+                                                            String::from("Temporary"),
                                                             def_temp,
                                                             accent_amber,
                                                             move || {
@@ -465,6 +890,111 @@ pub fn SystemWindowView(
                                                             String::from("Temporary only"),
                                                             Modifier::empty(),
                                                             de_txt(text_muted, 11.0),
+                                                        );
+                                                    }
+                                                    let scfg = Rc::clone(&s_cfg);
+                                                    DeBtn(
+                                                        String::from("Configure"),
+                                                        Color::from_rgb_u8(28, 42, 66),
+                                                        accent_cyan,
+                                                        move || {
+                                                            scfg.borrow_mut().actions.push(
+                                                                UiAction::OpenContainerEditor(Some(idx)),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                            }
+
+                            // Discovered /cranos/*.img container images for one-click adding
+                            Text(
+                                format!(
+                                    "Installed Container Images (/cranos/*.img: {})",
+                                    stor_s.discovered_images.len()
+                                ),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 13.0),
+                            );
+                            if stor_s.discovered_images.is_empty() {
+                                Text(
+                                    String::from(
+                                        "No container ext4 images found in vol0:/cranos/*.img.",
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 11.5),
+                                );
+                            } else {
+                                for img in &stor_s.discovered_images {
+                                    let img_name = img.image.clone();
+                                    let img_mb = img.size_mib;
+                                    let progs = img.programs.clone();
+                                    let has_venus = img.has_venus_core;
+                                    let has_audio = img.has_audio;
+                                    let has_vfs = img.has_vfs_ro;
+                                    let mut caps = Vec::new();
+                                    if img.has_venus_core {
+                                        caps.push("venus");
+                                    }
+                                    if img.has_home {
+                                        caps.push("home");
+                                    }
+                                    if img.has_audio {
+                                        caps.push("audio");
+                                    }
+                                    if img.has_vfs_ro {
+                                        caps.push("vfs-ro");
+                                    }
+                                    let cap_str = if caps.is_empty() {
+                                        String::from("basic")
+                                    } else {
+                                        caps.join(", ")
+                                    };
+                                    let sh_img = Rc::clone(&sh_s);
+                                    Row(
+                                        Modifier::empty().fill_max_width(),
+                                        RowSpec::default()
+                                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                                        move || {
+                                            Text(
+                                                format!(
+                                                    "{}.img  ({} MiB | {})",
+                                                    img_name, img_mb, cap_str
+                                                ),
+                                                Modifier::empty(),
+                                                de_txt(text_primary, 11.5),
+                                            );
+                                            let iname = img_name.clone();
+                                            let plist = progs.clone();
+                                            let sim = Rc::clone(&sh_img);
+                                            Row(
+                                                Modifier::empty(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                                move || {
+                                                    for prog in &plist {
+                                                        let sp = Rc::clone(&sim);
+                                                        let i_c = iname.clone();
+                                                        let p_c = prog.clone();
+                                                        DeBtn(
+                                                            format!("+ Add {prog}"),
+                                                            Color::from_rgb_u8(20, 56, 82),
+                                                            accent_cyan,
+                                                            move || {
+                                                                sp.borrow_mut().actions.push(
+                                                                    UiAction::StartAddContainer {
+                                                                        image: i_c.clone(),
+                                                                        program: p_c.clone(),
+                                                                        has_venus,
+                                                                        has_audio,
+                                                                        has_vfs_ro: has_vfs,
+                                                                    },
+                                                                );
+                                                            },
                                                         );
                                                     }
                                                 },

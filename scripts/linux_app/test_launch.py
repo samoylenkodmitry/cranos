@@ -1924,5 +1924,69 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn(f"ROOT={root / 'cranos'}", res.stdout)
 
+    def test_open_file_staging_accepts_leading_underscore_and_chrome_encodes_file_url(self) -> None:
+        launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
+        start = launch_src.index("if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then")
+        end = launch_src.index("\nif [[ ${CRANOS_DIRECT_GPU:-0} == 1 ]]; then", start)
+        block = launch_src[start:end]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work/open"
+            work.mkdir(parents=True)
+            stage_tmp = root / "tmp"
+            stage_tmp.mkdir()
+            for fname in ("_photo.png", "-report.pdf", "f__DSC1234.jpg"):
+                src = work / fname
+                src.write_bytes(b"payload")
+                script = (
+                    "set -euo pipefail\n"
+                    "chown() { :; }; chmod() { :; }\n"
+                    + block.replace("/tmp/open", str(stage_tmp / "open"))
+                    + '\necho "OUT=${CRANOS_OPEN_FILE:-UNSET}"\n'
+                )
+                res = subprocess.run(
+                    ["bash", "-c", script],
+                    env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(src)},
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(res.stdout.strip(), f"OUT={stage_tmp / 'open' / fname}")
+
+            # Symlinks and unsafe characters must still be rejected with a stderr diagnostic.
+            bad_link = work / "link.png"
+            bad_link.symlink_to(work / "_photo.png")
+            script = (
+                "set -euo pipefail\n"
+                "chown() { :; }; chmod() { :; }\n"
+                + block.replace("/tmp/open", str(stage_tmp / "open"))
+                + '\necho "OUT=${CRANOS_OPEN_FILE:-UNSET}"\n'
+            )
+            res_bad = subprocess.run(
+                ["bash", "-c", script],
+                env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(bad_link)},
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(res_bad.stdout.strip(), "OUT=UNSET")
+            self.assertIn("missing or symlink", res_bad.stderr)
+
+            # chrome.sh must prioritize CRANOS_OPEN_FILE and percent-encode special characters.
+            chrome = (HERE / "chrome.sh").read_text(encoding="utf-8").replace("/mnt/", td + "/")
+            chrome = chrome.replace("/dev/dri/renderD128", "/dev/null")
+            chrome = chrome.replace("/opt/google/chrome/chrome", "echo")
+            special = root / "my #1%file?.png"
+            special.write_bytes(b"png")
+            res_ch = subprocess.run(
+                ["bash", "-c", chrome],
+                env={"HOME": td, "CRANOS_OPEN_FILE": str(special)},
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertIn(f"file://{root}/my%20%231%25file%3F.png", res_ch.stdout)
+
 if __name__ == "__main__":
     unittest.main()

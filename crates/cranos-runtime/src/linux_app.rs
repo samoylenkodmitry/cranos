@@ -37,6 +37,47 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Constructs a validated `LINUX.CFG` entry without allowing unvalidated image/program names
+    /// or contradictory capability combinations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        image: String,
+        program: String,
+        label: String,
+        web: bool,
+        audio: bool,
+        vfs_ro: bool,
+        home: Option<crate::block_volume::Id>,
+        render: Option<Backend>,
+        nvenc: bool,
+        vrbus: bool,
+        openvr: Option<OpenVrRuntime>,
+        extra: Option<Ports>,
+        vr_grant: Option<VrPeerGrant>,
+        memory_mib: usize,
+        vcpus: usize,
+    ) -> Result<Self, &'static str> {
+        let entry = Self {
+            image,
+            program,
+            label: label.trim().into(),
+            web,
+            audio,
+            vfs_ro,
+            home,
+            render,
+            nvenc,
+            vrbus,
+            openvr,
+            extra,
+            vr_grant,
+            memory_mib,
+            vcpus,
+        };
+        validate_entry(&entry)?;
+        Ok(entry)
+    }
+
     pub fn image(&self) -> &str {
         &self.image
     }
@@ -151,6 +192,136 @@ fn identifier(word: &str) -> bool {
         && word
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+/// Validates a single container catalog entry against every `LINUX.CFG` invariant.
+pub fn validate_entry(entry: &Entry) -> Result<(), &'static str> {
+    if !identifier(&entry.image)
+        || !identifier(&entry.program)
+        || entry.label.is_empty()
+        || entry.label.chars().count() > 36
+        || entry.label.chars().any(char::is_control)
+    {
+        return Err("invalid Linux entry");
+    }
+    if !(256..=MAX_GUEST_RAM_MIB).contains(&entry.memory_mib) || !entry.memory_mib.is_multiple_of(2)
+    {
+        return Err("invalid guest memory size");
+    }
+    if !(1..=crate::mp_table::MAX_VM_VCPUS).contains(&entry.vcpus) {
+        return Err("invalid guest vCPU count");
+    }
+    if entry.extra.is_some() && !entry.web {
+        return Err("additional ports require a network grant");
+    }
+    if entry.nvenc && entry.render != Some(Backend::Venus) {
+        return Err("nvenc requires render=venus");
+    }
+    if entry.vrbus && (!entry.nvenc || entry.render != Some(Backend::Venus)) {
+        return Err("vrbus requires render=venus and nvenc");
+    }
+    if entry.audio && (entry.vrbus || entry.vr_grant.is_some()) {
+        return Err("choose either local or headset audio");
+    }
+    if entry.vrbus && entry.vr_grant.is_some() {
+        return Err("vrbus cannot be combined with legacy vr peer grant");
+    }
+    if entry.vr_grant.is_some() && !entry.nvenc && entry.render != Some(Backend::DirectGpu) {
+        return Err("VR peer grant requires nvenc or render=direct");
+    }
+    if entry.openvr.is_some() && !entry.vrbus && entry.vr_grant.is_none() {
+        return Err("openvr requires vrbus or a VR peer grant");
+    }
+    Ok(())
+}
+
+/// Formats one catalog entry as a canonical `LINUX.CFG` line.
+pub fn format_entry(entry: &Entry) -> String {
+    let mut spec = String::from(entry.program.as_str());
+    if entry.web {
+        spec.push_str("+web");
+    }
+    if entry.audio {
+        spec.push_str("+audio");
+    }
+    if entry.vfs_ro {
+        spec.push_str("+vfs=ro");
+    }
+    if let Some(ports) = entry.extra {
+        spec.push_str(&format!("+ports={}-{}", ports.first(), ports.last()));
+    }
+    if entry.memory_mib != 1344 {
+        spec.push_str(&format!("+ram={}", entry.memory_mib));
+    }
+    if entry.vcpus != 1 {
+        spec.push_str(&format!("+vcpus={}", entry.vcpus));
+    }
+    if let Some(render) = entry.render {
+        let mode = match render {
+            Backend::Hardware => "gpu",
+            Backend::Reference => "cpu",
+            Backend::Venus => "venus",
+            Backend::DirectGpu => "direct",
+        };
+        spec.push_str(&format!("+render={mode}"));
+    }
+    if entry.nvenc {
+        spec.push_str("+nvenc");
+    }
+    if entry.vrbus {
+        spec.push_str("+vrbus");
+    }
+    if let Some(openvr) = entry.openvr {
+        let mode = match openvr {
+            OpenVrRuntime::OpenComposite => "opencomposite",
+            OpenVrRuntime::SteamVr => "steamvr",
+        };
+        spec.push_str(&format!("+openvr={mode}"));
+    }
+    if let Some(home) = entry.home {
+        spec.push_str(&format!("+home={}", home.to_hex()));
+    }
+    if let Some(vr) = entry.vr_grant {
+        let ip = vr.peer;
+        match vr.udp_ports {
+            Some(udp) => spec.push_str(&format!(
+                "+vr={}.{}.{}.{}:{}:{}-{}",
+                ip[0],
+                ip[1],
+                ip[2],
+                ip[3],
+                vr.tcp_port,
+                udp.first(),
+                udp.last()
+            )),
+            None => spec.push_str(&format!(
+                "+vr={}.{}.{}.{}:{}",
+                ip[0], ip[1], ip[2], ip[3], vr.tcp_port
+            )),
+        }
+    }
+    format!("{} {} {}", entry.image, spec, entry.label.trim())
+}
+
+/// Validates and serializes a complete `LINUX.CFG` catalog with self-checked round-trip parsing.
+pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
+    if entries.len() > MAX_ENTRIES {
+        return Err("too many Linux entries");
+    }
+    let mut out = String::new();
+    for entry in entries {
+        validate_entry(entry)?;
+        out.push_str(&format_entry(entry));
+        out.push('\n');
+    }
+    if out.len() > MAX_BYTES {
+        return Err("Linux catalog too large");
+    }
+    let reparsed = parse(out.as_bytes())?;
+    if reparsed != entries {
+        return Err("Linux catalog round-trip mismatch");
+    }
+    Ok(out)
 }
 
 pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
@@ -658,5 +829,48 @@ mod tests {
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn format_catalog_round_trips_all_capabilities_and_rejects_invalid_entries() {
+        let home_a = crate::block_volume::Id::parse("abcdef1234567890abcdef1234567890").unwrap();
+        let home_b = crate::block_volume::Id::parse("11223344556677889900aabbccddeeff").unwrap();
+        let raw = format!(
+            "venus chrome+web+audio+vfs=ro+ram=2048+vcpus=4+render=venus+home={h_a} Chrome\n\
+             vrsteam steam+web+ports=27015-27050+ram=6144+vcpus=6+render=venus+nvenc+vrbus+openvr=opencomposite+home={h_b} Beat Saber VR\n\
+             vrsteam steam+web+ram=6144+vcpus=6+render=venus+nvenc+vrbus+openvr=steamvr+home={h_b} SteamVR\n\
+             tools calc+ram=512 Calculator\n",
+            h_a = home_a.to_hex(),
+            h_b = home_b.to_hex(),
+        );
+        let parsed = parse(raw.as_bytes()).unwrap();
+        let formatted = format_catalog(&parsed).unwrap();
+        assert_eq!(parse(formatted.as_bytes()).unwrap(), parsed);
+
+        // Constructing an invalid entry (audio + vrbus) fails closed.
+        assert!(
+            Entry::new(
+                "vr".into(),
+                "steam".into(),
+                "Bad VR".into(),
+                true,
+                true,
+                false,
+                None,
+                Some(Backend::Venus),
+                true,
+                true,
+                Some(OpenVrRuntime::OpenComposite),
+                None,
+                None,
+                4096,
+                4,
+            )
+            .is_err()
+        );
+        // Duplicate home across distinct installations fails in format_catalog.
+        let mut conflict = parsed.clone();
+        conflict[3].home = Some(home_a);
+        assert!(format_catalog(&conflict).is_err());
     }
 }

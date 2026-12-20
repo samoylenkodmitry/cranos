@@ -105,6 +105,17 @@ pub enum UiAction {
     RefreshVrMenu,
     VrMenuRequest(cranvr_common::menu::Request),
     UpdateConfig(crate::system_config::ConfigChange),
+    OpenContainerEditor(Option<usize>),
+    StartAddContainer {
+        image: String,
+        program: String,
+        has_venus: bool,
+        has_audio: bool,
+        has_vfs_ro: bool,
+    },
+    SaveContainerDraft,
+    RemoveContainer(usize),
+    CancelContainerEditor,
     DiagnoseTriageWithLlm,
     NetworkDhcpRefresh,
     WifiScan,
@@ -187,6 +198,111 @@ pub struct WifiUiSnapshot {
     pub notice: cranos_runtime::wifi::notice::WifiUiNotice,
 }
 
+/// Editable draft for configuring an existing or newly discovered Linux container entry.
+#[derive(Clone, Debug)]
+pub struct ContainerEditorDraft {
+    pub index: Option<usize>,
+    pub image: String,
+    pub program: String,
+    pub label: String,
+    pub memory_mib: usize,
+    pub vcpus: usize,
+    pub render: Option<cranos_runtime::render::Backend>,
+    pub web: bool,
+    pub audio: bool,
+    pub vfs_ro: bool,
+    pub nvenc: bool,
+    pub vrbus: bool,
+    pub openvr: Option<cranos_runtime::linux_app::OpenVrRuntime>,
+    pub home: Option<cranos_runtime::block_volume::Id>,
+    pub extra: Option<cranos_runtime::guest_net::Ports>,
+    pub vr_grant: Option<cranos_runtime::guest_net::VrPeerGrant>,
+}
+
+impl ContainerEditorDraft {
+    pub fn from_entry(index: usize, entry: &cranos_runtime::linux_app::Entry) -> Self {
+        Self {
+            index: Some(index),
+            image: String::from(entry.image()),
+            program: String::from(entry.program()),
+            label: entry.label.clone(),
+            memory_mib: entry.memory_mib,
+            vcpus: entry.vcpus,
+            render: entry.render,
+            web: entry.web,
+            audio: entry.audio,
+            vfs_ro: entry.vfs_ro,
+            nvenc: entry.nvenc,
+            vrbus: entry.vrbus,
+            openvr: entry.openvr,
+            home: entry.home,
+            extra: entry.extra,
+            vr_grant: entry.vr_grant,
+        }
+    }
+
+    pub fn new_discovered(
+        image: String,
+        program: String,
+        has_venus: bool,
+        has_audio: bool,
+        has_vfs_ro: bool,
+    ) -> Self {
+        let mut label = String::new();
+        let mut chars = program.chars();
+        if let Some(first) = chars.next() {
+            for up in first.to_uppercase() {
+                label.push(up);
+            }
+            label.push_str(chars.as_str());
+        } else {
+            label.push_str(&image);
+        }
+        Self {
+            index: None,
+            image,
+            program,
+            label,
+            memory_mib: if has_venus { 2048 } else { 1344 },
+            vcpus: if has_venus { 2 } else { 1 },
+            render: if has_venus {
+                Some(cranos_runtime::render::Backend::Venus)
+            } else {
+                None
+            },
+            web: true,
+            audio: has_audio,
+            vfs_ro: has_vfs_ro,
+            nvenc: false,
+            vrbus: false,
+            openvr: None,
+            home: None,
+            extra: None,
+            vr_grant: None,
+        }
+    }
+
+    pub fn into_entry(&self) -> Result<cranos_runtime::linux_app::Entry, &'static str> {
+        cranos_runtime::linux_app::Entry::new(
+            self.image.clone(),
+            self.program.clone(),
+            self.label.clone(),
+            self.web,
+            self.audio,
+            self.vfs_ro,
+            self.home,
+            self.render,
+            self.nvenc,
+            self.vrbus,
+            self.openvr,
+            self.extra,
+            self.vr_grant,
+            self.memory_mib,
+            self.vcpus,
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct WifiUiState {
     pub ssid_input: String,
@@ -250,6 +366,7 @@ pub struct UiShared {
     pub triage_report: String,
     pub system_tab: crate::system_ui::SystemTab,
     pub storage_snapshot: crate::system_config::StorageSnapshot,
+    pub container_editor: Option<ContainerEditorDraft>,
     pub display_outputs: Option<Rc<cranos_runtime::gpu_protocol::displays::DisplayInventory>>,
     pub virtual_displays: Rc<Vec<crate::vr_host::VirtualDisplaySummary>>,
     pub vr_menu: Rc<crate::vr_host::LocalVrMenuSnapshot>,
@@ -318,6 +435,7 @@ impl UiShared {
             triage_report: String::new(),
             system_tab: crate::system_ui::SystemTab::default(),
             storage_snapshot: crate::system_config::StorageSnapshot::default(),
+            container_editor: None,
             display_outputs: None,
             virtual_displays: Rc::new(Vec::new()),
             vr_menu: Rc::new(crate::vr_host::LocalVrMenuSnapshot::default()),
@@ -1974,6 +2092,7 @@ pub fn CranosApp(handle: UiHandle) {
                                         let controls = Rc::clone(&controls);
                                         let select = Rc::clone(&controls);
                                         let toggle_boot = Rc::clone(&controls);
+                                        let configure = Rc::clone(&controls);
                                         crate::live_window::GuestView(
                                             rev.get(),
                                             sc,
@@ -1998,6 +2117,12 @@ pub fn CranosApp(handle: UiHandle) {
                                                         },
                                                     ),
                                                 );
+                                            },
+                                            move |idx| {
+                                                configure
+                                                    .borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::OpenContainerEditor(idx));
                                             },
                                         );
                                     },
@@ -2181,11 +2306,12 @@ pub fn CranosApp(handle: UiHandle) {
                                 let tr = tri_ws.clone();
                                 let hm = sys_ws.has_model;
                                 let pl = pwr_ws.clone();
-                                let (sys_tab, stor_snap, disp_out, virt_disp, wifi_ui, cur_input) = {
+                                let (sys_tab, stor_snap, cont_ed, disp_out, virt_disp, wifi_ui, cur_input) = {
                                     let sh_b = s_ws.borrow();
                                     (
                                         sh_b.system_tab,
                                         sh_b.storage_snapshot.clone(),
+                                        sh_b.container_editor.clone(),
                                         sh_b.display_outputs.clone(),
                                         Rc::clone(&sh_b.virtual_displays),
                                         sh_b.wifi.redacted_snapshot(),
@@ -2196,6 +2322,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     tab: sys_tab,
                                     cfg: crate::system_config::snapshot(),
                                     storage: stor_snap,
+                                    container_editor: cont_ed,
                                     report: tr,
                                     has_model: hm,
                                     power_label: pl,

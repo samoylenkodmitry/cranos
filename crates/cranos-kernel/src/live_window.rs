@@ -11,9 +11,9 @@ use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESI
 use cranos_runtime::system_config::{BootApp, container_key};
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
-use std::sync::OnceLock;
+use alloc::sync::Arc;
 
-static CATALOG: OnceLock<Vec<linux_app::Entry>> = OnceLock::new();
+static CATALOG: SpinMutex<Option<Arc<[linux_app::Entry]>>> = SpinMutex::new(None);
 
 pub fn restore_catalog() {
     let Ok(data) = crate::fat32::read_file("/esp/EFI/cranos/LINUX.CFG", linux_app::MAX_BYTES + 1)
@@ -22,14 +22,49 @@ pub fn restore_catalog() {
     };
     match linux_app::parse(&data) {
         Ok(entries) => {
-            let _ = CATALOG.set(entries);
+            *CATALOG.lock() = Some(Arc::from(entries));
         }
         Err(reason) => crate::kprintln!("[guest] {reason}"),
     }
 }
 
-pub fn catalog() -> &'static [linux_app::Entry] {
-    CATALOG.get().map(Vec::as_slice).unwrap_or_default()
+pub fn catalog() -> Arc<[linux_app::Entry]> {
+    CATALOG
+        .lock()
+        .as_ref()
+        .map(Arc::clone)
+        .unwrap_or_else(|| Arc::from(Vec::new()))
+}
+
+/// Atomically persists a validated Linux container catalog to `/esp/EFI/cranos/LINUX.CFG`
+/// and updates the live in-memory catalog immediately without requiring a reboot.
+pub fn save_catalog_edit(
+    entries: Vec<linux_app::Entry>,
+    removed_index: Option<usize>,
+) -> Result<Arc<[linux_app::Entry]>, String> {
+    if let Some(rm) = removed_index
+        && is_app_running(rm)
+    {
+        return Err(String::from(
+            "Stop the running container before removing it from LINUX.CFG",
+        ));
+    }
+    let formatted = linux_app::format_catalog(&entries).map_err(String::from)?;
+    crate::fat32::write_file_safe("/esp/EFI/cranos/LINUX.CFG", formatted.as_bytes())
+        .map_err(|e| format!("ESP LINUX.CFG write failed: {e}"))?;
+    let next: Arc<[linux_app::Entry]> = Arc::from(entries);
+    *CATALOG.lock() = Some(Arc::clone(&next));
+    if let Some(rm) = removed_index {
+        let mut slots = windows();
+        for w in &mut slots.items {
+            if let Some(app_idx) = w.app
+                && app_idx > rm
+            {
+                w.app = Some(app_idx - 1);
+            }
+        }
+    }
+    Ok(next)
 }
 
 pub fn is_app_running(index: usize) -> bool {
@@ -163,8 +198,9 @@ pub fn list_live_surfaces() -> Vec<LiveSurfaceInfo> {
             let title = if w.channel.id.instance == 0 {
                 String::from("Remote display")
             } else {
+                let cat = catalog();
                 w.app
-                    .and_then(|i| catalog().get(i))
+                    .and_then(|i| cat.get(i))
                     .map_or_else(|| String::from("Linux"), |a| a.label.clone())
             };
             LiveSurfaceInfo {
@@ -243,12 +279,15 @@ impl Lease {
         }
         if saved
             && let Some(candidate) = app
-            && slots.items.iter().any(|w| {
-                w.saved
-                    && w.app.is_some_and(|running| {
-                        linux_app::saved_home_conflict(catalog(), running, candidate)
-                    })
-            })
+            && {
+                let cat = catalog();
+                slots.items.iter().any(|w| {
+                    w.saved
+                        && w.app.is_some_and(|running| {
+                            linux_app::saved_home_conflict(&cat, running, candidate)
+                        })
+                })
+            }
         {
             return Err("Saved session already running. Use Resume or Temporary.");
         }
@@ -829,7 +868,8 @@ pub fn subtitle() -> String {
         Some(w) if w.channel.id.instance == 0 => "Remote display".into(),
         Some(w) if w.front.is_none() => "Starting Linux".into(),
         Some(w) => {
-            let label = w.app.and_then(|i| catalog().get(i)).map_or("Linux", |a| a.label.as_str());
+            let cat = catalog();
+            let label = w.app.and_then(|i| cat.get(i)).map_or("Linux", |a| a.label.as_str());
             format!("{label}    {}    {} x {}", if w.saved { "Saved" } else { "Temporary" }, w.size.0, w.size.1)
         }
     }
@@ -843,6 +883,7 @@ pub fn GuestView(
     start: impl Fn(Option<usize>, bool) + Clone + 'static,
     resume: impl Fn(u64, u64) + Clone + 'static,
     toggle_boot: impl Fn(String, bool) + Clone + 'static,
+    configure: impl Fn(Option<usize>) + Clone + 'static,
 ) {
     let _ = revision;
     let (view, running, from) = {
@@ -895,20 +936,41 @@ pub fn GuestView(
             } else {
                 "Linux applications"
             };
-            Text(title.to_owned(), Modifier::empty(), de_txt(ink, 20.));
+            let cfg_hdr = configure.clone();
+            Row(
+                Modifier::empty().fill_max_width(),
+                RowSpec::default()
+                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                move || {
+                    Text(title.to_owned(), Modifier::empty(), de_txt(ink, 20.));
+                    if !busy {
+                        let ch = cfg_hdr.clone();
+                        DeBtn(
+                            String::from("Manage & Add Containers"),
+                            Color::from_rgb_u8(28, 42, 66),
+                            Color::from_rgb_u8(56, 189, 248),
+                            move || ch(None),
+                        );
+                    }
+                },
+            );
             let help = if busy {
                 "The application will appear here. Close the window to cancel."
             } else if entries.is_empty() {
-                "Drag to draw. Select a color below the canvas or press 1 to 8. The arrow keys move the cursor. Space paints. Escape exits."
+                "No Linux containers configured yet. Click Manage & Add Containers to add apps from /cranos/*.img, or start the sketch pad."
             } else {
-                "Apps switches sessions. A saved home keeps files after close. A temporary session starts empty."
+                "Apps switches sessions. Saved homes persist files after close; click Configure to bind storage, GPU, RAM, or vCPUs."
             };
             Text(help.to_owned(), Modifier::empty(), de_txt(ink, 14.));
             if !busy {
                 for &(index, surface, saved) in &running {
                     let select = resume.clone();
+                    let run_lbl = entries
+                        .get(index)
+                        .map_or("Linux", |e| e.label.as_str());
                     DeBtn(
-                        format!("Resume {}  #{}  {}", entries[index].label, surface, if saved { "Saved" } else { "Temporary" }),
+                        format!("Resume {}  #{}  {}", run_lbl, surface, if saved { "Saved" } else { "Temporary" }),
                         Color::from_rgb_u8(24, 103, 86),
                         ink,
                         move || select(from, surface),
@@ -923,13 +985,14 @@ pub fn GuestView(
                     let boot_checked =
                         crate::system_config::boot_on_start(&BootApp::Container(boot_key.clone()));
                     let boot_cb = toggle_boot.clone();
+                    let cfg_cb = configure.clone();
                     let boot_accent = Color::from_rgb_u8(56, 189, 248);
                     // Resume already owns the saved home (including sibling GPU modes of the same
                     // installation). Only offer a fresh session until its writer has closed.
                     if saved
                         && running
                             .iter()
-                            .any(|&(app, _, owns)| owns && linux_app::saved_home_conflict(entries, app, index))
+                            .any(|&(app, _, owns)| owns && linux_app::saved_home_conflict(&entries, app, index))
                     {
                         Row(
                             Modifier::empty(),
@@ -951,6 +1014,13 @@ pub fn GuestView(
                                     boot_checked,
                                     boot_accent,
                                     move || tb(bk.clone(), !boot_checked),
+                                );
+                                let cc = cfg_cb.clone();
+                                DeBtn(
+                                    String::from("Configure"),
+                                    Color::from_rgb_u8(28, 42, 66),
+                                    boot_accent,
+                                    move || cc(Some(index)),
                                 );
                             },
                         );
@@ -995,6 +1065,13 @@ pub fn GuestView(
                                 boot_checked,
                                 boot_accent,
                                 move || tb(bk.clone(), !boot_checked),
+                            );
+                            let cc = cfg_cb.clone();
+                            DeBtn(
+                                String::from("Configure"),
+                                Color::from_rgb_u8(28, 42, 66),
+                                boot_accent,
+                                move || cc(Some(index)),
                             );
                         },
                     );

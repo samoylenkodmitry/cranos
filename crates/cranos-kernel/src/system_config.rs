@@ -8,18 +8,21 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::block_volume::{DiscoveredVolume, discover_all_volumes};
+use cranos_runtime::block_volume::Id;
 use cranos_runtime::capture_storage::WritableVolumeInfo;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
-use cranos_runtime::linux_app::Entry;
+use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
+use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
     BootApp, LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig, VrRuntimePref, codec_as_str,
     container_key, parse_codec,
 };
 use cranos_runtime::vr_presentation::StreamPreferences;
 
+use crate::ext4::DiscoveredContainerImage;
+use crate::guest_volume::discover_all_homes;
 use crate::sync::SpinMutex;
-use crate::{fat32, kprintln, live_window, nvme, vr_host};
+use crate::{ext4, fat32, kprintln, live_window, nvme, vr_host};
 
 static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     vr: cranos_runtime::system_config::VrConfig {
@@ -45,8 +48,12 @@ pub struct DiskEntry {
 #[derive(Clone, Debug)]
 pub struct VolumeEntry {
     pub id_hex: String,
+    pub kind: &'static str,
     pub disk_idx: usize,
     pub gpt_part: Option<usize>,
+    pub file_path: Option<String>,
+    pub location: String,
+    pub short_name: String,
     pub size_mib: u64,
     pub duplicate: bool,
     pub bound_apps: Vec<String>,
@@ -56,6 +63,7 @@ pub struct VolumeEntry {
 pub struct StorageSnapshot {
     pub disks: Vec<DiskEntry>,
     pub volumes: Vec<VolumeEntry>,
+    pub discovered_images: Vec<DiscoveredContainerImage>,
     pub writable_volumes: Vec<WritableVolumeInfo>,
     pub esp_free_mib: Option<u64>,
     pub esp_total_mib: Option<u64>,
@@ -195,12 +203,11 @@ pub fn save_vr_stream(stream: StreamPreferences) -> Result<(), String> {
     Ok(())
 }
 
-/// Scans live NVMe namespaces and verified GPT/raw `CRANVOL1` home volumes,
-/// cross-referenced against the active `LINUX.CFG` catalog.
+/// Scans live NVMe namespaces, verified GPT/raw/file-backed `CRANVOL1` home volumes,
+/// and installed `vol0:/cranos/*.img` container images cross-referenced against `LINUX.CFG`.
 pub fn discover_storage_snapshot() -> StorageSnapshot {
     let count = nvme::disk_count();
     let mut disks = Vec::with_capacity(count);
-    let mut raw_specs = Vec::with_capacity(count);
     for idx in 0..count {
         if let Some(info) = nvme::disk_info(idx) {
             let size_bytes = info.total_sectors.saturating_mul(info.sector_size as u64);
@@ -212,13 +219,10 @@ pub fn discover_storage_snapshot() -> StorageSnapshot {
                 size_mib: size_bytes >> 20,
                 pci_loc: info.pci_loc,
             });
-            raw_specs.push((info.sector_size, info.total_sectors));
-        } else {
-            raw_specs.push((0, 0));
         }
     }
 
-    let discovered: Vec<DiscoveredVolume> = discover_all_volumes(&raw_specs, nvme::read_bytes);
+    let discovered = discover_all_homes();
     let catalog = live_window::catalog();
     let volumes = discovered
         .into_iter()
@@ -230,9 +234,13 @@ pub fn discover_storage_snapshot() -> StorageSnapshot {
                 .collect();
             VolumeEntry {
                 id_hex: vol.id.to_hex(),
-                disk_idx: vol.range.disk,
-                gpt_part: vol.gpt_part,
-                size_mib: vol.range.len >> 20,
+                kind: vol.source.kind(),
+                disk_idx: vol.source.disk_idx(),
+                gpt_part: vol.source.gpt_part(),
+                file_path: vol.source.file_path().map(String::from),
+                location: vol.source.display_location(),
+                short_name: vol.source.short_name(),
+                size_mib: vol.size_mib,
                 duplicate: vol.duplicate,
                 bound_apps,
             }
@@ -242,11 +250,40 @@ pub fn discover_storage_snapshot() -> StorageSnapshot {
     StorageSnapshot {
         disks,
         volumes,
+        discovered_images: ext4::discover_container_images(),
         writable_volumes: fat32::data_volume_infos(),
         esp_free_mib: fat32::esp_free_bytes().map(|b| b >> 20),
         esp_total_mib: fat32::esp_total_bytes().map(|b| b >> 20),
         captures_root: crate::vr_captures::active_storage_root(),
     }
+}
+
+/// Inserts a new container (`index = None`) or updates an existing container (`index = Some(i)`)
+/// in `/esp/EFI/cranos/LINUX.CFG` and reloads the live catalog immediately.
+pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), String> {
+    let mut next: Vec<Entry> = live_window::catalog().to_vec();
+    match index {
+        Some(idx) => {
+            if idx >= next.len() {
+                return Err(String::from("container index out of range"));
+            }
+            next[idx] = entry;
+        }
+        None => next.push(entry),
+    }
+    live_window::save_catalog_edit(next, None)?;
+    Ok(())
+}
+
+/// Removes an existing container entry from `/esp/EFI/cranos/LINUX.CFG` and reloads live.
+pub fn remove_container_entry(index: usize) -> Result<(), String> {
+    let mut next: Vec<Entry> = live_window::catalog().to_vec();
+    if index >= next.len() {
+        return Err(String::from("container index out of range"));
+    }
+    next.remove(index);
+    live_window::save_catalog_edit(next, Some(index))?;
+    Ok(())
 }
 
 pub fn status_json() -> String {
@@ -276,11 +313,32 @@ pub fn status_json() -> String {
             serde_json::json!({
                 "id": v.id_hex,
                 "disk": v.disk_idx,
-                "kind": if v.gpt_part.is_some() { "gpt" } else { "raw" },
+                "kind": v.kind,
                 "gpt_part": v.gpt_part,
+                "file_path": v.file_path,
+                "location": v.location,
+                "short_name": v.short_name,
                 "size_mib": v.size_mib,
                 "duplicate": v.duplicate,
                 "bound_apps": v.bound_apps,
+            })
+        })
+        .collect();
+
+    let images_json: Vec<serde_json::Value> = storage
+        .discovered_images
+        .iter()
+        .map(|img| {
+            serde_json::json!({
+                "image": img.image,
+                "path": img.path,
+                "size_mib": img.size_mib,
+                "programs": img.programs,
+                "has_home": img.has_home,
+                "has_audio": img.has_audio,
+                "has_vfs_ro": img.has_vfs_ro,
+                "has_venus_core": img.has_venus_core,
+                "has_vr_audio": img.has_vr_audio,
             })
         })
         .collect();
@@ -307,7 +365,22 @@ pub fn status_json() -> String {
                 "override": cfg.container_persistence(&key).map(|p| p.as_str()),
                 "boot_on_start": cfg.boot_on_start(&BootApp::Container(key.clone())),
                 "web": entry.web,
+                "audio": entry.audio,
+                "vfs_ro": entry.vfs_ro,
+                "render": match entry.render {
+                    Some(Backend::Venus) => Some("venus"),
+                    Some(Backend::DirectGpu) => Some("direct"),
+                    Some(Backend::Hardware) => Some("gpu"),
+                    Some(Backend::Reference) => Some("cpu"),
+                    None => None,
+                },
+                "nvenc": entry.nvenc,
                 "vrbus": entry.vrbus,
+                "openvr": match entry.openvr {
+                    Some(OpenVrRuntime::OpenComposite) => Some("opencomposite"),
+                    Some(OpenVrRuntime::SteamVr) => Some("steamvr"),
+                    None => None,
+                },
                 "memory_mib": entry.memory_mib,
                 "vcpus": entry.vcpus,
             })
@@ -382,6 +455,7 @@ pub fn status_json() -> String {
         "container_prefs": prefs_json,
         "intents": intents_json,
         "catalog": catalog_json,
+        "discovered_images": images_json,
         "disks": disks_json,
         "volumes": volumes_json,
     })
@@ -481,4 +555,143 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
     })?;
 
     Ok(status_json())
+}
+
+/// Applies `POST /config/containers` (`{"action":"upsert"|"remove", ...}`) directly to
+/// `/esp/EFI/cranos/LINUX.CFG` with live reload and returns updated `status_json()`.
+pub fn apply_container_json(body: &str) -> Result<String, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| String::from("invalid JSON payload"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| String::from("expected JSON object"))?;
+    let action = obj
+        .get("action")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| String::from("missing 'action' ('upsert' or 'remove')"))?;
+
+    match action {
+        "remove" => {
+            let idx = obj
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| String::from("missing numeric 'index'"))? as usize;
+            remove_container_entry(idx)?;
+            Ok(status_json())
+        }
+        "upsert" => {
+            let index = match obj.get("index") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| String::from("invalid 'index'"))? as usize,
+                ),
+            };
+            let existing = index.and_then(|i| live_window::catalog().get(i).cloned());
+            let image = obj
+                .get("image")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| existing.as_ref().map(|e| String::from(e.image())))
+                .ok_or_else(|| String::from("missing 'image'"))?;
+            let program = obj
+                .get("program")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| existing.as_ref().map(|e| String::from(e.program())))
+                .ok_or_else(|| String::from("missing 'program'"))?;
+            let label = obj
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| existing.as_ref().map(|e| e.label.clone()))
+                .ok_or_else(|| String::from("missing 'label'"))?;
+            let web = obj
+                .get("web")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.web));
+            let audio = obj
+                .get("audio")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.audio));
+            let vfs_ro = obj
+                .get("vfs_ro")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.vfs_ro));
+            let render = match obj.get("render") {
+                None => existing.as_ref().and_then(|e| e.render),
+                Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_str().ok_or("invalid 'render'")? {
+                    "" | "none" => None,
+                    "venus" => Some(Backend::Venus),
+                    "direct" => Some(Backend::DirectGpu),
+                    "gpu" => Some(Backend::Hardware),
+                    "cpu" => Some(Backend::Reference),
+                    other => return Err(format!("unsupported render backend: {other}")),
+                },
+            };
+            let nvenc = obj
+                .get("nvenc")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.nvenc));
+            let vrbus = obj
+                .get("vrbus")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.vrbus));
+            let openvr = match obj.get("openvr") {
+                None => existing.as_ref().and_then(|e| e.openvr),
+                Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_str().ok_or("invalid 'openvr'")? {
+                    "" | "none" => None,
+                    "opencomposite" => Some(OpenVrRuntime::OpenComposite),
+                    "steamvr" => Some(OpenVrRuntime::SteamVr),
+                    other => return Err(format!("unsupported openvr runtime: {other}")),
+                },
+            };
+            let home = match obj.get("home_id") {
+                None => existing.as_ref().and_then(|e| e.home),
+                Some(serde_json::Value::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or("invalid 'home_id'")?;
+                    if s.is_empty() || s == "none" {
+                        None
+                    } else {
+                        Some(Id::parse(s).ok_or("invalid 32-hex CRANVOL1 home_id")?)
+                    }
+                }
+            };
+            let memory_mib = match obj.get("memory_mib") {
+                None => existing.as_ref().map_or(1344, |e| e.memory_mib),
+                Some(v) => v.as_u64().ok_or("invalid 'memory_mib'")? as usize,
+            };
+            let vcpus = match obj.get("vcpus") {
+                None => existing.as_ref().map_or(1, |e| e.vcpus),
+                Some(v) => v.as_u64().ok_or("invalid 'vcpus'")? as usize,
+            };
+            let extra = existing.as_ref().and_then(|e| e.extra);
+            let vr_grant = existing.as_ref().and_then(|e| e.vr_grant);
+
+            let entry = Entry::new(
+                image,
+                program,
+                label,
+                web,
+                audio,
+                vfs_ro,
+                home,
+                render,
+                nvenc,
+                vrbus,
+                openvr,
+                extra,
+                vr_grant,
+                memory_mib,
+                vcpus,
+            )
+            .map_err(String::from)?;
+            upsert_container_entry(index, entry)?;
+            Ok(status_json())
+        }
+        other => Err(format!("unknown container action: {other}")),
+    }
 }

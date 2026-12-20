@@ -382,7 +382,7 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         });
     }
     let entries = live_window::catalog();
-    catalog.extend(build_container_catalog(entries, &live_surfaces));
+    catalog.extend(build_container_catalog(&entries, &live_surfaces));
 
     let mut st = BRIDGE.lock();
     st.policy.sync_windows(&descs);
@@ -603,7 +603,7 @@ fn dispatch_catalog_action(
             }
             let entries = live_window::catalog();
             let live_surfaces = live_window::list_live_surfaces();
-            let container_catalog = build_container_catalog(entries, &live_surfaces);
+            let container_catalog = build_container_catalog(&entries, &live_surfaces);
             match CatalogItem::resolve_container_action(id, subj, &container_catalog)? {
                 ContainerCommand::LaunchSaved(idx) => {
                     let label = entries.get(idx).ok_or(BridgeStatus::Invalid)?.label.clone();
@@ -620,7 +620,7 @@ fn dispatch_catalog_action(
             let subj = subject.ok_or(BridgeStatus::Invalid)?;
             let entries = live_window::catalog();
             let live_surfaces = live_window::list_live_surfaces();
-            let container_catalog = build_container_catalog(entries, &live_surfaces);
+            let container_catalog = build_container_catalog(&entries, &live_surfaces);
             match CatalogItem::resolve_container_action(id, subj, &container_catalog)? {
                 ContainerCommand::LaunchTemporary(idx) => {
                     let label = entries.get(idx).ok_or(BridgeStatus::Invalid)?.label.clone();
@@ -637,7 +637,7 @@ fn dispatch_catalog_action(
             let subj = subject.ok_or(BridgeStatus::Invalid)?;
             let entries = live_window::catalog();
             let live_surfaces = live_window::list_live_surfaces();
-            let container_catalog = build_container_catalog(entries, &live_surfaces);
+            let container_catalog = build_container_catalog(&entries, &live_surfaces);
             match CatalogItem::resolve_container_action(id, subj, &container_catalog)? {
                 ContainerCommand::Focus(binding) => {
                     st.push_pending(PendingBridgeAction::FocusLiveSurface(binding));
@@ -655,7 +655,7 @@ fn dispatch_catalog_action(
             }
             let entries = live_window::catalog();
             let live_surfaces = live_window::list_live_surfaces();
-            let container_catalog = build_container_catalog(entries, &live_surfaces);
+            let container_catalog = build_container_catalog(&entries, &live_surfaces);
             match CatalogItem::resolve_container_action(id, subj, &container_catalog)? {
                 ContainerCommand::Stop(binding) => {
                     st.push_pending(PendingBridgeAction::CloseLiveSurface(binding));

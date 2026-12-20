@@ -63,7 +63,7 @@ fn build_container_catalog(
 ) -> Vec<CatalogItem> {
     let mut items = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
-        let persistence = if entry.home.is_none() {
+        let persistence = if !entry.has_persistent_home() {
             ContainerPersistence::TemporaryOnly
         } else if live_surfaces.iter().any(|s| {
             s.saved

@@ -4361,6 +4361,33 @@ fn kernel_main(
                         }
                     }
                 }
+                UiAction::StartStorageService => match tools::start_storage_service_vm() {
+                    Ok(()) => {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.show_toast(
+                            String::from("Starting Multi-FS Storage Service..."),
+                            cpu::now_nanos(),
+                        );
+                        s.notify();
+                    }
+                    Err(err) => {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.show_toast(
+                            format!("Storage Service start failed: {err}"),
+                            cpu::now_nanos(),
+                        );
+                        s.notify();
+                    }
+                },
+                UiAction::StopStorageService => {
+                    storage_bridge::sync_and_unmount_all();
+                    let mut s = shared.borrow_mut();
+                    s.desktop.show_toast(
+                        String::from("Synced & unmounted Storage Service partitions"),
+                        cpu::now_nanos(),
+                    );
+                    s.notify();
+                }
                 UiAction::OpenContainerEditor(idx_opt) => {
                     let storage = system_config::discover_storage_snapshot();
                     let draft = idx_opt.and_then(|idx| {

@@ -53,18 +53,6 @@ static GRANTS: SpinMutex<Vec<SessionLease>> = SpinMutex::new(Vec::new());
 pub struct Lease(Binding);
 
 impl Lease {
-    /// Opens a per-container scoped VFS lease, optionally pre-registering one initial
-    /// live grant and returning its guest path (`/grants/1/<name>`).
-    pub fn open_scoped(
-        id: Binding,
-        full_ro: bool,
-        allow_grants: bool,
-        mounts: Vec<ContainerMount>,
-        initial_grant: Option<PendingGrant>,
-    ) -> Result<(Self, Option<String>), String> {
-        Self::open_scoped_with_home(id, full_ro, allow_grants, None, mounts, initial_grant)
-    }
-
     /// Opens a per-container scoped VFS lease with an optional native writable host directory home.
     pub fn open_scoped_with_home(
         id: Binding,

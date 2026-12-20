@@ -101,6 +101,8 @@ pub enum UiAction {
     ToggleTriage,
     RefreshTriage,
     RefreshStorage,
+    StartStorageService,
+    StopStorageService,
     RefreshDisplays,
     RefreshVrMenu,
     VrMenuRequest(cranvr_common::menu::Request),
@@ -219,6 +221,7 @@ pub struct ContainerEditorDraft {
     pub vrbus: bool,
     pub openvr: Option<cranos_runtime::linux_app::OpenVrRuntime>,
     pub home: Option<cranos_runtime::block_volume::Id>,
+    pub home_dir: Option<String>,
     pub extra: Option<cranos_runtime::guest_net::Ports>,
     pub vr_grant: Option<cranos_runtime::guest_net::VrPeerGrant>,
 }
@@ -243,6 +246,7 @@ impl ContainerEditorDraft {
             vrbus: entry.vrbus,
             openvr: entry.openvr,
             home: entry.home,
+            home_dir: entry.home_dir.clone(),
             extra: entry.extra,
             vr_grant: entry.vr_grant,
         }
@@ -287,6 +291,7 @@ impl ContainerEditorDraft {
             vrbus: false,
             openvr: None,
             home: None,
+            home_dir: None,
             extra: None,
             vr_grant: None,
         }
@@ -314,7 +319,8 @@ impl ContainerEditorDraft {
             self.allow_grants,
             self.mounts.clone(),
             self.share_group.clone(),
-        )
+        )?
+        .with_home_dir(self.home_dir.clone())
     }
 }
 
@@ -2643,7 +2649,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     let status = if running {
                                         String::from("Running — click to resume")
                                     } else {
-                                        let mode = if entry.home.is_some()
+                                        let mode = if entry.has_persistent_home()
                                             && !boot_cfg.default_temporary(entry)
                                         {
                                             "Saved"

@@ -360,8 +360,9 @@ pub fn status_json() -> String {
                 "label": entry.label,
                 "image": entry.image(),
                 "program": entry.program(),
-                "has_home": entry.home.is_some(),
+                "has_home": entry.has_persistent_home(),
                 "home_id": entry.home.map(|id| id.to_hex()),
+                "home_dir": entry.home_dir,
                 "default_persistence": default_mode,
                 "override": cfg.container_persistence(&key).map(|p| p.as_str()),
                 "boot_on_start": cfg.boot_on_start(&BootApp::Container(key.clone())),
@@ -715,6 +716,19 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                     }
                 }
             };
+            let home_dir = match obj.get("home_dir") {
+                None => existing.as_ref().and_then(|e| e.home_dir.clone()),
+                Some(serde_json::Value::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or("invalid 'home_dir'")?.trim();
+                    if s.is_empty() || s == "none" {
+                        None
+                    } else {
+                        Some(String::from(s))
+                    }
+                }
+            };
+            let effective_home = if home_dir.is_some() { None } else { home };
             let memory_mib = match obj.get("memory_mib") {
                 None => existing.as_ref().map_or(1344, |e| e.memory_mib),
                 Some(v) => v.as_u64().ok_or("invalid 'memory_mib'")? as usize,
@@ -733,7 +747,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 web,
                 audio,
                 vfs_ro,
-                home,
+                effective_home,
                 render,
                 nvenc,
                 vrbus,
@@ -744,6 +758,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 vcpus,
             )
             .and_then(|e| e.with_policy(allow_grants, mounts, share_group))
+            .and_then(|e| e.with_home_dir(home_dir))
             .map_err(String::from)?;
             upsert_container_entry(index, entry)?;
             Ok(status_json())

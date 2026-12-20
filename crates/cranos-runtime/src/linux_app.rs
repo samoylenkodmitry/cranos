@@ -30,6 +30,7 @@ pub struct Entry {
     pub mounts: Vec<ContainerMount>,
     pub share_group: Option<String>,
     pub home: Option<crate::block_volume::Id>,
+    pub home_dir: Option<String>,
     pub render: Option<Backend>,
     pub nvenc: bool,
     pub vrbus: bool,
@@ -72,6 +73,7 @@ impl Entry {
             mounts: Vec::new(),
             share_group: None,
             home,
+            home_dir: None,
             render,
             nvenc,
             vrbus,
@@ -97,6 +99,23 @@ impl Entry {
         self.share_group = share_group;
         validate_entry(&self)?;
         Ok(self)
+    }
+
+    /// Attaches or clears a native host directory home (`+home=dir:<host_path>`), clearing any
+    /// legacy `CRANVOL1` disk home when `home_dir` is `Some`.
+    pub fn with_home_dir(mut self, home_dir: Option<String>) -> Result<Self, &'static str> {
+        if home_dir.is_some() {
+            self.home = None;
+        }
+        self.home_dir = home_dir;
+        validate_entry(&self)?;
+        Ok(self)
+    }
+
+    /// Returns `true` when this container has either a native host directory home or a legacy
+    /// `CRANVOL1` home volume.
+    pub fn has_persistent_home(&self) -> bool {
+        self.home_dir.is_some() || self.home.is_some()
     }
 
     pub fn image(&self) -> &str {
@@ -150,7 +169,9 @@ impl Entry {
             Some(group) if valid_share_group(group) => format!("export CRANOS_SHARE_GROUP={group}\n"),
             _ => String::new(),
         };
-        let home = if self.home.is_some() {
+        let home = if self.home_dir.is_some() {
+            "export CRANOS_DIR_HOME=1\n"
+        } else if self.home.is_some() {
             "test -f /mnt/etc/cran-home-v1 || exit 70\nexport CRANOS_HOME=1\n"
         } else {
             ""
@@ -248,10 +269,33 @@ fn is_safe_open_rel(rel: &str) -> bool {
 /// same home volume).
 pub fn saved_home_conflict(entries: &[Entry], running: usize, candidate: usize) -> bool {
     running == candidate
-        || entries
-            .get(running)
-            .zip(entries.get(candidate))
-            .is_some_and(|(a, b)| a.home.is_some() && a.home == b.home)
+        || entries.get(running).zip(entries.get(candidate)).is_some_and(|(a, b)| {
+            (a.home.is_some() && a.home == b.home)
+                || (a.home_dir.is_some() && a.home_dir == b.home_dir)
+        })
+}
+
+/// Validates a native host directory container home path (`+home=dir:<host_path>`).
+pub fn validate_home_dir(path: &str) -> Result<(), &'static str> {
+    if path.is_empty()
+        || path.len() > 160
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'+' || b == b'\'' || b == b'"')
+    {
+        return Err("invalid native home directory path");
+    }
+    let target = crate::vfs_bridge::parse_host_path(path).map_err(|_| "invalid native home directory path")?;
+    let Some((_, rel)) = target.service_path() else {
+        return Err("native home directory requires a writable physical filesystem");
+    };
+    if matches!(target, crate::vfs_bridge::HostVfsTarget::Iso { .. }) {
+        return Err("native home directory requires a writable physical filesystem");
+    }
+    if rel.trim_matches('/').is_empty() {
+        return Err("native home directory must point to a subdirectory, not a partition root");
+    }
+    Ok(())
 }
 
 fn identifier(word: &str) -> bool {
@@ -311,6 +355,12 @@ pub fn validate_entry(entry: &Entry) -> Result<(), &'static str> {
         if entry.mounts[..idx].iter().any(|prev| prev.alias == m.alias) {
             return Err("duplicate container mount alias");
         }
+    }
+    if entry.home.is_some() && entry.home_dir.is_some() {
+        return Err("choose either CRANVOL1 home or native directory home");
+    }
+    if let Some(ref dir) = entry.home_dir {
+        validate_home_dir(dir)?;
     }
     if let Some(ref group) = entry.share_group
         && !valid_share_group(group)
@@ -376,7 +426,9 @@ pub fn format_entry(entry: &Entry) -> String {
         };
         spec.push_str(&format!("+openvr={mode}"));
     }
-    if let Some(home) = entry.home {
+    if let Some(ref home_dir) = entry.home_dir {
+        spec.push_str(&format!("+home=dir:{home_dir}"));
+    } else if let Some(home) = entry.home {
         spec.push_str(&format!("+home={}", home.to_hex()));
     }
     if let Some(vr) = entry.vr_grant {
@@ -450,6 +502,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut mounts: Vec<ContainerMount> = Vec::new();
         let mut share_group: Option<String> = None;
         let mut home = None;
+        let mut home_dir: Option<String> = None;
         let mut extra = None;
         let mut vr_grant = None;
         let mut memory = None;
@@ -506,16 +559,27 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 }
                 None if parameter == "nvenc" && !nvenc => nvenc = true,
                 None if parameter == "vrbus" && !vrbus => vrbus = true,
-                Some(("home", value)) if home.is_none() => {
-                    let id =
-                        crate::block_volume::Id::parse(value).ok_or("invalid Linux home ID")?;
-                    if entries.iter().any(|entry| {
-                        entry.home == Some(id)
-                            && (entry.image != image || entry.program != program)
-                    }) {
-                        return Err("home already belongs to another installation");
+                Some(("home", value)) if home.is_none() && home_dir.is_none() => {
+                    if let Some(dir) = value.strip_prefix("dir:") {
+                        validate_home_dir(dir)?;
+                        if entries.iter().any(|entry| {
+                            entry.home_dir.as_deref() == Some(dir)
+                                && (entry.image != image || entry.program != program)
+                        }) {
+                            return Err("home already belongs to another installation");
+                        }
+                        home_dir = Some(String::from(dir));
+                    } else {
+                        let id =
+                            crate::block_volume::Id::parse(value).ok_or("invalid Linux home ID")?;
+                        if entries.iter().any(|entry| {
+                            entry.home == Some(id)
+                                && (entry.image != image || entry.program != program)
+                        }) {
+                            return Err("home already belongs to another installation");
+                        }
+                        home = Some(id);
                     }
-                    home = Some(id);
                 }
                 Some(("ports", value)) if extra.is_none() => {
                     let (first, last) = value.split_once('-').ok_or("missing port range")?;
@@ -625,6 +689,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             program: program.into(),
             label: label.into(),
             home,
+            home_dir,
             web,
             audio,
             vfs_ro,
@@ -1056,5 +1121,37 @@ mod tests {
         let auto_fmt = format_catalog(&auto_entries).unwrap();
         assert!(auto_fmt.contains("+ram=auto+vcpus=auto"));
         assert_eq!(parse(auto_fmt.as_bytes()).unwrap(), auto_entries);
+    }
+
+    #[test]
+    fn native_directory_home_round_trips_and_enforces_exclusivity() {
+        let raw = b"venus chrome+web+render=venus+home=dir:/vol0/cranos/homes/chrome+mount=steamwin=/ntfs2/steamwin:rw Chrome Dir\n\
+                    venus chrome+web+render=cpu+home=dir:/vol0/cranos/homes/chrome Chrome Dir CPU\n\
+                    venus calc+home=dir:/ntfs2/cranos/homes/calc Calc Dir\n";
+        let entries = parse(raw).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].home, None);
+        assert_eq!(entries[0].home_dir.as_deref(), Some("/vol0/cranos/homes/chrome"));
+        assert!(entries[0].has_persistent_home());
+        assert_eq!(entries[0].mounts[0].mode, MountMode::ReadWrite);
+        let script = entries[0].script();
+        assert!(script.contains("export CRANOS_DIR_HOME=1\n"));
+        assert!(!script.contains("export CRANOS_HOME=1\n"));
+        assert!(script.contains("export CRANOS_MOUNTS=steamwin:rw\n"));
+        assert!(saved_home_conflict(&entries, 0, 1));
+        assert!(!saved_home_conflict(&entries, 0, 2));
+        let formatted = format_catalog(&entries).unwrap();
+        assert!(formatted.contains("+home=dir:/vol0/cranos/homes/chrome"));
+        assert_eq!(parse(formatted.as_bytes()).unwrap(), entries);
+
+        for bad in [
+            "a b+home=dir:/vol0 RootDir",
+            "a b+home=dir:/esp0/homes/a EspDir",
+            "a b+home=dir:/ram/tmp RamDir",
+            "a b+home=dir:/vol0/../etc TraversalDir",
+            "a b+home=dir:/vol0/h/a+home=0123456789abcdef0123456789abcdef BothHomes",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

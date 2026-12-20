@@ -4053,6 +4053,21 @@ impl NetStack {
             crate::storage_bridge::sync_and_unmount_all();
             let body = format!("{{\"ok\":true,\"storage_service\":{}}}\n", crate::storage_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/storage/vfs" {
+            let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
+                Ok(v) => {
+                    let action = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
+                    let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                    let dst = v.get("dst").and_then(|x| x.as_str());
+                    let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                    match crate::storage_bridge::host_vfs_op(action, path, dst, text.as_bytes()) {
+                        Ok(json) => format!("{json}\n"),
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                    }
+                }
+                Err(_) => String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
         } else if method == "GET" && path_base == "/config" {
             let body = format!("{}\n", crate::system_config::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

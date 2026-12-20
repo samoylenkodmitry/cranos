@@ -16,8 +16,9 @@ use cranos_runtime::storage_service::{
     FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, StorageLeaseTable,
 };
 use cranos_runtime::vfs_bridge::{
-    HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_SYNC_UNMOUNT, STATUS_EIO, STATUS_EROFS, STATUS_OK,
-    VFS2_MAGIC,
+    FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_MKDIR, OP_READ,
+    OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_TRUNCATE, OP_UNLINK,
+    OP_WRITE, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC, parse_host_path,
 };
 
 use crate::sync::SpinMutex;
@@ -517,8 +518,29 @@ pub fn sync_and_unmount_all() {
     wake_service_vcpu0();
 }
 
-/// Formats JSON telemetry for `/vm/status` and `/sys`.
-pub(crate) fn status_json() -> String {
+/// Live snapshot of one physical partition tracked by [`StorageLeaseTable`].
+#[derive(Clone, Debug)]
+pub struct LivePartitionStatus {
+    pub vol: String,
+    pub fs: String,
+    pub disk: usize,
+    pub part: usize,
+    pub mib: u64,
+    pub esp: bool,
+    pub owner: &'static str,
+    pub rw: bool,
+}
+
+/// Live snapshot of the isolated multi-FS `storage-service` and all discovered partitions.
+#[derive(Clone, Debug)]
+pub struct StorageServiceSnapshot {
+    pub state: &'static str,
+    pub generation: u64,
+    pub partitions: Vec<LivePartitionStatus>,
+}
+
+/// Captures a structured snapshot of `storage-service` state and every discovered partition.
+pub fn snapshot_status() -> StorageServiceSnapshot {
     let generation = ACTIVE_GEN.load(Ordering::Acquire);
     let state = if SERVICE_STOPPING.load(Ordering::Acquire) {
         "unmounting"
@@ -530,37 +552,351 @@ pub(crate) fn status_json() -> String {
         "stopped"
     };
     let snap = LEASES.lock().snapshot();
+    let partitions = snap
+        .into_iter()
+        .map(|(desc, owner)| {
+            let (owner_str, rw) = match owner {
+                PartitionOwner::HostReadOnly => ("host_ro", false),
+                PartitionOwner::LegacyCranvol => ("legacy_cranvol", true),
+                PartitionOwner::StorageService { rw, mounted, .. } => {
+                    if mounted {
+                        ("storage_service", rw)
+                    } else {
+                        ("storage_mounting", rw)
+                    }
+                }
+                PartitionOwner::Unmounting { .. } => ("unmounting", false),
+            };
+            LivePartitionStatus {
+                vol: desc.vol_name,
+                fs: String::from(desc.fs_kind.label()),
+                disk: desc.disk_idx,
+                part: desc.part_num,
+                mib: desc.byte_len >> 20,
+                esp: desc.is_esp,
+                owner: owner_str,
+                rw,
+            }
+        })
+        .collect();
+    StorageServiceSnapshot {
+        state,
+        generation,
+        partitions,
+    }
+}
+
+/// Ensures `storage-service` is booted and ready to serve `VFS2` RPCs, starting it on demand.
+pub async fn ensure_service_ready() -> Result<(), String> {
+    if is_service_ready() {
+        return Ok(());
+    }
+    if ACTIVE_GEN.load(Ordering::Acquire) == 0 {
+        crate::tools::start_storage_service_vm()?;
+    }
+    let deadline_ns = crate::cpu::now_nanos().saturating_add(25_000_000_000);
+    loop {
+        while STORAGE_PART_BLK_CHANNEL.service_once() {}
+        if is_service_ready() {
+            return Ok(());
+        }
+        if !crate::tools::is_storage_service_running() && ACTIVE_GEN.load(Ordering::Acquire) == 0 {
+            return Err(String::from("storage-service exited before becoming ready"));
+        }
+        if crate::cpu::now_nanos() >= deadline_ns {
+            return Err(String::from("timed out waiting for storage-service"));
+        }
+        cranos_runtime::checkpoint().await;
+    }
+}
+
+/// Recursively creates every directory component in `service_path` (e.g. `/vol0/cranos/homes/chrome`)
+/// on a writable partition mounted inside `storage-service`.
+pub fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), String> {
+    let trimmed = service_path.trim_end_matches('/');
+    let mut parts = trimmed.split('/').filter(|s| !s.is_empty());
+    let Some(vol_seg) = parts.next() else {
+        return Err(String::from("empty service directory path"));
+    };
+    let mut cur = format!("/{vol_seg}");
+    for seg in parts {
+        cur.push('/');
+        cur.push_str(seg);
+        let rep = execute_vfs2_rpc(
+            vol_name,
+            true,
+            OP_MKDIR,
+            0o755,
+            0,
+            0,
+            0,
+            cur.as_bytes().to_vec(),
+        )
+        .map_err(|st| format!("mkdir '{cur}' failed (status {st})"))?;
+        if rep.status != STATUS_OK && rep.status != STATUS_EEXIST {
+            return Err(format!("mkdir '{cur}' failed (status {})", rep.status));
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes a CranOS host path (`/ntfs2/foo`, `/vol0/bar`, `vol0:/bar`, `/btrfs0/baz`) to
+/// `(vol_name, service_path, rw)` when that volume is actively owned by `storage-service`.
+pub fn parse_live_service_target(host_path: &str) -> Option<(String, String, bool)> {
+    if !is_service_ready() {
+        return None;
+    }
+    let trimmed = host_path.trim();
+    let normalized = if let Some((vol, rel)) = trimmed.split_once(':') {
+        let rel = rel.trim_start_matches('/');
+        if rel.is_empty() {
+            format!("/{vol}")
+        } else {
+            format!("/{vol}/{rel}")
+        }
+    } else if trimmed.starts_with('/') {
+        String::from(trimmed)
+    } else {
+        return None;
+    };
+    let target = parse_host_path(&normalized).ok()?;
+    let (vol, rel) = target.service_path()?;
+    let (_, rw) = active_service_vol(&vol)?;
+    let svc_path = if rel == "/" {
+        format!("/{vol}")
+    } else {
+        format!("/{vol}{rel}")
+    };
+    Some((vol, svc_path, rw))
+}
+
+/// Lists a directory live via `storage-service` when `host_path` lives on a service-owned volume.
+pub fn try_list_dir_live(host_path: &str) -> Option<Result<Vec<crate::ext4::FsDirEntry>, String>> {
+    let (vol, svc_path, _) = parse_live_service_target(host_path)?;
+    let mut out = Vec::new();
+    let mut cursor = 0u64;
+    for _ in 0..64 {
+        let rep = match execute_vfs2_rpc(
+            &vol,
+            false,
+            OP_READDIR,
+            cursor,
+            MAX_VFS_BULK_PAYLOAD_BYTES as u32,
+            0,
+            0,
+            svc_path.as_bytes().to_vec(),
+        ) {
+            Ok(r) => r,
+            Err(st) => return Some(Err(format!("storage-service readdir failed ({st})"))),
+        };
+        if rep.status != STATUS_OK {
+            return Some(Err(format!("storage-service readdir status {}", rep.status)));
+        }
+        let mut off = 0usize;
+        while off + 12 <= rep.payload.len() {
+            let is_dir = rep.payload[off] != 0;
+            let nlen = u16::from_le_bytes([rep.payload[off + 2], rep.payload[off + 3]]) as usize;
+            let size = u64::from_le_bytes([
+                rep.payload[off + 4],
+                rep.payload[off + 5],
+                rep.payload[off + 6],
+                rep.payload[off + 7],
+                rep.payload[off + 8],
+                rep.payload[off + 9],
+                rep.payload[off + 10],
+                rep.payload[off + 11],
+            ]);
+            off += 12;
+            if off + nlen > rep.payload.len() {
+                break;
+            }
+            if let Ok(name) = core::str::from_utf8(&rep.payload[off..off + nlen])
+                && !crate::wifi::is_restricted_secret_path(name)
+            {
+                out.push(crate::ext4::FsDirEntry {
+                    name: String::from(name),
+                    inode: 0,
+                    is_dir,
+                    size,
+                });
+            }
+            off += nlen;
+        }
+        if rep.arg1 == 0 {
+            break;
+        }
+        cursor = rep.arg1 as u64;
+    }
+    Some(Ok(out))
+}
+
+/// Reads UTF-8 text preview live via `storage-service` when `host_path` lives on a service-owned volume.
+pub fn try_read_text_live(host_path: &str, max_bytes: usize) -> Option<Result<String, String>> {
+    let (vol, svc_path, _) = parse_live_service_target(host_path)?;
+    let want = max_bytes.min(MAX_VFS_BULK_PAYLOAD_BYTES) as u32;
+    let rep = match execute_vfs2_rpc(
+        &vol,
+        false,
+        OP_READ,
+        0,
+        want,
+        0,
+        0,
+        svc_path.as_bytes().to_vec(),
+    ) {
+        Ok(r) => r,
+        Err(st) => return Some(Err(format!("storage-service read failed ({st})"))),
+    };
+    if rep.status != STATUS_OK {
+        return Some(Err(format!("storage-service read status {}", rep.status)));
+    }
+    Some(Ok(String::from_utf8_lossy(&rep.payload).into_owned()))
+}
+
+/// Executes one host-initiated POSIX `VFS2` operation (`stat`, `readdir`, `read`, `write`,
+/// `mkdir`, `rename`, `unlink`, `rmdir`, `statfs`) on a partition mounted by `storage-service`.
+pub fn host_vfs_op(
+    action: &str,
+    path: &str,
+    path2: Option<&str>,
+    data: &[u8],
+) -> Result<String, String> {
+    let Some((vol, svc_path, rw)) = parse_live_service_target(path) else {
+        return Err(String::from(
+            "path is not on a partition mounted by storage-service",
+        ));
+    };
+    match action {
+        "stat" => {
+            let rep = execute_vfs2_rpc(&vol, false, OP_STAT, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+                .map_err(|st| format!("stat failed ({st})"))?;
+            if rep.status != STATUS_OK {
+                return Err(format!("stat status {}", rep.status));
+            }
+            let is_dir = (rep.arg1 & FLAG_IS_DIR) != 0;
+            Ok(format!(
+                "{{\"ok\":true,\"vol\":\"{vol}\",\"rw\":{rw},\"size\":{},\"is_dir\":{is_dir},\"mode\":{},\"mtime\":{}}}",
+                rep.arg0, rep.aux0, rep.aux1
+            ))
+        }
+        "statfs" => {
+            let rep = execute_vfs2_rpc(&vol, false, OP_STATFS, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+                .map_err(|st| format!("statfs failed ({st})"))?;
+            if rep.status != STATUS_OK || rep.payload.len() < 48 {
+                return Err(format!("statfs status {}", rep.status));
+            }
+            let rd64 = |off: usize| -> u64 {
+                u64::from_le_bytes(rep.payload[off..off + 8].try_into().unwrap_or([0; 8]))
+            };
+            let blocks = rd64(0);
+            let bavail = rd64(16);
+            let bsize = rd64(40);
+            Ok(format!(
+                "{{\"ok\":true,\"vol\":\"{vol}\",\"rw\":{rw},\"total_mib\":{},\"free_mib\":{}}}",
+                blocks.saturating_mul(bsize) >> 20,
+                bavail.saturating_mul(bsize) >> 20
+            ))
+        }
+        "readdir" => {
+            let entries = try_list_dir_live(path)
+                .ok_or_else(|| String::from("volume not owned by storage-service"))??;
+            let list: Vec<serde_json::Value> = entries
+                .into_iter()
+                .map(|e| serde_json::json!({"name": e.name, "is_dir": e.is_dir, "size": e.size}))
+                .collect();
+            Ok(serde_json::json!({"ok": true, "vol": vol, "rw": rw, "entries": list}).to_string())
+        }
+        "read" => {
+            let txt = try_read_text_live(path, MAX_VFS_BULK_PAYLOAD_BYTES)
+                .ok_or_else(|| String::from("volume not owned by storage-service"))??;
+            Ok(serde_json::json!({"ok": true, "vol": vol, "bytes": txt.len(), "text": txt}).to_string())
+        }
+        "mkdir" => {
+            let rep = execute_vfs2_rpc(&vol, true, OP_MKDIR, 0o755, 0, 0, 0, svc_path.as_bytes().to_vec())
+                .map_err(|st| format!("mkdir failed ({st})"))?;
+            if rep.status != STATUS_OK {
+                return Err(format!("mkdir status {}", rep.status));
+            }
+            Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"created\":\"{svc_path}\"}}"))
+        }
+        "write" => {
+            let create = execute_vfs2_rpc(&vol, true, OP_CREATE, 0o644, 0, 0, 0, svc_path.as_bytes().to_vec())
+                .map_err(|st| format!("create failed ({st})"))?;
+            if create.status != STATUS_OK && create.status != STATUS_EEXIST {
+                return Err(format!("create status {}", create.status));
+            }
+            let trunc = execute_vfs2_rpc(&vol, true, OP_TRUNCATE, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+                .map_err(|st| format!("truncate failed ({st})"))?;
+            if trunc.status != STATUS_OK {
+                return Err(format!("truncate status {}", trunc.status));
+            }
+            let pbytes = svc_path.as_bytes();
+            let take = data
+                .len()
+                .min(MAX_VFS_BULK_PAYLOAD_BYTES.saturating_sub(pbytes.len()));
+            let mut pay = Vec::with_capacity(pbytes.len() + take);
+            pay.extend_from_slice(pbytes);
+            pay.extend_from_slice(&data[..take]);
+            let rep = execute_vfs2_rpc(&vol, true, OP_WRITE, 0, 0, pbytes.len() as u32, 0, pay)
+                .map_err(|st| format!("write failed ({st})"))?;
+            if rep.status != STATUS_OK {
+                return Err(format!("write status {}", rep.status));
+            }
+            Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"written\":{}}}", rep.arg0))
+        }
+        "rename" => {
+            let dst = path2.ok_or_else(|| String::from("rename requires 'dst'"))?;
+            let Some((vol2, svc_dst, _)) = parse_live_service_target(dst) else {
+                return Err(String::from("rename destination is not on storage-service"));
+            };
+            if vol2 != vol {
+                return Err(String::from("cross-volume rename is not supported (EXDEV)"));
+            }
+            let mut pay = Vec::with_capacity(svc_path.len() + svc_dst.len());
+            pay.extend_from_slice(svc_path.as_bytes());
+            pay.extend_from_slice(svc_dst.as_bytes());
+            let rep = execute_vfs2_rpc(&vol, true, OP_RENAME, 0, 0, svc_path.len() as u32, 0, pay)
+                .map_err(|st| format!("rename failed ({st})"))?;
+            if rep.status != STATUS_OK {
+                return Err(format!("rename status {}", rep.status));
+            }
+            Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"dst\":\"{svc_dst}\"}}"))
+        }
+        "unlink" => {
+            let rep = execute_vfs2_rpc(&vol, true, OP_UNLINK, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+                .map_err(|st| format!("unlink failed ({st})"))?;
+            if rep.status != STATUS_OK {
+                return Err(format!("unlink status {}", rep.status));
+            }
+            Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"removed\":\"{svc_path}\"}}"))
+        }
+        "rmdir" => {
+            let rep = execute_vfs2_rpc(&vol, true, OP_RMDIR, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+                .map_err(|st| format!("rmdir failed ({st})"))?;
+            if rep.status != STATUS_OK {
+                return Err(format!("rmdir status {}", rep.status));
+            }
+            Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"removed\":\"{svc_path}\"}}"))
+        }
+        other => Err(format!("unknown storage VFS action: {other}")),
+    }
+}
+
+/// Formats JSON telemetry for `/vm/status` and `/sys`.
+pub(crate) fn status_json() -> String {
+    let snap = snapshot_status();
     let mut parts_json = String::new();
-    for (idx, (desc, owner)) in snap.iter().enumerate() {
+    for (idx, p) in snap.partitions.iter().enumerate() {
         if idx > 0 {
             parts_json.push(',');
         }
-        let (owner_str, rw) = match owner {
-            PartitionOwner::HostReadOnly => ("host_ro", false),
-            PartitionOwner::LegacyCranvol => ("legacy_cranvol", true),
-            PartitionOwner::StorageService { rw, mounted, .. } => {
-                if *mounted {
-                    ("storage_service", *rw)
-                } else {
-                    ("storage_mounting", *rw)
-                }
-            }
-            PartitionOwner::Unmounting { .. } => ("unmounting", false),
-        };
         parts_json.push_str(&format!(
             "{{\"vol\":\"{}\",\"fs\":\"{}\",\"disk\":{},\"part\":{},\"mib\":{},\"esp\":{},\"owner\":\"{}\",\"rw\":{}}}",
-            desc.vol_name,
-            desc.fs_kind.label(),
-            desc.disk_idx,
-            desc.part_num,
-            desc.byte_len >> 20,
-            desc.is_esp,
-            owner_str,
-            rw,
+            p.vol, p.fs, p.disk, p.part, p.mib, p.esp, p.owner, p.rw,
         ));
     }
     format!(
         "{{\"state\":\"{}\",\"generation\":{},\"partitions\":[{}]}}",
-        state, generation, parts_json
+        snap.state, snap.generation, parts_json
     )
 }

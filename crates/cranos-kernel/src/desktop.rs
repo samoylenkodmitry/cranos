@@ -1197,6 +1197,9 @@ pub fn format_clock_utc() -> String {
 
 pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
     let p = path.trim();
+    if let Some(live) = crate::storage_bridge::try_list_dir_live(p) {
+        return live;
+    }
     if p == "/ram" || p.starts_with("/ram/") {
         let mut out: Vec<FsDirEntry> = crate::cranscript::ram_list()
             .into_iter()
@@ -1310,6 +1313,9 @@ pub fn parent_dir(path: &str) -> String {
 
 pub fn read_any_text(path: &str) -> Result<String, String> {
     let p = path.trim();
+    if let Some(live) = crate::storage_bridge::try_read_text_live(p, 12_000) {
+        return live;
+    }
     if p.starts_with("/ram/") {
         return crate::cranscript::ram_read(p)
             .ok_or_else(|| String::from("file not found in /ram"));

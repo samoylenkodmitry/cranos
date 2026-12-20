@@ -4619,19 +4619,51 @@ pub async fn run_installed_with_handoff(
         }),
         _ => None,
     };
-    let (_vfs_ro, initial_grant_path) =
-        if target.vfs_ro || target.allow_grants || !target.mounts.is_empty() || initial_grant.is_some() {
-            let (lease, path) = crate::vfs_ro::Lease::open_scoped(
-                id,
-                target.vfs_ro,
-                target.allow_grants,
-                target.mounts.clone(),
-                initial_grant,
-            )?;
-            (Some(lease), path)
-        } else {
-            (None, None)
+    let needs_storage_rw = target.home_dir.is_some()
+        || target
+            .mounts
+            .iter()
+            .any(|m| m.mode == cranos_runtime::vfs_bridge::MountMode::ReadWrite);
+    if needs_storage_rw {
+        crate::storage_bridge::ensure_service_ready().await?;
+    }
+    let dir_home_target = if let Some(ref home_path) = target.home_dir {
+        let parsed = cranos_runtime::vfs_bridge::parse_host_path(home_path)
+            .map_err(|_| format!("invalid native home directory '{home_path}'"))?;
+        let Some((vol, rel)) = parsed.service_path() else {
+            return Err(format!(
+                "native home directory '{home_path}' is not on a physical filesystem"
+            ));
         };
+        let Some((_, true)) = crate::storage_bridge::active_service_vol(&vol) else {
+            return Err(format!(
+                "volume '{vol}' is not mounted read-write by storage-service (close legacy .img containers on {vol} or choose another volume)"
+            ));
+        };
+        let svc_path = format!("/{vol}{rel}");
+        crate::storage_bridge::ensure_dir_all(&vol, &svc_path)?;
+        Some(parsed)
+    } else {
+        None
+    };
+    let (_vfs_ro, initial_grant_path) = if target.vfs_ro
+        || target.allow_grants
+        || dir_home_target.is_some()
+        || !target.mounts.is_empty()
+        || initial_grant.is_some()
+    {
+        let (lease, path) = crate::vfs_ro::Lease::open_scoped_with_home(
+            id,
+            target.vfs_ro,
+            target.allow_grants,
+            dir_home_target,
+            target.mounts.clone(),
+            initial_grant,
+        )?;
+        (Some(lease), path)
+    } else {
+        (None, None)
+    };
     let _usb_net = if target.vr_grant.is_some() {
         crate::net::usb::Lease::open(id).ok()
     } else {
@@ -4760,7 +4792,7 @@ pub async fn run_installed_with_handoff(
                 serial_tail.trim_end(),
             );
         }
-        if target.home.is_some() && !ok_status {
+        if target.has_persistent_home() && !ok_status {
             return Err("Linux session stopped. Check the home volume and guest image.".into());
         }
         Ok(())

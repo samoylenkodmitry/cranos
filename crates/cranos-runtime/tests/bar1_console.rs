@@ -631,3 +631,52 @@ fn generation_scoped_teardown_never_suspends_a_newer_verified_service() {
     assert!(!lc.host_bar1_allowed());
     assert_eq!(lc.state(), Bar1AccessState::TeardownSuspended { generation: 2 });
 }
+
+#[test]
+fn service_owns_physical_display_covers_both_probing_and_verified_states() {
+    let console = ConsoleGeometry {
+        phys_base: 0xE000_0000,
+        width: 1920,
+        height: 1080,
+        stride_pixels: 1920,
+        is_bgrx: true,
+    };
+    let reserved = console.reserved_bytes().unwrap();
+    let raw_bar1 = Some((0xE000_0000..(0xE000_0000 + (256u64 << 20)), console.phys_base));
+    let mut lc = Bar1ConsoleLifecycle::new();
+    assert!(!lc.service_owns_physical_display());
+
+    // Immediately upon probe start (before OP_HELLO or BAR1 verify completes), the service owns
+    // the physical display GPU so early app close must NOT trigger PCIe FLR panel blanking.
+    assert!(lc.begin_probe(1));
+    assert!(lc.service_owns_physical_display());
+    assert!(!lc.host_bar1_allowed());
+
+    let mut pixels = [0u32; PANEL_SAMPLE_COUNT];
+    let mut pre_minus_64k = [None; PANEL_SAMPLE_COUNT];
+    let mut pre_plus_64k = [None; PANEL_SAMPLE_COUNT];
+    for i in 0..PANEL_SAMPLE_COUNT {
+        pixels[i] = 0x0010_0000 + (i as u32) * 0x01_0101;
+        if i >= 2 {
+            pre_minus_64k[i] = Some(0x0040_0000 + (i as u32) * 0x02_0202);
+        }
+        if i + 2 < PANEL_SAMPLE_COUNT {
+            pre_plus_64k[i] = Some(0x0070_0000 + (i as u32) * 0x03_0303);
+        }
+    }
+    let snap = PanelSnapshot {
+        coords: console.sample_coords().unwrap(),
+        pixels,
+        pre_minus_64k,
+        pre_plus_64k,
+    };
+    let check = snap.evaluate(&pixels, &pre_minus_64k);
+    assert!(lc.verify_service(1, Some(0xE000_0000), raw_bar1, console.phys_base, reserved, check).is_some());
+    assert!(lc.service_owns_physical_display());
+
+    // Only once explicit teardown begins (or after host restore) does service display ownership clear.
+    assert!(lc.begin_teardown_for(1));
+    assert!(!lc.service_owns_physical_display());
+    assert!(lc.restore_host(true, false, true));
+    assert!(!lc.service_owns_physical_display());
+}

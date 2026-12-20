@@ -3191,7 +3191,10 @@ impl NetStack {
             let body = format!("{}\n", crate::gpu_bridge::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/gpu/service/stop" {
-            match crate::gpu_bridge::stop_idle_service() {
+            let force = query_param(path, "force")
+                .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+                || crate::tools::extract_json_bool(body_part, "force").unwrap_or(false);
+            match crate::gpu_bridge::stop_idle_service(force) {
                 Ok(stopping) => {
                     let body = format!("{{\"ok\":true,\"stopping\":{stopping}}}\n");
                     self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

@@ -70,6 +70,7 @@ pub mod vlapic;
 pub mod wifi;
 pub mod worker;
 pub mod xhci_quirks;
+pub mod zygote;
 
 /// The caller must deliver the completed effects even when continuation is impossible.
 pub fn continuation_fits(capacity: usize, used: usize, result: usize) -> bool {

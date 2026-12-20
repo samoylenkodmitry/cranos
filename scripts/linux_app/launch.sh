@@ -2,7 +2,12 @@
 # This script runs only inside the disposable Linux guest.
 set -euo pipefail
 test -r /mnt/etc/cran-guest
-[[ $# -eq 1 && $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$ && -f /mnt/apps/$1.sh ]] || exit 64
+[[ $# -eq 1 && $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$ ]] || exit 64
+if [[ $1 != zygote ]]; then
+    [[ -f /mnt/apps/$1.sh ]] || exit 64
+else
+    [[ -x /mnt/cranos_zygote ]] || exit 64
+fi
 mkdir -p /etc
 for f in /mnt/etc/* /mnt/etc/.[!.]*; do
     [[ -e $f || -L $f ]] || continue
@@ -419,6 +424,9 @@ if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then
         printf '%s\n' "${CRANOS_VR_UDP_PORTS/-/ }" >/proc/sys/net/ipv4/ip_local_port_range
     fi
     kill -0 "$network"
+fi
+if [[ ${1:-} == zygote ]]; then
+    exec /mnt/cranos_zygote
 fi
 session=(/usr/bin/bash /mnt/session.sh "/mnt/apps/$1.sh")
 if [[ ${CRANOS_VENUS:-0} == 1 && ${CRANOS_WAYLAND:-0} == 1 && -c /dev/dri/card0 ]]; then

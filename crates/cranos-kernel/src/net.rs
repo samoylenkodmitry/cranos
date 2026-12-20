@@ -4068,6 +4068,91 @@ impl NetStack {
                 Err(_) => String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "GET" && path_base == "/zygote/status" {
+            let body = format!("{}\n", crate::zygote_bridge::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/zygote/warm" {
+            let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
+                Ok(v) => {
+                    let group = v.get("group").and_then(|x| x.as_str()).unwrap_or("desktop");
+                    let image = v.get("image").and_then(|x| x.as_str()).unwrap_or("venus");
+                    let venus = v.get("venus").and_then(|x| x.as_bool()).unwrap_or(true);
+                    let web = v.get("web").and_then(|x| x.as_bool()).unwrap_or(true);
+                    match crate::tools::start_zygote_group_vm(group, image, venus, web) {
+                        Ok(surface) => format!(
+                            "{{\"ok\":true,\"group\":{:?},\"surface_id\":{},\"zygote\":{}}}\n",
+                            group,
+                            surface,
+                            crate::zygote_bridge::status_json()
+                        ),
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                    }
+                }
+                Err(_) => String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "POST" && path_base == "/zygote/spawn" {
+            let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
+                Ok(v) => {
+                    let group = v.get("group").and_then(|x| x.as_str()).unwrap_or("desktop");
+                    let program = v.get("program").and_then(|x| x.as_str()).unwrap_or("");
+                    let label = v.get("label").and_then(|x| x.as_str()).unwrap_or(program);
+                    let web = v.get("web").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let venus = v.get("venus").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let x11 = v.get("x11").and_then(|x| x.as_bool()).unwrap_or(false);
+                    let open_file = v.get("open_file").and_then(|x| x.as_str()).unwrap_or("");
+                    let mut flags = 0u32;
+                    if venus {
+                        flags |= cranos_runtime::zygote::SPAWN_FLAG_WAYLAND
+                            | cranos_runtime::zygote::SPAWN_FLAG_VENUS;
+                    }
+                    if x11 {
+                        flags |= cranos_runtime::zygote::SPAWN_FLAG_X11;
+                    }
+                    if web {
+                        flags |= cranos_runtime::zygote::SPAWN_FLAG_WEB;
+                    }
+                    match crate::zygote_bridge::enqueue_spawn_raw(
+                        group, None, program, label, flags, 0, "", "", open_file,
+                    ) {
+                        Ok((binding, app_id)) => {
+                            let _ = crate::live_window::focus_surface(binding.surface);
+                            format!(
+                                "{{\"ok\":true,\"group\":{:?},\"app_id\":{},\"surface_id\":{}}}\n",
+                                group, app_id, binding.surface
+                            )
+                        }
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                    }
+                }
+                Err(_) => String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "POST" && path_base == "/zygote/kill" {
+            let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
+                Ok(v) => {
+                    let group = v.get("group").and_then(|x| x.as_str()).unwrap_or("desktop");
+                    let app_id = v.get("app_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                    match crate::zygote_bridge::enqueue_kill(group, app_id) {
+                        Ok(()) => String::from("{\"ok\":true}\n"),
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                    }
+                }
+                Err(_) => String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "POST" && path_base == "/zygote/stop" {
+            let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
+                Ok(v) => {
+                    let group = v.get("group").and_then(|x| x.as_str()).unwrap_or("desktop");
+                    match crate::zygote_bridge::enqueue_shutdown(group) {
+                        Ok(()) => String::from("{\"ok\":true}\n"),
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                    }
+                }
+                Err(_) => String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
         } else if method == "GET" && path_base == "/config" {
             let body = format!("{}\n", crate::system_config::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

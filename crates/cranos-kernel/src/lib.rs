@@ -79,6 +79,7 @@ mod search_index;
 mod serial;
 mod smp;
 mod storage_bridge;
+mod zygote_bridge;
 mod sync;
 mod system_config;
 mod system_ui;

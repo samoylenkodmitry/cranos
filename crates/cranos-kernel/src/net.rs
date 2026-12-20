@@ -4181,6 +4181,19 @@ impl NetStack {
                 crate::vm_snapshot_host::status_json()
             );
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/vulkan/status" {
+            let body = format!("{}\n", crate::vulkan_host::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vulkan/bench" {
+            let present = serde_json::from_str::<serde_json::Value>(body_part)
+                .ok()
+                .and_then(|v| v.get("present").and_then(|x| x.as_bool()))
+                .unwrap_or(true);
+            let reply = match crate::vulkan_host::run_vulkan_hardware_bench(present) {
+                Ok(json) => json,
+                Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
         } else if method == "GET" && path_base == "/config" {
             let body = format!("{}\n", crate::system_config::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

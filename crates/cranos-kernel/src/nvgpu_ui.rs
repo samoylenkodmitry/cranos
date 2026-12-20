@@ -342,6 +342,7 @@ pub fn attach() -> String {
 /// Detaches GPU UI DMA presenter cleanly (must run before `nvgpu_exec::teardown()`).
 pub fn detach() {
     UI_GPU_READY.store(false, Ordering::Release);
+    crate::vulkan_host::reset_slab();
     unsafe {
         UI_GPU = None;
     }
@@ -428,6 +429,82 @@ pub fn present_vram_to_gop_paced(
         } else {
             st.dma_copy_2d_sync(ui.gop_va, dst_pitch, src_va, src_stride_bytes, line_bytes, ch)?;
         }
+        st.fb_flush();
+        if let Some(head) = ui.active_head
+            && let Some(pos) = read_head_pos(st.bar0(), head)
+        {
+            LAST_PRESENT_VLINE.store(pos.vline as u64, Ordering::Release);
+        }
+        Ok(true)
+    })?;
+    let now = cpu::now_nanos();
+    let seq = if presented {
+        LAST_PRESENT_NS.store(now, Ordering::Release);
+        PRESENT_COUNT.fetch_add(1, Ordering::AcqRel) + 1
+    } else {
+        PRESENT_COUNT.load(Ordering::Acquire)
+    };
+    Ok(PresentStats {
+        elapsed_us: now.saturating_sub(t0) / 1000,
+        skipped_busy: !presented,
+        present_seq: seq,
+    })
+}
+
+/// Returns `(width, height, stride_px, is_bgrx)` of the live UEFI GOP scanout surface.
+pub fn gop_geometry() -> Option<(u32, u32, u32, bool)> {
+    if !is_ready() {
+        return None;
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }?;
+    Some((ui.width, ui.height, ui.stride_px, ui.is_bgrx))
+}
+
+/// Zero-copy VRAM-to-PDISP direct scanout present: copies a `DEVICE_LOCAL` VRAM surface at
+/// `src_va` directly into the live UEFI GOP framebuffer rectangle `(dst_x, dst_y, width, height)`
+/// in a single `TURING_DMA_COPY_A (0xC5B5)` 2D-pitch hardware DMA op (0 bytes through CPU RAM).
+pub fn present_vram_rect(
+    src_va: u64,
+    src_stride_bytes: u32,
+    dst_x: u32,
+    dst_y: u32,
+    width: u32,
+    height: u32,
+    pace_vsync: bool,
+) -> Result<PresentStats, String> {
+    if !UI_GPU_READY.load(Ordering::Acquire) {
+        return Err(String::from("nvgpu_ui not attached"));
+    }
+    if pace_vsync && !is_safe_to_flip_now() {
+        VSYNC_DEFERRED_COUNT.fetch_add(1, Ordering::Relaxed);
+        return Ok(PresentStats {
+            elapsed_us: 0,
+            skipped_busy: true,
+            present_seq: PRESENT_COUNT.load(Ordering::Acquire),
+        });
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
+        .ok_or_else(|| String::from("nvgpu_ui state missing"))?;
+    if dst_x >= ui.width || dst_y >= ui.height {
+        return Err(String::from("present rectangle outside GOP display bounds"));
+    }
+    let cw = width.min(ui.width - dst_x);
+    let ch = height.min(ui.height - dst_y);
+    if cw == 0 || ch == 0 {
+        return Err(String::from("empty present rectangle"));
+    }
+    let dst_pitch = ui.stride_px * 4;
+    let dst_va = ui
+        .gop_va
+        .saturating_add((dst_y as u64).saturating_mul(dst_pitch as u64))
+        .saturating_add((dst_x as u64).saturating_mul(4));
+    let line_bytes = cw * 4;
+    let t0 = cpu::now_nanos();
+    let presented = nvgpu_exec::with_compute(|st| {
+        if !st.is_copy_idle() {
+            return Ok(false);
+        }
+        st.dma_copy_2d_sync(dst_va, dst_pitch, src_va, src_stride_bytes, line_bytes, ch)?;
         st.fb_flush();
         if let Some(head) = ui.active_head
             && let Some(pos) = read_head_pos(st.bar0(), head)

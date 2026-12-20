@@ -2102,18 +2102,43 @@ pub(super) unsafe fn run_vcpu_slice(
                     if shared.demand_bitmap.is_some()
                         && shared.mem.layout().gpa_to_offset(exit_info2, 1).is_some()
                     {
+                        let mut cow_upgraded = false;
                         let handled = {
                             let mut npt_guard = shared.npt.lock();
-                            npt_guard
-                                .as_mut()
-                                .and_then(|npt| {
+                            if let Some(npt) = npt_guard.as_mut() {
+                                if (exit_info1 & 0x03) == 0x03 && npt.is_cow_gpa(exit_info2) {
+                                    let flush_ctrl = if ap.flush_by_asid { 3u8 } else { 1u8 };
+                                    if matches!(
+                                        npt.fault_cow_write_with(
+                                            exit_info2,
+                                            || shared.alloc_sparse_frame(),
+                                            || {
+                                                wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                                vmcb_clean &= !VMCB_CLEAN_NP;
+                                            },
+                                        ),
+                                        Ok(true)
+                                    ) {
+                                        cow_upgraded = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
                                     npt.fault_demand_ram_with(exit_info2, || {
                                         shared.alloc_sparse_frame()
                                     })
-                                    .ok()
-                                })
-                                .unwrap_or(false)
+                                    .unwrap_or(false)
+                                }
+                            } else {
+                                false
+                            }
                         };
+                        if cow_upgraded {
+                            let new_gen = shared.bump_npt_gen(vcpu_id);
+                            local_npt_gen = new_gen;
+                            notify.seen_npt_gen.store(new_gen, Ordering::Release);
+                        }
                         if handled {
                             continue;
                         }

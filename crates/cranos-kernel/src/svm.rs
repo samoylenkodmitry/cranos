@@ -1531,7 +1531,7 @@ impl Drop for ControlPagesLease {
     }
 }
 
-fn get_or_alloc_pages(slot: usize) -> Result<&'static SvmProbePages, String> {
+pub(crate) fn get_or_alloc_pages(slot: usize) -> Result<&'static SvmProbePages, String> {
     let cell = &CONTROL[slot];
     if cell.get().is_none() {
         let probe = slot == SLOTS;
@@ -1558,7 +1558,7 @@ pub fn is_supported() -> bool {
     require_svm_caps().is_ok()
 }
 
-fn require_svm_caps() -> Result<SvmCaps, String> {
+pub(crate) fn require_svm_caps() -> Result<SvmCaps, String> {
     let caps = probe();
     if !caps.svm_supported {
         let v = core::str::from_utf8(&caps.vendor).unwrap_or("unknown");
@@ -2868,14 +2868,31 @@ impl VmExecState<'_> {
             VMEXIT_NPF => {
                 if let Some(npt) = self.dynamic_npt.as_mut()
                     && self.mem.layout().gpa_to_offset(self.exit_info2, 1).is_some()
-                    && matches!(
+                {
+                    if (self.exit_info1 & 0x03) == 0x03
+                        && npt.is_cow_gpa(self.exit_info2)
+                        && matches!(
+                            npt.fault_cow_write_with(
+                                self.exit_info2,
+                                || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
+                                || {
+                                    unsafe { wr_u8(v, VMCB_TLB_CONTROL, 1) };
+                                    self.vmcb_clean &= !VMCB_CLEAN_NP;
+                                },
+                            ),
+                            Ok(true)
+                        )
+                    {
+                        return StepOutcome::Continue;
+                    }
+                    if matches!(
                         npt.fault_demand_ram_with(self.exit_info2, || {
                             sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
                         }),
                         Ok(true)
-                    )
-                {
-                    return StepOutcome::Continue;
+                    ) {
+                        return StepOutcome::Continue;
+                    }
                 }
                 let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                 let rip = unsafe { rd_u64(v, SAVE_RIP) };
@@ -6674,8 +6691,9 @@ pub fn status_json() -> String {
     let vcpu_pool = crate::svm_smp::vcpu_pool_stats_json();
     let storage_service = crate::storage_bridge::status_json();
     let zygote = crate::zygote_bridge::status_json();
+    let snapshots = crate::vm_snapshot_host::status_json();
     format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{},\"vcpu_pool\":{},\"storage_service\":{},\"zygote\":{}}}\n",
+        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{},\"vcpu_pool\":{},\"storage_service\":{},\"zygote\":{},\"vm_snapshots\":{}}}\n",
         vendor,
         c.is_amd,
         c.svm_supported,
@@ -6702,6 +6720,7 @@ pub fn status_json() -> String {
         service_exits,
         vcpu_pool,
         storage_service,
-        zygote
+        zygote,
+        snapshots
     )
 }

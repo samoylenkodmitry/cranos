@@ -420,7 +420,7 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
 
     // Lazy fault in chunk 4 must perform zero heap allocations, zero ONLY chunk 4, and map it.
     FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
-    let faulted = npt.fault_demand_ram(4 * PAGE_2M + 0x1234).unwrap();
+    let faulted = npt.fault_demand_ram_with(4 * PAGE_2M + 0x1234, || None).unwrap();
     FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
     assert!(faulted);
     assert!(bitmap.is_chunk_mapped(4));
@@ -437,16 +437,16 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
 
     // Re-faulting an already-mapped chunk is idempotent and must NOT clobber guest data.
     mem[c4_start + 77] = 0x5A;
-    assert!(npt.fault_demand_ram(4 * PAGE_2M + 77).unwrap());
+    assert!(npt.fault_demand_ram_with(4 * PAGE_2M + 77, || None).unwrap());
     assert_eq!(mem[c4_start + 77], 0x5A);
     assert_eq!(npt.demand_fault_count(), 1);
 
     // Out-of-RAM GPA returns Ok(false).
-    assert!(!npt.fault_demand_ram(0xFEE0_0000).unwrap());
+    assert!(!npt.fault_demand_ram_with(0xFEE0_0000, || None).unwrap());
 
     // Host DMA range helper zeroes+maps chunks 2 and 3 spanning a 2 MiB boundary while leaving chunk 5 untouched.
     assert!(!bitmap.is_range_mapped(2 * PAGE_2M + 4096, (2 * PAGE_2M) as usize));
-    npt.ensure_ram_range_mapped(2 * PAGE_2M + 4096, (2 * PAGE_2M) as usize)
+    npt.ensure_ram_range_mapped_with(2 * PAGE_2M + 4096, (2 * PAGE_2M) as usize, || None)
         .unwrap();
     assert!(bitmap.is_range_mapped(2 * PAGE_2M + 4096, (2 * PAGE_2M) as usize));
     assert_eq!(npt.demand_fault_count(), 3);
@@ -474,7 +474,7 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
     )
     .unwrap();
     FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
-    let faulted5 = npt.fault_demand_ram(5 * PAGE_2M).unwrap();
+    let faulted5 = npt.fault_demand_ram_with(5 * PAGE_2M, || None).unwrap();
     FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
     assert!(faulted5);
     assert!(mem[c4_end..].iter().all(|&b| b == 0));
@@ -495,9 +495,77 @@ fn demand_zero_2m_npt_faults_lazily_without_touching_neighbors() {
     assert_eq!(flushes, 1);
     // Next guest fault re-zeroes and remaps chunk 4 cleanly with zero heap allocs.
     FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
-    assert!(npt.fault_demand_ram(4 * PAGE_2M + 99).unwrap());
+    assert!(npt.fault_demand_ram_with(4 * PAGE_2M + 99, || None).unwrap());
     FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
     assert!(bitmap.is_chunk_mapped(4));
     assert_eq!(mem[c4_start + 99], 0);
     assert_eq!(npt.demand_fault_count(), 5);
+}
+
+#[test]
+fn sparse_npt_allocates_non_contiguous_frames_lazily_and_returns_reclaimed_hpa() {
+    use cranos_runtime::frame_pool::{FRAME_2M, FramePool, SparseVmId};
+
+    let _guard = ALLOC_LOCK.lock().unwrap();
+    // Allocate a 16 MiB host backing pool (8 physical 2 MiB frames) for a 24 MiB virtual VM!
+    let pool_bytes = 8 * FRAME_2M;
+    let layout = Layout::from_size_align(pool_bytes, FRAME_2M).unwrap();
+    let raw = unsafe { System.alloc(layout) };
+    assert!(!raw.is_null());
+    struct Guard(*mut u8, Layout);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe { System.dealloc(self.0, self.1) };
+        }
+    }
+    let _buf = Guard(raw, layout);
+    unsafe { std::slice::from_raw_parts_mut(raw, pool_bytes) }.fill(0xCC);
+
+    let mut pool = FramePool::new(raw as u64, pool_bytes);
+    let vm = SparseVmId(42);
+    // Virtual RAM = 24 MiB (12 chunks), upfront mapped = 4 MiB (2 chunks -> only 2 physical frames!).
+    let mut npt = npt::NptTable::new_guest_ram_sparse(12 * FRAME_2M, 2 * FRAME_2M, || {
+        pool.alloc_sparse_frame(vm, 0)
+    })
+    .unwrap();
+    assert_eq!(pool.sparse_bytes(), 2 * FRAME_2M);
+    let mem = npt.mem_table();
+    assert!(mem.is_sparse());
+    assert!(mem.is_range_backed(0, 2 * FRAME_2M));
+    assert!(!mem.is_range_backed(10 * PAGE_2M, 4096));
+
+    // Demand-fault chunk 10 (GPA 20 MiB) with zero NPT page-table heap allocations.
+    FAIL_4K_ZEROED.store(true, Ordering::SeqCst);
+    let faulted = npt
+        .fault_demand_ram_with(10 * PAGE_2M + 128, || pool.alloc_sparse_frame(vm, 0))
+        .unwrap();
+    FAIL_4K_ZEROED.store(false, Ordering::SeqCst);
+    assert!(faulted);
+    assert_eq!(pool.sparse_bytes(), 3 * FRAME_2M);
+    let hpa10 = mem.chunk_hpa(10).expect("chunk 10 must be backed");
+    assert_eq!(walk_npt_gpa(npt.root_pa(), 10 * PAGE_2M + 128), Some(hpa10 + 128));
+    assert_eq!(unsafe { mem.read_u64(10 * PAGE_2M + 128) }, Some(0));
+    assert!(unsafe { mem.write_u64(10 * PAGE_2M + 128, 0xCAFE_BABE_1234_5678) });
+
+    // Balloon reclaim returns the exact HPA of chunk 10 back to FramePool!
+    let mut flushes = 0usize;
+    let freed = npt
+        .reclaim_demand_chunk(10 * PAGE_2M, || flushes += 1)
+        .expect("reclaim must return chunk 10 HPA");
+    assert_eq!(freed, hpa10);
+    assert_eq!(flushes, 1);
+    assert!(pool.free_sparse_frame(vm, freed));
+    assert_eq!(pool.sparse_bytes(), 2 * FRAME_2M);
+    assert_eq!(mem.chunk_hpa(10), None);
+    assert_eq!(walk_npt_gpa(npt.root_pa(), 10 * PAGE_2M), None);
+
+    // Next fault re-allocates a zeroed frame from FramePool cleanly.
+    assert!(
+        npt.fault_demand_ram_with(10 * PAGE_2M + 128, || pool.alloc_sparse_frame(vm, 0))
+            .unwrap()
+    );
+    assert_eq!(pool.sparse_bytes(), 3 * FRAME_2M);
+    assert_eq!(unsafe { mem.read_u64(10 * PAGE_2M + 128) }, Some(0));
+    assert_eq!(pool.release_all_sparse(vm), 3);
+    assert_eq!(pool.sparse_bytes(), 0);
 }

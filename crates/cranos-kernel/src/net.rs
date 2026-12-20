@@ -1057,6 +1057,14 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    VmSnapshotCapture {
+        conn_idx: usize,
+        payload: String,
+    },
+    VmSnapshotRestore {
+        conn_idx: usize,
+        payload: String,
+    },
     SystemConfig {
         conn_idx: usize,
         payload: String,
@@ -4304,6 +4312,18 @@ impl NetStack {
                 Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "POST" && path_base == "/vm/snapshot/capture" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::VmSnapshotCapture {
+                conn_idx,
+                payload: String::from(body_part),
+            });
+        } else if method == "POST" && path_base == "/vm/snapshot/restore" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::VmSnapshotRestore {
+                conn_idx,
+                payload: String::from(body_part),
+            });
         } else if method == "DELETE" && path_base == "/vm/snapshots" {
             let cleared = if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_part)
                 && let Some(name) = v.get("name").and_then(|x| x.as_str())

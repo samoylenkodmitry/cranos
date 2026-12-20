@@ -245,9 +245,9 @@ static int wait_for_socket(pid_t pid, const char *path, int max_ms) {
         if (stat(path, &st) == 0 && S_ISSOCK(st.st_mode)) {
             return 0;
         }
-        struct timespec ts = {0, 5000000}; /* 5 ms */
+        struct timespec ts = {0, 1000000}; /* 1 ms */
         nanosleep(&ts, NULL);
-        waited += 5;
+        waited += 1;
     }
     return -1;
 }
@@ -264,6 +264,22 @@ static void preload_shared_libraries(void) {
     };
     for (size_t i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
         (void)dlopen(libs[i], RTLD_LAZY | RTLD_GLOBAL);
+    }
+    static const char *chrome_assets[] = {
+        "/opt/google/chrome/chrome",
+        "/opt/google/chrome/icudtl.dat",
+        "/opt/google/chrome/v8_context_snapshot.bin",
+        "/opt/google/chrome/resources.pak",
+    };
+    for (size_t i = 0; i < sizeof(chrome_assets) / sizeof(chrome_assets[0]); i++) {
+        int fd = open(chrome_assets[i], O_RDONLY);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && st.st_size > 0) {
+                (void)posix_fadvise(fd, 0, st.st_size, POSIX_FADV_WILLNEED);
+            }
+            close(fd);
+        }
     }
 }
 

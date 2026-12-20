@@ -569,3 +569,63 @@ fn sparse_npt_allocates_non_contiguous_frames_lazily_and_returns_reclaimed_hpa()
     assert_eq!(pool.release_all_sparse(vm), 3);
     assert_eq!(pool.sparse_bytes(), 0);
 }
+
+#[test]
+fn cow_snapshot_host_dma_write_privatizes_chunk_without_mutating_shared_frame() {
+    use cranos_runtime::frame_pool::{FRAME_2M, FramePool, SparseVmId};
+
+    let pool_bytes = 6 * FRAME_2M;
+    let layout = Layout::from_size_align(pool_bytes, FRAME_2M).unwrap();
+    let raw = unsafe { std::alloc::alloc(layout) };
+    assert!(!raw.is_null());
+    struct Guard(*mut u8, Layout);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe { std::alloc::dealloc(self.0, self.1) };
+        }
+    }
+    let _buf = Guard(raw, layout);
+
+    let mut pool = FramePool::new(raw as u64, pool_bytes);
+    let snap_vm = SparseVmId(100);
+    let clone_vm = SparseVmId(101);
+    let snap_hpa0 = pool.alloc_sparse_frame(snap_vm, 0).unwrap();
+    let snap_hpa1 = pool.alloc_sparse_frame(snap_vm, 0).unwrap();
+    unsafe {
+        std::slice::from_raw_parts_mut(snap_hpa0 as *mut u8, FRAME_2M).fill(0x11);
+        std::slice::from_raw_parts_mut(snap_hpa1 as *mut u8, FRAME_2M).fill(0x22);
+    }
+
+    let mut npt =
+        npt::NptTable::new_guest_ram_cow_snapshot(8 * FRAME_2M, &[(0, snap_hpa0), (1, snap_hpa1)])
+            .unwrap();
+    let mem = npt.mem_table();
+    assert!(npt.is_cow_gpa(0));
+    assert!(npt.is_cow_gpa(PAGE_2M));
+
+    // Host DMA write touching chunk 1 (shared CoW) + chunk 2 (unmapped demand) must privatize
+    // chunk 1, demand-zero chunk 2, flush TLB, and leave immutable `snap_hpa1` untouched!
+    let mut flushes = 0usize;
+    npt.ensure_ram_range_writable_with(
+        PAGE_2M + (FRAME_2M as u64) - 64,
+        128,
+        || pool.alloc_sparse_frame(clone_vm, 0),
+        || flushes += 1,
+    )
+    .unwrap();
+    assert_eq!(flushes, 1);
+    assert!(npt.is_cow_gpa(0));
+    assert!(!npt.is_cow_gpa(PAGE_2M));
+    assert_eq!(npt.cow_fault_count(), 1);
+    assert_eq!(npt.demand_fault_count(), 1);
+    assert_ne!(mem.chunk_hpa(1), Some(snap_hpa1));
+
+    // Writing through `mem` into the privatized span mutates the clone, NOT `snap_hpa1`.
+    assert!(unsafe { mem.write_u64(PAGE_2M + (FRAME_2M as u64) - 64, 0xDEAD_BEEF_CAFE_BABE) });
+    let orig_word = unsafe { *((snap_hpa1 as usize + FRAME_2M - 64) as *const u64) };
+    assert_eq!(orig_word, 0x2222_2222_2222_2222);
+
+    assert_eq!(pool.release_all_sparse(clone_vm), 2);
+    assert_eq!(pool.release_all_sparse(snap_vm), 2);
+    assert_eq!(pool.sparse_bytes(), 0);
+}

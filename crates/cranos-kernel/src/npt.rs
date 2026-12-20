@@ -35,6 +35,18 @@ const MAX_LIVE_TABLE_PAGES: usize = 4096;
 #[repr(C, align(4096))]
 struct NptPage([u64; 512]);
 
+#[inline]
+unsafe fn zero_page_2m(hpa: u64) {
+    #[cfg(not(test))]
+    unsafe {
+        crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize);
+    }
+    #[cfg(test)]
+    unsafe {
+        core::ptr::write_bytes(hpa as *mut u8, 0, PAGE_2M as usize);
+    }
+}
+
 fn alloc_zeroed_page() -> Result<Box<NptPage>, String> {
     let layout = Layout::new::<NptPage>();
     let ptr = unsafe { alloc_zeroed(layout) as *mut NptPage };
@@ -201,7 +213,7 @@ impl NptTable {
                 return Err(format!("sparse guest frame {hpa:#x} is not 2 MiB aligned"));
             }
             unsafe {
-                core::ptr::write_bytes(hpa as *mut u8, 0, PAGE_2M as usize);
+                zero_page_2m(hpa);
             }
             table.mem_table.set_chunk_hpa(i, hpa);
             let gpa = if i < low_chunks {
@@ -539,7 +551,7 @@ impl NptTable {
             hpa
         };
         unsafe {
-            core::ptr::write_bytes(chunk_hpa as *mut u8, 0, PAGE_2M as usize);
+            zero_page_2m(chunk_hpa);
         }
         if self.mem_table.is_sparse() {
             self.mem_table.set_chunk_hpa(chunk_idx, chunk_hpa);
@@ -586,6 +598,49 @@ impl NptTable {
                 HIGH_RAM_GPA_BASE + ((chunk - low_chunks) as u64) * PAGE_2M
             };
             let _ = self.fault_demand_ram_with(chunk_gpa, &mut alloc_frame)?;
+        }
+        Ok(())
+    }
+
+    /// Ensures every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is both mapped and
+    /// **private writable** (privatizing any read-only CoW snapshot chunk first) before a host
+    /// DMA or hypercall writes into guest memory.
+    pub fn ensure_ram_range_writable_with(
+        &mut self,
+        gpa: u64,
+        len: usize,
+        mut alloc_frame: impl FnMut() -> Option<u64>,
+        mut flush_tlb: impl FnMut(),
+    ) -> Result<(), String> {
+        if len == 0 {
+            return Ok(());
+        }
+        let Some(start_off) = self.ram.gpa_to_offset(gpa, len) else {
+            return Ok(());
+        };
+        let first = start_off >> 21;
+        let last = (start_off + len - 1) >> 21;
+        let low_chunks = (self.ram.low_bytes() / PAGE_2M) as usize;
+        for chunk in first..=last {
+            let chunk_gpa = if chunk < low_chunks {
+                (chunk as u64) * PAGE_2M
+            } else {
+                HIGH_RAM_GPA_BASE + ((chunk - low_chunks) as u64) * PAGE_2M
+            };
+            if self
+                .demand
+                .as_ref()
+                .is_some_and(|bitmap| !bitmap.is_chunk_mapped(chunk))
+            {
+                let _ = self.fault_demand_ram_with(chunk_gpa, &mut alloc_frame)?;
+            }
+            if self
+                .cow_shared
+                .as_ref()
+                .is_some_and(|cbm| cbm.is_chunk_mapped(chunk))
+            {
+                let _ = self.fault_cow_write_with(chunk_gpa, &mut alloc_frame, &mut flush_tlb)?;
+            }
         }
         Ok(())
     }

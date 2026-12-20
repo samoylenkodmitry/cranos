@@ -12,6 +12,8 @@ if [[ -n ${CRANOS_OPEN_FILE:-} && -r $CRANOS_OPEN_FILE ]]; then
     encoded_path=${encoded_path//\?/%3F}
     encoded_path=${encoded_path// /%20}
     page="file://$encoded_path"
+elif [[ -n ${CRANOS_OPEN_URL:-} ]]; then
+    page=$CRANOS_OPEN_URL
 elif [[ -f /mnt/library.zim ]]; then
     kiwix-serve --address=127.0.0.1 --port=8088 --threads=2 /mnt/library.zim >/tmp/library.log 2>&1 &
     server=$!
@@ -75,6 +77,8 @@ fi
 rm -f "$HOME/profile/SingletonLock" "$HOME/profile/SingletonSocket" "$HOME/profile/SingletonCookie"
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \
     --no-default-browser-check --disable-background-networking \
+    --disable-domain-reliability --disable-client-side-phishing-detection \
+    --password-store=basic --no-service-autorun \
     --disable-sync --disable-features=Translate,OptimizationHints,MediaRouter \
     --no-pings --metrics-recording-only \
     --ozone-platform="$platform" --window-position=0,0 --window-size="$size" \

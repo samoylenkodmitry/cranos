@@ -26,6 +26,7 @@ use cranos_runtime::virtio_balloon::{
     BALLOON_NUM_QUEUES, BALLOON_VQ_DEFLATE, BALLOON_VQ_INFLATE, BALLOON_VQ_REPORTING,
     BalloonTracker, VIRTIO_BALLOON_FEATURES_LO, VIRTIO_DEV_BALLOON,
 };
+use cranos_runtime::vm_snapshot::{LapicSnapshot, VirtioDevSnapshot, VirtioQueueSnapshot};
 
 mod render_queue;
 mod venus_queue;
@@ -257,6 +258,60 @@ impl VirtioMmioDev {
             _ => {}
         }
         None
+    }
+    fn snapshot(&self, base_gpa: u64) -> VirtioDevSnapshot {
+        let mut queues = [VirtioQueueSnapshot::default(); 3];
+        for (dst, q) in queues.iter_mut().zip(self.queues.iter()) {
+            *dst = VirtioQueueSnapshot {
+                num: q.num,
+                ready: q.ready,
+                desc: q.desc,
+                driver: q.driver,
+                device: q.device,
+                last_avail: q.last_avail,
+                used_idx: q.used_idx,
+            };
+        }
+        VirtioDevSnapshot {
+            base_gpa,
+            device_id: self.device_id,
+            feat_lo: self.feat_lo,
+            queue_count: self.queue_count as u8,
+            dev_feat_sel: self.dev_feat_sel,
+            drv_feat_sel: self.drv_feat_sel,
+            drv_feat: self.drv_feat,
+            queue_sel: self.queue_sel,
+            status: self.status,
+            irq_status: self.irq_status,
+            queues,
+        }
+    }
+
+    fn restore(&mut self, s: &VirtioDevSnapshot) {
+        self.dev_feat_sel = s.dev_feat_sel;
+        self.drv_feat_sel = s.drv_feat_sel;
+        self.drv_feat = s.drv_feat;
+        self.queue_sel = s.queue_sel;
+        self.status = s.status;
+        self.irq_status = s.irq_status;
+        for (dst, src) in self.queues.iter_mut().zip(s.queues.iter()) {
+            *dst = SplitQueue {
+                num: src.num,
+                ready: src.ready,
+                desc: src.desc,
+                driver: src.driver,
+                device: src.device,
+                last_avail: src.last_avail,
+                used_idx: src.used_idx,
+            };
+        }
+    }
+}
+
+#[inline]
+fn ensure_used_ring(q: &SplitQueue, ensure_ram: &mut impl FnMut(u64, usize)) {
+    if q.ready && q.num > 0 {
+        ensure_ram(q.device, 4 + (q.num as usize) * 8);
     }
 }
 
@@ -936,6 +991,7 @@ impl<'a> MmioBus<'a> {
                 }
                 idx = next;
             }
+            ensure_used_ring(&self.console.queues[qidx], ensure_ram);
             if unsafe { self.console.queues[qidx].push_used(mem, head, written) } {
                 self.console.irq_status |= 1;
             }
@@ -999,7 +1055,7 @@ impl<'a> MmioBus<'a> {
                 let role = *role;
                 if let Some(qidx) = dev.write32((gpa - GPU_CTRL_BASE) as u32, val) {
                     if qidx == 1 {
-                        unsafe { service_gpu_ctrl_tx(dev, role, mem) };
+                        unsafe { service_gpu_ctrl_tx(dev, role, mem, ensure_ram) };
                         unsafe {
                             let _ = pump_console_ctrl(dev, role, mem, ensure_ram);
                         }
@@ -1017,7 +1073,7 @@ impl<'a> MmioBus<'a> {
                 let role = GpuCtrlRole::GuestVrBus(*grant);
                 if let Some(qidx) = dev.write32((gpa - VR_BUS_BASE) as u32, val) {
                     if qidx == 1 {
-                        unsafe { service_gpu_ctrl_tx(dev, role, mem) };
+                        unsafe { service_gpu_ctrl_tx(dev, role, mem, ensure_ram) };
                         unsafe {
                             let _ = pump_console_ctrl(dev, role, mem, ensure_ram);
                         }
@@ -1043,6 +1099,7 @@ impl<'a> MmioBus<'a> {
                             &mut self.balloon_reclaims,
                             qidx,
                             mem,
+                            ensure_ram,
                         );
                     }
                 }
@@ -1157,6 +1214,80 @@ impl<'a> MmioBus<'a> {
     pub fn blk_rw_irq_pending(&self) -> bool {
         (self.blk_rw.irq_status & 1) != 0
     }
+
+    /// Captures emulated xAPIC/LAPIC state into a `CRANSNP2` [`LapicSnapshot`].
+    pub fn snapshot_lapic(&self, apic_base: u64) -> LapicSnapshot {
+        LapicSnapshot {
+            apic_base,
+            tpr: self.lapic_tpr,
+            ldr: self.lapic_ldr,
+            dfr: self.lapic_dfr,
+            svr: self.lapic_svr,
+            icr_lo: self.lapic_icr_lo,
+            icr_hi: self.lapic_icr_hi,
+            lvt: self.lapic_lvt,
+            timer_init: self.lapic_timer_init,
+            timer_dcr: self.lapic_timer_dcr,
+        }
+    }
+
+    /// Restores emulated xAPIC/LAPIC registers from a `CRANSNP2` [`LapicSnapshot`].
+    pub fn restore_lapic(&mut self, s: &LapicSnapshot) {
+        self.lapic_tpr = s.tpr;
+        self.lapic_ldr = s.ldr;
+        self.lapic_dfr = s.dfr;
+        self.lapic_svr = s.svr;
+        self.lapic_icr_lo = s.icr_lo;
+        self.lapic_icr_hi = s.icr_hi;
+        self.lapic_lvt = s.lvt;
+        self.lapic_timer_init = s.timer_init;
+        self.lapic_timer_dcr = s.timer_dcr;
+    }
+
+    /// Captures all active `virtio-mmio` v2 register and split-virtqueue states.
+    pub fn snapshot_virtio(&self) -> Vec<VirtioDevSnapshot> {
+        let mut out = Vec::with_capacity(6);
+        out.push(self.console.snapshot(VIRTIO_MMIO_BASE));
+        out.push(self.blk.snapshot(VIRTIO_BLK_MMIO_BASE));
+        out.push(self.blk_rw.snapshot(VIRTIO_BLK_RW_MMIO_BASE));
+        if let Some((ref dev, _)) = self.volume {
+            out.push(dev.snapshot(VOLUME_BASE));
+        }
+        if let Some(ref venus) = self.venus {
+            out.push(venus.dev.snapshot(RENDER_BASE));
+        }
+        if let Some((ref dev, _)) = self.balloon {
+            out.push(dev.snapshot(BALLOON_BASE));
+        }
+        out
+    }
+
+    /// Restores `virtio-mmio` v2 register and split-virtqueue states by `base_gpa`.
+    pub fn restore_virtio(&mut self, devs: &[VirtioDevSnapshot]) {
+        for d in devs {
+            match d.base_gpa {
+                VIRTIO_MMIO_BASE => self.console.restore(d),
+                VIRTIO_BLK_MMIO_BASE => self.blk.restore(d),
+                VIRTIO_BLK_RW_MMIO_BASE => self.blk_rw.restore(d),
+                VOLUME_BASE => {
+                    if let Some((ref mut dev, _)) = self.volume {
+                        dev.restore(d);
+                    }
+                }
+                RENDER_BASE => {
+                    if let Some(ref mut venus) = self.venus {
+                        venus.dev.restore(d);
+                    }
+                }
+                BALLOON_BASE => {
+                    if let Some((ref mut dev, _)) = self.balloon {
+                        dev.restore(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 unsafe fn pump_console_ctrl(
@@ -1204,6 +1335,7 @@ unsafe fn pump_console_ctrl(
             dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
             return false;
         }
+        ensure_used_ring(&dev.queues[0], ensure_ram);
         if unsafe { dev.queues[0].push_used(mem, head, 1) } {
             dev.irq_status |= 1;
             crate::gpu_bridge::clear_service_hypercall_wake();
@@ -1270,6 +1402,7 @@ unsafe fn pump_console_ctrl(
             dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
             break;
         }
+        ensure_used_ring(&dev.queues[0], ensure_ram);
         if unsafe { dev.queues[0].push_used(mem, head, written) } {
             dev.irq_status |= 1;
             progressed = true;
@@ -1278,7 +1411,12 @@ unsafe fn pump_console_ctrl(
     progressed
 }
 
-unsafe fn service_gpu_ctrl_tx(dev: &mut VirtioMmioDev, role: GpuCtrlRole, mem: &GuestMemTable) {
+unsafe fn service_gpu_ctrl_tx(
+    dev: &mut VirtioMmioDev,
+    role: GpuCtrlRole,
+    mem: &GuestMemTable,
+    ensure_ram: &mut impl FnMut(u64, usize),
+) {
     let mut budget = MAX_QUEUE_SIZE;
     while budget > 0 {
         budget -= 1;
@@ -1330,6 +1468,7 @@ unsafe fn service_gpu_ctrl_tx(dev: &mut VirtioMmioDev, role: GpuCtrlRole, mem: &
             }
             idx = next;
         }
+        ensure_used_ring(&dev.queues[1], ensure_ram);
         if unsafe { dev.queues[1].push_used(mem, head, 0) } {
             dev.irq_status |= 1;
         }
@@ -1342,6 +1481,7 @@ unsafe fn service_balloon_queue(
     reclaims: &mut Vec<u64>,
     qidx: usize,
     mem: &GuestMemTable,
+    ensure_ram: &mut impl FnMut(u64, usize),
 ) {
     if qidx >= BALLOON_NUM_QUEUES {
         return;
@@ -1399,6 +1539,7 @@ unsafe fn service_balloon_queue(
             }
             idx = next;
         }
+        ensure_used_ring(&dev.queues[qidx], ensure_ram);
         if unsafe { dev.queues[qidx].push_used(mem, head, 0) } {
             dev.irq_status |= 1;
         }
@@ -1566,6 +1707,7 @@ unsafe fn service_blk_dev(
         } else {
             0
         };
+        ensure_used_ring(&dev.queues[0], ensure_ram);
         if unsafe { dev.queues[0].push_used(mem, head, written) } {
             dev.irq_status |= 1;
         }

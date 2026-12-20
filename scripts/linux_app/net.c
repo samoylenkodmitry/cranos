@@ -126,13 +126,13 @@ int main(void) {
     if (!lan_ok && !usb_ok)
         return 2;
 
-    int mod = open("/mnt/tun.ko", O_RDONLY);
-    if (mod >= 0) {
+    if (access("/dev/net/tun", F_OK) != 0) {
+        int mod = open("/mnt/tun.ko", O_RDONLY);
+        if (mod < 0)
+            fail("tun.ko");
         if (syscall(SYS_finit_module, mod, "", 0) && errno != EEXIST)
             fail("tun.ko");
         close(mod);
-    } else if (errno != ENOENT || access("/dev/net/tun", F_OK) != 0) {
-        fail("tun.ko");
     }
 
     // Register all granted interfaces before publishing readiness so launch.sh never races

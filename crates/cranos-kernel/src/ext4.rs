@@ -596,13 +596,10 @@ fn peek_gguf_metadata(vol: &Ext4Volume, inode: &Inode) -> (String, String) {
 
 static mut EXT4_VOLUMES: Vec<Ext4Volume> = Vec::new();
 
-/// Scans all NVMe and SATA AHCI disks for GPT partitions (and raw ext4 filesystems)
-/// and mounts every ext4 volume read-only.
-pub fn init() -> usize {
-    let mut vols = Vec::new();
+/// Scans block disks in `start_disk..disk_count` for GPT/raw ext4 volumes and appends them.
+fn scan_disk_range(start_disk: usize, vols: &mut Vec<Ext4Volume>) {
     let disk_n = block::disk_count();
-
-    for disk_idx in 0..disk_n {
+    for disk_idx in start_disk..disk_n {
         let Some(info) = block::disk_info(disk_idx) else {
             continue;
         };
@@ -656,12 +653,26 @@ pub fn init() -> usize {
             }
         }
     }
+}
 
+/// Scans all currently attached NVMe and SATA AHCI disks for GPT/raw ext4 volumes
+/// and mounts every ext4 volume read-only.
+pub fn init() -> usize {
+    let mut vols = Vec::new();
+    scan_disk_range(0, &mut vols);
     let count = vols.len();
     unsafe {
         EXT4_VOLUMES = vols;
     }
     count
+}
+
+/// Appends ext4 volumes discovered on late-attached block disks (such as xHCI USB storage)
+/// without disturbing existing NVMe/SATA volume indices.
+pub fn scan_additional_disks(start_disk: usize) -> usize {
+    let vols = unsafe { &mut *(&raw mut EXT4_VOLUMES) };
+    scan_disk_range(start_disk, vols);
+    vols.len()
 }
 
 pub fn volume_count() -> usize {

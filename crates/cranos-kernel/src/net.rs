@@ -40,6 +40,14 @@ const API_PORT: u16 = 8080;
 const VNC_PORT: u16 = 5900;
 pub const CRANVR_PORT: u16 = 9950;
 pub const CRANVR_MEDIA_PORT: u16 = 9951;
+
+static LISTENERS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enables incoming HTTP API, VNC, and CranVR TCP listeners once deferred storage and
+/// interface discovery has finished, while allowing early DHCP and guest egress immediately.
+pub fn enable_listeners() {
+    LISTENERS_ENABLED.store(true, Ordering::Release);
+}
 const TCP_MSS: usize = 1460;
 const TCP_MAX_INFLIGHT: usize = 256 * 1024;
 const TCP_RTO_NS: u64 = 150_000_000;
@@ -1796,6 +1804,11 @@ impl NetStack {
     // the TCP listener and its advertised port independently of HTTP.
     fn vnc_port(&self) -> u16 {
         if self.vnc_disabled { 0 } else { VNC_PORT }
+    }
+
+    #[inline]
+    fn listeners_enabled(&self) -> bool {
+        LISTENERS_ENABLED.load(Ordering::Acquire)
     }
 
     fn push_vr_event(&mut self, ev: VrNetEvent) {

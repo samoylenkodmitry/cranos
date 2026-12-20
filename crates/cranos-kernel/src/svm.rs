@@ -348,7 +348,7 @@ pub struct VmExecOutput {
     pub out_files: Vec<(String, Vec<u8>)>,
 }
 const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
-const GPU_SERVICE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
+const GPU_SERVICE_LINUX_CMDLINE: &str = "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
 /// Guest general-purpose registers not stored automatically inside the AMD VMCB.
 #[repr(C)]
@@ -4211,8 +4211,15 @@ pub async fn run_installed_with_file(
     } else {
         8
     };
+    let guest_kernel = if direct_gpu_hw.is_none()
+        && crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok()
+    {
+        TRIMMED_APP_KERNEL_PATH
+    } else {
+        STOCK_GUEST_KERNEL_PATH
+    };
     let res = workspace_job_ex(
-        STOCK_GUEST_KERNEL_PATH,
+        guest_kernel,
         "/EFI/cranos/CRANOSBL.CPO",
         Some(&target.disk()),
         target.memory_mib,
@@ -4261,6 +4268,7 @@ pub async fn run_installed_with_file(
 }
 
 const STOCK_GUEST_KERNEL_PATH: &str = "vol0:/boot/vmlinuz-linux-lts";
+const TRIMMED_APP_KERNEL_PATH: &str = "vol0:/cranos/vmlinuz-cranos-app";
 
 struct CachedBootAsset {
     path: String,
@@ -4271,7 +4279,9 @@ static BOOT_ASSET_CACHE: crate::sync::SpinMutex<Vec<CachedBootAsset>> =
     crate::sync::SpinMutex::new(Vec::new());
 
 fn is_cacheable_boot_asset(path: &str) -> bool {
-    path.ends_with("/vmlinuz-linux-lts") || path.ends_with("/CRANOSBL.CPO")
+    path.ends_with("/vmlinuz-linux-lts")
+        || path.ends_with("/vmlinuz-cranos-app")
+        || path.ends_with("/CRANOSBL.CPO")
 }
 
 async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<Vec<u8>>, bool), String> {
@@ -4680,10 +4690,17 @@ async fn workspace_job_ex(
     // Match the TSC rate exposed by SVM. Keep Local APIC enabled when booting SMP or Direct-GPU.
     // Force `x2apic_phys` on SMP guests so Linux routes both IPIs and PCI MSIs using direct
     // physical APIC IDs (`DM = 0`) without requiring an emulated IOMMU IRQ-remapping table.
+    let is_app = matches!(window, Some(Window::Application(..)));
     let base_cmd = if direct_gpu {
         GPU_SERVICE_LINUX_CMDLINE
     } else if use_smp {
-        "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
+        if is_app {
+            "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
+        } else {
+            "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
+        }
+    } else if is_app {
+        "console=ttyS0,115200 quiet loglevel=3 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on"
     } else {
         WORKSPACE_LINUX_CMDLINE
     };

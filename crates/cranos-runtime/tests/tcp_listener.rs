@@ -58,6 +58,7 @@ struct NetStack {
     receive: listener::ReceiveStats,
     api_conns: [ApiConn; 2],
     port: u16,
+    listeners_enabled: bool,
     requests: Vec<Vec<u8>>,
     replies: Vec<Reply>,
     vr_accepted: u32,
@@ -71,6 +72,7 @@ impl NetStack {
             api_conns: [ApiConn::new(), ApiConn::new()],
             receive: listener::ReceiveStats::default(),
             port,
+            listeners_enabled: true,
             requests: vec![],
             replies: vec![],
             vr_accepted: 0,
@@ -81,6 +83,9 @@ impl NetStack {
     fn pump_tx(&mut self, _: usize) {}
     fn vnc_port(&self) -> u16 {
         VNC_PORT
+    }
+    fn listeners_enabled(&self) -> bool {
+        self.listeners_enabled
     }
     fn on_vr_accept(&mut self, idx: usize) {
         self.vr_accepted += 1;
@@ -306,4 +311,17 @@ fn listener_isolates_same_peer_port_across_distinct_interfaces() {
     let last = n.replies.last().unwrap();
     assert_eq!(last.iface, IfaceId(2));
     assert_eq!(last.local_ip, wifi_ip);
+}
+
+#[test]
+fn listener_ignores_incoming_connections_until_enabled() {
+    let mut n = NetStack::new(API_PORT);
+    n.listeners_enabled = false;
+    n.packet(TCP_SYN, 400, 0, &[]);
+    assert!(n.replies.is_empty());
+    assert!(n.api_conns[0].state == ApiConnState::Free);
+    n.listeners_enabled = true;
+    let ack = n.open(400);
+    n.packet(TCP_ACK, 401, ack, POST);
+    assert_eq!(n.requests, [POST]);
 }

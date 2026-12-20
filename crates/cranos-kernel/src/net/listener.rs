@@ -195,6 +195,9 @@ impl NetStack {
         }
         let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
         let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+        if !self.listeners_enabled() {
+            return;
+        }
         if dst_port != API_PORT
             && dst_port != CRANVR_PORT
             && (dst_port == 0 || dst_port != self.vnc_port())

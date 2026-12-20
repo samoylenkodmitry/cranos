@@ -2248,6 +2248,7 @@ fn kernel_main(
     let mut deferred = if startup.pending() {
         Some(startup)
     } else {
+        net::enable_listeners();
         mark_ready(&mut trace, session.is_some());
         None
     };
@@ -2300,12 +2301,16 @@ fn kernel_main(
         xhci::poll();
         i2c_hid::poll();
         input::poll_serial();
-        // The VR host needs the network configuration and can create
-        // its persistent identity on the first poll.
-        if deferred.is_none() {
+        // Start DHCP + BootAutostart (including GPU-service pre-warm) as soon as core
+        // NVMe/SATA volumes, audio, and wired Ethernet are up, overlapping them with slow
+        // xHCI USB enumeration and Wi-Fi firmware load. Keep external API/VR listeners gated
+        // until full deferred discovery finishes so remote clients never see a partial catalog.
+        if deferred.as_ref().is_none_or(startup::Startup::core_ready) {
             net::poll();
-            vr_host::poll();
             input_triggered_render |= boot_autostart.poll(&shared, &mut ui);
+        }
+        if deferred.is_none() {
+            vr_host::poll();
         }
 
         if defer_zims && deferred.is_none() && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {
@@ -5625,6 +5630,7 @@ fn kernel_main(
                 s.notify();
             }
             deferred = None;
+            net::enable_listeners();
             mark_ready(&mut trace, session.is_some());
             watchdog_activity_ns = cpu::now_nanos();
         }

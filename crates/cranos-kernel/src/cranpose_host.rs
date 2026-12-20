@@ -1453,6 +1453,156 @@ impl CranposeHost {
         })
     }
 
+    /// Fast-blits a 1:1 RGBA8 body frame straight into the window's cached surface,
+    /// `hw_fb.shadow`, and BAR1 VRAM when the active borderless window is unobstructed,
+    /// skipping `ImageBitmap` hashing and Cranpose recomposition (~0.4 ms vs ~18 ms).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_blit_window_body(
+        &mut self,
+        title: &str,
+        body_top_px: u32,
+        border_inset_px: u32,
+        corner_radius_px: u32,
+        frame_w: u32,
+        frame_h: u32,
+        rgba: &[u8],
+        hw_fb: &mut fb::Framebuffer,
+        show_cursor: bool,
+    ) -> bool {
+        if (self.router.scale - 1.0).abs() >= 0.001
+            || self.needs_initial_paint
+            || self.router.z_dirty
+            || self.router.active_drag.is_some()
+            || !self.router.removed_damage.is_empty()
+        {
+            return false;
+        }
+        let expected_bytes = (frame_w as usize)
+            .checked_mul(frame_h as usize)
+            .and_then(|px| px.checked_mul(4));
+        if expected_bytes != Some(rgba.len()) {
+            return false;
+        }
+        if frame_w <= border_inset_px.saturating_mul(2)
+            || frame_w <= corner_radius_px.saturating_mul(2)
+            || frame_h <= border_inset_px.max(corner_radius_px)
+        {
+            return false;
+        }
+        let Some(idx) = self.router.windows.iter().position(|w| {
+            w.visible
+                && w.presented
+                && !w.decorations
+                && w.title == title
+                && self.router.active_root == RootId::Window(w.id)
+        }) else {
+            return false;
+        };
+        let win = &self.router.windows[idx];
+        let (cw, ch) = win.content_pixel_size(1.0);
+        if cw != frame_w || ch != frame_h.saturating_add(body_top_px) {
+            return false;
+        }
+        let (cx, cy) = win.content_origin();
+        let cx_px = libm::roundf(cx) as i32;
+        let cy_px = libm::roundf(cy) as i32;
+        let body_y_px = cy_px.saturating_add(body_top_px as i32);
+        let Some(body_screen) = clip_rect(
+            cx_px,
+            body_y_px,
+            cx_px.saturating_add(frame_w as i32),
+            body_y_px.saturating_add(frame_h as i32),
+            self.width_px,
+            self.height_px,
+        ) else {
+            return false;
+        };
+        for above in &self.router.windows[idx + 1..] {
+            if !above.visible {
+                continue;
+            }
+            if let Some(admg) = above.damage_rect(1.0, self.width_px, self.height_px)
+                && intersect_rect(admg, body_screen).is_some()
+            {
+                return false;
+            }
+        }
+        let win_id = win.id;
+        let Some((_, cached)) = self.window_surfaces.iter_mut().find(|(id, _)| *id == win_id)
+        else {
+            return false;
+        };
+        if cached.width != cw || cached.height != ch {
+            return false;
+        }
+
+        // Preserve the window's 1.5 px border and rounded bottom corners cleanly by updating
+        // two horizontal bands: the main body above the bottom corner arc, and the bottom strip
+        // between the left and right corner arcs.
+        let main_h = frame_h - corner_radius_px;
+        let bottom_h = corner_radius_px - border_inset_px;
+        let stride_bytes = (frame_w as usize) * 4;
+        let main_x = border_inset_px as usize;
+        let main_w = (frame_w - border_inset_px * 2) as usize;
+        for row in 0..main_h as usize {
+            let src_off = row * stride_bytes + main_x * 4;
+            let dst_off = (body_top_px as usize + row) * stride_bytes + main_x * 4;
+            cached.rgba[dst_off..dst_off + main_w * 4]
+                .copy_from_slice(&rgba[src_off..src_off + main_w * 4]);
+        }
+        if bottom_h > 0 {
+            let bot_x = corner_radius_px as usize;
+            let bot_w = (frame_w - corner_radius_px * 2) as usize;
+            for row in main_h as usize..(frame_h - border_inset_px) as usize {
+                let src_off = row * stride_bytes + bot_x * 4;
+                let dst_off = (body_top_px as usize + row) * stride_bytes + bot_x * 4;
+                cached.rgba[dst_off..dst_off + bot_w * 4]
+                    .copy_from_slice(&rgba[src_off..src_off + bot_w * 4]);
+            }
+        }
+
+        hw_fb.hide_cursor();
+        hw_fb.composite_rgba_rect(
+            cx_px + border_inset_px as i32,
+            body_y_px,
+            frame_w - border_inset_px * 2,
+            main_h,
+            border_inset_px,
+            0,
+            frame_w,
+            rgba,
+            false,
+        );
+        if bottom_h > 0 {
+            hw_fb.composite_rgba_rect(
+                cx_px + corner_radius_px as i32,
+                body_y_px + main_h as i32,
+                frame_w - corner_radius_px * 2,
+                bottom_h,
+                corner_radius_px,
+                main_h,
+                frame_w,
+                rgba,
+                false,
+            );
+        }
+        if let Some(flush) = clip_rect(
+            cx_px + border_inset_px as i32,
+            body_y_px,
+            cx_px + (frame_w - border_inset_px) as i32,
+            body_y_px + (frame_h - border_inset_px) as i32,
+            self.width_px,
+            self.height_px,
+        ) {
+            hw_fb.flush_shadow_rect(flush.x, flush.y, flush.width, flush.height);
+        }
+        if show_cursor || fb::is_live_cursor_active() {
+            let (cur_x, cur_y) = fb::live_cursor_pos();
+            hw_fb.draw_cursor(cur_x, cur_y);
+        }
+        true
+    }
+
     pub fn window_count(&self) -> usize {
         self.router.windows.len()
     }

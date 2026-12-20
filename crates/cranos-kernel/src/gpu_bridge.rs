@@ -443,6 +443,46 @@ fn notify_smp_client_reply_ready() {
     }
 }
 
+/// Immediately wakes a halted SMP app guest's vCPU 0 (for example when fresh mouse/keyboard
+/// input or a live open-file inbox item arrives from the host desktop).
+#[inline]
+pub fn wake_smp_client_vcpu() {
+    notify_smp_client_reply_ready();
+}
+
+/// Pre-warms the on-demand GPU-service micro-VM when idle (e.g. while Ethernet DHCP finishes for
+/// a `Boot on start` Venus container), overlapping NVIDIA + virglrenderer boot with DHCP.
+pub fn prewarm_service_if_idle() -> bool {
+    if crate::iommu::is_quarantined()
+        || !crate::smp::lapic_timer_ready()
+        || crate::iommu::probe_ivrs().is_err()
+        || crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img").is_err()
+    {
+        return false;
+    }
+    {
+        let mut guard = lock_state();
+        if DIRECT_GPU_OWNER.lock().is_some() {
+            return false;
+        }
+        if !matches!(&*guard, ServiceState::Idle) {
+            return false;
+        }
+        let mut svc = ActiveService::new();
+        svc.refcount = 0;
+        *guard = ServiceState::Active(Box::new(svc));
+    }
+    if let Err(err) = crate::tools::start_gpu_service_vm() {
+        notify_service_vm_exited(Some(err));
+        return false;
+    }
+    crate::kprintln!(
+        "[gpu-service] Pre-warming GPU-service micro-VM at {}ms",
+        crate::cpu::now_nanos() / 1_000_000
+    );
+    true
+}
+
 /// Returns `true` when `info.grant` has pending Venus completions, NVENC replies, or VR-bus bytes.
 #[inline]
 pub fn has_guest_work_for_grant(info: VenusGuestInfo) -> bool {

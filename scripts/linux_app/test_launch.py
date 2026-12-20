@@ -1988,5 +1988,56 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             )
             self.assertIn(f"file://{root}/my%20%231%25file%3F.png", res_ch.stdout)
 
+    def test_chrome_fast_path_gpu_flags_and_live_open_handler(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "etc").mkdir()
+            handler_path = root / "open-handler.sh"
+            chrome = (HERE / "chrome.sh").read_text(encoding="utf-8").replace("/mnt/", td + "/")
+            chrome = chrome.replace("/dev/dri/renderD128", "/dev/null")
+            chrome = chrome.replace("/opt/google/chrome/chrome", "echo")
+            res = subprocess.run(
+                ["bash", "-c", chrome],
+                env={
+                    "HOME": td,
+                    "CRANOS_VENUS": "1",
+                    "CRANOS_WAYLAND": "1",
+                    "CRANOS_OPEN_HANDLER": str(handler_path),
+                },
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            args = res.stdout.split()
+            for flag in (
+                "--window-size=1280,720",
+                "--ignore-gpu-blocklist",
+                "--enable-gpu-rasterization",
+                "--enable-zero-copy",
+                "--no-pings",
+            ):
+                self.assertIn(flag, args)
+            self.assertTrue(handler_path.is_file())
+            staged = root / "doc #2.pdf"
+            staged.write_bytes(b"%PDF-1.4")
+            handler_out = subprocess.run(
+                ["bash", str(handler_path), str(staged)],
+                env={"HOME": td, "PATH": "/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertIn(f"--user-data-dir={td}/profile", handler_out.stdout)
+            self.assertIn(f"file://{root}/doc%20%232.pdf", handler_out.stdout)
+
+        # session.sh configures 1280x720 Wayland + CRANOS_OPEN_HANDLER for chrome.sh.
+        session_src = (HERE / "session.sh").read_text(encoding="utf-8")
+        self.assertIn("--width 1280 --height 720", session_src)
+        self.assertIn("export CRANOS_OPEN_HANDLER=/tmp/cranos-chrome-open.sh", session_src)
+
+        # launch.sh links /mnt/etc entries into /etc while leaving /etc/machine-id unique.
+        launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
+        self.assertIn('[[ $base == machine-id ]] || ln -sfn "$f" "/etc/$base"', launch_src)
+
 if __name__ == "__main__":
     unittest.main()

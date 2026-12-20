@@ -17,7 +17,7 @@ wait_for_display() {
     for ((i=0;i<100;i++)); do
         kill -0 "$pid" 2>/dev/null || return 1
         [[ -S $path ]] && return 0
-        if (( i < 20 )); then sleep .005; else sleep .035; fi
+        if (( i < 40 )); then sleep .002; else sleep .025; fi
     done
     [[ -S $path ]] && kill -0 "$pid" 2>/dev/null
 }
@@ -55,9 +55,12 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         export GBM_BACKEND=$gbm_backend
         export GBM_BACKENDS_PATH=/usr/lib/gbm
         unset DISPLAY
-        wl_args=(--width 1024 --height 640 --drm /dev/dri/renderD128 --socket "$wl_socket")
+        wl_args=(--width 1280 --height 720 --drm /dev/dri/renderD128 --socket "$wl_socket")
         if [[ $app_name == shared.sh ]]; then
             wl_args+=(--switch-windows)
+        fi
+        if [[ $app_name == chrome.sh && -z ${CRANOS_OPEN_HANDLER:-} ]]; then
+            export CRANOS_OPEN_HANDLER=/tmp/cranos-chrome-open.sh
         fi
         if [[ ${CRANOS_WAYLAND_HYPERCALL:-1} == 1 ]]; then
             wl_args+=(--hypercall)

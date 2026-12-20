@@ -1027,6 +1027,7 @@ fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: de
 struct BootAutostart {
     pending: Vec<cranos_runtime::system_config::BootApp>,
     net_deadline_ns: Option<u64>,
+    prewarmed_gpu: bool,
 }
 
 impl BootAutostart {
@@ -1038,6 +1039,7 @@ impl BootAutostart {
                 Vec::new()
             },
             net_deadline_ns: None,
+            prewarmed_gpu: false,
         }
     }
 
@@ -1054,6 +1056,19 @@ impl BootAutostart {
             .net_deadline_ns
             .get_or_insert(now.saturating_add(20_000_000_000));
         let catalog = live_window::catalog();
+        if !self.prewarmed_gpu && !net::is_airgap() {
+            let needs_venus = self.pending.iter().any(|app| {
+                matches!(app, cranos_runtime::system_config::BootApp::Container(key)
+                    if catalog.iter().any(|e| {
+                        cranos_runtime::system_config::container_key(e) == *key
+                            && e.render == Some(cranos_runtime::render::Backend::Venus)
+                    }))
+            });
+            if needs_venus {
+                self.prewarmed_gpu = true;
+                gpu_bridge::prewarm_service_if_idle();
+            }
+        }
         let mut still_pending = Vec::new();
         let mut triggered_render = false;
         for app in core::mem::take(&mut self.pending) {
@@ -4507,11 +4522,62 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
+                    if !temporary
+                        && let Some(idx) = entry
+                        && let Some(binding) = live_window::running_binding_for_app(idx)
+                        && live_window::focus_live_surface(binding)
+                    {
+                        {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.launcher_open = false;
+                            s.desktop.open_or_focus(desktop::AppId::Guest);
+                            s.notify();
+                        }
+                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Guest);
+                        continue;
+                    }
                     let result = tools::start_guest(entry, temporary);
                     if result.starts_with("error:") {
                         let mut s = shared.borrow_mut();
                         s.desktop.show_toast(result, cpu::now_nanos());
                         s.notify();
+                    } else {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.launcher_open = false;
+                        s.desktop.open_or_focus(desktop::AppId::Guest);
+                        s.notify();
+                    }
+                }
+                UiAction::OpenOrResumeContainer(idx) => {
+                    if let Some(binding) = live_window::running_binding_for_app(idx)
+                        && live_window::focus_live_surface(binding)
+                    {
+                        {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.launcher_open = false;
+                            s.desktop.open_or_focus(desktop::AppId::Guest);
+                            s.notify();
+                        }
+                        let _ = raise_builtin_window(&mut ui, desktop::AppId::Guest);
+                    } else {
+                        let catalog = live_window::catalog();
+                        let temporary = catalog
+                            .get(idx)
+                            .is_some_and(system_config::default_temporary);
+                        let result = tools::start_guest(Some(idx), temporary);
+                        if result.starts_with("error:") {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.show_toast(result, cpu::now_nanos());
+                            s.notify();
+                        } else {
+                            {
+                                let mut s = shared.borrow_mut();
+                                s.desktop.launcher_open = false;
+                                s.desktop.open_or_focus(desktop::AppId::Guest);
+                                s.notify();
+                            }
+                            let _ = raise_builtin_window(&mut ui, desktop::AppId::Guest);
+                        }
                     }
                 }
                 UiAction::SelectGuest(from, to) => {
@@ -5423,7 +5489,18 @@ fn kernel_main(
             }
         }
 
-        if live_window::sync(&mut shared.borrow_mut()) {
+        #[cfg(feature = "desktop-demo")]
+        let active_demo = demo_ui.is_some();
+        #[cfg(not(feature = "desktop-demo"))]
+        let active_demo = false;
+        let allow_fast_blit = !active_demo && !need_full_repaint && !force_render;
+        if live_window::sync(
+            &mut shared.borrow_mut(),
+            &mut hw_fb,
+            &mut ui,
+            cursor_moved,
+            allow_fast_blit,
+        ) {
             force_render = true;
         }
         if desktop_bridge::sync_on_bsp(&mut shared.borrow_mut()) {
@@ -5456,10 +5533,6 @@ fn kernel_main(
         hda::poll();
         #[cfg(feature = "desktop-demo")]
         demo_host::poll_audio();
-        #[cfg(feature = "desktop-demo")]
-        let active_demo = demo_ui.is_some();
-        #[cfg(not(feature = "desktop-demo"))]
-        let active_demo = false;
         if active_demo {
             #[cfg(feature = "desktop-demo")]
             if let Some(ref mut d_ui) = demo_ui {

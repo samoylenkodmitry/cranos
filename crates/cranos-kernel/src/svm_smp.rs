@@ -28,7 +28,8 @@ use crate::pci_passthrough::GpuPassthroughRuntime;
 use crate::smp::ApHandle;
 use crate::svm::{
     EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_AUDIO_SEND, HC_CANCEL_ON_DISPLAY, HC_CANCEL_ON_UNMAP,
-    HC_CLOCK, HC_GPU_SVC_RECV, HC_GPU_SVC_SEND, HC_NET_RECV, HC_NET_SEND, HC_SHUTDOWN,
+    HC_CLOCK, HC_GPU_SVC_RECV, HC_GPU_SVC_SEND, HC_NET_RECV, HC_NET_SEND, HC_OPEN_INBOX_POLL,
+    HC_OPEN_INBOX_READ, HC_SHUTDOWN,
     HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_WINDOW_MARK, HC_WINDOW_POLL_EVENT,
     HC_WINDOW_PRESENT, HC_WINDOW_PRESENT_GVA, HC_WINDOW_XRGB_GVA, INTERCEPT_XSETBV, LAST_WINDOW_H,
     LAST_WINDOW_PRESENTS, LAST_WINDOW_W, MAX_VM_WINDOW_H, MAX_VM_WINDOW_W, MSR_EFER,
@@ -42,7 +43,8 @@ use crate::svm::{
     VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA, VMCB_MSRPM_BASE_PA, VMCB_N_CR3,
     VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMEXIT_CPUID, VMEXIT_HLT, VMEXIT_INTR,
     VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL, VMEXIT_XSETBV,
-    Window, XsaveState, handle_gpu_svc_recv, handle_gpu_svc_send, handle_guest_xsetbv,
+    Window, XsaveState, fill_alpha_opaque_swar, handle_gpu_svc_recv, handle_gpu_svc_send,
+    handle_guest_xsetbv, handle_open_inbox_poll, handle_open_inbox_read,
     pending_device_irq, probe_host_xsave_avx, rd_u64, rdmsr, run_vmrun_with_state, wr_u8, wr_u32,
     wr_u64, write_seg, wrmsr,
 };
@@ -1979,6 +1981,45 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
+                        HC_OPEN_INBOX_POLL => {
+                            let cr3 = rd_u64(v, SAVE_CR3);
+                            let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                handle_open_inbox_poll(
+                                    id,
+                                    shared.gbase,
+                                    shared.ram_size,
+                                    shared.ram_layout,
+                                    cr3,
+                                    regs.rbx,
+                                    regs.rcx as usize,
+                                )
+                                .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_OPEN_INBOX_READ => {
+                            let cr3 = rd_u64(v, SAVE_CR3);
+                            let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                handle_open_inbox_read(
+                                    id,
+                                    shared.gbase,
+                                    shared.ram_size,
+                                    shared.ram_layout,
+                                    cr3,
+                                    regs.rbx,
+                                    regs.rcx,
+                                    regs.rdx,
+                                )
+                                .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
                         HC_VENUS_PRESENT => {
                             let w = (regs.rcx >> 32) as u32;
                             let h = regs.rcx as u32;
@@ -2015,9 +2056,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     if regs.rdx == 0 {
                                         cranos_runtime::surface::convert_xrgb(&mut present_buf);
                                     } else {
-                                        for px in present_buf.chunks_exact_mut(4) {
-                                            px[3] = 255;
-                                        }
+                                        fill_alpha_opaque_swar(&mut present_buf);
                                     }
                                     accepted = crate::live_window::publish_venus(
                                         id,

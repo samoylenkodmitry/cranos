@@ -48,6 +48,8 @@ pub(crate) const HC_GPU_SVC_SEND: u64 = 0xC4A0_000F;
 pub(crate) const HC_GPU_SVC_RECV: u64 = 0xC4A0_0010;
 pub(crate) const HC_AUDIO_SEND: u64 = 0xC4A0_0011;
 pub(crate) const HC_VFS_RO: u64 = cranos_runtime::vfs_bridge::HC_VFS_RO;
+pub(crate) const HC_OPEN_INBOX_POLL: u64 = 0xC4A0_0013;
+pub(crate) const HC_OPEN_INBOX_READ: u64 = 0xC4A0_0014;
 pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
 pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -223,6 +225,100 @@ pub(crate) unsafe fn handle_gpu_svc_recv(
     }
     let copied = unsafe { crate::gpu_bridge::drain_service_tx_into_raw(&segs[..count]) };
     Some(copied as u64)
+}
+
+pub(crate) fn fill_alpha_opaque_swar(pixels: &mut [u8]) {
+    const ALPHA_MASK_2PX: u64 = 0xFF00_0000_FF00_0000;
+    let mut chunks = pixels.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let mut word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        word |= ALPHA_MASK_2PX;
+        chunk.copy_from_slice(&word.to_ne_bytes());
+    }
+    for px in chunks.into_remainder().chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+}
+
+unsafe fn write_guest_user_bytes(
+    gbase: u64,
+    ram_size: usize,
+    ram_layout: GuestRamLayout,
+    cr3: u64,
+    gva: u64,
+    src: &[u8],
+) -> Option<()> {
+    if src.is_empty() {
+        return Some(());
+    }
+    if gva.checked_add(src.len() as u64)? >= (1u64 << 47) {
+        return None;
+    }
+    let mut off = 0usize;
+    while off < src.len() {
+        let va = gva + off as u64;
+        let page_rem = 4096usize - ((va as usize) & 4095);
+        let take = (src.len() - off).min(page_rem);
+        let gpa = unsafe { crate::svm_mmio::user_write_gpa(gbase, ram_size, cr3, va)? };
+        let host = ram_layout.host_addr(gbase, gpa, take)? as *mut u8;
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr().add(off), host, take);
+        }
+        off += take;
+    }
+    Some(())
+}
+
+pub(crate) unsafe fn handle_open_inbox_poll(
+    id: cranos_runtime::surface::Binding,
+    gbase: u64,
+    ram_size: usize,
+    ram_layout: GuestRamLayout,
+    cr3: u64,
+    gva: u64,
+    cap: usize,
+) -> Option<u64> {
+    let Some((name, total_len)) = crate::live_window::poll_open_inbox_meta(id) else {
+        return Some(0);
+    };
+    let name_bytes = name.as_bytes();
+    if name_bytes.is_empty() || name_bytes.len() > 96 || name_bytes.len() >= cap {
+        return None;
+    }
+    let mut buf = [0u8; 97];
+    buf[..name_bytes.len()].copy_from_slice(name_bytes);
+    buf[name_bytes.len()] = 0;
+    unsafe {
+        write_guest_user_bytes(gbase, ram_size, ram_layout, cr3, gva, &buf[..=name_bytes.len()])?;
+    }
+    Some(((total_len as u64) << 32) | (name_bytes.len() as u64))
+}
+
+pub(crate) unsafe fn handle_open_inbox_read(
+    id: cranos_runtime::surface::Binding,
+    gbase: u64,
+    ram_size: usize,
+    ram_layout: GuestRamLayout,
+    cr3: u64,
+    gva: u64,
+    offset: u64,
+    want: u64,
+) -> Option<u64> {
+    if offset == u64::MAX {
+        let _ = crate::live_window::read_open_inbox_chunk(id, usize::MAX, 0);
+        return Some(0);
+    }
+    let max_len = (want as usize).min(65_536);
+    if max_len == 0 {
+        return Some(0);
+    }
+    let (chunk, _) = crate::live_window::read_open_inbox_chunk(id, offset as usize, max_len)?;
+    unsafe {
+        write_guest_user_bytes(gbase, ram_size, ram_layout, cr3, gva, &chunk)?;
+    }
+    Some(chunk.len() as u64)
 }
 
 pub(crate) fn pending_device_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, next: &mut usize) -> Option<u8> {
@@ -2271,6 +2367,53 @@ impl VmExecState<'_> {
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                     }
+                    HC_OPEN_INBOX_POLL => {
+                        let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let val = if let Some(Window::Application(id, ..)) = self.window {
+                            unsafe {
+                                handle_open_inbox_poll(
+                                    id,
+                                    gbase,
+                                    ram_size,
+                                    self.ram_layout,
+                                    cr3,
+                                    self.regs.rbx,
+                                    self.regs.rcx as usize,
+                                )
+                            }
+                            .unwrap_or(u64::MAX)
+                        } else {
+                            u64::MAX
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
+                    HC_OPEN_INBOX_READ => {
+                        let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let val = if let Some(Window::Application(id, ..)) = self.window {
+                            unsafe {
+                                handle_open_inbox_read(
+                                    id,
+                                    gbase,
+                                    ram_size,
+                                    self.ram_layout,
+                                    cr3,
+                                    self.regs.rbx,
+                                    self.regs.rcx,
+                                    self.regs.rdx,
+                                )
+                            }
+                            .unwrap_or(u64::MAX)
+                        } else {
+                            u64::MAX
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
                     HC_VENUS_PRESENT => {
                         let w = (self.regs.rcx >> 32) as u32;
                         let h = self.regs.rcx as u32;
@@ -2298,9 +2441,7 @@ impl VmExecState<'_> {
                                 if self.regs.rdx == 0 {
                                     cranos_runtime::surface::convert_xrgb(&mut self.window_staging);
                                 } else {
-                                    for pixel in self.window_staging.chunks_exact_mut(4) {
-                                        pixel[3] = 255;
-                                    }
+                                    fill_alpha_opaque_swar(&mut self.window_staging);
                                 }
                                 accepted = crate::live_window::publish_venus(
                                     id,
@@ -4047,7 +4188,7 @@ pub async fn run_installed_with_file(
     };
     let venus_lease = if target.render == Some(cranos_runtime::render::Backend::Venus) {
         Some(
-            crate::gpu_bridge::acquire_venus_client(id, 1120, 700, target.nvenc, target.vrbus)
+            crate::gpu_bridge::acquire_venus_client(id, 1280, 720, target.nvenc, target.vrbus)
                 .await?,
         )
     } else {

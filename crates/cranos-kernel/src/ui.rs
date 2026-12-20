@@ -127,6 +127,7 @@ pub enum UiAction {
     WinDockClick(AppId),
     WinClose(AppId),
     StartGuest(Option<usize>, bool),
+    OpenOrResumeContainer(usize),
     CloseGuest(u64),
     SelectGuest(u64, u64),
     WinMinimize(AppId),
@@ -2439,7 +2440,10 @@ pub fn CranosApp(handle: UiHandle) {
                             .filter(|e| boot_cfg.container_boot_on_start(e))
                             .count();
                         let menu_scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
-                        let height = (620.0 + 40.0 * saved.len() as f32).min(ws_h - 16.0);
+                        let height = (620.0
+                            + 40.0 * saved.len() as f32
+                            + 44.0 * container_count.min(4) as f32)
+                            .min(ws_h - 16.0);
                         let launcher_cfg = WindowConfig::borderless("__launcher", 404.0, height)
                             .with_position(12.0, TOP_BAR_H + 8.0)
                             .with_transparent(true)
@@ -2608,6 +2612,102 @@ pub fn CranosApp(handle: UiHandle) {
                                                             Modifier::empty()
                                                                 .size_points(7.0, 7.0)
                                                                 .background(ac)
+                                                                .rounded_corners(4.0),
+                                                            BoxSpec::default(),
+                                                            || {},
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+                                for (idx, entry) in container_catalog.iter().enumerate() {
+                                    let sm = Rc::clone(&s_menu);
+                                    let label = entry.label.clone();
+                                    let running = crate::live_window::is_app_running(idx);
+                                    let status = if running {
+                                        String::from("Running — click to resume")
+                                    } else {
+                                        let mode = if entry.home.is_some()
+                                            && !boot_cfg.default_temporary(entry)
+                                        {
+                                            "Saved"
+                                        } else {
+                                            "Temporary"
+                                        };
+                                        let gpu = match entry.render {
+                                            Some(cranos_runtime::render::Backend::Venus) => "Venus GPU",
+                                            Some(cranos_runtime::render::Backend::DirectGpu) => "Direct GPU",
+                                            Some(cranos_runtime::render::Backend::Hardware) => "GPU",
+                                            _ => "CPU",
+                                        };
+                                        format!("{gpu} · {mode}")
+                                    };
+                                    let dot_col = if running {
+                                        Color::from_rgb_u8(52, 211, 153)
+                                    } else {
+                                        Color::from_rgb_u8(56, 189, 248)
+                                    };
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(if running {
+                                                Color::from_rgb_u8(18, 44, 42)
+                                            } else {
+                                                Color::from_rgb_u8(16, 25, 42)
+                                            })
+                                            .rounded_corners(8.0)
+                                            .padding_symmetric(10.0, 6.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            sm.borrow_mut()
+                                                .actions
+                                                .push(UiAction::OpenOrResumeContainer(idx));
+                                        },
+                                        move || {
+                                            let label = label.clone();
+                                            let status = status.clone();
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(
+                                                        LinearArrangement::SpaceBetween,
+                                                    )
+                                                    .vertical_alignment(
+                                                        VerticalAlignment::CenterVertically,
+                                                    ),
+                                                move || {
+                                                    let label = label.clone();
+                                                    let status = status.clone();
+                                                    Column(
+                                                        Modifier::empty(),
+                                                        ColumnSpec::default(),
+                                                        move || {
+                                                            Text(
+                                                                label.clone(),
+                                                                Modifier::empty(),
+                                                                de_txt(text_primary, 12.0),
+                                                            );
+                                                            Text(
+                                                                status.clone(),
+                                                                Modifier::empty(),
+                                                                de_txt(
+                                                                    if running {
+                                                                        dot_col
+                                                                    } else {
+                                                                        text_muted
+                                                                    },
+                                                                    10.0,
+                                                                ),
+                                                            );
+                                                        },
+                                                    );
+                                                    if running {
+                                                        Box(
+                                                            Modifier::empty()
+                                                                .size_points(7.0, 7.0)
+                                                                .background(dot_col)
                                                                 .rounded_corners(4.0),
                                                             BoxSpec::default(),
                                                             || {},

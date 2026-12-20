@@ -18,7 +18,7 @@ static uint64_t mock_vfs_call(unsigned char *page, size_t len);
 
 #include "vfs_ro.c"
 
-static unsigned char g_big_file[9000];
+static unsigned char g_big_file[200000];
 static int g_call_count = 0;
 
 static void write_mock_reply(unsigned char *page, uint16_t op, int16_t status,
@@ -48,7 +48,7 @@ static size_t append_wire_dirent(unsigned char *dst, int is_dir, uint64_t size,
 }
 
 static uint64_t mock_vfs_call(unsigned char *page, size_t len) {
-    assert(len == VFS_BUF_BYTES);
+    assert(len >= VFS_BUF_BYTES && len <= VFS_BULK_BUF_BYTES && (len & 4095u) == 0);
     assert(((uintptr_t)page & 4095u) == 0);
     assert(get_le32(page + 0) == VFS_MAGIC);
     g_call_count++;
@@ -106,8 +106,9 @@ static uint64_t mock_vfs_call(unsigned char *page, size_t len) {
             }
             size_t avail = sizeof(g_big_file) - (size_t)arg0;
             size_t take = avail < arg1 ? avail : arg1;
-            if (take > VFS_MAX_PAYLOAD) {
-                take = VFS_MAX_PAYLOAD;
+            size_t max_pay = len - VFS_HEADER_BYTES;
+            if (take > max_pay) {
+                take = max_pay;
             }
             write_mock_reply(page, op, 0, take, 0, g_big_file + arg0, take);
             return 0;
@@ -146,7 +147,7 @@ int main(void) {
 
     VfsState st;
     assert(vfs_state_init(&st) == 0);
-    uint8_t resp[131072];
+    static uint8_t resp[262144];
 
     /* 1. FUSE_INIT negotiates 7.23 without write capabilities. */
     struct fuse_init_in init_in;
@@ -222,14 +223,16 @@ int main(void) {
     memcpy(&out_hdr, resp, sizeof(out_hdr));
     assert(out_hdr.error == 0);
 
+    int calls_before_read = g_call_count;
     rd.fh = file_ino;
     rd.offset = 0;
-    rd.size = 16384;
+    rd.size = 262144;
     n = send_msg(&st, FUSE_READ, 7, file_ino, &rd, sizeof(rd), resp,
                  sizeof(resp));
     memcpy(&out_hdr, resp, sizeof(out_hdr));
     assert(out_hdr.error == 0);
     assert(n - sizeof(out_hdr) == sizeof(g_big_file));
+    assert(g_call_count == calls_before_read + 1);
     assert(memcmp(resp + sizeof(out_hdr), g_big_file, sizeof(g_big_file)) == 0);
 
     /* 4. Secret file WIFI.DAT is rejected with -EACCES. */

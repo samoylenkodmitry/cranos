@@ -1234,6 +1234,30 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
             })
             .collect());
     }
+    if p.starts_with("/exfat") {
+        let list = crate::exfat::list_dir(p).map_err(String::from)?;
+        return Ok(list
+            .into_iter()
+            .map(|e| FsDirEntry {
+                name: e.name,
+                inode: 0,
+                is_dir: e.is_dir,
+                size: e.size,
+            })
+            .collect());
+    }
+    if p.starts_with("/iso") {
+        let list = crate::iso9660::list_dir(p).map_err(String::from)?;
+        return Ok(list
+            .into_iter()
+            .map(|e| FsDirEntry {
+                name: e.name,
+                inode: 0,
+                is_dir: e.is_dir,
+                size: e.size,
+            })
+            .collect());
+    }
     if p.starts_with("/esp") {
         let rel = p
             .strip_prefix("/esp0")
@@ -1344,6 +1368,12 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
         let total = bytes.len() as u64;
         return Ok((bytes, total));
     }
+    if p.starts_with("/exfat") {
+        return crate::exfat::read_file_range(p, 0, max_bytes).map_err(String::from);
+    }
+    if p.starts_with("/iso") {
+        return crate::iso9660::read_file_range(p, 0, max_bytes).map_err(String::from);
+    }
     if p.starts_with("/esp") {
         let rel = p
             .strip_prefix("/esp0")
@@ -1362,6 +1392,18 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
     let bytes = crate::ext4::read_file_all(p, max_bytes)?;
     let total = bytes.len() as u64;
     Ok((bytes, total))
+}
+
+/// Returns `true` when `path` resolves to an existing directory on any mounted CranOS filesystem.
+pub fn is_any_dir(path: &str) -> bool {
+    let p = path.trim();
+    if p.is_empty() || p.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    if crate::wifi::is_restricted_secret_path(p) {
+        return false;
+    }
+    list_any_dir(p).is_ok()
 }
 
 pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {

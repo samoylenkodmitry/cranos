@@ -55,8 +55,9 @@
 #define HC_VENUS_PRESENT 0xc4a0000dULL
 #define HC_OPEN_INBOX_POLL 0xc4a00013ULL
 #define HC_OPEN_INBOX_READ 0xc4a00014ULL
-#define OPEN_INBOX_MAX_NAME 96
+#define OPEN_INBOX_MAX_NAME 255
 #define OPEN_INBOX_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
+#define OPEN_INBOX_DIRECT_PATH_SENTINEL 0xFFFFFFFFULL
 
 struct dmabuf_format_entry {
     uint32_t format;
@@ -1874,20 +1875,73 @@ static int is_safe_open_name(const char *name, size_t len) {
     return 1;
 }
 
+static int is_safe_grant_path(const char *path, size_t len) {
+    static const char prefix[] = "/mnt/grants/";
+    size_t plen = sizeof(prefix) - 1;
+    if (len <= plen || len > OPEN_INBOX_MAX_NAME)
+        return 0;
+    if (memcmp(path, prefix, plen) != 0)
+        return 0;
+    const char *p = path + plen;
+    const char *slash = strchr(p, '/');
+    if (!slash || slash == p || slash[1] == '\0')
+        return 0;
+    for (const char *q = p; q < slash; ++q) {
+        if (*q < '0' || *q > '9')
+            return 0;
+    }
+    const char *name = slash + 1;
+    if (strchr(name, '/') != NULL || strstr(name, "..") != NULL)
+        return 0;
+    for (const char *q = name; *q; ++q) {
+        unsigned char c = (unsigned char)*q;
+        if (c < 0x20 || c == 0x7f || c == '\\' || c == '\'')
+            return 0;
+    }
+    return 1;
+}
+
+static void launch_open_handler(struct server_state *srv, const char *target_path) {
+    srv->last_activity_ns = monotonic_ns();
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, 0);
+            (void)dup2(devnull, 1);
+            (void)dup2(devnull, 2);
+            if (devnull > 2)
+                close(devnull);
+        }
+        execl(srv->open_handler, srv->open_handler, target_path, (char *)NULL);
+        _exit(127);
+    }
+}
+
 static void poll_open_inbox(struct server_state *srv) {
     if (!srv->hypercall || !srv->open_handler || !srv->open_handler[0])
         return;
     char name[OPEN_INBOX_MAX_NAME + 1];
     for (size_t i = 0; i < sizeof(name); ++i)
         ((volatile char *)name)[i] = 0;
-    uint64_t info = cranos_vmmcall(HC_OPEN_INBOX_POLL, (uint64_t)(uintptr_t)name, sizeof(name), 0);
+    uint64_t caps = (access("/mnt/grants", R_OK | X_OK) == 0) ? 1ULL : 0ULL;
+    uint64_t info = cranos_vmmcall(HC_OPEN_INBOX_POLL, (uint64_t)(uintptr_t)name, sizeof(name), caps);
     if (!info || info == UINT64_MAX)
         return;
     size_t name_len = (size_t)(info & 0xFFFFFFFFULL);
     uint64_t total_len = info >> 32;
-    if (name_len > OPEN_INBOX_MAX_NAME || total_len > OPEN_INBOX_MAX_BYTES)
+    if (name_len == 0 || name_len > OPEN_INBOX_MAX_NAME)
         return;
     name[name_len] = '\0';
+    if (total_len == OPEN_INBOX_DIRECT_PATH_SENTINEL) {
+        (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
+        if (!is_safe_grant_path(name, name_len))
+            return;
+        launch_open_handler(srv, name);
+        return;
+    }
+    if (name_len > 96 || total_len > OPEN_INBOX_MAX_BYTES)
+        return;
     if (!is_safe_open_name(name, name_len)) {
         (void)cranos_vmmcall(HC_OPEN_INBOX_READ, 0, UINT64_MAX, 0);
         return;
@@ -1948,20 +2002,7 @@ static void poll_open_inbox(struct server_state *srv) {
         (void)unlink(full_path);
         return;
     }
-    srv->last_activity_ns = monotonic_ns();
-    pid_t pid = fork();
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            (void)dup2(devnull, 0);
-            (void)dup2(devnull, 1);
-            (void)dup2(devnull, 2);
-            if (devnull > 2)
-                close(devnull);
-        }
-        execl(srv->open_handler, srv->open_handler, full_path, (char *)NULL);
-        _exit(127);
-    }
+    launch_open_handler(srv, full_path);
 }
 
 static int drain_hypercall_input(struct server_state *srv) {

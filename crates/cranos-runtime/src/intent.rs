@@ -43,6 +43,7 @@ pub enum MediaType {
     Pdf,
     ElfBinary,
     DiskImage,
+    Directory,
     Binary,
 }
 
@@ -173,6 +174,7 @@ impl MediaType {
             Self::Pdf => "application/pdf",
             Self::ElfBinary => "application/x-elf",
             Self::DiskImage => "application/x-disk-image",
+            Self::Directory => "inode/directory",
             Self::Binary => "application/octet-stream",
         }
     }
@@ -203,6 +205,7 @@ impl MediaType {
             "application/pdf" => Some(Self::Pdf),
             "application/x-elf" => Some(Self::ElfBinary),
             "application/x-disk-image" => Some(Self::DiskImage),
+            "inode/directory" => Some(Self::Directory),
             "application/octet-stream" => Some(Self::Binary),
             _ => None,
         }
@@ -226,6 +229,7 @@ impl MediaType {
                 "Audio"
             }
             Self::Pdf => "Document",
+            Self::Directory => "Folder",
             Self::ElfBinary | Self::DiskImage | Self::Binary => "Binary",
         }
     }
@@ -419,7 +423,23 @@ pub fn resolve_intent(
     bindings: &[IntentBinding],
     catalog: &[Entry],
 ) -> IntentResolution {
-    let media = MediaType::detect(path, magic);
+    resolve_intent_for_kind(path, false, magic, verb, bindings, catalog)
+}
+
+/// Resolves the default handler and ordered "Open With..." candidates for a file or directory path.
+pub fn resolve_intent_for_kind(
+    path: &str,
+    is_dir: bool,
+    magic: Option<&[u8]>,
+    verb: Option<IntentVerb>,
+    bindings: &[IntentBinding],
+    catalog: &[Entry],
+) -> IntentResolution {
+    let media = if is_dir {
+        MediaType::Directory
+    } else {
+        MediaType::detect(path, magic)
+    };
     let verb = verb.unwrap_or_else(|| IntentVerb::default_for(media));
 
     let mut candidates: Vec<IntentCandidate> = Vec::new();
@@ -456,6 +476,9 @@ pub fn resolve_intent(
             push_native(NativeHandler::CodeEditor, "Edit HTML in Code Studio");
             push_native(NativeHandler::AiChat, "Send excerpt to local LLM");
         }
+        MediaType::Directory => {
+            push_native(NativeHandler::FilesPreview, "Browse folder in CranOS Files");
+        }
         _ => {
             push_native(NativeHandler::FilesPreview, "Native metadata & hex preview");
         }
@@ -469,7 +492,7 @@ pub fn resolve_intent(
     // 2. Installed Linux containers (skipping dedicated VR headset game entries by default).
     let mut scored_containers: Vec<(u8, IntentCandidate)> = Vec::new();
     for entry in catalog {
-        if entry.vrbus || entry.vr_grant.is_some() {
+        if entry.vrbus || entry.vr_grant.is_some() || !entry.allow_grants {
             continue;
         }
         let score = container_affinity(media, verb, entry);
@@ -479,9 +502,9 @@ pub fn resolve_intent(
             continue;
         }
         let detail = if score >= 2 {
-            format!("Linux container ({}, recommended)", entry.program())
+            format!("Linux container ({}, live zero-copy grant)", entry.program())
         } else {
-            format!("Linux container ({}, isolated single-file handoff)", entry.program())
+            format!("Linux container ({}, live capability grant)", entry.program())
         };
         scored_containers.push((
             score,
@@ -617,11 +640,23 @@ fn container_affinity(media: MediaType, verb: IntentVerb, entry: &Entry) -> u8 {
         || prog.contains("nvim")
         || prog.contains("gedit")
         || prog.contains("kate");
+    let is_file_manager = prog.contains("ranger")
+        || prog.contains("mc")
+        || prog.contains("yazi")
+        || prog.contains("lf")
+        || prog.contains("vifm")
+        || prog.contains("nautilus")
+        || prog.contains("dolphin")
+        || prog.contains("thunar")
+        || label.contains("file manager")
+        || label.contains("ranger");
 
     if verb == IntentVerb::Edit && is_editor {
         return 3;
     }
     match media {
+        MediaType::Directory if is_file_manager => 3,
+        MediaType::Directory if is_browser => 2,
         MediaType::Html if is_browser => 3,
         MediaType::Pdf if is_pdf => 3,
         m if m.is_audio() && is_audio => 3,

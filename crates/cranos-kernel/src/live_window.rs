@@ -82,16 +82,31 @@ pub fn running_binding_for_app(index: usize) -> Option<Binding> {
         .map(|w| w.channel.id)
 }
 
-/// Polls the live open-file inbox for `id`, marking this surface as inbox-capable.
-pub fn poll_open_inbox_meta(id: Binding) -> Option<(String, usize)> {
+/// Sentinel `total_len` returned over `HC_OPEN_INBOX_POLL` for zero-copy live VFS grant paths.
+pub const OPEN_INBOX_DIRECT_PATH_SENTINEL: u32 = u32::MAX;
+
+enum OpenInboxItem {
+    Copied { name: String, bytes: Vec<u8> },
+    DirectPath(String),
+}
+
+/// Polls the live open-file inbox for `id`, marking this surface as inbox-capable and
+/// recording whether the guest supports live `/mnt/grants` paths (`caps & 1 != 0`).
+pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
     let mut slot = windows();
     let w = slot.find(id)?;
     w.inbox_supported = true;
-    w.open_inbox.front().map(|(name, bytes)| (name.clone(), bytes.len()))
+    if (caps & 1) != 0 {
+        w.live_grants_supported = true;
+    }
+    w.open_inbox.front().map(|item| match item {
+        OpenInboxItem::Copied { name, bytes } => (name.clone(), bytes.len() as u32),
+        OpenInboxItem::DirectPath(path) => (path.clone(), OPEN_INBOX_DIRECT_PATH_SENTINEL),
+    })
 }
 
 /// Reads the next chunk of the head live open-file inbox item for `id`, popping it on completion
-/// or when `offset == usize::MAX` (guest abort/0-byte acknowledgement).
+/// or when `offset == usize::MAX` (guest abort, direct-path ack, or 0-byte acknowledgement).
 pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Option<(Vec<u8>, bool)> {
     let mut slot = windows();
     let w = slot.find(id)?;
@@ -99,18 +114,88 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
         w.open_inbox.pop_front();
         return Some((Vec::new(), true));
     }
-    let total = w.open_inbox.front()?.1.len();
+    let OpenInboxItem::Copied { bytes, .. } = w.open_inbox.front()? else {
+        w.open_inbox.pop_front();
+        return Some((Vec::new(), true));
+    };
+    let total = bytes.len();
     if offset >= total {
         w.open_inbox.pop_front();
         return Some((Vec::new(), true));
     }
     let end = offset.saturating_add(max_len).min(total);
-    let chunk = w.open_inbox.front()?.1[offset..end].to_vec();
+    let chunk = bytes[offset..end].to_vec();
     let done = end >= total;
     if done {
         w.open_inbox.pop_front();
     }
     Some((chunk, done))
+}
+
+fn push_inbox_item(app_index: usize, require_live_grants: bool, item: OpenInboxItem) -> Result<Binding, OpenInboxItem> {
+    let binding = {
+        let mut slot = windows();
+        let Some(pos) = slot.items.iter().rposition(|w| {
+            w.app == Some(app_index)
+                && w.inbox_supported
+                && (!require_live_grants || w.live_grants_supported)
+                && w.open_inbox.len() < 4
+        }) else {
+            return Err(item);
+        };
+        let last = slot.items.len() - 1;
+        if pos != last {
+            slot.blur();
+            let mut target = slot.items.remove(pos);
+            target.opening = true;
+            target.drawn = 0;
+            target.open_inbox.push_back(item);
+            let binding = target.channel.id;
+            slot.items.push(target);
+            slot.menu = false;
+            binding
+        } else {
+            let was_menu = slot.menu;
+            slot.menu = false;
+            let target = &mut slot.items[pos];
+            target.open_inbox.push_back(item);
+            if was_menu {
+                target.opening = true;
+                target.drawn = 0;
+            }
+            target.channel.id
+        }
+    };
+    crate::gpu_bridge::wake_smp_client_vcpu();
+    Ok(binding)
+}
+
+/// Mints a zero-copy live VFS grant (`/mnt/grants/<id>/<name>`) and delivers it directly to
+/// an already-running grant-capable container for `app_index` (works for any file size and directories).
+pub fn deliver_open_grant_to_running(
+    app_index: usize,
+    host_path: &str,
+    is_dir: bool,
+) -> Result<(Binding, String), String> {
+    let binding = {
+        let slot = windows();
+        slot.items
+            .iter()
+            .rev()
+            .find(|w| {
+                w.app == Some(app_index)
+                    && w.inbox_supported
+                    && w.live_grants_supported
+                    && w.open_inbox.len() < 4
+            })
+            .map(|w| w.channel.id)
+    }
+    .ok_or_else(|| String::from("no running live-grant container"))?;
+    let grant_path = crate::vfs_ro::add_live_grant(binding, host_path, is_dir)?;
+    match push_inbox_item(app_index, true, OpenInboxItem::DirectPath(grant_path.clone())) {
+        Ok(b) => Ok((b, grant_path)),
+        Err(_) => Err(String::from("running container closed before delivery")),
+    }
 }
 
 /// Delivers an open-file payload directly to an already-running inbox-capable container for
@@ -124,40 +209,18 @@ pub fn deliver_open_file_to_running(
     if name.is_empty() || name.len() > 96 || name.contains('/') {
         return Err(bytes);
     }
-    let binding = {
-        let mut slot = windows();
-        let Some(pos) = slot
-            .items
-            .iter()
-            .rposition(|w| w.app == Some(app_index) && w.inbox_supported && w.open_inbox.len() < 4)
-        else {
-            return Err(bytes);
-        };
-        let last = slot.items.len() - 1;
-        if pos != last {
-            slot.blur();
-            let mut target = slot.items.remove(pos);
-            target.opening = true;
-            target.drawn = 0;
-            target.open_inbox.push_back((String::from(name), bytes));
-            let binding = target.channel.id;
-            slot.items.push(target);
-            slot.menu = false;
-            binding
-        } else {
-            let was_menu = slot.menu;
-            slot.menu = false;
-            let target = &mut slot.items[pos];
-            target.open_inbox.push_back((String::from(name), bytes));
-            if was_menu {
-                target.opening = true;
-                target.drawn = 0;
-            }
-            target.channel.id
-        }
-    };
-    crate::gpu_bridge::wake_smp_client_vcpu();
-    Ok(binding)
+    match push_inbox_item(
+        app_index,
+        false,
+        OpenInboxItem::Copied {
+            name: String::from(name),
+            bytes,
+        },
+    ) {
+        Ok(b) => Ok(b),
+        Err(OpenInboxItem::Copied { bytes, .. }) => Err(bytes),
+        Err(OpenInboxItem::DirectPath(_)) => Err(Vec::new()),
+    }
 }
 
 struct Windows {
@@ -204,7 +267,8 @@ struct Window {
     import_us: u64,
     render: Option<(Backend, Stats)>,
     inbox_supported: bool,
-    open_inbox: VecDeque<(String, Vec<u8>)>,
+    live_grants_supported: bool,
+    open_inbox: VecDeque<OpenInboxItem>,
 }
 
 fn windows() -> SpinMutexGuard<'static, Windows> {
@@ -474,6 +538,7 @@ impl Lease {
             import_us: 0,
             render: None,
             inbox_supported: false,
+            live_grants_supported: false,
             open_inbox: VecDeque::new(),
         });
         Ok(Self(id, None))

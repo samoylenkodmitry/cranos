@@ -10,9 +10,10 @@ use core::cell::RefCell;
 
 use cranos_runtime::intent::{
     IntentResolution, IntentTarget, IntentVerb, MAX_INTENT_FILE_BYTES, MediaType, NativeHandler,
-    describe_binary_preview, resolve_intent, sanitize_open_filename,
+    describe_binary_preview, resolve_intent_for_kind, sanitize_open_filename,
 };
 use cranos_runtime::system_config::container_key;
+use cranos_runtime::vfs_bridge::parse_host_path;
 
 use crate::desktop::{self, AppId};
 use crate::system_config::{self, ConfigChange};
@@ -30,10 +31,15 @@ pub struct DispatchOutcome {
 /// Resolves the default handler and candidate list for `path`, reading a small
 /// leading byte sample when available for magic-number detection.
 pub fn resolve_for_path(path: &str, verb: Option<IntentVerb>) -> IntentResolution {
-    let head = desktop::read_any_bytes(path, 512).ok().map(|(b, _)| b);
+    let is_dir = desktop::is_any_dir(path);
+    let head = if is_dir {
+        None
+    } else {
+        desktop::read_any_bytes(path, 512).ok().map(|(b, _)| b)
+    };
     let cfg = system_config::snapshot();
     let catalog = live_window::catalog();
-    resolve_intent(path, head.as_deref(), verb, &cfg.intents, &catalog)
+    resolve_intent_for_kind(path, is_dir, head.as_deref(), verb, &cfg.intents, &catalog)
 }
 
 /// Formats a full JSON intent resolution payload for `GET /intents?path=...`.
@@ -150,28 +156,39 @@ pub fn dispatch_open(
 
     let detail = match &target {
         IntentTarget::Native(NativeHandler::FilesPreview) => {
-            let preview = if res.media.is_text_like() {
-                match desktop::read_any_text(p) {
-                    Ok(txt) => txt,
-                    Err(_) => {
-                        let (head, total) = desktop::read_any_bytes(p, 4096)?;
-                        describe_binary_preview(p, res.media, total, &head)
-                    }
-                }
+            if res.media == MediaType::Directory {
+                let entries = desktop::list_any_dir(p)?;
+                let mut s = shared.borrow_mut();
+                s.files.current_path = String::from(p);
+                s.files.entries = entries;
+                s.files.status = format!("{} item(s)", s.files.entries.len());
+                s.desktop.open_or_focus(AppId::Files);
+                s.notify();
+                format!("opened directory {p} in Files")
             } else {
-                let (head, total) = desktop::read_any_bytes(p, 4096)?;
-                describe_binary_preview(p, res.media, total, &head)
-            };
-            let mut s = shared.borrow_mut();
-            s.files.preview_path = String::from(p);
-            s.files.preview_text = preview;
-            s.files.status = format!("{} ({})", res.media.mime(), res.media.category());
-            if let Some(st) = s.files_preview_scroll {
-                st.scroll_to(0.0);
+                let preview = if res.media.is_text_like() {
+                    match desktop::read_any_text(p) {
+                        Ok(txt) => txt,
+                        Err(_) => {
+                            let (head, total) = desktop::read_any_bytes(p, 4096)?;
+                            describe_binary_preview(p, res.media, total, &head)
+                        }
+                    }
+                } else {
+                    let (head, total) = desktop::read_any_bytes(p, 4096)?;
+                    describe_binary_preview(p, res.media, total, &head)
+                };
+                let mut s = shared.borrow_mut();
+                s.files.preview_path = String::from(p);
+                s.files.preview_text = preview;
+                s.files.status = format!("{} ({})", res.media.mime(), res.media.category());
+                if let Some(st) = s.files_preview_scroll {
+                    st.scroll_to(0.0);
+                }
+                s.desktop.open_or_focus(AppId::Files);
+                s.notify();
+                format!("previewed {} in Files", res.media.mime())
             }
-            s.desktop.open_or_focus(AppId::Files);
-            s.notify();
-            format!("previewed {} in Files", res.media.mime())
         }
         IntentTarget::Native(NativeHandler::CodeEditor) => {
             let text = desktop::read_any_text(p)?;
@@ -230,39 +247,83 @@ pub fn dispatch_open(
                 .enumerate()
                 .find(|(_, e)| container_key(e) == *key)
                 .ok_or_else(|| format!("container '{key}' is not installed in LINUX.CFG"))?;
-            let rel = sanitize_open_filename(p).map_err(String::from)?;
-            let (bytes, total) = desktop::read_any_bytes(p, MAX_INTENT_FILE_BYTES + 1)?;
-            if total as usize > MAX_INTENT_FILE_BYTES || bytes.len() > MAX_INTENT_FILE_BYTES {
+            if !entry.allow_grants {
                 return Err(format!(
-                    "file exceeds {} MiB single-file Linux container handoff cap",
-                    MAX_INTENT_FILE_BYTES >> 20
+                    "container '{}' has Files open grants disabled in policy",
+                    entry.label
                 ));
             }
-            match live_window::deliver_open_file_to_running(idx, &rel, bytes) {
-                Ok(_binding) => {
-                    let mut s = shared.borrow_mut();
-                    s.files.status = format!("Opened {rel} in running {}", entry.label);
-                    s.desktop.open_or_focus(AppId::Guest);
-                    s.actions.push(UiAction::WinOpen(AppId::Guest));
-                    s.notify();
-                    format!("opened /tmp/{rel} in running {}", entry.label)
+            let is_dir = res.media == MediaType::Directory;
+            let host_grantable = parse_host_path(p).is_ok();
+            // 1. Prefer live zero-copy VFS grant delivery to an already-running container
+            //    (unlimited file size + full directory trees, zero bytes copied).
+            if host_grantable
+                && let Ok((_binding, grant_path)) =
+                    live_window::deliver_open_grant_to_running(idx, p, is_dir)
+            {
+                let mut s = shared.borrow_mut();
+                s.files.status = format!("Opened {grant_path} (live) in {}", entry.label);
+                s.desktop.open_or_focus(AppId::Guest);
+                s.actions.push(UiAction::WinOpen(AppId::Guest));
+                s.notify();
+                format!("opened {grant_path} (zero-copy grant) in running {}", entry.label)
+            } else if host_grantable
+                && !live_window::is_app_running(idx)
+                && crate::ext4::container_image_has_vfs_ro(&entry.disk())
+            {
+                // 2. Cold-launch a VFS-capable container with an initial zero-copy live grant.
+                let temporary = system_config::default_temporary(entry);
+                let launch = tools::start_guest_with_grant(Some(idx), temporary, String::from(p), is_dir);
+                if let Some(err) = launch.strip_prefix("error: ") {
+                    return Err(String::from(err));
                 }
-                Err(bytes) => {
-                    let temporary = system_config::default_temporary(entry);
-                    let launch = tools::start_guest_with_file(
-                        Some(idx),
-                        temporary,
-                        Some((rel.clone(), bytes)),
-                    );
-                    if let Some(err) = launch.strip_prefix("error: ") {
-                        return Err(String::from(err));
+                let mut s = shared.borrow_mut();
+                s.files.status = format!("Launched {} with live grant ({launch})", entry.label);
+                s.desktop.open_or_focus(AppId::Guest);
+                s.actions.push(UiAction::WinOpen(AppId::Guest));
+                s.notify();
+                format!("launched {} ({launch}) with live zero-copy grant for {p}", entry.label)
+            } else if is_dir {
+                return Err(format!(
+                    "opening directories in '{}' requires /mnt/vfs_ro in the container image",
+                    entry.label
+                ));
+            } else {
+                // 3. Legacy fallback for older container images lacking /mnt/vfs_ro.
+                let rel = sanitize_open_filename(p).map_err(String::from)?;
+                let (bytes, total) = desktop::read_any_bytes(p, MAX_INTENT_FILE_BYTES + 1)?;
+                if total as usize > MAX_INTENT_FILE_BYTES || bytes.len() > MAX_INTENT_FILE_BYTES {
+                    return Err(format!(
+                        "file exceeds {} MiB legacy handoff cap (update container image with /mnt/vfs_ro for unlimited zero-copy opens)",
+                        MAX_INTENT_FILE_BYTES >> 20
+                    ));
+                }
+                match live_window::deliver_open_file_to_running(idx, &rel, bytes) {
+                    Ok(_binding) => {
+                        let mut s = shared.borrow_mut();
+                        s.files.status = format!("Opened {rel} in running {}", entry.label);
+                        s.desktop.open_or_focus(AppId::Guest);
+                        s.actions.push(UiAction::WinOpen(AppId::Guest));
+                        s.notify();
+                        format!("opened /tmp/{rel} in running {}", entry.label)
                     }
-                    let mut s = shared.borrow_mut();
-                    s.files.status = format!("Launched {} with {rel} ({launch})", entry.label);
-                    s.desktop.open_or_focus(AppId::Guest);
-                    s.actions.push(UiAction::WinOpen(AppId::Guest));
-                    s.notify();
-                    format!("launched {} ({launch}) with /tmp/{rel}", entry.label)
+                    Err(bytes) => {
+                        let temporary = system_config::default_temporary(entry);
+                        let launch = tools::start_guest_with_file(
+                            Some(idx),
+                            temporary,
+                            Some((rel.clone(), bytes)),
+                        );
+                        if let Some(err) = launch.strip_prefix("error: ") {
+                            return Err(String::from(err));
+                        }
+                        let mut s = shared.borrow_mut();
+                        s.files.status = format!("Launched {} with {rel} ({launch})", entry.label);
+                        s.desktop.open_or_focus(AppId::Guest);
+                        s.actions.push(UiAction::WinOpen(AppId::Guest));
+                        s.notify();
+                        format!("launched {} ({launch}) with /tmp/{rel}", entry.label)
+                    }
                 }
             }
         }

@@ -19,6 +19,7 @@ use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
     BootApp, LaunchPersistence, STORE_PATH, SystemConfig, container_key,
 };
+use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 
 use crate::desktop::{AppId, InputTarget};
 use crate::desktop_apps::{DeBtn, DeCheckbox, DeChip, de_txt};
@@ -502,6 +503,8 @@ pub fn SystemWindowView(
                                         let d_web = draft.web;
                                         let d_audio = draft.audio;
                                         let d_vfs = draft.vfs_ro;
+                                        let d_grants = draft.allow_grants;
+                                        let d_shared = draft.share_group.is_some();
                                         let d_nvenc = draft.nvenc;
                                         let d_vrbus = draft.vrbus;
                                         let d_openvr = draft.openvr;
@@ -556,6 +559,36 @@ pub fn SystemWindowView(
                                                         let mut sh = sv.borrow_mut();
                                                         if let Some(d) = sh.container_editor.as_mut() {
                                                             d.vfs_ro = !d.vfs_ro;
+                                                            sh.notify();
+                                                        }
+                                                    },
+                                                );
+                                                let sg_grant = Rc::clone(&s_cap);
+                                                DeCheckbox(
+                                                    String::from("Files Grants"),
+                                                    d_grants,
+                                                    accent_green,
+                                                    move || {
+                                                        let mut sh = sg_grant.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut() {
+                                                            d.allow_grants = !d.allow_grants;
+                                                            sh.notify();
+                                                        }
+                                                    },
+                                                );
+                                                let s_shr = Rc::clone(&s_cap);
+                                                DeCheckbox(
+                                                    String::from("Allow Shared"),
+                                                    d_shared,
+                                                    accent_amber,
+                                                    move || {
+                                                        let mut sh = s_shr.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut() {
+                                                            d.share_group = if d.share_group.is_some() {
+                                                                None
+                                                            } else {
+                                                                Some(String::from("desktop"))
+                                                            };
                                                             sh.notify();
                                                         }
                                                     },
@@ -637,6 +670,78 @@ pub fn SystemWindowView(
                                                 },
                                             );
                                         }
+
+                                        // Scoped Host Mounts (+mount=<alias>=<host_path>:<ro|cow|rw>)
+                                        let s_mnt = Rc::clone(&sh_ed);
+                                        let cur_mounts = draft.mounts.clone();
+                                        Text(
+                                            format!(
+                                                "Host Folder Mounts ({}/{} — click to remove or add presets):",
+                                                cur_mounts.len(),
+                                                MAX_CONTAINER_MOUNTS
+                                            ),
+                                            Modifier::empty(),
+                                            de_txt(text_muted, 11.5),
+                                        );
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            move || {
+                                                for (mi, m) in cur_mounts.iter().enumerate() {
+                                                    let sm = Rc::clone(&s_mnt);
+                                                    let lbl = format!(
+                                                        "x {}={} ({})",
+                                                        m.alias,
+                                                        m.host_path,
+                                                        m.mode.as_str()
+                                                    );
+                                                    DeChip(lbl, true, accent_green, move || {
+                                                        let mut sh = sm.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut()
+                                                            && mi < d.mounts.len()
+                                                        {
+                                                            d.mounts.remove(mi);
+                                                            sh.notify();
+                                                        }
+                                                    });
+                                                }
+                                                let presets: [(&str, &str, MountMode); 4] = [
+                                                    ("steamwin", "/ntfs2/steamwin", MountMode::CopyOnWrite),
+                                                    ("ntfs2", "/ntfs2", MountMode::ReadOnly),
+                                                    ("vol0", "/vol0", MountMode::ReadOnly),
+                                                    ("data", "/data", MountMode::ReadOnly),
+                                                ];
+                                                for (alias, path, mode) in presets {
+                                                    if cur_mounts.iter().any(|m| m.alias == alias)
+                                                        || cur_mounts.len() >= MAX_CONTAINER_MOUNTS
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let sa = Rc::clone(&s_mnt);
+                                                    let lbl = format!(
+                                                        "+ {} ({})",
+                                                        alias,
+                                                        mode.as_str()
+                                                    );
+                                                    DeChip(lbl, false, accent_cyan, move || {
+                                                        let mut sh = sa.borrow_mut();
+                                                        if let Some(d) = sh.container_editor.as_mut()
+                                                            && d.mounts.len() < MAX_CONTAINER_MOUNTS
+                                                            && !d.mounts.iter().any(|m| m.alias == alias)
+                                                        {
+                                                            d.mounts.push(ContainerMount {
+                                                                alias: String::from(alias),
+                                                                host_path: String::from(path),
+                                                                mode,
+                                                            });
+                                                            sh.notify();
+                                                        }
+                                                    });
+                                                }
+                                            },
+                                        );
 
                                         // Persistent CRANVOL1 Home Volume picker
                                         let s_home = Rc::clone(&sh_ed);

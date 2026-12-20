@@ -607,6 +607,11 @@ pub(crate) fn active_service_bar1_generation() -> Option<u64> {
     st.lifecycle.active_generation()
 }
 
+pub(crate) fn service_owns_physical_display() -> bool {
+    let st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+    st.lifecycle.service_owns_physical_display()
+}
+
 pub(crate) fn suspend_bar1_for_teardown() {
     let suspended = {
         let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());

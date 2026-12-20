@@ -2839,7 +2839,9 @@ fn begin_service_stop(svc: &mut ActiveService) -> (bool, Option<u64>) {
 }
 
 /// Explicitly stops an idle resident GPU-service micro-VM when zero clients remain attached.
-pub fn stop_idle_service() -> Result<bool, String> {
+/// Refuses to stop a healthy display-owning GPU-service unless `force` is `true`, because
+/// tearing it down runs PCIe FLR on Turing and resets `PDISP` (blanking eDP/HDMI until reboot).
+pub fn stop_idle_service(force: bool) -> Result<bool, String> {
     let (started_stopping, suspend_gen) = {
         let mut guard = lock_state();
         let (started, gen_opt, should_reset) = match &mut *guard {
@@ -2848,6 +2850,15 @@ pub fn stop_idle_service() -> Result<bool, String> {
                 if svc.refcount > 0 {
                     return Err(String::from(
                         "GPU service has active clients; close them first",
+                    ));
+                }
+                if !force
+                    && svc.service_vm_alive
+                    && svc.failed.is_none()
+                    && crate::fb::service_owns_physical_display()
+                {
+                    return Err(String::from(
+                        "refusing to stop display-owning GPU-service (PCIe FLR blanks physical panel); pass force=true to override",
                     ));
                 }
                 let (started, gen_opt) = begin_service_stop(svc);
@@ -2877,16 +2888,15 @@ fn release_client_ref() {
             ServiceState::Active(svc) => {
                 svc.refcount = svc.refcount.saturating_sub(1);
                 if svc.refcount == 0 {
-                    // Keep a healthy GPU-service VM resident when it owns the host's verified
-                    // physical display GPU: PCIe FLR on Turing resets PDISP (eDP/HDMI scanout)
-                    // and leaves the panel dark even after GFW devinit restores CPU BAR1 writes.
-                    // Keeping the idle service resident preserves physical scanout and eliminates
-                    // cold GPU-service boot latency on the next app launch.
+                    // Keep a healthy GPU-service VM resident whenever it owns the host's physical
+                    // display GPU — including during `ProbingSuspended` before `OP_HELLO` or BSP
+                    // BAR1 verification completes! Stopping and running PCIe FLR on Turing resets
+                    // PDISP (eDP/HDMI scanout) and leaves the physical panel permanently dark even
+                    // after GFW devinit restores CPU BAR1 writes. Keeping it resident lets startup
+                    // finish cleanly, restores live BAR1 scanout, and eliminates cold GPU start.
                     let keep_resident = svc.service_vm_alive
                         && svc.failed.is_none()
-                        && svc.bridge.as_ref().is_some_and(VenusBridge::is_service_ready)
-                        && crate::fb::active_service_bar1_generation().is_some()
-                        && crate::fb::bar1_writes_allowed();
+                        && crate::fb::service_owns_physical_display();
                     if !keep_resident {
                         let (started, gen_opt) = begin_service_stop(svc);
                         started_stopping = started;

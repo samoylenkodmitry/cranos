@@ -666,6 +666,16 @@ impl Bar1ConsoleLifecycle {
         }
     }
 
+    /// Returns `true` while an active GPU-service instance holds the physical display GPU
+    /// (`ProbingSuspended` or `ServiceVerified`). Tearing down and issuing PCIe FLR while
+    /// this returns `true` resets Turing `PDISP` (eDP/HDMI scanout) and blanks the panel.
+    pub const fn service_owns_physical_display(&self) -> bool {
+        matches!(
+            self.state,
+            Bar1AccessState::ProbingSuspended { .. } | Bar1AccessState::ServiceVerified { .. }
+        )
+    }
+
     /// Re-suspends host BAR1 accesses prior to service shutdown, PCI teardown, or FLR.
     /// Returns `false` (no-op) when already `HostOwned` so post-restore exit notifications or
     /// early pre-probe spawn failures never re-close an active host BAR1 gate.

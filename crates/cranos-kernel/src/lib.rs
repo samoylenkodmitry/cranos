@@ -111,6 +111,7 @@ mod vr_captures;
 mod vr_host;
 mod vr_runtime;
 mod vram_arbiter;
+mod vulkan_host;
 mod web;
 #[cfg(feature = "wgpu-custom")]
 mod wgpu_custom;

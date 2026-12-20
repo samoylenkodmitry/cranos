@@ -68,6 +68,7 @@ pub mod usb_ncm;
 pub mod vcpu_sched;
 pub mod vlapic;
 pub mod vm_snapshot;
+pub mod vulkan;
 pub mod wifi;
 pub mod worker;
 pub mod xhci_quirks;

@@ -568,6 +568,46 @@ pub fn local_catalog() -> Vec<CatalogItem> {
     BRIDGE.lock().catalog.clone()
 }
 
+/// Returns an owned copy of currently tracked host windows for local VR menu & lift-out UIs.
+pub fn local_windows() -> Vec<TrackedWindow> {
+    BRIDGE.lock().policy.windows().to_vec()
+}
+
+/// Focuses a tracked window by ID from the local CranVR desktop UI (no external grant required).
+pub fn focus_local_window(window_id: u32) -> Result<(), BridgeStatus> {
+    let identity = {
+        let st = BRIDGE.lock();
+        st.policy
+            .resolve_window(window_id)
+            .map(|w| w.identity)
+            .ok_or(BridgeStatus::StaleWindow)?
+    };
+    match identity {
+        WindowIdentity::Native {
+            app_index,
+            open_gen,
+        } => {
+            let Some(&app) = ALL_APPS.get(app_index as usize) else {
+                return Err(BridgeStatus::StaleWindow);
+            };
+            BRIDGE
+                .lock()
+                .push_pending(PendingBridgeAction::FocusNative { app, open_gen });
+            Ok(())
+        }
+        WindowIdentity::LiveSurface(binding) => {
+            if live_window::focus_live_surface(binding) {
+                BRIDGE
+                    .lock()
+                    .push_pending(PendingBridgeAction::Ui(UiAction::WinOpen(AppId::Guest)));
+                Ok(())
+            } else {
+                Err(BridgeStatus::StaleWindow)
+            }
+        }
+    }
+}
+
 /// Queues a CranOS app, Linux guest, or layout/workspace action from the local CranVR app.
 pub fn run_local_catalog_action(id: &str, subject: Option<&str>) -> Result<String, BridgeStatus> {
     let mut st = BRIDGE.lock();

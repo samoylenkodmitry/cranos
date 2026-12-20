@@ -33,12 +33,12 @@ use cranos_runtime::vr_presentation::{
     BITRATE_PRESETS_MBPS, FrameTimingStats, GameHorizon, GamePredictor, MotionPose,
     REFRESH_PRESETS, SCALE_PRESETS, StreamPreferences,
 };
-use cranvr_common::menu::{
-    Button, Buttons, Choice, ChoiceShape, Item, Opt, Page, Request, Style, Toggle, Tone,
-};
+use cranvr_common::menu::{Button, Buttons, Item, Opt, Page, Request, Style, Tone};
 use cranvr_host_core::{
-    CaptureSource, DisplayRect, Rect as CoreRect, WindowInfo, crop_rect_for_capture, format_title,
-    locate_window, parse_crop_subject, pick_at,
+    CaptureSource, DesktopPageState, DesktopWindowEntry, DisplayRect, RecordPageState,
+    Rect as CoreRect, ResolvedCaptureSource, StreamPageState, WindowInfo, build_desktop_page,
+    build_record_page, build_stream_page, crop_rect_for_capture, format_title, locate_window,
+    parse_crop_subject, pick_at,
 };
 use cranvr_proto::discovery::{Answer, DEFAULT_PORT};
 use cranvr_proto::fec::ParityController;
@@ -1499,75 +1499,116 @@ impl VrHostState {
                 let Some((win, clipped)) = pick_at(&infos, &disp, at) else {
                     return;
                 };
-                if let Some(sess) = self.session.as_mut() {
-                    if let Some(existing) = sess.lifted.iter_mut().find(|l| l.window_id == win.id) {
-                        existing.title = win.title.clone();
-                        existing.bounds_uv = clipped.bounds_uv;
-                        existing.size_px = clipped.size_px;
-                        existing.points = clipped.points;
-                    } else {
-                        let crop_busy = matches!(
-                            sess.active_recording.as_ref().map(|r| r.target),
-                            Some(RecordingTarget::CropChannel { .. })
-                        );
-                        let max_slots = if crop_busy {
-                            MAX_LIFTED_SLOTS - 1
-                        } else {
-                            MAX_LIFTED_SLOTS
-                        };
-                        let free_slot = (0..max_slots)
-                            .find(|&s| !sess.lifted.iter().any(|l| l.slot == s));
-                        if let Some(slot) = free_slot {
-                            sess.lifted.push(LiftedEntry {
-                                slot,
-                                window_id: win.id,
-                                title: win.title.clone(),
-                                bounds_uv: clipped.bounds_uv,
-                                size_px: clipped.size_px,
-                                points: clipped.points,
-                                wish: None,
-                            });
-                        }
-                    }
-                    let msg = HostMsg::Windows(lifted_wire_list(&sess.lifted));
-                    let transport = sess.transport;
-                    let mut out_tcp = Vec::new();
-                    let _ = sess.core.send_control(&msg, &mut out_tcp);
-                    self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
-                }
+                let _ = self.lift_window_clipped(win, clipped, now_ns, outbox);
             }
             WindowRequest::Drop { window_id } => {
-                let mut dropped_slot = None;
-                let mut out_tcp = Vec::new();
-                let mut transport = None;
-                if let Some(sess) = self.session.as_mut() {
-                    if let Some(pos) = sess.lifted.iter().position(|l| l.window_id == window_id) {
-                        let entry = sess.lifted.remove(pos);
-                        dropped_slot = Some(entry.slot);
-                        let _ = sess.core.send_control(
-                            &HostMsg::DisplayStream {
-                                stream: window_stream(entry.slot as u8),
-                                params: None,
-                            },
-                            &mut out_tcp,
-                        );
-                    }
-                    let _ = sess.core.send_control(
-                        &HostMsg::Windows(lifted_wire_list(&sess.lifted)),
-                        &mut out_tcp,
-                    );
-                    transport = Some(sess.transport);
-                }
-                if let Some(slot) = dropped_slot {
-                    self.begin_channel_close(1 + slot);
-                }
-                if let Some(tr) = transport {
-                    self.emit_tcp_to_peer(tr, out_tcp, now_ns, outbox);
-                }
+                self.drop_window_by_id(window_id, now_ns, outbox);
             }
             WindowRequest::Focus { window_id } => {
                 let _ = desktop_bridge::focus_window(grant, window_id);
             }
+        }
+    }
+
+    fn lift_window_clipped(
+        &mut self,
+        win: &WindowInfo,
+        clipped: cranvr_host_core::ClippedBounds,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) -> Result<String, String> {
+        let Some(sess) = self.session.as_mut() else {
+            return Err(String::from("Connect a Quest headset to lift windows into VR."));
+        };
+        if let Some(existing) = sess.lifted.iter_mut().find(|l| l.window_id == win.id) {
+            existing.title = win.title.clone();
+            existing.bounds_uv = clipped.bounds_uv;
+            existing.size_px = clipped.size_px;
+            existing.points = clipped.points;
+        } else {
+            let crop_busy = matches!(
+                sess.active_recording.as_ref().map(|r| r.target),
+                Some(RecordingTarget::CropChannel { .. })
+            );
+            let max_slots = if crop_busy {
+                MAX_LIFTED_SLOTS - 1
+            } else {
+                MAX_LIFTED_SLOTS
+            };
+            let Some(slot) = (0..max_slots).find(|&s| !sess.lifted.iter().any(|l| l.slot == s))
+            else {
+                return Err(format!(
+                    "All {} lifted VR window slots are in use. Drop one first.",
+                    max_slots
+                ));
+            };
+            sess.lifted.push(LiftedEntry {
+                slot,
+                window_id: win.id,
+                title: win.title.clone(),
+                bounds_uv: clipped.bounds_uv,
+                size_px: clipped.size_px,
+                points: clipped.points,
+                wish: None,
+            });
+        }
+        let msg = HostMsg::Windows(lifted_wire_list(&sess.lifted));
+        let transport = sess.transport;
+        let mut out_tcp = Vec::new();
+        let _ = sess.core.send_control(&msg, &mut out_tcp);
+        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        Ok(format!("Lifted {} into VR.", win.title))
+    }
+
+    fn lift_window_by_id(
+        &mut self,
+        window_id: u32,
+        now_ns: u64,
+        outbox: &mut Vec<Ipv4Outbound>,
+    ) -> Result<String, String> {
+        let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) else {
+            return Err(String::from("Connect a Quest headset to lift windows into VR."));
+        };
+        let Ok(state) = desktop_bridge::state_snapshot(grant) else {
+            return Err(String::from("Desktop window state unavailable."));
+        };
+        let disp = primary_display_rect(&state);
+        let infos = tracked_to_window_infos(&state.windows);
+        let disps = [disp];
+        let Some((win, _, clipped)) = locate_window(&infos, window_id, &disps, DESKTOP_STREAM)
+        else {
+            return Err(String::from("Window is not visible on the display."));
+        };
+        self.lift_window_clipped(win, clipped, now_ns, outbox)
+    }
+
+    fn drop_window_by_id(&mut self, window_id: u32, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+        let mut dropped_slot = None;
+        let mut out_tcp = Vec::new();
+        let mut transport = None;
+        if let Some(sess) = self.session.as_mut() {
+            if let Some(pos) = sess.lifted.iter().position(|l| l.window_id == window_id) {
+                let entry = sess.lifted.remove(pos);
+                dropped_slot = Some(entry.slot);
+                let _ = sess.core.send_control(
+                    &HostMsg::DisplayStream {
+                        stream: window_stream(entry.slot as u8),
+                        params: None,
+                    },
+                    &mut out_tcp,
+                );
+            }
+            let _ = sess.core.send_control(
+                &HostMsg::Windows(lifted_wire_list(&sess.lifted)),
+                &mut out_tcp,
+            );
+            transport = Some(sess.transport);
+        }
+        if let Some(slot) = dropped_slot {
+            self.begin_channel_close(1 + slot);
+        }
+        if let Some(tr) = transport {
+            self.emit_tcp_to_peer(tr, out_tcp, now_ns, outbox);
         }
     }
 
@@ -1680,6 +1721,26 @@ impl VrHostState {
                 "screenshot.take" => {
                     self.take_screenshot(&mut out_tcp);
                 }
+                "window.lift" => {
+                    if let Some(win_id) = subject.as_deref().and_then(|s| s.parse::<u32>().ok()) {
+                        match self.lift_window_by_id(win_id, now_ns, outbox) {
+                            Ok(msg) | Err(msg) => notice = Some(msg),
+                        }
+                    }
+                }
+                "window.drop" => {
+                    if let Some(win_id) = subject.as_deref().and_then(|s| s.parse::<u32>().ok()) {
+                        self.drop_window_by_id(win_id, now_ns, outbox);
+                        notice = Some(String::from("Dropped window from VR."));
+                    }
+                }
+                "window.focus" => {
+                    if let Some(win_id) = subject.as_deref().and_then(|s| s.parse::<u32>().ok())
+                        && let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id)
+                    {
+                        let _ = desktop_bridge::focus_window(grant, win_id);
+                    }
+                }
                 other => {
                     if let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) {
                         match desktop_bridge::run_catalog_action(grant, other, subject.as_deref()) {
@@ -1736,6 +1797,12 @@ impl VrHostState {
                             }
                             Err(err) => notice = Some(err),
                         }
+                    }
+                } else if id == "desktop" {
+                    let on = matches!(value.as_str(), "on" | "true" | "1");
+                    if let Some(mut wish) = self.session.as_ref().map(|s| s.desktop_wish) {
+                        wish.enabled = on;
+                        self.handle_display_wish(DESKTOP_STREAM, wish, now_ns, outbox);
                     }
                 } else if let Some(sess) = self.session.as_mut() {
                     match id.as_str() {
@@ -1874,9 +1941,11 @@ impl VrHostState {
             return;
         }
 
-        // Start a new recording.
-        if sess.capture_source == CaptureSource::HeadsetScreenShare
-            && sess.caps.as_ref().is_some_and(|c| c.screen_capture)
+        // Start a new recording. Auto prefers headset eye view (HeadsetScreenShare)
+        // when supported so recordings match what the user sees in the headset.
+        let screen_cap = sess.caps.as_ref().is_some_and(|c| c.screen_capture);
+        if sess.capture_source.resolve(false, true, screen_cap)
+            == ResolvedCaptureSource::HeadsetScreenShare
         {
             sess.screen_share_recording = true;
             sess.set_recording_note(true, None);
@@ -2012,8 +2081,9 @@ impl VrHostState {
         let Some(sess) = self.session.as_mut() else {
             return;
         };
-        if sess.capture_source == CaptureSource::HeadsetScreenShare
-            && sess.caps.as_ref().is_some_and(|c| c.screen_capture)
+        let screen_cap = sess.caps.as_ref().is_some_and(|c| c.screen_capture);
+        if sess.capture_source.resolve(false, true, screen_cap)
+            == ResolvedCaptureSource::HeadsetScreenShare
         {
             sess.screen_share_capturing = true;
             sess.set_screenshot_note(true, None);
@@ -3810,6 +3880,44 @@ pub fn apply_local_menu_request(req: Request) -> Option<String> {
                 flush_ipv4_outbox(outbox);
                 note
             }
+            "window.lift" => {
+                let Some(win_id) = subject.as_deref().and_then(|s| s.parse::<u32>().ok()) else {
+                    return Some(String::from("Invalid window ID."));
+                };
+                let now_ns = cpu::now_nanos();
+                let mut outbox = Vec::new();
+                let note = with_host(|st| {
+                    let res = st.lift_window_by_id(win_id, now_ns, &mut outbox);
+                    st.flush_usb_tx();
+                    match res {
+                        Ok(msg) | Err(msg) => Some(msg),
+                    }
+                });
+                flush_ipv4_outbox(outbox);
+                note
+            }
+            "window.drop" => {
+                let Some(win_id) = subject.as_deref().and_then(|s| s.parse::<u32>().ok()) else {
+                    return Some(String::from("Invalid window ID."));
+                };
+                let now_ns = cpu::now_nanos();
+                let mut outbox = Vec::new();
+                with_host(|st| {
+                    st.drop_window_by_id(win_id, now_ns, &mut outbox);
+                    st.flush_usb_tx();
+                });
+                flush_ipv4_outbox(outbox);
+                Some(String::from("Dropped window from VR."))
+            }
+            "window.focus" => {
+                let Some(win_id) = subject.as_deref().and_then(|s| s.parse::<u32>().ok()) else {
+                    return Some(String::from("Invalid window ID."));
+                };
+                match desktop_bridge::focus_local_window(win_id) {
+                    Ok(()) => Some(String::from("Focused window.")),
+                    Err(err) => Some(format!("Focus failed ({err:?}).")),
+                }
+            }
             other => match desktop_bridge::run_local_catalog_action(other, subject.as_deref()) {
                 Ok(msg) => Some(msg),
                 Err(err) => Some(format!("Action failed ({err:?}).")),
@@ -3909,6 +4017,15 @@ pub fn apply_local_menu_request(req: Request) -> Option<String> {
             let now_ns = cpu::now_nanos();
             let mut outbox = Vec::new();
             let note = with_host(|st| {
+                if id == "desktop" {
+                    let on = matches!(value.as_str(), "on" | "true" | "1");
+                    if let Some(mut wish) = st.session.as_ref().map(|s| s.desktop_wish) {
+                        wish.enabled = on;
+                        st.handle_display_wish(DESKTOP_STREAM, wish, now_ns, &mut outbox);
+                        st.flush_usb_tx();
+                    }
+                    return None;
+                }
                 let mut out_tcp = Vec::new();
                 if let Some(sess) = st.session.as_mut() {
                     match id.as_str() {
@@ -4192,20 +4309,6 @@ fn build_menu_pages(
         }
     }
 
-    app_items.push(Item::Heading {
-        text: String::from("CranOS Desktop"),
-    });
-    app_items.push(Item::Buttons(Buttons {
-        title: String::from("Desktop controls"),
-        detail: String::from("Layout & workspaces"),
-        hint: String::new(),
-        buttons: vec![
-            Button::run("Toggle Tile/Float", "cranos.layout"),
-            Button::run("Workspace 1", "cranos.workspace").of("0"),
-            Button::run("Workspace 2", "cranos.workspace").of("1"),
-        ],
-    }));
-
     if !container_items.is_empty() {
         let live_catalog = crate::live_window::catalog();
         let preferred_vr_idx = sys_cfg.preferred_vr_entry(&live_catalog);
@@ -4339,13 +4442,37 @@ fn build_menu_pages(
         }
     }
 
-    let cranos_page = Page {
-        id: String::from("cranos"),
-        title: String::from("CranOS"),
-        short: String::from("CranOS"),
+    let play_page = Page {
+        id: String::from("play"),
+        title: String::from("Play"),
+        short: String::from("Play"),
         listed: true,
         items: app_items,
     };
+
+    let (disp_w, disp_h) = fb::screen_dims();
+    let tracked_windows = desktop_bridge::local_windows();
+    let desktop_windows: Vec<DesktopWindowEntry> = tracked_windows
+        .iter()
+        .map(|w| {
+            let lifted = sess
+                .is_some_and(|s| s.lifted.iter().any(|l| l.window_id == w.window_id));
+            DesktopWindowEntry {
+                window_id: w.window_id,
+                title: w.title.clone(),
+                owner: w.owner.clone(),
+                size_px: [w.bounds.width, w.bounds.height],
+                lifted,
+                liftable: sess.is_some_and(|s| s.core.is_running()),
+            }
+        })
+        .collect();
+    let desktop_page = build_desktop_page(&DesktopPageState {
+        display_label: format!("Primary desktop: {}x{} px", disp_w, disp_h),
+        desktop_enabled: sess.map(|s| s.desktop_wish.enabled),
+        windows: desktop_windows,
+        layout_controls: true,
+    });
 
     let fps_options: Vec<Opt> = {
         let supported: Vec<Opt> = REFRESH_PRESETS
@@ -4442,176 +4569,54 @@ fn build_menu_pages(
             format!("{:+} mm", sys_cfg.vr.floor_offset_mm),
         ));
     }
-    let stream_page = Page {
-        id: String::from("stream"),
-        title: String::from("Stream"),
-        short: String::from("Stream"),
-        listed: true,
-        items: vec![
-            Item::Heading {
-                text: String::from("VR Runtime & Playspace"),
-            },
-            Item::Choice(Choice {
-                id: String::from("vr.runtime"),
-                subject: None,
-                label: String::from("Preferred OpenVR runtime"),
-                hint: String::from("OpenXR Direct runs Beat Saber without SteamVR."),
-                value: String::from(sys_cfg.vr.runtime.as_str()),
-                options: vec![
-                    Opt::new(
-                        cranos_runtime::system_config::VrRuntimePref::OpenXrDirect.as_str(),
-                        cranos_runtime::system_config::VrRuntimePref::OpenXrDirect.label(),
-                    ),
-                    Opt::new(
-                        cranos_runtime::system_config::VrRuntimePref::SteamVr.as_str(),
-                        cranos_runtime::system_config::VrRuntimePref::SteamVr.label(),
-                    ),
-                ],
-                restarts: false,
-                shape: ChoiceShape::Stepper,
-            }),
-            Item::Choice(Choice {
-                id: String::from("vr.floor_mm"),
-                subject: None,
-                label: String::from("Standing floor height offset"),
-                hint: String::from("Adjusts standing floor calibration relative to Quest guardian floor."),
-                value: cur_floor_str,
-                options: floor_options,
-                restarts: false,
-                shape: ChoiceShape::Stepper,
-            }),
-            Item::Heading {
-                text: String::from("VR Presentation"),
-            },
-            Item::Choice(Choice {
-                id: String::from("stream.fps"),
-                subject: None,
-                label: String::from("Refresh rate"),
-                hint: String::from("Target headset display refresh rate."),
-                value: fps_value,
-                options: fps_options,
-                restarts: false,
-                shape: ChoiceShape::Arc,
-            }),
-            Item::Choice(Choice {
-                id: String::from("stream.scale"),
-                subject: None,
-                label: String::from("Render scale"),
-                hint: scale_hint,
-                value: format!("{}", prefs.scale_pct),
-                options: scale_options,
-                restarts: false,
-                shape: ChoiceShape::Cubes,
-            }),
-            Item::Choice(Choice {
-                id: String::from("stream.mbps"),
-                subject: None,
-                label: String::from("Bitrate"),
-                hint: String::from("Auto uses 120 Mbps on USB cable and 80 Mbps on Wi-Fi."),
-                value: match prefs.bitrate_mbps {
-                    Some(v) => format!("{v}"),
-                    None => String::from("auto"),
-                },
-                options: mbps_options,
-                restarts: false,
-                shape: ChoiceShape::Gems,
-            }),
-            Item::Choice(Choice {
-                id: String::from("stream.codec"),
-                subject: None,
-                label: String::from("Codec"),
-                hint: String::from("Hardware RTX NVENC codec for stereo eye frames."),
-                value: String::from(match prefs.preferred_codec {
-                    BusCodec::Hevc => "hevc",
-                    BusCodec::H264 => "h264",
-                }),
-                options: codec_options,
-                restarts: false,
-                shape: ChoiceShape::Keys,
-            }),
-            Item::Toggle(Toggle {
-                id: String::from("stream.predict"),
-                subject: None,
-                label: String::from("Low-latency pose prediction"),
-                hint: String::from(
-                    "Predicts head and controller poses across measured display latency with braking damping.",
-                ),
-                on: prefs.predict_poses,
-                restarts: false,
-            }),
+    let stream_page = build_stream_page(&StreamPageState {
+        runtime_value: Some(String::from(sys_cfg.vr.runtime.as_str())),
+        runtime_options: vec![
+            Opt::new(
+                cranos_runtime::system_config::VrRuntimePref::OpenXrDirect.as_str(),
+                cranos_runtime::system_config::VrRuntimePref::OpenXrDirect.label(),
+            ),
+            Opt::new(
+                cranos_runtime::system_config::VrRuntimePref::SteamVr.as_str(),
+                cranos_runtime::system_config::VrRuntimePref::SteamVr.label(),
+            ),
         ],
-    };
+        floor_value: Some(cur_floor_str),
+        floor_options,
+        fps_value,
+        fps_options,
+        scale_value: format!("{}", prefs.scale_pct),
+        scale_options,
+        scale_hint,
+        bitrate_value: match prefs.bitrate_mbps {
+            Some(v) => format!("{v}"),
+            None => String::from("auto"),
+        },
+        bitrate_options: mbps_options,
+        codec_value: String::from(match prefs.preferred_codec {
+            BusCodec::Hevc => "hevc",
+            BusCodec::H264 => "h264",
+        }),
+        codec_options,
+        predict_poses: prefs.predict_poses,
+    });
 
     let recording_running = sess.is_some_and(|s| s.recording_state.running);
-    let capture_source_key = sess.map_or(CaptureSource::Auto.key(), |s| s.capture_source.key());
+    let capture_source = sess.map_or(CaptureSource::Auto, |s| s.capture_source);
     let sync_captures = sess.is_some_and(|s| s.sync_headset_captures);
     let captures_root = vr_captures::active_storage_root()
         .unwrap_or_else(|| String::from("RAM-only (no writable FAT32 storage)"));
-    let record_page = Page {
-        id: String::from("record"),
-        title: String::from("Record"),
-        short: String::from("Record"),
-        listed: true,
-        items: vec![
-            Item::Heading {
-                text: String::from("Record and screenshot"),
-            },
-            Item::Buttons(Buttons {
-                title: String::from("Capture now"),
-                detail: format!("Saves to {captures_root}/Pictures/Screenshots & Videos/Recordings"),
-                hint: String::new(),
-                buttons: vec![
-                    Button::run(
-                        if recording_running {
-                            "Stop recording"
-                        } else {
-                            "Record what I see"
-                        },
-                        "recording.toggle",
-                    )
-                    .styled(if recording_running {
-                        Style::Danger
-                    } else {
-                        Style::Primary
-                    }),
-                    Button::run("Take screenshot", "screenshot.take"),
-                ],
-            }),
-            Item::Choice(Choice {
-                id: String::from("capture_source"),
-                subject: None,
-                label: String::from("Capture source"),
-                hint: String::new(),
-                value: String::from(capture_source_key),
-                options: vec![
-                    Opt::new(CaptureSource::Auto.key(), "Automatic"),
-                    Opt::new(CaptureSource::HostDirect.key(), "Host (Game / Display)"),
-                    Opt::new(
-                        CaptureSource::HeadsetScreenShare.key(),
-                        "Headset (Screen share)",
-                    ),
-                ],
-                restarts: false,
-                shape: ChoiceShape::Stepper,
-            }),
-            Item::Toggle(Toggle {
-                id: String::from("sync_headset_captures"),
-                subject: None,
-                label: String::from("Sync Quest captures"),
-                hint: String::new(),
-                on: sync_captures,
-                restarts: false,
-            }),
-            Item::Text {
-                text: String::from(
-                    "Bare-metal CranOS records zero-reencode RTX NVENC HEVC with zero Linux networking.",
-                ),
-                tone: Tone::Muted,
-            },
-        ],
-    };
+    let record_page = build_record_page(&RecordPageState {
+        recording_running,
+        capture_source,
+        sync_headset_captures: sync_captures,
+        storage_detail: format!("Saves to {captures_root}/Pictures/Screenshots & Videos/Recordings"),
+        footer_note: String::from(
+            "Bare-metal CranOS records headset eye captures or zero-reencode RTX NVENC HEVC with zero Linux networking.",
+        ),
+    });
 
-    vec![cranos_page, stream_page, record_page]
+    vec![play_page, desktop_page, stream_page, record_page]
 }
 
 fn negotiate_stream(

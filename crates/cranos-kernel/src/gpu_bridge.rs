@@ -1512,7 +1512,7 @@ pub fn service_port_ready() -> bool {
             .prepare_service_read(now_ns)
             .unwrap_or_else(|_| bridge.has_service_tx());
         if !ready {
-            FENCE_POLL_QUIET_UNTIL_NS.store(now_ns.saturating_add(250_000), Ordering::Release);
+            FENCE_POLL_QUIET_UNTIL_NS.store(now_ns.saturating_add(100_000), Ordering::Release);
         }
         return ready;
     }

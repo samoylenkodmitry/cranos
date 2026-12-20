@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -255,6 +256,7 @@ struct server_state {
     struct vk_state vk;
     struct readback transfer;
     struct wl_event_source *fence_timer;
+    int fence_timer_fd;
     struct wl_list ready;
 
     uint32_t *canvas;
@@ -2031,7 +2033,7 @@ static int on_input_timer(void *data) {
     int active = (now >= srv->last_activity_ns && (now - srv->last_activity_ns) < 250000000ULL)
         || (srv->ready.next && !wl_list_empty(&srv->ready))
         || srv->canvas_pending;
-    wl_event_source_timer_update(srv->input_timer, active ? 2 : 16);
+    wl_event_source_timer_update(srv->input_timer, active ? 1 : 16);
     return 0;
 }
 
@@ -2475,6 +2477,50 @@ static int watch_producer(struct surface_state *s) {
                         s->queued->sync_fd, limit - elapsed_ms, buffer_ready);
 }
 
+static int on_fence_timerfd(int fd, uint32_t mask, void *data) {
+    (void)mask;
+    uint64_t expirations = 0;
+    ssize_t n = read(fd, &expirations, sizeof(expirations));
+    (void)n;
+    return poll_readback(data);
+}
+
+static int arm_fence_timer(struct server_state *srv, uint64_t delay_ns) {
+    if (!srv->fence_timer) {
+        int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (tfd >= 0) {
+            srv->fence_timer = wl_event_loop_add_fd(
+                wl_display_get_event_loop(srv->display), tfd, WL_EVENT_READABLE,
+                on_fence_timerfd, srv);
+            if (srv->fence_timer) {
+                srv->fence_timer_fd = tfd + 1;
+            } else {
+                close(tfd);
+                return -1;
+            }
+        } else {
+            srv->fence_timer_fd = 0;
+            srv->fence_timer = wl_event_loop_add_timer(
+                wl_display_get_event_loop(srv->display), poll_readback, srv);
+            if (!srv->fence_timer)
+                return -1;
+        }
+    }
+    if (srv->fence_timer_fd > 0) {
+        struct itimerspec its = {
+            .it_value = {
+                .tv_sec = (time_t)(delay_ns / 1000000000ULL),
+                .tv_nsec = (long)(delay_ns % 1000000000ULL),
+            },
+        };
+        return timerfd_settime(srv->fence_timer_fd - 1, 0, &its, NULL);
+    }
+    int ms = (int)((delay_ns + 999999ULL) / 1000000ULL);
+    if (ms < 1)
+        ms = 1;
+    return wl_event_source_timer_update(srv->fence_timer, ms);
+}
+
 static void start_next_readback(struct server_state *srv) {
     while (!srv->transfer.buffer && !wl_list_empty(&srv->ready) && !srv->vk.lost) {
         // Leave one replaceable commit per surface in the existing queue.
@@ -2497,12 +2543,10 @@ static void start_next_readback(struct server_state *srv) {
             continue;
         }
         s->queued = NULL;
-        if (!srv->fence_timer)
-            srv->fence_timer = wl_event_loop_add_timer(wl_display_get_event_loop(srv->display),
-                                                        poll_readback, srv);
-        srv->transfer.due = monotonic_ns() + 1000000;
+        const uint64_t poll_ns = 200000ULL;
+        srv->transfer.due = monotonic_ns() + poll_ns;
         // Arm before submitting. Failure must leave the image safe to release.
-        if (!srv->fence_timer || wl_event_source_timer_update(srv->fence_timer, 1) < 0) {
+        if (arm_fence_timer(srv, poll_ns) < 0) {
             release_reader(db);
             stop_readback(srv);
             return;
@@ -2567,8 +2611,9 @@ static int poll_readback(void *data) {
             timing_record_phase(&srv->timing, READBACK, job->start, now, EXPIRED);
             fprintf(stderr, "wl_headless: readback fence timed out\n");
         }
-        job->due = now + 1000000;
-        if (wl_event_source_timer_update(srv->fence_timer, job->expired ? 16 : 1) == 0)
+        uint64_t retry_ns = job->expired ? 16000000ULL : 200000ULL;
+        job->due = now + retry_ns;
+        if (arm_fence_timer(srv, retry_ns) == 0)
             return 0;
         status = VK_ERROR_UNKNOWN;
     }
@@ -4289,6 +4334,8 @@ int main(int argc, char **argv) {
         close(srv.mirror.fd);
     if (srv.fence_timer)
         wl_event_source_remove(srv.fence_timer);
+    if (srv.fence_timer_fd > 0)
+        close(srv.fence_timer_fd - 1);
     if (srv.transfer.buffer) {
         // Only shutdown can block. No GPU object may be destroyed early.
         vkDeviceWaitIdle(srv.vk.device);

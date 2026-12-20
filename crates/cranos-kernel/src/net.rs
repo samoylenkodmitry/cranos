@@ -4194,6 +4194,18 @@ impl NetStack {
                 Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "POST" && path_base == "/vulkan/venus" {
+            let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
+                Ok(v) => {
+                    let hex = v.get("stream_hex").and_then(|x| x.as_str()).unwrap_or("");
+                    match crate::vulkan_host::execute_venus_hex(hex) {
+                        Ok(json) => json,
+                        Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                    }
+                }
+                Err(_) => String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
         } else if method == "GET" && path_base == "/config" {
             let body = format!("{}\n", crate::system_config::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

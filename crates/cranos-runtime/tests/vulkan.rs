@@ -60,6 +60,8 @@ fn vulkan_device_tracks_memory_buffers_images_and_timeline_semaphores() {
         clear_rgba: [0.06, 0.09, 0.18, 1.0],
         width: 256,
         height: 256,
+        depth_image: None,
+        clear_depth: None,
     })
     .unwrap();
     cb.push(RecordedCmd::BindPipeline {
@@ -67,18 +69,52 @@ fn vulkan_device_tracks_memory_buffers_images_and_timeline_semaphores() {
         pipeline: VkPipeline(1),
     })
     .unwrap();
-    cb.push(RecordedCmd::Draw {
-        vertex_count: 3,
+    cb.push(RecordedCmd::BindIndexBuffer {
+        buffer: buf,
+        offset: 0,
+        is_u32: false,
+    })
+    .unwrap();
+    cb.push(RecordedCmd::DrawIndexed {
+        index_count: 6,
         instance_count: 1,
-        first_vertex: 0,
+        first_index: 0,
+        vertex_offset: 0,
         first_instance: 0,
     })
     .unwrap();
     cb.push(RecordedCmd::EndRenderPass).unwrap();
     cb.end().unwrap();
-    assert_eq!(cb.cmds.len(), 4);
+    assert_eq!(cb.cmds.len(), 5);
 
+    let sampler = dev.create_sampler(true, true);
+    let ds = dev.create_descriptor_set(Some((2, buf, 0, 256)), Some((img, sampler)));
+    let img2 = dev
+        .create_image(
+            256,
+            256,
+            VkFormat::R8G8B8A8Unorm,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
+        )
+        .unwrap();
+    let sc = dev
+        .create_swapchain(256, 256, VkFormat::R8G8B8A8Unorm, vec![img, img2])
+        .unwrap();
+    let (i0, h0) = dev.acquire_next_image(sc).unwrap();
+    let (i1, h1) = dev.acquire_next_image(sc).unwrap();
+    let (i2, h2) = dev.acquire_next_image(sc).unwrap();
+    assert_eq!((i0, h0), (0, img));
+    assert_eq!((i1, h1), (1, img2));
+    assert_eq!((i2, h2), (0, img));
+    assert_eq!(dev.record_swapchain_present(sc, i0).unwrap(), img);
+    assert_eq!(dev.record_swapchain_present(sc, i1).unwrap(), img2);
+    assert_eq!(dev.swapchains.get(&sc).unwrap().presents, 2);
+
+    assert!(dev.destroy_swapchain(sc));
+    assert!(dev.destroy_descriptor_set(ds));
+    assert!(dev.destroy_sampler(sampler));
     assert!(dev.destroy_semaphore(sem));
+    assert!(dev.destroy_image(img2));
     assert!(dev.destroy_image(img));
     assert!(dev.destroy_buffer(buf));
     assert!(dev.free_memory(mem));

@@ -152,6 +152,37 @@ pub struct VkPipeline(pub u64);
 pub struct VkSemaphore(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VkFence(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VkSampler(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VkDescriptorSet(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VkSwapchain(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SamplerDesc {
+    pub handle: VkSampler,
+    pub linear_filter: bool,
+    pub clamp_to_edge: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorSetDesc {
+    pub handle: VkDescriptorSet,
+    pub uniform_buffer: Option<(u32, VkBuffer, u64, u32)>,
+    pub sampled_image: Option<(VkImage, VkSampler)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwapchainDesc {
+    pub handle: VkSwapchain,
+    pub width: u32,
+    pub height: u32,
+    pub format: VkFormat,
+    pub images: Vec<VkImage>,
+    pub next_acquire: usize,
+    pub presents: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryHeap {
@@ -278,6 +309,8 @@ pub enum RecordedCmd {
         clear_rgba: [f32; 4],
         width: u32,
         height: u32,
+        depth_image: Option<VkImage>,
+        clear_depth: Option<f32>,
     },
     EndRenderPass,
     BindPipeline {
@@ -302,6 +335,11 @@ pub enum RecordedCmd {
         offset: u64,
         stride: u32,
     },
+    BindIndexBuffer {
+        buffer: VkBuffer,
+        offset: u64,
+        is_u32: bool,
+    },
     BindUniformBuffer {
         pixel_stage: bool,
         slot: u32,
@@ -309,10 +347,21 @@ pub enum RecordedCmd {
         offset: u64,
         size: u32,
     },
+    BindDescriptorSet {
+        pixel_stage: bool,
+        descriptor_set: VkDescriptorSet,
+    },
     Draw {
         vertex_count: u32,
         instance_count: u32,
         first_vertex: u32,
+        first_instance: u32,
+    },
+    DrawIndexed {
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
         first_instance: u32,
     },
     Dispatch {
@@ -383,6 +432,9 @@ pub struct VulkanDeviceState {
     pub images: BTreeMap<VkImage, ImageDesc>,
     pub semaphores: BTreeMap<VkSemaphore, TimelineSemaphore>,
     pub fences: BTreeMap<VkFence, FenceState>,
+    pub samplers: BTreeMap<VkSampler, SamplerDesc>,
+    pub descriptor_sets: BTreeMap<VkDescriptorSet, DescriptorSetDesc>,
+    pub swapchains: BTreeMap<VkSwapchain, SwapchainDesc>,
     pub total_submits: u64,
     pub total_presents: u64,
     pub total_venus_cmds: u64,
@@ -397,6 +449,9 @@ impl VulkanDeviceState {
             images: BTreeMap::new(),
             semaphores: BTreeMap::new(),
             fences: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            descriptor_sets: BTreeMap::new(),
+            swapchains: BTreeMap::new(),
             total_submits: 0,
             total_presents: 0,
             total_venus_cmds: 0,
@@ -608,12 +663,111 @@ impl VulkanDeviceState {
         self.fences.remove(&handle).is_some()
     }
 
+    pub fn create_sampler(&mut self, linear_filter: bool, clamp_to_edge: bool) -> VkSampler {
+        let handle = VkSampler(self.alloc_id());
+        self.samplers.insert(
+            handle,
+            SamplerDesc {
+                handle,
+                linear_filter,
+                clamp_to_edge,
+            },
+        );
+        handle
+    }
+
+    pub fn destroy_sampler(&mut self, handle: VkSampler) -> bool {
+        self.samplers.remove(&handle).is_some()
+    }
+
+    pub fn create_descriptor_set(
+        &mut self,
+        uniform_buffer: Option<(u32, VkBuffer, u64, u32)>,
+        sampled_image: Option<(VkImage, VkSampler)>,
+    ) -> VkDescriptorSet {
+        let handle = VkDescriptorSet(self.alloc_id());
+        self.descriptor_sets.insert(
+            handle,
+            DescriptorSetDesc {
+                handle,
+                uniform_buffer,
+                sampled_image,
+            },
+        );
+        handle
+    }
+
+    pub fn destroy_descriptor_set(&mut self, handle: VkDescriptorSet) -> bool {
+        self.descriptor_sets.remove(&handle).is_some()
+    }
+
+    pub fn create_swapchain(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: VkFormat,
+        images: Vec<VkImage>,
+    ) -> Result<VkSwapchain, VkResult> {
+        if width == 0 || height == 0 || images.is_empty() {
+            return Err(VkResult::ErrorInitializationFailed);
+        }
+        for &img in &images {
+            if !self.images.contains_key(&img) {
+                return Err(VkResult::ErrorInitializationFailed);
+            }
+        }
+        let handle = VkSwapchain(self.alloc_id());
+        self.swapchains.insert(
+            handle,
+            SwapchainDesc {
+                handle,
+                width,
+                height,
+                format,
+                images,
+                next_acquire: 0,
+                presents: 0,
+            },
+        );
+        Ok(handle)
+    }
+
+    pub fn acquire_next_image(&mut self, handle: VkSwapchain) -> Result<(u32, VkImage), VkResult> {
+        let sc = self
+            .swapchains
+            .get_mut(&handle)
+            .ok_or(VkResult::ErrorDeviceLost)?;
+        let idx = sc.next_acquire % sc.images.len();
+        sc.next_acquire = (idx + 1) % sc.images.len();
+        Ok((idx as u32, sc.images[idx]))
+    }
+
+    pub fn record_swapchain_present(&mut self, handle: VkSwapchain, image_index: u32) -> Result<VkImage, VkResult> {
+        let sc = self
+            .swapchains
+            .get_mut(&handle)
+            .ok_or(VkResult::ErrorDeviceLost)?;
+        let img = *sc
+            .images
+            .get(image_index as usize)
+            .ok_or(VkResult::ErrorInitializationFailed)?;
+        sc.presents = sc.presents.saturating_add(1);
+        Ok(img)
+    }
+
+    pub fn destroy_swapchain(&mut self, handle: VkSwapchain) -> bool {
+        self.swapchains.remove(&handle).is_some()
+    }
+
     pub fn live_object_count(&self) -> usize {
         self.memories.len()
             + self.buffers.len()
             + self.images.len()
             + self.semaphores.len()
             + self.fences.len()
+            + self.samplers.len()
+            + self.descriptor_sets.len()
+            + self.swapchains.len()
     }
 }
 

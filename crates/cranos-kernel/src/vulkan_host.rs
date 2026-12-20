@@ -19,11 +19,14 @@ use crate::cpu;
 use crate::nvgpu;
 use crate::nvgpu_3d::{
     ATTR_FMT_R32_G32, ATTR_FMT_R32_G32_B32_A32, ATTR_NUM_FLOAT, BEGIN_OP_TRIANGLES,
-    BIND_GROUP_PIXEL, BIND_GROUP_VERTEX, GraphicsPipelineState, SHADER_TYPE_PIXEL,
-    SHADER_TYPE_VERTEX, emit_bind_cbuf, emit_bind_color_target_pitch, emit_bind_shader_stage,
-    emit_bind_vertex_stream, emit_clear_color, emit_draw_arrays_instanced, emit_flush_wfi,
-    emit_init_3d_context, emit_invalidate_shaders, emit_scissor, emit_vertex_attr, emit_viewport,
-    encode_vertex_attr, fnv1a64, upload_shader_stage,
+    BIND_GROUP_PIXEL, BIND_GROUP_VERTEX, CrnpStageKey, GraphicsPipelineState, SHADER_TYPE_PIXEL,
+    SHADER_TYPE_VERTEX, SamplerAddress, SamplerFilter, TicDesc, TscDesc, ZT_FORMAT_ZF32,
+    emit_bind_cbuf, emit_bind_color_target_pitch, emit_bind_depth_target, emit_bind_index_buffer,
+    emit_bind_shader_stage, emit_bind_tex_pools, emit_bind_vertex_stream, emit_clear_color,
+    emit_clear_depth_stencil, emit_depth_func, emit_draw_arrays_instanced,
+    emit_draw_indexed_instanced, emit_flush_wfi, emit_init_3d_context, emit_invalidate_shaders,
+    emit_scissor, emit_vertex_attr, emit_viewport, encode_vertex_attr, fnv1a64, lookup_crnp_key,
+    parse_crnv, upload_shader_stage,
 };
 use crate::nvgpu_3d_shaders;
 use crate::nvgpu_exec;
@@ -34,12 +37,13 @@ use crate::sync::SpinMutex;
 use crate::vram_arbiter::{self, UiVramSlice};
 use cranos_runtime::vulkan::{
     CommandBuffer, PhysicalDeviceProperties, RecordedCmd, VK_API_VERSION_1_2,
-    VK_BUFFER_USAGE_TRANSFER_DST, VK_BUFFER_USAGE_TRANSFER_SRC, VK_BUFFER_USAGE_UNIFORM_BUFFER,
-    VK_BUFFER_USAGE_VERTEX_BUFFER, VK_IMAGE_USAGE_COLOR_ATTACHMENT, VK_IMAGE_USAGE_STORAGE,
+    VK_BUFFER_USAGE_INDEX_BUFFER, VK_BUFFER_USAGE_TRANSFER_DST, VK_BUFFER_USAGE_TRANSFER_SRC,
+    VK_BUFFER_USAGE_UNIFORM_BUFFER, VK_BUFFER_USAGE_VERTEX_BUFFER,
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT, VK_IMAGE_USAGE_SAMPLED, VK_IMAGE_USAGE_STORAGE,
     VK_IMAGE_USAGE_TRANSFER_SRC, VN_CMD_FLAG_GENERATE_REPLY, VenusCommand, VkAttachmentLoadOp,
     VkBuffer, VkDeviceMemory, VkFence, VkFormat, VkImage, VkPipeline, VkPipelineBindPoint,
-    VkResult, VkSemaphore, VulkanDeviceState, decode_venus_replies, decode_venus_stream,
-    encode_venus_command, encode_venus_reply,
+    VkResult, VkSemaphore, VkSwapchain, VulkanDeviceState, decode_venus_replies,
+    decode_venus_stream, encode_venus_command, encode_venus_reply,
 };
 
 const VULKAN_SLAB_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB fits inside 8.09 MiB GOP_VRAM_RESERVE
@@ -233,6 +237,87 @@ impl NativeVulkanDevice {
         Ok(handle)
     }
 
+    /// Loads precompiled `sm_75` vertex and pixel stages directly from a `CRNP` shader archive.
+    #[allow(dead_code)]
+    pub fn create_graphics_pipeline_from_crnp(
+        &mut self,
+        pack: &[u8],
+        vs_key: CrnpStageKey,
+        fs_key: CrnpStageKey,
+        alpha_blend: bool,
+    ) -> Result<VkPipeline, String> {
+        let vs_raw = lookup_crnp_key(pack, vs_key)
+            .ok_or_else(|| String::from("vertex stage not found in CRNP archive"))?;
+        let fs_raw = lookup_crnp_key(pack, fs_key)
+            .ok_or_else(|| String::from("pixel stage not found in CRNP archive"))?;
+        let vs = parse_crnv(vs_raw).ok_or_else(|| String::from("corrupt vertex CRNV blob"))?;
+        let fs = parse_crnv(fs_raw).ok_or_else(|| String::from("corrupt pixel CRNV blob"))?;
+        self.create_graphics_pipeline(
+            &vs.hdr,
+            vs.code,
+            vs.num_gprs,
+            &fs.hdr,
+            fs.code,
+            fs.num_gprs,
+            alpha_blend,
+        )
+    }
+
+    /// Allocates a multi-buffered `DEVICE_LOCAL` VRAM swapchain ready for zero-copy PDISP scanout.
+    pub fn create_swapchain_vram(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: VkFormat,
+        image_count: usize,
+    ) -> Result<(VkSwapchain, Vec<(VkImage, VkDeviceMemory)>), String> {
+        let count = image_count.clamp(2, 4);
+        let mut pairs = Vec::with_capacity(count);
+        let mut handles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let img = self
+                .state
+                .create_image(
+                    width,
+                    height,
+                    format,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT
+                        | VK_IMAGE_USAGE_STORAGE
+                        | VK_IMAGE_USAGE_SAMPLED
+                        | VK_IMAGE_USAGE_TRANSFER_SRC,
+                )
+                .map_err(|r| format!("swapchain create_image failed: {r:?}"))?;
+            let bytes = self.state.image_byte_size(img).unwrap();
+            let mem = self.alloc_vram(bytes, 4096)?;
+            self.state
+                .bind_image_memory(img, mem, 0)
+                .map_err(|r| format!("swapchain bind_image_memory failed: {r:?}"))?;
+            handles.push(img);
+            pairs.push((img, mem));
+        }
+        let sc = self
+            .state
+            .create_swapchain(width, height, format, handles)
+            .map_err(|r| format!("create_swapchain failed: {r:?}"))?;
+        Ok((sc, pairs))
+    }
+
+    /// Presents one acquired swapchain image directly from VRAM to PDISP GOP scanout (`0` CPU copy).
+    pub fn queue_present_swapchain(
+        &mut self,
+        swapchain: VkSwapchain,
+        image_index: u32,
+        dst_x: u32,
+        dst_y: u32,
+        pace_vsync: bool,
+    ) -> Result<nvgpu_ui::PresentStats, String> {
+        let img = self
+            .state
+            .record_swapchain_present(swapchain, image_index)
+            .map_err(|r| format!("swapchain present failed: {r:?}"))?;
+        self.queue_present_khr(img, dst_x, dst_y, pace_vsync)
+    }
+
     pub fn create_compute_pipeline(
         &mut self,
         kernel: &'static NvKernelBlob,
@@ -301,22 +386,36 @@ impl NativeVulkanDevice {
                     clear_rgba,
                     width,
                     height,
+                    depth_image,
+                    clear_depth,
                 } => {
                     let (img_va, img) = self
                         .state
                         .image_gpu_va(color_image)
                         .ok_or_else(|| String::from("unbound color VkImage"))?;
+                    let has_depth = depth_image.is_some();
                     emit_init_3d_context(&mut pb);
                     GraphicsPipelineState {
                         width,
                         height,
                         alpha_blend: false,
-                        depth_test: false,
-                        depth_write: false,
+                        depth_test: has_depth,
+                        depth_write: has_depth,
                         msaa_mode: 0,
                     }
                     .emit_pushbuffer(&mut pb);
                     emit_bind_color_target_pitch(&mut pb, img_va, width, height, img.pitch_bytes);
+                    if let Some(d_img) = depth_image {
+                        let (d_va, _) = self
+                            .state
+                            .image_gpu_va(d_img)
+                            .ok_or_else(|| String::from("unbound depth VkImage"))?;
+                        emit_bind_depth_target(&mut pb, d_va, width, height, 4, ZT_FORMAT_ZF32);
+                        emit_depth_func(&mut pb, 0x0203); // GL_LEQUAL
+                        if let Some(z) = clear_depth {
+                            emit_clear_depth_stencil(&mut pb, Some(z), None);
+                        }
+                    }
                     if load_op == VkAttachmentLoadOp::Clear {
                         emit_clear_color(&mut pb, clear_rgba);
                     }
@@ -423,6 +522,22 @@ impl NativeVulkanDevice {
                         encode_vertex_attr(binding, 8, ATTR_FMT_R32_G32_B32_A32, ATTR_NUM_FLOAT),
                     );
                 }
+                RecordedCmd::BindIndexBuffer {
+                    buffer,
+                    offset,
+                    is_u32,
+                } => {
+                    let (va, len) = self
+                        .state
+                        .buffer_gpu_va(buffer)
+                        .ok_or_else(|| String::from("unbound index VkBuffer"))?;
+                    emit_bind_index_buffer(
+                        &mut pb,
+                        va + offset,
+                        len.saturating_sub(offset) as u32,
+                        is_u32,
+                    );
+                }
                 RecordedCmd::BindUniformBuffer {
                     pixel_stage,
                     slot,
@@ -441,6 +556,59 @@ impl NativeVulkanDevice {
                     };
                     emit_bind_cbuf(&mut pb, group, slot, va + offset, size);
                 }
+                RecordedCmd::BindDescriptorSet {
+                    pixel_stage,
+                    descriptor_set,
+                } => {
+                    let ds = *self
+                        .state
+                        .descriptor_sets
+                        .get(&descriptor_set)
+                        .ok_or_else(|| String::from("invalid VkDescriptorSet"))?;
+                    if let Some((slot, buf, offset, size)) = ds.uniform_buffer {
+                        let (va, _) = self
+                            .state
+                            .buffer_gpu_va(buf)
+                            .ok_or_else(|| String::from("unbound descriptor UBO"))?;
+                        let group = if pixel_stage {
+                            BIND_GROUP_PIXEL
+                        } else {
+                            BIND_GROUP_VERTEX
+                        };
+                        emit_bind_cbuf(&mut pb, group, slot, va + offset, size);
+                    }
+                    if let Some((img_h, samp_h)) = ds.sampled_image {
+                        let (img_va, img) = self
+                            .state
+                            .image_gpu_va(img_h)
+                            .ok_or_else(|| String::from("unbound descriptor VkImage"))?;
+                        let samp = *self
+                            .state
+                            .samplers
+                            .get(&samp_h)
+                            .ok_or_else(|| String::from("invalid VkSampler"))?;
+                        let bgra = matches!(img.format, VkFormat::B8G8R8A8Unorm | VkFormat::B8G8R8A8Srgb);
+                        let tic = TicDesc::pitch_2d_rgba8(img_va, img.width, img.height, img.pitch_bytes, bgra);
+                        let addr = if samp.clamp_to_edge {
+                            SamplerAddress::ClampToEdge
+                        } else {
+                            SamplerAddress::Wrap
+                        };
+                        let filt = if samp.linear_filter {
+                            SamplerFilter::Linear
+                        } else {
+                            SamplerFilter::Nearest
+                        };
+                        let tsc = TscDesc::new(addr, addr, filt, filt, false);
+                        let pool_mem = self.alloc_vram(512, 256)?;
+                        let pool_va = self.state.memories.get(&pool_mem).unwrap().gpu_va;
+                        let mut pool_bytes = [0u8; 512];
+                        pool_bytes[0..32].copy_from_slice(&tic.to_bytes());
+                        pool_bytes[256..288].copy_from_slice(&tsc.to_bytes());
+                        self.upload_memory(pool_mem, 0, &pool_bytes)?;
+                        emit_bind_tex_pools(&mut pb, pool_va, 1, pool_va + 256, 1);
+                    }
+                }
                 RecordedCmd::Draw {
                     vertex_count,
                     instance_count,
@@ -452,6 +620,23 @@ impl NativeVulkanDevice {
                         BEGIN_OP_TRIANGLES,
                         first_vertex,
                         vertex_count,
+                        first_instance,
+                        instance_count,
+                    );
+                }
+                RecordedCmd::DrawIndexed {
+                    index_count,
+                    instance_count,
+                    first_index,
+                    vertex_offset,
+                    first_instance,
+                } => {
+                    emit_draw_indexed_instanced(
+                        &mut pb,
+                        BEGIN_OP_TRIANGLES,
+                        first_index,
+                        index_count,
+                        vertex_offset,
                         first_instance,
                         instance_count,
                     );
@@ -818,32 +1003,39 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     let timeline = dev.state.create_semaphore(0);
     let fence = dev.state.create_fence(false);
 
-    // ---- 1. 3D Graphics Render Pass (256x256 RGBA8 on TURING_A 0xC597) ----
+    // ---- 1. Double-Buffered Swapchain + Indexed 3D Quad Render Pass (0xC597) ----
     const W: u32 = 256;
     const H: u32 = 256;
-    let rt_img = dev
+    let (swapchain, sc_pairs) = dev.create_swapchain_vram(W, H, VkFormat::R8G8B8A8Unorm, 2)?;
+    let (sc_idx0, rt_img) = dev
         .state
-        .create_image(
-            W,
-            H,
-            VkFormat::R8G8B8A8Unorm,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT | VK_IMAGE_USAGE_TRANSFER_SRC,
-        )
-        .map_err(|r| format!("create_image rt failed: {r:?}"))?;
+        .acquire_next_image(swapchain)
+        .map_err(|r| format!("acquire_next_image 0 failed: {r:?}"))?;
+    let (sc_idx1, comp_img) = dev
+        .state
+        .acquire_next_image(swapchain)
+        .map_err(|r| format!("acquire_next_image 1 failed: {r:?}"))?;
+    let rt_mem = sc_pairs[sc_idx0 as usize].1;
+    let comp_mem = sc_pairs[sc_idx1 as usize].1;
     let rt_bytes = dev.state.image_byte_size(rt_img).unwrap();
-    let rt_mem = dev.alloc_vram(rt_bytes, 4096)?;
-    dev.state
-        .bind_image_memory(rt_img, rt_mem, 0)
-        .map_err(|r| format!("bind_image_memory rt failed: {r:?}"))?;
+    let comp_bytes = dev.state.image_byte_size(comp_img).unwrap();
+    let comp_va = dev.state.image_gpu_va(comp_img).unwrap().0;
 
-    let verts: [f32; 18] = [
-        -1.0, -1.0, 1.0, 0.0, 0.0, 1.0, // red
-        1.0, -1.0, 0.0, 1.0, 0.0, 1.0, // green
-        0.0, 1.0, 0.0, 0.0, 1.0, 1.0, // blue
+    // 4-vertex indexed quad rendered via 6 u16 indices (`vkCmdBindIndexBuffer` + `vkCmdDrawIndexed`).
+    let verts: [f32; 24] = [
+        -1.0, -1.0, 1.0, 0.15, 0.2, 1.0, // v0 bottom-left red
+        1.0, -1.0, 0.15, 1.0, 0.3, 1.0, // v1 bottom-right green
+        1.0, 1.0, 0.2, 0.4, 1.0, 1.0, // v2 top-right blue
+        -1.0, 1.0, 1.0, 0.85, 0.2, 1.0, // v3 top-left gold
     ];
-    let mut vb_bytes = [0u8; 72];
+    let mut vb_bytes = [0u8; 96];
     for (i, f) in verts.iter().enumerate() {
         vb_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    }
+    let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+    let mut ib_bytes = [0u8; 12];
+    for (i, idx) in indices.iter().enumerate() {
+        ib_bytes[i * 2..i * 2 + 2].copy_from_slice(&idx.to_le_bytes());
     }
     let vb = dev
         .state
@@ -855,8 +1047,18 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
         .map_err(|r| format!("bind_buffer_memory vb failed: {r:?}"))?;
     dev.upload_memory(vb_mem, 0, &vb_bytes)?;
 
+    let ib = dev
+        .state
+        .create_buffer(ib_bytes.len() as u64, VK_BUFFER_USAGE_INDEX_BUFFER)
+        .map_err(|r| format!("create_buffer ib failed: {r:?}"))?;
+    let ib_mem = dev.alloc_vram(256, 256)?;
+    dev.state
+        .bind_buffer_memory(ib, ib_mem, 0)
+        .map_err(|r| format!("bind_buffer_memory ib failed: {r:?}"))?;
+    dev.upload_memory(ib_mem, 0, &ib_bytes)?;
+
     let mut ubo_bytes = [0u8; 256];
-    for (i, f) in [0.85f32, 0.85, 0.0, 0.0].iter().enumerate() {
+    for (i, f) in [0.75f32, 0.75, 0.0, 0.0].iter().enumerate() {
         ubo_bytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
     }
     let ubo = dev
@@ -868,6 +1070,11 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
         .bind_buffer_memory(ubo, ubo_mem, 0)
         .map_err(|r| format!("bind_buffer_memory ubo failed: {r:?}"))?;
     dev.upload_memory(ubo_mem, 0, &ubo_bytes)?;
+
+    let sampler = dev.state.create_sampler(true, true);
+    let desc_set = dev
+        .state
+        .create_descriptor_set(Some((2, ubo, 0, 256)), Some((comp_img, sampler)));
 
     let gfx_pipe = dev.create_graphics_pipeline(
         &nvgpu_3d_shaders::VB_UBO_VS_HDR,
@@ -887,6 +1094,8 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
         clear_rgba: [16.0 / 255.0, 24.0 / 255.0, 48.0 / 255.0, 1.0],
         width: W,
         height: H,
+        depth_image: None,
+        clear_depth: None,
     });
     let _ = cb_gfx.push(RecordedCmd::BindPipeline {
         bind_point: VkPipelineBindPoint::Graphics,
@@ -898,17 +1107,20 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
         offset: 0,
         stride: 24,
     });
-    let _ = cb_gfx.push(RecordedCmd::BindUniformBuffer {
-        pixel_stage: false,
-        slot: 2,
-        buffer: ubo,
+    let _ = cb_gfx.push(RecordedCmd::BindIndexBuffer {
+        buffer: ib,
         offset: 0,
-        size: 256,
+        is_u32: false,
     });
-    let _ = cb_gfx.push(RecordedCmd::Draw {
-        vertex_count: 3,
+    let _ = cb_gfx.push(RecordedCmd::BindDescriptorSet {
+        pixel_stage: false,
+        descriptor_set: desc_set,
+    });
+    let _ = cb_gfx.push(RecordedCmd::DrawIndexed {
+        index_count: 6,
         instance_count: 1,
-        first_vertex: 0,
+        first_index: 0,
+        vertex_offset: 0,
         first_instance: 0,
     });
     let _ = cb_gfx.push(RecordedCmd::EndRenderPass);
@@ -933,22 +1145,7 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
         && center_px[3] == 255
         && (center_px[0] > 40 || center_px[1] > 40 || center_px[2] > 40);
 
-    // ---- 2. Compute Pipeline (256x256 on TURING_COMPUTE_A 0xC5C0) ----
-    let comp_img = dev
-        .state
-        .create_image(
-            W,
-            H,
-            VkFormat::B8G8R8A8Unorm,
-            VK_IMAGE_USAGE_STORAGE | VK_IMAGE_USAGE_TRANSFER_SRC,
-        )
-        .map_err(|r| format!("create_image comp failed: {r:?}"))?;
-    let comp_bytes = dev.state.image_byte_size(comp_img).unwrap();
-    let comp_mem = dev.alloc_vram(comp_bytes, 4096)?;
-    let comp_va = dev
-        .state
-        .bind_image_memory(comp_img, comp_mem, 0)
-        .map_err(|r| format!("bind_image_memory comp failed: {r:?}"))?;
+    // ---- 2. Compute Pipeline into Swapchain Image 1 (256x256 on TURING_COMPUTE_A 0xC5C0) ----
     let is_bgrx = nvgpu_ui::gop_geometry().is_none_or(|(_, _, _, bgrx)| bgrx);
     let mut comp_params = [0u8; 28];
     comp_params[0..8].copy_from_slice(&comp_va.to_le_bytes());
@@ -1026,10 +1223,10 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     dev.download_memory(dst_mem, 0, &mut copied)?;
     let dma_ok = copied == pattern;
 
-    // ---- 4. Zero-Copy VRAM-to-PDISP Direct Scanout (`vkQueuePresentKHR`) ----
+    // ---- 4. Zero-Copy Swapchain VRAM-to-PDISP Direct Scanout (`vkQueuePresentKHR`) ----
     let (present_us, present_seq, present_ok) = if present_to_screen {
-        let p1 = dev.queue_present_khr(rt_img, 64, 64, false)?;
-        let p2 = dev.queue_present_khr(comp_img, 336, 64, false)?;
+        let p1 = dev.queue_present_swapchain(swapchain, sc_idx0, 64, 64, false)?;
+        let p2 = dev.queue_present_swapchain(swapchain, sc_idx1, 336, 64, false)?;
         let us = p1.elapsed_us.saturating_add(p2.elapsed_us);
         LAST_PRESENT_US.store(us, Ordering::Relaxed);
         (us, p2.present_seq, !p1.skipped_busy && !p2.skipped_busy)
@@ -1105,17 +1302,22 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     let fence_sig = dev.state.fences.get(&fence).is_some_and(|f| f.signaled);
 
     // Clean teardown of all bench handles inside `dev.state`.
+    let _ = dev.state.destroy_swapchain(swapchain);
+    let _ = dev.state.destroy_descriptor_set(desc_set);
+    let _ = dev.state.destroy_sampler(sampler);
     let _ = dev.state.destroy_semaphore(timeline);
     let _ = dev.state.destroy_fence(fence);
     let _ = dev.state.destroy_image(rt_img);
     let _ = dev.state.destroy_image(comp_img);
     let _ = dev.state.destroy_buffer(vb);
+    let _ = dev.state.destroy_buffer(ib);
     let _ = dev.state.destroy_buffer(ubo);
     let _ = dev.state.destroy_buffer(src_buf);
     let _ = dev.state.destroy_buffer(dst_buf);
     let _ = dev.state.free_memory(rt_mem);
     let _ = dev.state.free_memory(comp_mem);
     let _ = dev.state.free_memory(vb_mem);
+    let _ = dev.state.free_memory(ib_mem);
     let _ = dev.state.free_memory(ubo_mem);
     let _ = dev.state.free_memory(src_mem);
     let _ = dev.state.free_memory(dst_mem);
@@ -1135,7 +1337,7 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     let head_vline = nvgpu_ui::raster_head_pos().map_or(0, |p| p.vline);
 
     Ok(format!(
-        "{{\"ok\":{},\"device\":{:?},\"linux_gpu_vm_used\":false,\"vram_mode\":{:?},\"init_us\":{},\"render_3d\":{{\"ok\":{},\"us\":{},\"size\":\"256x256\",\"corner_rgba\":[{},{},{},{}],\"center_rgba\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\"}},\"compute\":{{\"ok\":{},\"us\":{},\"size\":\"256x256\",\"fnv1a64\":\"{:#018x}\"}},\"dma_copy_1mib\":{{\"ok\":{},\"us\":{},\"approx_mib_s\":{}}},\"zero_copy_present\":{{\"ok\":{},\"us\":{},\"present_seq\":{},\"pdisp_vline\":{},\"cpu_bytes_copied\":0}},\"venus_native\":{{\"ok\":{},\"cmds\":{},\"replies\":{},\"us\":{}}},\"timeline_semaphore\":{},\"fence_signaled\":{},\"slab_used_kib\":{}}}\n",
+        "{{\"ok\":{},\"device\":{:?},\"linux_gpu_vm_used\":false,\"vram_mode\":{:?},\"init_us\":{},\"swapchain\":{{\"images\":2,\"indexed_quad\":true,\"tic_tsc_bound\":true}},\"render_3d\":{{\"ok\":{},\"us\":{},\"size\":\"256x256\",\"corner_rgba\":[{},{},{},{}],\"center_rgba\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\"}},\"compute\":{{\"ok\":{},\"us\":{},\"size\":\"256x256\",\"fnv1a64\":\"{:#018x}\"}},\"dma_copy_1mib\":{{\"ok\":{},\"us\":{},\"approx_mib_s\":{}}},\"zero_copy_present\":{{\"ok\":{},\"us\":{},\"present_seq\":{},\"pdisp_vline\":{},\"cpu_bytes_copied\":0}},\"venus_native\":{{\"ok\":{},\"cmds\":{},\"replies\":{},\"us\":{}}},\"timeline_semaphore\":{},\"fence_signaled\":{},\"slab_used_kib\":{}}}\n",
         all_ok,
         dev.props.device_name,
         vram_arbiter::mode().as_str(),
@@ -1168,5 +1370,46 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
         sem_val,
         fence_sig,
         dev.bump_off >> 10,
+    ))
+}
+
+/// Decodes a hex-encoded VirtIO-GPU Venus wire stream and executes it natively on bare-metal
+/// CranOS Vulkan (`NativeVulkanDevice`) with zero Linux `gpu-service` VM.
+pub fn execute_venus_hex(hex: &str) -> Result<String, String> {
+    let hex = hex.trim();
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || hex.len() > 131_072 {
+        return Err(String::from("invalid Venus hex command stream length"));
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    let raw = hex.as_bytes();
+    let hex_val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    for pair in raw.chunks_exact(2) {
+        let hi = hex_val(pair[0]).ok_or_else(|| String::from("invalid hex nibble"))?;
+        let lo = hex_val(pair[1]).ok_or_else(|| String::from("invalid hex nibble"))?;
+        bytes.push((hi << 4) | lo);
+    }
+    let _ = ensure_turing_ready()?;
+    let mut dev = NativeVulkanDevice::create()?;
+    let t0 = cpu::now_nanos();
+    let (cmds, reply_bytes) = dev.execute_venus_stream(&bytes)?;
+    let us = cpu::now_nanos().saturating_sub(t0) / 1000;
+    let mut reply_hex = String::with_capacity(reply_bytes.len() * 2);
+    for b in &reply_bytes {
+        use core::fmt::Write;
+        let _ = write!(&mut reply_hex, "{b:02x}");
+    }
+    Ok(format!(
+        "{{\"ok\":true,\"linux_gpu_vm_used\":false,\"cmds\":{},\"reply_bytes\":{},\"us\":{},\"reply_hex\":{:?}}}\n",
+        cmds,
+        reply_bytes.len(),
+        us,
+        reply_hex,
     ))
 }

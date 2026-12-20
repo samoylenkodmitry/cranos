@@ -811,6 +811,37 @@ pub(crate) fn with_shadow_bytes<R>(f: impl FnOnce(u32, u32, usize, &[u8]) -> R) 
     Some(f(fb.width, fb.height, stride_bytes, bytes))
 }
 
+/// Visits every visible cursor mask pixel `(x, y, packed_xrgb)` for software scanout overlays.
+pub(crate) fn for_each_cursor_pixel(mut f: impl FnMut(u32, u32, u32)) {
+    let snap = cursor_snapshot();
+    if !snap.on {
+        return;
+    }
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &*ptr };
+    let black = fb.pack_rgb(8, 12, 20);
+    let white = fb.pack_rgb(248, 250, 252);
+    for (row, mask_row) in CURSOR_MASK.iter().enumerate() {
+        let py = snap.y.saturating_add(row as u32);
+        if py >= fb.height {
+            break;
+        }
+        for (col, &m) in mask_row.iter().enumerate() {
+            if m == 0 {
+                continue;
+            }
+            let px = snap.x.saturating_add(col as u32);
+            if px >= fb.width {
+                break;
+            }
+            f(px, py, if m == 1 { black } else { white });
+        }
+    }
+}
+
 /// Copies the live desktop RAM shadow buffer into a packed byte buffer for PNG capture.
 pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFormat, Vec<u8>)> {
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);

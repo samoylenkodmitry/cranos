@@ -1430,7 +1430,7 @@ pub fn notify_service_vm_exited(error: Option<String>) {
             ServiceState::Idle => false,
         };
         if should_reset {
-            DRM_SCANOUT_ACTIVE.store(false, Ordering::Release);
+            reset_drm_scanout_state();
             *guard = ServiceState::Idle;
         }
     }
@@ -2657,6 +2657,35 @@ pub fn display_outputs_snapshot() -> Option<cranos_runtime::gpu_protocol::displa
 
 static DRM_SCANOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_DRM_BLIT_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_DRM_CONTENT_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_DRM_CURSOR_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn reset_drm_scanout_state() {
+    DRM_SCANOUT_ACTIVE.store(false, Ordering::Release);
+    LAST_DRM_BLIT_NS.store(0, Ordering::Release);
+    LAST_DRM_CONTENT_SEQ.store(u64::MAX, Ordering::Release);
+    LAST_DRM_CURSOR_SEQ.store(u64::MAX, Ordering::Release);
+}
+
+fn write_scatter_gather_pixel(ranges: &[Range<u64>], byte_offset: usize, px: u32) {
+    let mut rem = byte_offset;
+    for r in ranges {
+        let len = (r.end - r.start) as usize;
+        if rem + 4 <= len {
+            let dst = (r.start + rem as u64) as *mut u8;
+            // SAFETY: `ranges` were validated by `validate_host_slot_pfn_runs` as WB
+            // GPU-service RAM and `HOST_SLOT_ACTIVE_WRITERS` pins VM RAM across the write.
+            unsafe {
+                core::ptr::copy_nonoverlapping(px.to_le_bytes().as_ptr(), dst, 4);
+            }
+            return;
+        }
+        if rem < len {
+            return;
+        }
+        rem -= len;
+    }
+}
 
 /// Enqueues a non-blocking DRM/KMS mode change on the active GPU service (`OP_DISPLAY_SET_MODE`).
 pub fn request_display_mode(
@@ -2731,6 +2760,8 @@ pub fn take_display_mode_result(
     if let Some(Ok(Some(ref inv))) = res {
         let any_active = inv.items.iter().any(|o| o.crtc != 0);
         DRM_SCANOUT_ACTIVE.store(any_active, Ordering::Release);
+        LAST_DRM_CONTENT_SEQ.store(u64::MAX, Ordering::Release);
+        LAST_DRM_CURSOR_SEQ.store(u64::MAX, Ordering::Release);
         if any_active {
             LAST_DRM_BLIT_NS.store(0, Ordering::Release);
             present_drm_displays_if_active(0);
@@ -2741,12 +2772,20 @@ pub fn take_display_mode_result(
 
 /// Streams the live CranOS desktop shadow framebuffer into the pinned GPU-service DRM scanout
 /// buffer and triggers a non-blocking `OP_DISPLAY_SCANOUT_BLIT` to every active CRTC (`eDP-1` +
-/// external HDMI/DP outputs). Zero-cost atomic early-out when DRM KMS scanout is inactive.
+/// external HDMI/DP outputs). Zero-cost atomic early-out when DRM KMS scanout is inactive or
+/// when neither desktop pixels nor cursor state changed since the last scanout blit.
 pub fn present_drm_displays_if_active(now_ns: u64) {
     if !DRM_SCANOUT_ACTIVE.load(Ordering::Acquire) {
         return;
     }
+    let content_seq = crate::fb::content_seq();
+    let cursor_seq = crate::fb::cursor_snapshot().seq;
     if now_ns != 0 {
+        if content_seq == LAST_DRM_CONTENT_SEQ.load(Ordering::Acquire)
+            && cursor_seq == LAST_DRM_CURSOR_SEQ.load(Ordering::Acquire)
+        {
+            return;
+        }
         let prev = LAST_DRM_BLIT_NS.load(Ordering::Acquire);
         if now_ns.saturating_sub(prev) < 16_000_000 {
             return;
@@ -2801,6 +2840,17 @@ pub fn present_drm_displays_if_active(now_ns: u64) {
         .is_ok()
     })
     .unwrap_or(false);
+    if copied {
+        let pitch_usize = dst_pitch as usize;
+        crate::fb::for_each_cursor_pixel(|px, py, color| {
+            if px < dst_w && py < dst_h {
+                let off = (py as usize)
+                    .saturating_mul(pitch_usize)
+                    .saturating_add((px as usize).saturating_mul(4));
+                write_scatter_gather_pixel(&ranges, off, color);
+            }
+        });
+    }
     drop(_writer_guard);
     if !copied {
         return;
@@ -2821,7 +2871,16 @@ pub fn present_drm_displays_if_active(now_ns: u64) {
         }
     }
     if wake {
-        LAST_DRM_BLIT_NS.store(if now_ns != 0 { now_ns } else { crate::cpu::now_nanos() }, Ordering::Release);
+        LAST_DRM_CONTENT_SEQ.store(content_seq, Ordering::Release);
+        LAST_DRM_CURSOR_SEQ.store(cursor_seq, Ordering::Release);
+        LAST_DRM_BLIT_NS.store(
+            if now_ns != 0 {
+                now_ns
+            } else {
+                crate::cpu::now_nanos()
+            },
+            Ordering::Release,
+        );
         notify_service_tx_ready();
     }
 }
@@ -3038,7 +3097,7 @@ pub fn stop_idle_service(force: bool) -> Result<bool, String> {
             }
         };
         if should_reset {
-            DRM_SCANOUT_ACTIVE.store(false, Ordering::Release);
+            reset_drm_scanout_state();
             *guard = ServiceState::Idle;
         }
         (started, gen_opt)
@@ -3081,7 +3140,7 @@ fn release_client_ref() {
             ServiceState::Idle => false,
         };
         if should_reset {
-            DRM_SCANOUT_ACTIVE.store(false, Ordering::Release);
+            reset_drm_scanout_state();
             *guard = ServiceState::Idle;
         }
     }

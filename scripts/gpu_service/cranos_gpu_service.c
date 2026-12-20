@@ -2515,6 +2515,7 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < MAX_PINNED_BLOBS; i++) {
         release_pin_entry(&g_pins[i]);
     }
+    display_modeset_cleanup(&disp_state);
     free(req_buf);
     free(resp_buf);
     free(in_rx);

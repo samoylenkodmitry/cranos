@@ -100,6 +100,7 @@ struct persistent_display_state {
     uint32_t src_w;
     uint32_t src_h;
     uint32_t src_pitch;
+    bool src_valid;
 };
 
 static void display_blit_one(const struct persistent_display_state *st,
@@ -108,6 +109,8 @@ static void display_blit_one(const struct persistent_display_state *st,
         return;
     if (!st->src_w || !st->src_h || !fb->width || !fb->height)
         return;
+    // Scratch row in cached system RAM so we NEVER read back from WC/UC PCIe BAR1 VRAM.
+    static uint32_t row_buf[4096];
     uint8_t *dst_base = (uint8_t *)fb->map;
     uint32_t sw = st->src_w;
     uint32_t sh = st->src_h;
@@ -122,42 +125,56 @@ static void display_blit_one(const struct persistent_display_state *st,
         }
         return;
     }
-    if (dw == sw * 2u && dh == sh * 2u) {
+    if (dw == sw * 2u && dh == sh * 2u && dw <= 4096u) {
         size_t dst_row_bytes = (size_t)dw * 4u;
         for (uint32_t y = 0; y < sh; ++y) {
             const uint32_t *src_row =
                 (const uint32_t *)(st->src_map + (size_t)y * st->src_pitch);
-            uint32_t *dst_row0 =
-                (uint32_t *)(dst_base + (size_t)(y * 2u) * fb->pitch);
-            uint32_t *dst_row1 =
-                (uint32_t *)(dst_base + (size_t)(y * 2u + 1u) * fb->pitch);
             for (uint32_t x = 0; x < sw; ++x) {
                 uint32_t px = src_row[x];
-                dst_row0[x * 2u] = px;
-                dst_row0[x * 2u + 1u] = px;
+                row_buf[x * 2u] = px;
+                row_buf[x * 2u + 1u] = px;
             }
-            memcpy(dst_row1, dst_row0, dst_row_bytes);
+            memcpy(dst_base + (size_t)(y * 2u) * fb->pitch, row_buf, dst_row_bytes);
+            memcpy(dst_base + (size_t)(y * 2u + 1u) * fb->pitch, row_buf, dst_row_bytes);
         }
         return;
     }
+    size_t dst_row_bytes = (size_t)dw * 4u;
     for (uint32_t y = 0; y < dh; ++y) {
         uint32_t sy = (uint32_t)(((uint64_t)y * sh) / dh);
         const uint32_t *src_row =
             (const uint32_t *)(st->src_map + (size_t)sy * st->src_pitch);
-        uint32_t *dst_row = (uint32_t *)(dst_base + (size_t)y * fb->pitch);
-        for (uint32_t x = 0; x < dw; ++x) {
-            uint32_t sx = (uint32_t)(((uint64_t)x * sw) / dw);
-            dst_row[x] = src_row[sx];
+        if (dw <= 4096u) {
+            for (uint32_t x = 0; x < dw; ++x) {
+                uint32_t sx = (uint32_t)(((uint64_t)x * sw) / dw);
+                row_buf[x] = src_row[sx];
+            }
+            memcpy(dst_base + (size_t)y * fb->pitch, row_buf, dst_row_bytes);
+        } else {
+            uint32_t *dst_row = (uint32_t *)(dst_base + (size_t)y * fb->pitch);
+            for (uint32_t x = 0; x < dw; ++x) {
+                uint32_t sx = (uint32_t)(((uint64_t)x * sw) / dw);
+                dst_row[x] = src_row[sx];
+            }
         }
     }
 }
 
-static uint32_t display_scanout_blit(const struct persistent_display_state *st) {
+static uint32_t display_scanout_blit(struct persistent_display_state *st) {
     if (!st || !st->src_map)
         return CRANOS_GPU_ERR_INVALID;
-    for (unsigned i = 0; i < st->output_count; ++i) {
-        if (st->outputs[i].fb_id && st->outputs[i].map)
-            display_blit_one(st, &st->outputs[i]);
+    st->src_valid = true;
+    // Blit 1:1 native outputs (e.g. eDP-1) first, then scaled external displays (e.g. 4K HDMI).
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned i = 0; i < st->output_count; ++i) {
+            const struct display_dumb_fb *fb = &st->outputs[i];
+            if (!fb->fb_id || !fb->map)
+                continue;
+            bool native = (fb->width == st->src_w && fb->height == st->src_h);
+            if ((pass == 0) == native)
+                display_blit_one(st, fb);
+        }
     }
     return CRANOS_GPU_OK;
 }
@@ -196,6 +213,7 @@ static uint32_t display_scanout_setup(struct persistent_display_state *st,
     st->src_w = req->width;
     st->src_h = req->height;
     st->src_pitch = req->pitch;
+    st->src_valid = false;
     size_t run_bytes = (size_t)slot->reply.map.pfn_run_count * sizeof(*slot->runs);
     memcpy(resp_buf, &slot->reply, sizeof(slot->reply));
     memcpy(resp_buf + sizeof(slot->reply), slot->runs, run_bytes);
@@ -243,12 +261,45 @@ static int display_dumb_create(int fd, uint32_t w, uint32_t h, struct display_du
         return -1;
     }
     out->map = map;
-    // Fill with CranOS dark desktop slate (#0b1220) so the monitor locks onto a clean frame.
-    uint32_t *px = (uint32_t *)map;
-    size_t count = (size_t)creq.size / 4u;
-    for (size_t i = 0; i < count; ++i)
-        px[i] = 0x000b1220u;
+    // Fill with CranOS dark desktop slate (#0b1220) via cached RAM row bursts (zero VRAM reads).
+    static uint32_t slate_row[4096];
+    static bool slate_init = false;
+    if (!slate_init) {
+        for (unsigned i = 0; i < 4096u; ++i)
+            slate_row[i] = 0x000b1220u;
+        slate_init = true;
+    }
+    uint8_t *dst = (uint8_t *)map;
+    if (w <= 4096u) {
+        size_t row_bytes = (size_t)w * 4u;
+        for (uint32_t y = 0; y < h; ++y)
+            memcpy(dst + (size_t)y * creq.pitch, slate_row, row_bytes);
+    } else {
+        uint32_t *px = (uint32_t *)map;
+        size_t count = (size_t)creq.size / 4u;
+        for (size_t i = 0; i < count; ++i)
+            px[i] = 0x000b1220u;
+    }
     return 0;
+}
+
+static void display_modeset_cleanup(struct persistent_display_state *st) {
+    if (!st)
+        return;
+    if (st->drm_fd >= 0) {
+        for (unsigned i = 0; i < st->output_count; ++i)
+            display_dumb_destroy(st->drm_fd, &st->outputs[i]);
+        close(st->drm_fd);
+        st->drm_fd = -1;
+    }
+    st->output_count = 0;
+    if (st->src_map && st->src_map != MAP_FAILED && st->src_bytes > 0) {
+        munmap((void *)st->src_map, st->src_bytes);
+        st->src_map = NULL;
+        st->src_bytes = 0;
+    }
+    st->src_valid = false;
+    host_slot_release(&st->src_slot);
 }
 
 static uint32_t display_mode_millihz(const drmModeModeInfo *m) {
@@ -397,7 +448,7 @@ static void display_ensure_edp_active(struct persistent_display_state *st,
                     display_dumb_create(st->drm_fd, mode.hdisplay, mode.vdisplay, &fb) == 0) {
                     fb.connector_id = cid;
                     fb.crtc_id = crtc;
-                    if (st->src_map)
+                    if (st->src_map && st->src_valid)
                         display_blit_one(st, &fb);
                     if (drmModeSetCrtc(st->drm_fd, crtc, fb.fb_id, 0, 0,
                                        &cid, 1, &mode) == 0) {
@@ -488,7 +539,7 @@ static uint32_t display_apply_mode(struct persistent_display_state *st,
                     } else {
                         next_fb.connector_id = target->connector_id;
                         next_fb.crtc_id = crtc;
-                        if (st->src_map)
+                        if (st->src_map && st->src_valid)
                             display_blit_one(st, &next_fb);
                         if (drmModeSetCrtc(st->drm_fd, crtc, next_fb.fb_id, 0, 0,
                                            &target->connector_id, 1, &mode) != 0) {

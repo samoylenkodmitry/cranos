@@ -14,7 +14,7 @@ use crate::npt::NptTable;
 use crate::svm::GuestRegs;
 use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow};
-use cranos_runtime::guest_memory::GuestRamLayout;
+use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
 use cranos_runtime::venus_bridge::VenusBridge;
@@ -91,48 +91,48 @@ impl SplitQueue {
         *self = Self::default();
     }
 
-    unsafe fn pop_avail(&mut self, gbase: u64, ram_bytes: usize) -> Option<u16> {
+    unsafe fn pop_avail(&mut self, mem: &GuestMemTable) -> Option<u16> {
         if !self.ready || self.num == 0 {
             return None;
         }
         fence(Ordering::Acquire);
-        let avail_idx = unsafe { read_guest_u16(gbase, ram_bytes, self.driver.checked_add(2)?)? };
+        let avail_idx = unsafe { mem.read_u16(self.driver.checked_add(2)?)? };
         if self.last_avail == avail_idx {
             return None;
         }
         let slot = (self.last_avail % self.num) as u64;
-        let head = unsafe { read_guest_u16(gbase, ram_bytes, self.driver.checked_add(4 + slot * 2)?)? };
+        let head = unsafe { mem.read_u16(self.driver.checked_add(4 + slot * 2)?)? };
         self.last_avail = self.last_avail.wrapping_add(1);
         (head < self.num).then_some(head)
     }
 
-    unsafe fn read_desc(&self, gbase: u64, ram_bytes: usize, idx: u16) -> Option<(u64, u32, u16, u16)> {
+    unsafe fn read_desc(&self, mem: &GuestMemTable, idx: u16) -> Option<(u64, u32, u16, u16)> {
         if idx >= self.num {
             return None;
         }
         let base = self.desc.checked_add((idx as u64) * 16)?;
-        let addr = unsafe { read_guest_u64(gbase, ram_bytes, base)? };
-        let len = unsafe { read_guest_u32(gbase, ram_bytes, base + 8)? };
-        let flags = unsafe { read_guest_u16(gbase, ram_bytes, base + 12)? };
-        let next = unsafe { read_guest_u16(gbase, ram_bytes, base + 14)? };
+        let addr = unsafe { mem.read_u64(base)? };
+        let len = unsafe { mem.read_u32(base + 8)? };
+        let flags = unsafe { mem.read_u16(base + 12)? };
+        let next = unsafe { mem.read_u16(base + 14)? };
         Some((addr, len, flags, next))
     }
 
-    unsafe fn push_used(&mut self, gbase: u64, ram_bytes: usize, head: u16, written: u32) -> bool {
+    unsafe fn push_used(&mut self, mem: &GuestMemTable, head: u16, written: u32) -> bool {
         let Some(slot_off) = self.device.checked_add(4 + ((self.used_idx % self.num) as u64) * 8) else {
             return false;
         };
         let Some(idx_off) = self.device.checked_add(2) else {
             return false;
         };
-        if !unsafe { write_guest_u32(gbase, ram_bytes, slot_off, head as u32) }
-            || !unsafe { write_guest_u32(gbase, ram_bytes, slot_off + 4, written) }
+        if !unsafe { mem.write_u32(slot_off, head as u32) }
+            || !unsafe { mem.write_u32(slot_off + 4, written) }
         {
             return false;
         }
         fence(Ordering::Release);
         self.used_idx = self.used_idx.wrapping_add(1);
-        unsafe { write_guest_u16(gbase, ram_bytes, idx_off, self.used_idx) }
+        unsafe { mem.write_u16(idx_off, self.used_idx) }
     }
 }
 
@@ -683,8 +683,8 @@ impl<'a> MmioBus<'a> {
         &mut self,
         npt: &mut NptTable,
         flush_tlb: impl FnMut(),
-        gbase: u64,
-        ram_bytes: usize,
+        alloc_frame: impl FnMut() -> Option<u64>,
+        mem: &GuestMemTable,
     ) -> bool {
         let Some(venus) = self.venus.as_mut() else {
             return false;
@@ -693,8 +693,8 @@ impl<'a> MmioBus<'a> {
             venus.pump_completions(
                 npt,
                 flush_tlb,
-                gbase,
-                ram_bytes,
+                alloc_frame,
+                mem,
                 self.local_venus_bridge.as_deref_mut(),
             )
         }
@@ -702,32 +702,20 @@ impl<'a> MmioBus<'a> {
 
     /// Feeds queued host->guest framed requests into available RX buffers on `0xD000_5000`
     /// (GPU service / NVENC) and `0xD000_6000` (VR session bus).
-    pub unsafe fn pump_gpu_ctrl(&mut self, gbase: u64, ram_bytes: usize) -> bool {
-        unsafe { self.pump_gpu_ctrl_with_ram(gbase, ram_bytes, &mut |_, _| {}) }
-    }
-
     pub unsafe fn pump_gpu_ctrl_with_ram(
         &mut self,
-        gbase: u64,
-        ram_bytes: usize,
+        mem: &GuestMemTable,
         ensure_ram: &mut impl FnMut(u64, usize),
     ) -> bool {
         let mut progressed = false;
         if let Some((dev, role)) = self.gpu_ctrl.as_mut() {
             let role = *role;
-            progressed |= unsafe { pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram) };
+            progressed |= unsafe { pump_console_ctrl(dev, role, mem, ensure_ram) };
         }
         if let Some((dev, grant)) = self.vr_bus.as_mut() {
             let grant = *grant;
-            progressed |= unsafe {
-                pump_console_ctrl(
-                    dev,
-                    GpuCtrlRole::GuestVrBus(grant),
-                    gbase,
-                    ram_bytes,
-                    ensure_ram,
-                )
-            };
+            progressed |=
+                unsafe { pump_console_ctrl(dev, GpuCtrlRole::GuestVrBus(grant), mem, ensure_ram) };
         }
         progressed
     }
@@ -825,49 +813,45 @@ impl<'a> MmioBus<'a> {
     unsafe fn service_console(
         &mut self,
         qidx: usize,
-        gbase: u64,
-        ram_bytes: usize,
+        mem: &GuestMemTable,
         ensure_ram: &mut impl FnMut(u64, usize),
     ) {
         let mut budget = MAX_QUEUE_SIZE;
         while budget > 0 {
             budget -= 1;
-            let Some(head) = (unsafe { self.console.queues[qidx].pop_avail(gbase, ram_bytes) }) else {
+            let Some(head) = (unsafe { self.console.queues[qidx].pop_avail(mem) }) else {
                 break;
             };
             let mut idx = head;
             let mut written = 0u32;
             for _ in 0..MAX_QUEUE_SIZE {
                 let Some((addr, len, flags, next)) =
-                    (unsafe { self.console.queues[qidx].read_desc(gbase, ram_bytes, idx) })
+                    (unsafe { self.console.queues[qidx].read_desc(mem, idx) })
                 else {
                     break;
                 };
-                let layout = GuestRamLayout::new(ram_bytes);
                 let is_write = (flags & VRING_DESC_F_WRITE) != 0;
                 if qidx == 1 && !is_write {
                     let take = (len as usize).min(MAX_CONSOLE_BYTES.saturating_sub(self.console_out.len()));
-                    if let Some(host) = layout.host_addr(gbase, addr, take) {
+                    if take > 0 && mem.layout().gpa_to_offset(addr, take).is_some() {
                         ensure_ram(addr, take);
-                        let slice = unsafe { core::slice::from_raw_parts(host as *const u8, take) };
-                        self.console_out.extend_from_slice(slice);
+                        let start = self.console_out.len();
+                        self.console_out.resize(start + take, 0);
+                        if !unsafe { mem.read_bytes(addr, &mut self.console_out[start..]) } {
+                            self.console_out.truncate(start);
+                        }
                     }
                 } else if qidx == 0 && is_write {
                     let avail = self.console_rx.len().saturating_sub(self.console_rx_pos);
                     let take = (len as usize).min(avail);
-                    if take > 0
-                        && let Some(host) = layout.host_addr(gbase, addr, take)
-                    {
+                    if take > 0 && mem.layout().gpa_to_offset(addr, take).is_some() {
                         ensure_ram(addr, take);
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                self.console_rx[self.console_rx_pos..].as_ptr(),
-                                host as *mut u8,
-                                take,
-                            );
+                        if unsafe {
+                            mem.write_bytes(addr, &self.console_rx[self.console_rx_pos..self.console_rx_pos + take])
+                        } {
+                            self.console_rx_pos += take;
+                            written = written.saturating_add(take as u32);
                         }
-                        self.console_rx_pos += take;
-                        written = written.saturating_add(take as u32);
                     }
                 }
                 if (flags & VRING_DESC_F_NEXT) == 0 {
@@ -875,7 +859,7 @@ impl<'a> MmioBus<'a> {
                 }
                 idx = next;
             }
-            if unsafe { self.console.queues[qidx].push_used(gbase, ram_bytes, head, written) } {
+            if unsafe { self.console.queues[qidx].push_used(mem, head, written) } {
                 self.console.irq_status |= 1;
             }
         }
@@ -885,8 +869,7 @@ impl<'a> MmioBus<'a> {
         &mut self,
         gpa: u64,
         val: u32,
-        gbase: u64,
-        ram_bytes: usize,
+        mem: &GuestMemTable,
         ensure_ram: &mut impl FnMut(u64, usize),
     ) {
         if (VOLUME_BASE..VOLUME_END).contains(&gpa) {
@@ -901,8 +884,7 @@ impl<'a> MmioBus<'a> {
                         &mut self.blk_reads,
                         &mut self.blk_writes,
                         &mut self.blk_writes_rejected,
-                        gbase,
-                        ram_bytes,
+                        mem,
                         ensure_ram,
                     );
                 }
@@ -914,13 +896,13 @@ impl<'a> MmioBus<'a> {
                 let role = *role;
                 if let Some(qidx) = dev.write32((gpa - GPU_CTRL_BASE) as u32, val) {
                     if qidx == 1 {
-                        unsafe { service_gpu_ctrl_tx(dev, role, gbase, ram_bytes) };
+                        unsafe { service_gpu_ctrl_tx(dev, role, mem) };
                         unsafe {
-                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram);
+                            let _ = pump_console_ctrl(dev, role, mem, ensure_ram);
                         }
                     } else if qidx == 0 {
                         unsafe {
-                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram);
+                            let _ = pump_console_ctrl(dev, role, mem, ensure_ram);
                         }
                     }
                 }
@@ -932,13 +914,13 @@ impl<'a> MmioBus<'a> {
                 let role = GpuCtrlRole::GuestVrBus(*grant);
                 if let Some(qidx) = dev.write32((gpa - VR_BUS_BASE) as u32, val) {
                     if qidx == 1 {
-                        unsafe { service_gpu_ctrl_tx(dev, role, gbase, ram_bytes) };
+                        unsafe { service_gpu_ctrl_tx(dev, role, mem) };
                         unsafe {
-                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram);
+                            let _ = pump_console_ctrl(dev, role, mem, ensure_ram);
                         }
                     } else if qidx == 0 {
                         unsafe {
-                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram);
+                            let _ = pump_console_ctrl(dev, role, mem, ensure_ram);
                         }
                     }
                 }
@@ -957,8 +939,7 @@ impl<'a> MmioBus<'a> {
                             tracker,
                             &mut self.balloon_reclaims,
                             qidx,
-                            gbase,
-                            ram_bytes,
+                            mem,
                         );
                     }
                 }
@@ -971,26 +952,26 @@ impl<'a> MmioBus<'a> {
                 if venus.is_local_only() {
                     if let Some(bridge) = self.local_venus_bridge.as_deref_mut() {
                         unsafe {
-                            venus.write32(off, val, gbase, ram_bytes, |g, tok, req, cap| {
+                            venus.write32(off, val, mem, |g, tok, req, cap| {
                                 bridge.submit_guest_cmd(g, tok, req, cap)
                             });
                         }
                     }
                 } else {
                     unsafe {
-                        venus.write32(off, val, gbase, ram_bytes, crate::gpu_bridge::submit_guest_cmd);
+                        venus.write32(off, val, mem, crate::gpu_bridge::submit_guest_cmd);
                     }
                 }
                 return;
             }
             if let Some(gpu) = &mut self.render {
-                unsafe { gpu.write((gpa - RENDER_BASE) as u32, val, gbase, ram_bytes) };
+                unsafe { gpu.write((gpa - RENDER_BASE) as u32, val, mem) };
             }
             return;
         }
         if (VIRTIO_MMIO_BASE..VIRTIO_CON_END).contains(&gpa) {
             if let Some(qidx) = self.console.write32((gpa - VIRTIO_MMIO_BASE) as u32, val) {
-                unsafe { self.service_console(qidx, gbase, ram_bytes, ensure_ram) };
+                unsafe { self.service_console(qidx, mem, ensure_ram) };
             }
             return;
         }
@@ -1004,8 +985,7 @@ impl<'a> MmioBus<'a> {
                         &mut self.blk_reads,
                         &mut self.blk_writes,
                         &mut self.blk_writes_rejected,
-                        gbase,
-                        ram_bytes,
+                        mem,
                         ensure_ram,
                     );
                 }
@@ -1022,8 +1002,7 @@ impl<'a> MmioBus<'a> {
                         &mut self.blk_reads,
                         &mut self.blk_writes,
                         &mut self.blk_writes_rejected,
-                        gbase,
-                        ram_bytes,
+                        mem,
                         ensure_ram,
                     );
                 }
@@ -1080,8 +1059,7 @@ impl<'a> MmioBus<'a> {
 unsafe fn pump_console_ctrl(
     dev: &mut VirtioMmioDev,
     role: GpuCtrlRole,
-    gbase: u64,
-    ram_bytes: usize,
+    mem: &GuestMemTable,
     ensure_ram: &mut impl FnMut(u64, usize),
 ) -> bool {
     if (dev.status & 4) == 0 {
@@ -1094,25 +1072,25 @@ unsafe fn pump_console_ctrl(
         if !crate::gpu_bridge::has_service_hypercall_wake() {
             return false;
         }
-        let Some(head) = (unsafe { dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
+        let Some(head) = (unsafe { dev.queues[0].pop_avail(mem) }) else {
             return false;
         };
         let mut idx = head;
         let mut wrote = false;
         for _ in 0..MAX_QUEUE_SIZE {
-            let Some((addr, len, flags, next)) =
-                (unsafe { dev.queues[0].read_desc(gbase, ram_bytes, idx) })
+            let Some((addr, len, flags, next)) = (unsafe { dev.queues[0].read_desc(mem, idx) })
             else {
                 break;
             };
             if (flags & VRING_DESC_F_WRITE) != 0
                 && len > 0
-                && let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, 1)
+                && mem.layout().gpa_to_offset(addr, 1).is_some()
             {
                 ensure_ram(addr, 1);
-                unsafe { core::ptr::write_volatile(host as *mut u8, 0) };
-                wrote = true;
-                break;
+                if unsafe { mem.write_u8(addr, 0) } {
+                    wrote = true;
+                    break;
+                }
             }
             if (flags & VRING_DESC_F_NEXT) == 0 {
                 break;
@@ -1123,7 +1101,7 @@ unsafe fn pump_console_ctrl(
             dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
             return false;
         }
-        if unsafe { dev.queues[0].push_used(gbase, ram_bytes, head, 1) } {
+        if unsafe { dev.queues[0].push_used(mem, head, 1) } {
             dev.irq_status |= 1;
             crate::gpu_bridge::clear_service_hypercall_wake();
             return true;
@@ -1142,36 +1120,42 @@ unsafe fn pump_console_ctrl(
         if !has_tx {
             break;
         }
-        let Some(head) = (unsafe { dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
+        let Some(head) = (unsafe { dev.queues[0].pop_avail(mem) }) else {
             break;
         };
         let mut idx = head;
         let mut written = 0u32;
         let mut got_any = false;
         for _ in 0..MAX_QUEUE_SIZE {
-            let Some((addr, len, flags, next)) =
-                (unsafe { dev.queues[0].read_desc(gbase, ram_bytes, idx) })
+            let Some((addr, len, flags, next)) = (unsafe { dev.queues[0].read_desc(mem, idx) })
             else {
                 break;
             };
             if (flags & VRING_DESC_F_WRITE) != 0 && len > 0 {
                 let cap = (len as usize).min(64 * 1024);
-                if let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, cap) {
+                if mem.layout().gpa_to_offset(addr, cap).is_some() {
                     ensure_ram(addr, cap);
-                    let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, cap) };
-                    let n = match role {
-                        GpuCtrlRole::Service => crate::gpu_bridge::drain_service_tx_into(dst),
-                        GpuCtrlRole::GuestNvenc(grant) => {
-                            crate::gpu_bridge::drain_guest_nvenc_tx_into(grant, dst)
-                        }
-                        GpuCtrlRole::GuestVrBus(grant) => {
-                            crate::gpu_bridge::drain_guest_vr_bus_tx_into(grant, dst)
-                        }
+                    let _ = unsafe {
+                        mem.visit_chunks(addr, cap, |hpa, avail| {
+                            let dst = core::slice::from_raw_parts_mut(hpa as *mut u8, avail);
+                            let n = match role {
+                                GpuCtrlRole::Service => {
+                                    crate::gpu_bridge::drain_service_tx_into(dst)
+                                }
+                                GpuCtrlRole::GuestNvenc(grant) => {
+                                    crate::gpu_bridge::drain_guest_nvenc_tx_into(grant, dst)
+                                }
+                                GpuCtrlRole::GuestVrBus(grant) => {
+                                    crate::gpu_bridge::drain_guest_vr_bus_tx_into(grant, dst)
+                                }
+                            };
+                            if n > 0 {
+                                written = written.saturating_add(n as u32);
+                                got_any = true;
+                            }
+                            n == avail
+                        })
                     };
-                    if n > 0 {
-                        written = written.saturating_add(n as u32);
-                        got_any = true;
-                    }
                 }
             }
             if (flags & VRING_DESC_F_NEXT) == 0 {
@@ -1183,7 +1167,7 @@ unsafe fn pump_console_ctrl(
             dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
             break;
         }
-        if unsafe { dev.queues[0].push_used(gbase, ram_bytes, head, written) } {
+        if unsafe { dev.queues[0].push_used(mem, head, written) } {
             dev.irq_status |= 1;
             progressed = true;
         }
@@ -1191,60 +1175,59 @@ unsafe fn pump_console_ctrl(
     progressed
 }
 
-unsafe fn service_gpu_ctrl_tx(
-    dev: &mut VirtioMmioDev,
-    role: GpuCtrlRole,
-    gbase: u64,
-    ram_bytes: usize,
-) {
+unsafe fn service_gpu_ctrl_tx(dev: &mut VirtioMmioDev, role: GpuCtrlRole, mem: &GuestMemTable) {
     let mut budget = MAX_QUEUE_SIZE;
     while budget > 0 {
         budget -= 1;
-        let Some(head) = (unsafe { dev.queues[1].pop_avail(gbase, ram_bytes) }) else {
+        let Some(head) = (unsafe { dev.queues[1].pop_avail(mem) }) else {
             break;
         };
         let mut idx = head;
         for _ in 0..MAX_QUEUE_SIZE {
-            let Some((addr, len, flags, next)) =
-                (unsafe { dev.queues[1].read_desc(gbase, ram_bytes, idx) })
+            let Some((addr, len, flags, next)) = (unsafe { dev.queues[1].read_desc(mem, idx) })
             else {
                 break;
             };
-            if (flags & VRING_DESC_F_WRITE) == 0
-                && len > 0
-                && let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, len as usize)
-            {
-                let slice = unsafe { core::slice::from_raw_parts(host as *const u8, len as usize) };
-                match role {
-                    GpuCtrlRole::Service => {
-                        let was_ready = crate::gpu_bridge::is_service_ready();
-                        if let Err(err) = crate::gpu_bridge::push_service_rx(slice) {
-                            crate::kprintln!("[gpu-service] rx decode error: {err}");
-                        } else if !was_ready && crate::gpu_bridge::is_service_ready() {
-                            crate::kprintln!("[gpu-service] OP_HELLO ready on 0xD000_5000");
+            if (flags & VRING_DESC_F_WRITE) == 0 && len > 0 {
+                let _ = unsafe {
+                    mem.visit_chunks(addr, len as usize, |hpa, avail| {
+                        let slice = core::slice::from_raw_parts(hpa as *const u8, avail);
+                        match role {
+                            GpuCtrlRole::Service => {
+                                let was_ready = crate::gpu_bridge::is_service_ready();
+                                if let Err(err) = crate::gpu_bridge::push_service_rx(slice) {
+                                    crate::kprintln!("[gpu-service] rx decode error: {err}");
+                                } else if !was_ready && crate::gpu_bridge::is_service_ready() {
+                                    crate::kprintln!("[gpu-service] OP_HELLO ready on 0xD000_5000");
+                                }
+                                while let Some(err) = crate::gpu_bridge::take_last_error() {
+                                    crate::kprintln!("[venus-bridge] {err}");
+                                }
+                            }
+                            GpuCtrlRole::GuestNvenc(grant) => {
+                                if let Err(err) = crate::gpu_bridge::push_guest_nvenc_rx(grant, slice)
+                                {
+                                    crate::kprintln!("[nvenc-guest] rx error: {err}");
+                                }
+                            }
+                            GpuCtrlRole::GuestVrBus(grant) => {
+                                if let Err(err) =
+                                    crate::gpu_bridge::push_guest_vr_bus_rx(grant, slice)
+                                {
+                                    crate::kprintln!("[vr-bus] rx error: {err}");
+                                }
+                            }
                         }
-                        while let Some(err) = crate::gpu_bridge::take_last_error() {
-                            crate::kprintln!("[venus-bridge] {err}");
-                        }
-                    }
-                    GpuCtrlRole::GuestNvenc(grant) => {
-                        if let Err(err) = crate::gpu_bridge::push_guest_nvenc_rx(grant, slice) {
-                            crate::kprintln!("[nvenc-guest] rx error: {err}");
-                        }
-                    }
-                    GpuCtrlRole::GuestVrBus(grant) => {
-                        if let Err(err) = crate::gpu_bridge::push_guest_vr_bus_rx(grant, slice) {
-                            crate::kprintln!("[vr-bus] rx error: {err}");
-                        }
-                    }
-                }
+                        true
+                    })
+                };
             }
             if (flags & VRING_DESC_F_NEXT) == 0 {
                 break;
             }
             idx = next;
         }
-        if unsafe { dev.queues[1].push_used(gbase, ram_bytes, head, 0) } {
+        if unsafe { dev.queues[1].push_used(mem, head, 0) } {
             dev.irq_status |= 1;
         }
     }
@@ -1255,51 +1238,52 @@ unsafe fn service_balloon_queue(
     tracker: &mut BalloonTracker,
     reclaims: &mut Vec<u64>,
     qidx: usize,
-    gbase: u64,
-    ram_bytes: usize,
+    mem: &GuestMemTable,
 ) {
     if qidx >= BALLOON_NUM_QUEUES {
         return;
     }
-    let layout = GuestRamLayout::new(ram_bytes);
     let mut pfn_buf = [0u32; 256];
+    let mut byte_buf = [0u8; 256 * 4];
     let mut budget = MAX_QUEUE_SIZE;
     while budget > 0 {
         budget -= 1;
-        let Some(head) = (unsafe { dev.queues[qidx].pop_avail(gbase, ram_bytes) }) else {
+        let Some(head) = (unsafe { dev.queues[qidx].pop_avail(mem) }) else {
             break;
         };
         let mut idx = head;
         for _ in 0..MAX_QUEUE_SIZE {
-            let Some((addr, len, flags, next)) =
-                (unsafe { dev.queues[qidx].read_desc(gbase, ram_bytes, idx) })
+            let Some((addr, len, flags, next)) = (unsafe { dev.queues[qidx].read_desc(mem, idx) })
             else {
                 break;
             };
             match qidx {
                 BALLOON_VQ_INFLATE | BALLOON_VQ_DEFLATE if (flags & VRING_DESC_F_WRITE) == 0 => {
                     let count = (len as usize) / 4;
-                    if count > 0
-                        && let Some(host) = layout.host_addr(gbase, addr, count * 4)
-                    {
-                        let bytes =
-                            unsafe { core::slice::from_raw_parts(host as *const u8, count * 4) };
-                        let mut off = 0usize;
-                        while off < count {
-                            let batch = (count - off).min(pfn_buf.len());
-                            for (dst, chunk) in pfn_buf[..batch]
-                                .iter_mut()
-                                .zip(bytes[off * 4..(off + batch) * 4].chunks_exact(4))
-                            {
-                                *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                            }
-                            if qidx == BALLOON_VQ_INFLATE {
-                                tracker.inflate_pfns(&pfn_buf[..batch], reclaims);
-                            } else {
-                                tracker.deflate_pfns(&pfn_buf[..batch]);
-                            }
-                            off += batch;
+                    let mut off = 0usize;
+                    while off < count {
+                        let batch = (count - off).min(pfn_buf.len());
+                        let byte_len = batch * 4;
+                        if !unsafe {
+                            mem.read_bytes(
+                                addr.saturating_add((off * 4) as u64),
+                                &mut byte_buf[..byte_len],
+                            )
+                        } {
+                            break;
                         }
+                        for (dst, chunk) in pfn_buf[..batch]
+                            .iter_mut()
+                            .zip(byte_buf[..byte_len].chunks_exact(4))
+                        {
+                            *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        }
+                        if qidx == BALLOON_VQ_INFLATE {
+                            tracker.inflate_pfns(&pfn_buf[..batch], reclaims);
+                        } else {
+                            tracker.deflate_pfns(&pfn_buf[..batch]);
+                        }
+                        off += batch;
                     }
                 }
                 BALLOON_VQ_REPORTING => {
@@ -1312,7 +1296,7 @@ unsafe fn service_balloon_queue(
             }
             idx = next;
         }
-        if unsafe { dev.queues[qidx].push_used(gbase, ram_bytes, head, 0) } {
+        if unsafe { dev.queues[qidx].push_used(mem, head, 0) } {
             dev.irq_status |= 1;
         }
     }
@@ -1326,22 +1310,20 @@ unsafe fn service_blk_dev(
     reads: &mut u32,
     writes: &mut u32,
     rejected: &mut u32,
-    gbase: u64,
-    ram_bytes: usize,
+    mem: &GuestMemTable,
     ensure_ram: &mut impl FnMut(u64, usize),
 ) {
     let mut budget = MAX_QUEUE_SIZE;
     while budget > 0 {
         budget -= 1;
-        let Some(head) = (unsafe { dev.queues[0].pop_avail(gbase, ram_bytes) }) else {
+        let Some(head) = (unsafe { dev.queues[0].pop_avail(mem) }) else {
             break;
         };
         let mut chain = [(0u64, 0u32, 0u16); MAX_QUEUE_SIZE as usize];
         let mut count = 0usize;
         let mut idx = head;
         while count < chain.len() {
-            let Some((addr, len, flags, next)) =
-                (unsafe { dev.queues[0].read_desc(gbase, ram_bytes, idx) })
+            let Some((addr, len, flags, next)) = (unsafe { dev.queues[0].read_desc(mem, idx) })
             else {
                 break;
             };
@@ -1358,35 +1340,42 @@ unsafe fn service_blk_dev(
             let hdr_ok = (h_flags & VRING_DESC_F_WRITE) == 0 && h_len >= 16;
             let st_ok = (s_flags & VRING_DESC_F_WRITE) != 0 && s_len >= 1;
             if hdr_ok && st_ok {
-                let req_type = unsafe { read_guest_u32(gbase, ram_bytes, h_addr) };
-                let sector = unsafe { read_guest_u64(gbase, ram_bytes, h_addr.saturating_add(8)) };
+                let req_type = unsafe { mem.read_u32(h_addr) };
+                let sector = unsafe { mem.read_u64(h_addr.saturating_add(8)) };
                 let res = match (req_type, sector) {
                     (Some(VIRTIO_BLK_T_IN), Some(sec)) if count >= 3 => {
-                        let layout = GuestRamLayout::new(ram_bytes);
                         let mut cur_off = sec.checked_mul(512);
                         let mut total_bytes = 0u32;
                         let mut ok_all = true;
                         for &(d_addr, d_len, d_flags) in &chain[1..count - 1] {
                             let d_sz = d_len as usize;
-                            let Some(off) = cur_off else {
+                            let Some(mut off) = cur_off else {
                                 ok_all = false;
                                 break;
                             };
-                            let Some(host) = layout.host_addr(gbase, d_addr, d_sz) else {
-                                ok_all = false;
-                                break;
-                            };
-                            if (d_flags & VRING_DESC_F_WRITE) == 0 || (d_sz % 512) != 0 {
+                            if (d_flags & VRING_DESC_F_WRITE) == 0
+                                || (d_sz % 512) != 0
+                                || mem.layout().gpa_to_offset(d_addr, d_sz).is_none()
+                            {
                                 ok_all = false;
                                 break;
                             }
                             ensure_ram(d_addr, d_sz);
-                            let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, d_sz) };
-                            if !backing.read_exact_at(off, dst) {
+                            let ok_chunk = unsafe {
+                                mem.visit_chunks(d_addr, d_sz, |hpa, avail| {
+                                    let dst = core::slice::from_raw_parts_mut(hpa as *mut u8, avail);
+                                    if !backing.read_exact_at(off, dst) {
+                                        return false;
+                                    }
+                                    off = off.saturating_add(avail as u64);
+                                    true
+                                })
+                            };
+                            if !ok_chunk {
                                 ok_all = false;
                                 break;
                             }
-                            cur_off = off.checked_add(d_sz as u64);
+                            cur_off = Some(off);
                             total_bytes = total_bytes.saturating_add(d_len);
                         }
                         if ok_all {
@@ -1397,30 +1386,37 @@ unsafe fn service_blk_dev(
                         }
                     }
                     (Some(VIRTIO_BLK_T_OUT), Some(sec)) if backing.is_writable() && count >= 3 => {
-                        let layout = GuestRamLayout::new(ram_bytes);
                         let mut cur_off = sec.checked_mul(512);
                         let mut ok_all = true;
                         for &(d_addr, d_len, d_flags) in &chain[1..count - 1] {
                             let d_sz = d_len as usize;
-                            let Some(off) = cur_off else {
+                            let Some(mut off) = cur_off else {
                                 ok_all = false;
                                 break;
                             };
-                            let Some(host) = layout.host_addr(gbase, d_addr, d_sz) else {
-                                ok_all = false;
-                                break;
-                            };
-                            if (d_flags & VRING_DESC_F_WRITE) != 0 || (d_sz % 512) != 0 {
+                            if (d_flags & VRING_DESC_F_WRITE) != 0
+                                || (d_sz % 512) != 0
+                                || mem.layout().gpa_to_offset(d_addr, d_sz).is_none()
+                            {
                                 ok_all = false;
                                 break;
                             }
                             ensure_ram(d_addr, d_sz);
-                            let src = unsafe { core::slice::from_raw_parts(host as *const u8, d_sz) };
-                            if !backing.write_exact_at(off, src) {
+                            let ok_chunk = unsafe {
+                                mem.visit_chunks(d_addr, d_sz, |hpa, avail| {
+                                    let src = core::slice::from_raw_parts(hpa as *const u8, avail);
+                                    if !backing.write_exact_at(off, src) {
+                                        return false;
+                                    }
+                                    off = off.saturating_add(avail as u64);
+                                    true
+                                })
+                            };
+                            if !ok_chunk {
                                 ok_all = false;
                                 break;
                             }
-                            cur_off = off.checked_add(d_sz as u64);
+                            cur_off = Some(off);
                         }
                         if ok_all {
                             *writes = writes.saturating_add(1);
@@ -1438,13 +1434,14 @@ unsafe fn service_blk_dev(
                         let (d_addr, d_len, d_flags) = chain[1];
                         let take = dev_id.len().min(d_len as usize);
                         if (d_flags & VRING_DESC_F_WRITE) != 0
-                            && let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, d_addr, take)
+                            && mem.layout().gpa_to_offset(d_addr, take).is_some()
                         {
                             ensure_ram(d_addr, take);
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(dev_id.as_ptr(), host as *mut u8, take);
+                            if unsafe { mem.write_bytes(d_addr, &dev_id[..take]) } {
+                                (VIRTIO_BLK_S_OK, (take as u32).saturating_add(1))
+                            } else {
+                                (VIRTIO_BLK_S_IOERR, 1)
                             }
-                            (VIRTIO_BLK_S_OK, (take as u32).saturating_add(1))
                         } else {
                             (VIRTIO_BLK_S_IOERR, 1)
                         }
@@ -1455,9 +1452,9 @@ unsafe fn service_blk_dev(
                     }
                     _ => (VIRTIO_BLK_S_IOERR, 1),
                 };
-                if let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, s_addr, 1) {
+                if mem.layout().gpa_to_offset(s_addr, 1).is_some() {
                     ensure_ram(s_addr, 1);
-                    unsafe { core::ptr::write_volatile(host as *mut u8, res.0) };
+                    let _ = unsafe { mem.write_u8(s_addr, res.0) };
                 }
                 res.1
             } else {
@@ -1466,109 +1463,78 @@ unsafe fn service_blk_dev(
         } else {
             0
         };
-        if unsafe { dev.queues[0].push_used(gbase, ram_bytes, head, written) } {
+        if unsafe { dev.queues[0].push_used(mem, head, written) } {
             dev.irq_status |= 1;
         }
     }
 }
 
-unsafe fn read_guest_u16(gbase: u64, ram_bytes: usize, gpa: u64) -> Option<u16> {
-    let host = GuestRamLayout::new(ram_bytes).host_addr(gbase, gpa, 2)?;
-    Some(unsafe { core::ptr::read_unaligned(host as *const u16) })
-}
-
-unsafe fn read_guest_u32(gbase: u64, ram_bytes: usize, gpa: u64) -> Option<u32> {
-    let host = GuestRamLayout::new(ram_bytes).host_addr(gbase, gpa, 4)?;
-    Some(unsafe { core::ptr::read_unaligned(host as *const u32) })
-}
-
-unsafe fn read_guest_u64(gbase: u64, ram_bytes: usize, gpa: u64) -> Option<u64> {
-    let host = GuestRamLayout::new(ram_bytes).host_addr(gbase, gpa, 8)?;
-    Some(unsafe { core::ptr::read_unaligned(host as *const u64) })
-}
-
-unsafe fn write_guest_u16(gbase: u64, ram_bytes: usize, gpa: u64, val: u16) -> bool {
-    let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, gpa, 2) else {
-        return false;
-    };
-    unsafe { core::ptr::write_unaligned(host as *mut u16, val) };
-    true
-}
-
-unsafe fn write_guest_u32(gbase: u64, ram_bytes: usize, gpa: u64, val: u32) -> bool {
-    let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, gpa, 4) else {
-        return false;
-    };
-    unsafe { core::ptr::write_unaligned(host as *mut u32, val) };
-    true
-}
-
-pub unsafe fn translate_gva(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) -> Option<u64> {
-    unsafe { translate(gbase, ram_bytes, cr3, gva, 1) }
+pub unsafe fn translate_gva(mem: &GuestMemTable, cr3: u64, gva: u64) -> Option<u64> {
+    unsafe { translate(mem, cr3, gva, 1) }
 }
 
 /// The returned GPA can belong to a shared aperture. Only the current
 /// guest's NPT and a live grant can authorize an actual read.
-pub unsafe fn user_read_gpa(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) -> Option<u64> {
+pub unsafe fn user_read_gpa(mem: &GuestMemTable, cr3: u64, gva: u64) -> Option<u64> {
     if gva >= 1 << 47 {
         return None;
     }
-    unsafe { translate(gbase, ram_bytes, cr3, gva, 5) }
+    unsafe { translate(mem, cr3, gva, 5) }
 }
 
 /// Translates a writable user virtual address (`Present | Writable | User`) to its guest GPA.
-pub unsafe fn user_write_gpa(gbase: u64, ram_bytes: usize, cr3: u64, gva: u64) -> Option<u64> {
+pub unsafe fn user_write_gpa(mem: &GuestMemTable, cr3: u64, gva: u64) -> Option<u64> {
     if gva >= 1 << 47 {
         return None;
     }
-    unsafe { translate(gbase, ram_bytes, cr3, gva, 7) }
+    unsafe { translate(mem, cr3, gva, 7) }
 }
 
 // Guest packet buffers must occupy one resident, writable user page. A
 // single vCPU owns the page tables until the next VMRUN. No mapping lives
 // across a scheduling point.
-pub unsafe fn packet_page(gbase:u64, ram_bytes:usize, cr3:u64, gva:u64) -> Option<u64> {
-    if gva >= 1 << 47 || gva & 4095 != 0 { return None; }
-    let gpa=unsafe { translate(gbase,ram_bytes,cr3,gva,7)? };
-    GuestRamLayout::new(ram_bytes).gpa_to_offset(gpa, 4096)?;
+pub unsafe fn packet_page(mem: &GuestMemTable, cr3: u64, gva: u64) -> Option<u64> {
+    if gva >= 1 << 47 || gva & 4095 != 0 {
+        return None;
+    }
+    let gpa = unsafe { translate(mem, cr3, gva, 7)? };
+    mem.layout().gpa_to_offset(gpa, 4096)?;
     Some(gpa)
 }
 
-unsafe fn translate(gbase:u64, ram_bytes:usize, cr3:u64, gva:u64, required:u64) -> Option<u64> {
+unsafe fn translate(mem: &GuestMemTable, cr3: u64, gva: u64, required: u64) -> Option<u64> {
     const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
     let pml4 = cr3 & ADDR_MASK;
-    let e4 = unsafe { read_guest_u64(gbase, ram_bytes, pml4 + ((gva >> 39) & 0x1FF) * 8)? };
+    let e4 = unsafe { mem.read_u64(pml4 + ((gva >> 39) & 0x1FF) * 8)? };
     if (e4 & required) != required {
         return None;
     }
-    let e3 = unsafe { read_guest_u64(gbase, ram_bytes, (e4 & ADDR_MASK) + ((gva >> 30) & 0x1FF) * 8)? };
+    let e3 = unsafe { mem.read_u64((e4 & ADDR_MASK) + ((gva >> 30) & 0x1FF) * 8)? };
     if (e3 & required) != required {
         return None;
     }
     if (e3 & (1 << 7)) != 0 {
         return Some((e3 & 0x000F_FFFF_C000_0000) | (gva & 0x3FFF_FFFF));
     }
-    let e2 = unsafe { read_guest_u64(gbase, ram_bytes, (e3 & ADDR_MASK) + ((gva >> 21) & 0x1FF) * 8)? };
+    let e2 = unsafe { mem.read_u64((e3 & ADDR_MASK) + ((gva >> 21) & 0x1FF) * 8)? };
     if (e2 & required) != required {
         return None;
     }
     if (e2 & (1 << 7)) != 0 {
         return Some((e2 & 0x000F_FFFF_FFE0_0000) | (gva & 0x001F_FFFF));
     }
-    let e1 = unsafe { read_guest_u64(gbase, ram_bytes, (e2 & ADDR_MASK) + ((gva >> 12) & 0x1FF) * 8)? };
+    let e1 = unsafe { mem.read_u64((e2 & ADDR_MASK) + ((gva >> 12) & 0x1FF) * 8)? };
     if (e1 & required) != required {
         return None;
     }
     Some((e1 & ADDR_MASK) | (gva & 0xFFF))
 }
 
-unsafe fn fetch_guest_insn(gbase: u64, ram_bytes: usize, cr3: u64, rip: u64) -> Option<[u8; 15]> {
-    let layout = GuestRamLayout::new(ram_bytes);
+unsafe fn fetch_guest_insn(mem: &GuestMemTable, cr3: u64, rip: u64) -> Option<[u8; 15]> {
     let mut buf = [0u8; 15];
     for (i, slot) in buf.iter_mut().enumerate() {
-        let gpa = unsafe { translate_gva(gbase, ram_bytes, cr3, rip.wrapping_add(i as u64))? };
-        let host = layout.host_addr(gbase, gpa, 1)?;
-        *slot = unsafe { core::ptr::read_volatile(host as *const u8) };
+        let gpa = unsafe { translate_gva(mem, cr3, rip.wrapping_add(i as u64))? };
+        *slot = unsafe { mem.read_u8(gpa)? };
     }
     Some(buf)
 }
@@ -1655,8 +1621,7 @@ pub enum MmioOp {
 /// Supports 8/16/32-bit transfers and 64-bit `REX.W` loads/stores (split into two 32-bit accesses).
 #[expect(clippy::too_many_arguments)]
 pub unsafe fn emulate_npf_access(
-    gbase: u64,
-    ram_bytes: usize,
+    mem: &GuestMemTable,
     cr3: u64,
     rip: u64,
     gpa: u64,
@@ -1664,7 +1629,7 @@ pub unsafe fn emulate_npf_access(
     regs: &mut GuestRegs,
     mut handler: impl FnMut(MmioOp) -> Option<u32>,
 ) -> Option<u64> {
-    let code = unsafe { fetch_guest_insn(gbase, ram_bytes, cr3, rip)? };
+    let code = unsafe { fetch_guest_insn(mem, cr3, rip)? };
     let mut pos = 0usize;
     let mut op16 = false;
     let mut rex = 0u8;
@@ -1784,8 +1749,7 @@ pub unsafe fn emulate_npf_access(
 #[expect(clippy::too_many_arguments)]
 pub unsafe fn emulate_npf_with_ram(
     bus: &mut MmioBus<'_>,
-    gbase: u64,
-    ram_bytes: usize,
+    mem: &GuestMemTable,
     cr3: u64,
     rip: u64,
     gpa: u64,
@@ -1797,7 +1761,7 @@ pub unsafe fn emulate_npf_with_ram(
         return None;
     }
     unsafe {
-        emulate_npf_access(gbase, ram_bytes, cr3, rip, gpa, rax, regs, |op| match op {
+        emulate_npf_access(mem, cr3, rip, gpa, rax, regs, |op| match op {
             MmioOp::Read(addr, width) => {
                 if !MmioBus::handles(addr) {
                     return None;
@@ -1823,7 +1787,7 @@ pub unsafe fn emulate_npf_with_ram(
                     AccessWidth::Word => (val & 0xFFFF) << shift,
                     AccessWidth::Dword => val,
                 };
-                bus.write32(aligned, shifted, gbase, ram_bytes, ensure_ram);
+                bus.write32(aligned, shifted, mem, ensure_ram);
                 Some(0)
             }
         })

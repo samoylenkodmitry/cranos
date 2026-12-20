@@ -228,7 +228,8 @@ pub struct MemoryStats {
 static MODEL_ARENA_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static MODEL_ARENA_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static MODEL_ARENA_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-use cranos_runtime::frame_pool::{ContiguousLease, FramePool};
+static NEXT_SPARSE_VM_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+use cranos_runtime::frame_pool::{ContiguousLease, FramePool, SparseVmId};
 
 static GUEST_RAM: std::sync::Mutex<Option<FramePool>> = std::sync::Mutex::new(None);
 
@@ -437,9 +438,40 @@ pub fn quarantine_vm_arena(lease: ContiguousLease) {
     }
 }
 
+/// Allocates a fresh owner ID for a demand-paged sparse VM in the unified 2 MiB frame pool.
+pub fn next_sparse_vm_id() -> SparseVmId {
+    SparseVmId(NEXT_SPARSE_VM_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Allocates one 2 MiB physical frame top-down above active GGUF model weights.
+pub fn alloc_sparse_guest_frame(vm_id: SparseVmId) -> Option<u64> {
+    let mut guests = guest_ram();
+    let pool = guests.as_mut()?;
+    pool.alloc_sparse_frame(vm_id, MODEL_ARENA_USED.load(Ordering::Acquire))
+}
+
+/// Returns one reclaimed 2 MiB physical frame back to the unified frame pool.
+pub fn free_sparse_guest_frame(vm_id: SparseVmId, hpa: u64) -> bool {
+    guest_ram()
+        .as_mut()
+        .is_some_and(|pool| pool.free_sparse_frame(vm_id, hpa))
+}
+
+/// Releases all sparse 2 MiB physical frames belonging to `vm_id` on VM exit.
+pub fn release_all_sparse_guest_frames(vm_id: SparseVmId) -> usize {
+    guest_ram()
+        .as_mut()
+        .map_or(0, |pool| pool.release_all_sparse(vm_id))
+}
+
 /// Actual reserved guest RAM bytes across contiguous leases, sparse demand frames, and quarantine.
 pub fn vm_arena_used_bytes() -> usize {
     guest_ram().as_ref().map_or(0, FramePool::used_bytes)
+}
+
+/// Bytes currently held by sparse non-contiguous demand-paged guest frames.
+pub fn sparse_guest_ram_bytes() -> usize {
+    guest_ram().as_ref().map_or(0, FramePool::sparse_bytes)
 }
 
 /// Returns `(phys_base, capacity_bytes)` of the 2 MiB-aligned Model Arena (`(0, 0)` if unreserved).

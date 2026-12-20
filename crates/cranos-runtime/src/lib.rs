@@ -27,6 +27,7 @@ pub mod virtio_balloon;
 pub mod vr_bus;
 pub mod vr_presentation;
 pub mod guest;
+pub mod guest_mem;
 pub mod guest_memory;
 pub mod guest_net;
 pub mod hid_mouse;

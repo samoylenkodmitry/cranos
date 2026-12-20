@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
+use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, HIGH_RAM_GPA_BASE};
 use cranos_runtime::npt_plan::{NptDiff, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
 
@@ -129,7 +130,7 @@ pub struct NptTable {
     pml4: Box<NptPage>,
     pages: BTreeMap<u64, Box<NptPage>>,
     ram: GuestRamLayout,
-    guest_hpa: u64,
+    mem_table: Arc<GuestMemTable>,
     demand: Option<Arc<DemandRamBitmap>>,
     demand_faults: u64,
 }
@@ -141,15 +142,74 @@ impl NptTable {
         Self::new_guest_ram_inner(guest_hpa, size_bytes, None)
     }
 
-    /// Builds a demand-zeroed NPT that maps only `[0, initial_mapped_bytes)` upfront (caller
-    /// must zero that prefix) and lazily zeroes + maps each remaining 2 MiB RAM chunk on its
-    /// first guest `VMEXIT_NPF` or host DMA write.
+    /// Builds a demand-zeroed NPT over a contiguous slab that maps only `[0, initial_mapped_bytes)`
+    /// upfront (caller must zero that prefix) and lazily zeroes + maps each remaining 2 MiB chunk.
     pub fn new_guest_ram_demand(
         guest_hpa: u64,
         size_bytes: usize,
         initial_mapped_bytes: usize,
     ) -> Result<Self, String> {
         Self::new_guest_ram_inner(guest_hpa, size_bytes, Some(initial_mapped_bytes))
+    }
+
+    /// Builds a sparse non-contiguous 2 MiB demand-zeroed NPT allocating ONLY the initial boot
+    /// prefix frames via `alloc_frame()`, zeroing each frame and recording its HPA in
+    /// [`GuestMemTable`] so untouched virtual RAM consumes zero physical frames.
+    pub fn new_guest_ram_sparse(
+        size_bytes: usize,
+        initial_mapped_bytes: usize,
+        mut alloc_frame: impl FnMut() -> Option<u64>,
+    ) -> Result<Self, String> {
+        let size_u64 = size_bytes as u64;
+        if size_bytes == 0 || !size_u64.is_multiple_of(PAGE_2M) {
+            return Err(format!(
+                "sparse NPT guest RAM ({size_u64:#x} B) must be non-zero and 2 MiB aligned"
+            ));
+        }
+        let ram = GuestRamLayout::new(size_bytes);
+        let total_chunks = (ram.total_bytes() / PAGE_2M) as usize;
+        let clamped = (initial_mapped_bytes as u64).min(ram.low_bytes());
+        let pre_chunks = ((clamped / PAGE_2M) as usize).max(1).min(total_chunks);
+        let mem_table = Arc::new(GuestMemTable::sparse(size_bytes));
+        let demand = Some(Arc::new(DemandRamBitmap::new(ram, pre_chunks)));
+        let mut table = Self {
+            pml4: alloc_zeroed_page()?,
+            pages: BTreeMap::new(),
+            ram,
+            mem_table,
+            demand,
+            demand_faults: 0,
+        };
+        let mut pool = Vec::new();
+        for gib in 0..ram.low_bytes().div_ceil(1u64 << 30) {
+            table.ensure_pd_pa(gib << 30, &mut pool)?;
+        }
+        if ram.has_high_ram() {
+            for gib in 0..ram.high_bytes().div_ceil(1u64 << 30) {
+                table.ensure_pd_pa(HIGH_RAM_GPA_BASE + (gib << 30), &mut pool)?;
+            }
+        }
+        let low_chunks = (ram.low_bytes() / PAGE_2M) as usize;
+        for i in 0..pre_chunks {
+            let hpa = alloc_frame()
+                .ok_or_else(|| String::from("insufficient physical 2 MiB frames for guest boot"))?;
+            if !hpa.is_multiple_of(PAGE_2M) {
+                return Err(format!("sparse guest frame {hpa:#x} is not 2 MiB aligned"));
+            }
+            unsafe {
+                core::ptr::write_bytes(hpa as *mut u8, 0, PAGE_2M as usize);
+            }
+            table.mem_table.set_chunk_hpa(i, hpa);
+            let gpa = if i < low_chunks {
+                (i as u64) * PAGE_2M
+            } else {
+                HIGH_RAM_GPA_BASE + ((i - low_chunks) as u64) * PAGE_2M
+            };
+            let entry = (hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
+            table.install_2m_leaf(gpa, entry, &mut pool)?;
+        }
+        fence(Ordering::SeqCst);
+        Ok(table)
     }
 
     fn new_guest_ram_inner(
@@ -176,11 +236,12 @@ impl NptTable {
             None => total_chunks,
         };
         let demand = (pre_chunks < total_chunks).then(|| Arc::new(DemandRamBitmap::new(ram, pre_chunks)));
+        let mem_table = Arc::new(GuestMemTable::linear(guest_hpa, size_bytes));
         let mut table = Self {
             pml4: alloc_zeroed_page()?,
             pages: BTreeMap::new(),
             ram,
-            guest_hpa,
+            mem_table,
             demand,
             demand_faults: 0,
         };
@@ -214,6 +275,11 @@ impl NptTable {
         }
         fence(Ordering::SeqCst);
         Ok(table)
+    }
+
+    /// Returns the lock-free guest GPA->HPA translation table shared across vCPUs and DMA paths.
+    pub fn mem_table(&self) -> Arc<GuestMemTable> {
+        self.mem_table.clone()
     }
 
     /// Returns the lock-free demand-zero bitmap if this NPT uses lazy 2 MiB RAM zeroing.
@@ -258,15 +324,23 @@ impl NptTable {
         if let Some(ref bitmap) = self.demand {
             bitmap.clear_chunk_mapped(chunk_idx);
         }
+        let hpa = if self.mem_table.is_sparse() {
+            self.mem_table.clear_chunk_hpa(chunk_idx)
+        } else {
+            old & 0x000F_FFFF_FFE0_0000
+        };
         fence(Ordering::SeqCst);
         flush_tlb();
-        Some(old & 0x000F_FFFF_FFE0_0000)
+        (hpa != 0).then_some(hpa)
     }
 
-    /// Lazily zeroes and maps the 2 MiB guest RAM chunk containing `gpa`.
-    /// Returns `Ok(true)` if `gpa` lies in guest RAM (and is now guaranteed mapped),
-    /// or `Ok(false)` if `gpa` is outside guest RAM (e.g. MMIO/PCI/LAPIC).
-    pub fn fault_demand_ram(&mut self, gpa: u64) -> Result<bool, String> {
+    /// Lazily zeroes and maps the 2 MiB guest RAM chunk containing `gpa`, calling `alloc_frame`
+    /// when this NPT uses sparse non-contiguous 2 MiB physical backing.
+    pub fn fault_demand_ram_with(
+        &mut self,
+        gpa: u64,
+        alloc_frame: impl FnOnce() -> Option<u64>,
+    ) -> Result<bool, String> {
         let Some(off) = self.ram.gpa_to_offset(gpa, 1) else {
             return Ok(false);
         };
@@ -277,9 +351,21 @@ impl NptTable {
             Some(_) => {}
         }
         let chunk_gpa = gpa & !(PAGE_2M - 1);
-        let chunk_hpa = self.guest_hpa + (chunk_idx as u64) * PAGE_2M;
+        let chunk_hpa = if let Some(base) = self.mem_table.linear_base() {
+            base + (chunk_idx as u64) * PAGE_2M
+        } else {
+            let hpa = alloc_frame()
+                .ok_or_else(|| String::from("out of physical 2 MiB frames for guest demand fault"))?;
+            if !hpa.is_multiple_of(PAGE_2M) {
+                return Err(format!("sparse guest frame {hpa:#x} is not 2 MiB aligned"));
+            }
+            hpa
+        };
         unsafe {
             core::ptr::write_bytes(chunk_hpa as *mut u8, 0, PAGE_2M as usize);
+        }
+        if self.mem_table.is_sparse() {
+            self.mem_table.set_chunk_hpa(chunk_idx, chunk_hpa);
         }
         let entry = (chunk_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
         let mut pool = Vec::new();
@@ -292,9 +378,14 @@ impl NptTable {
         Ok(true)
     }
 
-    /// Ensures every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is zeroed and mapped
-    /// before a host DMA write touches that physical memory.
-    pub fn ensure_ram_range_mapped(&mut self, gpa: u64, len: usize) -> Result<(), String> {
+    /// Ensures every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is allocated, zeroed,
+    /// and mapped before a host DMA write touches that physical memory.
+    pub fn ensure_ram_range_mapped_with(
+        &mut self,
+        gpa: u64,
+        len: usize,
+        mut alloc_frame: impl FnMut() -> Option<u64>,
+    ) -> Result<(), String> {
         if len == 0 {
             return Ok(());
         }
@@ -317,7 +408,7 @@ impl NptTable {
             } else {
                 HIGH_RAM_GPA_BASE + ((chunk - low_chunks) as u64) * PAGE_2M
             };
-            let _ = self.fault_demand_ram(chunk_gpa)?;
+            let _ = self.fault_demand_ram_with(chunk_gpa, &mut alloc_frame)?;
         }
         Ok(())
     }

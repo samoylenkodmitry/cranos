@@ -10,6 +10,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::ptr::write_volatile;
@@ -19,7 +20,8 @@ use crate::mem;
 use crate::ring0;
 pub(crate) use cranos_runtime::guest::Window;
 use cranos_runtime::guest::Budget;
-use cranos_runtime::frame_pool::ContiguousLease;
+use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
+use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 
 pub(crate) const MSR_EFER: u32 = 0xC000_0080;
@@ -136,9 +138,7 @@ const WORKSPACE_MAGIC: &[u8; 8] = b"CRWS0001";
 const WORKSPACE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
 pub(crate) unsafe fn handle_gpu_svc_send(
-    gbase: u64,
-    ram_size: usize,
-    ram_layout: GuestRamLayout,
+    mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
     len: usize,
@@ -155,8 +155,12 @@ pub(crate) unsafe fn handle_gpu_svc_send(
         let va = gva + off as u64;
         let page_rem = 4096usize - ((va as usize) & 4095);
         let take = (len - off).min(page_rem);
-        let gpa = unsafe { crate::svm_mmio::user_read_gpa(gbase, ram_size, cr3, va)? };
-        let host = ram_layout.host_addr(gbase, gpa, take)? as usize;
+        let gpa = unsafe { crate::svm_mmio::user_read_gpa(mem, cr3, va)? };
+        let (host_u64, avail) = mem.translate_chunk(gpa, take)?;
+        if avail < take {
+            return None;
+        }
+        let host = host_u64 as usize;
         if count > 0 && segs[count - 1].0 + segs[count - 1].1 == host {
             segs[count - 1].1 += take;
         } else {
@@ -182,9 +186,7 @@ pub(crate) unsafe fn handle_gpu_svc_send(
 }
 
 pub(crate) unsafe fn handle_gpu_svc_recv(
-    gbase: u64,
-    ram_size: usize,
-    ram_layout: GuestRamLayout,
+    mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
     cap: usize,
@@ -211,8 +213,12 @@ pub(crate) unsafe fn handle_gpu_svc_recv(
         let va = gva + off as u64;
         let page_rem = 4096usize - ((va as usize) & 4095);
         let take = (cap - off).min(page_rem);
-        let gpa = unsafe { crate::svm_mmio::user_write_gpa(gbase, ram_size, cr3, va)? };
-        let host = ram_layout.host_addr(gbase, gpa, take)? as usize;
+        let gpa = unsafe { crate::svm_mmio::user_write_gpa(mem, cr3, va)? };
+        let (host_u64, avail) = mem.translate_chunk(gpa, take)?;
+        if avail < take {
+            return None;
+        }
+        let host = host_u64 as usize;
         if count > 0 && segs[count - 1].0 + segs[count - 1].1 == host {
             segs[count - 1].1 += take;
         } else {
@@ -244,9 +250,7 @@ pub(crate) fn fill_alpha_opaque_swar(pixels: &mut [u8]) {
 }
 
 unsafe fn read_guest_user_bytes(
-    gbase: u64,
-    ram_size: usize,
-    ram_layout: GuestRamLayout,
+    mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
     dst: &mut [u8],
@@ -262,10 +266,9 @@ unsafe fn read_guest_user_bytes(
         let va = gva + off as u64;
         let page_rem = 4096usize - ((va as usize) & 4095);
         let take = (dst.len() - off).min(page_rem);
-        let gpa = unsafe { crate::svm_mmio::user_read_gpa(gbase, ram_size, cr3, va)? };
-        let host = ram_layout.host_addr(gbase, gpa, take)? as *const u8;
-        unsafe {
-            core::ptr::copy_nonoverlapping(host, dst.as_mut_ptr().add(off), take);
+        let gpa = unsafe { crate::svm_mmio::user_read_gpa(mem, cr3, va)? };
+        if !unsafe { mem.read_bytes(gpa, &mut dst[off..off + take]) } {
+            return None;
         }
         off += take;
     }
@@ -273,9 +276,7 @@ unsafe fn read_guest_user_bytes(
 }
 
 unsafe fn write_guest_user_bytes(
-    gbase: u64,
-    ram_size: usize,
-    ram_layout: GuestRamLayout,
+    mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
     src: &[u8],
@@ -291,10 +292,9 @@ unsafe fn write_guest_user_bytes(
         let va = gva + off as u64;
         let page_rem = 4096usize - ((va as usize) & 4095);
         let take = (src.len() - off).min(page_rem);
-        let gpa = unsafe { crate::svm_mmio::user_write_gpa(gbase, ram_size, cr3, va)? };
-        let host = ram_layout.host_addr(gbase, gpa, take)? as *mut u8;
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr().add(off), host, take);
+        let gpa = unsafe { crate::svm_mmio::user_write_gpa(mem, cr3, va)? };
+        if !unsafe { mem.write_bytes(gpa, &src[off..off + take]) } {
+            return None;
         }
         off += take;
     }
@@ -303,9 +303,7 @@ unsafe fn write_guest_user_bytes(
 
 pub(crate) unsafe fn handle_vfs_ro_hypercall(
     id: cranos_runtime::surface::Binding,
-    gbase: u64,
-    ram_size: usize,
-    ram_layout: GuestRamLayout,
+    mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
     len: usize,
@@ -325,7 +323,7 @@ pub(crate) unsafe fn handle_vfs_ro_hypercall(
     let mut req_buf = [0u8; cranos_runtime::vfs_bridge::HEADER_BYTES
         + cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES];
     unsafe {
-        read_guest_user_bytes(gbase, ram_size, ram_layout, cr3, gva, &mut req_buf[..req_bytes])?;
+        read_guest_user_bytes(mem, cr3, gva, &mut req_buf[..req_bytes])?;
     }
     let max_payload = len - cranos_runtime::vfs_bridge::HEADER_BYTES;
     let (op, status, arg0, arg1, payload) = match cranos_runtime::vfs_bridge::decode_request_with_max(
@@ -338,12 +336,10 @@ pub(crate) unsafe fn handle_vfs_ro_hypercall(
     let take = payload.len().min(max_payload);
     let hdr = cranos_runtime::vfs_bridge::encode_reply_header(op, status, arg0, arg1, take);
     unsafe {
-        write_guest_user_bytes(gbase, ram_size, ram_layout, cr3, gva, &hdr)?;
+        write_guest_user_bytes(mem, cr3, gva, &hdr)?;
         if take > 0 {
             write_guest_user_bytes(
-                gbase,
-                ram_size,
-                ram_layout,
+                mem,
                 cr3,
                 gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
                 &payload[..take],
@@ -355,9 +351,7 @@ pub(crate) unsafe fn handle_vfs_ro_hypercall(
 
 pub(crate) unsafe fn handle_open_inbox_poll(
     id: cranos_runtime::surface::Binding,
-    gbase: u64,
-    ram_size: usize,
-    ram_layout: GuestRamLayout,
+    mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
     cap: usize,
@@ -374,16 +368,14 @@ pub(crate) unsafe fn handle_open_inbox_poll(
     buf[..name_bytes.len()].copy_from_slice(name_bytes);
     buf[name_bytes.len()] = 0;
     unsafe {
-        write_guest_user_bytes(gbase, ram_size, ram_layout, cr3, gva, &buf[..=name_bytes.len()])?;
+        write_guest_user_bytes(mem, cr3, gva, &buf[..=name_bytes.len()])?;
     }
     Some(((total_len as u64) << 32) | (name_bytes.len() as u64))
 }
 
 pub(crate) unsafe fn handle_open_inbox_read(
     id: cranos_runtime::surface::Binding,
-    gbase: u64,
-    ram_size: usize,
-    ram_layout: GuestRamLayout,
+    mem: &GuestMemTable,
     cr3: u64,
     gva: u64,
     offset: u64,
@@ -399,7 +391,7 @@ pub(crate) unsafe fn handle_open_inbox_read(
     }
     let (chunk, _) = crate::live_window::read_open_inbox_chunk(id, offset as usize, max_len)?;
     unsafe {
-        write_guest_user_bytes(gbase, ram_size, ram_layout, cr3, gva, &chunk)?;
+        write_guest_user_bytes(mem, cr3, gva, &chunk)?;
     }
     Some(chunk.len() as u64)
 }
@@ -476,6 +468,45 @@ impl Drop for DisposableGuestRam {
         // Do not touch quarantined pages. Every new guest scrubs all its pages
         // before the first VMRUN, including after a cancelled partial scrub.
         mem::release_vm_arena(self.lease);
+    }
+}
+
+enum GuestRamBacking {
+    Contiguous(DisposableGuestRam),
+    Sparse {
+        vm_id: SparseVmId,
+        size_bytes: usize,
+    },
+}
+
+impl GuestRamBacking {
+    fn size_bytes(&self) -> usize {
+        match self {
+            Self::Contiguous(ram) => ram.size_bytes,
+            Self::Sparse { size_bytes, .. } => *size_bytes,
+        }
+    }
+
+    fn contiguous_lease(&self) -> Option<(u64, ContiguousLease)> {
+        match self {
+            Self::Contiguous(ram) => Some((ram.phys_base, ram.lease)),
+            Self::Sparse { .. } => None,
+        }
+    }
+
+    fn sparse_vm_id(&self) -> Option<SparseVmId> {
+        match self {
+            Self::Contiguous(_) => None,
+            Self::Sparse { vm_id, .. } => Some(*vm_id),
+        }
+    }
+}
+
+impl Drop for GuestRamBacking {
+    fn drop(&mut self) {
+        if let Self::Sparse { vm_id, .. } = self {
+            let _ = mem::release_all_sparse_guest_frames(*vm_id);
+        }
     }
 }
 
@@ -613,18 +644,10 @@ pub fn gpu_service_ap_needs_bsp_tick() -> bool {
         || crate::gpu_bridge::is_service_stopping()
 }
 
-unsafe fn write_mp_tables_to_guest(gbase: u64, mp: &cranos_runtime::mp_table::MpTables) {
+unsafe fn write_mp_tables_to_guest(mem: &GuestMemTable, mp: &cranos_runtime::mp_table::MpTables) {
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            mp.floating_pointer.as_ptr(),
-            (gbase + cranos_runtime::mp_table::MP_FP_GPA) as *mut u8,
-            mp.floating_pointer.len(),
-        );
-        core::ptr::copy_nonoverlapping(
-            mp.config_table.as_ptr(),
-            (gbase + cranos_runtime::mp_table::MP_CFG_GPA) as *mut u8,
-            mp.config_table.len(),
-        );
+        let _ = mem.write_bytes(cranos_runtime::mp_table::MP_FP_GPA, &mp.floating_pointer);
+        let _ = mem.write_bytes(cranos_runtime::mp_table::MP_CFG_GPA, &mp.config_table);
     }
 }
 
@@ -829,8 +852,7 @@ impl Drop for DisplayBar1InnerGuard {
 }
 
 unsafe fn configure_gpu_service_screen_info(
-    gbase: u64,
-    ram_bytes: usize,
+    mem: &GuestMemTable,
     boot_params_gpa: u64,
     generation: u64,
     bar1_spec: (u64, u64, u64),
@@ -853,6 +875,10 @@ unsafe fn configure_gpu_service_screen_info(
         );
         return;
     };
+    let Some(gbase) = mem.linear_base() else {
+        return;
+    };
+    let ram_bytes = mem.ram_bytes();
     if boot_params_gpa == 0
         || (boot_params_gpa as usize).saturating_add(4096) > ram_bytes
     {
@@ -1307,6 +1333,38 @@ pub(crate) struct SvmProbePages {
 // All VMRUNs execute on the BSP. One allocation per slot avoids partial leaks.
 static CONTROL: [std::sync::OnceLock<SvmProbePages>; SLOTS + 1] =
     [const { std::sync::OnceLock::new() }; SLOTS + 1];
+static CONTROL_BUSY: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
+
+struct ControlPagesLease {
+    slot: usize,
+    pages: &'static SvmProbePages,
+}
+
+impl ControlPagesLease {
+    fn acquire() -> Result<Self, String> {
+        for slot in 0..SLOTS {
+            if CONTROL_BUSY[slot]
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                match get_or_alloc_pages(slot) {
+                    Ok(pages) => return Ok(Self { slot, pages }),
+                    Err(err) => {
+                        CONTROL_BUSY[slot].store(false, Ordering::Release);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Err(String::from("all SVM control page slots are busy"))
+    }
+}
+
+impl Drop for ControlPagesLease {
+    fn drop(&mut self) {
+        CONTROL_BUSY[self.slot].store(false, Ordering::Release);
+    }
+}
 
 fn get_or_alloc_pages(slot: usize) -> Result<&'static SvmProbePages, String> {
     let cell = &CONTROL[slot];
@@ -1354,21 +1412,18 @@ fn require_svm_caps() -> Result<SvmCaps, String> {
 }
 
 unsafe fn write_linux_e820(
-    gbase: u64,
+    mem: &GuestMemTable,
     boot_params_gpa: u64,
-    ram_bytes: usize,
     include_ecam: bool,
 ) {
-    let layout = GuestRamLayout::new(ram_bytes);
-    let e820 = (gbase + boot_params_gpa + 0x2D0) as *mut u8;
+    let layout = mem.layout();
+    let mut entries = [0u8; 20 * 4];
     let mut count = 0u8;
     let mut push = |addr: u64, size: u64, ty: u32| {
-        let p = unsafe { e820.add((count as usize) * 20) };
-        unsafe {
-            core::ptr::copy_nonoverlapping(addr.to_le_bytes().as_ptr(), p, 8);
-            core::ptr::copy_nonoverlapping(size.to_le_bytes().as_ptr(), p.add(8), 8);
-            core::ptr::copy_nonoverlapping(ty.to_le_bytes().as_ptr(), p.add(16), 4);
-        }
+        let base = (count as usize) * 20;
+        entries[base..base + 8].copy_from_slice(&addr.to_le_bytes());
+        entries[base + 8..base + 16].copy_from_slice(&size.to_le_bytes());
+        entries[base + 16..base + 20].copy_from_slice(&ty.to_le_bytes());
         count += 1;
     };
     push(0, 0x0009_FC00, 1);
@@ -1383,7 +1438,10 @@ unsafe fn write_linux_e820(
     if let Some(high) = layout.high_gpa_range() {
         push(high.start, high.end - high.start, 1);
     }
-    unsafe { wr_u8(gbase + boot_params_gpa, 0x1E8, count) };
+    unsafe {
+        let _ = mem.write_bytes(boot_params_gpa + 0x2D0, &entries[..(count as usize) * 20]);
+        let _ = mem.write_u8(boot_params_gpa + 0x1E8, count);
+    }
 }
 
 unsafe fn map_npt_2mib(pages: &SvmProbePages, guest_hpa: u64, size_bytes: usize) {
@@ -1627,9 +1685,8 @@ struct VmExecState<'a> {
     mmio_bus: crate::svm_mmio::MmioBus<'a>,
     local_venus_pump: Option<&'a mut (dyn FnMut(&mut cranos_runtime::venus_bridge::VenusBridge) + Send)>,
     pages: &'static SvmProbePages,
-    gbase: u64,
-    ram_size: usize,
-    ram_layout: GuestRamLayout,
+    mem: Arc<GuestMemTable>,
+    sparse_vm_id: Option<SparseVmId>,
     window: Option<Window>,
     surface: Option<cranos_runtime::surface::Binding>,
     gpu_service_ctrl: bool,
@@ -1781,8 +1838,7 @@ impl VmExecState<'_> {
         ap_stop: Option<&AtomicBool>,
     ) -> StepOutcome {
         let v = self.pages.vmcb_pa;
-        let gbase = self.gbase;
-        let ram_size = self.ram_size;
+        let sparse_vm_id = self.sparse_vm_id;
         if self.gpu_service_ctrl
             && (crate::gpu_bridge::is_service_stopping()
                 || ap_stop.is_some_and(|s| s.load(Ordering::Acquire)))
@@ -1814,7 +1870,18 @@ impl VmExecState<'_> {
         }
 
         if self.mmio_bus.has_gpu_ctrl() {
-            let _ = unsafe { self.mmio_bus.pump_gpu_ctrl(gbase, ram_size) };
+            let dyn_npt = &mut self.dynamic_npt;
+            let mut ensure_ram = |gpa: u64, len: usize| {
+                if let Some(npt) = dyn_npt.as_mut() {
+                    let _ = npt.ensure_ram_range_mapped_with(gpa, len, || {
+                        sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+                    });
+                }
+            };
+            let _ = unsafe {
+                self.mmio_bus
+                    .pump_gpu_ctrl_with_ram(&self.mem, &mut ensure_ram)
+            };
         }
         let venus_progressed = if let Some(npt) = self.dynamic_npt.as_mut()
             && self.mmio_bus.venus_grant().is_some()
@@ -1827,8 +1894,8 @@ impl VmExecState<'_> {
                         wr_u8(v, VMCB_TLB_CONTROL, 1);
                         *vmcb_clean &= !VMCB_CLEAN_NP;
                     },
-                    gbase,
-                    ram_size,
+                    || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
+                    &self.mem,
                 )
             }
         } else {
@@ -1992,8 +2059,7 @@ impl VmExecState<'_> {
                         let is_rep = (self.exit_info1 & (1 << 3)) != 0;
                         let count = if is_rep { self.regs.rcx } else { 1 }.min(4096);
                         for _ in 0..count {
-                            if let Some(host) = self.ram_layout.host_addr(gbase, self.regs.rsi, 1) {
-                                let b = unsafe { core::ptr::read_volatile(host as *const u8) };
+                            if let Some(b) = unsafe { self.mem.read_u8(self.regs.rsi) } {
                                 self.uart.write_port(port, b, &mut self.serial_out);
                             }
                             self.regs.rsi = self.regs.rsi.wrapping_add(1);
@@ -2240,9 +2306,12 @@ impl VmExecState<'_> {
                             }
                             let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                             let gpa = unsafe {
-                                crate::svm_mmio::packet_page(gbase, ram_size, cr3, self.regs.rbx)
+                                crate::svm_mmio::packet_page(&self.mem, cr3, self.regs.rbx)
                             }?;
-                            let host = self.ram_layout.host_addr(gbase, gpa, len)?;
+                            let (host, avail) = self.mem.translate_chunk(gpa, len)?;
+                            if avail < len {
+                                return None;
+                            }
                             if hc == HC_AUDIO_SEND {
                                 return unsafe { crate::hda::stream::packet(id, host, len) };
                             }
@@ -2263,9 +2332,7 @@ impl VmExecState<'_> {
                             unsafe {
                                 handle_vfs_ro_hypercall(
                                     id,
-                                    gbase,
-                                    ram_size,
-                                    self.ram_layout,
+                                    &self.mem,
                                     cr3,
                                     self.regs.rbx,
                                     self.regs.rcx as usize,
@@ -2288,14 +2355,12 @@ impl VmExecState<'_> {
                             }
                             let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                             let gpa = unsafe {
-                                crate::svm_mmio::packet_page(
-                                    gbase,
-                                    ram_size,
-                                    cr3,
-                                    self.regs.rbx,
-                                )
+                                crate::svm_mmio::packet_page(&self.mem, cr3, self.regs.rbx)
                             }?;
-                            let host = self.ram_layout.host_addr(gbase, gpa, len)?;
+                            let (host, avail) = self.mem.translate_chunk(gpa, len)?;
+                            if avail < len {
+                                return None;
+                            }
                             let page =
                                 unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
                             if hc == HC_USB_NET_RECV
@@ -2324,24 +2389,30 @@ impl VmExecState<'_> {
                         let stride = self.regs.rdx as usize;
                         let row_bytes = (w as usize).saturating_mul(4);
                         let span = stride.checked_mul(h as usize);
-                        let host_base = span.and_then(|s| self.ram_layout.host_addr(gbase, gpa, s));
+                        let backed = span.is_some_and(|s| self.mem.is_range_backed(gpa, s));
                         let valid = w >= 1
                             && w <= MAX_VM_WINDOW_W
                             && h >= 1
                             && h <= MAX_VM_WINDOW_H
                             && stride >= row_bytes;
-                        if valid && let Some(host_base) = host_base {
+                        let mut copied = false;
+                        if valid && backed {
                             self.window_rgba.resize(row_bytes * h as usize, 0);
+                            let mut ok_rows = true;
                             for y in 0..h as usize {
-                                let src = (host_base + (y * stride) as u64) as *const u8;
-                                unsafe {
-                                    core::ptr::copy_nonoverlapping(
-                                        src,
-                                        self.window_rgba[y * row_bytes..].as_mut_ptr(),
-                                        row_bytes,
-                                    );
+                                if !unsafe {
+                                    self.mem.read_bytes(
+                                        gpa + (y * stride) as u64,
+                                        &mut self.window_rgba[y * row_bytes..(y + 1) * row_bytes],
+                                    )
+                                } {
+                                    ok_rows = false;
+                                    break;
                                 }
                             }
+                            copied = ok_rows;
+                        }
+                        if copied {
                             if let Some(id) = self.surface {
                                 crate::live_window::publish(id, w, h, &mut self.window_rgba);
                             }
@@ -2404,9 +2475,7 @@ impl VmExecState<'_> {
                         let val = if self.gpu_service_ctrl {
                             unsafe {
                                 handle_gpu_svc_send(
-                                    gbase,
-                                    ram_size,
-                                    self.ram_layout,
+                                    &self.mem,
                                     cr3,
                                     self.regs.rbx,
                                     self.regs.rcx as usize,
@@ -2426,9 +2495,7 @@ impl VmExecState<'_> {
                         let val = if self.gpu_service_ctrl {
                             unsafe {
                                 handle_gpu_svc_recv(
-                                    gbase,
-                                    ram_size,
-                                    self.ram_layout,
+                                    &self.mem,
                                     cr3,
                                     self.regs.rbx,
                                     self.regs.rcx as usize,
@@ -2450,9 +2517,7 @@ impl VmExecState<'_> {
                             unsafe {
                                 handle_open_inbox_poll(
                                     id,
-                                    gbase,
-                                    ram_size,
-                                    self.ram_layout,
+                                    &self.mem,
                                     cr3,
                                     self.regs.rbx,
                                     self.regs.rcx as usize,
@@ -2474,9 +2539,7 @@ impl VmExecState<'_> {
                             unsafe {
                                 handle_open_inbox_read(
                                     id,
-                                    gbase,
-                                    ram_size,
-                                    self.ram_layout,
+                                    &self.mem,
                                     cr3,
                                     self.regs.rbx,
                                     self.regs.rcx,
@@ -2511,7 +2574,7 @@ impl VmExecState<'_> {
                                 &mut self.window_staging,
                                 |va| {
                                     let gpa = unsafe {
-                                        crate::svm_mmio::user_read_gpa(gbase, ram_size, cr3, va)
+                                        crate::svm_mmio::user_read_gpa(&self.mem, cr3, va)
                                     }?;
                                     Some((gpa, npt.dynamic_hpa(gpa)?))
                                 },
@@ -2578,23 +2641,20 @@ impl VmExecState<'_> {
                                     let page_rem = 0x1000usize - ((gva as usize) & 0xFFF);
                                     let chunk = (row_bytes - off).min(page_rem);
                                     let Some(gpa) = (unsafe {
-                                        crate::svm_mmio::translate_gva(gbase, ram_size, cr3, gva)
+                                        crate::svm_mmio::translate_gva(&self.mem, cr3, gva)
                                     }) else {
                                         ok_rows = false;
                                         break 'rows;
                                     };
-                                    let Some(host) = self.ram_layout.host_addr(gbase, gpa, chunk)
-                                    else {
+                                    if !unsafe {
+                                        self.mem.read_bytes(
+                                            gpa,
+                                            &mut self.window_staging
+                                                [y * row_bytes + off..y * row_bytes + off + chunk],
+                                        )
+                                    } {
                                         ok_rows = false;
                                         break 'rows;
-                                    };
-                                    let src = host as *const u8;
-                                    unsafe {
-                                        core::ptr::copy_nonoverlapping(
-                                            src,
-                                            self.window_staging[y * row_bytes + off..].as_mut_ptr(),
-                                            chunk,
-                                        );
                                     }
                                     off += chunk;
                                 }
@@ -2642,8 +2702,13 @@ impl VmExecState<'_> {
             }
             VMEXIT_NPF => {
                 if let Some(npt) = self.dynamic_npt.as_mut()
-                    && self.ram_layout.gpa_to_offset(self.exit_info2, 1).is_some()
-                    && matches!(npt.fault_demand_ram(self.exit_info2), Ok(true))
+                    && self.mem.layout().gpa_to_offset(self.exit_info2, 1).is_some()
+                    && matches!(
+                        npt.fault_demand_ram_with(self.exit_info2, || {
+                            sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+                        }),
+                        Ok(true)
+                    )
                 {
                     return StepOutcome::Continue;
                 }
@@ -2659,8 +2724,7 @@ impl VmExecState<'_> {
                     let prev_syncs = pci.npt_sync_count();
                     let ilen = unsafe {
                         crate::svm_mmio::emulate_npf_access(
-                            gbase,
-                            ram_size,
+                            &self.mem,
                             cr3,
                             rip,
                             self.exit_info2,
@@ -2734,14 +2798,15 @@ impl VmExecState<'_> {
                         let dyn_npt = &mut self.dynamic_npt;
                         let mut ensure_ram = |gpa: u64, len: usize| {
                             if let Some(npt) = dyn_npt.as_mut() {
-                                let _ = npt.ensure_ram_range_mapped(gpa, len);
+                                let _ = npt.ensure_ram_range_mapped_with(gpa, len, || {
+                                    sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+                                });
                             }
                         };
                         unsafe {
                             crate::svm_mmio::emulate_npf_with_ram(
                                 &mut self.mmio_bus,
-                                gbase,
-                                ram_size,
+                                &self.mem,
                                 cr3,
                                 rip,
                                 self.exit_info2,
@@ -2773,8 +2838,8 @@ impl VmExecState<'_> {
                                         wr_u8(v, VMCB_TLB_CONTROL, 1);
                                         *vmcb_clean &= !VMCB_CLEAN_NP;
                                     },
-                                    gbase,
-                                    ram_size,
+                                    || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
+                                    &self.mem,
                                 )
                             };
                         }
@@ -2783,22 +2848,27 @@ impl VmExecState<'_> {
                         {
                             let vmcb_clean = &mut self.vmcb_clean;
                             for chunk_gpa in self.mmio_bus.drain_balloon_reclaims() {
-                                let _ = npt.reclaim_demand_chunk(chunk_gpa, || unsafe {
+                                if let Some(hpa) = npt.reclaim_demand_chunk(chunk_gpa, || unsafe {
                                     wr_u8(v, VMCB_TLB_CONTROL, 1);
                                     *vmcb_clean &= !VMCB_CLEAN_NP;
-                                });
+                                }) && let Some(vm_id) = sparse_vm_id
+                                {
+                                    mem::free_sparse_guest_frame(vm_id, hpa);
+                                }
                             }
                         }
                         if self.mmio_bus.has_gpu_ctrl() {
                             let dyn_npt = &mut self.dynamic_npt;
                             let mut ensure_ram = |gpa: u64, len: usize| {
                                 if let Some(npt) = dyn_npt.as_mut() {
-                                    let _ = npt.ensure_ram_range_mapped(gpa, len);
+                                    let _ = npt.ensure_ram_range_mapped_with(gpa, len, || {
+                                        sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+                                    });
                                 }
                             };
                             let _ = unsafe {
                                 self.mmio_bus
-                                    .pump_gpu_ctrl_with_ram(gbase, ram_size, &mut ensure_ram)
+                                    .pump_gpu_ctrl_with_ram(&self.mem, &mut ensure_ram)
                             };
                         }
                         if !unsafe { self.deliver_due_pit() }
@@ -2843,7 +2913,18 @@ impl VmExecState<'_> {
                     return StepOutcome::Exit;
                 }
                 if self.mmio_bus.has_gpu_ctrl() {
-                    let _ = unsafe { self.mmio_bus.pump_gpu_ctrl(gbase, ram_size) };
+                    let dyn_npt = &mut self.dynamic_npt;
+                    let mut ensure_ram = |gpa: u64, len: usize| {
+                        if let Some(npt) = dyn_npt.as_mut() {
+                            let _ = npt.ensure_ram_range_mapped_with(gpa, len, || {
+                                sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+                            });
+                        }
+                    };
+                    let _ = unsafe {
+                        self.mmio_bus
+                            .pump_gpu_ctrl_with_ram(&self.mem, &mut ensure_ram)
+                    };
                 }
                 if unsafe {
                     (rd_u64(v, SAVE_RFLAGS) & (1 << 9)) != 0
@@ -2953,14 +3034,22 @@ async unsafe fn run_guest_sliced(
     window: Option<Window>,
 ) -> Result<GuestRunResult, String> {
     unsafe {
-        run_guest_sliced_ex(launch, setup_hook, inspect_hook, cooperative, window, None).await
+        run_guest_sliced_ex(
+            launch,
+            |mem| setup_hook(mem.linear_base().expect("contiguous guest RAM"), mem.ram_bytes()),
+            |mem| inspect_hook(mem.linear_base().expect("contiguous guest RAM"), mem.ram_bytes()),
+            cooperative,
+            window,
+            None,
+        )
+        .await
     }
 }
 
 async unsafe fn run_guest_sliced_ex(
     launch: GuestLaunch<'_>,
-    setup_hook: impl FnOnce(u64, usize),
-    inspect_hook: impl FnOnce(u64, usize),
+    setup_hook: impl FnOnce(&GuestMemTable),
+    inspect_hook: impl FnOnce(&GuestMemTable),
     cooperative: bool,
     window: Option<Window>,
     demand_premap: Option<(u64, usize)>,
@@ -2991,69 +3080,72 @@ async unsafe fn run_guest_sliced_ex(
         local_venus,
     } = launch;
     let _caps = require_svm_caps()?;
-    let bytes = mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20;
-    let ram = DisposableGuestRam::allocate(bytes)?;
-    let pages = get_or_alloc_pages(ram.lease.slot())?;
-    let ram_layout = GuestRamLayout::new(ram.size_bytes);
+    let bytes = (mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20)
+        .div_ceil(2 << 20)
+        * (2 << 20);
     let use_demand_ram = gpu_iommu.is_none()
         && demand_premap.is_some()
-        && ram.size_bytes > cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES;
+        && bytes > cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES;
+    let use_sparse_ram = use_demand_ram;
+    let control_lease = ControlPagesLease::acquire()?;
+    let pages = control_lease.pages;
+    let ram = if use_sparse_ram {
+        GuestRamBacking::Sparse {
+            vm_id: mem::next_sparse_vm_id(),
+            size_bytes: bytes,
+        }
+    } else {
+        GuestRamBacking::Contiguous(DisposableGuestRam::allocate(bytes)?)
+    };
+    let ram_size = ram.size_bytes();
+    let ram_layout = GuestRamLayout::new(ram_size);
+    let sparse_vm_id = ram.sparse_vm_id();
     let initial_scrub_bytes = if use_demand_ram {
         (cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES as u64)
             .min(ram_layout.low_bytes()) as usize
     } else {
-        ram.size_bytes
+        ram_size
     };
     // The arena may have held a different guest or model. For IOMMU passthrough guests, clear
-    // every byte upfront before granting device DMA access. For non-IOMMU guests with demand NPT,
-    // clear only the initial 128 MiB boot window upfront (~4 ms) and lazily zero each remaining
-    // 2 MiB chunk on first guest VMEXIT_NPF or host DMA write.
+    // every byte upfront before granting device DMA access. For non-IOMMU demand-paged guests,
+    // allocate and zero only the initial 128 MiB boot window upfront (~5 ms) from `FramePool`
+    // and lazily claim/zero each remaining 2 MiB frame on first VMEXIT_NPF or host DMA write.
     let scrub_start_ns = crate::cpu::now_nanos();
     let phys_cores = crate::smp::physical_cores();
     let scrub_workers = if phys_cores >= 2 { phys_cores.min(16) } else { 1 };
-    let chunk: usize = if scrub_workers >= 2 { 64 << 20 } else { 8 << 20 };
-    // Avoid yielding 48 times during multi-core GPU-service pre-warm scrub (~60 ms total on
-    // 13+ cores), otherwise synchronous BSP boot probes (xHCI + Wi-Fi) delay launching the
-    // GPU-service APs by >1 s instead of overlapping nvidia.ko init with xHCI.
-    let yield_during_scrub = cooperative && !(gpu_service_ctrl && scrub_workers >= 4);
-    for offset in (0..initial_scrub_bytes).step_by(chunk) {
-        let slab_len = chunk.min(initial_scrub_bytes - offset);
-        let slab_base = ram.phys_base + offset as u64;
-        if scrub_workers >= 2 {
-            crate::smp::parallel_run(scrub_workers, &|worker, total| {
-                let range = cranos_runtime::guest_memory::scrub_worker_slice(slab_len, worker, total);
-                if !range.is_empty() {
-                    unsafe {
-                        core::ptr::write_bytes(
-                            (slab_base + range.start as u64) as *mut u8,
-                            0,
-                            range.len(),
-                        );
+    if let Some((phys_base, _)) = ram.contiguous_lease() {
+        let chunk: usize = if scrub_workers >= 2 { 64 << 20 } else { 8 << 20 };
+        // Avoid yielding 48 times during multi-core GPU-service pre-warm scrub (~60 ms total on
+        // 13+ cores), otherwise synchronous BSP boot probes (xHCI + Wi-Fi) delay launching the
+        // GPU-service APs by >1 s instead of overlapping nvidia.ko init with xHCI.
+        let yield_during_scrub = cooperative && !(gpu_service_ctrl && scrub_workers >= 4);
+        for offset in (0..initial_scrub_bytes).step_by(chunk) {
+            let slab_len = chunk.min(initial_scrub_bytes - offset);
+            let slab_base = phys_base + offset as u64;
+            if scrub_workers >= 2 {
+                crate::smp::parallel_run(scrub_workers, &|worker, total| {
+                    let range =
+                        cranos_runtime::guest_memory::scrub_worker_slice(slab_len, worker, total);
+                    if !range.is_empty() {
+                        unsafe {
+                            core::ptr::write_bytes(
+                                (slab_base + range.start as u64) as *mut u8,
+                                0,
+                                range.len(),
+                            );
+                        }
                     }
+                });
+            } else {
+                unsafe {
+                    core::ptr::write_bytes(slab_base as *mut u8, 0, slab_len);
                 }
-            });
-        } else {
-            unsafe {
-                core::ptr::write_bytes(slab_base as *mut u8, 0, slab_len);
+            }
+            if yield_during_scrub {
+                cranos_runtime::checkpoint().await;
             }
         }
-        if yield_during_scrub {
-            cranos_runtime::checkpoint().await;
-        }
     }
-    let scrub_ms = crate::cpu::now_nanos().saturating_sub(scrub_start_ns) / 1_000_000;
-    if ram.size_bytes >= (256 << 20) {
-        crate::kprintln!(
-            "[guest-boot-ms] ram_scrub={}MiB demand_total={}MiB workers={} scrub_ms={}",
-            initial_scrub_bytes >> 20,
-            ram.size_bytes >> 20,
-            scrub_workers,
-            scrub_ms,
-        );
-    }
-    // The lease token survives cancellation and is valid during rollback,
-    // explicit detach and Drop. Always retire the domain before the RAM.
-    let lease = ram.lease;
     // Outer display guard outlives `iommu_guard` so host BAR1 stays suspended through PCI probe,
     // runtime (unless NVIDIA console preservation is verified), and FLR teardown, then restores
     // only after `iommu_guard` completes FLR without quarantine and physical BAR1 is verified.
@@ -3066,12 +3158,17 @@ async unsafe fn run_guest_sliced_ex(
     let mut display_outer_guard =
         bare_metal_func0.and_then(DisplayBar1OuterGuard::acquire_if_overlapping);
     let iommu_guard = match gpu_iommu {
-        Some(info) => Some(crate::iommu::GpuIsolationGuard::attach_with_quarantine(
-            info,
-            ram.phys_base,
-            ram.size_bytes,
-            move |_, _, _| mem::quarantine_vm_arena(lease),
-        )?),
+        Some(info) => {
+            let (phys_base, lease) = ram
+                .contiguous_lease()
+                .ok_or_else(|| String::from("IOMMU passthrough requires contiguous guest RAM"))?;
+            Some(crate::iommu::GpuIsolationGuard::attach_with_quarantine(
+                info,
+                phys_base,
+                ram_size,
+                move |_, _, _| mem::quarantine_vm_arena(lease),
+            )?)
+        }
         None => None,
     };
     // Drop order (reverse of declaration) is critical for async cancellation safety:
@@ -3081,23 +3178,48 @@ async unsafe fn run_guest_sliced_ex(
     //      (and before `venus_lease` drops, ensuring no cancelled app guest retains stale blob PTEs).
     //   4. iommu_guard drops fourth: runs in-domain DMA drain + FLR and restores DTEs (or quarantines).
     //   5. display_outer_guard drops fifth: verifies post-FLR BAR1 aperture and redraws desktop.
-    //   6. ram drops sixth: returns guest RAM to the arena only if not quarantined.
+    //   6. ram drops sixth: returns contiguous or sparse guest RAM to `FramePool`.
     //   7. venus_lease drops last: detaches from VenusBridge and stops GPU-service VM if last client.
     let need_dynamic_npt = use_demand_ram
         || pci_passthrough.is_some()
         || venus_lease.is_some()
         || local_venus.is_some()
         || ram_layout.has_high_ram();
-    let mut dynamic_npt = if use_demand_ram {
+    let mut dynamic_npt = if let Some(vm_id) = sparse_vm_id {
+        Some(crate::npt::NptTable::new_guest_ram_sparse(
+            ram_size,
+            initial_scrub_bytes,
+            || mem::alloc_sparse_guest_frame(vm_id),
+        )?)
+    } else if use_demand_ram {
+        let (phys_base, _) = ram.contiguous_lease().expect("contiguous guest RAM");
         Some(crate::npt::NptTable::new_guest_ram_demand(
-            ram.phys_base,
-            ram.size_bytes,
+            phys_base,
+            ram_size,
             initial_scrub_bytes,
         )?)
     } else if need_dynamic_npt {
-        Some(crate::npt::NptTable::new_guest_ram(ram.phys_base, ram.size_bytes)?)
+        let (phys_base, _) = ram.contiguous_lease().expect("contiguous guest RAM");
+        Some(crate::npt::NptTable::new_guest_ram(phys_base, ram_size)?)
     } else {
         None
+    };
+    let scrub_ms = crate::cpu::now_nanos().saturating_sub(scrub_start_ns) / 1_000_000;
+    if ram_size >= (256 << 20) {
+        crate::kprintln!(
+            "[guest-boot-ms] ram_scrub={}MiB demand_total={}MiB sparse={} workers={} scrub_ms={}",
+            initial_scrub_bytes >> 20,
+            ram_size >> 20,
+            use_sparse_ram,
+            if use_sparse_ram { 1 } else { scrub_workers },
+            scrub_ms,
+        );
+    }
+    let mem_table: Arc<GuestMemTable> = if let Some(ref npt) = dynamic_npt {
+        npt.mem_table()
+    } else {
+        let (phys_base, _) = ram.contiguous_lease().expect("contiguous guest RAM");
+        Arc::new(GuestMemTable::linear(phys_base, ram_size))
     };
     let mut pci_rt = match (pci_passthrough, dynamic_npt.as_mut()) {
         (Some(PciPassthroughMode::BareMetal(funcs)), Some(npt)) => {
@@ -3106,7 +3228,7 @@ async unsafe fn run_guest_sliced_ex(
             }
             Some(crate::pci_passthrough::GpuPassthroughRuntime::attach_bare_metal(
                 funcs,
-                ram.size_bytes as u64,
+                ram_size as u64,
                 npt,
                 || {},
             )?)
@@ -3114,7 +3236,7 @@ async unsafe fn run_guest_sliced_ex(
         (Some(PciPassthroughMode::Synthetic(specs)), Some(npt)) => {
             Some(crate::pci_passthrough::GpuPassthroughRuntime::new_synthetic(
                 specs,
-                ram.size_bytes as u64,
+                ram_size as u64,
                 npt,
                 || {},
             )?)
@@ -3146,25 +3268,27 @@ async unsafe fn run_guest_sliced_ex(
         generation: outer.generation,
     });
 
-    let arena_bytes_during = ram.size_bytes;
+    let arena_bytes_during = ram_size;
     if load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram_layout.low_bytes() {
         return Err(String::from("64-bit guest image out of disposable RAM bounds"));
     }
 
-    let gbase = ram.phys_base;
     let mut mmio_bus = crate::svm_mmio::MmioBus::new_with_rw(blk_ro, blk_rw, console_rx);
     if use_demand_ram {
-        mmio_bus.enable_balloon(ram.size_bytes, initial_scrub_bytes);
+        mmio_bus.enable_balloon(ram_size, initial_scrub_bytes);
     }
     let mut local_venus_pump: Option<&mut (dyn FnMut(&mut cranos_runtime::venus_bridge::VenusBridge) + Send)> = None;
     let _service_backing_guard = if gpu_service_ctrl {
         mmio_bus.enable_gpu_ctrl();
+        let (phys_base, _) = ram
+            .contiguous_lease()
+            .ok_or_else(|| String::from("GPU service requires contiguous guest RAM"))?;
         let bar1 = pci_rt
             .as_ref()
             .and_then(crate::pci_passthrough::GpuPassthroughRuntime::primary_bar1_mapping);
         Some(crate::gpu_bridge::attach_service_backing(
-            ram.phys_base,
-            ram.size_bytes as u64,
+            phys_base,
+            ram_size as u64,
             bar1,
         )?)
     } else {
@@ -3223,39 +3347,49 @@ async unsafe fn run_guest_sliced_ex(
         let npt_root_pa = if let Some(ref npt) = dynamic_npt {
             npt.root_pa()
         } else {
-            map_npt_2mib(pages, gbase, ram.size_bytes);
+            let phys_base = mem_table.linear_base().expect("contiguous guest RAM");
+            map_npt_2mib(pages, phys_base, ram_size);
             pages.npt_pml4_pa
         };
 
         // Guest GDT at GPA 0x1800, 4-level identity page tables at 0x2000..0x7FFF.
-        wr_u64(gbase, 0x1800, 0);
+        let _ = mem_table.write_u64(0x1800, 0);
         let (cs_sel, ds_sel, gdt_lim) = if linux_gdt {
-            wr_u64(gbase, 0x1808, 0);
-            wr_u64(gbase, 0x1810, 0x00AF_9A00_0000_FFFF); // 0x10: Linux __KERNEL_CS
-            wr_u64(gbase, 0x1818, 0x00CF_9200_0000_FFFF); // 0x18: Linux __KERNEL_DS
+            let _ = mem_table.write_u64(0x1808, 0);
+            let _ = mem_table.write_u64(0x1810, 0x00AF_9A00_0000_FFFF); // 0x10: Linux __KERNEL_CS
+            let _ = mem_table.write_u64(0x1818, 0x00CF_9200_0000_FFFF); // 0x18: Linux __KERNEL_DS
             (0x10u16, 0x18u16, 0x1Fu32)
         } else {
-            wr_u64(gbase, 0x1808, 0x00AF_9A00_0000_FFFF); // 0x08: 64-bit code
-            wr_u64(gbase, 0x1810, 0x00CF_9200_0000_FFFF); // 0x10: 64-bit data
+            let _ = mem_table.write_u64(0x1808, 0x00AF_9A00_0000_FFFF); // 0x08: 64-bit code
+            let _ = mem_table.write_u64(0x1810, 0x00CF_9200_0000_FFFF); // 0x10: 64-bit data
             (0x08u16, 0x10u16, 0x17u32)
         };
-        wr_u64(gbase, 0x2000, 0x3000 | 0x03);
+        let _ = mem_table.write_u64(0x2000, 0x3000 | 0x03);
         let chunks = ((ram_layout.low_bytes() as usize) >> 21).min(MAX_NPT_PD_PAGES * 512);
         let pds = chunks.div_ceil(512);
         for pd_i in 0..pds {
             let pd_gpa = 0x4000u64 + (pd_i as u64) * 0x1000;
-            wr_u64(gbase, 0x3000 + pd_i * 8, pd_gpa | 0x03);
+            let _ = mem_table.write_u64(0x3000 + (pd_i as u64) * 8, pd_gpa | 0x03);
         }
         for i in 0..chunks {
-            let pd_off = 0x4000 + (i / 512) * 0x1000 + (i % 512) * 8;
-            wr_u64(gbase, pd_off, ((i as u64) << 21) | 0x83);
+            let pd_off = 0x4000u64 + ((i / 512) as u64) * 0x1000 + ((i % 512) as u64) * 8;
+            let _ = mem_table.write_u64(pd_off, ((i as u64) << 21) | 0x83);
         }
 
-        if let (Some(npt), Some((pre_gpa, pre_len))) = (dynamic_npt.as_mut(), demand_premap) {
-            npt.ensure_ram_range_mapped(pre_gpa, pre_len)?;
+        if let Some(npt) = dynamic_npt.as_mut() {
+            npt.ensure_ram_range_mapped_with(load_gpa, image.len(), || {
+                sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+            })?;
+            if let Some((pre_gpa, pre_len)) = demand_premap {
+                npt.ensure_ram_range_mapped_with(pre_gpa, pre_len, || {
+                    sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+                })?;
+            }
         }
-        core::ptr::copy_nonoverlapping(image.as_ptr(), (gbase + load_gpa) as *mut u8, image.len());
-        setup_hook(gbase, ram.size_bytes);
+        if !mem_table.write_bytes(load_gpa, image) {
+            return Err(String::from("failed to copy 64-bit guest image into RAM"));
+        }
+        setup_hook(&mem_table);
         if (gpu_service_ctrl || direct_gpu)
             && exact_bar1_overlap
                 == Some(cranos_runtime::bar1_console::Bar1ConsoleOverlap::BaseAligned)
@@ -3265,13 +3399,7 @@ async unsafe fn run_guest_sliced_ex(
                 .as_ref()
                 .and_then(crate::pci_passthrough::GpuPassthroughRuntime::primary_bar1_spec)
         {
-            configure_gpu_service_screen_info(
-                gbase,
-                ram.size_bytes,
-                initial_rsi,
-                generation,
-                bar1_spec,
-            );
+            configure_gpu_service_screen_info(&mem_table, initial_rsi, generation, bar1_spec);
         }
 
         let v = pages.vmcb_pa;
@@ -3398,9 +3526,8 @@ async unsafe fn run_guest_sliced_ex(
         let (npt_out, dev) = crate::svm_smp::run_smp_guest(crate::svm_smp::SmpRunArgs {
             reservation,
             pages,
-            gbase,
-            ram_size: ram.size_bytes,
-            ram_layout,
+            mem: Arc::clone(&mem_table),
+            sparse_vm_id,
             npt_root_pa,
             entry_gpa,
             initial_rsi,
@@ -3457,9 +3584,8 @@ async unsafe fn run_guest_sliced_ex(
             mmio_bus,
             local_venus_pump,
             pages,
-            gbase,
-            ram_size: ram.size_bytes,
-            ram_layout,
+            mem: Arc::clone(&mem_table),
+            sparse_vm_id,
             window,
             surface,
             gpu_service_ctrl,
@@ -3632,7 +3758,17 @@ async unsafe fn run_guest_sliced_ex(
                             wr_u8(v, VMCB_TLB_CONTROL, 1);
                             let resumed = core::arch::x86_64::_rdtsc();
                             if state.mmio_bus.has_gpu_ctrl() {
-                                let _ = state.mmio_bus.pump_gpu_ctrl(gbase, ram.size_bytes);
+                                let dyn_npt = &mut state.dynamic_npt;
+                                let mut ensure_ram = |gpa: u64, len: usize| {
+                                    if let Some(npt) = dyn_npt.as_mut() {
+                                        let _ = npt.ensure_ram_range_mapped_with(gpa, len, || {
+                                            sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+                                        });
+                                    }
+                                };
+                                let _ = state
+                                    .mmio_bus
+                                    .pump_gpu_ctrl_with_ram(&state.mem, &mut ensure_ram);
                             }
                             if let Some(npt) = state.dynamic_npt.as_mut()
                                 && state.mmio_bus.venus_grant().is_some()
@@ -3640,8 +3776,8 @@ async unsafe fn run_guest_sliced_ex(
                                 let _ = state.mmio_bus.pump_venus_completions(
                                     npt,
                                     || wr_u8(v, VMCB_TLB_CONTROL, 1),
-                                    gbase,
-                                    ram.size_bytes,
+                                    || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
+                                    &state.mem,
                                 );
                             }
                             // Real 8259A PIC priority 0: deliver any overdue PIT timer tick before
@@ -3742,11 +3878,12 @@ async unsafe fn run_guest_sliced_ex(
         let reclaimed = mmio_bus.balloon_reclaimed_2m_chunks();
         if faults > 0 || reclaimed > 0 {
             crate::kprintln!(
-                "[guest-ram] demand_faults={} faulted={}MiB balloon_reclaimed={}MiB total={}MiB",
+                "[guest-ram] sparse={} demand_faults={} faulted={}MiB balloon_reclaimed={}MiB total={}MiB",
+                use_sparse_ram,
                 faults,
                 faults * 2,
                 reclaimed * 2,
-                ram.size_bytes >> 20,
+                ram_size >> 20,
             );
         }
     }
@@ -3769,18 +3906,25 @@ async unsafe fn run_guest_sliced_ex(
         let flr_ok = iommu_summary.as_ref().is_none_or(|s| s.flr_ok && s.cmd_restored);
         outer.finish(flr_ok);
     }
+    let contiguous_lease = ram.contiguous_lease().map(|(_, l)| l);
     // A failed drain can leave DMA active. Do not inspect even the first
     // pixel until the domain has returned this exact lease to CPU ownership.
-    if !mem::vm_arena_accessible(lease) {
+    if let Some(lease) = contiguous_lease
+        && !mem::vm_arena_accessible(lease)
+    {
         return Err("guest RAM quarantined after DMA teardown".into());
     }
     let mut shared_px = [0u8; 4];
     unsafe {
-        core::ptr::copy_nonoverlapping((gbase + SHARED_FB_GPA) as *const u8, shared_px.as_mut_ptr(), 4);
+        let _ = mem_table.read_bytes(SHARED_FB_GPA, &mut shared_px);
     }
-    inspect_hook(gbase, ram.size_bytes);
+    inspect_hook(&mem_table);
+    drop(mem_table);
     drop(ram);
-    if mem::vm_arena_reserved(lease) {
+    drop(control_lease);
+    if let Some(lease) = contiguous_lease
+        && mem::vm_arena_reserved(lease)
+    {
         return Err("guest RAM lease still reserved".into());
     }
     if mmio_bus.volume_failed() {
@@ -4159,7 +4303,8 @@ pub fn boot_linux_bzimage_from_ext4(
                         placed_initrd_gpa = gpa;
                     }
                 }
-                write_linux_e820(gbase, BOOT_PARAMS_GPA, ram_bytes, gpu_passthrough);
+                let lin = GuestMemTable::linear(gbase, ram_bytes);
+                write_linux_e820(&lin, BOOT_PARAMS_GPA, gpu_passthrough);
                 let clen = cmd.len().min(1023);
                 core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);
@@ -4722,10 +4867,11 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C0, (gpa >> 32) as u32);
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
                 }
+                let lin = GuestMemTable::linear(gbase, ram_bytes);
                 if let Some(ref mp) = mp_tables {
-                    write_mp_tables_to_guest(gbase, mp);
+                    write_mp_tables_to_guest(&lin, mp);
                 }
-                write_linux_e820(gbase, BOOT_PARAMS_GPA, ram_bytes, true);
+                write_linux_e820(&lin, BOOT_PARAMS_GPA, true);
                 let clen = cmd.len().min(1023);
                 core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);
@@ -4970,36 +5116,36 @@ async fn workspace_job_ex(
                 venus_lease,
                 local_venus: None,
             },
-            |gbase, ram_bytes| {
-                core::ptr::write_bytes((gbase + BOOT_PARAMS_GPA) as *mut u8, 0, 4096);
-                core::ptr::copy_nonoverlapping(
-                    hdr_slice.as_ptr(),
-                    (gbase + BOOT_PARAMS_GPA + 0x1F1) as *mut u8,
-                    hdr_slice.len(),
-                );
-                wr_u8(gbase + BOOT_PARAMS_GPA, 0x210, 0xFF);
-                let lf = core::ptr::read_volatile((gbase + BOOT_PARAMS_GPA + 0x211) as *const u8);
-                wr_u8(gbase + BOOT_PARAMS_GPA, 0x211, lf | 0x80);
-                wr_u16(gbase + BOOT_PARAMS_GPA, 0x224, 0xFE00);
-                wr_u32(gbase + BOOT_PARAMS_GPA, 0x228, CMDLINE_GPA as u32);
-                let cap = GuestRamLayout::new(ram_bytes).low_bytes().min(if initrd_addr_max != 0 { initrd_addr_max + 1 } else { 0x37FF_FFFF });
+            |mem| {
+                let _ = mem.zero_range(BOOT_PARAMS_GPA, 4096);
+                let _ = mem.write_bytes(BOOT_PARAMS_GPA + 0x1F1, hdr_slice);
+                let _ = mem.write_u8(BOOT_PARAMS_GPA + 0x210, 0xFF);
+                let lf = mem.read_u8(BOOT_PARAMS_GPA + 0x211).unwrap_or(0);
+                let _ = mem.write_u8(BOOT_PARAMS_GPA + 0x211, lf | 0x80);
+                let _ = mem.write_u16(BOOT_PARAMS_GPA + 0x224, 0xFE00);
+                let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x228, CMDLINE_GPA as u32);
+                let cap = mem.layout().low_bytes().min(if initrd_addr_max != 0 {
+                    initrd_addr_max + 1
+                } else {
+                    0x37FF_FFFF
+                });
                 let gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
                 if gpa > LOAD_GPA + payload.len() as u64 {
-                    core::ptr::copy_nonoverlapping(initrd.as_ptr(), (gbase + gpa) as *mut u8, initrd.len());
-                    wr_u32(gbase + BOOT_PARAMS_GPA, 0x218, gpa as u32);
-                    wr_u32(gbase + BOOT_PARAMS_GPA, 0x21C, initrd.len() as u32);
-                    wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C0, (gpa >> 32) as u32);
-                    wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                    let _ = mem.write_bytes(gpa, &initrd);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x218, gpa as u32);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x21C, initrd.len() as u32);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C0, (gpa >> 32) as u32);
+                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C4, (initrd.len() as u64 >> 32) as u32);
                 }
                 if let Some(ref mp) = mp_tables {
-                    write_mp_tables_to_guest(gbase, mp);
+                    write_mp_tables_to_guest(mem, mp);
                 }
-                write_linux_e820(gbase, BOOT_PARAMS_GPA, ram_bytes, direct_gpu);
+                write_linux_e820(mem, BOOT_PARAMS_GPA, direct_gpu);
                 let clen = cmd.len().min(1023);
-                core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
-                wr_u8(gbase + CMDLINE_GPA, clen, 0);
+                let _ = mem.write_bytes(CMDLINE_GPA, &cmd[..clen]);
+                let _ = mem.write_u8(CMDLINE_GPA + clen as u64, 0);
             },
-            |_, _| {},
+            |_| {},
             true,
             window,
             initrd_premap,
@@ -6100,7 +6246,7 @@ pub fn status_json() -> String {
     let smp_exits = crate::svm_smp::exit_stats_json();
     let service_exits = service_exit_stats_json();
     format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{}}}\n",
+        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{}}}\n",
         vendor,
         c.is_amd,
         c.svm_supported,
@@ -6116,6 +6262,7 @@ pub fn status_json() -> String {
         c.decode_assists,
         c.svm_supported && !c.svmdis && c.npt && c.nasid >= 2,
         mem::vm_arena_used_bytes(),
+        mem::sparse_guest_ram_bytes(),
         PROBE_RUNS.load(Ordering::Relaxed),
         LAST_EXIT_CODE.load(Ordering::Relaxed),
         LAST_GUEST_RAX.load(Ordering::Relaxed),

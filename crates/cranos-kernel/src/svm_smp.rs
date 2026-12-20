@@ -8,13 +8,15 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::ap_service::ApBlkMailbox;
-use cranos_runtime::guest_memory::GuestRamLayout;
+use cranos_runtime::frame_pool::SparseVmId;
+use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vlapic::{
@@ -345,6 +347,7 @@ struct VcpuNotify {
     sipi_vector: AtomicU32,
     ldr: AtomicU32,
     polling: AtomicBool,
+    seen_npt_gen: AtomicU64,
     irr: [AtomicU64; 4],
 }
 
@@ -355,6 +358,7 @@ impl VcpuNotify {
             sipi_vector: AtomicU32::new(u32::MAX),
             ldr: AtomicU32::new(0),
             polling: AtomicBool::new(false),
+            seen_npt_gen: AtomicU64::new(u64::MAX),
             irr: [const { AtomicU64::new(0) }; 4],
         }
     }
@@ -435,9 +439,7 @@ enum ProxyRequest {
     },
     VfsRpc {
         id: Binding,
-        gbase: u64,
-        ram_size: usize,
-        ram_layout: GuestRamLayout,
+        mem: *const GuestMemTable,
         cr3: u64,
         gva: u64,
         len: usize,
@@ -549,17 +551,13 @@ impl BspVmProxy {
             }
             ProxyRequest::VfsRpc {
                 id,
-                gbase,
-                ram_size,
-                ram_layout,
+                mem,
                 cr3,
                 gva,
                 len,
             } => {
-                out_val = unsafe {
-                    handle_vfs_ro_hypercall(id, gbase, ram_size, ram_layout, cr3, gva, len)
-                }
-                .unwrap_or(u64::MAX);
+                out_val = unsafe { handle_vfs_ro_hypercall(id, &*mem, cr3, gva, len) }
+                    .unwrap_or(u64::MAX);
             }
         }
         unsafe {
@@ -611,9 +609,8 @@ pub(crate) struct SmpDevices<'a> {
 
 struct SmpShared<'a> {
     slot: SmpSlot,
-    gbase: u64,
-    ram_size: usize,
-    ram_layout: GuestRamLayout,
+    mem: Arc<GuestMemTable>,
+    sparse_vm_id: Option<SparseVmId>,
     vcpu_count: u8,
     npt_root_pa: u64,
     iopm_pa: u64,
@@ -628,8 +625,10 @@ struct SmpShared<'a> {
     // Drop order matches `svm.rs`: `devices` (`pci_rt`) drops before `npt`.
     pub(crate) devices: SpinMutex<SmpDevices<'a>>,
     pub(crate) npt: SpinMutex<Option<NptTable>>,
-    pub(crate) demand_bitmap: Option<alloc::sync::Arc<DemandRamBitmap>>,
+    pub(crate) demand_bitmap: Option<Arc<DemandRamBitmap>>,
     pub(crate) npt_gen: AtomicU64,
+    has_deferred_frees: AtomicBool,
+    deferred_frees: SpinMutex<Vec<(u64, u64)>>,
     pub(crate) vcpu0_pit_unmasked: AtomicBool,
     pub(crate) vcpu0_dev_irq_hint: AtomicBool,
     pub(crate) stop: AtomicBool,
@@ -646,12 +645,75 @@ impl<'a> SmpShared<'a> {
             SmpSlot::GpuService => &SMP_SVC_EXIT_STATS,
         }
     }
-    fn bump_npt_gen(&self, sender_vcpu: u8) {
-        self.npt_gen.fetch_add(1, Ordering::Release);
+
+    #[inline]
+    fn alloc_sparse_frame(&self) -> Option<u64> {
+        self.sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
+    }
+
+    fn ensure_ram_mapped(&self, gpa: u64, len: usize) {
+        if let Some(ref bm) = self.demand_bitmap
+            && !bm.is_range_mapped(gpa, len)
+            && let Some(npt) = self.npt.lock().as_mut()
+        {
+            let _ = npt.ensure_ram_range_mapped_with(gpa, len, || self.alloc_sparse_frame());
+        }
+    }
+
+    fn bump_npt_gen(&self, sender_vcpu: u8) -> u64 {
+        let new_gen = self.npt_gen.fetch_add(1, Ordering::AcqRel) + 1;
         for i in 0..self.vcpu_count {
             if i != sender_vcpu {
                 crate::smp::wake_ap(self.notify[i as usize].host_apic_id.load(Ordering::Acquire));
             }
+        }
+        new_gen
+    }
+
+    /// Queues sparse 2 MiB frames reclaimed via `virtio-balloon` to return to `FramePool`
+    /// only after every active vCPU has observed `npt_gen >= required_npt_gen` and armed a
+    /// VMCB TLB flush. Prevents stale remote-vCPU TLB writes without spinning on other cores.
+    fn defer_sparse_frees(&self, required_npt_gen: u64, hpas: &[u64]) {
+        if self.sparse_vm_id.is_none() || hpas.is_empty() {
+            return;
+        }
+        {
+            let mut q = self.deferred_frees.lock();
+            for &hpa in hpas {
+                q.push((required_npt_gen, hpa));
+            }
+            self.has_deferred_frees.store(true, Ordering::SeqCst);
+        }
+        self.drain_deferred_frees();
+    }
+
+    fn drain_deferred_frees(&self) {
+        let Some(vm_id) = self.sparse_vm_id else {
+            return;
+        };
+        let mut min_seen = u64::MAX;
+        for i in 0..self.vcpu_count {
+            let s = self.notify[i as usize].seen_npt_gen.load(Ordering::SeqCst);
+            if s < min_seen {
+                min_seen = s;
+            }
+        }
+        let mut q = self.deferred_frees.lock();
+        if q.is_empty() {
+            self.has_deferred_frees.store(false, Ordering::Release);
+            return;
+        }
+        let mut i = 0;
+        while i < q.len() {
+            if q[i].0 <= min_seen {
+                let (_, hpa) = q.swap_remove(i);
+                mem::free_sparse_guest_frame(vm_id, hpa);
+            } else {
+                i += 1;
+            }
+        }
+        if q.is_empty() {
+            self.has_deferred_frees.store(false, Ordering::Release);
         }
     }
 
@@ -1030,6 +1092,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
         0xFEE0_0000 | APIC_BASE_EN
     };
     let mut local_npt_gen = shared.npt_gen.load(Ordering::Acquire);
+    notify.seen_npt_gen.store(local_npt_gen, Ordering::SeqCst);
     let mut policy_epoch = 0u64;
     let slice_cycles = (shared.tsc_hz / 250).max(1);
     let mut slice_start = unsafe { core::arch::x86_64::_rdtsc() };
@@ -1050,6 +1113,16 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
         wrmsr(MSR_VM_HSAVE_PA, runner.pages.hsave_pa);
 
         while !shared.stop.load(Ordering::Acquire) {
+            let cur_gen = shared.npt_gen.load(Ordering::Acquire);
+            if cur_gen != local_npt_gen {
+                wr_u8(v, VMCB_TLB_CONTROL, 1);
+                vmcb_clean &= !VMCB_CLEAN_NP;
+                local_npt_gen = cur_gen;
+                notify.seen_npt_gen.store(cur_gen, Ordering::SeqCst);
+                if shared.has_deferred_frees.load(Ordering::SeqCst) {
+                    shared.drain_deferred_frees();
+                }
+            }
             if vcpu_id == 0
                 && shared.gpu_service_ctrl
                 && crate::gpu_bridge::is_service_stopping()
@@ -1146,7 +1219,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                 }
                 if (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0 {
                     if dev.mmio_bus.has_gpu_ctrl() {
-                        let _ = dev.mmio_bus.pump_gpu_ctrl(shared.gbase, shared.ram_size);
+                        let mut ensure_ram = |gpa: u64, len: usize| {
+                            shared.ensure_ram_mapped(gpa, len);
+                        };
+                        let _ = dev
+                            .mmio_bus
+                            .pump_gpu_ctrl_with_ram(&shared.mem, &mut ensure_ram);
                     }
                     if dev.mmio_bus.venus_grant().is_some() {
                         let mut npt_guard = shared.npt.lock();
@@ -1159,11 +1237,13 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     wr_u8(v, VMCB_TLB_CONTROL, 1);
                                     vmcb_clean &= !VMCB_CLEAN_NP;
                                 },
-                                shared.gbase,
-                                shared.ram_size,
+                                || shared.alloc_sparse_frame(),
+                                &shared.mem,
                             );
                             if flushed {
-                                shared.bump_npt_gen(vcpu_id);
+                                let new_gen = shared.bump_npt_gen(vcpu_id);
+                                local_npt_gen = new_gen;
+                                notify.seen_npt_gen.store(new_gen, Ordering::Release);
                             }
                         }
                     }
@@ -1229,6 +1309,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                     let check_wake = |ts: u64| -> bool {
                         notify.has_any_irr()
                             || vlapic.timer_due(ts)
+                            || shared.npt_gen.load(Ordering::Acquire) != local_npt_gen
                             || (vcpu_id == 0
                                 && (((shared.direct_gpu || shared.gpu_service_ctrl)
                                     && crate::idt::has_gpu_msi_pending())
@@ -1329,6 +1410,10 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                 wr_u8(v, VMCB_TLB_CONTROL, 1);
                 vmcb_clean &= !VMCB_CLEAN_NP;
                 local_npt_gen = cur_gen;
+                notify.seen_npt_gen.store(cur_gen, Ordering::SeqCst);
+                if shared.has_deferred_frees.load(Ordering::SeqCst) {
+                    shared.drain_deferred_frees();
+                }
             }
 
             sync_ap_host_timer(
@@ -1560,10 +1645,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             let mut dev = shared.devices.lock();
                             let d = &mut *dev;
                             for _ in 0..count {
-                                if let Some(host) =
-                                    shared.ram_layout.host_addr(shared.gbase, regs.rsi, 1)
-                                {
-                                    let b = core::ptr::read_volatile(host as *const u8);
+                                if let Some(b) = shared.mem.read_u8(regs.rsi) {
                                     d.uart.write_port(port, b, &mut d.serial_out);
                                 }
                                 regs.rsi = regs.rsi.wrapping_add(1);
@@ -1625,7 +1707,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                             vmcb_clean &= !VMCB_CLEAN_NP;
                                         });
                                         if flushed {
-                                            shared.bump_npt_gen(vcpu_id);
+                                            let new_gen = shared.bump_npt_gen(vcpu_id);
+                                            local_npt_gen = new_gen;
+                                            notify.seen_npt_gen.store(new_gen, Ordering::Release);
                                         }
                                         out
                                     } else {
@@ -1693,13 +1777,18 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                 }
                 VMEXIT_NPF => {
                     if shared.demand_bitmap.is_some()
-                        && shared.ram_layout.gpa_to_offset(exit_info2, 1).is_some()
+                        && shared.mem.layout().gpa_to_offset(exit_info2, 1).is_some()
                     {
                         let handled = {
                             let mut npt_guard = shared.npt.lock();
                             npt_guard
                                 .as_mut()
-                                .and_then(|npt| npt.fault_demand_ram(exit_info2).ok())
+                                .and_then(|npt| {
+                                    npt.fault_demand_ram_with(exit_info2, || {
+                                        shared.alloc_sparse_frame()
+                                    })
+                                    .ok()
+                                })
                                 .unwrap_or(false)
                         };
                         if handled {
@@ -1716,8 +1805,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                         let now_tsc = core::arch::x86_64::_rdtsc();
                         let irr_snap = notify.snapshot_irr();
                         let ilen = crate::svm_mmio::emulate_npf_access(
-                            shared.gbase,
-                            shared.ram_size,
+                            &shared.mem,
                             cr3,
                             rip,
                             exit_info2,
@@ -1764,8 +1852,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             let ilen = if let Some(npt) = npt_guard.as_mut() {
                                 let mut flushed = false;
                                 let res = crate::svm_mmio::emulate_npf_access(
-                                    shared.gbase,
-                                    shared.ram_size,
+                                    &shared.mem,
                                     cr3,
                                     rip,
                                     exit_info2,
@@ -1795,7 +1882,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     },
                                 );
                                 if flushed {
-                                    shared.bump_npt_gen(vcpu_id);
+                                    let new_gen = shared.bump_npt_gen(vcpu_id);
+                                    local_npt_gen = new_gen;
+                                    notify.seen_npt_gen.store(new_gen, Ordering::Release);
                                 }
                                 res
                             } else {
@@ -1829,17 +1918,11 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
                         } else if let Some(ilen) = {
                             let mut ensure_ram = |gpa: u64, len: usize| {
-                                if let Some(ref bm) = shared.demand_bitmap
-                                    && !bm.is_range_mapped(gpa, len)
-                                    && let Some(npt) = shared.npt.lock().as_mut()
-                                {
-                                    let _ = npt.ensure_ram_range_mapped(gpa, len);
-                                }
+                                shared.ensure_ram_mapped(gpa, len);
                             };
                             crate::svm_mmio::emulate_npf_with_ram(
                                 &mut dev.mmio_bus,
-                                shared.gbase,
-                                shared.ram_size,
+                                &shared.mem,
                                 cr3,
                                 rip,
                                 exit_info2,
@@ -1863,42 +1946,47 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                             wr_u8(v, VMCB_TLB_CONTROL, 1);
                                             vmcb_clean &= !VMCB_CLEAN_NP;
                                         },
-                                        shared.gbase,
-                                        shared.ram_size,
+                                        || shared.alloc_sparse_frame(),
+                                        &shared.mem,
                                     );
                                     if flushed {
-                                        shared.bump_npt_gen(vcpu_id);
+                                        let new_gen = shared.bump_npt_gen(vcpu_id);
+                                        local_npt_gen = new_gen;
+                                        notify.seen_npt_gen.store(new_gen, Ordering::Release);
                                     }
                                 }
                             }
+                            let mut deferred_reclaim: Option<(u64, Vec<u64>)> = None;
                             if dev.mmio_bus.has_balloon_reclaims() {
                                 let mut npt_guard = shared.npt.lock();
                                 if let Some(npt) = npt_guard.as_mut() {
                                     let mut flushed = false;
+                                    let mut reclaimed_hpas = Vec::new();
                                     for chunk_gpa in dev.mmio_bus.drain_balloon_reclaims() {
-                                        let _ = npt.reclaim_demand_chunk(chunk_gpa, || {
+                                        if let Some(hpa) = npt.reclaim_demand_chunk(chunk_gpa, || {
                                             flushed = true;
                                             wr_u8(v, VMCB_TLB_CONTROL, 1);
                                             vmcb_clean &= !VMCB_CLEAN_NP;
-                                        });
+                                        }) {
+                                            reclaimed_hpas.push(hpa);
+                                        }
                                     }
                                     if flushed {
-                                        shared.bump_npt_gen(vcpu_id);
+                                        let new_gen = shared.bump_npt_gen(vcpu_id);
+                                        local_npt_gen = new_gen;
+                                        notify.seen_npt_gen.store(new_gen, Ordering::Release);
+                                        if !reclaimed_hpas.is_empty() {
+                                            deferred_reclaim = Some((new_gen, reclaimed_hpas));
+                                        }
                                     }
                                 }
                             }
                             if dev.mmio_bus.has_gpu_ctrl() {
                                 let mut ensure_ram = |gpa: u64, len: usize| {
-                                    if let Some(ref bm) = shared.demand_bitmap
-                                        && !bm.is_range_mapped(gpa, len)
-                                        && let Some(npt) = shared.npt.lock().as_mut()
-                                    {
-                                        let _ = npt.ensure_ram_range_mapped(gpa, len);
-                                    }
+                                    shared.ensure_ram_mapped(gpa, len);
                                 };
                                 let _ = dev.mmio_bus.pump_gpu_ctrl_with_ram(
-                                    shared.gbase,
-                                    shared.ram_size,
+                                    &shared.mem,
                                     &mut ensure_ram,
                                 );
                             }
@@ -1906,6 +1994,9 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             let dev_irq_pending =
                                 pending_device_irq(&dev.mmio_bus, dev.pic_imr, &mut peek).is_some();
                             drop(dev);
+                            if let Some((req_gen, hpas)) = deferred_reclaim {
+                                shared.defer_sparse_frees(req_gen, &hpas);
+                            }
                             if dev_irq_pending {
                                 shared.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
                                 if vcpu_id != 0 {
@@ -1961,13 +2052,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     return None;
                                 }
                                 let cr3 = rd_u64(v, SAVE_CR3);
-                                let gpa = crate::svm_mmio::packet_page(
-                                    shared.gbase,
-                                    shared.ram_size,
-                                    cr3,
-                                    regs.rbx,
-                                )?;
-                                let host = shared.ram_layout.host_addr(shared.gbase, gpa, len)?;
+                                let gpa =
+                                    crate::svm_mmio::packet_page(&shared.mem, cr3, regs.rbx)?;
+                                let (host, avail) = shared.mem.translate_chunk(gpa, len)?;
+                                if avail < len {
+                                    return None;
+                                }
                                 if hc == HC_AUDIO_SEND {
                                     return crate::hda::stream::packet(id, host, len);
                                 }
@@ -1988,13 +2078,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     return None;
                                 }
                                 let cr3 = rd_u64(v, SAVE_CR3);
-                                let gpa = crate::svm_mmio::packet_page(
-                                    shared.gbase,
-                                    shared.ram_size,
-                                    cr3,
-                                    regs.rbx,
-                                )?;
-                                let host = shared.ram_layout.host_addr(shared.gbase, gpa, len)?;
+                                let gpa =
+                                    crate::svm_mmio::packet_page(&shared.mem, cr3, regs.rbx)?;
+                                let (host, avail) = shared.mem.translate_chunk(gpa, len)?;
+                                if avail < len {
+                                    return None;
+                                }
                                 let val = shared.proxy.call(
                                     runner.host_apic_id,
                                     ProxyRequest::UsbNetTransfer {
@@ -2058,9 +2147,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if shared.gpu_service_ctrl {
                                 handle_gpu_svc_send(
-                                    shared.gbase,
-                                    shared.ram_size,
-                                    shared.ram_layout,
+                                    &shared.mem,
                                     cr3,
                                     regs.rbx,
                                     regs.rcx as usize,
@@ -2076,9 +2163,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if shared.gpu_service_ctrl {
                                 handle_gpu_svc_recv(
-                                    shared.gbase,
-                                    shared.ram_size,
-                                    shared.ram_layout,
+                                    &shared.mem,
                                     cr3,
                                     regs.rbx,
                                     regs.rcx as usize,
@@ -2100,9 +2185,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                         runner.host_apic_id,
                                         ProxyRequest::VfsRpc {
                                             id,
-                                            gbase: shared.gbase,
-                                            ram_size: shared.ram_size,
-                                            ram_layout: shared.ram_layout,
+                                            mem: (&*shared.mem) as *const GuestMemTable,
                                             cr3,
                                             gva: regs.rbx,
                                             len: regs.rcx as usize,
@@ -2121,9 +2204,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
                                 handle_open_inbox_poll(
                                     id,
-                                    shared.gbase,
-                                    shared.ram_size,
-                                    shared.ram_layout,
+                                    &shared.mem,
                                     cr3,
                                     regs.rbx,
                                     regs.rcx as usize,
@@ -2141,9 +2222,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
                                 handle_open_inbox_read(
                                     id,
-                                    shared.gbase,
-                                    shared.ram_size,
-                                    shared.ram_layout,
+                                    &shared.mem,
                                     cr3,
                                     regs.rbx,
                                     regs.rcx,
@@ -2178,8 +2257,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                             &mut present_buf,
                                             |va| {
                                                 let gpa = crate::svm_mmio::user_read_gpa(
-                                                    shared.gbase,
-                                                    shared.ram_size,
+                                                    &shared.mem,
                                                     cr3,
                                                     va,
                                                 )?;
@@ -2234,17 +2312,19 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                 present_buf.resize(row_bytes * h as usize, 0);
                                 if hc == HC_WINDOW_PRESENT {
                                     if let Some(span) = stride.checked_mul(h as usize)
-                                        && let Some(host_base) =
-                                            shared.ram_layout.host_addr(shared.gbase, regs.rbx, span)
+                                        && shared.mem.is_range_backed(regs.rbx, span)
                                     {
+                                        let mut ok_rows = true;
                                         for y in 0..h as usize {
-                                            core::ptr::copy_nonoverlapping(
-                                                (host_base + (y * stride) as u64) as *const u8,
-                                                present_buf[y * row_bytes..].as_mut_ptr(),
-                                                row_bytes,
-                                            );
+                                            if !shared.mem.read_bytes(
+                                                regs.rbx + (y * stride) as u64,
+                                                &mut present_buf[y * row_bytes..(y + 1) * row_bytes],
+                                            ) {
+                                                ok_rows = false;
+                                                break;
+                                            }
                                         }
-                                        ok_copy = true;
+                                        ok_copy = ok_rows;
                                     }
                                 } else {
                                     let cr3 = rd_u64(v, SAVE_CR3);
@@ -2264,26 +2344,21 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                             let page_rem = 0x1000usize - ((gva as usize) & 0xFFF);
                                             let chunk = (row_bytes - off).min(page_rem);
                                             let Some(gpa) = crate::svm_mmio::translate_gva(
-                                                shared.gbase,
-                                                shared.ram_size,
+                                                &shared.mem,
                                                 cr3,
                                                 gva,
                                             ) else {
                                                 ok_rows = false;
                                                 break 'rows;
                                             };
-                                            let Some(host) = shared
-                                                .ram_layout
-                                                .host_addr(shared.gbase, gpa, chunk)
-                                            else {
+                                            if !shared.mem.read_bytes(
+                                                gpa,
+                                                &mut present_buf
+                                                    [y * row_bytes + off..y * row_bytes + off + chunk],
+                                            ) {
                                                 ok_rows = false;
                                                 break 'rows;
-                                            };
-                                            core::ptr::copy_nonoverlapping(
-                                                host as *const u8,
-                                                present_buf[y * row_bytes + off..].as_mut_ptr(),
-                                                chunk,
-                                            );
+                                            }
                                             off += chunk;
                                         }
                                     }
@@ -2395,6 +2470,10 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
         }
         wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
         wrmsr(MSR_EFER, orig_efer);
+        notify.seen_npt_gen.store(u64::MAX, Ordering::SeqCst);
+        if shared.has_deferred_frees.load(Ordering::SeqCst) {
+            shared.drain_deferred_frees();
+        }
         if shared.live_vcpus.fetch_sub(1, Ordering::AcqRel) == 1
             && shared.slot == SmpSlot::GpuService
         {
@@ -2407,9 +2486,8 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
 pub(crate) struct SmpRunArgs<'a> {
     pub reservation: SmpVcpuReservation,
     pub pages: &'static SvmProbePages,
-    pub gbase: u64,
-    pub ram_size: usize,
-    pub ram_layout: GuestRamLayout,
+    pub mem: Arc<GuestMemTable>,
+    pub sparse_vm_id: Option<SparseVmId>,
     pub npt_root_pa: u64,
     pub entry_gpa: u64,
     pub initial_rsi: u64,
@@ -2464,9 +2542,8 @@ pub(crate) async fn run_smp_guest<'a>(
     let demand_bitmap = args.npt.as_ref().and_then(NptTable::demand_bitmap);
     let shared = Box::new(SmpShared {
         slot,
-        gbase: args.gbase,
-        ram_size: args.ram_size,
-        ram_layout: args.ram_layout,
+        mem: args.mem,
+        sparse_vm_id: args.sparse_vm_id,
         vcpu_count: vcpu_count as u8,
         npt_root_pa: args.npt_root_pa,
         iopm_pa: args.pages.iopm_pa,
@@ -2481,6 +2558,8 @@ pub(crate) async fn run_smp_guest<'a>(
         npt: SpinMutex::new(args.npt),
         demand_bitmap,
         npt_gen: AtomicU64::new(0),
+        has_deferred_frees: AtomicBool::new(false),
+        deferred_frees: SpinMutex::new(Vec::new()),
         vcpu0_pit_unmasked: AtomicBool::new(false),
         vcpu0_dev_irq_hint: AtomicBool::new(true),
         devices: SpinMutex::new(args.devices),
@@ -2613,6 +2692,7 @@ pub(crate) async fn run_smp_guest<'a>(
 
     drop(ap_guard);
     drop(runners);
+    shared.drain_deferred_frees();
     crate::gpu_bridge::drain_pending_fb_updates();
 
     let npt = shared.npt.lock().take();

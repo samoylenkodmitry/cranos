@@ -54,7 +54,9 @@ if [[ ${CRANOS_HOME:-0} == 1 ]]; then
         fi
     done
     [[ -n $home_device ]] || exit 72
-    mount -n -t ext4 -o nodev,nosuid,sync,dirsync,errors=remount-ro "$home_device" /tmp/volume || exit 73
+    mount -n -t ext4 -o nodev,nosuid,noatime,commit=1,errors=remount-ro "$home_device" /tmp/volume || exit 73
+    [[ -w /proc/sys/vm/dirty_writeback_centisecs ]] && printf '50\n' > /proc/sys/vm/dirty_writeback_centisecs || true
+    [[ -w /proc/sys/vm/dirty_expire_centisecs ]] && printf '100\n' > /proc/sys/vm/dirty_expire_centisecs || true
     chmod 700 /tmp/volume
     [[ ! -L /tmp/volume/files ]] || exit 74
     mkdir -p /tmp/volume/files

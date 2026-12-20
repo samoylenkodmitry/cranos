@@ -12,6 +12,7 @@ export NO_AT_BRIDGE=1
 # Wire Chrome/Chromium KeePassXC-Browser Native Messaging when present in this shared container.
 if [[ -f /etc/opt/chrome/native-messaging-hosts/org.keepassxc.keepassxc_browser.json ]]; then
     for nm_dir in \
+        "$HOME/profile/NativeMessagingHosts" \
         "$HOME/.config/google-chrome/NativeMessagingHosts" \
         "$HOME/.config/chromium/NativeMessagingHosts"; do
         mkdir -p "$nm_dir"

@@ -492,7 +492,7 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     let started = crate::tools::start_guest_with_file(
         Some(builder_idx),
         true,
-        Some((String::from("craninst.json"), payload.into_bytes())),
+        Some((String::from("open/craninst.json"), payload.into_bytes())),
     );
     if started.starts_with("error:") {
         return Err(format!("Failed to start pkgbuilder container: {started}"));
@@ -579,7 +579,7 @@ pub fn poll_install_completion() -> Option<String> {
         row.push_str("+clip=auto");
     }
     if pending.persistent_home {
-        row.push_str(&format!("+homedir=/vol0/cranos/homes/{image}"));
+        row.push_str(&format!("+home=dir:/vol0/cranos/homes/{image}"));
     }
     row.push(' ');
     row.push_str(label);

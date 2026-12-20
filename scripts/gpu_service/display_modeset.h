@@ -15,6 +15,7 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include "display_inventory.h"
+#include "host_slots.h"
 #include "protocol.h"
 
 static struct display_mode modeset_describe_mode(const drmModeModeInfo *m) {
@@ -56,7 +57,7 @@ static int modeset_inventory(int fd, struct display_inventory *report) {
     for (unsigned i = 0; ok && i < report->outputs && i < DISPLAY_OUTPUTS; ++i) {
         struct display_output *d = &report->items[i];
         d->connector = r->connectors[i];
-        drmModeConnector *out = drmModeGetConnectorCurrent(fd, d->connector);
+        drmModeConnector *out = drmModeGetConnector(fd, d->connector);
         if (!out) { ok = 0; break; }
         d->type = out->connector_type;
         d->index = out->connector_type_id;
@@ -93,7 +94,114 @@ struct persistent_display_state {
     int drm_fd;
     struct display_dumb_fb outputs[DISPLAY_OUTPUTS];
     unsigned output_count;
+    struct host_slot *src_slot;
+    const uint8_t *src_map;
+    size_t src_bytes;
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t src_pitch;
 };
+
+static void display_blit_one(const struct persistent_display_state *st,
+                             const struct display_dumb_fb *fb) {
+    if (!st || !st->src_map || !fb || !fb->map || fb->map == MAP_FAILED)
+        return;
+    if (!st->src_w || !st->src_h || !fb->width || !fb->height)
+        return;
+    uint8_t *dst_base = (uint8_t *)fb->map;
+    uint32_t sw = st->src_w;
+    uint32_t sh = st->src_h;
+    uint32_t dw = fb->width;
+    uint32_t dh = fb->height;
+    if (dw == sw && dh == sh) {
+        size_t row_bytes = (size_t)sw * 4u;
+        for (uint32_t y = 0; y < sh; ++y) {
+            memcpy(dst_base + (size_t)y * fb->pitch,
+                   st->src_map + (size_t)y * st->src_pitch,
+                   row_bytes);
+        }
+        return;
+    }
+    if (dw == sw * 2u && dh == sh * 2u) {
+        size_t dst_row_bytes = (size_t)dw * 4u;
+        for (uint32_t y = 0; y < sh; ++y) {
+            const uint32_t *src_row =
+                (const uint32_t *)(st->src_map + (size_t)y * st->src_pitch);
+            uint32_t *dst_row0 =
+                (uint32_t *)(dst_base + (size_t)(y * 2u) * fb->pitch);
+            uint32_t *dst_row1 =
+                (uint32_t *)(dst_base + (size_t)(y * 2u + 1u) * fb->pitch);
+            for (uint32_t x = 0; x < sw; ++x) {
+                uint32_t px = src_row[x];
+                dst_row0[x * 2u] = px;
+                dst_row0[x * 2u + 1u] = px;
+            }
+            memcpy(dst_row1, dst_row0, dst_row_bytes);
+        }
+        return;
+    }
+    for (uint32_t y = 0; y < dh; ++y) {
+        uint32_t sy = (uint32_t)(((uint64_t)y * sh) / dh);
+        const uint32_t *src_row =
+            (const uint32_t *)(st->src_map + (size_t)sy * st->src_pitch);
+        uint32_t *dst_row = (uint32_t *)(dst_base + (size_t)y * fb->pitch);
+        for (uint32_t x = 0; x < dw; ++x) {
+            uint32_t sx = (uint32_t)(((uint64_t)x * sw) / dw);
+            dst_row[x] = src_row[sx];
+        }
+    }
+}
+
+static uint32_t display_scanout_blit(const struct persistent_display_state *st) {
+    if (!st || !st->src_map)
+        return CRANOS_GPU_ERR_INVALID;
+    for (unsigned i = 0; i < st->output_count; ++i) {
+        if (st->outputs[i].fb_id && st->outputs[i].map)
+            display_blit_one(st, &st->outputs[i]);
+    }
+    return CRANOS_GPU_OK;
+}
+
+static uint32_t display_scanout_setup(struct persistent_display_state *st,
+                                      const struct cranos_gpu_display_scanout_setup_req *req,
+                                      uint8_t *resp_buf,
+                                      size_t *out_len) {
+    if (!st || !req || !resp_buf || !out_len)
+        return CRANOS_GPU_ERR_INVALID;
+    if (!req->width || !req->height || req->width > 4096u || req->height > 2160u ||
+        req->pitch < req->width * 4u || (req->pitch & 3u) != 0 || req->reserved != 0)
+        return CRANOS_GPU_ERR_INVALID;
+    uint64_t bytes = (uint64_t)req->pitch * (uint64_t)req->height;
+    bytes = (bytes + 4095u) & ~UINT64_C(4095);
+    if (st->src_map && st->src_map != MAP_FAILED && st->src_bytes > 0) {
+        munmap((void *)st->src_map, st->src_bytes);
+        st->src_map = NULL;
+        st->src_bytes = 0;
+    }
+    host_slot_release(&st->src_slot);
+    struct host_slot *slot = NULL;
+    int reader = -1;
+    uint32_t rc = host_slot_create(bytes, &slot, &reader);
+    if (rc != CRANOS_GPU_OK)
+        return rc;
+    void *map = mmap(NULL, (size_t)bytes, PROT_READ, MAP_SHARED, reader, 0);
+    close(reader);
+    if (map == MAP_FAILED) {
+        host_slot_release(&slot);
+        return CRANOS_GPU_ERR_CAPACITY;
+    }
+    st->src_slot = slot;
+    st->src_map = (const uint8_t *)map;
+    st->src_bytes = (size_t)bytes;
+    st->src_w = req->width;
+    st->src_h = req->height;
+    st->src_pitch = req->pitch;
+    size_t run_bytes = (size_t)slot->reply.map.pfn_run_count * sizeof(*slot->runs);
+    memcpy(resp_buf, &slot->reply, sizeof(slot->reply));
+    memcpy(resp_buf + sizeof(slot->reply), slot->runs, run_bytes);
+    *out_len = sizeof(slot->reply) + run_bytes;
+    return CRANOS_GPU_OK;
+}
 
 static void display_dumb_destroy(int fd, struct display_dumb_fb *fb) {
     if (!fb || fd < 0)
@@ -203,6 +311,10 @@ static uint32_t display_pick_crtc(int fd, const drmModeRes *res, const drmModeCo
     // Collect CRTCs currently bound to OTHER connectors.
     uint32_t busy_crtcs[DISPLAY_OUTPUTS * 2];
     unsigned busy_count = 0;
+    for (unsigned k = 0; k < st->output_count && busy_count < DISPLAY_OUTPUTS * 2; ++k) {
+        if (st->outputs[k].crtc_id && st->outputs[k].connector_id != conn->connector_id)
+            busy_crtcs[busy_count++] = st->outputs[k].crtc_id;
+    }
     for (int i = 0; i < res->count_connectors && busy_count < DISPLAY_OUTPUTS * 2; ++i) {
         if (res->connectors[i] == conn->connector_id)
             continue;
@@ -252,6 +364,57 @@ static struct display_dumb_fb *display_find_or_alloc_slot(struct persistent_disp
     if (st->output_count < DISPLAY_OUTPUTS)
         return &st->outputs[st->output_count++];
     return NULL;
+}
+
+static void display_ensure_edp_active(struct persistent_display_state *st,
+                                      const drmModeRes *res,
+                                      uint32_t exclude_conn_id) {
+    for (int i = 0; i < res->count_connectors; ++i) {
+        uint32_t cid = res->connectors[i];
+        if (cid == exclude_conn_id)
+            continue;
+        bool already = false;
+        for (unsigned k = 0; k < st->output_count; ++k) {
+            if (st->outputs[k].connector_id == cid && st->outputs[k].fb_id != 0) {
+                already = true;
+                break;
+            }
+        }
+        if (already)
+            continue;
+        drmModeConnector *c = drmModeGetConnector(st->drm_fd, cid);
+        if (!c)
+            continue;
+        if (c->connector_type == DRM_MODE_CONNECTOR_eDP &&
+            c->connection == DRM_MODE_CONNECTED &&
+            c->count_modes > 0) {
+            drmModeModeInfo mode;
+            if (display_pick_mode(c, 0, 0, 0, &mode) == 0) {
+                uint32_t crtc = display_pick_crtc(st->drm_fd, res, c, st);
+                struct display_dumb_fb *slot = display_find_or_alloc_slot(st, cid);
+                struct display_dumb_fb fb;
+                if (crtc && slot &&
+                    display_dumb_create(st->drm_fd, mode.hdisplay, mode.vdisplay, &fb) == 0) {
+                    fb.connector_id = cid;
+                    fb.crtc_id = crtc;
+                    if (st->src_map)
+                        display_blit_one(st, &fb);
+                    if (drmModeSetCrtc(st->drm_fd, crtc, fb.fb_id, 0, 0,
+                                       &cid, 1, &mode) == 0) {
+                        display_dumb_destroy(st->drm_fd, slot);
+                        *slot = fb;
+                        fprintf(stderr,
+                                "cranos_gpu_service: preserved eDP conn=%u crtc=%u -> %ux%u @ %u mHz\n",
+                                cid, crtc, mode.hdisplay, mode.vdisplay,
+                                display_mode_millihz(&mode));
+                    } else {
+                        display_dumb_destroy(st->drm_fd, &fb);
+                    }
+                }
+            }
+        }
+        drmModeFreeConnector(c);
+    }
 }
 
 static uint32_t display_apply_mode(struct persistent_display_state *st,
@@ -325,6 +488,8 @@ static uint32_t display_apply_mode(struct persistent_display_state *st,
                     } else {
                         next_fb.connector_id = target->connector_id;
                         next_fb.crtc_id = crtc;
+                        if (st->src_map)
+                            display_blit_one(st, &next_fb);
                         if (drmModeSetCrtc(st->drm_fd, crtc, next_fb.fb_id, 0, 0,
                                            &target->connector_id, 1, &mode) != 0) {
                             fprintf(stderr,
@@ -340,6 +505,8 @@ static uint32_t display_apply_mode(struct persistent_display_state *st,
                                     "cranos_gpu_service: modeset conn=%u crtc=%u -> %ux%u @ %u mHz\n",
                                     target->connector_id, crtc, mode.hdisplay, mode.vdisplay,
                                     display_mode_millihz(&mode));
+                            if (target->connector_type != DRM_MODE_CONNECTOR_eDP)
+                                display_ensure_edp_active(st, res, target->connector_id);
                         }
                     }
                 }

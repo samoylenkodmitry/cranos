@@ -2318,6 +2318,7 @@ fn kernel_main(
         }
         if deferred.is_none() {
             vr_host::poll();
+            gpu_bridge::present_drm_displays_if_active(cpu::now_nanos());
             if let Some(res) = gpu_bridge::take_display_mode_result() {
                 let mut s = shared.borrow_mut();
                 match res {

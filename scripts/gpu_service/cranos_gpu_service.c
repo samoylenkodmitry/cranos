@@ -51,8 +51,8 @@
 #include "nvenc_protocol.h"
 #include "protocol.h"
 #include "display_inventory.h"
-#include "display_modeset.h"
 #include "host_slots.h"
+#include "display_modeset.h"
 #include "venus_display.h"
 #include "display_link.h"
 
@@ -1933,6 +1933,29 @@ int main(int argc, char **argv) {
             }
             if (!send_msg(out_fd, hdr.opcode, status, 0, hdr.seq,
                           out_len ? resp_buf : NULL, out_len)) break;
+            continue;
+        }
+
+        if (hdr.opcode == CRANOS_GPU_OP_DISPLAY_SCANOUT_SETUP) {
+            uint32_t status = CRANOS_GPU_ERR_INVALID;
+            size_t out_len = 0;
+            if (!hdr.client_generation && hdr.seq && !hdr.status_or_flags &&
+                hdr.payload_len == sizeof(struct cranos_gpu_display_scanout_setup_req)) {
+                struct cranos_gpu_display_scanout_setup_req sreq;
+                memcpy(&sreq, req_buf, sizeof(sreq));
+                status = display_scanout_setup(&disp_state, &sreq, resp_buf, &out_len);
+            }
+            if (!send_msg(out_fd, hdr.opcode, status, 0, hdr.seq,
+                          out_len ? resp_buf : NULL, out_len)) break;
+            continue;
+        }
+
+        if (hdr.opcode == CRANOS_GPU_OP_DISPLAY_SCANOUT_BLIT) {
+            uint32_t status = CRANOS_GPU_ERR_INVALID;
+            if (!hdr.client_generation && hdr.seq && !hdr.status_or_flags && !hdr.payload_len) {
+                status = display_scanout_blit(&disp_state);
+            }
+            if (!send_msg(out_fd, hdr.opcode, status, 0, hdr.seq, NULL, 0)) break;
             continue;
         }
 

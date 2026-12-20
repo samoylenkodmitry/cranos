@@ -1430,6 +1430,7 @@ pub fn notify_service_vm_exited(error: Option<String>) {
             ServiceState::Idle => false,
         };
         if should_reset {
+            DRM_SCANOUT_ACTIVE.store(false, Ordering::Release);
             *guard = ServiceState::Idle;
         }
     }
@@ -2654,6 +2655,9 @@ pub fn display_outputs_snapshot() -> Option<cranos_runtime::gpu_protocol::displa
     }
 }
 
+static DRM_SCANOUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_DRM_BLIT_NS: AtomicU64 = AtomicU64::new(0);
+
 /// Enqueues a non-blocking DRM/KMS mode change on the active GPU service (`OP_DISPLAY_SET_MODE`).
 pub fn request_display_mode(
     name: &str,
@@ -2666,6 +2670,7 @@ pub fn request_display_mode(
     let (conn_type, conn_index) =
         cranos_runtime::gpu_protocol::displays::parse_connector_name(name)
             .ok_or_else(|| format!("invalid display connector name '{name}'"))?;
+    let (gw, gh) = crate::fb::screen_dims();
     let mut wake = false;
     let res = {
         let mut guard = lock_state();
@@ -2678,6 +2683,14 @@ pub fn request_display_mode(
                         Err(String::from("GPU service is still initializing"))
                     } else {
                         let before = bridge.service_tx_len();
+                        if enabled
+                            && gw > 0
+                            && gh > 0
+                            && bridge.display_scanout_ready().is_none()
+                            && !bridge.display_scanout_setup_inflight()
+                        {
+                            let _ = bridge.request_display_scanout_setup(gw, gh, gw * 4);
+                        }
                         let r = bridge.request_display_set_mode(
                             conn_type,
                             conn_index,
@@ -2711,9 +2724,105 @@ pub fn request_display_mode(
 /// Drains the completed `OP_DISPLAY_SET_MODE` reply from the GPU service, if ready.
 pub fn take_display_mode_result(
 ) -> Option<Result<Option<cranos_runtime::gpu_protocol::displays::DisplayInventory>, String>> {
-    match &mut *lock_state() {
+    let res = match &mut *lock_state() {
         ServiceState::Active(svc) => svc.bridge.as_mut()?.take_display_modeset_result(),
         ServiceState::Idle => None,
+    };
+    if let Some(Ok(Some(ref inv))) = res {
+        let any_active = inv.items.iter().any(|o| o.crtc != 0);
+        DRM_SCANOUT_ACTIVE.store(any_active, Ordering::Release);
+        if any_active {
+            LAST_DRM_BLIT_NS.store(0, Ordering::Release);
+            present_drm_displays_if_active(0);
+        }
+    }
+    res
+}
+
+/// Streams the live CranOS desktop shadow framebuffer into the pinned GPU-service DRM scanout
+/// buffer and triggers a non-blocking `OP_DISPLAY_SCANOUT_BLIT` to every active CRTC (`eDP-1` +
+/// external HDMI/DP outputs). Zero-cost atomic early-out when DRM KMS scanout is inactive.
+pub fn present_drm_displays_if_active(now_ns: u64) {
+    if !DRM_SCANOUT_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if now_ns != 0 {
+        let prev = LAST_DRM_BLIT_NS.load(Ordering::Acquire);
+        if now_ns.saturating_sub(prev) < 16_000_000 {
+            return;
+        }
+    }
+    let snapshot = {
+        let guard = lock_state_ro();
+        match &*guard {
+            ServiceState::Active(svc) if svc.service_vm_alive && !svc.stopping => {
+                if let Some(bridge) = svc.bridge.as_ref()
+                    && !bridge.display_scanout_blit_inflight()
+                    && let Some(((w, h, pitch), ranges)) = bridge.display_scanout_ready()
+                {
+                    HOST_SLOT_ACTIVE_WRITERS.fetch_add(1, Ordering::SeqCst);
+                    Some((w, h, pitch, ranges.to_vec()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    let Some((dst_w, dst_h, dst_pitch, ranges)) = snapshot else {
+        return;
+    };
+    struct ScanoutWriterGuard;
+    impl Drop for ScanoutWriterGuard {
+        fn drop(&mut self) {
+            HOST_SLOT_ACTIVE_WRITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _writer_guard = ScanoutWriterGuard;
+    let copied = crate::fb::with_shadow_bytes(|sw, sh, sstride, sbytes| {
+        if sw != dst_w || sh != dst_h {
+            return false;
+        }
+        write_scatter_gather_rows(
+            &ranges,
+            dst_pitch,
+            dst_h,
+            (sw as usize) * 4,
+            sstride,
+            sbytes,
+            |phys_addr, chunk| {
+                // SAFETY: `validate_host_slot_pfn_runs` verified every range lies in WB
+                // GPU-service RAM and `_writer_guard` prevents VM RAM reclamation during copy.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(chunk.as_ptr(), phys_addr as *mut u8, chunk.len());
+                }
+            },
+        )
+        .is_ok()
+    })
+    .unwrap_or(false);
+    drop(_writer_guard);
+    if !copied {
+        return;
+    }
+    let mut wake = false;
+    {
+        let mut guard = lock_state();
+        if let ServiceState::Active(svc) = &mut *guard
+            && svc.service_vm_alive
+            && !svc.stopping
+            && let Some(bridge) = svc.bridge.as_mut()
+        {
+            let before = bridge.service_tx_len();
+            if bridge.request_display_scanout_blit().is_ok() && bridge.service_tx_len() > before {
+                svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                wake = true;
+            }
+        }
+    }
+    if wake {
+        LAST_DRM_BLIT_NS.store(if now_ns != 0 { now_ns } else { crate::cpu::now_nanos() }, Ordering::Release);
+        notify_service_tx_ready();
     }
 }
 
@@ -2929,6 +3038,7 @@ pub fn stop_idle_service(force: bool) -> Result<bool, String> {
             }
         };
         if should_reset {
+            DRM_SCANOUT_ACTIVE.store(false, Ordering::Release);
             *guard = ServiceState::Idle;
         }
         (started, gen_opt)
@@ -2971,6 +3081,7 @@ fn release_client_ref() {
             ServiceState::Idle => false,
         };
         if should_reset {
+            DRM_SCANOUT_ACTIVE.store(false, Ordering::Release);
             *guard = ServiceState::Idle;
         }
     }

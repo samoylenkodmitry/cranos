@@ -91,6 +91,8 @@ pub enum Opcode {
     NvencEncodeHostSlot = 30,
     NvencFreeHostSlot = 31,
     DisplaySetMode = 32,
+    DisplayScanoutSetup = 33,
+    DisplayScanoutBlit = 34,
 }
 
 impl Opcode {
@@ -128,6 +130,8 @@ impl Opcode {
             30 => Some(Self::NvencEncodeHostSlot),
             31 => Some(Self::NvencFreeHostSlot),
             32 => Some(Self::DisplaySetMode),
+            33 => Some(Self::DisplayScanoutSetup),
+            34 => Some(Self::DisplayScanoutBlit),
             _ => None,
         }
     }

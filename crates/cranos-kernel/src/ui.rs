@@ -2586,28 +2586,6 @@ pub fn CranosApp(handle: UiHandle) {
                                     Modifier::empty().padding_symmetric(4.0, 2.0),
                                     de_txt(text_muted, 10.5),
                                 );
-                                let s_inst_btn = Rc::clone(&s_menu);
-                                Button(
-                                    Modifier::empty()
-                                        .fill_max_width()
-                                        .background(Color::from_rgb_u8(16, 66, 52))
-                                        .rounded_corners(8.0)
-                                        .padding_symmetric(12.0, 8.0),
-                                    ButtonSpec::default(),
-                                    move || {
-                                        s_inst_btn
-                                            .borrow_mut()
-                                            .actions
-                                            .push(UiAction::OpenAppInstaller);
-                                    },
-                                    move || {
-                                        Text(
-                                            "+ Install Arch / AUR Apps...",
-                                            Modifier::empty(),
-                                            de_txt(accent_green, 12.0),
-                                        );
-                                    },
-                                );
                                 for item in &saved {
                                     let shared = Rc::clone(&s_menu);
                                     let target = item.status.handle;
@@ -2852,6 +2830,30 @@ pub fn CranosApp(handle: UiHandle) {
                                                         );
                                                     }
                                                 },
+                                            );
+                                        },
+                                    );
+                                }
+                                {
+                                    let s_inst_btn = Rc::clone(&s_menu);
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(Color::from_rgb_u8(16, 66, 52))
+                                            .rounded_corners(8.0)
+                                            .padding_symmetric(12.0, 8.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            s_inst_btn
+                                                .borrow_mut()
+                                                .actions
+                                                .push(UiAction::OpenAppInstaller);
+                                        },
+                                        move || {
+                                            Text(
+                                                "+ Install Arch / AUR Apps...",
+                                                Modifier::empty(),
+                                                de_txt(accent_green, 12.0),
                                             );
                                         },
                                     );

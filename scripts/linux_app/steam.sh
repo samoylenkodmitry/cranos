@@ -300,7 +300,11 @@ if [[ ${#vr_transport[@]} -gt 0 ]]; then
         fi
         vr_host_args+=(--audio-socket "$audio_sock")
     fi
-    /usr/bin/cranvr-nvenc-host "${vr_host_args[@]}" 2> /tmp/cranvr-nvenc-host.log &
+    nvenc_log=/tmp/cranvr-nvenc-host.log
+    if [[ -d /tmp/home && -w /tmp/home ]]; then
+        nvenc_log=/tmp/home/cranvr-nvenc-host.log
+    fi
+    /usr/bin/cranvr-nvenc-host "${vr_host_args[@]}" 2> "$nvenc_log" &
     vr_host_pid=$!
     vr_ready=0
     for ((i = 0; i < ready_polls; i++)); do
@@ -459,6 +463,12 @@ if [[ -n ${CRANVR_LAUNCH_APPID:-} && -n ${CRANVR_LAUNCH_INSTALLDIR:-} && -n ${CR
         if [[ ${CRANVR_EYE_PER_PASS:-0} == 1 ]]; then
             export BASALT_MAX_ARRAY_SIZE=1
         fi
+        game_log=/tmp/cranvr-game.log
+        if [[ -d /tmp/home && -w /tmp/home ]]; then
+            game_log=/tmp/home/cranvr-game.log
+        fi
+        printf 'steam.sh: direct VR launch appid=%s exe=%s eye_per_pass=%s\n' \
+            "$CRANVR_LAUNCH_APPID" "$game_unix" "${CRANVR_EYE_PER_PASS:-0}" > "$game_log"
         # Start Steam silently in background for Steamworks IPC, then launch the game directly
         # with CranVR's exact OpenXR/DXVK/slot environment (matching macOS cranvr).
         wine 'C:\Program Files (x86)\Steam\steam.exe' -silent "${options[@]}" >/tmp/steam-bg.log 2>&1 &
@@ -469,9 +479,8 @@ if [[ -n ${CRANVR_LAUNCH_APPID:-} && -n ${CRANVR_LAUNCH_INSTALLDIR:-} && -n ${CR
             CRANVR_GAME="$CRANVR_LAUNCH_EXE" \
             SteamAppId="$CRANVR_LAUNCH_APPID" \
             SteamGameId="$CRANVR_LAUNCH_APPID" \
-            wine "$game_unix" >/tmp/home/cranvr-game.log 2>&1
+            wine "$game_unix" >> "$game_log" 2>&1
         )
-        cp -f /tmp/cranvr-nvenc-host.log /tmp/home/cranvr-nvenc-host.log 2>/dev/null || true
         wineserver -w
         exit 0
     fi

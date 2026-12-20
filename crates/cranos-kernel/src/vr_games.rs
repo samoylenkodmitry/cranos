@@ -39,7 +39,8 @@ static STATE: SpinMutex<VrGamesState> = SpinMutex::new(VrGamesState {
 /// and whether Unity 6000 / multi-pass fallback (`BASALT_MAX_ARRAY_SIZE=1`) is recommended.
 fn known_vr_app(app_id: &str) -> Option<(&'static str, bool)> {
     match app_id {
-        "620980" => Some(("Beat Saber.exe", false)),
+        // Unity 6000 OpenXR single-pass instanced swapchains require BASALT_MAX_ARRAY_SIZE=1.
+        "620980" => Some(("Beat Saber.exe", true)),
         "546560" => Some(("game/bin/win64/hlvr.exe", false)),
         "555160" => Some(("Pavlov.exe", false)),
         "438100" => Some(("VRChat.exe", false)),
@@ -256,20 +257,21 @@ pub fn launch_vr_game(app_id: &str, eye_per_pass: bool) -> Result<String, String
         .preferred_vr_entry(&catalog)
         .ok_or_else(|| String::from("No VR Steam container configured in LINUX.CFG"))?;
 
+    let effective_eye_per_pass = eye_per_pass || game.eye_per_pass_recommended;
     let env_body = format!(
         "CRANVR_LAUNCH_APPID={}\nCRANVR_LAUNCH_NAME={}\nCRANVR_LAUNCH_INSTALLDIR={}\nCRANVR_LAUNCH_EXE={}\nCRANVR_EYE_PER_PASS={}\n",
         game.app_id,
         game.name.replace('\n', " "),
         game.install_dir.replace('\n', " "),
         game.exe_rel.replace('\n', " "),
-        if eye_per_pass { "1" } else { "0" },
+        if effective_eye_per_pass { "1" } else { "0" },
     );
 
     let temporary = sys_cfg.default_temporary(&catalog[vr_idx]);
     let started = crate::tools::start_guest_with_file(
         Some(vr_idx),
         temporary,
-        Some((String::from("cranvr_launch.env"), env_body.into_bytes())),
+        Some((String::from("open/cranvr_launch.env"), env_body.into_bytes())),
     );
     if started.starts_with("error:") {
         return Err(format!(

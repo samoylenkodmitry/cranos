@@ -97,8 +97,8 @@ if [[ $SHARE_CHROME == 1 ]]; then
         --image "$IMG_NAME"
         --pkg google-chrome
         --pkg "$PKG"
-        --member "chrome=/usr/bin/google-chrome-stable --no-sandbox --enable-features=UseOzonePlatform --ozone-platform=wayland"
-        --member "${SAFE_ID}=/usr/bin/${PKG}"
+        --member "chrome=/opt/google/chrome/chrome --user-data-dir=/tmp/home/profile --no-first-run --no-default-browser-check --ozone-platform=wayland --window-position=0,0 --window-size=1280,720 --use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --double-buffer-compositing"
+        --member "${SAFE_ID}:x11=/usr/bin/${PKG}"
         --label "Chrome + ${PKG}"
     )
     if [[ $USE_WEB == 1 ]]; then ARGS+=(--web "$KREL"); fi

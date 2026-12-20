@@ -3012,6 +3012,10 @@ async unsafe fn run_guest_sliced_ex(
     let phys_cores = crate::smp::physical_cores();
     let scrub_workers = if phys_cores >= 2 { phys_cores.min(16) } else { 1 };
     let chunk: usize = if scrub_workers >= 2 { 64 << 20 } else { 8 << 20 };
+    // Avoid yielding 48 times during multi-core GPU-service pre-warm scrub (~60 ms total on
+    // 13+ cores), otherwise synchronous BSP boot probes (xHCI + Wi-Fi) delay launching the
+    // GPU-service APs by >1 s instead of overlapping nvidia.ko init with xHCI.
+    let yield_during_scrub = cooperative && !(gpu_service_ctrl && scrub_workers >= 4);
     for offset in (0..initial_scrub_bytes).step_by(chunk) {
         let slab_len = chunk.min(initial_scrub_bytes - offset);
         let slab_base = ram.phys_base + offset as u64;
@@ -3033,7 +3037,9 @@ async unsafe fn run_guest_sliced_ex(
                 core::ptr::write_bytes(slab_base as *mut u8, 0, slab_len);
             }
         }
-        if cooperative { cranos_runtime::checkpoint().await; }
+        if yield_during_scrub {
+            cranos_runtime::checkpoint().await;
+        }
     }
     let scrub_ms = crate::cpu::now_nanos().saturating_sub(scrub_start_ns) / 1_000_000;
     if ram.size_bytes >= (256 << 20) {
@@ -4291,7 +4297,7 @@ pub fn exec_workspace_in_linux_vm(
 pub enum OpenHandoff<'a> {
     /// Legacy copied file injected into `CRWS0001` (`open/<name>`).
     CopiedFile(&'a str, &'a [u8]),
-    /// Zero-copy live VFS capability grant mounted at `/mnt/grants/1/<name>`.
+    /// Zero-copy live VFS capability grant mounted at `/grants/1/<name>`.
     LiveGrant { host_path: &'a str, is_dir: bool },
 }
 

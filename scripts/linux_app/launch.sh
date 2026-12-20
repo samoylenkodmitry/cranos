@@ -123,7 +123,7 @@ chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0
 export XDG_CONFIG_HOME=/tmp/home/config XDG_CACHE_HOME=/tmp/home/cache
 ip link set lo up
-# Scoped live VFS grants (/mnt/grants) and per-container configured host mounts (/mnt/host/<alias>).
+# Scoped live VFS grants (/grants) and per-container configured host mounts (/host/<alias>).
 vfs_base=
 if [[ ${CRANOS_VFS_RO:-0} == 1 && -n ${CRANOS_VFS_ROOT:-} && -d ${CRANOS_VFS_ROOT:-} ]]; then
     vfs_base="$CRANOS_VFS_ROOT"
@@ -155,8 +155,8 @@ elif [[ -n ${CRANOS_MOUNTS:-} ]] || ( [[ ${CRANOS_GRANTS:-1} == 1 ]] && [[ -x /m
 fi
 if [[ -n $vfs_base ]]; then
     if [[ ${CRANOS_GRANTS:-1} == 1 && -d "$vfs_base/grants" ]]; then
-        mkdir -p /mnt/grants
-        mount -n --bind "$vfs_base/grants" /mnt/grants
+        mkdir -p /grants
+        mount -n --bind "$vfs_base/grants" /grants
     fi
     if [[ -n ${CRANOS_MOUNTS:-} ]]; then
         IFS=',' read -r -a cranos_mount_specs <<< "$CRANOS_MOUNTS"
@@ -166,7 +166,7 @@ if [[ -n $vfs_base ]]; then
             mode="${spec#*:}"
             [[ $alias =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ && $mode =~ ^(ro|cow|rw)$ ]] || exit 79
             src="$vfs_base/mounts/$alias"
-            dst="/mnt/host/$alias"
+            dst="/host/$alias"
             [[ -d $src ]] || exit 79
             mkdir -p "$dst"
             if [[ $mode == ro ]]; then
@@ -191,7 +191,7 @@ if [[ -n $vfs_base ]]; then
     fi
 fi
 if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then
-    if [[ $CRANOS_OPEN_FILE == /mnt/grants/* && $CRANOS_OPEN_FILE != *..* && -e $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
+    if [[ $CRANOS_OPEN_FILE == /grants/* && $CRANOS_OPEN_FILE != *..* && -e $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
         export CRANOS_OPEN_FILE="$CRANOS_OPEN_FILE"
     elif [[ -f $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
         open_base=${CRANOS_OPEN_FILE##*/}

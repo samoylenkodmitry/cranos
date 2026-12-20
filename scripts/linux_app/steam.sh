@@ -373,7 +373,7 @@ register_host_steam_library_vdf() {
 }
 
 mount_host_steam_libraries() {
-    local host_root="${CRANOS_HOST_MOUNTS_ROOT:-/mnt/host}"
+    local host_root="${CRANOS_HOST_MOUNTS_ROOT:-/host}"
     [[ -d $host_root ]] || return 0
     local steam_dir="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
     local letters=(d e f g h i j k)

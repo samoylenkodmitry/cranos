@@ -91,7 +91,7 @@ enum OpenInboxItem {
 }
 
 /// Polls the live open-file inbox for `id`, marking this surface as inbox-capable and
-/// recording whether the guest supports live `/mnt/grants` paths (`caps & 1 != 0`).
+/// recording whether the guest supports live `/grants` paths (`caps & 1 != 0`).
 pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
     let mut slot = windows();
     let w = slot.find(id)?;
@@ -170,7 +170,7 @@ fn push_inbox_item(app_index: usize, require_live_grants: bool, item: OpenInboxI
     Ok(binding)
 }
 
-/// Mints a zero-copy live VFS grant (`/mnt/grants/<id>/<name>`) and delivers it directly to
+/// Mints a zero-copy live VFS grant (`/grants/<id>/<name>`) and delivers it directly to
 /// an already-running grant-capable container for `app_index` (works for any file size and directories).
 pub fn deliver_open_grant_to_running(
     app_index: usize,

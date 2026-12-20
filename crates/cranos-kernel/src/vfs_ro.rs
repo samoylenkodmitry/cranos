@@ -45,7 +45,7 @@ pub struct Lease(Binding);
 
 impl Lease {
     /// Opens a per-container scoped VFS lease, optionally pre-registering one initial
-    /// live grant and returning its guest path (`/mnt/grants/1/<name>`).
+    /// live grant and returning its guest path (`/grants/1/<name>`).
     pub fn open_scoped(
         id: Binding,
         full_ro: bool,
@@ -68,7 +68,7 @@ impl Lease {
             let display_name = sanitize_grant_display_name(&pending.host_path, pending.is_dir);
             let gid = next_grant_id;
             next_grant_id += 1;
-            initial_guest_path = Some(format!("/mnt/grants/{gid}/{display_name}"));
+            initial_guest_path = Some(format!("/grants/{gid}/{display_name}"));
             grants.push(DynamicGrant {
                 id: gid,
                 display_name,
@@ -108,7 +108,7 @@ pub fn is_authorized(id: Binding) -> bool {
 }
 
 /// Mints a new live file or directory grant for a running container, returning its
-/// zero-copy guest path (`/mnt/grants/<id>/<name>`).
+/// zero-copy guest path (`/grants/<id>/<name>`).
 pub fn add_live_grant(id: Binding, host_path: &str, is_dir: bool) -> Result<String, String> {
     let target = parse_host_path(host_path)
         .map_err(|_| String::from("invalid or restricted host grant path"))?;
@@ -129,7 +129,7 @@ pub fn add_live_grant(id: Binding, host_path: &str, is_dir: bool) -> Result<Stri
         .iter()
         .find(|g| g.target == target && g.is_dir == is_dir)
     {
-        return Ok(format!("/mnt/grants/{}/{}", existing.id, existing.display_name));
+        return Ok(format!("/grants/{}/{}", existing.id, existing.display_name));
     }
     let gid = sess.next_grant_id;
     sess.next_grant_id = sess.next_grant_id.saturating_add(1);
@@ -142,7 +142,7 @@ pub fn add_live_grant(id: Binding, host_path: &str, is_dir: bool) -> Result<Stri
         target,
         is_dir,
     });
-    Ok(format!("/mnt/grants/{gid}/{display_name}"))
+    Ok(format!("/grants/{gid}/{display_name}"))
 }
 
 struct SessionSnapshot {

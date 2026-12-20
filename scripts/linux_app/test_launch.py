@@ -2048,8 +2048,8 @@ class TestGuestTmpfsScaling(unittest.TestCase):
 
     def test_live_grant_passthrough_and_host_steam_library_registration(self) -> None:
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
-        self.assertIn("if [[ $CRANOS_OPEN_FILE == /mnt/grants/*", launch_src)
-        self.assertIn("mount -n --bind \"$vfs_base/grants\" /mnt/grants", launch_src)
+        self.assertIn("if [[ $CRANOS_OPEN_FILE == /grants/*", launch_src)
+        self.assertIn("mount -n --bind \"$vfs_base/grants\" /grants", launch_src)
         self.assertIn("mount -n -t overlay -o \"lowerdir=$src,upperdir=$cow_upper,workdir=$cow_work\"", launch_src)
 
         steam_src = (HERE / "steam.sh").read_text(encoding="utf-8")

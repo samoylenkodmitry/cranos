@@ -205,7 +205,7 @@ impl Entry {
 }
 
 pub fn is_safe_grant_open_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/mnt/grants/") else {
+    let Some(rest) = path.strip_prefix("/grants/") else {
         return false;
     };
     let Some((id_str, name)) = rest.split_once('/') else {
@@ -1029,11 +1029,11 @@ mod tests {
         assert_eq!(entries[0].mounts[0].alias, "steamwin");
         assert_eq!(entries[0].mounts[0].host_path, "/ntfs2/steamwin");
         assert_eq!(entries[0].mounts[0].mode, MountMode::CopyOnWrite);
-        let script = entries[0].script_with_open_file(Some("/mnt/grants/7/Big Movie.mp4"));
+        let script = entries[0].script_with_open_file(Some("/grants/7/Big Movie.mp4"));
         assert!(script.contains("export CRANOS_GRANTS=0\n"));
         assert!(script.contains("export CRANOS_MOUNTS=steamwin:cow,media:ro\n"));
         assert!(script.contains("export CRANOS_SHARE_GROUP=desktop\n"));
-        assert!(script.contains("export CRANOS_OPEN_FILE='/mnt/grants/7/Big Movie.mp4'\n"));
+        assert!(script.contains("export CRANOS_OPEN_FILE='/grants/7/Big Movie.mp4'\n"));
         let formatted = format_catalog(&entries).unwrap();
         assert_eq!(parse(formatted.as_bytes()).unwrap(), entries);
 

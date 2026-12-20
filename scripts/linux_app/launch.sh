@@ -19,7 +19,7 @@ printf '%s\n' "${uuid//-/}" >/etc/machine-id
 mkdir -p /var/tmp /var/cache /run
 chmod 1777 /var/tmp
 ln -s /mnt/opt /opt
-mkdir -p /tmp/.X11-unix /dev/shm /sys /run /tmp/home /tmp/run
+mkdir -p /tmp/.X11-unix /dev/shm /dev/pts /sys /run /tmp/home /tmp/run
 mount -n -t sysfs sysfs /sys
 mount -n -t tmpfs -o mode=1777,size=192m tmpfs /dev/shm
 grow_tmpfs() {
@@ -46,6 +46,14 @@ grow_tmpfs() {
 }
 grow_tmpfs
 chmod 1777 /tmp /tmp/.X11-unix
+if ! grep -q ' /dev/pts ' /proc/mounts 2>/dev/null; then
+    mount -n -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts 2>/dev/null \
+        || mount -n -t devpts devpts /dev/pts 2>/dev/null || true
+fi
+if [[ -c /dev/pts/ptmx ]]; then
+    ln -sfn /dev/pts/ptmx /dev/ptmx 2>/dev/null || true
+fi
+chmod 666 /dev/ptmx /dev/pts/ptmx 2>/dev/null || true
 # Keep private overlay metadata outside the user-writable directory.
 mkdir -m 700 /tmp/volume
 if [[ ${CRANOS_HOME:-0} == 1 ]]; then

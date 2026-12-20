@@ -222,7 +222,18 @@ pub fn poll_deadline(active_until: &mut u64, now: u64, frames: u64, event: u64) 
 
 /// Expand a little-endian XRGB8888 surface to the desktop RGBA byte order.
 pub fn convert_xrgb(bytes: &mut [u8]) {
-    for pixel in bytes.chunks_exact_mut(4) {
+    let mut chunks = bytes.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let swapped = ((w & 0x00FF_0000_00FF_0000) >> 16)
+            | ((w & 0x0000_00FF_0000_00FF) << 16)
+            | (w & 0x0000_FF00_0000_FF00)
+            | 0xFF00_0000_FF00_0000;
+        chunk.copy_from_slice(&swapped.to_le_bytes());
+    }
+    for pixel in chunks.into_remainder().chunks_exact_mut(4) {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }
@@ -265,5 +276,12 @@ mod tests {
         assert!(!matches_xrgb(&src[..5], &out[..5]));
         out[7] = 0;
         assert!(!matches_xrgb(&src, &out));
+
+        // Odd pixel counts exercise both the 8-byte SWAR path and the 4-byte tail.
+        let odd_src = [1, 2, 3, 0, 4, 5, 6, 9, 7, 8, 9, 12];
+        let mut odd_out = odd_src;
+        convert_xrgb(&mut odd_out);
+        assert_eq!(odd_out, [3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255]);
+        assert!(matches_xrgb(&odd_src, &odd_out));
     }
 }

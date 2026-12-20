@@ -9,6 +9,8 @@ use alloc::{format, string::String, vec::Vec};
 pub const MAX_BYTES: usize = 8192;
 pub const MAX_ENTRIES: usize = 32;
 
+const DEVPTS_SETUP: &str = "mkdir -p /dev/pts\nif ! grep -q ' /dev/pts ' /proc/mounts 2>/dev/null; then mount -n -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts 2>/dev/null || mount -n -t devpts devpts /dev/pts 2>/dev/null || true; fi\n[ -c /dev/pts/ptmx ] && ln -sfn /dev/pts/ptmx /dev/ptmx 2>/dev/null || true\nchmod 666 /dev/ptmx /dev/pts/ptmx 2>/dev/null || true\n";
+
 /// OpenVR runtime layer selected inside a VR guest (`CRANVR_OPENVR`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenVrRuntime {
@@ -178,7 +180,7 @@ impl Entry {
         };
         let render = match self.render {
             Some(Backend::Venus) => {
-                "export CRANOS_VENUS=1\nexport CRANOS_WAYLAND=1\nbash /render.sh || exit 1\n"
+                "export CRANOS_VENUS=1\nexport CRANOS_WAYLAND=1\nexport CRANOS_WL_DIRECT=1\nbash /render.sh || exit 1\n"
             }
             Some(Backend::DirectGpu) => "export CRANOS_DIRECT_GPU=1\nexport CRANOS_WAYLAND=1\n",
             Some(_) => "bash /render.sh || exit 1\n",
@@ -219,7 +221,7 @@ impl Entry {
             _ => String::new(),
         };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{audio}{vfs_ro}{grants}{mounts}{share}{home}{render}{nvenc}{vrbus}{vr}{openvr}{open_file}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{DEVPTS_SETUP}{grant}{audio}{vfs_ro}{grants}{mounts}{share}{home}{render}{nvenc}{vrbus}{vr}{openvr}{open_file}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
@@ -749,7 +751,7 @@ mod tests {
         assert_eq!(entries[0].disk(), entries[1].disk());
         assert_eq!(
             entries[1].script(),
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\nexec bash /mnt/launch.sh reader\n"
+            format!("#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{DEVPTS_SETUP}exec bash /mnt/launch.sh reader\n")
         );
         assert_ne!(entries[0].script(), entries[1].script());
     }
@@ -902,6 +904,8 @@ mod tests {
         assert_eq!(entries[1].render, Some(Backend::Venus));
         assert_eq!(entries[1].vcpus, 6);
         assert!(entries[1].script().contains("CRANOS_VENUS=1"));
+        assert!(entries[1].script().contains("CRANOS_WL_DIRECT=1"));
+        assert!(entries[1].script().contains("mount -n -t devpts"));
         assert!(entries[1].script().contains("CRANOS_HOME=1"));
         assert!(!entries[1].script().contains("CRANOS_DIRECT_GPU=1"));
 

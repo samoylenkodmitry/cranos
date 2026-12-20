@@ -82,7 +82,7 @@ pub const CTRL_HDR_BYTES: usize = 24;
 /// Maximum simultaneous in-flight VirtIO-GPU controlq requests per guest client.
 pub const MAX_PENDING_PER_CLIENT: usize = 64;
 /// Minimum interval between cooperative `OP_POLL_FENCES` retries for a client with waiting fences.
-pub const FENCE_POLL_INTERVAL_NS: u64 = 1_000_000;
+pub const FENCE_POLL_INTERVAL_NS: u64 = 200_000;
 
 /// VirtIO-GPU MMIO device configuration registers (`0x100..=0x110`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

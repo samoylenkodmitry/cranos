@@ -296,6 +296,7 @@ static void start_warm_display_stack(void) {
         setenv("GBM_BACKEND", "venus", 1);
         setenv("GBM_BACKENDS_PATH", "/usr/lib/gbm", 1);
         setenv("XDG_RUNTIME_DIR", "/tmp/run", 1);
+        setenv("CRANOS_WL_DIRECT", "1", 1);
         unlink("/tmp/run/venus-opaque-fd");
         if (access("/mnt/etc/cran-venus-core", F_OK) == 0) {
             setenv("CRANOS_WL_OPAQUE_FD_FILE", "/tmp/run/venus-opaque-fd", 1);

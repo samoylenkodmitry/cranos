@@ -3314,6 +3314,196 @@ fn kernel_main(
                         }
                     }
                 }
+                net::PendingHttpAction::AppSearch { conn_idx, query } => {
+                    match app_installer::search_packages(&query) {
+                        Ok(_) => {
+                            shared.borrow_mut().notify();
+                            let body = format!("{}\n", app_installer::status_json());
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                        Err(err) => {
+                            shared.borrow_mut().notify();
+                            let body = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&err)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "502 Bad Gateway",
+                                "application/json",
+                                body.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                net::PendingHttpAction::AppInstall { conn_idx, payload } => {
+                    let res: Result<String, String> = (|| {
+                        let val: serde_json::Value = serde_json::from_str(&payload)
+                            .map_err(|_| String::from("invalid JSON"))?;
+                        let package = val
+                            .get("package")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| String::from("missing package name"))?;
+                        let source = val
+                            .get("source")
+                            .and_then(|v| v.as_str())
+                            .and_then(app_installer::PackageSource::parse)
+                            .unwrap_or(app_installer::PackageSource::Official);
+                        let opts = app_installer::InstallOptions {
+                            package: String::from(package),
+                            source,
+                            share_with_chrome: val
+                                .get("share_with_chrome")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            web: val.get("web").and_then(|v| v.as_bool()).unwrap_or(true),
+                            gpu: val.get("gpu").and_then(|v| v.as_bool()).unwrap_or(true),
+                            audio: val.get("audio").and_then(|v| v.as_bool()).unwrap_or(true),
+                            persistent_home: val
+                                .get("persistent_home")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true),
+                            auto_clipboard: val
+                                .get("auto_clipboard")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        };
+                        let msg = app_installer::start_install(opts)?;
+                        Ok(format!(
+                            "{{\"ok\":true,\"message\":\"{}\"}}\n",
+                            tools::json_escape(&msg)
+                        ))
+                    })();
+                    shared.borrow_mut().notify();
+                    match res {
+                        Ok(b) => net::finish_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            b.as_bytes(),
+                        ),
+                        Err(e) => {
+                            let b = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&e)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                b.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                net::PendingHttpAction::DisplaySetMode { conn_idx, payload } => {
+                    let res: Result<String, String> = (|| {
+                        let val: serde_json::Value = serde_json::from_str(&payload)
+                            .map_err(|_| String::from("invalid JSON"))?;
+                        let name = val
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| String::from("missing display name"))?;
+                        let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let width = val.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let height = val.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let millihz = val.get("millihz").and_then(|v| v.as_u64()).unwrap_or(60000) as u32;
+                        let layout = val
+                            .get("layout")
+                            .and_then(|v| v.as_str())
+                            .and_then(cranos_runtime::system_config::DisplayLayout::parse)
+                            .unwrap_or(if enabled {
+                                cranos_runtime::system_config::DisplayLayout::Mirror
+                            } else {
+                                cranos_runtime::system_config::DisplayLayout::Off
+                            });
+                        let pref = cranos_runtime::system_config::DisplayOutputPref {
+                            name: String::from(name),
+                            enabled,
+                            width,
+                            height,
+                            millihz,
+                            layout,
+                        };
+                        let _ = system_config::apply_change(
+                            system_config::ConfigChange::SetDisplayMode(pref),
+                        );
+                        gpu_bridge::request_display_mode(
+                            name, enabled, width, height, millihz, layout,
+                        )?;
+                        Ok(format!(
+                            "{{\"ok\":true,\"queued\":true,\"name\":\"{}\",\"width\":{width},\"height\":{height},\"millihz\":{millihz},\"layout\":\"{}\"}}\n",
+                            tools::json_escape(name),
+                            layout.as_str()
+                        ))
+                    })();
+                    shared.borrow_mut().notify();
+                    match res {
+                        Ok(b) => net::finish_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            b.as_bytes(),
+                        ),
+                        Err(e) => {
+                            let b = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&e)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                b.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                net::PendingHttpAction::VrLaunchGame { conn_idx, payload } => {
+                    let res: Result<String, String> = (|| {
+                        let val: serde_json::Value = serde_json::from_str(&payload)
+                            .map_err(|_| String::from("invalid JSON"))?;
+                        let app_id = val
+                            .get("app_id")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| String::from("missing app_id"))?;
+                        let eye_per_pass = val
+                            .get("eye_per_pass")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let msg = vr_games::launch_vr_game(app_id, eye_per_pass)?;
+                        Ok(format!(
+                            "{{\"ok\":true,\"message\":\"{}\"}}\n",
+                            tools::json_escape(&msg)
+                        ))
+                    })();
+                    shared.borrow_mut().notify();
+                    match res {
+                        Ok(b) => net::finish_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            b.as_bytes(),
+                        ),
+                        Err(e) => {
+                            let b = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&e)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                "400 Bad Request",
+                                "application/json",
+                                b.as_bytes(),
+                            );
+                        }
+                    }
+                }
             }
         }
 

@@ -1073,6 +1073,22 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    AppSearch {
+        conn_idx: usize,
+        query: String,
+    },
+    AppInstall {
+        conn_idx: usize,
+        payload: String,
+    },
+    DisplaySetMode {
+        conn_idx: usize,
+        payload: String,
+    },
+    VrLaunchGame {
+        conn_idx: usize,
+        payload: String,
+    },
 }
 
 mod dhcp;
@@ -3048,122 +3064,27 @@ impl NetStack {
             let body = format!("{{\"gop\":[{gw},{gh}],\"outputs\":{outputs}}}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/displays/mode" {
-            let res: Result<String, String> = (|| {
-                let val: serde_json::Value =
-                    serde_json::from_str(body_part).map_err(|_| String::from("invalid JSON"))?;
-                let name = val
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| String::from("missing display name"))?;
-                let enabled = val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                let width = val.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let height = val.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let millihz = val.get("millihz").and_then(|v| v.as_u64()).unwrap_or(60000) as u32;
-                let layout = val
-                    .get("layout")
-                    .and_then(|v| v.as_str())
-                    .and_then(cranos_runtime::system_config::DisplayLayout::parse)
-                    .unwrap_or(if enabled {
-                        cranos_runtime::system_config::DisplayLayout::Mirror
-                    } else {
-                        cranos_runtime::system_config::DisplayLayout::Off
-                    });
-                let pref = cranos_runtime::system_config::DisplayOutputPref {
-                    name: String::from(name),
-                    enabled,
-                    width,
-                    height,
-                    millihz,
-                    layout,
-                };
-                let _ = crate::system_config::apply_change(
-                    crate::system_config::ConfigChange::SetDisplayMode(pref),
-                );
-                crate::gpu_bridge::request_display_mode(
-                    name, enabled, width, height, millihz, layout,
-                )?;
-                Ok(format!(
-                    "{{\"ok\":true,\"queued\":true,\"name\":\"{}\",\"width\":{width},\"height\":{height},\"millihz\":{millihz},\"layout\":\"{}\"}}\n",
-                    crate::tools::json_escape(name),
-                    layout.as_str()
-                ))
-            })();
-            match res {
-                Ok(b) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &b),
-                Err(e) => {
-                    let b = format!(
-                        "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                        crate::tools::json_escape(&e)
-                    );
-                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &b);
-                }
-            }
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::DisplaySetMode {
+                conn_idx,
+                payload: String::from(body_part),
+            });
         } else if method == "GET" && path_base == "/apps/search" {
-            let q = query_param(path, "q").unwrap_or_default();
-            match crate::app_installer::search_packages(&q) {
-                Ok(_) => {
-                    let body = crate::app_installer::status_json();
-                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
-                }
-                Err(e) => {
-                    let body = format!(
-                        "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                        crate::tools::json_escape(&e)
-                    );
-                    self.send_api_http_response(conn_idx, "502 Bad Gateway", "application/json", &body);
-                }
-            }
+            let query = query_param(path, "q").unwrap_or_default();
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppSearch {
+                conn_idx,
+                query,
+            });
         } else if method == "GET" && path_base == "/apps/install/status" {
             let body = crate::app_installer::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/apps/install" {
-            let res: Result<String, String> = (|| {
-                let val: serde_json::Value =
-                    serde_json::from_str(body_part).map_err(|_| String::from("invalid JSON"))?;
-                let package = val
-                    .get("package")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| String::from("missing package name"))?;
-                let source = val
-                    .get("source")
-                    .and_then(|v| v.as_str())
-                    .and_then(crate::app_installer::PackageSource::parse)
-                    .unwrap_or(crate::app_installer::PackageSource::Official);
-                let opts = crate::app_installer::InstallOptions {
-                    package: String::from(package),
-                    source,
-                    share_with_chrome: val
-                        .get("share_with_chrome")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    web: val.get("web").and_then(|v| v.as_bool()).unwrap_or(true),
-                    gpu: val.get("gpu").and_then(|v| v.as_bool()).unwrap_or(true),
-                    audio: val.get("audio").and_then(|v| v.as_bool()).unwrap_or(true),
-                    persistent_home: val
-                        .get("persistent_home")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true),
-                    auto_clipboard: val
-                        .get("auto_clipboard")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                };
-                let msg = crate::app_installer::start_install(opts)?;
-                Ok(format!(
-                    "{{\"ok\":true,\"message\":\"{}\"}}\n",
-                    crate::tools::json_escape(&msg)
-                ))
-            })();
-            match res {
-                Ok(b) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &b),
-                Err(e) => {
-                    let b = format!(
-                        "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                        crate::tools::json_escape(&e)
-                    );
-                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &b);
-                }
-            }
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstall {
+                conn_idx,
+                payload: String::from(body_part),
+            });
         } else if method == "GET" && path_base == "/vr/games" {
             let rescan = query_param(path, "rescan").as_deref() == Some("1");
             let games = if rescan {
@@ -3186,33 +3107,11 @@ impl NetStack {
             let body = serde_json::json!({"ok": true, "games": arr}).to_string();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/vr/games/launch" {
-            let res: Result<String, String> = (|| {
-                let val: serde_json::Value =
-                    serde_json::from_str(body_part).map_err(|_| String::from("invalid JSON"))?;
-                let app_id = val
-                    .get("app_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| String::from("missing app_id"))?;
-                let eye_per_pass = val
-                    .get("eye_per_pass")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let msg = crate::vr_games::launch_vr_game(app_id, eye_per_pass)?;
-                Ok(format!(
-                    "{{\"ok\":true,\"message\":\"{}\"}}\n",
-                    crate::tools::json_escape(&msg)
-                ))
-            })();
-            match res {
-                Ok(b) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &b),
-                Err(e) => {
-                    let b = format!(
-                        "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                        crate::tools::json_escape(&e)
-                    );
-                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &b);
-                }
-            }
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::VrLaunchGame {
+                conn_idx,
+                payload: String::from(body_part),
+            });
         } else if method == "GET" && path_base == "/vm/window" {
             let body = crate::live_window::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

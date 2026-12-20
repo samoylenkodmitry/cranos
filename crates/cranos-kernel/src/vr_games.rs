@@ -59,10 +59,10 @@ fn known_vr_app(app_id: &str) -> Option<(&'static str, bool)> {
 pub fn parse_vdf_value(text: &str, key: &str) -> Option<String> {
     for raw_line in text.lines() {
         let mut parts = raw_line.split('"');
-        let _lead = parts.next()?;
-        let k = parts.next()?;
-        let _sep = parts.next()?;
-        let v = parts.next()?;
+        let Some(_lead) = parts.next() else { continue };
+        let Some(k) = parts.next() else { continue };
+        let Some(_sep) = parts.next() else { continue };
+        let Some(v) = parts.next() else { continue };
         if k.eq_ignore_ascii_case(key) {
             return Some(String::from(v));
         }

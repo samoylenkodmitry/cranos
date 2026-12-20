@@ -309,6 +309,30 @@ def is_elf_file(path: Path) -> bool:
         return False
 
 
+def install_keepassxc_native_messaging(tree: Path, *, proxy_path: str = "/usr/bin/keepassxc-proxy") -> None:
+    """Install Chrome & Chromium KeePassXC-Browser Native Messaging manifests into a guest tree."""
+    manifest = (
+        "{\n"
+        '  "allowed_origins": [\n'
+        '    "chrome-extension://oboonakemofpalcgghocfoadofidjkkk/",\n'
+        '    "chrome-extension://pdffhmdngciaglkoonimfcmckehcpafo/"\n'
+        "  ],\n"
+        '  "description": "KeePassXC integration with native messaging support",\n'
+        '  "name": "org.keepassxc.keepassxc_browser",\n'
+        f'  "path": "{proxy_path}",\n'
+        '  "type": "stdio"\n'
+        "}\n"
+    )
+    for rel in (
+        "etc/opt/chrome/native-messaging-hosts/org.keepassxc.keepassxc_browser.json",
+        "etc/chromium/native-messaging-hosts/org.keepassxc.keepassxc_browser.json",
+    ):
+        dst = tree / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(manifest, encoding="utf-8")
+        dst.chmod(0o644)
+
+
 def render_app_script(argv: list[str]) -> str:
     if not argv:
         raise ValueError("application argv cannot be empty")
@@ -769,6 +793,11 @@ def build_container(args) -> tuple[Path, str]:
             (tree / f"apps/{m_prog}.sh").chmod(0o755)
             if m_x11:
                 img.write(f"apps/{m_prog}.x11", "")
+        if any("keepassxc" in p.lower() for p in args.pkg) or (tree / "usr/bin/keepassxc-proxy").exists():
+            proxy_src = Path("/usr/bin/keepassxc-proxy")
+            if proxy_src.is_file() and is_elf_file(proxy_src):
+                img.binary(str(proxy_src))
+            install_keepassxc_native_messaging(tree)
         if len(members) >= 2:
             img.shared_session([m[0] for m in members])
 

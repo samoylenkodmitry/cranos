@@ -108,7 +108,12 @@ for card in /dev/dri/card[0-9]*; do
     primary=$card
     if [[ $nvidia_fbdev_off == 0 ]] \
         && /usr/bin/cranos_display_owner --inventory "$card" > /run/cranos-displays; then
-        display_args=(--display-inventory /run/cranos-displays)
+        display_args=(--drm-card "$card" --display-inventory /run/cranos-displays)
+    elif [[ $nvidia_fbdev_off == 1 ]] \
+        && /usr/bin/cranos_display_owner --inventory-sysfs "${card##*/}" > /run/cranos-displays; then
+        display_args=(--drm-card "$card" --display-inventory /run/cranos-displays)
+    else
+        display_args=(--drm-card "$card")
     fi
     break
 done

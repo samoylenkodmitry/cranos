@@ -8,6 +8,7 @@
 #include <sys/wait.h>
 #include "display_link.h"
 #include "display_console.h"
+#include "display_sysfs.h"
 
 static int receive_frame(int sock, struct display_scanout *s, const struct console_layout *layout,
                          uint32_t generation,
@@ -66,6 +67,11 @@ int main(int argc, char **argv) {
         int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
         struct display_inventory report;
         if (fd < 0 || inventory(fd, &report) || close(fd)) return 1;
+        return write(STDOUT_FILENO, &report, sizeof(report)) != sizeof(report);
+    }
+    if (argc == 3 && !strcmp(argv[1], "--inventory-sysfs")) {
+        struct display_inventory report;
+        if (inventory_sysfs(argv[2], &report)) return 1;
         return write(STDOUT_FILENO, &report, sizeof(report)) != sizeof(report);
     }
     uint32_t generation = 0, selected = 0;

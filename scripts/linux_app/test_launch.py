@@ -1664,6 +1664,9 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
         self.assertIn("--socket xwayland-0", fallback)
         self.assertIn("WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm", fallback)
         self.assertNotIn("wayland-0", fallback.replace("xwayland-0", ""))
+        # Direct VR game launches bypass steam.x11 so DXVK renders on native Wayland + Venus.
+        self.assertIn("cranvr_launch.env", wayland_branch)
+        self.assertIn("CRANVR_LAUNCH_APPID", wayland_branch)
 
     def test_mixed_group_chrome_steam_isolates_wayland_socket_and_x11_geometry(self) -> None:
         shared_sh = (HERE / "shared.sh").read_text(encoding="utf-8")

@@ -1073,6 +1073,22 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    AppSearch {
+        conn_idx: usize,
+        query: String,
+    },
+    AppInstall {
+        conn_idx: usize,
+        payload: String,
+    },
+    DisplaySetMode {
+        conn_idx: usize,
+        payload: String,
+    },
+    VrLaunchGame {
+        conn_idx: usize,
+        payload: String,
+    },
 }
 
 mod dhcp;
@@ -3040,6 +3056,62 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &b);
                 }
             }
+        } else if method == "GET" && path_base == "/displays" {
+            let outputs = crate::gpu_bridge::display_outputs_snapshot()
+                .map(|inv| inv.json())
+                .unwrap_or_else(|| String::from("null"));
+            let (gw, gh) = crate::fb::screen_dims();
+            let body = format!("{{\"gop\":[{gw},{gh}],\"outputs\":{outputs}}}\n");
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/displays/mode" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::DisplaySetMode {
+                conn_idx,
+                payload: String::from(body_part),
+            });
+        } else if method == "GET" && path_base == "/apps/search" {
+            let query = query_param(path, "q").unwrap_or_default();
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppSearch {
+                conn_idx,
+                query,
+            });
+        } else if method == "GET" && path_base == "/apps/install/status" {
+            let body = crate::app_installer::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/apps/install" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::AppInstall {
+                conn_idx,
+                payload: String::from(body_part),
+            });
+        } else if method == "GET" && path_base == "/vr/games" {
+            let rescan = query_param(path, "rescan").as_deref() == Some("1");
+            let games = if rescan {
+                crate::vr_games::scan()
+            } else {
+                crate::vr_games::list()
+            };
+            let arr: Vec<serde_json::Value> = games
+                .iter()
+                .map(|g| {
+                    serde_json::json!({
+                        "app_id": g.app_id,
+                        "name": g.name,
+                        "install_dir": g.install_dir,
+                        "library_root": g.library_root,
+                        "exe": g.exe_rel,
+                    })
+                })
+                .collect();
+            let body = serde_json::json!({"ok": true, "games": arr}).to_string();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vr/games/launch" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::VrLaunchGame {
+                conn_idx,
+                payload: String::from(body_part),
+            });
         } else if method == "GET" && path_base == "/vm/window" {
             let body = crate::live_window::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

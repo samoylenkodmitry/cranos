@@ -29,10 +29,11 @@ use core::ops::Range;
 
 use crate::gpu_protocol::displays::{self, DisplayInventory};
 use crate::gpu_protocol::{
-    CLIENT_FLAG_EVENT_FIRST, CLIENT_FLAG_FENCE_READY, CLIENT_FLAG_RENDERER_DRAIN,
-    CLIENT_FLAG_SUBMIT_FENCED, ClientOpenResp, CreateBlobReq, FenceEvent, FenceSubmissionLedger,
-    Frame, FrameDecoder, GrantedBlobPageTable, MAX_FENCED_COMMAND, MAX_PAYLOAD,
-    HelloResp, MapBlobResp, Opcode, ServiceBackingRegions, WireStatus,
+    AllocHostSlotResp, CLIENT_FLAG_EVENT_FIRST, CLIENT_FLAG_FENCE_READY,
+    CLIENT_FLAG_RENDERER_DRAIN, CLIENT_FLAG_SUBMIT_FENCED, ClientOpenResp, CreateBlobReq,
+    FenceEvent, FenceSubmissionLedger, Frame, FrameDecoder, GrantedBlobPageTable,
+    MAX_FENCED_COMMAND, MAX_PAYLOAD, HelloResp, MapBlobResp, Opcode, ServiceBackingRegions,
+    WireStatus, validate_host_slot_pfn_runs,
 };
 use crate::gpu_service::{
     BLOB_PAGE_SIZE, ClientGrant, HOST_NVENC_GEN_MIN, MAX_BLOBS_PER_CLIENT,
@@ -448,6 +449,13 @@ pub struct VenusBridge {
     hello: Option<HelloResp>,
     display_query: Option<u64>,
     displays: Option<DisplayInventory>,
+    display_modeset_seq: Option<u64>,
+    display_modeset_result: Option<Result<Option<DisplayInventory>, String>>,
+    display_scanout_setup_seq: Option<u64>,
+    display_scanout_expected_bytes: u64,
+    display_scanout_dims: (u32, u32, u32),
+    display_scanout_ranges: Option<Vec<Range<u64>>>,
+    display_scanout_blit_seq: Option<u64>,
     renderer_drain: RendererDrain,
     page_table: GrantedBlobPageTable,
     fences: FenceSubmissionLedger,
@@ -483,6 +491,13 @@ impl VenusBridge {
             hello: None,
             display_query: None,
             displays: None,
+            display_modeset_seq: None,
+            display_modeset_result: None,
+            display_scanout_setup_seq: None,
+            display_scanout_expected_bytes: 0,
+            display_scanout_dims: (0, 0, 0),
+            display_scanout_ranges: None,
+            display_scanout_blit_seq: None,
             renderer_drain: RendererDrain::Legacy,
             page_table: GrantedBlobPageTable::new(),
             fences: FenceSubmissionLedger::new(),
@@ -531,6 +546,90 @@ impl VenusBridge {
     /// The service may start before it answers the optional inventory query.
     pub fn displays(&self) -> Option<&DisplayInventory> {
         self.displays.as_ref()
+    }
+
+    /// Requests a persistent DRM/KMS mode change on a physical connector owned by the GPU service.
+    pub fn request_display_set_mode(
+        &mut self,
+        connector_type: u32,
+        connector_index: u32,
+        width: u32,
+        height: u32,
+        millihz: u32,
+        enable: bool,
+        layout_bits: u32,
+    ) -> Result<u64, String> {
+        let mut payload = Vec::with_capacity(24);
+        payload.extend_from_slice(&connector_type.to_le_bytes());
+        payload.extend_from_slice(&connector_index.to_le_bytes());
+        payload.extend_from_slice(&width.to_le_bytes());
+        payload.extend_from_slice(&height.to_le_bytes());
+        payload.extend_from_slice(&millihz.to_le_bytes());
+        let flags = u32::from(enable) | ((layout_bits & 3) << 1);
+        payload.extend_from_slice(&flags.to_le_bytes());
+        let seq = self.alloc_seq();
+        self.display_modeset_seq = Some(seq);
+        self.display_modeset_result = None;
+        self.enqueue_frame(&Frame::new_request(Opcode::DisplaySetMode, 0, seq, payload)?)?;
+        Ok(seq)
+    }
+
+    /// Consumes the completed `DisplaySetMode` result once the GPU service replies.
+    pub fn take_display_modeset_result(&mut self) -> Option<Result<Option<DisplayInventory>, String>> {
+        self.display_modeset_result.take()
+    }
+
+    /// Requests a pinned WB host-RAM scanout source buffer so live CranOS desktop pixels can be
+    /// blitted into every active DRM dumb framebuffer (`eDP-1`, `HDMI-A-1`, etc.).
+    pub fn request_display_scanout_setup(
+        &mut self,
+        width: u32,
+        height: u32,
+        pitch: u32,
+    ) -> Result<u64, String> {
+        if width == 0 || height == 0 || pitch < width.saturating_mul(4) {
+            return Err(String::from("invalid display scanout geometry"));
+        }
+        let raw_bytes = u64::from(pitch).saturating_mul(u64::from(height));
+        let expected_bytes = (raw_bytes + 4095) & !4095u64;
+        let mut payload = Vec::with_capacity(16);
+        payload.extend_from_slice(&width.to_le_bytes());
+        payload.extend_from_slice(&height.to_le_bytes());
+        payload.extend_from_slice(&pitch.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        let seq = self.alloc_seq();
+        self.display_scanout_setup_seq = Some(seq);
+        self.display_scanout_expected_bytes = expected_bytes;
+        self.display_scanout_dims = (width, height, pitch);
+        self.display_scanout_ranges = None;
+        self.display_scanout_blit_seq = None;
+        self.enqueue_frame(&Frame::new_request(Opcode::DisplayScanoutSetup, 0, seq, payload)?)?;
+        Ok(seq)
+    }
+
+    pub fn display_scanout_ready(&self) -> Option<((u32, u32, u32), &[Range<u64>])> {
+        self.display_scanout_ranges
+            .as_deref()
+            .map(|r| (self.display_scanout_dims, r))
+    }
+
+    pub const fn display_scanout_setup_inflight(&self) -> bool {
+        self.display_scanout_setup_seq.is_some()
+    }
+
+    pub const fn display_scanout_blit_inflight(&self) -> bool {
+        self.display_scanout_blit_seq.is_some()
+    }
+
+    /// Notifies the GPU service to blit the updated scanout source buffer to all active DRM CRTCs.
+    pub fn request_display_scanout_blit(&mut self) -> Result<u64, String> {
+        if self.display_scanout_ranges.is_none() || self.display_scanout_blit_seq.is_some() {
+            return Err(String::from("display scanout blit unavailable"));
+        }
+        let seq = self.alloc_seq();
+        self.display_scanout_blit_seq = Some(seq);
+        self.enqueue_frame(&Frame::new_request(Opcode::DisplayScanoutBlit, 0, seq, Vec::new())?)?;
+        Ok(seq)
     }
 
     /// Returns cached GPU-service `HELLO` capability info once the service handshake completes.
@@ -1948,6 +2047,65 @@ impl VenusBridge {
                     } else {
                         RendererDrain::Rejected
                     };
+                }
+                return Ok(None);
+            }
+            Opcode::DisplaySetMode => {
+                if frame.header.client_generation == 0
+                    && self.display_modeset_seq == Some(frame.header.seq)
+                {
+                    self.display_modeset_seq = None;
+                    if status == WireStatus::Ok {
+                        if !frame.payload.is_empty() {
+                            match DisplayInventory::decode(&frame.payload) {
+                                Ok(inv) => {
+                                    self.displays = Some(inv.clone());
+                                    self.display_modeset_result = Some(Ok(Some(inv)));
+                                }
+                                Err(err) => {
+                                    self.display_modeset_result = Some(Err(err));
+                                }
+                            }
+                        } else {
+                            self.display_modeset_result = Some(Ok(self.displays.clone()));
+                        }
+                    } else {
+                        self.display_modeset_result = Some(Err(format!(
+                            "GPU display modeset rejected (status {status:?})"
+                        )));
+                    }
+                }
+                return Ok(None);
+            }
+            Opcode::DisplayScanoutSetup => {
+                if frame.header.client_generation == 0
+                    && self.display_scanout_setup_seq == Some(frame.header.seq)
+                {
+                    self.display_scanout_setup_seq = None;
+                    if status == WireStatus::Ok
+                        && let Ok(resp) = AllocHostSlotResp::decode(&frame.payload)
+                    {
+                        let ram_only = ServiceBackingRegions {
+                            service_ram_hpa: self.backing_regions.service_ram_hpa,
+                            service_ram_bytes: self.backing_regions.service_ram_bytes,
+                            gpu_bar1: None,
+                        };
+                        if let Ok(ranges) = validate_host_slot_pfn_runs(
+                            &ram_only,
+                            self.display_scanout_expected_bytes,
+                            &resp,
+                        ) {
+                            self.display_scanout_ranges = Some(ranges);
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            Opcode::DisplayScanoutBlit => {
+                if frame.header.client_generation == 0
+                    && self.display_scanout_blit_seq == Some(frame.header.seq)
+                {
+                    self.display_scanout_blit_seq = None;
                 }
                 return Ok(None);
             }

@@ -79,6 +79,19 @@ impl Connector {
     }
 }
 
+/// Parses a DRM connector name such as `"HDMI-A-1"` or `"eDP-1"` into `(connector_type, index)`.
+pub fn parse_connector_name(name: &str) -> Option<(u32, u32)> {
+    let (kind_str, idx_str) = name.rsplit_once('-')?;
+    let idx: u32 = idx_str.parse().ok()?;
+    if idx == 0 || idx > 64 {
+        return None;
+    }
+    let kind = CONNECTOR_TYPES
+        .iter()
+        .position(|&t| t == kind_str && t != "Unknown")? as u32;
+    Some((kind, idx))
+}
+
 impl Mode {
     /// Returns `true` when DRM marks this mode as the connector's preferred timing.
     pub const fn is_preferred(&self) -> bool {

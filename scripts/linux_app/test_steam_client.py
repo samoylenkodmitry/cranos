@@ -318,6 +318,118 @@ class SteamOpenXrRuntime(unittest.TestCase):
             )
             self.assertEqual(parsed_svr["external_drivers"], [r"C:\cranvr\steamvr"])
 
+    def test_direct_vr_launch_waits_for_fresh_steam_logon_without_wc(self):
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            prefix = root / "prefix"
+            steam_dir = prefix / "drive_c/Program Files (x86)/Steam"
+            logs_dir = steam_dir / "logs"
+            logs_dir.mkdir(parents=True)
+            game_dir = steam_dir / "steamapps/common/Beat Saber"
+            (game_dir / "Beat Saber_Data").mkdir(parents=True)
+            game_exe = game_dir / "Beat Saber.exe"
+            game_exe.write_bytes(b"MZ")
+            (prefix / "drive_c/cranvr/opencomposite/bin").mkdir(parents=True)
+            (prefix / "drive_c/cranvr/opencomposite/bin/vrclient_x64.dll").write_bytes(b"MZ")
+            (prefix / "drive_c/cranvr/basalt").mkdir(parents=True)
+            (prefix / "drive_c/cranvr/basalt/basalt_openxr.dll").write_bytes(b"MZ")
+            (prefix / "drive_c/cranvr/basalt/basalt_openxr.json").write_text("{}", encoding="utf-8")
+            (prefix / "drive_c/users/app").mkdir(parents=True)
+
+            # Pre-seed stale session logs containing a prior OK logon; steam.sh must ignore them
+            # even when `wc` is absent from PATH (matching minimal guest images).
+            conn_log = logs_dir / "connection_log.txt"
+            conn_log.write_text(
+                "[old] RecvMsgClientLogOnResponse() : [U:1:999] 'OK'\n",
+                encoding="utf-8",
+            )
+
+            sock_file = root / "slots.sock"
+            ctrl_file = root / "control.txt"
+            probe_out = root / "game_probe.json"
+            fake_host = bin_dir / "cranvr-nvenc-host"
+            fake_host.write_text(
+                f"#!/bin/bash\n"
+                f"exec '{sys.executable}' -c 'import os,socket,sys,time\n"
+                f"if os.path.exists(sys.argv[1]): os.unlink(sys.argv[1])\n"
+                f"s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)\n"
+                f"open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
+                encoding="utf-8",
+            )
+            fake_host.chmod(0o755)
+            fake_wine = bin_dir / "wine"
+            fake_wine.write_text(
+                f"#!/bin/bash\n"
+                f"if [[ $1 == *steam.exe && $2 == -silent ]]; then\n"
+                f"  printf '[new] CCMInterface::SetSteamID( [U:1:123456] )\\n' >> '{conn_log}'\n"
+                f"  sleep 0.6\n"
+                f"  printf \"%s\\n\" \"[new] RecvMsgClientLogOnResponse() : [U:1:123456] 'OK'\" >> '{conn_log}'\n"
+                f"  exit 0\n"
+                f"fi\n"
+                f"if [[ $1 == *'Beat Saber.exe' ]]; then\n"
+                f"  '{sys.executable}' - '{conn_log}' '{probe_out}' \"$@\" <<'PY'\n"
+                f"import json, os, sys\n"
+                f"conn = open(sys.argv[1], encoding='utf-8').read()\n"
+                f"out = sys.argv[2]\n"
+                f"args = sys.argv[3:]\n"
+                f"open(out, 'w', encoding='utf-8').write(json.dumps({{\n"
+                f"    'args': args,\n"
+                f"    'seen_new_ok': '[new] RecvMsgClientLogOnResponse()' in conn,\n"
+                f"    'steam_app_id': os.environ.get('SteamAppId'),\n"
+                f"    'steam_game_id': os.environ.get('SteamGameId'),\n"
+                f"    'cranvr_game': os.environ.get('CRANVR_GAME'),\n"
+                f"    'overrides': os.environ.get('WINEDLLOVERRIDES'),\n"
+                f"    'dxvk_slots': os.environ.get('CRANVR_DXVK_SLOTS'),\n"
+                f"}}))\n"
+                f"PY\n"
+                f"fi\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            fake_wine.chmod(0o755)
+            fake_ws = bin_dir / "wineserver"
+            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            fake_ws.chmod(0o755)
+
+            script = root / "steam.sh"
+            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
+            script.chmod(0o755)
+
+            for tool in ("bash", "chmod", "sleep", "rm", "mkdir", "tail"):
+                src = Path("/bin") / tool
+                if not src.exists():
+                    src = Path("/usr/bin") / tool
+                if src.exists() and not (bin_dir / tool).exists():
+                    (bin_dir / tool).symlink_to(src)
+
+            env = {
+                "PATH": str(bin_dir),
+                "WINEPREFIX": str(prefix),
+                "CRANOS_VENUS": "1",
+                "CRANOS_NVENC_DEVICE": "/dev/null",
+                "CRANOS_VR_PORT": "9950",
+                "CRANVR_SLOT_SOCKET": str(sock_file),
+                "CRANVR_CONTROL_FILE": str(ctrl_file),
+                "CRANVR_OPENVR": "opencomposite",
+                "CRANVR_LAUNCH_APPID": "620980",
+                "CRANVR_LAUNCH_INSTALLDIR": "Beat Saber",
+                "CRANVR_LAUNCH_EXE": "Beat Saber.exe",
+            }
+            res = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=env, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            probe = json.loads(probe_out.read_text(encoding="utf-8"))
+            self.assertTrue(probe["seen_new_ok"], probe)
+            self.assertEqual(probe["steam_app_id"], "620980", probe)
+            self.assertEqual(probe["steam_game_id"], "620980", probe)
+            self.assertEqual(probe["cranvr_game"], "Beat Saber.exe", probe)
+            self.assertEqual(probe["dxvk_slots"], "1", probe)
+            self.assertIn("gameoverlayrenderer64=d", probe["overrides"] or "", probe)
+            self.assertIn("-screen-fullscreen", probe["args"], probe)
+            self.assertNotIn("explorer.exe", probe["args"][0], probe)
+
 
 if __name__ == "__main__":
     unittest.main()

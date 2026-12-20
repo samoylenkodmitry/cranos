@@ -316,6 +316,7 @@ pub enum InputTarget {
     WifiSsid,
     WifiPassphrase,
     ContainerLabel,
+    InstallerQuery,
 }
 
 impl InputTarget {
@@ -332,6 +333,7 @@ impl InputTarget {
             Self::WifiSsid => "wifi_ssid",
             Self::WifiPassphrase => "wifi_passphrase",
             Self::ContainerLabel => "container_label",
+            Self::InstallerQuery => "installer_query",
         }
     }
 }

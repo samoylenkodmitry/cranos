@@ -104,6 +104,19 @@ pub enum UiAction {
     StartStorageService,
     StopStorageService,
     RefreshDisplays,
+    ApplyDisplayMode {
+        name: String,
+        enabled: bool,
+        width: u32,
+        height: u32,
+        millihz: u32,
+        layout: cranos_runtime::system_config::DisplayLayout,
+    },
+    OpenAppInstaller,
+    InstallerSearch,
+    InstallerSelect(String, crate::app_installer::PackageSource),
+    InstallerToggleOption(&'static str),
+    InstallerInstall,
     RefreshVrMenu,
     VrMenuRequest(cranvr_common::menu::Request),
     UpdateConfig(crate::system_config::ConfigChange),
@@ -397,6 +410,7 @@ pub struct UiShared {
     pub system_tab: crate::system_ui::SystemTab,
     pub storage_snapshot: crate::system_config::StorageSnapshot,
     pub container_editor: Option<ContainerEditorDraft>,
+    pub installer_query: String,
     pub display_outputs: Option<Rc<cranos_runtime::gpu_protocol::displays::DisplayInventory>>,
     pub virtual_displays: Rc<Vec<crate::vr_host::VirtualDisplaySummary>>,
     pub vr_menu: Rc<crate::vr_host::LocalVrMenuSnapshot>,
@@ -466,6 +480,7 @@ impl UiShared {
             system_tab: crate::system_ui::SystemTab::default(),
             storage_snapshot: crate::system_config::StorageSnapshot::default(),
             container_editor: None,
+            installer_query: String::new(),
             display_outputs: None,
             virtual_displays: Rc::new(Vec::new()),
             vr_menu: Rc::new(crate::vr_host::LocalVrMenuSnapshot::default()),
@@ -2405,12 +2420,13 @@ pub fn CranosApp(handle: UiHandle) {
                                 let tr = tri_ws.clone();
                                 let hm = sys_ws.has_model;
                                 let pl = pwr_ws.clone();
-                                let (sys_tab, stor_snap, cont_ed, disp_out, virt_disp, wifi_ui, cur_input) = {
+                                let (sys_tab, stor_snap, cont_ed, inst_q, disp_out, virt_disp, wifi_ui, cur_input) = {
                                     let sh_b = s_ws.borrow();
                                     (
                                         sh_b.system_tab,
                                         sh_b.storage_snapshot.clone(),
                                         sh_b.container_editor.clone(),
+                                        sh_b.installer_query.clone(),
                                         sh_b.display_outputs.clone(),
                                         Rc::clone(&sh_b.virtual_displays),
                                         sh_b.wifi.redacted_snapshot(),
@@ -2422,6 +2438,8 @@ pub fn CranosApp(handle: UiHandle) {
                                     cfg: crate::system_config::snapshot(),
                                     storage: stor_snap,
                                     container_editor: cont_ed,
+                                    installer_query: inst_q,
+                                    installer: Rc::new(crate::app_installer::snapshot()),
                                     report: tr,
                                     has_model: hm,
                                     power_label: pl,
@@ -2812,6 +2830,30 @@ pub fn CranosApp(handle: UiHandle) {
                                                         );
                                                     }
                                                 },
+                                            );
+                                        },
+                                    );
+                                }
+                                {
+                                    let s_inst_btn = Rc::clone(&s_menu);
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(Color::from_rgb_u8(16, 66, 52))
+                                            .rounded_corners(8.0)
+                                            .padding_symmetric(12.0, 8.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            s_inst_btn
+                                                .borrow_mut()
+                                                .actions
+                                                .push(UiAction::OpenAppInstaller);
+                                        },
+                                        move || {
+                                            Text(
+                                                "+ Install Arch / AUR Apps...",
+                                                Modifier::empty(),
+                                                de_txt(accent_green, 12.0),
                                             );
                                         },
                                     );

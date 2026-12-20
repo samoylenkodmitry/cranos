@@ -221,8 +221,8 @@ def display_fixture(work: Path) -> bytes:
 def main():
     with tempfile.TemporaryDirectory(prefix="cranos_gpu_svc_") as td:
         exe = Path(td) / "cranos_gpu_service"
-        cflags = subprocess.check_output(["pkg-config", "--cflags", "virglrenderer"], text=True).split()
-        libs = subprocess.check_output(["pkg-config", "--libs", "virglrenderer"], text=True).split()
+        cflags = subprocess.check_output(["pkg-config", "--cflags", "virglrenderer", "libdrm"], text=True).split()
+        libs = subprocess.check_output(["pkg-config", "--libs", "virglrenderer", "libdrm"], text=True).split()
         subprocess.run(
             [
                 "cc",

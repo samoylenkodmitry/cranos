@@ -220,6 +220,8 @@ class ServiceImage(NvidiaImage):
         else:
             cflags = subprocess.check_output(["pkg-config", "--cflags", "virglrenderer"], text=True).split()
             libs = subprocess.check_output(["pkg-config", "--libs", "virglrenderer"], text=True).split()
+        drm_cflags = subprocess.check_output(["pkg-config", "--cflags", "libdrm"], text=True).split()
+        drm_libs = subprocess.check_output(["pkg-config", "--libs", "libdrm"], text=True).split()
         subprocess.run(
             [
                 "cc",
@@ -228,10 +230,11 @@ class ServiceImage(NvidiaImage):
                 "-Wextra",
                 "-Werror",
                 *cflags,
+                *drm_cflags,
                 str(HERE / "cranos_gpu_service.c"),
                 "-o",
                 str(daemon),
-                *libs, "-lvulkan",
+                *libs, *drm_libs, "-lvulkan",
             ],
             check=True,
         )

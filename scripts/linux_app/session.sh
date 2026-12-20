@@ -46,7 +46,17 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};d3d11,dxgi,d3d10core,d3d9=n,b"
     fi
     app_name=${1##*/}
-    if [[ ${CRANOS_WAYLAND:-0} == 1 && ! -e /mnt/apps/${app_name%.sh}.x11 && -x /mnt/wl_headless ]]; then
+    use_wayland=0
+    if [[ ${CRANOS_WAYLAND:-0} == 1 && -x /mnt/wl_headless ]]; then
+        if [[ ! -e /mnt/apps/${app_name%.sh}.x11 ]]; then
+            use_wayland=1
+        elif [[ $app_name == steam.sh && ( -n ${CRANVR_LAUNCH_APPID:-} || ( -n ${CRANOS_OPEN_FILE:-} && ${CRANOS_OPEN_FILE##*/} == cranvr_launch.env ) ) ]]; then
+            # Direct VR launches run Steam headless (-silent -no-browser) and
+            # present DXVK's mirror window via winewayland + Venus dmabuf.
+            use_wayland=1
+        fi
+    fi
+    if (( use_wayland )); then
         wl_socket=wayland-0
         if [[ $app_name == shared.sh ]]; then
             wl_socket=cranos-group-0

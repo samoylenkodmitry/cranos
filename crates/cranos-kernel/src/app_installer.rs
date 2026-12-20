@@ -1,0 +1,674 @@
+//! Self-service Arch Linux Official & AUR App Installer for CranOS.
+//!
+//! Searches live Arch official repositories (`archlinux.org/packages/search/json/`) and
+//! AUR RPC v5 (`aur.archlinux.org/rpc/v5/search/`) directly from bare-metal CranOS over
+//! TLS 1.3 (`crate::web::fetch_url`), then dispatches a disposable `pkgbuilder` container
+//! (with writable `/vol0/cranos` access via `storage-service`) to package standalone or
+//! shared (e.g. Chrome + KeePassXC Native Messaging) container images and hot-reload
+//! `LINUX.CFG`.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use cranos_runtime::clipboard::ClipboardPolicy;
+use cranos_runtime::linux_app::Entry;
+use cranos_runtime::render::Backend;
+
+use crate::sync::SpinMutex;
+use crate::{ext4, fat32, live_window, system_config, web};
+
+pub const INSTALL_JOB_ESP_PATH: &str = "/esp/CRANINST.JSN";
+pub const INSTALL_DONE_ESP_PATH: &str = "/esp/CRANINST.OK";
+pub const INSTALL_DONE_VOL_PATH: &str = "/vol0/cranos/CRANINST.OK";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageSource {
+    Official,
+    Aur,
+}
+
+impl PackageSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::Aur => "aur",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Official => "Arch",
+            Self::Aur => "AUR",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "official" | "arch" | "core" | "extra" | "multilib" => Some(Self::Official),
+            "aur" => Some(Self::Aur),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageSearchHit {
+    pub name: String,
+    pub version: String,
+    pub repo: String,
+    pub source: PackageSource,
+    pub description: String,
+    pub votes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallOptions {
+    pub package: String,
+    pub source: PackageSource,
+    pub share_with_chrome: bool,
+    pub web: bool,
+    pub gpu: bool,
+    pub audio: bool,
+    pub persistent_home: bool,
+    pub auto_clipboard: bool,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self {
+            package: String::new(),
+            source: PackageSource::Official,
+            share_with_chrome: false,
+            web: true,
+            gpu: true,
+            audio: true,
+            persistent_home: true,
+            auto_clipboard: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallerSnapshot {
+    pub query: String,
+    pub searching: bool,
+    pub status: String,
+    pub error: Option<String>,
+    pub results: Vec<PackageSearchHit>,
+    pub selected_pkg: Option<String>,
+    pub share_with_chrome: bool,
+    pub web: bool,
+    pub gpu: bool,
+    pub audio: bool,
+    pub persistent_home: bool,
+    pub auto_clipboard: bool,
+    pub installing: Option<String>,
+    pub builder_available: bool,
+}
+
+struct InstallerState {
+    query: String,
+    status: String,
+    error: Option<String>,
+    results: Vec<PackageSearchHit>,
+    selected_pkg: Option<String>,
+    selected_source: PackageSource,
+    share_with_chrome: bool,
+    web: bool,
+    gpu: bool,
+    audio: bool,
+    persistent_home: bool,
+    auto_clipboard: bool,
+    installing: Option<InstallOptions>,
+    job_seq: u64,
+    active_job_id: u64,
+}
+
+static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
+    query: String::new(),
+    status: String::new(),
+    error: None,
+    results: Vec::new(),
+    selected_pkg: None,
+    selected_source: PackageSource::Official,
+    share_with_chrome: false,
+    web: true,
+    gpu: true,
+    audio: true,
+    persistent_home: true,
+    auto_clipboard: false,
+    installing: None,
+    job_seq: 0,
+    active_job_id: 0,
+});
+
+/// Curated daily-driver packages shown before any live search query is typed.
+pub fn featured_packages() -> Vec<PackageSearchHit> {
+    vec![
+        PackageSearchHit {
+            name: String::from("keepassxc"),
+            version: String::from("extra"),
+            repo: String::from("extra"),
+            source: PackageSource::Official,
+            description: String::from(
+                "Cross-platform password manager (supports Chrome KeePassXC-Browser plugin in shared container)",
+            ),
+            votes: 0,
+        },
+        PackageSearchHit {
+            name: String::from("keepassxc-git"),
+            version: String::from("aur"),
+            repo: String::from("aur"),
+            source: PackageSource::Aur,
+            description: String::from("KeePassXC password manager built from AUR git"),
+            votes: 120,
+        },
+        PackageSearchHit {
+            name: String::from("firefox"),
+            version: String::from("extra"),
+            repo: String::from("extra"),
+            source: PackageSource::Official,
+            description: String::from("Fast, private web browser with GPU acceleration"),
+            votes: 0,
+        },
+        PackageSearchHit {
+            name: String::from("vlc"),
+            version: String::from("extra"),
+            repo: String::from("extra"),
+            source: PackageSource::Official,
+            description: String::from("Multi-format video and audio player"),
+            votes: 0,
+        },
+        PackageSearchHit {
+            name: String::from("gimp"),
+            version: String::from("extra"),
+            repo: String::from("extra"),
+            source: PackageSource::Official,
+            description: String::from("GNU Image Manipulation Program"),
+            votes: 0,
+        },
+        PackageSearchHit {
+            name: String::from("obsidian"),
+            version: String::from("extra"),
+            repo: String::from("extra"),
+            source: PackageSource::Official,
+            description: String::from("Markdown knowledge base and notes"),
+            votes: 0,
+        },
+        PackageSearchHit {
+            name: String::from("libreoffice-fresh"),
+            version: String::from("extra"),
+            repo: String::from("extra"),
+            source: PackageSource::Official,
+            description: String::from("Full office productivity suite"),
+            votes: 0,
+        },
+        PackageSearchHit {
+            name: String::from("telegram-desktop"),
+            version: String::from("extra"),
+            repo: String::from("extra"),
+            source: PackageSource::Official,
+            description: String::from("Official Telegram messaging app"),
+            votes: 0,
+        },
+    ]
+}
+
+pub fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'@'))
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub fn snapshot() -> InstallerSnapshot {
+    let builder_available = find_pkgbuilder_entry().is_some();
+    let st = STATE.lock();
+    let results = if st.results.is_empty() && st.query.is_empty() {
+        featured_packages()
+    } else {
+        st.results.clone()
+    };
+    InstallerSnapshot {
+        query: st.query.clone(),
+        searching: false,
+        status: st.status.clone(),
+        error: st.error.clone(),
+        results,
+        selected_pkg: st.selected_pkg.clone(),
+        share_with_chrome: st.share_with_chrome,
+        web: st.web,
+        gpu: st.gpu,
+        audio: st.audio,
+        persistent_home: st.persistent_home,
+        auto_clipboard: st.auto_clipboard,
+        installing: st.installing.as_ref().map(|i| i.package.clone()),
+        builder_available,
+    }
+}
+
+pub fn select_package(name: &str, source: PackageSource) {
+    let mut st = STATE.lock();
+    st.selected_pkg = Some(String::from(name));
+    st.selected_source = source;
+    if name.contains("keepass") {
+        // KeePassXC defaults to sharing a container with Chrome so KeePassXC-Browser works out of the box.
+        st.share_with_chrome = true;
+    }
+    st.error = None;
+}
+
+pub fn toggle_option(opt: &str) {
+    let mut st = STATE.lock();
+    match opt {
+        "share_chrome" => st.share_with_chrome = !st.share_with_chrome,
+        "web" => st.web = !st.web,
+        "gpu" => st.gpu = !st.gpu,
+        "audio" => st.audio = !st.audio,
+        "home" => st.persistent_home = !st.persistent_home,
+        "clipboard" => st.auto_clipboard = !st.auto_clipboard,
+        _ => {}
+    }
+}
+
+pub fn selected_options() -> Option<InstallOptions> {
+    let st = STATE.lock();
+    let pkg = st.selected_pkg.as_ref()?.clone();
+    Some(InstallOptions {
+        package: pkg,
+        source: st.selected_source,
+        share_with_chrome: st.share_with_chrome,
+        web: st.web,
+        gpu: st.gpu,
+        audio: st.audio,
+        persistent_home: st.persistent_home,
+        auto_clipboard: st.auto_clipboard,
+    })
+}
+
+/// Queries live Arch Official JSON API and AUR RPC v5 directly over bare-metal TLS 1.3.
+pub fn search_packages(raw_query: &str) -> Result<Vec<PackageSearchHit>, String> {
+    let query = raw_query.trim();
+    if query.is_empty() {
+        let feat = featured_packages();
+        let mut st = STATE.lock();
+        st.query.clear();
+        st.results = feat.clone();
+        st.status = String::from("Showing featured Arch & AUR packages");
+        st.error = None;
+        return Ok(feat);
+    }
+    if query.len() > 64 {
+        return Err(String::from("Search query too long"));
+    }
+    let encoded = percent_encode(query);
+    let mut hits: Vec<PackageSearchHit> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. Arch Linux Official Repositories JSON API
+    let official_url = format!("https://archlinux.org/packages/search/json/?q={encoded}");
+    match web::fetch_url(&official_url, 256 * 1024, 6000) {
+        Ok(resp) if resp.status == 200 => {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                && let Some(arr) = val.get("results").and_then(|v| v.as_array())
+            {
+                for item in arr.iter().take(24) {
+                    let Some(name) = item.get("pkgname").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if hits.iter().any(|h| h.name == name) {
+                        continue;
+                    }
+                    let repo = item
+                        .get("repo")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("extra");
+                    let ver = item
+                        .get("pkgver")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let desc = item
+                        .get("pkgdesc")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    hits.push(PackageSearchHit {
+                        name: String::from(name),
+                        version: String::from(ver),
+                        repo: String::from(repo),
+                        source: PackageSource::Official,
+                        description: String::from(desc),
+                        votes: 0,
+                    });
+                }
+            }
+        }
+        Ok(resp) => errors.push(format!("Arch API HTTP {}", resp.status)),
+        Err(e) => errors.push(format!("Arch API: {e}")),
+    }
+
+    // 2. AUR RPC v5 Search API
+    let aur_url = format!("https://aur.archlinux.org/rpc/v5/search/{encoded}");
+    match web::fetch_url(&aur_url, 256 * 1024, 6000) {
+        Ok(resp) if resp.status == 200 => {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body)
+                && let Some(arr) = val.get("results").and_then(|v| v.as_array())
+            {
+                let mut aur_hits: Vec<PackageSearchHit> = Vec::new();
+                for item in arr.iter().take(48) {
+                    let Some(name) = item.get("Name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if hits.iter().any(|h| h.name == name) {
+                        continue;
+                    }
+                    let ver = item
+                        .get("Version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let desc = item
+                        .get("Description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let votes = item
+                        .get("NumVotes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
+                    aur_hits.push(PackageSearchHit {
+                        name: String::from(name),
+                        version: String::from(ver),
+                        repo: String::from("aur"),
+                        source: PackageSource::Aur,
+                        description: String::from(desc),
+                        votes,
+                    });
+                }
+                aur_hits.sort_by(|a, b| b.votes.cmp(&a.votes));
+                hits.extend(aur_hits.into_iter().take(12));
+            }
+        }
+        Ok(resp) => errors.push(format!("AUR API HTTP {}", resp.status)),
+        Err(e) => errors.push(format!("AUR API: {e}")),
+    }
+
+    // Prioritize exact package name match first.
+    let q_low = query.to_ascii_lowercase();
+    hits.sort_by_key(|h| {
+        let exact = h.name.eq_ignore_ascii_case(&q_low);
+        let prefix = h.name.to_ascii_lowercase().starts_with(&q_low);
+        let official = h.source == PackageSource::Official;
+        (!exact, !prefix, !official)
+    });
+    hits.truncate(24);
+
+    let mut st = STATE.lock();
+    st.query = String::from(query);
+    st.results = hits.clone();
+    if let Some(first) = hits.first() {
+        st.selected_pkg = Some(first.name.clone());
+        st.selected_source = first.source;
+        if first.name.contains("keepass") {
+            st.share_with_chrome = true;
+        }
+    }
+    if hits.is_empty() && !errors.is_empty() {
+        let msg = errors.join("; ");
+        st.error = Some(msg.clone());
+        st.status = String::from("Search failed");
+        return Err(msg);
+    }
+    st.error = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    };
+    st.status = format!("Found {} Arch/AUR package(s) for '{}'", hits.len(), query);
+    Ok(hits)
+}
+
+fn find_pkgbuilder_entry() -> Option<usize> {
+    let cat = live_window::catalog();
+    cat.iter()
+        .position(|e| e.image() == "pkgbuilder" || e.program() == "pkgbuilder")
+}
+
+/// Stages an Arch/AUR container package build job on ESP and launches the disposable
+/// `pkgbuilder` container so the new app image is built and registered live into `LINUX.CFG`.
+pub fn start_install(opts: InstallOptions) -> Result<String, String> {
+    if !valid_package_name(&opts.package) {
+        return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
+    }
+    let job_id = {
+        let mut st = STATE.lock();
+        st.job_seq = st.job_seq.saturating_add(1);
+        st.job_seq
+    };
+    let job = serde_json::json!({
+        "job_id": job_id,
+        "package": opts.package,
+        "source": opts.source.as_str(),
+        "share_with_chrome": opts.share_with_chrome,
+        "web": opts.web,
+        "gpu": opts.gpu,
+        "audio": opts.audio,
+        "persistent_home": opts.persistent_home,
+        "auto_clipboard": opts.auto_clipboard,
+    });
+    let payload = job.to_string();
+    let _ = fat32::write_file_safe(INSTALL_JOB_ESP_PATH, payload.as_bytes());
+
+    let Some(builder_idx) = find_pkgbuilder_entry() else {
+        let mut st = STATE.lock();
+        st.status = format!(
+            "Job staged for '{}' — stage pkgbuilder.img in /cranos to build inside CranOS",
+            opts.package
+        );
+        st.error = Some(String::from(
+            "pkgbuilder container not present in LINUX.CFG yet",
+        ));
+        return Err(String::from(
+            "pkgbuilder container not found in LINUX.CFG (job written to /esp/CRANINST.JSN)",
+        ));
+    };
+
+    let started = crate::tools::start_guest_with_file(
+        Some(builder_idx),
+        true,
+        Some((String::from("open/craninst.json"), payload.into_bytes())),
+    );
+    if started.starts_with("error:") {
+        return Err(format!("Failed to start pkgbuilder container: {started}"));
+    }
+
+    let msg = if opts.share_with_chrome {
+        format!(
+            "Installing '{}' into shared Chrome container (with KeePassXC Native Messaging)...",
+            opts.package
+        )
+    } else {
+        format!(
+            "Installing '{}' ({}) into standalone container...",
+            opts.package,
+            opts.source.label()
+        )
+    };
+    let mut st = STATE.lock();
+    st.installing = Some(opts);
+    st.active_job_id = job_id;
+    st.status = msg.clone();
+    st.error = None;
+    Ok(msg)
+}
+
+fn preferred_native_home_vol() -> String {
+    let snap = crate::storage_bridge::snapshot_status();
+    if snap
+        .partitions
+        .iter()
+        .any(|p| p.vol == "vol0" && p.owner == "storage_service" && p.rw)
+    {
+        return String::from("vol0");
+    }
+    if let Some(rw_part) = snap
+        .partitions
+        .iter()
+        .find(|p| p.owner == "storage_service" && p.rw && !p.esp)
+    {
+        return rw_part.vol.clone();
+    }
+    if snap
+        .partitions
+        .iter()
+        .any(|p| p.vol == "vol0" && p.owner == "legacy_cranvol")
+        && let Some(alt) = snap
+            .partitions
+            .iter()
+            .find(|p| !p.esp && p.vol != "vol0" && p.owner != "legacy_cranvol")
+    {
+        return alt.vol.clone();
+    }
+    String::from("vol0")
+}
+
+/// Polls `/vol0/cranos/CRANINST.OK` (and ESP fallback) for a completed `pkgbuilder`
+/// installation receipt and hot-registers the newly built image into `LINUX.CFG` + Launcher.
+pub fn poll_install_completion() -> Option<String> {
+    let (pending, active_job_id) = {
+        let st = STATE.lock();
+        (st.installing.clone()?, st.active_job_id)
+    };
+    let raw = ext4::read_file_all(INSTALL_DONE_VOL_PATH, 4096)
+        .ok()
+        .or_else(|| fat32::read_file(INSTALL_DONE_ESP_PATH, 4096).ok())?;
+    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let done_pkg = val.get("package").and_then(|v| v.as_str())?;
+    if done_pkg != pending.package {
+        return None;
+    }
+    if let Some(done_job_id) = val.get("job_id").and_then(|v| v.as_u64())
+        && done_job_id != active_job_id
+    {
+        return None;
+    }
+    let _ = fat32::write_file_safe(INSTALL_DONE_ESP_PATH, b"{}");
+    let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !ok {
+        let err = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("package build failed");
+        let mut st = STATE.lock();
+        st.installing = None;
+        st.status = format!("Install failed for '{}'", pending.package);
+        st.error = Some(String::from(err));
+        return Some(format!("Install failed: {err}"));
+    }
+
+    let image = val
+        .get("image")
+        .and_then(|v| v.as_str())
+        .unwrap_or("pkg_app");
+    let program = val
+        .get("program")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&pending.package);
+    let label = val
+        .get("label")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&pending.package);
+
+    let mut row = format!("{image} {program}");
+    if pending.web {
+        row.push_str("+web");
+    }
+    if pending.audio {
+        row.push_str("+audio");
+    }
+    if pending.gpu {
+        row.push_str("+render=venus");
+    }
+    if pending.auto_clipboard {
+        row.push_str("+clip=auto");
+    }
+    if pending.persistent_home {
+        let home_vol = preferred_native_home_vol();
+        row.push_str(&format!("+home=dir:/{home_vol}/cranos/homes/{image}"));
+    }
+    row.push(' ');
+    row.push_str(label);
+
+    let result_msg = match cranos_runtime::linux_app::parse(row.as_bytes()) {
+        Ok(mut parsed) if !parsed.is_empty() => {
+            let entry: Entry = parsed.remove(0);
+            let _ = entry.render == Some(Backend::Venus);
+            let _ = entry.clipboard_policy == ClipboardPolicy::Auto;
+            match system_config::upsert_container_entry(None, entry) {
+                Ok(_) => {
+                    live_window::restore_catalog();
+                    format!("Installed '{label}' — ready to launch in Apps")
+                }
+                Err(e) => format!("Built '{image}.img' but LINUX.CFG update failed: {e}"),
+            }
+        }
+        _ => format!("Built '{image}.img' (invalid catalog row)"),
+    };
+
+    let mut st = STATE.lock();
+    st.installing = None;
+    st.status = result_msg.clone();
+    st.error = None;
+    Some(result_msg)
+}
+
+pub fn status_json() -> String {
+    let s = snapshot();
+    let results: Vec<serde_json::Value> = s
+        .results
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "name": h.name,
+                "version": h.version,
+                "repo": h.repo,
+                "source": h.source.as_str(),
+                "description": h.description,
+                "votes": h.votes,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "query": s.query,
+        "status": s.status,
+        "error": s.error,
+        "installing": s.installing,
+        "builder_available": s.builder_available,
+        "options": {
+            "share_with_chrome": s.share_with_chrome,
+            "web": s.web,
+            "gpu": s.gpu,
+            "audio": s.audio,
+            "persistent_home": s.persistent_home,
+            "auto_clipboard": s.auto_clipboard,
+        },
+        "results": results,
+    })
+    .to_string()
+}

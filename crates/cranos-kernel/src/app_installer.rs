@@ -518,6 +518,36 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     Ok(msg)
 }
 
+fn preferred_native_home_vol() -> String {
+    let snap = crate::storage_bridge::snapshot_status();
+    if snap
+        .partitions
+        .iter()
+        .any(|p| p.vol == "vol0" && p.owner == "storage_service" && p.rw)
+    {
+        return String::from("vol0");
+    }
+    if let Some(rw_part) = snap
+        .partitions
+        .iter()
+        .find(|p| p.owner == "storage_service" && p.rw && !p.esp)
+    {
+        return rw_part.vol.clone();
+    }
+    if snap
+        .partitions
+        .iter()
+        .any(|p| p.vol == "vol0" && p.owner == "legacy_cranvol")
+        && let Some(alt) = snap
+            .partitions
+            .iter()
+            .find(|p| !p.esp && p.vol != "vol0" && p.owner != "legacy_cranvol")
+    {
+        return alt.vol.clone();
+    }
+    String::from("vol0")
+}
+
 /// Polls `/vol0/cranos/CRANINST.OK` (and ESP fallback) for a completed `pkgbuilder`
 /// installation receipt and hot-registers the newly built image into `LINUX.CFG` + Launcher.
 pub fn poll_install_completion() -> Option<String> {
@@ -579,7 +609,8 @@ pub fn poll_install_completion() -> Option<String> {
         row.push_str("+clip=auto");
     }
     if pending.persistent_home {
-        row.push_str(&format!("+home=dir:/vol0/cranos/homes/{image}"));
+        let home_vol = preferred_native_home_vol();
+        row.push_str(&format!("+home=dir:/{home_vol}/cranos/homes/{image}"));
     }
     row.push(' ');
     row.push_str(label);

@@ -27,7 +27,10 @@ cleanup() {
         kill "$vr_host_pid" 2>/dev/null || true
         wait "$vr_host_pid" 2>/dev/null || true
     fi
-    if [[ -s /tmp/cranvr-nvenc-host.log ]]; then
+    if [[ -s /tmp/home/cranvr-nvenc-host.log ]]; then
+        echo "--- cranvr-nvenc-host log ---" >&2
+        tail -n 30 /tmp/home/cranvr-nvenc-host.log >&2 || true
+    elif [[ -s /tmp/cranvr-nvenc-host.log ]]; then
         cp -f /tmp/cranvr-nvenc-host.log /tmp/home/cranvr-nvenc-host.log 2>/dev/null || true
         echo "--- cranvr-nvenc-host log ---" >&2
         tail -n 30 /tmp/cranvr-nvenc-host.log >&2 || true
@@ -304,7 +307,7 @@ if [[ ${#vr_transport[@]} -gt 0 ]]; then
     if [[ -d /tmp/home && -w /tmp/home ]]; then
         nvenc_log=/tmp/home/cranvr-nvenc-host.log
     fi
-    /usr/bin/cranvr-nvenc-host "${vr_host_args[@]}" 2> "$nvenc_log" &
+    /usr/bin/cranvr-nvenc-host "${vr_host_args[@]}" > "$nvenc_log" 2>&1 &
     vr_host_pid=$!
     vr_ready=0
     for ((i = 0; i < ready_polls; i++)); do
@@ -333,6 +336,9 @@ if [[ ${#vr_transport[@]} -gt 0 ]]; then
         register_openxr_direct_runtime
         export CRANVR_DXVK_SLOTS=1
         export XR_RUNTIME_JSON='C:\cranvr\basalt\basalt_openxr.json'
+        # Disable Steam's D3D11 GameOverlay hook, which detours ID3D11Device during
+        # OpenXR swapchain creation and crashes Unity OpenXR games under DXVK.
+        export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}gameoverlayrenderer64=d;gameoverlayrenderer=d"
         # Direct OpenXR runs inside the game process itself, so DXVK must
         # forward WKPDID_D3DDebugObjectName for the game rather than vrserver.exe.
         vr_config="${DXVK_CONFIG:+$DXVK_CONFIG;}dxvk.enableDebugUtils=True"
@@ -457,6 +463,71 @@ resolve_direct_vr_exe() {
     return 1
 }
 
+read_log_size_bytes() {
+    local path="$1"
+    if [[ ! -f $path ]]; then
+        printf '0'
+        return 0
+    fi
+    local LC_ALL=C
+    local content=""
+    IFS= read -r -d '' content < "$path" || true
+    printf '%d' "${#content}"
+}
+
+read_log_tail_from() {
+    local path="$1"
+    local offset="$2"
+    [[ -f $path ]] || return 0
+    local LC_ALL=C
+    local content=""
+    IFS= read -r -d '' content < "$path" || true
+    local len=${#content}
+    if (( len < offset )); then
+        offset=0
+    fi
+    printf '%s' "${content:offset}"
+}
+
+steam_wants_offline_mode() {
+    local login_vdf="$WINEPREFIX/drive_c/Program Files (x86)/Steam/config/loginusers.vdf"
+    [[ -f $login_vdf ]] || return 1
+    local content=""
+    IFS= read -r -d '' content < "$login_vdf" || true
+    local re='"WantsOfflineMode"[[:space:]]*"1"'
+    [[ $content =~ $re ]]
+}
+
+wait_for_steam_logon() {
+    local steam_dir="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+    local conn_log="$steam_dir/logs/connection_log.txt"
+    local conn_off="$1"
+    local offline=0
+    if steam_wants_offline_mode; then
+        offline=1
+    fi
+    local ok_re="RecvMsgClientLogOnResponse\(\) : \[U:1:[1-9][0-9]*\] 'OK'"
+    local offline_re='CCMInterface::SetSteamID\( \[U:1:[1-9][0-9]*\]'
+    local step
+    for ((step = 0; step < 80; step++)); do
+        if [[ -f $conn_log ]]; then
+            local tail_chunk
+            tail_chunk=$(read_log_tail_from "$conn_log" "$conn_off")
+            if (( offline )); then
+                if [[ $tail_chunk =~ $offline_re ]]; then
+                    return 0
+                fi
+            else
+                if [[ $tail_chunk =~ $ok_re ]]; then
+                    return 0
+                fi
+            fi
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
 if [[ -n ${CRANVR_LAUNCH_APPID:-} && -n ${CRANVR_LAUNCH_INSTALLDIR:-} && -n ${CRANVR_LAUNCH_EXE:-} ]]; then
     game_unix=$(resolve_direct_vr_exe "$CRANVR_LAUNCH_INSTALLDIR" "$CRANVR_LAUNCH_EXE" || true)
     if [[ -n $game_unix ]]; then
@@ -467,22 +538,42 @@ if [[ -n ${CRANVR_LAUNCH_APPID:-} && -n ${CRANVR_LAUNCH_INSTALLDIR:-} && -n ${CR
         if [[ -d /tmp/home && -w /tmp/home ]]; then
             game_log=/tmp/home/cranvr-game.log
         fi
-        printf 'steam.sh: direct VR launch appid=%s exe=%s eye_per_pass=%s\n' \
-            "$CRANVR_LAUNCH_APPID" "$game_unix" "${CRANVR_EYE_PER_PASS:-0}" > "$game_log"
-        # Start Steam silently in background for Steamworks IPC, then launch the game directly
-        # with CranVR's exact OpenXR/DXVK/slot environment (matching macOS cranvr).
-        wine 'C:\Program Files (x86)\Steam\steam.exe' -silent "${options[@]}" >/tmp/steam-bg.log 2>&1 &
-        sleep 5
+        printf 'steam.sh: direct VR launch appid=%s exe=%s eye_per_pass=%s wayland=%s\n' \
+            "$CRANVR_LAUNCH_APPID" "$game_unix" "${CRANVR_EYE_PER_PASS:-0}" "${WAYLAND_DISPLAY:-none}" > "$game_log"
+        # Remove stale crash marker and start Steam headless in background for Steamworks IPC,
+        # waiting for Steam user logon (matching macOS cranvr) before starting the game.
+        steam_dir="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+        rm -f "$steam_dir/.crash"
+        conn_off=$(read_log_size_bytes "$steam_dir/logs/connection_log.txt")
+        printf 'steam.sh: starting headless Steam session (conn_off=%s)\n' "$conn_off" >> "$game_log"
+        wine 'C:\Program Files (x86)\Steam\steam.exe' -silent -no-browser -nofriendsui -nobigpicture "${options[@]}" >/tmp/steam-bg.log 2>&1 &
+        if wait_for_steam_logon "$conn_off"; then
+            printf 'steam.sh: Steam user session ready\n' >> "$game_log"
+            sleep 1
+        else
+            printf 'steam.sh: Steam logon wait timed out; attempting launch anyway\n' >> "$game_log"
+        fi
         game_dir="${game_unix%/*}"
+        game_args=()
+        if [[ -d "${game_unix%.exe}_Data" ]]; then
+            game_args+=(-screen-fullscreen 0 -screen-width 960 -screen-height 540)
+        fi
+        game_rc=0
         (
             cd "$game_dir"
+            WINEDEBUG="-all" \
             CRANVR_GAME="$CRANVR_LAUNCH_EXE" \
             SteamAppId="$CRANVR_LAUNCH_APPID" \
             SteamGameId="$CRANVR_LAUNCH_APPID" \
-            wine "$game_unix" >> "$game_log" 2>&1
-        )
-        wineserver -w
-        exit 0
+            wine "$game_unix" "${game_args[@]}" >> "$game_log" 2>&1
+        ) || game_rc=$?
+        printf 'steam.sh: game exited rc=%d\n' "$game_rc" >> "$game_log"
+        if (( game_rc != 0 )); then
+            tail -n 25 "$game_log" >&2 || true
+        fi
+        wine 'C:\Program Files (x86)\Steam\steam.exe' -shutdown >/dev/null 2>&1 || true
+        wineserver -w || true
+        exit "$game_rc"
     fi
 fi
 

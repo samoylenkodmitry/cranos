@@ -39,8 +39,7 @@ static STATE: SpinMutex<VrGamesState> = SpinMutex::new(VrGamesState {
 /// and whether Unity 6000 / multi-pass fallback (`BASALT_MAX_ARRAY_SIZE=1`) is recommended.
 fn known_vr_app(app_id: &str) -> Option<(&'static str, bool)> {
     match app_id {
-        // Unity 6000 OpenXR single-pass instanced swapchains require BASALT_MAX_ARRAY_SIZE=1.
-        "620980" => Some(("Beat Saber.exe", true)),
+        "620980" => Some(("Beat Saber.exe", false)),
         "546560" => Some(("game/bin/win64/hlvr.exe", false)),
         "555160" => Some(("Pavlov.exe", false)),
         "438100" => Some(("VRChat.exe", false)),

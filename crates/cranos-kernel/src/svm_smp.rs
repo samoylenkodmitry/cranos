@@ -30,7 +30,7 @@ use crate::svm::{
     EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_AUDIO_SEND, HC_CANCEL_ON_DISPLAY, HC_CANCEL_ON_UNMAP,
     HC_CLOCK, HC_GPU_SVC_RECV, HC_GPU_SVC_SEND, HC_NET_RECV, HC_NET_SEND, HC_OPEN_INBOX_POLL,
     HC_OPEN_INBOX_READ, HC_SHUTDOWN,
-    HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_WINDOW_MARK, HC_WINDOW_POLL_EVENT,
+    HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_VFS_RO, HC_WINDOW_MARK, HC_WINDOW_POLL_EVENT,
     HC_WINDOW_PRESENT, HC_WINDOW_PRESENT_GVA, HC_WINDOW_XRGB_GVA, INTERCEPT_XSETBV, LAST_WINDOW_H,
     LAST_WINDOW_PRESENTS, LAST_WINDOW_W, MAX_VM_WINDOW_H, MAX_VM_WINDOW_W, MSR_EFER,
     MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3, SAVE_CR4, SAVE_CS, SAVE_CSTAR,
@@ -44,7 +44,7 @@ use crate::svm::{
     VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMEXIT_CPUID, VMEXIT_HLT, VMEXIT_INTR,
     VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL, VMEXIT_XSETBV,
     Window, XsaveState, fill_alpha_opaque_swar, handle_gpu_svc_recv, handle_gpu_svc_send,
-    handle_guest_xsetbv, handle_open_inbox_poll, handle_open_inbox_read,
+    handle_guest_xsetbv, handle_open_inbox_poll, handle_open_inbox_read, handle_vfs_ro_hypercall,
     pending_device_irq, probe_host_xsave_avx, rd_u64, rdmsr, run_vmrun_with_state, wr_u8, wr_u32,
     wr_u64, write_seg, wrmsr,
 };
@@ -415,6 +415,15 @@ enum ProxyRequest {
         h: u32,
         buf: *mut Vec<u8>,
     },
+    VfsRpc {
+        id: Binding,
+        gbase: u64,
+        ram_size: usize,
+        ram_layout: GuestRamLayout,
+        cr3: u64,
+        gva: u64,
+        len: usize,
+    },
 }
 
 struct BspVmProxy {
@@ -507,6 +516,20 @@ impl BspVmProxy {
                 crate::live_window::import_xrgb(id, w, h, pixels);
                 crate::live_window::publish(id, w, h, pixels);
                 out_val = 0;
+            }
+            ProxyRequest::VfsRpc {
+                id,
+                gbase,
+                ram_size,
+                ram_layout,
+                cr3,
+                gva,
+                len,
+            } => {
+                out_val = unsafe {
+                    handle_vfs_ro_hypercall(id, gbase, ram_size, ram_layout, cr3, gva, len)
+                }
+                .unwrap_or(u64::MAX);
             }
         }
         unsafe {
@@ -1981,6 +2004,31 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
+                        HC_VFS_RO => {
+                            let cr3 = rd_u64(v, SAVE_CR3);
+                            let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                shared
+                                    .proxy
+                                    .call(
+                                        runner.host_apic_id,
+                                        ProxyRequest::VfsRpc {
+                                            id,
+                                            gbase: shared.gbase,
+                                            ram_size: shared.ram_size,
+                                            ram_layout: shared.ram_layout,
+                                            cr3,
+                                            gva: regs.rbx,
+                                            len: regs.rcx as usize,
+                                        },
+                                        &shared.stop,
+                                    )
+                                    .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
                         HC_OPEN_INBOX_POLL => {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
@@ -1992,6 +2040,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
                                     cr3,
                                     regs.rbx,
                                     regs.rcx as usize,
+                                    regs.rdx,
                                 )
                                 .unwrap_or(u64::MAX)
                             } else {

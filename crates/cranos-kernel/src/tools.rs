@@ -2948,10 +2948,28 @@ pub fn start_guest(entry: Option<usize>, temporary: bool) -> String {
     start_guest_with_file(entry, temporary, None)
 }
 
+pub fn start_guest_with_grant(
+    entry: Option<usize>,
+    temporary: bool,
+    host_path: String,
+    is_dir: bool,
+) -> String {
+    start_guest_inner(entry, temporary, None, Some((host_path, is_dir)))
+}
+
 pub fn start_guest_with_file(
     entry: Option<usize>,
     temporary: bool,
     open_file: Option<(String, Vec<u8>)>,
+) -> String {
+    start_guest_inner(entry, temporary, open_file, None)
+}
+
+fn start_guest_inner(
+    entry: Option<usize>,
+    temporary: bool,
+    open_file: Option<(String, Vec<u8>)>,
+    live_grant: Option<(String, bool)>,
 ) -> String {
     let Some(index) = entry else {
         return submit_build(r#"{"action":"window","inputs":""}"#).result_text;
@@ -2971,10 +2989,17 @@ pub fn start_guest_with_file(
     };
     let surface = lease.0.surface;
     let result = slot.start(|| (id, async move {
-        let handoff = open_file
-            .as_ref()
-            .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice()));
-        if let Err(reason) = crate::svm::run_installed_with_file(&target, lease.0, handoff).await {
+        let handoff = if let Some((ref host_path, is_dir)) = live_grant {
+            Some(crate::svm::OpenHandoff::LiveGrant {
+                host_path: host_path.as_str(),
+                is_dir,
+            })
+        } else {
+            open_file
+                .as_ref()
+                .map(|(rel, bytes)| crate::svm::OpenHandoff::CopiedFile(rel.as_str(), bytes.as_slice()))
+        };
+        if let Err(reason) = crate::svm::run_installed_with_handoff(&target, lease.0, handoff).await {
             crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
             lease.failed(&reason);
         }

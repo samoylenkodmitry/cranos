@@ -2046,5 +2046,46 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         render_src = (HERE / "render.sh").read_text(encoding="utf-8")
         self.assertIn("if [[ ! -c /dev/dri/renderD128 ]]; then", render_src)
 
+    def test_live_grant_passthrough_and_host_steam_library_registration(self) -> None:
+        launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
+        self.assertIn("if [[ $CRANOS_OPEN_FILE == /mnt/grants/*", launch_src)
+        self.assertIn("mount -n --bind \"$vfs_base/grants\" /mnt/grants", launch_src)
+        self.assertIn("mount -n -t overlay -o \"lowerdir=$src,upperdir=$cow_upper,workdir=$cow_work\"", launch_src)
+
+        steam_src = (HERE / "steam.sh").read_text(encoding="utf-8")
+        fn_start = steam_src.index("register_host_steam_library_vdf()")
+        fn_end = steam_src.index("\nmount_host_steam_libraries\n", fn_start)
+        fn_block = steam_src[fn_start:fn_end]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "prefix"
+            steam_dir = prefix / "drive_c/Program Files (x86)/Steam"
+            (steam_dir / "steamapps").mkdir(parents=True)
+            (steam_dir / "config").mkdir(parents=True)
+            host_root = root / "host"
+            (host_root / "steamwin/steamapps/common/Beat Saber").mkdir(parents=True)
+            script = (
+                "set -eu\n"
+                + fn_block
+                + "\nmount_host_steam_libraries\nmount_host_steam_libraries\n"
+            )
+            res = subprocess.run(
+                ["bash", "-c", script],
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "WINEPREFIX": str(prefix),
+                    "CRANOS_HOST_MOUNTS_ROOT": str(host_root),
+                },
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            drive_d = prefix / "dosdevices/d:"
+            self.assertTrue(drive_d.is_symlink())
+            self.assertEqual(drive_d.resolve(), (host_root / "steamwin").resolve())
+            vdf = (steam_dir / "steamapps/libraryfolders.vdf").read_text(encoding="utf-8")
+            self.assertEqual(vdf.count('"D:\\\\"'), 1, vdf)
+
 if __name__ == "__main__":
     unittest.main()

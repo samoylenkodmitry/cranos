@@ -347,6 +347,53 @@ if [[ ${#vr_transport[@]} -gt 0 ]]; then
     fi
 fi
 
+register_host_steam_library_vdf() {
+    local vdf="$1"
+    local win_path="$2"
+    mkdir -p "$(dirname "$vdf")"
+    if [[ ! -f $vdf ]]; then
+        printf '"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"C:\\\\Program Files (x86)\\\\Steam"\n\t\t"label"\t\t""\n\t}\n\t"1"\n\t{\n\t\t"path"\t\t"%s"\n\t\t"label"\t\t"Host NTFS"\n\t}\n}\n' "$win_path" > "$vdf"
+        return 0
+    fi
+    if grep -Fq "$win_path" "$vdf"; then
+        return 0
+    fi
+    local next_idx=1
+    while grep -Eq "^[[:space:]]*\"${next_idx}\"[[:space:]]*$" "$vdf"; do
+        next_idx=$((next_idx + 1))
+    done
+    local content
+    content=$(<"$vdf")
+    local trimmed="${content%\}*}"
+    if [[ $trimmed == "$content" ]]; then
+        return 0
+    fi
+    printf '%s\t"%d"\n\t{\n\t\t"path"\t\t"%s"\n\t\t"label"\t\t"Host NTFS"\n\t}\n}\n' \
+        "$trimmed" "$next_idx" "$win_path" > "$vdf"
+}
+
+mount_host_steam_libraries() {
+    local host_root="${CRANOS_HOST_MOUNTS_ROOT:-/mnt/host}"
+    [[ -d $host_root ]] || return 0
+    local steam_dir="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+    local letters=(d e f g h i j k)
+    local uppers=(D E F G H I J K)
+    local li=0
+    local dir
+    for dir in "$host_root"/*; do
+        [[ -d "$dir/steamapps" ]] || continue
+        (( li < ${#letters[@]} )) || break
+        local low="${letters[li]}"
+        local up="${uppers[li]}"
+        li=$((li + 1))
+        mkdir -p "$WINEPREFIX/dosdevices"
+        ln -sfn "$dir" "$WINEPREFIX/dosdevices/${low}:"
+        register_host_steam_library_vdf "$steam_dir/steamapps/libraryfolders.vdf" "${up}:\\\\"
+        register_host_steam_library_vdf "$steam_dir/config/libraryfolders.vdf" "${up}:\\\\"
+    done
+}
+
+mount_host_steam_libraries
 options=(-cef-disable-gpu -language english)
 desktop_size=${CRANOS_X11_GEOMETRY:-1120x700}
 if [[ -z ${CRANOS_X11_GEOMETRY:-} && ${CRANOS_WAYLAND:-0} == 1 ]]; then

@@ -3,6 +3,7 @@
 use crate::guest_memory::MAX_GUEST_RAM_MIB;
 use crate::guest_net::{Ports, VrPeerGrant};
 use crate::render::Backend;
+use crate::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use alloc::{format, string::String, vec::Vec};
 
 pub const MAX_BYTES: usize = 8192;
@@ -25,6 +26,9 @@ pub struct Entry {
     pub web: bool,
     pub audio: bool,
     pub vfs_ro: bool,
+    pub allow_grants: bool,
+    pub mounts: Vec<ContainerMount>,
+    pub share_group: Option<String>,
     pub home: Option<crate::block_volume::Id>,
     pub render: Option<Backend>,
     pub nvenc: bool,
@@ -64,6 +68,9 @@ impl Entry {
             web,
             audio,
             vfs_ro,
+            allow_grants: true,
+            mounts: Vec::new(),
+            share_group: None,
             home,
             render,
             nvenc,
@@ -76,6 +83,20 @@ impl Entry {
         };
         validate_entry(&entry)?;
         Ok(entry)
+    }
+
+    /// Applies and validates per-container mount, on-demand grant, and sharing policy.
+    pub fn with_policy(
+        mut self,
+        allow_grants: bool,
+        mounts: Vec<ContainerMount>,
+        share_group: Option<String>,
+    ) -> Result<Self, &'static str> {
+        self.allow_grants = allow_grants;
+        self.mounts = mounts;
+        self.share_group = share_group;
+        validate_entry(&self)?;
+        Ok(self)
     }
 
     pub fn image(&self) -> &str {
@@ -109,6 +130,25 @@ impl Entry {
             "test -f /mnt/etc/cran-vfs-ro-v1 || exit 79\nexport CRANOS_VFS_RO=1\n"
         } else {
             ""
+        };
+        let grants = if !self.allow_grants {
+            "export CRANOS_GRANTS=0\n"
+        } else {
+            ""
+        };
+        let mounts = if self.mounts.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<String> = self
+                .mounts
+                .iter()
+                .map(|m| format!("{}:{}", m.alias, m.mode.as_str()))
+                .collect();
+            format!("export CRANOS_MOUNTS={}\n", list.join(","))
+        };
+        let share = match self.share_group.as_deref() {
+            Some(group) if valid_share_group(group) => format!("export CRANOS_SHARE_GROUP={group}\n"),
+            _ => String::new(),
         };
         let home = if self.home.is_some() {
             "test -f /mnt/etc/cran-home-v1 || exit 70\nexport CRANOS_HOME=1\n"
@@ -151,14 +191,43 @@ impl Entry {
             None => "",
         };
         let open_file = match open_rel_path {
+            Some(path) if is_safe_grant_open_path(path) => {
+                format!("export CRANOS_OPEN_FILE='{path}'\n")
+            }
             Some(rel) if is_safe_open_rel(rel) => format!("export CRANOS_OPEN_FILE=/work/{rel}\n"),
             _ => String::new(),
         };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{audio}{vfs_ro}{home}{render}{nvenc}{vrbus}{vr}{openvr}{open_file}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{grant}{audio}{vfs_ro}{grants}{mounts}{share}{home}{render}{nvenc}{vrbus}{vr}{openvr}{open_file}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
+}
+
+pub fn is_safe_grant_open_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/mnt/grants/") else {
+        return false;
+    };
+    let Some((id_str, name)) = rest.split_once('/') else {
+        return false;
+    };
+    !id_str.is_empty()
+        && id_str.len() <= 20
+        && id_str.bytes().all(|b| b.is_ascii_digit())
+        && !name.is_empty()
+        && name.len() <= 200
+        && !name.contains('/')
+        && !name.contains("..")
+        && !name.bytes().any(|b| b.is_ascii_control() || b == b'\'' || b == b'\\')
+}
+
+pub fn valid_share_group(group: &str) -> bool {
+    !group.is_empty()
+        && group.len() <= 24
+        && (group.as_bytes()[0].is_ascii_lowercase() || group.as_bytes()[0].is_ascii_digit())
+        && group
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
 fn is_safe_open_rel(rel: &str) -> bool {
@@ -232,6 +301,20 @@ pub fn validate_entry(entry: &Entry) -> Result<(), &'static str> {
     if entry.openvr.is_some() && !entry.vrbus && entry.vr_grant.is_none() {
         return Err("openvr requires vrbus or a VR peer grant");
     }
+    if entry.mounts.len() > MAX_CONTAINER_MOUNTS {
+        return Err("too many container mounts");
+    }
+    for (idx, m) in entry.mounts.iter().enumerate() {
+        m.validate()?;
+        if entry.mounts[..idx].iter().any(|prev| prev.alias == m.alias) {
+            return Err("duplicate container mount alias");
+        }
+    }
+    if let Some(ref group) = entry.share_group
+        && !valid_share_group(group)
+    {
+        return Err("invalid container share group");
+    }
     Ok(())
 }
 
@@ -246,6 +329,15 @@ pub fn format_entry(entry: &Entry) -> String {
     }
     if entry.vfs_ro {
         spec.push_str("+vfs=ro");
+    }
+    if !entry.allow_grants {
+        spec.push_str("+grants=off");
+    }
+    for m in &entry.mounts {
+        spec.push_str(&format!("+mount={}={}:{}", m.alias, m.host_path, m.mode.as_str()));
+    }
+    if let Some(ref group) = entry.share_group {
+        spec.push_str(&format!("+share={group}"));
     }
     if let Some(ports) = entry.extra {
         spec.push_str(&format!("+ports={}-{}", ports.first(), ports.last()));
@@ -347,6 +439,10 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         let mut web = false;
         let mut audio = false;
         let mut vfs_ro = false;
+        let mut allow_grants = true;
+        let mut saw_grants_opt = false;
+        let mut mounts: Vec<ContainerMount> = Vec::new();
+        let mut share_group: Option<String> = None;
         let mut home = None;
         let mut extra = None;
         let mut vr_grant = None;
@@ -369,6 +465,39 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 None if parameter == "audio" && !audio => audio = true,
                 None if parameter == "web" && !web => web = true,
                 Some(("vfs", "ro")) if !vfs_ro => vfs_ro = true,
+                Some(("grants", "off")) if !saw_grants_opt => {
+                    allow_grants = false;
+                    saw_grants_opt = true;
+                }
+                Some(("grants", "on")) if !saw_grants_opt => {
+                    allow_grants = true;
+                    saw_grants_opt = true;
+                }
+                Some(("mount", value)) => {
+                    if mounts.len() >= MAX_CONTAINER_MOUNTS {
+                        return Err("too many container mounts");
+                    }
+                    let (alias, rhs) = value.split_once('=').ok_or("invalid container mount")?;
+                    let (host_path, mode_s) =
+                        rhs.rsplit_once(':').ok_or("missing container mount mode")?;
+                    let mode = MountMode::parse(mode_s).ok_or("invalid container mount mode")?;
+                    let cm = ContainerMount {
+                        alias: String::from(alias),
+                        host_path: String::from(host_path),
+                        mode,
+                    };
+                    cm.validate()?;
+                    if mounts.iter().any(|prev| prev.alias == cm.alias) {
+                        return Err("duplicate container mount alias");
+                    }
+                    mounts.push(cm);
+                }
+                Some(("share", value)) if share_group.is_none() => {
+                    if !valid_share_group(value) {
+                        return Err("invalid container share group");
+                    }
+                    share_group = Some(String::from(value));
+                }
                 None if parameter == "nvenc" && !nvenc => nvenc = true,
                 None if parameter == "vrbus" && !vrbus => vrbus = true,
                 Some(("home", value)) if home.is_none() => {
@@ -487,6 +616,9 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             web,
             audio,
             vfs_ro,
+            allow_grants,
+            mounts,
+            share_group,
             render,
             nvenc,
             vrbus,
@@ -872,5 +1004,36 @@ mod tests {
         let mut conflict = parsed.clone();
         conflict[3].home = Some(home_a);
         assert!(format_catalog(&conflict).is_err());
+    }
+
+    #[test]
+    fn container_mounts_grants_and_share_policy_round_trip_and_validate() {
+        let raw = b"vrsteam steam+web+mount=steamwin=/ntfs2/steamwin:cow+mount=media=/ntfs2/Media:ro+share=desktop+grants=off+ram=6144+vcpus=6 Steam VR\n";
+        let entries = parse(raw).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].allow_grants);
+        assert_eq!(entries[0].share_group.as_deref(), Some("desktop"));
+        assert_eq!(entries[0].mounts.len(), 2);
+        assert_eq!(entries[0].mounts[0].alias, "steamwin");
+        assert_eq!(entries[0].mounts[0].host_path, "/ntfs2/steamwin");
+        assert_eq!(entries[0].mounts[0].mode, MountMode::CopyOnWrite);
+        let script = entries[0].script_with_open_file(Some("/mnt/grants/7/Big Movie.mp4"));
+        assert!(script.contains("export CRANOS_GRANTS=0\n"));
+        assert!(script.contains("export CRANOS_MOUNTS=steamwin:cow,media:ro\n"));
+        assert!(script.contains("export CRANOS_SHARE_GROUP=desktop\n"));
+        assert!(script.contains("export CRANOS_OPEN_FILE='/mnt/grants/7/Big Movie.mp4'\n"));
+        let formatted = format_catalog(&entries).unwrap();
+        assert_eq!(parse(formatted.as_bytes()).unwrap(), entries);
+
+        for bad in [
+            "a b+mount=bad=/esp0/WIFI.DAT:ro Secret",
+            "a b+mount=dup=/ntfs2/a:ro+mount=dup=/ntfs2/b:ro Dup",
+            "a b+mount=../esc=/ntfs2/a:ro BadAlias",
+            "a b+mount=ok=/ntfs2/../Windows:ro Traversal",
+            "a b+share=BAD_UPPER BadShare",
+            "a b+grants=bogus BadGrant",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

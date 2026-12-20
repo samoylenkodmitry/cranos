@@ -242,6 +242,35 @@ pub(crate) fn fill_alpha_opaque_swar(pixels: &mut [u8]) {
     }
 }
 
+unsafe fn read_guest_user_bytes(
+    gbase: u64,
+    ram_size: usize,
+    ram_layout: GuestRamLayout,
+    cr3: u64,
+    gva: u64,
+    dst: &mut [u8],
+) -> Option<()> {
+    if dst.is_empty() {
+        return Some(());
+    }
+    if gva.checked_add(dst.len() as u64)? >= (1u64 << 47) {
+        return None;
+    }
+    let mut off = 0usize;
+    while off < dst.len() {
+        let va = gva + off as u64;
+        let page_rem = 4096usize - ((va as usize) & 4095);
+        let take = (dst.len() - off).min(page_rem);
+        let gpa = unsafe { crate::svm_mmio::user_read_gpa(gbase, ram_size, cr3, va)? };
+        let host = ram_layout.host_addr(gbase, gpa, take)? as *const u8;
+        unsafe {
+            core::ptr::copy_nonoverlapping(host, dst.as_mut_ptr().add(off), take);
+        }
+        off += take;
+    }
+    Some(())
+}
+
 unsafe fn write_guest_user_bytes(
     gbase: u64,
     ram_size: usize,
@@ -271,6 +300,58 @@ unsafe fn write_guest_user_bytes(
     Some(())
 }
 
+pub(crate) unsafe fn handle_vfs_ro_hypercall(
+    id: cranos_runtime::surface::Binding,
+    gbase: u64,
+    ram_size: usize,
+    ram_layout: GuestRamLayout,
+    cr3: u64,
+    gva: u64,
+    len: usize,
+) -> Option<u64> {
+    if !crate::vfs_ro::is_authorized(id) {
+        return None;
+    }
+    if !(cranos_runtime::vfs_bridge::HEADER_BYTES
+        ..=cranos_runtime::vfs_bridge::MAX_VFS_BULK_BUF_BYTES)
+        .contains(&len)
+    {
+        return None;
+    }
+    let req_bytes = len.min(
+        cranos_runtime::vfs_bridge::HEADER_BYTES + cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES,
+    );
+    let mut req_buf = [0u8; cranos_runtime::vfs_bridge::HEADER_BYTES
+        + cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES];
+    unsafe {
+        read_guest_user_bytes(gbase, ram_size, ram_layout, cr3, gva, &mut req_buf[..req_bytes])?;
+    }
+    let max_payload = len - cranos_runtime::vfs_bridge::HEADER_BYTES;
+    let (op, status, arg0, arg1, payload) = match cranos_runtime::vfs_bridge::decode_request_with_max(
+        &req_buf[..req_bytes],
+        max_payload,
+    ) {
+        Ok(req) => crate::vfs_ro::handle_rpc_bulk(id, req, max_payload),
+        Err(status) => (0, status, 0, 0, alloc::vec::Vec::new()),
+    };
+    let take = payload.len().min(max_payload);
+    let hdr = cranos_runtime::vfs_bridge::encode_reply_header(op, status, arg0, arg1, take);
+    unsafe {
+        write_guest_user_bytes(gbase, ram_size, ram_layout, cr3, gva, &hdr)?;
+        if take > 0 {
+            write_guest_user_bytes(
+                gbase,
+                ram_size,
+                ram_layout,
+                cr3,
+                gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
+                &payload[..take],
+            )?;
+        }
+    }
+    Some(0)
+}
+
 pub(crate) unsafe fn handle_open_inbox_poll(
     id: cranos_runtime::surface::Binding,
     gbase: u64,
@@ -279,15 +360,16 @@ pub(crate) unsafe fn handle_open_inbox_poll(
     cr3: u64,
     gva: u64,
     cap: usize,
+    caps: u64,
 ) -> Option<u64> {
-    let Some((name, total_len)) = crate::live_window::poll_open_inbox_meta(id) else {
+    let Some((name, total_len)) = crate::live_window::poll_open_inbox_meta(id, caps) else {
         return Some(0);
     };
     let name_bytes = name.as_bytes();
-    if name_bytes.is_empty() || name_bytes.len() > 96 || name_bytes.len() >= cap {
+    if name_bytes.is_empty() || name_bytes.len() > 255 || name_bytes.len() >= cap {
         return None;
     }
-    let mut buf = [0u8; 97];
+    let mut buf = [0u8; 256];
     buf[..name_bytes.len()].copy_from_slice(name_bytes);
     buf[name_bytes.len()] = 0;
     unsafe {
@@ -2176,24 +2258,18 @@ impl VmExecState<'_> {
                             let Window::Application(id, ..) = self.window? else {
                                 return None;
                             };
-                            if !crate::vfs_ro::is_authorized(id) {
-                                return None;
-                            }
-                            let len = self.regs.rcx as usize;
-                            if !(cranos_runtime::vfs_bridge::HEADER_BYTES
-                                ..=cranos_runtime::vfs_bridge::MAX_VFS_BUF_BYTES)
-                                .contains(&len)
-                            {
-                                return None;
-                            }
                             let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
-                            let gpa = unsafe {
-                                crate::svm_mmio::packet_page(gbase, ram_size, cr3, self.regs.rbx)
-                            }?;
-                            let host = self.ram_layout.host_addr(gbase, gpa, len)?;
-                            let page =
-                                unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
-                            Some(crate::vfs_ro::handle_rpc(page))
+                            unsafe {
+                                handle_vfs_ro_hypercall(
+                                    id,
+                                    gbase,
+                                    ram_size,
+                                    self.ram_layout,
+                                    cr3,
+                                    self.regs.rbx,
+                                    self.regs.rcx as usize,
+                                )
+                            }
                         })();
                         unsafe {
                             wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
@@ -2379,6 +2455,7 @@ impl VmExecState<'_> {
                                     cr3,
                                     self.regs.rbx,
                                     self.regs.rcx as usize,
+                                    self.regs.rdx,
                                 )
                             }
                             .unwrap_or(u64::MAX)
@@ -4122,17 +4199,25 @@ pub fn exec_workspace_in_linux_vm(
 /// The catalog supplies the only launch parameters. The temporary disk has
 /// no host inputs unless an explicit single-file intent handoff is supplied.
 /// Only an explicit volume grant outlives a session.
+/// Initial file or directory handoff attached when cold-launching a Linux container.
+pub enum OpenHandoff<'a> {
+    /// Legacy copied file injected into `CRWS0001` (`open/<name>`).
+    CopiedFile(&'a str, &'a [u8]),
+    /// Zero-copy live VFS capability grant mounted at `/mnt/grants/1/<name>`.
+    LiveGrant { host_path: &'a str, is_dir: bool },
+}
+
 pub async fn run_installed(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
 ) -> Result<(), String> {
-    run_installed_with_file(target, id, None).await
+    run_installed_with_handoff(target, id, None).await
 }
 
-pub async fn run_installed_with_file(
+pub async fn run_installed_with_handoff(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
-    open_file: Option<(&str, &[u8])>,
+    handoff: Option<OpenHandoff<'_>>,
 ) -> Result<(), String> {
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
@@ -4142,11 +4227,26 @@ pub async fn run_installed_with_file(
     } else {
         None
     };
-    let _vfs_ro = if target.vfs_ro {
-        Some(crate::vfs_ro::Lease::open(id)?)
-    } else {
-        None
+    let initial_grant = match handoff {
+        Some(OpenHandoff::LiveGrant { host_path, is_dir }) => Some(crate::vfs_ro::PendingGrant {
+            host_path: String::from(host_path),
+            is_dir,
+        }),
+        _ => None,
     };
+    let (_vfs_ro, initial_grant_path) =
+        if target.vfs_ro || target.allow_grants || !target.mounts.is_empty() || initial_grant.is_some() {
+            let (lease, path) = crate::vfs_ro::Lease::open_scoped(
+                id,
+                target.vfs_ro,
+                target.allow_grants,
+                target.mounts.clone(),
+                initial_grant,
+            )?;
+            (Some(lease), path)
+        } else {
+            (None, None)
+        };
     let _usb_net = if target.vr_grant.is_some() {
         crate::net::usb::Lease::open(id).ok()
     } else {
@@ -4196,10 +4296,15 @@ pub async fn run_installed_with_file(
     };
     let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
     let requested_vcpus = target.vcpus as u8;
-    let script = target.script_with_open_file(open_file.map(|(rel, _)| rel));
+    let open_path_arg = match (&initial_grant_path, &handoff) {
+        (Some(p), _) => Some(p.as_str()),
+        (None, Some(OpenHandoff::CopiedFile(rel, _))) => Some(*rel),
+        _ => None,
+    };
+    let script = target.script_with_open_file(open_path_arg);
     let mut ws_files: Vec<(&str, &[u8])> = Vec::with_capacity(2);
     ws_files.push((".cmd.sh", script.as_bytes()));
-    let disk_mib = if let Some((rel, bytes)) = open_file {
+    let disk_mib = if let Some(OpenHandoff::CopiedFile(rel, bytes)) = handoff {
         if bytes.len() > cranos_runtime::intent::MAX_INTENT_FILE_BYTES {
             return Err(format!(
                 "open file exceeds {} MiB container handoff limit",

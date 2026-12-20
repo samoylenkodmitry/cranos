@@ -226,7 +226,9 @@ struct fuse_dirent {
 #define VFS_MAGIC 0x56465331U
 #define VFS_HEADER_BYTES 32U
 #define VFS_BUF_BYTES 4096U
-#define VFS_MAX_PAYLOAD 3840U
+#define VFS_BULK_BUF_BYTES (1024U * 1024U)
+#define VFS_MAX_PAYLOAD (VFS_BULK_BUF_BYTES - VFS_HEADER_BYTES)
+#define VFS_READDIR_BUF_BYTES 65536U
 #define VFS_MAX_PATH 512U
 
 #define VFS_OP_STAT 1U
@@ -234,8 +236,12 @@ struct fuse_dirent {
 #define VFS_OP_READ 3U
 #define VFS_FLAG_IS_DIR 1U
 
-#define VFS_MAX_READ_REPLY 65536U
+#define VFS_MAX_READ_REPLY (1024U * 1024U)
 #define VFS_MAX_INODES 65536U
+
+#ifndef FUSE_MAX_PAGES
+#define FUSE_MAX_PAGES (1U << 22)
+#endif
 
 _Static_assert(sizeof(struct fuse_in_header) == 40, "fuse_in_header ABI size");
 _Static_assert(sizeof(struct fuse_out_header) == 16, "fuse_out_header ABI size");
@@ -260,7 +266,25 @@ static uint64_t vfs_hypercall(unsigned char *page, size_t len) {
 #define CRANOS_VFS_RO_CALL vfs_hypercall
 #endif
 
-static alignas(4096) unsigned char g_rpc_page[VFS_BUF_BYTES];
+static alignas(4096) unsigned char g_rpc_page[VFS_BULK_BUF_BYTES];
+static size_t g_rpc_faulted_len = 0;
+
+static void prefault_rpc_buf(size_t len) {
+    if (len > VFS_BULK_BUF_BYTES) {
+        len = VFS_BULK_BUF_BYTES;
+    }
+    for (size_t off = 0; off < len; off += 4096u) {
+        volatile unsigned char *p = g_rpc_page + off;
+        *p = *p;
+    }
+    if (len > 0) {
+        volatile unsigned char *last = g_rpc_page + len - 1u;
+        *last = *last;
+    }
+    if (len > g_rpc_faulted_len) {
+        g_rpc_faulted_len = len;
+    }
+}
 
 static void put_le16(unsigned char *p, uint16_t v) {
     p[0] = (unsigned char)(v & 0xffu);
@@ -301,6 +325,29 @@ static int vfs_rpc(uint16_t op, uint64_t arg0, uint32_t arg1, const char *path,
         return -EINVAL;
     }
 
+    size_t call_len = VFS_BUF_BYTES;
+    if (op == VFS_OP_READ && arg1 > 0) {
+        size_t need = VFS_HEADER_BYTES + (size_t)arg1;
+        call_len = (need + 4095u) & ~4095u;
+        if (call_len < VFS_BUF_BYTES) {
+            call_len = VFS_BUF_BYTES;
+        }
+        if (call_len > VFS_BULK_BUF_BYTES) {
+            call_len = VFS_BULK_BUF_BYTES;
+        }
+    } else if (op == VFS_OP_READDIR) {
+        call_len = VFS_READDIR_BUF_BYTES;
+        if (out_cap > 0 && VFS_HEADER_BYTES + out_cap < call_len) {
+            call_len = ((VFS_HEADER_BYTES + out_cap) + 4095u) & ~4095u;
+            if (call_len < VFS_BUF_BYTES) {
+                call_len = VFS_BUF_BYTES;
+            }
+        }
+    }
+    if (call_len > g_rpc_faulted_len) {
+        prefault_rpc_buf(call_len);
+    }
+
     uint64_t rc = UINT64_MAX;
     for (int attempt = 0; attempt < 4; ++attempt) {
         memset(g_rpc_page, 0, VFS_HEADER_BYTES);
@@ -312,12 +359,11 @@ static int vfs_rpc(uint16_t op, uint64_t arg0, uint32_t arg1, const char *path,
         put_le32(g_rpc_page + 20, (uint32_t)path_len);
         memcpy(g_rpc_page + VFS_HEADER_BYTES, path, path_len);
 
-        rc = CRANOS_VFS_RO_CALL(g_rpc_page, VFS_BUF_BYTES);
+        rc = CRANOS_VFS_RO_CALL(g_rpc_page, call_len);
         if (rc != UINT64_MAX) {
             break;
         }
-        volatile unsigned char *first = g_rpc_page;
-        *first = *first;
+        prefault_rpc_buf(call_len);
         sched_yield();
     }
     if (rc == UINT64_MAX) {
@@ -332,7 +378,7 @@ static int vfs_rpc(uint16_t op, uint64_t arg0, uint32_t arg1, const char *path,
         return (int)status;
     }
     uint32_t payload_len = get_le32(g_rpc_page + 20);
-    if (payload_len > VFS_MAX_PAYLOAD) {
+    if (payload_len > call_len - VFS_HEADER_BYTES) {
         return -EIO;
     }
     if (out_arg0) {
@@ -573,15 +619,16 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         struct fuse_init_out out;
         memset(&out, 0, sizeof(out));
         out.major = FUSE_KERNEL_VERSION;
-        out.minor = init_in.minor < 23u ? init_in.minor : 23u;
-        out.max_readahead = init_in.max_readahead < 65536u
+        out.minor = init_in.minor < 31u ? init_in.minor : 31u;
+        out.max_readahead = init_in.max_readahead < VFS_MAX_READ_REPLY
                                 ? init_in.max_readahead
-                                : 65536u;
-        out.flags = 0;
-        out.max_background = 1;
-        out.congestion_threshold = 1;
+                                : VFS_MAX_READ_REPLY;
+        out.flags = (init_in.flags & FUSE_MAX_PAGES);
+        out.max_background = 4;
+        out.congestion_threshold = 2;
         out.max_write = 4096u;
         out.time_gran = 1u;
+        out.max_pages = 256u;
         write_reply(resp_buf, resp_cap, in.unique, 0, &out, sizeof(out),
                     resp_len_out);
         return;
@@ -768,7 +815,7 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         }
 
         uint64_t host_idx = off - 2;
-        unsigned char page_buf[VFS_MAX_PAYLOAD];
+        static unsigned char page_buf[VFS_READDIR_BUF_BYTES];
         int stop = 0;
         while (!stop) {
             uint32_t next_cursor = 0;
@@ -1060,7 +1107,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    const size_t io_cap = 131072u;
+    const size_t io_cap = VFS_MAX_READ_REPLY + 65536u;
     uint8_t *req_buf = malloc(io_cap);
     uint8_t *resp_buf = malloc(io_cap);
     if (!req_buf || !resp_buf) {

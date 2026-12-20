@@ -4,6 +4,9 @@ set -euo pipefail
 page=about:blank
 if [[ -n ${CRANOS_OPEN_FILE:-} && -r $CRANOS_OPEN_FILE ]]; then
     encoded_path=$CRANOS_OPEN_FILE
+    if [[ -d $CRANOS_OPEN_FILE && $encoded_path != */ ]]; then
+        encoded_path="$encoded_path/"
+    fi
     encoded_path=${encoded_path//%/%25}
     encoded_path=${encoded_path//#/%23}
     encoded_path=${encoded_path//\?/%3F}
@@ -54,6 +57,9 @@ if [[ -n ${CRANOS_OPEN_HANDLER:-} ]]; then
 set -euo pipefail
 [[ $# -eq 1 && -r $1 ]] || exit 0
 encoded=$1
+if [[ -d $1 && $encoded != */ ]]; then
+    encoded="$encoded/"
+fi
 encoded=${encoded//%/%25}
 encoded=${encoded//#/%23}
 encoded=${encoded//\?/%3F}

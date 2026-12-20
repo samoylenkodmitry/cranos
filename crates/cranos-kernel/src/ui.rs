@@ -212,6 +212,9 @@ pub struct ContainerEditorDraft {
     pub web: bool,
     pub audio: bool,
     pub vfs_ro: bool,
+    pub allow_grants: bool,
+    pub mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
+    pub share_group: Option<String>,
     pub nvenc: bool,
     pub vrbus: bool,
     pub openvr: Option<cranos_runtime::linux_app::OpenVrRuntime>,
@@ -233,6 +236,9 @@ impl ContainerEditorDraft {
             web: entry.web,
             audio: entry.audio,
             vfs_ro: entry.vfs_ro,
+            allow_grants: entry.allow_grants,
+            mounts: entry.mounts.clone(),
+            share_group: entry.share_group.clone(),
             nvenc: entry.nvenc,
             vrbus: entry.vrbus,
             openvr: entry.openvr,
@@ -274,6 +280,9 @@ impl ContainerEditorDraft {
             web: true,
             audio: has_audio,
             vfs_ro: has_vfs_ro,
+            allow_grants: true,
+            mounts: Vec::new(),
+            share_group: None,
             nvenc: false,
             vrbus: false,
             openvr: None,
@@ -300,6 +309,11 @@ impl ContainerEditorDraft {
             self.vr_grant,
             self.memory_mib,
             self.vcpus,
+        )?
+        .with_policy(
+            self.allow_grants,
+            self.mounts.clone(),
+            self.share_group.clone(),
         )
     }
 }

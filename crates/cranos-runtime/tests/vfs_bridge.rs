@@ -1,7 +1,9 @@
 use cranos_runtime::vfs_bridge::{
-    HEADER_BYTES, HostVfsTarget, OP_READ, OP_READDIR, OP_STAT, STATUS_EACCES, STATUS_EINVAL,
-    STATUS_ENOENT, STATUS_EROFS, STATUS_OK, VFS_MAGIC, VfsDirEntry, VfsRequest, decode_request,
-    encode_reply, map_guest_vfs_path, pack_readdir_page, unpack_readdir_page,
+    ContainerMount, DynamicGrant, HEADER_BYTES, HostVfsTarget, MAX_VFS_BULK_PAYLOAD_BYTES,
+    MountMode, OP_READ, OP_READDIR, OP_STAT, STATUS_EACCES, STATUS_EINVAL, STATUS_ENOENT,
+    STATUS_ENOTDIR, STATUS_EROFS, STATUS_OK, ScopedVfsTarget, VFS_MAGIC, VfsDirEntry, VfsRequest,
+    decode_request, decode_request_with_max, encode_reply, map_guest_vfs_path, pack_readdir_page,
+    parse_host_path, resolve_scoped_path, sanitize_grant_display_name, unpack_readdir_page,
 };
 
 fn build_request(op: u16, arg0: u64, arg1: u32, path: &str) -> Vec<u8> {
@@ -141,4 +143,112 @@ fn packs_paginated_readdir_and_strips_restricted_secret_files() {
     let n = encode_reply(&mut wire, OP_READDIR, STATUS_OK, 0, next1, &page1);
     assert_eq!(n, HEADER_BYTES + page1.len());
     assert_eq!(i16::from_le_bytes([wire[6], wire[7]]), STATUS_OK);
+}
+
+#[test]
+fn bulk_vfs_decodes_1mib_reads_and_scoped_mounts_isolate_subtrees() {
+    let bulk_req = build_request(OP_READ, 16 * 1024 * 1024, 1024 * 1024, "/mounts/steamwin/game.pak");
+    assert_eq!(
+        decode_request_with_max(&bulk_req, MAX_VFS_BULK_PAYLOAD_BYTES),
+        Ok(VfsRequest::Read {
+            path: String::from("/mounts/steamwin/game.pak"),
+            offset: 16 * 1024 * 1024,
+            max_len: MAX_VFS_BULK_PAYLOAD_BYTES as u32,
+        })
+    );
+
+    assert_eq!(
+        parse_host_path("/ntfs/ntfs2/steamwin"),
+        Ok(HostVfsTarget::Ntfs {
+            path: String::from("/ntfs2/steamwin"),
+            is_root: false,
+        })
+    );
+    assert_eq!(
+        parse_host_path("vol0:/cranos/test.mp4"),
+        Ok(HostVfsTarget::Ext4 {
+            path: String::from("vol0:/cranos/test.mp4"),
+            is_root: false,
+        })
+    );
+    assert_eq!(
+        parse_host_path("/exfat0/Games"),
+        Ok(HostVfsTarget::Exfat {
+            path: String::from("/exfat0/Games"),
+            is_root: false,
+        })
+    );
+
+    let mounts = vec![ContainerMount {
+        alias: String::from("steamwin"),
+        host_path: String::from("/ntfs2/steamwin"),
+        mode: MountMode::CopyOnWrite,
+    }];
+    assert!(mounts[0].validate().is_ok());
+
+    let grants = vec![
+        DynamicGrant {
+            id: 1,
+            display_name: String::from("big_movie.mp4"),
+            target: parse_host_path("/ntfs2/Videos/big_movie.mp4").unwrap(),
+            is_dir: false,
+        },
+        DynamicGrant {
+            id: 2,
+            display_name: String::from("Album"),
+            target: parse_host_path("/ntfs2/Photos/Album").unwrap(),
+            is_dir: true,
+        },
+    ];
+
+    // Without +vfs=ro, ambient host roots fail closed with EACCES.
+    assert_eq!(
+        resolve_scoped_path("/ntfs2/Windows", false, true, &mounts, &grants),
+        Err(STATUS_EACCES)
+    );
+    assert_eq!(
+        resolve_scoped_path("/vol0/etc/passwd", false, true, &mounts, &grants),
+        Err(STATUS_EACCES)
+    );
+    // Scoped mount resolves strictly inside /ntfs2/steamwin and rejects traversal.
+    assert_eq!(
+        resolve_scoped_path(
+            "/mounts/steamwin/steamapps/common/Beat Saber/Beat Saber.exe",
+            false,
+            true,
+            &mounts,
+            &grants
+        ),
+        Ok(ScopedVfsTarget::Host(HostVfsTarget::Ntfs {
+            path: String::from("/ntfs2/steamwin/steamapps/common/Beat Saber/Beat Saber.exe"),
+            is_root: false,
+        }))
+    );
+    assert_eq!(
+        resolve_scoped_path("/mounts/steamwin/../Windows", false, true, &mounts, &grants),
+        Err(STATUS_EACCES)
+    );
+    // Dynamic grants support both arbitrary-size files and full directory subtrees.
+    assert_eq!(
+        resolve_scoped_path("/grants/1/big_movie.mp4", false, true, &mounts, &grants),
+        Ok(ScopedVfsTarget::Host(HostVfsTarget::Ntfs {
+            path: String::from("/ntfs2/Videos/big_movie.mp4"),
+            is_root: false,
+        }))
+    );
+    assert_eq!(
+        resolve_scoped_path("/grants/1/big_movie.mp4/child", false, true, &mounts, &grants),
+        Err(STATUS_ENOTDIR)
+    );
+    assert_eq!(
+        resolve_scoped_path("/grants/2/Album/sub/img.png", false, true, &mounts, &grants),
+        Ok(ScopedVfsTarget::Host(HostVfsTarget::Ntfs {
+            path: String::from("/ntfs2/Photos/Album/sub/img.png"),
+            is_root: false,
+        }))
+    );
+    assert_eq!(
+        sanitize_grant_display_name("/ntfs2/Videos/My Movie 4K.mp4", false),
+        "My Movie 4K.mp4"
+    );
 }

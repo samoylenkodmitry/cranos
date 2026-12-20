@@ -123,8 +123,77 @@ chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0
 export XDG_CONFIG_HOME=/tmp/home/config XDG_CACHE_HOME=/tmp/home/cache
 ip link set lo up
+# Scoped live VFS grants (/mnt/grants) and per-container configured host mounts (/mnt/host/<alias>).
+vfs_base=
+if [[ ${CRANOS_VFS_RO:-0} == 1 && -n ${CRANOS_VFS_ROOT:-} && -d ${CRANOS_VFS_ROOT:-} ]]; then
+    vfs_base="$CRANOS_VFS_ROOT"
+elif [[ -n ${CRANOS_MOUNTS:-} ]] || ( [[ ${CRANOS_GRANTS:-1} == 1 ]] && [[ -x /mnt/vfs_ro ]] && ( [[ -c /dev/fuse || -f /mnt/fuse.ko ]] ) ); then
+    if [[ -n ${CRANOS_MOUNTS:-} ]]; then
+        [[ -x /mnt/vfs_ro ]] || exit 79
+    fi
+    if [[ ! -c /dev/fuse && -f /mnt/fuse.ko ]]; then
+        insmod /mnt/fuse.ko
+    fi
+    vfs_base=/run/cranos-vfs
+    vfs_scoped_ready=/tmp/cranos-vfs-scoped.ready
+    mkdir -p -m 700 "$vfs_base"
+    rm -f "$vfs_scoped_ready"
+    /mnt/vfs_ro "$vfs_base" "$vfs_scoped_ready" &
+    vfs_scoped_pid=$!
+    for ((i=0;i<100;i++)); do
+        [[ -f $vfs_scoped_ready ]] && break
+        kill -0 "$vfs_scoped_pid" 2>/dev/null || break
+        sleep .02
+    done
+    if [[ ! -f $vfs_scoped_ready ]] || ! kill -0 "$vfs_scoped_pid" 2>/dev/null; then
+        kill "$vfs_scoped_pid" 2>/dev/null || true
+        if [[ -n ${CRANOS_MOUNTS:-} ]]; then
+            exit 79
+        fi
+        vfs_base=
+    fi
+fi
+if [[ -n $vfs_base ]]; then
+    if [[ ${CRANOS_GRANTS:-1} == 1 && -d "$vfs_base/grants" ]]; then
+        mkdir -p /mnt/grants
+        mount -n --bind "$vfs_base/grants" /mnt/grants
+    fi
+    if [[ -n ${CRANOS_MOUNTS:-} ]]; then
+        IFS=',' read -r -a cranos_mount_specs <<< "$CRANOS_MOUNTS"
+        for spec in "${cranos_mount_specs[@]}"; do
+            [[ -n $spec ]] || continue
+            alias="${spec%%:*}"
+            mode="${spec#*:}"
+            [[ $alias =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ && $mode =~ ^(ro|cow|rw)$ ]] || exit 79
+            src="$vfs_base/mounts/$alias"
+            dst="/mnt/host/$alias"
+            [[ -d $src ]] || exit 79
+            mkdir -p "$dst"
+            if [[ $mode == ro ]]; then
+                mount -n --bind "$src" "$dst"
+            else
+                if ! grep -q $'\toverlay$' /proc/filesystems 2>/dev/null; then
+                    [[ ! -f /mnt/overlay.ko ]] || insmod /mnt/overlay.ko
+                fi
+                if [[ ${CRANOS_HOME:-0} == 1 ]]; then
+                    cow_root="/tmp/volume/cow/$alias"
+                else
+                    cow_root="/tmp/cow/$alias"
+                fi
+                cow_upper="$cow_root/upper"
+                cow_work="$cow_root/work"
+                rm -rf -- "$cow_work"
+                mkdir -p "$cow_upper" "$cow_work"
+                mount -n -t overlay -o "lowerdir=$src,upperdir=$cow_upper,workdir=$cow_work" overlay "$dst"
+                chown 1000:1000 "$dst" "$cow_upper" 2>/dev/null || true
+            fi
+        done
+    fi
+fi
 if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then
-    if [[ -f $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
+    if [[ $CRANOS_OPEN_FILE == /mnt/grants/* && $CRANOS_OPEN_FILE != *..* && -e $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
+        export CRANOS_OPEN_FILE="$CRANOS_OPEN_FILE"
+    elif [[ -f $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then
         open_base=${CRANOS_OPEN_FILE##*/}
         if [[ $open_base =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]{0,95}$ && $open_base != . && $open_base != .. ]]; then
             mkdir -p /tmp/open

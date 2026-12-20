@@ -173,6 +173,11 @@ def exercise_boot1(port, home_id, file_home_id, capture):
             "label": "Dynamic Editor",
             "web": True,
             "vfs_ro": True,
+            "allow_grants": True,
+            "share_group": "desktop",
+            "mounts": [
+                {"alias": "steamwin", "host_path": "/ntfs2/steamwin", "mode": "cow"}
+            ],
             "home_id": file_home_id,
             "memory_mib": 2048,
             "vcpus": 2,
@@ -181,6 +186,23 @@ def exercise_boot1(port, home_id, file_home_id, capture):
     assert code == 200 and len(added_c["catalog"]) == 3, (code, added_c)
     assert added_c["catalog"][2]["label"] == "Dynamic Editor", added_c["catalog"][2]
     assert added_c["catalog"][2]["memory_mib"] == 2048 and added_c["catalog"][2]["vfs_ro"] is True, added_c["catalog"][2]
+    assert added_c["catalog"][2]["allow_grants"] is True, added_c["catalog"][2]
+    assert added_c["catalog"][2]["share_group"] == "desktop", added_c["catalog"][2]
+    assert added_c["catalog"][2]["mounts"] == [
+        {"alias": "steamwin", "host_path": "/ntfs2/steamwin", "mode": "cow"}
+    ], added_c["catalog"][2]
+
+    # Reject restricted secret mount path on container policy upsert.
+    code, bad_mnt = post_raw(
+        port,
+        "/config/containers",
+        {
+            "action": "upsert",
+            "index": 2,
+            "mounts": [{"alias": "leak", "host_path": "/esp0/WIFI.DAT", "mode": "ro"}],
+        },
+    )
+    assert code == 400 and bad_mnt.get("ok") is False, (code, bad_mnt)
     if file_home_id is not None:
         assert added_c["catalog"][2]["home_id"] == file_home_id, added_c["catalog"][2]
         bound_file_vols = [v for v in added_c["volumes"] if v["id"] == file_home_id]
@@ -240,6 +262,11 @@ def exercise_boot2_persisted(port):
     assert cfg["catalog"][1]["label"] == "Configured Notes", cfg["catalog"][1]
     assert cfg["catalog"][1]["memory_mib"] == 2048 and cfg["catalog"][1]["vcpus"] == 2, cfg["catalog"][1]
     assert cfg["catalog"][2]["label"] == "Dynamic Editor" and cfg["catalog"][2]["vfs_ro"] is True, cfg["catalog"][2]
+    assert cfg["catalog"][2]["allow_grants"] is True, cfg["catalog"][2]
+    assert cfg["catalog"][2]["share_group"] == "desktop", cfg["catalog"][2]
+    assert cfg["catalog"][2]["mounts"] == [
+        {"alias": "steamwin", "host_path": "/ntfs2/steamwin", "mode": "cow"}
+    ], cfg["catalog"][2]
     # Remove the dynamically added third container and verify live reload.
     code, removed_c = post_raw(port, "/config/containers", {"action": "remove", "index": 2})
     assert code == 200 and len(removed_c["catalog"]) == 2, (code, removed_c)

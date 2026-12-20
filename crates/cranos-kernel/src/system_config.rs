@@ -17,6 +17,7 @@ use cranos_runtime::system_config::{
     BootApp, LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig, VrRuntimePref, codec_as_str,
     container_key, parse_codec,
 };
+use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
 use cranos_runtime::vr_presentation::StreamPreferences;
 
 use crate::ext4::DiscoveredContainerImage;
@@ -367,6 +368,13 @@ pub fn status_json() -> String {
                 "web": entry.web,
                 "audio": entry.audio,
                 "vfs_ro": entry.vfs_ro,
+                "allow_grants": entry.allow_grants,
+                "share_group": entry.share_group,
+                "mounts": entry.mounts.iter().map(|m| serde_json::json!({
+                    "alias": m.alias,
+                    "host_path": m.host_path,
+                    "mode": m.mode.as_str(),
+                })).collect::<Vec<_>>(),
                 "render": match entry.render {
                     Some(Backend::Venus) => Some("venus"),
                     Some(Backend::DirectGpu) => Some("direct"),
@@ -618,6 +626,53 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 .get("vfs_ro")
                 .and_then(|v| v.as_bool())
                 .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.vfs_ro));
+            let allow_grants = obj
+                .get("allow_grants")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| existing.as_ref().map_or(true, |e| e.allow_grants));
+            let share_group = match obj.get("share_group") {
+                None => existing.as_ref().and_then(|e| e.share_group.clone()),
+                Some(serde_json::Value::Null) => None,
+                Some(v) => {
+                    let s = v.as_str().ok_or("invalid 'share_group'")?.trim();
+                    if s.is_empty() || s == "none" {
+                        None
+                    } else {
+                        Some(String::from(s))
+                    }
+                }
+            };
+            let mounts = match obj.get("mounts") {
+                None => existing.as_ref().map_or_else(Vec::new, |e| e.mounts.clone()),
+                Some(v) => {
+                    let arr = v.as_array().ok_or("invalid 'mounts' array")?;
+                    let mut parsed = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let mobj = item.as_object().ok_or("invalid mount object")?;
+                        let alias = mobj
+                            .get("alias")
+                            .and_then(|x| x.as_str())
+                            .ok_or("mount missing 'alias'")?;
+                        let host_path = mobj
+                            .get("host_path")
+                            .and_then(|x| x.as_str())
+                            .ok_or("mount missing 'host_path'")?;
+                        let mode_s = mobj
+                            .get("mode")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("ro");
+                        let mode = MountMode::parse(mode_s).ok_or("invalid mount 'mode'")?;
+                        let cm = ContainerMount {
+                            alias: String::from(alias),
+                            host_path: String::from(host_path),
+                            mode,
+                        };
+                        cm.validate().map_err(String::from)?;
+                        parsed.push(cm);
+                    }
+                    parsed
+                }
+            };
             let render = match obj.get("render") {
                 None => existing.as_ref().and_then(|e| e.render),
                 Some(serde_json::Value::Null) => None,
@@ -688,6 +743,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 memory_mib,
                 vcpus,
             )
+            .and_then(|e| e.with_policy(allow_grants, mounts, share_group))
             .map_err(String::from)?;
             upsert_container_entry(index, entry)?;
             Ok(status_json())

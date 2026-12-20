@@ -220,6 +220,9 @@ impl VenusDevice {
                 }
                 err_reply
             };
+            for &(addr, len) in &pending.descs {
+                let _ = npt.ensure_ram_range_mapped(addr, len as usize);
+            }
             let written = unsafe { write_reply_descs(&pending.descs, &reply_bytes, gbase, ram_bytes) };
             if unsafe { self.dev.queues[0].push_used(gbase, ram_bytes, pending.head, written) } {
                 self.dev.irq_status |= 1;

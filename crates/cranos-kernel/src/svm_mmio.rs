@@ -656,15 +656,31 @@ impl<'a> MmioBus<'a> {
     /// Feeds queued host->guest framed requests into available RX buffers on `0xD000_5000`
     /// (GPU service / NVENC) and `0xD000_6000` (VR session bus).
     pub unsafe fn pump_gpu_ctrl(&mut self, gbase: u64, ram_bytes: usize) -> bool {
+        unsafe { self.pump_gpu_ctrl_with_ram(gbase, ram_bytes, &mut |_, _| {}) }
+    }
+
+    pub unsafe fn pump_gpu_ctrl_with_ram(
+        &mut self,
+        gbase: u64,
+        ram_bytes: usize,
+        ensure_ram: &mut impl FnMut(u64, usize),
+    ) -> bool {
         let mut progressed = false;
         if let Some((dev, role)) = self.gpu_ctrl.as_mut() {
             let role = *role;
-            progressed |= unsafe { pump_console_ctrl(dev, role, gbase, ram_bytes) };
+            progressed |= unsafe { pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram) };
         }
         if let Some((dev, grant)) = self.vr_bus.as_mut() {
             let grant = *grant;
-            progressed |=
-                unsafe { pump_console_ctrl(dev, GpuCtrlRole::GuestVrBus(grant), gbase, ram_bytes) };
+            progressed |= unsafe {
+                pump_console_ctrl(
+                    dev,
+                    GpuCtrlRole::GuestVrBus(grant),
+                    gbase,
+                    ram_bytes,
+                    ensure_ram,
+                )
+            };
         }
         progressed
     }
@@ -751,7 +767,13 @@ impl<'a> MmioBus<'a> {
         0
     }
 
-    unsafe fn service_console(&mut self, qidx: usize, gbase: u64, ram_bytes: usize) {
+    unsafe fn service_console(
+        &mut self,
+        qidx: usize,
+        gbase: u64,
+        ram_bytes: usize,
+        ensure_ram: &mut impl FnMut(u64, usize),
+    ) {
         let mut budget = MAX_QUEUE_SIZE;
         while budget > 0 {
             budget -= 1;
@@ -771,6 +793,7 @@ impl<'a> MmioBus<'a> {
                 if qidx == 1 && !is_write {
                     let take = (len as usize).min(MAX_CONSOLE_BYTES.saturating_sub(self.console_out.len()));
                     if let Some(host) = layout.host_addr(gbase, addr, take) {
+                        ensure_ram(addr, take);
                         let slice = unsafe { core::slice::from_raw_parts(host as *const u8, take) };
                         self.console_out.extend_from_slice(slice);
                     }
@@ -780,6 +803,7 @@ impl<'a> MmioBus<'a> {
                     if take > 0
                         && let Some(host) = layout.host_addr(gbase, addr, take)
                     {
+                        ensure_ram(addr, take);
                         unsafe {
                             core::ptr::copy_nonoverlapping(
                                 self.console_rx[self.console_rx_pos..].as_ptr(),
@@ -802,13 +826,31 @@ impl<'a> MmioBus<'a> {
         }
     }
 
-    unsafe fn write32(&mut self, gpa: u64, val: u32, gbase: u64, ram_bytes: usize) {
+    unsafe fn write32(
+        &mut self,
+        gpa: u64,
+        val: u32,
+        gbase: u64,
+        ram_bytes: usize,
+        ensure_ram: &mut impl FnMut(u64, usize),
+    ) {
         if (VOLUME_BASE..VOLUME_END).contains(&gpa) {
             if let Some((dev, backing)) = &mut self.volume
                 && dev.write32((gpa - VOLUME_BASE) as u32, val).is_some()
             {
-                unsafe { service_blk_dev(dev, backing, b"cranos-volume\0", &mut self.blk_reads,
-                    &mut self.blk_writes, &mut self.blk_writes_rejected, gbase, ram_bytes); }
+                unsafe {
+                    service_blk_dev(
+                        dev,
+                        backing,
+                        b"cranos-volume\0",
+                        &mut self.blk_reads,
+                        &mut self.blk_writes,
+                        &mut self.blk_writes_rejected,
+                        gbase,
+                        ram_bytes,
+                        ensure_ram,
+                    );
+                }
             }
             return;
         }
@@ -819,11 +861,11 @@ impl<'a> MmioBus<'a> {
                     if qidx == 1 {
                         unsafe { service_gpu_ctrl_tx(dev, role, gbase, ram_bytes) };
                         unsafe {
-                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes);
+                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram);
                         }
                     } else if qidx == 0 {
                         unsafe {
-                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes);
+                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram);
                         }
                     }
                 }
@@ -837,11 +879,11 @@ impl<'a> MmioBus<'a> {
                     if qidx == 1 {
                         unsafe { service_gpu_ctrl_tx(dev, role, gbase, ram_bytes) };
                         unsafe {
-                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes);
+                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram);
                         }
                     } else if qidx == 0 {
                         unsafe {
-                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes);
+                            let _ = pump_console_ctrl(dev, role, gbase, ram_bytes, ensure_ram);
                         }
                     }
                 }
@@ -873,7 +915,7 @@ impl<'a> MmioBus<'a> {
         }
         if (VIRTIO_MMIO_BASE..VIRTIO_CON_END).contains(&gpa) {
             if let Some(qidx) = self.console.write32((gpa - VIRTIO_MMIO_BASE) as u32, val) {
-                unsafe { self.service_console(qidx, gbase, ram_bytes) };
+                unsafe { self.service_console(qidx, gbase, ram_bytes, ensure_ram) };
             }
             return;
         }
@@ -889,6 +931,7 @@ impl<'a> MmioBus<'a> {
                         &mut self.blk_writes_rejected,
                         gbase,
                         ram_bytes,
+                        ensure_ram,
                     );
                 }
             }
@@ -906,6 +949,7 @@ impl<'a> MmioBus<'a> {
                         &mut self.blk_writes_rejected,
                         gbase,
                         ram_bytes,
+                        ensure_ram,
                     );
                 }
             }
@@ -963,6 +1007,7 @@ unsafe fn pump_console_ctrl(
     role: GpuCtrlRole,
     gbase: u64,
     ram_bytes: usize,
+    ensure_ram: &mut impl FnMut(u64, usize),
 ) -> bool {
     if (dev.status & 4) == 0 {
         return false;
@@ -989,6 +1034,7 @@ unsafe fn pump_console_ctrl(
                 && len > 0
                 && let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, 1)
             {
+                ensure_ram(addr, 1);
                 unsafe { core::ptr::write_volatile(host as *mut u8, 0) };
                 wrote = true;
                 break;
@@ -1036,6 +1082,7 @@ unsafe fn pump_console_ctrl(
             if (flags & VRING_DESC_F_WRITE) != 0 && len > 0 {
                 let cap = (len as usize).min(64 * 1024);
                 if let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, addr, cap) {
+                    ensure_ram(addr, cap);
                     let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, cap) };
                     let n = match role {
                         GpuCtrlRole::Service => crate::gpu_bridge::drain_service_tx_into(dst),
@@ -1138,6 +1185,7 @@ unsafe fn service_blk_dev(
     rejected: &mut u32,
     gbase: u64,
     ram_bytes: usize,
+    ensure_ram: &mut impl FnMut(u64, usize),
 ) {
     let mut budget = MAX_QUEUE_SIZE;
     while budget > 0 {
@@ -1189,6 +1237,7 @@ unsafe fn service_blk_dev(
                                 ok_all = false;
                                 break;
                             }
+                            ensure_ram(d_addr, d_sz);
                             let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, d_sz) };
                             if !backing.read_exact_at(off, dst) {
                                 ok_all = false;
@@ -1222,6 +1271,7 @@ unsafe fn service_blk_dev(
                                 ok_all = false;
                                 break;
                             }
+                            ensure_ram(d_addr, d_sz);
                             let src = unsafe { core::slice::from_raw_parts(host as *const u8, d_sz) };
                             if !backing.write_exact_at(off, src) {
                                 ok_all = false;
@@ -1247,6 +1297,7 @@ unsafe fn service_blk_dev(
                         if (d_flags & VRING_DESC_F_WRITE) != 0
                             && let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, d_addr, take)
                         {
+                            ensure_ram(d_addr, take);
                             unsafe {
                                 core::ptr::copy_nonoverlapping(dev_id.as_ptr(), host as *mut u8, take);
                             }
@@ -1262,6 +1313,7 @@ unsafe fn service_blk_dev(
                     _ => (VIRTIO_BLK_S_IOERR, 1),
                 };
                 if let Some(host) = GuestRamLayout::new(ram_bytes).host_addr(gbase, s_addr, 1) {
+                    ensure_ram(s_addr, 1);
                     unsafe { core::ptr::write_volatile(host as *mut u8, res.0) };
                 }
                 res.1
@@ -1584,9 +1636,10 @@ pub unsafe fn emulate_npf_access(
     Some(len as u64)
 }
 
-/// Emulates a trapped 64-bit guest MMIO instruction at `rip` targeting `gpa`.
-/// Returns the decoded instruction byte length to advance guest `RIP`.
-pub unsafe fn emulate_npf(
+/// Emulates a trapped 64-bit guest MMIO instruction, invoking `ensure_ram(gpa, len)` before
+/// host DMA reads/writes into demand-paged guest RAM so lazy NPF zeroing never clobbers DMA.
+#[expect(clippy::too_many_arguments)]
+pub unsafe fn emulate_npf_with_ram(
     bus: &mut MmioBus<'_>,
     gbase: u64,
     ram_bytes: usize,
@@ -1595,6 +1648,7 @@ pub unsafe fn emulate_npf(
     gpa: u64,
     rax: &mut u64,
     regs: &mut GuestRegs,
+    ensure_ram: &mut impl FnMut(u64, usize),
 ) -> Option<u64> {
     if !MmioBus::handles(gpa) {
         return None;
@@ -1626,7 +1680,7 @@ pub unsafe fn emulate_npf(
                     AccessWidth::Word => (val & 0xFFFF) << shift,
                     AccessWidth::Dword => val,
                 };
-                bus.write32(aligned, shifted, gbase, ram_bytes);
+                bus.write32(aligned, shifted, gbase, ram_bytes, ensure_ram);
                 Some(0)
             }
         })

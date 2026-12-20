@@ -218,7 +218,7 @@ impl BuildReceipt {
     }
 }
 type BuildSlot = crate::build_job::Slot<(String, String)>;
-// Two interactive application slots leave space for a compiler and GPU service.
+// Interactive application slots leave space for a compiler and GPU service.
 // Compiler IDs and application instance IDs have independent namespaces.
 pub const APP_SLOTS: usize = cranos_runtime::guest_memory::SLOTS - 2;
 struct GuestJobs {
@@ -283,13 +283,16 @@ pub fn poll_guest() -> bool {
             serviced_ap_bsp = true;
         }
     }
-    if let Some(smp_id) = crate::svm_smp::smp_app_pending_instance() {
+    let (pending_smp, pending_count) = crate::svm_smp::smp_app_pending_instances();
+    if pending_count > 0 {
         let mut jobs = guests();
-        for slot in jobs.apps.iter_mut() {
-            if slot.running_id() == Some(smp_id) {
-                slot.tick(cpu::now_nanos);
-                serviced_ap_bsp = true;
-                break;
+        for &smp_id in &pending_smp[..pending_count] {
+            for slot in jobs.apps.iter_mut() {
+                if slot.running_id() == Some(smp_id) {
+                    slot.tick(cpu::now_nanos);
+                    serviced_ap_bsp = true;
+                    break;
+                }
             }
         }
     }
@@ -2980,7 +2983,7 @@ fn start_guest_inner(
     if temporary { target.home = None; }
     let mut jobs = guests();
     let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
-        return "error: both Linux application slots are in use".into();
+        return "error: all Linux application slots are in use".into();
     };
     let id = cranos_runtime::lifecycle::allocate_id();
     let mut lease = match crate::live_window::Lease::application(id, index, target.home.is_some()) {

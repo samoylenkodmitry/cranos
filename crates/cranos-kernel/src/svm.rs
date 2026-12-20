@@ -2640,6 +2640,12 @@ impl VmExecState<'_> {
                 }
             }
             VMEXIT_NPF => {
+                if let Some(npt) = self.dynamic_npt.as_mut()
+                    && self.ram_layout.gpa_to_offset(self.exit_info2, 1).is_some()
+                    && matches!(npt.fault_demand_ram(self.exit_info2), Ok(true))
+                {
+                    return StepOutcome::Continue;
+                }
                 let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                 let rip = unsafe { rd_u64(v, SAVE_RIP) };
                 let mut rax = unsafe { rd_u64(v, SAVE_RAX) };
@@ -2723,17 +2729,26 @@ impl VmExecState<'_> {
                     } else {
                         0
                     };
-                    if let Some(ilen) = unsafe {
-                        crate::svm_mmio::emulate_npf(
-                            &mut self.mmio_bus,
-                            gbase,
-                            ram_size,
-                            cr3,
-                            rip,
-                            self.exit_info2,
-                            &mut rax,
-                            &mut self.regs,
-                        )
+                    if let Some(ilen) = {
+                        let dyn_npt = &mut self.dynamic_npt;
+                        let mut ensure_ram = |gpa: u64, len: usize| {
+                            if let Some(npt) = dyn_npt.as_mut() {
+                                let _ = npt.ensure_ram_range_mapped(gpa, len);
+                            }
+                        };
+                        unsafe {
+                            crate::svm_mmio::emulate_npf_with_ram(
+                                &mut self.mmio_bus,
+                                gbase,
+                                ram_size,
+                                cr3,
+                                rip,
+                                self.exit_info2,
+                                &mut rax,
+                                &mut self.regs,
+                                &mut ensure_ram,
+                            )
+                        }
                     } {
                         self.mmio_exits = self.mmio_exits.saturating_add(1);
                         self.record_service_exit(dedicated_ap, ServiceExitStat::NpfMmio);
@@ -2763,7 +2778,16 @@ impl VmExecState<'_> {
                             };
                         }
                         if self.mmio_bus.has_gpu_ctrl() {
-                            let _ = unsafe { self.mmio_bus.pump_gpu_ctrl(gbase, ram_size) };
+                            let dyn_npt = &mut self.dynamic_npt;
+                            let mut ensure_ram = |gpa: u64, len: usize| {
+                                if let Some(npt) = dyn_npt.as_mut() {
+                                    let _ = npt.ensure_ram_range_mapped(gpa, len);
+                                }
+                            };
+                            let _ = unsafe {
+                                self.mmio_bus
+                                    .pump_gpu_ctrl_with_ram(gbase, ram_size, &mut ensure_ram)
+                            };
                         }
                         if !unsafe { self.deliver_due_pit() }
                             && unsafe { (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 }
@@ -2916,6 +2940,19 @@ async unsafe fn run_guest_sliced(
     cooperative: bool,
     window: Option<Window>,
 ) -> Result<GuestRunResult, String> {
+    unsafe {
+        run_guest_sliced_ex(launch, setup_hook, inspect_hook, cooperative, window, None).await
+    }
+}
+
+async unsafe fn run_guest_sliced_ex(
+    launch: GuestLaunch<'_>,
+    setup_hook: impl FnOnce(u64, usize),
+    inspect_hook: impl FnOnce(u64, usize),
+    cooperative: bool,
+    window: Option<Window>,
+    demand_premap: Option<(u64, usize)>,
+) -> Result<GuestRunResult, String> {
     let surface = window.map(Window::binding);
     let GuestLaunch {
         mem_mib,
@@ -2945,17 +2982,26 @@ async unsafe fn run_guest_sliced(
     let bytes = mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20;
     let ram = DisposableGuestRam::allocate(bytes)?;
     let pages = get_or_alloc_pages(ram.lease.slot())?;
-    // The arena may have held a different guest or model. Clear every page
-    // before granting access. A cancelled scrub cannot reach VMRUN.
-    // On multi-core hosts, scrub 64 MiB slabs in parallel across pooled SMP APs
-    // (automatically excluding dedicated SVM APs) to cut multi-GiB guest setup from
-    // hundreds of cooperative yields to tens of milliseconds while preserving UI pacing.
+    let ram_layout = GuestRamLayout::new(ram.size_bytes);
+    let use_demand_ram = gpu_iommu.is_none()
+        && demand_premap.is_some()
+        && ram.size_bytes > cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES;
+    let initial_scrub_bytes = if use_demand_ram {
+        (cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES as u64)
+            .min(ram_layout.low_bytes()) as usize
+    } else {
+        ram.size_bytes
+    };
+    // The arena may have held a different guest or model. For IOMMU passthrough guests, clear
+    // every byte upfront before granting device DMA access. For non-IOMMU guests with demand NPT,
+    // clear only the initial 128 MiB boot window upfront (~4 ms) and lazily zero each remaining
+    // 2 MiB chunk on first guest VMEXIT_NPF or host DMA write.
     let scrub_start_ns = crate::cpu::now_nanos();
     let phys_cores = crate::smp::physical_cores();
-    let scrub_workers = if phys_cores >= 2 { phys_cores.min(8) } else { 1 };
+    let scrub_workers = if phys_cores >= 2 { phys_cores.min(16) } else { 1 };
     let chunk: usize = if scrub_workers >= 2 { 64 << 20 } else { 8 << 20 };
-    for offset in (0..ram.size_bytes).step_by(chunk) {
-        let slab_len = chunk.min(ram.size_bytes - offset);
+    for offset in (0..initial_scrub_bytes).step_by(chunk) {
+        let slab_len = chunk.min(initial_scrub_bytes - offset);
         let slab_base = ram.phys_base + offset as u64;
         if scrub_workers >= 2 {
             crate::smp::parallel_run(scrub_workers, &|worker, total| {
@@ -2980,7 +3026,8 @@ async unsafe fn run_guest_sliced(
     let scrub_ms = crate::cpu::now_nanos().saturating_sub(scrub_start_ns) / 1_000_000;
     if ram.size_bytes >= (256 << 20) {
         crate::kprintln!(
-            "[guest-boot-ms] ram_scrub={}MiB workers={} scrub_ms={}",
+            "[guest-boot-ms] ram_scrub={}MiB demand_total={}MiB workers={} scrub_ms={}",
+            initial_scrub_bytes >> 20,
             ram.size_bytes >> 20,
             scrub_workers,
             scrub_ms,
@@ -3018,12 +3065,18 @@ async unsafe fn run_guest_sliced(
     //   5. display_outer_guard drops fifth: verifies post-FLR BAR1 aperture and redraws desktop.
     //   6. ram drops sixth: returns guest RAM to the arena only if not quarantined.
     //   7. venus_lease drops last: detaches from VenusBridge and stops GPU-service VM if last client.
-    let ram_layout = GuestRamLayout::new(ram.size_bytes);
-    let need_dynamic_npt = pci_passthrough.is_some()
+    let need_dynamic_npt = use_demand_ram
+        || pci_passthrough.is_some()
         || venus_lease.is_some()
         || local_venus.is_some()
         || ram_layout.has_high_ram();
-    let mut dynamic_npt = if need_dynamic_npt {
+    let mut dynamic_npt = if use_demand_ram {
+        Some(crate::npt::NptTable::new_guest_ram_demand(
+            ram.phys_base,
+            ram.size_bytes,
+            initial_scrub_bytes,
+        )?)
+    } else if need_dynamic_npt {
         Some(crate::npt::NptTable::new_guest_ram(ram.phys_base, ram.size_bytes)?)
     } else {
         None
@@ -3119,8 +3172,10 @@ async unsafe fn run_guest_sliced(
         }
         if let Some(id) = volume {
             let vol = crate::guest_volume::Volume::open(id)?;
-            if smp_vcpus.is_some() {
-                mmio_bus.attach_volume_proxy(vol.len, &crate::svm_smp::SMP_APP_VOL_CHANNEL);
+            if let Some((ref res, _)) = smp_vcpus
+                && let crate::svm_smp::SmpSlot::App(slot_idx) = res.slot()
+            {
+                mmio_bus.attach_volume_proxy(vol.len, &crate::svm_smp::SMP_APP_VOL_CHANNELS[slot_idx]);
                 bsp_volume = Some(vol);
             } else {
                 mmio_bus.attach_volume(vol);
@@ -3175,6 +3230,9 @@ async unsafe fn run_guest_sliced(
             wr_u64(gbase, pd_off, ((i as u64) << 21) | 0x83);
         }
 
+        if let (Some(npt), Some((pre_gpa, pre_len))) = (dynamic_npt.as_mut(), demand_premap) {
+            npt.ensure_ram_range_mapped(pre_gpa, pre_len)?;
+        }
         core::ptr::copy_nonoverlapping(image.as_ptr(), (gbase + load_gpa) as *mut u8, image.len());
         setup_hook(gbase, ram.size_bytes);
         if (gpu_service_ctrl || direct_gpu)
@@ -3656,6 +3714,19 @@ async unsafe fn run_guest_sliced(
         lease.detach_with_npt(npt, || unsafe { wr_u8(pages.vmcb_pa, VMCB_TLB_CONTROL, 1) });
     }
     drop(pci_rt.take());
+    if use_demand_ram
+        && let Some(ref npt) = dynamic_npt
+    {
+        let faults = npt.demand_fault_count();
+        if faults > 0 {
+            crate::kprintln!(
+                "[guest-ram] demand_faults={} faulted={}MiB total={}MiB",
+                faults,
+                faults * 2,
+                ram.size_bytes >> 20,
+            );
+        }
+    }
     drop(dynamic_npt.take());
     let iommu_summary = iommu_guard.map(|guard| {
         let summary = guard
@@ -4724,8 +4795,8 @@ async fn workspace_job_ex(
 
     // Reserve dedicated physical AP cores when `vcpus >= 2` is requested and available.
     let direct_gpu = direct_gpu_hw.is_some();
-    let smp_handles: Vec<crate::smp::ApHandle> = if requested_vcpus >= 2
-        && crate::svm_smp::try_acquire_smp_slot()
+    let smp_claim: Option<(usize, Vec<crate::smp::ApHandle>)> = if requested_vcpus >= 2
+        && let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot()
     {
         let avail = crate::smp::available_dedicated_aps();
         let target_n = cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, avail);
@@ -4741,35 +4812,39 @@ async fn workspace_job_ex(
         }
         if handles.len() >= 2 {
             crate::kprintln!(
-                "[guest-smp] launching {}-vCPU Linux guest on dedicated APs (direct_gpu={}, vcpu0_apic={})",
+                "[guest-smp] slot={} launching {}-vCPU Linux guest on dedicated APs (direct_gpu={}, vcpu0_apic={})",
+                slot_idx,
                 handles.len(),
                 direct_gpu,
                 handles[0].apic_id,
             );
-            handles
+            Some((slot_idx, handles))
         } else {
             for h in handles {
                 crate::smp::cancel_unstarted_ap(h);
             }
-            crate::svm_smp::release_smp_slot();
-            Vec::new()
+            crate::svm_smp::release_smp_app_slot(slot_idx);
+            None
         }
     } else {
-        Vec::new()
+        None
     };
-    let use_smp = smp_handles.len() >= 2;
-    let (blk_ro, smp_vcpus) = if use_smp {
+    let use_smp = smp_claim.is_some();
+    let (blk_ro, smp_vcpus) = if let Some((slot_idx, smp_handles)) = smp_claim {
         let blk = match opened_blk_ro.as_ref() {
             Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
                 len: f.size(),
-                channel: &crate::svm_smp::SMP_APP_BLK_CHANNEL,
+                channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
             },
             None => crate::svm_mmio::BlkBacking::Slice(&[]),
         };
         (
             blk,
             Some((
-                crate::svm_smp::SmpVcpuReservation::new(smp_handles),
+                crate::svm_smp::SmpVcpuReservation::new_for_slot(
+                    crate::svm_smp::SmpSlot::App(slot_idx),
+                    smp_handles,
+                ),
                 opened_blk_ro.take(),
             )),
         )
@@ -4820,8 +4895,22 @@ async fn workspace_job_ex(
     const LOAD_GPA: u64 = 0x0100_0000;
     let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
+    let initrd_premap = if !direct_gpu && !initrd.is_empty() {
+        let clamped_bytes =
+            mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20;
+        let ram_bytes_est = clamped_bytes.div_ceil(2 << 20) * (2 << 20);
+        let cap = GuestRamLayout::new(ram_bytes_est).low_bytes().min(if initrd_addr_max != 0 {
+            initrd_addr_max + 1
+        } else {
+            0x37FF_FFFF
+        });
+        let gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
+        (gpa > LOAD_GPA + payload.len() as u64).then_some((gpa, initrd.len()))
+    } else {
+        None
+    };
     let res = unsafe {
-        run_guest_sliced(
+        run_guest_sliced_ex(
             GuestLaunch {
                 mem_mib,
                 load_gpa: LOAD_GPA,
@@ -4880,6 +4969,7 @@ async fn workspace_job_ex(
             |_, _| {},
             true,
             window,
+            initrd_premap,
         ).await?
     };
     let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown).map_err(|e| {

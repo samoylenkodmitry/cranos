@@ -2,8 +2,12 @@
 //! Slots also identify private SVM control pages. All offsets are arena-relative.
 use core::ops::Range;
 
-pub const SLOTS: usize = 4;
+pub const SLOTS: usize = 8;
 const PAGE: usize = 2 << 20;
+/// Initial guest RAM mapped & zeroed upfront for non-IOMMU demand-paged VMs (128 MiB).
+/// Covers Linux bzImage, initramfs, boot params, MP table, early page tables, and early slab
+/// in ~4 ms instead of scrubbing multiple GiB upfront.
+pub const DEMAND_INIT_MAPPED_BYTES: usize = 128 << 20;
 
 /// Maximum contiguous low guest RAM below the `0xD000_0000` virtual MMIO / ECAM window (3 GiB).
 pub const LOW_RAM_MAX_BYTES: u64 = 3072 << 20;
@@ -295,10 +299,11 @@ mod tests {
         let mut a = Arena::new();
         assert!(a.reserve(2 * PAGE - 1, 1, 1).is_err());
         assert!(a.reserve(usize::MAX, 0, usize::MAX).is_err());
+        let cap = (SLOTS + 1) * PAGE;
         for _ in 0..SLOTS {
-            assert_eq!(a.reserve(8 * PAGE, 0, 0).unwrap().bytes(), PAGE);
+            assert_eq!(a.reserve(cap, 0, 0).unwrap().bytes(), PAGE);
         }
-        assert!(a.reserve(8 * PAGE, 0, 1).is_err());
+        assert!(a.reserve(cap, 0, 1).is_err());
     }
 
     #[test]

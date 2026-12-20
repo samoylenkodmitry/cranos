@@ -13,9 +13,10 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use cranos_runtime::guest_memory::{GuestRamLayout, HIGH_RAM_GPA_BASE};
 use cranos_runtime::npt_plan::{NptDiff, NptPageSize, NptSpan, PAGE_2M, PAGE_4K};
@@ -48,17 +49,107 @@ fn alloc_zeroed_page() -> Result<Box<NptPage>, String> {
     Ok(unsafe { Box::from_raw(ptr) })
 }
 
+/// Lock-free 1-bit-per-2MiB-chunk tracker for demand-zeroed guest RAM so host DMA paths can
+/// verify a target GPA range is already zeroed & NPT-mapped in ~2 ns without locking `NptTable`.
+pub struct DemandRamBitmap {
+    ram: GuestRamLayout,
+    chunk_count: usize,
+    bits: Box<[AtomicU64]>,
+}
+
+impl DemandRamBitmap {
+    fn new(ram: GuestRamLayout, pre_mapped_chunks: usize) -> Self {
+        let chunk_count = (ram.total_bytes() / PAGE_2M) as usize;
+        let words = chunk_count.div_ceil(64);
+        let mut vec = Vec::with_capacity(words);
+        for w in 0..words {
+            let base = w * 64;
+            let val = if base + 64 <= pre_mapped_chunks {
+                u64::MAX
+            } else if base < pre_mapped_chunks {
+                (1u64 << (pre_mapped_chunks - base)) - 1
+            } else {
+                0
+            };
+            vec.push(AtomicU64::new(val));
+        }
+        Self {
+            ram,
+            chunk_count,
+            bits: vec.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn is_chunk_mapped(&self, chunk_idx: usize) -> bool {
+        if chunk_idx >= self.chunk_count {
+            return true;
+        }
+        let word = self.bits[chunk_idx >> 6].load(Ordering::Acquire);
+        (word & (1u64 << (chunk_idx & 63))) != 0
+    }
+
+    #[inline]
+    fn mark_chunk_mapped(&self, chunk_idx: usize) {
+        if chunk_idx < self.chunk_count {
+            self.bits[chunk_idx >> 6].fetch_or(1u64 << (chunk_idx & 63), Ordering::Release);
+        }
+    }
+
+    /// Returns `true` when every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is already
+    /// zeroed and mapped in NPT. Out-of-RAM GPAs return `true` (not demand-paged RAM).
+    #[inline]
+    pub fn is_range_mapped(&self, gpa: u64, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(start_off) = self.ram.gpa_to_offset(gpa, len) else {
+            return true;
+        };
+        let first = start_off >> 21;
+        let last = (start_off + len - 1) >> 21;
+        for chunk in first..=last {
+            if !self.is_chunk_mapped(chunk) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Owned 4-level AMD NPT hierarchy supporting mixed 2 MiB and 4 KiB mappings across 48-bit GPAs.
 pub struct NptTable {
     pml4: Box<NptPage>,
     pages: BTreeMap<u64, Box<NptPage>>,
     ram: GuestRamLayout,
+    guest_hpa: u64,
+    demand: Option<Arc<DemandRamBitmap>>,
+    demand_faults: u64,
 }
 
 impl NptTable {
-    /// Builds a fresh NPT mapping guest RAM across `[0, low_bytes)` and, when `size_bytes > 3 GiB`,
-    /// high RAM `[HIGH_RAM_GPA_BASE, HIGH_RAM_GPA_BASE + high_bytes)` via 2 MiB Write-Back leaf PDEs.
+    /// Builds a fresh NPT mapping all guest RAM upfront across `[0, low_bytes)` and high RAM
+    /// via 2 MiB Write-Back leaf PDEs (required when an IOMMU hardware device can DMA directly).
     pub fn new_guest_ram(guest_hpa: u64, size_bytes: usize) -> Result<Self, String> {
+        Self::new_guest_ram_inner(guest_hpa, size_bytes, None)
+    }
+
+    /// Builds a demand-zeroed NPT that maps only `[0, initial_mapped_bytes)` upfront (caller
+    /// must zero that prefix) and lazily zeroes + maps each remaining 2 MiB RAM chunk on its
+    /// first guest `VMEXIT_NPF` or host DMA write.
+    pub fn new_guest_ram_demand(
+        guest_hpa: u64,
+        size_bytes: usize,
+        initial_mapped_bytes: usize,
+    ) -> Result<Self, String> {
+        Self::new_guest_ram_inner(guest_hpa, size_bytes, Some(initial_mapped_bytes))
+    }
+
+    fn new_guest_ram_inner(
+        guest_hpa: u64,
+        size_bytes: usize,
+        demand_initial_bytes: Option<usize>,
+    ) -> Result<Self, String> {
         let size_u64 = size_bytes as u64;
         if size_bytes == 0
             || !guest_hpa.is_multiple_of(PAGE_2M)
@@ -69,28 +160,122 @@ impl NptTable {
             ));
         }
         let ram = GuestRamLayout::new(size_bytes);
+        let total_chunks = (ram.total_bytes() / PAGE_2M) as usize;
+        let pre_chunks = match demand_initial_bytes {
+            Some(init_bytes) => {
+                let clamped = (init_bytes as u64).min(ram.low_bytes());
+                ((clamped / PAGE_2M) as usize).max(1).min(total_chunks)
+            }
+            None => total_chunks,
+        };
+        let demand = (pre_chunks < total_chunks).then(|| Arc::new(DemandRamBitmap::new(ram, pre_chunks)));
         let mut table = Self {
             pml4: alloc_zeroed_page()?,
             pages: BTreeMap::new(),
             ram,
+            guest_hpa,
+            demand,
+            demand_faults: 0,
         };
         let mut pool = Vec::new();
-        let low_chunks = ram.low_bytes() / PAGE_2M;
-        for i in 0..low_chunks {
-            let gpa = i * PAGE_2M;
+        // Pre-allocate PD pages for every 1 GiB region overlapping guest RAM so lazy 2 MiB
+        // `fault_demand_ram` calls perform zero heap allocations inside VMEXIT_NPF.
+        for gib in 0..ram.low_bytes().div_ceil(1u64 << 30) {
+            table.ensure_pd_pa(gib << 30, &mut pool)?;
+        }
+        if ram.has_high_ram() {
+            for gib in 0..ram.high_bytes().div_ceil(1u64 << 30) {
+                table.ensure_pd_pa(HIGH_RAM_GPA_BASE + (gib << 30), &mut pool)?;
+            }
+        }
+        let low_chunks = (ram.low_bytes() / PAGE_2M) as usize;
+        let map_low = pre_chunks.min(low_chunks);
+        for i in 0..map_low {
+            let gpa = (i as u64) * PAGE_2M;
             let hpa = guest_hpa + gpa;
             let entry = (hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
             table.install_2m_leaf(gpa, entry, &mut pool)?;
         }
-        let high_chunks = ram.high_bytes() / PAGE_2M;
-        for i in 0..high_chunks {
-            let gpa = HIGH_RAM_GPA_BASE + i * PAGE_2M;
-            let hpa = guest_hpa + ram.low_bytes() + i * PAGE_2M;
-            let entry = (hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
-            table.install_2m_leaf(gpa, entry, &mut pool)?;
+        if pre_chunks > low_chunks {
+            let map_high = pre_chunks - low_chunks;
+            for i in 0..map_high {
+                let gpa = HIGH_RAM_GPA_BASE + (i as u64) * PAGE_2M;
+                let hpa = guest_hpa + ram.low_bytes() + (i as u64) * PAGE_2M;
+                let entry = (hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
+                table.install_2m_leaf(gpa, entry, &mut pool)?;
+            }
         }
         fence(Ordering::SeqCst);
         Ok(table)
+    }
+
+    /// Returns the lock-free demand-zero bitmap if this NPT uses lazy 2 MiB RAM zeroing.
+    pub fn demand_bitmap(&self) -> Option<Arc<DemandRamBitmap>> {
+        self.demand.clone()
+    }
+
+    /// Number of 2 MiB guest RAM chunks lazily zeroed and mapped after boot.
+    pub fn demand_fault_count(&self) -> u64 {
+        self.demand_faults
+    }
+
+    /// Lazily zeroes and maps the 2 MiB guest RAM chunk containing `gpa`.
+    /// Returns `Ok(true)` if `gpa` lies in guest RAM (and is now guaranteed mapped),
+    /// or `Ok(false)` if `gpa` is outside guest RAM (e.g. MMIO/PCI/LAPIC).
+    pub fn fault_demand_ram(&mut self, gpa: u64) -> Result<bool, String> {
+        let Some(off) = self.ram.gpa_to_offset(gpa, 1) else {
+            return Ok(false);
+        };
+        let chunk_idx = off >> 21;
+        match self.demand.as_ref() {
+            None => return Ok(false),
+            Some(bitmap) if bitmap.is_chunk_mapped(chunk_idx) => return Ok(true),
+            Some(_) => {}
+        }
+        let chunk_gpa = gpa & !(PAGE_2M - 1);
+        let chunk_hpa = self.guest_hpa + (chunk_idx as u64) * PAGE_2M;
+        unsafe {
+            core::ptr::write_bytes(chunk_hpa as *mut u8, 0, PAGE_2M as usize);
+        }
+        let entry = (chunk_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
+        let mut pool = Vec::new();
+        self.install_2m_leaf(chunk_gpa, entry, &mut pool)?;
+        fence(Ordering::SeqCst);
+        if let Some(ref bitmap) = self.demand {
+            bitmap.mark_chunk_mapped(chunk_idx);
+        }
+        self.demand_faults = self.demand_faults.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Ensures every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is zeroed and mapped
+    /// before a host DMA write touches that physical memory.
+    pub fn ensure_ram_range_mapped(&mut self, gpa: u64, len: usize) -> Result<(), String> {
+        if len == 0 {
+            return Ok(());
+        }
+        if self
+            .demand
+            .as_ref()
+            .is_none_or(|bitmap| bitmap.is_range_mapped(gpa, len))
+        {
+            return Ok(());
+        }
+        let Some(start_off) = self.ram.gpa_to_offset(gpa, len) else {
+            return Ok(());
+        };
+        let first = start_off >> 21;
+        let last = (start_off + len - 1) >> 21;
+        let low_chunks = (self.ram.low_bytes() / PAGE_2M) as usize;
+        for chunk in first..=last {
+            let chunk_gpa = if chunk < low_chunks {
+                (chunk as u64) * PAGE_2M
+            } else {
+                HIGH_RAM_GPA_BASE + ((chunk - low_chunks) as u64) * PAGE_2M
+            };
+            let _ = self.fault_demand_ram(chunk_gpa)?;
+        }
+        Ok(())
     }
 
     /// Physical address of the 4 KiB PML4 root page to write into `VMCB_N_CR3`.
@@ -499,6 +684,15 @@ impl NptTable {
             return;
         }
         let pd_pa = e3 & NPT_ADDR_MASK;
+        if self.demand.is_some() {
+            let gib_base = gpa & !((1u64 << 30) - 1);
+            if self
+                .ram
+                .overlaps_guest_ram(&(gib_base..gib_base + (1u64 << 30)))
+            {
+                return;
+            }
+        }
         let pd_empty = self
             .pages
             .get(&pd_pa)

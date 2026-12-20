@@ -53,6 +53,9 @@ pub(crate) const HC_AUDIO_SEND: u64 = 0xC4A0_0011;
 pub(crate) const HC_VFS_RO: u64 = cranos_runtime::vfs_bridge::HC_VFS_RO;
 pub(crate) const HC_OPEN_INBOX_POLL: u64 = 0xC4A0_0013;
 pub(crate) const HC_OPEN_INBOX_READ: u64 = 0xC4A0_0014;
+pub(crate) const HC_CLIPBOARD_PUT: u64 = 0xC4A0_001C;
+pub(crate) const HC_CLIPBOARD_POLL: u64 = 0xC4A0_001D;
+pub(crate) const HC_CLIPBOARD_GET: u64 = 0xC4A0_001E;
 pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
 pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -557,6 +560,55 @@ pub(crate) unsafe fn handle_open_inbox_read(
     let (chunk, _) = crate::live_window::read_open_inbox_chunk(id, offset as usize, max_len)?;
     unsafe {
         write_guest_user_bytes(mem, cr3, gva, &chunk)?;
+    }
+    Some(chunk.len() as u64)
+}
+
+pub(crate) unsafe fn handle_clipboard_put(
+    id: cranos_runtime::surface::Binding,
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    len: usize,
+) -> Option<u64> {
+    if len == 0 || len > cranos_runtime::clipboard::MAX_ENTRY_BYTES {
+        return None;
+    }
+    let mut buf = alloc::vec![0u8; len];
+    unsafe {
+        read_guest_user_bytes(mem, cr3, gva, &mut buf)?;
+    }
+    crate::clipboard::guest_put_bundle(id, &buf).ok()
+}
+
+pub(crate) fn handle_clipboard_poll(id: cranos_runtime::surface::Binding) -> u64 {
+    match crate::clipboard::guest_poll(id) {
+        Some((generation, len)) => ((len as u64) << 32) | (generation & 0xFFFF_FFFF),
+        None => 0,
+    }
+}
+
+pub(crate) unsafe fn handle_clipboard_get(
+    id: cranos_runtime::surface::Binding,
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    offset: u64,
+    want: u64,
+) -> Option<u64> {
+    if offset == u64::MAX {
+        let _ = crate::clipboard::guest_read_chunk(id, usize::MAX, 0);
+        return Some(0);
+    }
+    let max_len = (want as usize).min(65_536);
+    if max_len == 0 {
+        return Some(0);
+    }
+    let chunk = crate::clipboard::guest_read_chunk(id, offset as usize, max_len)?;
+    if !chunk.is_empty() {
+        unsafe {
+            write_guest_user_bytes(mem, cr3, gva, &chunk)?;
+        }
     }
     Some(chunk.len() as u64)
 }
@@ -2703,6 +2755,60 @@ impl VmExecState<'_> {
                         let val = if let Some(Window::Application(id, ..)) = self.window {
                             unsafe {
                                 handle_open_inbox_read(
+                                    id,
+                                    &self.mem,
+                                    cr3,
+                                    self.regs.rbx,
+                                    self.regs.rcx,
+                                    self.regs.rdx,
+                                )
+                            }
+                            .unwrap_or(u64::MAX)
+                        } else {
+                            u64::MAX
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
+                    HC_CLIPBOARD_PUT => {
+                        let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let val = if let Some(Window::Application(id, ..)) = self.window {
+                            unsafe {
+                                handle_clipboard_put(
+                                    id,
+                                    &self.mem,
+                                    cr3,
+                                    self.regs.rbx,
+                                    self.regs.rcx as usize,
+                                )
+                            }
+                            .unwrap_or(u64::MAX)
+                        } else {
+                            u64::MAX
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
+                    HC_CLIPBOARD_POLL => {
+                        let val = if let Some(Window::Application(id, ..)) = self.window {
+                            handle_clipboard_poll(id)
+                        } else {
+                            0
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
+                    HC_CLIPBOARD_GET => {
+                        let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let val = if let Some(Window::Application(id, ..)) = self.window {
+                            unsafe {
+                                handle_clipboard_get(
                                     id,
                                     &self.mem,
                                     cr3,

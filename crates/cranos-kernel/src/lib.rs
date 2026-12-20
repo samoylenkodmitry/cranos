@@ -11,6 +11,7 @@ mod boot_trace;
 mod startup;
 mod build_job;
 mod build_service;
+mod clipboard;
 mod live_window;
 mod compose_rt;
 mod cpu;
@@ -3938,6 +3939,50 @@ fn kernel_main(
                         start_prompt(&shared, &mut session, text, false, false, max_tok);
                     }
                 }
+                UiAction::ApproveClipboard(binding) => {
+                    let now = cpu::now_nanos();
+                    let msg = match clipboard::approve_container(binding) {
+                        Ok((g, label)) => format!("Clipboard #{g} sent to {label}"),
+                        Err(e) => format!("Clipboard: {e}"),
+                    };
+                    let mut sh = shared.borrow_mut();
+                    sh.desktop.show_toast(msg, now);
+                    sh.notify();
+                }
+                UiAction::ToggleContainerClipboardPolicy(binding) => {
+                    let now = cpu::now_nanos();
+                    if let Some((pol, label)) = clipboard::toggle_container_policy(binding) {
+                        let mut sh = shared.borrow_mut();
+                        sh.desktop.show_toast(
+                            format!("{label} clipboard policy: {}", pol.label()),
+                            now,
+                        );
+                        sh.notify();
+                    }
+                }
+                UiAction::SelectClipboardEntry(generation) => {
+                    let now = cpu::now_nanos();
+                    if let Some(new_gen) = clipboard::select_history(generation) {
+                        let mut sh = shared.borrow_mut();
+                        sh.desktop.show_toast(
+                            format!("Active clipboard set to #{new_gen}"),
+                            now,
+                        );
+                        sh.notify();
+                    }
+                }
+                UiAction::DeleteClipboardEntry(generation) => {
+                    if clipboard::remove_history(generation) {
+                        shared.borrow_mut().notify();
+                    }
+                }
+                UiAction::ClearClipboard => {
+                    let now = cpu::now_nanos();
+                    clipboard::clear_history();
+                    let mut sh = shared.borrow_mut();
+                    sh.desktop.show_toast(String::from("Clipboard cleared"), now);
+                    sh.notify();
+                }
                 UiAction::SetPowerProfile(name) => {
                     let prof = match name {
                         "Quiet" => power::PowerProfile::Quiet,
@@ -5541,6 +5586,16 @@ fn kernel_main(
         }
         if desktop_bridge::sync_on_bsp(&mut shared.borrow_mut()) {
             force_render = true;
+        }
+        {
+            static LAST_CLIP_REV: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let cur_clip_rev = clipboard::revision();
+            if cur_clip_rev != LAST_CLIP_REV.load(core::sync::atomic::Ordering::Relaxed) {
+                LAST_CLIP_REV.store(cur_clip_rev, core::sync::atomic::Ordering::Relaxed);
+                shared.borrow_mut().notify();
+                force_render = true;
+            }
         }
         let apps_changed = interactive::poll() | native::poll();
         if tasks::poll() || apps_changed || compose_rt::take_needs_recompose() {

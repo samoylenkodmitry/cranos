@@ -36,8 +36,8 @@ use crate::pci_passthrough::GpuPassthroughRuntime;
 use crate::smp::ApHandle;
 use crate::svm::{
     EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_AUDIO_SEND, HC_CANCEL_ON_DISPLAY, HC_CANCEL_ON_UNMAP,
-    HC_CLOCK, HC_GPU_SVC_RECV, HC_GPU_SVC_SEND, HC_NET_RECV, HC_NET_SEND, HC_OPEN_INBOX_POLL,
-    HC_OPEN_INBOX_READ, HC_SHUTDOWN,
+    HC_CLIPBOARD_GET, HC_CLIPBOARD_POLL, HC_CLIPBOARD_PUT, HC_CLOCK, HC_GPU_SVC_RECV,
+    HC_GPU_SVC_SEND, HC_NET_RECV, HC_NET_SEND, HC_OPEN_INBOX_POLL, HC_OPEN_INBOX_READ, HC_SHUTDOWN,
     HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_VFS_RO, HC_WINDOW_MARK, HC_WINDOW_POLL_EVENT,
     HC_WINDOW_PRESENT, HC_WINDOW_PRESENT_GVA, HC_WINDOW_XRGB_GVA, INTERCEPT_XSETBV, LAST_WINDOW_H,
     LAST_WINDOW_PRESENTS, LAST_WINDOW_W, MAX_VM_WINDOW_H, MAX_VM_WINDOW_W, MSR_EFER,
@@ -51,7 +51,8 @@ use crate::svm::{
     VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA, VMCB_MSRPM_BASE_PA, VMCB_N_CR3,
     VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMEXIT_CPUID, VMEXIT_HLT, VMEXIT_INTR,
     VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL, VMEXIT_XSETBV,
-    Window, XsaveState, fill_alpha_opaque_swar, handle_gpu_svc_recv, handle_gpu_svc_send,
+    Window, XsaveState, fill_alpha_opaque_swar, handle_clipboard_get, handle_clipboard_poll,
+    handle_clipboard_put, handle_gpu_svc_recv, handle_gpu_svc_send,
     handle_guest_xsetbv, handle_open_inbox_poll, handle_open_inbox_read,
     handle_storage_svc_hello, handle_storage_svc_recv, handle_storage_svc_send,
     handle_vfs_ro_hypercall, handle_zygote_event, handle_zygote_hello, handle_zygote_recv,
@@ -2631,6 +2632,50 @@ pub(super) unsafe fn run_vcpu_slice(
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
                                 handle_open_inbox_read(
+                                    id,
+                                    &shared.mem,
+                                    cr3,
+                                    regs.rbx,
+                                    regs.rcx,
+                                    regs.rdx,
+                                )
+                                .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_CLIPBOARD_PUT => {
+                            let cr3 = rd_u64(v, SAVE_CR3);
+                            let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                handle_clipboard_put(
+                                    id,
+                                    &shared.mem,
+                                    cr3,
+                                    regs.rbx,
+                                    regs.rcx as usize,
+                                )
+                                .unwrap_or(u64::MAX)
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_CLIPBOARD_POLL => {
+                            let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                handle_clipboard_poll(id)
+                            } else {
+                                0
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_CLIPBOARD_GET => {
+                            let cr3 = rd_u64(v, SAVE_CR3);
+                            let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                handle_clipboard_get(
                                     id,
                                     &shared.mem,
                                     cr3,

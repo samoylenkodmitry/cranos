@@ -507,6 +507,68 @@ pub fn WindowFrame(
                                     .horizontal_arrangement(LinearArrangement::spaced_by(7.0))
                                     .vertical_alignment(VerticalAlignment::CenterVertically),
                                 move || {
+                                    if id == AppId::Guest
+                                        && let Some(binding) = crate::live_window::active_binding()
+                                    {
+                                        let clip = crate::clipboard::ui_snapshot(Some(binding));
+                                        let s_paste = Rc::clone(&sm);
+                                        let needs = clip.focused_needs_approval;
+                                        let has_clip = clip.current_gen > 0;
+                                        let paste_lbl = if needs {
+                                            String::from("Paste Clip *")
+                                        } else {
+                                            String::from("Paste Clip")
+                                        };
+                                        let (pbg, pfg) = if needs {
+                                            (
+                                                Color::from_rgb_u8(120, 72, 16),
+                                                Color::from_rgb_u8(254, 240, 138),
+                                            )
+                                        } else if has_clip {
+                                            (
+                                                Color::from_rgb_u8(26, 42, 68),
+                                                Color::from_rgb_u8(186, 230, 253),
+                                            )
+                                        } else {
+                                            (
+                                                Color::from_rgb_u8(20, 30, 48),
+                                                Color::from_rgb_u8(116, 134, 162),
+                                            )
+                                        };
+                                        DeBtn(paste_lbl, pbg, pfg, move || {
+                                            s_paste
+                                                .borrow_mut()
+                                                .actions
+                                                .push(UiAction::ApproveClipboard(binding));
+                                        });
+                                        let s_pol = Rc::clone(&sm);
+                                        let is_auto = clip.focused_policy
+                                            == cranos_runtime::clipboard::ClipboardPolicy::Auto;
+                                        DeBtn(
+                                            if is_auto {
+                                                String::from("Clip: Auto")
+                                            } else {
+                                                String::from("Clip: Manual")
+                                            },
+                                            if is_auto {
+                                                Color::from_rgb_u8(18, 72, 48)
+                                            } else {
+                                                Color::from_rgb_u8(24, 34, 52)
+                                            },
+                                            if is_auto {
+                                                Color::from_rgb_u8(134, 239, 172)
+                                            } else {
+                                                Color::from_rgb_u8(164, 178, 200)
+                                            },
+                                            move || {
+                                                s_pol.borrow_mut().actions.push(
+                                                    UiAction::ToggleContainerClipboardPolicy(
+                                                        binding,
+                                                    ),
+                                                );
+                                            },
+                                        );
+                                    }
                                     if let Some(from) = surface && crate::live_window::has_apps() {
                                         let picker = Rc::clone(&sm);
                                         DeBtn("Apps".into(), Color::from_rgb_u8(33, 88, 149),

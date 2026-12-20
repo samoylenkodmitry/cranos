@@ -1,5 +1,6 @@
 // Copy an X11 root window into the CranOS guest surface. Run in the Linux guest only.
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
@@ -12,9 +13,263 @@
 #include "desktop_mirror.h"
 
 #ifndef CRANOS_X11_TEST
+#include "clipboard_wire.h"
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     __asm__ volatile("vmmcall" : "+a"(op) : "b"(ptr), "c"(dims), "d"(stride) : "memory");
     return op;
+}
+
+struct x11_clip_state {
+    Window win;
+    Atom a_clipboard;
+    Atom a_targets;
+    Atom a_utf8_string;
+    Atom a_prop;
+    Window last_owner;
+    unsigned poll_ticks;
+    struct clip_bundle host;
+    /* Guest->host capture state */
+    int capturing;
+    int stage_targets;
+    Atom targets[CLIP_MAX_OFFERINGS];
+    unsigned target_count;
+    unsigned target_idx;
+    struct clip_bundle cap;
+    struct clip_bundle last_sent;
+};
+
+static int xclip_bundles_equal(const struct clip_bundle *a, const struct clip_bundle *b) {
+    if (a->count != b->count)
+        return 0;
+    for (unsigned i = 0; i < a->count; ++i) {
+        if (strcmp(a->items[i].mime, b->items[i].mime) != 0 ||
+            a->items[i].len != b->items[i].len)
+            return 0;
+        if (a->items[i].len > 0 && memcmp(a->items[i].data, b->items[i].data, a->items[i].len) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+static void xclip_init(Display *d, Window root, struct x11_clip_state *xc) {
+    memset(xc, 0, sizeof(*xc));
+    xc->win = XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0);
+    xc->a_clipboard = XInternAtom(d, "CLIPBOARD", False);
+    xc->a_targets = XInternAtom(d, "TARGETS", False);
+    xc->a_utf8_string = XInternAtom(d, "UTF8_STRING", False);
+    xc->a_prop = XInternAtom(d, "CRANOS_CLIP_DATA", False);
+}
+
+static void xclip_handle_selection_request(Display *d, struct x11_clip_state *xc,
+                                           const XSelectionRequestEvent *req) {
+    XEvent resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.xselection.type = SelectionNotify;
+    resp.xselection.display = req->display;
+    resp.xselection.requestor = req->requestor;
+    resp.xselection.selection = req->selection;
+    resp.xselection.target = req->target;
+    resp.xselection.time = req->time;
+    resp.xselection.property = None;
+
+    Atom prop = req->property == None ? req->target : req->property;
+    if (req->selection == xc->a_clipboard && xc->host.count > 0) {
+        if (req->target == xc->a_targets) {
+            Atom list[CLIP_MAX_OFFERINGS + 4];
+            unsigned n = 0;
+            list[n++] = xc->a_targets;
+            if (clip_bundle_find(&xc->host, "text/plain;charset=utf-8")) {
+                list[n++] = xc->a_utf8_string;
+                list[n++] = XA_STRING;
+            }
+            for (unsigned i = 0; i < xc->host.count && n < CLIP_MAX_OFFERINGS + 3; ++i)
+                list[n++] = XInternAtom(d, xc->host.items[i].mime, False);
+            XChangeProperty(d, req->requestor, prop, XA_ATOM, 32, PropModeReplace,
+                            (const unsigned char *)list, (int)n);
+            resp.xselection.property = prop;
+        } else {
+            const struct clip_offering *off = NULL;
+            if (req->target == xc->a_utf8_string || req->target == XA_STRING) {
+                off = clip_bundle_find(&xc->host, "text/plain;charset=utf-8");
+            } else {
+                char *name = XGetAtomName(d, req->target);
+                if (name) {
+                    off = clip_bundle_find(&xc->host, name);
+                    XFree(name);
+                }
+            }
+            if (off) {
+                XChangeProperty(d, req->requestor, prop, req->target, 8, PropModeReplace,
+                                off->data ? off->data : (const unsigned char *)"",
+                                (int)off->len);
+                resp.xselection.property = prop;
+            }
+        }
+    }
+    XSendEvent(d, req->requestor, False, 0, &resp);
+    XFlush(d);
+}
+
+static void xclip_finish_capture(struct x11_clip_state *xc) {
+    if (xc->cap.count > 0 && !xclip_bundles_equal(&xc->cap, &xc->last_sent)) {
+        size_t wlen = 0;
+        unsigned char *wire = clip_encode_wire(&xc->cap, &wlen);
+        if (wire && wlen >= 8) {
+            for (size_t p = 0; p < wlen; p += 4096)
+                (void)((const volatile unsigned char *)wire)[p];
+            (void)((const volatile unsigned char *)wire)[wlen - 1];
+            (void)call(HC_CLIPBOARD_PUT, (uintptr_t)wire, (uint64_t)wlen, 0);
+            free(wire);
+        }
+        clip_bundle_clear(&xc->last_sent);
+        xc->last_sent = xc->cap;
+        memset(&xc->cap, 0, sizeof(xc->cap));
+    } else {
+        clip_bundle_clear(&xc->cap);
+    }
+    xc->capturing = 0;
+    xc->stage_targets = 0;
+    xc->target_count = 0;
+    xc->target_idx = 0;
+}
+
+static void xclip_request_next(Display *d, struct x11_clip_state *xc) {
+    if (xc->target_idx >= xc->target_count) {
+        xclip_finish_capture(xc);
+        return;
+    }
+    XConvertSelection(d, xc->a_clipboard, xc->targets[xc->target_idx],
+                      xc->a_prop, xc->win, CurrentTime);
+    XFlush(d);
+}
+
+static void xclip_handle_selection_notify(Display *d, struct x11_clip_state *xc,
+                                          const XSelectionEvent *ev) {
+    if (!xc->capturing || ev->selection != xc->a_clipboard)
+        return;
+    if (ev->property == None) {
+        if (xc->stage_targets) {
+            xclip_finish_capture(xc);
+        } else {
+            ++xc->target_idx;
+            xclip_request_next(d, xc);
+        }
+        return;
+    }
+    Atom actual_type = None;
+    int actual_fmt = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char *data = NULL;
+    if (XGetWindowProperty(d, xc->win, xc->a_prop, 0, (long)(CLIP_MAX_BYTES / 4), True,
+                           AnyPropertyType, &actual_type, &actual_fmt, &nitems,
+                           &bytes_after, &data) != Success || !data) {
+        if (xc->stage_targets) {
+            xclip_finish_capture(xc);
+        } else {
+            ++xc->target_idx;
+            xclip_request_next(d, xc);
+        }
+        return;
+    }
+    if (xc->stage_targets) {
+        xc->stage_targets = 0;
+        xc->target_count = 0;
+        if (actual_type == XA_ATOM && actual_fmt == 32) {
+            const Atom *atoms = (const Atom *)data;
+            for (unsigned long i = 0; i < nitems && xc->target_count < CLIP_MAX_OFFERINGS; ++i) {
+                if (atoms[i] == xc->a_utf8_string || atoms[i] == XA_STRING) {
+                    xc->targets[xc->target_count++] = atoms[i];
+                    continue;
+                }
+                char *name = XGetAtomName(d, atoms[i]);
+                if (name) {
+                    if (clip_is_valid_mime(name))
+                        xc->targets[xc->target_count++] = atoms[i];
+                    XFree(name);
+                }
+            }
+        }
+        XFree(data);
+        xc->target_idx = 0;
+        xclip_request_next(d, xc);
+        return;
+    }
+    if (actual_fmt == 8 && xc->target_idx < xc->target_count) {
+        Atom t = xc->targets[xc->target_idx];
+        if (t == xc->a_utf8_string) {
+            (void)clip_bundle_add(&xc->cap, "text/plain;charset=utf-8", data, (size_t)nitems);
+        } else if (t == XA_STRING) {
+            (void)clip_bundle_add(&xc->cap, "text/plain", data, (size_t)nitems);
+        } else {
+            char *name = XGetAtomName(d, t);
+            if (name) {
+                (void)clip_bundle_add(&xc->cap, name, data, (size_t)nitems);
+                XFree(name);
+            }
+        }
+    }
+    XFree(data);
+    ++xc->target_idx;
+    xclip_request_next(d, xc);
+}
+
+static void xclip_tick(Display *d, struct x11_clip_state *xc) {
+    /* 1. Host -> Guest approved clipboard delivery. */
+    uint64_t info = call(HC_CLIPBOARD_POLL, 0, 0, 0);
+    if (info && info != UINT64_MAX) {
+        size_t total = (size_t)(info >> 32);
+        if (total >= 8 && total <= CLIP_MAX_BYTES) {
+            unsigned char *wire = malloc(total);
+            if (wire) {
+                for (size_t p = 0; p < total; p += 4096)
+                    ((volatile unsigned char *)wire)[p] = 0;
+                ((volatile unsigned char *)wire)[total - 1] = 0;
+                size_t off = 0;
+                int ok = 1;
+                while (off < total) {
+                    size_t want = total - off;
+                    if (want > 65536)
+                        want = 65536;
+                    uint64_t got = call(HC_CLIPBOARD_GET, (uintptr_t)(wire + off),
+                                        (uint64_t)off, (uint64_t)want);
+                    if (!got || got == UINT64_MAX || got > want) {
+                        ok = 0;
+                        break;
+                    }
+                    off += (size_t)got;
+                }
+                (void)call(HC_CLIPBOARD_GET, 0, UINT64_MAX, 0);
+                if (ok) {
+                    struct clip_bundle decoded;
+                    memset(&decoded, 0, sizeof(decoded));
+                    if (clip_decode_wire(wire, total, &decoded) == 0) {
+                        clip_bundle_clear(&xc->host);
+                        xc->host = decoded;
+                        XSetSelectionOwner(d, xc->a_clipboard, xc->win, CurrentTime);
+                        xc->last_owner = xc->win;
+                        XFlush(d);
+                    }
+                }
+                free(wire);
+            }
+        } else {
+            (void)call(HC_CLIPBOARD_GET, 0, UINT64_MAX, 0);
+        }
+    }
+
+    /* 2. Guest -> Host immediate capture whenever an X11 client owns CLIPBOARD. */
+    if (!xc->capturing && (++xc->poll_ticks % 200u) == 0u) {
+        Window owner = XGetSelectionOwner(d, xc->a_clipboard);
+        if (owner != None && owner != xc->win) {
+            xc->last_owner = owner;
+            clip_bundle_clear(&xc->cap);
+            xc->capturing = 1;
+            xc->stage_targets = 1;
+            XConvertSelection(d, xc->a_clipboard, xc->a_targets, xc->a_prop,
+                              xc->win, CurrentTime);
+            XFlush(d);
+        }
+    }
 }
 #endif
 
@@ -51,6 +306,10 @@ int main(void) {
         ? XDamageCreate(d, root, XDamageReportNonEmpty) : None;
     int started = 0, dirty = 1;
     unsigned idle = 0;
+#ifndef CRANOS_X11_TEST
+    struct x11_clip_state xclip;
+    xclip_init(d, root, &xclip);
+#endif
     for (;;) {
         // Keep polling input when the display is idle. A periodic refresh
         // covers servers that omit notifications for child windows.
@@ -61,7 +320,16 @@ int main(void) {
             XNextEvent(d, &ev);
             if (damage && ev.type == damage_event + XDamageNotify)
                 dirty = 1;
+#ifndef CRANOS_X11_TEST
+            else if (ev.type == SelectionRequest)
+                xclip_handle_selection_request(d, &xclip, &ev.xselectionrequest);
+            else if (ev.type == SelectionNotify)
+                xclip_handle_selection_notify(d, &xclip, &ev.xselection);
+#endif
         }
+#ifndef CRANOS_X11_TEST
+        xclip_tick(d, &xclip);
+#endif
         // Keep damage pending until we actually sample the latest frame.
         if (dirty && (!started || !mirror.interval || mirror_ready(&mirror, probe_clock()))) {
             if (mirror.streaming)

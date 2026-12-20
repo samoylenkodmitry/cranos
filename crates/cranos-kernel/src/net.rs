@@ -2984,6 +2984,62 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "500 Internal Server Error", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/clipboard" {
+            let body = crate::clipboard::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/clipboard" {
+            let body_res: Result<String, String> = (|| {
+                let val: serde_json::Value =
+                    serde_json::from_str(body_part).map_err(|_| String::from("invalid JSON"))?;
+                if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
+                    let g = crate::clipboard::set_host_text("API", text)
+                        .map_err(String::from)?;
+                    return Ok(format!("{{\"ok\":true,\"generation\":{g}}}\n"));
+                }
+                match val.get("action").and_then(|v| v.as_str()) {
+                    Some("approve") => {
+                        let binding = crate::live_window::active_binding()
+                            .ok_or_else(|| String::from("no active container"))?;
+                        let (g, label) = crate::clipboard::approve_container(binding)
+                            .map_err(String::from)?;
+                        Ok(format!(
+                            "{{\"ok\":true,\"generation\":{g},\"container\":\"{}\"}}\n",
+                            crate::tools::json_escape(&label)
+                        ))
+                    }
+                    Some("policy") => {
+                        let mode = val
+                            .get("mode")
+                            .and_then(|v| v.as_str())
+                            .and_then(cranos_runtime::clipboard::ClipboardPolicy::parse)
+                            .ok_or_else(|| String::from("expected mode: manual or auto"))?;
+                        let binding = crate::live_window::active_binding()
+                            .ok_or_else(|| String::from("no active container"))?;
+                        let label = crate::clipboard::set_container_policy(binding, mode)
+                            .ok_or_else(|| String::from("container not registered"))?;
+                        Ok(format!(
+                            "{{\"ok\":true,\"policy\":\"{}\",\"container\":\"{}\"}}\n",
+                            mode.as_str(),
+                            crate::tools::json_escape(&label)
+                        ))
+                    }
+                    Some("clear") => {
+                        crate::clipboard::clear_history();
+                        Ok(String::from("{\"ok\":true,\"cleared\":true}\n"))
+                    }
+                    _ => Err(String::from("expected text or action (approve|policy|clear)")),
+                }
+            })();
+            match body_res {
+                Ok(b) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &b),
+                Err(e) => {
+                    let b = format!(
+                        "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                        crate::tools::json_escape(&e)
+                    );
+                    self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &b);
+                }
+            }
         } else if method == "GET" && path_base == "/vm/window" {
             let body = crate::live_window::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

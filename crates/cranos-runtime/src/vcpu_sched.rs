@@ -1,0 +1,621 @@
+//! Pure preemptive multi-VM AP vCPU runqueue and ASID allocator for AMD `SVM`.
+//!
+//! Multiplexes up to [`MAX_POOL_SLOTS`] concurrent multi-vCPU Linux containers (each up to
+//! [`MAX_VM_VCPUS`] vCPUs) across an elastic pool of physical AP cores (`1..=MAX_POOL_APS`):
+//! - Zero preemption when uncontended (`runnable_count == 0`): active vCPUs stay warm on
+//!   their physical AP with zero context-switch overhead.
+//! - Fair preemptive round-robin time-slicing when oversubscribed, with mild L2 cache
+//!   affinity (`last_ap_idx`) and distinct hardware ASIDs per vCPU so TLBs survive preemption.
+//! - Instant IPI wakeups on cross-vCPU IPIs, Venus completions, SIPIs, and timer deadlines,
+//!   with a `wake_pending` latch that eliminates lost wakeups during `Running -> Halted`.
+//! - Dynamic AP draining so dedicated-AP consumers (e.g. `gpu-service` or Direct-GPU) can
+//!   reclaim APs cleanly and idle systems return 100% of APs to `parallel_run`.
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use crate::guest_memory::SLOTS;
+use crate::mp_table::MAX_VM_VCPUS;
+
+/// Maximum concurrent application VMs multiplexed on the shared AP vCPU pool (`APP_SLOTS = 6`).
+pub const MAX_POOL_SLOTS: usize = SLOTS - 2;
+/// Maximum physical AP worker threads managed by the shared pool.
+pub const MAX_POOL_APS: usize = 32;
+/// Default preemptive time-slice duration in microseconds when another vCPU is runnable.
+pub const DEFAULT_SLICE_US: u64 = 2_000;
+
+/// Unique identifier for one pooled guest vCPU (`slot` in `0..MAX_POOL_SLOTS`, `vcpu_id` in `0..8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VcpuKey {
+    pub slot: u8,
+    pub vcpu_id: u8,
+}
+
+impl VcpuKey {
+    #[inline]
+    pub const fn new(slot: usize, vcpu_id: usize) -> Self {
+        Self {
+            slot: slot as u8,
+            vcpu_id: vcpu_id as u8,
+        }
+    }
+}
+
+/// Lifecycle state of one pooled guest vCPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VcpuRunState {
+    Empty,
+    WaitingSipi,
+    Runnable,
+    Running { ap_idx: u8 },
+    Halted { deadline_tsc: Option<u64>, poll_1ms: bool },
+    Exited,
+}
+
+/// Outcome reported by an AP worker when a vCPU slice returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldOutcome {
+    /// Time slice expired while another vCPU was runnable (or worker is draining).
+    Preempted,
+    /// Guest executed `HLT` with no immediately deliverable interrupt.
+    Halted { deadline_tsc: Option<u64>, poll_1ms: bool },
+    /// Guest vCPU exited permanently (shutdown, stop, or fatal exit).
+    Exited,
+}
+
+/// Decision returned by [`PoolScheduler::pick_next`] to an AP worker thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickDecision {
+    /// Run `key` on this AP (with `asid` and `force_tlb_flush` if ASID wrapped since last run).
+    Run {
+        key: VcpuKey,
+        asid: u32,
+        force_tlb_flush: bool,
+    },
+    /// No runnable vCPU; arm LAPIC oneshot timer for `earliest_deadline` / `need_1ms_poll` and `HLT`.
+    Sleep {
+        earliest_deadline: Option<u64>,
+        need_1ms_poll: bool,
+    },
+    /// Worker has been asked to drain and exit back to `smp.rs`.
+    ExitWorker,
+}
+
+/// Snapshot of pool scheduler telemetry for diagnostics and `/vm/status`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    pub active_workers: usize,
+    pub pooled_vms: usize,
+    pub runnable_vcpus: usize,
+    pub preemptions: u64,
+    pub wakeups: u64,
+    pub migrations: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ApWorkerSlot {
+    active: bool,
+    apic_id: u32,
+    sleeping: bool,
+    draining: bool,
+    current: Option<VcpuKey>,
+    asid_epoch: u64,
+}
+
+impl ApWorkerSlot {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            apic_id: u32::MAX,
+            sleeping: false,
+            draining: false,
+            current: None,
+            asid_epoch: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VcpuSlot {
+    state: VcpuRunState,
+    wake_pending: bool,
+    asid: u32,
+    last_ap_idx: u8,
+}
+
+impl VcpuSlot {
+    const fn empty() -> Self {
+        Self {
+            state: VcpuRunState::Empty,
+            wake_pending: false,
+            asid: 1,
+            last_ap_idx: u8::MAX,
+        }
+    }
+}
+
+/// Pure preemptive multi-VM vCPU scheduler over an elastic pool of physical AP workers.
+pub struct PoolScheduler {
+    workers: [ApWorkerSlot; MAX_POOL_APS],
+    vcpus: [[VcpuSlot; MAX_VM_VCPUS]; MAX_POOL_SLOTS],
+    vm_active: [bool; MAX_POOL_SLOTS],
+    vm_vcpu_counts: [u8; MAX_POOL_SLOTS],
+    runq: VecDeque<VcpuKey>,
+    max_asid: u32,
+    next_asid: u32,
+    asid_epoch: u64,
+    preemptions: u64,
+    wakeups: u64,
+    migrations: u64,
+}
+
+impl PoolScheduler {
+    /// Creates an empty pool scheduler supporting hardware ASIDs `1..=max_asid.clamp(2, 65535) - 1`.
+    pub fn new(nasid: u32) -> Self {
+        // Reserve ASID 1 for non-pooled dedicated/BSP VMs; pooled VMs cycle `2..=max_asid`
+        // when `nasid >= 4`, falling back to ASID 1 + forced TLB flush when `nasid < 4`.
+        let max_asid = nasid.min(65_535).saturating_sub(1).max(1);
+        Self {
+            workers: [ApWorkerSlot::empty(); MAX_POOL_APS],
+            vcpus: [[VcpuSlot::empty(); MAX_VM_VCPUS]; MAX_POOL_SLOTS],
+            vm_active: [false; MAX_POOL_SLOTS],
+            vm_vcpu_counts: [0; MAX_POOL_SLOTS],
+            runq: VecDeque::with_capacity(MAX_POOL_SLOTS * MAX_VM_VCPUS),
+            max_asid,
+            next_asid: if max_asid >= 2 { 2 } else { 1 },
+            asid_epoch: 1,
+            preemptions: 0,
+            wakeups: 0,
+            migrations: 0,
+        }
+    }
+
+    /// Updates hardware `nasid` once SVM capabilities have been probed.
+    pub fn set_nasid(&mut self, nasid: u32) {
+        let max_asid = nasid.min(65_535).saturating_sub(1).max(1);
+        if max_asid != self.max_asid {
+            self.max_asid = max_asid;
+            self.next_asid = if max_asid >= 2 { 2 } else { 1 };
+            self.asid_epoch = self.asid_epoch.wrapping_add(1);
+        }
+    }
+
+    fn alloc_asid(&mut self) -> (u32, bool) {
+        if self.max_asid < 2 {
+            self.asid_epoch = self.asid_epoch.wrapping_add(1);
+            return (1, true);
+        }
+        let asid = self.next_asid;
+        let wrapped = if self.next_asid >= self.max_asid {
+            self.next_asid = 2;
+            self.asid_epoch = self.asid_epoch.wrapping_add(1);
+            true
+        } else {
+            self.next_asid += 1;
+            false
+        };
+        (asid, wrapped)
+    }
+
+    /// Adds a physical AP worker to the pool and returns its pool `ap_idx`.
+    pub fn add_worker(&mut self, apic_id: u32) -> Option<usize> {
+        let idx = self.workers.iter().position(|w| !w.active)?;
+        self.workers[idx] = ApWorkerSlot {
+            active: true,
+            apic_id,
+            sleeping: true,
+            draining: false,
+            current: None,
+            asid_epoch: 0,
+        };
+        Some(idx)
+    }
+
+    /// Marks `ap_idx` inactive after the physical AP thread has exited cleanly.
+    pub fn remove_worker(&mut self, ap_idx: usize) {
+        if let Some(w) = self.workers.get_mut(ap_idx) {
+            *w = ApWorkerSlot::empty();
+        }
+    }
+
+    /// Requests up to `count` highest-index non-draining workers to exit gracefully and
+    /// returns `(ap_idx, apic_id)` pairs to IPI immediately.
+    pub fn request_drain_workers(&mut self, count: usize) -> Vec<(usize, u32)> {
+        let mut out = Vec::new();
+        if count == 0 {
+            return out;
+        }
+        for idx in (0..MAX_POOL_APS).rev() {
+            if out.len() >= count {
+                break;
+            }
+            let w = &mut self.workers[idx];
+            if w.active && !w.draining {
+                w.draining = true;
+                out.push((idx, w.apic_id));
+            }
+        }
+        out
+    }
+
+    /// Number of currently active (non-draining) pool AP workers.
+    pub fn active_worker_count(&self) -> usize {
+        self.workers.iter().filter(|w| w.active && !w.draining).count()
+    }
+
+    /// Total physical worker slots currently occupied (including draining ones).
+    pub fn total_worker_count(&self) -> usize {
+        self.workers.iter().filter(|w| w.active).count()
+    }
+
+    /// Number of currently registered pooled VMs.
+    pub fn active_vm_count(&self) -> usize {
+        self.vm_active.iter().filter(|&&a| a).count()
+    }
+
+    /// Number of vCPUs currently sitting in the runnable queue.
+    #[inline]
+    pub fn runnable_count(&self) -> usize {
+        self.runq.len()
+    }
+
+    /// Returns `true` if worker `ap_idx` has been requested to drain.
+    #[inline]
+    pub fn is_worker_draining(&self, ap_idx: usize) -> bool {
+        self.workers.get(ap_idx).is_some_and(|w| w.draining)
+    }
+
+    /// Returns a snapshot of scheduler telemetry.
+    pub fn stats(&self) -> PoolStats {
+        PoolStats {
+            active_workers: self.active_worker_count(),
+            pooled_vms: self.active_vm_count(),
+            runnable_vcpus: self.runq.len(),
+            preemptions: self.preemptions,
+            wakeups: self.wakeups,
+            migrations: self.migrations,
+        }
+    }
+
+    /// Registers a multi-vCPU VM on `slot` (`0..MAX_POOL_SLOTS`), queueing vCPU 0 as `Runnable`
+    /// and vCPUs `1..vcpu_count` as `WaitingSipi`. Returns `(vm_asid, optional_idle_ap_to_wake)`.
+    pub fn register_vm(&mut self, slot: usize, vcpu_count: usize) -> Option<(u32, Option<u32>)> {
+        if slot >= MAX_POOL_SLOTS
+            || self.vm_active[slot]
+            || !(1..=MAX_VM_VCPUS).contains(&vcpu_count)
+        {
+            return None;
+        }
+        self.vm_active[slot] = true;
+        self.vm_vcpu_counts[slot] = vcpu_count as u8;
+        let mut first_asid = 1u32;
+        for v in 0..MAX_VM_VCPUS {
+            self.vcpus[slot][v] = if v < vcpu_count {
+                // Every vCPU gets its own distinct hardware ASID so two vCPUs of the same VM
+                // never share stale guest GVA->GPA TLB entries when time-sliced on one AP core.
+                let (asid, _) = self.alloc_asid();
+                if v == 0 {
+                    first_asid = asid;
+                }
+                VcpuSlot {
+                    state: if v == 0 {
+                        VcpuRunState::Runnable
+                    } else {
+                        VcpuRunState::WaitingSipi
+                    },
+                    wake_pending: false,
+                    asid,
+                    last_ap_idx: u8::MAX,
+                }
+            } else {
+                VcpuSlot::empty()
+            };
+        }
+        self.runq.push_back(VcpuKey::new(slot, 0));
+        let wake = self.find_sleeping_worker(u8::MAX);
+        Some((first_asid, wake))
+    }
+
+    /// Transitions secondary vCPU `(slot, vcpu_id)` from `WaitingSipi` to `Runnable` and returns
+    /// a sleeping worker's APIC ID to wake if available.
+    pub fn deliver_sipi(&mut self, slot: usize, vcpu_id: usize) -> Option<u32> {
+        if slot >= MAX_POOL_SLOTS || vcpu_id == 0 || vcpu_id >= self.vm_vcpu_counts[slot] as usize {
+            return None;
+        }
+        let vc = &mut self.vcpus[slot][vcpu_id];
+        if vc.state != VcpuRunState::WaitingSipi {
+            return None;
+        }
+        vc.state = VcpuRunState::Runnable;
+        vc.wake_pending = false;
+        self.runq.push_back(VcpuKey::new(slot, vcpu_id));
+        self.wakeups = self.wakeups.saturating_add(1);
+        self.find_sleeping_worker(u8::MAX)
+    }
+
+    /// Wakes `(slot, vcpu_id)` for an incoming IPI, Venus completion, or device IRQ.
+    /// Returns the physical APIC ID to IPI (either the AP running `vcpu_id` or a sleeping pool AP).
+    pub fn wake_vcpu(&mut self, slot: usize, vcpu_id: usize) -> Option<u32> {
+        if slot >= MAX_POOL_SLOTS || !self.vm_active[slot] || vcpu_id >= self.vm_vcpu_counts[slot] as usize {
+            return None;
+        }
+        let vc = &mut self.vcpus[slot][vcpu_id];
+        match vc.state {
+            VcpuRunState::Running { ap_idx } => {
+                vc.wake_pending = true;
+                self.wakeups = self.wakeups.saturating_add(1);
+                let w = &self.workers[ap_idx as usize];
+                w.active.then_some(w.apic_id)
+            }
+            VcpuRunState::Halted { .. } => {
+                let pref = vc.last_ap_idx;
+                vc.state = VcpuRunState::Runnable;
+                vc.wake_pending = false;
+                self.runq.push_back(VcpuKey::new(slot, vcpu_id));
+                self.wakeups = self.wakeups.saturating_add(1);
+                self.find_sleeping_worker(pref)
+            }
+            VcpuRunState::Runnable => {
+                let pref = vc.last_ap_idx;
+                vc.wake_pending = true;
+                self.find_sleeping_worker(pref)
+            }
+            VcpuRunState::Empty | VcpuRunState::WaitingSipi | VcpuRunState::Exited => None,
+        }
+    }
+
+    /// Collects physical APIC IDs currently running vCPUs of `slot` (excluding `except_vcpu`)
+    /// so NPT shootdowns / NMIs / shutdowns only interrupt active cores.
+    pub fn running_apics_for_vm(&self, slot: usize, except_vcpu: Option<u8>) -> Vec<u32> {
+        let mut apics = Vec::new();
+        if slot >= MAX_POOL_SLOTS || !self.vm_active[slot] {
+            return apics;
+        }
+        let count = self.vm_vcpu_counts[slot] as usize;
+        for v in 0..count {
+            if except_vcpu == Some(v as u8) {
+                continue;
+            }
+            if let VcpuRunState::Running { ap_idx } = self.vcpus[slot][v].state {
+                let w = &self.workers[ap_idx as usize];
+                if w.active && !apics.contains(&w.apic_id) {
+                    apics.push(w.apic_id);
+                }
+            }
+        }
+        apics
+    }
+
+    /// Stops all non-running vCPUs of `slot` (`WaitingSipi`/`Halted`/`Runnable` -> `Exited`),
+    /// removes them from `runq`, and returns the APIC IDs of any still-`Running` vCPUs to IPI.
+    pub fn stop_vm(&mut self, slot: usize) -> Vec<u32> {
+        let mut running_apics = Vec::new();
+        if slot >= MAX_POOL_SLOTS || !self.vm_active[slot] {
+            return running_apics;
+        }
+        self.runq.retain(|k| k.slot as usize != slot);
+        let count = self.vm_vcpu_counts[slot] as usize;
+        for v in 0..count {
+            let vc = &mut self.vcpus[slot][v];
+            match vc.state {
+                VcpuRunState::Running { ap_idx } => {
+                    vc.wake_pending = true;
+                    let w = &self.workers[ap_idx as usize];
+                    if w.active && !running_apics.contains(&w.apic_id) {
+                        running_apics.push(w.apic_id);
+                    }
+                }
+                VcpuRunState::Empty | VcpuRunState::Exited => {}
+                VcpuRunState::WaitingSipi | VcpuRunState::Runnable | VcpuRunState::Halted { .. } => {
+                    vc.state = VcpuRunState::Exited;
+                    vc.wake_pending = false;
+                }
+            }
+        }
+        running_apics
+    }
+
+    /// Returns `true` when zero vCPUs of `slot` remain `Running`.
+    pub fn is_vm_quiesced(&self, slot: usize) -> bool {
+        if slot >= MAX_POOL_SLOTS {
+            return true;
+        }
+        let count = self.vm_vcpu_counts[slot] as usize;
+        (0..count).all(|v| !matches!(self.vcpus[slot][v].state, VcpuRunState::Running { .. }))
+    }
+
+    /// Unregisters a quiesced VM slot after every AP has finished touching its state.
+    pub fn unregister_vm(&mut self, slot: usize) -> bool {
+        if slot >= MAX_POOL_SLOTS || !self.is_vm_quiesced(slot) {
+            return false;
+        }
+        self.runq.retain(|k| k.slot as usize != slot);
+        self.vm_active[slot] = false;
+        self.vm_vcpu_counts[slot] = 0;
+        self.vcpus[slot].fill(VcpuSlot::empty());
+        true
+    }
+
+    /// Selects the next runnable vCPU for pool worker `ap_idx` at `now_tsc`.
+    pub fn pick_next(&mut self, ap_idx: usize, now_tsc: u64) -> PickDecision {
+        if ap_idx >= MAX_POOL_APS || !self.workers[ap_idx].active {
+            return PickDecision::ExitWorker;
+        }
+        if self.workers[ap_idx].draining {
+            self.workers[ap_idx].sleeping = false;
+            self.workers[ap_idx].current = None;
+            return PickDecision::ExitWorker;
+        }
+
+        // Promote any halted vCPU whose virtual LAPIC timer deadline has arrived or that
+        // latched `wake_pending`.
+        let mut earliest_deadline: Option<u64> = None;
+        let mut need_1ms_poll = false;
+        for slot in 0..MAX_POOL_SLOTS {
+            if !self.vm_active[slot] {
+                continue;
+            }
+            let count = self.vm_vcpu_counts[slot] as usize;
+            for v in 0..count {
+                let vc = &mut self.vcpus[slot][v];
+                if let VcpuRunState::Halted {
+                    deadline_tsc,
+                    poll_1ms,
+                } = vc.state
+                {
+                    let due = vc.wake_pending || deadline_tsc.is_some_and(|d| now_tsc >= d);
+                    if due {
+                        vc.state = VcpuRunState::Runnable;
+                        vc.wake_pending = false;
+                        self.runq.push_back(VcpuKey::new(slot, v));
+                    } else {
+                        if poll_1ms {
+                            need_1ms_poll = true;
+                        }
+                        if let Some(d) = deadline_tsc {
+                            earliest_deadline = Some(match earliest_deadline {
+                                Some(prev) => prev.min(d),
+                                None => d,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mild cache affinity: if the 2nd item in `runq` last ran on `ap_idx`, prefer it
+        // without starving the head item beyond 1 turn.
+        let picked = if self.runq.len() >= 2
+            && self.vcpus[self.runq[0].slot as usize][self.runq[0].vcpu_id as usize].last_ap_idx
+                != ap_idx as u8
+            && self.vcpus[self.runq[1].slot as usize][self.runq[1].vcpu_id as usize].last_ap_idx
+                == ap_idx as u8
+        {
+            self.runq.remove(1)
+        } else {
+            self.runq.pop_front()
+        };
+
+        if let Some(key) = picked {
+            let vc = &mut self.vcpus[key.slot as usize][key.vcpu_id as usize];
+            if vc.last_ap_idx != u8::MAX && vc.last_ap_idx != ap_idx as u8 {
+                self.migrations = self.migrations.saturating_add(1);
+            }
+            vc.last_ap_idx = ap_idx as u8;
+            vc.state = VcpuRunState::Running {
+                ap_idx: ap_idx as u8,
+            };
+            vc.wake_pending = false;
+            let asid = vc.asid;
+            let w = &mut self.workers[ap_idx];
+            w.sleeping = false;
+            w.current = Some(key);
+            let force_tlb_flush = w.asid_epoch != self.asid_epoch || self.max_asid < 2;
+            w.asid_epoch = self.asid_epoch;
+            PickDecision::Run {
+                key,
+                asid,
+                force_tlb_flush,
+            }
+        } else {
+            let w = &mut self.workers[ap_idx];
+            w.sleeping = true;
+            w.current = None;
+            PickDecision::Sleep {
+                earliest_deadline,
+                need_1ms_poll,
+            }
+        }
+    }
+
+    /// Records the end of a vCPU slice on `ap_idx` and returns an optional sleeping worker APIC ID
+    /// to wake if `key` was re-queued while this worker is draining.
+    pub fn yield_vcpu(
+        &mut self,
+        ap_idx: usize,
+        key: VcpuKey,
+        outcome: YieldOutcome,
+    ) -> Option<u32> {
+        if ap_idx >= MAX_POOL_APS
+            || key.slot as usize >= MAX_POOL_SLOTS
+            || key.vcpu_id as usize >= MAX_VM_VCPUS
+        {
+            return None;
+        }
+        self.workers[ap_idx].current = None;
+        let vc = &mut self.vcpus[key.slot as usize][key.vcpu_id as usize];
+        if vc.state
+            != (VcpuRunState::Running {
+                ap_idx: ap_idx as u8,
+            })
+        {
+            return None;
+        }
+        match outcome {
+            YieldOutcome::Preempted => {
+                vc.state = VcpuRunState::Runnable;
+                vc.wake_pending = false;
+                self.runq.push_back(key);
+                self.preemptions = self.preemptions.saturating_add(1);
+                if self.workers[ap_idx].draining {
+                    self.find_sleeping_worker(u8::MAX)
+                } else {
+                    None
+                }
+            }
+            YieldOutcome::Halted {
+                deadline_tsc,
+                poll_1ms,
+            } => {
+                if vc.wake_pending {
+                    // Concurrent wakeup raced with halt transition: keep runnable so zero wakeups are lost!
+                    vc.state = VcpuRunState::Runnable;
+                    vc.wake_pending = false;
+                    self.runq.push_back(key);
+                    if self.workers[ap_idx].draining {
+                        self.find_sleeping_worker(u8::MAX)
+                    } else {
+                        None
+                    }
+                } else {
+                    vc.state = VcpuRunState::Halted {
+                        deadline_tsc,
+                        poll_1ms,
+                    };
+                    None
+                }
+            }
+            YieldOutcome::Exited => {
+                vc.state = VcpuRunState::Exited;
+                vc.wake_pending = false;
+                None
+            }
+        }
+    }
+
+    /// Returns an idle pool worker's APIC ID if additional runnable vCPUs remain queued
+    /// (for example when multiple halted vCPU timers expire in one `pick_next` pass).
+    pub fn sleeping_worker_for_runq(&self) -> Option<u32> {
+        if self.runq.is_empty() {
+            return None;
+        }
+        let pref = self
+            .runq
+            .front()
+            .map_or(u8::MAX, |k| self.vcpus[k.slot as usize][k.vcpu_id as usize].last_ap_idx);
+        self.find_sleeping_worker(pref)
+    }
+
+    fn find_sleeping_worker(&self, preferred_ap: u8) -> Option<u32> {
+        if (preferred_ap as usize) < MAX_POOL_APS {
+            let w = &self.workers[preferred_ap as usize];
+            if w.active && !w.draining && w.sleeping {
+                return Some(w.apic_id);
+            }
+        }
+        self.workers
+            .iter()
+            .find(|w| w.active && !w.draining && w.sleeping)
+            .map(|w| w.apic_id)
+    }
+}

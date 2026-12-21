@@ -4478,7 +4478,8 @@ static int on_venus_detach(int sig, void *data) {
         struct itimerspec its = {0};
         (void)timerfd_settime(srv->fence_timer_fd - 1, 0, &its, NULL);
         uint64_t dummy = 0;
-        (void)read(srv->fence_timer_fd - 1, &dummy, sizeof(dummy));
+        ssize_t drained = read(srv->fence_timer_fd - 1, &dummy, sizeof(dummy));
+        (void)drained;
     } else if (srv->fence_timer) {
         wl_event_source_timer_update(srv->fence_timer, 0);
     }

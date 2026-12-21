@@ -107,7 +107,8 @@ static void emit_test_line(const char *line) {
         char buf[1024];
         int n = snprintf(buf, sizeof(buf), "<0>%s\n", line);
         if (n > 0) {
-            (void)write(kfd, buf, (size_t)n);
+            ssize_t wr = write(kfd, buf, (size_t)n);
+            (void)wr;
         }
         close(kfd);
     }
@@ -124,7 +125,8 @@ static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_
     }
     int rfd = open("/dev/urandom", O_WRONLY);
     if (rfd >= 0) {
-        (void)write(rfd, c->rng64, sizeof(c->rng64));
+        ssize_t wr = write(rfd, c->rng64, sizeof(c->rng64));
+        (void)wr;
         close(rfd);
     }
     if (!preserve_machine_id) {
@@ -135,7 +137,8 @@ static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_
             snprintf(id, sizeof(id), "%016llx%016llx\n",
                      (unsigned long long)c->rng64[0],
                      (unsigned long long)c->rng64[1]);
-            (void)write(mfd, id, 33);
+            ssize_t wr = write(mfd, id, 33);
+            (void)wr;
             close(mfd);
         }
     }
@@ -333,7 +336,8 @@ static int64_t mono_ms(void) {
 static void log_serial_line(const char *line) {
     int fd = open("/dev/ttyS0", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) {
-        (void)write(fd, line, strlen(line));
+        ssize_t wr = write(fd, line, strlen(line));
+        (void)wr;
         close(fd);
     }
 }

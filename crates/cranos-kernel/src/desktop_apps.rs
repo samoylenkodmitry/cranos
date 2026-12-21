@@ -40,11 +40,16 @@ pub fn DePill(label: String, bg: Color, fg: Color) {
     Box(
         Modifier::empty()
             .background(bg)
-            .rounded_corners(6.0)
-            .padding_symmetric(8.0, 3.0),
+            .rounded_corners(99.0)
+            .border(
+                1.0,
+                Color::from_rgb_u8(255, 255, 255).with_alpha(0.12),
+                RoundedCornerShape::uniform(99.0),
+            )
+            .padding_symmetric(9.0, 3.0),
         BoxSpec::default(),
         move || {
-            Text(label.clone(), Modifier::empty(), de_txt(fg, 11.5));
+            Text(label.clone(), Modifier::empty(), de_txt(fg, 11.2));
         },
     );
 }
@@ -54,8 +59,13 @@ pub fn DeBtn(label: String, bg: Color, fg: Color, on_click: impl FnMut() + 'stat
     Button(
         Modifier::empty()
             .background(bg)
-            .rounded_corners(7.0)
-            .padding_symmetric(9.0, 5.5),
+            .rounded_corners(8.0)
+            .border(
+                1.0,
+                Color::from_rgb_u8(255, 255, 255).with_alpha(0.14),
+                RoundedCornerShape::uniform(8.0),
+            )
+            .padding_symmetric(10.0, 5.5),
         ButtonSpec::default(),
         on_click,
         move || {
@@ -69,24 +79,24 @@ pub fn DeChip(label: String, active: bool, accent: Color, on_click: impl FnMut()
     let bg = if active {
         accent.with_alpha(0.24)
     } else {
-        Color::from_rgb_u8(20, 29, 46)
+        Color::from_rgb_u8(255, 255, 255).with_alpha(0.07)
     };
     let border = if active {
-        accent
+        accent.with_alpha(0.85)
     } else {
-        Color::from_rgb_u8(38, 52, 78)
+        Color::from_rgb_u8(255, 255, 255).with_alpha(0.14)
     };
     let fg = if active {
-        Color::from_rgb_u8(241, 245, 249)
+        Color::from_rgb_u8(245, 248, 255)
     } else {
-        Color::from_rgb_u8(156, 172, 196)
+        Color::from_rgb_u8(184, 198, 220)
     };
     Button(
         Modifier::empty()
             .background(bg)
-            .rounded_corners(6.0)
-            .border(1.0, border, RoundedCornerShape::uniform(6.0))
-            .padding_symmetric(8.0, 4.0),
+            .rounded_corners(99.0)
+            .border(1.0, border, RoundedCornerShape::uniform(99.0))
+            .padding_symmetric(9.0, 4.0),
         ButtonSpec::default(),
         on_click,
         move || {
@@ -242,23 +252,28 @@ pub fn DeInput(
 fn TrafficDot(label: &'static str, bg: Color, on_click: impl FnMut() + 'static) {
     Button(
         Modifier::empty()
-            .size_points(22.0, 20.0)
+            .size_points(15.0, 15.0)
             .background(bg)
-            .rounded_corners(10.0),
+            .rounded_corners(8.0)
+            .border(
+                0.75,
+                Color::from_rgb_u8(255, 255, 255).with_alpha(0.28),
+                RoundedCornerShape::uniform(8.0),
+            ),
         ButtonSpec::default(),
         on_click,
         move || {
             Text(
                 label,
                 Modifier::empty(),
-                de_txt(Color::from_rgb_u8(10, 14, 22), 11.0),
+                de_txt(Color::from_rgb_u8(18, 22, 30).with_alpha(0.65), 9.0),
             );
         },
     );
 }
 
-/// Renders a positioned desktop window with drop shadow, active border, titlebar chrome,
-/// minimize/maximize/close controls, and clipped interior body.
+/// Renders a positioned macOS-style Liquid Glass desktop window with frosted backdrop blur,
+/// specular rim border, traffic-light window controls, and clipped interior body.
 #[composable(no_skip)]
 pub fn WindowFrame(
     id: AppId,
@@ -273,16 +288,20 @@ pub fn WindowFrame(
     let (ar, ag, ab) = id.accent_rgb();
     let accent = Color::from_rgb_u8(ar, ag, ab);
     let border_col = if focused {
-        accent.with_alpha(0.85)
+        Color::from_rgb_u8(255, 255, 255).with_alpha(0.26)
     } else {
-        Color::from_rgb_u8(42, 55, 80)
+        Color::from_rgb_u8(255, 255, 255).with_alpha(0.12)
     };
     let title_bg = if focused {
-        Color::from_rgb_u8(19, 28, 46)
+        Color::from_rgb_u8(24, 34, 56).with_alpha(0.76)
     } else {
-        Color::from_rgb_u8(14, 21, 35)
+        Color::from_rgb_u8(16, 23, 38).with_alpha(0.68)
     };
-    let body_bg = Color::from_rgb_u8(11, 17, 29);
+    let body_bg = if id == AppId::Guest {
+        Color::from_rgb_u8(12, 18, 30).with_alpha(0.88)
+    } else {
+        Color::from_rgb_u8(14, 21, 36).with_alpha(0.74)
+    };
 
     let win_state = rememberWindowStateAt(rect.x, TOP_BAR_H + rect.y, rect.w, rect.h);
     let layout_rev = shared.borrow().desktop.layout_rev;
@@ -363,11 +382,11 @@ pub fn WindowFrame(
                 Modifier::empty()
                     .fill_max_size()
                     .background(body_bg)
-                    .rounded_corners(11.0)
+                    .rounded_corners(14.0)
                     .border(
-                        if focused { 1.5 } else { 1.0 },
+                        1.0,
                         border_col,
-                        RoundedCornerShape::uniform(11.0),
+                        RoundedCornerShape::uniform(14.0),
                     )
                     .clip_to_bounds()
                     .pointer_input(("win_focus", id), move |scope| {
@@ -579,17 +598,17 @@ pub fn WindowFrame(
                                     let sm_c = Rc::clone(&sm);
                                     let sx_c = Rc::clone(&sx);
                                     let sc_c = Rc::clone(&sc);
-                                    TrafficDot("-", Color::from_rgb_u8(245, 158, 11), move || {
+                                    TrafficDot("-", Color::from_rgb_u8(254, 188, 46), move || {
                                         if current() { sm_c.borrow_mut().actions.push(UiAction::WinMinimize(id)); }
                                     });
                                     TrafficDot(
                                         if maximized { "=" } else { "+" },
-                                        Color::from_rgb_u8(34, 197, 94),
+                                        Color::from_rgb_u8(40, 200, 64),
                                         move || {
                                             if current() { sx_c.borrow_mut().actions.push(UiAction::WinMaximize(id)); }
                                         },
                                     );
-                                    TrafficDot("x", Color::from_rgb_u8(244, 63, 94), move || {
+                                    TrafficDot("x", Color::from_rgb_u8(255, 95, 87), move || {
                                         sc_c.borrow_mut().actions.push(close());
                                     });
                                 },
@@ -601,7 +620,7 @@ pub fn WindowFrame(
                         Modifier::empty()
                             .fill_max_width()
                             .height(1.0)
-                            .background(Color::from_rgb_u8(30, 42, 64)),
+                            .background(Color::from_rgb_u8(255, 255, 255).with_alpha(0.10)),
                         BoxSpec::default(),
                         || {},
                     );

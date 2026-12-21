@@ -3498,7 +3498,22 @@ unsafe fn perform_pooled_snapshot_capture(
 
     let app_key = capture_cfg.map_or_else(|| String::from("smp_app"), |c| c.app_key.clone());
     let image_size = capture_cfg.map_or(0, |c| c.image_size);
-    let snap_name = format!("app:{app_key}");
+    let is_base_template = (flags & cranos_runtime::vm_snapshot::SNAP_FLAG_BASE_TEMPLATE) != 0;
+    let snap_name = if is_base_template {
+        if app_key.starts_with("base:") {
+            app_key.clone()
+        } else {
+            format!("base:{app_key}")
+        }
+    } else {
+        format!("app:{app_key}")
+    };
+    let store_key = if is_base_template {
+        snap_name.clone()
+    } else {
+        app_key.clone()
+    };
+    let store_home_seq = if is_base_template { 0 } else { home_write_seq };
 
     let npt_guard = shared.npt.lock();
     if let Some(npt) = npt_guard.as_ref() {
@@ -3532,17 +3547,18 @@ unsafe fn perform_pooled_snapshot_capture(
                 );
                 crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
                 let should_persist = capture_cfg.is_some_and(|c| c.persist_to_store)
-                    || (flags & SNAP_FLAG_LIVE_SESSION) != 0;
+                    || (flags & SNAP_FLAG_LIVE_SESSION) != 0
+                    || is_base_template;
                 if should_persist {
                     if let Err(err) = crate::vm_snapshot_store::save_snapshot(
                         &snap,
-                        &app_key,
+                        &store_key,
                         image_size,
-                        home_write_seq,
+                        store_home_seq,
                     ) {
                         crate::kprintln!(
                             "[vm-snapshot-store] persist '{}' skipped: {err}",
-                            app_key
+                            store_key
                         );
                     }
                 }

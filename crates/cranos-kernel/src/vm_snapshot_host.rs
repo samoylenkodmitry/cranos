@@ -458,6 +458,51 @@ fn snapshot_matches_expected(
     true
 }
 
+/// Returns true if an immutable base container template (`base:<image>`) is cached in RAM or on disk.
+pub fn has_base_snapshot(image: &str) -> bool {
+    let key = format!("base:{image}");
+    get_snapshot(&key).is_some() || crate::vm_snapshot_store::has_slot(&key)
+}
+
+/// Returns a validated immutable app-agnostic base container snapshot (`base:<image>`)
+/// captured before any app or home volume was mounted, suitable for <150 ms CoW launch
+/// of ANY app inside `image` with a fresh Venus GPU bind.
+pub fn load_or_get_base_snapshot_checked(
+    image: &str,
+    expected_image_size: u64,
+    expected_mem_mib: usize,
+    expected_vcpus: u8,
+) -> Option<Arc<LiveVmSnapshot>> {
+    let key = format!("base:{image}");
+    if let Some(snap) = get_snapshot(&key) {
+        if snapshot_matches_expected(&snap, expected_image_size, 0, expected_mem_mib, expected_vcpus)
+        {
+            return Some(snap);
+        }
+        let _ = delete_snapshot(&key);
+    }
+    if let Some(snap) = crate::vm_snapshot_store::load_snapshot(
+        &key,
+        expected_image_size,
+        0,
+        expected_mem_mib,
+        expected_vcpus,
+    ) {
+        let named = if snap.name == key {
+            snap
+        } else {
+            let mut s = snap;
+            if let Some(inner) = Arc::get_mut(&mut s) {
+                inner.name = key.clone();
+            }
+            s
+        };
+        insert_snapshot(Arc::clone(&named));
+        return Some(named);
+    }
+    None
+}
+
 /// Returns a validated live snapshot for `(app_key, program)` from RAM cache, persistent
 /// `vol0:/cranos/snapshots.img`, or legacy `vol0:/cranos/snapshots/<program>.cransnp2`.
 pub fn load_or_get_app_snapshot_checked(
@@ -767,9 +812,29 @@ pub(crate) fn make_fresh_cookie(
         restore_gen,
         epoch_secs,
         rng64,
+        launch_program: String::new(),
+        launch_home: String::new(),
+        launch_flags: String::new(),
         open_url: String::from(open_url),
         open_file: String::from(open_file),
     }
+}
+
+/// Constructs a per-clone [`SnapshotCookie`] targeting a generic `base:{image}` warm container
+/// snapshot, injecting the concrete app program, home mode, and capability flags on restore.
+pub(crate) fn make_base_launch_cookie(
+    restore_gen: u64,
+    program: &str,
+    home_mode: &str,
+    flags: &str,
+    open_url: &str,
+    open_file: &str,
+) -> SnapshotCookie {
+    let mut c = make_fresh_cookie(restore_gen, open_url, open_file);
+    c.launch_program = String::from(program);
+    c.launch_home = String::from(home_mode);
+    c.launch_flags = String::from(flags);
+    c
 }
 
 /// Privatizes the 2 MiB CoW chunk containing `cookie_gpa` and writes the encoded 1024-byte

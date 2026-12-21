@@ -192,12 +192,15 @@ fn cransnp2_platform_cookie_and_disk_container_round_trip() {
     bad_disk[12] ^= 0x01;
     assert!(decode_disk_header(&bad_disk).is_err());
 
-    // SnapshotCookie round-trip and validation.
+    // SnapshotCookie round-trip and validation (including generic base-template launch fields).
     let cookie = SnapshotCookie {
         flags: 3,
         restore_gen: 7,
         epoch_secs: 1_797_800_000,
         rng64: [0x1111, 0x2222, 0x3333, 0x4444],
+        launch_program: String::from("chrome"),
+        launch_home: String::from("dir"),
+        launch_flags: String::from("web,audio,venus,keep_alive"),
         open_url: String::from("https://www.google.com"),
         open_file: String::from("/grants/doc.pdf"),
     };

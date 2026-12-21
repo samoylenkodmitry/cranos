@@ -383,6 +383,10 @@ impl VncSession {
             0xFFC5 => KeyCode::F8,
             0xFFC6 => KeyCode::F9,
             0xFFC7 => KeyCode::F10,
+            0xFFC8 => KeyCode::F11,
+            0xFFC9 => KeyCode::F12,
+            0xFFCA => KeyCode::F13,
+            0xFF61 => KeyCode::PrintScreen,
             _ => return,
         };
         if down {
@@ -543,6 +547,10 @@ fn parse_key_code(code: &str) -> Option<KeyCode> {
         "F8" => Some(KeyCode::F8),
         "F9" => Some(KeyCode::F9),
         "F10" => Some(KeyCode::F10),
+        "F11" => Some(KeyCode::F11),
+        "F12" => Some(KeyCode::F12),
+        "F13" => Some(KeyCode::F13),
+        "PrintScreen" | "PrtScr" | "SysRq" => Some(KeyCode::PrintScreen),
         s if s.chars().count() == 1 => {
             let ch = s.chars().next()?;
             if ch.is_ascii() && !ch.is_ascii_control() {

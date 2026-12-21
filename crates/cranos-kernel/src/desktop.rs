@@ -556,6 +556,18 @@ impl DesktopState {
         self.context_menu = None;
     }
 
+    pub fn toggle_launcher(&mut self) {
+        let next = !self.launcher_open;
+        self.close_popovers();
+        self.launcher_open = next;
+    }
+
+    pub fn toggle_clipboard(&mut self) {
+        let next = !self.clipboard_open;
+        self.close_popovers();
+        self.clipboard_open = next;
+    }
+
     pub fn open_context_menu(&mut self, sx: f32, sy: f32) {
         self.launcher_open = false;
         self.power_menu_open = false;

@@ -12,9 +12,11 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranpose::prelude::*;
+use cranos_runtime::app_model::{AppBackend, AppSource, ContainerTarget};
 use cranos_runtime::audio::{MicSource, OutputSink};
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::gpu_protocol::displays::DisplayInventory;
+use cranos_runtime::hotkeys::HotkeyAction;
 use cranos_runtime::linux_app::OpenVrRuntime;
 use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
@@ -33,7 +35,9 @@ use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SystemTab {
     #[default]
+    Apps,
     Storage,
+    Shortcuts,
     Installer,
     Audio,
     Network,
@@ -63,6 +67,7 @@ pub struct SystemViewProps {
     pub wifi_ui: WifiUiSnapshot,
     pub audio: crate::audio::AudioUiSnapshot,
     pub active_input: InputTarget,
+    pub hotkey_recording_id: Option<String>,
 }
 
 #[composable(no_skip)]
@@ -92,6 +97,7 @@ pub fn SystemWindowView(
         wifi_ui,
         audio,
         active_input,
+        hotkey_recording_id,
     } = props;
     let accent_cyan = Color::from_rgb_u8(56, 189, 248);
     let accent_green = Color::from_rgb_u8(74, 222, 128);
@@ -118,12 +124,14 @@ pub fn SystemWindowView(
                         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
                         move || {
                             for (t, label) in [
-                                (SystemTab::Storage, "Storage & Containers"),
+                                (SystemTab::Apps, "Apps"),
+                                (SystemTab::Storage, "Containers & Storage"),
+                                (SystemTab::Shortcuts, "Shortcuts"),
                                 (SystemTab::Installer, "Install Apps"),
                                 (SystemTab::Audio, "Audio"),
-                                (SystemTab::Network, "Network & Wi-Fi"),
+                                (SystemTab::Network, "Network"),
                                 (SystemTab::Displays, "Displays"),
-                                (SystemTab::Triage, "Hardware Triage"),
+                                (SystemTab::Triage, "Triage"),
                             ] {
                                 let st = Rc::clone(&s_tabs);
                                 DeChip(String::from(label), tab == t, accent_cyan, move || {
@@ -149,6 +157,8 @@ pub fn SystemWindowView(
                                     }
                                     if t == SystemTab::Storage {
                                         sh.actions.push(UiAction::RefreshStorage);
+                                    } else if t == SystemTab::Apps {
+                                        sh.actions.push(UiAction::RefreshApps);
                                     } else if t == SystemTab::Displays {
                                         sh.actions.push(UiAction::RefreshDisplays);
                                     } else if t == SystemTab::Triage && sh.triage_report.is_empty()
@@ -191,17 +201,414 @@ pub fn SystemWindowView(
             let body_card = Modifier::empty()
                 .fill_max_width()
                 .weight(1.0)
-                .background(Color::from_rgb_u8(13, 20, 33))
-                .rounded_corners(8.0)
+                .background(Color::from_rgb_u8(18, 26, 44).with_alpha(0.52))
+                .rounded_corners(12.0)
                 .border(
                     1.0,
-                    Color::from_rgb_u8(30, 42, 64),
-                    RoundedCornerShape::uniform(8.0),
+                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.12),
+                    RoundedCornerShape::uniform(12.0),
                 )
                 .vertical_scroll(scroll, false)
                 .padding(12.0);
 
             match tab {
+                SystemTab::Apps => {
+                    let sh_a = Rc::clone(&shared);
+                    let cfg_a = cfg.clone();
+                    let (profiles, all_apps, win11_avail) = crate::app_registry::snapshot();
+                    Column(
+                        body_card,
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+                        move || {
+                            let s_hdr = Rc::clone(&sh_a);
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    Text(
+                                        String::from("Applications — Native, Linux / AUR & Windows (Auto-Discovered)"),
+                                        Modifier::empty(),
+                                        de_txt(accent_cyan, 13.0),
+                                    );
+                                    let sr = Rc::clone(&s_hdr);
+                                    DeBtn(
+                                        String::from("Rescan Apps"),
+                                        Color::from_rgb_u8(24, 34, 52),
+                                        accent_cyan,
+                                        move || {
+                                            sr.borrow_mut().actions.push(UiAction::RefreshApps);
+                                        },
+                                    );
+                                },
+                            );
+                            Text(
+                                String::from(
+                                    "Each app is registered independently (never combo \"x+y\" entries). Assign Linux apps to a specific container or Any Shared; choose Linux + Wine or Windows 11 VM for Windows apps.",
+                                ),
+                                Modifier::empty(),
+                                de_txt(text_muted, 11.0),
+                            );
+
+                            // Linux / AUR apps
+                            let linux_apps: Vec<_> = all_apps
+                                .iter()
+                                .filter(|a| a.source == AppSource::Linux)
+                                .cloned()
+                                .collect();
+                            Text(
+                                format!("Linux / AUR Applications ({})", linux_apps.len()),
+                                Modifier::empty(),
+                                de_txt(accent_green, 12.5),
+                            );
+                            for app in &linux_apps {
+                                let app_c = app.clone();
+                                let profs_c = profiles.clone();
+                                let sh_row = Rc::clone(&sh_a);
+                                let boot_checked = cfg_a.boot_on_start(&BootApp::App(app.id.clone()));
+                                Row(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(Color::from_rgb_u8(18, 27, 44).with_alpha(0.88))
+                                        .rounded_corners(8.0)
+                                        .padding_symmetric(10.0, 6.0),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        let lbl = app_c.label.clone();
+                                        let sub = format!(
+                                            "{}  ·  {}",
+                                            app_c.command,
+                                            app_c.container_target.label()
+                                        );
+                                        Column(Modifier::empty(), ColumnSpec::default(), move || {
+                                            Text(lbl.clone(), Modifier::empty(), de_txt(text_primary, 12.0));
+                                            Text(sub.clone(), Modifier::empty(), de_txt(text_muted, 10.0));
+                                        });
+                                        let sh_r = Rc::clone(&sh_row);
+                                        let a_run = app_c.clone();
+                                        let a_cyc = app_c.clone();
+                                        let a_boot = app_c.id.clone();
+                                        let ps = profs_c.clone();
+                                        Row(
+                                            Modifier::empty(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            move || {
+                                                let s1 = Rc::clone(&sh_r);
+                                                let aid = a_run.id.clone();
+                                                DeBtn(
+                                                    String::from("Launch"),
+                                                    Color::from_rgb_u8(16, 78, 52),
+                                                    accent_green,
+                                                    move || {
+                                                        s1.borrow_mut().actions.push(UiAction::LaunchAppRecord(aid.clone()));
+                                                    },
+                                                );
+                                                let s2 = Rc::clone(&sh_r);
+                                                let mut next_app = a_cyc.clone();
+                                                let target_lbl = match &a_cyc.container_target {
+                                                    ContainerTarget::Assigned(pid) => format!("Target: {pid}"),
+                                                    ContainerTarget::AnyShared => String::from("Target: Any Shared"),
+                                                    ContainerTarget::Dedicated => String::from("Target: Dedicated"),
+                                                };
+                                                let first_prof = ps.first().map(|p| p.id.clone());
+                                                DeBtn(
+                                                    target_lbl,
+                                                    Color::from_rgb_u8(24, 34, 52),
+                                                    accent_cyan,
+                                                    move || {
+                                                        next_app.container_target = match &next_app.container_target {
+                                                            ContainerTarget::Assigned(_) => ContainerTarget::AnyShared,
+                                                            ContainerTarget::AnyShared => ContainerTarget::Dedicated,
+                                                            ContainerTarget::Dedicated => match first_prof.clone() {
+                                                                Some(pid) => ContainerTarget::Assigned(pid),
+                                                                None => ContainerTarget::AnyShared,
+                                                            },
+                                                        };
+                                                        s2.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                            ConfigChange::UpsertApp(next_app.clone()),
+                                                        ));
+                                                    },
+                                                );
+                                                let s3 = Rc::clone(&sh_r);
+                                                let bid = a_boot.clone();
+                                                DeCheckbox(
+                                                    String::from("Boot"),
+                                                    boot_checked,
+                                                    accent_cyan,
+                                                    move || {
+                                                        s3.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                            ConfigChange::SetBootOnStart {
+                                                                app: BootApp::App(bid.clone()),
+                                                                enabled: !boot_checked,
+                                                            },
+                                                        ));
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+
+                            // Windows apps & Steam games
+                            let win_apps: Vec<_> = all_apps
+                                .iter()
+                                .filter(|a| a.source == AppSource::Windows)
+                                .cloned()
+                                .collect();
+                            Text(
+                                format!(
+                                    "Windows Apps & Steam Games ({})  ·  Win11 VM: {}",
+                                    win_apps.len(),
+                                    if win11_avail { "Ready" } else { "OVMF/disk missing" }
+                                ),
+                                Modifier::empty(),
+                                de_txt(accent_amber, 12.5),
+                            );
+                            if win_apps.is_empty() {
+                                Text(
+                                    String::from("No Windows apps found on mounted NTFS volumes."),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 11.0),
+                                );
+                            }
+                            for app in win_apps.iter().take(32) {
+                                let app_c = app.clone();
+                                let sh_row = Rc::clone(&sh_a);
+                                Row(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(Color::from_rgb_u8(18, 27, 44).with_alpha(0.88))
+                                        .rounded_corners(8.0)
+                                        .padding_symmetric(10.0, 6.0),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        let lbl = app_c.label.clone();
+                                        let sub = format!(
+                                            "{}  ·  {}",
+                                            app_c.backend.label(),
+                                            app_c.steam_app_id.as_deref().unwrap_or(&app_c.command)
+                                        );
+                                        Column(Modifier::empty(), ColumnSpec::default(), move || {
+                                            Text(lbl.clone(), Modifier::empty(), de_txt(text_primary, 12.0));
+                                            Text(sub.clone(), Modifier::empty(), de_txt(text_muted, 10.0));
+                                        });
+                                        let sh_r = Rc::clone(&sh_row);
+                                        let a_run = app_c.clone();
+                                        let a_tog = app_c.clone();
+                                        Row(
+                                            Modifier::empty(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                            move || {
+                                                let s1 = Rc::clone(&sh_r);
+                                                let aid = a_run.id.clone();
+                                                DeBtn(
+                                                    String::from("Launch"),
+                                                    Color::from_rgb_u8(16, 78, 52),
+                                                    accent_green,
+                                                    move || {
+                                                        s1.borrow_mut().actions.push(UiAction::LaunchAppRecord(aid.clone()));
+                                                    },
+                                                );
+                                                let s2 = Rc::clone(&sh_r);
+                                                let mut next_app = a_tog.clone();
+                                                let next_lbl = if a_tog.backend == AppBackend::Windows11Vm {
+                                                    String::from("Use Linux + Wine")
+                                                } else {
+                                                    String::from("Use Windows 11 VM")
+                                                };
+                                                DeBtn(
+                                                    next_lbl,
+                                                    Color::from_rgb_u8(34, 42, 68),
+                                                    accent_amber,
+                                                    move || {
+                                                        next_app.backend = if next_app.backend == AppBackend::Windows11Vm {
+                                                            AppBackend::LinuxWine
+                                                        } else {
+                                                            AppBackend::Windows11Vm
+                                                        };
+                                                        s2.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                            ConfigChange::UpsertApp(next_app.clone()),
+                                                        ));
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                        },
+                    );
+                }
+                SystemTab::Shortcuts => {
+                    let sh_hk = Rc::clone(&shared);
+                    let hotkeys = cfg.effective_hotkeys();
+                    let rec_id = hotkey_recording_id.clone();
+                    let (_, all_apps, _) = crate::app_registry::snapshot();
+                    Column(
+                        body_card,
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(8.0)),
+                        move || {
+                            let s_top = Rc::clone(&sh_hk);
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    Text(
+                                        String::from("Global System Hotkeys (Persisted in /esp/CRANCFG.DAT)"),
+                                        Modifier::empty(),
+                                        de_txt(accent_cyan, 13.0),
+                                    );
+                                    let s_rst = Rc::clone(&s_top);
+                                    DeBtn(
+                                        String::from("Reset Defaults"),
+                                        Color::from_rgb_u8(54, 34, 42),
+                                        accent_amber,
+                                        move || {
+                                            s_rst.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                ConfigChange::ResetHotkeys,
+                                            ));
+                                        },
+                                    );
+                                },
+                            );
+                            Text(
+                                String::from(
+                                    "Click Record Key and press any key combo (e.g. PrintScreen, Ctrl+Shift+2, F11). Screenshot captures a PNG and opens Cranshot when installed.",
+                                ),
+                                Modifier::empty(),
+                                de_txt(text_muted, 11.0),
+                            );
+                            if let Some(ref rid) = rec_id {
+                                let s_can = Rc::clone(&sh_hk);
+                                let msg = format!("Recording shortcut for '{rid}' — press any key combination now...");
+                                Row(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(Color::from_rgb_u8(64, 46, 14))
+                                        .rounded_corners(8.0)
+                                        .padding_symmetric(10.0, 6.0),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        Text(msg.clone(), Modifier::empty(), de_txt(accent_amber, 12.0));
+                                        let sc = Rc::clone(&s_can);
+                                        DeBtn(
+                                            String::from("Cancel"),
+                                            Color::from_rgb_u8(74, 26, 36),
+                                            accent_rose,
+                                            move || {
+                                                sc.borrow_mut().actions.push(UiAction::HotkeyCancelRecord);
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                            for hk in &hotkeys {
+                                let hk_c = hk.clone();
+                                let is_rec = rec_id.as_deref() == Some(hk.id.as_str());
+                                let s_row = Rc::clone(&sh_hk);
+                                Row(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(Color::from_rgb_u8(18, 27, 44).with_alpha(0.88))
+                                        .rounded_corners(8.0)
+                                        .padding_symmetric(10.0, 6.0),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        let act_lbl = hk_c.action.label();
+                                        let key_lbl = hk_c.chord.display_label();
+                                        Column(Modifier::empty(), ColumnSpec::default(), move || {
+                                            Text(act_lbl.clone(), Modifier::empty(), de_txt(text_primary, 12.0));
+                                            Text(
+                                                format!("Shortcut: {key_lbl}"),
+                                                Modifier::empty(),
+                                                de_txt(accent_cyan, 11.0),
+                                            );
+                                        });
+                                        let sr = Rc::clone(&s_row);
+                                        let id1 = hk_c.id.clone();
+                                        let id2 = hk_c.id.clone();
+                                        let id3 = hk_c.id.clone();
+                                        let ig = hk_c.intercept_in_guest;
+                                        Row(
+                                            Modifier::empty(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
+                                            move || {
+                                                let s1 = Rc::clone(&sr);
+                                                let rid = id1.clone();
+                                                DeBtn(
+                                                    if is_rec { String::from("Press key...") } else { String::from("Record Key") },
+                                                    if is_rec { Color::from_rgb_u8(96, 68, 16) } else { Color::from_rgb_u8(20, 56, 78) },
+                                                    accent_cyan,
+                                                    move || {
+                                                        s1.borrow_mut().actions.push(UiAction::HotkeyStartRecord(rid.clone()));
+                                                    },
+                                                );
+                                                let s2 = Rc::clone(&sr);
+                                                let tid = id2.clone();
+                                                DeChip(
+                                                    if ig { String::from("Global (Guests)") } else { String::from("Desktop Only") },
+                                                    ig,
+                                                    accent_green,
+                                                    move || {
+                                                        s2.borrow_mut().actions.push(UiAction::HotkeyToggleGuest(tid.clone()));
+                                                    },
+                                                );
+                                                let s3 = Rc::clone(&sr);
+                                                let did = id3.clone();
+                                                DeBtn(
+                                                    String::from("Remove"),
+                                                    Color::from_rgb_u8(74, 26, 36),
+                                                    accent_rose,
+                                                    move || {
+                                                        s3.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                            ConfigChange::RemoveHotkey(did.clone()),
+                                                        ));
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
+                            Text(
+                                String::from("Bind Any Application to a Shortcut"),
+                                Modifier::empty(),
+                                de_txt(accent_green, 12.5),
+                            );
+                            for app in all_apps.iter().filter(|a| {
+                                !hotkeys.iter().any(|h| h.action == HotkeyAction::LaunchApp(a.id.clone()))
+                            }).take(16) {
+                                let aid = app.id.clone();
+                                let albl = format!("+ Bind {} ({})", app.label, app.source.label());
+                                let sa = Rc::clone(&sh_hk);
+                                DeBtn(
+                                    albl,
+                                    Color::from_rgb_u8(22, 34, 54),
+                                    text_primary,
+                                    move || {
+                                        sa.borrow_mut().actions.push(UiAction::HotkeyAddApp(aid.clone()));
+                                    },
+                                );
+                            }
+                        },
+                    );
+                }
                 SystemTab::Storage => {
                     let cfg_s = cfg.clone();
                     let stor_s = storage.clone();
@@ -1004,12 +1411,17 @@ pub fn SystemWindowView(
                             }
 
                             let catalog = crate::live_window::catalog();
+                            let visible_catalog: alloc::vec::Vec<(usize, _)> = catalog
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, e)| !cranos_runtime::app_model::is_demo_or_combo_entry(e))
+                                .collect();
                             Text(
-                                format!("Configured Containers ({} app(s))", catalog.len()),
+                                format!("Configured Containers ({} app(s))", visible_catalog.len()),
                                 Modifier::empty(),
                                 de_txt(accent_cyan, 13.0),
                             );
-                            if catalog.is_empty() {
+                            if visible_catalog.is_empty() {
                                 Text(
                                     String::from(
                                         "No Linux containers configured in LINUX.CFG yet. Add one below from /cranos/*.img.",
@@ -1018,7 +1430,7 @@ pub fn SystemWindowView(
                                     de_txt(text_muted, 11.5),
                                 );
                             } else {
-                                for (idx, entry) in catalog.iter().enumerate() {
+                                for (idx, entry) in visible_catalog {
                                     let key = container_key(entry);
                                     let label = entry.label.clone();
                                     let has_home = entry.has_persistent_home();
@@ -1208,7 +1620,15 @@ pub fn SystemWindowView(
                                 for img in &stor_s.discovered_images {
                                     let img_name = img.image.clone();
                                     let img_mb = img.size_mib;
-                                    let progs = img.programs.clone();
+                                    let progs: alloc::vec::Vec<String> = img
+                                        .programs
+                                        .iter()
+                                        .filter(|p| {
+                                            !cranos_runtime::app_model::is_demo_or_combo_program(p)
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let pool_warm = crate::vm_snapshot_host::has_base_snapshot(&img_name);
                                     let has_venus = img.has_venus_core;
                                     let has_audio = img.has_audio;
                                     let has_vfs = img.has_vfs_ro;
@@ -1239,11 +1659,17 @@ pub fn SystemWindowView(
                                         move || {
                                             Text(
                                                 format!(
-                                                    "{}.img  ({} MiB | {})",
-                                                    img_name, img_mb, cap_str
+                                                    "{}.img  ({} MiB | {} | Base Pool: {})",
+                                                    img_name,
+                                                    img_mb,
+                                                    cap_str,
+                                                    if pool_warm { "Warm" } else { "Cold" }
                                                 ),
                                                 Modifier::empty(),
-                                                de_txt(text_primary, 11.5),
+                                                de_txt(
+                                                    if pool_warm { accent_green } else { text_primary },
+                                                    11.5,
+                                                ),
                                             );
                                             let iname = img_name.clone();
                                             let plist = progs.clone();
@@ -1253,6 +1679,22 @@ pub fn SystemWindowView(
                                                 RowSpec::default()
                                                     .horizontal_arrangement(LinearArrangement::spaced_by(6.0)),
                                                 move || {
+                                                    let sw = Rc::clone(&sim);
+                                                    let iw = iname.clone();
+                                                    DeBtn(
+                                                        String::from(if pool_warm {
+                                                            "Re-warm Pool"
+                                                        } else {
+                                                            "Warm Base Pool"
+                                                        }),
+                                                        Color::from_rgb_u8(20, 66, 52),
+                                                        accent_green,
+                                                        move || {
+                                                            sw.borrow_mut().actions.push(
+                                                                UiAction::WarmBaseContainer(iw.clone()),
+                                                            );
+                                                        },
+                                                    );
                                                     for prog in &plist {
                                                         let sp = Rc::clone(&sim);
                                                         let i_c = iname.clone();

@@ -5398,8 +5398,18 @@ pub async fn run_installed_with_handoff(
     } else {
         STOCK_GUEST_KERNEL_PATH
     };
-    if direct_gpu_hw.is_none()
-        && let Some(snap) = crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
+    let base_snap_candidate = if direct_gpu_hw.is_none() && !target.vrbus {
+        crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
+            target.image(),
+            image_size,
+            guest_mem_mib,
+            requested_vcpus,
+        )
+    } else {
+        None
+    };
+    let app_snap_candidate = if direct_gpu_hw.is_none() {
+        crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
             &app_key,
             target.program(),
             image_size,
@@ -5407,11 +5417,19 @@ pub async fn run_installed_with_handoff(
             guest_mem_mib,
             requested_vcpus,
         )
-        && snap.manifest.platform.is_some()
-    {
+    } else {
+        None
+    };
+    let restore_pick: Option<(alloc::sync::Arc<crate::vm_snapshot_host::LiveVmSnapshot>, bool)> =
+        match (app_snap_candidate, base_snap_candidate) {
+            (Some(s), _) if s.manifest.platform.is_some() => Some((s, false)),
+            (_, Some(s)) if s.manifest.platform.is_some() => Some((s, true)),
+            _ => None,
+        };
+    if let Some((snap, is_base_template)) = restore_pick {
         let snap_key = snap.name.clone();
         let snap_vcpus = snap.manifest.vcpus.len();
-        if target.has_persistent_home() {
+        if !is_base_template && target.has_persistent_home() {
             let _ = crate::vm_snapshot_host::delete_snapshot(&snap_key);
             let _ = crate::vm_snapshot_store::delete_slot(&app_key);
         }
@@ -5441,11 +5459,37 @@ pub async fn run_installed_with_handoff(
         if snap_vcpus == 1 || smp_vcpus.is_some() {
             let mut ws_disk = alloc::vec![0u8; 8 << 20];
             let restore_gen = snap.clones_spawned.load(Ordering::Relaxed) + 1;
-            let cookie = crate::vm_snapshot_host::make_fresh_cookie(
-                restore_gen,
-                "",
-                open_path_arg.unwrap_or(""),
-            );
+            let cookie = if is_base_template {
+                let home_mode = if target.home_dir.is_some() {
+                    "dir"
+                } else if target.home.is_some() {
+                    "vol"
+                } else {
+                    ""
+                };
+                let mut fl: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+                if target.web { fl.push("web"); }
+                if target.audio { fl.push("audio"); }
+                if target.vfs_ro { fl.push("vfs_ro"); }
+                if !target.allow_grants { fl.push("no_grants"); }
+                if target.render == Some(cranos_runtime::render::Backend::Venus) { fl.push("venus"); }
+                fl.push("keep_alive");
+                let flags_str = fl.join(",");
+                crate::vm_snapshot_host::make_base_launch_cookie(
+                    restore_gen,
+                    target.program(),
+                    home_mode,
+                    &flags_str,
+                    "",
+                    open_path_arg.unwrap_or(""),
+                )
+            } else {
+                crate::vm_snapshot_host::make_fresh_cookie(
+                    restore_gen,
+                    "",
+                    open_path_arg.unwrap_or(""),
+                )
+            };
             let t_restore0 = crate::cpu::now_nanos();
             let res = unsafe {
                 run_guest_sliced_ex(
@@ -5519,7 +5563,19 @@ pub async fn run_installed_with_handoff(
         && target.render != Some(cranos_runtime::render::Backend::DirectGpu)
         && !target.vrbus
     {
-        Some(format!("export CRANOS_LIVE_SNAP=1\n{script}"))
+        let ctl_list = crate::app_registry::programs_for_image(target.image())
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect::<Vec<_>>()
+            .join(",");
+        let ctl_export = if ctl_list.is_empty() {
+            String::new()
+        } else {
+            format!("export CRANOS_CTL_APPS='{ctl_list}'\n")
+        };
+        Some(format!(
+            "export CRANOS_KEEP_ALIVE=1\n{ctl_export}export CRANOS_LIVE_SNAP=1\n{script}"
+        ))
     } else {
         None
     };
@@ -7411,6 +7467,48 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
         res.exit_code,
         alloc::string::String::from_utf8_lossy(&res.serial_out[tail_s..]).trim_end(),
     );
+    Ok(())
+}
+
+/// Captures an immutable, app-agnostic warm empty Linux container snapshot (`base:{image}`)
+/// with zero home mounted and `virtio_gpu` unbound so ANY app in `image` launches via CoW fork
+/// in <150 ms with a pristine Venus GPU even after closing and relaunching (`#2`, `#8`).
+pub async fn capture_base_container_template(image: &str) -> Result<(), String> {
+    let disk = format!("vol0:/cranos/{image}.img");
+    let image_size = crate::ext4::OpenFile::open(&disk)
+        .map_err(|e| format!("open base image '{disk}': {e}"))?
+        .size();
+    let (_, arena_cap) = crate::mem::model_arena_cap_range();
+    let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
+    let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, 0);
+    let guest_kernel = if crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok() {
+        TRIMMED_APP_KERNEL_PATH
+    } else {
+        STOCK_GUEST_KERNEL_PATH
+    };
+    let script = "#!/usr/bin/bash\nexport CRANOS_BASE_TEMPLATE=1\nexec bash /mnt/launch.sh base\n";
+    let ws_files = [(".cmd.sh", script.as_bytes())];
+    let smp_snap_cfg = Some(crate::svm_smp::SmpSnapshotCaptureCfg {
+        app_key: format!("base:{image}"),
+        image_size,
+        persist_to_store: true,
+    });
+    let _ = workspace_job_ex(
+        guest_kernel,
+        "/EFI/cranos/CRANOSBL.CPO",
+        Some(&disk),
+        sized.virtual_ram_mib,
+        8,
+        6_000_000,
+        &ws_files,
+        None,
+        None,
+        None,
+        sized.vcpus,
+        smp_snap_cfg,
+    )
+    .await?;
+    crate::kprintln!("[warm-pool] base:{image} warm template ready ({} vcpus)", sized.vcpus);
     Ok(())
 }
 

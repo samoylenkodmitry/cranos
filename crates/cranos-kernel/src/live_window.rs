@@ -7,7 +7,10 @@ use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
-use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
+use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
+
+/// Height of the persistent in-container app icon launcher bar inside `GuestView` (`#14`).
+pub const CONTAINER_BAR_H: f32 = 34.0;
 use cranos_runtime::system_config::{BootApp, container_key};
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
@@ -822,6 +825,20 @@ fn focused(d: &DesktopState) -> bool {
     d.is_focused(AppId::Guest) && !d.has_popover()
 }
 
+/// Sends an in-container control event (`CTL = 8`) to relaunch an app (`app_idx_1based = 0` for
+/// primary or `1..=N` for sorted `/mnt/apps/*.sh`) or cycle windows (`cycle_window = true`).
+pub fn send_container_ctl(binding: Binding, app_idx_1based: u32, cycle_window: bool) {
+    let mut slot = windows();
+    let Some(w) = slot.find(binding) else {
+        return;
+    };
+    let now = cpu::now_nanos();
+    w.channel
+        .push(binding, CTL, app_idx_1based, u32::from(cycle_window), now);
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
+}
+
 pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
     if !focused(d) {
         return false;
@@ -845,6 +862,20 @@ pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
         KeyCode::End => 107,
         KeyCode::PageUp => 104,
         KeyCode::PageDown => 109,
+        KeyCode::F1 => 59,
+        KeyCode::F2 => 60,
+        KeyCode::F3 => 61,
+        KeyCode::F4 => 62,
+        KeyCode::F5 => 63,
+        KeyCode::F6 => 64,
+        KeyCode::F7 => 65,
+        KeyCode::F8 => 66,
+        KeyCode::F9 => 67,
+        KeyCode::F10 => 68,
+        KeyCode::F11 => 87,
+        KeyCode::F12 => 88,
+        KeyCode::F13 => 183,
+        KeyCode::PrintScreen => 99,
         KeyCode::Char(' ') => 57,
         KeyCode::Char(c) => {
             // Text injection supplies the character, including punctuation.
@@ -871,7 +902,6 @@ pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
             let Some(code) = code else { return false };
             code
         }
-        _ => return false,
     };
     let mut slot = windows();
     if slot.menu { return false; }
@@ -991,7 +1021,10 @@ pub fn sync(
                 .find(|(app, _)| *app == AppId::Guest)
                 .map_or(host.rect, |(_, rect)| rect)
         };
-        let size = (rect.w as u32, (rect.h - TITLE_BAR_H - 1.) as u32);
+        let size = (
+            rect.w as u32,
+            (rect.h - TITLE_BAR_H - 1. - CONTAINER_BAR_H).max(64.0) as u32,
+        );
         if size != w.viewport {
             w.viewport = size;
             if id.instance != 0 {
@@ -1015,9 +1048,9 @@ pub fn sync(
             && prev_size == (frame.width, frame.height)
             && ui.fast_blit_window_body(
                 AppId::Guest.title(),
-                TITLE_BAR_H as u32 + 1,
+                TITLE_BAR_H as u32 + 1 + CONTAINER_BAR_H as u32,
                 2,
-                11,
+                14,
                 frame.width,
                 frame.height,
                 &frame.pixels,
@@ -1050,7 +1083,7 @@ pub fn sync(
                         x as f32,
                         y as f32,
                         frame.width as f32,
-                        frame.height as f32 + TITLE_BAR_H + 1.,
+                        frame.height as f32 + TITLE_BAR_H + 1. + CONTAINER_BAR_H,
                     );
                 }
                 w.size = (frame.width, frame.height);
@@ -1283,27 +1316,140 @@ pub fn GuestView(
         view = Some((id, seq, Some(image)));
     }
     if let Some((id, seq, Some(image))) = view {
-        Box(
-            Modifier::empty()
-                .fill_max_size()
-                .draw_behind(move |scope| {
-                    scope.draw_image(image.clone());
-                    if let Some(w) = windows().items.last_mut().filter(|w| w.channel.id == id) {
-                        w.drawn = seq;
-                    }
-                })
-                .pointer_input(id.surface, move |scope| async move {
-                    scope
-                        .await_pointer_event_scope(|events| async move {
-                            loop {
-                                let ev = events.await_pointer_event().await;
-                                pointer(id, ev.kind, ev.position, ev.scroll_delta);
+        let active_image_name: Option<String> = {
+            let slot = windows();
+            let cat = catalog();
+            slot.items
+                .last()
+                .and_then(|w| w.app.and_then(|i| cat.get(i)).map(|e| String::from(e.image())))
+        };
+        let container_apps: Vec<(String, String)> = active_image_name
+            .as_deref()
+            .map(crate::app_registry::programs_for_image)
+            .unwrap_or_default();
+        let active_prog: Option<String> = {
+            let slot = windows();
+            let cat = catalog();
+            slot.items
+                .last()
+                .and_then(|w| w.app.and_then(|i| cat.get(i)).map(|e| String::from(e.program())))
+        };
+        Column(
+            Modifier::empty().fill_max_size(),
+            ColumnSpec::default(),
+            move || {
+                // Persistent frosted in-container app icon bar (#14): prevents fullscreen lock-in
+                // and lets users relaunch closed apps or switch apps inside the live container.
+                let apps_bar = container_apps.clone();
+                let act_p = active_prog.clone();
+                Row(
+                    Modifier::empty()
+                        .fill_max_width()
+                        .height(CONTAINER_BAR_H)
+                        .background(Color::from_rgb_u8(18, 26, 44).with_alpha(0.76))
+                        .padding_symmetric(8.0, 4.0),
+                    RowSpec::default()
+                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                    move || {
+                        let apps_l = apps_bar.clone();
+                        let ap_l = act_p.clone();
+                        Row(
+                            Modifier::empty(),
+                            RowSpec::default()
+                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                            move || {
+                                if apps_l.is_empty() {
+                                    DeBtn(
+                                        String::from("Relaunch"),
+                                        Color::from_rgb_u8(28, 42, 68),
+                                        Color::from_rgb_u8(226, 238, 255),
+                                        move || {
+                                            send_container_ctl(id, 0, false);
+                                        },
+                                    );
+                                } else {
+                                    for (idx, (prog, label)) in apps_l.iter().take(8).enumerate() {
+                                        let is_cur = ap_l.as_deref() == Some(prog.as_str());
+                                        let badge: String = label
+                                            .chars()
+                                            .take(2)
+                                            .collect::<String>()
+                                            .to_ascii_uppercase();
+                                        let btn_lbl = format!("[{badge}] {label}");
+                                        let idx_1 = if is_cur { 0 } else { (idx + 1) as u32 };
+                                        DeBtn(
+                                            btn_lbl,
+                                            if is_cur {
+                                                Color::from_rgb_u8(22, 62, 86)
+                                            } else {
+                                                Color::from_rgb_u8(24, 34, 52)
+                                            },
+                                            if is_cur {
+                                                Color::from_rgb_u8(125, 211, 252)
+                                            } else {
+                                                Color::from_rgb_u8(216, 228, 246)
+                                            },
+                                            move || {
+                                                send_container_ctl(id, idx_1, false);
+                                            },
+                                        );
+                                    }
+                                }
+                            },
+                        );
+                        Row(
+                            Modifier::empty(),
+                            RowSpec::default()
+                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                            move || {
+                                DeBtn(
+                                    String::from("Switch Win"),
+                                    Color::from_rgb_u8(26, 36, 56),
+                                    Color::from_rgb_u8(190, 210, 238),
+                                    move || {
+                                        send_container_ctl(id, 0, true);
+                                    },
+                                );
+                                DeBtn(
+                                    String::from("Apps"),
+                                    Color::from_rgb_u8(26, 36, 56),
+                                    Color::from_rgb_u8(125, 211, 252),
+                                    move || {
+                                        select(id.surface, 0);
+                                    },
+                                );
+                            },
+                        );
+                    },
+                );
+                let img = image.clone();
+                Box(
+                    Modifier::empty()
+                        .fill_max_width()
+                        .weight(1.0)
+                        .draw_behind(move |scope| {
+                            scope.draw_image(img.clone());
+                            if let Some(w) = windows().items.last_mut().filter(|w| w.channel.id == id) {
+                                w.drawn = seq;
                             }
                         })
-                        .await;
-                }),
-            BoxSpec::default(),
-            || {},
+                        .pointer_input(id.surface, move |scope| async move {
+                            scope
+                                .await_pointer_event_scope(|events| async move {
+                                    loop {
+                                        let ev = events.await_pointer_event().await;
+                                        pointer(id, ev.kind, ev.position, ev.scroll_delta);
+                                    }
+                                })
+                                .await;
+                        }),
+                    BoxSpec::default(),
+                    || {},
+                );
+            },
         );
         return;
     }
@@ -1366,6 +1512,9 @@ pub fn GuestView(
                 }
                 if running.len() >= crate::tools::APP_SLOTS { return; }
                 for (index, entry) in entries.iter().enumerate() {
+                    if cranos_runtime::app_model::is_demo_or_combo_entry(entry) {
+                        continue;
+                    }
                     let launch = start.clone();
                     let saved = entry.has_persistent_home();
                     let label = entry.label.clone();

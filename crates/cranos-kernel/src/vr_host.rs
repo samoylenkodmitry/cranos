@@ -441,6 +441,7 @@ struct VrHostState {
     menu_log: VecDeque<String>,
     log_watching: bool,
     local_notice: Option<String>,
+    open_game_options: Option<String>,
     discovery_replies: u64,
     sessions_accepted: u64,
 }
@@ -481,6 +482,7 @@ impl VrHostState {
             menu_log: VecDeque::new(),
             log_watching: false,
             local_notice: None,
+            open_game_options: None,
             discovery_replies: 0,
             sessions_accepted: 0,
         }
@@ -4471,6 +4473,7 @@ pub struct LocalVrMenuSnapshot {
     pub pending_code: Option<String>,
     pub pages: Vec<Page>,
     pub notice: Option<String>,
+    pub ui_state: cranvr_menu_ui::UiState,
 }
 
 /// Returns active CranVR virtual display streams for System Settings -> Displays.
@@ -4521,20 +4524,28 @@ pub fn virtual_displays_summary() -> Vec<VirtualDisplaySummary> {
 }
 
 /// Builds an owned snapshot of CranVR menu pages for the standalone CranOS `CranVR` app.
+/// Returns a complete UI snapshot for the standalone CranOS `CranVR` window, feeding the exact
+/// same `cranvr_menu_ui::CranvrApp` (`UiState`) rendered on macOS `cranvr-app`.
 pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
     let sys_cfg = crate::system_config::snapshot();
     let guard = host_lock();
     let Some(st) = guard.as_ref().filter(|st| st.initialized) else {
         let settings = vr_menu::load_vr_settings(&sys_cfg.vr);
         let empty_log = VecDeque::new();
-        let pages = build_unified_pages(
-            None,
-            &settings,
+        let view = session_menu_view(None);
+        let model = vr_menu::build_app_model(
+            &view,
             &[],
             &RecommendState::Idle,
             &empty_log,
             false,
         );
+        let pages = vr_menu::build_pages(&settings, &model, None);
+        let ui_state = cranvr_menu_ui::UiState {
+            settings,
+            model,
+            ..Default::default()
+        };
         return LocalVrMenuSnapshot {
             connected: false,
             headset_name: None,
@@ -4542,6 +4553,7 @@ pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
             pending_code: None,
             pages,
             notice: None,
+            ui_state,
         };
     };
     let sess = st.session.as_ref();
@@ -4554,14 +4566,114 @@ pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
     let notice = sess
         .and_then(|s| s.menu_notice.clone())
         .or_else(|| st.local_notice.clone());
-    let pages = build_unified_pages(
-        sess,
-        &st.vr_settings,
+    let view = session_menu_view(sess);
+    let model = vr_menu::build_app_model(
+        &view,
         &st.paired_keys,
         &st.recommend,
         &st.menu_log,
         st.log_watching,
     );
+    let pages = vr_menu::build_pages(&st.vr_settings, &model, view.pending_approval.as_ref());
+
+    let pairing = sess
+        .and_then(|s| s.pending_approval.as_ref())
+        .map(|p| {
+            vec![cranvr_menu_ui::UiPairingRequest {
+                key: to_hex(&p.client_key),
+                name: p.caps.name.clone(),
+                ip: String::from(sess.map_or("", |ss| ss.transport.label())),
+                code: format_code(p.code),
+            }]
+        })
+        .unwrap_or_default();
+
+    let headset = if let Some(s) = sess.filter(|s| s.core.is_running()) {
+        let stream = s.stream.as_ref();
+        let eye = stream.map_or((0, 0), |p| (p.eye_size[0], p.eye_size[1]));
+        let fps = stream.map_or(0.0, |p| f64::from(p.refresh_hz));
+        let codec = stream.map(|p| match p.codec {
+            Codec::Hevc => cranvr_common::codec::StreamCodec::Hevc,
+            Codec::Eac => cranvr_common::codec::StreamCodec::Eac,
+            Codec::H264 | Codec::Av1 => cranvr_common::codec::StreamCodec::Auto,
+        });
+        let path = Some(cranvr_host_core::recommend::StreamPath::of(
+            s.transport.is_cable(),
+        ));
+        let video = s.video(vr_runtime::is_game_running());
+        let mbps_set = stream.map_or(0, |p| p.bitrate_bps / 1_000_000);
+        let stats = Some(cranvr_menu_ui::UiHeadsetStats {
+            fps: video.fps as f64,
+            render_ms: 0.0,
+            encode_ms: 0.0,
+            mbps: mbps_set,
+            mbps_set,
+            sent_mbps: video.mbps as f64,
+            latency_ms: s.timing.mean_pose_to_display_ms().map(f64::from),
+        });
+        let headset_page = pages.iter().find(|p| p.id == "headset").cloned();
+        let stats_page = pages.iter().find(|p| p.id == "stats").cloned();
+        Some(cranvr_menu_ui::UiHeadset {
+            eye,
+            fps,
+            codec,
+            foveation: None,
+            path,
+            stats,
+            page: headset_page,
+            stats_page,
+        })
+    } else {
+        None
+    };
+
+    let capture = if let Some(s) = sess {
+        let rec_secs = s
+            .active_recording
+            .as_ref()
+            .map_or(0, |r| r.elapsed_secs(cpu::now_nanos()));
+        cranvr_menu_ui::UiCaptureState {
+            recording_running: s.recording_state.running,
+            recording_seconds: rec_secs,
+            recording_saving: false,
+            recording_blocked: s.recording_state.blocked.clone(),
+            recording_note: s.recording_state.note.clone(),
+            screenshot_capturing: s.screenshot_state.capturing,
+            screenshot_blocked: s.screenshot_state.blocked.clone(),
+            screenshot_note: s.screenshot_state.note.clone(),
+            saved_path: None,
+            saved_name: None,
+        }
+    } else {
+        cranvr_menu_ui::UiCaptureState::default()
+    };
+
+    let usb_note = cranvr_menu_ui::UiUsbNote {
+        blocked: None,
+        unauthorized: false,
+        cable_connected: net::usb::is_attached(),
+    };
+
+    let ui_state = cranvr_menu_ui::UiState {
+        settings: st.vr_settings.clone(),
+        model,
+        message: notice.clone(),
+        notice_window: None,
+        start_host_label: String::from("Start"),
+        stop_steam_label: String::from("Stop Steam and games"),
+        game_startup_status: None,
+        open_options: st.open_game_options.clone(),
+        pairing,
+        headset,
+        capture,
+        usb_note,
+        update: None,
+        in_app_bundle: true,
+        wine_advanced_hint: None,
+        last_program_key: None,
+        last_program_name: None,
+    };
+
     LocalVrMenuSnapshot {
         connected,
         headset_name,
@@ -4569,7 +4681,105 @@ pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
         pending_code,
         pages,
         notice,
+        ui_state,
     }
+}
+
+pub fn toggle_local_game_options(program: String) {
+    with_host(|st| {
+        if st.open_game_options.as_deref() == Some(program.as_str()) {
+            st.open_game_options = None;
+        } else {
+            st.open_game_options = Some(program);
+        }
+    });
+}
+
+pub fn respond_local_pairing(allow: bool) -> Option<String> {
+    let res = if allow {
+        approve_pending_pairing(None)
+    } else {
+        deny_pending_pairing()
+    };
+    match res {
+        Ok(msg) => Some(msg),
+        Err(err) => Some(err),
+    }
+}
+
+pub fn trigger_local_recording() {
+    let now_ns = cpu::now_nanos();
+    let mut outbox = Vec::new();
+    with_host(|st| {
+        let mut out_tcp = Vec::new();
+        st.toggle_recording(now_ns, &mut out_tcp);
+        if let Some(transport) = st.session.as_ref().map(|s| s.transport) {
+            st.emit_tcp_to_peer(transport, out_tcp, now_ns, &mut outbox);
+        }
+        st.flush_usb_tx();
+    });
+    flush_ipv4_outbox(outbox);
+}
+
+pub fn trigger_local_screenshot() {
+    let now_ns = cpu::now_nanos();
+    let mut outbox = Vec::new();
+    with_host(|st| {
+        let mut out_tcp = Vec::new();
+        st.take_screenshot(&mut out_tcp);
+        if let Some(transport) = st.session.as_ref().map(|s| s.transport) {
+            st.emit_tcp_to_peer(transport, out_tcp, now_ns, &mut outbox);
+        }
+        st.flush_usb_tx();
+    });
+    flush_ipv4_outbox(outbox);
+}
+
+pub fn open_local_headset_menu() {
+    let now_ns = cpu::now_nanos();
+    let mut outbox = Vec::new();
+    with_host(|st| {
+        let mut out_tcp = Vec::new();
+        let transport = st.session.as_mut().and_then(|s| {
+            if !s.core.is_running() {
+                return None;
+            }
+            let _ = s.core.send_control(&HostMsg::OpenMenu, &mut out_tcp);
+            Some(s.transport)
+        });
+        if let Some(tr) = transport {
+            st.emit_tcp_to_peer(tr, out_tcp, now_ns, &mut outbox);
+        }
+        st.flush_usb_tx();
+    });
+    flush_ipv4_outbox(outbox);
+}
+
+pub fn apply_local_controls(change: cranvr_menu_ui::ControlsChange) {
+    with_host(|st| {
+        match change {
+            cranvr_menu_ui::ControlsChange::Set {
+                hand,
+                control,
+                action,
+            } => {
+                st.vr_settings.controls.set(hand, control, action);
+            }
+            cranvr_menu_ui::ControlsChange::MenuHand(choice) => {
+                st.vr_settings.controls.menu_hand = choice;
+            }
+            cranvr_menu_ui::ControlsChange::ModelsInGame(choice) => {
+                st.vr_settings.controls.models_in_game = choice;
+            }
+            cranvr_menu_ui::ControlsChange::Reset => {
+                st.vr_settings.controls = cranvr_common::controls::Controls::default();
+            }
+            cranvr_menu_ui::ControlsChange::RestoreMenuButtons => {
+                st.vr_settings.controls.restore_menu_buttons();
+            }
+        }
+        let _ = vr_menu::save_vr_settings(&st.vr_settings);
+    });
 }
 
 /// Returns the canonical `vr-menu.json` payload (shared with Quest 3 and macOS `cranvr-app`)
@@ -4849,19 +5059,6 @@ fn build_unified_model(
 ) -> AppModel {
     let view = session_menu_view(sess);
     vr_menu::build_app_model(&view, paired_keys, recommend, menu_log, log_watching)
-}
-
-fn build_unified_pages(
-    sess: Option<&ActiveSession>,
-    vr_settings: &AppSettings,
-    paired_keys: &[[u8; KEY_LEN]],
-    recommend: &RecommendState,
-    menu_log: &VecDeque<String>,
-    log_watching: bool,
-) -> Vec<Page> {
-    let view = session_menu_view(sess);
-    let model = vr_menu::build_app_model(&view, paired_keys, recommend, menu_log, log_watching);
-    vr_menu::build_pages(vr_settings, &model, view.pending_approval.as_ref())
 }
 
 fn build_unified_menu_json(

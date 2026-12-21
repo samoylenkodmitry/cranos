@@ -1868,6 +1868,29 @@ static void dispatch_input_event(struct server_state *srv, uint64_t e) {
             }
         }
         break;
+    case 8: {
+        /* Host container bar control event: b == 1 cycles windows, b == 0 writes
+         * launch/relaunch index (`a`: 0 = primary, 1..N = sorted app scripts) to FIFO. */
+        if (b == 1) {
+            struct surface_state *next = next_window(srv, srv->focused_surface);
+            if (next) {
+                set_focused_surface(srv, next);
+                present_canvas(srv);
+            }
+        } else {
+            int cfd = open("/tmp/cranos-ctl.fifo", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+            if (cfd >= 0) {
+                char msg[32];
+                int n = snprintf(msg, sizeof(msg), "%u\n", a);
+                if (n > 0) {
+                    ssize_t wr = write(cfd, msg, (size_t)n);
+                    (void)wr;
+                }
+                close(cfd);
+            }
+        }
+        break;
+    }
     default:
         break;
     }

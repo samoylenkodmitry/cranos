@@ -4303,6 +4303,66 @@ impl NetStack {
                 Err(_) => String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "GET" && path_base == "/apps" {
+            let (profiles, apps, win11_avail) = crate::app_registry::snapshot();
+            let hotkeys = crate::system_config::effective_hotkeys();
+            let prof_json: Vec<String> = profiles
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{{\"id\":{:?},\"label\":{:?},\"image\":{:?},\"shared\":{},\"pool_warm\":{}}}",
+                        p.id,
+                        p.label,
+                        p.image,
+                        p.shared,
+                        crate::vm_snapshot_host::has_base_snapshot(&p.image)
+                    )
+                })
+                .collect();
+            let app_json: Vec<String> = apps
+                .iter()
+                .map(|a| {
+                    format!(
+                        "{{\"id\":{:?},\"label\":{:?},\"source\":{:?},\"backend\":{:?},\"command\":{:?}}}",
+                        a.id,
+                        a.label,
+                        a.source.as_str(),
+                        a.backend.as_str(),
+                        a.command
+                    )
+                })
+                .collect();
+            let hk_json: Vec<String> = hotkeys
+                .iter()
+                .map(|h| {
+                    format!(
+                        "{{\"id\":{:?},\"chord\":{:?},\"action\":{:?},\"intercept_in_guest\":{}}}",
+                        h.id,
+                        h.chord.display_label(),
+                        h.action.label(),
+                        h.intercept_in_guest
+                    )
+                })
+                .collect();
+            let body = format!(
+                "{{\"ok\":true,\"win11_available\":{},\"profiles\":[{}],\"apps\":[{}],\"hotkeys\":[{}]}}\n",
+                win11_avail,
+                prof_json.join(","),
+                app_json.join(","),
+                hk_json.join(",")
+            );
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/warm_base" {
+            let parsed = serde_json::from_str::<serde_json::Value>(body_part).ok();
+            let image = parsed
+                .as_ref()
+                .and_then(|v| v.get("image").and_then(|x| x.as_str()))
+                .unwrap_or("chrome");
+            let reply = match crate::tools::warm_base_container(image) {
+                Ok(msg) => format!("{{\"ok\":true,\"message\":{:?}}}\n", msg),
+                Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
         } else if method == "GET" && path_base == "/vm/snapshots" {
             let body = format!("{}\n", crate::vm_snapshot_host::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

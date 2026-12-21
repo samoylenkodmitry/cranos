@@ -341,12 +341,19 @@ pub fn save_capture(
     })
 }
 
-/// Captures the live desktop shadow framebuffer immediately as a lossless PNG and stores it.
-pub fn capture_desktop_screenshot_now() -> Result<SavedCapture, String> {
+/// Captures the live desktop shadow framebuffer immediately as a lossless PNG, persists it,
+/// and returns both the saved metadata and raw PNG bytes (for handoff to apps like `cranshot`).
+pub fn capture_desktop_screenshot_with_bytes(prefix: &str) -> Result<(SavedCapture, Vec<u8>), String> {
     let (w, h, stride, fmt, pixels) =
         fb::snapshot_shadow_bytes().ok_or_else(|| String::from("Desktop framebuffer unavailable."))?;
     let png = encode_desktop_screenshot_png(w, h, stride, fmt, &pixels)?;
-    save_capture("cranvr-screenshot", "png", "image/png", "screenshot", png)
+    let saved = save_capture(prefix, "png", "image/png", "screenshot", png.clone())?;
+    Ok((saved, png))
+}
+
+/// Captures the live desktop shadow framebuffer immediately as a lossless PNG and stores it.
+pub fn capture_desktop_screenshot_now() -> Result<SavedCapture, String> {
+    capture_desktop_screenshot_with_bytes("cranvr-screenshot").map(|(saved, _)| saved)
 }
 
 /// Retries durable persistence for all captures currently held only in RAM.
@@ -672,6 +679,11 @@ impl ActiveMp4Recording {
 
     pub fn is_full(&self) -> bool {
         self.full
+    }
+
+    pub fn elapsed_secs(&self, now_ns: u64) -> u64 {
+        self.started_ns
+            .map_or(0, |s| now_ns.saturating_sub(s) / 1_000_000_000)
     }
 
     pub fn push_video(

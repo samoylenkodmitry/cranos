@@ -26,6 +26,51 @@ pub enum KeyCode {
     F8,
     F9,
     F10,
+    F11,
+    F12,
+    F13,
+    PrintScreen,
+}
+
+impl KeyCode {
+    /// Returns the normalized hotkey token used by `cranos_runtime::hotkeys::HotkeyChord`.
+    pub fn hotkey_name(self) -> Option<alloc::string::String> {
+        let s = match self {
+            Self::Char(' ') => "space",
+            Self::Char(c) if c.is_ascii_alphanumeric() => {
+                return Some(alloc::string::String::from(c.to_ascii_lowercase()));
+            }
+            Self::Enter => "enter",
+            Self::Backspace => "backspace",
+            Self::Delete => "delete",
+            Self::Tab => "tab",
+            Self::Escape => "escape",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Home => "home",
+            Self::End => "end",
+            Self::PageUp => "pageup",
+            Self::PageDown => "pagedown",
+            Self::F1 => "f1",
+            Self::F2 => "f2",
+            Self::F3 => "f3",
+            Self::F4 => "f4",
+            Self::F5 => "f5",
+            Self::F6 => "f6",
+            Self::F7 => "f7",
+            Self::F8 => "f8",
+            Self::F9 => "f9",
+            Self::F10 => "f10",
+            Self::F11 => "f11",
+            Self::F12 => "f12",
+            Self::F13 => "f13",
+            Self::PrintScreen => "printscreen",
+            _ => return None,
+        };
+        Some(alloc::string::String::from(s))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +180,11 @@ static LIVE_ABS: AtomicU32 = AtomicU32::new(0);
 static LIVE_MOUSE_BTNS: AtomicU32 = AtomicU32::new(0);
 static LIVE_CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PENDING_EVENTS: AtomicU32 = AtomicU32::new(0);
+static META_PRESSED: AtomicBool = AtomicBool::new(false);
+
+pub fn meta_pressed() -> bool {
+    META_PRESSED.load(Ordering::Acquire)
+}
 
 fn lock() {
     while LOCK
@@ -166,6 +216,9 @@ pub fn push(ev: InputEvent) {
             } else {
                 LIVE_MOUSE_BTNS.fetch_and(!mask, Ordering::Relaxed);
             }
+        }
+        InputEvent::ModifiersChanged { meta, .. } => {
+            META_PRESSED.store(meta, Ordering::Release);
         }
         InputEvent::KeyDown {
             key: KeyCode::Escape,
@@ -294,6 +347,10 @@ pub fn hid_usage_to_keycode(usage: u8, shift: bool) -> Option<KeyCode> {
         0x41 => Some(KeyCode::F8),
         0x42 => Some(KeyCode::F9),
         0x43 => Some(KeyCode::F10),
+        0x44 => Some(KeyCode::F11),
+        0x45 => Some(KeyCode::F12),
+        0x46 => Some(KeyCode::PrintScreen),
+        0x68 => Some(KeyCode::F13),
         0x4A => Some(KeyCode::Home),
         0x4B => Some(KeyCode::PageUp),
         0x4C => Some(KeyCode::Delete),

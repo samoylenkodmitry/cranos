@@ -602,6 +602,94 @@ static void export_base_launch_flags(const struct cranos_snap_cookie *c) {
     }
 }
 
+static int has_dri_card_and_render(void) {
+    DIR *dir = opendir("/dev/dri");
+    if (!dir) return 0;
+    struct dirent *de;
+    int has_render = 0;
+    int has_card = 0;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "renderD", 7) == 0) has_render = 1;
+        else if (strncmp(de->d_name, "card", 4) == 0) has_card = 1;
+    }
+    closedir(dir);
+    return has_render && has_card;
+}
+
+static void wait_dri_card_and_render(int timeout_ms) {
+    int waited_us = 0;
+    while (waited_us < timeout_ms * 1000) {
+        if (has_dri_card_and_render())
+            return;
+        usleep(500);
+        waited_us += 500;
+    }
+}
+
+static int has_cranos_volume(void) {
+    DIR *dir = opendir("/sys/class/block");
+    if (!dir) return 0;
+    struct dirent *de;
+    int found = 0;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "vd", 2) != 0)
+            continue;
+        char path[160];
+        snprintf(path, sizeof(path), "/sys/class/block/%.32s/serial", de->d_name);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char buf[64];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == '\0')) {
+                n--;
+            }
+            buf[n] = '\0';
+            if (strcmp(buf, "cranos-volume") == 0) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+static void wait_cranos_volume(int timeout_ms) {
+    int waited_us = 0;
+    while (waited_us < timeout_ms * 1000) {
+        if (has_cranos_volume())
+            return;
+        usleep(500);
+        waited_us += 500;
+    }
+}
+
+/* Re-probes every unbound `virtio-mmio.*` platform slot on base-snapshot restore wake so
+ * newly attached host devices (`virtio_gpu` Venus at 0xD000_3000 and persistent `cranos-volume`
+ * `virtio_blk` at 0xD000_4000) bind cleanly without touching RTX 2070 during template capture. */
+static int bind_unbound_virtio_mmio_devices(void) {
+    DIR *dir = opendir("/sys/bus/platform/devices");
+    if (!dir) return 0;
+    int bound = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "virtio-mmio.", 12) != 0)
+            continue;
+        char drv_path[160];
+        snprintf(drv_path, sizeof(drv_path),
+                 "/sys/bus/platform/devices/%.63s/driver", de->d_name);
+        if (access(drv_path, F_OK) == 0)
+            continue;
+        if (write_sysfs_str("/sys/bus/platform/drivers/virtio-mmio/bind", de->d_name) == 0) {
+            bound++;
+        }
+    }
+    closedir(dir);
+    return bound;
+}
+
 static int run_base_template(void) {
     struct cranos_snap_cookie *cookie = NULL;
     if (posix_memalign((void **)&cookie, 4096, 4096) != 0 || !cookie) {
@@ -613,8 +701,8 @@ static int run_base_template(void) {
     (void)madvise(cookie, 4096, MADV_NOHUGEPAGE);
     (void)mlock(cookie, 4096);
 
-    /* Unbind virtio_gpu BEFORE capture so the immutable base snapshot has zero open DRM fds
-     * and every restored clone binds a pristine Venus GPU (/dev/dri/card0 + renderD128). */
+    /* Unbind virtio_gpu if already bound before capture so the immutable base snapshot has zero
+     * open DRM fds and every restored clone binds a pristine Venus GPU (/dev/dri/card0+renderD128). */
     char vgpu_dev[64];
     vgpu_dev[0] = '\0';
     if (find_virtio_gpu_dev(vgpu_dev, sizeof(vgpu_dev)) == 0) {
@@ -633,14 +721,25 @@ static int run_base_template(void) {
     apply_clone_cookie(cookie, 0);
     export_base_launch_flags(cookie);
 
-    /* Rebind virtio_gpu against this clone's fresh Venus grant if Venus was requested. */
+    /* Probe and bind any VirtIO-MMIO devices attached for this clone (`virtio_gpu`, `cranos-volume`). */
     int bind_rc = 0;
+    int mmio_bound = 0;
     int64_t t_bind0 = mono_ms();
     const char *want_venus = getenv("CRANOS_VENUS");
     if (vgpu_dev[0] != '\0' && want_venus && strcmp(want_venus, "1") == 0) {
         bind_rc = write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/bind", vgpu_dev);
-        wait_dri_render_state(1, 600);
+    }
+    mmio_bound = bind_unbound_virtio_mmio_devices();
+    int dri_ok = 1;
+    if (want_venus && strcmp(want_venus, "1") == 0) {
+        wait_dri_card_and_render(800);
         chmod_all_dri_nodes();
+        dri_ok = has_dri_card_and_render();
+    }
+    int vol_ok = 1;
+    if (strcmp(cookie->launch_home, "vol") == 0) {
+        wait_cranos_volume(800);
+        vol_ok = has_cranos_volume();
     }
     int64_t bind_ms = mono_ms() - t_bind0;
 
@@ -650,11 +749,11 @@ static int run_base_template(void) {
         fprintf(stderr, "cranos_snap_wait --base-template: missing launch_program in cookie\n");
         return 64;
     }
-    char trace[320];
+    char trace[384];
     snprintf(trace, sizeof(trace),
-             "[base-wake] prog=%s home=%s flags=%s vgpu=%s bind_rc=%d bind_ms=%lld wake_ms=%lld\n",
+             "[base-wake] prog=%s home=%s flags=%s vgpu=%s bind_rc=%d mmio_bound=%d dri_ok=%d vol_ok=%d bind_ms=%lld wake_ms=%lld\n",
              prog, cookie->launch_home, cookie->launch_flags,
-             vgpu_dev[0] ? vgpu_dev : "none", bind_rc,
+             vgpu_dev[0] ? vgpu_dev : "mmio", bind_rc, mmio_bound, dri_ok, vol_ok,
              (long long)bind_ms, (long long)(mono_ms() - t_wake0));
     log_serial_line(trace);
 

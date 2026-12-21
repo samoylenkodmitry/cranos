@@ -4395,6 +4395,10 @@ impl NetStack {
             let stopped = crate::svm_uefi::request_stop();
             let body = format!("{{\"ok\":true,\"stopping\":{stopped}}}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/uefi/shutdown" {
+            let sent = crate::svm_uefi::request_graceful_shutdown();
+            let body = format!("{{\"ok\":true,\"graceful_shutdown\":{sent}}}\n");
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/vm/uefi/boot" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::VmUefiBoot {

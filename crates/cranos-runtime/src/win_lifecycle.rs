@@ -1,0 +1,881 @@
+//! Windows 11 storage boundary and multi-window recovery lifecycle.
+//!
+//! Enforces explicit disk allowlisting (zero silent `disk:auto` fallback), `StorageLeaseTable`
+//! exclusivity for ephemeral physical partitions, `BaseRevision` drift refusal for persistent
+//! CoW overlays, atomic import staging, availability-aware launcher actions, truthful
+//! origin-derived access labels, single-owner `InputOwner` switching, `UncertainAfterDispatch`
+//! non-replay semantics, and session-continuity window reconciliation.
+
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::focus_contract::HostWindowId;
+
+/// Opaque Windows VM environment instance identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EnvId(pub u64);
+
+/// Opaque per-app run identifier inside a Windows environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunId(pub u64);
+
+/// Monotonic Windows user login session generation (changes on user switch / sign-out).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionGen(pub u64);
+
+/// Monotonic guest multi-window agent connection generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AgentGen(pub u64);
+
+/// Monotonic file-open request identifier (distinct even for two opens of the same path).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestId(pub u64);
+
+/// Opaque host document grant identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GrantId(pub u64);
+
+/// Immutable base-image revision binding a persistent CoW overlay to an exact base state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BaseRevision {
+    pub partition_guid: [u8; 16],
+    pub byte_len: u64,
+    pub content_hash: [u8; 32],
+}
+
+/// Provenance of a CranOS-managed Windows base image, used to derive honest UI access labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageOrigin {
+    /// Cleanly provisioned image with no pre-existing user profile or personal files.
+    CleanProvisioned,
+    /// Cloned/imported from an existing physical Windows installation (retains user files/apps).
+    ImportedPhysicalWindows,
+}
+
+/// Explicit storage backing mode for a Windows profile (never silently falls back to `disk:auto`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowsBackingMode {
+    /// CranOS-managed immutable base revision + persistent CoW overlay (zero physical disks).
+    ManagedImage {
+        base_rev: BaseRevision,
+        overlay_id: String,
+        origin: ImageOrigin,
+    },
+    /// Strictly temporary CoW overlay over one physical partition under an exclusive RO lease.
+    /// Zero physical write-back; changes are discarded when the session ends.
+    PhysicalPartitionEphemeral {
+        disk_id: u32,
+        partition_guid: [u8; 16],
+        expected_size_bytes: u64,
+    },
+    /// Explicit whole-machine desktop mode with an allowlisted disk set (never auto-selected
+    /// by individual app launches and never exposes unrelated host disks).
+    LegacyWholeDisk { allowed_disks: Vec<u32> },
+}
+
+/// User-facing access boundary classification derived strictly from image provenance & shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessBoundaryLevel {
+    NarrowDocumentGrants,
+    SharedWorkspaceProfile,
+    ImportedExistingWindowsProfile,
+    TemporaryPhysicalWindowsPartition,
+    ExplicitLegacyWholeDisk,
+}
+
+/// Derived truthful UI disclosure for a Windows environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessBoundarySummary {
+    pub level: AccessBoundaryLevel,
+    pub temporary_warning: bool,
+    pub narrow_isolation_allowed: bool,
+    pub exposed_physical_disks: Vec<u32>,
+}
+
+/// Summarizes the exact storage access boundary for a Windows backing mode and sharing policy.
+pub fn derive_access_boundary(
+    mode: &WindowsBackingMode,
+    shared_workspace: bool,
+) -> AccessBoundarySummary {
+    match mode {
+        WindowsBackingMode::ManagedImage {
+            origin: ImageOrigin::CleanProvisioned,
+            ..
+        } => {
+            if shared_workspace {
+                AccessBoundarySummary {
+                    level: AccessBoundaryLevel::SharedWorkspaceProfile,
+                    temporary_warning: false,
+                    narrow_isolation_allowed: false,
+                    exposed_physical_disks: Vec::new(),
+                }
+            } else {
+                AccessBoundarySummary {
+                    level: AccessBoundaryLevel::NarrowDocumentGrants,
+                    temporary_warning: false,
+                    narrow_isolation_allowed: true,
+                    exposed_physical_disks: Vec::new(),
+                }
+            }
+        }
+        WindowsBackingMode::ManagedImage {
+            origin: ImageOrigin::ImportedPhysicalWindows,
+            ..
+        } => AccessBoundarySummary {
+            level: AccessBoundaryLevel::ImportedExistingWindowsProfile,
+            temporary_warning: false,
+            narrow_isolation_allowed: false,
+            exposed_physical_disks: Vec::new(),
+        },
+        WindowsBackingMode::PhysicalPartitionEphemeral { disk_id, .. } => AccessBoundarySummary {
+            level: AccessBoundaryLevel::TemporaryPhysicalWindowsPartition,
+            temporary_warning: true,
+            narrow_isolation_allowed: false,
+            exposed_physical_disks: alloc::vec![*disk_id],
+        },
+        WindowsBackingMode::LegacyWholeDisk { allowed_disks } => AccessBoundarySummary {
+            level: AccessBoundaryLevel::ExplicitLegacyWholeDisk,
+            temporary_warning: true,
+            narrow_isolation_allowed: false,
+            exposed_physical_disks: allowed_disks.clone(),
+        },
+    }
+}
+
+/// Errors returned when validating or acquiring a Windows storage backing before VM boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageMountError {
+    MissingManagedImage,
+    BaseRevisionDriftedOverlayPreserved,
+    ActiveWriterConflict,
+    InconsistentSourceVolume,
+    EmptyAllowlist,
+    UnrelatedDiskDenied,
+    IndividualAppCannotUseWholeDisk,
+}
+
+/// Validates that a persistent CoW overlay's recorded [`BaseRevision`] still matches the live
+/// immutable base revision byte-for-byte. Even if partition GUID and size stay unchanged, a
+/// content hash mismatch refuses mount while leaving the overlay untouched for recovery.
+pub fn validate_persistent_overlay(
+    recorded: &BaseRevision,
+    live: Option<&BaseRevision>,
+) -> Result<(), StorageMountError> {
+    let Some(live) = live else {
+        return Err(StorageMountError::MissingManagedImage);
+    };
+    if recorded == live {
+        Ok(())
+    } else {
+        Err(StorageMountError::BaseRevisionDriftedOverlayPreserved)
+    }
+}
+
+/// Active lease kind held in [`StorageLeaseTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseKind {
+    ExclusiveReadOnlySession,
+    ExclusiveWriter,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveLease {
+    lease_id: u64,
+    disk_id: u32,
+    partition_guid: [u8; 16],
+    kind: LeaseKind,
+}
+
+/// Host-enforced lease table preventing concurrent writes while an ephemeral physical Windows
+/// partition is mounted, and ensuring only allowlisted disks are ever attached to a VM.
+#[derive(Clone, Debug, Default)]
+pub struct StorageLeaseTable {
+    next_id: u64,
+    leases: Vec<ActiveLease>,
+}
+
+impl StorageLeaseTable {
+    pub const fn new() -> Self {
+        Self {
+            next_id: 1,
+            leases: Vec::new(),
+        }
+    }
+
+    /// Acquires an exclusive read-only lease for a temporary physical Windows session.
+    /// Refuses if any writer is active or if the source volume reports dirty/inconsistent state.
+    pub fn acquire_ephemeral_ro(
+        &mut self,
+        disk_id: u32,
+        partition_guid: [u8; 16],
+        source_clean: bool,
+    ) -> Result<u64, StorageMountError> {
+        if !source_clean {
+            return Err(StorageMountError::InconsistentSourceVolume);
+        }
+        if self.leases.iter().any(|l| {
+            l.disk_id == disk_id
+                && l.partition_guid == partition_guid
+                && l.kind == LeaseKind::ExclusiveWriter
+        }) {
+            return Err(StorageMountError::ActiveWriterConflict);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.leases.push(ActiveLease {
+            lease_id: id,
+            disk_id,
+            partition_guid,
+            kind: LeaseKind::ExclusiveReadOnlySession,
+        });
+        Ok(id)
+    }
+
+    /// Acquires an exclusive writer lease on `(disk_id, partition_guid)`.
+    /// Refuses if any ephemeral RO session or another writer holds a lease on the same partition.
+    pub fn acquire_writer(
+        &mut self,
+        disk_id: u32,
+        partition_guid: [u8; 16],
+    ) -> Result<u64, StorageMountError> {
+        if self
+            .leases
+            .iter()
+            .any(|l| l.disk_id == disk_id && l.partition_guid == partition_guid)
+        {
+            return Err(StorageMountError::ActiveWriterConflict);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.leases.push(ActiveLease {
+            lease_id: id,
+            disk_id,
+            partition_guid,
+            kind: LeaseKind::ExclusiveWriter,
+        });
+        Ok(id)
+    }
+
+    pub fn release(&mut self, lease_id: u64) -> bool {
+        if let Some(pos) = self.leases.iter().position(|l| l.lease_id == lease_id) {
+            self.leases.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolves the exact allowlisted disk IDs permitted for a VM launch.
+    /// Never scans or attaches unrelated host disks.
+    pub fn resolve_allowed_disks(
+        mode: &WindowsBackingMode,
+        for_individual_app: bool,
+        host_disks: &[u32],
+    ) -> Result<Vec<u32>, StorageMountError> {
+        match mode {
+            WindowsBackingMode::ManagedImage { .. } => Ok(Vec::new()),
+            WindowsBackingMode::PhysicalPartitionEphemeral { disk_id, .. } => {
+                if !host_disks.contains(disk_id) {
+                    return Err(StorageMountError::MissingManagedImage);
+                }
+                Ok(alloc::vec![*disk_id])
+            }
+            WindowsBackingMode::LegacyWholeDisk { allowed_disks } => {
+                if for_individual_app {
+                    return Err(StorageMountError::IndividualAppCannotUseWholeDisk);
+                }
+                if allowed_disks.is_empty() {
+                    return Err(StorageMountError::EmptyAllowlist);
+                }
+                for d in allowed_disks {
+                    if !host_disks.contains(d) {
+                        return Err(StorageMountError::UnrelatedDiskDenied);
+                    }
+                }
+                Ok(allowed_disks.clone())
+            }
+        }
+    }
+}
+
+/// Atomic import transaction state ensuring interrupted or cancelled imports never corrupt
+/// either the previously active saved Windows environment or the physical source partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomicImportManager {
+    active_base: Option<BaseRevision>,
+    staged: Option<BaseRevision>,
+}
+
+impl AtomicImportManager {
+    pub const fn new(active_base: Option<BaseRevision>) -> Self {
+        Self {
+            active_base,
+            staged: None,
+        }
+    }
+
+    pub const fn active_base(&self) -> Option<BaseRevision> {
+        self.active_base
+    }
+
+    pub const fn staged_base(&self) -> Option<BaseRevision> {
+        self.staged
+    }
+
+    pub fn begin_import(&mut self, candidate: BaseRevision) {
+        self.staged = Some(candidate);
+    }
+
+    /// Aborts an in-flight import, leaving `active_base` completely unchanged.
+    pub fn cancel_import(&mut self) {
+        self.staged = None;
+    }
+
+    /// Atomically swaps the verified completed import into the active slot.
+    pub fn commit_verified(&mut self, verified_hash: [u8; 32]) -> Result<BaseRevision, StorageMountError> {
+        let Some(cand) = self.staged else {
+            return Err(StorageMountError::MissingManagedImage);
+        };
+        if cand.content_hash != verified_hash {
+            self.staged = None;
+            return Err(StorageMountError::InconsistentSourceVolume);
+        }
+        self.active_base = Some(cand);
+        self.staged = None;
+        Ok(cand)
+    }
+}
+
+/// Availability-aware launcher recommendation for an existing Windows application pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LauncherAction {
+    UseExistingWindows,
+    SetUpInWindows,
+    LaunchWithWine,
+}
+
+pub fn resolve_launcher_action(
+    installed_in_selected_env: bool,
+    wine_compatible: bool,
+    prefer_wine: bool,
+) -> LauncherAction {
+    if wine_compatible && (prefer_wine || !installed_in_selected_env) {
+        LauncherAction::LaunchWithWine
+    } else if installed_in_selected_env {
+        LauncherAction::UseExistingWindows
+    } else {
+        LauncherAction::SetUpInWindows
+    }
+}
+
+/// Strict single-owner input switch preventing duplicate keyboard/pointer delivery across
+/// the per-app multi-window agent and the direct GOP/HID recovery desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputOwner {
+    None,
+    MultiWindowAgent(AgentGen),
+    RecoveryDesktop,
+}
+
+/// High-level lifecycle phase of a single Windows VM environment (`EnvId`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvPhase {
+    Stopped,
+    Booting,
+    AwaitingSignIn,
+    Ready {
+        session_gen: SessionGen,
+        agent_gen: AgentGen,
+    },
+    Locked {
+        session_gen: SessionGen,
+    },
+    Degraded {
+        session_gen: SessionGen,
+    },
+    ShuttingDownGraceful,
+}
+
+/// Lifecycle state of a single file-open request (`RequestId`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRequestState {
+    /// Queued prior to dispatch (may be sent when the matching user session is ready).
+    Queued,
+    /// Wire frame left host on `AgentGen`; reply not yet received.
+    Dispatched(AgentGen),
+    /// Agent dropped after dispatch. Terminal for automatic replay; notice may be dismissed
+    /// independently without revoking `grant_id`.
+    UncertainAfterDispatch {
+        grant_id: GrantId,
+        notice_visible: bool,
+    },
+    Completed,
+    ConfirmedFailed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRequest {
+    pub req_id: RequestId,
+    pub run_id: RunId,
+    pub session_gen: SessionGen,
+    pub path: String,
+    pub grant_id: GrantId,
+    pub state: FileRequestState,
+}
+
+/// Continuity proof presented by a reconnecting Windows agent for a live top-level Win32 window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowContinuityProof {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub process_create_time_100ns: u64,
+    pub win_token_prop: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedWin32Window {
+    pub host_id: HostWindowId,
+    pub run_id: RunId,
+    pub session_gen: SessionGen,
+    pub proof: WindowContinuityProof,
+    pub disabled_placeholder: bool,
+}
+
+/// Result of routing a host key/pointer event through [`WindowsEnvController`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputRouteResult {
+    DeliveredToAgent(AgentGen, HostWindowId),
+    DeliveredToRecoveryDesktop,
+    DroppedDisabledOrUnowned,
+}
+
+/// Result of reconciling windows and uncertain requests upon agent reconnect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconcileSummary {
+    pub survived_host_ids: Vec<HostWindowId>,
+    pub retired_host_ids: Vec<HostWindowId>,
+    pub fresh_host_ids: Vec<HostWindowId>,
+    pub confirmed_requests: Vec<RequestId>,
+    pub uncertain_requests: Vec<RequestId>,
+}
+
+/// Stateful host coordinator for one Windows environment (`EnvId`), enforcing Turn 31–34
+/// pre-sign-in, lock/user-switch, agent disconnect, recovery desktop, and reconnect semantics.
+#[derive(Clone, Debug)]
+pub struct WindowsEnvController {
+    pub env_id: EnvId,
+    phase: EnvPhase,
+    input_owner: InputOwner,
+    previews_masked: bool,
+    held_desktop_keys: BTreeSet<u32>,
+    held_agent_keys: BTreeSet<u32>,
+    active_grants: BTreeSet<(RunId, GrantId)>,
+    windows: Vec<ManagedWin32Window>,
+    requests: Vec<FileRequest>,
+    coalesced_raises: Vec<RunId>,
+    next_req_id: u64,
+    next_grant_id: u64,
+    next_host_id: u64,
+}
+
+impl WindowsEnvController {
+    pub fn new(env_id: EnvId) -> Self {
+        Self {
+            env_id,
+            phase: EnvPhase::Booting,
+            input_owner: InputOwner::None,
+            previews_masked: false,
+            held_desktop_keys: BTreeSet::new(),
+            held_agent_keys: BTreeSet::new(),
+            active_grants: BTreeSet::new(),
+            windows: Vec::new(),
+            requests: Vec::new(),
+            coalesced_raises: Vec::new(),
+            next_req_id: 1,
+            next_grant_id: 1,
+            next_host_id: 2000,
+        }
+    }
+
+    pub const fn phase(&self) -> EnvPhase {
+        self.phase
+    }
+
+    pub const fn input_owner(&self) -> InputOwner {
+        self.input_owner
+    }
+
+    pub const fn previews_masked(&self) -> bool {
+        self.previews_masked
+    }
+
+    pub fn windows(&self) -> &[ManagedWin32Window] {
+        &self.windows
+    }
+
+    pub fn requests(&self) -> &[FileRequest] {
+        &self.requests
+    }
+
+    pub fn is_grant_active(&self, run_id: RunId, grant_id: GrantId) -> bool {
+        self.active_grants.contains(&(run_id, grant_id))
+    }
+
+    pub fn mark_awaiting_sign_in(&mut self) {
+        self.phase = EnvPhase::AwaitingSignIn;
+    }
+
+    /// Coalesces repeated raise clicks on an already-queued/running app without duplicating VMs.
+    pub fn request_raise_app(&mut self, run_id: RunId) {
+        if !self.coalesced_raises.contains(&run_id) {
+            self.coalesced_raises.push(run_id);
+        }
+    }
+
+    pub fn queued_raises(&self) -> &[RunId] {
+        &self.coalesced_raises
+    }
+
+    /// Opens initial authenticated session `(session_gen, agent_gen)`.
+    pub fn on_agent_connected(&mut self, session_gen: SessionGen, agent_gen: AgentGen) {
+        self.phase = EnvPhase::Ready {
+            session_gen,
+            agent_gen,
+        };
+        self.previews_masked = false;
+        if self.input_owner == InputOwner::None {
+            self.input_owner = InputOwner::MultiWindowAgent(agent_gen);
+        }
+    }
+
+    /// Maps a live top-level Win32 window with its stamped continuity proof.
+    pub fn map_window(
+        &mut self,
+        run_id: RunId,
+        session_gen: SessionGen,
+        proof: WindowContinuityProof,
+    ) -> HostWindowId {
+        let hid = HostWindowId(self.next_host_id);
+        self.next_host_id += 1;
+        self.windows.push(ManagedWin32Window {
+            host_id: hid,
+            run_id,
+            session_gen,
+            proof,
+            disabled_placeholder: false,
+        });
+        hid
+    }
+
+    /// Enqueues a distinct file-open request (preserving two intentional opens of the same path)
+    /// and mints a host grant bound to `(run_id, grant_id)`.
+    pub fn enqueue_file_request(
+        &mut self,
+        run_id: RunId,
+        session_gen: SessionGen,
+        path: impl Into<String>,
+    ) -> (RequestId, GrantId) {
+        let req_id = RequestId(self.next_req_id);
+        self.next_req_id += 1;
+        let grant_id = GrantId(self.next_grant_id);
+        self.next_grant_id += 1;
+        self.active_grants.insert((run_id, grant_id));
+        self.requests.push(FileRequest {
+            req_id,
+            run_id,
+            session_gen,
+            path: path.into(),
+            grant_id,
+            state: FileRequestState::Queued,
+        });
+        (req_id, grant_id)
+    }
+
+    /// Marks a queued request as dispatched over the active `agent_gen`.
+    pub fn mark_request_dispatched(&mut self, req_id: RequestId, agent_gen: AgentGen) -> bool {
+        if let Some(req) = self.requests.iter_mut().find(|r| r.req_id == req_id)
+            && req.state == FileRequestState::Queued
+        {
+            req.state = FileRequestState::Dispatched(agent_gen);
+            return true;
+        }
+        false
+    }
+
+    /// Handles a recoverable guest agent disconnect:
+    /// - Keeps the VM, open document grants, and unsaved buffers alive.
+    /// - Transitions `Dispatched(A)` -> `UncertainAfterDispatch` (never re-queued!).
+    /// - Marks existing windows as disabled placeholders.
+    /// - Drops `InputOwner` to `None` and clears tracked agent keys locally (a disconnected agent
+    ///   cannot receive synthetic releases).
+    pub fn on_agent_disconnected(&mut self) {
+        let session_gen = match self.phase {
+            EnvPhase::Ready { session_gen, .. }
+            | EnvPhase::Locked { session_gen }
+            | EnvPhase::Degraded { session_gen } => session_gen,
+            _ => return,
+        };
+        self.phase = EnvPhase::Degraded { session_gen };
+        if matches!(self.input_owner, InputOwner::MultiWindowAgent(_)) {
+            self.input_owner = InputOwner::None;
+        }
+        self.held_agent_keys.clear();
+        for w in &mut self.windows {
+            w.disabled_placeholder = true;
+        }
+        for req in &mut self.requests {
+            if let FileRequestState::Dispatched(_) = req.state {
+                req.state = FileRequestState::UncertainAfterDispatch {
+                    grant_id: req.grant_id,
+                    notice_visible: true,
+                };
+            }
+        }
+    }
+
+    /// Opens the direct GOP/HID recovery desktop, atomically taking `InputOwner::RecoveryDesktop`.
+    pub fn open_recovery_desktop(&mut self) {
+        self.held_agent_keys.clear();
+        self.input_owner = InputOwner::RecoveryDesktop;
+    }
+
+    /// Dismisses the "open unconfirmed" notice ONLY — preserves the grant on its original run
+    /// even when live handle count is zero (Turn 34).
+    pub fn dismiss_uncertain_notice(&mut self, req_id: RequestId) -> bool {
+        if let Some(req) = self.requests.iter_mut().find(|r| r.req_id == req_id)
+            && let FileRequestState::UncertainAfterDispatch {
+                grant_id,
+                notice_visible: true,
+            } = req.state
+        {
+            req.state = FileRequestState::UncertainAfterDispatch {
+                grant_id,
+                notice_visible: false,
+            };
+            return true;
+        }
+        false
+    }
+
+    /// Explicitly revokes a document grant (user revocation, explicit release, or settled run exit).
+    pub fn revoke_grant(&mut self, run_id: RunId, grant_id: GrantId) -> bool {
+        self.active_grants.remove(&(run_id, grant_id))
+    }
+
+    /// Explicit manual retry after an uncertain dispatch creates a brand-new `RequestId`.
+    pub fn reopen_after_uncertain(
+        &mut self,
+        uncertain_req_id: RequestId,
+    ) -> Option<(RequestId, GrantId)> {
+        let (run_id, session_gen, path) = self
+            .requests
+            .iter()
+            .find(|r| {
+                r.req_id == uncertain_req_id
+                    && matches!(r.state, FileRequestState::UncertainAfterDispatch { .. })
+            })
+            .map(|r| (r.run_id, r.session_gen, r.path.clone()))?;
+        Some(self.enqueue_file_request(run_id, session_gen, path))
+    }
+
+    /// Same-user lock: masks pixels in previews/CranVR and suspends agent input & handoffs.
+    pub fn on_session_locked(&mut self) {
+        let session_gen = match self.phase {
+            EnvPhase::Ready { session_gen, .. } | EnvPhase::Degraded { session_gen } => session_gen,
+            _ => return,
+        };
+        self.phase = EnvPhase::Locked { session_gen };
+        self.previews_masked = true;
+        if matches!(self.input_owner, InputOwner::MultiWindowAgent(_)) {
+            self.input_owner = InputOwner::None;
+        }
+        self.held_agent_keys.clear();
+    }
+
+    /// Reconnects a fresh agent generation `agent_gen` for `session_gen`, reconciling windows via
+    /// non-zero, non-duplicated continuity proofs and never auto-replaying `UncertainAfterDispatch`.
+    /// Does NOT hijack `InputOwner::RecoveryDesktop` if the user is actively typing in desktop view.
+    pub fn on_agent_reconnected(
+        &mut self,
+        session_gen: SessionGen,
+        agent_gen: AgentGen,
+        live_windows: &[(RunId, WindowContinuityProof)],
+        completed_receipts: &[RequestId],
+    ) -> ReconcileSummary {
+        let prev_session = match self.phase {
+            EnvPhase::Ready { session_gen: s, .. }
+            | EnvPhase::Locked { session_gen: s }
+            | EnvPhase::Degraded { session_gen: s } => Some(s),
+            _ => None,
+        };
+        let same_session = prev_session == Some(session_gen);
+        self.phase = EnvPhase::Ready {
+            session_gen,
+            agent_gen,
+        };
+        self.previews_masked = false;
+
+        let mut summary = ReconcileSummary {
+            survived_host_ids: Vec::new(),
+            retired_host_ids: Vec::new(),
+            fresh_host_ids: Vec::new(),
+            confirmed_requests: Vec::new(),
+            uncertain_requests: Vec::new(),
+        };
+
+        if !same_session {
+            // Different user session: drop all previous user's queued/uncertain requests and
+            // retire every previous window ID so zero cross-user leakage can occur.
+            summary
+                .retired_host_ids
+                .extend(self.windows.iter().map(|w| w.host_id));
+            self.windows.clear();
+            self.requests.retain(|r| r.session_gen == session_gen);
+            self.active_grants.clear();
+            for &(run_id, proof) in live_windows {
+                let hid = self.map_window(run_id, session_gen, proof);
+                summary.fresh_host_ids.push(hid);
+            }
+            return summary;
+        }
+
+        // Detect duplicated/missing continuity tokens in the agent snapshot.
+        let mut token_counts = alloc::collections::BTreeMap::<u64, usize>::new();
+        for &(_, proof) in live_windows {
+            if proof.win_token_prop != 0 {
+                *token_counts.entry(proof.win_token_prop).or_insert(0) += 1;
+            }
+        }
+
+        let old_windows = core::mem::take(&mut self.windows);
+        let mut matched_old = BTreeSet::<HostWindowId>::new();
+        for &(run_id, proof) in live_windows {
+            let unique_token = proof.win_token_prop != 0
+                && token_counts.get(&proof.win_token_prop).copied().unwrap_or(0) == 1;
+            let matched = if unique_token {
+                old_windows.iter().find(|old| {
+                    old.session_gen == session_gen
+                        && old.run_id == run_id
+                        && old.proof.win_token_prop == proof.win_token_prop
+                        && old.proof.pid == proof.pid
+                        && old.proof.process_create_time_100ns == proof.process_create_time_100ns
+                        && !matched_old.contains(&old.host_id)
+                })
+            } else {
+                None
+            };
+            if let Some(old) = matched {
+                matched_old.insert(old.host_id);
+                summary.survived_host_ids.push(old.host_id);
+                self.windows.push(ManagedWin32Window {
+                    host_id: old.host_id,
+                    run_id,
+                    session_gen,
+                    proof,
+                    disabled_placeholder: false,
+                });
+            } else {
+                let fresh = self.map_window(run_id, session_gen, proof);
+                summary.fresh_host_ids.push(fresh);
+            }
+        }
+        for old in old_windows {
+            if !matched_old.contains(&old.host_id) {
+                summary.retired_host_ids.push(old.host_id);
+            }
+        }
+
+        // Reconcile uncertain requests ONLY with explicit guest receipts; never auto-replay!
+        for req in &mut self.requests {
+            if let FileRequestState::UncertainAfterDispatch { .. } = req.state {
+                if completed_receipts.contains(&req.req_id) {
+                    req.state = FileRequestState::Completed;
+                    summary.confirmed_requests.push(req.req_id);
+                } else {
+                    summary.uncertain_requests.push(req.req_id);
+                }
+            }
+        }
+        summary
+    }
+
+    /// Switches input cleanly from `RecoveryDesktop` (or `None`) to the active reconciled
+    /// `MultiWindowAgent(agent_gen)`, returning every held desktop key code that must be released
+    /// on the working recovery desktop seat BEFORE the agent begins receiving input.
+    pub fn focus_reconciled_agent(&mut self) -> Option<Vec<u32>> {
+        let EnvPhase::Ready { agent_gen, .. } = self.phase else {
+            return None;
+        };
+        let releases: Vec<u32> = if self.input_owner == InputOwner::RecoveryDesktop {
+            core::mem::take(&mut self.held_desktop_keys)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.held_agent_keys.clear();
+        self.input_owner = InputOwner::MultiWindowAgent(agent_gen);
+        Some(releases)
+    }
+
+    /// Routes a key transition strictly to the current single `InputOwner`.
+    pub fn route_key(
+        &mut self,
+        evdev_code: u32,
+        pressed: bool,
+        target_app_window: Option<HostWindowId>,
+    ) -> InputRouteResult {
+        match self.input_owner {
+            InputOwner::RecoveryDesktop => {
+                if pressed {
+                    self.held_desktop_keys.insert(evdev_code);
+                } else {
+                    self.held_desktop_keys.remove(&evdev_code);
+                }
+                InputRouteResult::DeliveredToRecoveryDesktop
+            }
+            InputOwner::MultiWindowAgent(agent_gen) => {
+                let Some(wid) = target_app_window else {
+                    return InputRouteResult::DroppedDisabledOrUnowned;
+                };
+                let live = self
+                    .windows
+                    .iter()
+                    .any(|w| w.host_id == wid && !w.disabled_placeholder);
+                if !live {
+                    return InputRouteResult::DroppedDisabledOrUnowned;
+                }
+                if pressed {
+                    self.held_agent_keys.insert(evdev_code);
+                } else {
+                    self.held_agent_keys.remove(&evdev_code);
+                }
+                InputRouteResult::DeliveredToAgent(agent_gen, wid)
+            }
+            InputOwner::None => InputRouteResult::DroppedDisabledOrUnowned,
+        }
+    }
+
+    /// Requests graceful ACPI shutdown (cancellable while the VM is still alive).
+    pub fn request_graceful_shutdown(&mut self) {
+        if self.phase != EnvPhase::Stopped {
+            self.phase = EnvPhase::ShuttingDownGraceful;
+        }
+    }
+
+    /// Force-stops the VM ONLY with explicit user confirmation (required even with 0 grants
+    /// because unsaved local work may exist inside guest RAM).
+    pub fn request_force_stop(&mut self, explicit_user_confirmation: bool) -> Result<(), &'static str> {
+        if !explicit_user_confirmation {
+            return Err("force-stop requires explicit confirmation to protect unsaved work");
+        }
+        self.phase = EnvPhase::Stopped;
+        self.input_owner = InputOwner::None;
+        self.windows.clear();
+        self.active_grants.clear();
+        self.held_desktop_keys.clear();
+        self.held_agent_keys.clear();
+        Ok(())
+    }
+}

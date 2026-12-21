@@ -4324,12 +4324,43 @@ impl NetStack {
                 conn_idx,
                 payload: String::from(body_part),
             });
+        } else if method == "POST" && path_base == "/vm/snapshot/app" {
+            let parsed = serde_json::from_str::<serde_json::Value>(body_part).ok();
+            let exit_after = parsed
+                .as_ref()
+                .and_then(|v| v.get("exit").and_then(|x| x.as_bool()))
+                .unwrap_or(false);
+            let surface_req = parsed
+                .as_ref()
+                .and_then(|v| v.get("surface_id").and_then(|x| x.as_u64()));
+            let triggered = if let Some(sid) = surface_req {
+                (crate::svm_smp::request_app_snapshot_by_surface(sid, exit_after)
+                    || crate::svm::request_single_vcpu_snapshot_by_surface(sid, exit_after))
+                    .then_some(sid)
+            } else {
+                crate::svm_smp::request_active_app_snapshot(exit_after)
+                    .or_else(|| crate::svm::request_active_single_vcpu_snapshot(exit_after))
+            };
+            let reply = match triggered {
+                Some(sid) => format!(
+                    "{{\"ok\":true,\"surface_id\":{},\"exit\":{}}}\n",
+                    sid, exit_after
+                ),
+                None => String::from("{\"ok\":false,\"error\":\"no active app vm\"}\n"),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
         } else if method == "DELETE" && path_base == "/vm/snapshots" {
-            let cleared = if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_part)
+            let parsed = serde_json::from_str::<serde_json::Value>(body_part).ok();
+            let cleared = if let Some(ref v) = parsed
                 && let Some(name) = v.get("name").and_then(|x| x.as_str())
                 && !name.is_empty()
             {
-                usize::from(crate::vm_snapshot_host::delete_snapshot(name))
+                let store_removed = if let Some(key) = name.strip_prefix("app:") {
+                    crate::vm_snapshot_store::delete_slot(key)
+                } else {
+                    crate::vm_snapshot_store::delete_slot(name)
+                };
+                usize::from(crate::vm_snapshot_host::delete_snapshot(name) || store_removed)
             } else {
                 crate::vm_snapshot_host::clear_snapshots()
             };

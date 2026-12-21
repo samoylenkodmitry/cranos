@@ -384,6 +384,28 @@ impl LiveVmSnapshot {
         }))
     }
 
+    /// Constructs a live RAM snapshot from already-loaded & verified 2 MiB frames (used by `vm_snapshot_store`).
+    pub fn from_loaded_parts(
+        name: String,
+        guest_ram_bytes: usize,
+        manifest: SnapshotManifest,
+        manifest_bytes: usize,
+        sparse_vm_id: SparseVmId,
+        chunk_frames: Vec<(usize, u64)>,
+    ) -> Self {
+        Self {
+            name,
+            guest_ram_bytes,
+            manifest,
+            manifest_bytes,
+            sparse_vm_id,
+            chunk_frames,
+            created_ms: crate::cpu::now_nanos() / 1_000_000,
+            clones_spawned: AtomicU64::new(0),
+            total_cow_faults: AtomicU64::new(0),
+        }
+    }
+
     /// Creates a new isolated VM [`NptTable`] backed read-only by this snapshot's immutable
     /// 2 MiB frames (zero 2 MiB memory copies) plus a fresh [`SparseVmId`] for private CoW writes.
     pub fn fork_cow_npt(&self) -> Result<(NptTable, SparseVmId), String> {
@@ -403,13 +425,66 @@ impl LiveVmSnapshot {
 /// Returns a cached live RAM snapshot for `program` (`app:<program>`), or lazily streams
 /// and SHA-256-verifies a persisted `CRANDSK2` image from `vol0:/cranos/snapshots/<program>.cransnp2`
 /// into `FramePool` on cold boot and caches it for subsequent sub-ms restores.
+#[allow(dead_code)]
 pub fn load_or_get_app_snapshot(program: &str) -> Option<Arc<LiveVmSnapshot>> {
-    let key = format!("app:{program}");
+    load_or_get_app_snapshot_checked(program, program, 0, 0)
+}
+
+fn snapshot_matches_expected(
+    snap: &LiveVmSnapshot,
+    expected_image_size: u64,
+    expected_home_write_seq: u64,
+) -> bool {
+    let Some(ref plat) = snap.manifest.platform else {
+        return false;
+    };
+    if expected_image_size != 0 && plat.image_size != 0 && plat.image_size != expected_image_size {
+        return false;
+    }
+    if expected_home_write_seq != 0
+        && plat.home_write_seq != 0
+        && plat.home_write_seq != expected_home_write_seq
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns a validated live snapshot for `(app_key, program)` from RAM cache, persistent
+/// `vol0:/cranos/snapshots.img`, or legacy `vol0:/cranos/snapshots/<program>.cransnp2`.
+pub fn load_or_get_app_snapshot_checked(
+    app_key: &str,
+    program: &str,
+    expected_image_size: u64,
+    expected_home_write_seq: u64,
+) -> Option<Arc<LiveVmSnapshot>> {
+    let key = format!("app:{app_key}");
     if let Some(snap) = get_snapshot(&key) {
-        return Some(snap);
+        if snapshot_matches_expected(&snap, expected_image_size, expected_home_write_seq) {
+            return Some(snap);
+        }
+        let _ = delete_snapshot(&key);
+    }
+    if let Some(snap) =
+        crate::vm_snapshot_store::load_snapshot(app_key, expected_image_size, expected_home_write_seq)
+    {
+        let named = if snap.name == key {
+            snap
+        } else {
+            let mut s = snap;
+            if let Some(inner) = Arc::get_mut(&mut s) {
+                inner.name = key.clone();
+            }
+            s
+        };
+        insert_snapshot(Arc::clone(&named));
+        return Some(named);
     }
     let disk_path = format!("vol0:/cranos/snapshots/{program}.cransnp2");
     if let Ok(mut snap) = LiveVmSnapshot::from_disk_file(&disk_path) {
+        if !snapshot_matches_expected(&snap, expected_image_size, expected_home_write_seq) {
+            return None;
+        }
         if let Some(inner) = Arc::get_mut(&mut snap) {
             inner.name = key;
         }
@@ -479,11 +554,13 @@ pub fn status_json() -> String {
         ));
     }
     drop(list);
+    let store = crate::vm_snapshot_store::status_json();
     format!(
-        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"snapshots\":[{}]}}",
+        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"snapshots\":[{}],\"store\":{}}}",
         items.len(),
         mem::sparse_guest_ram_bytes(),
         items.join(","),
+        store,
     )
 }
 
@@ -499,8 +576,22 @@ pub(crate) unsafe fn capture_vcpu_from_vmcb(
     resume_rax: u64,
 ) -> VcpuSnapshot {
     unsafe {
+        capture_vcpu_from_vmcb_id(0, v, regs, guest_fx, guest_xcr0, next_pc, resume_rax)
+    }
+}
+
+pub(crate) unsafe fn capture_vcpu_from_vmcb_id(
+    vcpu_id: u8,
+    v: u64,
+    regs: &GuestRegs,
+    guest_fx: &XsaveState,
+    guest_xcr0: u64,
+    next_pc: u64,
+    resume_rax: u64,
+) -> VcpuSnapshot {
+    unsafe {
         VcpuSnapshot {
-            vcpu_id: 0,
+            vcpu_id,
             rax: resume_rax,
             rbx: regs.rbx,
             rcx: regs.rcx,

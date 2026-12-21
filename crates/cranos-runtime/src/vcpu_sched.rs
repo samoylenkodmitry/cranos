@@ -52,6 +52,14 @@ pub enum VcpuRunState {
     Exited,
 }
 
+/// Initial scheduling state for one vCPU when registering a restored multi-vCPU snapshot VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialVcpuState {
+    Runnable,
+    Halted,
+    WaitingSipi,
+}
+
 /// Outcome reported by an AP worker when a vCPU slice returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldOutcome {
@@ -139,6 +147,7 @@ pub struct PoolScheduler {
     workers: [ApWorkerSlot; MAX_POOL_APS],
     vcpus: [[VcpuSlot; MAX_VM_VCPUS]; MAX_POOL_SLOTS],
     vm_active: [bool; MAX_POOL_SLOTS],
+    vm_frozen: [bool; MAX_POOL_SLOTS],
     vm_vcpu_counts: [u8; MAX_POOL_SLOTS],
     runq: VecDeque<VcpuKey>,
     max_asid: u32,
@@ -159,6 +168,7 @@ impl PoolScheduler {
             workers: [ApWorkerSlot::empty(); MAX_POOL_APS],
             vcpus: [[VcpuSlot::empty(); MAX_VM_VCPUS]; MAX_POOL_SLOTS],
             vm_active: [false; MAX_POOL_SLOTS],
+            vm_frozen: [false; MAX_POOL_SLOTS],
             vm_vcpu_counts: [0; MAX_POOL_SLOTS],
             runq: VecDeque::with_capacity(MAX_POOL_SLOTS * MAX_VM_VCPUS),
             max_asid,
@@ -277,6 +287,107 @@ impl PoolScheduler {
         }
     }
 
+    /// Registers a multi-vCPU VM on `slot` (`0..MAX_POOL_SLOTS`) with explicit initial per-vCPU
+    /// run states (used for snapshot restores where secondary vCPUs are already running or halted).
+    /// Returns `(first_asid, sleeping_worker_apics_to_wake)`.
+    pub fn register_vm_with_states(
+        &mut self,
+        slot: usize,
+        states: &[InitialVcpuState],
+    ) -> Option<(u32, Vec<u32>)> {
+        let vcpu_count = states.len();
+        if slot >= MAX_POOL_SLOTS
+            || self.vm_active[slot]
+            || !(1..=MAX_VM_VCPUS).contains(&vcpu_count)
+        {
+            return None;
+        }
+        self.vm_active[slot] = true;
+        self.vm_frozen[slot] = false;
+        self.vm_vcpu_counts[slot] = vcpu_count as u8;
+        let mut first_asid = 1u32;
+        let mut runnable_added = 0usize;
+        for v in 0..MAX_VM_VCPUS {
+            self.vcpus[slot][v] = if v < vcpu_count {
+                let (asid, _) = self.alloc_asid();
+                if v == 0 {
+                    first_asid = asid;
+                }
+                let run_state = match states[v] {
+                    InitialVcpuState::Runnable => {
+                        runnable_added += 1;
+                        self.runq.push_back(VcpuKey::new(slot, v));
+                        VcpuRunState::Runnable
+                    }
+                    InitialVcpuState::Halted => VcpuRunState::Halted {
+                        deadline_tsc: None,
+                        poll_1ms: true,
+                    },
+                    InitialVcpuState::WaitingSipi => VcpuRunState::WaitingSipi,
+                };
+                VcpuSlot {
+                    state: run_state,
+                    wake_pending: false,
+                    asid,
+                    last_ap_idx: u8::MAX,
+                }
+            } else {
+                VcpuSlot::empty()
+            };
+        }
+        let mut wakes = Vec::new();
+        for w in &self.workers {
+            if wakes.len() >= runnable_added {
+                break;
+            }
+            if w.active && !w.draining && w.sleeping {
+                wakes.push(w.apic_id);
+            }
+        }
+        Some((first_asid, wakes))
+    }
+
+    /// Freezes or unfreezes all vCPUs of `slot` for atomic BSP snapshot capture.
+    /// When `frozen == true`, returns running worker APIC IDs to interrupt immediately;
+    /// when `frozen == false`, re-queues all `Runnable` vCPUs and returns sleeping workers to wake.
+    pub fn set_vm_frozen(&mut self, slot: usize, frozen: bool) -> Vec<u32> {
+        if slot >= MAX_POOL_SLOTS || !self.vm_active[slot] {
+            return Vec::new();
+        }
+        self.vm_frozen[slot] = frozen;
+        let count = self.vm_vcpu_counts[slot] as usize;
+        if frozen {
+            self.runq.retain(|k| k.slot as usize != slot);
+            return self.running_apics_for_vm(slot, None);
+        }
+        let mut runnable_added = 0usize;
+        for v in 0..count {
+            let vc = &mut self.vcpus[slot][v];
+            if vc.state == VcpuRunState::Runnable {
+                let key = VcpuKey::new(slot, v);
+                if !self.runq.contains(&key) {
+                    self.runq.push_back(key);
+                    runnable_added += 1;
+                }
+            } else if matches!(vc.state, VcpuRunState::Halted { .. }) && vc.wake_pending {
+                vc.state = VcpuRunState::Runnable;
+                vc.wake_pending = false;
+                self.runq.push_back(VcpuKey::new(slot, v));
+                runnable_added += 1;
+            }
+        }
+        let mut wakes = Vec::new();
+        for w in &self.workers {
+            if wakes.len() >= runnable_added {
+                break;
+            }
+            if w.active && !w.draining && w.sleeping {
+                wakes.push(w.apic_id);
+            }
+        }
+        wakes
+    }
+
     /// Registers a multi-vCPU VM on `slot` (`0..MAX_POOL_SLOTS`), queueing vCPU 0 as `Runnable`
     /// and vCPUs `1..vcpu_count` as `WaitingSipi`. Returns `(vm_asid, optional_idle_ap_to_wake)`.
     pub fn register_vm(&mut self, slot: usize, vcpu_count: usize) -> Option<(u32, Option<u32>)> {
@@ -287,6 +398,7 @@ impl PoolScheduler {
             return None;
         }
         self.vm_active[slot] = true;
+        self.vm_frozen[slot] = false;
         self.vm_vcpu_counts[slot] = vcpu_count as u8;
         let mut first_asid = 1u32;
         for v in 0..MAX_VM_VCPUS {
@@ -323,6 +435,12 @@ impl PoolScheduler {
             return None;
         }
         let vc = &mut self.vcpus[slot][vcpu_id];
+        if self.vm_frozen[slot] {
+            if matches!(vc.state, VcpuRunState::Running { .. } | VcpuRunState::Halted { .. } | VcpuRunState::Runnable) {
+                vc.wake_pending = true;
+            }
+            return None;
+        }
         if vc.state != VcpuRunState::WaitingSipi {
             return None;
         }
@@ -340,6 +458,12 @@ impl PoolScheduler {
             return None;
         }
         let vc = &mut self.vcpus[slot][vcpu_id];
+        if self.vm_frozen[slot] {
+            if matches!(vc.state, VcpuRunState::Running { .. } | VcpuRunState::Halted { .. } | VcpuRunState::Runnable) {
+                vc.wake_pending = true;
+            }
+            return None;
+        }
         match vc.state {
             VcpuRunState::Running { ap_idx } => {
                 vc.wake_pending = true;
@@ -431,6 +555,7 @@ impl PoolScheduler {
         }
         self.runq.retain(|k| k.slot as usize != slot);
         self.vm_active[slot] = false;
+        self.vm_frozen[slot] = false;
         self.vm_vcpu_counts[slot] = 0;
         self.vcpus[slot].fill(VcpuSlot::empty());
         true
@@ -452,7 +577,7 @@ impl PoolScheduler {
         let mut earliest_deadline: Option<u64> = None;
         let mut need_1ms_poll = false;
         for slot in 0..MAX_POOL_SLOTS {
-            if !self.vm_active[slot] {
+            if !self.vm_active[slot] || self.vm_frozen[slot] {
                 continue;
             }
             let count = self.vm_vcpu_counts[slot] as usize;
@@ -551,13 +676,16 @@ impl PoolScheduler {
         {
             return None;
         }
+        let frozen = self.vm_frozen[key.slot as usize];
         match outcome {
             YieldOutcome::Preempted => {
                 vc.state = VcpuRunState::Runnable;
                 vc.wake_pending = false;
-                self.runq.push_back(key);
+                if !frozen {
+                    self.runq.push_back(key);
+                }
                 self.preemptions = self.preemptions.saturating_add(1);
-                if self.workers[ap_idx].draining {
+                if !frozen && self.workers[ap_idx].draining {
                     self.find_sleeping_worker(u8::MAX)
                 } else {
                     None
@@ -567,7 +695,7 @@ impl PoolScheduler {
                 deadline_tsc,
                 poll_1ms,
             } => {
-                if vc.wake_pending {
+                if !frozen && vc.wake_pending {
                     // Concurrent wakeup raced with halt transition: keep runnable so zero wakeups are lost!
                     vc.state = VcpuRunState::Runnable;
                     vc.wake_pending = false;

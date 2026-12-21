@@ -2090,5 +2090,22 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             vdf = (steam_dir / "steamapps/libraryfolders.vdf").read_text(encoding="utf-8")
             self.assertEqual(vdf.count('"D:\\\\"'), 1, vdf)
 
+    def test_live_snap_supervisor_wiring(self) -> None:
+        launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "if [[ ${CRANOS_LIVE_SNAP:-0} == 1 && ${CRANOS_SNAPSHOT_PREPARE:-0} != 1 && -x /mnt/cranos_snap_wait ]]; then",
+            launch_src,
+        )
+        self.assertIn("/mnt/cranos_snap_wait --live-session --", launch_src)
+        session_src = (HERE / "session.sh").read_text(encoding="utf-8")
+        self.assertIn("printf '%s\\n' \"$wl_pid\" >/tmp/cranos-wl.pid", session_src)
+        self.assertIn("printf '%s\\n' \"$bridge\" >/tmp/cranos-x11.pid", session_src)
+        wl_src = (HERE / "wl_headless.c").read_text(encoding="utf-8")
+        self.assertIn("on_instant_present", wl_src)
+        self.assertIn("timerfd_settime(srv->fence_timer_fd - 1", wl_src)
+        build_src = (HERE / "build.py").read_text(encoding="utf-8")
+        self.assertIn("cranos_snap_wait.c", build_src)
+
+
 if __name__ == "__main__":
     unittest.main()

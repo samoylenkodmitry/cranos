@@ -80,6 +80,7 @@ struct vk_state {
     int enabled;
     int initialized;
     int lost;
+    int detached;
     VkInstance instance;
     VkPhysicalDevice phys;
     VkDevice device;
@@ -126,6 +127,7 @@ struct dmabuf_buffer {
     int imported;
     struct wl_resource *resource;
     unsigned readers;
+    struct wl_list link;
 };
 
 struct seat_resource {
@@ -224,6 +226,7 @@ struct server_state {
     struct wl_event_source *input_timer;
     int32_t width;
     int32_t height;
+    const char *drm_path;
     dev_t drm_rdev;
     struct dmabuf_format_entry format_entries[128];
     int blit_source[128], blit_target;
@@ -274,9 +277,14 @@ struct server_state {
     int shutting_down;
 
     struct wl_list surfaces;
+    struct wl_list dmabufs;
     struct wl_list outputs;
     struct wl_list pointers;
     struct wl_list keyboards;
+    int first_present_written;
+    struct wl_event_source *sighup_src;
+    struct wl_event_source *sigusr1_src;
+    struct wl_event_source *sigusr2_src;
 
     struct surface_state *focused_surface;
     struct surface_state *pointer_surface;
@@ -659,7 +667,7 @@ static int vk_import_dmabuf(struct server_state *srv, struct dmabuf_buffer *db, 
         }
         return 0;
     }
-    if (vk->lost)
+    if (vk->lost || vk->detached)
         return -1;
     if (!vk->initialized && vk_init(srv) != 0)
         return -1;
@@ -1476,6 +1484,12 @@ static void present_canvas(struct server_state *srv) {
         } else {
             ok = 0;
         }
+        if (ok && !srv->first_present_written) {
+            srv->first_present_written = 1;
+            int mfd = open("/tmp/cranos-first-present", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (mfd >= 0)
+                close(mfd);
+        }
     }
     timing_end(&srv->timing, DISPLAY, start, ok ? FINISHED : FAILED);
 }
@@ -2085,6 +2099,11 @@ static int on_event_fifo(int fd, uint32_t mask, void *data) {
 static void dmabuf_buffer_free(struct dmabuf_buffer *db) {
     if (!db)
         return;
+    if (db->link.next) {
+        wl_list_remove(&db->link);
+        db->link.next = NULL;
+        db->link.prev = NULL;
+    }
     struct vk_state *vk = &db->server->vk;
     if (vk->device && (db->image || db->memory)) {
         if (db->image)
@@ -2702,7 +2721,7 @@ static void buffer_ready(struct late_buffer *late, enum outcome result) {
 
 static void queue_readback(struct surface_state *s, struct dmabuf_buffer *db) {
     struct server_state *srv = s->server;
-    if (srv->vk.lost || !db->imported || db->sync_fd < 0) {
+    if (srv->vk.lost || srv->vk.detached || !db->imported || db->sync_fd < 0) {
         release_reader(db);
         return;
     }
@@ -4106,6 +4125,7 @@ static struct dmabuf_buffer *params_build_buffer(struct dmabuf_params *p,
         free(db);
         return NULL;
     }
+    wl_list_insert(&p->server->dmabufs, &db->link);
     return db;
 }
 
@@ -4421,6 +4441,112 @@ static void configure_desktop(struct server_state *srv) {
     srv->mirror = mirror_watch();
 }
 
+static void touch_marker(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0)
+        close(fd);
+}
+
+static void present_cached_canvas(struct server_state *srv) {
+    if (srv->hypercall && srv->canvas && srv->started && srv->width > 0 && srv->height > 0) {
+        uint64_t dims = ((uint64_t)(uint32_t)srv->width << 32) | (uint32_t)srv->height;
+        uint64_t stride = (uint64_t)(uint32_t)srv->width * 4ULL;
+        if (srv->native_xrgb) {
+            (void)cranos_vmmcall(HC_PRESENT_XRGB, (uintptr_t)srv->canvas, dims, stride);
+        } else if (srv->rgba_scratch) {
+            size_t n = (size_t)srv->width * (size_t)srv->height;
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t p = srv->canvas[i];
+                srv->rgba_scratch[i] = 0xff000000U | ((p & 0xffU) << 16) |
+                                       (p & 0xff00U) | ((p >> 16) & 0xffU);
+            }
+            (void)cranos_vmmcall(HC_PRESENT_RGBA, (uintptr_t)srv->rgba_scratch, dims, stride);
+        }
+    }
+}
+
+static int on_instant_present(int sig, void *data) {
+    (void)sig;
+    present_cached_canvas((struct server_state *)data);
+    return 0;
+}
+
+static int on_venus_detach(int sig, void *data) {
+    (void)sig;
+    struct server_state *srv = data;
+    if (srv->fence_timer_fd > 0) {
+        struct itimerspec its = {0};
+        (void)timerfd_settime(srv->fence_timer_fd - 1, 0, &its, NULL);
+        uint64_t dummy = 0;
+        ssize_t drained = read(srv->fence_timer_fd - 1, &dummy, sizeof(dummy));
+        (void)drained;
+    } else if (srv->fence_timer) {
+        wl_event_source_timer_update(srv->fence_timer, 0);
+    }
+    if (srv->transfer.buffer) {
+        if (srv->vk.device)
+            vkDeviceWaitIdle(srv->vk.device);
+        release_reader(srv->transfer.buffer);
+        srv->transfer = (struct readback){0};
+    }
+    struct surface_state *s;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        cancel_queued(s);
+    }
+    struct dmabuf_buffer *db;
+    wl_list_for_each(db, &srv->dmabufs, link) {
+        if (srv->vk.device) {
+            if (db->image) {
+                vkDestroyImage(srv->vk.device, db->image, NULL);
+                db->image = VK_NULL_HANDLE;
+            }
+            if (db->memory) {
+                vkFreeMemory(srv->vk.device, db->memory, NULL);
+                db->memory = VK_NULL_HANDLE;
+            }
+        }
+        if (db->sync_fd >= 0) {
+            close(db->sync_fd);
+            db->sync_fd = -1;
+        }
+        db->imported = 0;
+    }
+    if (srv->vk.enabled) {
+        int prev_direct = srv->vk.direct;
+        int prev_scalar = srv->vk.scalar_readback;
+        if (srv->vk.device)
+            vkDeviceWaitIdle(srv->vk.device);
+        vk_cleanup(&srv->vk);
+        srv->vk.enabled = 1;
+        srv->vk.initialized = 0;
+        srv->vk.detached = 1;
+        srv->vk.direct = prev_direct;
+        srv->vk.scalar_readback = prev_scalar;
+    }
+    touch_marker("/tmp/cranos-venus-detached");
+    return 0;
+}
+
+static int on_venus_reattach(int sig, void *data) {
+    (void)sig;
+    struct server_state *srv = data;
+    /* Present cached live canvas (<1 ms) so restored window appears immediately even if
+     * SIGHUP was coalesced before reattach. */
+    present_cached_canvas(srv);
+    if (srv->drm_path) {
+        struct stat st;
+        if (stat(srv->drm_path, &st) == 0)
+            srv->drm_rdev = st.st_rdev;
+    }
+    if (srv->vk.enabled) {
+        srv->vk.detached = 0;
+        srv->vk.lost = 0;
+        (void)vk_init(srv);
+    }
+    touch_marker("/tmp/cranos-venus-reattached");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     struct server_state srv;
     memset(&srv, 0, sizeof(srv));
@@ -4479,8 +4605,10 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+
     wl_list_init(&srv.ready);
     wl_list_init(&srv.surfaces);
+    wl_list_init(&srv.dmabufs);
     wl_list_init(&srv.outputs);
     wl_list_init(&srv.pointers);
     wl_list_init(&srv.keyboards);
@@ -4489,6 +4617,7 @@ int main(int argc, char **argv) {
     if (ensure_canvas(&srv, srv.width, srv.height) != 0)
         return 1;
 
+    srv.drm_path = drm_path;
     struct stat st;
     if (stat(drm_path, &st) != 0) {
         fprintf(stderr, "wl_headless: stat(%s) failed: %s\n", drm_path, strerror(errno));
@@ -4555,6 +4684,9 @@ int main(int argc, char **argv) {
     }
 
     struct wl_event_loop *loop = wl_display_get_event_loop(srv.display);
+    srv.sighup_src = wl_event_loop_add_signal(loop, SIGHUP, on_instant_present, &srv);
+    srv.sigusr1_src = wl_event_loop_add_signal(loop, SIGUSR1, on_venus_detach, &srv);
+    srv.sigusr2_src = wl_event_loop_add_signal(loop, SIGUSR2, on_venus_reattach, &srv);
     configure_desktop(&srv);
     if (srv.hypercall || srv.mirror.interval) {
         srv.input_timer = wl_event_loop_add_timer(loop, on_input_timer, &srv);
@@ -4579,6 +4711,12 @@ int main(int argc, char **argv) {
     srv.shutting_down = 1;
     clip_cancel(&srv);
     clip_bundle_clear(&srv.host_clip);
+    if (srv.sighup_src)
+        wl_event_source_remove(srv.sighup_src);
+    if (srv.sigusr1_src)
+        wl_event_source_remove(srv.sigusr1_src);
+    if (srv.sigusr2_src)
+        wl_event_source_remove(srv.sigusr2_src);
     if (srv.event_fifo_src)
         wl_event_source_remove(srv.event_fifo_src);
     if (srv.event_fifo_fd >= 0)

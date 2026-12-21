@@ -1,36 +1,53 @@
 /*
  * CranOS VM Snapshot Capture & Clone-Resume Helper (`/mnt/cranos_snap_wait`).
  *
- * Pre-warms application files into the Linux page cache (`posix_fadvise`), arms a
- * page-aligned `CRNSCKY1` cookie shared with the AMD SVM hypervisor, and executes
- * `VMMCALL(HC_SNAPSHOT_READY)`.
- *
- * - Capturing template VM sees `rax == 0` (or exits cleanly when `--exit-after-capture`
- *   sets `SNAP_FLAG_EXIT_AFTER_CAPTURE`).
- * - Restored CoW clones wake directly at the next instruction with `rax == 1`, apply
- *   fresh host UTC `CLOCK_REALTIME` + 256-bit entropy + unique `/etc/machine-id`, export
- *   `CRANOS_OPEN_URL` / `CRANOS_OPEN_FILE`, and `execv` the target app in <1 ms.
+ * Supports two modes:
+ * 1. One-shot template capture (default / `--exit-after-capture` / `--test-init`):
+ *    Pre-warms application files into the Linux page cache (`posix_fadvise`), arms a
+ *    page-aligned `CRNSCKY1` cookie shared with the AMD SVM hypervisor, and executes
+ *    `VMMCALL(HC_SNAPSHOT_READY)`.
+ * 2. Live desktop session supervisor (`--live-session -- <cmd...>`):
+ *    Runs as root around an unprivileged desktop session (e.g. `setpriv ... session.sh`),
+ *    polls `VMMCALL(HC_SNAPSHOT_POLL)` every 8 ms, and on checkpoint (`cmd == 1`) or
+ *    hibernate-on-close (`cmd == 2`) cleanly quiesces the session, kills only the
+ *    GPU child process (`--type=gpu-process`), signals `wl_headless` (`SIGUSR1`) to drop
+ *    Vulkan/Venus state, unbinds `virtio_gpu`, calls `sync()`, and invokes
+ *    `VMMCALL(HC_SNAPSHOT_READY)` with `SNAP_FLAG_LIVE_SESSION`.
+ *    On wake (either in-place continue `rax == 0` or restored snapshot `rax == 1`),
+ *    rebinds `virtio_gpu`, restores `/dev/dri` node permissions, signals `wl_headless`
+ *    (`SIGUSR2`) to immediately present its cached frame and re-init Venus, resumes
+ *    all stopped session processes (`SIGCONT`), and forwards any fresh `open_file`/
+ *    `open_url` cookie target into the running app.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define HC_SHUTDOWN                  0xC4A00003ULL
 #define HC_SNAPSHOT_READY            0xC4A0001BULL
+#define HC_SNAPSHOT_POLL             0xC4A0001FULL
 #define SNAP_FLAG_EXIT_AFTER_CAPTURE (1ULL << 0)
+#define SNAP_FLAG_LIVE_SESSION       (1ULL << 1)
 
 #define SNAPSHOT_COOKIE_VERSION 1U
 #define SNAPSHOT_COOKIE_STR_LEN 384U
+
+#define MAX_SESSION_PIDS 1024
 
 struct cranos_snap_cookie {
     char     magic[8];       /* "CRNSCKY1" */
@@ -90,7 +107,8 @@ static void emit_test_line(const char *line) {
         char buf[1024];
         int n = snprintf(buf, sizeof(buf), "<0>%s\n", line);
         if (n > 0) {
-            (void)write(kfd, buf, (size_t)n);
+            ssize_t wr = write(kfd, buf, (size_t)n);
+            (void)wr;
         }
         close(kfd);
     }
@@ -98,7 +116,7 @@ static void emit_test_line(const char *line) {
     fflush(stdout);
 }
 
-static void apply_clone_cookie(const struct cranos_snap_cookie *c) {
+static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id) {
     if (c->epoch_secs > 1700000000ULL) {
         struct timespec ts;
         ts.tv_sec = (time_t)c->epoch_secs;
@@ -107,18 +125,22 @@ static void apply_clone_cookie(const struct cranos_snap_cookie *c) {
     }
     int rfd = open("/dev/urandom", O_WRONLY);
     if (rfd >= 0) {
-        (void)write(rfd, c->rng64, sizeof(c->rng64));
+        ssize_t wr = write(rfd, c->rng64, sizeof(c->rng64));
+        (void)wr;
         close(rfd);
     }
-    (void)mkdir("/etc", 0755);
-    int mfd = open("/etc/machine-id", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (mfd >= 0) {
-        char id[34];
-        snprintf(id, sizeof(id), "%016llx%016llx\n",
-                 (unsigned long long)c->rng64[0],
-                 (unsigned long long)c->rng64[1]);
-        (void)write(mfd, id, 33);
-        close(mfd);
+    if (!preserve_machine_id) {
+        (void)mkdir("/etc", 0755);
+        int mfd = open("/etc/machine-id", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (mfd >= 0) {
+            char id[34];
+            snprintf(id, sizeof(id), "%016llx%016llx\n",
+                     (unsigned long long)c->rng64[0],
+                     (unsigned long long)c->rng64[1]);
+            ssize_t wr = write(mfd, id, 33);
+            (void)wr;
+            close(mfd);
+        }
     }
     char gen_buf[32];
     snprintf(gen_buf, sizeof(gen_buf), "%llu", (unsigned long long)c->restore_gen);
@@ -131,9 +153,389 @@ static void apply_clone_cookie(const struct cranos_snap_cookie *c) {
     }
 }
 
+/* ---- Live desktop session snapshot supervisor (`--live-session`) ---- */
+
+static pid_t read_pid_file(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    long v = strtol(buf, NULL, 10);
+    return (v > 1) ? (pid_t)v : -1;
+}
+
+static int parse_proc_stat(pid_t pid, char *out_state, pid_t *out_ppid, pid_t *out_pgrp) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    char *rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ' || rp[2] == '\0') return -1;
+    if (out_state) *out_state = rp[2];
+    int ppid = 0, pgrp = 0;
+    if (sscanf(rp + 3, " %d %d", &ppid, &pgrp) != 2) return -1;
+    if (out_ppid) *out_ppid = (pid_t)ppid;
+    if (out_pgrp) *out_pgrp = (pid_t)pgrp;
+    return 0;
+}
+
+static int is_session_descendant(pid_t pid, pid_t root_pid, pid_t root_pgid) {
+    if (pid == root_pid) return 1;
+    pid_t cur = pid;
+    for (int depth = 0; depth < 32 && cur > 1; depth++) {
+        pid_t ppid = 0, pgrp = 0;
+        if (parse_proc_stat(cur, NULL, &ppid, &pgrp) != 0)
+            return 0;
+        if (pgrp == root_pgid || ppid == root_pid)
+            return 1;
+        if (ppid == cur)
+            break;
+        cur = ppid;
+    }
+    return 0;
+}
+
+static int cmdline_is_gpu_process(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    const char *needle = "--type=gpu-process";
+    size_t nlen = strlen(needle);
+    for (ssize_t i = 0; i < n; ) {
+        const char *arg = buf + i;
+        size_t alen = strlen(arg);
+        if (alen >= nlen && strncmp(arg, needle, nlen) == 0)
+            return 1;
+        i += (ssize_t)alen + 1;
+    }
+    return 0;
+}
+
+static int pid_list_contains(const pid_t *list, size_t count, pid_t pid) {
+    for (size_t i = 0; i < count; i++) {
+        if (list[i] == pid) return 1;
+    }
+    return 0;
+}
+
+static void collect_session_pids(
+    pid_t self_pid,
+    pid_t root_pid,
+    pid_t wl_pid,
+    pid_t *stopped,
+    size_t *stopped_cnt,
+    pid_t *gpu,
+    size_t *gpu_cnt)
+{
+    DIR *dir = opendir("/proc");
+    if (!dir) return;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (!isdigit((unsigned char)de->d_name[0]))
+            continue;
+        long v = strtol(de->d_name, NULL, 10);
+        if (v <= 1) continue;
+        pid_t pid = (pid_t)v;
+        if (pid == self_pid || pid == wl_pid)
+            continue;
+        if (!is_session_descendant(pid, root_pid, root_pid))
+            continue;
+        if (cmdline_is_gpu_process(pid)) {
+            if (!pid_list_contains(gpu, *gpu_cnt, pid) && *gpu_cnt < MAX_SESSION_PIDS) {
+                gpu[(*gpu_cnt)++] = pid;
+            }
+        } else {
+            if (!pid_list_contains(stopped, *stopped_cnt, pid) && *stopped_cnt < MAX_SESSION_PIDS) {
+                stopped[(*stopped_cnt)++] = pid;
+            }
+        }
+    }
+    closedir(dir);
+}
+
+static int pid_alive(pid_t pid) {
+    if (pid <= 1) return 0;
+    char st = '\0';
+    return parse_proc_stat(pid, &st, NULL, NULL) == 0 && st != 'Z' && st != 'X';
+}
+
+static void wait_gpu_pids_dead(const pid_t *gpu, size_t gpu_cnt, int timeout_ms) {
+    if (gpu_cnt == 0) return;
+    int waited_us = 0;
+    while (waited_us < timeout_ms * 1000) {
+        int alive = 0;
+        for (size_t i = 0; i < gpu_cnt; i++) {
+            char st = '\0';
+            if (parse_proc_stat(gpu[i], &st, NULL, NULL) == 0 && st != 'Z' && st != 'X') {
+                alive = 1;
+                break;
+            }
+        }
+        if (!alive) return;
+        usleep(500);
+        waited_us += 500;
+    }
+}
+
+static int find_virtio_gpu_dev(char *out, size_t out_sz) {
+    out[0] = '\0';
+    DIR *dir = opendir("/sys/bus/virtio/drivers/virtio_gpu");
+    if (!dir) return -1;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "virtio", 6) == 0 && isdigit((unsigned char)de->d_name[6])) {
+            snprintf(out, out_sz, "%.63s", de->d_name);
+            closedir(dir);
+            return 0;
+        }
+    }
+    closedir(dir);
+    return -1;
+}
+
+static int write_sysfs_str(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t len = strlen(val);
+    ssize_t n = write(fd, val, len);
+    close(fd);
+    return (n == (ssize_t)len) ? 0 : -1;
+}
+
+static void wait_path_state(const char *path, int want_exists, int timeout_ms) {
+    int waited_us = 0;
+    while (waited_us < timeout_ms * 1000) {
+        int exists = (access(path, F_OK) == 0);
+        if (exists == want_exists)
+            return;
+        usleep(500);
+        waited_us += 500;
+    }
+}
+
+static int64_t mono_ms(void) {
+    struct timespec ts = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)ts.tv_nsec / 1000000LL;
+}
+
+static void log_serial_line(const char *line) {
+    int fd = open("/dev/ttyS0", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t wr = write(fd, line, strlen(line));
+        (void)wr;
+        close(fd);
+    }
+}
+
+static void dispatch_restored_open_target(const struct cranos_snap_cookie *cookie) {
+    const char *file_arg = cookie->open_file[0] ? cookie->open_file : NULL;
+    const char *url_arg = cookie->open_url[0] ? cookie->open_url : NULL;
+    if (!file_arg && !url_arg) return;
+
+    pid_t helper = fork();
+    if (helper != 0) return;
+    /* Child drops to unprivileged UID 1000 matching Chrome's SingletonSocket owner. */
+    if (setgid(1000) != 0 || setuid(1000) != 0)
+        _exit(1);
+    setenv("HOME", "/tmp/home", 1);
+    setenv("XDG_RUNTIME_DIR", "/tmp/run", 1);
+    setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+    if (file_arg && access("/tmp/cranos-chrome-open.sh", X_OK) == 0) {
+        execl("/tmp/cranos-chrome-open.sh", "/tmp/cranos-chrome-open.sh", file_arg, (char *)NULL);
+    } else if (url_arg && access("/opt/google/chrome/chrome", X_OK) == 0) {
+        execl("/opt/google/chrome/chrome", "/opt/google/chrome/chrome",
+              "--user-data-dir=/tmp/home/profile",
+              "--ozone-platform=wayland",
+              url_arg, (char *)NULL);
+    }
+    _exit(0);
+}
+
+static void run_live_snapshot_cycle(
+    pid_t child_root,
+    struct cranos_snap_cookie *cookie,
+    int exit_after)
+{
+    pid_t self_pid = getpid();
+    pid_t wl_pid = read_pid_file("/tmp/cranos-wl.pid");
+
+    pid_t stopped[MAX_SESSION_PIDS];
+    size_t stopped_cnt = 0;
+    pid_t gpu[MAX_SESSION_PIDS];
+    size_t gpu_cnt = 0;
+
+    /* 1. Freeze app processes first (two passes so nothing forks mid-freeze) so Chrome
+     *    cannot respawn `--type=gpu-process` while we tear down Venus/virtio_gpu. */
+    for (int pass = 0; pass < 2; pass++) {
+        size_t prev_stopped = stopped_cnt;
+        collect_session_pids(self_pid, child_root, wl_pid, stopped, &stopped_cnt, gpu, &gpu_cnt);
+        for (size_t i = prev_stopped; i < stopped_cnt; i++) {
+            (void)kill(stopped[i], SIGSTOP);
+        }
+        if (pass == 0) usleep(1000);
+    }
+
+    /* 2. Terminate only Chrome's GPU child process so /dev/dri/renderD128 has zero client fds. */
+    for (size_t i = 0; i < gpu_cnt; i++) {
+        (void)kill(gpu[i], SIGKILL);
+    }
+    wait_gpu_pids_dead(gpu, gpu_cnt, 300);
+
+    /* 3. Signal wl_headless to drop its Vulkan/Venus instance and dmabuf VkImages cleanly. */
+    if (pid_alive(wl_pid)) {
+        (void)unlink("/tmp/cranos-venus-detached");
+        (void)kill(wl_pid, SIGUSR1);
+        wait_path_state("/tmp/cranos-venus-detached", 1, 600);
+    }
+
+    /* 4. Unbind virtio_gpu so Linux resets the VirtIO-MMIO Venus transport before capture. */
+    char vgpu_dev[64];
+    vgpu_dev[0] = '\0';
+    if (find_virtio_gpu_dev(vgpu_dev, sizeof(vgpu_dev)) == 0) {
+        (void)write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/unbind", vgpu_dev);
+        wait_path_state("/dev/dri/renderD128", 0, 200);
+    }
+
+    /* 5. Flush dirty filesystem buffers so saved home volume superblock matches RAM state. */
+    sync();
+
+    /* 6. Refresh cookie header and trigger atomic multi-vCPU capture in the AMD SVM host. */
+    memset(cookie, 0, 4096);
+    memcpy(cookie->magic, "CRNSCKY1", 8);
+    cookie->version = SNAPSHOT_COOKIE_VERSION;
+    uint64_t flags = SNAP_FLAG_LIVE_SESSION | (exit_after ? SNAP_FLAG_EXIT_AFTER_CAPTURE : 0ULL);
+    uint64_t ret = vmcall2(HC_SNAPSHOT_READY, (uint64_t)(uintptr_t)cookie, flags);
+
+    /* 7. Wake path: ret == 0 (in-place checkpoint continue) or ret == 1 (restored clone!). */
+    int64_t t_wake0 = mono_ms();
+    /* Immediately present wl_headless's cached 1280x720 canvas (<1 ms, zero Vulkan/DRM)
+     * BEFORE virtio_gpu/bind so the user sees the restored app within ~15-25 ms. */
+    if (pid_alive(wl_pid)) {
+        (void)kill(wl_pid, SIGHUP);
+    }
+    if (ret == 1ULL) {
+        const char *home_env = getenv("CRANOS_HOME");
+        int preserve_machine_id = (home_env && strcmp(home_env, "1") == 0);
+        apply_clone_cookie(cookie, preserve_machine_id);
+    }
+
+    /* 8. Rebind virtio_gpu against the fresh host Venus grant and restore node permissions. */
+    int bind_rc = 0;
+    int64_t t_bind0 = mono_ms();
+    if (vgpu_dev[0] != '\0') {
+        bind_rc = write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/bind", vgpu_dev);
+        wait_path_state("/dev/dri/renderD128", 1, 400);
+        (void)chmod("/dev/dri/renderD128", 0666);
+        (void)chmod("/dev/dri/card0", 0666);
+    }
+    int64_t bind_ms = mono_ms() - t_bind0;
+
+    /* 9. Signal wl_headless to re-stat /dev/dri/renderD128 and re-init Venus. */
+    int64_t t_wl0 = mono_ms();
+    if (pid_alive(wl_pid)) {
+        (void)unlink("/tmp/cranos-venus-reattached");
+        (void)kill(wl_pid, SIGUSR2);
+        wait_path_state("/tmp/cranos-venus-reattached", 1, 800);
+    }
+    int64_t wl_ms = mono_ms() - t_wl0;
+
+    /* 10. Resume all stopped session processes; Chrome reaps zombie GPU proc & respawns on Venus. */
+    for (size_t i = 0; i < stopped_cnt; i++) {
+        (void)kill(stopped[i], SIGCONT);
+    }
+    /* For X11 software apps (e.g. Calculator, Ranger), trigger an immediate frame re-present. */
+    pid_t x11_pid = read_pid_file("/tmp/cranos-x11.pid");
+    if (pid_alive(x11_pid)) {
+        (void)kill(x11_pid, SIGHUP);
+    }
+
+    /* 11. Forward any fresh open_file / open_url requested on this restore generation. */
+    if (ret == 1ULL) {
+        char trace[160];
+        snprintf(trace, sizeof(trace),
+                 "[snap-wake] ret=%llu vgpu=%s bind_rc=%d bind_ms=%lld wl_ms=%lld total_ms=%lld\n",
+                 (unsigned long long)ret,
+                 vgpu_dev[0] ? vgpu_dev : "none",
+                 bind_rc,
+                 (long long)bind_ms,
+                 (long long)wl_ms,
+                 (long long)(mono_ms() - t_wake0));
+        log_serial_line(trace);
+        dispatch_restored_open_target(cookie);
+    }
+}
+
+static int run_live_session(int argc, char **argv, int cmd_idx) {
+    if (cmd_idx >= argc) {
+        fprintf(stderr, "cranos_snap_wait --live-session: missing command\n");
+        return 64;
+    }
+
+    struct cranos_snap_cookie *cookie = NULL;
+    if (posix_memalign((void **)&cookie, 4096, 4096) != 0 || !cookie) {
+        execvp(argv[cmd_idx], &argv[cmd_idx]);
+        perror("cranos_snap_wait fallback execvp");
+        return 127;
+    }
+    memset(cookie, 0, 4096);
+    memcpy(cookie->magic, "CRNSCKY1", 8);
+    cookie->version = SNAPSHOT_COOKIE_VERSION;
+    (void)madvise(cookie, 4096, MADV_NOHUGEPAGE);
+    (void)mlock(cookie, 4096);
+
+    pid_t child = fork();
+    if (child < 0) {
+        perror("cranos_snap_wait fork");
+        execvp(argv[cmd_idx], &argv[cmd_idx]);
+        return 127;
+    }
+    if (child == 0) {
+        (void)setpgid(0, 0);
+        execvp(argv[cmd_idx], &argv[cmd_idx]);
+        perror("cranos_snap_wait execvp");
+        _exit(127);
+    }
+
+    (void)setpgid(child, child);
+    /* Close any optional /dev/dri/card0 fd inherited from launch.sh so parent never pins DRM. */
+    (void)close(197);
+
+    for (;;) {
+        int status = 0;
+        pid_t w = waitpid(child, &status, WNOHANG);
+        if (w == child) {
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        }
+        /* Reap any exited open-target helper children. */
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
+
+        uint64_t cmd = vmcall2(HC_SNAPSHOT_POLL, 0, 0);
+        if (cmd == 1ULL || cmd == 2ULL) {
+            run_live_snapshot_cycle(child, cookie, cmd == 2ULL);
+        }
+        usleep(8000);
+    }
+}
+
 int main(int argc, char **argv) {
     int exit_after_capture = 0;
     int test_init = 0;
+    int live_session = 0;
     int cmd_idx = 1;
     if (getpid() == 1 && argc <= 1) {
         test_init = 1;
@@ -147,12 +549,19 @@ int main(int argc, char **argv) {
             test_init = 1;
             exit_after_capture = 1;
             cmd_idx++;
+        } else if (strcmp(argv[cmd_idx], "--live-session") == 0) {
+            live_session = 1;
+            cmd_idx++;
         } else if (strcmp(argv[cmd_idx], "--") == 0) {
             cmd_idx++;
             break;
         } else {
             break;
         }
+    }
+
+    if (live_session) {
+        return run_live_session(argc, argv, cmd_idx);
     }
 
     if (!test_init) {
@@ -183,7 +592,7 @@ int main(int argc, char **argv) {
     uint64_t ret = vmcall2(HC_SNAPSHOT_READY, (uint64_t)(uintptr_t)cookie, flags);
 
     if (ret == 1ULL) {
-        apply_clone_cookie(cookie);
+        apply_clone_cookie(cookie, 0);
         if (test_init) {
             uint64_t before = scratch ? scratch[0] : 0ULL;
             if (scratch) {

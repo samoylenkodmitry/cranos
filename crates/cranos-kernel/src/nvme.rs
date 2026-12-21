@@ -414,6 +414,37 @@ pub fn write_bytes(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), 
     }
 }
 
+/// Writes bytes to an NVMe namespace without forcing a per-write hardware NVM Flush.
+/// Callers must issue [`flush_disk`] on explicit barriers (`VIRTIO_BLK_T_FLUSH` / close).
+pub fn write_bytes_noflush(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), &'static str> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let disks = &*(&raw const NVME_DISKS);
+        let ctrls = &mut *(&raw mut NVME_CTRLS);
+        let d = disks.get(disk_idx).ok_or("invalid NVMe disk index")?;
+        let total_bytes = d.total_sectors.saturating_mul(d.sector_size as u64);
+        if byte_offset.saturating_add(src.len() as u64) > total_bytes {
+            return Err("NVMe write past end of disk");
+        }
+        let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
+        c.write_bytes_bounce_noflush(d.nsid, d.sector_size, byte_offset, src)
+    }
+}
+
+/// Issues a hardware NVM Flush command (`0x00`) on `disk_idx` so prior volatile writes are durable.
+pub fn flush_disk(disk_idx: usize) -> Result<(), &'static str> {
+    unsafe {
+        let disks = &*(&raw const NVME_DISKS);
+        let ctrls = &mut *(&raw mut NVME_CTRLS);
+        let d = disks.get(disk_idx).ok_or("invalid NVMe disk index")?;
+        let c = ctrls.get_mut(d.ctrl_idx).ok_or("invalid NVMe controller")?;
+        c.prepare_sync()?;
+        c.flush_ns(d.nsid)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GptPartition {
     pub guid: [u8; 16],

@@ -161,6 +161,10 @@ fn cransnp2_platform_cookie_and_disk_container_round_trip() {
                     VirtioQueueSnapshot::default(),
                 ],
             }],
+            smp_vcpus: Vec::new(),
+            app_key: String::new(),
+            image_size: 0,
+            home_write_seq: 0,
         }),
     };
 
@@ -204,4 +208,103 @@ fn cransnp2_platform_cookie_and_disk_container_round_trip() {
     let mut bad_cookie = raw;
     bad_cookie[0] = b'X';
     assert!(SnapshotCookie::decode(&bad_cookie).is_err());
+}
+
+#[test]
+fn v3_smp_manifest_and_store_index_roundtrip() {
+    use cranos_runtime::vm_snapshot::{
+        SNAPSHOT_STORE_INDEX_BYTES, SmpVcpuSnapshot, SnapshotStoreIndex, SnapshotStoreSlot,
+        decode_store_index, encode_store_index,
+    };
+
+    let manifest = SnapshotManifest {
+        name: String::from("chrome_smp"),
+        mem_mib: 4096,
+        tsc_hz: 3_493_000_000,
+        vcpus: vec![
+            VcpuSnapshot {
+                vcpu_id: 0,
+                rip: 0x0040_3148,
+                ..VcpuSnapshot::default()
+            },
+            VcpuSnapshot {
+                vcpu_id: 1,
+                rip: 0xFFFF_FFFF_8100_1234,
+                ..VcpuSnapshot::default()
+            },
+        ],
+        device: DeviceSnapshot::default(),
+        chunks: vec![],
+        platform: Some(PlatformSnapshot {
+            capture_tsc: 123_456_789,
+            cookie_gpa: 0x01FF_0000,
+            cookie_gva: 0x0040_9000,
+            app_key: String::from("venus/chrome+venus"),
+            image_size: 943_718_400,
+            home_write_seq: 42,
+            smp_vcpus: vec![
+                SmpVcpuSnapshot {
+                    apic_base: 0xFEE0_0D00,
+                    x2apic: true,
+                    lapic: LapicSnapshot {
+                        apic_base: 0xFEE0_0D00,
+                        ..LapicSnapshot::default()
+                    },
+                    timer_remaining_tsc: 500_000,
+                    timer_period_tsc: 3_493_000,
+                    isr: [0, 1, 0, 0],
+                    irr: [0, 0, 4, 0],
+                    initialized: true,
+                    halted: false,
+                    capturing: true,
+                },
+                SmpVcpuSnapshot {
+                    apic_base: 0xFEE0_0C00,
+                    x2apic: true,
+                    lapic: LapicSnapshot {
+                        apic_base: 0xFEE0_0C00,
+                        ..LapicSnapshot::default()
+                    },
+                    initialized: true,
+                    halted: true,
+                    capturing: false,
+                    ..SmpVcpuSnapshot::default()
+                },
+            ],
+            ..PlatformSnapshot::default()
+        }),
+    };
+    let enc = encode_manifest(&manifest).unwrap();
+    let dec = decode_manifest(&enc).unwrap();
+    assert_eq!(dec, manifest);
+
+    let idx = SnapshotStoreIndex {
+        seq: 7,
+        slots: vec![
+            SnapshotStoreSlot {
+                app_key: String::from("venus/chrome+venus"),
+                offset: SnapshotStoreIndex::DATA_BASE_OFFSET,
+                byte_len: 300 * 1024 * 1024,
+                image_size: 943_718_400,
+                home_write_seq: 42,
+                generation: 3,
+                mem_mib: 4096,
+                chunk_count: 150,
+                vcpu_count: 6,
+            },
+        ],
+    };
+    let page = encode_store_index(&idx).unwrap();
+    assert_eq!(page.len(), SNAPSHOT_STORE_INDEX_BYTES);
+    assert_eq!(decode_store_index(&page).unwrap(), idx);
+
+    // Replacing an existing slot allocates non-overlapping space first for A/B atomicity.
+    let next_off = idx
+        .find_free_region(2 * 1024 * 1024 * 1024, 300 * 1024 * 1024, None)
+        .unwrap();
+    assert_eq!(next_off, SnapshotStoreIndex::DATA_BASE_OFFSET + 300 * 1024 * 1024);
+    // Corrupting any byte fails SHA-256 verification.
+    let mut bad = page;
+    bad[20] ^= 0x80;
+    assert!(decode_store_index(&bad).is_err());
 }

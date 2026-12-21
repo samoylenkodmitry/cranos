@@ -91,6 +91,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         fi
         /mnt/wl_headless "${wl_args[@]}" &
         wl_pid=$!
+        printf '%s\n' "$wl_pid" >/tmp/cranos-wl.pid
         if [[ -n ${CRANOS_WL_OUTPUT:-} ]]; then
             exec 198>&-
             unset CRANOS_WL_OUTPUT
@@ -107,6 +108,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         fi
         /usr/bin/bash "$1" > /tmp/output 2>&1 &
         client=$!
+        printf '%s\n' "$client" >/tmp/cranos-app.pid
         rc=0
         if [[ -n $bridge ]]; then
             wait -n "$wl_pid" "$bridge" "$client" || rc=$?
@@ -141,6 +143,7 @@ fi
 wait_for_display "$server" /tmp/.X11-unix/X0 || exit 10
 /mnt/x11 &
 bridge=$!
+printf '%s\n' "$bridge" >/tmp/cranos-x11.pid
 /usr/bin/bash "$1" > /tmp/output 2>&1 &
 client=$!
 rc=0

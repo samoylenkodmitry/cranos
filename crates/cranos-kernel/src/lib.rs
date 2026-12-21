@@ -83,6 +83,7 @@ mod serial;
 mod smp;
 mod storage_bridge;
 mod vm_snapshot_host;
+mod vm_snapshot_store;
 mod zygote_bridge;
 mod sync;
 mod system_config;
@@ -2369,6 +2370,15 @@ fn kernel_main(
             false
         };
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy;
+        if deferred.is_none()
+            && !input_triggered_render
+            && let Some(prefetched_key) = vm_snapshot_store::step_prefetch()
+            && prefetched_key.ends_with("+venus")
+            && session.is_none()
+            && !net::is_airgap()
+        {
+            gpu_bridge::prewarm_service_if_idle();
+        }
         if terminal_build.as_ref().is_some_and(tools::is_build_complete)
             && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
         {
@@ -6186,6 +6196,7 @@ fn kernel_main(
         }
 
         // Only a completed input pass after startup may certify this boot.
+        live_window::poll_pending_closes(cpu::now_nanos());
         if certify_trial && deferred.is_none() {
             certify_trial = false;
             boot_slots::record_health();

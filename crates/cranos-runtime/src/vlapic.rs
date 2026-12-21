@@ -63,7 +63,62 @@ pub struct VirtualLapic {
     isr: [u64; 4],
 }
 
+/// Serializable snapshot of one [`VirtualLapic`] for multi-vCPU VM snapshot/restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VlapicState {
+    pub x2apic: bool,
+    pub tpr: u32,
+    pub ldr: u32,
+    pub dfr: u32,
+    pub svr: u32,
+    pub icr_lo: u32,
+    pub icr_hi: u32,
+    pub lvt: [u32; 6],
+    pub timer_init: u32,
+    pub timer_dcr: u32,
+    pub timer_remaining_tsc: u64,
+    pub timer_period_tsc: u64,
+    pub isr: [u64; 4],
+}
+
 impl VirtualLapic {
+    pub fn snapshot_state(&self, now_tsc: u64) -> VlapicState {
+        let rem = self
+            .timer_deadline_tsc
+            .map_or(0, |d| d.saturating_sub(now_tsc).max(1));
+        VlapicState {
+            x2apic: self.x2apic,
+            tpr: self.tpr,
+            ldr: self.ldr,
+            dfr: self.dfr,
+            svr: self.svr,
+            icr_lo: self.icr_lo,
+            icr_hi: self.icr_hi,
+            lvt: self.lvt,
+            timer_init: self.timer_init,
+            timer_dcr: self.timer_dcr,
+            timer_remaining_tsc: rem,
+            timer_period_tsc: self.timer_period_tsc,
+            isr: self.isr,
+        }
+    }
+
+    pub fn restore_state(&mut self, st: &VlapicState, now_tsc: u64) {
+        self.x2apic = st.x2apic;
+        self.tpr = st.tpr;
+        self.ldr = st.ldr;
+        self.dfr = st.dfr;
+        self.svr = st.svr;
+        self.icr_lo = st.icr_lo;
+        self.icr_hi = st.icr_hi;
+        self.lvt = st.lvt;
+        self.timer_init = st.timer_init;
+        self.timer_dcr = st.timer_dcr;
+        self.timer_period_tsc = st.timer_period_tsc;
+        self.timer_deadline_tsc = (st.timer_remaining_tsc > 0)
+            .then(|| now_tsc.saturating_add(st.timer_remaining_tsc));
+        self.isr = st.isr;
+    }
     pub fn new(apic_id: u8, tsc_hz: u64) -> Self {
         Self {
             apic_id,

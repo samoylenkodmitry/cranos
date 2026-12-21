@@ -292,8 +292,8 @@ impl ContainerEditorDraft {
             image,
             program,
             label,
-            memory_mib: if has_venus { 2048 } else { 1344 },
-            vcpus: if has_venus { 2 } else { 1 },
+            memory_mib: 0,
+            vcpus: 0,
             render: if has_venus {
                 Some(cranos_runtime::render::Backend::Venus)
             } else {

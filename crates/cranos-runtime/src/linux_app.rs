@@ -408,14 +408,10 @@ pub fn format_entry(entry: &Entry) -> String {
     if let Some(ports) = entry.extra {
         spec.push_str(&format!("+ports={}-{}", ports.first(), ports.last()));
     }
-    if entry.memory_mib == 0 {
-        spec.push_str("+ram=auto");
-    } else if entry.memory_mib != 1344 {
+    if entry.memory_mib != 0 {
         spec.push_str(&format!("+ram={}", entry.memory_mib));
     }
-    if entry.vcpus == 0 {
-        spec.push_str("+vcpus=auto");
-    } else if entry.vcpus != 1 {
+    if entry.vcpus != 0 {
         spec.push_str(&format!("+vcpus={}", entry.vcpus));
     }
     if let Some(render) = entry.render {
@@ -722,8 +718,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             openvr,
             extra,
             vr_grant,
-            memory_mib: memory.unwrap_or(1344),
-            vcpus: vcpus.unwrap_or(1),
+            memory_mib: memory.unwrap_or(0),
+            vcpus: vcpus.unwrap_or(0),
         });
     }
     Ok(entries)
@@ -800,7 +796,8 @@ mod tests {
         assert!(entries[0].web && entries[1].web);
         assert!(entries[1].extra.is_none());
         assert_eq!(entries[0].memory_mib, 3072);
-        assert_eq!(entries[1].memory_mib, 1344);
+        assert_eq!(entries[1].memory_mib, 0);
+        assert_eq!(entries[1].vcpus, 0);
         let offline = parse(b"disk calc+ram=512 Calculator").unwrap();
         assert_eq!(offline[0].memory_mib, 512);
         assert!(!offline[0].web);
@@ -1165,13 +1162,14 @@ mod tests {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");
         }
 
-        // Dynamic auto RAM and vCPU sizing round-trips cleanly.
+        // Dynamic auto RAM and vCPU sizing is the default and round-trips cleanly.
         let auto_raw = b"venus chrome+web+render=venus+ram=auto+vcpus=auto Chrome Auto\n";
         let auto_entries = parse(auto_raw).unwrap();
         assert_eq!(auto_entries[0].memory_mib, 0);
         assert_eq!(auto_entries[0].vcpus, 0);
         let auto_fmt = format_catalog(&auto_entries).unwrap();
-        assert!(auto_fmt.contains("+ram=auto+vcpus=auto"));
+        assert!(!auto_fmt.contains("+ram="));
+        assert!(!auto_fmt.contains("+vcpus="));
         assert_eq!(parse(auto_fmt.as_bytes()).unwrap(), auto_entries);
     }
 

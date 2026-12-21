@@ -427,13 +427,15 @@ impl LiveVmSnapshot {
 /// into `FramePool` on cold boot and caches it for subsequent sub-ms restores.
 #[allow(dead_code)]
 pub fn load_or_get_app_snapshot(program: &str) -> Option<Arc<LiveVmSnapshot>> {
-    load_or_get_app_snapshot_checked(program, program, 0, 0)
+    load_or_get_app_snapshot_checked(program, program, 0, 0, 0, 0)
 }
 
 fn snapshot_matches_expected(
     snap: &LiveVmSnapshot,
     expected_image_size: u64,
     expected_home_write_seq: u64,
+    expected_mem_mib: usize,
+    expected_vcpus: u8,
 ) -> bool {
     let Some(ref plat) = snap.manifest.platform else {
         return false;
@@ -447,6 +449,12 @@ fn snapshot_matches_expected(
     {
         return false;
     }
+    if expected_mem_mib != 0 && snap.manifest.mem_mib as usize != expected_mem_mib {
+        return false;
+    }
+    if expected_vcpus != 0 && snap.manifest.vcpus.len() != expected_vcpus as usize {
+        return false;
+    }
     true
 }
 
@@ -457,17 +465,29 @@ pub fn load_or_get_app_snapshot_checked(
     program: &str,
     expected_image_size: u64,
     expected_home_write_seq: u64,
+    expected_mem_mib: usize,
+    expected_vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
     let key = format!("app:{app_key}");
     if let Some(snap) = get_snapshot(&key) {
-        if snapshot_matches_expected(&snap, expected_image_size, expected_home_write_seq) {
+        if snapshot_matches_expected(
+            &snap,
+            expected_image_size,
+            expected_home_write_seq,
+            expected_mem_mib,
+            expected_vcpus,
+        ) {
             return Some(snap);
         }
         let _ = delete_snapshot(&key);
     }
-    if let Some(snap) =
-        crate::vm_snapshot_store::load_snapshot(app_key, expected_image_size, expected_home_write_seq)
-    {
+    if let Some(snap) = crate::vm_snapshot_store::load_snapshot(
+        app_key,
+        expected_image_size,
+        expected_home_write_seq,
+        expected_mem_mib,
+        expected_vcpus,
+    ) {
         let named = if snap.name == key {
             snap
         } else {
@@ -482,7 +502,13 @@ pub fn load_or_get_app_snapshot_checked(
     }
     let disk_path = format!("vol0:/cranos/snapshots/{program}.cransnp2");
     if let Ok(mut snap) = LiveVmSnapshot::from_disk_file(&disk_path) {
-        if !snapshot_matches_expected(&snap, expected_image_size, expected_home_write_seq) {
+        if !snapshot_matches_expected(
+            &snap,
+            expected_image_size,
+            expected_home_write_seq,
+            expected_mem_mib,
+            expected_vcpus,
+        ) {
             return None;
         }
         if let Some(inner) = Arc::get_mut(&mut snap) {

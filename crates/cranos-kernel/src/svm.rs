@@ -5389,6 +5389,8 @@ pub async fn run_installed_with_handoff(
             target.program(),
             image_size,
             expected_home_seq,
+            guest_mem_mib,
+            requested_vcpus,
         )
         && snap.manifest.platform.is_some()
     {

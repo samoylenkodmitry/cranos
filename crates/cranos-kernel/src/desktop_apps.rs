@@ -39,7 +39,7 @@ pub fn de_txt(color: Color, size: f32) -> TextStyle {
 pub fn DePill(label: String, bg: Color, fg: Color) {
     Box(
         Modifier::empty()
-            .background(bg.with_alpha(0.76))
+            .background(bg)
             .rounded_corners(99.0)
             .border(
                 1.0,
@@ -58,7 +58,7 @@ pub fn DePill(label: String, bg: Color, fg: Color) {
 pub fn DeBtn(label: String, bg: Color, fg: Color, on_click: impl FnMut() + 'static) {
     Button(
         Modifier::empty()
-            .background(bg.with_alpha(0.84))
+            .background(bg)
             .rounded_corners(8.0)
             .border(
                 1.0,

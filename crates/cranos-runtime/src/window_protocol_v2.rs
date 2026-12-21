@@ -1,0 +1,933 @@
+//! Multi-Window Display Wire ABI v2 (`0xC4A0_0022..=0xC4A0_0024`) and session-scoped
+//! surface registry enforcing explicit `MAP`/`UNMAP`, `host_token` anti-stale guards,
+//! monotonic `commit_seq` ordering across `front` + `pending`, shadow-safe geometry crops,
+//! popup clamping, and hard per-session pixel byte budgets.
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use crate::focus_contract::{HostWindowId, ModalScope, WindowKind};
+use crate::surface::{BUTTON, CTL, FOCUS, KEY, MOTION, RESIZE, TICK, WHEEL};
+
+/// Feature probe magic returned by `HC_SURFACE_META(rbx=1<<63, rcx=1)` (`"CWM\x02"`).
+pub const WM_V2_MAGIC: u64 = 0x4357_4D02;
+pub const WM_V2_PROBE_RBX: u64 = 1u64 << 63;
+pub const WM_V2_PROBE_RCX: u64 = 1;
+pub const WM_V2_VERSION: u32 = 2;
+
+/// Hypercall numbers for Wire ABI v2 (v1 hypercalls remain untouched).
+pub const HC_WINDOW_META_V2: u64 = 0xC4A0_0022;
+pub const HC_WINDOW_POLL_V2: u64 = 0xC4A0_0023;
+pub const HC_WINDOW_PRESENT_V2: u64 = 0xC4A0_0024;
+
+/// Additional `POLL_V2` event kinds extending v1 `surface::MOTION..CTL`.
+pub const CLOSE_REQUEST: u16 = 9;
+pub const POINTER_LEAVE: u16 = 10;
+
+/// Fixed-point 1.0× scale factor passed in `POLL_V2` register `r9`.
+pub const SCALE_1X_MILLI: u64 = 1000;
+
+/// `POLL_V2` `r10` window state flags.
+pub const STATE_ACTIVATED: u64 = 1 << 0;
+pub const STATE_MAXIMIZED: u64 = 1 << 1;
+pub const STATE_RESIZING: u64 = 1 << 2;
+
+/// Maximum raster dimensions accepted by `PRESENT_V2_GVA`.
+pub const MAX_SURFACE_W: u32 = 3840;
+pub const MAX_SURFACE_H: u32 = 2160;
+/// Maximum simultaneously mapped surfaces per guest session.
+pub const MAX_WINDOWS_PER_SESSION: usize = 64;
+/// Default hard per-session retained pixel budget (`128 MiB`, covering ~4× 4K double-buffered).
+pub const DEFAULT_SESSION_BYTE_BUDGET: usize = 128 * 1024 * 1024;
+/// Maximum queued `POLL_V2` events per session before coalescing/dropping stale motion.
+pub const MAX_POLL_V2_QUEUE: usize = 256;
+
+/// Allowed `WindowMetaV2::flags` bitmask (`bits 4..31` must be zero).
+pub const META_FLAG_CSD: u32 = 1 << 0;
+pub const META_FLAG_RESIZABLE: u32 = 1 << 1;
+pub const META_FLAG_GRAB_INPUT: u32 = 1 << 2;
+pub const META_FLAG_ANCHOR_RECT: u32 = 1 << 3;
+pub const META_FLAGS_MASK: u32 =
+    META_FLAG_CSD | META_FLAG_RESIZABLE | META_FLAG_GRAB_INPUT | META_FLAG_ANCHOR_RECT;
+
+/// Allowed `PresentV2::opaque_flags` bitmask (`bits 2..31` must be zero).
+pub const PRESENT_FLAG_OPAQUE: u32 = 1 << 0;
+pub const PRESENT_FLAG_SHADOW_OUTER: u32 = 1 << 1;
+pub const PRESENT_FLAGS_MASK: u32 = PRESENT_FLAG_OPAQUE | PRESENT_FLAG_SHADOW_OUTER;
+
+/// Operation code carried in [`WindowMetaV2::op`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum MetaOpV2 {
+    Map = 1,
+    Update = 2,
+    Unmap = 3,
+    StartMove = 4,
+    StartResize = 5,
+    AckConfigure = 6,
+}
+
+impl MetaOpV2 {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::Map),
+            2 => Some(Self::Update),
+            3 => Some(Self::Unmap),
+            4 => Some(Self::StartMove),
+            5 => Some(Self::StartResize),
+            6 => Some(Self::AckConfigure),
+            _ => None,
+        }
+    }
+}
+
+/// Pixel format carried in [`PresentV2::pixel_format`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PixelFormatV2 {
+    Xrgb8888 = 0,
+    Argb8888Premul = 1,
+    VenusResId = 2,
+}
+
+impl PixelFormatV2 {
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Xrgb8888),
+            1 => Some(Self::Argb8888Premul),
+            2 => Some(Self::VenusResId),
+            _ => None,
+        }
+    }
+}
+
+/// Exact 200-byte C-ABI descriptor passed via `HC_WINDOW_META_V2 (0xC4A0_0022)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct WindowMetaV2 {
+    pub version: u32,
+    pub op: u32,
+    pub local_win_id: u32,
+    pub parent_local_id: u32,
+    pub launch_id: u32,
+    pub kind: u32,
+    pub modal_scope: u32,
+    pub flags: u32,
+    pub min_w: u32,
+    pub min_h: u32,
+    pub max_w: u32,
+    pub max_h: u32,
+    pub anchor_x: i32,
+    pub anchor_y: i32,
+    pub anchor_w: u32,
+    pub anchor_h: u32,
+    pub host_token: u64,
+    pub configure_serial: u64,
+    pub title: [u8; 64],
+    pub app_id: [u8; 48],
+    pub reserved: [u8; 8],
+}
+
+impl WindowMetaV2 {
+    pub const WIRE_BYTES: usize = 200;
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() != Self::WIRE_BYTES {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+        let i32_at = |o: usize| i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+        let u64_at = |o: usize| {
+            u64::from_le_bytes([
+                raw[o],
+                raw[o + 1],
+                raw[o + 2],
+                raw[o + 3],
+                raw[o + 4],
+                raw[o + 5],
+                raw[o + 6],
+                raw[o + 7],
+            ])
+        };
+        let mut title = [0u8; 64];
+        title.copy_from_slice(&raw[80..144]);
+        let mut app_id = [0u8; 48];
+        app_id.copy_from_slice(&raw[144..192]);
+        let mut reserved = [0u8; 8];
+        reserved.copy_from_slice(&raw[192..200]);
+        let meta = Self {
+            version: u32_at(0),
+            op: u32_at(4),
+            local_win_id: u32_at(8),
+            parent_local_id: u32_at(12),
+            launch_id: u32_at(16),
+            kind: u32_at(20),
+            modal_scope: u32_at(24),
+            flags: u32_at(28),
+            min_w: u32_at(32),
+            min_h: u32_at(36),
+            max_w: u32_at(40),
+            max_h: u32_at(44),
+            anchor_x: i32_at(48),
+            anchor_y: i32_at(52),
+            anchor_w: u32_at(56),
+            anchor_h: u32_at(60),
+            host_token: u64_at(64),
+            configure_serial: u64_at(72),
+            title,
+            app_id,
+            reserved,
+        };
+        meta.validate().then_some(meta)
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::WIRE_BYTES] {
+        let mut out = [0u8; Self::WIRE_BYTES];
+        out[0..4].copy_from_slice(&self.version.to_le_bytes());
+        out[4..8].copy_from_slice(&self.op.to_le_bytes());
+        out[8..12].copy_from_slice(&self.local_win_id.to_le_bytes());
+        out[12..16].copy_from_slice(&self.parent_local_id.to_le_bytes());
+        out[16..20].copy_from_slice(&self.launch_id.to_le_bytes());
+        out[20..24].copy_from_slice(&self.kind.to_le_bytes());
+        out[24..28].copy_from_slice(&self.modal_scope.to_le_bytes());
+        out[28..32].copy_from_slice(&self.flags.to_le_bytes());
+        out[32..36].copy_from_slice(&self.min_w.to_le_bytes());
+        out[36..40].copy_from_slice(&self.min_h.to_le_bytes());
+        out[40..44].copy_from_slice(&self.max_w.to_le_bytes());
+        out[44..48].copy_from_slice(&self.max_h.to_le_bytes());
+        out[48..52].copy_from_slice(&self.anchor_x.to_le_bytes());
+        out[52..56].copy_from_slice(&self.anchor_y.to_le_bytes());
+        out[56..60].copy_from_slice(&self.anchor_w.to_le_bytes());
+        out[60..64].copy_from_slice(&self.anchor_h.to_le_bytes());
+        out[64..72].copy_from_slice(&self.host_token.to_le_bytes());
+        out[72..80].copy_from_slice(&self.configure_serial.to_le_bytes());
+        out[80..144].copy_from_slice(&self.title);
+        out[144..192].copy_from_slice(&self.app_id);
+        out[192..200].copy_from_slice(&self.reserved);
+        out
+    }
+
+    pub fn validate(&self) -> bool {
+        self.version == WM_V2_VERSION
+            && MetaOpV2::from_u32(self.op).is_some()
+            && self.local_win_id != 0
+            && self.kind <= 3
+            && self.modal_scope <= 2
+            && (self.flags & !META_FLAGS_MASK) == 0
+            && self.reserved == [0u8; 8]
+    }
+
+    pub fn decoded_kind(&self) -> WindowKind {
+        match self.kind {
+            1 => WindowKind::Dialog,
+            2 => WindowKind::Popup,
+            3 => WindowKind::Tooltip,
+            _ => WindowKind::Normal,
+        }
+    }
+
+    pub fn title_str(&self) -> String {
+        decode_c_utf8(&self.title)
+    }
+
+    pub fn app_id_str(&self) -> String {
+        decode_c_utf8(&self.app_id)
+    }
+}
+
+/// Exact 80-byte C-ABI frame descriptor passed via `HC_WINDOW_PRESENT_V2 (0xC4A0_0024)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct PresentV2 {
+    pub version: u32,
+    pub local_win_id: u32,
+    pub host_token: u64,
+    pub commit_seq: u64,
+    pub pixels_gva: u64,
+    pub pixel_format: u32,
+    pub stride_bytes: u32,
+    pub raster_w: u32,
+    pub raster_h: u32,
+    pub logical_buffer_w: u32,
+    pub logical_buffer_h: u32,
+    pub geom_x: i32,
+    pub geom_y: i32,
+    pub geom_w: u32,
+    pub geom_h: u32,
+    pub opaque_flags: u32,
+    pub reserved: u32,
+}
+
+impl PresentV2 {
+    pub const WIRE_BYTES: usize = 80;
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        if raw.len() != Self::WIRE_BYTES {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+        let i32_at = |o: usize| i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+        let u64_at = |o: usize| {
+            u64::from_le_bytes([
+                raw[o],
+                raw[o + 1],
+                raw[o + 2],
+                raw[o + 3],
+                raw[o + 4],
+                raw[o + 5],
+                raw[o + 6],
+                raw[o + 7],
+            ])
+        };
+        let p = Self {
+            version: u32_at(0),
+            local_win_id: u32_at(4),
+            host_token: u64_at(8),
+            commit_seq: u64_at(16),
+            pixels_gva: u64_at(24),
+            pixel_format: u32_at(32),
+            stride_bytes: u32_at(36),
+            raster_w: u32_at(40),
+            raster_h: u32_at(44),
+            logical_buffer_w: u32_at(48),
+            logical_buffer_h: u32_at(52),
+            geom_x: i32_at(56),
+            geom_y: i32_at(60),
+            geom_w: u32_at(64),
+            geom_h: u32_at(68),
+            opaque_flags: u32_at(72),
+            reserved: u32_at(76),
+        };
+        p.validate().then_some(p)
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::WIRE_BYTES] {
+        let mut out = [0u8; Self::WIRE_BYTES];
+        out[0..4].copy_from_slice(&self.version.to_le_bytes());
+        out[4..8].copy_from_slice(&self.local_win_id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.host_token.to_le_bytes());
+        out[16..24].copy_from_slice(&self.commit_seq.to_le_bytes());
+        out[24..32].copy_from_slice(&self.pixels_gva.to_le_bytes());
+        out[32..36].copy_from_slice(&self.pixel_format.to_le_bytes());
+        out[36..40].copy_from_slice(&self.stride_bytes.to_le_bytes());
+        out[40..44].copy_from_slice(&self.raster_w.to_le_bytes());
+        out[44..48].copy_from_slice(&self.raster_h.to_le_bytes());
+        out[48..52].copy_from_slice(&self.logical_buffer_w.to_le_bytes());
+        out[52..56].copy_from_slice(&self.logical_buffer_h.to_le_bytes());
+        out[56..60].copy_from_slice(&self.geom_x.to_le_bytes());
+        out[60..64].copy_from_slice(&self.geom_y.to_le_bytes());
+        out[64..68].copy_from_slice(&self.geom_w.to_le_bytes());
+        out[68..72].copy_from_slice(&self.geom_h.to_le_bytes());
+        out[72..76].copy_from_slice(&self.opaque_flags.to_le_bytes());
+        out[76..80].copy_from_slice(&self.reserved.to_le_bytes());
+        out
+    }
+
+    /// Strict bounds and reserved-field check before reading any guest pixels.
+    pub fn validate(&self) -> bool {
+        if self.version != WM_V2_VERSION
+            || self.local_win_id == 0
+            || self.host_token == 0
+            || self.commit_seq == 0
+            || self.reserved != 0
+            || (self.opaque_flags & !PRESENT_FLAGS_MASK) != 0
+        {
+            return false;
+        }
+        let Some(fmt) = PixelFormatV2::from_u32(self.pixel_format) else {
+            return false;
+        };
+        if self.raster_w == 0
+            || self.raster_w > MAX_SURFACE_W
+            || self.raster_h == 0
+            || self.raster_h > MAX_SURFACE_H
+            || self.logical_buffer_w == 0
+            || self.logical_buffer_w > MAX_SURFACE_W
+            || self.logical_buffer_h == 0
+            || self.logical_buffer_h > MAX_SURFACE_H
+        {
+            return false;
+        }
+        if self.geom_x < 0 || self.geom_y < 0 || self.geom_w == 0 || self.geom_h == 0 {
+            return false;
+        }
+        let gx = self.geom_x as u32;
+        let gy = self.geom_y as u32;
+        if gx.saturating_add(self.geom_w) > self.logical_buffer_w
+            || gy.saturating_add(self.geom_h) > self.logical_buffer_h
+        {
+            return false;
+        }
+        if fmt != PixelFormatV2::VenusResId {
+            let Some(min_stride) = self.raster_w.checked_mul(4) else {
+                return false;
+            };
+            if self.pixels_gva == 0
+                || self.stride_bytes < min_stride
+                || (self.stride_bytes & 3) != 0
+            {
+                return false;
+            }
+            if (self.stride_bytes as usize)
+                .checked_mul(self.raster_h as usize)
+                .is_none()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn tight_pixel_bytes(&self) -> Option<usize> {
+        (self.raster_w as usize)
+            .checked_mul(self.raster_h as usize)?
+            .checked_mul(4)
+    }
+}
+
+/// Register payload returned by `HC_WINDOW_POLL_V2 (0xC4A0_0023)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollEventV2 {
+    pub rax: u64,
+    pub rdx: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+}
+
+impl PollEventV2 {
+    pub const EMPTY: Self = Self {
+        rax: 0,
+        rdx: 0,
+        r8: 0,
+        r9: 0,
+        r10: 0,
+    };
+
+    pub fn encode(
+        kind: u16,
+        a: u32,
+        b: u32,
+        local_win_id: u32,
+        host_token: u64,
+        scale_milli: u64,
+        state_flags: u64,
+    ) -> Option<Self> {
+        if kind == 0 || a > 0xFF_FFFF || b > 0xFF_FFFF || local_win_id == 0 || host_token == 0 {
+            return None;
+        }
+        Some(Self {
+            rax: ((kind as u64) << 48) | ((a as u64) << 24) | (b as u64),
+            rdx: u64::from(local_win_id),
+            r8: host_token,
+            r9: scale_milli,
+            r10: state_flags,
+        })
+    }
+
+    pub const fn kind(&self) -> u16 {
+        (self.rax >> 48) as u16
+    }
+
+    pub const fn a(&self) -> u32 {
+        ((self.rax >> 24) & 0xFF_FFFF) as u32
+    }
+
+    pub const fn b(&self) -> u32 {
+        (self.rax & 0xFF_FFFF) as u32
+    }
+
+    pub const fn local_win_id(&self) -> u32 {
+        self.rdx as u32
+    }
+}
+
+/// Immutable presented frame owned via `Arc` so captures (CranVR/Cranshot) stay bitwise stable
+/// across subsequent window presents without blocking the compositor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameV2 {
+    pub commit_seq: u64,
+    pub pixel_format: PixelFormatV2,
+    pub raster_w: u32,
+    pub raster_h: u32,
+    pub logical_buffer_w: u32,
+    pub logical_buffer_h: u32,
+    pub geom_x: u32,
+    pub geom_y: u32,
+    pub geom_w: u32,
+    pub geom_h: u32,
+    pub opaque_flags: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl FrameV2 {
+    /// Extracts tightly packed visible geometry pixels (`geom_x..geom_x+geom_w`,
+    /// `geom_y..geom_y+geom_h`), excluding any client-side drop shadow margin.
+    pub fn crop_visible_geometry(&self) -> Option<Vec<u8>> {
+        if self.logical_buffer_w != self.raster_w || self.logical_buffer_h != self.raster_h {
+            return None;
+        }
+        let expected = (self.raster_w as usize)
+            .checked_mul(self.raster_h as usize)?
+            .checked_mul(4)?;
+        if self.pixels.len() != expected {
+            return None;
+        }
+        let dst_row = (self.geom_w as usize).checked_mul(4)?;
+        let src_row = (self.raster_w as usize).checked_mul(4)?;
+        let mut out = Vec::with_capacity(dst_row.checked_mul(self.geom_h as usize)?);
+        for row in 0..self.geom_h as usize {
+            let sy = (self.geom_y as usize + row) * src_row + (self.geom_x as usize) * 4;
+            out.extend_from_slice(&self.pixels[sy..sy + dst_row]);
+        }
+        Some(out)
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.pixels.len()
+    }
+}
+
+/// Logical geometry clamp result for a popup or tooltip relative to work area bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogicalRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl LogicalRect {
+    /// Clamps a popup/tooltip rect to fit inside `work_area` without drifting off-screen.
+    pub fn clamp_to_work_area(self, work_area: Self) -> Self {
+        let max_x = work_area.x + work_area.w as i32 - self.w as i32;
+        let max_y = work_area.y + work_area.h as i32 - self.h as i32;
+        let x = if max_x < work_area.x {
+            work_area.x
+        } else {
+            self.x.clamp(work_area.x, max_x)
+        };
+        let y = if max_y < work_area.y {
+            work_area.y
+        } else {
+            self.y.clamp(work_area.y, max_y)
+        };
+        Self {
+            x,
+            y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+}
+
+/// Live mapped guest window tracked inside one [`WindowSurfaceTableV2`].
+#[derive(Clone, Debug)]
+pub struct MappedSurfaceV2 {
+    pub host_id: HostWindowId,
+    pub host_token: u64,
+    pub local_win_id: u32,
+    pub parent_host_id: Option<HostWindowId>,
+    pub launch_id: u32,
+    pub kind: WindowKind,
+    pub modal_scope: ModalScope,
+    pub csd: bool,
+    pub resizable: bool,
+    pub grab_input: bool,
+    pub title: String,
+    pub app_id: String,
+    pub anchor: Option<LogicalRect>,
+    pub last_acked_configure: u64,
+    pub newest_accepted_seq: u64,
+    pub front: Option<Arc<FrameV2>>,
+    pub pending: Option<Arc<FrameV2>>,
+}
+
+/// Outcome of submitting a `PRESENT_V2_GVA` frame to [`WindowSurfaceTableV2`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentResultV2 {
+    Accepted { host_id: HostWindowId, commit_seq: u64 },
+    DroppedOutOfOrder,
+    RejectedStaleToken,
+    RejectedBudgetExceeded,
+    RejectedInvalid,
+}
+
+/// Outcome of applying a `WindowMetaV2` operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaResultV2 {
+    Mapped {
+        host_id: HostWindowId,
+        host_token: u64,
+    },
+    Updated(HostWindowId),
+    Unmapped(HostWindowId),
+    StartMove(HostWindowId),
+    StartResize {
+        host_id: HostWindowId,
+        edges: u64,
+    },
+    AckedConfigure {
+        host_id: HostWindowId,
+        serial: u64,
+    },
+    Rejected,
+}
+
+/// Per-session Wire ABI v2 window manager backing multiple independent guest windows
+/// (e.g. Chrome CSD + KeePassXC bordered + popups/dialogs) inside one container session.
+pub struct WindowSurfaceTableV2 {
+    next_token: u64,
+    byte_budget: usize,
+    retained_bytes: usize,
+    windows: Vec<MappedSurfaceV2>,
+    poll_queue: VecDeque<PollEventV2>,
+    pub dropped_events: u64,
+    pub rejected_presents: u64,
+}
+
+impl WindowSurfaceTableV2 {
+    pub fn new(byte_budget: usize) -> Self {
+        Self {
+            next_token: 1,
+            byte_budget,
+            retained_bytes: 0,
+            windows: Vec::new(),
+            poll_queue: VecDeque::new(),
+            dropped_events: 0,
+            rejected_presents: 0,
+        }
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    pub fn byte_budget(&self) -> usize {
+        self.byte_budget
+    }
+
+    pub fn windows(&self) -> &[MappedSurfaceV2] {
+        &self.windows
+    }
+
+    pub fn has_pending_events(&self) -> bool {
+        !self.poll_queue.is_empty()
+    }
+
+    pub fn by_host_id(&self, host_id: HostWindowId) -> Option<&MappedSurfaceV2> {
+        self.windows.iter().find(|w| w.host_id == host_id)
+    }
+
+    pub fn by_local_id(&self, local_win_id: u32) -> Option<&MappedSurfaceV2> {
+        self.windows.iter().find(|w| w.local_win_id == local_win_id)
+    }
+
+    /// Processes a validated `HC_WINDOW_META_V2` descriptor. `alloc_host_id` supplies the shell's
+    /// monotonic opaque [`HostWindowId`] on `OP_MAP`.
+    pub fn handle_meta<F>(&mut self, meta: &WindowMetaV2, mut alloc_host_id: F) -> MetaResultV2
+    where
+        F: FnMut() -> HostWindowId,
+    {
+        if !meta.validate() {
+            return MetaResultV2::Rejected;
+        }
+        let Some(op) = MetaOpV2::from_u32(meta.op) else {
+            return MetaResultV2::Rejected;
+        };
+        match op {
+            MetaOpV2::Map => {
+                if self.windows.len() >= MAX_WINDOWS_PER_SESSION
+                    || self.windows.iter().any(|w| w.local_win_id == meta.local_win_id)
+                {
+                    return MetaResultV2::Rejected;
+                }
+                let parent_host_id = if meta.parent_local_id != 0 {
+                    let Some(parent) = self.by_local_id(meta.parent_local_id) else {
+                        return MetaResultV2::Rejected;
+                    };
+                    Some(parent.host_id)
+                } else {
+                    None
+                };
+                let modal_scope = match meta.modal_scope {
+                    1 => match parent_host_id {
+                        Some(pid) => ModalScope::Window(pid),
+                        None => return MetaResultV2::Rejected,
+                    },
+                    2 => ModalScope::Run(crate::focus_contract::RunId(u64::from(meta.launch_id))),
+                    _ => ModalScope::None,
+                };
+                let host_id = alloc_host_id();
+                let host_token = self.next_token;
+                self.next_token = self.next_token.wrapping_add(1).max(1);
+                let anchor = ((meta.flags & META_FLAG_ANCHOR_RECT) != 0).then_some(LogicalRect {
+                    x: meta.anchor_x,
+                    y: meta.anchor_y,
+                    w: meta.anchor_w,
+                    h: meta.anchor_h,
+                });
+                self.windows.push(MappedSurfaceV2 {
+                    host_id,
+                    host_token,
+                    local_win_id: meta.local_win_id,
+                    parent_host_id,
+                    launch_id: meta.launch_id,
+                    kind: meta.decoded_kind(),
+                    modal_scope,
+                    csd: (meta.flags & META_FLAG_CSD) != 0,
+                    resizable: (meta.flags & META_FLAG_RESIZABLE) != 0,
+                    grab_input: (meta.flags & META_FLAG_GRAB_INPUT) != 0,
+                    title: meta.title_str(),
+                    app_id: meta.app_id_str(),
+                    anchor,
+                    last_acked_configure: 0,
+                    newest_accepted_seq: 0,
+                    front: None,
+                    pending: None,
+                });
+                MetaResultV2::Mapped { host_id, host_token }
+            }
+            MetaOpV2::Update => {
+                let Some(win) = self
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                else {
+                    return MetaResultV2::Rejected;
+                };
+                let new_title = meta.title_str();
+                if !new_title.is_empty() {
+                    win.title = new_title;
+                }
+                let new_app_id = meta.app_id_str();
+                if !new_app_id.is_empty() {
+                    win.app_id = new_app_id;
+                }
+                win.csd = (meta.flags & META_FLAG_CSD) != 0;
+                win.resizable = (meta.flags & META_FLAG_RESIZABLE) != 0;
+                win.grab_input = (meta.flags & META_FLAG_GRAB_INPUT) != 0;
+                if (meta.flags & META_FLAG_ANCHOR_RECT) != 0 {
+                    win.anchor = Some(LogicalRect {
+                        x: meta.anchor_x,
+                        y: meta.anchor_y,
+                        w: meta.anchor_w,
+                        h: meta.anchor_h,
+                    });
+                }
+                MetaResultV2::Updated(win.host_id)
+            }
+            MetaOpV2::Unmap => {
+                let Some(pos) = self
+                    .windows
+                    .iter()
+                    .position(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                else {
+                    return MetaResultV2::Rejected;
+                };
+                let removed = self.windows.remove(pos);
+                self.release_window_bytes(&removed);
+                self.poll_queue
+                    .retain(|ev| !(ev.local_win_id() == removed.local_win_id && ev.r8 == removed.host_token));
+                MetaResultV2::Unmapped(removed.host_id)
+            }
+            MetaOpV2::StartMove => {
+                let Some(win) = self
+                    .windows
+                    .iter()
+                    .find(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                else {
+                    return MetaResultV2::Rejected;
+                };
+                MetaResultV2::StartMove(win.host_id)
+            }
+            MetaOpV2::StartResize => {
+                let Some(win) = self
+                    .windows
+                    .iter()
+                    .find(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                else {
+                    return MetaResultV2::Rejected;
+                };
+                MetaResultV2::StartResize {
+                    host_id: win.host_id,
+                    edges: meta.configure_serial,
+                }
+            }
+            MetaOpV2::AckConfigure => {
+                let Some(win) = self
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                else {
+                    return MetaResultV2::Rejected;
+                };
+                win.last_acked_configure = win.last_acked_configure.max(meta.configure_serial);
+                MetaResultV2::AckedConfigure {
+                    host_id: win.host_id,
+                    serial: meta.configure_serial,
+                }
+            }
+        }
+    }
+
+    /// Commits a presented frame for `(desc.local_win_id, desc.host_token)` under the hard
+    /// per-session byte budget. Drops out-of-order `commit_seq` against the newest accepted seq
+    /// across both `front` and `pending`.
+    pub fn present(&mut self, desc: &PresentV2, pixels: Vec<u8>) -> PresentResultV2 {
+        if !desc.validate() {
+            self.rejected_presents = self.rejected_presents.saturating_add(1);
+            return PresentResultV2::RejectedInvalid;
+        }
+        let Some(fmt) = PixelFormatV2::from_u32(desc.pixel_format) else {
+            self.rejected_presents = self.rejected_presents.saturating_add(1);
+            return PresentResultV2::RejectedInvalid;
+        };
+        if fmt != PixelFormatV2::VenusResId {
+            let Some(expected) = desc.tight_pixel_bytes() else {
+                self.rejected_presents = self.rejected_presents.saturating_add(1);
+                return PresentResultV2::RejectedInvalid;
+            };
+            if pixels.len() != expected {
+                self.rejected_presents = self.rejected_presents.saturating_add(1);
+                return PresentResultV2::RejectedInvalid;
+            }
+        }
+        let Some(idx) = self
+            .windows
+            .iter()
+            .position(|w| w.local_win_id == desc.local_win_id && w.host_token == desc.host_token)
+        else {
+            self.rejected_presents = self.rejected_presents.saturating_add(1);
+            return PresentResultV2::RejectedStaleToken;
+        };
+
+        let win = &self.windows[idx];
+        if desc.commit_seq <= win.newest_accepted_seq {
+            return PresentResultV2::DroppedOutOfOrder;
+        }
+
+        let old_pending_bytes = win.pending.as_ref().map_or(0, |f| f.retained_bytes());
+        let new_bytes = pixels.len();
+        let projected = self
+            .retained_bytes
+            .saturating_sub(old_pending_bytes)
+            .saturating_add(new_bytes);
+        if projected > self.byte_budget {
+            self.rejected_presents = self.rejected_presents.saturating_add(1);
+            return PresentResultV2::RejectedBudgetExceeded;
+        }
+
+        let frame = Arc::new(FrameV2 {
+            commit_seq: desc.commit_seq,
+            pixel_format: fmt,
+            raster_w: desc.raster_w,
+            raster_h: desc.raster_h,
+            logical_buffer_w: desc.logical_buffer_w,
+            logical_buffer_h: desc.logical_buffer_h,
+            geom_x: desc.geom_x as u32,
+            geom_y: desc.geom_y as u32,
+            geom_w: desc.geom_w,
+            geom_h: desc.geom_h,
+            opaque_flags: desc.opaque_flags,
+            pixels,
+        });
+
+        let win = &mut self.windows[idx];
+        win.newest_accepted_seq = desc.commit_seq;
+        win.pending = Some(frame);
+        self.retained_bytes = projected;
+        PresentResultV2::Accepted {
+            host_id: win.host_id,
+            commit_seq: desc.commit_seq,
+        }
+    }
+
+    /// Promotes any `pending` frame of `host_id` to `front` and returns an immutable `Arc`
+    /// snapshot safe to pass to compositing or capture without locking across presents.
+    pub fn latch_front(&mut self, host_id: HostWindowId) -> Option<Arc<FrameV2>> {
+        let win = self.windows.iter_mut().find(|w| w.host_id == host_id)?;
+        if let Some(next_frame) = win.pending.take()
+            && let Some(prev_front) = win.front.replace(next_frame)
+        {
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(prev_front.retained_bytes());
+        }
+        win.front.clone()
+    }
+
+    /// Enqueues a targeted `POLL_V2` event for `host_id`, coalescing consecutive `MOTION`/`RESIZE`
+    /// events for the exact same window token and keeping total queue depth bounded.
+    pub fn push_event(
+        &mut self,
+        host_id: HostWindowId,
+        kind: u16,
+        a: u32,
+        b: u32,
+        scale_milli: u64,
+        state_flags: u64,
+    ) -> bool {
+        let Some(win) = self.windows.iter().find(|w| w.host_id == host_id) else {
+            return false;
+        };
+        let Some(ev) = PollEventV2::encode(
+            kind,
+            a,
+            b,
+            win.local_win_id,
+            win.host_token,
+            scale_milli,
+            state_flags,
+        ) else {
+            return false;
+        };
+        if matches!(kind, MOTION | RESIZE)
+            && let Some(back) = self.poll_queue.back()
+            && back.kind() == kind
+            && back.local_win_id() == ev.local_win_id()
+            && back.r8 == ev.r8
+        {
+            self.poll_queue.pop_back();
+        }
+        if self.poll_queue.len() >= MAX_POLL_V2_QUEUE {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            if let Some(pos) = self.poll_queue.iter().position(|e| e.kind() == MOTION) {
+                self.poll_queue.remove(pos);
+            } else {
+                self.poll_queue.pop_front();
+            }
+        }
+        self.poll_queue.push_back(ev);
+        true
+    }
+
+    /// Pops the next targeted `POLL_V2` event (or [`PollEventV2::EMPTY`] when idle).
+    pub fn poll_event(&mut self) -> PollEventV2 {
+        self.poll_queue.pop_front().unwrap_or(PollEventV2::EMPTY)
+    }
+
+    /// Returns whether `kind` is a valid v1/v2 wire event kind.
+    pub const fn is_known_event_kind(kind: u16) -> bool {
+        matches!(
+            kind,
+            MOTION | BUTTON | KEY | WHEEL | RESIZE | FOCUS | TICK | CTL | CLOSE_REQUEST | POINTER_LEAVE
+        )
+    }
+
+    fn release_window_bytes(&mut self, win: &MappedSurfaceV2) {
+        if let Some(ref f) = win.front {
+            self.retained_bytes = self.retained_bytes.saturating_sub(f.retained_bytes());
+        }
+        if let Some(ref f) = win.pending {
+            self.retained_bytes = self.retained_bytes.saturating_sub(f.retained_bytes());
+        }
+    }
+}
+
+fn decode_c_utf8(bytes: &[u8]) -> String {
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from(core::str::from_utf8(&bytes[..len]).unwrap_or("").trim())
+}

@@ -58,6 +58,9 @@ pub(crate) const HC_CLIPBOARD_PUT: u64 = 0xC4A0_001C;
 pub(crate) const HC_CLIPBOARD_POLL: u64 = 0xC4A0_001D;
 pub(crate) const HC_CLIPBOARD_GET: u64 = 0xC4A0_001E;
 pub(crate) const HC_SURFACE_META: u64 = 0xC4A0_0021;
+pub(crate) const HC_WINDOW_META_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_META_V2;
+pub(crate) const HC_WINDOW_POLL_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_POLL_V2;
+pub(crate) const HC_WINDOW_PRESENT_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_PRESENT_V2;
 pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
 pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -623,6 +626,81 @@ pub(crate) unsafe fn handle_clipboard_put(
         read_guest_user_bytes(mem, cr3, gva, &mut buf)?;
     }
     crate::clipboard::guest_put_bundle(id, &buf).ok()
+}
+
+pub(crate) fn handle_window_meta_v2(
+    id: cranos_runtime::surface::Binding,
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    len: usize,
+) -> u64 {
+    if len != cranos_runtime::window_protocol_v2::WindowMetaV2::WIRE_BYTES {
+        return u64::MAX;
+    }
+    let mut raw = [0u8; cranos_runtime::window_protocol_v2::WindowMetaV2::WIRE_BYTES];
+    if unsafe { read_guest_user_bytes(mem, cr3, gva, &mut raw) }.is_none() {
+        return u64::MAX;
+    }
+    crate::live_window::handle_meta_v2(id, &raw)
+}
+
+pub(crate) fn handle_window_present_v2(
+    id: cranos_runtime::surface::Binding,
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    len: usize,
+) -> u64 {
+    use cranos_runtime::window_protocol_v2::{PixelFormatV2, PresentV2};
+    if len != PresentV2::WIRE_BYTES {
+        return u64::MAX;
+    }
+    let mut raw = [0u8; PresentV2::WIRE_BYTES];
+    if unsafe { read_guest_user_bytes(mem, cr3, gva, &mut raw) }.is_none() {
+        return u64::MAX;
+    }
+    let Some(desc) = PresentV2::from_bytes(&raw) else {
+        return u64::MAX;
+    };
+    let Some(fmt) = PixelFormatV2::from_u32(desc.pixel_format) else {
+        return u64::MAX;
+    };
+    let pixels = if fmt == PixelFormatV2::VenusResId {
+        Vec::new()
+    } else {
+        let Some(total_bytes) = desc.tight_pixel_bytes() else {
+            return u64::MAX;
+        };
+        let row_bytes = (desc.raster_w as usize).saturating_mul(4);
+        let stride = desc.stride_bytes as usize;
+        let mut buf = alloc::vec![0u8; total_bytes];
+        for y in 0..desc.raster_h as usize {
+            let Some(row_gva) = desc.pixels_gva.checked_add((y * stride) as u64) else {
+                return u64::MAX;
+            };
+            if unsafe {
+                read_guest_user_bytes(mem, cr3, row_gva, &mut buf[y * row_bytes..(y + 1) * row_bytes])
+            }
+            .is_none()
+            {
+                return u64::MAX;
+            }
+        }
+        match fmt {
+            PixelFormatV2::Xrgb8888 => cranos_runtime::surface::convert_xrgb(&mut buf),
+            PixelFormatV2::Argb8888Premul => {
+                // Convert BGRA premultiplied (Wayland WL_SHM_FORMAT_ARGB8888) -> RGBA premultiplied
+                // while preserving alpha for CSD drop shadows.
+                for px in buf.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+            }
+            PixelFormatV2::VenusResId => {}
+        }
+        buf
+    };
+    crate::live_window::present_v2(id, &desc, pixels)
 }
 
 pub(crate) fn handle_clipboard_poll(id: cranos_runtime::surface::Binding) -> u64 {
@@ -2945,13 +3023,74 @@ impl VmExecState<'_> {
                         }
                     }
                     HC_SURFACE_META => {
-                        let val = if let Some(Window::Application(id, ..)) = self.window {
+                        let val = if self.regs.rbx == cranos_runtime::window_protocol_v2::WM_V2_PROBE_RBX
+                            && self.regs.rcx == cranos_runtime::window_protocol_v2::WM_V2_PROBE_RCX
+                        {
+                            cranos_runtime::window_protocol_v2::WM_V2_MAGIC
+                        } else if let Some(Window::Application(id, ..)) = self.window {
                             crate::live_window::update_surface_meta(
                                 id,
                                 self.regs.rbx,
                                 self.regs.rcx as u32,
                             );
                             0
+                        } else {
+                            u64::MAX
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
+                    HC_WINDOW_META_V2 => {
+                        let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let val = if let Some(Window::Application(id, ..)) = self.window {
+                            handle_window_meta_v2(
+                                id,
+                                &self.mem,
+                                cr3,
+                                self.regs.rbx,
+                                self.regs.rcx as usize,
+                            )
+                        } else {
+                            u64::MAX
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
+                    HC_WINDOW_POLL_V2 => {
+                        let ev = if let Some(Window::Application(id, ..)) = self.window {
+                            let Some(ev) = crate::live_window::poll_event_v2(id) else {
+                                return StepOutcome::Exit;
+                            };
+                            if ev.rax == 0 {
+                                self.yield_reason = YieldReason::Idle;
+                            }
+                            ev
+                        } else {
+                            cranos_runtime::window_protocol_v2::PollEventV2::EMPTY
+                        };
+                        self.regs.rdx = ev.rdx;
+                        self.regs.r8 = ev.r8;
+                        self.regs.r9 = ev.r9;
+                        self.regs.r10 = ev.r10;
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, ev.rax);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
+                    HC_WINDOW_PRESENT_V2 => {
+                        let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let val = if let Some(Window::Application(id, ..)) = self.window {
+                            handle_window_present_v2(
+                                id,
+                                &self.mem,
+                                cr3,
+                                self.regs.rbx,
+                                self.regs.rcx as usize,
+                            )
                         } else {
                             u64::MAX
                         };

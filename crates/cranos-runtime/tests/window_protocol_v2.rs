@@ -1,0 +1,338 @@
+use core::mem::{offset_of, size_of};
+
+use cranos_runtime::focus_contract::{HostWindowId, ModalScope, WindowKind};
+use cranos_runtime::surface::{BUTTON, FOCUS, MOTION, RESIZE};
+use cranos_runtime::window_protocol_v2::{
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT, META_FLAG_CSD,
+    META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PRESENT_FLAG_OPAQUE,
+    PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PresentResultV2, PresentV2, SCALE_1X_MILLI,
+    STATE_ACTIVATED, WM_V2_VERSION, WindowMetaV2, WindowSurfaceTableV2,
+};
+
+fn zero_meta(op: MetaOpV2, local_win_id: u32) -> WindowMetaV2 {
+    WindowMetaV2 {
+        version: WM_V2_VERSION,
+        op: op as u32,
+        local_win_id,
+        parent_local_id: 0,
+        launch_id: 1,
+        kind: 0,
+        modal_scope: 0,
+        flags: META_FLAG_RESIZABLE,
+        min_w: 160,
+        min_h: 120,
+        max_w: 0,
+        max_h: 0,
+        anchor_x: 0,
+        anchor_y: 0,
+        anchor_w: 0,
+        anchor_h: 0,
+        host_token: 0,
+        configure_serial: 0,
+        title: [0u8; 64],
+        app_id: [0u8; 48],
+        reserved: [0u8; 8],
+    }
+}
+
+fn copy_cstr<const N: usize>(s: &str) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(N - 1);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    buf
+}
+
+fn make_present(
+    local_win_id: u32,
+    host_token: u64,
+    commit_seq: u64,
+    w: u32,
+    h: u32,
+    geom: (i32, i32, u32, u32),
+    fmt: PixelFormatV2,
+) -> PresentV2 {
+    PresentV2 {
+        version: WM_V2_VERSION,
+        local_win_id,
+        host_token,
+        commit_seq,
+        pixels_gva: 0x1000_0000,
+        pixel_format: fmt as u32,
+        stride_bytes: w * 4,
+        raster_w: w,
+        raster_h: h,
+        logical_buffer_w: w,
+        logical_buffer_h: h,
+        geom_x: geom.0,
+        geom_y: geom.1,
+        geom_w: geom.2,
+        geom_h: geom.3,
+        opaque_flags: if fmt == PixelFormatV2::Xrgb8888 {
+            PRESENT_FLAG_OPAQUE
+        } else {
+            PRESENT_FLAG_SHADOW_OUTER
+        },
+        reserved: 0,
+    }
+}
+
+#[test]
+fn wire_abi_v2_sizes_and_offsets_match_shared_c_header() {
+    assert_eq!(size_of::<WindowMetaV2>(), 200);
+    assert_eq!(WindowMetaV2::WIRE_BYTES, 200);
+    assert_eq!(offset_of!(WindowMetaV2, version), 0);
+    assert_eq!(offset_of!(WindowMetaV2, op), 4);
+    assert_eq!(offset_of!(WindowMetaV2, local_win_id), 8);
+    assert_eq!(offset_of!(WindowMetaV2, parent_local_id), 12);
+    assert_eq!(offset_of!(WindowMetaV2, launch_id), 16);
+    assert_eq!(offset_of!(WindowMetaV2, kind), 20);
+    assert_eq!(offset_of!(WindowMetaV2, modal_scope), 24);
+    assert_eq!(offset_of!(WindowMetaV2, flags), 28);
+    assert_eq!(offset_of!(WindowMetaV2, min_w), 32);
+    assert_eq!(offset_of!(WindowMetaV2, min_h), 36);
+    assert_eq!(offset_of!(WindowMetaV2, max_w), 40);
+    assert_eq!(offset_of!(WindowMetaV2, max_h), 44);
+    assert_eq!(offset_of!(WindowMetaV2, anchor_x), 48);
+    assert_eq!(offset_of!(WindowMetaV2, anchor_y), 52);
+    assert_eq!(offset_of!(WindowMetaV2, anchor_w), 56);
+    assert_eq!(offset_of!(WindowMetaV2, anchor_h), 60);
+    assert_eq!(offset_of!(WindowMetaV2, host_token), 64);
+    assert_eq!(offset_of!(WindowMetaV2, configure_serial), 72);
+    assert_eq!(offset_of!(WindowMetaV2, title), 80);
+    assert_eq!(offset_of!(WindowMetaV2, app_id), 144);
+    assert_eq!(offset_of!(WindowMetaV2, reserved), 192);
+
+    assert_eq!(size_of::<PresentV2>(), 80);
+    assert_eq!(PresentV2::WIRE_BYTES, 80);
+    assert_eq!(offset_of!(PresentV2, version), 0);
+    assert_eq!(offset_of!(PresentV2, local_win_id), 4);
+    assert_eq!(offset_of!(PresentV2, host_token), 8);
+    assert_eq!(offset_of!(PresentV2, commit_seq), 16);
+    assert_eq!(offset_of!(PresentV2, pixels_gva), 24);
+    assert_eq!(offset_of!(PresentV2, pixel_format), 32);
+    assert_eq!(offset_of!(PresentV2, stride_bytes), 36);
+    assert_eq!(offset_of!(PresentV2, raster_w), 40);
+    assert_eq!(offset_of!(PresentV2, raster_h), 44);
+    assert_eq!(offset_of!(PresentV2, logical_buffer_w), 48);
+    assert_eq!(offset_of!(PresentV2, logical_buffer_h), 52);
+    assert_eq!(offset_of!(PresentV2, geom_x), 56);
+    assert_eq!(offset_of!(PresentV2, geom_y), 60);
+    assert_eq!(offset_of!(PresentV2, geom_w), 64);
+    assert_eq!(offset_of!(PresentV2, geom_h), 68);
+    assert_eq!(offset_of!(PresentV2, opaque_flags), 72);
+    assert_eq!(offset_of!(PresentV2, reserved), 76);
+
+    // Non-zero reserved fields and out-of-bounds geometry MUST fail closed.
+    let mut bad_p = make_present(1, 1, 1, 16, 16, (2, 2, 12, 12), PixelFormatV2::Argb8888Premul);
+    let raw = bad_p.to_bytes();
+    assert_eq!(PresentV2::from_bytes(&raw), Some(bad_p));
+    bad_p.reserved = 1;
+    assert_eq!(PresentV2::from_bytes(&bad_p.to_bytes()), None);
+    bad_p.reserved = 0;
+    bad_p.geom_x = 8;
+    bad_p.geom_w = 10; // 8 + 10 > 16
+    assert_eq!(PresentV2::from_bytes(&bad_p.to_bytes()), None);
+}
+
+#[test]
+fn multi_window_csd_and_bordered_siblings_present_crop_and_reject_stale_tokens() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let mut next_host = 100u64;
+    let mut alloc = || {
+        let id = HostWindowId(next_host);
+        next_host += 1;
+        id
+    };
+
+    // Window 1: Chrome CSD borderless surface with 2px shadow margin on all sides.
+    let mut m_chrome = zero_meta(MetaOpV2::Map, 1);
+    m_chrome.flags = META_FLAG_CSD | META_FLAG_RESIZABLE;
+    m_chrome.launch_id = 10;
+    m_chrome.title = copy_cstr("Google Chrome");
+    m_chrome.app_id = copy_cstr("google-chrome");
+    let MetaResultV2::Mapped {
+        host_id: h_chrome,
+        host_token: t_chrome,
+    } = table.handle_meta(&m_chrome, &mut alloc)
+    else {
+        panic!("expected Chrome map");
+    };
+
+    // Window 2: KeePassXC bordered sibling in the SAME container session.
+    let mut m_kp = zero_meta(MetaOpV2::Map, 2);
+    m_kp.flags = META_FLAG_RESIZABLE;
+    m_kp.launch_id = 11;
+    m_kp.title = copy_cstr("KeePassXC");
+    m_kp.app_id = copy_cstr("org.keepassxc.KeePassXC");
+    let MetaResultV2::Mapped {
+        host_id: h_kp,
+        host_token: t_kp,
+    } = table.handle_meta(&m_kp, &mut alloc)
+    else {
+        panic!("expected KeePassXC map");
+    };
+    assert_ne!(h_chrome, h_kp);
+    assert_ne!(t_chrome, t_kp);
+    assert!(table.by_host_id(h_chrome).unwrap().csd);
+    assert!(!table.by_host_id(h_kp).unwrap().csd);
+
+    // Chrome presents 8x6 buffer where visible geometry excludes 2px shadow border -> 4x2 content.
+    let mut px1 = vec![0x00u8; 8 * 6 * 4];
+    for y in 2..4 {
+        for x in 2..6 {
+            let off = (y * 8 + x) * 4;
+            px1[off..off + 4].copy_from_slice(&0xFF11_2233u32.to_le_bytes());
+        }
+    }
+    let p1 = make_present(1, t_chrome, 1, 8, 6, (2, 2, 4, 2), PixelFormatV2::Argb8888Premul);
+    assert_eq!(
+        table.present(&p1, px1),
+        PresentResultV2::Accepted {
+            host_id: h_chrome,
+            commit_seq: 1,
+        }
+    );
+    let snap1 = table.latch_front(h_chrome).expect("front frame");
+    let crop1 = snap1.crop_visible_geometry().expect("shadow-safe crop");
+    assert_eq!(crop1.len(), 4 * 2 * 4);
+    assert!(crop1.chunks_exact(4).all(|c| c == 0xFF11_2233u32.to_le_bytes()));
+
+    // Subsequent frame mutates future front buffer without altering already-captured `snap1`.
+    let px2 = vec![0xAAu8; 8 * 6 * 4];
+    let p2 = make_present(1, t_chrome, 2, 8, 6, (2, 2, 4, 2), PixelFormatV2::Argb8888Premul);
+    assert_eq!(
+        table.present(&p2, px2),
+        PresentResultV2::Accepted {
+            host_id: h_chrome,
+            commit_seq: 2,
+        }
+    );
+    // Out-of-order seq=1 or duplicate seq=2 MUST drop even before latch.
+    assert_eq!(
+        table.present(&p1, vec![0u8; 8 * 6 * 4]),
+        PresentResultV2::DroppedOutOfOrder
+    );
+    let snap2 = table.latch_front(h_chrome).expect("front frame 2");
+    assert_eq!(snap2.commit_seq, 2);
+    // Captured snap1 stayed completely immutable!
+    assert_eq!(snap1.commit_seq, 1);
+    assert_eq!(
+        snap1.crop_visible_geometry().unwrap()[0..4],
+        0xFF11_2233u32.to_le_bytes()
+    );
+
+    // Unmap Chrome and remap local_win_id=1 -> gets fresh host_token; old token MUST fail!
+    let mut unmap = zero_meta(MetaOpV2::Unmap, 1);
+    unmap.host_token = t_chrome;
+    assert_eq!(table.handle_meta(&unmap, &mut alloc), MetaResultV2::Unmapped(h_chrome));
+    assert_eq!(table.retained_bytes(), 0);
+    let MetaResultV2::Mapped {
+        host_id: h_chrome2,
+        host_token: t_chrome2,
+    } = table.handle_meta(&m_chrome, &mut alloc)
+    else {
+        panic!("expected remap");
+    };
+    assert_ne!(h_chrome2, h_chrome);
+    assert_ne!(t_chrome2, t_chrome);
+    assert_eq!(
+        table.present(&p2, vec![0u8; 8 * 6 * 4]),
+        PresentResultV2::RejectedStaleToken
+    );
+}
+
+#[test]
+fn popup_clamp_modal_scope_budget_cap_and_targeted_poll_v2() {
+    let mut table = WindowSurfaceTableV2::new(4096); // tight 4 KiB session cap
+    let mut next_host = 1u64;
+    let mut alloc = || {
+        let id = HostWindowId(next_host);
+        next_host += 1;
+        id
+    };
+
+    let mut parent = zero_meta(MetaOpV2::Map, 1);
+    let MetaResultV2::Mapped {
+        host_id: h_parent,
+        host_token: t_parent,
+    } = table.handle_meta(&parent, &mut alloc)
+    else {
+        panic!("map parent");
+    };
+
+    // Document-modal child dialog linked to parent_local_id=1.
+    let mut dlg = zero_meta(MetaOpV2::Map, 2);
+    dlg.parent_local_id = 1;
+    dlg.kind = 1; // Dialog
+    dlg.modal_scope = 1; // ParentWindow
+    let MetaResultV2::Mapped {
+        host_id: h_dlg,
+        host_token: t_dlg,
+    } = table.handle_meta(&dlg, &mut alloc)
+    else {
+        panic!("map dialog");
+    };
+    let dlg_view = table.by_host_id(h_dlg).unwrap();
+    assert_eq!(dlg_view.kind, WindowKind::Dialog);
+    assert_eq!(dlg_view.modal_scope, ModalScope::Window(h_parent));
+
+    // Popup anchored past right/bottom work-area edge clamps strictly inside work area.
+    let mut pop = zero_meta(MetaOpV2::Map, 3);
+    pop.parent_local_id = 1;
+    pop.kind = 2; // Popup
+    pop.flags = META_FLAG_CSD | META_FLAG_GRAB_INPUT | META_FLAG_ANCHOR_RECT;
+    pop.anchor_x = 1850;
+    pop.anchor_y = 1020;
+    pop.anchor_w = 220;
+    pop.anchor_h = 160;
+    let MetaResultV2::Mapped { host_id: h_pop, .. } = table.handle_meta(&pop, &mut alloc) else {
+        panic!("map popup");
+    };
+    let clamped = table
+        .by_host_id(h_pop)
+        .unwrap()
+        .anchor
+        .unwrap()
+        .clamp_to_work_area(LogicalRect {
+            x: 0,
+            y: 36,
+            w: 1920,
+            h: 1044,
+        });
+    assert_eq!(clamped, LogicalRect { x: 1700, y: 920, w: 220, h: 160 });
+
+    // Oversized present (64x64x4 = 16384 > 4096 byte cap) MUST reject cleanly without panicking.
+    let big = make_present(1, t_parent, 1, 64, 64, (0, 0, 64, 64), PixelFormatV2::Xrgb8888);
+    assert_eq!(
+        table.present(&big, vec![0u8; 64 * 64 * 4]),
+        PresentResultV2::RejectedBudgetExceeded
+    );
+    assert_eq!(table.retained_bytes(), 0);
+
+    // Targeted POLL_V2 preserves local_win_id + host_token + scale + state + real mouse buttons.
+    assert!(table.push_event(h_parent, MOTION, 10, 20, SCALE_1X_MILLI, 0));
+    assert!(table.push_event(h_parent, MOTION, 30, 40, SCALE_1X_MILLI, 0)); // coalesced
+    assert!(table.push_event(h_dlg, BUTTON, 273, 1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    assert!(table.push_event(h_parent, FOCUS, 1, 0, SCALE_1X_MILLI, STATE_ACTIVATED));
+    assert!(table.push_event(h_dlg, RESIZE, 400, 300, SCALE_1X_MILLI, STATE_ACTIVATED));
+    assert!(table.push_event(h_dlg, CLOSE_REQUEST, 0, 0, SCALE_1X_MILLI, 0));
+
+    let e1 = table.poll_event();
+    assert_eq!((e1.kind(), e1.a(), e1.b(), e1.local_win_id(), e1.r8), (MOTION, 30, 40, 1, t_parent));
+    let e2 = table.poll_event();
+    assert_eq!((e2.kind(), e2.a(), e2.b(), e2.local_win_id(), e2.r8), (BUTTON, 273, 1, 2, t_dlg));
+    let e3 = table.poll_event();
+    assert_eq!((e3.kind(), e3.local_win_id(), e3.r8), (FOCUS, 1, t_parent));
+    let e4 = table.poll_event();
+    assert_eq!((e4.kind(), e4.a(), e4.b(), e4.local_win_id(), e4.r9), (RESIZE, 400, 300, 2, 1000));
+    let e5 = table.poll_event();
+    assert_eq!((e5.kind(), e5.local_win_id(), e5.r8), (CLOSE_REQUEST, 2, t_dlg));
+
+    // Unmapping parent purges any queued events targeting parent's token.
+    parent.op = MetaOpV2::Unmap as u32;
+    parent.host_token = t_parent;
+    assert!(table.push_event(h_parent, MOTION, 5, 5, SCALE_1X_MILLI, 0));
+    assert_eq!(table.handle_meta(&parent, &mut alloc), MetaResultV2::Unmapped(h_parent));
+    assert_eq!(table.poll_event().rax, 0);
+}

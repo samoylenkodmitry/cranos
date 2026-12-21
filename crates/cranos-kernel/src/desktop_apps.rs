@@ -249,7 +249,7 @@ pub fn DeInput(
 }
 
 #[composable]
-fn TrafficDot(label: &'static str, bg: Color, on_click: impl FnMut() + 'static) {
+pub fn TrafficDot(label: &'static str, bg: Color, on_click: impl FnMut() + 'static) {
     Button(
         Modifier::empty()
             .size_points(15.0, 15.0)

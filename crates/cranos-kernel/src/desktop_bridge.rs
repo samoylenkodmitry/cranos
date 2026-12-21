@@ -45,6 +45,7 @@ pub struct CapturedFrameMeta {
 pub struct DesktopStateView {
     pub width: u32,
     pub height: u32,
+    pub layout_gen: u64,
     pub windows: Vec<TrackedWindow>,
     pub catalog: Vec<CatalogItem>,
 }
@@ -170,6 +171,45 @@ fn emit_input_actions(actions: &[HostInputAction]) {
                     alt,
                     meta,
                 });
+            }
+            HostInputAction::WindowPointer {
+                identity,
+                local_x,
+                local_y,
+                buttons,
+                scroll_delta,
+                ..
+            } => {
+                if let WindowIdentity::HostWindow(host_id) = identity {
+                    let _ = live_window::push_v2_event_by_host_id(
+                        host_id,
+                        cranos_runtime::surface::MOTION,
+                        local_x.max(0) as u32,
+                        local_y.max(0) as u32,
+                        0,
+                    );
+                    for bit in 0..3u8 {
+                        let code = cranos_runtime::focus_contract::PointerButtonCode::from_host_index(bit)
+                            .linux_code();
+                        let pressed = u32::from((buttons & (1u8 << bit)) != 0);
+                        let _ = live_window::push_v2_event_by_host_id(
+                            host_id,
+                            cranos_runtime::surface::BUTTON,
+                            code,
+                            pressed,
+                            u64::from(pressed),
+                        );
+                    }
+                    if scroll_delta != 0 {
+                        let _ = live_window::push_v2_event_by_host_id(
+                            host_id,
+                            cranos_runtime::surface::WHEEL,
+                            (scroll_delta as i32 as u32) & 0xFF_FFFF,
+                            0,
+                            0,
+                        );
+                    }
+                }
             }
         }
     }
@@ -299,9 +339,32 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
     }
     let visible = shared.desktop.visible_rects();
     let live_surfaces = live_window::list_live_surfaces();
-    let mut descs = Vec::with_capacity(visible.len() + live_surfaces.len());
+    let v2_windows = live_window::v2_host_windows_for_bridge();
+    let mut descs = Vec::with_capacity(visible.len() + live_surfaces.len() + v2_windows.len());
 
     let mut emitted_live = Vec::new();
+    for (host_id, binding, title, rect) in &v2_windows {
+        emitted_live.push(*binding);
+        let x = (rect.x.max(0.0) as u32).min(disp_w.saturating_sub(1));
+        let y = ((rect.y + TOP_BAR_H).max(0.0) as u32).min(disp_h.saturating_sub(1));
+        let w = (rect.w.max(0.0) as u32).min(disp_w.saturating_sub(x));
+        let h = (rect.h.max(0.0) as u32).min(disp_h.saturating_sub(y));
+        if w == 0 || h == 0 {
+            continue;
+        }
+        descs.push(WindowDescriptor {
+            identity: WindowIdentity::HostWindow(*host_id),
+            title: title.clone(),
+            owner: String::from("Linux"),
+            bounds: DisplayRectPx {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            isolated_surface: true,
+        });
+    }
     for &(app, rect) in visible.iter().rev() {
         let x = (rect.x.max(0.0) as u32).min(disp_w.saturating_sub(1));
         let y = ((rect.y + TOP_BAR_H).max(0.0) as u32).min(disp_h.saturating_sub(1));
@@ -311,7 +374,9 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
             continue;
         }
         if app == AppId::Guest {
-            if let Some(fg) = live_surfaces.first() {
+            if let Some(fg) = live_surfaces.first()
+                && !emitted_live.contains(&fg.binding)
+            {
                 emitted_live.push(fg.binding);
                 descs.push(WindowDescriptor {
                     identity: WindowIdentity::LiveSurface(fg.binding),
@@ -405,6 +470,7 @@ pub fn state_snapshot(grant_id: u64) -> Result<DesktopStateView, BridgeStatus> {
     Ok(DesktopStateView {
         width,
         height,
+        layout_gen: st.policy.layout_gen(),
         windows: st.policy.windows().to_vec(),
         catalog: st.catalog.clone(),
     })
@@ -434,6 +500,16 @@ pub fn focus_window(grant_id: u64, window_id: u32) -> Result<(), BridgeStatus> {
                 Err(BridgeStatus::StaleWindow)
             }
         }
+        WindowIdentity::HostWindow(host_id) => {
+            if live_window::focus_v2_window(host_id) {
+                BRIDGE
+                    .lock()
+                    .push_pending(PendingBridgeAction::Ui(UiAction::WinOpen(AppId::Guest)));
+                Ok(())
+            } else {
+                Err(BridgeStatus::StaleWindow)
+            }
+        }
         WindowIdentity::Native {
             app_index,
             open_gen,
@@ -447,6 +523,34 @@ pub fn focus_window(grant_id: u64, window_id: u32) -> Result<(), BridgeStatus> {
             Ok(())
         }
     }
+}
+
+/// Injects targeted pointer input directly into a generation-checked lifted VR window panel
+/// (`WindowIdentity::HostWindow`), bypassing global screen coordinates so overlapping siblings
+/// cannot hijack input and stale layout generations are rejected cleanly.
+pub fn inject_window_pointer(
+    grant_id: u64,
+    window_id: u32,
+    layout_gen: u64,
+    u: f32,
+    v: f32,
+    buttons: u8,
+    scroll_y: f32,
+) -> Result<(), BridgeStatus> {
+    let action = {
+        let mut st = BRIDGE.lock();
+        let res = st
+            .policy
+            .inject_window_pointer(grant_id, window_id, layout_gen, u, v, buttons, scroll_y);
+        if res == Err(BridgeStatus::Denied) {
+            st.denied_calls = st.denied_calls.wrapping_add(1);
+        }
+        let action = res?;
+        st.mouse_packets = st.mouse_packets.wrapping_add(1);
+        action
+    };
+    emit_input_actions(&[action]);
+    Ok(())
 }
 
 /// Injects normalized VR pointer coordinates, button mask, and vertical scroll into CranOS.
@@ -598,6 +702,16 @@ pub fn focus_local_window(window_id: u32) -> Result<(), BridgeStatus> {
         }
         WindowIdentity::LiveSurface(binding) => {
             if live_window::focus_live_surface(binding) {
+                BRIDGE
+                    .lock()
+                    .push_pending(PendingBridgeAction::Ui(UiAction::WinOpen(AppId::Guest)));
+                Ok(())
+            } else {
+                Err(BridgeStatus::StaleWindow)
+            }
+        }
+        WindowIdentity::HostWindow(host_id) => {
+            if live_window::focus_v2_window(host_id) {
                 BRIDGE
                     .lock()
                     .push_pending(PendingBridgeAction::Ui(UiAction::WinOpen(AppId::Guest)));
@@ -863,6 +977,42 @@ pub fn capture_window(
                         width,
                         height,
                         stride_bytes: width * 4,
+                        pixel_format: DesktopPixelFormat::Rgbx8,
+                        cursor_in_video: false,
+                        byte_len: expected,
+                    })
+                }
+            }
+        }
+        WindowIdentity::HostWindow(host_id) => {
+            match live_window::capture_v2_window(host_id, after_content_seq) {
+                Err(()) => Err(BridgeStatus::StaleWindow),
+                Ok(None) => {
+                    let mut st = BRIDGE.lock();
+                    st.snapshots_unchanged = st.snapshots_unchanged.wrapping_add(1);
+                    Err(BridgeStatus::Unchanged)
+                }
+                Ok(Some(frame)) => {
+                    let Some(cropped) = frame.crop_visible_geometry() else {
+                        return Err(BridgeStatus::Invalid);
+                    };
+                    let expected = cropped.len();
+                    if expected == 0 || expected > MAX_SNAPSHOT_BYTES {
+                        return Err(BridgeStatus::Invalid);
+                    }
+                    if expected > dst_cap {
+                        return Err(BridgeStatus::BufferTooSmall);
+                    }
+                    if !write_chunk(0, &cropped) {
+                        return Err(BridgeStatus::Invalid);
+                    }
+                    let mut st = BRIDGE.lock();
+                    st.snapshots_served = st.snapshots_served.wrapping_add(1);
+                    Ok(CapturedFrameMeta {
+                        content_seq: frame.commit_seq,
+                        width: frame.geom_w,
+                        height: frame.geom_h,
+                        stride_bytes: frame.geom_w * 4,
                         pixel_format: DesktopPixelFormat::Rgbx8,
                         cursor_in_video: false,
                         byte_len: expected,

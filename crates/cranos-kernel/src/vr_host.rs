@@ -245,6 +245,8 @@ impl ChannelPhase {
 struct LiftedEntry {
     slot: usize, // 0..MAX_LIFTED_SLOTS -> channel = 1 + slot, stream = WINDOW_STREAM + slot
     window_id: u32,
+    layout_gen: u64,
+    is_host_window: bool,
     title: String,
     bounds_uv: [f32; 4],
     size_px: [u32; 2],
@@ -1536,28 +1538,45 @@ impl VrHostState {
                     .iter()
                     .find(|l| window_stream(l.slot as u8) == stream)
                 {
-                    let (hit, u, v) = match mouse.hit {
-                        Some([lu, lv]) => {
-                            let [u0, v0, u1, v1] = lifted.bounds_uv;
-                            (
-                                true,
-                                u0 + lu.clamp(0.0, 1.0) * (u1 - u0),
-                                v0 + lv.clamp(0.0, 1.0) * (v1 - v0),
-                            )
+                    if lifted.is_host_window {
+                        if let Some([lu, lv]) = mouse.hit {
+                            if mouse.buttons != 0 {
+                                let _ = desktop_bridge::focus_window(grant, lifted.window_id);
+                            }
+                            let _ = desktop_bridge::inject_window_pointer(
+                                grant,
+                                lifted.window_id,
+                                lifted.layout_gen,
+                                lu.clamp(0.0, 1.0),
+                                lv.clamp(0.0, 1.0),
+                                mouse.buttons,
+                                mouse.scroll[1],
+                            );
                         }
-                        None => (false, 0.0, 0.0),
-                    };
-                    if hit && mouse.buttons != 0 {
-                        let _ = desktop_bridge::focus_window(grant, lifted.window_id);
+                    } else {
+                        let (hit, u, v) = match mouse.hit {
+                            Some([lu, lv]) => {
+                                let [u0, v0, u1, v1] = lifted.bounds_uv;
+                                (
+                                    true,
+                                    u0 + lu.clamp(0.0, 1.0) * (u1 - u0),
+                                    v0 + lv.clamp(0.0, 1.0) * (v1 - v0),
+                                )
+                            }
+                            None => (false, 0.0, 0.0),
+                        };
+                        if hit && mouse.buttons != 0 {
+                            let _ = desktop_bridge::focus_window(grant, lifted.window_id);
+                        }
+                        let _ = desktop_bridge::inject_mouse(
+                            grant,
+                            hit,
+                            u,
+                            v,
+                            mouse.buttons,
+                            mouse.scroll[1],
+                        );
                     }
-                    let _ = desktop_bridge::inject_mouse(
-                        grant,
-                        hit,
-                        u,
-                        v,
-                        mouse.buttons,
-                        mouse.scroll[1],
-                    );
                 }
             }
             ClientDatagram::Hands(hands) => {
@@ -1708,7 +1727,24 @@ impl VrHostState {
                 let Some((win, clipped)) = pick_at(&infos, &disp, at) else {
                     return;
                 };
-                let _ = self.lift_window_clipped(win, clipped, now_ns, outbox);
+                let is_host_window = state
+                    .windows
+                    .iter()
+                    .find(|w| w.window_id == win.id)
+                    .is_some_and(|w| {
+                        matches!(
+                            w.identity,
+                            cranos_runtime::host_desktop::WindowIdentity::HostWindow(_)
+                        )
+                    });
+                let _ = self.lift_window_clipped(
+                    win,
+                    clipped,
+                    state.layout_gen,
+                    is_host_window,
+                    now_ns,
+                    outbox,
+                );
             }
             WindowRequest::Drop { window_id } => {
                 self.drop_window_by_id(window_id, now_ns, outbox);
@@ -1723,6 +1759,8 @@ impl VrHostState {
         &mut self,
         win: &WindowInfo,
         clipped: cranvr_host_core::ClippedBounds,
+        layout_gen: u64,
+        is_host_window: bool,
         now_ns: u64,
         outbox: &mut Vec<Ipv4Outbound>,
     ) -> Result<String, String> {
@@ -1731,6 +1769,8 @@ impl VrHostState {
         };
         if let Some(existing) = sess.lifted.iter_mut().find(|l| l.window_id == win.id) {
             existing.title = win.title.clone();
+            existing.layout_gen = layout_gen;
+            existing.is_host_window = is_host_window;
             existing.bounds_uv = clipped.bounds_uv;
             existing.size_px = clipped.size_px;
             existing.points = clipped.points;
@@ -1754,6 +1794,8 @@ impl VrHostState {
             sess.lifted.push(LiftedEntry {
                 slot,
                 window_id: win.id,
+                layout_gen,
+                is_host_window,
                 title: win.title.clone(),
                 bounds_uv: clipped.bounds_uv,
                 size_px: clipped.size_px,
@@ -1788,7 +1830,17 @@ impl VrHostState {
         else {
             return Err(String::from("Window is not visible on the display."));
         };
-        self.lift_window_clipped(win, clipped, now_ns, outbox)
+        let is_host_window = state
+            .windows
+            .iter()
+            .find(|w| w.window_id == win.id)
+            .is_some_and(|w| {
+                matches!(
+                    w.identity,
+                    cranos_runtime::host_desktop::WindowIdentity::HostWindow(_)
+                )
+            });
+        self.lift_window_clipped(win, clipped, state.layout_gen, is_host_window, now_ns, outbox)
     }
 
     fn drop_window_by_id(&mut self, window_id: u32, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
@@ -3764,6 +3816,13 @@ impl VrHostState {
                     if let Some((win, _, clipped)) =
                         locate_window(&infos, entry.window_id, &[disp], DESKTOP_STREAM)
                     {
+                        if let Some(tw) = state.windows.iter().find(|w| w.window_id == win.id) {
+                            entry.layout_gen = state.layout_gen;
+                            entry.is_host_window = matches!(
+                                tw.identity,
+                                cranos_runtime::host_desktop::WindowIdentity::HostWindow(_)
+                            );
+                        }
                         if entry.bounds_uv != clipped.bounds_uv
                             || entry.size_px != clipped.size_px
                             || entry.title != win.title

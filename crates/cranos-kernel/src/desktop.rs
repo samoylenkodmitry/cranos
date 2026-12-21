@@ -1538,8 +1538,15 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         ));
     }
     let ps = crate::fb::ui_present_stats();
+    let (v2_foc_id, managed_rows) = crate::live_window::v2_desktop_state_json();
+    let foc_wid_json = match v2_foc_id.or_else(|| d.focused().map(|id| id.index() as u64 + 1)) {
+        Some(id) => alloc::format!("{id}"),
+        None => String::from("null"),
+    };
     out.push_str(&alloc::format!(
-        "],\"ui_present\":{{\"mode\":\"{}\",\"last_us\":{},\"avg_us\":{},\"gpu_blits\":{},\"cpu_blits\":{},\"total_bytes\":{}}}}}\n",
+        "],\"focused_window_id\":{},\"managed_windows\":[{}],\"ui_present\":{{\"mode\":\"{}\",\"last_us\":{},\"avg_us\":{},\"gpu_blits\":{},\"cpu_blits\":{},\"total_bytes\":{}}}}}\n",
+        foc_wid_json,
+        managed_rows.join(","),
         ps.mode, ps.last_us, ps.avg_us, ps.gpu_blits, ps.cpu_blits, ps.total_bytes
     ));
     out

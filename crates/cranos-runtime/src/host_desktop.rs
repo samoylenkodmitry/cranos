@@ -19,6 +19,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::focus_contract::HostWindowId;
 use crate::surface::Binding;
 
 /// Maximum snapshot pixel payload size (`32 MiB`, covering up to 4K 32-bit frames).
@@ -86,6 +87,8 @@ pub enum WindowIdentity {
     Native { app_index: u8, open_gen: u64 },
     /// Isolated Linux or remote guest window keyed by its monotonic `Binding`.
     LiveSurface(Binding),
+    /// Unified shell-allocated opaque [`HostWindowId`] for multi-window native & guest surfaces.
+    HostWindow(HostWindowId),
 }
 
 /// Descriptor of one currently visible CranOS window published to the desktop policy.
@@ -129,6 +132,14 @@ pub enum HostInputAction {
     MouseButton { button: u8, pressed: bool },
     MouseWheel { delta: i8 },
     Modifiers { shift: bool, ctrl: bool, alt: bool, meta: bool },
+    WindowPointer {
+        window_id: u32,
+        identity: WindowIdentity,
+        local_x: i32,
+        local_y: i32,
+        buttons: u8,
+        scroll_delta: i8,
+    },
 }
 
 /// Cursor snapshot read independently of `content_seq`.
@@ -336,6 +347,7 @@ pub struct HostDesktopPolicy {
     drag_unlocked: bool,
     last_abs: Option<(u16, u16)>,
     next_window_id: u32,
+    layout_gen: u64,
     windows: Vec<TrackedWindow>,
 }
 
@@ -356,8 +368,13 @@ impl HostDesktopPolicy {
             drag_unlocked: false,
             last_abs: None,
             next_window_id: 0,
+            layout_gen: 1,
             windows: Vec::new(),
         }
+    }
+
+    pub const fn layout_gen(&self) -> u64 {
+        self.layout_gen
     }
 
     pub const fn active_grant(&self) -> Option<u64> {
@@ -423,7 +440,17 @@ impl HostDesktopPolicy {
                 occluded,
             });
         }
+        let changed = next.len() != self.windows.len()
+            || next.iter().zip(self.windows.iter()).any(|(a, b)| {
+                a.window_id != b.window_id
+                    || a.identity != b.identity
+                    || a.bounds != b.bounds
+                    || a.occluded != b.occluded
+            });
         self.windows = next;
+        if changed {
+            self.layout_gen = self.layout_gen.wrapping_add(1).max(1);
+        }
     }
 
     fn alloc_window_id(&mut self) -> u32 {
@@ -446,6 +473,57 @@ impl HostDesktopPolicy {
             return None;
         }
         self.windows.iter().find(|w| w.window_id == window_id)
+    }
+
+    /// Validates a targeted VR window-local pointer event against the live window's identity,
+    /// current bounds, and `expected_layout_gen` so stale clicks after a move, remap, or close
+    /// fail with [`BridgeStatus::StaleWindow`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_window_pointer(
+        &mut self,
+        grant_id: u64,
+        window_id: u32,
+        expected_layout_gen: u64,
+        local_u: f32,
+        local_v: f32,
+        buttons: u8,
+        scroll_y: f32,
+    ) -> Result<HostInputAction, BridgeStatus> {
+        if !self.is_grant_valid(grant_id) {
+            return Err(BridgeStatus::Denied);
+        }
+        if expected_layout_gen != self.layout_gen {
+            return Err(BridgeStatus::StaleWindow);
+        }
+        if !local_u.is_finite() || !local_v.is_finite() || !scroll_y.is_finite() {
+            return Err(BridgeStatus::Invalid);
+        }
+        let Some(win) = self.resolve_window(window_id) else {
+            return Err(BridgeStatus::StaleWindow);
+        };
+        if win.bounds.width == 0 || win.bounds.height == 0 {
+            return Err(BridgeStatus::Invalid);
+        }
+        let local_x = (local_u.clamp(0.0, 1.0) * (win.bounds.width.saturating_sub(1) as f32) + 0.5) as i32;
+        let local_y = (local_v.clamp(0.0, 1.0) * (win.bounds.height.saturating_sub(1) as f32) + 0.5) as i32;
+        let scroll_delta = if scroll_y != 0.0 {
+            let notched = (scroll_y * 3.0).clamp(-16.0, 16.0);
+            if notched > 0.0 {
+                (notched + 0.5).max(1.0) as i8
+            } else {
+                (notched - 0.5).min(-1.0) as i8
+            }
+        } else {
+            0
+        };
+        Ok(HostInputAction::WindowPointer {
+            window_id,
+            identity: win.identity,
+            local_x,
+            local_y,
+            buttons: buttons & BTN_MASK,
+            scroll_delta,
+        })
     }
 
     /// Translates one normalized VR pointer update into safe host input actions.

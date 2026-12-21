@@ -40,9 +40,9 @@ perf-compare-cranpose = [
 
 [patch.crates-io]
 web-time = { path = "crates/cranos-web-time" }
-cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0732427cb9b66b51148c52eaa5655c7589f169de" }
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0732427cb9b66b51148c52eaa5655c7589f169de" }
-cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0732427cb9b66b51148c52eaa5655c7589f169de" }
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "1c12055ad491437c2a31e1db2a56c9a594896211" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "1c12055ad491437c2a31e1db2a56c9a594896211" }
+cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "1c12055ad491437c2a31e1db2a56c9a594896211" }
 
 [workspace.package]
 version = "0.1.0"

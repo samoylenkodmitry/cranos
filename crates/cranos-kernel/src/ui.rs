@@ -14,6 +14,7 @@ use core::cell::RefCell;
 
 use cranpose::{WindowConfig, WindowFocus, WindowLevel, WindowModifierExt, key, prelude::*};
 use cranpose_foundation::PointerButton;
+use cranpose_ui::{Dp, GlassMaterial};
 
 use crate::desktop::{
     ALL_APPS, APP_COUNT, AppId, DAILY_DOCK_APPS, DOCK_AREA_H, DesktopState, EditorUiState,
@@ -1698,23 +1699,91 @@ pub fn CranosApp(handle: UiHandle) {
         })
         .collect();
 
-    Column(
+    let glows = DESKTOP_GLOW_RGBS;
+    Box(
         Modifier::empty().fill_max_size().background(bg_wallpaper),
-        ColumnSpec::default(),
+        BoxSpec::default(),
         move || {
-            // ===== 1. TOP PANEL BAR (38 px) =====
-            let s_top = Rc::clone(&shared);
-            let clip_top_bar = Rc::clone(&clip_snap);
-            let st_lbl = status_label.clone();
-            let model_nm = sys.model_name.clone();
-            let th_pill = thermal_pill.clone();
-            let clk = clock_text.clone();
-            Row(
+            // Full-bleed macOS-inspired luminous aurora glows painted behind Top Bar,
+            // Workspace windows, and Floating Glass Dock so real backdrop blur refracts them.
+            Box(
                 Modifier::empty()
-                    .fill_max_width()
-                    .height(TOP_BAR_H)
-                    .background(bg_bar)
-                    .padding_symmetric(14.0, 0.0),
+                    .absolute_offset(-120.0, -140.0)
+                    .size_points(860.0, 860.0)
+                    .background(
+                        Color::from_rgb_u8(glows[0].0, glows[0].1, glows[0].2).with_alpha(0.22),
+                    )
+                    .rounded_corners(430.0),
+                BoxSpec::default(),
+                || {},
+            );
+            Box(
+                Modifier::empty()
+                    .absolute_offset(ws_w - 620.0, ws_h - 460.0)
+                    .size_points(860.0, 860.0)
+                    .background(
+                        Color::from_rgb_u8(glows[1].0, glows[1].1, glows[1].2).with_alpha(0.20),
+                    )
+                    .rounded_corners(430.0),
+                BoxSpec::default(),
+                || {},
+            );
+            Box(
+                Modifier::empty()
+                    .absolute_offset(ws_w * 0.32, ws_h * 0.16)
+                    .size_points(620.0, 620.0)
+                    .background(
+                        Color::from_rgb_u8(glows[2].0, glows[2].1, glows[2].2).with_alpha(0.15),
+                    )
+                    .rounded_corners(310.0),
+                BoxSpec::default(),
+                || {},
+            );
+            let shared = Rc::clone(&shared);
+            let clip_snap = Rc::clone(&clip_snap);
+            let status_label = status_label.clone();
+            let sys = sys.clone();
+            let thermal_pill = thermal_pill.clone();
+            let clock_text = clock_text.clone();
+            let visible_rects = visible_rects.clone();
+            let models = models.clone();
+            let gpu_status = gpu_status.clone();
+            let loading_progress = loading_progress.clone();
+            let load_error = load_error.clone();
+            let triage_report = triage_report.clone();
+            let messages = messages.clone();
+            let ai_scripts = ai_scripts.clone();
+            let draft = draft.clone();
+            let power_label = power_label.clone();
+            let kiwix_state = kiwix_state.clone();
+            let kiwix_size_label = kiwix_size_label.clone();
+            let files_state = files_state.clone();
+            let editor_state = editor_state.clone();
+            let web_state = web_state.clone();
+            let term_state = term_state.clone();
+            let toast_text = toast_text.clone();
+            let overflow_apps = overflow_apps.clone();
+            let overflow_native = overflow_native.clone();
+            let vis_dynamic_apps = vis_dynamic_apps.clone();
+            let vis_running_native = vis_running_native.clone();
+            Column(
+                Modifier::empty().fill_max_size(),
+                ColumnSpec::default(),
+                move || {
+                    // ===== 1. FROSTED LIQUID GLASS TOP PANEL BAR (38 px) =====
+                    let s_top = Rc::clone(&shared);
+                    let clip_top_bar = Rc::clone(&clip_snap);
+                    let st_lbl = status_label.clone();
+                    let model_nm = sys.model_name.clone();
+                    let th_pill = thermal_pill.clone();
+                    let clk = clock_text.clone();
+                    Row(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .height(TOP_BAR_H)
+                            .backdrop_blur(Dp(16.0))
+                            .background(bg_bar)
+                            .padding_symmetric(14.0, 0.0),
                 RowSpec::default()
                     .horizontal_arrangement(LinearArrangement::SpaceBetween)
                     .vertical_alignment(VerticalAlignment::CenterVertically),
@@ -2039,7 +2108,6 @@ pub fn CranosApp(handle: UiHandle) {
             let ov_apps_ws = overflow_apps.clone();
             let ov_native_ws = overflow_native.clone();
             let clip_ws = Rc::clone(&clip_snap);
-            let glows = DESKTOP_GLOW_RGBS;
 
             let s_bg = Rc::clone(&s_ws);
             Box(
@@ -2069,44 +2137,6 @@ pub fn CranosApp(handle: UiHandle) {
                     }),
                 BoxSpec::default(),
                 move || {
-                    // Ambient macOS-inspired luminous aurora glows behind frosted glass windows
-                    Box(
-                        Modifier::empty()
-                            .absolute_offset(-140.0, -160.0)
-                            .size_points(820.0, 820.0)
-                            .background(
-                                Color::from_rgb_u8(glows[0].0, glows[0].1, glows[0].2)
-                                    .with_alpha(0.18),
-                            )
-                            .rounded_corners(410.0),
-                        BoxSpec::default(),
-                        || {},
-                    );
-                    Box(
-                        Modifier::empty()
-                            .absolute_offset(ws_w - 600.0, ws_h - 540.0)
-                            .size_points(820.0, 820.0)
-                            .background(
-                                Color::from_rgb_u8(glows[1].0, glows[1].1, glows[1].2)
-                                    .with_alpha(0.16),
-                            )
-                            .rounded_corners(410.0),
-                        BoxSpec::default(),
-                        || {},
-                    );
-                    Box(
-                        Modifier::empty()
-                            .absolute_offset(ws_w * 0.34, ws_h * 0.12)
-                            .size_points(580.0, 580.0)
-                            .background(
-                                Color::from_rgb_u8(glows[2].0, glows[2].1, glows[2].2)
-                                    .with_alpha(0.12),
-                            )
-                            .rounded_corners(290.0),
-                        BoxSpec::default(),
-                        || {},
-                    );
-
                     // Subtle bare-metal desktop watermark (visible when floating or desktop shown)
                     let wm_sub = format!(
                         "Workspace {}  |  {} cores  |  {} GiB RAM  |  {} Kiwix ({})  |  Zero Linux",
@@ -3803,8 +3833,11 @@ pub fn CranosApp(handle: UiHandle) {
                     let dock_native = dock_native.clone();
                     Row(
                         Modifier::empty()
-                            .background(Color::from_rgb_u8(18, 25, 42).with_alpha(0.70))
-                            .rounded_corners(18.0)
+                            .glass_material(GlassMaterial::new(
+                                Dp(18.0),
+                                Color::from_rgb_u8(18, 25, 42).with_alpha(0.66),
+                                RoundedCornerShape::uniform(18.0),
+                            ))
                             .border(
                                 1.0,
                                 Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
@@ -4148,6 +4181,8 @@ pub fn CranosApp(handle: UiHandle) {
                             }
                         },
                     );
+                },
+            );
                 },
             );
         },

@@ -1917,7 +1917,8 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                 },
                             );
-                            let focused_bar = if focused_app == Some(AppId::Guest) {
+                            let v2_foc_lbl = crate::live_window::v2_focused_label();
+                            let focused_bar = if focused_app == Some(AppId::Guest) || v2_foc_lbl.is_some() {
                                 None
                             } else if let Some(active_win) = active_native_window {
                                 bars_l.iter().find(|b| b.window == Some(active_win))
@@ -1925,7 +1926,9 @@ pub fn CranosApp(handle: UiHandle) {
                                 None
                             };
                             let nt_opt = nt_l.as_deref();
-                            if let Some(fid) = focused_app {
+                            if let Some((_, ref v2_title, _)) = v2_foc_lbl {
+                                Text(v2_title.clone(), Modifier::empty(), de_txt(text_primary, 12.5));
+                            } else if let Some(fid) = focused_app {
                                 let app_title = if fid == AppId::Guest {
                                     fctr_l
                                         .as_ref()
@@ -1994,7 +1997,9 @@ pub fn CranosApp(handle: UiHandle) {
                                     );
                                 }
                             }
-                            if focused_app == Some(AppId::Guest) && fctr_l.is_some() {
+                            if (focused_app == Some(AppId::Guest) || v2_foc_lbl.is_some())
+                                && fctr_l.is_some()
+                            {
                                 let s_cm = Rc::clone(&s_l);
                                 Button(
                                     Modifier::empty()
@@ -2393,7 +2398,11 @@ pub fn CranosApp(handle: UiHandle) {
 
                     // Render visible windows back-to-front in Z-order
                     let floating = layout_mode == LayoutMode::Floating;
+                    let fg_uses_v2 = crate::live_window::foreground_uses_v2();
                     for &(id, rect) in &rects {
+                        if id == AppId::Guest && fg_uses_v2 {
+                            continue;
+                        }
                         let is_foc = focused_app == Some(id);
                         let is_max = win_flags[id.index()].2;
                         let subtitle = match id {
@@ -2782,6 +2791,7 @@ pub fn CranosApp(handle: UiHandle) {
                         });
                     }
 
+                    crate::live_window::V2Windows(rev.get(), Rc::clone(&s_ws));
                     crate::tasks::TaskWindows(crate::tasks::view_revision());
                     crate::interactive::Windows(crate::interactive::revision());
                     crate::native::Windows(crate::native::revision());

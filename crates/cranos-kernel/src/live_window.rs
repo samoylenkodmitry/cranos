@@ -1,14 +1,37 @@
 //! Independent Linux sessions share a foreground viewport. Only the desktop thread
 //! consumes pixels. Dropping the producer retires its input and pending frame.
-use crate::desktop::{AppId, DesktopState, TITLE_BAR_H};
-use crate::desktop_apps::{DeBtn, DeCheckbox, de_txt};
+use crate::desktop::{AppId, DesktopState, MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, WinRect};
+use crate::desktop_apps::{DeBtn, DeCheckbox, TrafficDot, de_txt};
 use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
-use cranos_runtime::focus_contract::PointerButtonCode;
+use cranos_runtime::focus_contract::{HostWindowId, ModalScope, PointerButtonCode, WindowKind};
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
+use cranos_runtime::window_protocol_v2::{
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
+    PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED,
+    WindowMetaV2, WindowSurfaceTableV2,
+};
+use alloc::rc::Rc;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_V2_HOST_WINDOW_ID: AtomicU64 = AtomicU64::new(1000);
+pub const V2_WINDOW_TITLE_PREFIX: &str = "__v2_win_";
+
+pub fn v2_window_title(host_id: HostWindowId) -> String {
+    format!("{V2_WINDOW_TITLE_PREFIX}{}", host_id.0)
+}
+
+pub fn parse_v2_window_title(title: &str) -> Option<HostWindowId> {
+    title
+        .strip_prefix(V2_WINDOW_TITLE_PREFIX)?
+        .parse::<u64>()
+        .ok()
+        .map(HostWindowId)
+}
 
 /// Height of the compact active-windows switcher shown ONLY when 2+ guest windows/sessions are active.
 pub const ACTIVE_STRIP_H: f32 = 28.0;
@@ -278,7 +301,45 @@ struct Window {
     meta_dirty: bool,
     shared_title: Option<String>,
     open_inbox: VecDeque<OpenInboxItem>,
+    v2: WindowSurfaceTableV2,
+    pending_v2_move: Option<HostWindowId>,
+    v2_modifiers: [bool; 3],
 }
+
+#[derive(Clone)]
+struct V2HostWindow {
+    host_id: HostWindowId,
+    binding: Binding,
+    local_win_id: u32,
+    launch_id: u32,
+    kind: WindowKind,
+    modal_scope: ModalScope,
+    csd: bool,
+    resizable: bool,
+    grab_input: bool,
+    title: String,
+    app_id: String,
+    rect: WinRect,
+    saved_rect: Option<WinRect>,
+    maximized: bool,
+    bitmap: Option<ImageBitmap>,
+    bitmap_seq: u64,
+    frame_geom_w: u32,
+    frame_geom_h: u32,
+    last_sent_resize: (u32, u32),
+}
+
+struct V2HostWindowsState {
+    windows: Vec<V2HostWindow>,
+    focused: Option<HostWindowId>,
+    layout_rev: u64,
+}
+
+static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWindowsState {
+    windows: Vec::new(),
+    focused: None,
+    layout_rev: 1,
+});
 
 /// Bit flags carried by `HC_SURFACE_META` (`0xC4A0_0021`).
 pub const SURFACE_META_CSD: u64 = 1 << 0;
@@ -294,6 +355,999 @@ pub struct FocusedContainerInfo {
     pub saved: bool,
     pub client_decorations: bool,
     pub active_windows: u32,
+}
+
+/// Snapshot of one live Wire ABI v2 guest window for multi-window compositing and CranVR.
+#[derive(Clone, Debug)]
+pub struct V2WindowSnapshot {
+    pub binding: Binding,
+    pub host_id: HostWindowId,
+    pub local_win_id: u32,
+    pub parent_host_id: Option<HostWindowId>,
+    pub launch_id: u32,
+    pub kind: WindowKind,
+    pub modal_scope: ModalScope,
+    pub csd: bool,
+    pub resizable: bool,
+    pub grab_input: bool,
+    pub title: String,
+    pub app_id: String,
+    pub anchor: Option<LogicalRect>,
+    pub front: Option<Arc<FrameV2>>,
+}
+
+/// Processes a `HC_WINDOW_META_V2 (0xC4A0_0022)` descriptor for session `id`.
+/// Returns the allocated `host_token` (> 0) on `OP_MAP`, `0` on other accepted ops,
+/// or `u64::MAX` on rejection.
+pub fn handle_meta_v2(id: Binding, raw: &[u8]) -> u64 {
+    let Some(meta) = WindowMetaV2::from_bytes(raw) else {
+        return u64::MAX;
+    };
+    let mut slot = windows();
+    let Some(w) = slot.find(id) else {
+        return u64::MAX;
+    };
+    match w.v2.handle_meta(&meta, || {
+        HostWindowId(NEXT_V2_HOST_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
+    }) {
+        MetaResultV2::Mapped { host_token, .. } => {
+            w.active_windows = w.v2.windows().len().max(1) as u32;
+            w.meta_dirty = true;
+            host_token
+        }
+        MetaResultV2::StartMove(host_id) => {
+            w.pending_v2_move = Some(host_id);
+            0
+        }
+        MetaResultV2::Updated(_)
+        | MetaResultV2::Unmapped(_)
+        | MetaResultV2::StartResize { .. }
+        | MetaResultV2::AckedConfigure { .. } => {
+            w.active_windows = w.v2.windows().len().max(1) as u32;
+            w.meta_dirty = true;
+            0
+        }
+        MetaResultV2::Rejected => u64::MAX,
+    }
+}
+
+/// Pops the next targeted `HC_WINDOW_POLL_V2 (0xC4A0_0023)` event for session `id`.
+/// Returns `None` if the session has been retired so the guest exits cleanly.
+pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
+    let mut slot = windows();
+    let w = slot.find(id)?;
+    Some(w.v2.poll_event())
+}
+
+/// Commits a `HC_WINDOW_PRESENT_V2 (0xC4A0_0024)` frame into session `id`'s v2 table.
+/// Returns `0` on accept, `1` on out-of-order drop, or `u64::MAX` on rejection.
+pub fn present_v2(id: Binding, desc: &PresentV2, pixels: Vec<u8>) -> u64 {
+    let mut slot = windows();
+    let Some(w) = slot.find(id) else {
+        return u64::MAX;
+    };
+    match w.v2.present(desc, pixels) {
+        PresentResultV2::Accepted { .. } => {
+            w.meta_dirty = true;
+            drop(slot);
+            crate::smp::wake_bsp();
+            0
+        }
+        PresentResultV2::DroppedOutOfOrder => 1,
+        PresentResultV2::RejectedStaleToken
+        | PresentResultV2::RejectedBudgetExceeded
+        | PresentResultV2::RejectedInvalid => u64::MAX,
+    }
+}
+
+/// Latches pending frames and returns snapshots of every mapped Wire ABI v2 window across all
+/// active guest sessions (for multi-window compositing and CranVR lifted windows).
+pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
+    let mut slot = windows();
+    let mut out = Vec::new();
+    for w in &mut slot.items {
+        let binding = w.channel.id;
+        let ids: Vec<HostWindowId> = w.v2.windows().iter().map(|v| v.host_id).collect();
+        for hid in ids {
+            let front = w.v2.latch_front(hid);
+            if let Some(v) = w.v2.by_host_id(hid) {
+                out.push(V2WindowSnapshot {
+                    binding,
+                    host_id: v.host_id,
+                    local_win_id: v.local_win_id,
+                    parent_host_id: v.parent_host_id,
+                    launch_id: v.launch_id,
+                    kind: v.kind,
+                    modal_scope: v.modal_scope,
+                    csd: v.csd,
+                    resizable: v.resizable,
+                    grab_input: v.grab_input,
+                    title: v.title.clone(),
+                    app_id: v.app_id.clone(),
+                    anchor: v.anchor,
+                    front,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Captures the immutable front `Arc<FrameV2>` of a specific v2 [`HostWindowId`] if newer than
+/// `after_seq`. Returns `Ok(Some(frame))`, `Ok(None)` when unchanged, or `Err(())` if missing.
+pub fn capture_v2_window(host_id: HostWindowId, after_seq: u64) -> Result<Option<Arc<FrameV2>>, ()> {
+    let mut slot = windows();
+    for w in &mut slot.items {
+        if w.v2.by_host_id(host_id).is_some() {
+            let Some(frame) = w.v2.latch_front(host_id) else {
+                return Ok(None);
+            };
+            if after_seq != 0 && frame.commit_seq == after_seq {
+                return Ok(None);
+            }
+            return Ok(Some(frame));
+        }
+    }
+    Err(())
+}
+
+/// Focuses the owning guest session and pushes `POLL_V2(FOCUS)` directly to `host_id`.
+pub fn focus_v2_window(host_id: HostWindowId) -> bool {
+    let mut slot = windows();
+    let Some(pos) = slot.items.iter().position(|w| w.v2.by_host_id(host_id).is_some()) else {
+        return false;
+    };
+    let last = slot.items.len().saturating_sub(1);
+    if pos != last {
+        slot.blur();
+        let target = slot.items.remove(pos);
+        slot.items.push(target);
+    }
+    slot.menu = false;
+    let ok = slot.items.last_mut().is_some_and(|w| {
+        w.v2.push_event(
+            host_id,
+            FOCUS,
+            1,
+            0,
+            SCALE_1X_MILLI,
+            cranos_runtime::window_protocol_v2::STATE_ACTIVATED,
+        )
+    });
+    drop(slot);
+    if ok {
+        crate::gpu_bridge::wake_smp_client_vcpu();
+    }
+    ok
+}
+
+/// Routes a targeted Wire ABI v2 event directly by opaque [`HostWindowId`].
+pub fn push_v2_event_by_host_id(
+    host_id: HostWindowId,
+    kind: u16,
+    a: u32,
+    b: u32,
+    state_flags: u64,
+) -> bool {
+    let mut slot = windows();
+    for w in &mut slot.items {
+        if w.v2.by_host_id(host_id).is_some() {
+            let ok = w.v2.push_event(host_id, kind, a, b, SCALE_1X_MILLI, state_flags);
+            drop(slot);
+            if ok {
+                crate::gpu_bridge::wake_smp_client_vcpu();
+            }
+            return ok;
+        }
+    }
+    false
+}
+
+/// Returns `true` when the active foreground guest session (and not the catalog picker) uses v2.
+pub fn foreground_uses_v2() -> bool {
+    let slot = windows();
+    if slot.menu {
+        return false;
+    }
+    slot.items.last().is_some_and(|w| !w.v2.windows().is_empty())
+}
+
+/// Drains any pending `META_OP_START_MOVE` drag request targeting a specific v2 [`HostWindowId`].
+pub fn take_v2_move_drag_request() -> Option<HostWindowId> {
+    let mut slot = windows();
+    for w in &mut slot.items {
+        if let Some(hid) = w.pending_v2_move.take() {
+            return Some(hid);
+        }
+    }
+    None
+}
+
+/// Returns `(host_id, label, binding)` for the currently focused v2 guest window for the menu bar.
+pub fn v2_focused_label() -> Option<(HostWindowId, String, Binding)> {
+    let st = V2_HOST_WINDOWS.lock();
+    let hid = st.focused?;
+    let w = st.windows.iter().find(|w| w.host_id == hid)?;
+    let lbl = if !w.title.is_empty() {
+        w.title.clone()
+    } else if !w.app_id.is_empty() {
+        w.app_id.clone()
+    } else {
+        format!("Window #{}", w.local_win_id)
+    };
+    Some((hid, lbl, w.binding))
+}
+
+/// Returns live screen-space descriptors of all mapped Normal/Dialog v2 windows for CranVR.
+pub fn v2_host_windows_for_bridge() -> Vec<(HostWindowId, Binding, String, WinRect)> {
+    let st = V2_HOST_WINDOWS.lock();
+    st.windows
+        .iter()
+        .filter(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
+        .map(|w| {
+            let lbl = if !w.title.is_empty() {
+                w.title.clone()
+            } else if !w.app_id.is_empty() {
+                w.app_id.clone()
+            } else {
+                format!("Window #{}", w.local_win_id)
+            };
+            (w.host_id, w.binding, lbl, w.rect)
+        })
+        .collect()
+}
+
+/// Read-only snapshot of mapped Wire ABI v2 windows for `/desktop` (`focused_window_id` +
+/// `managed_windows`), keeping legacy `/desktop` `focused`/`windows` fields unchanged.
+pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>) {
+    let st = V2_HOST_WINDOWS.lock();
+    let focused_id = st.focused.map(|id| id.0);
+    let rows = st
+        .windows
+        .iter()
+        .map(|w| {
+            let kind = match w.kind {
+                WindowKind::Normal => "normal",
+                WindowKind::Dialog => "dialog",
+                WindowKind::Popup => "popup",
+                WindowKind::Tooltip => "tooltip",
+            };
+            serde_json::json!({
+                "host_id": w.host_id.0,
+                "local_win_id": w.local_win_id,
+                "launch_id": w.launch_id,
+                "session_surface": w.binding.surface,
+                "app_id": w.app_id,
+                "title": w.title,
+                "kind": kind,
+                "csd": w.csd,
+                "focused": st.focused == Some(w.host_id),
+                "x": w.rect.x as i32,
+                "y": w.rect.y as i32,
+                "w": w.rect.w as i32,
+                "h": w.rect.h as i32,
+            })
+            .to_string()
+        })
+        .collect();
+    (focused_id, rows)
+}
+
+/// Records updated floating coordinates of a v2 window without triggering full recomposition.
+pub fn sync_v2_window_moved(host_id: HostWindowId, sx: f32, sy: f32) {
+    let mut st = V2_HOST_WINDOWS.lock();
+    if let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) {
+        w.rect.x = sx;
+        w.rect.y = (sy - TOP_BAR_H).max(0.0);
+    }
+}
+
+/// Updates floating size of a v2 window and delivers targeted `POLL_V2(RESIZE)` to that window only.
+pub fn sync_v2_window_resized(host_id: HostWindowId, w_px: f32, h_px: f32) -> bool {
+    let target_body = {
+        let mut st = V2_HOST_WINDOWS.lock();
+        let is_focused = st.focused == Some(host_id);
+        let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) else {
+            return false;
+        };
+        w.rect.w = w_px.max(MIN_WIN_W);
+        w.rect.h = h_px.max(MIN_WIN_H);
+        let chrome = if w.csd { 0.0 } else { TITLE_BAR_H + 1.0 };
+        let bw = (w.rect.w as u32).clamp(64, 3840);
+        let bh = ((w.rect.h - chrome).max(64.0) as u32).clamp(64, 2160);
+        if w.last_sent_resize == (bw, bh) {
+            return false;
+        }
+        w.last_sent_resize = (bw, bh);
+        let flags = if is_focused { STATE_ACTIVATED } else { 0 }
+            | if w.maximized { STATE_MAXIMIZED } else { 0 };
+        (bw, bh, flags)
+    };
+    push_v2_event_by_host_id(host_id, RESIZE, target_body.0, target_body.1, target_body.2);
+    true
+}
+
+/// Sends a graceful `POLL_V2(CLOSE_REQUEST)` targeting only `host_id` (never sibling windows).
+pub fn request_v2_window_close(host_id: HostWindowId) {
+    let _ = push_v2_event_by_host_id(host_id, CLOSE_REQUEST, 0, 0, 0);
+}
+
+/// Toggles maximized state of a single v2 window and sends targeted `POLL_V2(RESIZE)`.
+pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32) {
+    let resize_req = {
+        let mut st = V2_HOST_WINDOWS.lock();
+        let res = {
+            let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) else {
+                return;
+            };
+            if w.maximized {
+                w.maximized = false;
+                if let Some(prev) = w.saved_rect.take() {
+                    w.rect = prev;
+                }
+            } else {
+                w.saved_rect = Some(w.rect);
+                w.maximized = true;
+                w.rect = WinRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: work_w.max(MIN_WIN_W),
+                    h: work_h.max(MIN_WIN_H),
+                };
+            }
+            let chrome = if w.csd { 0.0 } else { TITLE_BAR_H + 1.0 };
+            let bw = (w.rect.w as u32).clamp(64, 3840);
+            let bh = ((w.rect.h - chrome).max(64.0) as u32).clamp(64, 2160);
+            w.last_sent_resize = (bw, bh);
+            let flags = STATE_ACTIVATED | if w.maximized { STATE_MAXIMIZED } else { 0 };
+            (bw, bh, flags)
+        };
+        st.layout_rev = st.layout_rev.wrapping_add(1);
+        res
+    };
+    let _ = push_v2_event_by_host_id(host_id, RESIZE, resize_req.0, resize_req.1, resize_req.2);
+}
+
+/// Dismisses any grabbing v2 popups (children first) when the user clicks outside them.
+pub fn dismiss_grabbing_v2_popups(except_host_id: Option<HostWindowId>) {
+    let to_dismiss: Vec<HostWindowId> = {
+        let st = V2_HOST_WINDOWS.lock();
+        st.windows
+            .iter()
+            .rev()
+            .filter(|w| {
+                matches!(w.kind, WindowKind::Popup)
+                    && w.grab_input
+                    && Some(w.host_id) != except_host_id
+            })
+            .map(|w| w.host_id)
+            .collect()
+    };
+    for hid in to_dismiss {
+        let _ = push_v2_event_by_host_id(hid, CLOSE_REQUEST, 0, 0, 0);
+    }
+}
+
+/// Updates v2 shell focus to `next` (or blurs previous v2 focus when `next` is `None`).
+pub fn set_v2_focus(next: Option<HostWindowId>) {
+    let prev = {
+        let mut st = V2_HOST_WINDOWS.lock();
+        if st.focused == next {
+            return;
+        }
+        let old = st.focused;
+        if let Some(hid) = next {
+            if let Some(pos) = st.windows.iter().position(|w| w.host_id == hid) {
+                if !matches!(st.windows[pos].kind, WindowKind::Tooltip) {
+                    let w = st.windows.remove(pos);
+                    st.windows.push(w);
+                    st.focused = Some(hid);
+                } else {
+                    return;
+                }
+            } else {
+                st.focused = None;
+            }
+        } else {
+            st.focused = None;
+        }
+        old
+    };
+    if let Some(old_id) = prev {
+        let _ = push_v2_event_by_host_id(old_id, FOCUS, 0, 0, 0);
+    }
+    if let Some(new_id) = next {
+        let _ = focus_v2_window(new_id);
+    }
+}
+
+/// Delivers a targeted key-up to a specific v2 [`HostWindowId`] on blur.
+pub fn release_v2_evdev_key(host_id: HostWindowId, code: u32) {
+    let _ = push_v2_event_by_host_id(host_id, KEY, code, 0, 0);
+}
+
+/// Routes a physical/host keyboard event directly to v2 window `host_id`.
+pub fn keyboard_v2(host_id: HostWindowId, ev: InputEvent) -> bool {
+    let (key, down, mut mods) = match ev {
+        InputEvent::KeyDown {
+            key,
+            shift,
+            ctrl,
+            alt,
+        } => (key, true, [shift, ctrl, alt]),
+        InputEvent::KeyUp { key } => (key, false, [false; 3]),
+        _ => return false,
+    };
+    let Some(code) = keycode_to_linux_evdev(key) else {
+        return false;
+    };
+    if let KeyCode::Char(c) = key
+        && "!@#$%^&*()_+QWERTYUIOP{}ASDFGHJKL:\"~|ZXCVBNM<>?".contains(c)
+    {
+        mods[0] = down;
+    }
+    let mut slot = windows();
+    for w in &mut slot.items {
+        if w.v2.by_host_id(host_id).is_some() {
+            if !down {
+                let _ = w.v2.push_event(host_id, KEY, code, 0, SCALE_1X_MILLI, 0);
+            }
+            for (i, modifier) in [42u32, 29, 56].into_iter().enumerate() {
+                if mods[i] != w.v2_modifiers[i] {
+                    let _ = w
+                        .v2
+                        .push_event(host_id, KEY, modifier, mods[i] as u32, SCALE_1X_MILLI, 0);
+                }
+            }
+            w.v2_modifiers = mods;
+            if down {
+                let _ = w.v2.push_event(host_id, KEY, code, 1, SCALE_1X_MILLI, 0);
+            }
+            drop(slot);
+            crate::gpu_bridge::wake_smp_client_vcpu();
+            return true;
+        }
+    }
+    false
+}
+
+/// Routes a pointer event from Cranpose directly to v2 window `host_id`.
+pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scroll: Point) {
+    let mut modal_redirect: Option<HostWindowId> = None;
+    let dims = {
+        let st = V2_HOST_WINDOWS.lock();
+        if matches!(kind, PointerEventKind::Down | PointerEventKind::ButtonDown(_)) {
+            modal_redirect = st
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.modal_scope == ModalScope::Window(host_id))
+                .map(|w| w.host_id);
+        }
+        st.windows
+            .iter()
+            .find(|w| w.host_id == host_id)
+            .map(|w| {
+                let chrome = if w.csd || !matches!(w.kind, WindowKind::Normal | WindowKind::Dialog) {
+                    0.0
+                } else {
+                    TITLE_BAR_H + 1.0
+                };
+                (
+                    w.rect.w.max(1.0),
+                    (w.rect.h - chrome).max(1.0),
+                    w.frame_geom_w.max(1),
+                    w.frame_geom_h.max(1),
+                )
+            })
+    };
+    if let Some(modal_child) = modal_redirect {
+        set_v2_focus(Some(modal_child));
+        return;
+    }
+    let Some((vw, vh, fw, fh)) = dims else {
+        return;
+    };
+    if matches!(kind, PointerEventKind::Down | PointerEventKind::ButtonDown(_)) {
+        dismiss_grabbing_v2_popups(Some(host_id));
+        set_v2_focus(Some(host_id));
+    }
+    if matches!(kind, PointerEventKind::Cancel) {
+        let _ = push_v2_event_by_host_id(host_id, POINTER_LEAVE, 0, 0, 0);
+        return;
+    }
+    let x = ((pos.x.max(0.0) * fw as f32 / vw) as u32).min(fw.saturating_sub(1));
+    let y = ((pos.y.max(0.0) * fh as f32 / vh) as u32).min(fh.saturating_sub(1));
+    let button = match kind {
+        PointerEventKind::Down => Some((PointerButtonCode::Primary.linux_code(), 1)),
+        PointerEventKind::Up => Some((PointerButtonCode::Primary.linux_code(), 0)),
+        PointerEventKind::ButtonDown(btn) => Some((pointer_button_linux_code(btn), 1)),
+        PointerEventKind::ButtonUp(btn) => Some((pointer_button_linux_code(btn), 0)),
+        PointerEventKind::Move | PointerEventKind::Scroll => None,
+        _ => return,
+    };
+    let _ = push_v2_event_by_host_id(host_id, MOTION, x, y, 0);
+    if kind == PointerEventKind::Scroll {
+        for (delta, positive, negative) in [(scroll.y, 4, 5), (scroll.x, 6, 7)] {
+            if delta != 0.0 && delta.is_finite() {
+                let count = (delta.abs() / crate::cranpose_host::WHEEL_PX_PER_NOTCH).round() as u32;
+                let code = if delta > 0.0 { positive } else { negative };
+                let _ = push_v2_event_by_host_id(host_id, WHEEL, code, count.clamp(1, 32), 0);
+            }
+        }
+    }
+    if let Some((btn_code, pressed)) = button {
+        let _ = push_v2_event_by_host_id(host_id, BUTTON, btn_code, pressed, 0);
+    }
+}
+
+fn sync_v2_windows(
+    s: &mut UiShared,
+    hw_fb: &mut crate::fb::Framebuffer,
+    ui: &mut crate::cranpose_host::CranposeHost,
+    show_cursor: bool,
+    allow_fast_blit: bool,
+) -> bool {
+    let snaps = v2_windows_snapshot();
+    let work_w = s.desktop.screen_w.max(640.0);
+    let work_h = (s.desktop.screen_h - TOP_BAR_H - 56.0).max(400.0);
+
+    let work_rect = LogicalRect {
+        x: 0,
+        y: 0,
+        w: work_w as u32,
+        h: work_h as u32,
+    };
+
+    let mut changed = false;
+    let mut newly_focused: Option<HostWindowId> = None;
+    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, Vec<u8>, bool, bool)> = Vec::new();
+    let focused_before = V2_HOST_WINDOWS.lock().focused;
+
+    {
+        let mut st = V2_HOST_WINDOWS.lock();
+        let old_len = st.windows.len();
+        st.windows
+            .retain(|hw| snaps.iter().any(|sn| sn.host_id == hw.host_id));
+        if st.windows.len() != old_len {
+            changed = true;
+            if let Some(fid) = st.focused
+                && !st.windows.iter().any(|w| w.host_id == fid)
+            {
+                st.focused = st
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
+                    .map(|w| w.host_id);
+                newly_focused = st.focused;
+            }
+        }
+
+        for sn in &snaps {
+            let is_overlay = matches!(sn.kind, WindowKind::Popup | WindowKind::Tooltip);
+            let existing = st.windows.iter().position(|w| w.host_id == sn.host_id);
+            let parent_rect = sn
+                .parent_host_id
+                .and_then(|pid| st.windows.iter().find(|w| w.host_id == pid).map(|w| w.rect));
+
+            if let Some(idx) = existing {
+                let hw = &mut st.windows[idx];
+                if hw.title != sn.title || hw.app_id != sn.app_id || hw.csd != sn.csd {
+                    hw.title = sn.title.clone();
+                    hw.app_id = sn.app_id.clone();
+                    hw.csd = sn.csd;
+                    changed = true;
+                }
+                hw.resizable = sn.resizable;
+                hw.grab_input = sn.grab_input;
+                hw.modal_scope = sn.modal_scope;
+                if is_overlay
+                    && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
+                {
+                    let clamped = LogicalRect {
+                        x: pr.x as i32 + anc.x,
+                        y: pr.y as i32 + anc.y,
+                        w: sn.front.as_ref().map_or(anc.w, |f| f.geom_w).max(1),
+                        h: sn.front.as_ref().map_or(anc.h, |f| f.geom_h).max(1),
+                    }
+                    .clamp_to_work_area(work_rect);
+                    let nr = WinRect {
+                        x: clamped.x as f32,
+                        y: clamped.y as f32,
+                        w: clamped.w as f32,
+                        h: clamped.h as f32,
+                    };
+                    if (hw.rect.x - nr.x).abs() > 0.5
+                        || (hw.rect.y - nr.y).abs() > 0.5
+                        || (hw.rect.w - nr.w).abs() > 0.5
+                        || (hw.rect.h - nr.h).abs() > 0.5
+                    {
+                        hw.rect = nr;
+                        st.layout_rev = st.layout_rev.wrapping_add(1);
+                        changed = true;
+                    }
+                }
+            } else {
+                let count = st.windows.len();
+                let chrome = if sn.csd || is_overlay { 0.0 } else { TITLE_BAR_H + 1.0 };
+                let (fw, fh) = sn
+                    .front
+                    .as_ref()
+                    .map_or((960.0, 680.0), |f| (f.geom_w as f32, f.geom_h as f32));
+                let rect = if is_overlay
+                    && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
+                {
+                    let clamped = LogicalRect {
+                        x: pr.x as i32 + anc.x,
+                        y: pr.y as i32 + anc.y,
+                        w: (fw as u32).max(anc.w).max(1),
+                        h: (fh as u32).max(anc.h).max(1),
+                    }
+                    .clamp_to_work_area(work_rect);
+                    WinRect {
+                        x: clamped.x as f32,
+                        y: clamped.y as f32,
+                        w: clamped.w as f32,
+                        h: clamped.h as f32,
+                    }
+                } else {
+                    let w = fw.clamp(MIN_WIN_W, work_w.max(MIN_WIN_W));
+                    let h = (fh + chrome).clamp(MIN_WIN_H, work_h.max(MIN_WIN_H));
+                    let x = (64.0 + ((count % 6) as f32) * 38.0).min((work_w - w).max(0.0));
+                    let y = (20.0 + ((count % 6) as f32) * 30.0).min((work_h - h).max(0.0));
+                    WinRect { x, y, w, h }
+                };
+                st.windows.push(V2HostWindow {
+                    host_id: sn.host_id,
+                    binding: sn.binding,
+                    local_win_id: sn.local_win_id,
+                    launch_id: sn.launch_id,
+                    kind: sn.kind,
+                    modal_scope: sn.modal_scope,
+                    csd: sn.csd,
+                    resizable: sn.resizable,
+                    grab_input: sn.grab_input,
+                    title: sn.title.clone(),
+                    app_id: sn.app_id.clone(),
+                    rect,
+                    saved_rect: None,
+                    maximized: false,
+                    bitmap: None,
+                    bitmap_seq: 0,
+                    frame_geom_w: fw as u32,
+                    frame_geom_h: fh as u32,
+                    last_sent_resize: (0, 0),
+                });
+                st.layout_rev = st.layout_rev.wrapping_add(1);
+                if !is_overlay {
+                    st.focused = Some(sn.host_id);
+                    newly_focused = Some(sn.host_id);
+                }
+                changed = true;
+            }
+
+            if let Some(frame) = sn.front.as_ref()
+                && let Some(hw) = st.windows.iter().find(|w| w.host_id == sn.host_id)
+                && frame.commit_seq > hw.bitmap_seq
+                && let Some(cropped) = frame.crop_visible_geometry()
+            {
+                let same_size = hw.bitmap.is_some()
+                    && hw.frame_geom_w == frame.geom_w
+                    && hw.frame_geom_h == frame.geom_h;
+                let can_fb = allow_fast_blit
+                    && !changed
+                    && same_size
+                    && st.focused == Some(sn.host_id)
+                    && !is_overlay
+                    && !s.desktop.has_popover()
+                    && s.desktop.toast_text.is_empty();
+                frames_to_build.push((
+                    sn.host_id,
+                    frame.commit_seq,
+                    frame.geom_w,
+                    frame.geom_h,
+                    cropped,
+                    hw.csd,
+                    can_fb,
+                ));
+            }
+        }
+    }
+
+    if let Some(new_foc) = newly_focused {
+        if let Some(old_foc) = focused_before
+            && old_foc != new_foc
+        {
+            let _ = push_v2_event_by_host_id(old_foc, FOCUS, 0, 0, 0);
+        }
+        let _ = focus_v2_window(new_foc);
+    }
+
+    for (hid, seq, gw, gh, pixels, csd, can_fb) in frames_to_build {
+        let title_key = v2_window_title(hid);
+        let top_chrome_px = if csd { 0 } else { (TITLE_BAR_H + 1.0) as u32 };
+        let corner_r = if csd { 10 } else { 14 };
+        if can_fb
+            && ui.fast_blit_window_body(
+                &title_key,
+                top_chrome_px,
+                if csd { 1 } else { 2 },
+                corner_r,
+                gw,
+                gh,
+                &pixels,
+                hw_fb,
+                show_cursor,
+            )
+        {
+            let mut st = V2_HOST_WINDOWS.lock();
+            if let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == hid) {
+                hw.bitmap_seq = seq;
+            }
+            continue;
+        }
+        if let Ok(img) = ImageBitmap::from_rgba8(gw, gh, pixels) {
+            let mut st = V2_HOST_WINDOWS.lock();
+            if let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == hid) {
+                let is_overlay = matches!(hw.kind, WindowKind::Popup | WindowKind::Tooltip);
+                let chrome = if hw.csd || is_overlay { 0.0 } else { TITLE_BAR_H + 1.0 };
+                let first_frame = hw.bitmap.is_none();
+                hw.bitmap = Some(img);
+                hw.bitmap_seq = seq;
+                hw.frame_geom_w = gw;
+                hw.frame_geom_h = gh;
+                if first_frame && !hw.maximized {
+                    let nw = (gw as f32).clamp(if is_overlay { 16.0 } else { MIN_WIN_W }, work_w);
+                    let nh = (gh as f32 + chrome)
+                        .clamp(if is_overlay { 16.0 } else { MIN_WIN_H }, work_h);
+                    hw.rect.w = nw;
+                    hw.rect.h = nh;
+                    st.layout_rev = st.layout_rev.wrapping_add(1);
+                }
+                changed = true;
+            }
+        }
+    }
+
+    changed
+}
+
+/// Renders every mapped Wire ABI v2 guest window as an independent CranOS floating/CSD/popup window.
+#[allow(non_snake_case)]
+#[composable(no_skip)]
+pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
+    let _ = revision;
+    let (wins, focused_id, layout_rev) = {
+        let st = V2_HOST_WINDOWS.lock();
+        (st.windows.clone(), st.focused, st.layout_rev)
+    };
+    for win in wins {
+        let hid = win.host_id;
+        let is_foc = focused_id == Some(hid);
+        let sh = Rc::clone(&shared);
+        key(hid.0, move || {
+            V2GuestWindowFrame(win.clone(), is_foc, layout_rev, Rc::clone(&sh));
+        });
+    }
+}
+
+#[allow(non_snake_case)]
+#[composable(no_skip)]
+fn V2GuestWindowFrame(
+    win: V2HostWindow,
+    focused: bool,
+    layout_rev: u64,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let hid = win.host_id;
+    let is_overlay = matches!(win.kind, WindowKind::Popup | WindowKind::Tooltip);
+    let is_csd = win.csd || is_overlay;
+    let corner_r = if is_overlay {
+        8.0
+    } else if is_csd {
+        10.0
+    } else {
+        14.0
+    };
+    let title_key = v2_window_title(hid);
+    let win_state = rememberWindowStateAt(win.rect.x, TOP_BAR_H + win.rect.y, win.rect.w, win.rect.h);
+    let applied_rev = cranpose::rememberMutableStateOf(|| layout_rev);
+    if applied_rev.get_non_reactive() != layout_rev {
+        applied_rev.set(layout_rev);
+        win_state.set_position(Some(Point::new(win.rect.x, TOP_BAR_H + win.rect.y)));
+        win_state.set_size(Size::new(win.rect.w, win.rect.h));
+    }
+    let cur_size = win_state.size();
+    let cur_w = cur_size.width;
+    let cur_h = cur_size.height;
+
+    let can_resize = !is_overlay && win.resizable && !win.maximized;
+    let sh_res = Rc::clone(&shared);
+    let mut win_cfg = WindowConfig::borderless_for_state(&title_key, win_state)
+        .with_transparent(true)
+        .with_shadow(!is_overlay && !win.maximized)
+        .with_resizable(can_resize)
+        .with_min_size(
+            if is_overlay { 16.0 } else { MIN_WIN_W },
+            if is_overlay { 16.0 } else { MIN_WIN_H },
+        )
+        .on_moved(move |sx, sy| {
+            sync_v2_window_moved(hid, sx, sy);
+        })
+        .on_resized(move |w, h| {
+            if sync_v2_window_resized(hid, w, h) {
+                sh_res.borrow_mut().notify();
+            }
+        })
+        .on_close_requested(move || {
+            request_v2_window_close(hid);
+        });
+    if is_overlay {
+        win_cfg = win_cfg.with_level(WindowLevel::AlwaysOnTop);
+    }
+
+    let border_col = if is_overlay {
+        Color::from_rgb_u8(255, 255, 255).with_alpha(0.10)
+    } else if is_csd {
+        Color::from_rgb_u8(255, 255, 255).with_alpha(if focused { 0.18 } else { 0.08 })
+    } else if focused {
+        Color::from_rgb_u8(255, 255, 255).with_alpha(0.28)
+    } else {
+        Color::from_rgb_u8(255, 255, 255).with_alpha(0.12)
+    };
+    let title_bg = if focused {
+        Color::from_rgb_u8(24, 34, 56).with_alpha(0.80)
+    } else {
+        Color::from_rgb_u8(16, 23, 38).with_alpha(0.70)
+    };
+    let body_bg = if is_overlay {
+        Color::from_rgb_u8(0, 0, 0).with_alpha(0.0)
+    } else {
+        Color::from_rgb_u8(12, 18, 30).with_alpha(0.92)
+    };
+    let display_title = if !win.title.is_empty() {
+        win.title.clone()
+    } else if !win.app_id.is_empty() {
+        win.app_id.clone()
+    } else {
+        format!("Window #{}", win.local_win_id)
+    };
+    let bitmap = win.bitmap.clone();
+    let maximized = win.maximized;
+    let sh_max = Rc::clone(&shared);
+    let sh_foc = Rc::clone(&shared);
+
+    Box(
+        Modifier::empty().window(win_cfg).size_points(cur_w, cur_h),
+        BoxSpec::default(),
+        move || {
+            let bmp = bitmap.clone();
+            let ttl = display_title.clone();
+            let sh_m = Rc::clone(&sh_max);
+            let sh_f = Rc::clone(&sh_foc);
+            Column(
+                Modifier::empty()
+                    .fill_max_size()
+                    .background(body_bg)
+                    .rounded_corners(corner_r)
+                    .border(1.0, border_col, RoundedCornerShape::uniform(corner_r))
+                    .clip_to_bounds(),
+                ColumnSpec::default(),
+                move || {
+                    if !is_csd {
+                        let ttl_inner = ttl.clone();
+                        let sh_m2 = Rc::clone(&sh_m);
+                        let sh_f2 = Rc::clone(&sh_f);
+                        Row(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .height(TITLE_BAR_H)
+                                .background(title_bg)
+                                .padding_symmetric(12.0, 0.0),
+                            RowSpec::default()
+                                .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                            move || {
+                                let ttl_drag = ttl_inner.clone();
+                                let mut drag_mod = Modifier::empty().weight(1.0).fill_max_height();
+                                if !maximized {
+                                    drag_mod = drag_mod.window_drag_area(|| {}, || {});
+                                }
+                                Row(
+                                    drag_mod,
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        Text(
+                                            ttl_drag.clone(),
+                                            Modifier::empty(),
+                                            de_txt(
+                                                if focused {
+                                                    Color::from_rgb_u8(241, 245, 249)
+                                                } else {
+                                                    Color::from_rgb_u8(164, 178, 200)
+                                                },
+                                                12.5,
+                                            ),
+                                        );
+                                    },
+                                );
+                                let sh_m3 = Rc::clone(&sh_m2);
+                                let sh_f3 = Rc::clone(&sh_f2);
+                                Row(
+                                    Modifier::empty(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::spaced_by(7.0))
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        let sh_mx = Rc::clone(&sh_m3);
+                                        TrafficDot(
+                                            if maximized { "=" } else { "+" },
+                                            Color::from_rgb_u8(40, 200, 64),
+                                            move || {
+                                                let (ww, wh) = {
+                                                    let s = sh_mx.borrow();
+                                                    (
+                                                        s.desktop.screen_w,
+                                                        (s.desktop.screen_h - TOP_BAR_H - 56.0)
+                                                            .max(MIN_WIN_H),
+                                                    )
+                                                };
+                                                toggle_v2_window_maximize(hid, ww, wh);
+                                                sh_mx.borrow_mut().notify();
+                                            },
+                                        );
+                                        let sh_cl = Rc::clone(&sh_f3);
+                                        TrafficDot(
+                                            "x",
+                                            Color::from_rgb_u8(255, 95, 87),
+                                            move || {
+                                                request_v2_window_close(hid);
+                                                sh_cl.borrow_mut().notify();
+                                            },
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                        Box(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .height(1.0)
+                                .background(Color::from_rgb_u8(255, 255, 255).with_alpha(0.10)),
+                            BoxSpec::default(),
+                            || {},
+                        );
+                    }
+                    let img_opt = bmp.clone();
+                    Box(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .weight(1.0)
+                            .draw_behind(move |scope| {
+                                if let Some(ref img) = img_opt {
+                                    scope.draw_image(img.clone());
+                                }
+                            })
+                            .pointer_input(hid.0, move |scope| async move {
+                                scope
+                                    .await_pointer_event_scope(|events| async move {
+                                        loop {
+                                            let ev = events.await_pointer_event().await;
+                                            pointer_v2(hid, ev.kind, ev.position, ev.scroll_delta);
+                                        }
+                                    })
+                                    .await;
+                            }),
+                        BoxSpec::default(),
+                        || {},
+                    );
+                },
+            );
+        },
+    );
 }
 
 /// Updates CSD decoration mode, active window count, and interactive move requests from `wl_headless` / `x11`.
@@ -704,6 +1758,9 @@ impl Lease {
             meta_dirty: false,
             shared_title,
             open_inbox: VecDeque::new(),
+            v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
+            pending_v2_move: None,
+            v2_modifiers: [false; 3],
         });
         drop(slots);
         crate::clipboard::register_container(id, clip_label, clip_policy);
@@ -926,7 +1983,11 @@ pub fn sleeping(instance: u64, app: bool) -> bool {
         else {
             return false;
         };
-        if w.channel.queued() != 0 || !w.open_inbox.is_empty() || cpu::now_nanos() >= w.idle_until {
+        if w.channel.queued() != 0
+            || w.v2.has_pending_events()
+            || !w.open_inbox.is_empty()
+            || cpu::now_nanos() >= w.idle_until
+        {
             return false;
         }
         w.channel.id
@@ -1311,10 +2372,11 @@ pub fn sync(
             }
         }
     }
-    if changed {
+    let v2_changed = sync_v2_windows(s, hw_fb, ui, show_cursor, allow_fast_blit);
+    if changed || v2_changed {
         s.notify();
     }
-    changed
+    changed || v2_changed
 }
 
 pub fn presented() {
@@ -1438,14 +2500,38 @@ pub fn status_json() -> String {
             timing,
         )
     };
+    let v2_wins_json: Vec<String> = {
+        let st = V2_HOST_WINDOWS.lock();
+        st.windows
+            .iter()
+            .map(|w| {
+                serde_json::json!({
+                    "host_id": w.host_id.0,
+                    "local_win_id": w.local_win_id,
+                    "launch_id": w.launch_id,
+                    "csd": w.csd,
+                    "title": w.title,
+                    "app_id": w.app_id,
+                    "x": w.rect.x,
+                    "y": w.rect.y,
+                    "w": w.rect.w,
+                    "h": w.rect.h,
+                    "commit_seq": w.bitmap_seq,
+                    "focused": st.focused == Some(w.host_id),
+                })
+                .to_string()
+            })
+            .collect()
+    };
     let web = crate::net::guest::status(id);
     format!(
         concat!(
-            r#"{{"active":true,"sessions":[{}],"menu":{},"saved":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
+            r#"{{"active":true,"sessions":[{}],"v2_windows":[{}],"menu":{},"saved":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
             r#""frames":{},"rejected":{},"presented":{},"pending":{},"frame_bytes":{},"queued":{},"consumed":{},"dropped":{},"#,
             r#""gpu_imports":{},"cpu_imports":{},"venus_imports":{},"fast_blits":{},"inbox_supported":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{},"frame_timing":{}}}"#
         ),
         sessions.join(","),
+        v2_wins_json.join(","),
         menu,
         saved,
         id.instance,

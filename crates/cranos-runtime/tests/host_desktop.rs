@@ -392,3 +392,98 @@ fn vr_pointer_click_stabilizes_trigger_recoil_without_blocking_drags() {
         ]
     );
 }
+
+
+#[test]
+fn cranvr_host_window_id_overlapping_siblings_move_and_stale_click_after_remap() {
+    use cranos_runtime::focus_contract::HostWindowId;
+
+    let mut policy = HostDesktopPolicy::new();
+    let (grant, _) = policy.grant();
+
+    let h_chrome = HostWindowId(1001);
+    let h_keepass = HostWindowId(1002);
+
+    // Sync 1: overlapping siblings in same container (Chrome on top, KeePassXC underneath).
+    let sync1 = vec![
+        WindowDescriptor {
+            identity: WindowIdentity::HostWindow(h_chrome),
+            title: "Google Chrome".into(),
+            owner: "Linux".into(),
+            bounds: DisplayRectPx { x: 100, y: 80, width: 800, height: 600 },
+            isolated_surface: true,
+        },
+        WindowDescriptor {
+            identity: WindowIdentity::HostWindow(h_keepass),
+            title: "KeePassXC".into(),
+            owner: "Linux".into(),
+            bounds: DisplayRectPx { x: 300, y: 200, width: 640, height: 480 },
+            isolated_surface: true,
+        },
+    ];
+    policy.sync_windows(&sync1);
+    let gen1 = policy.layout_gen();
+    let id_chrome = policy.windows()[0].window_id;
+    let id_kp = policy.windows()[1].window_id;
+    assert_ne!(id_chrome, id_kp);
+    assert!(!policy.windows()[0].occluded);
+    assert!(policy.windows()[1].occluded);
+
+    // Sync 2: same layout preserves both window_ids and layout_gen cleanly.
+    policy.sync_windows(&sync1);
+    assert_eq!(policy.layout_gen(), gen1);
+    assert_eq!(policy.windows()[0].window_id, id_chrome);
+    assert_eq!(policy.windows()[1].window_id, id_kp);
+
+    // Targeted click inside KeePassXC succeeds with matching layout_gen.
+    let click = policy
+        .inject_window_pointer(grant, id_kp, gen1, 0.5, 0.5, BTN_LEFT, 0.0)
+        .expect("targeted window pointer");
+    assert_eq!(
+        click,
+        HostInputAction::WindowPointer {
+            window_id: id_kp,
+            identity: WindowIdentity::HostWindow(h_keepass),
+            local_x: 320,
+            local_y: 240,
+            buttons: BTN_LEFT,
+            scroll_delta: 0,
+        }
+    );
+
+    // Move KeePassXC -> bumps layout_gen; stale click with gen1 MUST fail!
+    let mut sync_moved = sync1.clone();
+    sync_moved[1].bounds.x = 950; // no longer occluded by Chrome
+    policy.sync_windows(&sync_moved);
+    let gen2 = policy.layout_gen();
+    assert!(gen2 > gen1);
+    assert!(!policy.windows()[1].occluded);
+    assert_eq!(
+        policy.inject_window_pointer(grant, id_kp, gen1, 0.5, 0.5, BTN_LEFT, 0.0),
+        Err(BridgeStatus::StaleWindow)
+    );
+    assert!(policy
+        .inject_window_pointer(grant, id_kp, gen2, 0.5, 0.5, BTN_LEFT, 0.0)
+        .is_ok());
+
+    // Close and remap Chrome with a new HostWindowId -> old id_chrome is permanently retired!
+    let h_chrome_remapped = HostWindowId(1003);
+    let sync_remapped = vec![
+        WindowDescriptor {
+            identity: WindowIdentity::HostWindow(h_chrome_remapped),
+            title: "Google Chrome".into(),
+            owner: "Linux".into(),
+            bounds: DisplayRectPx { x: 100, y: 80, width: 800, height: 600 },
+            isolated_surface: true,
+        },
+        sync_moved[1].clone(),
+    ];
+    policy.sync_windows(&sync_remapped);
+    let gen3 = policy.layout_gen();
+    assert!(policy.resolve_window(id_chrome).is_none());
+    assert_ne!(policy.windows()[0].window_id, id_chrome);
+    assert_eq!(
+        policy.inject_window_pointer(grant, id_chrome, gen3, 0.5, 0.5, BTN_LEFT, 0.0),
+        Err(BridgeStatus::StaleWindow)
+    );
+}

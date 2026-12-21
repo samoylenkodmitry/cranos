@@ -2274,7 +2274,7 @@ fn kernel_main(
     let mut last_usb_ctrls = xhci_ctrls;
     let mut last_usb_hids = xhci_hids;
     let mut key_tracker = cranos_runtime::focus_contract::KeyRecipientTracker::new();
-    let mut was_guest_focused = false;
+    let mut was_guest_target: Option<cranos_runtime::focus_contract::HostWindowId> = None;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
     trace.mark("ui");
     if diagnostics && power::snapshot().is_hypervisor {
@@ -4012,18 +4012,37 @@ fn kernel_main(
         {
             shared.borrow_mut().notify();
         }
-        let now_guest_focused = ui.active_window_is(desktop::AppId::Guest.title())
+        let v2_active_wid = if !shared.borrow().desktop.has_popover() {
+            ui.top_normal_window()
+                .and_then(|(title, _)| live_window::parse_v2_window_title(title))
+        } else {
+            None
+        };
+        let now_guest_target = if let Some(v2_wid) = v2_active_wid {
+            Some(v2_wid)
+        } else if ui.active_window_is(desktop::AppId::Guest.title())
             && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
-            && !shared.borrow().desktop.has_popover();
-        if was_guest_focused && !now_guest_focused {
-            let guest_wid = cranos_runtime::focus_contract::HostWindowId(
+            && !shared.borrow().desktop.has_popover()
+        {
+            Some(cranos_runtime::focus_contract::HostWindowId(
                 desktop::AppId::Guest.index() as u64 + 1,
-            );
-            for (evdev_code, _) in key_tracker.release_for_blur(guest_wid) {
-                live_window::release_guest_evdev_key(evdev_code);
+            ))
+        } else {
+            None
+        };
+        if was_guest_target != now_guest_target {
+            if let Some(old_wid) = was_guest_target {
+                for (evdev_code, _) in key_tracker.release_for_blur(old_wid) {
+                    if old_wid.0 >= 1000 {
+                        live_window::release_v2_evdev_key(old_wid, evdev_code);
+                    } else {
+                        live_window::release_guest_evdev_key(evdev_code);
+                    }
+                }
             }
+            live_window::set_v2_focus(v2_active_wid);
         }
-        was_guest_focused = now_guest_focused;
+        was_guest_target = now_guest_target;
         let mut first_action = None;
         let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {
@@ -4108,21 +4127,33 @@ fn kernel_main(
                         }
                     }
                 }
-                let guest_focused = ui.active_window_is(desktop::AppId::Guest.title())
-                    && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
-                    && !shared.borrow().desktop.has_popover();
+                let v2_focused_wid = if !shared.borrow().desktop.has_popover() {
+                    ui.top_normal_window()
+                        .and_then(|(title, _)| live_window::parse_v2_window_title(title))
+                } else {
+                    None
+                };
+                let guest_focused = v2_focused_wid.is_some()
+                    || (ui.active_window_is(desktop::AppId::Guest.title())
+                        && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
+                        && !shared.borrow().desktop.has_popover());
                 let focus_snap = {
                     let s = shared.borrow();
                     let foc = s.desktop.focused();
-                    let target = foc.map(|id| {
-                        cranos_runtime::focus_contract::HostWindowId(id.index() as u64 + 1)
+                    let target = v2_focused_wid.or_else(|| {
+                        foc.map(|id| {
+                            cranos_runtime::focus_contract::HostWindowId(id.index() as u64 + 1)
+                        })
                     });
+                    let focused_label = v2_focused_wid
+                        .and_then(|_| live_window::v2_focused_label().map(|(_, lbl, _)| lbl))
+                        .or_else(|| foc.map(|id| String::from(id.title())));
                     cranos_runtime::focus_contract::FocusSnapshot {
                         focused_window: target,
                         effective_target: target,
                         owning_run: None,
                         owning_app: None,
-                        focused_label: foc.map(|id| String::from(id.title())),
+                        focused_label,
                         is_guest: guest_focused,
                         menu_owner: None,
                         focus_gen: s.desktop.focus_gen,
@@ -4244,19 +4275,35 @@ fn kernel_main(
                 if let Some(evdev_code) = live_window::keycode_to_linux_evdev(key) {
                     match key_tracker.on_key_up(evdev_code) {
                         cranos_runtime::focus_contract::KeyUpDecision::Swallow => continue,
-                        cranos_runtime::focus_contract::KeyUpDecision::DeliverToGuest(_) => {
-                            live_window::release_guest_evdev_key(evdev_code);
+                        cranos_runtime::focus_contract::KeyUpDecision::DeliverToGuest(wid) => {
+                            if wid.0 >= 1000 {
+                                live_window::release_v2_evdev_key(wid, evdev_code);
+                            } else {
+                                live_window::release_guest_evdev_key(evdev_code);
+                            }
                             continue;
                         }
                         cranos_runtime::focus_contract::KeyUpDecision::DeliverToNative(_) => {}
                     }
                 }
             }
-            if matches!(ev, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. })
-                && ui.active_window_is(desktop::AppId::Guest.title())
-                && live_window::keyboard(&shared.borrow().desktop, ev)
-            {
-                continue;
+            if matches!(ev, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. }) {
+                let v2_wid = if !shared.borrow().desktop.has_popover() {
+                    ui.top_normal_window()
+                        .and_then(|(title, _)| live_window::parse_v2_window_title(title))
+                } else {
+                    None
+                };
+                if let Some(wid) = v2_wid
+                    && live_window::keyboard_v2(wid, ev)
+                {
+                    continue;
+                }
+                if ui.active_window_is(desktop::AppId::Guest.title())
+                    && live_window::keyboard(&shared.borrow().desktop, ev)
+                {
+                    continue;
+                }
             }
             if let InputEvent::KeyDown {
                 key: KeyCode::Char('t' | 'T'),
@@ -6568,6 +6615,11 @@ fn kernel_main(
         }
         if live_window::take_move_drag_request() {
             if ui.start_move_drag_by_title(desktop::AppId::Guest.title()) {
+                force_render = true;
+            }
+        }
+        if let Some(v2_hid) = live_window::take_v2_move_drag_request() {
+            if ui.start_move_drag_by_title(&live_window::v2_window_title(v2_hid)) {
                 force_render = true;
             }
         }

@@ -23,6 +23,7 @@
 #ifndef ZYGOTE_HOST_TEST
 #include <dlfcn.h>
 #include <grp.h>
+#include <poll.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -49,7 +50,6 @@
 
 #define CMD_SPAWN     1U
 #define CMD_KILL      2U
-#define CMD_FOCUS     3U
 #define CMD_OPEN_FILE 4U
 #define CMD_SHUTDOWN  250U
 
@@ -188,9 +188,64 @@ struct child_slot {
 
 static struct child_slot g_children[MAX_APPS];
 static pid_t g_wl_pid = -1;
+static int g_wl_ctl_fd = -1;
 static pid_t g_xwayland_pid = -1;
 static pid_t g_wm_pid = -1;
 static uint32_t g_caps = 0;
+
+static int wl_ctl_cmd(const char *cmd, const char *expect_prefix, int timeout_ms) {
+    if (g_wl_ctl_fd < 0)
+        return -1;
+    size_t len = strlen(cmd);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(g_wl_ctl_fd, cmd + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    char buf[128];
+    size_t got = 0;
+    uint64_t deadline = monotonic_us() + (uint64_t)timeout_ms * 1000ULL;
+    while (got < sizeof(buf) - 1) {
+        uint64_t now = monotonic_us();
+        if (now >= deadline)
+            return -1;
+        int wait_ms = (int)((deadline - now + 999ULL) / 1000ULL);
+        struct pollfd pfd = { .fd = g_wl_ctl_fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr <= 0)
+            return -1;
+        ssize_t r = read(g_wl_ctl_fd, buf + got, sizeof(buf) - 1 - got);
+        if (r <= 0)
+            return -1;
+        got += (size_t)r;
+        buf[got] = '\0';
+        if (strchr(buf, '\n') != NULL)
+            return (strncmp(buf, expect_prefix, strlen(expect_prefix)) == 0) ? 0 : -1;
+    }
+    return -1;
+}
+
+static int wl_ctl_add_launch(uint32_t launch_id) {
+    char cmd[64];
+    char expect[64];
+    snprintf(cmd, sizeof(cmd), "ADD_LAUNCH %u\n", launch_id);
+    snprintf(expect, sizeof(expect), "READY %u", launch_id);
+    return wl_ctl_cmd(cmd, expect, 500);
+}
+
+static void wl_ctl_del_launch(uint32_t launch_id) {
+    if (g_wl_ctl_fd < 0)
+        return;
+    char cmd[64];
+    char expect[64];
+    snprintf(cmd, sizeof(cmd), "DEL_LAUNCH %u\n", launch_id);
+    snprintf(expect, sizeof(expect), "OK %u", launch_id);
+    (void)wl_ctl_cmd(cmd, expect, 200);
+}
 
 static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     uint64_t ret = nr;
@@ -318,8 +373,23 @@ static void start_warm_display_stack(void) {
             setenv("CRANOS_WL_OPAQUE_FD_FILE", "/tmp/run/venus-opaque-fd", 1);
         }
 
+        int ctl_sv[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ctl_sv) != 0) {
+            ctl_sv[0] = -1;
+            ctl_sv[1] = -1;
+        }
         pid_t p = fork();
         if (p == 0) {
+            if (ctl_sv[0] >= 0) close(ctl_sv[0]);
+            char ctl_fd_str[16] = "-1";
+            if (ctl_sv[1] >= 0) {
+                if (ctl_sv[1] != 3) {
+                    if (dup2(ctl_sv[1], 3) < 0) _exit(126);
+                    close(ctl_sv[1]);
+                }
+                (void)fcntl(3, F_SETFD, 0); /* Keep fd 3 open across execv */
+                snprintf(ctl_fd_str, sizeof(ctl_fd_str), "3");
+            }
             if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
             char *argv[] = {
                 "/mnt/wl_headless",
@@ -327,6 +397,7 @@ static void start_warm_display_stack(void) {
                 "--height", "720",
                 "--drm", "/dev/dri/renderD128",
                 "--socket", "cranos-zygote-0",
+                "--ctl-fd", ctl_fd_str,
                 "--switch-windows",
                 "--hypercall",
                 NULL,
@@ -334,6 +405,8 @@ static void start_warm_display_stack(void) {
             execv(argv[0], argv);
             _exit(127);
         }
+        if (ctl_sv[1] >= 0) close(ctl_sv[1]);
+        g_wl_ctl_fd = ctl_sv[0];
         g_wl_pid = p;
         if (wait_for_socket(g_wl_pid, "/tmp/run/cranos-zygote-0", 4000) == 0) {
             g_caps |= CAP_WAYLAND | CAP_VENUS;
@@ -453,12 +526,38 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
     mkdir_p_simple(home_dir, 0700);
     chown(home_dir, 1000, 1000);
 
+    char x11_marker[140];
+    snprintf(x11_marker, sizeof(x11_marker), "/mnt/apps/%s.x11", req->program);
+    int force_x11 = ((req->flags & SPAWN_FLAG_X11) != 0) || (access(x11_marker, F_OK) == 0);
+    int use_wayland = (!force_x11 && (g_caps & CAP_WAYLAND) != 0);
+    char wl_display_name[64];
+    snprintf(wl_display_name, sizeof(wl_display_name), "cranos-zygote-0");
+    int has_launch_sock = 0;
+    if (use_wayland && g_wl_ctl_fd >= 0) {
+        if (wl_ctl_add_launch(req->app_id) == 0) {
+            snprintf(wl_display_name, sizeof(wl_display_name), "wayland-l%u", req->app_id);
+            has_launch_sock = 1;
+        }
+    }
+
+    int err_pipe[2] = {-1, -1};
+    if (pipe2(err_pipe, O_CLOEXEC) != 0) {
+        if (has_launch_sock) wl_ctl_del_launch(req->app_id);
+        send_event(EVT_ERROR, req->app_id, (uint64_t)(-errno), 0, "pipe2 failed");
+        return;
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
-        send_event(EVT_ERROR, req->app_id, (uint64_t)(-errno), 0, "fork failed");
+        int e = errno;
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        if (has_launch_sock) wl_ctl_del_launch(req->app_id);
+        send_event(EVT_ERROR, req->app_id, (uint64_t)(-e), 0, "fork failed");
         return;
     }
     if (pid == 0) {
+        close(err_pipe[0]);
         setsid();
         char cg[128];
         apply_child_cgroup(req->app_id, req->mem_limit_mib, cg, sizeof(cg));
@@ -474,6 +573,9 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         }
 
         if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
+            int e = errno ? errno : EPERM;
+            ssize_t wr = write(err_pipe[1], &e, sizeof(e));
+            (void)wr;
             _exit(126);
         }
         setenv("HOME", "/tmp/home", 1);
@@ -481,6 +583,9 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         setenv("XDG_CONFIG_HOME", "/tmp/home/config", 1);
         setenv("XDG_CACHE_HOME", "/tmp/home/cache", 1);
         setenv("NO_AT_BRIDGE", "1", 1);
+        char launch_id_str[32];
+        snprintf(launch_id_str, sizeof(launch_id_str), "%u", req->app_id);
+        setenv("CRANOS_LAUNCH_ID", launch_id_str, 1);
         if (req->open_file[0] != '\0') {
             setenv("CRANOS_OPEN_FILE", req->open_file, 1);
         } else {
@@ -498,12 +603,9 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
             }
         }
 
-        char x11_marker[140];
-        snprintf(x11_marker, sizeof(x11_marker), "/mnt/apps/%s.x11", req->program);
-        int force_x11 = ((req->flags & SPAWN_FLAG_X11) != 0) || (access(x11_marker, F_OK) == 0);
-        if (!force_x11 && (g_caps & CAP_WAYLAND) != 0) {
+        if (use_wayland) {
             setenv("CRANOS_WAYLAND", "1", 1);
-            setenv("WAYLAND_DISPLAY", "cranos-zygote-0", 1);
+            setenv("WAYLAND_DISPLAY", wl_display_name, 1);
             unsetenv("DISPLAY");
         } else {
             unsetenv("WAYLAND_DISPLAY");
@@ -514,9 +616,45 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         if (chdir("/tmp/home") != 0) {
             (void)chdir("/tmp");
         }
-        char *argv[] = { "/usr/bin/bash", app_script, NULL };
-        execv(argv[0], argv);
+        if (req->open_file[0] != '\0') {
+            char *argv[] = { "/usr/bin/bash", app_script, (char *)req->open_file, NULL };
+            execv(argv[0], argv);
+        } else {
+            char *argv[] = { "/usr/bin/bash", app_script, NULL };
+            execv(argv[0], argv);
+        }
+        int e = errno ? errno : ENOEXEC;
+        ssize_t wr = write(err_pipe[1], &e, sizeof(e));
+        (void)wr;
         _exit(127);
+    }
+
+    close(err_pipe[1]);
+    int child_errno = 0;
+    ssize_t en = read(err_pipe[0], &child_errno, sizeof(child_errno));
+    close(err_pipe[0]);
+    if (en == (ssize_t)sizeof(child_errno)) {
+        (void)waitpid(pid, NULL, 0);
+        if (has_launch_sock) wl_ctl_del_launch(req->app_id);
+        send_event(EVT_ERROR, req->app_id, (uint64_t)(-child_errno), 0, "exec failed");
+        return;
+    }
+
+    /* Record unprivileged per-run open context for warm document/URL re-dispatch. */
+    mkdir_p_simple("/run/cranos-zygote", 0755);
+    char ctx_path[128];
+    char ctx_body[384];
+    snprintf(ctx_path, sizeof(ctx_path), "/run/cranos-zygote/run-%u.env", req->app_id);
+    snprintf(ctx_body, sizeof(ctx_body),
+             "WAYLAND_DISPLAY=%s\nCRANOS_LAUNCH_ID=%u\nPROGRAM=%s\n",
+             wl_display_name, req->app_id, req->program);
+    int cfd = open(ctx_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (cfd >= 0) {
+        ssize_t wr = write(cfd, ctx_body, strlen(ctx_body));
+        (void)wr;
+        int rc = fchown(cfd, 1000, 1000);
+        (void)rc;
+        close(cfd);
     }
 
     uint32_t spawn_us = (uint32_t)(monotonic_us() - t0);
@@ -540,6 +678,10 @@ static void reap_children(void) {
                 if (g_children[i].cgroup_dir[0] != '\0') {
                     rmdir(g_children[i].cgroup_dir);
                 }
+                wl_ctl_del_launch(aid);
+                char ctx_path[128];
+                snprintf(ctx_path, sizeof(ctx_path), "/run/cranos-zygote/run-%u.env", aid);
+                unlink(ctx_path);
                 send_event(EVT_EXITED, aid, (uint64_t)(int64_t)code, 0, NULL);
                 break;
             }
@@ -571,6 +713,10 @@ static void handle_kill(uint32_t app_id) {
             if (g_children[i].cgroup_dir[0] != '\0') {
                 rmdir(g_children[i].cgroup_dir);
             }
+            wl_ctl_del_launch(app_id);
+            char ctx_path[128];
+            snprintf(ctx_path, sizeof(ctx_path), "/run/cranos-zygote/run-%u.env", app_id);
+            unlink(ctx_path);
             send_event(EVT_EXITED, app_id, (uint64_t)(int64_t)code, 0, NULL);
             return;
         }
@@ -586,6 +732,10 @@ static void shutdown_all(void) {
     if (g_wm_pid > 0) kill(g_wm_pid, SIGTERM);
     if (g_xwayland_pid > 0) kill(g_xwayland_pid, SIGTERM);
     if (g_wl_pid > 0) kill(g_wl_pid, SIGTERM);
+    if (g_wl_ctl_fd >= 0) {
+        close(g_wl_ctl_fd);
+        g_wl_ctl_fd = -1;
+    }
 }
 
 int main(void) {

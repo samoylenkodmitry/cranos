@@ -17,6 +17,7 @@ pub mod elf;
 pub mod elf_link;
 pub mod files;
 pub mod focus_contract;
+pub mod window_protocol_v2;
 pub mod frame_pool;
 pub mod gpu_protocol;
 pub mod gpu_service;

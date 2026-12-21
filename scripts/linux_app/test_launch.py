@@ -1506,6 +1506,76 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         build_src = (HERE / "build.py").read_text(encoding="utf-8")
         self.assertIn("cranos_snap_wait.c", build_src)
 
+    def test_wine_and_chrome_m2_launch_contracts(self):
+        import os
+        import shlex
+
+        # 1. wine.sh launches real Windows executable + args instead of hardcoding winecfg.exe.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            log = root / "wine.log"
+            fake_wine = fake_bin / "wine"
+            fake_wine.write_text(
+                f"#!/usr/bin/env bash\nprintf 'DISPLAY=%s WAYLAND=%s ARGS=%s\\n' "
+                f"\"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" \"$*\" > {shlex.quote(str(log))}\n",
+                encoding="utf-8",
+            )
+            fake_wine.chmod(0o755)
+            fake_wineserver = fake_bin / "wineserver"
+            fake_wineserver.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            fake_wineserver.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["HOME"] = str(root / "home")
+            env["WINEPREFIX"] = str(root / "pfx")
+            env["CRANOS_WAYLAND"] = "1"
+            env["WAYLAND_DISPLAY"] = "wayland-l42"
+            env["CRANOS_WINE_EXE"] = "C:\\Games\\Demo\\app.exe"
+            env["CRANOS_WINE_ARGS"] = "--windowed --fast"
+            res = subprocess.run(
+                ["bash", str(HERE / "wine.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            recorded = log.read_text(encoding="utf-8")
+            self.assertIn("WAYLAND=wayland-l42", recorded)
+            self.assertIn("C:\\Games\\Demo\\app.exe --windowed --fast", recorded)
+            self.assertNotIn("winecfg.exe", recorded)
+
+        # 2. chrome.sh fails closed (exit 2) when CRANOS_OPEN_FILE is unreadable.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = os.environ.copy()
+            env["HOME"] = str(root / "home")
+            env["CRANOS_OPEN_FILE"] = str(root / "does-not-exist.pdf")
+            res = subprocess.run(
+                ["bash", str(HERE / "chrome.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 2, res.stderr)
+
+        # 3. Shared Wire ABI v2 C header compiles cleanly with C11 _Static_assert checks.
+        with tempfile.TemporaryDirectory() as td:
+            obj = Path(td) / "wm_v2.o"
+            src = (
+                f'#include "{HERE / "cranos_wm_v2.h"}"\n'
+                'int wm_v2_abi_probe(void) { return (int)sizeof(CranosWindowMetaV2) + (int)sizeof(CranosPresentV2); }\n'
+            )
+            res = subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-c", "-", "-o", str(obj)],
+                input=src,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

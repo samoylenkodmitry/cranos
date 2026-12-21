@@ -20,8 +20,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -33,6 +35,7 @@
 #include "viewporter-server-protocol.h"
 #include "xdg-decoration-unstable-v1-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
+#include "cranos_wm_v2.h"
 #include "frame_probe.h"
 #include "desktop_mirror.h"
 #include "clipboard_wire.h"
@@ -156,10 +159,48 @@ struct positioner_state {
     int32_t offset_y;
 };
 
+struct launch_socket {
+    struct server_state *server;
+    uint32_t launch_id;
+    int listen_fd;
+    struct wl_event_source *src;
+    char path[160];
+    struct wl_list link;
+};
+
+struct client_launch {
+    struct wl_client *client;
+    uint32_t launch_id;
+    struct wl_listener destroy_listener;
+    struct wl_list link;
+};
+
 struct surface_state {
     struct server_state *server;
     struct wl_resource *resource;
     struct wl_list all_link;
+
+    /* Wire ABI v2 per-window identity, geometry, and composited buffer. */
+    uint32_t local_win_id;
+    uint64_t host_token;
+    uint64_t commit_seq;
+    uint32_t v2_launch_id;
+    int v2_mapped;
+    int is_activated;
+    int is_maximized;
+    int is_resizing;
+    int popup_grab;
+    int32_t geom_w, geom_h, pending_geom_w, pending_geom_h;
+    int has_geom, pending_has_geom;
+    int32_t target_w, target_h;
+    int32_t min_w, min_h, max_w, max_h;
+    struct surface_state *toplevel_parent;
+    char title[64];
+    char app_id[48];
+    uint32_t *win_pixels;
+    size_t win_pixels_cap;
+    int32_t win_w;
+    int32_t win_h;
 
     // At most one unsubmitted dma-buf. Only ready surfaces join the FIFO.
     struct late_buffer late;
@@ -242,6 +283,15 @@ struct server_state {
     uint32_t serial;
 
     int hypercall;
+    int wm_v2;
+    int disable_wm_v2;
+    uint32_t next_local_win_id;
+    int ctl_fd;
+    struct wl_event_source *ctl_src;
+    char ctl_buf[256];
+    size_t ctl_len;
+    struct wl_list launch_sockets;
+    struct wl_list client_launches;
     int native_xrgb;
     int verbose;
     const char *dump_path;
@@ -335,10 +385,37 @@ static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64
     __asm__ volatile("vmmcall" : "+a"(op) : "b"(ptr), "c"(dims), "d"(stride) : "memory");
     return op;
 }
+
+static uint64_t cranos_vmmcall_poll_v2(uint64_t *out_rdx, uint64_t *out_r8,
+                                       uint64_t *out_r9, uint64_t *out_r10) {
+    uint64_t rax = CRANOS_HC_WINDOW_POLL_V2;
+    uint64_t rdx = 0;
+    register uint64_t r8 __asm__("r8") = 0;
+    register uint64_t r9 __asm__("r9") = 0;
+    register uint64_t r10 __asm__("r10") = 0;
+    __asm__ volatile("vmmcall"
+                     : "+a"(rax), "=d"(rdx), "+r"(r8), "+r"(r9), "+r"(r10)
+                     :
+                     : "memory");
+    if (out_rdx) *out_rdx = rdx;
+    if (out_r8)  *out_r8  = r8;
+    if (out_r9)  *out_r9  = r9;
+    if (out_r10) *out_r10 = r10;
+    return rax;
+}
 #else
 static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     (void)op; (void)ptr; (void)dims; (void)stride;
     return ~0ULL;
+}
+
+static uint64_t cranos_vmmcall_poll_v2(uint64_t *out_rdx, uint64_t *out_r8,
+                                       uint64_t *out_r9, uint64_t *out_r10) {
+    if (out_rdx) *out_rdx = 0;
+    if (out_r8)  *out_r8  = 0;
+    if (out_r9)  *out_r9  = 0;
+    if (out_r10) *out_r10 = 0;
+    return 0;
 }
 #endif
 
@@ -1348,6 +1425,8 @@ static void output_focus(struct server_state *srv) {
 
 static int present_transfer(struct surface_state *s, struct readback *job, probe_call call) {
     struct server_state *srv = s->server;
+    if (srv->wm_v2)
+        return 0;
     struct vk_state *vk = &srv->vk;
     struct dmabuf_buffer *db = job->buffer;
     if (!vk->direct || !srv->hypercall || !display_ready(srv) || srv->dump_path || !vk->staging.coherent ||
@@ -1414,9 +1493,348 @@ static void restore_transfer(struct vk_state *vk) {
     vk->retained_owner = NULL;
 }
 
+/* ---- Wire ABI v2 per-window lifecycle, compositing, and launch sockets ---- */
+
+static void touch_guest_pages(const void *ptr, size_t len) {
+    if (!ptr || len == 0)
+        return;
+    const volatile unsigned char *p = (const volatile unsigned char *)ptr;
+    for (size_t off = 0; off < len; off += 4096)
+        (void)p[off];
+    (void)p[len - 1];
+}
+
+static uint32_t lookup_client_launch_id(struct server_state *srv, struct wl_client *client) {
+    if (!srv || !client)
+        return 0;
+    struct client_launch *cl;
+    wl_list_for_each(cl, &srv->client_launches, link) {
+        if (cl->client == client)
+            return cl->launch_id;
+    }
+    return 0;
+}
+
+static struct surface_state *find_surface_by_local_win_id(struct server_state *srv, uint32_t id) {
+    if (!srv || id == 0)
+        return NULL;
+    struct surface_state *s;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        if (s->v2_mapped && s->local_win_id == id)
+            return s;
+    }
+    return NULL;
+}
+
+static void wm_v2_fill_meta(struct surface_state *s, uint32_t op, uint64_t serial,
+                            CranosWindowMetaV2 *meta) {
+    memset(meta, 0, sizeof(*meta));
+    meta->version = CRANOS_WM_V2_VERSION;
+    meta->op = op;
+    meta->local_win_id = s->local_win_id;
+    if (s->xdg_popup && s->popup_parent && s->popup_parent->v2_mapped)
+        meta->parent_local_id = s->popup_parent->local_win_id;
+    else if (s->toplevel_parent && s->toplevel_parent->v2_mapped)
+        meta->parent_local_id = s->toplevel_parent->local_win_id;
+    meta->launch_id = s->v2_launch_id;
+    if (s->xdg_popup) {
+        meta->kind = CRANOS_WIN_KIND_POPUP;
+    } else if (s->toplevel_parent) {
+        meta->kind = CRANOS_WIN_KIND_DIALOG;
+    } else {
+        meta->kind = CRANOS_WIN_KIND_NORMAL;
+    }
+    meta->modal_scope = CRANOS_MODAL_NONE;
+    uint32_t flags = 0;
+    if (s->csd_mode || s->xdg_popup)
+        flags |= CRANOS_META_FLAG_CSD;
+    if (!s->xdg_popup)
+        flags |= CRANOS_META_FLAG_RESIZABLE;
+    if (s->xdg_popup && s->popup_grab)
+        flags |= CRANOS_META_FLAG_GRAB_INPUT;
+    if (s->xdg_popup) {
+        flags |= CRANOS_META_FLAG_ANCHOR_RECT;
+        meta->anchor_x = s->popup_rel_x;
+        meta->anchor_y = s->popup_rel_y;
+        meta->anchor_w = s->popup_w > 0 ? (uint32_t)s->popup_w : 1U;
+        meta->anchor_h = s->popup_h > 0 ? (uint32_t)s->popup_h : 1U;
+    }
+    meta->flags = flags;
+    meta->min_w = s->min_w > 0 ? (uint32_t)s->min_w : 0U;
+    meta->min_h = s->min_h > 0 ? (uint32_t)s->min_h : 0U;
+    meta->max_w = s->max_w > 0 ? (uint32_t)s->max_w : 0U;
+    meta->max_h = s->max_h > 0 ? (uint32_t)s->max_h : 0U;
+    meta->host_token = s->host_token;
+    meta->configure_serial = serial;
+    memcpy(meta->title, s->title, sizeof(meta->title));
+    meta->title[sizeof(meta->title) - 1] = '\0';
+    memcpy(meta->app_id, s->app_id, sizeof(meta->app_id));
+    meta->app_id[sizeof(meta->app_id) - 1] = '\0';
+}
+
+static uint64_t wm_v2_send_meta(struct surface_state *s, uint32_t op, uint64_t serial) {
+    if (!s || !s->server || !s->server->wm_v2 || !s->server->hypercall || s->local_win_id == 0)
+        return UINT64_MAX;
+    CranosWindowMetaV2 meta;
+    wm_v2_fill_meta(s, op, serial, &meta);
+    touch_guest_pages(&meta, sizeof(meta));
+    return cranos_vmmcall(CRANOS_HC_WINDOW_META_V2, (uintptr_t)&meta, sizeof(meta), 0);
+}
+
+static int wm_v2_ensure_mapped(struct surface_state *s) {
+    if (!s || !s->server || !s->server->wm_v2 || !s->server->hypercall)
+        return 0;
+    if (s->v2_mapped)
+        return 1;
+    if (!s->xdg_toplevel && !s->xdg_popup)
+        return 0;
+    struct server_state *srv = s->server;
+    if (srv->next_local_win_id == 0)
+        srv->next_local_win_id = 1;
+    s->local_win_id = srv->next_local_win_id++;
+    if (srv->next_local_win_id == 0)
+        srv->next_local_win_id = 1;
+    s->host_token = 0;
+    s->commit_seq = 0;
+    s->v2_launch_id = s->resource ? lookup_client_launch_id(srv, wl_resource_get_client(s->resource)) : 0;
+    uint64_t tok = wm_v2_send_meta(s, CRANOS_META_OP_MAP, 0);
+    if (tok == 0 || tok == UINT64_MAX) {
+        s->local_win_id = 0;
+        return 0;
+    }
+    s->host_token = tok;
+    s->v2_mapped = 1;
+    return 1;
+}
+
+static void wm_v2_unmap_surface(struct surface_state *s) {
+    if (!s || !s->v2_mapped)
+        return;
+    if (s->server && s->server->wm_v2 && s->server->hypercall && !s->server->shutting_down)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_UNMAP, 0);
+    s->v2_mapped = 0;
+    s->local_win_id = 0;
+    s->host_token = 0;
+    s->commit_seq = 0;
+}
+
+static inline uint32_t blend_premul_argb(uint32_t dst, uint32_t src) {
+    uint32_t sa = src >> 24;
+    if (sa == 255)
+        return src;
+    if (sa == 0)
+        return dst;
+    uint32_t inv = 255 - sa;
+    uint32_t da = dst >> 24;
+    uint32_t oa = sa + ((da * inv + 127) / 255);
+    uint32_t sr = (src >> 16) & 0xff, sg = (src >> 8) & 0xff, sb = src & 0xff;
+    uint32_t dr = (dst >> 16) & 0xff, dg = (dst >> 8) & 0xff, db = dst & 0xff;
+    uint32_t r = sr + ((dr * inv + 127) / 255);
+    uint32_t g = sg + ((dg * inv + 127) / 255);
+    uint32_t b = sb + ((db * inv + 127) / 255);
+    if (oa > 255) oa = 255;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    return (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
+static void wm_v2_blit_buf(uint32_t *dst_buf, int32_t dst_w, int32_t dst_h,
+                           const struct surface_state *s, int32_t ox, int32_t oy,
+                           int keep_alpha) {
+    if (!s->mapped || !s->pixels || s->buf_w <= 0 || s->buf_h <= 0)
+        return;
+    int32_t dw, dh;
+    surface_effective_size(s, &dw, &dh);
+    if (dw <= 0 || dh <= 0)
+        return;
+    int32_t x0 = ox < 0 ? 0 : ox;
+    int32_t y0 = oy < 0 ? 0 : oy;
+    int32_t x1 = (int64_t)ox + dw > dst_w ? dst_w : ox + dw;
+    int32_t y1 = (int64_t)oy + dh > dst_h ? dst_h : oy + dh;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    int use_blend = s->has_alpha;
+    if (dw == s->buf_w && dh == s->buf_h) {
+        size_t row_px = (size_t)(x1 - x0);
+        int32_t sx0 = x0 - ox;
+        for (int32_t y = y0; y < y1; ++y) {
+            const uint32_t *src = s->pixels + (size_t)(y - oy) * (size_t)s->buf_w + (size_t)sx0;
+            uint32_t *dst = dst_buf + (size_t)y * (size_t)dst_w + (size_t)x0;
+            if (!use_blend) {
+                for (size_t i = 0; i < row_px; ++i)
+                    dst[i] = src[i] | 0xff000000U;
+            } else if (keep_alpha) {
+                for (size_t i = 0; i < row_px; ++i)
+                    dst[i] = blend_premul_argb(dst[i], src[i]);
+            } else {
+                for (size_t i = 0; i < row_px; ++i)
+                    dst[i] = blend_premul_xrgb(dst[i], src[i]);
+            }
+        }
+        return;
+    }
+    for (int32_t y = y0; y < y1; ++y) {
+        int32_t sy = (int32_t)(((int64_t)(y - oy) * s->buf_h) / dh);
+        if (sy < 0) sy = 0;
+        if (sy >= s->buf_h) sy = s->buf_h - 1;
+        const uint32_t *src_row = s->pixels + (size_t)sy * (size_t)s->buf_w;
+        uint32_t *dst_row = dst_buf + (size_t)y * (size_t)dst_w;
+        for (int32_t x = x0; x < x1; ++x) {
+            int32_t sx = (int32_t)(((int64_t)(x - ox) * s->buf_w) / dw);
+            if (sx < 0) sx = 0;
+            if (sx >= s->buf_w) sx = s->buf_w - 1;
+            uint32_t p = src_row[sx];
+            if (!use_blend)
+                dst_row[x] = p | 0xff000000U;
+            else if (keep_alpha)
+                dst_row[x] = blend_premul_argb(dst_row[x], p);
+            else
+                dst_row[x] = blend_premul_xrgb(dst_row[x], p);
+        }
+    }
+}
+
+static void wm_v2_composite_tree_buf(uint32_t *dst_buf, int32_t dst_w, int32_t dst_h,
+                                     const struct surface_state *s, int32_t ox, int32_t oy,
+                                     int keep_alpha) {
+    wm_v2_blit_buf(dst_buf, dst_w, dst_h, s, ox, oy, keep_alpha);
+    const struct surface_state *child;
+    wl_list_for_each(child, &s->children, sub_link) {
+        wm_v2_composite_tree_buf(dst_buf, dst_w, dst_h, child,
+                                 coordinate((int64_t)ox + child->sub_x),
+                                 coordinate((int64_t)oy + child->sub_y),
+                                 keep_alpha);
+    }
+}
+
+static void wm_v2_tree_bounds(const struct surface_state *s, int32_t ox, int32_t oy,
+                              int32_t *max_x, int32_t *max_y, int *any_alpha) {
+    if (s->mapped && s->pixels && s->buf_w > 0 && s->buf_h > 0) {
+        int32_t dw, dh;
+        surface_effective_size(s, &dw, &dh);
+        if (ox + dw > *max_x) *max_x = ox + dw;
+        if (oy + dh > *max_y) *max_y = oy + dh;
+        if (s->has_alpha) *any_alpha = 1;
+    }
+    const struct surface_state *child;
+    wl_list_for_each(child, &s->children, sub_link) {
+        wm_v2_tree_bounds(child, coordinate((int64_t)ox + child->sub_x),
+                          coordinate((int64_t)oy + child->sub_y),
+                          max_x, max_y, any_alpha);
+    }
+}
+
+static void wm_v2_present_window(struct surface_state *root) {
+    struct server_state *srv = root ? root->server : NULL;
+    if (!srv || !srv->wm_v2 || !srv->hypercall || srv->shutting_down)
+        return;
+    if (!wm_v2_ensure_mapped(root))
+        return;
+
+    int32_t rw = 0, rh = 0;
+    int any_alpha = 0;
+    wm_v2_tree_bounds(root, 0, 0, &rw, &rh, &any_alpha);
+    if (rw <= 0 || rh <= 0)
+        return;
+    if (rw > 3840) rw = 3840;
+    if (rh > 2160) rh = 2160;
+
+    const uint32_t *src_pixels = NULL;
+    int keep_alpha = any_alpha || root->xdg_popup != NULL;
+    int direct_root = root->mapped && root->pixels && wl_list_empty(&root->children) &&
+                      root->buf_w == rw && root->buf_h == rh &&
+                      root->vp_w == 0 && (root->scale <= 1);
+    if (direct_root) {
+        src_pixels = root->pixels;
+    } else {
+        size_t need = (size_t)rw * (size_t)rh;
+        if (root->win_pixels_cap < need) {
+            uint32_t *nb = realloc(root->win_pixels, need * sizeof(uint32_t));
+            if (!nb)
+                return;
+            root->win_pixels = nb;
+            root->win_pixels_cap = need;
+        }
+        if (keep_alpha) {
+            memset(root->win_pixels, 0, need * sizeof(uint32_t));
+        } else {
+            for (size_t i = 0; i < need; ++i)
+                root->win_pixels[i] = 0xff10141cU;
+        }
+        wm_v2_composite_tree_buf(root->win_pixels, rw, rh, root, 0, 0, keep_alpha);
+        root->win_w = rw;
+        root->win_h = rh;
+        src_pixels = root->win_pixels;
+    }
+
+    int32_t gx = root->has_geom ? root->geom_x : 0;
+    int32_t gy = root->has_geom ? root->geom_y : 0;
+    int32_t gw = root->has_geom ? root->geom_w : rw;
+    int32_t gh = root->has_geom ? root->geom_h : rh;
+    if (gx < 0) gx = 0;
+    if (gy < 0) gy = 0;
+    if (gx >= rw) gx = 0;
+    if (gy >= rh) gy = 0;
+    if (gw <= 0 || gx + gw > rw) gw = rw - gx;
+    if (gh <= 0 || gy + gh > rh) gh = rh - gy;
+    if (gw <= 0 || gh <= 0)
+        return;
+
+    size_t byte_len = (size_t)rw * (size_t)rh * 4U;
+    touch_guest_pages(src_pixels, byte_len);
+
+    CranosPresentV2 pres;
+    memset(&pres, 0, sizeof(pres));
+    pres.version = CRANOS_WM_V2_VERSION;
+    pres.local_win_id = root->local_win_id;
+    pres.host_token = root->host_token;
+    pres.commit_seq = ++root->commit_seq;
+    pres.pixels_gva = (uint64_t)(uintptr_t)src_pixels;
+    pres.pixel_format = keep_alpha ? CRANOS_FMT_ARGB8888_PREMUL : CRANOS_FMT_XRGB8888;
+    pres.stride_bytes = (uint32_t)rw * 4U;
+    pres.raster_w = (uint32_t)rw;
+    pres.raster_h = (uint32_t)rh;
+    pres.logical_buffer_w = (uint32_t)rw;
+    pres.logical_buffer_h = (uint32_t)rh;
+    pres.geom_x = gx;
+    pres.geom_y = gy;
+    pres.geom_w = (uint32_t)gw;
+    pres.geom_h = (uint32_t)gh;
+    uint32_t oflags = 0;
+    if (!keep_alpha)
+        oflags |= CRANOS_PRESENT_OPAQUE;
+    if (gx > 0 || gy > 0 || gw < rw || gh < rh)
+        oflags |= CRANOS_PRESENT_SHADOW_OUTER;
+    pres.opaque_flags = oflags;
+    touch_guest_pages(&pres, sizeof(pres));
+
+    uint64_t rc = cranos_vmmcall(CRANOS_HC_WINDOW_PRESENT_V2, (uintptr_t)&pres, sizeof(pres), 0);
+    if (rc == 0) {
+        srv->started = 1;
+        ++srv->frame_count;
+        if (!srv->first_present_written) {
+            srv->first_present_written = 1;
+            int mfd = open("/tmp/cranos-first-present", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (mfd >= 0)
+                close(mfd);
+        }
+    }
+}
+
 static void present_canvas(struct server_state *srv) {
     if (srv->shutting_down)
         return;
+    if (srv->wm_v2) {
+        struct surface_state *s;
+        wl_list_for_each(s, &srv->surfaces, all_link) {
+            if (s->parent || s->is_cursor)
+                continue;
+            if ((s->xdg_toplevel && window_ready(s)) || (s->xdg_popup && s->mapped))
+                wm_v2_present_window(s);
+        }
+        return;
+    }
     size_t n = (size_t)srv->width * (size_t)srv->height;
     if (!srv->canvas || n == 0)
         return;
@@ -1571,7 +1989,7 @@ static void send_pointer_leave(struct server_state *srv, struct surface_state *t
 }
 
 static void sync_host_surface_meta(struct server_state *srv, int start_move) {
-    if (!srv || !srv->hypercall)
+    if (!srv || !srv->hypercall || srv->wm_v2)
         return;
     int active_wins = 0;
     struct surface_state *s;
@@ -2086,8 +2504,178 @@ static void poll_open_inbox(struct server_state *srv) {
     launch_open_handler(srv, full_path);
 }
 
+static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
+                                 uint64_t local_win_id, uint64_t serial_r8,
+                                 uint64_t scale_r9, uint64_t state_r10) {
+    (void)serial_r8;
+    (void)scale_r9;
+    uint32_t t = now_msec();
+    uint32_t kind = (uint32_t)(packed >> 48);
+    uint32_t a = (uint32_t)((packed >> 24) & 0xffffffU);
+    uint32_t b = (uint32_t)(packed & 0xffffffU);
+    struct surface_state *target = find_surface_by_local_win_id(srv, (uint32_t)local_win_id);
+    if (!target)
+        return;
+
+    switch (kind) {
+    case 1: { /* MOTION (window-local visible geometry coords) */
+        int32_t lx = (int32_t)a + (target->has_geom ? target->geom_x : 0);
+        int32_t ly = (int32_t)b + (target->has_geom ? target->geom_y : 0);
+        srv->pointer_x = lx;
+        srv->pointer_y = ly;
+        int32_t sx = lx, sy = ly;
+        struct surface_state *hit = target;
+        struct surface_state *child;
+        wl_list_for_each_reverse(child, &target->children, sub_link) {
+            if (!child->mapped || child->input_empty)
+                continue;
+            int32_t w, h;
+            surface_effective_size(child, &w, &h);
+            if (lx >= child->sub_x && lx < child->sub_x + w &&
+                ly >= child->sub_y && ly < child->sub_y + h) {
+                sx = lx - child->sub_x;
+                sy = ly - child->sub_y;
+                hit = child;
+                break;
+            }
+        }
+        if (hit != srv->pointer_surface) {
+            if (srv->pointer_surface)
+                send_pointer_leave(srv, srv->pointer_surface);
+            srv->pointer_surface = hit;
+            if (hit)
+                send_pointer_enter(srv, hit, sx, sy);
+        }
+        if (hit && hit->resource) {
+            struct wl_client *client = wl_resource_get_client(hit->resource);
+            struct seat_resource *sr;
+            wl_list_for_each(sr, &srv->pointers, link) {
+                if (wl_resource_get_client(sr->res) != client)
+                    continue;
+                wl_pointer_send_motion(sr->res, t, wl_fixed_from_int(sx), wl_fixed_from_int(sy));
+                if (wl_resource_get_version(sr->res) >= WL_POINTER_FRAME_SINCE_VERSION)
+                    wl_pointer_send_frame(sr->res);
+            }
+        }
+        break;
+    }
+    case 2: /* BUTTON */
+        if (!srv->pointer_surface || surface_root(srv->pointer_surface) != target) {
+            if (srv->pointer_surface)
+                send_pointer_leave(srv, srv->pointer_surface);
+            srv->pointer_surface = target;
+            send_pointer_enter(srv, target, srv->pointer_x, srv->pointer_y);
+        }
+        dispatch_button_event(srv, a, !!b, t);
+        break;
+    case 3: /* KEY */
+        if (srv->focused_surface != target)
+            set_focused_surface(srv, target);
+        dispatch_key_event(srv, a, !!b, t);
+        break;
+    case 4: { /* WHEEL */
+        if (a < 4 || a > 7 || b == 0 || b > 32)
+            break;
+        uint32_t axis = (a == 4 || a == 5)
+            ? WL_POINTER_AXIS_VERTICAL_SCROLL
+            : WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+        int32_t dir = (a == 4 || a == 6) ? -1 : 1;
+        wl_fixed_t val = wl_fixed_from_int(dir * 15);
+        struct surface_state *pt = (srv->pointer_surface && surface_root(srv->pointer_surface) == target)
+            ? srv->pointer_surface : target;
+        if (pt && pt->resource) {
+            struct wl_client *client = wl_resource_get_client(pt->resource);
+            struct seat_resource *sr;
+            wl_list_for_each(sr, &srv->pointers, link) {
+                if (wl_resource_get_client(sr->res) != client)
+                    continue;
+                int ver = wl_resource_get_version(sr->res);
+                for (uint32_t i = 0; i < b; ++i) {
+                    if (ver >= WL_POINTER_AXIS_SOURCE_SINCE_VERSION)
+                        wl_pointer_send_axis_source(sr->res, WL_POINTER_AXIS_SOURCE_WHEEL);
+                    if (ver >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION)
+                        wl_pointer_send_axis_discrete(sr->res, axis, dir);
+                    wl_pointer_send_axis(sr->res, t, axis, val);
+                    if (ver >= WL_POINTER_FRAME_SINCE_VERSION)
+                        wl_pointer_send_frame(sr->res);
+                }
+            }
+        }
+        break;
+    }
+    case 5: /* RESIZE (per-window logical dimensions) */
+        if (a >= 64 && b >= 64 && a <= 3840 && b <= 2160) {
+            target->target_w = (int32_t)a;
+            target->target_h = (int32_t)b;
+            target->is_activated = (state_r10 & CRANOS_STATE_ACTIVATED) != 0;
+            target->is_maximized = (state_r10 & CRANOS_STATE_MAXIMIZED) != 0;
+            target->is_resizing = (state_r10 & CRANOS_STATE_RESIZING) != 0;
+            if (target->xdg_toplevel)
+                send_xdg_configure(target);
+        }
+        break;
+    case 6: /* FOCUS */
+        if (!a) {
+            if (srv->focused_surface == target) {
+                for (uint32_t i = 0; i < 8; ++i) {
+                    if (srv->pressed_buttons & (1U << i))
+                        dispatch_button_event(srv, 272 + i, 0, t);
+                }
+                for (uint32_t k = 0; k < 248; ++k) {
+                    if (srv->pressed_keys[k])
+                        dispatch_key_event(srv, k, 0, t);
+                }
+                send_keyboard_leave(srv, target);
+                srv->focused_surface = NULL;
+            }
+            target->is_activated = 0;
+            if (target->xdg_toplevel)
+                send_xdg_configure(target);
+        } else {
+            srv->seat_focused = 1;
+            target->is_activated = 1;
+            set_focused_surface(srv, target);
+            if (target->xdg_toplevel)
+                send_xdg_configure(target);
+        }
+        break;
+    case CRANOS_EV_CLOSE_REQUEST:
+        if (target->xdg_toplevel)
+            xdg_toplevel_send_close(target->xdg_toplevel);
+        else if (target->xdg_popup)
+            xdg_popup_send_popup_done(target->xdg_popup);
+        break;
+    case CRANOS_EV_POINTER_LEAVE:
+        if (srv->pointer_surface && surface_root(srv->pointer_surface) == target) {
+            send_pointer_leave(srv, srv->pointer_surface);
+            srv->pointer_surface = NULL;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 static int drain_hypercall_input(struct server_state *srv) {
     int any = 0;
+    if (srv->wm_v2) {
+        while (srv->hypercall) {
+            uint64_t rdx = 0, r8 = 0, r9 = 0, r10 = 0;
+            uint64_t e = cranos_vmmcall_poll_v2(&rdx, &r8, &r9, &r10);
+            if (!e)
+                break;
+            if (e == UINT64_MAX) {
+                if (srv->display)
+                    wl_display_terminate(srv->display);
+                break;
+            }
+            wm_v2_dispatch_event(srv, e, rdx, r8, r9, r10);
+            any = 1;
+        }
+        if (any)
+            srv->last_activity_ns = monotonic_ns();
+        return any;
+    }
     while (srv->hypercall) {
         uint64_t e = cranos_vmmcall(HC_POLL_EVENT, 0, 0, 0);
         if (!e)
@@ -2391,13 +2979,16 @@ static void surface_destroy_handler(struct wl_resource *res) {
     wl_list_for_each(other, &srv->surfaces, all_link) {
         if (other->popup_parent == s)
             other->popup_parent = NULL;
+        if (other->toplevel_parent == s)
+            other->toplevel_parent = NULL;
     }
+    wm_v2_unmap_surface(s);
 
     if (srv->pointer_surface == s)
         srv->pointer_surface = NULL;
     if (srv->focused_surface == s)
         srv->focused_surface = NULL;
-    if (!srv->shutting_down && !window_ready(srv->focused_surface))
+    if (!srv->wm_v2 && !srv->shutting_down && !window_ready(srv->focused_surface))
         set_focused_surface(srv, next_window(srv, s));
 
     wl_list_remove(&s->all_link);
@@ -2412,9 +3003,10 @@ static void surface_destroy_handler(struct wl_resource *res) {
             s->frame_cbs[i] = NULL;
         }
     }
+    free(s->win_pixels);
     free(s->pixels);
     free(s);
-    if (was_visible)
+    if (was_visible && !srv->wm_v2)
         present_canvas(srv);
 }
 
@@ -2479,12 +3071,28 @@ static void send_xdg_configure(struct surface_state *s) {
     if (s->xdg_toplevel) {
         struct wl_array states;
         wl_array_init(&states);
-        uint32_t *st = wl_array_add(&states, 2 * sizeof(*st));
-        if (st) {
-            st[0] = XDG_TOPLEVEL_STATE_ACTIVATED;
-            st[1] = XDG_TOPLEVEL_STATE_MAXIMIZED;
+        if (s->server && s->server->wm_v2) {
+            if (s->is_activated) {
+                uint32_t *st = wl_array_add(&states, sizeof(*st));
+                if (st) *st = XDG_TOPLEVEL_STATE_ACTIVATED;
+            }
+            if (s->is_maximized) {
+                uint32_t *st = wl_array_add(&states, sizeof(*st));
+                if (st) *st = XDG_TOPLEVEL_STATE_MAXIMIZED;
+            }
+            if (s->is_resizing) {
+                uint32_t *st = wl_array_add(&states, sizeof(*st));
+                if (st) *st = XDG_TOPLEVEL_STATE_RESIZING;
+            }
+            xdg_toplevel_send_configure(s->xdg_toplevel, s->target_w, s->target_h, &states);
+        } else {
+            uint32_t *st = wl_array_add(&states, 2 * sizeof(*st));
+            if (st) {
+                st[0] = XDG_TOPLEVEL_STATE_ACTIVATED;
+                st[1] = XDG_TOPLEVEL_STATE_MAXIMIZED;
+            }
+            xdg_toplevel_send_configure(s->xdg_toplevel, s->server->width, s->server->height, &states);
         }
-        xdg_toplevel_send_configure(s->xdg_toplevel, s->server->width, s->server->height, &states);
         wl_array_release(&states);
         xdg_surface_send_configure(s->xdg_surface, ++s->server->serial);
         s->configured = 1;
@@ -2527,6 +3135,30 @@ static void latch_mapping(struct surface_state *s) {
 static void update_surface(struct surface_state *s, int active, int was_ready, int updated, int latched) {
     struct server_state *srv = s->server;
     struct surface_state *root = surface_root(s);
+    if (srv->wm_v2) {
+        int should_present = updated && (!s->parent || !s->sub_sync || latched);
+        if (!s->parent && !wl_list_empty(&s->children))
+            should_present = 1;
+        if (root->xdg_toplevel) {
+            int ready = window_ready(root);
+            if (!ready && root->v2_mapped) {
+                wm_v2_unmap_surface(root);
+            } else if (ready && (should_present || !root->v2_mapped)) {
+                if (!root->v2_mapped) {
+                    root->is_activated = 1;
+                    set_focused_surface(srv, root);
+                }
+                wm_v2_present_window(root);
+            }
+        } else if (root->xdg_popup) {
+            if (!root->mapped && root->v2_mapped) {
+                wm_v2_unmap_surface(root);
+            } else if (root->mapped && (should_present || !root->v2_mapped)) {
+                wm_v2_present_window(root);
+            }
+        }
+        return;
+    }
     if (srv->switch_windows && root->xdg_toplevel) {
         int ready = window_ready(root);
         if (ready && (!srv->focused_surface || !was_ready))
@@ -2802,6 +3434,9 @@ static int64_t window_origin(const struct surface_state *s, int vertical) {
 static void commit_geometry(struct surface_state *s) {
     s->geom_x = s->pending_geom_x;
     s->geom_y = s->pending_geom_y;
+    s->geom_w = s->pending_geom_w;
+    s->geom_h = s->pending_geom_h;
+    s->has_geom = s->pending_has_geom;
     if (s->xdg_popup) {
         s->popup_x = coordinate(window_origin(s->popup_parent, 0) + s->popup_rel_x - s->geom_x);
         s->popup_y = coordinate(window_origin(s->popup_parent, 1) + s->popup_rel_y - s->geom_y);
@@ -3816,7 +4451,13 @@ static const struct xdg_positioner_interface positioner_impl = {
 
 static void popup_grab(struct wl_client *c, struct wl_resource *r,
                        struct wl_resource *seat, uint32_t ser) {
-    (void)c; (void)r; (void)seat; (void)ser;
+    (void)c; (void)seat; (void)ser;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s) {
+        s->popup_grab = 1;
+        if (s->v2_mapped)
+            (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
+    }
 }
 
 static void xdg_popup_destroy_handler(struct wl_resource *r) {
@@ -3824,10 +4465,11 @@ static void xdg_popup_destroy_handler(struct wl_resource *r) {
     if (s && s->xdg_popup == r) {
         int was_visible = s->mapped;
         struct server_state *srv = s->server;
+        wm_v2_unmap_surface(s);
         s->xdg_popup = NULL;
         s->popup_parent = NULL;
         s->mapped = 0;
-        if (was_visible)
+        if (was_visible && !srv->wm_v2)
             present_canvas(srv);
     }
 }
@@ -3838,10 +4480,31 @@ static const struct xdg_popup_interface popup_impl = {
 };
 
 static void toplevel_set_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *p) {
-    (void)c; (void)r; (void)p;
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (!s)
+        return;
+    s->toplevel_parent = p ? wl_resource_get_user_data(p) : NULL;
+    if (s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
 }
-static void toplevel_set_str(struct wl_client *c, struct wl_resource *r, const char *s) {
-    (void)c; (void)r; (void)s;
+static void toplevel_set_title(struct wl_client *c, struct wl_resource *r, const char *title) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (!s)
+        return;
+    snprintf(s->title, sizeof(s->title), "%s", title ? title : "");
+    if (s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
+}
+static void toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, const char *app_id) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (!s)
+        return;
+    snprintf(s->app_id, sizeof(s->app_id), "%s", app_id ? app_id : "");
+    if (s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
 }
 static void toplevel_show_menu(struct wl_client *c, struct wl_resource *r, struct wl_resource *s,
                                uint32_t ser, int32_t x, int32_t y) {
@@ -3851,15 +4514,39 @@ static void toplevel_move(struct wl_client *c, struct wl_resource *r, struct wl_
                           uint32_t ser) {
     (void)c; (void)s; (void)ser;
     struct surface_state *surf = wl_resource_get_user_data(r);
-    if (surf && surf->server)
+    if (!surf || !surf->server)
+        return;
+    if (surf->server->wm_v2 && surf->v2_mapped)
+        (void)wm_v2_send_meta(surf, CRANOS_META_OP_START_MOVE, 0);
+    else
         sync_host_surface_meta(surf->server, 1);
 }
 static void toplevel_resize(struct wl_client *c, struct wl_resource *r, struct wl_resource *s,
                             uint32_t ser, uint32_t e) {
-    (void)c; (void)r; (void)s; (void)ser; (void)e;
+    (void)c; (void)s; (void)ser;
+    struct surface_state *surf = wl_resource_get_user_data(r);
+    if (surf && surf->server && surf->server->wm_v2 && surf->v2_mapped)
+        (void)wm_v2_send_meta(surf, CRANOS_META_OP_START_RESIZE, (uint64_t)e);
 }
-static void toplevel_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
-    (void)c; (void)r; (void)w; (void)h;
+static void toplevel_set_min_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (!s)
+        return;
+    s->min_w = w;
+    s->min_h = h;
+    if (s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
+}
+static void toplevel_set_max_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (!s)
+        return;
+    s->max_w = w;
+    s->max_h = h;
+    if (s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
 }
 static void toplevel_reconfigure(struct wl_client *c, struct wl_resource *r) {
     (void)c;
@@ -3880,13 +4567,13 @@ static void toplevel_noop(struct wl_client *c, struct wl_resource *r) {
 static const struct xdg_toplevel_interface toplevel_impl = {
     .destroy = destroy_resource_cb,
     .set_parent = toplevel_set_parent,
-    .set_title = toplevel_set_str,
-    .set_app_id = toplevel_set_str,
+    .set_title = toplevel_set_title,
+    .set_app_id = toplevel_set_app_id,
     .show_window_menu = toplevel_show_menu,
     .move = toplevel_move,
     .resize = toplevel_resize,
-    .set_max_size = toplevel_set_size,
-    .set_min_size = toplevel_set_size,
+    .set_max_size = toplevel_set_max_size,
+    .set_min_size = toplevel_set_min_size,
     .set_maximized = toplevel_reconfigure,
     .unset_maximized = toplevel_reconfigure,
     .set_fullscreen = toplevel_set_fs,
@@ -3899,11 +4586,12 @@ static void xdg_toplevel_destroy_handler(struct wl_resource *res) {
     if (s && s->xdg_toplevel == res) {
         int was_visible = window_ready(s);
         struct server_state *srv = s->server;
+        wm_v2_unmap_surface(s);
         s->xdg_toplevel = NULL;
         s->mapped = 0;
-        if (srv->switch_windows && !srv->shutting_down && srv->focused_surface == s)
+        if (!srv->wm_v2 && srv->switch_windows && !srv->shutting_down && srv->focused_surface == s)
             set_focused_surface(srv, next_window(srv, s));
-        if (was_visible)
+        if (was_visible && !srv->wm_v2)
             present_canvas(srv);
     }
 }
@@ -3950,8 +4638,12 @@ static void xdg_deco_set_mode(struct wl_client *client, struct wl_resource *res,
         : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
     s->csd_mode = (chosen == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE) ? 1 : 0;
     zxdg_toplevel_decoration_v1_send_configure(res, chosen);
-    if (s->server)
-        sync_host_surface_meta(s->server, 0);
+    if (s->server) {
+        if (s->server->wm_v2 && s->v2_mapped)
+            (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
+        else
+            sync_host_surface_meta(s->server, 0);
+    }
 }
 
 static void xdg_deco_unset_mode(struct wl_client *client, struct wl_resource *res) {
@@ -3961,8 +4653,12 @@ static void xdg_deco_unset_mode(struct wl_client *client, struct wl_resource *re
         return;
     s->csd_mode = 1;
     zxdg_toplevel_decoration_v1_send_configure(res, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
-    if (s->server)
-        sync_host_surface_meta(s->server, 0);
+    if (s->server) {
+        if (s->server->wm_v2 && s->v2_mapped)
+            (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
+        else
+            sync_host_surface_meta(s->server, 0);
+    }
 }
 
 static const struct zxdg_toplevel_decoration_v1_interface xdg_deco_impl = {
@@ -4111,10 +4807,16 @@ static void xdg_surface_set_geom(struct wl_client *c, struct wl_resource *r,
     if (s) {
         s->pending_geom_x = x;
         s->pending_geom_y = y;
+        s->pending_geom_w = w;
+        s->pending_geom_h = h;
+        s->pending_has_geom = 1;
     }
 }
 static void xdg_surface_ack(struct wl_client *c, struct wl_resource *r, uint32_t ser) {
-    (void)c; (void)r; (void)ser;
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s && s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_ACK_CONFIGURE, (uint64_t)ser);
 }
 
 static const struct xdg_surface_interface xdg_surface_impl = {
@@ -4581,6 +5283,22 @@ static void touch_marker(const char *path) {
 }
 
 static void present_cached_canvas(struct server_state *srv) {
+    if (srv->wm_v2 && srv->hypercall && !srv->shutting_down) {
+        /* A snapshot restore enters a fresh host WindowSurfaceTableV2, so re-map
+         * every live toplevel/popup with a fresh host_token and re-present its cached pixels. */
+        struct surface_state *s;
+        wl_list_for_each(s, &srv->surfaces, all_link) {
+            if (s->parent || s->is_cursor)
+                continue;
+            if ((s->xdg_toplevel && window_ready(s)) || (s->xdg_popup && s->mapped)) {
+                s->v2_mapped = 0;
+                s->host_token = 0;
+                s->commit_seq = 0;
+                wm_v2_present_window(s);
+            }
+        }
+        return;
+    }
     if (srv->hypercall && srv->canvas && srv->started && srv->width > 0 && srv->height > 0) {
         uint64_t dims = ((uint64_t)(uint32_t)srv->width << 32) | (uint32_t)srv->height;
         uint64_t stride = (uint64_t)(uint32_t)srv->width * 4ULL;
@@ -4701,6 +5419,185 @@ static int on_venus_reattach(int sig, void *data) {
     return 0;
 }
 
+/* ---- Per-launch Wayland sockets over private --ctl-fd socketpair ---- */
+
+static void on_client_launch_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct client_launch *cl = wl_container_of(listener, cl, destroy_listener);
+    wl_list_remove(&cl->link);
+    free(cl);
+}
+
+static int on_launch_accept(int fd, uint32_t mask, void *data) {
+    (void)mask;
+    struct launch_socket *ls = data;
+    struct server_state *srv = ls->server;
+    for (;;) {
+        int cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0)
+            break;
+        struct wl_client *client = wl_client_create(srv->display, cfd);
+        if (!client) {
+            close(cfd);
+            continue;
+        }
+        struct client_launch *cl = calloc(1, sizeof(*cl));
+        if (cl) {
+            cl->client = client;
+            cl->launch_id = ls->launch_id;
+            cl->destroy_listener.notify = on_client_launch_destroy;
+            wl_client_add_destroy_listener(client, &cl->destroy_listener);
+            wl_list_insert(&srv->client_launches, &cl->link);
+        }
+    }
+    return 0;
+}
+
+static void ctl_reply(int fd, const char *line) {
+    if (fd < 0 || !line)
+        return;
+    size_t len = strlen(line);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, line + off, len - off);
+        if (w <= 0)
+            break;
+        off += (size_t)w;
+    }
+}
+
+static void ctl_del_launch(struct server_state *srv, uint32_t launch_id) {
+    struct launch_socket *ls, *tmp;
+    wl_list_for_each_safe(ls, tmp, &srv->launch_sockets, link) {
+        if (ls->launch_id == launch_id) {
+            if (ls->src)
+                wl_event_source_remove(ls->src);
+            if (ls->listen_fd >= 0)
+                close(ls->listen_fd);
+            if (ls->path[0])
+                unlink(ls->path);
+            wl_list_remove(&ls->link);
+            free(ls);
+        }
+    }
+}
+
+static int ctl_add_launch(struct server_state *srv, uint32_t launch_id) {
+    if (launch_id == 0)
+        return -1;
+    ctl_del_launch(srv, launch_id);
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (!rt || !rt[0])
+        rt = "/tmp/run";
+    struct launch_socket *ls = calloc(1, sizeof(*ls));
+    if (!ls)
+        return -1;
+    ls->server = srv;
+    ls->launch_id = launch_id;
+    ls->listen_fd = -1;
+    int n = snprintf(ls->path, sizeof(ls->path), "%s/wayland-l%u", rt, launch_id);
+    if (n <= 0 || (size_t)n >= sizeof(ls->path)) {
+        free(ls);
+        return -1;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        free(ls);
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if ((size_t)n >= sizeof(addr.sun_path)) {
+        close(fd);
+        free(ls);
+        return -1;
+    }
+    memcpy(addr.sun_path, ls->path, (size_t)n + 1);
+    unlink(ls->path);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        chmod(ls->path, 0600) != 0 ||
+        listen(fd, 16) != 0) {
+        unlink(ls->path);
+        close(fd);
+        free(ls);
+        return -1;
+    }
+    struct wl_event_loop *loop = wl_display_get_event_loop(srv->display);
+    ls->listen_fd = fd;
+    ls->src = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, on_launch_accept, ls);
+    if (!ls->src) {
+        unlink(ls->path);
+        close(fd);
+        free(ls);
+        return -1;
+    }
+    wl_list_insert(&srv->launch_sockets, &ls->link);
+    return 0;
+}
+
+static int on_ctl_fd(int fd, uint32_t mask, void *data) {
+    struct server_state *srv = data;
+    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
+        if (srv->ctl_src) {
+            wl_event_source_remove(srv->ctl_src);
+            srv->ctl_src = NULL;
+        }
+        return 0;
+    }
+    for (;;) {
+        if (srv->ctl_len >= sizeof(srv->ctl_buf) - 1)
+            srv->ctl_len = 0;
+        ssize_t n = read(fd, srv->ctl_buf + srv->ctl_len, sizeof(srv->ctl_buf) - 1 - srv->ctl_len);
+        if (n <= 0)
+            break;
+        srv->ctl_len += (size_t)n;
+        srv->ctl_buf[srv->ctl_len] = '\0';
+        char *nl;
+        while ((nl = strchr(srv->ctl_buf, '\n')) != NULL) {
+            *nl = '\0';
+            unsigned int lid = 0;
+            char resp[64];
+            if (sscanf(srv->ctl_buf, "ADD_LAUNCH %u", &lid) == 1) {
+                if (ctl_add_launch(srv, lid) == 0)
+                    snprintf(resp, sizeof(resp), "READY %u\n", lid);
+                else
+                    snprintf(resp, sizeof(resp), "ERR %u\n", lid);
+                ctl_reply(fd, resp);
+            } else if (sscanf(srv->ctl_buf, "DEL_LAUNCH %u", &lid) == 1) {
+                ctl_del_launch(srv, lid);
+                snprintf(resp, sizeof(resp), "OK %u\n", lid);
+                ctl_reply(fd, resp);
+            }
+            size_t rem = srv->ctl_len - (size_t)((nl + 1) - srv->ctl_buf);
+            memmove(srv->ctl_buf, nl + 1, rem);
+            srv->ctl_len = rem;
+            srv->ctl_buf[srv->ctl_len] = '\0';
+        }
+    }
+    return 0;
+}
+
+static void cleanup_launch_sockets(struct server_state *srv) {
+    struct launch_socket *ls, *tmp;
+    wl_list_for_each_safe(ls, tmp, &srv->launch_sockets, link) {
+        if (ls->src)
+            wl_event_source_remove(ls->src);
+        if (ls->listen_fd >= 0)
+            close(ls->listen_fd);
+        if (ls->path[0])
+            unlink(ls->path);
+        wl_list_remove(&ls->link);
+        free(ls);
+    }
+    struct client_launch *cl, *ctmp;
+    wl_list_for_each_safe(cl, ctmp, &srv->client_launches, link) {
+        wl_list_remove(&cl->destroy_listener.link);
+        wl_list_remove(&cl->link);
+        free(cl);
+    }
+}
+
 int main(int argc, char **argv) {
     unlink("/tmp/cranos-ctl.fifo");
     (void)mkfifo("/tmp/cranos-ctl.fifo", 0600);
@@ -4715,6 +5612,8 @@ int main(int argc, char **argv) {
     srv.keymap_fd = -1;
     srv.event_fifo_fd = -1;
     srv.clip_fd = -1;
+    srv.ctl_fd = -1;
+    srv.next_local_win_id = 1;
     srv.vk.enabled = 1;
     srv.seat_focused = 1;
     const char *xrgb_env = getenv("CRANOS_XRGB");
@@ -4742,14 +5641,27 @@ int main(int argc, char **argv) {
             srv.event_fifo_path = argv[++i];
         else if (!strcmp(argv[i], "--clipboard-out") && i + 1 < argc)
             srv.clipboard_path = argv[++i];
+        else if (!strcmp(argv[i], "--ctl-fd") && i + 1 < argc)
+            srv.ctl_fd = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--switch-windows"))
             srv.switch_windows = 1;
         else if (!strcmp(argv[i], "--hypercall"))
             srv.hypercall = 1;
+        else if (!strcmp(argv[i], "--no-wm-v2"))
+            srv.disable_wm_v2 = 1;
         else if (!strcmp(argv[i], "--no-vulkan"))
             srv.vk.enabled = 0;
         else if (!strcmp(argv[i], "--verbose"))
             srv.verbose = 1;
+    }
+
+    if (srv.hypercall && !srv.disable_wm_v2 && !vr_session() && !srv.dump_path &&
+        !getenv("CRANOS_INPUT_PROBE") && !getenv("CRANOS_WL_OUTPUT")) {
+        uint64_t magic = cranos_vmmcall(CRANOS_HC_SURFACE_META,
+                                        CRANOS_WM_V2_PROBE_RBX,
+                                        CRANOS_WM_V2_PROBE_RCX, 0);
+        if (magic == CRANOS_WM_V2_MAGIC)
+            srv.wm_v2 = 1;
     }
 
     srv.timing.fd = -1;
@@ -4769,6 +5681,8 @@ int main(int argc, char **argv) {
     wl_list_init(&srv.pointers);
     wl_list_init(&srv.keyboards);
     wl_list_init(&srv.data_devices);
+    wl_list_init(&srv.launch_sockets);
+    wl_list_init(&srv.client_launches);
 
     if (ensure_canvas(&srv, srv.width, srv.height) != 0)
         return 1;
@@ -4865,11 +5779,24 @@ int main(int argc, char **argv) {
             return 1;
     }
 
+    if (srv.ctl_fd >= 0) {
+        int fl = fcntl(srv.ctl_fd, F_GETFL, 0);
+        if (fl >= 0)
+            (void)fcntl(srv.ctl_fd, F_SETFL, fl | O_NONBLOCK);
+        (void)fcntl(srv.ctl_fd, F_SETFD, FD_CLOEXEC);
+        srv.ctl_src = wl_event_loop_add_fd(loop, srv.ctl_fd, WL_EVENT_READABLE, on_ctl_fd, &srv);
+    }
+
     wl_display_run(srv.display);
 
     srv.shutting_down = 1;
     clip_cancel(&srv);
     clip_bundle_clear(&srv.host_clip);
+    if (srv.ctl_src)
+        wl_event_source_remove(srv.ctl_src);
+    if (srv.ctl_fd >= 0)
+        close(srv.ctl_fd);
+    cleanup_launch_sockets(&srv);
     if (srv.sighup_src)
         wl_event_source_remove(srv.sighup_src);
     if (srv.sigusr1_src)

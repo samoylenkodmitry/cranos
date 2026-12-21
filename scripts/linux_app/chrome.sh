@@ -2,7 +2,8 @@
 # Optional offline content. The archive server binds only to guest loopback.
 set -euo pipefail
 page=about:blank
-if [[ -n ${CRANOS_OPEN_FILE:-} && -r $CRANOS_OPEN_FILE ]]; then
+if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then
+    [[ -r $CRANOS_OPEN_FILE ]] || exit 2
     encoded_path=$CRANOS_OPEN_FILE
     if [[ -d $CRANOS_OPEN_FILE && $encoded_path != */ ]]; then
         encoded_path="$encoded_path/"
@@ -58,7 +59,7 @@ if [[ -n ${CRANOS_OPEN_HANDLER:-} ]]; then
     cat >"$CRANOS_OPEN_HANDLER" <<'OPENSH'
 #!/bin/bash
 set -euo pipefail
-[[ $# -eq 1 && -r $1 ]] || exit 0
+[[ $# -eq 1 && -r $1 ]] || exit 2
 encoded=$1
 if [[ -d $1 && $encoded != */ ]]; then
     encoded="$encoded/"
@@ -79,7 +80,14 @@ audio_flags=()
 if [[ ${CRANOS_AUDIO:-0} == 1 && -c /dev/snd/pcmC0D0p ]]; then
     audio_flags=(--alsa-output-device=default)
 fi
-rm -f "$HOME/profile/SingletonLock" "$HOME/profile/SingletonSocket" "$HOME/profile/SingletonCookie"
+# Never remove Singleton* files when an instance for this profile is already running;
+# warm-open handoffs must forward into the live browser without breaking its session.
+if [[ -S "$HOME/profile/SingletonSocket" && -n ${CRANOS_OPEN_FILE:-} && -x ${CRANOS_OPEN_HANDLER:-} ]]; then
+    exec "$CRANOS_OPEN_HANDLER" "$CRANOS_OPEN_FILE"
+fi
+if [[ ! -S "$HOME/profile/SingletonSocket" ]]; then
+    rm -f "$HOME/profile/SingletonLock" "$HOME/profile/SingletonSocket" "$HOME/profile/SingletonCookie"
+fi
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \
     --no-default-browser-check --disable-background-networking \
     --disable-domain-reliability --disable-client-side-phishing-detection \

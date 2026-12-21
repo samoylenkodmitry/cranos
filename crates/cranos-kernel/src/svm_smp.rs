@@ -44,8 +44,10 @@ use crate::svm::{
     HC_CANCEL_ON_DISPLAY, HC_CANCEL_ON_UNMAP,
     HC_CLIPBOARD_GET, HC_CLIPBOARD_POLL, HC_CLIPBOARD_PUT, HC_CLOCK, HC_GPU_SVC_RECV,
     HC_GPU_SVC_SEND, HC_NET_RECV, HC_NET_SEND, HC_OPEN_INBOX_POLL, HC_OPEN_INBOX_READ, HC_SHUTDOWN,
-    HC_SURFACE_META, HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_VFS_RO, HC_WINDOW_MARK, HC_WINDOW_POLL_EVENT,
-    HC_WINDOW_PRESENT, HC_WINDOW_PRESENT_GVA, HC_WINDOW_XRGB_GVA, INTERCEPT_XSETBV, LAST_WINDOW_H,
+    HC_SURFACE_META, HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_VFS_RO, HC_WINDOW_MARK,
+    HC_WINDOW_META_V2, HC_WINDOW_POLL_EVENT, HC_WINDOW_POLL_V2, HC_WINDOW_PRESENT,
+    HC_WINDOW_PRESENT_GVA, HC_WINDOW_PRESENT_V2, HC_WINDOW_XRGB_GVA, INTERCEPT_XSETBV, LAST_WINDOW_H,
+    handle_window_meta_v2, handle_window_present_v2,
     LAST_WINDOW_PRESENTS, LAST_WINDOW_W, MAX_VM_WINDOW_H, MAX_VM_WINDOW_W, MSR_EFER,
     MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3, SAVE_CR4, SAVE_CS, SAVE_CSTAR,
     SAVE_DR6, SAVE_DR7, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_FS_BASE, SAVE_G_PAT, SAVE_GDTR,
@@ -2961,13 +2963,67 @@ pub(super) unsafe fn run_vcpu_slice(
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                         HC_SURFACE_META => {
-                            let val = if let Some(Window::Application(id, ..)) = shared.window {
+                            let val = if regs.rbx == cranos_runtime::window_protocol_v2::WM_V2_PROBE_RBX
+                                && regs.rcx == cranos_runtime::window_protocol_v2::WM_V2_PROBE_RCX
+                            {
+                                cranos_runtime::window_protocol_v2::WM_V2_MAGIC
+                            } else if let Some(Window::Application(id, ..)) = shared.window {
                                 crate::live_window::update_surface_meta(
                                     id,
                                     regs.rbx,
                                     regs.rcx as u32,
                                 );
                                 0
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_WINDOW_META_V2 => {
+                            let cr3 = rd_u64(v, SAVE_CR3);
+                            let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                handle_window_meta_v2(
+                                    id,
+                                    &shared.mem,
+                                    cr3,
+                                    regs.rbx,
+                                    regs.rcx as usize,
+                                )
+                            } else {
+                                u64::MAX
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_WINDOW_POLL_V2 => {
+                            let ev = if let Some(Window::Application(id, ..)) = shared.window {
+                                let Some(ev) = crate::live_window::poll_event_v2(id) else {
+                                    shared.stop.store(true, Ordering::Release);
+                                    shared.wake_all_aps();
+                                    break;
+                                };
+                                ev
+                            } else {
+                                cranos_runtime::window_protocol_v2::PollEventV2::EMPTY
+                            };
+                            regs.rdx = ev.rdx;
+                            regs.r8 = ev.r8;
+                            regs.r9 = ev.r9;
+                            regs.r10 = ev.r10;
+                            wr_u64(v, SAVE_RAX, ev.rax);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_WINDOW_PRESENT_V2 => {
+                            let cr3 = rd_u64(v, SAVE_CR3);
+                            let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                handle_window_present_v2(
+                                    id,
+                                    &shared.mem,
+                                    cr3,
+                                    regs.rbx,
+                                    regs.rcx as usize,
+                                )
                             } else {
                                 u64::MAX
                             };

@@ -1217,6 +1217,20 @@ pub fn FilesView(
                             sn_up.borrow_mut().actions.push(UiAction::FilesUp);
                         },
                     );
+                    let sn_hid = Rc::clone(&s_nav);
+                    let show_hidden = state.show_hidden;
+                    DeChip(
+                        if show_hidden {
+                            String::from("Hidden: ON")
+                        } else {
+                            String::from("Hidden")
+                        },
+                        show_hidden,
+                        accent,
+                        move || {
+                            sn_hid.borrow_mut().actions.push(UiAction::FilesToggleHidden);
+                        },
+                    );
                     let sn_idx = Rc::clone(&s_nav);
                     let cur_idx = cur.clone();
                     DeBtn(
@@ -1299,7 +1313,21 @@ pub fn FilesView(
             );
 
             // Split pane: directory entries (left) + file preview / intent bar / index hits (right)
-            let entries = state.entries.clone();
+            const PAGE_SIZE: usize = 250;
+            let total_entries = state.entries.len();
+            let filtered_entries: Vec<_> = state
+                .entries
+                .iter()
+                .filter(|e| state.show_hidden || !e.name.starts_with('.'))
+                .cloned()
+                .collect();
+            let hidden_count = total_entries.saturating_sub(filtered_entries.len());
+            let total_pages = filtered_entries.len().div_ceil(PAGE_SIZE).max(1);
+            let cur_page = state.page.min(total_pages - 1);
+            let page_start = cur_page * PAGE_SIZE;
+            let page_end = (page_start + PAGE_SIZE).min(filtered_entries.len());
+            let entries = filtered_entries[page_start..page_end].to_vec();
+            let filtered_total = filtered_entries.len();
             let cur_dir = state.current_path.clone();
             let hits = state.search_hits.clone();
             let prev_path = state.preview_path.clone();
@@ -1327,7 +1355,51 @@ pub fn FilesView(
                             .padding(8.0),
                         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(3.0)),
                         move || {
-                            for e in ents.iter().take(160) {
+                            if total_pages > 1 {
+                                let sl_p = Rc::clone(&sl);
+                                Row(
+                                    Modifier::empty().fill_max_width(),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        let sl_prev = Rc::clone(&sl_p);
+                                        let sl_next = Rc::clone(&sl_p);
+                                        if cur_page > 0 {
+                                            DeBtn(
+                                                String::from("< Prev"),
+                                                Color::from_rgb_u8(26, 36, 56),
+                                                text_primary,
+                                                move || {
+                                                    sl_prev
+                                                        .borrow_mut()
+                                                        .actions
+                                                        .push(UiAction::FilesSetPage(cur_page - 1));
+                                                },
+                                            );
+                                        }
+                                        Text(
+                                            format!("{}-{} / {}", page_start + 1, page_end, filtered_total),
+                                            Modifier::empty(),
+                                            de_txt(text_muted, 10.5),
+                                        );
+                                        if cur_page + 1 < total_pages {
+                                            DeBtn(
+                                                String::from("Next >"),
+                                                Color::from_rgb_u8(26, 36, 56),
+                                                text_primary,
+                                                move || {
+                                                    sl_next
+                                                        .borrow_mut()
+                                                        .actions
+                                                        .push(UiAction::FilesSetPage(cur_page + 1));
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                            for e in ents.iter() {
                                 let next_path = if cd.ends_with('/') {
                                     format!("{}{}", cd, e.name)
                                 } else {
@@ -1394,7 +1466,18 @@ pub fn FilesView(
                                 );
                             }
                             if ents.is_empty() {
-                                Text("(empty directory)", Modifier::empty(), de_txt(text_muted, 11.5));
+                                let empty_lbl = if hidden_count > 0 {
+                                    format!("({} hidden item(s) — click Hidden to show)", hidden_count)
+                                } else {
+                                    String::from("(empty directory)")
+                                };
+                                Text(empty_lbl, Modifier::empty(), de_txt(text_muted, 11.5));
+                            } else if hidden_count > 0 {
+                                Text(
+                                    format!("+ {} hidden item(s)", hidden_count),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 10.5),
+                                );
                             }
                         },
                     );

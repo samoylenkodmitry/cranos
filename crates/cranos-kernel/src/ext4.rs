@@ -375,6 +375,7 @@ impl Ext4Volume {
         let size = (inode.size as usize).min(4 * 1024 * 1024);
         let data = self.read_inode_prefix(&inode, size)?;
         let mut entries = Vec::new();
+        let bs = (self.sb.block_size as usize).max(1024);
         let mut pos = 0usize;
         while pos + 8 <= data.len() {
             let entry_ino = le32(&data, pos);
@@ -382,7 +383,12 @@ impl Ext4Volume {
             let name_len = data[pos + 6] as usize;
             let ftype = data[pos + 7];
             if rec_len < 8 || pos + rec_len > data.len() {
-                break;
+                let next_blk = (pos / bs + 1) * bs;
+                if next_blk >= data.len() {
+                    break;
+                }
+                pos = next_blk;
+                continue;
             }
             if entry_ino != 0 && name_len > 0 && pos + 8 + name_len <= data.len() {
                 if let Ok(name) = core::str::from_utf8(&data[pos + 8..pos + 8 + name_len]) {
@@ -425,13 +431,19 @@ impl Ext4Volume {
         }
         let size = (inode.size as usize).min(4 * 1024 * 1024);
         let data = self.read_inode_prefix(&inode, size)?;
+        let bs = (self.sb.block_size as usize).max(1024);
         let mut pos = 0usize;
         while pos + 8 <= data.len() {
             let entry_ino = le32(&data, pos);
             let rec_len = le16(&data, pos + 4) as usize;
             let name_len = data[pos + 6] as usize;
             if rec_len < 8 || pos + rec_len > data.len() {
-                break;
+                let next_blk = (pos / bs + 1) * bs;
+                if next_blk >= data.len() {
+                    break;
+                }
+                pos = next_blk;
+                continue;
             }
             if entry_ino != 0 && name_len == target.len() && pos + 8 + name_len <= data.len() {
                 if &data[pos + 8..pos + 8 + name_len] == target.as_bytes() {
@@ -877,7 +889,19 @@ pub fn list_dir(path: &str) -> Result<Vec<FsDirEntry>, &'static str> {
     let (vol, rel) = resolve_vol_and_path(path)?;
     let ino = vol.resolve_path(&rel)?;
     let mut entries = vol.list_dir_inode(ino)?;
-    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.starts_with('.').cmp(&b.name.starts_with('.')))
+            .then_with(|| {
+                a.name
+                    .as_bytes()
+                    .iter()
+                    .map(u8::to_ascii_lowercase)
+                    .cmp(b.name.as_bytes().iter().map(u8::to_ascii_lowercase))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok(entries)
 }
 
@@ -1496,13 +1520,19 @@ fn nested_list_dir(file: &mut OpenFile, sb: &Ext4Super, dir_ino: u32) -> Option<
     let inode = nested_read_inode(file, sb, dir_ino)?;
     let data = nested_read_dir_bytes(file, sb, &inode)?;
     let mut out = Vec::new();
+    let bs = (sb.block_size as usize).max(1024);
     let mut pos = 0usize;
     while pos + 8 <= data.len() {
         let entry_ino = le32(&data, pos);
         let rec_len = le16(&data, pos + 4) as usize;
         let name_len = data[pos + 6] as usize;
         if rec_len < 8 || pos + rec_len > data.len() {
-            break;
+            let next_blk = (pos / bs + 1) * bs;
+            if next_blk >= data.len() {
+                break;
+            }
+            pos = next_blk;
+            continue;
         }
         if entry_ino != 0 && name_len > 0 && pos + 8 + name_len <= data.len() {
             if let Ok(name) = core::str::from_utf8(&data[pos + 8..pos + 8 + name_len])

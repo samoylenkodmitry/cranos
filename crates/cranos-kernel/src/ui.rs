@@ -158,6 +158,8 @@ pub enum UiAction {
         offset: usize,
     },
     FilesNavigate(String),
+    FilesToggleHidden,
+    FilesSetPage(usize),
     FilesUp,
     FilesOpen(String),
     FilesOpenWith {

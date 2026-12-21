@@ -1362,6 +1362,7 @@ pub fn canvas_end_script() -> (bool, bool) {
                         if fb.shadow.len() == w * h {
                             fb.shadow.copy_from_slice(&bb[..w * h]);
                             fb.frame_seq = fb.frame_seq.wrapping_add(1);
+                            fb.mark_content_completed();
                         }
                     }
                 }

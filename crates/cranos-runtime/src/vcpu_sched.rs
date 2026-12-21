@@ -147,6 +147,7 @@ pub struct PoolScheduler {
     workers: [ApWorkerSlot; MAX_POOL_APS],
     vcpus: [[VcpuSlot; MAX_VM_VCPUS]; MAX_POOL_SLOTS],
     vm_active: [bool; MAX_POOL_SLOTS],
+    vm_active_mask: u64,
     vm_frozen: [bool; MAX_POOL_SLOTS],
     vm_vcpu_counts: [u8; MAX_POOL_SLOTS],
     runq: VecDeque<VcpuKey>,
@@ -168,6 +169,7 @@ impl PoolScheduler {
             workers: [ApWorkerSlot::empty(); MAX_POOL_APS],
             vcpus: [[VcpuSlot::empty(); MAX_VM_VCPUS]; MAX_POOL_SLOTS],
             vm_active: [false; MAX_POOL_SLOTS],
+            vm_active_mask: 0,
             vm_frozen: [false; MAX_POOL_SLOTS],
             vm_vcpu_counts: [0; MAX_POOL_SLOTS],
             runq: VecDeque::with_capacity(MAX_POOL_SLOTS * MAX_VM_VCPUS),
@@ -260,7 +262,7 @@ impl PoolScheduler {
 
     /// Number of currently registered pooled VMs.
     pub fn active_vm_count(&self) -> usize {
-        self.vm_active.iter().filter(|&&a| a).count()
+        self.vm_active_mask.count_ones() as usize
     }
 
     /// Number of vCPUs currently sitting in the runnable queue.
@@ -303,6 +305,7 @@ impl PoolScheduler {
             return None;
         }
         self.vm_active[slot] = true;
+        self.vm_active_mask |= 1u64 << slot;
         self.vm_frozen[slot] = false;
         self.vm_vcpu_counts[slot] = vcpu_count as u8;
         let mut first_asid = 1u32;
@@ -398,6 +401,7 @@ impl PoolScheduler {
             return None;
         }
         self.vm_active[slot] = true;
+        self.vm_active_mask |= 1u64 << slot;
         self.vm_frozen[slot] = false;
         self.vm_vcpu_counts[slot] = vcpu_count as u8;
         let mut first_asid = 1u32;
@@ -555,6 +559,7 @@ impl PoolScheduler {
         }
         self.runq.retain(|k| k.slot as usize != slot);
         self.vm_active[slot] = false;
+        self.vm_active_mask &= !(1u64 << slot);
         self.vm_frozen[slot] = false;
         self.vm_vcpu_counts[slot] = 0;
         self.vcpus[slot].fill(VcpuSlot::empty());
@@ -576,8 +581,11 @@ impl PoolScheduler {
         // latched `wake_pending`.
         let mut earliest_deadline: Option<u64> = None;
         let mut need_1ms_poll = false;
-        for slot in 0..MAX_POOL_SLOTS {
-            if !self.vm_active[slot] || self.vm_frozen[slot] {
+        let mut active_mask = self.vm_active_mask;
+        while active_mask != 0 {
+            let slot = active_mask.trailing_zeros() as usize;
+            active_mask &= active_mask - 1;
+            if self.vm_frozen[slot] {
                 continue;
             }
             let count = self.vm_vcpu_counts[slot] as usize;

@@ -152,7 +152,7 @@ impl Entry {
             ""
         };
         let audio = if self.audio {
-            "test -f /mnt/etc/cran-audio-v1 || exit 78\nexport CRANOS_AUDIO=1\n"
+            "(test -f /mnt/etc/cran-audio-v1 || test -f /mnt/etc/cran-vr-audio) || exit 78\nexport CRANOS_AUDIO=1\n"
         } else {
             ""
         };
@@ -740,7 +740,7 @@ mod tests {
     fn audio_is_opt_in_and_works_with_unified_headset_routing() {
         let entries = parse(b"disk a+audio A\ndisk b+web B\ndisk c+audio+render=venus+nvenc+vrbus C").unwrap();
         assert!(entries[0].audio && !entries[0].web);
-        assert!(entries[0].script().contains("test -f /mnt/etc/cran-audio-v1 || exit 78\nexport CRANOS_AUDIO=1"));
+        assert!(entries[0].script().contains("(test -f /mnt/etc/cran-audio-v1 || test -f /mnt/etc/cran-vr-audio) || exit 78\nexport CRANOS_AUDIO=1"));
         assert!(!entries[1].script().contains("CRANOS_AUDIO"));
         assert!(entries[2].audio && entries[2].vrbus);
         assert!(parse(b"disk a+audio+audio A").is_err());

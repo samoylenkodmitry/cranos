@@ -3060,6 +3060,9 @@ impl VmExecState<'_> {
                                 .snapshot_app_cfg
                                 .as_ref()
                                 .map_or(0, |c| c.image_size);
+                            let mut virtio_devs = self.mmio_bus.snapshot_virtio();
+                            // Live Venus/virtio-gpu is unbound before snapshot and re-probed against a fresh grant on restore.
+                            virtio_devs.retain(|d| d.base_gpa != crate::svm_mmio::RENDER_BASE);
                             let platform_snap = cranos_runtime::vm_snapshot::PlatformSnapshot {
                                 pic_icw_step: self.pic_icw_step,
                                 pic_has_icw4: self.pic_has_icw4,
@@ -3072,7 +3075,7 @@ impl VmExecState<'_> {
                                 lapic: self.mmio_bus.snapshot_lapic(self.apic_base),
                                 cookie_gpa,
                                 cookie_gva,
-                                virtio_devs: self.mmio_bus.snapshot_virtio(),
+                                virtio_devs,
                                 app_key: app_key.clone(),
                                 image_size,
                                 home_write_seq,
@@ -4093,7 +4096,14 @@ async unsafe fn run_guest_sliced_ex(
                 restored_uart.restore_state(dev.uart_ier, dev.uart_lcr, p.uart_mcr, p.uart_scr);
                 restored_apic_base = p.lapic.apic_base;
                 mmio_bus.restore_lapic(&p.lapic);
-                mmio_bus.restore_virtio(&p.virtio_devs);
+                // Restore VirtIO queues except RENDER_BASE (Venus is freshly attached and rebound by guest).
+                let non_venus_devs: alloc::vec::Vec<_> = p
+                    .virtio_devs
+                    .iter()
+                    .copied()
+                    .filter(|d| d.base_gpa != crate::svm_mmio::RENDER_BASE)
+                    .collect();
+                mmio_bus.restore_virtio(&non_venus_devs);
                 restored_pit.restore_state(p.pit_access, p.pit_periodic, p.pit_period, now_tsc);
                 // Keep guest TSC monotonic and continuous across capture -> restore (even after reboot).
                 wr_u64(v, VMCB_TSC_OFFSET, p.capture_tsc.wrapping_sub(now_tsc));
@@ -5567,9 +5577,30 @@ pub async fn run_installed_with_handoff(
                 vm_log.trim_end(),
                 serial_tail.trim_end(),
             );
-        }
-        if target.has_persistent_home() && !ok_status {
-            return Err("Linux session stopped. Check the home volume and guest image.".into());
+            // Report explicit non-zero guest exit codes (e.g. exit 78 missing marker or launcher error)
+            // for both temporary and persistent containers; ignore user-initiated close (missing/130/143).
+            if status.is_some() && status_txt != "130" && status_txt != "143" {
+                let last_line = vm_log
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(str::trim)
+                    .unwrap_or("");
+                return if last_line.is_empty() {
+                    Err(format!(
+                        "Linux container '{}' exited with status {}",
+                        target.label, status_txt
+                    ))
+                } else {
+                    Err(format!(
+                        "Linux container '{}' exited with status {}: {}",
+                        target.label, status_txt, last_line
+                    ))
+                };
+            }
+            if target.has_persistent_home() {
+                return Err("Linux session stopped. Check the home volume and guest image.".into());
+            }
         }
         Ok(())
     })

@@ -1086,6 +1086,8 @@ impl EditorUiState {
 pub struct FilesUiState {
     pub current_path: String,
     pub entries: Vec<FsDirEntry>,
+    pub show_hidden: bool,
+    pub page: usize,
     pub selected_path: String,
     pub intent_resolution: Option<cranos_runtime::intent::IntentResolution>,
     pub preview_path: String,
@@ -1102,6 +1104,8 @@ impl Default for FilesUiState {
         Self {
             current_path: String::from("vol0:/"),
             entries: Vec::new(),
+            show_hidden: false,
+            page: 0,
             selected_path: String::new(),
             intent_resolution: None,
             preview_path: String::new(),
@@ -1202,13 +1206,28 @@ pub fn format_clock_utc() -> String {
     alloc::format!("{:02}:{:02} UTC", r.hour, r.minute)
 }
 
+fn sort_dir_entries(entries: &mut [FsDirEntry]) {
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.starts_with('.').cmp(&b.name.starts_with('.')))
+            .then_with(|| {
+                a.name
+                    .as_bytes()
+                    .iter()
+                    .map(u8::to_ascii_lowercase)
+                    .cmp(b.name.as_bytes().iter().map(u8::to_ascii_lowercase))
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
 pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
     let p = path.trim();
-    if let Some(live) = crate::storage_bridge::try_list_dir_live(p) {
-        return live;
-    }
-    if p == "/ram" || p.starts_with("/ram/") {
-        let mut out: Vec<FsDirEntry> = crate::cranscript::ram_list()
+    let mut out = if let Some(live) = crate::storage_bridge::try_list_dir_live(p) {
+        live?
+    } else if p == "/ram" || p.starts_with("/ram/") {
+        crate::cranscript::ram_list()
             .into_iter()
             .map(|(name, sz)| FsDirEntry {
                 name: String::from(name.trim_start_matches("/ram/")),
@@ -1216,67 +1235,55 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 is_dir: false,
                 size: sz as u64,
             })
-            .collect();
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        return Ok(out);
-    }
-    if p.starts_with("/ntfs") {
+            .collect()
+    } else if p.starts_with("/ntfs") {
         let list = crate::ntfs::list_dir(p).map_err(String::from)?;
-        return Ok(list
-            .into_iter()
+        list.into_iter()
             .map(|e| FsDirEntry {
                 name: e.name,
                 inode: 0,
                 is_dir: e.is_dir,
                 size: e.size,
             })
-            .collect());
-    }
-    if p.starts_with("/data") {
+            .collect()
+    } else if p.starts_with("/data") {
         let list = crate::fat32::list_dir(p).map_err(String::from)?;
-        return Ok(list
-            .into_iter()
+        list.into_iter()
             .map(|(name, is_dir, sz)| FsDirEntry {
                 name,
                 inode: 0,
                 is_dir,
                 size: sz as u64,
             })
-            .collect());
-    }
-    if p.starts_with("/exfat") {
+            .collect()
+    } else if p.starts_with("/exfat") {
         let list = crate::exfat::list_dir(p).map_err(String::from)?;
-        return Ok(list
-            .into_iter()
+        list.into_iter()
             .map(|e| FsDirEntry {
                 name: e.name,
                 inode: 0,
                 is_dir: e.is_dir,
                 size: e.size,
             })
-            .collect());
-    }
-    if p.starts_with("/iso") {
+            .collect()
+    } else if p.starts_with("/iso") {
         let list = crate::iso9660::list_dir(p).map_err(String::from)?;
-        return Ok(list
-            .into_iter()
+        list.into_iter()
             .map(|e| FsDirEntry {
                 name: e.name,
                 inode: 0,
                 is_dir: e.is_dir,
                 size: e.size,
             })
-            .collect());
-    }
-    if p.starts_with("/esp") {
+            .collect()
+    } else if p.starts_with("/esp") {
         let rel = p
             .strip_prefix("/esp0")
             .or_else(|| p.strip_prefix("/esp"))
             .unwrap_or("/");
         let rel = if rel.is_empty() { "/" } else { rel };
         let list = crate::fat32::list_dir(rel).map_err(String::from)?;
-        return Ok(list
-            .into_iter()
+        list.into_iter()
             .filter(|(name, _, _)| !crate::wifi::is_restricted_secret_path(name))
             .map(|(name, is_dir, sz)| FsDirEntry {
                 name,
@@ -1284,9 +1291,12 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
                 is_dir,
                 size: sz as u64,
             })
-            .collect());
-    }
-    crate::ext4::list_dir(p).map_err(String::from)
+            .collect()
+    } else {
+        crate::ext4::list_dir(p).map_err(String::from)?
+    };
+    sort_dir_entries(&mut out);
+    Ok(out)
 }
 
 pub fn parent_dir(path: &str) -> String {

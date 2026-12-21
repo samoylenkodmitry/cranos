@@ -294,12 +294,17 @@ pub fn auto_guest_resources(
     };
 
     // Every container dynamically shares the physical AP pool (`vcpu_pool`); idle vCPUs
-    // park in HLT and consume zero physical cores. Scale automatically with host APs up
-    // to `MAX_VM_VCPUS` unless an explicit manual cap was configured.
+    // park in HLT and consume zero physical cores. Size each automatic container to at most
+    // half the host AP pool (clamped 2..=4) so 2-3 concurrent Linux containers never
+    // oversubscribe physical cores and trigger 2 ms preemption/ASID thrash, while keeping
+    // the per-container vCPU count deterministic for instant snapshot restore. Explicit
+    // `vcpus=N` (e.g. heavy VR game containers) may request up to `MAX_VM_VCPUS`.
     let desired_vcpus = if configured_vcpus > 0 {
         configured_vcpus as usize
+    } else if available_aps >= 4 {
+        (available_aps / 2).clamp(2, 4)
     } else {
-        available_aps.min(crate::mp_table::MAX_VM_VCPUS)
+        available_aps
     };
     let vcpus = if available_aps < 2 || desired_vcpus <= 1 {
         1

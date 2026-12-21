@@ -629,15 +629,54 @@ pub fn active_binding() -> Option<Binding> {
     windows().items.last().map(|w| w.channel.id)
 }
 
+static PENDING_HIBERNATE_CLOSES: crate::sync::SpinMutex<Vec<(u64, u64, bool, u64)>> =
+    crate::sync::SpinMutex::new(Vec::new());
+
+/// Force-closes any guest app whose graceful hibernate-on-close snapshot did not complete
+/// within its deadline (e.g. legacy images without `cranos_snap_wait`).
+pub fn poll_pending_closes(now_ns: u64) {
+    let mut expired = Vec::new();
+    {
+        let mut q = PENDING_HIBERNATE_CLOSES.lock();
+        let mut i = 0;
+        while i < q.len() {
+            let (surface, instance, app, deadline) = q[i];
+            let still_alive = windows().items.iter().any(|w| w.channel.id.surface == surface);
+            if !still_alive {
+                q.swap_remove(i);
+            } else if now_ns >= deadline {
+                q.swap_remove(i);
+                expired.push((instance, app));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for (instance, app) in expired {
+        crate::tools::close_guest(instance, app);
+    }
+}
+
 pub fn close(surface: u64) {
     let target = windows()
         .items
         .iter()
         .find(|w| w.channel.id.surface == surface)
-        .map(|w| (w.channel.id, w.is_app_window()));
-    if let Some((id, app)) = target {
+        .map(|w| (w.channel.id, w.is_app_window(), w.channel.frames));
+    if let Some((id, app, frames)) = target {
         if id.instance == 0 {
             crate::remote_window::close_active(true);
+        } else if app
+            && frames > 0
+            && !crate::zygote_bridge::is_zygote_host(id)
+            && (crate::svm_smp::request_app_snapshot_by_surface(surface, true)
+                || crate::svm::request_single_vcpu_snapshot_by_surface(surface, true))
+        {
+            let deadline = crate::cpu::now_nanos().saturating_add(2_000_000_000);
+            let mut q = PENDING_HIBERNATE_CLOSES.lock();
+            if !q.iter().any(|e| e.0 == surface) {
+                q.push((surface, id.instance, app, deadline));
+            }
         } else {
             crate::tools::close_guest(id.instance, app);
         }

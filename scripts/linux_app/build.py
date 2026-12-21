@@ -99,6 +99,10 @@ class Image:
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "x11.c",
                         "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         self.binary(bridge, "x11")
+        snap_wait = build / "cranos_snap_wait"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_snap_wait.c",
+                        "-o", snap_wait], check=True)
+        self.binary(snap_wait, "cranos_snap_wait")
         for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
             self.binary("/usr/bin/" + program)

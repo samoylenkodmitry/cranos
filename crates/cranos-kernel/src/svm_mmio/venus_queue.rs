@@ -220,7 +220,21 @@ impl VenusDevice {
                 err_reply
             };
             for &(addr, len) in &pending.descs {
-                let _ = npt.ensure_ram_range_mapped_with(addr, len, &mut alloc_frame);
+                let _ = npt.ensure_ram_range_writable_with(
+                    addr,
+                    len,
+                    &mut alloc_frame,
+                    &mut flush_tlb,
+                );
+            }
+            if self.dev.queues[0].ready && self.dev.queues[0].num > 0 {
+                let used_bytes = 6usize + usize::from(self.dev.queues[0].num) * 8;
+                let _ = npt.ensure_ram_range_writable_with(
+                    self.dev.queues[0].device,
+                    used_bytes,
+                    &mut alloc_frame,
+                    &mut flush_tlb,
+                );
             }
             let written = unsafe { write_reply_descs(&pending.descs, &reply_bytes, mem) };
             if unsafe { self.dev.queues[0].push_used(mem, pending.head, written) } {

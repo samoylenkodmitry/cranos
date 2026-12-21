@@ -43,7 +43,7 @@ const VIRTIO_BLK_RW_END: u64 = VIRTIO_BLK_RW_MMIO_BASE + 0x200;
 const VOLUME_BASE: u64 = 0xD000_4000;
 const VOLUME_END: u64 = VOLUME_BASE + 0x200;
 
-const RENDER_BASE: u64 = 0xD000_3000;
+pub(crate) const RENDER_BASE: u64 = 0xD000_3000;
 const RENDER_END: u64 = RENDER_BASE + 0x200;
 /// Base GPA of the GPU-service micro-VM `virtio-console` control stream (`IRQ 3`).
 pub const GPU_CTRL_BASE: u64 = 0xD000_5000;
@@ -70,6 +70,7 @@ const VIRTIO_VENDOR_CRAN: u32 = 0x4352_414E;
 const VIRTIO_DEV_BLK: u32 = 2;
 const VIRTIO_DEV_CONSOLE: u32 = 3;
 const VIRTIO_BLK_F_RO: u32 = 1 << 5;
+const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
@@ -337,6 +338,7 @@ pub struct ApBlkChannel {
     dst_ptr: AtomicPtr<u8>,
     dst_len: AtomicUsize,
     is_write: AtomicBool,
+    is_flush: AtomicBool,
     failed: AtomicBool,
 }
 
@@ -348,6 +350,7 @@ impl ApBlkChannel {
             dst_ptr: AtomicPtr::new(core::ptr::null_mut()),
             dst_len: AtomicUsize::new(0),
             is_write: AtomicBool::new(false),
+            is_flush: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         }
     }
@@ -365,6 +368,7 @@ impl ApBlkChannel {
     /// Resets the channel to `Idle` before starting a new dedicated AP session.
     pub fn reset(&self) {
         self.is_write.store(false, Ordering::Relaxed);
+        self.is_flush.store(false, Ordering::Relaxed);
         self.failed.store(false, Ordering::Relaxed);
         self.mailbox.reset();
     }
@@ -403,23 +407,28 @@ impl ApBlkChannel {
         true
     }
 
-    /// Called on BSP to service one pending AP `virtio-blk` read or write against `volume`.
+    /// Called on BSP to service one pending AP `virtio-blk` read, write, or flush against `volume`.
     pub fn service_volume_once(&self, volume: &mut crate::guest_volume::Volume) -> bool {
         if !self.mailbox.has_pending() {
             return false;
         }
-        let offset = self.offset.load(Ordering::Relaxed);
-        let ptr = self.dst_ptr.load(Ordering::Relaxed);
-        let len = self.dst_len.load(Ordering::Relaxed);
-        let is_write = self.is_write.load(Ordering::Relaxed);
-        let ok = if ptr.is_null() {
-            false
-        } else if is_write {
-            let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-            volume.write(offset, src)
+        let is_flush = self.is_flush.load(Ordering::Relaxed);
+        let ok = if is_flush {
+            volume.flush()
         } else {
-            let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-            volume.read(offset, dst)
+            let offset = self.offset.load(Ordering::Relaxed);
+            let ptr = self.dst_ptr.load(Ordering::Relaxed);
+            let len = self.dst_len.load(Ordering::Relaxed);
+            let is_write = self.is_write.load(Ordering::Relaxed);
+            if ptr.is_null() {
+                false
+            } else if is_write {
+                let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+                volume.write(offset, src)
+            } else {
+                let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+                volume.read(offset, dst)
+            }
         };
         if volume.failed() {
             self.failed.store(true, Ordering::Release);
@@ -436,6 +445,28 @@ impl ApBlkChannel {
         self.dst_ptr.store(ptr, Ordering::Relaxed);
         self.dst_len.store(len, Ordering::Relaxed);
         self.is_write.store(is_write, Ordering::Relaxed);
+        self.is_flush.store(false, Ordering::Relaxed);
+        if !self.mailbox.submit() {
+            return false;
+        }
+        crate::smp::wake_bsp();
+        loop {
+            if let Some(ok) = self.mailbox.poll_result() {
+                return ok;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn flush_blocking(&self) -> bool {
+        if self.mailbox.is_aborted() {
+            return false;
+        }
+        self.offset.store(0, Ordering::Relaxed);
+        self.dst_ptr.store(core::ptr::null_mut(), Ordering::Relaxed);
+        self.dst_len.store(0, Ordering::Relaxed);
+        self.is_write.store(false, Ordering::Relaxed);
+        self.is_flush.store(true, Ordering::Relaxed);
         if !self.mailbox.submit() {
             return false;
         }
@@ -574,6 +605,14 @@ impl BlkBacking<'_> {
             _ => false,
         }
     }
+
+    fn flush(&mut self) -> bool {
+        match self {
+            Self::Volume(v) => v.flush(),
+            Self::ApVolumeProxy { channel, .. } => channel.flush_blocking(),
+            Self::RamRw(_) | Self::Slice(_) | Self::File(_) | Self::ApProxy { .. } | Self::StoragePartProxy { .. } => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -627,7 +666,7 @@ impl<'a> MmioBus<'a> {
 
     /// Creates an MMIO bus with read-only (`0xD000_1000`) and optional read-write (`0xD000_2000`) disks.
     pub fn new_with_rw(blk_ro: BlkBacking<'a>, blk_rw_backing: BlkBacking<'a>, console_rx: &'a [u8]) -> Self {
-        let rw_feat = if blk_rw_backing.is_writable() { 0 } else { VIRTIO_BLK_F_RO };
+        let rw_feat = if blk_rw_backing.is_writable() { VIRTIO_BLK_F_FLUSH } else { VIRTIO_BLK_F_RO };
         Self {
             lapic_tpr: 0,
             lapic_ldr: 0,
@@ -828,12 +867,12 @@ impl<'a> MmioBus<'a> {
     }
 
     pub fn attach_volume(&mut self, volume: crate::guest_volume::Volume) {
-        self.volume = Some((VirtioMmioDev::new(VIRTIO_DEV_BLK, 0, 1), BlkBacking::Volume(volume)));
+        self.volume = Some((VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_FLUSH, 1), BlkBacking::Volume(volume)));
     }
 
     pub fn attach_volume_proxy(&mut self, len: u64, channel: &'a ApBlkChannel) {
         self.volume = Some((
-            VirtioMmioDev::new(VIRTIO_DEV_BLK, 0, 1),
+            VirtioMmioDev::new(VIRTIO_DEV_BLK, VIRTIO_BLK_F_FLUSH, 1),
             BlkBacking::ApVolumeProxy { len, channel },
         ));
     }
@@ -1670,9 +1709,8 @@ unsafe fn service_blk_dev(
                         }
                     }
                     (Some(VIRTIO_BLK_T_FLUSH), _) => {
-                        // A persistent write already waits for the namespace flush.
-                        let failed = matches!(backing, BlkBacking::Volume(v) if v.failed());
-                        (if failed { VIRTIO_BLK_S_IOERR } else { VIRTIO_BLK_S_OK }, 1)
+                        let ok = backing.flush();
+                        (if ok { VIRTIO_BLK_S_OK } else { VIRTIO_BLK_S_IOERR }, 1)
                     }
                     (Some(VIRTIO_BLK_T_GET_ID), _) if count >= 3 => {
                         let (d_addr, d_len, d_flags) = chain[1];

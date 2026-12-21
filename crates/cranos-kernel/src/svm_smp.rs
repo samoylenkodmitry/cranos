@@ -21,10 +21,15 @@ use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::surface::Binding;
-use cranos_runtime::vcpu_sched::DEFAULT_SLICE_US;
+use cranos_runtime::vcpu_sched::{DEFAULT_SLICE_US, InitialVcpuState};
 use cranos_runtime::vlapic::{
-    APIC_BASE_EN, APIC_BASE_EXTD, HaltPollState, IcrAction, IpiDest, VirtualLapic,
+    APIC_BASE_EN, APIC_BASE_EXTD, HaltPollState, IcrAction, IpiDest, VirtualLapic, VlapicState,
     X2APIC_MSR_BASE, X2APIC_MSR_END, pci_msi_ipi_dest,
+};
+use cranos_runtime::vm_snapshot::{
+    DeviceSnapshot, HC_SNAPSHOT_POLL, HC_SNAPSHOT_READY, LapicSnapshot, PlatformSnapshot,
+    SNAP_FLAG_EXIT_AFTER_CAPTURE, SNAP_FLAG_LIVE_SESSION, SmpVcpuSnapshot, SnapshotCookie,
+    VcpuSnapshot,
 };
 
 pub(crate) use pool::vcpu_pool_stats_json;
@@ -47,9 +52,10 @@ use crate::svm::{
     SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SFMASK, SAVE_SS, SAVE_STAR, SAVE_TR, SvmProbePages,
     Uart16550, V_INTR_MASKING, VMCB_CLEAN, VMCB_CLEAN_ALL, VMCB_CLEAN_CRX, VMCB_CLEAN_INTERCEPTS,
     VMCB_CLEAN_NP, VMCB_CLEAN_TPR_IRQ, VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1,
-    VMCB_EXITINFO2, VMCB_GUEST_ASID, VMCB_INT_CTL, VMCB_INT_SHADOW, VMCB_INTERCEPT_EXCEPTIONS,
+    VMCB_EXITINFO2, VMCB_EXITINTINFO, VMCB_GUEST_ASID, VMCB_INT_CTL, VMCB_INT_SHADOW, VMCB_INTERCEPT_EXCEPTIONS,
     VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA, VMCB_MSRPM_BASE_PA, VMCB_N_CR3,
-    VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMEXIT_CPUID, VMEXIT_HLT, VMEXIT_INTR,
+    VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMCB_TSC_OFFSET, VMEXIT_CPUID, VMEXIT_HLT,
+    VMEXIT_INTR,
     VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL, VMEXIT_XSETBV,
     Window, XsaveState, fill_alpha_opaque_swar, handle_clipboard_get, handle_clipboard_poll,
     handle_clipboard_put, handle_gpu_svc_recv, handle_gpu_svc_send,
@@ -108,8 +114,45 @@ static SMP_SVC_DONE: AtomicBool = AtomicBool::new(true);
 static SMP_SVC_STATS_READY: AtomicBool = AtomicBool::new(false);
 static SMP_APP_INSTANCES: [AtomicU64; MAX_SMP_APP_SLOTS] =
     [const { AtomicU64::new(0) }; MAX_SMP_APP_SLOTS];
+static SMP_APP_SURFACES: [AtomicU64; MAX_SMP_APP_SLOTS] =
+    [const { AtomicU64::new(0) }; MAX_SMP_APP_SLOTS];
+static SMP_APP_SNAPSHOT_CMD: [AtomicU32; MAX_SMP_APP_SLOTS] =
+    [const { AtomicU32::new(0) }; MAX_SMP_APP_SLOTS];
 pub static SMP_APP_BLK_CHANNELS: [ApBlkChannel; MAX_SMP_APP_SLOTS] =
     [const { ApBlkChannel::new() }; MAX_SMP_APP_SLOTS];
+
+/// Requests a clean live suspend-to-snapshot on the running pooled SMP app owning `surface_id`.
+/// `exit_after == true` asks the guest supervisor to hibernate and close cleanly (`cmd = 2`);
+/// `exit_after == false` captures a checkpoint while keeping the app running (`cmd = 1`).
+pub fn request_app_snapshot_by_surface(surface_id: u64, exit_after: bool) -> bool {
+    let cmd = if exit_after { 2 } else { 1 };
+    for i in 0..MAX_SMP_APP_SLOTS {
+        if SMP_APP_ACTIVE[i].load(Ordering::Acquire)
+            && SMP_APP_SURFACES[i].load(Ordering::Acquire) == surface_id
+        {
+            SMP_APP_SNAPSHOT_CMD[i].store(cmd, Ordering::Release);
+            let _ = pool::wake_vm_vcpu(i, 0);
+            return true;
+        }
+    }
+    false
+}
+
+/// Requests a live snapshot on the first active pooled SMP app slot (used by `POST /vm/snapshot/app`).
+pub fn request_active_app_snapshot(exit_after: bool) -> Option<u64> {
+    let cmd = if exit_after { 2 } else { 1 };
+    for i in 0..MAX_SMP_APP_SLOTS {
+        if SMP_APP_ACTIVE[i].load(Ordering::Acquire) {
+            let sid = SMP_APP_SURFACES[i].load(Ordering::Acquire);
+            if sid != 0 {
+                SMP_APP_SNAPSHOT_CMD[i].store(cmd, Ordering::Release);
+                let _ = pool::wake_vm_vcpu(i, 0);
+                return Some(sid);
+            }
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -259,6 +302,8 @@ pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
     match slot {
         SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => {
             SMP_APP_INSTANCES[i].store(0, Ordering::Release);
+            SMP_APP_SURFACES[i].store(0, Ordering::Release);
+            SMP_APP_SNAPSHOT_CMD[i].store(0, Ordering::Release);
             SMP_PROXY_PENDING[i].store(false, Ordering::Release);
             SMP_APP_ACTIVE[i].store(false, Ordering::Release);
         }
@@ -464,6 +509,13 @@ impl VcpuNotify {
     }
 
     #[inline]
+    fn restore_irr(&self, irr: [u64; 4]) {
+        for (slot, val) in self.irr.iter().zip(irr.iter()) {
+            slot.store(*val, Ordering::Release);
+        }
+    }
+
+    #[inline]
     fn snapshot_irr_if_nonempty(&self) -> Option<[u64; 4]> {
         let out = self.snapshot_irr();
         ((out[0] | out[1] | out[2] | out[3]) != 0).then_some(out)
@@ -652,6 +704,7 @@ pub(crate) struct SmpDevices<'a> {
     pub pic_imr: u8,
     pub next_device_irq: usize,
     pub shutdown: Option<u64>,
+    pub captured_snapshot_us: u64,
     pub window_presents: u32,
     pub window_rejected: u32,
     pub window_w: u32,
@@ -703,11 +756,23 @@ pub(super) struct SmpShared<'a> {
     pub(crate) vcpu0_dev_irq_hint: AtomicBool,
     pub(crate) stop: AtomicBool,
     pub(crate) live_vcpus: AtomicU32,
+    pub(crate) cow_active: AtomicBool,
+    pub(crate) snapshot_freeze: AtomicBool,
+    snapshot_req_vcpu: AtomicU32,
+    snapshot_req_cookie_gva: AtomicU64,
+    snapshot_req_flags: AtomicU64,
+    snapshot_req_cr3: AtomicU64,
+    snapshot_req_next_rip: AtomicU64,
     notify: [VcpuNotify; MAX_VM_VCPUS],
     proxy: BspVmProxy,
 }
 
 impl<'a> SmpShared<'a> {
+    #[inline]
+    pub(super) fn is_snapshot_frozen(&self) -> bool {
+        self.snapshot_freeze.load(Ordering::Acquire)
+    }
+
     #[inline]
     fn exit_stats(&self) -> &'static AtomicExitStats {
         match self.slot {
@@ -722,11 +787,51 @@ impl<'a> SmpShared<'a> {
     }
 
     fn ensure_ram_mapped(&self, gpa: u64, len: usize) {
+        if self.cow_active.load(Ordering::Acquire) {
+            let mut upgraded = false;
+            {
+                let mut guard = self.npt.lock();
+                if let Some(npt) = guard.as_mut() {
+                    let _ = npt.ensure_ram_range_writable_with(
+                        gpa,
+                        len,
+                        || self.alloc_sparse_frame(),
+                        || {
+                            upgraded = true;
+                        },
+                    );
+                }
+            }
+            if upgraded {
+                let _ = self.bump_npt_gen(u8::MAX);
+            }
+            return;
+        }
         if let Some(ref bm) = self.demand_bitmap
             && !bm.is_range_mapped(gpa, len)
             && let Some(npt) = self.npt.lock().as_mut()
         {
             let _ = npt.ensure_ram_range_mapped_with(gpa, len, || self.alloc_sparse_frame());
+        }
+    }
+
+    /// Privatizes any read-only CoW snapshot 2 MiB chunks backing guest virtual range `gva..gva+len`
+    /// before a host hypercall writes directly into guest physical memory via `GuestMemTable`.
+    unsafe fn ensure_gva_range_writable(&self, cr3: u64, gva: u64, len: usize) {
+        if len == 0 || !self.cow_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut off = 0usize;
+        while off < len {
+            let Some(cur) = gva.checked_add(off as u64) else {
+                break;
+            };
+            let page_rem = 0x1000usize - ((cur as usize) & 0xFFF);
+            let chunk = (len - off).min(page_rem);
+            if let Some(gpa) = unsafe { crate::svm_mmio::translate_gva(&self.mem, cr3, cur) } {
+                self.ensure_ram_mapped(gpa, chunk);
+            }
+            off += chunk;
         }
     }
 
@@ -1292,6 +1397,81 @@ impl VcpuExecContext {
         self.initialized = true;
         true
     }
+
+    /// Initializes a vCPU directly from a `CRANSNP2`/`v3` snapshot (skipping real-mode/SIPI boot).
+    unsafe fn from_snapshot(
+        vcpu_id: u8,
+        vmcb_pa: u64,
+        asid: u32,
+        shared: &SmpShared<'_>,
+        vc_snap: &VcpuSnapshot,
+        smp_meta: Option<&SmpVcpuSnapshot>,
+        capture_tsc: u64,
+        now_tsc: u64,
+        intercept_xsetbv: bool,
+    ) -> Self {
+        let mut ctx = Self::new(vcpu_id, vmcb_pa, asid, 0, 0, 0, shared.tsc_hz);
+        let initialized = smp_meta.map_or(vcpu_id == 0, |m| m.initialized);
+        if !initialized {
+            return ctx;
+        }
+        unsafe {
+            core::ptr::write_bytes(vmcb_pa as *mut u8, 0, 4096);
+            wr_u32(vmcb_pa, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
+            wr_u32(vmcb_pa, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+            wr_u32(
+                vmcb_pa,
+                VMCB_INTERCEPT_MISC2,
+                (1 << 0) | (1 << 1) | if intercept_xsetbv { INTERCEPT_XSETBV } else { 0 },
+            );
+            wr_u32(vmcb_pa, VMCB_INT_CTL, V_INTR_MASKING);
+            wr_u64(vmcb_pa, VMCB_IOPM_BASE_PA, shared.iopm_pa);
+            wr_u64(vmcb_pa, VMCB_MSRPM_BASE_PA, shared.msrpm_pa);
+            wr_u32(vmcb_pa, VMCB_GUEST_ASID, asid.max(1));
+            wr_u8(vmcb_pa, VMCB_TLB_CONTROL, 1);
+            wr_u64(vmcb_pa, VMCB_NP_ENABLE, 1);
+            wr_u64(vmcb_pa, VMCB_N_CR3, shared.npt_root_pa);
+            wr_u64(
+                vmcb_pa,
+                VMCB_TSC_OFFSET,
+                capture_tsc.wrapping_sub(now_tsc),
+            );
+            crate::vm_snapshot_host::restore_vcpu_to_vmcb_full(
+                vmcb_pa,
+                vc_snap,
+                &mut ctx.regs,
+                &mut ctx.guest_fx,
+                &mut ctx.guest_xcr0,
+            );
+        }
+        if let Some(meta) = smp_meta {
+            ctx.apic_base = meta.apic_base;
+            ctx.halted = meta.halted && !meta.capturing;
+            ctx.vlapic.restore_state(
+                &VlapicState {
+                    x2apic: meta.x2apic,
+                    tpr: meta.lapic.tpr,
+                    ldr: meta.lapic.ldr,
+                    dfr: meta.lapic.dfr,
+                    svr: meta.lapic.svr,
+                    icr_lo: meta.lapic.icr_lo,
+                    icr_hi: meta.lapic.icr_hi,
+                    lvt: meta.lapic.lvt,
+                    timer_init: meta.lapic.timer_init,
+                    timer_dcr: meta.lapic.timer_dcr,
+                    timer_remaining_tsc: meta.timer_remaining_tsc,
+                    timer_period_tsc: meta.timer_period_tsc,
+                    isr: meta.isr,
+                },
+                now_tsc,
+            );
+        }
+        ctx.local_npt_gen = shared.npt_gen.load(Ordering::Acquire);
+        ctx.vmcb_asid = ctx.asid.max(1);
+        ctx.vmcb_clean = 0;
+        ctx.initialized = true;
+        ctx
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1403,7 +1583,10 @@ pub(super) unsafe fn run_vcpu_slice(
             }
             let now = core::arch::x86_64::_rdtsc();
             if let Some(ap_idx) = pool_ap_idx {
-                if pool::is_worker_draining_fast(ap_idx) {
+                let eventinj_pending = (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) != 0;
+                if (!eventinj_pending && shared.snapshot_freeze.load(Ordering::Acquire))
+                    || pool::is_worker_draining_fast(ap_idx)
+                {
                     slice_result = VcpuSliceResult::Preempted;
                     break;
                 }
@@ -1770,6 +1953,13 @@ pub(super) unsafe fn run_vcpu_slice(
             let exit_code = rd_u64(v, VMCB_EXITCODE);
             let exit_info1 = rd_u64(v, VMCB_EXITINFO1);
             let exit_info2 = rd_u64(v, VMCB_EXITINFO2);
+            let exit_int_info = rd_u64(v, VMCB_EXITINTINFO);
+            if (exit_int_info & (1 << 31)) != 0 {
+                // AMD APM §15.20: Event delivery (e.g. LAPIC timer/IPI vector) was intercepted
+                // by a VMEXIT such as a CoW VMEXIT_NPF on kernel stack push. Re-inject it into
+                // VMCB_EVENTINJ so the interrupt is never dropped and vlapic.isr never wedges.
+                wr_u64(v, VMCB_EVENTINJ, exit_int_info);
+            }
 
             match exit_code {
                 VMEXIT_INTR | VMEXIT_NMI => {
@@ -2109,32 +2299,48 @@ pub(super) unsafe fn run_vcpu_slice(
                         && shared.mem.layout().gpa_to_offset(exit_info2, 1).is_some()
                     {
                         let mut cow_upgraded = false;
+                        let flush_ctrl = if ap.flush_by_asid { 3u8 } else { 1u8 };
                         let handled = {
                             let mut npt_guard = shared.npt.lock();
                             if let Some(npt) = npt_guard.as_mut() {
-                                if (exit_info1 & 0x03) == 0x03 && npt.is_cow_gpa(exit_info2) {
-                                    let flush_ctrl = if ap.flush_by_asid { 3u8 } else { 1u8 };
-                                    if matches!(
-                                        npt.fault_cow_write_with(
-                                            exit_info2,
-                                            || shared.alloc_sparse_frame(),
-                                            || {
-                                                wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
-                                                vmcb_clean &= !VMCB_CLEAN_NP;
-                                            },
-                                        ),
-                                        Ok(true)
-                                    ) {
-                                        cow_upgraded = true;
-                                        true
+                                if (exit_info1 & 0x03) == 0x03 {
+                                    if npt.is_cow_gpa(exit_info2) {
+                                        if matches!(
+                                            npt.fault_cow_write_with(
+                                                exit_info2,
+                                                || shared.alloc_sparse_frame(),
+                                                || {
+                                                    wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                                    vmcb_clean &= !VMCB_CLEAN_NP;
+                                                },
+                                            ),
+                                            Ok(true)
+                                        ) {
+                                            cow_upgraded = true;
+                                            true
+                                        } else {
+                                            false
+                                        }
                                     } else {
-                                        false
+                                        // Another vCPU already upgraded this CoW leaf to RW; flush
+                                        // this vCPU's stale RO NPT TLB entry and retry instruction.
+                                        wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                        vmcb_clean &= !VMCB_CLEAN_NP;
+                                        true
                                     }
                                 } else {
-                                    npt.fault_demand_ram_with(exit_info2, || {
+                                    match npt.fault_demand_ram_with(exit_info2, || {
                                         shared.alloc_sparse_frame()
-                                    })
-                                    .unwrap_or(false)
+                                    }) {
+                                        Ok(true) => true,
+                                        Ok(false) => {
+                                            // Another vCPU already populated this demand chunk.
+                                            wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                            vmcb_clean &= !VMCB_CLEAN_NP;
+                                            true
+                                        }
+                                        Err(_) => false,
+                                    }
                                 }
                             } else {
                                 false
@@ -2400,6 +2606,9 @@ pub(super) unsafe fn run_vcpu_slice(
                                 let cr3 = rd_u64(v, SAVE_CR3);
                                 let gpa =
                                     crate::svm_mmio::packet_page(&shared.mem, cr3, regs.rbx)?;
+                                if hc == HC_NET_RECV {
+                                    shared.ensure_ram_mapped(gpa, len);
+                                }
                                 let (host, avail) = shared.mem.translate_chunk(gpa, len)?;
                                 if avail < len {
                                     return None;
@@ -2426,6 +2635,9 @@ pub(super) unsafe fn run_vcpu_slice(
                                 let cr3 = rd_u64(v, SAVE_CR3);
                                 let gpa =
                                     crate::svm_mmio::packet_page(&shared.mem, cr3, regs.rbx)?;
+                                if hc == HC_USB_NET_RECV {
+                                    shared.ensure_ram_mapped(gpa, len);
+                                }
                                 let (host, avail) = shared.mem.translate_chunk(gpa, len)?;
                                 if avail < len {
                                     return None;
@@ -2555,6 +2767,54 @@ pub(super) unsafe fn run_vcpu_slice(
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
+                        HC_SNAPSHOT_POLL => {
+                            let val = match shared.pooled_slot {
+                                Some(slot_idx) if slot_idx < MAX_SMP_APP_SLOTS => {
+                                    SMP_APP_SNAPSHOT_CMD[slot_idx].load(Ordering::Acquire) as u64
+                                }
+                                _ => 0,
+                            };
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                        HC_SNAPSHOT_READY => {
+                            if let Some(slot_idx) = shared.pooled_slot
+                                && shared
+                                    .snapshot_req_vcpu
+                                    .compare_exchange(
+                                        u32::MAX,
+                                        vcpu_id as u32,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            {
+                                let cr3 = rd_u64(v, SAVE_CR3);
+                                shared
+                                    .snapshot_req_cookie_gva
+                                    .store(regs.rbx, Ordering::Relaxed);
+                                shared
+                                    .snapshot_req_flags
+                                    .store(regs.rcx, Ordering::Relaxed);
+                                shared.snapshot_req_cr3.store(cr3, Ordering::Relaxed);
+                                shared
+                                    .snapshot_req_next_rip
+                                    .store(next_pc, Ordering::Relaxed);
+                                // Original VM resumes cleanly with `rax = 0`; captured snapshot
+                                // records `rax = 1` on this vCPU so restored clones know they
+                                // woke up from a snapshot.
+                                wr_u64(v, SAVE_RAX, 0);
+                                wr_u64(v, SAVE_RIP, next_pc);
+                                shared.snapshot_freeze.store(true, Ordering::Release);
+                                pool::wake_running_vm_vcpus(slot_idx, Some(vcpu_id));
+                                crate::smp::wake_bsp();
+                                slice_result = VcpuSliceResult::Preempted;
+                                break;
+                            } else {
+                                wr_u64(v, SAVE_RAX, u64::MAX);
+                                wr_u64(v, SAVE_RIP, next_pc);
+                            }
+                        }
                         HC_ZYGOTE_HELLO => {
                             let val = if let Some(Window::Application(id, ..)) = shared.window
                                 && crate::zygote_bridge::is_zygote_host(id)
@@ -2571,6 +2831,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                 && crate::zygote_bridge::is_zygote_host(id)
                             {
                                 let cr3 = rd_u64(v, SAVE_CR3);
+                                shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rcx as usize);
                                 handle_zygote_recv(id, &shared.mem, cr3, regs.rbx, regs.rcx as usize)
                                     .unwrap_or(u64::MAX)
                             } else {
@@ -2595,6 +2856,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         HC_VFS_RO => {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rcx as usize);
                                 shared
                                     .proxy
                                     .call(
@@ -2618,6 +2880,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         HC_OPEN_INBOX_POLL => {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rcx as usize);
                                 handle_open_inbox_poll(
                                     id,
                                     &shared.mem,
@@ -2636,6 +2899,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         HC_OPEN_INBOX_READ => {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rdx as usize);
                                 handle_open_inbox_read(
                                     id,
                                     &shared.mem,
@@ -2680,6 +2944,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         HC_CLIPBOARD_GET => {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rdx as usize);
                                 handle_clipboard_get(
                                     id,
                                     &shared.mem,
@@ -2934,6 +3199,7 @@ pub(super) unsafe fn run_vcpu_slice(
         }
     }
 
+    shared.exit_stats().flush_from(local_exits);
     vc.guest_xcr0 = guest_xcr0;
     vc.apic_base = apic_base;
     vc.local_npt_gen = local_npt_gen;
@@ -3024,6 +3290,12 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
     }
 }
 
+pub(crate) struct SmpSnapshotCaptureCfg {
+    pub app_key: String,
+    pub image_size: u64,
+    pub persist_to_store: bool,
+}
+
 pub(crate) struct SmpRunArgs<'a> {
     pub reservation: SmpVcpuReservation,
     pub pages: &'static SvmProbePages,
@@ -3043,6 +3315,225 @@ pub(crate) struct SmpRunArgs<'a> {
     pub devices: SmpDevices<'a>,
     pub bsp_blk_ro: Option<crate::ext4::OpenFile>,
     pub bsp_volume: Option<crate::guest_volume::Volume>,
+    pub snapshot_capture: Option<SmpSnapshotCaptureCfg>,
+    pub snapshot_restore: Option<(Arc<crate::vm_snapshot_host::LiveVmSnapshot>, SnapshotCookie)>,
+}
+
+/// Captures an atomic multi-vCPU `CRANSNP2`/`v3` snapshot on BSP while every vCPU of `slot_idx`
+/// is frozen and quiesced in `pool`. Returns `true` when the guest requested exit-after-capture.
+unsafe fn perform_pooled_snapshot_capture(
+    slot_idx: usize,
+    shared: &SmpShared<'_>,
+    vcpus: &[UnsafeCell<VcpuExecContext>],
+    bsp_blk_file: &mut Option<crate::ext4::OpenFile>,
+    bsp_vol: &mut Option<crate::guest_volume::Volume>,
+    capture_cfg: Option<&SmpSnapshotCaptureCfg>,
+) -> bool {
+    let t0 = crate::cpu::now_nanos();
+    pool::freeze_pooled_vm(slot_idx, || {
+        if let Some(file) = bsp_blk_file.as_mut() {
+            let _ = SMP_APP_BLK_CHANNELS[slot_idx].service_once(file);
+        }
+        if let Some(vol) = bsp_vol.as_mut() {
+            let _ = SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(vol);
+        }
+        let _ = shared.proxy.service_once();
+    });
+
+    let req_vcpu = shared.snapshot_req_vcpu.load(Ordering::Acquire) as usize;
+    let cookie_gva = shared.snapshot_req_cookie_gva.load(Ordering::Relaxed);
+    let flags = shared.snapshot_req_flags.load(Ordering::Relaxed);
+    let cr3 = shared.snapshot_req_cr3.load(Ordering::Relaxed);
+    let next_rip = shared.snapshot_req_next_rip.load(Ordering::Relaxed);
+    let exit_after = (flags & SNAP_FLAG_EXIT_AFTER_CAPTURE) != 0;
+
+    // Flush saved home volume and read its ext4 superblock fingerprint while guest is frozen!
+    let home_write_seq = match bsp_vol.as_mut() {
+        Some(vol) => {
+            let _ = vol.flush();
+            vol.superblock_fingerprint()
+        }
+        None => 0,
+    };
+
+    let host_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let v0_tsc_off = vcpus
+        .first()
+        .map_or(0, |c| unsafe { rd_u64((*c.get()).vmcb_pa, VMCB_TSC_OFFSET) });
+    let capture_tsc = host_tsc.wrapping_add(v0_tsc_off);
+    let cookie_gpa = if cookie_gva != 0 {
+        unsafe { crate::svm_mmio::packet_page(&shared.mem, cr3, cookie_gva) }.unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut vcpu_snaps = Vec::with_capacity(vcpus.len());
+    let mut smp_vcpus = Vec::with_capacity(vcpus.len());
+    for (i, cell) in vcpus.iter().enumerate() {
+        let vc = unsafe { &*cell.get() };
+        let is_cap = i == req_vcpu;
+        let vc_snap = if vc.initialized {
+            let rip = if is_cap {
+                next_rip
+            } else {
+                unsafe { rd_u64(vc.vmcb_pa, SAVE_RIP) }
+            };
+            let rax = if is_cap {
+                1u64
+            } else {
+                unsafe { rd_u64(vc.vmcb_pa, SAVE_RAX) }
+            };
+            unsafe {
+                crate::vm_snapshot_host::capture_vcpu_from_vmcb_id(
+                    i as u8,
+                    vc.vmcb_pa,
+                    &vc.regs,
+                    &vc.guest_fx,
+                    vc.guest_xcr0,
+                    rip,
+                    rax,
+                )
+            }
+        } else {
+            VcpuSnapshot {
+                vcpu_id: i as u8,
+                ..VcpuSnapshot::default()
+            }
+        };
+        vcpu_snaps.push(vc_snap);
+
+        let vst = vc.vlapic.snapshot_state(host_tsc);
+        let irr = shared.notify[i].snapshot_irr();
+        smp_vcpus.push(SmpVcpuSnapshot {
+            apic_base: vc.apic_base,
+            x2apic: vst.x2apic,
+            lapic: LapicSnapshot {
+                apic_base: vc.apic_base,
+                tpr: vst.tpr,
+                ldr: vst.ldr,
+                dfr: vst.dfr,
+                svr: vst.svr,
+                icr_lo: vst.icr_lo,
+                icr_hi: vst.icr_hi,
+                lvt: vst.lvt,
+                timer_init: vst.timer_init,
+                timer_dcr: vst.timer_dcr,
+            },
+            timer_remaining_tsc: vst.timer_remaining_tsc,
+            timer_period_tsc: vst.timer_period_tsc,
+            isr: vst.isr,
+            irr,
+            initialized: vc.initialized,
+            halted: vc.halted,
+            capturing: is_cap,
+        });
+    }
+
+    let (device_snap, platform_snap) = {
+        let dev = shared.devices.lock();
+        let (pit_access, pit_periodic, pit_period) = dev.pit.snapshot_state();
+        let mut virtio_devs = dev.mmio_bus.snapshot_virtio();
+        // Live Venus/virtio-gpu is unbound before snapshot and re-probed against a fresh grant on restore.
+        virtio_devs.retain(|d| d.base_gpa != crate::svm_mmio::RENDER_BASE);
+        let (uart_ier, uart_lcr, uart_mcr, uart_scr) = dev.uart.snapshot_state();
+        let dev_snap = DeviceSnapshot {
+            pic_master_imr: dev.pic_imr,
+            pic_slave_imr: 0xFF,
+            pic_master_vec: dev.pic_vec_base,
+            pic_slave_vec: dev.pic_vec_base.wrapping_add(8),
+            uart_ier,
+            uart_lcr,
+        };
+        let app_key = capture_cfg.map_or_else(String::new, |c| c.app_key.clone());
+        let image_size = capture_cfg.map_or(0, |c| c.image_size);
+        let lapic0 = smp_vcpus.first().map_or_else(LapicSnapshot::default, |s| s.lapic);
+        let plat = PlatformSnapshot {
+            pic_icw_step: dev.pic_icw_step,
+            pic_has_icw4: dev.pic_has_icw4,
+            uart_mcr,
+            uart_scr,
+            pit_access,
+            pit_periodic,
+            pit_period,
+            capture_tsc,
+            lapic: lapic0,
+            cookie_gpa,
+            cookie_gva,
+            virtio_devs,
+            smp_vcpus,
+            app_key,
+            image_size,
+            home_write_seq,
+        };
+        (dev_snap, plat)
+    };
+
+    let app_key = capture_cfg.map_or_else(|| String::from("smp_app"), |c| c.app_key.clone());
+    let image_size = capture_cfg.map_or(0, |c| c.image_size);
+    let snap_name = format!("app:{app_key}");
+
+    let npt_guard = shared.npt.lock();
+    if let Some(npt) = npt_guard.as_ref() {
+        match crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
+            &snap_name,
+            npt,
+            shared.tsc_hz,
+            vcpu_snaps,
+            device_snap,
+            Some(platform_snap),
+        ) {
+            Ok(snap) => {
+                drop(npt_guard);
+                let cap_us = crate::cpu::now_nanos().saturating_sub(t0) / 1_000;
+                {
+                    let mut dev = shared.devices.lock();
+                    dev.captured_snapshot_us = cap_us;
+                    if exit_after {
+                        dev.shutdown = Some(0);
+                    }
+                }
+                crate::kprintln!(
+                    "[vm-snapshot-smp] captured '{}' ({} vcpus, {} chunks = {} MiB, cookie_gpa={:#x}, home_seq={:#x}) in {} us",
+                    snap_name,
+                    snap.manifest.vcpus.len(),
+                    snap.chunk_frames.len(),
+                    snap.chunk_frames.len() * 2,
+                    cookie_gpa,
+                    home_write_seq,
+                    cap_us,
+                );
+                crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
+                let should_persist = capture_cfg.is_some_and(|c| c.persist_to_store)
+                    || (flags & SNAP_FLAG_LIVE_SESSION) != 0;
+                if should_persist {
+                    if let Err(err) = crate::vm_snapshot_store::save_snapshot(
+                        &snap,
+                        &app_key,
+                        image_size,
+                        home_write_seq,
+                    ) {
+                        crate::kprintln!(
+                            "[vm-snapshot-store] persist '{}' skipped: {err}",
+                            app_key
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                crate::kprintln!("[vm-snapshot-smp] capture '{}' failed: {err}", snap_name);
+            }
+        }
+    }
+
+    SMP_APP_SNAPSHOT_CMD[slot_idx].store(0, Ordering::Release);
+    shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
+    shared.snapshot_freeze.store(false, Ordering::Release);
+    if exit_after {
+        shared.stop.store(true, Ordering::Release);
+    } else {
+        pool::unfreeze_pooled_vm(slot_idx);
+    }
+    exit_after
 }
 
 /// Runs a multi-vCPU Linux guest across `args.handles` physical AP cores while BSP
@@ -3087,6 +3578,53 @@ pub(crate) async fn run_smp_guest<'a>(
     let has_gpu_ctrl = args.devices.mmio_bus.has_gpu_ctrl();
     let demand_bitmap = args.npt.as_ref().and_then(NptTable::demand_bitmap);
     let tsc_hz = crate::cpu::tsc_hz();
+    let restore_bundle = args.snapshot_restore.take();
+    let capture_cfg = args.snapshot_capture.take();
+    let is_cow_restore = restore_bundle.is_some();
+
+    // If restoring a multi-vCPU snapshot, restore platform devices + inject per-clone cookie now.
+    let restore_now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    if let Some((ref snap, ref cookie)) = restore_bundle
+        && let Some(ref plat) = snap.manifest.platform
+    {
+        args.devices.pic_imr = snap.manifest.device.pic_master_imr;
+        args.devices.pic_vec_base = snap.manifest.device.pic_master_vec;
+        args.devices.pic_icw_step = plat.pic_icw_step;
+        args.devices.pic_has_icw4 = plat.pic_has_icw4;
+        args.devices.uart.restore_state(
+            snap.manifest.device.uart_ier,
+            snap.manifest.device.uart_lcr,
+            plat.uart_mcr,
+            plat.uart_scr,
+        );
+        args.devices.pit.restore_state(
+            plat.pit_access,
+            plat.pit_periodic,
+            plat.pit_period,
+            restore_now_tsc,
+        );
+        // Restore VirtIO queues except RENDER_BASE (Venus is freshly attached and rebound by guest).
+        let non_venus_devs: Vec<_> = plat
+            .virtio_devs
+            .iter()
+            .copied()
+            .filter(|d| d.base_gpa != crate::svm_mmio::RENDER_BASE)
+            .collect();
+        args.devices.mmio_bus.restore_virtio(&non_venus_devs);
+        if plat.cookie_gpa != 0
+            && let Some(npt) = args.npt.as_mut()
+        {
+            let _ = crate::vm_snapshot_host::inject_cookie(
+                npt,
+                &args.mem,
+                args.sparse_vm_id,
+                plat.cookie_gpa,
+                cookie,
+                || {},
+            );
+        }
+    }
+
     let shared = Box::new(SmpShared {
         slot,
         pooled_slot,
@@ -3109,11 +3647,22 @@ pub(crate) async fn run_smp_guest<'a>(
         npt_gen: AtomicU64::new(0),
         has_deferred_frees: AtomicBool::new(false),
         deferred_frees: SpinMutex::new(Vec::new()),
-        vcpu0_pit_unmasked: AtomicBool::new(false),
+        vcpu0_pit_unmasked: AtomicBool::new(
+            restore_bundle
+                .as_ref()
+                .is_some_and(|(s, _)| (s.manifest.device.pic_master_imr & 1) == 0),
+        ),
         vcpu0_dev_irq_hint: AtomicBool::new(true),
         devices: SpinMutex::new(args.devices),
         stop: AtomicBool::new(false),
         live_vcpus: AtomicU32::new(vcpu_count as u32),
+        cow_active: AtomicBool::new(is_cow_restore),
+        snapshot_freeze: AtomicBool::new(false),
+        snapshot_req_vcpu: AtomicU32::new(u32::MAX),
+        snapshot_req_cookie_gva: AtomicU64::new(0),
+        snapshot_req_flags: AtomicU64::new(0),
+        snapshot_req_cr3: AtomicU64::new(0),
+        snapshot_req_next_rip: AtomicU64::new(0),
         notify: [const { VcpuNotify::new() }; MAX_VM_VCPUS],
         proxy: BspVmProxy::new(slot),
     });
@@ -3121,7 +3670,9 @@ pub(crate) async fn run_smp_guest<'a>(
     if let Some(slot_idx) = pooled_slot {
         if let Some(id) = args.surface {
             SMP_APP_INSTANCES[slot_idx].store(id.instance, Ordering::Release);
+            SMP_APP_SURFACES[slot_idx].store(id.surface, Ordering::Release);
         }
+        SMP_APP_SNAPSHOT_CMD[slot_idx].store(0, Ordering::Release);
         if args.venus_grant.is_some() {
             // Non-sentinel value marks slot active so `gpu_bridge` dispatches to `wake_app_vcpu0`.
             crate::gpu_bridge::set_smp_client_wake_apic(slot_idx, Some(0));
@@ -3135,24 +3686,100 @@ pub(crate) async fn run_smp_guest<'a>(
             crate::zygote_bridge::set_group_pooled_slot(id, Some(slot_idx));
         }
 
-        let vcpus: Box<[UnsafeCell<VcpuExecContext>]> = (0..vcpu_count)
-            .map(|i| {
-                UnsafeCell::new(VcpuExecContext::new(
-                    i as u8,
-                    dma_pages[i].vmcb_pa,
-                    1,
-                    args.entry_gpa,
-                    args.initial_rsi,
-                    args.initial_rsp,
-                    tsc_hz,
-                ))
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let (vcpus, init_states): (Box<[UnsafeCell<VcpuExecContext>]>, Option<Vec<InitialVcpuState>>) =
+            if let Some((ref snap, _)) = restore_bundle
+                && let Some(ref plat) = snap.manifest.platform
+            {
+                let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                let intercept_xsetbv = crate::svm::probe_host_xsave_avx().is_some();
+                let mut states = Vec::with_capacity(vcpu_count);
+                let vec: Vec<UnsafeCell<VcpuExecContext>> = (0..vcpu_count)
+                    .map(|i| {
+                        let vc_snap = snap
+                            .manifest
+                            .vcpus
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| VcpuSnapshot {
+                                vcpu_id: i as u8,
+                                ..VcpuSnapshot::default()
+                            });
+                        let meta = plat.smp_vcpus.get(i);
+                        if let Some(m) = meta {
+                            shared.notify[i].ldr.store(m.lapic.ldr, Ordering::Release);
+                            shared.notify[i].restore_irr(m.irr);
+                            if m.initialized {
+                                shared.notify[i].sipi_vector.store(0, Ordering::Release);
+                            }
+                            states.push(if !m.initialized {
+                                InitialVcpuState::WaitingSipi
+                            } else {
+                                // Start every initialized vCPU Runnable so its first 1-us slice
+                                // drains IRR/timers/vcpu0 IRQs and registers its exact LAPIC timer
+                                // deadline in the pool scheduler instead of stranding in Halted.
+                                InitialVcpuState::Runnable
+                            });
+                        } else {
+                            states.push(if i == 0 {
+                                InitialVcpuState::Runnable
+                            } else {
+                                InitialVcpuState::WaitingSipi
+                            });
+                        }
+                        UnsafeCell::new(unsafe {
+                            VcpuExecContext::from_snapshot(
+                                i as u8,
+                                dma_pages[i].vmcb_pa,
+                                1,
+                                &shared,
+                                &vc_snap,
+                                meta,
+                                plat.capture_tsc,
+                                now_tsc,
+                                intercept_xsetbv,
+                            )
+                        })
+                    })
+                    .collect();
+                let cap_vcpu = plat
+                    .smp_vcpus
+                    .iter()
+                    .position(|m| m.capturing)
+                    .unwrap_or(0);
+                crate::kprintln!(
+                    "[vm-snapshot-smp] restoring '{}' ({} vcpus, cap_vcpu={}, pic_imr={:#x}, pic_vec={:#x}, cookie_gpa={:#x})",
+                    snap.name,
+                    vcpu_count,
+                    cap_vcpu,
+                    snap.manifest.device.pic_master_imr,
+                    snap.manifest.device.pic_master_vec,
+                    plat.cookie_gpa,
+                );
+                (vec.into_boxed_slice(), Some(states))
+            } else {
+                let vec: Vec<UnsafeCell<VcpuExecContext>> = (0..vcpu_count)
+                    .map(|i| {
+                        UnsafeCell::new(VcpuExecContext::new(
+                            i as u8,
+                            dma_pages[i].vmcb_pa,
+                            1,
+                            args.entry_gpa,
+                            args.initial_rsi,
+                            args.initial_rsp,
+                            tsc_hz,
+                        ))
+                    })
+                    .collect();
+                (vec.into_boxed_slice(), None)
+            };
         let shared_static_ptr = (&*shared as *const SmpShared<'a>) as *const SmpShared<'static>;
         let vcpus_ptr = (&*vcpus) as *const [UnsafeCell<VcpuExecContext>];
-        if let Err(err) = pool::attach_pooled_vm(slot_idx, vcpu_count, shared_static_ptr, vcpus_ptr)
-        {
+        let attach_res = if let Some(ref states) = init_states {
+            pool::attach_pooled_vm_with_states(slot_idx, states, shared_static_ptr, vcpus_ptr)
+        } else {
+            pool::attach_pooled_vm(slot_idx, vcpu_count, shared_static_ptr, vcpus_ptr)
+        };
+        if let Err(err) = attach_res {
             crate::gpu_bridge::set_smp_client_wake_apic(slot_idx, None);
             release_smp_slot_for(slot);
             return Err(err);
@@ -3168,7 +3795,23 @@ pub(crate) async fn run_smp_guest<'a>(
         };
 
         while !shared.stop.load(Ordering::Acquire) {
+            if shared.snapshot_freeze.load(Ordering::Acquire) {
+                let exited = unsafe {
+                    perform_pooled_snapshot_capture(
+                        slot_idx,
+                        &shared,
+                        &vcpus,
+                        &mut bsp_blk_file,
+                        &mut bsp_vol,
+                        capture_cfg.as_ref(),
+                    )
+                };
+                if exited {
+                    break;
+                }
+            }
             let batch_deadline = crate::cpu::now_nanos().saturating_add(2_000_000);
+            let mut coalesce_until = 0u64;
             loop {
                 let mut did_work = false;
                 if let Some(ref mut file) = bsp_blk_file
@@ -3187,9 +3830,20 @@ pub(crate) async fn run_smp_guest<'a>(
                 if shared.proxy.service_once() {
                     did_work = true;
                 }
-                if !did_work || crate::cpu::now_nanos() >= batch_deadline {
+                let now = crate::cpu::now_nanos();
+                if did_work {
+                    if now >= batch_deadline {
+                        break;
+                    }
+                    // Coalesce bursty back-to-back block reads/writes without yielding to the
+                    // full desktop tick between consecutive 4 KiB ext4 requests.
+                    coalesce_until = now.saturating_add(150_000).min(batch_deadline);
+                    continue;
+                }
+                if coalesce_until == 0 || now >= coalesce_until {
                     break;
                 }
+                core::hint::spin_loop();
             }
             crate::gpu_bridge::drain_pending_fb_updates();
             cranos_runtime::checkpoint().await;

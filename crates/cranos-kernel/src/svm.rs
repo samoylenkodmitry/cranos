@@ -74,6 +74,7 @@ pub(crate) const VMCB_INT_SHADOW: usize = 0x068;
 pub(crate) const VMCB_EXITCODE: usize = 0x070;
 pub(crate) const VMCB_EXITINFO1: usize = 0x078;
 pub(crate) const VMCB_EXITINFO2: usize = 0x080;
+pub(crate) const VMCB_EXITINTINFO: usize = 0x088;
 pub(crate) const VMCB_NP_ENABLE: usize = 0x090;
 pub(crate) const VMCB_EVENTINJ: usize = 0x0A8;
 pub(crate) const VMCB_N_CR3: usize = 0x0B0;
@@ -131,6 +132,46 @@ pub(crate) const VMEXIT_VMMCALL: u64 = 0x81;
 pub(crate) const VMEXIT_XSETBV: u64 = 0x8D;
 pub(crate) const INTERCEPT_XSETBV: u32 = 1 << 13;
 pub(crate) const VMEXIT_NPF: u64 = 0x400;
+static SINGLE_VCPU_SNAP_SURFACE: AtomicU64 = AtomicU64::new(0);
+static SINGLE_VCPU_SNAP_CMD: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// Requests a live checkpoint (`exit_after = false`) or hibernate-on-close (`exit_after = true`)
+/// for an active 1-vCPU app VM matching `surface_id`.
+pub(crate) fn request_single_vcpu_snapshot_by_surface(surface_id: u64, exit_after: bool) -> bool {
+    if surface_id == 0 || SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire) != surface_id {
+        return false;
+    }
+    let cmd = if exit_after { 2 } else { 1 };
+    SINGLE_VCPU_SNAP_CMD.store(cmd, Ordering::Release);
+    true
+}
+
+/// Requests a live checkpoint or hibernate-on-close for the currently active 1-vCPU app VM.
+pub(crate) fn request_active_single_vcpu_snapshot(exit_after: bool) -> Option<u64> {
+    let sid = SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire);
+    if sid == 0 {
+        return None;
+    }
+    let cmd = if exit_after { 2 } else { 1 };
+    SINGLE_VCPU_SNAP_CMD.store(cmd, Ordering::Release);
+    Some(sid)
+}
+
+struct SingleVcpuSnapGuard(u64);
+
+impl Drop for SingleVcpuSnapGuard {
+    fn drop(&mut self) {
+        if self.0 != 0
+            && SINGLE_VCPU_SNAP_SURFACE
+                .compare_exchange(self.0, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            SINGLE_VCPU_SNAP_CMD.store(0, Ordering::Release);
+        }
+    }
+}
+
 const SHARED_FB_GPA: u64 = 0x0010_0000;
 const MAX_SERIAL_BYTES: usize = 64 * 1024;
 const MAX_NPT_PD_PAGES: usize = 4; // Up to 4 GiB via 2 MiB NPT huge pages
@@ -2008,6 +2049,7 @@ struct VmExecState<'a> {
     exit_info1: u64,
     exit_info2: u64,
     snapshot_capture_name: Option<String>,
+    snapshot_app_cfg: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     captured_snapshot_us: u64,
 }
 
@@ -2319,6 +2361,11 @@ impl VmExecState<'_> {
         self.exit_code = unsafe { rd_u64(v, VMCB_EXITCODE) };
         self.exit_info1 = unsafe { rd_u64(v, VMCB_EXITINFO1) };
         self.exit_info2 = unsafe { rd_u64(v, VMCB_EXITINFO2) };
+        let exit_int_info = unsafe { rd_u64(v, VMCB_EXITINTINFO) };
+        if (exit_int_info & (1 << 31)) != 0 {
+            // AMD APM §15.20: Re-inject interrupted event delivery (e.g. CoW VMEXIT_NPF on stack push).
+            unsafe { wr_u64(v, VMCB_EVENTINJ, exit_int_info) };
+        }
 
         match self.exit_code {
             VMEXIT_INTR | VMEXIT_NMI => {
@@ -2927,6 +2974,19 @@ impl VmExecState<'_> {
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                     }
+                    cranos_runtime::vm_snapshot::HC_SNAPSHOT_POLL => {
+                        let val = if let Some(Window::Application(id, ..)) = self.window
+                            && SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire) == id.surface
+                        {
+                            SINGLE_VCPU_SNAP_CMD.load(Ordering::Acquire) as u64
+                        } else {
+                            0
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
                     cranos_runtime::vm_snapshot::HC_SNAPSHOT_READY => {
                         let flags = self.regs.rcx;
                         let cookie_gva = self.regs.rbx;
@@ -2979,6 +3039,22 @@ impl VmExecState<'_> {
                             let (pit_access, pit_periodic, pit_period) = self.pit.snapshot_state();
                             let capture_tsc = unsafe { core::arch::x86_64::_rdtsc() }
                                 .wrapping_add(unsafe { rd_u64(v, VMCB_TSC_OFFSET) });
+                            let home_write_seq = match self.window {
+                                Some(Window::Application(_, _, Some(home_id))) => {
+                                    crate::guest_volume::Volume::open(home_id)
+                                        .ok()
+                                        .map_or(0, |mut vol| vol.superblock_fingerprint())
+                                }
+                                _ => 0,
+                            };
+                            let app_key = self
+                                .snapshot_app_cfg
+                                .as_ref()
+                                .map_or_else(String::new, |c| c.app_key.clone());
+                            let image_size = self
+                                .snapshot_app_cfg
+                                .as_ref()
+                                .map_or(0, |c| c.image_size);
                             let platform_snap = cranos_runtime::vm_snapshot::PlatformSnapshot {
                                 pic_icw_step: self.pic_icw_step,
                                 pic_has_icw4: self.pic_has_icw4,
@@ -2992,6 +3068,10 @@ impl VmExecState<'_> {
                                 cookie_gpa,
                                 cookie_gva,
                                 virtio_devs: self.mmio_bus.snapshot_virtio(),
+                                app_key: app_key.clone(),
+                                image_size,
+                                home_write_seq,
+                                ..Default::default()
                             };
                             let snap = crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
                                 snap_name,
@@ -3014,9 +3094,27 @@ impl VmExecState<'_> {
                                 next_pc,
                                 dt_us,
                             );
-                            crate::vm_snapshot_host::insert_snapshot(snap);
+                            crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
+                            if let Some(ref cfg) = self.snapshot_app_cfg
+                                && (cfg.persist_to_store
+                                    || (flags & cranos_runtime::vm_snapshot::SNAP_FLAG_LIVE_SESSION)
+                                        != 0)
+                            {
+                                if let Err(err) = crate::vm_snapshot_store::save_snapshot(
+                                    &snap,
+                                    &cfg.app_key,
+                                    cfg.image_size,
+                                    home_write_seq,
+                                ) {
+                                    crate::kprintln!(
+                                        "[vm-snapshot-store] persist '{}' skipped: {err}",
+                                        cfg.app_key
+                                    );
+                                }
+                            }
                             Ok(dt_us)
                         })();
+                        SINGLE_VCPU_SNAP_CMD.store(0, Ordering::Release);
                         match capture_res {
                             Ok(dt_us) => {
                                 self.captured_snapshot_us = dt_us;
@@ -3537,6 +3635,7 @@ struct RunGuestExtras {
     demand_premap: Option<(u64, usize)>,
     storage_service: Option<(u64, Vec<cranos_runtime::storage_service::LeasedPartitionSlot>)>,
     snapshot_capture: Option<String>,
+    smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     snapshot_restore: Option<(
         Arc<crate::vm_snapshot_host::LiveVmSnapshot>,
         cranos_runtime::vm_snapshot::SnapshotCookie,
@@ -3549,6 +3648,7 @@ impl Default for RunGuestExtras {
             demand_premap: None,
             storage_service: None,
             snapshot_capture: None,
+            smp_snapshot_capture: None,
             snapshot_restore: None,
         }
     }
@@ -3585,7 +3685,8 @@ async unsafe fn run_guest_sliced_ex(
     let demand_premap = extras.demand_premap;
     let storage_service = extras.storage_service;
     let snapshot_capture = extras.snapshot_capture;
-    let snapshot_restore = extras.snapshot_restore;
+    let smp_snapshot_capture = extras.smp_snapshot_capture;
+    let mut snapshot_restore = extras.snapshot_restore;
     let storage_service_ctrl = storage_service.is_some();
     let surface = window.map(Window::binding);
     let GuestLaunch {
@@ -3641,9 +3742,12 @@ async unsafe fn run_guest_sliced_ex(
             .div_ceil(2 << 20)
             * (2 << 20);
         let use_demand_ram = gpu_iommu.is_none()
-            && (demand_premap.is_some() || snapshot_capture.is_some())
+            && (demand_premap.is_some()
+                || snapshot_capture.is_some()
+                || smp_snapshot_capture.is_some())
             && bytes > cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES;
-        let use_sparse_ram = use_demand_ram || snapshot_capture.is_some();
+        let use_sparse_ram =
+            use_demand_ram || snapshot_capture.is_some() || smp_snapshot_capture.is_some();
         let control_lease = ControlPagesLease::acquire()?;
         let ram = if use_sparse_ram {
             GuestRamBacking::Sparse {
@@ -3960,7 +4064,9 @@ async unsafe fn run_guest_sliced_ex(
         wr_u64(v, VMCB_NP_ENABLE, 1);
         wr_u64(v, VMCB_N_CR3, npt_root_pa);
 
-        if let Some((ref snap, ref cookie)) = snapshot_restore {
+        if smp_vcpus.is_none()
+            && let Some((ref snap, ref cookie)) = snapshot_restore
+        {
             let vc = snap
                 .manifest
                 .vcpus
@@ -3999,7 +4105,7 @@ async unsafe fn run_guest_sliced_ex(
             } else {
                 restored_uart.restore_state(dev.uart_ier, dev.uart_lcr, 0, 0);
             }
-        } else {
+        } else if snapshot_restore.is_none() {
             // Guest GDT at GPA 0x1800, 4-level identity page tables at 0x2000..0x7FFF.
             let _ = mem_table.write_u64(0x1800, 0);
             let (cs_sel, ds_sel, gdt_lim) = if linux_gdt {
@@ -4119,6 +4225,7 @@ async unsafe fn run_guest_sliced_ex(
             pic_imr: 0xFF,
             next_device_irq: 0,
             shutdown: None,
+            captured_snapshot_us: 0,
             window_presents: 0,
             window_rejected: 0,
             window_w: 0,
@@ -4160,6 +4267,8 @@ async unsafe fn run_guest_sliced_ex(
             devices: smp_dev,
             bsp_blk_ro,
             bsp_volume,
+            snapshot_capture: smp_snapshot_capture,
+            snapshot_restore: snapshot_restore.take(),
         })
         .await?;
         (
@@ -4194,9 +4303,23 @@ async unsafe fn run_guest_sliced_ex(
             0,
             0,
             dev.serial_out,
-            0,
+            dev.captured_snapshot_us,
         )
     } else {
+        let single_snap_guard = if let Some(Window::Application(id, ..)) = window
+            && smp_snapshot_capture.is_some()
+        {
+            SINGLE_VCPU_SNAP_CMD.store(0, Ordering::Release);
+            SINGLE_VCPU_SNAP_SURFACE.store(id.surface, Ordering::Release);
+            SingleVcpuSnapGuard(id.surface)
+        } else {
+            SingleVcpuSnapGuard(0)
+        };
+        let single_snap_name = snapshot_capture.or_else(|| {
+            smp_snapshot_capture
+                .as_ref()
+                .map(|c| format!("app:{}", c.app_key))
+        });
         let mut state = Box::new(VmExecState {
             display_inner_guard,
             pci_rt,
@@ -4264,7 +4387,8 @@ async unsafe fn run_guest_sliced_ex(
             exit_code: 0,
             exit_info1: 0,
             exit_info2: 0,
-            snapshot_capture_name: snapshot_capture,
+            snapshot_capture_name: single_snap_name,
+            snapshot_app_cfg: smp_snapshot_capture,
             captured_snapshot_us: 0,
         });
 
@@ -4439,6 +4563,7 @@ async unsafe fn run_guest_sliced_ex(
         let guest_cr2 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR2) };
         let guest_cr3 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR3) };
         let guest_cr4 = unsafe { rd_u64(pages.vmcb_pa, SAVE_CR4) };
+        drop(single_snap_guard);
         let st = *state;
         (
             st.display_inner_guard,
@@ -5235,6 +5360,22 @@ pub async fn run_installed_with_handoff(
     } else {
         8
     };
+    let app_key = cranos_runtime::system_config::container_key(target);
+    let image_size = {
+        let p = target.disk();
+        if p.is_empty() {
+            0
+        } else {
+            crate::ext4::OpenFile::open(&p).map_or(0, |f| f.size())
+        }
+    };
+    let expected_home_seq = if let Some(home_id) = target.home {
+        crate::guest_volume::Volume::open(home_id)
+            .ok()
+            .map_or(0, |mut v| v.superblock_fingerprint())
+    } else {
+        0
+    };
     let guest_kernel = if direct_gpu_hw.is_none()
         && crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok()
     {
@@ -5243,75 +5384,140 @@ pub async fn run_installed_with_handoff(
         STOCK_GUEST_KERNEL_PATH
     };
     if direct_gpu_hw.is_none()
-        && let Some(snap) = crate::vm_snapshot_host::load_or_get_app_snapshot(target.program())
+        && let Some(snap) = crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
+            &app_key,
+            target.program(),
+            image_size,
+            expected_home_seq,
+        )
         && snap.manifest.platform.is_some()
     {
         let snap_key = snap.name.clone();
+        let snap_vcpus = snap.manifest.vcpus.len();
+        if target.has_persistent_home() {
+            let _ = crate::vm_snapshot_host::delete_snapshot(&snap_key);
+            let _ = crate::vm_snapshot_store::delete_slot(&app_key);
+        }
         let opened_blk_ro = match target.disk() {
             p if !p.is_empty() => crate::ext4::OpenFile::open(&p).ok(),
             _ => None,
         };
-        let blk_ro = match opened_blk_ro {
-            Some(f) => crate::svm_mmio::BlkBacking::File(f),
-            None => crate::svm_mmio::BlkBacking::Slice(&[]),
-        };
-        let restore_gen = snap.clones_spawned.load(Ordering::Relaxed) + 1;
-        let cookie = crate::vm_snapshot_host::make_fresh_cookie(
-            restore_gen,
-            "",
-            open_path_arg.unwrap_or(""),
-        );
-        let res = unsafe {
-            run_guest_sliced_ex(
-                GuestLaunch {
-                    mem_mib: snap.manifest.mem_mib as usize,
-                    load_gpa: 0x0100_0000,
-                    entry_gpa: 0x0100_0200,
-                    initial_rdi: 0,
-                    initial_rsi: 0,
-                    initial_rsp: 0,
-                    linux_gdt: true,
-                    image: &[],
-                    input_events: &[],
-                    blk_ro,
-                    blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
-                    console_rx: &[],
-                    max_exits: if is_gpu_heavy { 20_000_000 } else { 6_000_000 },
-                    deadline_ns: None,
-                    gpu_iommu: None,
-                    pci_passthrough: None,
-                    gpu_service_ctrl: false,
-                    direct_gpu: false,
-                    dedicated_ap: None,
-                    smp_vcpus: None,
-                    venus_lease,
-                    local_venus: None,
+        let (blk_ro, smp_vcpus) = if snap_vcpus >= 2
+            && let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot()
+        {
+            let reservation = crate::svm_smp::SmpVcpuReservation::new_pooled(slot_idx, snap_vcpus);
+            let blk = match opened_blk_ro.as_ref() {
+                Some(f) => crate::svm_mmio::BlkBacking::ApProxy {
+                    len: f.size(),
+                    channel: &crate::svm_smp::SMP_APP_BLK_CHANNELS[slot_idx],
                 },
-                |_| {},
-                |_| {},
-                true,
-                Some(Window::Application(id, target.render, target.home)),
-                RunGuestExtras {
-                    demand_premap: None,
-                    storage_service: None,
-                    snapshot_capture: None,
-                    snapshot_restore: Some((snap, cookie)),
-                },
-            )
-            .await
+                None => crate::svm_mmio::BlkBacking::Slice(&[]),
+            };
+            (blk, Some((reservation, opened_blk_ro)))
+        } else {
+            let blk = match opened_blk_ro {
+                Some(f) => crate::svm_mmio::BlkBacking::File(f),
+                None => crate::svm_mmio::BlkBacking::Slice(&[]),
+            };
+            (blk, None)
         };
-        drop(direct_gpu_lease);
-        return res.map(|r| {
-            crate::kprintln!(
-                "[guest-app-snap] '{}' restored from '{}' in {} us (cow_faults={} exits={})",
-                target.label,
-                snap_key,
-                r.fork_us,
-                r.cow_faults,
-                r.total_exits,
+        if snap_vcpus == 1 || smp_vcpus.is_some() {
+            let mut ws_disk = alloc::vec![0u8; 8 << 20];
+            let restore_gen = snap.clones_spawned.load(Ordering::Relaxed) + 1;
+            let cookie = crate::vm_snapshot_host::make_fresh_cookie(
+                restore_gen,
+                "",
+                open_path_arg.unwrap_or(""),
             );
-        });
+            let t_restore0 = crate::cpu::now_nanos();
+            let res = unsafe {
+                run_guest_sliced_ex(
+                    GuestLaunch {
+                        mem_mib: snap.manifest.mem_mib as usize,
+                        load_gpa: 0x0100_0000,
+                        entry_gpa: 0x0100_0200,
+                        initial_rdi: 0,
+                        initial_rsi: 0,
+                        initial_rsp: 0,
+                        linux_gdt: true,
+                        image: &[],
+                        input_events: &[],
+                        blk_ro,
+                        blk_rw: crate::svm_mmio::BlkBacking::RamRw(&mut ws_disk),
+                        console_rx: &[],
+                        max_exits: if is_gpu_heavy { 20_000_000 } else { 6_000_000 },
+                        deadline_ns: None,
+                        gpu_iommu: None,
+                        pci_passthrough: None,
+                        gpu_service_ctrl: false,
+                        direct_gpu: false,
+                        dedicated_ap: None,
+                        smp_vcpus,
+                        venus_lease,
+                        local_venus: None,
+                    },
+                    |_| {},
+                    |_| {},
+                    true,
+                    Some(Window::Application(id, target.render, target.home)),
+                    RunGuestExtras {
+                        demand_premap: None,
+                        storage_service: None,
+                        snapshot_capture: None,
+                        smp_snapshot_capture: Some(crate::svm_smp::SmpSnapshotCaptureCfg {
+                            app_key: app_key.clone(),
+                            image_size,
+                            persist_to_store: true,
+                        }),
+                        snapshot_restore: Some((snap, cookie)),
+                    },
+                )
+                .await
+            };
+            drop(direct_gpu_lease);
+            let total_ms = crate::cpu::now_nanos().saturating_sub(t_restore0) / 1_000_000;
+            return res.map(|r| {
+                let serial_s = r.serial_out.len().saturating_sub(256);
+                let serial_tail = alloc::string::String::from_utf8_lossy(&r.serial_out[serial_s..]);
+                crate::kprintln!(
+                    "[guest-app-snap] '{}' restored from '{}' ({} vcpus) in {} us fork (session={} ms, cow_faults={} exits={} serial='{}')",
+                    target.label,
+                    snap_key,
+                    snap_vcpus,
+                    r.fork_us,
+                    total_ms,
+                    r.cow_faults,
+                    r.total_exits,
+                    serial_tail.trim(),
+                );
+            });
+        }
     }
+    if target.has_persistent_home() {
+        let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
+        let _ = crate::vm_snapshot_store::delete_slot(&app_key);
+    }
+    let live_snap_script = if direct_gpu_hw.is_none()
+        && target.program() != "zygote"
+        && target.render != Some(cranos_runtime::render::Backend::DirectGpu)
+        && !target.vrbus
+    {
+        Some(format!("export CRANOS_LIVE_SNAP=1\n{script}"))
+    } else {
+        None
+    };
+    if let Some(ref s) = live_snap_script {
+        ws_files[0] = (".cmd.sh", s.as_bytes());
+    }
+    let smp_snap_cfg = if direct_gpu_hw.is_none() && !target.vrbus {
+        Some(crate::svm_smp::SmpSnapshotCaptureCfg {
+            app_key,
+            image_size,
+            persist_to_store: true,
+        })
+    } else {
+        None
+    };
     let res = workspace_job_ex(
         guest_kernel,
         "/EFI/cranos/CRANOSBL.CPO",
@@ -5324,6 +5530,7 @@ pub async fn run_installed_with_handoff(
         venus_lease,
         direct_gpu_hw,
         requested_vcpus,
+        smp_snap_cfg,
     ).await;
     drop(direct_gpu_lease);
     res.and_then(|result| {
@@ -5661,6 +5868,7 @@ pub async fn workspace_job(
         None,
         None,
         1,
+        None,
     )
     .await
 }
@@ -5678,6 +5886,7 @@ async fn workspace_job_ex(
     venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
     direct_gpu_hw: Option<(crate::iommu::IommuInfo, Vec<crate::iommu::PciFuncInfo>)>,
     requested_vcpus: u8,
+    smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
 ) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
     let assets_start_ns = crate::cpu::now_nanos();
@@ -5916,30 +6125,35 @@ async fn workspace_job_ex(
                 demand_premap: initrd_premap,
                 storage_service: None,
                 snapshot_capture: None,
+                smp_snapshot_capture,
                 snapshot_restore: None,
             },
         ).await?
     };
-    let out_files = cranos_runtime::builder::decode_output(&ws_disk, res.shutdown).map_err(|e| {
-        let serial_s = res.serial_out.len().saturating_sub(512);
-        let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);
-        let trimmed_serial = serial_tail.trim();
-        crate::kprintln!(
-            "[guest-vm] decode_output err='{e}' exit={:#x} info1={:#x} info2={:#x} rip={:#x} exits={} serial_tail='{}'",
-            res.exit_code,
-            res.exit_info1,
-            res.exit_info2,
-            res.guest_rip,
-            res.total_exits,
-            serial_tail.trim_end(),
-        );
-        let arena_after = mem::vm_arena_used_bytes();
-        if e.contains('\n') || trimmed_serial.is_empty() {
-            format!("{e} arena_bytes_after={arena_after}")
-        } else {
-            format!("{e} arena_bytes_after={arena_after}\nserial_tail:\n{trimmed_serial}")
-        }
-    })?;
+    let out_files = if res.captured_snapshot_us > 0 && res.shutdown == Some(0) {
+        alloc::vec![(alloc::string::String::from(".vm_status.txt"), b"0\n".to_vec())]
+    } else {
+        cranos_runtime::builder::decode_output(&ws_disk, res.shutdown).map_err(|e| {
+            let serial_s = res.serial_out.len().saturating_sub(512);
+            let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);
+            let trimmed_serial = serial_tail.trim();
+            crate::kprintln!(
+                "[guest-vm] decode_output err='{e}' exit={:#x} info1={:#x} info2={:#x} rip={:#x} exits={} serial_tail='{}'",
+                res.exit_code,
+                res.exit_info1,
+                res.exit_info2,
+                res.guest_rip,
+                res.total_exits,
+                serial_tail.trim_end(),
+            );
+            let arena_after = mem::vm_arena_used_bytes();
+            if e.contains('\n') || trimmed_serial.is_empty() {
+                format!("{e} arena_bytes_after={arena_after}")
+            } else {
+                format!("{e} arena_bytes_after={arena_after}\nserial_tail:\n{trimmed_serial}")
+            }
+        })?
+    };
     let arena_bytes_after = mem::vm_arena_used_bytes();
     Ok(VmExecOutput {
         exit_code: res.exit_code,
@@ -7146,6 +7360,7 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
                 demand_premap: initrd_premap,
                 storage_service: Some((generation, slots)),
                 snapshot_capture: None,
+                smp_snapshot_capture: None,
                 snapshot_restore: None,
             },
         )
@@ -7323,6 +7538,7 @@ pub async fn capture_linux_snapshot_http(
                 demand_premap: initrd_premap,
                 storage_service: None,
                 snapshot_capture: Some(String::from(name)),
+                smp_snapshot_capture: None,
                 snapshot_restore: None,
             },
         )
@@ -7430,6 +7646,7 @@ pub async fn restore_linux_snapshot_http(
                 demand_premap: None,
                 storage_service: None,
                 snapshot_capture: None,
+                smp_snapshot_capture: None,
                 snapshot_restore: Some((Arc::clone(&active_snap), cookie.clone())),
             },
         )

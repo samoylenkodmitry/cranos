@@ -13,7 +13,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use cranos_runtime::vcpu_sched::{
-    MAX_POOL_APS, MAX_POOL_SLOTS, PickDecision, PoolScheduler, YieldOutcome,
+    InitialVcpuState, MAX_POOL_APS, MAX_POOL_SLOTS, PickDecision, PoolScheduler, YieldOutcome,
 };
 
 use crate::mem;
@@ -270,10 +270,30 @@ pub(super) fn attach_pooled_vm(
     shared: *const SmpShared<'static>,
     vcpus: *const [UnsafeCell<VcpuExecContext>],
 ) -> Result<(), String> {
+    let mut states = Vec::with_capacity(vcpu_count);
+    for i in 0..vcpu_count {
+        states.push(if i == 0 {
+            InitialVcpuState::Runnable
+        } else {
+            InitialVcpuState::WaitingSipi
+        });
+    }
+    attach_pooled_vm_with_states(slot_idx, &states, shared, vcpus)
+}
+
+/// Attaches a pooled multi-vCPU VM with explicit per-vCPU initial scheduling states (used for
+/// restoring multi-vCPU `CRANSNP2`/`v3` snapshots where secondary vCPUs are already running/halted).
+pub(super) fn attach_pooled_vm_with_states(
+    slot_idx: usize,
+    vcpu_states: &[InitialVcpuState],
+    shared: *const SmpShared<'static>,
+    vcpus: *const [UnsafeCell<VcpuExecContext>],
+) -> Result<(), String> {
     if slot_idx >= MAX_POOL_SLOTS {
         return Err(String::from("invalid pooled SMP app slot"));
     }
-    let wake_apic = with_pool(|inner| {
+    let vcpu_count = vcpu_states.len();
+    let wake_apics = with_pool(|inner| {
         if inner.vms[slot_idx].is_some() {
             return Err(String::from("pooled SMP app slot already registered"));
         }
@@ -282,12 +302,12 @@ pub(super) fn attach_pooled_vm(
             vcpus,
             vcpu_count,
         });
-        let Some((_asid, wake)) = inner.sched.register_vm(slot_idx, vcpu_count) else {
+        let Some((_asid, wakes)) = inner.sched.register_vm_with_states(slot_idx, vcpu_states) else {
             inner.vms[slot_idx] = None;
             return Err(String::from("failed to register VM in vCPU pool scheduler"));
         };
         POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
-        Ok(wake)
+        Ok(wakes)
     })?;
 
     if let Err(err) = ensure_pool_workers_for_demand() {
@@ -298,10 +318,58 @@ pub(super) fn attach_pooled_vm(
         stop_and_detach_pooled_vm(slot_idx);
         return Err(String::from("no AP cores available for shared vCPU pool"));
     }
-    if let Some(apic_id) = wake_apic {
+    for apic_id in wake_apics {
         crate::smp::wake_ap(apic_id);
     }
     Ok(())
+}
+
+/// Freezes pooled VM `slot_idx` and spins briefly until zero AP workers are executing its vCPUs
+/// so BSP can atomically snapshot every vCPU, NPT, and VirtIO device with zero concurrency.
+/// `pump_bsp` services any in-flight `ApBlkChannel` / `BspVmProxy` calls so blocked APs finish
+/// immediately and never deadlock against the freeze barrier.
+pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
+    if slot_idx >= MAX_POOL_SLOTS {
+        return;
+    }
+    let running_apics = with_pool(|inner| {
+        let apics = inner.sched.set_vm_frozen(slot_idx, true);
+        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+        apics
+    });
+    for apic_id in running_apics {
+        crate::smp::wake_ap(apic_id);
+    }
+    let mut spins = 0u32;
+    loop {
+        pump_bsp();
+        if with_pool(|inner| inner.sched.is_vm_quiesced(slot_idx)) {
+            break;
+        }
+        spins = spins.wrapping_add(1);
+        if (spins & 0x3FFF) == 0 {
+            let apics = with_pool(|inner| inner.sched.running_apics_for_vm(slot_idx, None));
+            for apic_id in apics {
+                crate::smp::wake_ap(apic_id);
+            }
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Resumes a frozen pooled VM `slot_idx` after BSP finishes snapshot capture.
+pub(super) fn unfreeze_pooled_vm(slot_idx: usize) {
+    if slot_idx >= MAX_POOL_SLOTS {
+        return;
+    }
+    let wake_apics = with_pool(|inner| {
+        let wakes = inner.sched.set_vm_frozen(slot_idx, false);
+        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+        wakes
+    });
+    for apic_id in wake_apics {
+        crate::smp::wake_ap(apic_id);
+    }
 }
 
 /// Stops every vCPU of pooled VM `slot_idx`, waits until zero AP workers are touching its state,
@@ -521,11 +589,16 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                         },
                         VcpuSliceResult::Exited => YieldOutcome::Exited,
                     };
-                    let wake_other = with_pool(|inner| {
+                    let (wake_other, wake_bsp_quiesced) = with_pool(|inner| {
                         let w = inner.sched.yield_vcpu(ap_idx, key, outcome);
                         POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
-                        w
+                        let q = shared.is_snapshot_frozen()
+                            && inner.sched.is_vm_quiesced(key.slot as usize);
+                        (w, q)
                     });
+                    if wake_bsp_quiesced {
+                        crate::smp::wake_bsp();
+                    }
                     if let Some(other_apic) = wake_other {
                         crate::smp::wake_ap(other_apic);
                     }

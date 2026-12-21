@@ -262,8 +262,8 @@ impl Volume {
         }
     }
 
-    // NVMe write_bytes waits for namespace flush before acknowledging the
-    // write. A failed write leaves the device read-only until the next open.
+    // Writes go to the NVMe write cache without per-sector flushes; durability is enforced on
+    // explicit `VIRTIO_BLK_T_FLUSH` barriers (`flush()`) and when the volume closes (`Drop`).
     pub fn write(&mut self, offset: u64, src: &[u8]) -> bool {
         match &self.backing {
             VolumeBacking::Range(range) => {
@@ -271,7 +271,7 @@ impl Volume {
                     return false;
                 };
                 if !self.failed {
-                    self.failed = nvme::write_bytes(range.disk, off, src).is_err();
+                    self.failed = nvme::write_bytes_noflush(range.disk, off, src).is_err();
                 }
                 !self.failed
             }
@@ -282,7 +282,9 @@ impl Volume {
                 if !self.failed {
                     let mut pos = 0usize;
                     for (phys, chunk_len) in slices {
-                        if nvme::write_bytes(map.disk, phys, &src[pos..pos + chunk_len]).is_err() {
+                        if nvme::write_bytes_noflush(map.disk, phys, &src[pos..pos + chunk_len])
+                            .is_err()
+                        {
                             self.failed = true;
                             break;
                         }
@@ -294,13 +296,42 @@ impl Volume {
         }
     }
 
+    pub fn flush(&mut self) -> bool {
+        if self.failed {
+            return false;
+        }
+        let disk = match &self.backing {
+            VolumeBacking::Range(range) => range.disk,
+            VolumeBacking::Extents(map) => map.disk,
+        };
+        if nvme::flush_disk(disk).is_err() {
+            self.failed = true;
+        }
+        !self.failed
+    }
+
     pub fn failed(&self) -> bool {
         self.failed
+    }
+
+    /// Computes a fast 64-bit SHA-256 fingerprint of the guest volume's ext4 superblock
+    /// (`offset = 1024`, 1024 bytes) to detect any mutation to the saved home across boots.
+    pub fn superblock_fingerprint(&mut self) -> u64 {
+        let mut sb = [0u8; 1024];
+        if !self.read(1024, &mut sb) {
+            return 0;
+        }
+        let digest = cranos_runtime::vm_snapshot::sha256_chunk(&sb);
+        let fp = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        fp.max(1)
     }
 }
 
 impl Drop for Volume {
     fn drop(&mut self) {
+        let _ = self.flush();
         WRITERS.lock().release_backing(&self.backing);
         if let Some((disk, start, claim_len)) = self.legacy_claim.take() {
             crate::storage_bridge::release_legacy_range(disk, start, claim_len);

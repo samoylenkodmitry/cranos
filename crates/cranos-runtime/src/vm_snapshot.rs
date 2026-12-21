@@ -8,15 +8,27 @@ use sha2::{Digest, Sha256};
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
+pub const SNAPSHOT_VERSION_V3: u32 = 3;
 pub const DISK_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK2";
+pub const SNAPSHOT_STORE_INDEX_MAGIC: &[u8; 8] = b"CRANIDX1";
+pub const SNAPSHOT_STORE_INDEX_BYTES: usize = 4096;
+pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 16;
 pub const SNAPSHOT_COOKIE_MAGIC: &[u8; 8] = b"CRNSCKY1";
 pub const SNAPSHOT_COOKIE_VERSION: u32 = 1;
 pub const SNAPSHOT_COOKIE_BYTES: usize = 1024;
 pub const SNAPSHOT_COOKIE_STR_BYTES: usize = 384;
 pub const HC_SNAPSHOT_READY: u64 = 0xC4A0_001B;
+/// Hypercall invoked by a live app supervisor to poll whether the host requested a
+/// clean suspend-to-snapshot (e.g. hibernate-on-close or periodic checkpoint).
+/// Returns `0` (none), `1` (capture & continue), or `2` (capture & exit).
+pub const HC_SNAPSHOT_POLL: u64 = 0xC4A0_001F;
 /// Flag passed in `rcx` to `HC_SNAPSHOT_READY` asking the host to shut down the
 /// template VM immediately after capturing the snapshot.
 pub const SNAP_FLAG_EXIT_AFTER_CAPTURE: u64 = 1 << 0;
+/// Flag passed in `rcx` to `HC_SNAPSHOT_READY` marking a live GUI/Venus app session
+/// snapshot (so the host persists it to the extent-mapped snapshot store and skips saving
+/// detached `virtio-gpu` state).
+pub const SNAP_FLAG_LIVE_SESSION: u64 = 1 << 1;
 pub const MAX_SNAPSHOT_VCPUS: usize = 16;
 pub const MAX_SNAPSHOT_CHUNKS: usize = 8192; // up to 16 GiB sparse RAM
 pub const MAX_SNAPSHOT_VIRTIO_DEVS: usize = 16;
@@ -213,7 +225,39 @@ pub struct VirtioDevSnapshot {
     pub queues: [VirtioQueueSnapshot; 3],
 }
 
-/// Extended v2 platform state required to resume a live 64-bit Linux kernel cleanly.
+/// Per-vCPU SMP execution and virtual LAPIC state for multi-vCPU (`v3`) snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmpVcpuSnapshot {
+    pub apic_base: u64,
+    pub x2apic: bool,
+    pub lapic: LapicSnapshot,
+    pub timer_remaining_tsc: u64,
+    pub timer_period_tsc: u64,
+    pub isr: [u64; 4],
+    pub irr: [u64; 4],
+    pub initialized: bool,
+    pub halted: bool,
+    pub capturing: bool,
+}
+
+impl Default for SmpVcpuSnapshot {
+    fn default() -> Self {
+        Self {
+            apic_base: 0xFEE0_0900,
+            x2apic: false,
+            lapic: LapicSnapshot::default(),
+            timer_remaining_tsc: 0,
+            timer_period_tsc: 0,
+            isr: [0; 4],
+            irr: [0; 4],
+            initialized: false,
+            halted: false,
+            capturing: false,
+        }
+    }
+}
+
+/// Extended v2/v3 platform state required to resume a live 64-bit Linux kernel cleanly.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlatformSnapshot {
     pub pic_icw_step: u8,
@@ -228,6 +272,10 @@ pub struct PlatformSnapshot {
     pub cookie_gpa: u64,
     pub cookie_gva: u64,
     pub virtio_devs: Vec<VirtioDevSnapshot>,
+    pub smp_vcpus: Vec<SmpVcpuSnapshot>,
+    pub app_key: String,
+    pub image_size: u64,
+    pub home_write_seq: u64,
 }
 
 /// Per-clone metadata injected by the hypervisor into the guest's `HC_SNAPSHOT_READY`
@@ -411,7 +459,15 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
     {
         return Err("too many snapshot virtio devices");
     }
-    let version = if m.platform.is_some() {
+    let is_v3 = m.platform.as_ref().is_some_and(|p| {
+        !p.smp_vcpus.is_empty()
+            || !p.app_key.is_empty()
+            || p.image_size != 0
+            || p.home_write_seq != 0
+    });
+    let version = if is_v3 {
+        SNAPSHOT_VERSION_V3
+    } else if m.platform.is_some() {
         SNAPSHOT_VERSION_V2
     } else {
         SNAPSHOT_VERSION
@@ -532,6 +588,46 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
                 push_u16(&mut out, q.used_idx);
             }
         }
+        if is_v3 {
+            if p.smp_vcpus.len() > MAX_SNAPSHOT_VCPUS {
+                return Err("too many smp vcpu snapshots");
+            }
+            if p.app_key.len() > 128 {
+                return Err("snapshot app_key too long");
+            }
+            push_u16(&mut out, p.app_key.len() as u16);
+            out.extend_from_slice(p.app_key.as_bytes());
+            push_u64(&mut out, p.image_size);
+            push_u64(&mut out, p.home_write_seq);
+            push_u16(&mut out, p.smp_vcpus.len() as u16);
+            for sv in &p.smp_vcpus {
+                push_u64(&mut out, sv.apic_base);
+                let flags = u8::from(sv.x2apic)
+                    | (u8::from(sv.initialized) << 1)
+                    | (u8::from(sv.halted) << 2)
+                    | (u8::from(sv.capturing) << 3);
+                out.push(flags);
+                push_u32(&mut out, sv.lapic.tpr);
+                push_u32(&mut out, sv.lapic.ldr);
+                push_u32(&mut out, sv.lapic.dfr);
+                push_u32(&mut out, sv.lapic.svr);
+                push_u32(&mut out, sv.lapic.icr_lo);
+                push_u32(&mut out, sv.lapic.icr_hi);
+                for v in sv.lapic.lvt {
+                    push_u32(&mut out, v);
+                }
+                push_u32(&mut out, sv.lapic.timer_init);
+                push_u32(&mut out, sv.lapic.timer_dcr);
+                push_u64(&mut out, sv.timer_remaining_tsc);
+                push_u64(&mut out, sv.timer_period_tsc);
+                for w in sv.isr {
+                    push_u64(&mut out, w);
+                }
+                for w in sv.irr {
+                    push_u64(&mut out, w);
+                }
+            }
+        }
     }
     let digest = Sha256::digest(&out);
     out.extend_from_slice(&digest);
@@ -554,7 +650,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
     }
     let mut pos = 8usize;
     let ver = rd_u32(body, &mut pos)?;
-    if ver != SNAPSHOT_VERSION && ver != SNAPSHOT_VERSION_V2 {
+    if ver != SNAPSHOT_VERSION && ver != SNAPSHOT_VERSION_V2 && ver != SNAPSHOT_VERSION_V3 {
         return Err("unsupported snapshot version");
     }
     let mem_mib = rd_u32(body, &mut pos)?;
@@ -704,7 +800,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
             sha256,
         });
     }
-    let platform = if ver == SNAPSHOT_VERSION_V2 {
+    let platform = if ver == SNAPSHOT_VERSION_V2 || ver == SNAPSHOT_VERSION_V3 {
         if pos + 6 > body.len() {
             return Err("truncated v2 platform header");
         }
@@ -789,6 +885,80 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
                 queues,
             });
         }
+        let (app_key, image_size, home_write_seq, smp_vcpus) = if ver == SNAPSHOT_VERSION_V3 {
+            let klen = rd_u16(body, &mut pos)? as usize;
+            if klen > 128 || pos + klen > body.len() {
+                return Err("invalid snapshot app_key");
+            }
+            let app_key = String::from(
+                core::str::from_utf8(&body[pos..pos + klen])
+                    .map_err(|_| "non-utf8 snapshot app_key")?,
+            );
+            pos += klen;
+            let image_size = rd_u64(body, &mut pos)?;
+            let home_write_seq = rd_u64(body, &mut pos)?;
+            let sv_count = rd_u16(body, &mut pos)? as usize;
+            if sv_count > MAX_SNAPSHOT_VCPUS {
+                return Err("too many smp vcpu snapshots");
+            }
+            let mut smp_vcpus = Vec::with_capacity(sv_count);
+            for _ in 0..sv_count {
+                let sv_apic_base = rd_u64(body, &mut pos)?;
+                if pos >= body.len() {
+                    return Err("truncated smp vcpu flags");
+                }
+                let flags = body[pos];
+                pos += 1;
+                let sv_tpr = rd_u32(body, &mut pos)?;
+                let sv_ldr = rd_u32(body, &mut pos)?;
+                let sv_dfr = rd_u32(body, &mut pos)?;
+                let sv_svr = rd_u32(body, &mut pos)?;
+                let sv_icr_lo = rd_u32(body, &mut pos)?;
+                let sv_icr_hi = rd_u32(body, &mut pos)?;
+                let mut sv_lvt = [0u32; 6];
+                for slot in &mut sv_lvt {
+                    *slot = rd_u32(body, &mut pos)?;
+                }
+                let sv_timer_init = rd_u32(body, &mut pos)?;
+                let sv_timer_dcr = rd_u32(body, &mut pos)?;
+                let timer_remaining_tsc = rd_u64(body, &mut pos)?;
+                let timer_period_tsc = rd_u64(body, &mut pos)?;
+                let mut isr = [0u64; 4];
+                for w in &mut isr {
+                    *w = rd_u64(body, &mut pos)?;
+                }
+                let mut irr = [0u64; 4];
+                for w in &mut irr {
+                    *w = rd_u64(body, &mut pos)?;
+                }
+                smp_vcpus.push(SmpVcpuSnapshot {
+                    apic_base: sv_apic_base,
+                    x2apic: (flags & 1) != 0,
+                    lapic: LapicSnapshot {
+                        apic_base: sv_apic_base,
+                        tpr: sv_tpr,
+                        ldr: sv_ldr,
+                        dfr: sv_dfr,
+                        svr: sv_svr,
+                        icr_lo: sv_icr_lo,
+                        icr_hi: sv_icr_hi,
+                        lvt: sv_lvt,
+                        timer_init: sv_timer_init,
+                        timer_dcr: sv_timer_dcr,
+                    },
+                    timer_remaining_tsc,
+                    timer_period_tsc,
+                    isr,
+                    irr,
+                    initialized: (flags & (1 << 1)) != 0,
+                    halted: (flags & (1 << 2)) != 0,
+                    capturing: (flags & (1 << 3)) != 0,
+                });
+            }
+            (app_key, image_size, home_write_seq, smp_vcpus)
+        } else {
+            (String::new(), 0, 0, Vec::new())
+        };
         Some(PlatformSnapshot {
             pic_icw_step,
             pic_has_icw4,
@@ -813,6 +983,10 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
             cookie_gpa,
             cookie_gva,
             virtio_devs,
+            smp_vcpus,
+            app_key,
+            image_size,
+            home_write_seq,
         })
     } else {
         None
@@ -969,4 +1143,171 @@ pub fn encode_disk_snapshot(
         out.resize(pad, 0);
     }
     Ok(out)
+}
+
+/// One persisted `CRANDSK2` snapshot slot inside an extent-mapped `vol0:/cranos/snapshots.img`
+/// container volume (allocated in 2 MiB-aligned spans after the 8 KiB A/B `CRANIDX1` header).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotStoreSlot {
+    pub app_key: String,
+    pub offset: u64,
+    pub byte_len: u64,
+    pub image_size: u64,
+    pub home_write_seq: u64,
+    pub generation: u64,
+    pub mem_mib: u32,
+    pub chunk_count: u32,
+    pub vcpu_count: u8,
+}
+
+/// Power-loss-safe A/B directory header (`CRANIDX1`, 4 KiB) for `vol0:/cranos/snapshots.img`.
+/// Bank A lives at byte offset `0`, Bank B at byte offset `4096`; the valid bank with the
+/// higher monotonic `seq` wins on mount.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotStoreIndex {
+    pub seq: u64,
+    pub slots: Vec<SnapshotStoreSlot>,
+}
+
+impl SnapshotStoreIndex {
+    /// First byte offset after the A/B index headers (2 MiB aligned for clean NVMe alignment).
+    pub const DATA_BASE_OFFSET: u64 = 2 * 1024 * 1024;
+    pub const SLOT_ALIGN: u64 = 2 * 1024 * 1024;
+
+    /// Finds a contiguous 2 MiB-aligned byte range of length `need_bytes` inside `capacity_bytes`
+    /// that does not overlap any existing slot (ignoring an existing slot for `replace_key` so
+    /// updates allocate fresh space before atomically flipping the A/B header when capacity allows).
+    pub fn find_free_region(
+        &self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        allow_reuse_key: Option<&str>,
+    ) -> Option<u64> {
+        let aligned_need = need_bytes.div_ceil(Self::SLOT_ALIGN) * Self::SLOT_ALIGN;
+        if aligned_need == 0 || capacity_bytes < Self::DATA_BASE_OFFSET.saturating_add(aligned_need)
+        {
+            return None;
+        }
+        let mut occupied: Vec<(u64, u64)> = self
+            .slots
+            .iter()
+            .filter(|s| allow_reuse_key != Some(s.app_key.as_str()))
+            .map(|s| {
+                let end = s
+                    .offset
+                    .saturating_add(s.byte_len.div_ceil(Self::SLOT_ALIGN) * Self::SLOT_ALIGN);
+                (s.offset, end)
+            })
+            .collect();
+        occupied.sort_unstable_by_key(|&(start, _)| start);
+        let mut cursor = Self::DATA_BASE_OFFSET;
+        for (start, end) in occupied {
+            if cursor.saturating_add(aligned_need) <= start {
+                return Some(cursor);
+            }
+            if end > cursor {
+                cursor = end;
+            }
+        }
+        if cursor.saturating_add(aligned_need) <= capacity_bytes {
+            Some(cursor)
+        } else {
+            None
+        }
+    }
+}
+
+/// Encodes a [`SnapshotStoreIndex`] into a fixed 4096-byte `CRANIDX1` sector with SHA-256.
+pub fn encode_store_index(idx: &SnapshotStoreIndex) -> Result<[u8; SNAPSHOT_STORE_INDEX_BYTES], &'static str> {
+    if idx.slots.len() > MAX_SNAPSHOT_STORE_SLOTS {
+        return Err("too many snapshot store slots");
+    }
+    let mut out = Vec::with_capacity(SNAPSHOT_STORE_INDEX_BYTES);
+    out.extend_from_slice(SNAPSHOT_STORE_INDEX_MAGIC);
+    push_u32(&mut out, 1);
+    push_u32(&mut out, idx.slots.len() as u32);
+    push_u64(&mut out, idx.seq);
+    for s in &idx.slots {
+        if s.app_key.is_empty() || s.app_key.len() > 128 {
+            return Err("invalid snapshot store slot key");
+        }
+        push_u16(&mut out, s.app_key.len() as u16);
+        out.extend_from_slice(s.app_key.as_bytes());
+        push_u64(&mut out, s.offset);
+        push_u64(&mut out, s.byte_len);
+        push_u64(&mut out, s.image_size);
+        push_u64(&mut out, s.home_write_seq);
+        push_u64(&mut out, s.generation);
+        push_u32(&mut out, s.mem_mib);
+        push_u32(&mut out, s.chunk_count);
+        out.push(s.vcpu_count);
+    }
+    if out.len() + 32 > SNAPSHOT_STORE_INDEX_BYTES {
+        return Err("snapshot store index exceeds 4 KiB");
+    }
+    let mut page = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
+    page[..out.len()].copy_from_slice(&out);
+    let digest = Sha256::digest(&page[..SNAPSHOT_STORE_INDEX_BYTES - 32]);
+    page[SNAPSHOT_STORE_INDEX_BYTES - 32..].copy_from_slice(&digest);
+    Ok(page)
+}
+
+/// Verifies and decodes one 4096-byte `CRANIDX1` bank.
+pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static str> {
+    if bytes.len() < SNAPSHOT_STORE_INDEX_BYTES {
+        return Err("snapshot store index too short");
+    }
+    let page = &bytes[..SNAPSHOT_STORE_INDEX_BYTES];
+    let computed = Sha256::digest(&page[..SNAPSHOT_STORE_INDEX_BYTES - 32]);
+    if computed.as_slice() != &page[SNAPSHOT_STORE_INDEX_BYTES - 32..] {
+        return Err("snapshot store index SHA-256 mismatch");
+    }
+    if &page[0..8] != SNAPSHOT_STORE_INDEX_MAGIC {
+        return Err("bad snapshot store index magic");
+    }
+    let mut pos = 8usize;
+    let ver = rd_u32(page, &mut pos)?;
+    if ver != 1 {
+        return Err("unsupported snapshot store index version");
+    }
+    let count = rd_u32(page, &mut pos)? as usize;
+    if count > MAX_SNAPSHOT_STORE_SLOTS {
+        return Err("too many snapshot store slots");
+    }
+    let seq = rd_u64(page, &mut pos)?;
+    let mut slots = Vec::with_capacity(count);
+    for _ in 0..count {
+        let klen = rd_u16(page, &mut pos)? as usize;
+        if klen == 0 || klen > 128 || pos + klen > SNAPSHOT_STORE_INDEX_BYTES - 32 {
+            return Err("invalid snapshot store slot key");
+        }
+        let app_key = String::from(
+            core::str::from_utf8(&page[pos..pos + klen]).map_err(|_| "non-utf8 slot key")?,
+        );
+        pos += klen;
+        let offset = rd_u64(page, &mut pos)?;
+        let byte_len = rd_u64(page, &mut pos)?;
+        let image_size = rd_u64(page, &mut pos)?;
+        let home_write_seq = rd_u64(page, &mut pos)?;
+        let generation = rd_u64(page, &mut pos)?;
+        let mem_mib = rd_u32(page, &mut pos)?;
+        let chunk_count = rd_u32(page, &mut pos)?;
+        if pos >= SNAPSHOT_STORE_INDEX_BYTES - 32 {
+            return Err("truncated snapshot store slot");
+        }
+        let vcpu_count = page[pos];
+        pos += 1;
+        slots.push(SnapshotStoreSlot {
+            app_key,
+            offset,
+            byte_len,
+            image_size,
+            home_write_seq,
+            generation,
+            mem_mib,
+            chunk_count,
+            vcpu_count,
+        });
+    }
+    Ok(SnapshotStoreIndex { seq, slots })
 }

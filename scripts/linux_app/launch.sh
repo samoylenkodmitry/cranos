@@ -447,11 +447,15 @@ session=(/usr/bin/bash /mnt/session.sh "/mnt/apps/$1.sh")
 if [[ ${CRANOS_SNAPSHOT_PREPARE:-0} == 1 && -x /mnt/cranos_snap_wait ]]; then
     session=(/mnt/cranos_snap_wait -- "${session[@]}")
 fi
+wrap_live_snap=()
+if [[ ${CRANOS_LIVE_SNAP:-0} == 1 && ${CRANOS_SNAPSHOT_PREPARE:-0} != 1 && -x /mnt/cranos_snap_wait ]]; then
+    wrap_live_snap=(/mnt/cranos_snap_wait --live-session --)
+fi
 if [[ ${CRANOS_VENUS:-0} == 1 && ${CRANOS_WAYLAND:-0} == 1 && -c /dev/dri/card0 ]]; then
     owner=/mnt/venus-output
     if [[ -x /venus-output ]]; then owner=/venus-output; fi
     if [[ -x $owner && ! -e /mnt/apps/$1.x11 ]]; then
-        exec setpriv --reuid=1000 --regid=1000 --clear-groups "$owner" "${session[@]}" 197<>/dev/dri/card0
+        exec "${wrap_live_snap[@]}" setpriv --reuid=1000 --regid=1000 --clear-groups "$owner" "${session[@]}" 197<>/dev/dri/card0
     fi
 fi
-exec setpriv --reuid=1000 --regid=1000 --clear-groups "${session[@]}"
+exec "${wrap_live_snap[@]}" setpriv --reuid=1000 --regid=1000 --clear-groups "${session[@]}"

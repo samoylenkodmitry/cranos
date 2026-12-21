@@ -29,19 +29,45 @@ pub struct EmbeddedAppRegistration {
     pub on_screenshot: Option<fn()>,
 }
 
-static REGISTRY: SpinMutex<Vec<EmbeddedAppRegistration>> = SpinMutex::new(Vec::new());
+const MAX_EMBEDDED_APPS: usize = 32;
+
+struct EmbeddedAppTable {
+    entries: [Option<EmbeddedAppRegistration>; MAX_EMBEDDED_APPS],
+    len: usize,
+}
+
+impl EmbeddedAppTable {
+    const fn new() -> Self {
+        Self {
+            entries: [None; MAX_EMBEDDED_APPS],
+            len: 0,
+        }
+    }
+}
+
+static REGISTRY: SpinMutex<EmbeddedAppTable> = SpinMutex::new(EmbeddedAppTable::new());
 
 /// Registers an embedded Cranpose application before [`crate::boot_desktop`] starts.
+///
+/// Allocation-free so wrapper entry points can safely call this before the kernel heap is online.
 pub fn register(app: EmbeddedAppRegistration) {
     let mut reg = REGISTRY.lock();
-    if !reg.iter().any(|existing| existing.id == app.id) {
-        reg.push(app);
+    let len = reg.len;
+    for existing in reg.entries[..len].iter().flatten() {
+        if existing.id == app.id {
+            return;
+        }
+    }
+    if len < MAX_EMBEDDED_APPS {
+        reg.entries[len] = Some(app);
+        reg.len = len + 1;
     }
 }
 
 /// Returns a snapshot of all registered embedded Cranpose applications.
 pub fn registered() -> Vec<EmbeddedAppRegistration> {
-    REGISTRY.lock().clone()
+    let reg = REGISTRY.lock();
+    reg.entries[..reg.len].iter().flatten().copied().collect()
 }
 
 /// Runs every registered application's one-time host service initialization callback.

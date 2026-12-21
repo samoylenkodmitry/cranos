@@ -217,6 +217,8 @@ static SERVICE_IPI_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static PENDING_FB_UPDATES_HINT: AtomicBool = AtomicBool::new(false);
 static SMP_CLIENT_WAKE_APICS: [AtomicU32; crate::svm_smp::MAX_SMP_APP_SLOTS] =
     [const { AtomicU32::new(u32::MAX) }; crate::svm_smp::MAX_SMP_APP_SLOTS];
+static SMP_CLIENT_GRANTS: [AtomicU64; crate::svm_smp::MAX_SMP_APP_SLOTS] =
+    [const { AtomicU64::new(0) }; crate::svm_smp::MAX_SMP_APP_SLOTS];
 static SMP_CLIENT_POLLING: [AtomicBool; crate::svm_smp::MAX_SMP_APP_SLOTS] =
     [const { AtomicBool::new(false) }; crate::svm_smp::MAX_SMP_APP_SLOTS];
 static SERVICE_READY_HINT: AtomicBool = AtomicBool::new(false);
@@ -267,26 +269,40 @@ impl Drop for ServiceWriteGuard {
     }
 }
 
+#[inline]
+fn store_u64_if_changed(atom: &AtomicU64, val: u64, ord: Ordering) {
+    if atom.load(Ordering::Relaxed) != val {
+        atom.store(val, ord);
+    }
+}
+
+#[inline]
+fn store_bool_if_changed(atom: &AtomicBool, val: bool, ord: Ordering) {
+    if atom.load(Ordering::Relaxed) != val {
+        atom.store(val, ord);
+    }
+}
+
 fn sync_atomic_hints(state: &ServiceState) {
     match state {
         ServiceState::Idle => {
             for i in 0..MAX_VENUS_CLIENTS {
-                GUEST_VENUS_READY_GENS[i].store(0, Ordering::SeqCst);
-                GUEST_NVENC_READY_GENS[i].store(0, Ordering::SeqCst);
-                GUEST_VR_BUS_READY_GENS[i].store(0, Ordering::SeqCst);
+                store_u64_if_changed(&GUEST_VENUS_READY_GENS[i], 0, Ordering::SeqCst);
+                store_u64_if_changed(&GUEST_NVENC_READY_GENS[i], 0, Ordering::SeqCst);
+                store_u64_if_changed(&GUEST_VR_BUS_READY_GENS[i], 0, Ordering::SeqCst);
             }
             VR_BUS_CLIENT_COUNT.store(0, Ordering::Release);
-            SERVICE_GEN_HINT.store(0, Ordering::Release);
-            GUEST_HINTS_OVERFLOW.store(false, Ordering::Release);
-            FENCE_POLL_QUIET_UNTIL_NS.store(0, Ordering::Release);
-            SERVICE_READY_HINT.store(false, Ordering::Release);
-            SERVICE_WAITING_FENCES_HINT.store(false, Ordering::Release);
-            PENDING_FB_UPDATES_HINT.store(false, Ordering::Release);
-            SERVICE_HC_ACTIVE.store(false, Ordering::Release);
-            SERVICE_HC_WAKE_ARMED.store(false, Ordering::SeqCst);
-            SERVICE_TX_HINT.store(false, Ordering::SeqCst);
-            SERVICE_STOPPING_HINT.store(false, Ordering::SeqCst);
-            SERVICE_ACTIVE_CLIENTS_HINT.store(false, Ordering::Release);
+            store_u64_if_changed(&SERVICE_GEN_HINT, 0, Ordering::Release);
+            store_bool_if_changed(&GUEST_HINTS_OVERFLOW, false, Ordering::Release);
+            store_u64_if_changed(&FENCE_POLL_QUIET_UNTIL_NS, 0, Ordering::Release);
+            store_bool_if_changed(&SERVICE_READY_HINT, false, Ordering::Release);
+            store_bool_if_changed(&SERVICE_WAITING_FENCES_HINT, false, Ordering::Release);
+            store_bool_if_changed(&PENDING_FB_UPDATES_HINT, false, Ordering::Release);
+            store_bool_if_changed(&SERVICE_HC_ACTIVE, false, Ordering::Release);
+            store_bool_if_changed(&SERVICE_HC_WAKE_ARMED, false, Ordering::SeqCst);
+            store_bool_if_changed(&SERVICE_TX_HINT, false, Ordering::SeqCst);
+            store_bool_if_changed(&SERVICE_STOPPING_HINT, false, Ordering::SeqCst);
+            store_bool_if_changed(&SERVICE_ACTIVE_CLIENTS_HINT, false, Ordering::Release);
         }
         ServiceState::Active(svc) => {
             let ready = svc.service_vm_alive
@@ -311,7 +327,7 @@ fn sync_atomic_hints(state: &ServiceState) {
                 .next()
                 .map_or(0, |g| g.service_generation);
             if sgen != 0 {
-                SERVICE_GEN_HINT.store(sgen, Ordering::Release);
+                store_u64_if_changed(&SERVICE_GEN_HINT, sgen, Ordering::Release);
             }
             for i in 0..MAX_VENUS_CLIENTS {
                 let (vgen, ngen, bgen) = match svc.client_slots[i] {
@@ -338,24 +354,29 @@ fn sync_atomic_hints(state: &ServiceState) {
                     ),
                     None => (0, 0, 0),
                 };
-                GUEST_VENUS_READY_GENS[i].store(vgen, Ordering::SeqCst);
-                GUEST_NVENC_READY_GENS[i].store(ngen, Ordering::SeqCst);
-                GUEST_VR_BUS_READY_GENS[i].store(bgen, Ordering::SeqCst);
+                store_u64_if_changed(&GUEST_VENUS_READY_GENS[i], vgen, Ordering::SeqCst);
+                store_u64_if_changed(&GUEST_NVENC_READY_GENS[i], ngen, Ordering::SeqCst);
+                store_u64_if_changed(&GUEST_VR_BUS_READY_GENS[i], bgen, Ordering::SeqCst);
             }
-            VR_BUS_CLIENT_COUNT.store(svc.vr_bus_peers.len() as u32, Ordering::Release);
+            let vr_cnt = svc.vr_bus_peers.len() as u32;
+            if VR_BUS_CLIENT_COUNT.load(Ordering::Relaxed) != vr_cnt {
+                VR_BUS_CLIENT_COUNT.store(vr_cnt, Ordering::Release);
+            }
             if sgen == 0 {
-                SERVICE_GEN_HINT.store(0, Ordering::Release);
+                store_u64_if_changed(&SERVICE_GEN_HINT, 0, Ordering::Release);
             }
-            GUEST_HINTS_OVERFLOW.store(svc.client_slots_overflow, Ordering::Release);
-            SERVICE_READY_HINT.store(ready, Ordering::Release);
-            SERVICE_WAITING_FENCES_HINT.store(waiting_fences, Ordering::Release);
-            PENDING_FB_UPDATES_HINT.store(
+            store_bool_if_changed(&GUEST_HINTS_OVERFLOW, svc.client_slots_overflow, Ordering::Release);
+            store_bool_if_changed(&SERVICE_READY_HINT, ready, Ordering::Release);
+            store_bool_if_changed(&SERVICE_WAITING_FENCES_HINT, waiting_fences, Ordering::Release);
+            store_bool_if_changed(
+                &PENDING_FB_UPDATES_HINT,
                 svc.pending_bar1_changed.is_some() || svc.pending_bar1_verify.is_some(),
                 Ordering::Release,
             );
-            SERVICE_TX_HINT.store(has_tx, Ordering::SeqCst);
-            SERVICE_STOPPING_HINT.store(svc.stopping, Ordering::SeqCst);
-            SERVICE_ACTIVE_CLIENTS_HINT.store(
+            store_bool_if_changed(&SERVICE_TX_HINT, has_tx, Ordering::SeqCst);
+            store_bool_if_changed(&SERVICE_STOPPING_HINT, svc.stopping, Ordering::SeqCst);
+            store_bool_if_changed(
+                &SERVICE_ACTIVE_CLIENTS_HINT,
                 svc.service_vm_alive && !svc.stopping && svc.refcount > 0,
                 Ordering::Release,
             );
@@ -411,14 +432,21 @@ pub fn acquire_direct_gpu(binding: Binding) -> Result<DirectGpuLease, String> {
     Ok(DirectGpuLease { binding })
 }
 
-/// Registers or clears the physical APIC ID of an SMP Venus guest's vCPU 0 for `slot_idx` so
-/// `gpu_service` wakes every active SMP client directly via IPI when completions arrive.
+/// Registers or clears the physical APIC ID (and optional Venus client generation) of an SMP
+/// guest's vCPU 0 for `slot_idx` so `gpu_service` wakes only clients with ready replies.
 pub fn set_smp_client_wake_apic(slot_idx: usize, apic_id: Option<u32>) {
+    set_smp_client_wake_target(slot_idx, apic_id, 0);
+}
+
+pub fn set_smp_client_wake_target(slot_idx: usize, apic_id: Option<u32>, client_gen: u64) {
     if slot_idx >= crate::svm_smp::MAX_SMP_APP_SLOTS {
         return;
     }
     if apic_id.is_none() {
         SMP_CLIENT_POLLING[slot_idx].store(false, Ordering::Release);
+        SMP_CLIENT_GRANTS[slot_idx].store(0, Ordering::Release);
+    } else {
+        SMP_CLIENT_GRANTS[slot_idx].store(client_gen, Ordering::Release);
     }
     SMP_CLIENT_WAKE_APICS[slot_idx].store(apic_id.unwrap_or(u32::MAX), Ordering::Release);
 }
@@ -447,15 +475,51 @@ fn has_any_smp_client_apic() -> bool {
 }
 
 #[inline]
+fn slot_has_ready_reply_hint(client_gen: u64) -> bool {
+    if client_gen == 0 || GUEST_HINTS_OVERFLOW.load(Ordering::Acquire) {
+        return true;
+    }
+    for i in 0..MAX_VENUS_CLIENTS {
+        if GUEST_VENUS_READY_GENS[i].load(Ordering::SeqCst) == client_gen
+            || GUEST_NVENC_READY_GENS[i].load(Ordering::SeqCst) == client_gen
+            || GUEST_VR_BUS_READY_GENS[i].load(Ordering::SeqCst) == client_gen
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn wake_smp_client_slot(i: usize, apic: u32) {
+    if SMP_CLIENT_POLLING[i].load(Ordering::SeqCst) {
+        crate::svm_smp::record_ipi_skipped();
+    } else if !crate::svm_smp::wake_app_vcpu0(i) {
+        crate::smp::wake_ap(apic);
+    }
+}
+
+/// Wakes ONLY SMP Venus containers whose client generation currently has ready completions/replies,
+/// eliminating cross-container broadcast IPI storms when multiple Linux containers run concurrently.
+#[inline]
+fn notify_smp_clients_with_ready_work() {
+    for (i, slot) in SMP_CLIENT_WAKE_APICS.iter().enumerate() {
+        let apic = slot.load(Ordering::Acquire);
+        if apic != u32::MAX {
+            let cgen = SMP_CLIENT_GRANTS[i].load(Ordering::Acquire);
+            if slot_has_ready_reply_hint(cgen) {
+                wake_smp_client_slot(i, apic);
+            }
+        }
+    }
+}
+
+#[inline]
 fn notify_smp_client_reply_ready() {
     for (i, slot) in SMP_CLIENT_WAKE_APICS.iter().enumerate() {
         let apic = slot.load(Ordering::Acquire);
         if apic != u32::MAX {
-            if SMP_CLIENT_POLLING[i].load(Ordering::SeqCst) {
-                crate::svm_smp::record_ipi_skipped();
-            } else if !crate::svm_smp::wake_app_vcpu0(i) {
-                crate::smp::wake_ap(apic);
-            }
+            wake_smp_client_slot(i, apic);
         }
     }
 }
@@ -1944,7 +2008,7 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
         crate::smp::wake_bsp();
     }
     if woke_guest {
-        notify_smp_client_reply_ready();
+        notify_smp_clients_with_ready_work();
     }
     if let Some(err) = first_err {
         Err(err)
@@ -2496,7 +2560,7 @@ pub fn pump_vr_bus(now_ns: u64) {
     }
 
     if woke_guest {
-        notify_smp_client_reply_ready();
+        notify_smp_clients_with_ready_work();
     }
 
     for action in actions {

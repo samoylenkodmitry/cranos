@@ -193,19 +193,20 @@ impl VrRuntimeState {
                 max_bitrate_mbps: 0,
             };
         }
-        let stream = self.base_stream_params.as_ref();
-        let eye_w = stream.map_or(cranos_runtime::vr_bus::DEFAULT_UNFOVEATED_EYE_WIDTH, |s| {
+        let base = self.base_stream_params.as_ref();
+        let active = self.active_stream_params.as_ref().or(base);
+        let eye_w = base.map_or(cranos_runtime::vr_bus::DEFAULT_UNFOVEATED_EYE_WIDTH, |s| {
             s.eye_size[0].clamp(64, cranos_runtime::vr_bus::MAX_NVENC_EYE_WIDTH) & !1
         });
-        let eye_h = stream.map_or(1796, |s| {
+        let eye_h = base.map_or(1796, |s| {
             s.eye_size[1].clamp(64, cranos_runtime::vr_bus::MAX_NVENC_EYE_HEIGHT) & !1
         });
-        let fps = stream.map_or(90, |s| (s.refresh_hz as u32).clamp(1, 360));
-        let codec = match stream.map(|s| s.codec) {
+        let fps = base.map_or(90, |s| (s.refresh_hz as u32).clamp(1, 360));
+        let codec = match base.map(|s| s.codec) {
             Some(Codec::H264) => BusCodec::H264,
             _ => BusCodec::Hevc,
         };
-        let max_bitrate_mbps = stream
+        let max_bitrate_mbps = active
             .map_or(80, |s| (s.bitrate_bps / 1_000_000) as u32)
             .clamp(1, 500);
         BusSessionState {

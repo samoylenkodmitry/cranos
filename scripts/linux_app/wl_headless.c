@@ -4514,6 +4514,10 @@ static int on_venus_detach(int sig, void *data) {
     if (srv->vk.enabled) {
         int prev_direct = srv->vk.direct;
         int prev_scalar = srv->vk.scalar_readback;
+        int prev_out_enabled = srv->vk.output.enabled;
+        uint32_t prev_out_w = srv->vk.output.width;
+        uint32_t prev_out_h = srv->vk.output.height;
+        int prev_out_probe = srv->vk.output.probe;
         if (srv->vk.device)
             vkDeviceWaitIdle(srv->vk.device);
         vk_cleanup(&srv->vk);
@@ -4522,6 +4526,10 @@ static int on_venus_detach(int sig, void *data) {
         srv->vk.detached = 1;
         srv->vk.direct = prev_direct;
         srv->vk.scalar_readback = prev_scalar;
+        srv->vk.output.enabled = prev_out_enabled;
+        srv->vk.output.width = prev_out_w;
+        srv->vk.output.height = prev_out_h;
+        srv->vk.output.probe = prev_out_probe;
     }
     touch_marker("/tmp/cranos-venus-detached");
     return 0;
@@ -4538,12 +4546,25 @@ static int on_venus_reattach(int sig, void *data) {
         if (stat(srv->drm_path, &st) == 0)
             srv->drm_rdev = st.st_rdev;
     }
+    int ok = 1;
     if (srv->vk.enabled) {
         srv->vk.detached = 0;
         srv->vk.lost = 0;
-        (void)vk_init(srv);
+        ok = 0;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (vk_init(srv) == 0) {
+                ok = 1;
+                break;
+            }
+            usleep(25000);
+        }
+        if (!ok) {
+            fprintf(stderr, "wl_headless: Venus reattach vk_init failed after 20 attempts\n");
+        }
     }
-    touch_marker("/tmp/cranos-venus-reattached");
+    if (ok) {
+        touch_marker("/tmp/cranos-venus-reattached");
+    }
     return 0;
 }
 

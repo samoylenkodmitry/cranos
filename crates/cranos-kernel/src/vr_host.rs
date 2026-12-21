@@ -418,6 +418,7 @@ struct VrHostState {
     lease: Option<HostVrServiceLease>,
     lease_acquiring: Option<LeaseFuture>,
     lease_retry_after_ns: u64,
+    lease_idle_since_ns: Option<u64>,
     lease_error: Option<String>,
     channels: [ChannelPhase; HOST_NVENC_CHANNELS],
     channel_retry_after_ns: [u64; HOST_NVENC_CHANNELS],
@@ -459,6 +460,7 @@ impl VrHostState {
             lease: None,
             lease_acquiring: None,
             lease_retry_after_ns: 0,
+            lease_idle_since_ns: None,
             lease_error: None,
             channels: [
                 ChannelPhase::Idle,
@@ -1295,9 +1297,15 @@ impl VrHostState {
             ClientMsg::TrackingOffer(f) => vr_runtime::push_tracking_offer(f),
             ClientMsg::Focus(focus) => {
                 vr_runtime::push_focus(focus);
-                if focus != Focus::Focused
-                    && let Some(sess) = self.session.as_mut()
-                {
+                if focus == Focus::Focused {
+                    vr_runtime::request_eye_keyframe();
+                    self.desktop_idle_slept_seq = 0;
+                    for ch in &mut self.channels {
+                        if let ChannelPhase::Ready { force_idr, .. } = ch {
+                            *force_idr = true;
+                        }
+                    }
+                } else if let Some(sess) = self.session.as_mut() {
                     sess.game_predictor.reset();
                 }
                 if focus == Focus::Hidden
@@ -2660,9 +2668,9 @@ impl VrHostState {
             return;
         };
         let screen_cap = sess.caps.as_ref().is_some_and(|c| c.screen_capture);
-        if sess.capture_source.resolve(false, true, screen_cap)
-            == ResolvedCaptureSource::HeadsetScreenShare
-        {
+        // Only invoke Quest Android MediaProjection when explicitly chosen by the user;
+        // `Auto` captures host-directly (matching macOS) with zero Quest system permission dialog.
+        if sess.capture_source == CaptureSource::HeadsetScreenShare && screen_cap {
             sess.screen_share_capturing = true;
             sess.set_screenshot_note(true, None);
             let _ = sess.core.send_control(
@@ -2866,8 +2874,10 @@ impl VrHostState {
     }
 
     fn poll_gpu_lease(&mut self, now_ns: u64) {
+        const LEASE_IDLE_GRACE_NS: u64 = 2_000_000_000;
         let want_nvenc = self.any_nvenc_demand();
         if want_nvenc {
+            self.lease_idle_since_ns = None;
             if self.lease.is_none()
                 && self.lease_acquiring.is_none()
                 && now_ns >= self.lease_retry_after_ns
@@ -2897,6 +2907,16 @@ impl VrHostState {
                 }
             }
         } else {
+            // Preserve the NVENC channels/lease across transient DisplayWish(false) blinks
+            // while a Quest session is still connected (prevents black display flicker).
+            let session_connected = self.session.as_ref().is_some_and(|s| s.core.is_running());
+            if session_connected && (self.lease.is_some() || self.lease_acquiring.is_some()) {
+                let idle_since = *self.lease_idle_since_ns.get_or_insert(now_ns);
+                if now_ns.saturating_sub(idle_since) < LEASE_IDLE_GRACE_NS {
+                    return;
+                }
+            }
+            self.lease_idle_since_ns = None;
             self.lease_acquiring = None;
             for ch in 0..HOST_NVENC_CHANNELS {
                 self.begin_channel_close(ch);
@@ -3196,6 +3216,7 @@ impl VrHostState {
         let mut out_tcp = Vec::new();
         let mut udp_pkts: Vec<Vec<u8>> = Vec::new();
         let mut auto_finish_crop = false;
+        let mut send_failed = false;
         let transport = {
             let Some(sess) = self.session.as_mut() else {
                 return;
@@ -3244,6 +3265,9 @@ impl VrHostState {
                     &mut out_tcp,
                     |raw| udp_pkts.push(raw.to_vec()),
                 );
+                if result.is_err() {
+                    send_failed = true;
+                }
                 sess.displays.record(result.ok().map(|stats| stats.bytes));
                 if let Some(rec) = sess.active_recording.as_mut()
                     && rec.target == RecordingTarget::Stream(cfg.stream)
@@ -3256,6 +3280,19 @@ impl VrHostState {
                 sess.transport
             }
         };
+        if send_failed {
+            for ch in &mut self.channels {
+                if let ChannelPhase::Ready {
+                    cfg: ch_cfg,
+                    force_idr,
+                    ..
+                } = ch
+                    && ch_cfg.stream == cfg.stream
+                {
+                    *force_idr = true;
+                }
+            }
+        }
         if auto_finish_crop {
             self.toggle_recording(now_ns, &mut out_tcp);
         }
@@ -3662,6 +3699,7 @@ impl VrHostState {
                 if !eye.meta.key && !sess.game_pacer.ready_at_ns(now_ns) {
                     sess.sec_dropped = sess.sec_dropped.saturating_add(1);
                     sess.paced_drops = sess.paced_drops.saturating_add(1);
+                    vr_runtime::request_eye_keyframe();
                     continue;
                 }
                 sess.game_pacer.spend_at_ns(now_ns);

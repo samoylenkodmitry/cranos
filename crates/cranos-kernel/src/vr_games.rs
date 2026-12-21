@@ -306,10 +306,29 @@ pub fn launch_vr_game_with_options(
     }
 
     let temporary = sys_cfg.default_temporary(&catalog[vr_idx]);
-    let started = crate::tools::start_guest_with_file(
+    let mut extra_mounts = Vec::new();
+    let lib_root = game.library_root.trim_end_matches('/');
+    let already_mounted = catalog[vr_idx]
+        .mounts
+        .iter()
+        .any(|m| m.host_path.trim_end_matches('/') == lib_root);
+    if !already_mounted {
+        let alias = if catalog[vr_idx].mounts.iter().any(|m| m.alias == "steamwin") {
+            String::from("steamlib")
+        } else {
+            String::from("steamwin")
+        };
+        extra_mounts.push(cranos_runtime::vfs_bridge::ContainerMount {
+            alias,
+            host_path: String::from(lib_root),
+            mode: cranos_runtime::vfs_bridge::MountMode::CopyOnWrite,
+        });
+    }
+    let started = crate::tools::start_guest_with_file_and_mounts(
         Some(vr_idx),
         temporary,
         Some((String::from("open/cranvr_launch.env"), env_body.into_bytes())),
+        extra_mounts,
     );
     if started.starts_with("error:") {
         return Err(format!(

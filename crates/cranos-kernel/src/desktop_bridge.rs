@@ -185,6 +185,7 @@ pub fn grant_host_desktop() -> u64 {
     emit_input_actions(&releases);
     GRANT_ACTIVE_HINT.store(true, Ordering::Release);
     fb::set_desktop_snapshot_enabled(true);
+    fb::sync_initial_desktop_snapshot_on_bsp();
     crate::kprintln!("[desktop-bridge] granted bare-metal desktop session (grant_id={grant_id})");
     grant_id
 }

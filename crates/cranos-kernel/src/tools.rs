@@ -2997,7 +2997,7 @@ pub fn start_guest_with_grant(
     host_path: String,
     is_dir: bool,
 ) -> String {
-    start_guest_inner(entry, temporary, None, Some((host_path, is_dir)))
+    start_guest_inner(entry, temporary, None, Some((host_path, is_dir)), Vec::new())
 }
 
 pub fn start_guest_with_file(
@@ -3005,7 +3005,16 @@ pub fn start_guest_with_file(
     temporary: bool,
     open_file: Option<(String, Vec<u8>)>,
 ) -> String {
-    start_guest_inner(entry, temporary, open_file, None)
+    start_guest_inner(entry, temporary, open_file, None, Vec::new())
+}
+
+pub fn start_guest_with_file_and_mounts(
+    entry: Option<usize>,
+    temporary: bool,
+    open_file: Option<(String, Vec<u8>)>,
+    extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
+) -> String {
+    start_guest_inner(entry, temporary, open_file, None, extra_mounts)
 }
 
 /// Boots a warm Shared Container Host VM for `share_group` (e.g. `desktop`) running `/mnt/cranos_zygote`.
@@ -3050,6 +3059,7 @@ fn start_guest_inner(
     temporary: bool,
     open_file: Option<(String, Vec<u8>)>,
     live_grant: Option<(String, bool)>,
+    extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
 ) -> String {
     let Some(index) = entry else {
         return submit_build(r#"{"action":"window","inputs":""}"#).result_text;
@@ -3060,6 +3070,18 @@ fn start_guest_inner(
     if temporary {
         target.home = None;
         target.home_dir = None;
+    }
+    for mount in extra_mounts {
+        let already_mounted = target
+            .mounts
+            .iter()
+            .any(|m| m.host_path.trim_end_matches('/') == mount.host_path.trim_end_matches('/'));
+        if !already_mounted
+            && target.mounts.len() < cranos_runtime::vfs_bridge::MAX_CONTAINER_MOUNTS
+            && !target.mounts.iter().any(|m| m.alias == mount.alias)
+        {
+            target.mounts.push(mount);
+        }
     }
     if let Some(ref group) = target.share_group
         && let Some(host_binding) = crate::zygote_bridge::find_ready_group(group, target.image())

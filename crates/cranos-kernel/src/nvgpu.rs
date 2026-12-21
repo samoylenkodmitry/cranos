@@ -2304,7 +2304,7 @@ pub fn init_gsp() -> Result<String, String> {
             "AMD-Vi GPU domain is quarantined after prior DMA failure; reboot required",
         ));
     }
-    if crate::iommu::is_busy() {
+    if crate::iommu::is_gpu_assigned() {
         return Err(String::from(
             "RTX GPU is currently assigned to the active GPU-service micro-VM",
         ));
@@ -2781,7 +2781,8 @@ pub fn init_gsp() -> Result<String, String> {
     let compute_note = match crate::nvgpu_exec::init_compute() {
         Ok(s) => s,
         Err(e) => {
-            kprintln!("[nvgpu] compute channel init failed: {}", e);
+            kprintln!("[nvgpu] compute channel init failed ({}); unloading GSP to unlock WPR2", e);
+            let _ = unload_gsp();
             return Err(format!("GSP up ({}) but compute init failed: {}", msg, e));
         }
     };

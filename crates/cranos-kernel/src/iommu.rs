@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 pub use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, DmarDrhd, DmarTable, FlrResult,
@@ -150,7 +150,11 @@ struct VtdTables {
     probe_canary_pa: u64,
 }
 
-static IOMMU_BUSY: AtomicBool = AtomicBool::new(false);
+const IOMMU_OWNER_FREE: u8 = 0;
+const IOMMU_OWNER_GPU: u8 = 1;
+const IOMMU_OWNER_DRIVER: u8 = 2;
+
+static IOMMU_OWNER: AtomicU8 = AtomicU8::new(IOMMU_OWNER_FREE);
 static IOMMU_QUARANTINED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_DRIVER_BDF: AtomicU32 = AtomicU32::new(0);
 static COMPL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -163,7 +167,13 @@ static mut VTD_TABLES: Option<VtdTables> = None;
 
 /// Returns whether an AMD-Vi or Intel VT-d isolation domain (GPU VM or per-driver PCI) is active.
 pub fn is_busy() -> bool {
-    IOMMU_BUSY.load(Ordering::Acquire)
+    IOMMU_OWNER.load(Ordering::Acquire) != IOMMU_OWNER_FREE
+}
+
+/// Returns whether the host NVIDIA GPU slot is currently assigned to a guest VM via AMD-Vi.
+/// Ring-3 PCI driver isolation domains do not own the GPU and must not block native GPU compute.
+pub fn is_gpu_assigned() -> bool {
+    IOMMU_OWNER.load(Ordering::Acquire) == IOMMU_OWNER_GPU
 }
 
 /// Returns whether a PCI function is currently reserved by or quarantined from a Ring-3 driver.
@@ -1355,7 +1365,7 @@ impl IommuHardware for BareMetalVtd {
     fn release_busy_lock(&mut self) {
         ACTIVE_DRIVER_BDF.store(0, Ordering::Release);
         if !is_quarantined() {
-            IOMMU_BUSY.store(false, Ordering::Release);
+            IOMMU_OWNER.store(IOMMU_OWNER_FREE, Ordering::Release);
         }
     }
 }
@@ -1871,7 +1881,7 @@ impl IommuHardware for BareMetalIommu {
         if self.domid == DRIVER_PCI_DOMID {
             ACTIVE_DRIVER_BDF.store(0, Ordering::Release);
         }
-        IOMMU_BUSY.store(false, Ordering::Release);
+        IOMMU_OWNER.store(IOMMU_OWNER_FREE, Ordering::Release);
     }
 }
 
@@ -1901,8 +1911,13 @@ impl GpuIsolationGuard {
                 "AMD-Vi guest RAM GPA end ({max_gpa:#x}) exceeds IO page table capacity ({max_iopt_bytes:#x})"
             ));
         }
-        if IOMMU_BUSY
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        if IOMMU_OWNER
+            .compare_exchange(
+                IOMMU_OWNER_FREE,
+                IOMMU_OWNER_GPU,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             return Err(String::from("AMD-Vi isolation domain already in use"));
@@ -1910,7 +1925,7 @@ impl GpuIsolationGuard {
         let rings = match get_or_alloc_rings() {
             Ok(r) => r,
             Err(e) => {
-                IOMMU_BUSY.store(false, Ordering::Release);
+                IOMMU_OWNER.store(IOMMU_OWNER_FREE, Ordering::Release);
                 return Err(e);
             }
         };
@@ -2187,8 +2202,13 @@ impl DriverPciIsolationGuard {
             ));
         }
         validate_host_driver_pci_target(target)?;
-        if IOMMU_BUSY
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        if IOMMU_OWNER
+            .compare_exchange(
+                IOMMU_OWNER_FREE,
+                IOMMU_OWNER_DRIVER,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             return Err(String::from("IOMMU isolation domain already in use"));
@@ -2196,14 +2216,14 @@ impl DriverPciIsolationGuard {
         let rings = match get_or_alloc_rings() {
             Ok(r) => r,
             Err(e) => {
-                IOMMU_BUSY.store(false, Ordering::Release);
+                IOMMU_OWNER.store(IOMMU_OWNER_FREE, Ordering::Release);
                 return Err(e);
             }
         };
         let (dma_hpa, dma_bytes) = match resolve_span(rings) {
             Ok(span) => span,
             Err(e) => {
-                IOMMU_BUSY.store(false, Ordering::Release);
+                IOMMU_OWNER.store(IOMMU_OWNER_FREE, Ordering::Release);
                 return Err(e);
             }
         };
@@ -2250,8 +2270,13 @@ impl DriverPciIsolationGuard {
         }
         validate_host_driver_pci_target(target)?;
         let cfg = resolve_vtd_unit_for_target(vtd, target)?;
-        if IOMMU_BUSY
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        if IOMMU_OWNER
+            .compare_exchange(
+                IOMMU_OWNER_FREE,
+                IOMMU_OWNER_DRIVER,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             return Err(String::from("IOMMU isolation domain already in use"));
@@ -2259,14 +2284,14 @@ impl DriverPciIsolationGuard {
         let tables = match get_or_alloc_vtd_tables() {
             Ok(t) => t,
             Err(e) => {
-                IOMMU_BUSY.store(false, Ordering::Release);
+                IOMMU_OWNER.store(IOMMU_OWNER_FREE, Ordering::Release);
                 return Err(e);
             }
         };
         let (dma_hpa, dma_bytes) = match resolve_span(tables) {
             Ok(span) => span,
             Err(e) => {
-                IOMMU_BUSY.store(false, Ordering::Release);
+                IOMMU_OWNER.store(IOMMU_OWNER_FREE, Ordering::Release);
                 return Err(e);
             }
         };

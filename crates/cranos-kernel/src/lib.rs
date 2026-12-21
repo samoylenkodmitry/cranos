@@ -884,14 +884,16 @@ fn init_gpu_and_update_ui(
     if nvgpu::is_ready() {
         return true;
     }
-    if iommu::is_busy() {
+    if iommu::is_gpu_assigned() {
         let mut s = shared.borrow_mut();
         s.gpu_ready = false;
         s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
         if record_error {
-            s.load_error = Some(String::from(
+            let msg = String::from(
                 "RTX GPU is currently assigned to the active Venus GPU-service micro-VM",
-            ));
+            );
+            s.desktop.show_toast(msg.clone(), cpu::now_nanos());
+            s.load_error = Some(msg);
         }
         s.notify();
         return false;
@@ -924,6 +926,8 @@ fn init_gpu_and_update_ui(
                 effective_gpu_status(false, gpu_bridge::desktop_status())
             };
             if record_error {
+                s.desktop
+                    .show_toast(format!("RTX GPU init failed (CPU fallback): {e}"), cpu::now_nanos());
                 s.load_error = Some(e);
             }
             s.notify();
@@ -932,6 +936,32 @@ fn init_gpu_and_update_ui(
     };
     render_cranpose_frame(ui, hw_fb, show_cursor);
     ok
+}
+
+fn ensure_gpu_compute_for_llm(
+    shared: &Rc<std::cell::RefCell<UiShared>>,
+    ui: &mut CranposeHost,
+    hw_fb: &mut fb::Framebuffer,
+    show_cursor: bool,
+) -> bool {
+    if nvgpu::is_ready() {
+        return true;
+    }
+    if power::snapshot().is_hypervisor || !nvgpu::has_supported_gpu() {
+        return false;
+    }
+    // If an idle non-display GPU-service micro-VM is holding the RTX slot, stop it cleanly
+    // before initializing bare-metal GSP compute for LLM inference.
+    if iommu::is_gpu_assigned()
+        && let Ok(true) = gpu_bridge::stop_idle_service(false)
+    {
+        let deadline = cpu::now_nanos().saturating_add(2_500_000_000);
+        while iommu::is_gpu_assigned() && cpu::now_nanos() < deadline {
+            let _ = tools::poll_guest();
+            cpu::busy_wait_us(500);
+        }
+    }
+    init_gpu_and_update_ui(shared, ui, hw_fb, show_cursor, true)
 }
 
 #[cfg(feature = "desktop-demo")]
@@ -1210,6 +1240,10 @@ fn load_discovered_model(
     let Some(model) = shared.borrow().discovered_models.get(idx).cloned() else {
         return;
     };
+
+    if profile.backend != cranos_runtime::boot_profile::PreferredBackend::Cpu {
+        let _ = ensure_gpu_compute_for_llm(shared, ui, hw_fb, show_cursor);
+    }
 
     // Drop previous session and reclaim the 2 MiB-aligned physical Model Arena first.
     if session.is_some() {
@@ -2234,6 +2268,9 @@ fn kernel_main(
     let boot_error = match selection {
         Ok(BootModelPlan::Manual) => None,
         Ok(BootModelPlan::Preloaded(profile)) => {
+            if profile.backend != cranos_runtime::boot_profile::PreferredBackend::Cpu {
+                let _ = ensure_gpu_compute_for_llm(&shared, &mut ui, &mut hw_fb, cursor_moved);
+            }
             kprintln!("[llm] Parsing preloaded GGUF '{}'", boot_info.model_name_str());
             match unsafe {
                 LlmSession::load_from_phys_with_profile(
@@ -2618,8 +2655,8 @@ fn kernel_main(
                         }
                     };
                     if let Some(idx) = chosen_idx {
-                        if nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
-                            init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+                        if profile.backend != cranos_runtime::boot_profile::PreferredBackend::Cpu {
+                            let _ = ensure_gpu_compute_for_llm(&shared, &mut ui, &mut hw_fb, cursor_moved);
                         }
                         let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
                         load_discovered_model(
@@ -4663,16 +4700,6 @@ fn kernel_main(
                 }
                 UiAction::LoadModel(idx) => {
                     gpu_user_unloaded = false;
-                    if nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
-                        if iommu::is_busy() {
-                            shared.borrow_mut().desktop.show_toast(
-                                String::from("RTX 2070 owned by Venus service — running LLM on CPU"),
-                                cpu::now_nanos(),
-                            );
-                        } else {
-                            init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
-                        }
-                    }
                     if let Some(sess) = session.as_mut()
                         && sess.is_busy()
                     {
@@ -4750,25 +4777,11 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::RefreshDisplays => {
-                    let mut outputs = gpu_bridge::display_outputs_snapshot().map(Rc::new);
-                    let warmed = if outputs.is_none() {
-                        gpu_bridge::prewarm_service_if_idle()
-                    } else {
-                        false
-                    };
-                    if outputs.is_none() {
-                        outputs = gpu_bridge::display_outputs_snapshot().map(Rc::new);
-                    }
+                    let outputs = gpu_bridge::display_outputs_snapshot().map(Rc::new);
                     let vdisps = Rc::new(vr_host::virtual_displays_summary());
                     let mut s = shared.borrow_mut();
                     s.display_outputs = outputs;
                     s.virtual_displays = vdisps;
-                    if warmed {
-                        s.desktop.show_toast(
-                            String::from("Starting GPU service to discover physical displays..."),
-                            cpu::now_nanos(),
-                        );
-                    }
                     s.notify();
                 }
                 UiAction::ApplyDisplayMode {
@@ -5424,6 +5437,7 @@ fn kernel_main(
                         s.files.status = format!("{} item(s)", ents.len());
                         s.files.current_path = path;
                         s.files.entries = ents;
+                        s.files.page = 0;
                         s.scroll_app_to_top(desktop::AppId::Files);
                         s.notify();
                     }
@@ -5433,6 +5447,19 @@ fn kernel_main(
                         s.notify();
                     }
                 },
+                UiAction::FilesToggleHidden => {
+                    let mut s = shared.borrow_mut();
+                    s.files.show_hidden = !s.files.show_hidden;
+                    s.files.page = 0;
+                    s.scroll_app_to_top(desktop::AppId::Files);
+                    s.notify();
+                }
+                UiAction::FilesSetPage(page) => {
+                    let mut s = shared.borrow_mut();
+                    s.files.page = page;
+                    s.scroll_app_to_top(desktop::AppId::Files);
+                    s.notify();
+                }
                 UiAction::FilesUp => {
                     let parent = desktop::parent_dir(&shared.borrow().files.current_path);
                     shared.borrow_mut().actions.push(UiAction::FilesNavigate(parent));

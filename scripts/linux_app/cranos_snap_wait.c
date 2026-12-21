@@ -316,6 +316,45 @@ static int write_sysfs_str(const char *path, const char *val) {
     return (n == (ssize_t)len) ? 0 : -1;
 }
 
+static void chmod_all_dri_nodes(void) {
+    DIR *dir = opendir("/dev/dri");
+    if (!dir) return;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "renderD", 7) == 0 || strncmp(de->d_name, "card", 4) == 0) {
+            char p[96];
+            snprintf(p, sizeof(p), "/dev/dri/%.63s", de->d_name);
+            (void)chmod(p, 0666);
+        }
+    }
+    closedir(dir);
+}
+
+static int any_dri_render_node_exists(void) {
+    DIR *dir = opendir("/dev/dri");
+    if (!dir) return 0;
+    struct dirent *de;
+    int found = 0;
+    while ((de = readdir(dir)) != NULL) {
+        if (strncmp(de->d_name, "renderD", 7) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
+static void wait_dri_render_state(int want_exists, int timeout_ms) {
+    int waited_us = 0;
+    while (waited_us < timeout_ms * 1000) {
+        if (any_dri_render_node_exists() == want_exists)
+            return;
+        usleep(500);
+        waited_us += 500;
+    }
+}
+
 static void wait_path_state(const char *path, int want_exists, int timeout_ms) {
     int waited_us = 0;
     while (waited_us < timeout_ms * 1000) {
@@ -408,7 +447,7 @@ static void run_live_snapshot_cycle(
     vgpu_dev[0] = '\0';
     if (find_virtio_gpu_dev(vgpu_dev, sizeof(vgpu_dev)) == 0) {
         (void)write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/unbind", vgpu_dev);
-        wait_path_state("/dev/dri/renderD128", 0, 200);
+        wait_dri_render_state(0, 300);
     }
 
     /* 5. Flush dirty filesystem buffers so saved home volume superblock matches RAM state. */
@@ -439,18 +478,19 @@ static void run_live_snapshot_cycle(
     int64_t t_bind0 = mono_ms();
     if (vgpu_dev[0] != '\0') {
         bind_rc = write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/bind", vgpu_dev);
-        wait_path_state("/dev/dri/renderD128", 1, 400);
-        (void)chmod("/dev/dri/renderD128", 0666);
-        (void)chmod("/dev/dri/card0", 0666);
+        wait_dri_render_state(1, 600);
+        chmod_all_dri_nodes();
     }
     int64_t bind_ms = mono_ms() - t_bind0;
 
-    /* 9. Signal wl_headless to re-stat /dev/dri/renderD128 and re-init Venus. */
+    /* 9. Signal wl_headless to re-stat /dev/dri/renderD* and re-init Venus. */
     int64_t t_wl0 = mono_ms();
+    int wl_reattached = 1;
     if (pid_alive(wl_pid)) {
         (void)unlink("/tmp/cranos-venus-reattached");
         (void)kill(wl_pid, SIGUSR2);
-        wait_path_state("/tmp/cranos-venus-reattached", 1, 800);
+        wait_path_state("/tmp/cranos-venus-reattached", 1, 1200);
+        wl_reattached = (access("/tmp/cranos-venus-reattached", F_OK) == 0);
     }
     int64_t wl_ms = mono_ms() - t_wl0;
 
@@ -466,14 +506,15 @@ static void run_live_snapshot_cycle(
 
     /* 11. Forward any fresh open_file / open_url requested on this restore generation. */
     if (ret == 1ULL) {
-        char trace[160];
+        char trace[192];
         snprintf(trace, sizeof(trace),
-                 "[snap-wake] ret=%llu vgpu=%s bind_rc=%d bind_ms=%lld wl_ms=%lld total_ms=%lld\n",
+                 "[snap-wake] ret=%llu vgpu=%s bind_rc=%d bind_ms=%lld wl_ms=%lld wl_ok=%d total_ms=%lld\n",
                  (unsigned long long)ret,
                  vgpu_dev[0] ? vgpu_dev : "none",
                  bind_rc,
                  (long long)bind_ms,
                  (long long)wl_ms,
+                 wl_reattached,
                  (long long)(mono_ms() - t_wake0));
         log_serial_line(trace);
         dispatch_restored_open_target(cookie);

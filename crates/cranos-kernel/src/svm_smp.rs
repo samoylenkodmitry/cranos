@@ -266,6 +266,23 @@ pub static SMP_APP_VOL_CHANNELS: [ApBlkChannel; MAX_SMP_APP_SLOTS] =
 static SMP_PROXY_PENDING: [AtomicBool; MAX_SMP_APP_SLOTS] =
     [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
 
+/// Returns `true` when any other active SMP app slot (not `self_slot`) has pending BSP I/O.
+#[inline]
+fn any_other_smp_app_pending(self_slot: usize) -> bool {
+    for i in 0..MAX_SMP_APP_SLOTS {
+        if i == self_slot || !SMP_APP_ACTIVE[i].load(Ordering::Relaxed) {
+            continue;
+        }
+        if SMP_APP_BLK_CHANNELS[i].has_pending()
+            || SMP_APP_VOL_CHANNELS[i].has_pending()
+            || SMP_PROXY_PENDING[i].load(Ordering::Acquire)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns all active SMP AP app instance IDs that need an immediate BSP tick.
 pub fn smp_app_pending_instances() -> ([u64; MAX_SMP_APP_SLOTS], usize) {
     let mut out = [0u64; MAX_SMP_APP_SLOTS];
@@ -1651,7 +1668,9 @@ pub(super) unsafe fn run_vcpu_slice(
                 let need_dev_poll = msi_pending
                     || (eventinj_free
                         && (gpu_ctrl_needs_poll
-                            || shared.venus_grant.is_some()
+                            || shared
+                                .venus_grant
+                                .is_some_and(crate::gpu_bridge::has_guest_work_for_grant)
                             || shared.vcpu0_pit_unmasked.load(Ordering::Acquire)
                             || shared.vcpu0_dev_irq_hint.swap(false, Ordering::AcqRel)));
                 if need_dev_poll {
@@ -1840,7 +1859,11 @@ pub(super) unsafe fn run_vcpu_slice(
                                 hit = true;
                                 break;
                             }
-                            if poll_now.wrapping_sub(check_now) >= poll_budget {
+                            if poll_now.wrapping_sub(check_now) >= poll_budget
+                                || pool_ap_idx.is_some_and(|ap| {
+                                    pool::has_runnable_fast() || pool::is_worker_draining_fast(ap)
+                                })
+                            {
                                 break;
                             }
                             if vcpu_id == 0 && (shared.direct_gpu || shared.gpu_service_ctrl) {
@@ -3678,9 +3701,13 @@ pub(crate) async fn run_smp_guest<'a>(
             SMP_APP_SURFACES[slot_idx].store(id.surface, Ordering::Release);
         }
         SMP_APP_SNAPSHOT_CMD[slot_idx].store(0, Ordering::Release);
-        if args.venus_grant.is_some() {
+        if let Some(vg) = args.venus_grant {
             // Non-sentinel value marks slot active so `gpu_bridge` dispatches to `wake_app_vcpu0`.
-            crate::gpu_bridge::set_smp_client_wake_apic(slot_idx, Some(0));
+            crate::gpu_bridge::set_smp_client_wake_target(
+                slot_idx,
+                Some(0),
+                vg.grant.client_generation,
+            );
         }
         if args.storage_service_ctrl {
             crate::storage_bridge::set_service_wake_target(Some(slot_idx), None);
@@ -3845,7 +3872,10 @@ pub(crate) async fn run_smp_guest<'a>(
                     coalesce_until = now.saturating_add(150_000).min(batch_deadline);
                     continue;
                 }
-                if coalesce_until == 0 || now >= coalesce_until {
+                if coalesce_until == 0
+                    || now >= coalesce_until
+                    || any_other_smp_app_pending(slot_idx)
+                {
                     break;
                 }
                 core::hint::spin_loop();
@@ -3880,8 +3910,12 @@ pub(crate) async fn run_smp_guest<'a>(
             if let Some(id) = args.surface {
                 SMP_APP_INSTANCES[i].store(id.instance, Ordering::Release);
             }
-            if args.venus_grant.is_some() {
-                crate::gpu_bridge::set_smp_client_wake_apic(i, Some(handles[0].apic_id));
+            if let Some(vg) = args.venus_grant {
+                crate::gpu_bridge::set_smp_client_wake_target(
+                    i,
+                    Some(handles[0].apic_id),
+                    vg.grant.client_generation,
+                );
             }
         }
         SmpSlot::GpuService => {

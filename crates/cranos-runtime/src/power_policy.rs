@@ -121,23 +121,40 @@ pub const fn evaluate_workload(
 /// - Tier 2 (`88..91 C`, recover `<= 86 C`): P1 + CPB boost OFF
 /// - Tier 3 (`>= 92 C`, recover `<= 88 C`): P2 + CPB boost OFF
 pub const fn advance_thermal_tier(current_tier: u8, eff_cpu_c: u8) -> u8 {
+    advance_thermal_tier_for_workload(current_tier, eff_cpu_c, false)
+}
+
+/// Workload-aware CPU thermal tier selector. During active VR gaming (`vr_active == true`),
+/// turbo fan cooling is active and sustained CPU clocks matter more than whisper-quiet
+/// acoustics, so the tier curve shifts upward by 7 C (holding P0 3.5+ GHz up to 94 C, P1 at
+/// 95..98 C, and P2 only at >=99 C).
+pub const fn advance_thermal_tier_for_workload(
+    current_tier: u8,
+    eff_cpu_c: u8,
+    vr_active: bool,
+) -> u8 {
+    let adj = if vr_active {
+        eff_cpu_c.saturating_sub(7)
+    } else {
+        eff_cpu_c
+    };
     let mut tier = current_tier;
-    if eff_cpu_c >= 92 {
+    if adj >= 92 {
         tier = 3;
-    } else if eff_cpu_c >= 88 {
+    } else if adj >= 88 {
         if tier < 2 {
             tier = 2;
         }
-    } else if eff_cpu_c >= 84 && tier < 1 {
+    } else if adj >= 84 && tier < 1 {
         tier = 1;
     }
-    if tier == 3 && eff_cpu_c <= 88 {
+    if tier == 3 && adj <= 88 {
         tier = 2;
     }
-    if tier == 2 && eff_cpu_c <= 86 {
+    if tier == 2 && adj <= 86 {
         tier = 1;
     }
-    if tier == 1 && eff_cpu_c <= 80 {
+    if tier == 1 && adj <= 80 {
         tier = 0;
     }
     tier
@@ -189,7 +206,7 @@ pub const fn select_fan_curves(
         PowerProfile::Quiet => (FanCurve::Quiet, FanCurve::Quiet),
         PowerProfile::Auto => {
             if workload.vr_active {
-                (FanCurve::ActiveCpu, FanCurve::Turbo)
+                (FanCurve::Turbo, FanCurve::Turbo)
             } else if workload.llm_busy {
                 (FanCurve::ActiveCpu, FanCurve::Quiet)
             } else {

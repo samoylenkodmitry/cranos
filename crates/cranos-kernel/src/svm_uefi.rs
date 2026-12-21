@@ -38,12 +38,14 @@ use cranos_runtime::virtual_nvme::{
 };
 use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
 use cranos_runtime::vlapic::{
-    APIC_BASE_EN, APIC_BASE_EXTD, VirtualLapic, X2APIC_MSR_BASE, X2APIC_MSR_END,
+    APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, VirtualLapic, X2APIC_MSR_BASE, X2APIC_MSR_END,
 };
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsVbe, FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT,
-    FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg, HPET_MMIO_BASE, HPET_MMIO_SIZE, HyperVState,
-    RtcUtc, VBE_DISPI_DATA_PORT, VBE_DISPI_INDEX_PORT, VirtualCmos, VirtualHpet,
+    FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg, HPET_MMIO_BASE, HPET_MMIO_SIZE,
+    HV_X64_MSR_EOI, HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR, HV_X64_MSR_TPR,
+    HV_X64_MSR_VP_ASSIST_PAGE, HyperVState, RtcUtc, VBE_DISPI_DATA_PORT, VBE_DISPI_INDEX_PORT,
+    VirtualCmos, VirtualHpet,
 };
 
 use crate::npt::NptTable;
@@ -57,7 +59,7 @@ use crate::svm::{
     VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA, VMCB_MSRPM_BASE_PA, VMCB_N_CR3,
     VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMCB_TSC_OFFSET, VMEXIT_CPUID, VMEXIT_HLT,
     VMEXIT_INTR, VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL,
-    VMEXIT_XSETBV, XsaveState, handle_guest_xsetbv, probe_host_xsave_avx, rd_u16, rd_u64,
+    VMEXIT_XSETBV, XsaveState, handle_guest_xsetbv, probe_host_xsave_avx, rd_u16, rd_u32, rd_u64,
     rdmsr, require_svm_caps, run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, wrmsr,
 };
 use crate::sync::SpinMutex;
@@ -72,7 +74,6 @@ const MAX_COW_PAGES: usize = 16_384; // 64 MiB safe in-RAM CoW overlay cap
 const VMEXIT_SHUTDOWN: u64 = 0x7F;
 const VMEXIT_VINTR: u64 = 0x64;
 const INTERCEPT_VINTR: u32 = 1 << 4;
-const V_IRQ_ARM: u32 = V_INTR_MASKING | (1 << 8) | (0xF << 16) | (1 << 20);
 const BASE_MISC1_INTERCEPTS: u32 =
     (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31);
 const SLICE_BUDGET_NS: u64 = 4_000_000; // 4 ms cooperative slice so desktop stays 60+ fps
@@ -178,6 +179,22 @@ struct UefiStatus {
     last_error: String,
     last_exit_code: u64,
     last_rip: u64,
+    last_rax: u64,
+    last_rcx: u64,
+    last_rdx: u64,
+    last_rsp: u64,
+    last_r8: u64,
+    last_r9: u64,
+    last_rflags: u64,
+    last_cr0: u64,
+    last_cr2: u64,
+    last_cr3: u64,
+    last_cr4: u64,
+    last_pre_code_hex: String,
+    last_code_hex: String,
+    stack_top: Vec<u64>,
+    bugcheck_data: Vec<u64>,
+    trace_tail: String,
     debug_tail: String,
     serial_tail: String,
 }
@@ -202,6 +219,22 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     last_error: String::new(),
     last_exit_code: 0,
     last_rip: 0,
+    last_rax: 0,
+    last_rcx: 0,
+    last_rdx: 0,
+    last_rsp: 0,
+    last_r8: 0,
+    last_r9: 0,
+    last_rflags: 0,
+    last_cr0: 0,
+    last_cr2: 0,
+    last_cr3: 0,
+    last_cr4: 0,
+    last_pre_code_hex: String::new(),
+    last_code_hex: String::new(),
+    stack_top: Vec::new(),
+    bugcheck_data: Vec::new(),
+    trace_tail: String::new(),
     debug_tail: String::new(),
     serial_tail: String::new(),
 });
@@ -252,6 +285,24 @@ pub fn status_json() -> String {
         "last_error": st.last_error,
         "last_exit_code": format!("{:#x}", st.last_exit_code),
         "last_rip": format!("{:#x}", st.last_rip),
+        "regs": {
+            "rax": format!("{:#x}", st.last_rax),
+            "rcx": format!("{:#x}", st.last_rcx),
+            "rdx": format!("{:#x}", st.last_rdx),
+            "rsp": format!("{:#x}", st.last_rsp),
+            "r8": format!("{:#x}", st.last_r8),
+            "r9": format!("{:#x}", st.last_r9),
+            "rflags": format!("{:#x}", st.last_rflags),
+            "cr0": format!("{:#x}", st.last_cr0),
+            "cr2": format!("{:#x}", st.last_cr2),
+            "cr3": format!("{:#x}", st.last_cr3),
+            "cr4": format!("{:#x}", st.last_cr4),
+        },
+        "last_pre_code_hex": st.last_pre_code_hex,
+        "last_code_hex": st.last_code_hex,
+        "stack_top": st.stack_top.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>(),
+        "bugcheck_data": st.bugcheck_data.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>(),
+        "trace_tail": st.trace_tail,
         "debug_tail": st.debug_tail,
         "serial_tail": st.serial_tail,
     })
@@ -679,6 +730,30 @@ fn set_irr_bit(irr: &mut [u64; 4], vec: u8) {
 #[inline]
 fn clear_irr_bit(irr: &mut [u64; 4], vec: u8) {
     irr[(vec >> 6) as usize] &= !(1u64 << (vec & 63));
+}
+
+#[inline]
+fn highest_irr_vector(irr: &[u64; 4]) -> Option<u8> {
+    for word in (0..4).rev() {
+        let bits = irr[word];
+        if bits != 0 {
+            let bit = 63 - bits.leading_zeros() as usize;
+            let vec = (word * 64 + bit) as u8;
+            if vec >= 0x10 {
+                return Some(vec);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn deliver_self_ipi(lapic: &VirtualLapic, irr: &mut [u64; 4], action: IcrAction) {
+    if let IcrAction::Fixed { dest, vector } = action
+        && lapic.matches_dest(dest, 0)
+    {
+        set_irr_bit(irr, vector);
+    }
 }
 
 /// Minimal 8259 PIC + 8254 PIT + i8042 PS/2 keyboard & auxiliary mouse state for OVMF & Windows.
@@ -1733,6 +1808,13 @@ pub async fn boot_uefi_vm_http(
     let mut apic_base_msr: u64 = LAPIC_BASE | APIC_BASE_EN | (1 << 8);
     let mut serial_out = Vec::<u8>::new();
     let mut debug_out = Vec::<u8>::new();
+    let mut trace_log = Vec::<String>::new();
+    fn push_trace(log: &mut Vec<String>, line: String) {
+        if log.len() >= 32 {
+            log.remove(0);
+        }
+        log.push(line);
+    }
 
     // Optional live CranOS desktop window for Bochs VBE GOP display + keyboard input.
     let win_title = String::from(
@@ -1829,6 +1911,7 @@ pub async fn boot_uefi_vm_http(
     let _efer_guard = unsafe { SvmEferGuard::enable(hsave) };
     let mut guest_xcr0 = 1u64;
     let mut guest_tsc_aux = 0u64;
+    let host_ucode_rev = unsafe { rdmsr(0x8B) };
 
     let deadline_ns = if max_ms > 0 {
         Some(start_ns.saturating_add(max_ms.clamp(500, 600_000) * 1_000_000))
@@ -1905,10 +1988,17 @@ pub async fn boot_uefi_vm_http(
             }
         }
 
-        // Advance Virtual LAPIC timer and check pending interrupts.
+        // Advance Virtual LAPIC + HPET timers, sync guest CR8 (V_TPR), and check pending interrupts.
         let now_tsc = unsafe { _rdtsc() };
+        let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
+        let _ = exec.lapic.write32(0x80, v_tpr << 4, now_tsc);
         if let Some(vec) = exec.lapic.poll_timer(now_tsc) {
             set_irr_bit(&mut lapic_irr, vec);
+        }
+        for gsi in exec.hpet.poll_irqs(now_ns).into_iter().flatten() {
+            if let Some(deliv) = exec.ioapic.pulse_irq(gsi) {
+                set_irr_bit(&mut lapic_irr, deliv.vector);
+            }
         }
         if let Some(vec) = exec.lapic.select_deliverable(&lapic_irr) {
             let rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
@@ -1918,13 +2008,25 @@ pub async fn boot_uefi_vm_http(
                 exec.lapic.mark_in_service(vec);
                 unsafe {
                     wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | u64::from(vec));
-                    wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl);
+                    wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+                    wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl | v_tpr);
                 }
             } else {
+                let arm = base_int_ctl | (1 << 8) | (u32::from(vec >> 4) << 16) | (1 << 20) | v_tpr;
                 unsafe {
                     wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR);
-                    wr_u32(vmcb, VMCB_INT_CTL, if use_v_intr_masking { V_IRQ_ARM } else { V_IRQ_ARM & !V_INTR_MASKING });
+                    wr_u32(vmcb, VMCB_INT_CTL, arm);
                 }
+            }
+        } else if let Some(pending_vec) = highest_irr_vector(&lapic_irr)
+            && (pending_vec >> 4) > (exec.lapic.highest_isr().unwrap_or(0) >> 4)
+        {
+            // Blocked only by guest CR8 (V_TPR): arm V_IRQ with V_IGN_TPR=0 so hardware exits
+            // as soon as Windows lowers CR8 below this vector's priority.
+            let arm = base_int_ctl | (1 << 8) | (u32::from(pending_vec >> 4) << 16) | v_tpr;
+            unsafe {
+                wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR);
+                wr_u32(vmcb, VMCB_INT_CTL, arm);
             }
         }
 
@@ -1978,8 +2080,9 @@ pub async fn boot_uefi_vm_http(
             }
             VMEXIT_PAUSE => {}
             VMEXIT_VINTR => unsafe {
+                let v_tpr = rd_u32(vmcb, VMCB_INT_CTL) & 0xF;
                 wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-                wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl);
+                wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl | v_tpr);
             },
             VMEXIT_HLT => {
                 unsafe {
@@ -2010,25 +2113,44 @@ pub async fn boot_uefi_vm_http(
                     hv
                 } else {
                     let res = __cpuid_count(leaf, sub);
-                    let (a, mut b, mut c, mut d) = (res.eax, res.ebx, res.ecx, res.edx);
+                    let (mut a, mut b, mut c, mut d) = (res.eax, res.ebx, res.ecx, res.edx);
                     match leaf {
                         0x0000_0001 => {
-                            b = (b & 0x0000_FFFF) | (1 << 16);
-                            c = (c | (1 << 31) | (1 << 21)) & !(1 << 5);
-                            d |= (1 << 9) | (1 << 12) | (1 << 16);
+                            let g_cr4 = unsafe { rd_u64(vmcb, SAVE_CR4) };
+                            // Single-vCPU UP topology: APIC ID=0, HTT=0, OSXSAVE synced to guest CR4,
+                            // mask MONITOR/MWAIT (3), VMX (5), PDCM (15), PCID (17).
+                            b &= 0x0000_FFFF;
+                            c = (c | (1 << 31) | (1 << 21))
+                                & !((1 << 3) | (1 << 5) | (1 << 15) | (1 << 17) | (1 << 27));
+                            if (g_cr4 & (1 << 18)) != 0 {
+                                c |= 1 << 27;
+                            }
+                            d = (d | (1 << 9) | (1 << 12) | (1 << 16)) & !(1 << 28);
+                        }
+                        0x0000_0004 | 0x8000_001D => {
+                            // Clear NumSharingCache [25:14] and MaxCoresPerPkg [31:26] to 0 (1 logical CPU).
+                            a &= 0x0000_3FFF;
                         }
                         0x0000_000B | 0x0000_001F => {
                             b = if sub == 0 { 1 } else { 0 };
                             d = 0;
                         }
                         0x8000_0001 => {
-                            c &= !(1 << 2);
+                            // Clear CmpLegacy (bit 1), SVM (bit 2), and TopologyExtensions (bit 22)
+                            // so Windows does not hit BugCheck 0x3E (MULTIPROCESSOR_CONFIGURATION_NOT_SUPPORTED).
+                            c &= !((1 << 1) | (1 << 2) | (1 << 22));
                         }
                         0x8000_0007 => {
                             d |= 1 << 8;
                         }
                         0x8000_0008 => {
                             c = 0;
+                        }
+                        0x8000_001E => {
+                            a = 0;
+                            b = 0;
+                            c = 0;
+                            d = 0;
                         }
                         _ => {}
                     }
@@ -2050,15 +2172,29 @@ pub async fn boot_uefi_vm_http(
             VMEXIT_XSETBV => unsafe {
                 handle_guest_xsetbv(vmcb, &exec.regs, host_xsave, &mut guest_xcr0);
             },
-            VMEXIT_VMMCALL => unsafe {
-                wr_u64(vmcb, SAVE_RAX, 0);
-                let adv = if next_rip != 0 && next_rip != rip {
-                    next_rip
-                } else {
-                    rip.wrapping_add(3)
+            VMEXIT_VMMCALL => {
+                let call_code = (exec.regs.rcx & 0xFFFF) as u16;
+                push_trace(
+                    &mut trace_log,
+                    format!(
+                        "VMMCALL rip={rip:#x} rcx={:#x} rdx={:#x} r8={:#x}",
+                        exec.regs.rcx, exec.regs.rdx, exec.regs.r8
+                    ),
+                );
+                let hv_status: u64 = match call_code {
+                    0x0002 | 0x0003 | 0x0008 | 0x0012 | 0x0013 | 0x0014 | 0x0015 | 0x0016 => 0,
+                    _ => 0x0002,
                 };
-                wr_u64(vmcb, SAVE_RIP, adv);
-            },
+                unsafe {
+                    wr_u64(vmcb, SAVE_RAX, hv_status);
+                    let adv = if next_rip != 0 && next_rip != rip {
+                        next_rip
+                    } else {
+                        rip.wrapping_add(3)
+                    };
+                    wr_u64(vmcb, SAVE_RIP, adv);
+                }
+            }
             VMEXIT_MSR => {
                 let is_write = (exit_info1 & 1) != 0;
                 let msr = exec.regs.rcx as u32;
@@ -2081,7 +2217,76 @@ pub async fn boot_uefi_vm_http(
                             exec.lapic.set_x2apic((val & APIC_BASE_EXTD) != 0);
                         }
                         X2APIC_MSR_BASE..=X2APIC_MSR_END => {
-                            let _ = exec.lapic.x2apic_write_msr(msr, val, now_tsc);
+                            if msr == 0x80B
+                                && let Some(vec) = exec.lapic.highest_isr()
+                                && let Some(deliv) = exec.ioapic.eoi(vec)
+                            {
+                                set_irr_bit(&mut lapic_irr, deliv.vector);
+                            }
+                            if let Some(act) = exec.lapic.x2apic_write_msr(msr, val, now_tsc) {
+                                deliver_self_ipi(&exec.lapic, &mut lapic_irr, act);
+                            }
+                            if msr == 0x808 {
+                                unsafe {
+                                    let cur = rd_u32(vmcb, VMCB_INT_CTL);
+                                    wr_u32(vmcb, VMCB_INT_CTL, (cur & !0xFF) | (((val as u32) >> 4) & 0xF));
+                                }
+                            }
+                        }
+                        HV_X64_MSR_EOI => {
+                            if let Some(vec) = exec.lapic.highest_isr()
+                                && let Some(deliv) = exec.ioapic.eoi(vec)
+                            {
+                                set_irr_bit(&mut lapic_irr, deliv.vector);
+                            }
+                            let _ = exec.lapic.write32(0xB0, 0, now_tsc);
+                        }
+                        HV_X64_MSR_TPR => {
+                            let _ = exec.lapic.write32(0x80, val as u32, now_tsc);
+                            unsafe {
+                                let cur = rd_u32(vmcb, VMCB_INT_CTL);
+                                wr_u32(vmcb, VMCB_INT_CTL, (cur & !0xFF) | (((val as u32) >> 4) & 0xF));
+                            }
+                        }
+                        HV_X64_MSR_ICR => {
+                            let _ = exec.lapic.write32(0x310, (val >> 32) as u32, now_tsc);
+                            let act = exec.lapic.write32(0x300, val as u32, now_tsc);
+                            deliver_self_ipi(&exec.lapic, &mut lapic_irr, act);
+                        }
+                        HV_X64_MSR_HYPERCALL => {
+                            let _ = exec.hyperv.write_msr(msr, val);
+                            if (val & 1) != 0 {
+                                let hc_gpa = val & !0xFFF;
+                                if npt
+                                    .ensure_ram_range_mapped_with(hc_gpa, 4096, || {
+                                        mem::alloc_sparse_guest_frame(vm_id)
+                                    })
+                                    .is_ok()
+                                {
+                                    // AMD SVM Hyper-V hypercall thunk: `vmmcall; ret` + INT3 padding.
+                                    let mut page = [0xCCu8; 4096];
+                                    page[0] = 0x0F;
+                                    page[1] = 0x01;
+                                    page[2] = 0xD9;
+                                    page[3] = 0xC3;
+                                    let _ = unsafe { guest_mem.write_bytes(hc_gpa, &page) };
+                                }
+                            }
+                        }
+                        HV_X64_MSR_VP_ASSIST_PAGE => {
+                            let _ = exec.hyperv.write_msr(msr, val);
+                            if (val & 1) != 0 {
+                                let pa = val & !0xFFF;
+                                if npt
+                                    .ensure_ram_range_mapped_with(pa, 4096, || {
+                                        mem::alloc_sparse_guest_frame(vm_id)
+                                    })
+                                    .is_ok()
+                                {
+                                    let zeros = [0u8; 4096];
+                                    let _ = unsafe { guest_mem.write_bytes(pa, &zeros) };
+                                }
+                            }
                         }
                         0xC000_0080 => unsafe {
                             let cur_cr0 = rd_u64(vmcb, SAVE_CR0);
@@ -2093,8 +2298,11 @@ pub async fn boot_uefi_vm_http(
                             wr_u64(vmcb, SAVE_EFER, val | EFER_SVME | lma);
                         },
                         _ => {
-                            if !exec.hyperv.write_msr(msr, val) {
-                                let _ = exec.mtrrs.write(msr, val);
+                            if !exec.hyperv.write_msr(msr, val) && !exec.mtrrs.write(msr, val) {
+                                push_trace(
+                                    &mut trace_log,
+                                    format!("WRMSR {msr:#x}={val:#x} rip={rip:#x}"),
+                                );
                             }
                         }
                     }
@@ -2103,17 +2311,41 @@ pub async fn boot_uefi_vm_http(
                         0x0010 => now_tsc.wrapping_add(unsafe { rd_u64(vmcb, VMCB_TSC_OFFSET) }),
                         0xC000_0103 => guest_tsc_aux,
                         0x1B => apic_base_msr,
-                        X2APIC_MSR_BASE..=X2APIC_MSR_END => exec
-                            .lapic
-                            .x2apic_read_msr(msr, now_tsc, &lapic_irr)
-                            .unwrap_or(0),
+                        X2APIC_MSR_BASE..=X2APIC_MSR_END => {
+                            if msr == 0x808 {
+                                let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
+                                let _ = exec.lapic.write32(0x80, v_tpr << 4, now_tsc);
+                            }
+                            exec.lapic
+                                .x2apic_read_msr(msr, now_tsc, &lapic_irr)
+                                .unwrap_or(0)
+                        }
+                        HV_X64_MSR_EOI => 0,
+                        HV_X64_MSR_TPR => {
+                            let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
+                            let _ = exec.lapic.write32(0x80, v_tpr << 4, now_tsc);
+                            u64::from(exec.lapic.read32(0x80, now_tsc, &lapic_irr))
+                        }
+                        HV_X64_MSR_ICR => {
+                            let lo = u64::from(exec.lapic.read32(0x300, now_tsc, &lapic_irr));
+                            let hi = u64::from(exec.lapic.read32(0x310, now_tsc, &lapic_irr));
+                            lo | (hi << 32)
+                        }
                         0xC000_0080 => unsafe { rd_u64(vmcb, SAVE_EFER) & !EFER_SVME },
+                        0x008B => host_ucode_rev,
+                        0xC001_0114 => 0x0000_0010,
                         0x01A0 => 0x0000_0001,
-                        _ => exec
+                        _ => match exec
                             .hyperv
                             .read_msr(msr, 0, now_msr)
                             .or_else(|| exec.mtrrs.read(msr))
-                            .unwrap_or(0),
+                        {
+                            Some(v) => v,
+                            None => {
+                                push_trace(&mut trace_log, format!("RDMSR {msr:#x} rip={rip:#x}"));
+                                0
+                            }
+                        },
                     };
                     unsafe {
                         wr_u64(vmcb, SAVE_RAX, val & 0xFFFF_FFFF);
@@ -2432,11 +2664,12 @@ pub async fn boot_uefi_vm_http(
                                         Some(val64 as u32)
                                     }
                                 } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
-                                    Some(exec.lapic.read32(
-                                        (addr - LAPIC_BASE) as u32,
-                                        mmio_tsc,
-                                        &lapic_irr,
-                                    ))
+                                    let off = (addr - LAPIC_BASE) as u32;
+                                    if off == 0x80 {
+                                        let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
+                                        let _ = exec.lapic.write32(0x80, v_tpr << 4, mmio_tsc);
+                                    }
+                                    Some(exec.lapic.read32(off, mmio_tsc, &lapic_irr))
                                 } else if (0x000A_0000..0x000C_0000).contains(&addr) {
                                     Some(0)
                                 } else {
@@ -2511,7 +2744,18 @@ pub async fn boot_uefi_vm_http(
                                     {
                                         set_irr_bit(&mut lapic_irr, deliv.vector);
                                     }
-                                    let _ = exec.lapic.write32(off, val, mmio_tsc);
+                                    let act = exec.lapic.write32(off, val, mmio_tsc);
+                                    deliver_self_ipi(&exec.lapic, &mut lapic_irr, act);
+                                    if off == 0x80 {
+                                        unsafe {
+                                            let cur = rd_u32(vmcb, VMCB_INT_CTL);
+                                            wr_u32(
+                                                vmcb,
+                                                VMCB_INT_CTL,
+                                                (cur & !0xFF) | ((val >> 4) & 0xF),
+                                            );
+                                        }
+                                    }
                                     Some(0)
                                 } else {
                                     Some(0)
@@ -2610,6 +2854,156 @@ pub async fn boot_uefi_vm_http(
                 st.frames_presented = frames_presented;
                 st.last_exit_code = last_exit_code;
                 st.last_rip = last_rip;
+                let snap_rax = unsafe { rd_u64(vmcb, SAVE_RAX) };
+                let snap_rsp = unsafe { rd_u64(vmcb, SAVE_RSP) };
+                let snap_rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
+                let snap_cr0 = unsafe { rd_u64(vmcb, SAVE_CR0) };
+                let snap_cr2 = unsafe { rd_u64(vmcb, crate::svm::SAVE_CR2) };
+                let snap_cr3 = unsafe { rd_u64(vmcb, SAVE_CR3) };
+                let snap_cr4 = unsafe { rd_u64(vmcb, SAVE_CR4) };
+                let snap_efer = unsafe { rd_u64(vmcb, SAVE_EFER) };
+                st.last_rax = snap_rax;
+                st.last_rcx = exec.regs.rcx;
+                st.last_rdx = exec.regs.rdx;
+                st.last_rsp = snap_rsp;
+                st.last_r8 = exec.regs.r8;
+                st.last_r9 = exec.regs.r9;
+                st.last_rflags = snap_rflags;
+                st.last_cr0 = snap_cr0;
+                st.last_cr2 = snap_cr2;
+                st.last_cr3 = snap_cr3;
+                st.last_cr4 = snap_cr4;
+                let mut pre_hex = String::new();
+                for bi in (1u64..=16).rev() {
+                    if let Some(gpa) = unsafe {
+                        translate_any_mode(
+                            &guest_mem,
+                            snap_cr0,
+                            snap_cr3,
+                            snap_cr4,
+                            snap_efer,
+                            last_rip.wrapping_sub(bi),
+                        )
+                    } && let Some(byte) =
+                        unsafe { read_phys_u8(&guest_mem, flash_gpa, &flash_frames, gpa) }
+                    {
+                        let _ = core::fmt::Write::write_fmt(&mut pre_hex, format_args!("{byte:02x}"));
+                    } else {
+                        break;
+                    }
+                }
+                st.last_pre_code_hex = pre_hex;
+                let mut code_hex = String::new();
+                for bi in 0u64..16 {
+                    if let Some(gpa) = unsafe {
+                        translate_any_mode(
+                            &guest_mem,
+                            snap_cr0,
+                            snap_cr3,
+                            snap_cr4,
+                            snap_efer,
+                            last_rip.wrapping_add(bi),
+                        )
+                    } && let Some(byte) =
+                        unsafe { read_phys_u8(&guest_mem, flash_gpa, &flash_frames, gpa) }
+                    {
+                        let _ = core::fmt::Write::write_fmt(
+                            &mut code_hex,
+                            format_args!("{byte:02x}"),
+                        );
+                    } else {
+                        break;
+                    }
+                }
+                st.last_code_hex = code_hex;
+                let mut stack_top = Vec::new();
+                for si in 0u64..8 {
+                    let mut q = [0u8; 8];
+                    let mut ok = true;
+                    for b in 0u64..8 {
+                        if let Some(gpa) = unsafe {
+                            translate_any_mode(
+                                &guest_mem,
+                                snap_cr0,
+                                snap_cr3,
+                                snap_cr4,
+                                snap_efer,
+                                snap_rsp.wrapping_add(si * 8 + b),
+                            )
+                        } && let Some(byte) =
+                            unsafe { read_phys_u8(&guest_mem, flash_gpa, &flash_frames, gpa) }
+                        {
+                            q[b as usize] = byte;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        stack_top.push(u64::from_le_bytes(q));
+                    } else {
+                        break;
+                    }
+                }
+                st.stack_top = stack_top;
+                let mut bc_data = Vec::new();
+                if last_rip >= 0xFFFF_8000_0000_0000 {
+                    // Locate ntoskrnl MZ header on a 2 MiB boundary to read KiBugCheckData if non-zero.
+                    let mut ntos_base = None;
+                    let start_cand = last_rip & !0x1F_FFFF;
+                    for step in 0u64..16 {
+                        let cand = start_cand.wrapping_sub(step * 0x20_0000);
+                        let b0 = unsafe {
+                            translate_any_mode(&guest_mem, snap_cr0, snap_cr3, snap_cr4, snap_efer, cand)
+                                .and_then(|g| read_phys_u8(&guest_mem, flash_gpa, &flash_frames, g))
+                        };
+                        let b1 = unsafe {
+                            translate_any_mode(&guest_mem, snap_cr0, snap_cr3, snap_cr4, snap_efer, cand + 1)
+                                .and_then(|g| read_phys_u8(&guest_mem, flash_gpa, &flash_frames, g))
+                        };
+                        if b0 == Some(b'M') && b1 == Some(b'Z') {
+                            ntos_base = Some(cand);
+                            break;
+                        }
+                    }
+                    if let Some(base) = ntos_base {
+                        let bc_va = base.wrapping_add(0x00F4_6BE0);
+                        let mut tmp = Vec::with_capacity(5);
+                        for qi in 0u64..5 {
+                            let mut q = [0u8; 8];
+                            let mut ok = true;
+                            for b in 0u64..8 {
+                                if let Some(gpa) = unsafe {
+                                    translate_any_mode(
+                                        &guest_mem,
+                                        snap_cr0,
+                                        snap_cr3,
+                                        snap_cr4,
+                                        snap_efer,
+                                        bc_va.wrapping_add(qi * 8 + b),
+                                    )
+                                } && let Some(byte) =
+                                    unsafe { read_phys_u8(&guest_mem, flash_gpa, &flash_frames, gpa) }
+                                {
+                                    q[b as usize] = byte;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                tmp.push(u64::from_le_bytes(q));
+                            } else {
+                                break;
+                            }
+                        }
+                        if tmp.first().copied().unwrap_or(0) != 0 {
+                            bc_data = tmp;
+                        }
+                    }
+                }
+                st.bugcheck_data = bc_data;
+                st.trace_tail = trace_log.join("\n");
                 st.debug_tail = tail_string(&debug_out, 2048);
                 st.serial_tail = tail_string(&serial_out, 1024);
             }

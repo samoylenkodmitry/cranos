@@ -30,6 +30,8 @@ pub struct VirtualHpet {
     frozen_counter: u64,
     timer_cfg: [u64; 3],
     timer_cmp: [u64; 3],
+    timer_period: [u64; 3],
+    timer_armed: [bool; 3],
 }
 
 impl VirtualHpet {
@@ -41,6 +43,8 @@ impl VirtualHpet {
             frozen_counter: 0,
             timer_cfg: [0x0000_FFFF_0000_0030; 3], // 64-bit, periodic capable, IRQs 0..15 routable
             timer_cmp: [u64::MAX; 3],
+            timer_period: [0; 3],
+            timer_armed: [false; 3],
         }
     }
 
@@ -87,14 +91,68 @@ impl VirtualHpet {
                 self.frozen_counter = val;
                 self.base_ns = now_ns;
             }
-            0x100 => self.timer_cfg[0] = (self.timer_cfg[0] & 0xFFFF_FFFF_0000_0030) | (val & 0x7F4E),
-            0x108 => self.timer_cmp[0] = val,
-            0x120 => self.timer_cfg[1] = (self.timer_cfg[1] & 0xFFFF_FFFF_0000_0030) | (val & 0x7F4E),
-            0x128 => self.timer_cmp[1] = val,
-            0x140 => self.timer_cfg[2] = (self.timer_cfg[2] & 0xFFFF_FFFF_0000_0030) | (val & 0x7F4E),
-            0x148 => self.timer_cmp[2] = val,
+            0x100 | 0x120 | 0x140 => {
+                let idx = ((offset - 0x100) / 0x20) as usize;
+                self.timer_cfg[idx] =
+                    (self.timer_cfg[idx] & 0xFFFF_FFFF_0000_0030) | (val & 0x7F4E);
+            }
+            0x108 | 0x128 | 0x148 => {
+                let idx = ((offset - 0x108) / 0x20) as usize;
+                let periodic = (self.timer_cfg[idx] & (1 << 3)) != 0;
+                let val_set = (self.timer_cfg[idx] & (1 << 6)) != 0;
+                if periodic && val_set {
+                    // First comparator write sets initial match value; subsequent write sets period.
+                    self.timer_cmp[idx] = val;
+                    self.timer_cfg[idx] &= !(1 << 6);
+                } else if periodic {
+                    self.timer_period[idx] = val.max(1);
+                } else {
+                    self.timer_cmp[idx] = val;
+                }
+                self.timer_armed[idx] = true;
+            }
             _ => {}
         }
+    }
+
+    /// Polls all three HPET comparators at `now_ns`, returning any fired IOAPIC GSIs.
+    pub fn poll_irqs(&mut self, now_ns: u64) -> [Option<u8>; 3] {
+        let mut fired = [None; 3];
+        if (self.config & 1) == 0 {
+            return fired;
+        }
+        let now_cnt = self.main_counter(now_ns);
+        let legacy_rt = (self.config & 2) != 0;
+        for i in 0..3 {
+            if !self.timer_armed[i] || now_cnt < self.timer_cmp[i] {
+                continue;
+            }
+            let cfg = self.timer_cfg[i];
+            let periodic = (cfg & (1 << 3)) != 0;
+            if periodic && self.timer_period[i] > 0 {
+                let period = self.timer_period[i];
+                let over = now_cnt.saturating_sub(self.timer_cmp[i]);
+                let steps = (over / period).saturating_add(1);
+                self.timer_cmp[i] = self.timer_cmp[i].saturating_add(steps.saturating_mul(period));
+            } else {
+                self.timer_armed[i] = false;
+            }
+            if (cfg & (1 << 2)) == 0 {
+                continue; // INT_ENB_CNF == 0
+            }
+            if (cfg & (1 << 1)) != 0 {
+                self.isr |= 1u64 << i;
+            }
+            let gsi = if legacy_rt && i == 0 {
+                2
+            } else if legacy_rt && i == 1 {
+                8
+            } else {
+                ((cfg >> 9) & 0x1F) as u8
+            };
+            fired[i] = Some(gsi);
+        }
+        fired
     }
 }
 
@@ -418,12 +476,14 @@ pub const HV_X64_MSR_APIC_FREQUENCY: u32 = 0x4000_0023;
 pub const HV_X64_MSR_EOI: u32 = 0x4000_0070;
 pub const HV_X64_MSR_ICR: u32 = 0x4000_0071;
 pub const HV_X64_MSR_TPR: u32 = 0x4000_0072;
+pub const HV_X64_MSR_VP_ASSIST_PAGE: u32 = 0x4000_0073;
 
 #[derive(Clone, Debug)]
 pub struct HyperVState {
     pub guest_os_id: u64,
     pub hypercall_msr: u64,
     pub reference_tsc_msr: u64,
+    pub vp_assist_page_msr: u64,
     pub start_ns: u64,
     pub tsc_hz: u64,
 }
@@ -434,6 +494,7 @@ impl HyperVState {
             guest_os_id: 0,
             hypercall_msr: 0,
             reference_tsc_msr: 0,
+            vp_assist_page_msr: 0,
             start_ns,
             tsc_hz,
         }
@@ -451,8 +512,13 @@ impl HyperVState {
             0x4000_0001 => Some((u32::from_le_bytes(*b"Hv#1"), 0, 0, 0)),
             0x4000_0002 => Some((0, 0, 0, 0)),
             // Features: TimeRefCount (bit 1), ApicAccess (bit 4), Hypercall (bit 5),
-            // AccessVpIndex (bit 6), AccessFrequencyMsrs (bit 11).
-            0x4000_0003 => Some(((1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 11), 0, 0, 0)),
+            // AccessVpIndex (bit 6), AccessFrequencyMsrs (bit 11); EDX bit 8 = FrequencyRegsAvailable.
+            0x4000_0003 => Some((
+                (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 11),
+                0,
+                0,
+                1 << 8,
+            )),
             // Recommendations: RelaxedTiming (bit 5) + UseApicAccessMsrs (bit 3)
             0x4000_0004 => Some(((1 << 3) | (1 << 5), 0x0000_0FFF, 0, 0)),
             0x4000_0005 => Some((8, 8, 0, 0)), // Max VPs & logical processors
@@ -470,7 +536,8 @@ impl HyperVState {
             HV_X64_MSR_TIME_REF_COUNT => Some(now_ns.saturating_sub(self.start_ns) / 100),
             HV_X64_MSR_REFERENCE_TSC => Some(self.reference_tsc_msr),
             HV_X64_MSR_TSC_FREQUENCY => Some(self.tsc_hz),
-            HV_X64_MSR_APIC_FREQUENCY => Some(1_000_000_000),
+            HV_X64_MSR_APIC_FREQUENCY => Some(crate::vlapic::VLAPIC_BUS_HZ),
+            HV_X64_MSR_VP_ASSIST_PAGE => Some(self.vp_assist_page_msr),
             _ => None,
         }
     }
@@ -487,6 +554,10 @@ impl HyperVState {
             }
             HV_X64_MSR_REFERENCE_TSC => {
                 self.reference_tsc_msr = val;
+                true
+            }
+            HV_X64_MSR_VP_ASSIST_PAGE => {
+                self.vp_assist_page_msr = val;
                 true
             }
             _ => false,

@@ -406,6 +406,57 @@ static void dispatch_restored_open_target(const struct cranos_snap_cookie *cooki
     _exit(0);
 }
 
+static int find_open_drm_or_dmabuf_fd(pid_t self_pid, char *out, size_t out_sz) {
+    if (out && out_sz > 0) out[0] = '\0';
+    DIR *pdir = opendir("/proc");
+    if (!pdir) return 0;
+    struct dirent *pde;
+    while ((pde = readdir(pdir)) != NULL) {
+        if (!isdigit((unsigned char)pde->d_name[0])) continue;
+        long v = strtol(pde->d_name, NULL, 10);
+        if (v <= 1 || (pid_t)v == self_pid) continue;
+        char fddir_path[64];
+        snprintf(fddir_path, sizeof(fddir_path), "/proc/%ld/fd", v);
+        DIR *fdir = opendir(fddir_path);
+        if (!fdir) continue;
+        struct dirent *fde;
+        while ((fde = readdir(fdir)) != NULL) {
+            if (!isdigit((unsigned char)fde->d_name[0])) continue;
+            char link_path[320];
+            char target[256];
+            snprintf(link_path, sizeof(link_path), "/proc/%ld/fd/%s", v, fde->d_name);
+            ssize_t n = readlink(link_path, target, sizeof(target) - 1);
+            if (n <= 0) continue;
+            target[n] = '\0';
+            if (strncmp(target, "/dev/dri/", 9) == 0 || strstr(target, "dmabuf") != NULL) {
+                if (out && out_sz > 0) {
+                    char comm[64] = "?";
+                    char cpath[64];
+                    snprintf(cpath, sizeof(cpath), "/proc/%ld/comm", v);
+                    int cfd = open(cpath, O_RDONLY | O_CLOEXEC);
+                    if (cfd >= 0) {
+                        ssize_t cn = read(cfd, comm, sizeof(comm) - 1);
+                        close(cfd);
+                        if (cn > 0) {
+                            comm[cn] = '\0';
+                            for (ssize_t k = 0; k < cn; k++) {
+                                if (comm[k] == '\n' || comm[k] == '\r') { comm[k] = '\0'; break; }
+                            }
+                        }
+                    }
+                    snprintf(out, out_sz, "pid=%ld(%.32s) fd=%.16s target=%.160s", v, comm, fde->d_name, target);
+                }
+                closedir(fdir);
+                closedir(pdir);
+                return 1;
+            }
+        }
+        closedir(fdir);
+    }
+    closedir(pdir);
+    return 0;
+}
+
 static void run_live_snapshot_cycle(
     pid_t child_root,
     struct cranos_snap_cookie *cookie,
@@ -443,18 +494,35 @@ static void run_live_snapshot_cycle(
         wait_path_state("/tmp/cranos-venus-detached", 1, 600);
     }
 
-    /* 4. Unbind virtio_gpu so Linux resets the VirtIO-MMIO Venus transport before capture.
-     *    If any render node remains stuck open after unbind, abort live snapshot capture
-     *    so we never freeze a leaked DRM minor (`minor 1`/`minor 2`) into the snapshot. */
+    /* 4. Verify zero processes still hold /dev/dri or dmabuf fds before unbinding virtio_gpu.
+     *    Linux removes /dev/dri/renderD128 immediately on unbind, but keeps DRM minor 0 pinned
+     *    until the last drm_file/dmabuf fd closes — which would force minor 1 on wake and break
+     *    Venus GPU acceleration. Abort live snapshot capture whenever any DRM/dmabuf fd remains. */
     char vgpu_dev[64];
     vgpu_dev[0] = '\0';
     int drm_unbound_clean = 1;
     if (find_virtio_gpu_dev(vgpu_dev, sizeof(vgpu_dev)) == 0) {
-        (void)write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/unbind", vgpu_dev);
-        wait_dri_render_state(0, 450);
-        if (any_dri_render_node_exists()) {
+        char busy_detail[256];
+        int fd_busy = 0;
+        for (int tries = 0; tries < 20; tries++) {
+            fd_busy = find_open_drm_or_dmabuf_fd(self_pid, busy_detail, sizeof(busy_detail));
+            if (!fd_busy) break;
+            usleep(5000);
+        }
+        if (fd_busy) {
             drm_unbound_clean = 0;
-            log_serial_line("[snap-abort] drm_minor_busy=1 skipping poisoned live snapshot\n");
+            char msg[320];
+            snprintf(msg, sizeof(msg),
+                     "[snap-abort] drm_fd_busy=1 (%s) skipping poisoned live snapshot\n",
+                     busy_detail);
+            log_serial_line(msg);
+        } else {
+            (void)write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/unbind", vgpu_dev);
+            wait_dri_render_state(0, 450);
+            if (any_dri_render_node_exists()) {
+                drm_unbound_clean = 0;
+                log_serial_line("[snap-abort] drm_minor_busy=1 skipping poisoned live snapshot\n");
+            }
         }
     }
 
@@ -512,6 +580,16 @@ static void run_live_snapshot_cycle(
         wait_dri_render_state(1, 600);
         chmod_all_dri_nodes();
         minor0_ok = (access("/dev/dri/renderD128", F_OK) == 0);
+        if (ret == 1ULL && !minor0_ok) {
+            log_serial_line("[snap-wake] minor_leak=1 aborting restore to prevent SwiftShader fallback\n");
+            for (size_t i = 0; i < stopped_cnt; i++) {
+                (void)kill(stopped[i], SIGKILL);
+            }
+            if (pid_alive(wl_pid)) {
+                (void)kill(wl_pid, SIGKILL);
+            }
+            _exit(88);
+        }
     }
     int64_t bind_ms = mono_ms() - t_bind0;
 

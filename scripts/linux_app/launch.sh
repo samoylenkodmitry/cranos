@@ -23,6 +23,10 @@ mkdir -p /var/tmp /var/cache /run
 chmod 1777 /var/tmp
 ln -sfn /mnt/opt /opt
 mkdir -p /tmp/.X11-unix /dev/shm /dev/pts /sys /run /tmp/home /tmp/run
+ln -sfn /proc/self/fd /dev/fd
+ln -sfn /proc/self/fd/0 /dev/stdin
+ln -sfn /proc/self/fd/1 /dev/stdout
+ln -sfn /proc/self/fd/2 /dev/stderr
 mount -n -t sysfs sysfs /sys
 mount -n -t tmpfs -o mode=1777,size=192m tmpfs /dev/shm
 grow_tmpfs() {
@@ -264,13 +268,14 @@ if [[ -n $vfs_base ]]; then
     if [[ ${#host_bookmarks[@]} -gt 0 ]]; then
         printf '%s\n' "${host_bookmarks[@]}" > /tmp/home/.config/gtk-3.0/bookmarks
         printf '%s\n' "${host_bookmarks[@]}" > /tmp/home/config/gtk-3.0/bookmarks
-        qt_urls="file:///tmp/home"
+        qt_urls="file:///tmp/home, file:///tmp/home/Host"
         for bm in "${host_bookmarks[@]}"; do
             qt_urls="$qt_urls, ${bm%% *}"
         done
         cat > /tmp/home/config/QtProject.conf <<QTCFG
 [FileDialog]
 shortcuts=$qt_urls
+sidebarUrls=$qt_urls
 QTCFG
         cp /tmp/home/config/QtProject.conf /tmp/home/.config/QtProject.conf 2>/dev/null || true
         chown -R 1000:1000 /tmp/home/Host /tmp/home/.config /tmp/home/config 2>/dev/null || true
@@ -487,6 +492,9 @@ if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then
 fi
 if [[ ${1:-} == zygote ]]; then
     exec /mnt/cranos_zygote
+fi
+if [[ ${1:-} == pkgbuilder ]]; then
+    exec /usr/bin/bash /mnt/apps/pkgbuilder.sh
 fi
 session=(/usr/bin/bash /mnt/session.sh "/mnt/apps/$1.sh")
 if [[ ${CRANOS_SNAPSHOT_PREPARE:-0} == 1 && -x /mnt/cranos_snap_wait ]]; then

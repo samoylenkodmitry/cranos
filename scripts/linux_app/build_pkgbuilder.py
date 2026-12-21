@@ -79,9 +79,22 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
 
         # Include Venus ICD assets if supplied so newly installed apps get Venus GPU acceleration.
         if venus_dir is not None and venus_dir.is_dir():
-            shutil.copytree(venus_dir, tree / "venus", dirs_exist_ok=True)
+            v_so = venus_dir / "lib/libvulkan_virtio.so"
+            if not v_so.is_file():
+                v_so = venus_dir / "usr/lib/libvulkan_virtio.so"
+            v_icd = venus_dir / "share/vulkan/icd.d/virtio_icd.json"
+            if not v_icd.is_file():
+                v_icd = venus_dir / "usr/share/vulkan/icd.d/virtio_icd.json"
+            if not v_so.is_file() or not v_icd.is_file():
+                raise ValueError(f"missing libvulkan_virtio.so or virtio_icd.json under {venus_dir}")
+            staged_venus = temp / "venus_staged"
+            (staged_venus / "lib").mkdir(parents=True, exist_ok=True)
+            (staged_venus / "share/vulkan/icd.d").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(v_so, staged_venus / "lib/libvulkan_virtio.so")
+            shutil.copy2(v_icd, staged_venus / "share/vulkan/icd.d/virtio_icd.json")
+            shutil.copytree(staged_venus, tree / "venus", dirs_exist_ok=True)
             img.gpu_graphics(temp)
-            img.venus_graphics(temp, venus_dir)
+            img.venus_graphics(temp, staged_venus)
         else:
             img.software_graphics(None)
 
@@ -146,6 +159,9 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
             )
 
         # Packaging scripts and app entrypoint.
+        lib64_link = tree / "usr/lib64"
+        if not lib64_link.exists() and not lib64_link.is_symlink():
+            lib64_link.symlink_to("lib")
         for script in ("arch_pkg.py", "build.py", "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh"):
             src = HERE / script
             if src.is_file():
@@ -165,8 +181,8 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
             f.truncate((size + (1 << 20) - 1) // (1 << 20) * (1 << 20))
         subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, disk], check=True)
         cfg = (
-            "pkgbuilder pkgbuilder+web+vfs=ro+mount=cranos=/vol0/cranos:rw"
-            "+mount=esp=/esp:rw+ram=2048+vcpus=4 Arch Package Builder\n"
+            "pkgbuilder pkgbuilder+web+vfs=ro+mount=esp=/esp:ro"
+            "+ram=8192+vcpus=4 Arch Package Builder\n"
         )
         (out_dir / "LINUX.CFG.pkgbuilder").write_text(cfg, encoding="utf-8")
         return disk

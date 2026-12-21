@@ -904,6 +904,33 @@ static PROBE_RUNS: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT_CODE: AtomicU64 = AtomicU64::new(0);
 static LAST_GUEST_RAX: AtomicU64 = AtomicU64::new(0);
 
+static ACTIVE_VR_GUESTS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Returns `true` while any VR-bus (`vrbus`) container guest is actively running.
+pub fn has_active_vr_guest() -> bool {
+    ACTIVE_VR_GUESTS.load(Ordering::Acquire) > 0
+}
+
+struct ActiveVrGuestGuard(bool);
+
+impl ActiveVrGuestGuard {
+    fn new(vrbus: bool) -> Self {
+        if vrbus {
+            ACTIVE_VR_GUESTS.fetch_add(1, Ordering::AcqRel);
+        }
+        Self(vrbus)
+    }
+}
+
+impl Drop for ActiveVrGuestGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            ACTIVE_VR_GUESTS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 pub(crate) static AP_GPU_BLK_CHANNEL: crate::svm_mmio::ApBlkChannel =
     crate::svm_mmio::ApBlkChannel::new();
 static AP_GPU_STOP: AtomicBool = AtomicBool::new(false);
@@ -2012,8 +2039,8 @@ struct GuestLaunch<'a> {
     pci_passthrough: Option<PciPassthroughMode<'a>>,
     gpu_service_ctrl: bool,
     direct_gpu: bool,
-    dedicated_ap: Option<(u32, crate::ext4::OpenFile)>,
-    smp_vcpus: Option<(crate::svm_smp::SmpVcpuReservation, Option<crate::ext4::OpenFile>)>,
+    dedicated_ap: Option<(u32, crate::svm_mmio::GuestDiskFile)>,
+    smp_vcpus: Option<(crate::svm_smp::SmpVcpuReservation, Option<crate::svm_mmio::GuestDiskFile>)>,
     venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
     local_venus: Option<(
         cranos_runtime::gpu_service::ClientGrant,
@@ -5141,7 +5168,7 @@ pub fn boot_linux_bzimage_from_ext4(
     let fat_blk;
     let blk_backing = match blk_path {
         Some(p) if !p.is_empty() && p.contains(':') => {
-            let f = crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?;
+            let f = crate::svm_mmio::GuestDiskFile::open(p)?;
             crate::svm_mmio::BlkBacking::File(f)
         }
         Some(p) if !p.is_empty() => {
@@ -5407,13 +5434,28 @@ pub async fn run_installed_with_handoff(
         }),
         _ => None,
     };
+    let _vr_guest_guard = ActiveVrGuestGuard::new(target.vrbus);
+    let disk_path_check = target.disk();
+    let needs_storage_image =
+        !disk_path_check.is_empty() && crate::ext4::OpenFile::open(&disk_path_check).is_err();
     let needs_storage_rw = target.home_dir.is_some()
+        || needs_storage_image
         || target
             .mounts
             .iter()
             .any(|m| m.mode == cranos_runtime::vfs_bridge::MountMode::ReadWrite);
     if needs_storage_rw {
         crate::storage_bridge::ensure_service_ready().await?;
+    }
+    for m in &target.mounts {
+        if m.mode == cranos_runtime::vfs_bridge::MountMode::ReadWrite
+            && let Ok(parsed) = cranos_runtime::vfs_bridge::parse_host_path(&m.host_path)
+            && let Some((vol, rel)) = parsed.service_path()
+            && crate::storage_bridge::active_service_vol(&vol).is_some_and(|(_, rw)| rw)
+        {
+            let svc_path = format!("/{vol}{rel}");
+            let _ = crate::storage_bridge::ensure_dir_all(&vol, &svc_path);
+        }
     }
     let dir_home_target = if let Some(ref home_path) = target.home_dir {
         let parsed = cranos_runtime::vfs_bridge::parse_host_path(home_path)
@@ -5491,7 +5533,7 @@ pub async fn run_installed_with_handoff(
     } else {
         None
     };
-    let venus_lease = if target.render == Some(cranos_runtime::render::Backend::Venus) {
+    let mut venus_lease = if target.render == Some(cranos_runtime::render::Backend::Venus) {
         Some(
             crate::gpu_bridge::acquire_venus_client(id, 1280, 720, target.nvenc, target.vrbus)
                 .await?,
@@ -5544,7 +5586,7 @@ pub async fn run_installed_with_handoff(
         if p.is_empty() {
             0
         } else {
-            crate::ext4::OpenFile::open(&p).map_or(0, |f| f.size())
+            crate::svm_mmio::GuestDiskFile::open(&p).map_or(0, |f| f.size())
         }
     };
     let expected_home_seq = if let Some(home_id) = target.home {
@@ -5599,7 +5641,7 @@ pub async fn run_installed_with_handoff(
             let _ = crate::vm_snapshot_store::delete_slot(&app_key);
         }
         let opened_blk_ro = match target.disk() {
-            p if !p.is_empty() => crate::ext4::OpenFile::open(&p).ok(),
+            p if !p.is_empty() => crate::svm_mmio::GuestDiskFile::open(&p).ok(),
             _ => None,
         };
         let (blk_ro, smp_vcpus) = if snap_vcpus >= 2
@@ -5680,7 +5722,7 @@ pub async fn run_installed_with_handoff(
                         direct_gpu: false,
                         dedicated_ap: None,
                         smp_vcpus,
-                        venus_lease,
+                        venus_lease: venus_lease.take(),
                         local_venus: None,
                     },
                     |_| {},
@@ -5701,13 +5743,14 @@ pub async fn run_installed_with_handoff(
                 )
                 .await
             };
-            drop(direct_gpu_lease);
             let total_ms = crate::cpu::now_nanos().saturating_sub(t_restore0) / 1_000_000;
-            return res.map(|r| {
+            let mut retry_clean_from_cold = false;
+            if let Ok(ref r) = res {
                 let serial_all = alloc::string::String::from_utf8_lossy(&r.serial_out);
                 let poisoned_gpu = serial_all.contains("---[ end trace")
                     || serial_all.contains("minor_leak=1")
                     || serial_all.contains("drm_minor_busy=1")
+                    || serial_all.contains("drm_fd_busy=1")
                     || serial_all.contains("on minor 1")
                     || serial_all.contains("on minor 2");
                 if poisoned_gpu {
@@ -5718,6 +5761,11 @@ pub async fn run_installed_with_handoff(
                         "[guest-app-snap] invalidated poisoned GPU snapshot '{}' after DRM minor leak/warn (next launch wakes clean from base)",
                         app_snap_name
                     );
+                }
+                if !is_base_template
+                    && serial_all.contains("aborting restore to prevent SwiftShader fallback")
+                {
+                    retry_clean_from_cold = true;
                 }
                 let serial_s = r.serial_out.len().saturating_sub(256);
                 let serial_tail = alloc::string::String::from_utf8_lossy(&r.serial_out[serial_s..]);
@@ -5732,7 +5780,27 @@ pub async fn run_installed_with_handoff(
                     r.total_exits,
                     serial_tail.trim(),
                 );
-            });
+            }
+            if !retry_clean_from_cold {
+                drop(direct_gpu_lease);
+                return res.map(|_| ());
+            }
+            crate::kprintln!(
+                "[guest-app-snap] retrying '{}' cleanly from fresh guest to guarantee Venus GPU",
+                target.label
+            );
+            if target.render == Some(cranos_runtime::render::Backend::Venus) {
+                venus_lease = Some(
+                    crate::gpu_bridge::acquire_venus_client(
+                        id,
+                        1280,
+                        720,
+                        target.nvenc,
+                        target.vrbus,
+                    )
+                    .await?,
+                );
+            }
         }
     }
     if target.has_persistent_home() {
@@ -5741,6 +5809,7 @@ pub async fn run_installed_with_handoff(
     }
     let live_snap_script = if direct_gpu_hw.is_none()
         && target.program() != "zygote"
+        && target.program() != "pkgbuilder"
         && target.render != Some(cranos_runtime::render::Backend::DirectGpu)
         && !target.vrbus
     {
@@ -5763,7 +5832,8 @@ pub async fn run_installed_with_handoff(
     if let Some(ref s) = live_snap_script {
         ws_files[0] = (".cmd.sh", s.as_bytes());
     }
-    let smp_snap_cfg = if direct_gpu_hw.is_none() && !target.vrbus {
+    let smp_snap_cfg =
+        if direct_gpu_hw.is_none() && !target.vrbus && target.program() != "pkgbuilder" {
         Some(crate::svm_smp::SmpSnapshotCaptureCfg {
             app_key,
             image_size,
@@ -5930,9 +6000,11 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         k_cached,
         i_cached,
     );
-    let blk_ro_file = crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img")
-        .or_else(|_| crate::ext4::OpenFile::open("vol0:/home/s/cranos-gpu-stage/gpu-service.img"))
-        .map_err(|e| format!("open gpu-service.img: {e}"))?;
+    let blk_ro_file = crate::svm_mmio::GuestDiskFile::Ext4(
+        crate::ext4::OpenFile::open("vol0:/cranos/gpu-service.img")
+            .or_else(|_| crate::ext4::OpenFile::open("vol0:/home/s/cranos-gpu-stage/gpu-service.img"))
+            .map_err(|e| format!("open gpu-service.img: {e}"))?,
+    );
 
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage"));
@@ -6176,9 +6248,7 @@ async fn workspace_job_ex(
         i_cached,
     );
     let mut opened_blk_ro = match blk_ro_path {
-        Some(p) if !p.is_empty() => {
-            Some(crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?)
-        }
+        Some(p) if !p.is_empty() => Some(crate::svm_mmio::GuestDiskFile::open(p)?),
         _ => None,
     };
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
@@ -7570,7 +7640,7 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
-    let mem_mib = 512usize;
+    let mem_mib = 1024usize;
     let ram_bytes = (mem_mib << 20) as u64;
     let initrd_cap = ram_bytes.min(if initrd_addr_max != 0 {
         initrd_addr_max + 1
@@ -7773,7 +7843,7 @@ pub async fn capture_linux_snapshot_http(
     let blk_ro = match blk_ro_path {
         Some(p) if !p.is_empty() => {
             crate::svm_mmio::BlkBacking::File(
-                crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?,
+                crate::svm_mmio::GuestDiskFile::open(p)?,
             )
         }
         _ => crate::svm_mmio::BlkBacking::Slice(&[]),
@@ -7921,7 +7991,7 @@ pub async fn restore_linux_snapshot_http(
     let cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, open_url, open_file);
     let blk_ro = match blk_ro_path {
         Some(p) if !p.is_empty() => crate::svm_mmio::BlkBacking::File(
-            crate::ext4::OpenFile::open(p).map_err(|e| format!("ext4 open {p}: {e}"))?,
+            crate::svm_mmio::GuestDiskFile::open(p)?,
         ),
         _ => crate::svm_mmio::BlkBacking::Slice(&[]),
     };

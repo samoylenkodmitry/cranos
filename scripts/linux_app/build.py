@@ -94,12 +94,36 @@ class Image:
             dst.chmod(0o644)
 
     def binary(self, src, dst=None):
-        # Use ldd only for the system packages below and our own X11 client.
+        # Use the dynamic loader directly when present so packaging works both on
+        # Arch hosts and inside minimal CranOS guests lacking /usr/lib64.
         self.put(src, dst)
         env = {"PATH": "/usr/bin", "LC_ALL": "C"}
-        if self.extra_lib_dirs:
-            env["LD_LIBRARY_PATH"] = ":".join(self.extra_lib_dirs)
-        report = subprocess.check_output(["ldd", src], text=True, env=env)
+        lib_dirs = list(self.extra_lib_dirs)
+        src_parent = str(Path(src).resolve().parent)
+        if src_parent not in ("/usr/bin", "/bin", "/mnt", "/mnt/prebuilt") and src_parent not in lib_dirs:
+            lib_dirs.append(src_parent)
+        if lib_dirs:
+            env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
+        rtld = next(
+            (p for p in (
+                "/lib64/ld-linux-x86-64.so.2",
+                "/usr/lib64/ld-linux-x86-64.so.2",
+                "/usr/lib/ld-linux-x86-64.so.2",
+            ) if Path(p).is_file()),
+            None,
+        )
+        if rtld is not None:
+            proc = subprocess.run([rtld, "--list", str(src)], text=True, capture_output=True, env=env)
+            if proc.returncode == 0:
+                report = proc.stdout
+            elif "statically linked" in (proc.stdout + proc.stderr):
+                report = ""
+            else:
+                raise RuntimeError(
+                    f"{rtld} --list {src} failed ({proc.returncode}): {proc.stdout}{proc.stderr}"
+                )
+        else:
+            report = subprocess.check_output(["ldd", str(src)], text=True, env=env)
         if "not found" in report:
             raise RuntimeError(report)
         for name in re.findall(r"(/[^\s()]+) \(0x", report):
@@ -415,6 +439,10 @@ ctl.!default {
         if prebuilt_ko is not None:
             self.put(prebuilt_ko, name + ".ko")
             return
+        if self.prebuilt_dir is not None and shutil.which("modinfo") is None:
+            # Running inside pkgbuilder with prebuilt modules; modules absent from
+            # prebuilt_dir (such as fuse/tun) are built directly into the guest kernel.
+            return
         query = ["modinfo"]
         if self.modules_root:
             if not re.fullmatch(r"[0-9][a-zA-Z0-9._+-]*", release):
@@ -444,6 +472,15 @@ ctl.!default {
         self.binary(bridge, "net")
         self.module(release, "tun")
         self.put("/etc/ssl/certs/ca-certificates.crt")
+        for tls_bundle in (
+            "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        ):
+            if Path(tls_bundle).is_file():
+                self.put(tls_bundle)
+        for nss_lib in ("libnss_files.so.2", "libnss_dns.so.2"):
+            if Path("/usr/lib/" + nss_lib).is_file():
+                self.binary("/usr/lib/" + nss_lib)
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")
         self.write("etc/resolv.conf", "nameserver 10.77.0.1\n")
         if url:

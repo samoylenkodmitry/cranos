@@ -328,6 +328,52 @@ fn set_hi(dst: &mut Option<&mut u64>, val: u32) {
     }
 }
 
+/// Read-only guest disk image opened from either host `ext4` (`vol0:/cranos/*.img`)
+/// or an active `storage-service` filesystem (e.g. `/ntfs2/cranos/images/pkg_*.img`).
+pub enum GuestDiskFile {
+    Ext4(crate::ext4::OpenFile),
+    Storage {
+        vol: alloc::string::String,
+        svc_path: alloc::string::String,
+        len: u64,
+    },
+}
+
+impl GuestDiskFile {
+    /// Opens a guest container image path, falling back to `storage-service` `/<vol>/cranos/images/`.
+    pub fn open(path: &str) -> Result<Self, alloc::string::String> {
+        if let Ok(file) = crate::ext4::OpenFile::open(path) {
+            return Ok(Self::Ext4(file));
+        }
+        let img_name = path
+            .rsplit('/')
+            .next()
+            .and_then(|f| f.strip_suffix(".img"))
+            .unwrap_or("");
+        if let Some((vol, svc_path, len)) = crate::storage_bridge::find_live_container_image(img_name)
+        {
+            return Ok(Self::Storage { vol, svc_path, len });
+        }
+        Err(alloc::format!("container image not found: {path}"))
+    }
+
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Ext4(f) => f.size(),
+            Self::Storage { len, .. } => *len,
+        }
+    }
+
+    pub fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
+        match self {
+            Self::Ext4(f) => f.read_at(offset, dst),
+            Self::Storage { vol, svc_path, .. } => {
+                crate::storage_bridge::read_file_range(vol, svc_path, offset, dst)
+            }
+        }
+    }
+}
+
 /// Backing storage attached to a guest `virtio-blk` MMIO device.
 /// Lock-free single-slot mailbox allowing a dedicated AP VM to proxy
 /// `virtio-blk` reads (and persistent volume writes) to BSP so `ext4` and `nvme`
@@ -379,7 +425,7 @@ impl ApBlkChannel {
     }
 
     /// Called on BSP to service one pending AP `virtio-blk` read against `file`.
-    pub fn service_once(&self, file: &mut crate::ext4::OpenFile) -> bool {
+    pub fn service_once(&self, file: &mut GuestDiskFile) -> bool {
         if !self.mailbox.has_pending() {
             return false;
         }
@@ -491,7 +537,7 @@ impl ApBlkChannel {
 pub enum BlkBacking<'a> {
     Slice(&'a [u8]),
     RamRw(&'a mut [u8]),
-    File(crate::ext4::OpenFile),
+    File(GuestDiskFile),
     Volume(crate::guest_volume::Volume),
     ApProxy {
         len: u64,
@@ -610,6 +656,12 @@ impl BlkBacking<'_> {
         match self {
             Self::Volume(v) => v.flush(),
             Self::ApVolumeProxy { channel, .. } => channel.flush_blocking(),
+            Self::StoragePartProxy {
+                generation,
+                slot,
+                rw: true,
+                ..
+            } => crate::storage_bridge::STORAGE_PART_BLK_CHANNEL.flush_blocking(*generation, *slot),
             Self::RamRw(_) | Self::Slice(_) | Self::File(_) | Self::ApProxy { .. } | Self::StoragePartProxy { .. } => true,
         }
     }

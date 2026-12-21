@@ -577,15 +577,15 @@ def catalog_for(args):
             non_vr_modes = [m for m in modes if m not in vr_modes]
             if non_vr_modes:
                 label = "Steam (CEF sandbox off)" if args.steam_no_cef_sandbox else "Steam for Windows"
-                add(spec, label, renderers=non_vr_modes, vr=False, ram=3072)
+                add(spec, label, renderers=non_vr_modes, vr=False)
             if vr_modes:
                 oxr_label = "Steam (CEF off, OpenXR)" if args.steam_no_cef_sandbox else "Steam VR (OpenXR)"
                 svr_label = "Steam (CEF off, SteamVR)" if args.steam_no_cef_sandbox else "Steam VR (SteamVR)"
-                add(spec, oxr_label, renderers=vr_modes, vr=True, openvr="opencomposite", ram=3072)
-                add(spec, svr_label, renderers=vr_modes, vr=True, openvr="steamvr", ram=3072)
+                add(spec, oxr_label, renderers=vr_modes, vr=True, openvr="opencomposite")
+                add(spec, svr_label, renderers=vr_modes, vr=True, openvr="steamvr")
         else:
             label = "Steam (CEF sandbox off)" if args.steam_no_cef_sandbox else "Steam for Windows"
-            add(spec, label, renderers=modes, vr=True, ram=3072)
+            add(spec, label, renderers=modes, vr=True)
     if args.share:
         grant = "+web" if args.share_web else ""
         if args.share_steam_ports:
@@ -593,9 +593,8 @@ def catalog_for(args):
         label = "Shared web" if args.share_web else "Shared"
         if "steam" in args.share and args.steam_no_cef_sandbox:
             label = "Shared CEF off"
-        group_mib = 3072 if "steam" in args.share else 2048
         add(f"shared{grant}", f"{label} {','.join(args.share)}", renderers=modes,
-            vr=args.vr_bus and "steam" in args.share, ram=group_mib)
+            vr=args.vr_bus and "steam" in args.share)
     if len(rows) > MAX_CATALOG_ENTRIES:
         raise ValueError(f"Linux catalog exceeds {MAX_CATALOG_ENTRIES} entries. Omit optional apps or checks")
     text = bind_homes("".join(rows), args.home)

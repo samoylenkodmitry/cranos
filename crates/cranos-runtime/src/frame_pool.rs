@@ -278,7 +278,7 @@ pub struct AutoGuestResources {
 pub fn auto_guest_resources(
     arena_cap_bytes: usize,
     available_aps: usize,
-    gpu_heavy: bool,
+    _gpu_heavy: bool,
     configured_ram_mib: usize,
     configured_vcpus: u8,
 ) -> AutoGuestResources {
@@ -286,27 +286,27 @@ pub fn auto_guest_resources(
     let virtual_ram_mib = if configured_ram_mib > 0 {
         configured_ram_mib.clamp(64, MAX_GUEST_RAM_MIB)
     } else {
-        // Demand-paged VMs only consume physical 2 MiB frames they actually touch, so give
-        // apps a generous virtual ceiling scaled to host memory without upfront RAM waste.
-        let target = if gpu_heavy {
-            (arena_mib / 2).clamp(1024, MAX_GUEST_RAM_MIB)
-        } else {
-            (arena_mib / 4).clamp(512, 4096)
-        };
+        // Every non-IOMMU guest uses 2 MiB sparse demand-paged RAM + virtio-balloon
+        // free-page reporting: untouched virtual memory costs 0 physical bytes, so
+        // every container gets the same host-scaled dynamic ceiling with no per-app cap.
+        let target = (arena_mib / 2).clamp(1024, MAX_GUEST_RAM_MIB);
         target & !1 // 2 MiB aligned
     };
 
+    // Every container dynamically shares the physical AP pool (`vcpu_pool`); idle vCPUs
+    // park in HLT and consume zero physical cores. Scale automatically with host APs up
+    // to `MAX_VM_VCPUS` unless an explicit manual cap was configured.
     let desired_vcpus = if configured_vcpus > 0 {
         configured_vcpus as usize
-    } else if gpu_heavy {
-        6
     } else {
-        4
+        available_aps.min(crate::mp_table::MAX_VM_VCPUS)
     };
     let vcpus = if available_aps < 2 || desired_vcpus <= 1 {
         1
     } else {
-        desired_vcpus.min(available_aps).min(8) as u8
+        desired_vcpus
+            .min(available_aps)
+            .min(crate::mp_table::MAX_VM_VCPUS) as u8
     };
 
     AutoGuestResources {

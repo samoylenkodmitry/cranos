@@ -856,6 +856,22 @@ fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) 
     }
 }
 
+fn effective_gpu_status(bare_metal_ready: bool, venus_gpu: gpu_status::GpuStatus) -> String {
+    if bare_metal_ready {
+        if nvgpu_ui::is_ready() {
+            String::from("RTX 2070 · LLM + DMA")
+        } else {
+            String::from("RTX 2070 · LLM Compute")
+        }
+    } else if !matches!(venus_gpu, gpu_status::GpuStatus::Idle | gpu_status::GpuStatus::Failed) {
+        String::from("RTX 2070 · Venus")
+    } else if nvgpu::has_supported_gpu() {
+        String::from("RTX 2070 · Auto")
+    } else {
+        String::from("CPU mode")
+    }
+}
+
 fn init_gpu_and_update_ui(
     shared: &Rc<std::cell::RefCell<UiShared>>,
     ui: &mut CranposeHost,
@@ -866,9 +882,21 @@ fn init_gpu_and_update_ui(
     if nvgpu::is_ready() {
         return true;
     }
+    if iommu::is_busy() {
+        let mut s = shared.borrow_mut();
+        s.gpu_ready = false;
+        s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
+        if record_error {
+            s.load_error = Some(String::from(
+                "RTX GPU is currently assigned to the active Venus GPU-service micro-VM",
+            ));
+        }
+        s.notify();
+        return false;
+    }
     {
         let mut s = shared.borrow_mut();
-        s.gpu_status = String::from("Init RTX GPU...");
+        s.gpu_status = String::from("Activating RTX GPU...");
         s.notify();
     }
     render_cranpose_frame(ui, hw_fb, show_cursor);
@@ -879,11 +907,7 @@ fn init_gpu_and_update_ui(
             kprintln!("[nvgpu] {}", msg);
             let mut s = shared.borrow_mut();
             s.gpu_ready = true;
-            s.gpu_status = if nvgpu_ui::is_ready() {
-                String::from("RTX 2070 Ready (DMA UI)")
-            } else {
-                String::from("RTX GPU Ready")
-            };
+            s.gpu_status = effective_gpu_status(true, gpu_bridge::desktop_status());
             s.load_error = None;
             s.notify();
             true
@@ -895,7 +919,7 @@ fn init_gpu_and_update_ui(
             s.gpu_status = if record_error {
                 String::from("GPU init failed")
             } else {
-                String::from("CPU mode")
+                effective_gpu_status(false, gpu_bridge::desktop_status())
             };
             if record_error {
                 s.load_error = Some(e);
@@ -2188,12 +2212,16 @@ fn kernel_main(
     kprintln!("[DESKTOP_FRAME] boot_ms={}", desktop_ms);
     // Only configured boot models initialize bare-metal RTX GSP firmware during
     // startup; manual desktop boots keep AVX2 WC present live immediately and
-    // initialize the GPU on demand when loading a model, opening GPU demo, or
-    // clicking Init GPU (leaving RTX immediately free for Venus/VR guests).
+    // automatically activate the RTX GPU on demand when loading a model,
+    // launching a Venus/VR container, or opening the GPU demo.
     let mut start_gpu = !power::snapshot().is_hypervisor
         && nvgpu::has_supported_gpu()
         && !nvgpu::is_ready()
         && model_cfg.is_some();
+    if !start_gpu {
+        let mut s = shared.borrow_mut();
+        s.gpu_status = effective_gpu_status(nvgpu::is_ready(), gpu_bridge::desktop_status());
+    }
     if !startup.pending() && start_gpu {
         init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
         trace.mark("gpu");
@@ -2370,14 +2398,11 @@ fn kernel_main(
             false
         };
         let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy;
-        if deferred.is_none()
-            && !input_triggered_render
-            && let Some(prefetched_key) = vm_snapshot_store::step_prefetch()
-            && prefetched_key.ends_with("+venus")
-            && session.is_none()
-            && !net::is_airgap()
-        {
-            gpu_bridge::prewarm_service_if_idle();
+        if deferred.is_none() && !input_triggered_render {
+            // Prefetch persisted app snapshots into RAM in the background without locking the
+            // physical RTX GPU into Venus mode (leaving it free for automatic LLM GPU compute
+            // or on-demand Venus launch).
+            let _ = vm_snapshot_store::step_prefetch();
         }
         if terminal_build.as_ref().is_some_and(tools::is_build_complete)
             && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
@@ -2590,7 +2615,7 @@ fn kernel_main(
                         }
                     };
                     if let Some(idx) = chosen_idx {
-                        if !gpu_user_unloaded && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
+                        if nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
                             init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
                         }
                         let load_ctx = nvgpu_qwen4::effective_max_seq_len(max_seq_len);
@@ -2731,10 +2756,15 @@ fn kernel_main(
                         net::record_model_unloaded();
                         kprintln!("[llm] Remote HTTP unloaded active model and released Model Arena");
                     }
+                    if nvgpu::is_ready() {
+                        let _ = nvgpu::unload_gsp();
+                    }
                     {
                         let mut s = shared.borrow_mut();
                         apply_session_summary(&mut s.sys, None);
                         s.active_model_idx = None;
+                        s.gpu_ready = nvgpu::is_ready();
+                        s.gpu_status = effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
                         s.messages.clear();
                         s.draft.clear();
                         s.perf = PerfMetrics::default();
@@ -4459,28 +4489,6 @@ fn kernel_main(
                         s.notify();
                     }
                 }
-                UiAction::GpuInit => {
-                    start_gpu = false;
-                    gpu_user_unloaded = false;
-                    init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, true);
-                }
-                UiAction::GpuUnload => {
-                    gpu_user_unloaded = true;
-                    if session.is_some() {
-                        session = None;
-                        mem::release_model_arena();
-                        vram_arbiter::set_llm_loaded(false);
-                        net::set_active_model(None);
-                        net::record_model_unloaded();
-                    }
-                    let _ = nvgpu::unload_gsp();
-                    let mut s = shared.borrow_mut();
-                    apply_session_summary(&mut s.sys, None);
-                    s.active_model_idx = None;
-                    s.gpu_ready = nvgpu::is_ready();
-                    s.gpu_status = String::from("CPU mode");
-                    s.notify();
-                }
                 UiAction::RescanModels => {
                     let refreshed = ext4::discover_models();
                     let mut s = shared.borrow_mut();
@@ -4544,8 +4552,16 @@ fn kernel_main(
                     }
                 }
                 UiAction::LoadModel(idx) => {
-                    if !gpu_user_unloaded && nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
-                        init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+                    gpu_user_unloaded = false;
+                    if nvgpu::has_supported_gpu() && !nvgpu::is_ready() {
+                        if iommu::is_busy() {
+                            shared.borrow_mut().desktop.show_toast(
+                                String::from("RTX 2070 owned by Venus service — running LLM on CPU"),
+                                cpu::now_nanos(),
+                            );
+                        } else {
+                            init_gpu_and_update_ui(&shared, &mut ui, &mut hw_fb, cursor_moved, false);
+                        }
                     }
                     if let Some(sess) = session.as_mut()
                         && sess.is_busy()
@@ -4573,9 +4589,14 @@ fn kernel_main(
                         net::record_model_unloaded();
                         kprintln!("[llm] Unloaded active model and released Model Arena");
                     }
+                    if nvgpu::is_ready() {
+                        let _ = nvgpu::unload_gsp();
+                    }
                     let mut s = shared.borrow_mut();
                     apply_session_summary(&mut s.sys, None);
                     s.active_model_idx = None;
+                    s.gpu_ready = nvgpu::is_ready();
+                    s.gpu_status = effective_gpu_status(s.gpu_ready, gpu_bridge::desktop_status());
                     s.messages.clear();
                     s.draft.clear();
                     s.perf = PerfMetrics::default();
@@ -5963,18 +5984,15 @@ fn kernel_main(
                     changed = true;
                 }
                 let gpu = gpu_bridge::desktop_status();
+                let next_gpu_status = effective_gpu_status(gr, gpu);
                 if s.desktop.gpu != gpu {
                     s.desktop.gpu = gpu;
                     changed = true;
                 }
-                if s.gpu_ready != gr {
+                if s.gpu_ready != gr || s.gpu_status != next_gpu_status {
                     apply_session_summary(&mut s.sys, session.as_ref());
                     s.gpu_ready = gr;
-                    s.gpu_status = if gr {
-                        String::from("RTX GPU Ready")
-                    } else {
-                        String::from("CPU mode")
-                    };
+                    s.gpu_status = next_gpu_status;
                     changed = true;
                 }
                 if s.desktop.expire_toast(now) {

@@ -123,7 +123,36 @@ fn is_ignored_windows_exe(lower: &str) -> bool {
         || lower.contains("updater")
         || lower.contains("elevate")
         || lower.contains("unitycrashhandler")
+        || lower.contains("-agent")
+        || lower.contains("_agent")
+        || lower.contains("-proxy")
+        || lower.contains("_proxy")
+        || lower.contains("maintenanceservice")
+        || lower.contains("appbroker")
+        || lower.contains("sso_handler")
+        || lower.ends_with("cmd.exe")
+        || lower.ends_with("svc.exe")
         || lower.starts_with("vc_")
+}
+
+fn score_windows_exe(exe_lower: &str, dir_lower: &str) -> i32 {
+    let stem = exe_lower.strip_suffix(".exe").unwrap_or(exe_lower);
+    let compact_dir: String = dir_lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let compact_stem: String = stem.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let last_word = dir_lower.split_whitespace().last().unwrap_or(dir_lower);
+    if stem == dir_lower || compact_stem == compact_dir {
+        100
+    } else if stem == last_word {
+        90
+    } else if compact_stem.starts_with(&compact_dir) || compact_dir.ends_with(&compact_stem) {
+        70
+    } else if stem.contains("launcher") || stem.contains("gui") {
+        40
+    } else if stem.contains("daemon") || stem.contains("service") || stem.ends_with('d') {
+        10
+    } else {
+        30
+    }
 }
 
 fn discover_windows_apps() -> Vec<AppRecord> {
@@ -258,7 +287,7 @@ fn discover_windows_apps() -> Vec<AppRecord> {
                 let Ok(items) = ntfs::list_dir(&app_dir) else {
                     continue;
                 };
-                let mut picked: Option<String> = None;
+                let mut picked: Option<(i32, String)> = None;
                 for it in &items {
                     if it.is_dir {
                         continue;
@@ -267,11 +296,12 @@ fn discover_windows_apps() -> Vec<AppRecord> {
                     if is_ignored_windows_exe(&low) {
                         continue;
                     }
-                    if picked.is_none() || low.starts_with(&low_dir) {
-                        picked = Some(it.name.clone());
+                    let sc = score_windows_exe(&low, &low_dir);
+                    if picked.as_ref().is_none_or(|(best, _)| sc > *best) {
+                        picked = Some((sc, it.name.clone()));
                     }
                 }
-                if let Some(exe) = picked {
+                if let Some((_, exe)) = picked {
                     let full = format!("{app_dir}/{exe}");
                     if seen_exes.iter().any(|p| p == &full) {
                         continue;
@@ -308,8 +338,10 @@ fn is_legacy_unconfigured_image(image: &str) -> bool {
 fn is_internal_container_program(prog: &str) -> bool {
     matches!(
         prog,
-        "venuscheck" | "nvencprobe" | "shared" | "calc" | "wine" | "beatsaber"
-    )
+        "venuscheck" | "nvencprobe" | "shared" | "calc" | "wine" | "beatsaber" | "pkgbuilder"
+    ) || crate::embedded_apps::registered()
+        .iter()
+        .any(|app| app.id.eq_ignore_ascii_case(prog))
 }
 
 /// Rescans Native, Linux/AUR container images, `LINUX.CFG`, and Windows NTFS applications,

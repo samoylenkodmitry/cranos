@@ -5360,6 +5360,9 @@ static int on_venus_detach(int sig, void *data) {
             close(db->sync_fd);
             db->sync_fd = -1;
         }
+        if (db->resource && !srv->shutting_down) {
+            wl_buffer_send_release(db->resource);
+        }
         db->imported = 0;
     }
     if (srv->vk.enabled) {

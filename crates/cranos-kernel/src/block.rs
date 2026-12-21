@@ -88,15 +88,23 @@ pub fn is_writable(disk_idx: usize) -> bool {
     disk_idx < nvme::disk_count()
 }
 
-/// Writes `src` bytes at `byte_offset` on a writable physical block device (`nvme`).
-/// Callers must hold an exclusive partition lease from [`crate::storage_bridge`] or
-/// [`crate::guest_volume`] before mutating physical sectors.
-pub fn write_bytes(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), &'static str> {
+/// Writes `src` bytes without forcing a per-write hardware NVM Flush. Callers must issue
+/// [`flush_disk`] on explicit guest flush/fsync/unmount barriers.
+pub fn write_bytes_noflush(disk_idx: usize, byte_offset: u64, src: &[u8]) -> Result<(), &'static str> {
     let n_nvme = nvme::disk_count();
     if disk_idx < n_nvme {
-        return nvme::write_bytes(disk_idx, byte_offset, src);
+        return nvme::write_bytes_noflush(disk_idx, byte_offset, src);
     }
     Err("block device backend is read-only")
+}
+
+/// Issues a hardware flush command so prior [`write_bytes_noflush`] writes are durable.
+pub fn flush_disk(disk_idx: usize) -> Result<(), &'static str> {
+    let n_nvme = nvme::disk_count();
+    if disk_idx < n_nvme {
+        return nvme::flush_disk(disk_idx);
+    }
+    Ok(())
 }
 
 /// Probes standard superblock offsets (`0`, `1 KiB`, `32 KiB`, `64 KiB`) inside a partition

@@ -9,7 +9,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::storage_service::{
@@ -38,6 +38,10 @@ static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
 static SERVICE_POOLED_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
 
+const PART_OP_READ: u8 = 0;
+const PART_OP_WRITE_NOFLUSH: u8 = 1;
+const PART_OP_FLUSH: u8 = 2;
+
 /// Partition VirtIO-blk AP-to-BSP mailbox strictly bounds-checked by [`StorageLeaseTable`].
 pub struct StoragePartBlkChannel {
     mailbox: ApBlkMailbox,
@@ -46,7 +50,7 @@ pub struct StoragePartBlkChannel {
     offset: AtomicU64,
     ptr: AtomicPtr<u8>,
     len: AtomicUsize,
-    is_write: AtomicBool,
+    op: AtomicU8,
 }
 
 impl StoragePartBlkChannel {
@@ -58,7 +62,7 @@ impl StoragePartBlkChannel {
             offset: AtomicU64::new(0),
             ptr: AtomicPtr::new(core::ptr::null_mut()),
             len: AtomicUsize::new(0),
-            is_write: AtomicBool::new(false),
+            op: AtomicU8::new(PART_OP_READ),
         }
     }
 
@@ -93,7 +97,33 @@ impl StoragePartBlkChannel {
         self.offset.store(part_offset, Ordering::Relaxed);
         self.ptr.store(ptr, Ordering::Relaxed);
         self.len.store(len, Ordering::Relaxed);
-        self.is_write.store(is_write, Ordering::Relaxed);
+        self.op.store(
+            if is_write { PART_OP_WRITE_NOFLUSH } else { PART_OP_READ },
+            Ordering::Relaxed,
+        );
+        if !self.mailbox.submit() {
+            return false;
+        }
+        crate::smp::wake_bsp();
+        loop {
+            if let Some(ok) = self.mailbox.poll_result() {
+                return ok;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Invoked from a `storage-service` AP vCPU on `VIRTIO_BLK_T_FLUSH` to issue hardware NVM Flush.
+    pub fn flush_blocking(&self, generation: u64, slot: usize) -> bool {
+        if self.mailbox.is_aborted() {
+            return false;
+        }
+        self.generation.store(generation, Ordering::Relaxed);
+        self.slot.store(slot, Ordering::Relaxed);
+        self.offset.store(0, Ordering::Relaxed);
+        self.ptr.store(core::ptr::null_mut(), Ordering::Relaxed);
+        self.len.store(0, Ordering::Relaxed);
+        self.op.store(PART_OP_FLUSH, Ordering::Relaxed);
         if !self.mailbox.submit() {
             return false;
         }
@@ -116,23 +146,35 @@ impl StoragePartBlkChannel {
         let part_offset = self.offset.load(Ordering::Relaxed);
         let ptr = self.ptr.load(Ordering::Relaxed);
         let len = self.len.load(Ordering::Relaxed);
-        let is_write = self.is_write.load(Ordering::Relaxed);
+        let op = self.op.load(Ordering::Relaxed);
 
-        let checked = {
-            let guard = LEASES.lock();
-            guard.bounds_check_io(generation, slot, part_offset, len, is_write)
-        };
-        let ok = match checked {
-            Ok((disk_idx, phys_offset)) if !ptr.is_null() => {
-                if is_write {
-                    let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-                    crate::block::write_bytes(disk_idx, phys_offset, src).is_ok()
-                } else {
-                    let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-                    crate::block::read_bytes(disk_idx, phys_offset, dst).is_ok()
-                }
+        let ok = if op == PART_OP_FLUSH {
+            let checked = {
+                let guard = LEASES.lock();
+                guard.bounds_check_io(generation, slot, 0, 512, true)
+            };
+            match checked {
+                Ok((disk_idx, _)) => crate::block::flush_disk(disk_idx).is_ok(),
+                Err(_) => false,
             }
-            _ => false,
+        } else {
+            let is_write = op == PART_OP_WRITE_NOFLUSH;
+            let checked = {
+                let guard = LEASES.lock();
+                guard.bounds_check_io(generation, slot, part_offset, len, is_write)
+            };
+            match checked {
+                Ok((disk_idx, phys_offset)) if !ptr.is_null() => {
+                    if is_write {
+                        let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+                        crate::block::write_bytes_noflush(disk_idx, phys_offset, src).is_ok()
+                    } else {
+                        let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+                        crate::block::read_bytes(disk_idx, phys_offset, dst).is_ok()
+                    }
+                }
+                _ => false,
+            }
         };
         let _ = self.mailbox.complete(ok);
         true
@@ -479,6 +521,7 @@ pub fn execute_vfs2_rpc(
     wake_service_vcpu0();
 
     let deadline_ns = crate::cpu::now_nanos().saturating_add(15_000_000_000);
+    let mut last_power_ns = crate::cpu::now_nanos();
     loop {
         while STORAGE_PART_BLK_CHANNEL.service_once() {}
         let st = RPC_STATE.load(Ordering::Acquire);
@@ -497,7 +540,12 @@ pub fn execute_vfs2_rpc(
             RPC_STATE.store(RpcState::Idle as u32, Ordering::Release);
             return Ok(reply);
         }
-        if st == RpcState::Aborted as u32 || crate::cpu::now_nanos() >= deadline_ns {
+        let now = crate::cpu::now_nanos();
+        if now.saturating_sub(last_power_ns) >= 250_000_000 {
+            let _ = crate::power::tick(true);
+            last_power_ns = now;
+        }
+        if st == RpcState::Aborted as u32 || now >= deadline_ns {
             RPC_STATE.store(RpcState::Idle as u32, Ordering::Release);
             return Err(STATUS_EIO);
         }
@@ -751,6 +799,75 @@ pub fn try_read_text_live(host_path: &str, max_bytes: usize) -> Option<Result<St
         return Some(Err(format!("storage-service read status {}", rep.status)));
     }
     Some(Ok(String::from_utf8_lossy(&rep.payload).into_owned()))
+}
+
+/// Locates `<image>.img` under `/<vol>/cranos/images/<image>.img` on any active `storage-service`
+/// partition and returns `(vol, service_path, byte_len)`.
+pub fn find_live_container_image(image: &str) -> Option<(String, String, u64)> {
+    if !is_service_ready() || image.is_empty() || image.contains('/') || image.contains("..") {
+        return None;
+    }
+    let snap = snapshot_status();
+    for p in snap.partitions {
+        if p.owner != "storage_service" || p.esp {
+            continue;
+        }
+        let svc_path = format!("/{}/cranos/images/{image}.img", p.vol);
+        if let Ok(rep) = execute_vfs2_rpc(
+            &p.vol,
+            false,
+            OP_STAT,
+            0,
+            0,
+            0,
+            0,
+            svc_path.as_bytes().to_vec(),
+        ) && rep.status == STATUS_OK
+            && (rep.arg1 & FLAG_IS_DIR) == 0
+            && rep.arg0 > 0
+        {
+            return Some((p.vol, svc_path, rep.arg0));
+        }
+    }
+    None
+}
+
+/// Reads an arbitrary byte slice from a file owned by `storage-service` (e.g. a newly installed
+/// container `.img` on `/ntfs2/cranos/images/`), chunking across `MAX_VFS_BULK_PAYLOAD_BYTES`.
+pub fn read_file_range(
+    vol: &str,
+    svc_path: &str,
+    offset: u64,
+    dst: &mut [u8],
+) -> Result<usize, &'static str> {
+    let mut done = 0usize;
+    while done < dst.len() {
+        let want = (dst.len() - done).min(MAX_VFS_BULK_PAYLOAD_BYTES) as u32;
+        let rep = execute_vfs2_rpc(
+            vol,
+            false,
+            OP_READ,
+            offset.saturating_add(done as u64),
+            want,
+            0,
+            0,
+            svc_path.as_bytes().to_vec(),
+        )
+        .map_err(|_| "storage-service read rpc failed")?;
+        if rep.status != STATUS_OK {
+            return Err("storage-service read status error");
+        }
+        if rep.payload.is_empty() {
+            break;
+        }
+        let take = rep.payload.len().min(dst.len() - done);
+        dst[done..done + take].copy_from_slice(&rep.payload[..take]);
+        done += take;
+        if take < want as usize {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 /// Executes one host-initiated POSIX `VFS2` operation (`stat`, `readdir`, `read`, `write`,

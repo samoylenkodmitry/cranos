@@ -24,7 +24,8 @@ use crate::serial::{inb, outb};
 use crate::smp;
 use cranos_runtime::power_policy::{
     ACTIVE_HOLD_NS, ACTIVITY_WINDOW_NS, FanCurve, SUSTAINED_CPU_HITS, SUSTAINED_GPU_HITS,
-    advance_thermal_tier, evaluate_workload, is_within_hold, select_fan_curves, select_pstate,
+    advance_thermal_tier_for_workload, evaluate_workload, is_within_hold, select_fan_curves,
+    select_pstate,
 };
 pub use cranos_runtime::power_policy::PowerProfile;
 
@@ -728,7 +729,7 @@ pub fn tick(busy: bool) -> bool {
     if busy {
         LAST_BUSY_NS.store(now, Ordering::Relaxed);
     }
-    let vr_active = crate::vr_runtime::is_game_running();
+    let vr_active = crate::vr_runtime::is_game_running() || crate::svm::has_active_vr_guest();
     let workload = evaluate_workload(
         now,
         busy,
@@ -800,7 +801,11 @@ pub fn tick(busy: bool) -> bool {
 
     // Load-aware P-state thresholds use smoothed CPU temp (raw safety clamps stay instant below).
     let eff_cpu = smooth_cpu_t.max(cpu_t.saturating_sub(4)).saturating_add(shift_down);
-    let tier = advance_thermal_tier(THERMAL_TIER.load(Ordering::Relaxed), eff_cpu);
+    let tier = advance_thermal_tier_for_workload(
+        THERMAL_TIER.load(Ordering::Relaxed),
+        eff_cpu,
+        vr_active,
+    );
     THERMAL_TIER.store(tier, Ordering::Relaxed);
 
     let prof = profile();

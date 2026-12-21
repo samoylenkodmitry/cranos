@@ -34,7 +34,7 @@ fn sustained_gpu_guest_boosts_cpu_pstate_while_keeping_quiet_auto_fan_curve() {
 }
 
 #[test]
-fn active_vr_game_engages_active_cpu_and_turbo_gpu_fans_in_auto_profile() {
+fn active_vr_game_engages_turbo_cpu_and_gpu_fans_and_holds_p0_headroom() {
     let t0 = 10_000_000_000u64;
     let state = evaluate_workload(t0 + 200_000_000, false, true, t0, t0);
     assert!(state.vr_active);
@@ -43,11 +43,17 @@ fn active_vr_game_engages_active_cpu_and_turbo_gpu_fans_in_auto_profile() {
     assert_eq!(select_pstate(PowerProfile::Auto, state, 0, 2), (0, true));
     assert_eq!(
         select_fan_curves(PowerProfile::Auto, state),
-        (FanCurve::ActiveCpu, FanCurve::Turbo)
+        (FanCurve::Turbo, FanCurve::Turbo)
     );
     assert_eq!(
         select_fan_curves(PowerProfile::Quiet, state),
         (FanCurve::Quiet, FanCurve::Quiet)
+    );
+    let tier_vr_93 = cranos_runtime::power_policy::advance_thermal_tier_for_workload(0, 93, true);
+    assert_eq!(tier_vr_93, 1);
+    assert_eq!(
+        select_pstate(PowerProfile::Auto, state, tier_vr_93, 2),
+        (0, false)
     );
 }
 

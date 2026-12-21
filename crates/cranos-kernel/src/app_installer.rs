@@ -124,6 +124,7 @@ struct InstallerState {
     persistent_home: bool,
     auto_clipboard: bool,
     installing: Option<InstallOptions>,
+    active_out_vol: String,
     job_seq: u64,
     active_job_id: u64,
 }
@@ -142,6 +143,7 @@ static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     persistent_home: true,
     auto_clipboard: false,
     installing: None,
+    active_out_vol: String::new(),
     job_seq: 0,
     active_job_id: 0,
 });
@@ -497,8 +499,29 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         ));
     };
 
-    let started = crate::tools::start_guest_with_file(
-        Some(builder_idx),
+    let out_vol = preferred_native_home_vol();
+    let mut builder_entry = live_window::catalog()
+        .get(builder_idx)
+        .cloned()
+        .ok_or_else(|| String::from("pkgbuilder catalog entry missing"))?;
+    builder_entry.memory_mib = builder_entry.memory_mib.max(8192);
+    builder_entry.vcpus = builder_entry.vcpus.max(4);
+    builder_entry
+        .mounts
+        .retain(|m| m.alias != "cranos" && m.alias != "pkgout" && m.alias != "esp");
+    builder_entry.mounts.push(cranos_runtime::vfs_bridge::ContainerMount {
+        alias: String::from("pkgout"),
+        host_path: format!("/{out_vol}/cranos/images"),
+        mode: cranos_runtime::vfs_bridge::MountMode::ReadWrite,
+    });
+    builder_entry.mounts.push(cranos_runtime::vfs_bridge::ContainerMount {
+        alias: String::from("esp"),
+        host_path: String::from("/esp"),
+        mode: cranos_runtime::vfs_bridge::MountMode::ReadOnly,
+    });
+
+    let started = crate::tools::start_custom_guest_entry(
+        builder_entry,
         true,
         Some((String::from("open/craninst.json"), payload.into_bytes())),
     );
@@ -522,6 +545,7 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     };
     let mut st = STATE.lock();
     st.installing = Some(opts);
+    st.active_out_vol = out_vol;
     st.active_job_id = job_id;
     st.status = msg.clone();
     st.error = None;
@@ -540,7 +564,8 @@ fn preferred_native_home_vol() -> String {
     if let Some(rw_part) = snap
         .partitions
         .iter()
-        .find(|p| p.owner == "storage_service" && p.rw && !p.esp)
+        .filter(|p| p.owner == "storage_service" && p.rw && !p.esp)
+        .max_by_key(|p| p.mib)
     {
         return rw_part.vol.clone();
     }
@@ -551,7 +576,13 @@ fn preferred_native_home_vol() -> String {
         && let Some(alt) = snap
             .partitions
             .iter()
-            .find(|p| !p.esp && p.vol != "vol0" && p.owner != "legacy_cranvol")
+            .filter(|p| {
+                !p.esp
+                    && p.vol != "vol0"
+                    && p.owner != "legacy_cranvol"
+                    && crate::block::is_writable(p.disk)
+            })
+            .max_by_key(|p| p.mib)
     {
         return alt.vol.clone();
     }
@@ -561,12 +592,25 @@ fn preferred_native_home_vol() -> String {
 /// Polls `/vol0/cranos/CRANINST.OK` (and ESP fallback) for a completed `pkgbuilder`
 /// installation receipt and hot-registers the newly built image into `LINUX.CFG` + Launcher.
 pub fn poll_install_completion() -> Option<String> {
-    let (pending, active_job_id) = {
+    let (pending, active_out_vol, active_job_id) = {
         let st = STATE.lock();
-        (st.installing.clone()?, st.active_job_id)
+        (
+            st.installing.clone()?,
+            st.active_out_vol.clone(),
+            st.active_job_id,
+        )
     };
-    let raw = ext4::read_file_all(INSTALL_DONE_VOL_PATH, 4096)
-        .ok()
+    let live_done_path = if !active_out_vol.is_empty() {
+        Some(format!("/{active_out_vol}/cranos/images/CRANINST.OK"))
+    } else {
+        None
+    };
+    let raw = live_done_path
+        .as_deref()
+        .and_then(|p| crate::storage_bridge::try_read_text_live(p, 4096))
+        .and_then(|r| r.ok())
+        .map(|s| s.into_bytes())
+        .or_else(|| ext4::read_file_all(INSTALL_DONE_VOL_PATH, 4096).ok())
         .or_else(|| fat32::read_file(INSTALL_DONE_ESP_PATH, 4096).ok())?;
     let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     let done_pkg = val.get("package").and_then(|v| v.as_str())?;
@@ -577,6 +621,9 @@ pub fn poll_install_completion() -> Option<String> {
         && done_job_id != active_job_id
     {
         return None;
+    }
+    if let Some(p) = live_done_path.as_deref() {
+        let _ = crate::storage_bridge::host_vfs_op("unlink", p, None, &[]);
     }
     let _ = fat32::write_file_safe(INSTALL_DONE_ESP_PATH, b"{}");
     let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);

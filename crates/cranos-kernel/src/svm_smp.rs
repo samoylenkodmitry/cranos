@@ -3411,7 +3411,7 @@ pub(crate) struct SmpRunArgs<'a> {
     pub venus_grant: Option<crate::gpu_bridge::VenusGuestInfo>,
     pub npt: Option<NptTable>,
     pub devices: SmpDevices<'a>,
-    pub bsp_blk_ro: Option<crate::ext4::OpenFile>,
+    pub bsp_blk_ro: Option<crate::svm_mmio::GuestDiskFile>,
     pub bsp_volume: Option<crate::guest_volume::Volume>,
     pub snapshot_capture: Option<SmpSnapshotCaptureCfg>,
     pub snapshot_restore: Option<(Arc<crate::vm_snapshot_host::LiveVmSnapshot>, SnapshotCookie)>,
@@ -3423,7 +3423,7 @@ unsafe fn perform_pooled_snapshot_capture(
     slot_idx: usize,
     shared: &SmpShared<'_>,
     vcpus: &[UnsafeCell<VcpuExecContext>],
-    bsp_blk_file: &mut Option<crate::ext4::OpenFile>,
+    bsp_blk_file: &mut Option<crate::svm_mmio::GuestDiskFile>,
     bsp_vol: &mut Option<crate::guest_volume::Volume>,
     capture_cfg: Option<&SmpSnapshotCaptureCfg>,
 ) -> bool {

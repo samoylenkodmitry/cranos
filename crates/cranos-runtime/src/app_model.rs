@@ -285,7 +285,10 @@ pub fn synthesize_from_linux_entries(
     let mut apps: Vec<AppRecord> = Vec::new();
 
     for entry in entries {
-        if is_demo_or_combo_entry(entry) {
+        if is_demo_or_combo_entry(entry)
+            || entry.image() == "pkgbuilder"
+            || entry.program() == "pkgbuilder"
+        {
             continue;
         }
         let prof_id = sanitize_id(&if let Some(ref grp) = entry.share_group {

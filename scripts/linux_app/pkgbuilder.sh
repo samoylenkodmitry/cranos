@@ -6,12 +6,33 @@
 # and writes CRANINST.OK so CranOS hot-registers the new app into LINUX.CFG.
 set -euo pipefail
 
-JOB_FILE="${CRANOS_INSTALL_JOB:-${CRANOS_OPEN_FILE:-/host/esp/CRANINST.JSN}}"
-OUT_DIR="${CRANOS_IMAGES_OUT:-/host/cranos}"
+if [[ -n ${CRANOS_IMAGES_OUT:-} ]]; then
+    OUT_DIR="$CRANOS_IMAGES_OUT"
+elif [[ -d /host/pkgout ]]; then
+    OUT_DIR="/host/pkgout"
+else
+    OUT_DIR="/host/cranos"
+fi
+if [[ -n ${CRANOS_INSTALL_JOB:-} ]]; then
+    JOB_FILE="$CRANOS_INSTALL_JOB"
+elif [[ -n ${CRANOS_OPEN_FILE:-} && -f ${CRANOS_OPEN_FILE:-} ]]; then
+    JOB_FILE="$CRANOS_OPEN_FILE"
+elif [[ -f "$OUT_DIR/CRANINST.JSN" ]]; then
+    JOB_FILE="$OUT_DIR/CRANINST.JSN"
+else
+    JOB_FILE="/host/esp/CRANINST.JSN"
+fi
 DONE_FILE="${CRANOS_INSTALL_DONE:-$OUT_DIR/CRANINST.OK}"
 ESP_DONE_FILE="/host/esp/CRANINST.OK"
 LOG_FILE="/tmp/cranos-pkgbuilder.log"
 JOB_ID=0
+
+serial_log() {
+    echo "$*" >&2
+    if [[ -w /dev/ttyS0 ]]; then
+        printf '[pkgbuilder] %s\n' "$*" >/dev/ttyS0 2>/dev/null || true
+    fi
+}
 
 write_receipt() {
     local ok="$1" pkg="$2" img="${3:-}" prog="${4:-}" label="${5:-}" err="${6:-}"
@@ -36,11 +57,12 @@ PY
 }
 
 if [[ ! -f $JOB_FILE ]]; then
-    echo "pkgbuilder: missing job file $JOB_FILE" >&2
+    serial_log "missing job file $JOB_FILE"
+    write_receipt 0 "unknown" "" "" "" "missing job file $JOB_FILE"
     exit 2
 fi
 
-readarray -t JOB < <(python3 - "$JOB_FILE" <<'PY'
+JOB_OUT="$(python3 - "$JOB_FILE" <<'PY'
 import json, sys
 j = json.load(open(sys.argv[1], encoding="utf-8"))
 print(j.get("package", ""))
@@ -51,7 +73,8 @@ print("1" if j.get("gpu", True) else "0")
 print("1" if j.get("audio", True) else "0")
 print(int(j.get("job_id", 0)))
 PY
-)
+)"
+readarray -t JOB <<< "$JOB_OUT"
 
 PKG="${JOB[0]:-}"
 SOURCE="${JOB[1]:-official}"
@@ -66,14 +89,15 @@ if [[ ! $PKG =~ ^[a-z0-9][a-z0-9@._+-]{0,63}$ ]]; then
     exit 1
 fi
 
-echo "==> CranOS Arch/AUR Installer: $PKG ($SOURCE, target_image=${TARGET_IMAGE:-isolated})"
-exec > >(tee -a "$LOG_FILE") 2>&1
+serial_log "starting $PKG ($SOURCE, out=$OUT_DIR, target_image=${TARGET_IMAGE:-isolated})"
+exec >>"$LOG_FILE" 2>&1
 
-trap 'rc=$?; if [[ $rc != 0 ]]; then write_receipt 0 "$PKG" "" "" "" "build exited with status $rc (see pkgbuilder log)"; fi' EXIT
+trap 'rc=$?; if [[ $rc != 0 ]]; then tail -n 12 "$LOG_FILE" >/dev/ttyS0 2>/dev/null || true; cp -f "$LOG_FILE" "$OUT_DIR/pkgbuilder.log" 2>/dev/null || true; serial_log "failed rc=$rc"; write_receipt 0 "$PKG" "" "" "" "build exited with status $rc (see pkgbuilder.log)"; fi' EXIT
 
 SYSROOT="/tmp/sysroot"
 PKGCACHE="/tmp/pkgcache"
 PACMAN_CONF="/tmp/pacman.conf"
+mount -n -o remount,size=75% /tmp 2>/dev/null || true
 mkdir -p "$SYSROOT/var/lib/pacman" "$SYSROOT/var/cache/pacman/pkg" "$PKGCACHE"
 
 cat >"$PACMAN_CONF" <<'EOF'
@@ -89,6 +113,7 @@ Include = /mnt/etc/pacman.d/mirrorlist
 [extra]
 Include = /mnt/etc/pacman.d/mirrorlist
 EOF
+cp -f "$PACMAN_CONF" /etc/pacman.conf
 
 if [[ $SOURCE == aur ]]; then
     mkdir -p /tmp/aur-build
@@ -110,6 +135,7 @@ else
     pacman --config "$PACMAN_CONF" --root "$SYSROOT" --dbpath "$SYSROOT/var/lib/pacman" \
         --cachedir "$PKGCACHE" -Sy --noconfirm --needed "$PKG"
 fi
+rm -rf "$PKGCACHE"
 
 SAFE_ID="${PKG//[^a-zA-Z0-9_-]/_}"
 IMG_NAME="pkg_${SAFE_ID}"
@@ -129,9 +155,10 @@ if [[ $USE_GPU == 1 && -d /mnt/venus ]]; then ARGS+=(--venus /mnt/venus); fi
 if [[ $USE_AUDIO == 1 ]]; then ARGS+=(--audio "$KREL"); fi
 ARGS+=(--vfs-ro "$KREL")
 
+serial_log "packaging $IMG_NAME via arch_pkg.py..."
 python3 -B /mnt/arch_pkg.py "${ARGS[@]}"
 
-read -r PROG LABEL < <(python3 - "$STAGE_OUT/LINUX.CFG" "$SAFE_ID" "$PKG" <<'PY'
+PROG_LABEL="$(python3 - "$STAGE_OUT/LINUX.CFG" "$SAFE_ID" "$PKG" <<'PY'
 import sys
 cfg_path, fallback_prog, fallback_label = sys.argv[1:4]
 try:
@@ -143,14 +170,15 @@ try:
 except Exception:
     print(fallback_prog, fallback_label)
 PY
-)
+)"
+read -r PROG LABEL <<< "$PROG_LABEL"
 
+serial_log "writing $OUT_DIR/${IMG_NAME}.img..."
 mkdir -p "$OUT_DIR"
 cp -f "$STAGE_OUT/${IMG_NAME}.img" "$OUT_DIR/${IMG_NAME}.img.tmp"
-mv -f "$STAGE_OUT/${IMG_NAME}.img.tmp" "$OUT_DIR/${IMG_NAME}.img" 2>/dev/null \
-    || mv -f "$OUT_DIR/${IMG_NAME}.img.tmp" "$OUT_DIR/${IMG_NAME}.img"
+mv -f "$OUT_DIR/${IMG_NAME}.img.tmp" "$OUT_DIR/${IMG_NAME}.img"
 sync
 rm -rf "$STAGE_OUT" "$SYSROOT" "$PKGCACHE"
 write_receipt 1 "$PKG" "$IMG_NAME" "$PROG" "$LABEL" ""
 trap - EXIT
-echo "==> Installed $IMG_NAME ($PROG / $LABEL) cleanly."
+serial_log "installed $IMG_NAME ($PROG / $LABEL) cleanly."

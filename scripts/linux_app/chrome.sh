@@ -40,6 +40,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
     gpu_flags=(
         --use-gl=angle --use-angle=vulkan
         --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy
+        --disable-gpu-process-crash-limit
     )
     # Chrome can cycle through a blank third buffer on Venus at some
     # Wayland window sizes. Keep both compositor buffers GPU-backed.
@@ -74,6 +75,10 @@ exec /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --ozone-platform=
 OPENSH
     chmod 700 "$CRANOS_OPEN_HANDLER"
 fi
+audio_flags=()
+if [[ ${CRANOS_AUDIO:-0} == 1 && -c /dev/snd/pcmC0D0p ]]; then
+    audio_flags=(--alsa-output-device=default)
+fi
 rm -f "$HOME/profile/SingletonLock" "$HOME/profile/SingletonSocket" "$HOME/profile/SingletonCookie"
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \
     --no-default-browser-check --disable-background-networking \
@@ -82,4 +87,5 @@ rm -f "$HOME/profile/SingletonLock" "$HOME/profile/SingletonSocket" "$HOME/profi
     --disable-sync --disable-features=Translate,OptimizationHints,MediaRouter \
     --no-pings --metrics-recording-only \
     --ozone-platform="$platform" --window-position=0,0 --window-size="$size" \
+    ${audio_flags[@]+"${audio_flags[@]}"} \
     ${gpu_flags[@]+"${gpu_flags[@]}"} "$page"

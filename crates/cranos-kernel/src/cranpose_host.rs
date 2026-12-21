@@ -1453,6 +1453,29 @@ impl CranposeHost {
         })
     }
 
+    /// Initiates an interactive floating move drag for the visible window named `title`
+    /// using the live cursor position (used when a CSD guest invokes `xdg_toplevel.move`).
+    pub fn start_move_drag_by_title(&mut self, title: &str) -> bool {
+        let Some(win) = self
+            .router
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.visible && w.title == title)
+        else {
+            return false;
+        };
+        let id = win.id;
+        let grab_dx = self.router.cursor_x - win.outer_x;
+        let grab_dy = self.router.cursor_y - win.outer_y;
+        self.router.active_drag = Some(ActiveDrag::Move {
+            id,
+            grab_dx,
+            grab_dy,
+        });
+        true
+    }
+
     /// Fast-blits a 1:1 RGBA8 body frame straight into the window's cached surface,
     /// `hw_fb.shadow`, and BAR1 VRAM when the active borderless window is unobstructed,
     /// skipping `ImageBitmap` hashing and Cranpose recomposition (~0.4 ms vs ~18 ms).
@@ -1934,78 +1957,99 @@ fn fill_clipped(
     }
 }
 
-/// Translates a CranOS kernel `KeyCode` + held `Modifiers` into a Cranpose `KeyEvent`.
-pub fn build_key_event(
+/// Translates a bare-metal CranOS [`KeyCode`] into a Cranpose [`Key`] for both window input
+/// and global `cranpose::menu_host::dispatch_shortcut` matching.
+pub fn keycode_to_cranpose_key(key: KeyCode) -> Option<Key> {
+    Some(match key {
+        KeyCode::Char(c) => match c.to_ascii_uppercase() {
+            ' ' => Key::Spacebar,
+            'A' => Key::A,
+            'B' => Key::B,
+            'C' => Key::C,
+            'D' => Key::D,
+            'E' => Key::E,
+            'F' => Key::F,
+            'G' => Key::G,
+            'H' => Key::H,
+            'I' => Key::I,
+            'J' => Key::J,
+            'K' => Key::K,
+            'L' => Key::L,
+            'M' => Key::M,
+            'N' => Key::N,
+            'O' => Key::O,
+            'P' => Key::P,
+            'Q' => Key::Q,
+            'R' => Key::R,
+            'S' => Key::S,
+            'T' => Key::T,
+            'U' => Key::U,
+            'V' => Key::V,
+            'W' => Key::W,
+            'X' => Key::X,
+            'Y' => Key::Y,
+            'Z' => Key::Z,
+            '0' => Key::Zero,
+            '1' => Key::One,
+            '2' => Key::Two,
+            '3' => Key::Three,
+            '4' => Key::Four,
+            '5' => Key::Five,
+            '6' => Key::Six,
+            '7' => Key::Seven,
+            '8' => Key::Eight,
+            '9' => Key::Nine,
+            ',' => Key::Comma,
+            '.' => Key::Period,
+            '/' => Key::Slash,
+            '-' => Key::Minus,
+            '=' => Key::Equals,
+            _ => Key::Unknown,
+        },
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::Escape => Key::Escape,
+        KeyCode::Left => Key::DirectionLeft,
+        KeyCode::Right => Key::DirectionRight,
+        KeyCode::Up => Key::DirectionUp,
+        KeyCode::Down => Key::DirectionDown,
+        KeyCode::Home => Key::MoveHome,
+        KeyCode::End => Key::MoveEnd,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::F1 => Key::F1,
+        KeyCode::F2 => Key::F2,
+        KeyCode::F3 => Key::F3,
+        KeyCode::F4 => Key::F4,
+        KeyCode::F5 => Key::F5,
+        KeyCode::F6 => Key::F6,
+        KeyCode::F7 => Key::F7,
+        KeyCode::F8 => Key::F8,
+        KeyCode::F9 => Key::F9,
+        KeyCode::F10 => Key::F10,
+        KeyCode::F11 => Key::F11,
+        KeyCode::F12 => Key::F12,
+        KeyCode::F13 => Key::F13,
+        KeyCode::PrintScreen => Key::PrintScreen,
+    })
+}
+
+fn build_key_event(
     key: KeyCode,
     mods: Modifiers,
     event_type: KeyEventType,
 ) -> Option<KeyEvent> {
     let suppress_text = event_type == KeyEventType::KeyUp || mods.ctrl || mods.alt || mods.meta;
-    let (ckey, text) = match key {
-        KeyCode::Char(c) => {
-            let text = if suppress_text {
-                String::new()
-            } else {
-                let mut s = String::new();
-                s.push(c);
-                s
-            };
-            let k = match c.to_ascii_uppercase() {
-                ' ' => Key::Spacebar,
-                'A' => Key::A,
-                'B' => Key::B,
-                'C' => Key::C,
-                'D' => Key::D,
-                'E' => Key::E,
-                'F' => Key::F,
-                'G' => Key::G,
-                'H' => Key::H,
-                'I' => Key::I,
-                'J' => Key::J,
-                'K' => Key::K,
-                'L' => Key::L,
-                'M' => Key::M,
-                'N' => Key::N,
-                'O' => Key::O,
-                'P' => Key::P,
-                'Q' => Key::Q,
-                'R' => Key::R,
-                'S' => Key::S,
-                'T' => Key::T,
-                'U' => Key::U,
-                'V' => Key::V,
-                'W' => Key::W,
-                'X' => Key::X,
-                'Y' => Key::Y,
-                'Z' => Key::Z,
-                '0' => Key::Zero,
-                '1' => Key::One,
-                '2' => Key::Two,
-                '3' => Key::Three,
-                '4' => Key::Four,
-                '5' => Key::Five,
-                '6' => Key::Six,
-                '7' => Key::Seven,
-                '8' => Key::Eight,
-                '9' => Key::Nine,
-                _ => Key::Unknown,
-            };
-            (k, text)
+    let ckey = keycode_to_cranpose_key(key)?;
+    let text = match key {
+        KeyCode::Char(c) if !suppress_text => {
+            let mut s = String::new();
+            s.push(c);
+            s
         }
-        KeyCode::Enter => (Key::Enter, String::new()),
-        KeyCode::Backspace => (Key::Backspace, String::new()),
-        KeyCode::Delete => (Key::Delete, String::new()),
-        KeyCode::Tab => (Key::Tab, String::new()),
-        KeyCode::Escape => (Key::Escape, String::new()),
-        KeyCode::Left => (Key::DirectionLeft, String::new()),
-        KeyCode::Right => (Key::DirectionRight, String::new()),
-        KeyCode::Up => (Key::DirectionUp, String::new()),
-        KeyCode::Down => (Key::DirectionDown, String::new()),
-        KeyCode::Home => (Key::MoveHome, String::new()),
-        KeyCode::End => (Key::MoveEnd, String::new()),
-        KeyCode::PageUp => (Key::PageUp, String::new()),
-        KeyCode::PageDown => (Key::PageDown, String::new()),
-        _ => return None,
+        _ => String::new(),
     };
     Some(KeyEvent::new(ckey, text, mods, event_type))
 }

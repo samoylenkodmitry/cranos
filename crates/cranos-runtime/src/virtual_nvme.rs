@@ -5,18 +5,31 @@
 //! with zero slipstreamed storage drivers.
 
 use alloc::vec;
+use alloc::vec::Vec;
 
 pub const VIRTUAL_NVME_BAR0_GPA: u64 = 0xC200_0000;
 pub const VIRTUAL_NVME_BAR0_SIZE: u64 = 0x4000;
 pub const NVME_SECTOR_BYTES: u64 = 512;
 
-/// Backing storage interface for the virtual NVMe namespace 1.
+/// Backing storage interface for virtual NVMe namespaces (`NSID 1..=N`).
 pub trait NvmeBackend {
     fn total_sectors(&self) -> u64;
     fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool;
     fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool;
     fn flush(&mut self) -> bool {
         true
+    }
+    fn namespace_count(&self) -> u32 {
+        1
+    }
+    fn namespace_sectors(&self, nsid: u32) -> u64 {
+        if nsid == 1 { self.total_sectors() } else { 0 }
+    }
+    fn read_ns_sectors(&mut self, nsid: u32, lba: u64, dst: &mut [u8]) -> bool {
+        nsid == 1 && self.read_sectors(lba, dst)
+    }
+    fn write_ns_sectors(&mut self, nsid: u32, lba: u64, src: &[u8]) -> bool {
+        nsid == 1 && self.write_sectors(lba, src)
     }
 }
 
@@ -41,7 +54,7 @@ const MAX_IO_QUEUES: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct VirtualNvme {
-    total_sectors: u64,
+    ns_sectors: Vec<u64>,
     cc: u32,
     csts: u32,
     intms: u32,
@@ -57,12 +70,21 @@ pub struct VirtualNvme {
 
 impl VirtualNvme {
     pub fn new(total_sectors: u64) -> Self {
+        Self::new_namespaces(vec![total_sectors])
+    }
+
+    pub fn new_namespaces(ns_sectors: Vec<u64>) -> Self {
         let cq_init = QueueState {
             phase: true,
             ..QueueState::default()
         };
+        let ns_sectors = if ns_sectors.is_empty() {
+            vec![0]
+        } else {
+            ns_sectors
+        };
         Self {
-            total_sectors,
+            ns_sectors,
             cc: 0,
             csts: 0,
             intms: 0,
@@ -252,11 +274,12 @@ impl VirtualNvme {
                     let cns = cdw10 & 0xFF;
                     let mut buf = vec![0u8; 4096];
                     match cns {
-                        0x00 if nsid == 1 => {
-                            // Identify Namespace 1
-                            buf[0..8].copy_from_slice(&self.total_sectors.to_le_bytes()); // NSZE
-                            buf[8..16].copy_from_slice(&self.total_sectors.to_le_bytes()); // NCAP
-                            buf[16..24].copy_from_slice(&self.total_sectors.to_le_bytes()); // NUSE
+                        0x00 if nsid >= 1 && (nsid as usize) <= self.ns_sectors.len() => {
+                            // Identify Namespace `nsid` (1-based)
+                            let sectors = self.ns_sectors[(nsid - 1) as usize];
+                            buf[0..8].copy_from_slice(&sectors.to_le_bytes()); // NSZE
+                            buf[8..16].copy_from_slice(&sectors.to_le_bytes()); // NCAP
+                            buf[16..24].copy_from_slice(&sectors.to_le_bytes()); // NUSE
                             buf[26] = 0; // FLBAS = LBA Format 0 (512 bytes)
                             // LBAF0: LBADS = 9 (2^9 = 512 B)
                             buf[128..132].copy_from_slice(&(9u32 << 16).to_le_bytes());
@@ -274,13 +297,21 @@ impl VirtualNvme {
                             buf[80..84].copy_from_slice(&0x0001_0400u32.to_le_bytes()); // VER 1.4
                             buf[512] = 0x66; // SQES (min 64B, max 64B)
                             buf[513] = 0x44; // CQES (min 16B, max 16B)
-                            buf[516..520].copy_from_slice(&1u32.to_le_bytes()); // NN = 1 namespace
+                            let nn = self.ns_sectors.len().max(1) as u32;
+                            buf[516..520].copy_from_slice(&nn.to_le_bytes()); // NN = namespace count
                             let _ = mem.write_gpa(prp1, &buf);
                             (0, 0)
                         }
                         0x02 => {
-                            // Active Namespace ID List
-                            buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                            // Active Namespace ID List (NSIDs > nsid in ascending order)
+                            let mut off = 0usize;
+                            for idx in 0..self.ns_sectors.len() {
+                                let id = (idx + 1) as u32;
+                                if id > nsid && off + 4 <= buf.len() {
+                                    buf[off..off + 4].copy_from_slice(&id.to_le_bytes());
+                                    off += 4;
+                                }
+                            }
                             let _ = mem.write_gpa(prp1, &buf);
                             (0, 0)
                         }
@@ -465,11 +496,13 @@ impl VirtualNvme {
 
             let opcode = sqe[0];
             let cid = u16::from_le_bytes([sqe[2], sqe[3]]);
+            let nsid = u32::from_le_bytes([sqe[4], sqe[5], sqe[6], sqe[7]]);
             let prp1 = u64::from_le_bytes(sqe[24..32].try_into().unwrap());
             let prp2 = u64::from_le_bytes(sqe[32..40].try_into().unwrap());
             let slba = u64::from_le_bytes(sqe[40..48].try_into().unwrap());
             let nlb = u32::from_le_bytes([sqe[48], sqe[49], 0, 0]) + 1;
             let byte_len = (nlb as usize).saturating_mul(NVME_SECTOR_BYTES as usize);
+            let ns_total = backend.namespace_sectors(nsid);
 
             let status = match opcode {
                 0x00 => {
@@ -478,13 +511,15 @@ impl VirtualNvme {
                 }
                 0x02 => {
                     // READ
-                    if slba.saturating_add(u64::from(nlb)) > backend.total_sectors()
+                    if nsid == 0
+                        || nsid > backend.namespace_count()
+                        || slba.saturating_add(u64::from(nlb)) > ns_total
                         || byte_len > (256 << 10)
                     {
                         0x0080 // LBA Out of Range
                     } else {
                         let mut buf = vec![0u8; byte_len];
-                        if backend.read_sectors(slba, &mut buf)
+                        if backend.read_ns_sectors(nsid, slba, &mut buf)
                             && Self::prp_transfer(prp1, prp2, &mut buf, true, mem)
                         {
                             0
@@ -495,14 +530,16 @@ impl VirtualNvme {
                 }
                 0x01 => {
                     // WRITE
-                    if slba.saturating_add(u64::from(nlb)) > backend.total_sectors()
+                    if nsid == 0
+                        || nsid > backend.namespace_count()
+                        || slba.saturating_add(u64::from(nlb)) > ns_total
                         || byte_len > (256 << 10)
                     {
                         0x0080
                     } else {
                         let mut buf = vec![0u8; byte_len];
                         if Self::prp_transfer(prp1, prp2, &mut buf, false, mem)
-                            && backend.write_sectors(slba, &buf)
+                            && backend.write_ns_sectors(nsid, slba, &buf)
                         {
                             0
                         } else {
@@ -621,6 +658,7 @@ mod tests {
         let mut rd = [0u8; 64];
         rd[0] = 0x02; // READ
         rd[2..4].copy_from_slice(&99u16.to_le_bytes());
+        rd[4..8].copy_from_slice(&1u32.to_le_bytes()); // NSID 1
         rd[24..32].copy_from_slice(&0x10000u64.to_le_bytes()); // PRP1
         rd[32..40].copy_from_slice(&0x9000u64.to_le_bytes()); // PRP2 = list
         rd[48..50].copy_from_slice(&23u16.to_le_bytes()); // NLB = 24 sectors
@@ -629,5 +667,124 @@ mod tests {
 
         assert_eq!(&mem.0[0x10000..0x10008], b"WIN11EFI");
         assert_eq!(&mem.0[0x12000..0x12008], b"PAGE3OK!");
+    }
+
+    struct MultiDisk(Vec<Vec<u8>>);
+    impl NvmeBackend for MultiDisk {
+        fn namespace_count(&self) -> u32 {
+            self.0.len() as u32
+        }
+        fn namespace_sectors(&self, nsid: u32) -> u64 {
+            self.0
+                .get(nsid.saturating_sub(1) as usize)
+                .map_or(0, |d| (d.len() / 512) as u64)
+        }
+        fn total_sectors(&self) -> u64 {
+            self.namespace_sectors(1)
+        }
+        fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
+            self.read_ns_sectors(1, lba, dst)
+        }
+        fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
+            self.write_ns_sectors(1, lba, src)
+        }
+        fn read_ns_sectors(&mut self, nsid: u32, lba: u64, dst: &mut [u8]) -> bool {
+            let Some(d) = self.0.get(nsid.saturating_sub(1) as usize) else {
+                return false;
+            };
+            let off = (lba as usize) * 512;
+            dst.copy_from_slice(&d[off..off + dst.len()]);
+            true
+        }
+        fn write_ns_sectors(&mut self, nsid: u32, lba: u64, src: &[u8]) -> bool {
+            let Some(d) = self.0.get_mut(nsid.saturating_sub(1) as usize) else {
+                return false;
+            };
+            let off = (lba as usize) * 512;
+            d[off..off + src.len()].copy_from_slice(src);
+            true
+        }
+    }
+
+    #[test]
+    fn virtual_nvme_routes_multi_namespace_identify_and_io() {
+        let mut mem = Mem(vec![0u8; 256 << 10]);
+        let mut d1 = vec![0u8; 16 << 10];
+        let mut d2 = vec![0u8; 32 << 10];
+        d1[0..8].copy_from_slice(b"ESP_NS01");
+        d2[0..8].copy_from_slice(b"WIN_NS02");
+        let mut disks = MultiDisk(vec![d1, d2]);
+        let mut nvme = VirtualNvme::new_namespaces(alloc::vec![32, 64]);
+
+        nvme.write32(0x24, (15 << 16) | 15, &mut mem, &mut disks);
+        nvme.write32(0x28, 0x1000, &mut mem, &mut disks);
+        nvme.write32(0x30, 0x2000, &mut mem, &mut disks);
+        nvme.write32(0x14, 1, &mut mem, &mut disks);
+
+        // SQE 0: IDENTIFY Controller (CNS=1) -> 0x4000
+        let mut sqe0 = [0u8; 64];
+        sqe0[0] = 0x06;
+        sqe0[2..4].copy_from_slice(&1u16.to_le_bytes());
+        sqe0[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
+        sqe0[40..44].copy_from_slice(&1u32.to_le_bytes());
+        mem.write_gpa(0x1000, &sqe0);
+
+        // SQE 1: IDENTIFY Active NSID list (CNS=2, NSID=0) -> 0x5000
+        let mut sqe1 = [0u8; 64];
+        sqe1[0] = 0x06;
+        sqe1[2..4].copy_from_slice(&2u16.to_le_bytes());
+        sqe1[24..32].copy_from_slice(&0x5000u64.to_le_bytes());
+        sqe1[40..44].copy_from_slice(&2u32.to_le_bytes());
+        mem.write_gpa(0x1040, &sqe1);
+
+        // SQE 2: IDENTIFY Namespace 2 (CNS=0, NSID=2) -> 0x6000
+        let mut sqe2 = [0u8; 64];
+        sqe2[0] = 0x06;
+        sqe2[2..4].copy_from_slice(&3u16.to_le_bytes());
+        sqe2[4..8].copy_from_slice(&2u32.to_le_bytes());
+        sqe2[24..32].copy_from_slice(&0x6000u64.to_le_bytes());
+        mem.write_gpa(0x1080, &sqe2);
+
+        // SQE 3 & 4: Create I/O CQ 1 @ 0x7000 and SQ 1 @ 0x8000
+        let mut cq_cmd = [0u8; 64];
+        cq_cmd[0] = 0x05;
+        cq_cmd[2..4].copy_from_slice(&4u16.to_le_bytes());
+        cq_cmd[24..32].copy_from_slice(&0x7000u64.to_le_bytes());
+        cq_cmd[40..44].copy_from_slice(&((15u32 << 16) | 1).to_le_bytes());
+        mem.write_gpa(0x10C0, &cq_cmd);
+        let mut sq_cmd = [0u8; 64];
+        sq_cmd[0] = 0x01;
+        sq_cmd[2..4].copy_from_slice(&5u16.to_le_bytes());
+        sq_cmd[24..32].copy_from_slice(&0x8000u64.to_le_bytes());
+        sq_cmd[40..44].copy_from_slice(&((15u32 << 16) | 1).to_le_bytes());
+        sq_cmd[44..48].copy_from_slice(&(1u32 << 16).to_le_bytes());
+        mem.write_gpa(0x1100, &sq_cmd);
+
+        nvme.write32(0x1000, 5, &mut mem, &mut disks);
+
+        assert_eq!(u32::from_le_bytes(mem.0[0x4204..0x4208].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(mem.0[0x5000..0x5004].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(mem.0[0x5004..0x5008].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(mem.0[0x5008..0x500C].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(mem.0[0x6000..0x6008].try_into().unwrap()), 64);
+
+        // Read LBA 0 from NSID 1 -> 0x10000 and NSID 2 -> 0x11000
+        let mut rd1 = [0u8; 64];
+        rd1[0] = 0x02;
+        rd1[2..4].copy_from_slice(&10u16.to_le_bytes());
+        rd1[4..8].copy_from_slice(&1u32.to_le_bytes());
+        rd1[24..32].copy_from_slice(&0x10000u64.to_le_bytes());
+        mem.write_gpa(0x8000, &rd1);
+
+        let mut rd2 = [0u8; 64];
+        rd2[0] = 0x02;
+        rd2[2..4].copy_from_slice(&11u16.to_le_bytes());
+        rd2[4..8].copy_from_slice(&2u32.to_le_bytes());
+        rd2[24..32].copy_from_slice(&0x11000u64.to_le_bytes());
+        mem.write_gpa(0x8040, &rd2);
+
+        nvme.write32(0x1008, 2, &mut mem, &mut disks);
+        assert_eq!(&mem.0[0x10000..0x10008], b"ESP_NS01");
+        assert_eq!(&mem.0[0x11000..0x11008], b"WIN_NS02");
     }
 }

@@ -100,11 +100,11 @@ def exercise_desktop(client, log_path, capture):
             assert time.monotonic() < end, f"no frame for {item}"
             time.sleep(0.02)
 
-    # 1. Clean daily shell defaults: no color theme field, 4 anchors only when idle.
+    # 1. Clean daily shell defaults: no color theme field, 4 anchors only, zero auto-opened windows on boot.
     state = d.get("/desktop")
     assert "theme" not in state, state
     assert state["dock_apps"] == ["launcher", "files", "chat", "models"], state
-    assert state["focused"] == "Models", state
+    assert state["focused"] is None, state
 
     # 2. Click bottom-dock Apps anchor to toggle unified launcher.
     d.click(dock_button_center(1920, 1080, 0, 0))

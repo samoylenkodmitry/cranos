@@ -3,9 +3,9 @@
 //! Searches live Arch official repositories (`archlinux.org/packages/search/json/`) and
 //! AUR RPC v5 (`aur.archlinux.org/rpc/v5/search/`) directly from bare-metal CranOS over
 //! TLS 1.3 (`crate::web::fetch_url`), then dispatches a disposable `pkgbuilder` container
-//! (with writable `/vol0/cranos` access via `storage-service`) to package standalone or
-//! shared (e.g. Chrome + KeePassXC Native Messaging) container images and hot-reload
-//! `LINUX.CFG`.
+//! (with writable `/vol0/cranos` access via `storage-service`) to package either a new
+//! isolated container image or add the package to an existing user-selected container,
+//! and hot-reloads `LINUX.CFG`.
 
 use alloc::format;
 use alloc::string::String;
@@ -67,7 +67,9 @@ pub struct PackageSearchHit {
 pub struct InstallOptions {
     pub package: String,
     pub source: PackageSource,
-    pub share_with_chrome: bool,
+    /// `None` creates a new isolated container image; `Some(profile_id)` installs into an
+    /// existing user-selected container profile without hardcoding any specific app.
+    pub target_container: Option<String>,
     pub web: bool,
     pub gpu: bool,
     pub audio: bool,
@@ -80,7 +82,7 @@ impl Default for InstallOptions {
         Self {
             package: String::new(),
             source: PackageSource::Official,
-            share_with_chrome: false,
+            target_container: None,
             web: true,
             gpu: true,
             audio: true,
@@ -98,7 +100,7 @@ pub struct InstallerSnapshot {
     pub error: Option<String>,
     pub results: Vec<PackageSearchHit>,
     pub selected_pkg: Option<String>,
-    pub share_with_chrome: bool,
+    pub target_container: Option<String>,
     pub web: bool,
     pub gpu: bool,
     pub audio: bool,
@@ -115,7 +117,7 @@ struct InstallerState {
     results: Vec<PackageSearchHit>,
     selected_pkg: Option<String>,
     selected_source: PackageSource,
-    share_with_chrome: bool,
+    target_container: Option<String>,
     web: bool,
     gpu: bool,
     audio: bool,
@@ -133,7 +135,7 @@ static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     results: Vec::new(),
     selected_pkg: None,
     selected_source: PackageSource::Official,
-    share_with_chrome: false,
+    target_container: None,
     web: true,
     gpu: true,
     audio: true,
@@ -255,7 +257,7 @@ pub fn snapshot() -> InstallerSnapshot {
         error: st.error.clone(),
         results,
         selected_pkg: st.selected_pkg.clone(),
-        share_with_chrome: st.share_with_chrome,
+        target_container: st.target_container.clone(),
         web: st.web,
         gpu: st.gpu,
         audio: st.audio,
@@ -270,17 +272,17 @@ pub fn select_package(name: &str, source: PackageSource) {
     let mut st = STATE.lock();
     st.selected_pkg = Some(String::from(name));
     st.selected_source = source;
-    if name.contains("keepass") {
-        // KeePassXC defaults to sharing a container with Chrome so KeePassXC-Browser works out of the box.
-        st.share_with_chrome = true;
-    }
     st.error = None;
+}
+
+pub fn set_target_container(profile_id: Option<String>) {
+    let mut st = STATE.lock();
+    st.target_container = profile_id;
 }
 
 pub fn toggle_option(opt: &str) {
     let mut st = STATE.lock();
     match opt {
-        "share_chrome" => st.share_with_chrome = !st.share_with_chrome,
         "web" => st.web = !st.web,
         "gpu" => st.gpu = !st.gpu,
         "audio" => st.audio = !st.audio,
@@ -296,7 +298,7 @@ pub fn selected_options() -> Option<InstallOptions> {
     Some(InstallOptions {
         package: pkg,
         source: st.selected_source,
-        share_with_chrome: st.share_with_chrome,
+        target_container: st.target_container.clone(),
         web: st.web,
         gpu: st.gpu,
         audio: st.audio,
@@ -425,9 +427,6 @@ pub fn search_packages(raw_query: &str) -> Result<Vec<PackageSearchHit>, String>
     if let Some(first) = hits.first() {
         st.selected_pkg = Some(first.name.clone());
         st.selected_source = first.source;
-        if first.name.contains("keepass") {
-            st.share_with_chrome = true;
-        }
     }
     if hits.is_empty() && !errors.is_empty() {
         let msg = errors.join("; ");
@@ -461,11 +460,20 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         st.job_seq = st.job_seq.saturating_add(1);
         st.job_seq
     };
+    let target_profile = opts.target_container.as_deref().and_then(|pid| {
+        crate::app_registry::snapshot()
+            .0
+            .into_iter()
+            .find(|p| p.id == pid || p.image == pid)
+    });
+    let target_image = target_profile.as_ref().map(|p| p.image.clone());
+    let target_label = target_profile.as_ref().map(|p| p.label.clone());
     let job = serde_json::json!({
         "job_id": job_id,
         "package": opts.package,
         "source": opts.source.as_str(),
-        "share_with_chrome": opts.share_with_chrome,
+        "target_container": opts.target_container,
+        "target_image": target_image,
         "web": opts.web,
         "gpu": opts.gpu,
         "audio": opts.audio,
@@ -498,14 +506,16 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         return Err(format!("Failed to start pkgbuilder container: {started}"));
     }
 
-    let msg = if opts.share_with_chrome {
+    let msg = if let Some(lbl) = target_label {
         format!(
-            "Installing '{}' into shared Chrome container (with KeePassXC Native Messaging)...",
-            opts.package
+            "Installing '{}' ({}) into container '{}'...",
+            opts.package,
+            opts.source.label(),
+            lbl
         )
     } else {
         format!(
-            "Installing '{}' ({}) into standalone container...",
+            "Installing '{}' ({}) into new isolated container...",
             opts.package,
             opts.source.label()
         )
@@ -661,7 +671,7 @@ pub fn status_json() -> String {
         "installing": s.installing,
         "builder_available": s.builder_available,
         "options": {
-            "share_with_chrome": s.share_with_chrome,
+            "target_container": s.target_container,
             "web": s.web,
             "gpu": s.gpu,
             "audio": s.audio,

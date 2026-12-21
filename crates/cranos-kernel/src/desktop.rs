@@ -369,6 +369,9 @@ pub struct DesktopState {
     pub power_menu_open: bool,
     pub clipboard_open: bool,
     pub dock_overflow_open: bool,
+    pub container_menu_open: bool,
+    pub open_tray_id: Option<u64>,
+    pub open_menubar_menu: Option<(u64, usize)>,
     pub context_menu: Option<(f32, f32)>,
     pub snap_preview: Option<SnapZone>,
     pub toast_text: String,
@@ -414,19 +417,16 @@ fn default_rect(id: AppId, ws_w: f32, ws_h: f32) -> WinRect {
 }
 
 impl DesktopState {
-    pub fn new(screen_w: f32, screen_h: f32, has_model: bool) -> Self {
+    pub fn new(screen_w: f32, screen_h: f32, _has_model: bool) -> Self {
         let ws_w = screen_w.max(640.0);
         let ws_h = (screen_h - TOP_BAR_H - DOCK_AREA_H).max(360.0);
+        // Boot cleanly into the bare Liquid Glass desktop with zero auto-opened windows
+        // (Launch-on-Startup entries open explicitly via system_config).
         let windows = ALL_APPS.map(|id| {
             let rect = default_rect(id, ws_w, ws_h);
-            let open = if has_model {
-                id == AppId::Chat
-            } else {
-                id == AppId::Models
-            };
             WindowState {
-                open,
-                open_gen: if open { 1 } else { 0 },
+                open: false,
+                open_gen: 0,
                 minimized: false,
                 maximized: false,
                 workspace: 0,
@@ -434,12 +434,11 @@ impl DesktopState {
                 saved_rect: rect,
             }
         });
-        let initial = if has_model { AppId::Chat } else { AppId::Models };
         Self {
             screen_w: ws_w,
             screen_h: screen_h.max(480.0),
             windows,
-            z_order: vec![initial],
+            z_order: Vec::new(),
             active_ws: 0,
             ws_layouts: [LayoutMode::Floating, LayoutMode::Floating],
             layout: LayoutMode::Floating,
@@ -447,11 +446,14 @@ impl DesktopState {
             power_menu_open: false,
             clipboard_open: false,
             dock_overflow_open: false,
+            container_menu_open: false,
+            open_tray_id: None,
+            open_menubar_menu: None,
             context_menu: None,
             snap_preview: None,
             toast_text: String::new(),
             toast_until_ns: 0,
-            active_input: initial.default_input(),
+            active_input: InputTarget::None,
             clock_text: String::from("--:-- UTC"),
             gpu: crate::gpu_bridge::desktop_status(),
             layout_rev: 0,
@@ -545,6 +547,9 @@ impl DesktopState {
             || self.power_menu_open
             || self.clipboard_open
             || self.dock_overflow_open
+            || self.container_menu_open
+            || self.open_tray_id.is_some()
+            || self.open_menubar_menu.is_some()
             || self.context_menu.is_some()
     }
 
@@ -553,6 +558,9 @@ impl DesktopState {
         self.power_menu_open = false;
         self.clipboard_open = false;
         self.dock_overflow_open = false;
+        self.container_menu_open = false;
+        self.open_tray_id = None;
+        self.open_menubar_menu = None;
         self.context_menu = None;
     }
 

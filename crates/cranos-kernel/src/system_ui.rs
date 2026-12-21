@@ -1035,11 +1035,6 @@ pub fn SystemWindowView(
                                                         let mut sh = sa.borrow_mut();
                                                         if let Some(d) = sh.container_editor.as_mut() {
                                                             d.audio = !d.audio;
-                                                            if d.audio {
-                                                                d.vrbus = false;
-                                                                d.vr_grant = None;
-                                                                d.openvr = None;
-                                                            }
                                                             sh.notify();
                                                         }
                                                     },
@@ -1135,7 +1130,7 @@ pub fn SystemWindowView(
                                                                 d.vrbus = !d.vrbus;
                                                                 if d.vrbus {
                                                                     d.nvenc = true;
-                                                                    d.audio = false;
+                                                                    d.audio = true;
                                                                     d.vr_grant = None;
                                                                 } else if d.vr_grant.is_none() {
                                                                     d.openvr = None;
@@ -1184,43 +1179,52 @@ pub fn SystemWindowView(
                                             );
                                         }
 
-                                        // Scoped Host Mounts (+mount=<alias>=<host_path>:<ro|cow|rw>)
+                                        // Filesystem Visibility & Scoped Host Mounts (+mount=<alias>=<host_path>:<ro|cow|rw>)
                                         let s_mnt = Rc::clone(&sh_ed);
                                         let cur_mounts = draft.mounts.clone();
+                                        let fs_summary = if d_vfs {
+                                            "Container sees: /tmp/home, /cranos (Host RO), and ~/Host/<alias> (/host/<alias>) below"
+                                        } else if cur_mounts.is_empty() {
+                                            "Container sees: /tmp/home only (add host folders below or enable Host Files RO)"
+                                        } else {
+                                            "Container sees: /tmp/home and ~/Host/<alias> (/host/<alias>) in GTK/Qt file dialogs"
+                                        };
                                         Text(
                                             format!(
-                                                "Host Folder Mounts ({}/{} — click mode to cycle ro/cow/rw, x to remove):",
+                                                "Filesystem Access ({}/{} mounts) — {}",
                                                 cur_mounts.len(),
-                                                MAX_CONTAINER_MOUNTS
+                                                MAX_CONTAINER_MOUNTS,
+                                                fs_summary
                                             ),
                                             Modifier::empty(),
-                                            de_txt(text_muted, 11.5),
+                                            de_txt(accent_cyan, 11.5),
                                         );
-                                        Row(
-                                            Modifier::empty().fill_max_width(),
-                                            RowSpec::default()
-                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
-                                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                                            move || {
-                                                for (mi, m) in cur_mounts.iter().enumerate() {
-                                                    let sm_mode = Rc::clone(&s_mnt);
-                                                    let next_mode = match m.mode {
-                                                        MountMode::ReadOnly => MountMode::CopyOnWrite,
-                                                        MountMode::CopyOnWrite => MountMode::ReadWrite,
-                                                        MountMode::ReadWrite => MountMode::ReadOnly,
-                                                    };
-                                                    let mode_col = match m.mode {
-                                                        MountMode::ReadWrite => accent_amber,
-                                                        MountMode::CopyOnWrite => accent_green,
-                                                        MountMode::ReadOnly => accent_cyan,
-                                                    };
-                                                    let lbl = format!(
-                                                        "{}={} [{}]",
-                                                        m.alias,
-                                                        m.host_path,
-                                                        m.mode.as_str()
-                                                    );
-                                                    DeChip(lbl, true, mode_col, move || {
+                                        for (mi, m) in cur_mounts.iter().enumerate() {
+                                            let sm_row = Rc::clone(&s_mnt);
+                                            let next_mode = match m.mode {
+                                                MountMode::ReadOnly => MountMode::CopyOnWrite,
+                                                MountMode::CopyOnWrite => MountMode::ReadWrite,
+                                                MountMode::ReadWrite => MountMode::ReadOnly,
+                                            };
+                                            let mode_col = match m.mode {
+                                                MountMode::ReadWrite => accent_amber,
+                                                MountMode::CopyOnWrite => accent_green,
+                                                MountMode::ReadOnly => accent_cyan,
+                                            };
+                                            let mapping = format!(
+                                                "{}  ->  /host/{}  (~/Host/{})",
+                                                m.host_path, m.alias, m.alias
+                                            );
+                                            let mode_lbl = format!("[{}]", m.mode.as_str().to_ascii_uppercase());
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                                move || {
+                                                    Text(mapping.clone(), Modifier::empty().weight(1.0), de_txt(text_primary, 11.0));
+                                                    let sm_mode = Rc::clone(&sm_row);
+                                                    DeChip(mode_lbl.clone(), true, mode_col, move || {
                                                         let mut sh = sm_mode.borrow_mut();
                                                         if let Some(d) = sh.container_editor.as_mut()
                                                             && mi < d.mounts.len()
@@ -1229,8 +1233,8 @@ pub fn SystemWindowView(
                                                             sh.notify();
                                                         }
                                                     });
-                                                    let sm_rm = Rc::clone(&s_mnt);
-                                                    DeChip(String::from("x"), false, accent_rose, move || {
+                                                    let sm_rm = Rc::clone(&sm_row);
+                                                    DeChip(String::from("Remove"), false, accent_rose, move || {
                                                         let mut sh = sm_rm.borrow_mut();
                                                         if let Some(d) = sh.container_editor.as_mut()
                                                             && mi < d.mounts.len()
@@ -1239,12 +1243,26 @@ pub fn SystemWindowView(
                                                             sh.notify();
                                                         }
                                                     });
-                                                }
-                                                let presets: [(&str, &str, MountMode); 4] = [
-                                                    ("steamwin", "/ntfs2/steamwin", MountMode::CopyOnWrite),
-                                                    ("ntfs2", "/ntfs2", MountMode::ReadWrite),
-                                                    ("vol0", "/vol0", MountMode::ReadWrite),
-                                                    ("data", "/data", MountMode::ReadOnly),
+                                                },
+                                            );
+                                        }
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            move || {
+                                                Text(
+                                                    String::from("Quick-add:"),
+                                                    Modifier::empty(),
+                                                    de_txt(text_muted, 11.0),
+                                                );
+                                                let presets: [(&str, &str, MountMode); 5] = [
+                                                    ("home", "/vol0/home/s", MountMode::ReadOnly),
+                                                    ("vol0", "/vol0", MountMode::ReadOnly),
+                                                    ("ntfs0", "/ntfs0", MountMode::ReadOnly),
+                                                    ("ntfs2", "/ntfs2", MountMode::CopyOnWrite),
+                                                    ("esp", "/esp", MountMode::ReadOnly),
                                                 ];
                                                 for (alias, path, mode) in presets {
                                                     if cur_mounts.iter().any(|m| m.alias == alias)
@@ -1253,11 +1271,7 @@ pub fn SystemWindowView(
                                                         continue;
                                                     }
                                                     let sa = Rc::clone(&s_mnt);
-                                                    let lbl = format!(
-                                                        "+ {} ({})",
-                                                        alias,
-                                                        mode.as_str()
-                                                    );
+                                                    let lbl = format!("+ {path}");
                                                     DeChip(lbl, false, accent_cyan, move || {
                                                         let mut sh = sa.borrow_mut();
                                                         if let Some(d) = sh.container_editor.as_mut()
@@ -2521,7 +2535,7 @@ pub fn SystemWindowView(
                             );
                             Text(
                                 String::from(
-                                    "Search official Arch repos and AUR directly from CranOS. Choose Standalone or Shared with Chrome (enables KeePassXC-Browser Native Messaging).",
+                                    "Search official Arch repos and AUR directly from CranOS. Install into a new isolated container or choose any existing container.",
                                 ),
                                 Modifier::empty(),
                                 de_txt(text_muted, 11.0),
@@ -2605,7 +2619,8 @@ pub fn SystemWindowView(
                             if let Some(ref sel) = inst.selected_pkg {
                                 let s_opt = Rc::clone(&sh_i);
                                 let sel_name = sel.clone();
-                                let share_ch = inst.share_with_chrome;
+                                let target_cid = inst.target_container.clone();
+                                let profiles_inst = crate::app_registry::snapshot().0;
                                 let opt_web = inst.web;
                                 let opt_gpu = inst.gpu;
                                 let opt_aud = inst.audio;
@@ -2631,6 +2646,50 @@ pub fn SystemWindowView(
                                             Modifier::empty(),
                                             de_txt(text_primary, 12.5),
                                         );
+                                        let s_tgt = Rc::clone(&s_opt);
+                                        let t_cur = target_cid.clone();
+                                        let profs = profiles_inst.clone();
+                                        Row(
+                                            Modifier::empty().fill_max_width(),
+                                            RowSpec::default()
+                                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                                            move || {
+                                                Text(
+                                                    String::from("Target Container:"),
+                                                    Modifier::empty(),
+                                                    de_txt(text_muted, 11.0),
+                                                );
+                                                let sn = Rc::clone(&s_tgt);
+                                                DeChip(
+                                                    String::from("New isolated container"),
+                                                    t_cur.is_none(),
+                                                    accent_cyan,
+                                                    move || {
+                                                        sn.borrow_mut().actions.push(
+                                                            UiAction::InstallerSetTargetContainer(None),
+                                                        );
+                                                    },
+                                                );
+                                                for prof in profs.iter().take(4) {
+                                                    let sp = Rc::clone(&s_tgt);
+                                                    let pid = prof.id.clone();
+                                                    let active = t_cur.as_deref() == Some(pid.as_str());
+                                                    DeChip(
+                                                        prof.label.clone(),
+                                                        active,
+                                                        accent_green,
+                                                        move || {
+                                                            sp.borrow_mut().actions.push(
+                                                                UiAction::InstallerSetTargetContainer(
+                                                                    Some(pid.clone()),
+                                                                ),
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                        );
                                         let s1 = Rc::clone(&s_opt);
                                         Row(
                                             Modifier::empty().fill_max_width(),
@@ -2638,19 +2697,6 @@ pub fn SystemWindowView(
                                                 LinearArrangement::spaced_by(8.0),
                                             ),
                                             move || {
-                                                let sa = Rc::clone(&s1);
-                                                DeCheckbox(
-                                                    String::from("Share with Chrome"),
-                                                    share_ch,
-                                                    accent_cyan,
-                                                    move || {
-                                                        sa.borrow_mut().actions.push(
-                                                            UiAction::InstallerToggleOption(
-                                                                "share_chrome",
-                                                            ),
-                                                        );
-                                                    },
-                                                );
                                                 let sb = Rc::clone(&s1);
                                                 DeCheckbox(
                                                     String::from("Network"),
@@ -2689,6 +2735,7 @@ pub fn SystemWindowView(
                                             },
                                         );
                                         let s2 = Rc::clone(&s_opt);
+                                        let t_lbl = target_cid.clone();
                                         Row(
                                             Modifier::empty().fill_max_width(),
                                             RowSpec::default()
@@ -2738,8 +2785,8 @@ pub fn SystemWindowView(
                                                 DeBtn(
                                                     if busy {
                                                         String::from("Installing...")
-                                                    } else if share_ch {
-                                                        String::from("Install Shared with Chrome")
+                                                    } else if t_lbl.is_some() {
+                                                        String::from("Install Into Container")
                                                     } else {
                                                         String::from("Install Container")
                                                     },

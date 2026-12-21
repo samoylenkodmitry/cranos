@@ -31,6 +31,7 @@
 
 #include "linux-dmabuf-v1-server-protocol.h"
 #include "viewporter-server-protocol.h"
+#include "xdg-decoration-unstable-v1-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 #include "frame_probe.h"
 #include "desktop_mirror.h"
@@ -57,6 +58,9 @@
 #define HC_VENUS_PRESENT 0xc4a0000dULL
 #define HC_OPEN_INBOX_POLL 0xc4a00013ULL
 #define HC_OPEN_INBOX_READ 0xc4a00014ULL
+#define HC_SURFACE_META 0xc4a00021ULL
+#define SURFACE_META_CSD 1ULL
+#define SURFACE_META_START_MOVE 2ULL
 #define OPEN_INBOX_MAX_NAME 255
 #define OPEN_INBOX_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
 #define OPEN_INBOX_DIRECT_PATH_SENTINEL 0xFFFFFFFFULL
@@ -176,6 +180,8 @@ struct surface_state {
 
     struct wl_resource *xdg_surface;
     struct wl_resource *xdg_toplevel;
+    struct wl_resource *xdg_decoration;
+    int csd_mode;
     struct wl_resource *xdg_popup;
     struct surface_state *popup_parent;
     int32_t geom_x, geom_y, pending_geom_x, pending_geom_y;
@@ -293,6 +299,8 @@ struct server_state {
     uint32_t pressed_buttons;
     unsigned char pressed_keys[256];
     int seat_focused;
+    int last_meta_csd;
+    int last_meta_wins;
     int switch_windows;
     int switch_alt;
     int switch_tab;
@@ -1562,9 +1570,31 @@ static void send_pointer_leave(struct server_state *srv, struct surface_state *t
     }
 }
 
-static void set_focused_surface(struct server_state *srv, struct surface_state *next) {
-    if (srv->focused_surface == next)
+static void sync_host_surface_meta(struct server_state *srv, int start_move) {
+    if (!srv || !srv->hypercall)
         return;
+    int active_wins = 0;
+    struct surface_state *s;
+    wl_list_for_each(s, &srv->surfaces, all_link) {
+        if (s->xdg_toplevel && window_ready(s))
+            ++active_wins;
+    }
+    if (active_wins < 1)
+        active_wins = 1;
+    int csd = srv->focused_surface ? srv->focused_surface->csd_mode : 0;
+    if (!start_move && csd == srv->last_meta_csd && active_wins == srv->last_meta_wins)
+        return;
+    srv->last_meta_csd = csd;
+    srv->last_meta_wins = active_wins;
+    uint64_t flags = (csd ? SURFACE_META_CSD : 0ULL) | (start_move ? SURFACE_META_START_MOVE : 0ULL);
+    (void)cranos_vmmcall(HC_SURFACE_META, flags, (uint64_t)active_wins, 0);
+}
+
+static void set_focused_surface(struct server_state *srv, struct surface_state *next) {
+    if (srv->focused_surface == next) {
+        sync_host_surface_meta(srv, 0);
+        return;
+    }
     if (srv->focused_surface && srv->seat_focused)
         send_keyboard_leave(srv, srv->focused_surface);
     if (srv->pointer_surface && srv->seat_focused)
@@ -1576,6 +1606,7 @@ static void set_focused_surface(struct server_state *srv, struct surface_state *
         srv->pointer_surface = next;
         send_pointer_enter(srv, next, srv->pointer_x, srv->pointer_y);
     }
+    sync_host_surface_meta(srv, 0);
 }
 
 static struct surface_state *next_window(struct server_state *srv, struct surface_state *from) {
@@ -3818,7 +3849,10 @@ static void toplevel_show_menu(struct wl_client *c, struct wl_resource *r, struc
 }
 static void toplevel_move(struct wl_client *c, struct wl_resource *r, struct wl_resource *s,
                           uint32_t ser) {
-    (void)c; (void)r; (void)s; (void)ser;
+    (void)c; (void)s; (void)ser;
+    struct surface_state *surf = wl_resource_get_user_data(r);
+    if (surf && surf->server)
+        sync_host_surface_meta(surf->server, 1);
 }
 static void toplevel_resize(struct wl_client *c, struct wl_resource *r, struct wl_resource *s,
                             uint32_t ser, uint32_t e) {
@@ -3894,7 +3928,83 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
         return;
     }
     s->xdg_toplevel = tr;
+    s->csd_mode = 1;
     wl_resource_set_implementation(tr, &toplevel_impl, s, xdg_toplevel_destroy_handler);
+}
+
+/* ---- zxdg_decoration_manager_v1 / zxdg_toplevel_decoration_v1 ---- */
+
+static void xdg_deco_destroy_handler(struct wl_resource *res) {
+    struct surface_state *s = wl_resource_get_user_data(res);
+    if (s && s->xdg_decoration == res)
+        s->xdg_decoration = NULL;
+}
+
+static void xdg_deco_set_mode(struct wl_client *client, struct wl_resource *res, uint32_t mode) {
+    (void)client;
+    struct surface_state *s = wl_resource_get_user_data(res);
+    if (!s)
+        return;
+    uint32_t chosen = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE)
+        ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+        : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+    s->csd_mode = (chosen == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE) ? 1 : 0;
+    zxdg_toplevel_decoration_v1_send_configure(res, chosen);
+    if (s->server)
+        sync_host_surface_meta(s->server, 0);
+}
+
+static void xdg_deco_unset_mode(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    struct surface_state *s = wl_resource_get_user_data(res);
+    if (!s)
+        return;
+    s->csd_mode = 1;
+    zxdg_toplevel_decoration_v1_send_configure(res, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    if (s->server)
+        sync_host_surface_meta(s->server, 0);
+}
+
+static const struct zxdg_toplevel_decoration_v1_interface xdg_deco_impl = {
+    .destroy = destroy_resource_cb,
+    .set_mode = xdg_deco_set_mode,
+    .unset_mode = xdg_deco_unset_mode,
+};
+
+static void xdg_deco_mgr_get_toplevel_decoration(struct wl_client *client,
+                                                 struct wl_resource *res,
+                                                 uint32_t id,
+                                                 struct wl_resource *toplevel) {
+    (void)res;
+    struct surface_state *s = wl_resource_get_user_data(toplevel);
+    struct wl_resource *dr = wl_resource_create(client, &zxdg_toplevel_decoration_v1_interface, 1, id);
+    if (!dr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    if (s) {
+        s->xdg_decoration = dr;
+        s->csd_mode = 1;
+    }
+    wl_resource_set_implementation(dr, &xdg_deco_impl, s, xdg_deco_destroy_handler);
+    zxdg_toplevel_decoration_v1_send_configure(dr, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    if (s && s->server)
+        sync_host_surface_meta(s->server, 0);
+}
+
+static const struct zxdg_decoration_manager_v1_interface xdg_deco_mgr_impl = {
+    .destroy = destroy_resource_cb,
+    .get_toplevel_decoration = xdg_deco_mgr_get_toplevel_decoration,
+};
+
+static void bind_xdg_deco_mgr(struct wl_client *client, void *data, uint32_t ver, uint32_t id) {
+    (void)ver;
+    struct wl_resource *res = wl_resource_create(client, &zxdg_decoration_manager_v1_interface, 1, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &xdg_deco_mgr_impl, data, NULL);
 }
 
 // Anchor and gravity use the same nine xdg-shell directions.
@@ -4720,7 +4830,10 @@ int main(int argc, char **argv) {
     wl_global_create(srv.display, &wl_output_interface, 3, &srv, bind_output);
     wl_global_create(srv.display, &wl_seat_interface, 5, &srv, bind_seat);
     wl_global_create(srv.display, &wl_data_device_manager_interface, 3, &srv, bind_ddm);
+    srv.last_meta_csd = -1;
+    srv.last_meta_wins = -1;
     wl_global_create(srv.display, &xdg_wm_base_interface, 2, &srv, bind_wm_base);
+    wl_global_create(srv.display, &zxdg_decoration_manager_v1_interface, 1, &srv, bind_xdg_deco_mgr);
     wl_global_create(srv.display, &wp_viewporter_interface, 1, &srv, bind_viewporter);
     wl_global_create(srv.display, &zwp_linux_dmabuf_v1_interface, 4, &srv, bind_dmabuf);
 

@@ -252,9 +252,10 @@ pub fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Identifies legacy demo entries and `"x+y"` combo entries that must never clutter the user app list.
+/// Identifies legacy demo entries, `"x+y"` combo entries, and internal tooling helpers
+/// that must never clutter the user app list.
 pub fn is_demo_or_combo_program(prog: &str) -> bool {
-    matches!(prog, "venuscheck" | "nvencprobe" | "shared" | "calc")
+    matches!(prog, "venuscheck" | "nvencprobe" | "shared" | "calc" | "pkgbuilder")
 }
 
 pub fn is_demo_or_combo_entry(entry: &Entry) -> bool {

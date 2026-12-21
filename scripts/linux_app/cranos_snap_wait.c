@@ -443,12 +443,41 @@ static void run_live_snapshot_cycle(
         wait_path_state("/tmp/cranos-venus-detached", 1, 600);
     }
 
-    /* 4. Unbind virtio_gpu so Linux resets the VirtIO-MMIO Venus transport before capture. */
+    /* 4. Unbind virtio_gpu so Linux resets the VirtIO-MMIO Venus transport before capture.
+     *    If any render node remains stuck open after unbind, abort live snapshot capture
+     *    so we never freeze a leaked DRM minor (`minor 1`/`minor 2`) into the snapshot. */
     char vgpu_dev[64];
     vgpu_dev[0] = '\0';
+    int drm_unbound_clean = 1;
     if (find_virtio_gpu_dev(vgpu_dev, sizeof(vgpu_dev)) == 0) {
         (void)write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/unbind", vgpu_dev);
-        wait_dri_render_state(0, 300);
+        wait_dri_render_state(0, 450);
+        if (any_dri_render_node_exists()) {
+            drm_unbound_clean = 0;
+            log_serial_line("[snap-abort] drm_minor_busy=1 skipping poisoned live snapshot\n");
+        }
+    }
+
+    if (!drm_unbound_clean) {
+        if (exit_after) {
+            for (size_t i = 0; i < stopped_cnt; i++) {
+                (void)kill(stopped[i], SIGTERM);
+                (void)kill(stopped[i], SIGCONT);
+            }
+            return;
+        }
+        if (vgpu_dev[0] != '\0') {
+            (void)write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/bind", vgpu_dev);
+            wait_dri_render_state(1, 600);
+            chmod_all_dri_nodes();
+        }
+        if (pid_alive(wl_pid)) {
+            (void)kill(wl_pid, SIGUSR2);
+        }
+        for (size_t i = 0; i < stopped_cnt; i++) {
+            (void)kill(stopped[i], SIGCONT);
+        }
+        return;
     }
 
     /* 5. Flush dirty filesystem buffers so saved home volume superblock matches RAM state. */
@@ -476,11 +505,13 @@ static void run_live_snapshot_cycle(
 
     /* 8. Rebind virtio_gpu against the fresh host Venus grant and restore node permissions. */
     int bind_rc = 0;
+    int minor0_ok = 1;
     int64_t t_bind0 = mono_ms();
     if (vgpu_dev[0] != '\0') {
         bind_rc = write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/bind", vgpu_dev);
         wait_dri_render_state(1, 600);
         chmod_all_dri_nodes();
+        minor0_ok = (access("/dev/dri/renderD128", F_OK) == 0);
     }
     int64_t bind_ms = mono_ms() - t_bind0;
 
@@ -507,12 +538,14 @@ static void run_live_snapshot_cycle(
 
     /* 11. Forward any fresh open_file / open_url requested on this restore generation. */
     if (ret == 1ULL) {
-        char trace[192];
+        char trace[224];
         snprintf(trace, sizeof(trace),
-                 "[snap-wake] ret=%llu vgpu=%s bind_rc=%d bind_ms=%lld wl_ms=%lld wl_ok=%d total_ms=%lld\n",
+                 "[snap-wake] ret=%llu vgpu=%s bind_rc=%d minor0=%d minor_leak=%d bind_ms=%lld wl_ms=%lld wl_ok=%d total_ms=%lld\n",
                  (unsigned long long)ret,
                  vgpu_dev[0] ? vgpu_dev : "none",
                  bind_rc,
+                 minor0_ok,
+                 minor0_ok ? 0 : 1,
                  (long long)bind_ms,
                  (long long)wl_ms,
                  wl_reattached,

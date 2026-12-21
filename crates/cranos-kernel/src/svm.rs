@@ -57,6 +57,7 @@ pub(crate) const HC_OPEN_INBOX_READ: u64 = 0xC4A0_0014;
 pub(crate) const HC_CLIPBOARD_PUT: u64 = 0xC4A0_001C;
 pub(crate) const HC_CLIPBOARD_POLL: u64 = 0xC4A0_001D;
 pub(crate) const HC_CLIPBOARD_GET: u64 = 0xC4A0_001E;
+pub(crate) const HC_SURFACE_META: u64 = 0xC4A0_0021;
 pub(crate) const MAX_VM_WINDOW_W: u32 = 1920;
 pub(crate) const MAX_VM_WINDOW_H: u32 = 1080;
 
@@ -2943,6 +2944,22 @@ impl VmExecState<'_> {
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                     }
+                    HC_SURFACE_META => {
+                        let val = if let Some(Window::Application(id, ..)) = self.window {
+                            crate::live_window::update_surface_meta(
+                                id,
+                                self.regs.rbx,
+                                self.regs.rcx as u32,
+                            );
+                            0
+                        } else {
+                            u64::MAX
+                        };
+                        unsafe {
+                            wr_u64(v, SAVE_RAX, val);
+                            wr_u64(v, SAVE_RIP, next_pc);
+                        }
+                    }
                     HC_CLIPBOARD_POLL => {
                         let val = if let Some(Window::Application(id, ..)) = self.window {
                             handle_clipboard_poll(id)
@@ -5346,12 +5363,19 @@ pub async fn run_installed_with_handoff(
     let is_gpu_heavy = venus_lease.is_some() || direct_gpu_lease.is_some();
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
+    let desired_vcpus = if target.vcpus == 0 && target.vrbus {
+        // VR game containers (Wine + DXVK + OpenXR + NVENC) benefit directly from full SMP
+        // concurrency (clamped to MAX_VM_VCPUS = 8 by auto_guest_resources).
+        cranos_runtime::mp_table::MAX_VM_VCPUS as u8
+    } else {
+        target.vcpus as u8
+    };
     let sized = cranos_runtime::frame_pool::auto_guest_resources(
         arena_cap,
         avail_aps,
         is_gpu_heavy,
         target.memory_mib,
-        target.vcpus as u8,
+        desired_vcpus,
     );
     let requested_vcpus = sized.vcpus;
     let guest_mem_mib = sized.virtual_ram_mib;
@@ -5541,6 +5565,21 @@ pub async fn run_installed_with_handoff(
             drop(direct_gpu_lease);
             let total_ms = crate::cpu::now_nanos().saturating_sub(t_restore0) / 1_000_000;
             return res.map(|r| {
+                let serial_all = alloc::string::String::from_utf8_lossy(&r.serial_out);
+                let poisoned_gpu = serial_all.contains("---[ end trace")
+                    || serial_all.contains("minor_leak=1")
+                    || serial_all.contains("drm_minor_busy=1")
+                    || serial_all.contains("on minor 1")
+                    || serial_all.contains("on minor 2");
+                if poisoned_gpu {
+                    let app_snap_name = format!("app:{app_key}");
+                    let _ = crate::vm_snapshot_host::delete_snapshot(&app_snap_name);
+                    let _ = crate::vm_snapshot_store::delete_slot(&app_key);
+                    crate::kprintln!(
+                        "[guest-app-snap] invalidated poisoned GPU snapshot '{}' after DRM minor leak/warn (next launch wakes clean from base)",
+                        app_snap_name
+                    );
+                }
                 let serial_s = r.serial_out.len().saturating_sub(256);
                 let serial_tail = alloc::string::String::from_utf8_lossy(&r.serial_out[serial_s..]);
                 crate::kprintln!(

@@ -178,257 +178,102 @@ class Export(unittest.TestCase):
 
 
 class SteamOpenXrRuntime(unittest.TestCase):
-    def test_opencomposite_locks_vrpath_against_steam_overwrite_and_prefers_app_user(self):
+    def test_steam_sh_delegates_to_native_rust_cranvr_launcher(self):
         steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
         with TemporaryDirectory() as td:
             root = Path(td)
             bin_dir = root / "bin"
             bin_dir.mkdir()
-            prefix = root / "prefix"
-            steam_dir = prefix / "drive_c/Program Files (x86)/Steam"
-            (steam_dir / "steamapps/common/SteamVR").mkdir(parents=True)
-            (steam_dir / "steamapps/common/SteamVR/steamxr_win64.json").write_text("{}", encoding="utf-8")
-            (steam_dir / "config").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/steamvr").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/steamvr/driver.vrdrivermanifest").write_text("{}", encoding="utf-8")
-            (prefix / "drive_c/cranvr/opencomposite/bin").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/opencomposite/bin/vrclient_x64.dll").write_bytes(b"MZ")
-            (prefix / "drive_c/cranvr/basalt").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/basalt/basalt_openxr.dll").write_bytes(b"MZ")
-            (prefix / "drive_c/cranvr/basalt/basalt_openxr.json").write_text("{}", encoding="utf-8")
-            # Alphabetically earlier unrelated user folder must not hijack the uid-1000 'app' profile.
-            (prefix / "drive_c/users/alice").mkdir(parents=True)
-            (prefix / "drive_c/users/app").mkdir(parents=True)
-
-            sock_file = root / "slots.sock"
-            ctrl_file = root / "control.txt"
-            probe_out = root / "wine_probe.json"
-            vrpath = prefix / "drive_c/users/app/AppData/Local/openvr/openvrpaths.vrpath"
-            openvr_dir = vrpath.parent
-
+            probe_out = root / "host_probe.json"
             fake_host = bin_dir / "cranvr-nvenc-host"
             fake_host.write_text(
                 f"#!/bin/bash\n"
-                f"exec '{sys.executable}' -c 'import os,socket,sys,time\n"
-                f"if os.path.exists(sys.argv[1]): os.unlink(sys.argv[1])\n"
-                f"s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)\n"
-                f"open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
-                encoding="utf-8",
-            )
-            fake_host.chmod(0o755)
-            fake_wine = bin_dir / "wine"
-            fake_wine.write_text(
-                f"#!/bin/bash\n"
-                f"if [[ $1 == explorer.exe && ${{PROBE_VRPATH_LOCK:-0}} == 1 ]]; then\n"
-                f"  '{sys.executable}' - '{vrpath}' '{probe_out}' <<'PY'\n"
-                f"import json, os, stat, sys\n"
-                f"from pathlib import Path\n"
-                f"vp = Path(sys.argv[1])\n"
-                f"out = Path(sys.argv[2])\n"
-                f"dir_mode = stat.S_IMODE(vp.parent.stat().st_mode)\n"
-                f"file_mode = stat.S_IMODE(vp.stat().st_mode)\n"
-                f"overwrite_blocked = False\n"
-                f"rename_blocked = False\n"
-                f"if os.geteuid() != 0:\n"
-                f"    try:\n"
-                f"        vp.write_text('steamvr', encoding='utf-8')\n"
-                f"    except PermissionError:\n"
-                f"        overwrite_blocked = True\n"
-                f"    try:\n"
-                f"        tmp = vp.with_suffix('.tmp')\n"
-                f"        tmp.write_text('steamvr', encoding='utf-8')\n"
-                f"        tmp.replace(vp)\n"
-                f"    except PermissionError:\n"
-                f"        rename_blocked = True\n"
-                f"else:\n"
-                f"    overwrite_blocked = True\n"
-                f"    rename_blocked = True\n"
-                f"out.write_text(json.dumps({{\n"
-                f"    'dir_mode': dir_mode,\n"
-                f"    'file_mode': file_mode,\n"
-                f"    'overwrite_blocked': overwrite_blocked,\n"
-                f"    'rename_blocked': rename_blocked,\n"
-                f"    'runtime': json.loads(vp.read_text(encoding='utf-8'))['runtime'],\n"
-                f"}}), encoding='utf-8')\n"
-                f"PY\n"
-                f"fi\n"
-                f"exit 0\n",
-                encoding="utf-8",
-            )
-            fake_wine.chmod(0o755)
-            fake_ws = bin_dir / "wineserver"
-            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_ws.chmod(0o755)
-
-            script = root / "steam.sh"
-            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
-            script.chmod(0o755)
-
-            for tool in ("bash", "chmod", "sleep", "rm", "mkdir"):
-                src = Path("/bin") / tool
-                if not src.exists():
-                    src = Path("/usr/bin") / tool
-                if src.exists() and not (bin_dir / tool).exists():
-                    (bin_dir / tool).symlink_to(src)
-
-            env = {
-                "PATH": str(bin_dir),
-                "WINEPREFIX": str(prefix),
-                "CRANOS_VENUS": "1",
-                "CRANOS_NVENC_DEVICE": "/dev/null",
-                "CRANOS_VR_PORT": "9950",
-                "CRANVR_SLOT_SOCKET": str(sock_file),
-                "CRANVR_CONTROL_FILE": str(ctrl_file),
-                "CRANVR_OPENVR": "opencomposite",
-            }
-            res = subprocess.run(
-                ["bash", str(script)],
-                text=True,
-                capture_output=True,
-                env=dict(env, PROBE_VRPATH_LOCK="1"),
-                timeout=8,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertFalse((prefix / "drive_c/users/alice/AppData/Local/openvr/openvrpaths.vrpath").exists())
-            probe = json.loads(probe_out.read_text(encoding="utf-8"))
-            self.assertEqual(probe["file_mode"], 0o444, probe)
-            self.assertEqual(probe["dir_mode"], 0o555, probe)
-            self.assertTrue(probe["overwrite_blocked"], probe)
-            self.assertTrue(probe["rename_blocked"], probe)
-            self.assertEqual(probe["runtime"], [r"C:\cranvr\opencomposite"], probe)
-            # Cleanup restores owner write permission on exit.
-            self.assertTrue(bool(stat.S_IMODE(openvr_dir.stat().st_mode) & 0o200))
-            self.assertTrue(bool(stat.S_IMODE(vrpath.stat().st_mode) & 0o200))
-
-            # Even if a hard-killed OpenComposite session left vrpath read-only, switching to SteamVR self-heals.
-            vrpath.chmod(0o444)
-            openvr_dir.chmod(0o555)
-            res_svr = subprocess.run(
-                ["bash", str(script)],
-                text=True,
-                capture_output=True,
-                env=dict(env, CRANVR_OPENVR="steamvr"),
-                timeout=8,
-            )
-            self.assertEqual(res_svr.returncode, 0, res_svr.stderr)
-            parsed_svr = json.loads(vrpath.read_text(encoding="utf-8"))
-            self.assertEqual(
-                parsed_svr["runtime"],
-                [r"C:\Program Files (x86)\Steam\steamapps\common\SteamVR"],
-            )
-            self.assertEqual(parsed_svr["external_drivers"], [r"C:\cranvr\steamvr"])
-
-    def test_direct_vr_launch_waits_for_fresh_steam_logon_without_wc(self):
-        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
-        with TemporaryDirectory() as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            prefix = root / "prefix"
-            steam_dir = prefix / "drive_c/Program Files (x86)/Steam"
-            logs_dir = steam_dir / "logs"
-            logs_dir.mkdir(parents=True)
-            game_dir = steam_dir / "steamapps/common/Beat Saber"
-            (game_dir / "Beat Saber_Data").mkdir(parents=True)
-            game_exe = game_dir / "Beat Saber.exe"
-            game_exe.write_bytes(b"MZ")
-            (prefix / "drive_c/cranvr/opencomposite/bin").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/opencomposite/bin/vrclient_x64.dll").write_bytes(b"MZ")
-            (prefix / "drive_c/cranvr/basalt").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/basalt/basalt_openxr.dll").write_bytes(b"MZ")
-            (prefix / "drive_c/cranvr/basalt/basalt_openxr.json").write_text("{}", encoding="utf-8")
-            (prefix / "drive_c/users/app").mkdir(parents=True)
-
-            # Pre-seed stale session logs containing a prior OK logon; steam.sh must ignore them
-            # even when `wc` is absent from PATH (matching minimal guest images).
-            conn_log = logs_dir / "connection_log.txt"
-            conn_log.write_text(
-                "[old] RecvMsgClientLogOnResponse() : [U:1:999] 'OK'\n",
-                encoding="utf-8",
-            )
-
-            sock_file = root / "slots.sock"
-            ctrl_file = root / "control.txt"
-            probe_out = root / "game_probe.json"
-            fake_host = bin_dir / "cranvr-nvenc-host"
-            fake_host.write_text(
-                f"#!/bin/bash\n"
-                f"exec '{sys.executable}' -c 'import os,socket,sys,time\n"
-                f"if os.path.exists(sys.argv[1]): os.unlink(sys.argv[1])\n"
-                f"s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)\n"
-                f"open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
-                encoding="utf-8",
-            )
-            fake_host.chmod(0o755)
-            fake_wine = bin_dir / "wine"
-            fake_wine.write_text(
-                f"#!/bin/bash\n"
-                f"if [[ $1 == *steam.exe && $2 == -silent ]]; then\n"
-                f"  printf '[new] CCMInterface::SetSteamID( [U:1:123456] )\\n' >> '{conn_log}'\n"
-                f"  sleep 0.6\n"
-                f"  printf \"%s\\n\" \"[new] RecvMsgClientLogOnResponse() : [U:1:123456] 'OK'\" >> '{conn_log}'\n"
-                f"  exit 0\n"
-                f"fi\n"
-                f"if [[ $1 == *'Beat Saber.exe' ]]; then\n"
-                f"  '{sys.executable}' - '{conn_log}' '{probe_out}' \"$@\" <<'PY'\n"
+                f"exec '{sys.executable}' - '{probe_out}' \"$@\" <<'PY'\n"
                 f"import json, os, sys\n"
-                f"conn = open(sys.argv[1], encoding='utf-8').read()\n"
-                f"out = sys.argv[2]\n"
-                f"args = sys.argv[3:]\n"
+                f"out = sys.argv[1]\n"
                 f"open(out, 'w', encoding='utf-8').write(json.dumps({{\n"
-                f"    'args': args,\n"
-                f"    'seen_new_ok': '[new] RecvMsgClientLogOnResponse()' in conn,\n"
-                f"    'steam_app_id': os.environ.get('SteamAppId'),\n"
-                f"    'steam_game_id': os.environ.get('SteamGameId'),\n"
-                f"    'cranvr_game': os.environ.get('CRANVR_GAME'),\n"
-                f"    'overrides': os.environ.get('WINEDLLOVERRIDES'),\n"
-                f"    'dxvk_slots': os.environ.get('CRANVR_DXVK_SLOTS'),\n"
+                f"    'argv': sys.argv[2:],\n"
+                f"    'openvr': os.environ.get('CRANVR_OPENVR'),\n"
+                f"    'appid': os.environ.get('CRANVR_LAUNCH_APPID'),\n"
+                f"    'installdir': os.environ.get('CRANVR_LAUNCH_INSTALLDIR'),\n"
+                f"    'exe': os.environ.get('CRANVR_LAUNCH_EXE'),\n"
                 f"}}))\n"
-                f"PY\n"
-                f"fi\n"
-                f"exit 0\n",
+                f"PY\n",
                 encoding="utf-8",
             )
-            fake_wine.chmod(0o755)
-            fake_ws = bin_dir / "wineserver"
-            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_ws.chmod(0o755)
-
+            fake_host.chmod(0o755)
             script = root / "steam.sh"
-            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
+            script.write_text(
+                steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)),
+                encoding="utf-8",
+            )
             script.chmod(0o755)
-
-            for tool in ("bash", "chmod", "sleep", "rm", "mkdir", "tail"):
-                src = Path("/bin") / tool
-                if not src.exists():
-                    src = Path("/usr/bin") / tool
-                if src.exists() and not (bin_dir / tool).exists():
-                    (bin_dir / tool).symlink_to(src)
-
             env = {
-                "PATH": str(bin_dir),
-                "WINEPREFIX": str(prefix),
-                "CRANOS_VENUS": "1",
-                "CRANOS_NVENC_DEVICE": "/dev/null",
-                "CRANOS_VR_PORT": "9950",
-                "CRANVR_SLOT_SOCKET": str(sock_file),
-                "CRANVR_CONTROL_FILE": str(ctrl_file),
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "WINEPREFIX": str(root / "prefix"),
                 "CRANVR_OPENVR": "opencomposite",
                 "CRANVR_LAUNCH_APPID": "620980",
                 "CRANVR_LAUNCH_INSTALLDIR": "Beat Saber",
                 "CRANVR_LAUNCH_EXE": "Beat Saber.exe",
             }
-            res = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=env, timeout=15)
+            res = subprocess.run(
+                ["bash", str(script), "--extra-flag", "demo"],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=8,
+            )
             self.assertEqual(res.returncode, 0, res.stderr)
             probe = json.loads(probe_out.read_text(encoding="utf-8"))
-            self.assertTrue(probe["seen_new_ok"], probe)
-            self.assertEqual(probe["steam_app_id"], "620980", probe)
-            self.assertEqual(probe["steam_game_id"], "620980", probe)
-            self.assertEqual(probe["cranvr_game"], "Beat Saber.exe", probe)
-            self.assertEqual(probe["dxvk_slots"], "1", probe)
-            self.assertIn("gameoverlayrenderer64=d", probe["overrides"] or "", probe)
-            self.assertIn("-screen-fullscreen", probe["args"], probe)
-            self.assertNotIn("explorer.exe", probe["args"][0], probe)
+            self.assertEqual(probe["argv"], ["launch", "--extra-flag", "demo"])
+            self.assertEqual(probe["openvr"], "opencomposite")
+            self.assertEqual(probe["appid"], "620980")
+            self.assertEqual(probe["installdir"], "Beat Saber")
+            self.assertEqual(probe["exe"], "Beat Saber.exe")
+
+    def test_steam_sh_desktop_fallback_when_cranvr_host_absent(self):
+        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            prefix = root / "prefix"
+            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
+            probe_out = root / "wine_probe.json"
+            fake_wine = bin_dir / "wine"
+            fake_wine.write_text(
+                f"#!/bin/bash\n"
+                f"exec '{sys.executable}' - '{probe_out}' \"$@\" <<'PY'\n"
+                f"import json, sys\n"
+                f"open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(sys.argv[2:]))\n"
+                f"PY\n",
+                encoding="utf-8",
+            )
+            fake_wine.chmod(0o755)
+            script = root / "steam.sh"
+            script.write_text(
+                steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(root / "missing-host")),
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "WINEPREFIX": str(prefix),
+                "CRANOS_VENUS": "1",
+                "CRANOS_X11_GEOMETRY": "1280x720",
+            }
+            res = subprocess.run(
+                ["bash", str(script), "-applaunch", "620980"],
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=8,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            argv = json.loads(probe_out.read_text(encoding="utf-8"))
+            self.assertEqual(argv[:3], ["explorer.exe", "/desktop=Games,1280x720", "steam.exe"])
+            self.assertIn("-cef-disable-gpu", argv)
+            self.assertEqual(argv[-2:], ["-applaunch", "620980"])
 
 
 if __name__ == "__main__":

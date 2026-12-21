@@ -6,6 +6,7 @@ mod acpi;
 mod adb;
 mod ahci;
 mod app_installer;
+mod audio;
 mod block;
 mod boot_slots;
 mod boot_trace;
@@ -77,6 +78,7 @@ mod ring0;
 mod svm;
 mod svm_mmio;
 mod svm_smp;
+mod svm_uefi;
 mod sandbox;
 mod search_index;
 mod serial;
@@ -2349,6 +2351,7 @@ fn kernel_main(
         }
         if deferred.is_none() {
             vr_host::poll();
+            svm_uefi::poll();
             gpu_bridge::present_drm_displays_if_active(cpu::now_nanos());
             if let Some(res) = gpu_bridge::take_display_mode_result() {
                 let mut s = shared.borrow_mut();
@@ -3096,6 +3099,7 @@ fn kernel_main(
                                     .to_ascii_lowercase()
                                     .as_str()
                                 {
+                                    "audio" | "sound" => system_ui::SystemTab::Audio,
                                     "network" | "wifi" => system_ui::SystemTab::Network,
                                     "vr" | "display" | "displays" => system_ui::SystemTab::Displays,
                                     "triage" | "hardware" => system_ui::SystemTab::Triage,
@@ -3370,6 +3374,74 @@ fn kernel_main(
                     ) {
                         Ok(json) => json,
                         Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                    };
+                    net::finish_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        reply.as_bytes(),
+                    );
+                }
+                net::PendingHttpAction::VmUefiBoot { conn_idx, payload } => {
+                    let parsed = serde_json::from_str::<serde_json::Value>(&payload).ok();
+                    let firmware = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("firmware").and_then(|x| x.as_str()))
+                        .map(String::from);
+                    let disk = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("disk").and_then(|x| x.as_str()))
+                        .map(String::from);
+                    let mem_mib = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("mem_mib").and_then(|x| x.as_u64()))
+                        .unwrap_or(1024) as usize;
+                    let max_ms = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("max_ms").and_then(|x| x.as_u64()))
+                        .unwrap_or(15_000);
+                    let open_window = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("window").and_then(|x| x.as_bool()))
+                        .unwrap_or(true);
+                    let background = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("background").and_then(|x| x.as_bool()))
+                        .unwrap_or(false);
+                    let title = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("title").and_then(|x| x.as_str()))
+                        .map(String::from);
+                    let reply = if background {
+                        match svm_uefi::spawn_background(
+                            firmware,
+                            disk,
+                            mem_mib,
+                            max_ms,
+                            open_window,
+                            title,
+                        ) {
+                            Ok(json) => json,
+                            Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                        }
+                    } else {
+                        match cranos_runtime::drive(
+                            Box::pin(svm_uefi::boot_uefi_vm_http(
+                                firmware.as_deref(),
+                                disk.as_deref(),
+                                mem_mib,
+                                max_ms,
+                                open_window,
+                                title.as_deref(),
+                            )),
+                            || {
+                                net::poll();
+                                Ok(())
+                            },
+                        ) {
+                            Ok(json) => json,
+                            Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                        }
                     };
                     net::finish_http_response(
                         conn_idx,
@@ -4385,6 +4457,44 @@ fn kernel_main(
                     clipboard::clear_history();
                     let mut sh = shared.borrow_mut();
                     sh.desktop.show_toast(String::from("Clipboard cleared"), now);
+                    sh.notify();
+                }
+                UiAction::SetAudioConfig(audio_cfg) => {
+                    let now = cpu::now_nanos();
+                    match audio::apply_config(audio_cfg) {
+                        Ok(applied) => {
+                            let label = if applied.muted {
+                                String::from("Audio muted")
+                            } else {
+                                format!(
+                                    "Audio: {}% ({})",
+                                    applied.volume_pct,
+                                    applied.output_sink.label()
+                                )
+                            };
+                            let mut sh = shared.borrow_mut();
+                            sh.desktop.show_toast(label, now);
+                            sh.notify();
+                        }
+                        Err(err) => {
+                            let mut sh = shared.borrow_mut();
+                            sh.desktop.show_toast(format!("Audio update failed: {err}"), now);
+                            sh.notify();
+                        }
+                    }
+                }
+                UiAction::PlayAudioTestChime => {
+                    let now = cpu::now_nanos();
+                    let ok = audio::play_test_chime();
+                    let mut sh = shared.borrow_mut();
+                    sh.desktop.show_toast(
+                        String::from(if ok {
+                            "Played audio test chime"
+                        } else {
+                            "Audio muted or no active sink"
+                        }),
+                        now,
+                    );
                     sh.notify();
                 }
                 UiAction::SetPowerProfile(name) => {
@@ -6234,6 +6344,7 @@ fn kernel_main(
         } else if !guest_busy
             && !net::has_pending_tx()
             && !vr_host::is_busy()
+            && !svm_uefi::is_running()
             && !nvme::background::ready_before_idle()
         {
             smp::idle_wait_tick();

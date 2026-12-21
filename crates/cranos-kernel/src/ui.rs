@@ -202,6 +202,8 @@ pub enum UiAction {
     SelectClipboardEntry(u64),
     DeleteClipboardEntry(u64),
     ClearClipboard,
+    SetAudioConfig(cranos_runtime::audio::AudioConfig),
+    PlayAudioTestChime,
     Reboot,
 }
 
@@ -1863,6 +1865,26 @@ pub fn CranosApp(handle: UiHandle) {
                                     s_lay.borrow_mut().actions.push(UiAction::ToggleLayout);
                                 },
                             );
+                            let s_aud_top = Rc::clone(&s_r);
+                            let aud_snap = crate::audio::snapshot();
+                            let aud_muted = aud_snap.cfg.muted || aud_snap.cfg.volume_pct == 0;
+                            let aud_lbl = aud_snap.top_bar_label();
+                            DeChip(
+                                aud_lbl,
+                                !aud_muted && (aud_snap.speakers_active || aud_snap.headset_active),
+                                if aud_muted { accent_amber } else { accent_cyan },
+                                move || {
+                                    let mut sh = s_aud_top.borrow_mut();
+                                    sh.system_tab = crate::system_ui::SystemTab::Audio;
+                                    sh.desktop.open_or_focus(AppId::Triage);
+                                    sh.desktop.clipboard_open = false;
+                                    sh.desktop.power_menu_open = false;
+                                    sh.desktop.launcher_open = false;
+                                    sh.desktop.dock_overflow_open = false;
+                                    sh.desktop.context_menu = None;
+                                    sh.notify();
+                                },
+                            );
                             let s_clip_top = Rc::clone(&s_r);
                             let clip_top = Rc::clone(&clip_r);
                             let clip_lbl = if clip_top.focused_needs_approval {
@@ -2437,6 +2459,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     wifi_scans: crate::wifi::scan_results(),
                                     wifi_saved: crate::wifi::saved_profiles(),
                                     wifi_ui,
+                                    audio: crate::audio::snapshot(),
                                     active_input: cur_input,
                                 };
                                 let sh = Rc::clone(&s_ws);

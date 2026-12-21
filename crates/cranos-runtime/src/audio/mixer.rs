@@ -19,6 +19,16 @@ struct Queue {
     owner: Source,
     samples: VecDeque<u8>,
     started: bool,
+    gain_pct: u8,
+    muted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveSource {
+    pub owner: Source,
+    pub gain_pct: u8,
+    pub muted: bool,
+    pub queued_frames: usize,
 }
 
 pub struct Mixer {
@@ -45,8 +55,32 @@ impl Mixer {
             owner,
             samples: VecDeque::with_capacity(CAPACITY),
             started: false,
+            gain_pct: 100,
+            muted: false,
         });
         true
+    }
+
+    pub fn set_source_gain(&mut self, owner: Source, gain_pct: u8, muted: bool) -> bool {
+        if let Some(q) = self.streams.iter_mut().flatten().find(|q| q.owner == owner) {
+            q.gain_pct = gain_pct.min(100);
+            q.muted = muted;
+            return true;
+        }
+        false
+    }
+
+    pub fn active_sources(&self) -> alloc::vec::Vec<ActiveSource> {
+        self.streams
+            .iter()
+            .flatten()
+            .map(|q| ActiveSource {
+                owner: q.owner,
+                gain_pct: q.gain_pct,
+                muted: q.muted,
+                queued_frames: q.samples.len() / FRAME_BYTES,
+            })
+            .collect()
     }
 
     pub fn close(&mut self, owner: Source) -> bool {
@@ -102,6 +136,23 @@ impl Mixer {
 
     /// Each output sample saturates once, after addition in a wider accumulator.
     pub fn render(&mut self, frames: &mut [[i16; 2]]) {
+        let _ = self.render_scaled(frames, 100, false);
+    }
+
+    /// Mixes active streams with per-source and master volume/mute scaling, returning the peak
+    /// absolute output sample (`0..=32767`) for UI level telemetry.
+    pub fn render_scaled(
+        &mut self,
+        frames: &mut [[i16; 2]],
+        master_vol_pct: u8,
+        master_muted: bool,
+    ) -> u16 {
+        let master = if master_muted {
+            0i32
+        } else {
+            master_vol_pct.min(100) as i32
+        };
+        let mut peak = 0u16;
         for frame in frames {
             let mut sum = [0i32; 2];
             for q in self.streams.iter_mut().flatten() {
@@ -113,15 +164,30 @@ impl Mixer {
                     continue;
                 }
                 q.started = true;
+                let src_gain = if q.muted { 0i32 } else { q.gain_pct as i32 };
                 for channel in &mut sum {
-                    *channel += i16::from_le_bytes([
+                    let s = i16::from_le_bytes([
                         q.samples.pop_front().unwrap(),
                         q.samples.pop_front().unwrap(),
                     ]) as i32;
+                    *channel += if src_gain == 100 { s } else { (s * src_gain) / 100 };
                 }
             }
-            *frame = sum.map(|x| x.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+            let out = sum.map(|x| {
+                let scaled = if master == 100 {
+                    x
+                } else if master == 0 {
+                    0
+                } else {
+                    (x * master) / 100
+                };
+                let clamped = scaled.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                peak = peak.max(clamped.unsigned_abs());
+                clamped
+            });
+            *frame = out;
         }
+        peak
     }
 }
 

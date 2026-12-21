@@ -2,7 +2,151 @@
 use crate::service::{INVALID, Identity, Result};
 use alloc::vec::Vec;
 
+pub mod mic;
 pub mod mixer;
+
+/// Target audio output route managed centrally by CranOS (shared by native apps, containers, and CranVR).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputSink {
+    /// Route to CranVR headset when connected, otherwise local Intel HDA speakers/headphones.
+    #[default]
+    Auto,
+    /// Local Intel HDA speakers / headphones only.
+    Speakers,
+    /// CranVR headset audio stream only.
+    Headset,
+    /// Mirror mixed stereo PCM to both local Intel HDA and connected CranVR headset simultaneously.
+    Both,
+}
+
+impl OutputSink {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Speakers => "speakers",
+            Self::Headset => "headset",
+            Self::Both => "both",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Speakers => "Speakers",
+            Self::Headset => "Headset",
+            Self::Both => "Both",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Speakers => "Spk",
+            Self::Headset => "VR",
+            Self::Both => "Spk+VR",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "auto" => Some(Self::Auto),
+            "speakers" | "host" | "local" | "hda" => Some(Self::Speakers),
+            "headset" | "vr" | "quest" => Some(Self::Headset),
+            "both" | "mirror" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    /// Resolves `(send_to_speakers, send_to_headset)` given live hardware readiness.
+    pub const fn resolve(self, headset_connected: bool, hda_ready: bool) -> (bool, bool) {
+        match self {
+            Self::Auto => {
+                if headset_connected {
+                    (false, true)
+                } else {
+                    (hda_ready, false)
+                }
+            }
+            Self::Speakers => (hda_ready, false),
+            Self::Headset => (false, headset_connected),
+            Self::Both => (hda_ready, headset_connected),
+        }
+    }
+}
+
+/// Active microphone input source managed by CranOS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MicSource {
+    /// Automatically accept headset microphone when connected.
+    #[default]
+    Auto,
+    /// CranVR headset microphone only.
+    Headset,
+    /// Microphone disabled.
+    Off,
+}
+
+impl MicSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Headset => "headset",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Headset => "Headset Mic",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "auto" => Some(Self::Auto),
+            "headset" | "vr" | "quest" => Some(Self::Headset),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent system-wide CranOS audio settings stored in `/esp/CRANCFG.DAT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioConfig {
+    pub volume_pct: u8,
+    pub muted: bool,
+    pub output_sink: OutputSink,
+    pub mic_enabled: bool,
+    pub mic_source: MicSource,
+}
+
+impl AudioConfig {
+    pub const fn default_const() -> Self {
+        Self {
+            volume_pct: 80,
+            muted: false,
+            output_sink: OutputSink::Auto,
+            mic_enabled: true,
+            mic_source: MicSource::Auto,
+        }
+    }
+
+    pub fn validate(&self) -> core::result::Result<(), &'static str> {
+        if self.volume_pct > 100 {
+            return Err("audio volume_pct must be 0..=100");
+        }
+        Ok(())
+    }
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self::default_const()
+    }
+}
 pub const STREAM: u64 = 0x4352_4155_0003_0000;
 pub const PLAY: u64 = 0x4352_4155_0001_0000;
 pub const STOP: u64 = 0x4352_4155_0002_0000;

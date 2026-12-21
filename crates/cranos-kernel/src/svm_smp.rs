@@ -40,7 +40,8 @@ use crate::npt::{DemandRamBitmap, NptTable};
 use crate::pci_passthrough::GpuPassthroughRuntime;
 use crate::smp::ApHandle;
 use crate::svm::{
-    EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_AUDIO_SEND, HC_CANCEL_ON_DISPLAY, HC_CANCEL_ON_UNMAP,
+    EFER_LMA, EFER_LME, EFER_NXE, EFER_SVME, GuestRegs, HC_AUDIO_RECV, HC_AUDIO_SEND,
+    HC_CANCEL_ON_DISPLAY, HC_CANCEL_ON_UNMAP,
     HC_CLIPBOARD_GET, HC_CLIPBOARD_POLL, HC_CLIPBOARD_PUT, HC_CLOCK, HC_GPU_SVC_RECV,
     HC_GPU_SVC_SEND, HC_NET_RECV, HC_NET_SEND, HC_OPEN_INBOX_POLL, HC_OPEN_INBOX_READ, HC_SHUTDOWN,
     HC_USB_NET_RECV, HC_USB_NET_SEND, HC_VENUS_PRESENT, HC_VFS_RO, HC_WINDOW_MARK, HC_WINDOW_POLL_EVENT,
@@ -2594,7 +2595,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
-                        HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND => {
+                        HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {
                             let result = (|| -> Option<u64> {
                                 let Window::Application(id, ..) = shared.window? else {
                                     return None;
@@ -2606,7 +2607,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                 let cr3 = rd_u64(v, SAVE_CR3);
                                 let gpa =
                                     crate::svm_mmio::packet_page(&shared.mem, cr3, regs.rbx)?;
-                                if hc == HC_NET_RECV {
+                                if hc == HC_NET_RECV || hc == HC_AUDIO_RECV {
                                     shared.ensure_ram_mapped(gpa, len);
                                 }
                                 let (host, avail) = shared.mem.translate_chunk(gpa, len)?;
@@ -2615,6 +2616,10 @@ pub(super) unsafe fn run_vcpu_slice(
                                 }
                                 if hc == HC_AUDIO_SEND {
                                     return crate::hda::stream::packet(id, host, len);
+                                }
+                                if hc == HC_AUDIO_RECV {
+                                    let dst = core::slice::from_raw_parts_mut(host as *mut u8, len);
+                                    return Some(crate::audio::read_mic_pcm(dst) as u64);
                                 }
                                 let page = core::slice::from_raw_parts_mut(host as *mut u8, len);
                                 crate::net::guest::transfer(id, page, hc == HC_NET_SEND)

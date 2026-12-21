@@ -261,6 +261,20 @@ pub fn update_base_stream(stream: StreamParams) -> bool {
     st.game_runs
 }
 
+/// Applies a live adaptive congestion-control target bitrate from `cranvr_host_core::bitrate::Control`
+/// without altering negotiated resolution or refresh rate, bumping `session_epoch` so the guest
+/// NVENC encoder immediately retunes on the fly.
+pub fn update_adaptive_bitrate(bitrate_bps: u64) {
+    let mut st = state();
+    let clamped = bitrate_bps.clamp(10_000_000, 500_000_000);
+    if let Some(active) = st.active_stream_params.as_mut()
+        && active.bitrate_bps != clamped
+    {
+        active.bitrate_bps = clamped;
+        st.session_epoch = st.session_epoch.wrapping_add(1).max(1);
+    }
+}
+
 /// Records an active Quest 3 session on the bus and marks initial game state for sync.
 pub fn on_session_connected(caps: ClientCaps, stream: StreamParams) {
     let mut st = state();
@@ -288,31 +302,36 @@ pub fn on_session_connected(caps: ClientCaps, stream: StreamParams) {
     st.tracking_wish_dirty = true;
     st.mic_wanted_dirty = true;
     VR_CONNECTED.store(true, Ordering::Release);
+    drop(st);
+    crate::audio::on_headset_connection_changed();
 }
 
 /// Clears live headset state on disconnect while preserving any registered app flags.
 pub fn on_session_disconnected() {
     VR_CONNECTED.store(false, Ordering::Release);
-    let mut st = state();
-    st.connected = false;
-    st.session_epoch = st.session_epoch.wrapping_add(1).max(1);
-    st.client_caps = None;
-    st.base_stream_params = None;
-    st.active_stream_params = None;
-    st.eye_stream_update_dirty = false;
-    st.latest_tracking = None;
-    st.latest_input_hold = None;
-    st.latest_views = None;
-    st.latest_recenter = None;
-    st.floor_y = None;
-    st.mic_pcm.clear();
-    st.host_audio.stop();
-    st.last_eye_config = None;
-    st.pending_eye_config = None;
-    st.pending_eye_frames.clear();
-    st.pending_haptics.clear();
-    st.pending_audio.clear();
-    st.last_game_audio_ns = 0;
+    {
+        let mut st = state();
+        st.connected = false;
+        st.session_epoch = st.session_epoch.wrapping_add(1).max(1);
+        st.client_caps = None;
+        st.base_stream_params = None;
+        st.active_stream_params = None;
+        st.eye_stream_update_dirty = false;
+        st.latest_tracking = None;
+        st.latest_input_hold = None;
+        st.latest_views = None;
+        st.latest_recenter = None;
+        st.floor_y = None;
+        st.mic_pcm.clear();
+        st.host_audio.stop();
+        st.last_eye_config = None;
+        st.pending_eye_config = None;
+        st.pending_eye_frames.clear();
+        st.pending_haptics.clear();
+        st.pending_audio.clear();
+        st.last_game_audio_ns = 0;
+    }
+    crate::audio::on_headset_connection_changed();
 }
 
 pub fn push_tracking(sample: Tracking) {
@@ -619,10 +638,52 @@ pub fn submit_haptics(haptics: Haptics) {
     st.pending_haptics.push_back(haptics);
 }
 
+/// Streams mixed 48 kHz stereo S16LE PCM from CranOS's unified Audio Hub straight to the
+/// connected CranVR headset (covering Chrome, Linux containers, native apps, and VR games).
+pub fn push_mixed_audio_s16le(pcm: &[u8], now_ns: u64) {
+    if pcm.is_empty() || pcm.len() > MAX_AUDIO_BYTES || !is_connected() {
+        return;
+    }
+    let mut st = state();
+    if !st.connected {
+        return;
+    }
+    if st.pending_audio.len() >= MAX_PENDING_AUDIO {
+        st.pending_audio.pop_front();
+        st.game_audio_queue_overflows = st.game_audio_queue_overflows.saturating_add(1);
+    }
+    st.audio_seq = st.audio_seq.wrapping_add(1);
+    let sequence = st.audio_seq;
+    st.pending_audio.push_back(Audio {
+        sequence,
+        host_time: now_ns,
+        pcm: pcm.to_vec(),
+    });
+}
+
 /// Submits one 48 kHz stereo S16Le PCM audio chunk from an attached VR game.
 pub fn submit_game_audio_pcm(pcm: Vec<u8>, now_ns: u64) {
     if pcm.is_empty() || pcm.len() > MAX_AUDIO_BYTES {
         return;
+    }
+    let cfg = crate::audio::config();
+    if cfg.muted || cfg.volume_pct == 0 {
+        return;
+    }
+    let (_, to_headset) = cfg.output_sink.resolve(is_connected(), crate::hda::is_ready());
+    if !to_headset {
+        return;
+    }
+    let mut pcm = pcm;
+    if cfg.volume_pct < 100 {
+        let vol = i32::from(cfg.volume_pct);
+        for chunk in pcm.chunks_exact_mut(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+            let scaled = ((s * vol) / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let b = scaled.to_le_bytes();
+            chunk[0] = b[0];
+            chunk[1] = b[1];
+        }
     }
     let mut st = state();
     if !st.connected {

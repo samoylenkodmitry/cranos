@@ -119,12 +119,12 @@ class ImageCatalogTests(unittest.TestCase):
             args, _ = parse_args(base + flags)
             self.assertEqual(audio_release(args), "test")
 
-    def test_speaker_grant_skips_headset_entries(self):
+    def test_unified_audio_grant_covers_both_browser_and_vr_entries(self):
         rows, scripts = self.catalog("--venus", ".", extra=("--audio", "test"))
         self.assertTrue(any(row.startswith("desktop chrome+") and "+audio" in row for row in rows))
         self.assertTrue(scripts)
-        self.assertTrue(all("CRANOS_AUDIO" not in script for script in scripts))
-        self.assertFalse(any("+audio" in row and "+vr=" in row for row in rows))
+        self.assertTrue(all("export CRANOS_AUDIO=1" in script for script in scripts))
+        self.assertTrue(any("+audio" in row and "+vr=" in row for row in rows))
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.catalog("--venus", ".", extra=("--audio", "different"))
 
@@ -377,6 +377,10 @@ elif name == "wl_headless":
     (tmp / "display").write_text(env["VK_DRIVER_FILES"] + " " + env.get("CRANOS_NVENC_SOCKET", ""))
 elif name == "Xwayland":
     target = tmp / ".X11-unix/X0"
+elif name == "cranvr-nvenc-host" and len(sys.argv) >= 2 and sys.argv[1] == "launch":
+    (tmp / "host").write_text(" ".join(sys.argv[1:]))
+    (tmp / "started").write_text(env.get("CRANOS_NVENC_SOCKET", "") or env.get("CRANOS_NVENC_DEVICE", ""))
+    sys.exit(0)
 else:
     target = sys.argv[sys.argv.index("--slot-socket") + 1]
     (tmp / "host").write_text(" ".join(sys.argv[1:]))
@@ -419,8 +423,9 @@ time.sleep(12)
                     socket_name = str(tmp / "cranos-nvenc.sock") if mode == "direct" else ""
                     self.assertEqual((tmp / "display").read_text(),
                                      f"/usr/share/vulkan/icd.d/{driver}_icd.json {socket_name}")
-                    backend = f"--nvenc-socket {socket_name}" if mode == "direct" else f"--cranos-nvenc-device {td}/dev/hvc0"
-                    self.assertTrue((tmp / "host").read_text().startswith(backend + " "))
+                    expected_backend = socket_name if mode == "direct" else f"{td}/dev/hvc0"
+                    self.assertEqual((tmp / "host").read_text(), "launch")
+                    self.assertEqual((tmp / "started").read_text(), expected_backend)
                     for path in tmp.rglob("*"):
                         if not path.is_dir():
                             path.unlink()
@@ -879,538 +884,65 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 (bin_dir / tool).symlink_to(src)
         return str(bin_dir)
 
-    def test_steam_sh_launches_cranvr_nvenc_host_and_exports_vr_env(self) -> None:
+    def test_steam_sh_delegates_to_rust_cranvr_nvenc_host_launcher(self) -> None:
         steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+        self.assertLess(len(steam_sh.splitlines()), 30, "steam.sh must stay a thin delegator to Rust")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             bin_dir = root / "bin"
             bin_dir.mkdir()
-            prefix = root / "prefix"
-            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
             log_file = root / "calls.log"
-            sock_file = root / "slots.sock"
-            ctrl_file = root / "control.txt"
-
             fake_host = bin_dir / "cranvr-nvenc-host"
             fake_host.write_text(
-                f"#!/bin/bash\n"
-                f"printf 'HOST:%s\\n' \"$*\" >> '{log_file}'\n"
-                f"sleep 0.2\n"
-                f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
+                f"#!/bin/bash\nprintf 'RUST_LAUNCH:%s\\n' \"$*\" >> '{log_file}'\n",
                 encoding="utf-8",
             )
             fake_host.chmod(0o755)
-
-            fake_wine = bin_dir / "wine"
-            fake_wine.write_text(
-                f"#!/bin/bash\n"
-                f"printf 'WINE:layer=%s sock=%s ctrl=%s debug=%s config=%s\\n' "
-                f"\"${{CRANVR_VK_LAYER:-}}\" \"${{CRANVR_SLOT_SOCKET:-}}\" "
-                f"\"${{BASALT_CONTROL:-}}\" \"${{DXVK_DEBUG:-}}\" \"${{DXVK_CONFIG:-}}\" >> '{log_file}'\n",
-                encoding="utf-8",
-            )
-            fake_wine.chmod(0o755)
-
-            fake_ws = bin_dir / "wineserver"
-            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_ws.chmod(0o755)
-
-            patched = steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host))
             script = root / "steam.sh"
-            script.write_text(patched, encoding="utf-8")
-            profile = "[vrserver.exe];dxvk.enableDebugUtils=True"
-            existing = "dxgi.syncInterval=2;[other.exe];dxvk.enableDebugUtils=False"
-            long_config = "dxgi.syncInterval=2;" * 12
-            for extra, debug, config in (
-                ({}, "", profile),
-                ({"CRANOS_VR_BUS_DEVICE": "/dev/zero"}, "", profile),
-                ({"DXVK_CONFIG": existing}, "", existing + ";" + profile),
-                ({"DXVK_DEBUG": "capture"}, "capture", profile),
-                ({"DXVK_CONFIG": long_config}, "markers", long_config),
-            ):
-                sock_file.unlink(missing_ok=True)
-                ctrl_file.unlink(missing_ok=True)
-                log_file.unlink(missing_ok=True)
-                res = subprocess.run(
-                    ["bash", str(script)],
-                    text=True,
-                    capture_output=True,
-                    env={
-                        **extra,
-                        "PATH": self._packaged_path(bin_dir),
-                        "WINEPREFIX": str(prefix),
-                        "CRANOS_VENUS": "1",
-                        "CRANOS_NVENC_DEVICE": "/dev/null",
-                        **({} if "CRANOS_VR_BUS_DEVICE" in extra else {"CRANOS_VR_PORT": "9950"}),
-                        "CRANVR_SLOT_SOCKET": str(sock_file),
-                        "CRANVR_CONTROL_FILE": str(ctrl_file),
-                        "CRANVR_EYE_HEIGHT": "1094",
-                    },
-                    timeout=8,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                lines = log_file.read_text(encoding="utf-8").splitlines()
-                transport = "--cranos-vr-bus /dev/zero" if "CRANOS_VR_BUS_DEVICE" in extra else "--port 9950"
-                self.assertTrue(
-                    any(
-                        f"HOST:--cranos-nvenc-device /dev/null --drm-node /dev/dri/renderD128 "
-                        f"--slot-socket {sock_file} --control-file {ctrl_file} "
-                        f"{transport} --fps 90 --eye-width 1024 --mbps 80 --eye-height 1094" in line
-                        for line in lines
-                    ),
-                    lines,
-                )
-                expected_ctrl = "Z:" + str(ctrl_file).replace("/", "\\")
-                self.assertIn(
-                    f"WINE:layer=1 sock={sock_file} ctrl={expected_ctrl} debug={debug} config={config}",
-                    lines,
-                )
-
-    def test_steam_sh_launches_cranvr_nvenc_host_with_direct_gpu_socket(self) -> None:
-        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            prefix = root / "prefix"
-            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
-            log_file = root / "calls.log"
-            sock_file = root / "slots.sock"
-            ctrl_file = root / "control.txt"
-            nvenc_sock = root / "cranos-nvenc.sock"
-
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(str(nvenc_sock))
-            srv.listen(1)
-            try:
-                fake_host = bin_dir / "cranvr-nvenc-host"
-                fake_host.write_text(
-                    f"#!/bin/bash\n"
-                    f"printf 'HOST:%s\\n' \"$*\" >> '{log_file}'\n"
-                    f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
-                    encoding="utf-8",
-                )
-                fake_host.chmod(0o755)
-                fake_wine = bin_dir / "wine"
-                fake_wine.write_text(
-                    f"#!/bin/bash\nprintf 'WINE:direct=%s\\n' \"${{CRANOS_DIRECT_GPU:-}}\" >> '{log_file}'\n",
-                    encoding="utf-8",
-                )
-                fake_wine.chmod(0o755)
-                fake_ws = bin_dir / "wineserver"
-                fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-                fake_ws.chmod(0o755)
-
-                patched = steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host))
-                script = root / "steam.sh"
-                script.write_text(patched, encoding="utf-8")
-                res = subprocess.run(
-                    ["bash", str(script)],
-                    text=True,
-                    capture_output=True,
-                    env={
-                        "PATH": self._packaged_path(bin_dir),
-                        "WINEPREFIX": str(prefix),
-                        "CRANOS_DIRECT_GPU": "1",
-                        "CRANOS_NVENC_SOCKET": str(nvenc_sock),
-                        "CRANOS_VR_PORT": "9950",
-                        "CRANVR_FPS": "120",
-                        "CRANVR_SLOT_SOCKET": str(sock_file),
-                        "CRANVR_CONTROL_FILE": str(ctrl_file),
-                    },
-                    timeout=8,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                lines = log_file.read_text(encoding="utf-8").splitlines()
-                self.assertTrue(
-                    any(
-                        f"HOST:--nvenc-socket {nvenc_sock} --slot-socket {sock_file} "
-                        f"--control-file {ctrl_file} --port 9950 --fps 120" in line
-                        for line in lines
-                    ),
-                    lines,
-                )
-                self.assertIn("WINE:direct=1", lines)
-            finally:
-                srv.close()
-
-    def test_steam_sh_registers_steamvr_driver_and_unblocks_safe_mode(self) -> None:
-        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            prefix = root / "prefix"
-            steam_dir = prefix / "drive_c/Program Files (x86)/Steam"
-            (steam_dir / "steamapps/common/SteamVR").mkdir(parents=True)
-            (steam_dir / "config").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/steamvr").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/steamvr/driver.vrdrivermanifest").write_text("{}", encoding="utf-8")
-            (prefix / "drive_c/users/Default").mkdir(parents=True)
-            (prefix / "drive_c/users/Public").mkdir(parents=True)
-            vrsettings = steam_dir / "config/steamvr.vrsettings"
-            vrsettings.write_text(
-                '{\r\n'
-                '   "driver_other" : {\r\n'
-                '      "blocked_by_safe_mode" : true\r\n'
-                '   },\r\n'
-                '   "driver_cranvr" : {\r\n'
-                '      "enable" : true,\r\n'
-                '      "blocked_by_safe_mode" : true\r\n'
-                '   }\r\n'
-                '}\r\n',
+            script.write_text(
+                steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)),
                 encoding="utf-8",
             )
-            sock_file = root / "slots.sock"
-            ctrl_file = root / "control.txt"
-            fake_host = bin_dir / "cranvr-nvenc-host"
-            fake_host.write_text(
-                f"#!/bin/bash\n"
-                f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
-                encoding="utf-8",
-            )
-            fake_host.chmod(0o755)
-            fake_wine = bin_dir / "wine"
-            fake_wine.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_wine.chmod(0o755)
-            fake_ws = bin_dir / "wineserver"
-            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_ws.chmod(0o755)
-
-            script = root / "steam.sh"
-            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
             res = subprocess.run(
-                ["bash", str(script)],
+                ["bash", str(script), "--extra-arg"],
                 text=True,
                 capture_output=True,
-                env={
-                    "PATH": self._packaged_path(bin_dir),
-                    "WINEPREFIX": str(prefix),
-                    "CRANOS_VENUS": "1",
-                    "CRANOS_NVENC_DEVICE": "/dev/null",
-                    "CRANOS_VR_PORT": "9950",
-                    "CRANVR_SLOT_SOCKET": str(sock_file),
-                    "CRANVR_CONTROL_FILE": str(ctrl_file),
-                },
-                timeout=8,
+                env={"PATH": self._packaged_path(bin_dir), "WINEPREFIX": str(root / "pfx")},
+                timeout=5,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(log_file.read_text(encoding="utf-8").strip(), "RUST_LAUNCH:launch --extra-arg")
 
-            vrpath = prefix / "drive_c/users/app/AppData/Local/openvr/openvrpaths.vrpath"
-            self.assertTrue(vrpath.is_file(), "openvrpaths.vrpath must be created for app user")
-            self.assertFalse(
-                (prefix / "drive_c/users/Default/AppData/Local/openvr/openvrpaths.vrpath").exists(),
-                "openvrpaths.vrpath must not be written under Default when app dir does not exist yet",
-            )
-            parsed_path = json.loads(vrpath.read_text(encoding="utf-8"))
-            self.assertEqual(parsed_path["jsonid"], "vrpathreg")
-            self.assertEqual(parsed_path["version"], 1)
-            self.assertEqual(parsed_path["external_drivers"], [r"C:\cranvr\steamvr"])
-            self.assertEqual(
-                parsed_path["runtime"],
-                [r"C:\Program Files (x86)\Steam\steamapps\common\SteamVR"],
-            )
-            self.assertEqual(parsed_path["config"], [r"C:\Program Files (x86)\Steam\config"])
-            self.assertEqual(parsed_path["log"], [r"C:\Program Files (x86)\Steam\logs"])
-
-            parsed_settings = json.loads(vrsettings.read_text(encoding="utf-8"))
-            self.assertFalse(parsed_settings["driver_cranvr"]["blocked_by_safe_mode"])
-            self.assertTrue(parsed_settings["driver_cranvr"]["enable"])
-            self.assertTrue(
-                parsed_settings["driver_other"]["blocked_by_safe_mode"],
-                "unrelated driver safe-mode state must remain untouched",
-            )
-
-            # Also verify compact single-line JSON with escaped quotes inside driver_cranvr.
-            vrsettings.write_text(
-                '{"driver_other":{"blocked_by_safe_mode":true},"driver_cranvr":{"note":"a}\\"b","blocked_by_safe_mode":true}}',
-                encoding="utf-8",
-            )
-            res2 = subprocess.run(
-                ["bash", str(script)],
-                text=True,
-                capture_output=True,
-                env={
-                    "PATH": self._packaged_path(bin_dir),
-                    "WINEPREFIX": str(prefix),
-                    "CRANOS_VENUS": "1",
-                    "CRANOS_NVENC_DEVICE": "/dev/null",
-                    "CRANOS_VR_PORT": "9950",
-                    "CRANVR_SLOT_SOCKET": str(sock_file),
-                    "CRANVR_CONTROL_FILE": str(ctrl_file),
-                },
-                timeout=8,
-            )
-            self.assertEqual(res2.returncode, 0, res2.stderr)
-            parsed_compact = json.loads(vrsettings.read_text(encoding="utf-8"))
-            self.assertFalse(parsed_compact["driver_cranvr"]["blocked_by_safe_mode"])
-            self.assertEqual(parsed_compact["driver_cranvr"]["note"], 'a}"b')
-            self.assertTrue(parsed_compact["driver_other"]["blocked_by_safe_mode"])
-
-    def test_steam_sh_skips_vrpath_when_steamvr_not_installed(self) -> None:
-        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
+    def test_build_py_install_wine_patches_stages_all_cranvr_dlls(self) -> None:
+        sys.path.insert(0, str(HERE))
+        try:
+            import build as build_mod
+        finally:
+            sys.path.remove(str(HERE))
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            prefix = root / "prefix"
-            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/steamvr").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/steamvr/driver.vrdrivermanifest").write_text("{}", encoding="utf-8")
-            (prefix / "drive_c/users/app").mkdir(parents=True)
-            sock_file = root / "slots.sock"
-            ctrl_file = root / "control.txt"
-            fake_host = bin_dir / "cranvr-nvenc-host"
-            fake_host.write_text(
-                f"#!/bin/bash\n"
-                f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
-                encoding="utf-8",
-            )
-            fake_host.chmod(0o755)
-            fake_wine = bin_dir / "wine"
-            fake_wine.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_wine.chmod(0o755)
-            fake_ws = bin_dir / "wineserver"
-            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_ws.chmod(0o755)
-
-            script = root / "steam.sh"
-            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
-            res = subprocess.run(
-                ["bash", str(script)],
-                text=True,
-                capture_output=True,
-                env={
-                    "PATH": self._packaged_path(bin_dir),
-                    "WINEPREFIX": str(prefix),
-                    "CRANOS_VENUS": "1",
-                    "CRANOS_NVENC_DEVICE": "/dev/null",
-                    "CRANOS_VR_PORT": "9950",
-                    "CRANVR_SLOT_SOCKET": str(sock_file),
-                    "CRANVR_CONTROL_FILE": str(ctrl_file),
-                },
-                timeout=8,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            vrpath = prefix / "drive_c/users/app/AppData/Local/openvr/openvrpaths.vrpath"
-            self.assertFalse(vrpath.exists(), "must not register missing SteamVR runtime")
-
-    def test_steam_sh_selects_openxr_direct_or_steamvr_and_fails_closed(self) -> None:
-        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            prefix = root / "prefix"
-            steam_dir = prefix / "drive_c/Program Files (x86)/Steam"
-            (steam_dir / "steamapps/common/SteamVR").mkdir(parents=True)
-            (steam_dir / "steamapps/common/SteamVR/steamxr_win64.json").write_text("{}", encoding="utf-8")
-            (steam_dir / "config").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/steamvr").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/steamvr/driver.vrdrivermanifest").write_text("{}", encoding="utf-8")
-            (prefix / "drive_c/cranvr/opencomposite/bin").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/opencomposite/bin/vrclient_x64.dll").write_bytes(b"MZ")
-            (prefix / "drive_c/cranvr/basalt").mkdir(parents=True)
-            (prefix / "drive_c/cranvr/basalt/basalt_openxr.dll").write_bytes(b"MZ")
-            (prefix / "drive_c/cranvr/basalt/basalt_openxr.json").write_text("{}", encoding="utf-8")
-            (prefix / "drive_c/users/app").mkdir(parents=True)
-
-            sock_file = root / "slots.sock"
-            ctrl_file = root / "control.txt"
-            wine_log = root / "wine.log"
-            fake_host = bin_dir / "cranvr-nvenc-host"
-            fake_host.write_text(
-                f"#!/bin/bash\n"
-                f"exec '{sys.executable}' -c 'import os,socket,sys,time\n"
-                f"if os.path.exists(sys.argv[1]): os.unlink(sys.argv[1])\n"
-                f"s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1)\n"
-                f"open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
-                encoding="utf-8",
-            )
-            fake_host.chmod(0o755)
-            fake_wine = bin_dir / "wine"
-            fake_wine.write_text(
-                f"#!/bin/bash\n"
-                f"printf 'ARGS=%s|DXVK_SLOTS=%s|XR_JSON=%s|DXVK_CONFIG=%s\\n' \"$*\" \"${{CRANVR_DXVK_SLOTS:-}}\" \"${{XR_RUNTIME_JSON:-}}\" \"${{DXVK_CONFIG:-}}\" >> '{wine_log}'\n"
-                f"exit 0\n",
-                encoding="utf-8",
-            )
-            fake_wine.chmod(0o755)
-            fake_ws = bin_dir / "wineserver"
-            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_ws.chmod(0o755)
-
-            script = root / "steam.sh"
-            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
-            script.chmod(0o755)
-
-            base_env = {
-                "PATH": self._packaged_path(bin_dir),
-                "WINEPREFIX": str(prefix),
-                "CRANOS_VENUS": "1",
-                "CRANOS_NVENC_DEVICE": "/dev/null",
-                "CRANOS_VR_PORT": "9950",
-                "CRANVR_SLOT_SOCKET": str(sock_file),
-                "CRANVR_CONTROL_FILE": str(ctrl_file),
-            }
-
-            # 1. Default auto selects Direct OpenXR / OpenComposite when installed.
-            res = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=base_env, timeout=8)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            vrpath = prefix / "drive_c/users/app/AppData/Local/openvr/openvrpaths.vrpath"
-            parsed = json.loads(vrpath.read_text(encoding="utf-8"))
-            self.assertEqual(parsed["runtime"], [r"C:\cranvr\opencomposite"])
-            self.assertNotIn("external_drivers", parsed)
-            lines = wine_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 2, lines)
-            self.assertIn(r"reg add HKLM\SOFTWARE\Khronos\OpenXR\1", lines[0])
-            self.assertIn(r"C:\cranvr\basalt\basalt_openxr.json", lines[0])
-            self.assertIn("DXVK_SLOTS=1", lines[1])
-            self.assertIn(r"XR_JSON=C:\cranvr\basalt\basalt_openxr.json", lines[1])
-            self.assertIn("DXVK_CONFIG=dxvk.enableDebugUtils=True", lines[1])
-            self.assertNotIn("[vrserver.exe]", lines[1])
-
-            # 2. Unrelated or 32-bit sections/headers in system.reg must NOT match the 64-bit Khronos key.
-            for decoy_reg in (
-                '[Software\\\\Unrelated] 12345\n'
-                '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
-                '[Software\\\\Wow6432Node\\\\Khronos\\\\OpenXR\\\\1] 12345\n'
-                '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
-                'WINE REGISTRY Version 2\n'
-                '#arch=win32\n\n'
-                '[Software\\\\Khronos\\\\OpenXR\\\\1] 12345\n'
-                '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
-                '[Software\\\\Khronos\\\\OpenXR\\\\1] 12345\n'
-                '#arch=win32\n'
-                '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
-            ):
-                wine_log.unlink(missing_ok=True)
-                (prefix / "system.reg").write_text(decoy_reg, encoding="utf-8")
-                # Direct mode must still run wine reg add for the 64-bit Khronos key.
-                res_decoy_oxr = subprocess.run(
-                    ["bash", str(script)], text=True, capture_output=True,
-                    env=dict(base_env, CRANVR_OPENVR="opencomposite"), timeout=8,
+            src = root / "wine-patches"
+            src.mkdir()
+            for name in ("wined3d.dll", "wininet.dll", "wtsapi32.dll", "user32.dll", "opengl32.dll", "opengl32.so"):
+                (src / name).write_bytes(b"PATCHED:" + name.encode("ascii"))
+            img_root = root / "img"
+            img_root.mkdir()
+            image = build_mod.Image(img_root)
+            image.install_wine_patches(src)
+            for name in ("wined3d.dll", "wininet.dll", "wtsapi32.dll", "user32.dll", "opengl32.dll"):
+                self.assertEqual(
+                    (img_root / f"prefix/drive_c/windows/system32/{name}").read_bytes(),
+                    b"PATCHED:" + name.encode("ascii"),
                 )
-                self.assertEqual(res_decoy_oxr.returncode, 0, res_decoy_oxr.stderr)
-                decoy_oxr_lines = wine_log.read_text(encoding="utf-8").splitlines()
-                self.assertEqual(len(decoy_oxr_lines), 2, (decoy_reg, decoy_oxr_lines))
-                self.assertIn(r"reg add HKLM\SOFTWARE\Khronos\OpenXR\1", decoy_oxr_lines[0])
-                # SteamVR mode must NOT overwrite an unrelated 64-bit Khronos key.
-                wine_log.unlink()
-                res_decoy_svr = subprocess.run(
-                    ["bash", str(script)], text=True, capture_output=True,
-                    env=dict(base_env, CRANVR_OPENVR="steamvr"), timeout=8,
-                )
-                self.assertEqual(res_decoy_svr.returncode, 0, res_decoy_svr.stderr)
-                decoy_svr_lines = wine_log.read_text(encoding="utf-8").splitlines()
-                self.assertEqual(len(decoy_svr_lines), 1, (decoy_reg, decoy_svr_lines))
-                self.assertIn("explorer.exe", decoy_svr_lines[0])
-
-            # 3. Cached 64-bit ActiveRuntime (with header #arch=win64) skips redundant wine reg add (without grep).
-            wine_log.unlink()
-            (prefix / "system.reg").write_text(
-                'WINE REGISTRY Version 2\n'
-                '#arch=win64\n\n'
-                '[Software\\\\Khronos\\\\OpenXR\\\\1] 1734340000\n'
-                '"ActiveRuntime"="C:\\\\cranvr\\\\basalt\\\\basalt_openxr.json"\n',
-                encoding="utf-8",
-            )
-            res2 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=base_env, timeout=8)
-            self.assertEqual(res2.returncode, 0, res2.stderr)
-            lines2 = wine_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines2), 1, lines2)
-            self.assertIn("explorer.exe", lines2[0])
-
-            # 4. CRANVR_OPENVR=steamvr selects SteamVR explicitly and restores OpenXR ActiveRuntime.
-            wine_log.unlink()
-            steamvr_env = dict(base_env, CRANVR_OPENVR="steamvr")
-            res3 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
-            self.assertEqual(res3.returncode, 0, res3.stderr)
-            parsed3 = json.loads(vrpath.read_text(encoding="utf-8"))
             self.assertEqual(
-                parsed3["runtime"],
-                [r"C:\Program Files (x86)\Steam\steamapps\common\SteamVR"],
+                (img_root / "usr/lib/wine/x86_64-unix/opengl32.so").read_bytes(),
+                b"PATCHED:opengl32.so",
             )
-            self.assertEqual(parsed3["external_drivers"], [r"C:\cranvr\steamvr"])
-            lines3 = wine_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines3), 2, lines3)
-            self.assertIn("steamxr_win64.json", lines3[0])
-            self.assertIn("DXVK_SLOTS=|", lines3[1])
-            self.assertIn("XR_JSON=|", lines3[1])
-            self.assertIn("DXVK_CONFIG=[vrserver.exe];dxvk.enableDebugUtils=True", lines3[1])
-
-            # 5. If steamxr_win64.json is absent, SteamVR mode deletes stale basalt ActiveRuntime and propagates failure.
-            wine_log.unlink()
-            (steam_dir / "steamapps/common/SteamVR/steamxr_win64.json").unlink()
-            res3b = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
-            self.assertEqual(res3b.returncode, 0, res3b.stderr)
-            lines3b = wine_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines3b), 2, lines3b)
-            self.assertIn(r"reg delete HKLM\SOFTWARE\Khronos\OpenXR\1 /v ActiveRuntime /f", lines3b[0])
-
-            wine_log.unlink()
-            fake_wine.write_text(
-                f"#!/bin/bash\n"
-                f"printf 'ARGS=%s\\n' \"$*\" >> '{wine_log}'\n"
-                f"if [[ $1 == reg && $2 == delete ]]; then exit 42; fi\n"
-                f"exit 0\n",
-                encoding="utf-8",
+            self.assertEqual(
+                (img_root / "etc/cran-wine-patches").read_text(encoding="utf-8").strip(),
+                "wined3d,wininet,wtsapi32,user32,opengl32",
             )
-            res3c = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
-            self.assertEqual(res3c.returncode, 42, (res3c.stdout, res3c.stderr))
-            lines3c = wine_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines3c), 1, lines3c)
-            fake_wine.write_text(
-                f"#!/bin/bash\n"
-                f"printf 'ARGS=%s|DXVK_SLOTS=%s|XR_JSON=%s|DXVK_CONFIG=%s\\n' \"$*\" \"${{CRANVR_DXVK_SLOTS:-}}\" \"${{XR_RUNTIME_JSON:-}}\" \"${{DXVK_CONFIG:-}}\" >> '{wine_log}'\n"
-                f"exit 0\n",
-                encoding="utf-8",
-            )
-
-            # 6. Explicit CRANVR_OPENVR without valid encoder/transport/host fails closed (78),
-            #    while ordinary non-VR Steam launch (CRANVR_OPENVR unset) still succeeds.
-            for bad_transport in (
-                dict(base_env, CRANOS_NVENC_DEVICE="", CRANVR_OPENVR="steamvr"),
-                dict(base_env, CRANOS_VR_PORT="", CRANVR_OPENVR="opencomposite"),
-            ):
-                wine_log.unlink(missing_ok=True)
-                res_notrans = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=bad_transport, timeout=8)
-                self.assertEqual(res_notrans.returncode, 78, (bad_transport, res_notrans.stdout, res_notrans.stderr))
-                self.assertFalse(wine_log.exists())
-            fake_host.chmod(0o644)
-            try:
-                wine_log.unlink(missing_ok=True)
-                res_nohost = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
-                self.assertEqual(res_nohost.returncode, 78, (res_nohost.stdout, res_nohost.stderr))
-                self.assertFalse(wine_log.exists())
-            finally:
-                fake_host.chmod(0o755)
-            non_vr_env = {
-                "PATH": self._packaged_path(bin_dir),
-                "WINEPREFIX": str(prefix),
-            }
-            wine_log.unlink(missing_ok=True)
-            res_plain = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=non_vr_env, timeout=8)
-            self.assertEqual(res_plain.returncode, 0, res_plain.stderr)
-            self.assertIn("explorer.exe", wine_log.read_text(encoding="utf-8"))
-
-            # 7. Invalid CRANVR_OPENVR and missing explicit runtimes fail closed (78).
-            wine_log.unlink()
-            bad_env = dict(base_env, CRANVR_OPENVR="bogus")
-            res4 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=bad_env, timeout=8)
-            self.assertEqual(res4.returncode, 78, (res4.stdout, res4.stderr))
-            self.assertFalse(wine_log.exists())
-
-            (prefix / "drive_c/cranvr/basalt/basalt_openxr.dll").unlink()
-            strict_env = dict(base_env, CRANVR_OPENVR="opencomposite")
-            res5 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=strict_env, timeout=8)
-            self.assertEqual(res5.returncode, 78, (res5.stdout, res5.stderr))
-            self.assertFalse(wine_log.exists())
-
-            (prefix / "drive_c/cranvr/steamvr/driver.vrdrivermanifest").unlink()
-            res6 = subprocess.run(["bash", str(script)], text=True, capture_output=True, env=steamvr_env, timeout=8)
-            self.assertEqual(res6.returncode, 78, (res6.stdout, res6.stderr))
-            self.assertFalse(wine_log.exists())
+            self.assertEqual((img_root / "etc/cran-wts-override").read_text(encoding="utf-8").strip(), "1")
 
     def test_build_py_install_openxr_direct_lays_out_basalt_and_opencomposite(self) -> None:
         sys.path.insert(0, str(HERE))
@@ -1436,54 +968,6 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             (src / "vrclient_x64.dll").unlink()
             with self.assertRaises(ValueError):
                 image.install_openxr_direct(src)
-
-    def test_steam_sh_fails_closed_when_cranvr_nvenc_host_exits_or_stalls(self) -> None:
-        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
-        for mode, host_body, polls in (
-            ("early_exit", "#!/bin/bash\nexit 1\n", "3"),
-            ("never_ready", "#!/bin/bash\nexec sleep 30\n", "3"),
-            ("invalid_polls", "#!/bin/bash\nexit 0\n", "abc"),
-        ):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                bin_dir = root / "bin"
-                bin_dir.mkdir()
-                prefix = root / "prefix"
-                (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
-                wine_marker = root / "wine_ran"
-                preserved_file = root / "keep_me.txt"
-                preserved_file.write_text("keep", encoding="utf-8")
-
-                fake_host = bin_dir / "cranvr-nvenc-host"
-                fake_host.write_text(host_body, encoding="utf-8")
-                fake_host.chmod(0o755)
-
-                fake_wine = bin_dir / "wine"
-                fake_wine.write_text(f"#!/bin/bash\n: > '{wine_marker}'\n", encoding="utf-8")
-                fake_wine.chmod(0o755)
-
-                patched = steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host))
-                script = root / "steam.sh"
-                script.write_text(patched, encoding="utf-8")
-                res = subprocess.run(
-                    ["bash", str(script)],
-                    text=True,
-                    capture_output=True,
-                    env={
-                        "PATH": self._packaged_path(bin_dir),
-                        "WINEPREFIX": str(prefix),
-                        "CRANOS_VENUS": "1",
-                        "CRANOS_NVENC_DEVICE": "/dev/null",
-                        "CRANOS_VR_PORT": "9950",
-                        "CRANVR_SLOT_SOCKET": str(root / "missing.sock"),
-                        "CRANVR_CONTROL_FILE": str(preserved_file),
-                        "CRANVR_READY_POLLS": polls,
-                    },
-                    timeout=5,
-                )
-                self.assertEqual(res.returncode, 78, (res.stdout, res.stderr))
-                self.assertFalse(wine_marker.exists(), "Wine must not start when VR host is not ready")
-                self.assertTrue(preserved_file.exists(), "must not delete overridden control file")
 
     def test_build_py_normalize_vr_peer_matches_guest_net_rules(self) -> None:
         sys.path.insert(0, str(HERE))
@@ -1522,71 +1006,10 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 build_mod.normalize_vr_peer(bad)
 
-    def test_steam_sh_wires_vr_audio_helper_only_when_capture_device_exists(self) -> None:
-        steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            prefix = root / "prefix"
-            (prefix / "drive_c/Program Files (x86)/Steam").mkdir(parents=True)
-            log_file = root / "calls.log"
-            sock_file = root / "slots.sock"
-            ctrl_file = root / "control.txt"
-            audio_sock = root / "audio.sock"
-
-            fake_host = bin_dir / "cranvr-nvenc-host"
-            fake_host.write_text(
-                f"#!/bin/bash\n"
-                f"printf 'HOST:%s\\n' \"$*\" >> '{log_file}'\n"
-                f"exec '{sys.executable}' -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); open(sys.argv[2],\"w\").write(\"12345 token\\n\"); time.sleep(30)' '{sock_file}' '{ctrl_file}'\n",
-                encoding="utf-8",
-            )
-            fake_host.chmod(0o755)
-            fake_audio = bin_dir / "vr_audio"
-            fake_audio.write_text(
-                f"#!/bin/bash\n"
-                f"printf 'AUDIO:%s\\n' \"$*\" >> '{log_file}'\n"
-                f"exec sleep 30\n",
-                encoding="utf-8",
-            )
-            fake_audio.chmod(0o755)
-            fake_wine = bin_dir / "wine"
-            fake_wine.write_text("#!/bin/bash\nsleep 0.2\nexit 0\n", encoding="utf-8")
-            fake_wine.chmod(0o755)
-            fake_ws = bin_dir / "wineserver"
-            fake_ws.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-            fake_ws.chmod(0o755)
-
-            script = root / "steam.sh"
-            script.write_text(steam_sh.replace("/usr/bin/cranvr-nvenc-host", str(fake_host)), encoding="utf-8")
-            res = subprocess.run(
-                ["bash", str(script)],
-                text=True,
-                capture_output=True,
-                env={
-                    "PATH": self._packaged_path(bin_dir),
-                    "WINEPREFIX": str(prefix),
-                    "CRANOS_VENUS": "1",
-                    "CRANOS_NVENC_DEVICE": "/dev/null",
-                    "CRANOS_VR_PORT": "9950",
-                    "CRANVR_SLOT_SOCKET": str(sock_file),
-                    "CRANVR_CONTROL_FILE": str(ctrl_file),
-                    "CRANVR_AUDIO_BIN": str(fake_audio),
-                    "CRANVR_AUDIO_CAPTURE_DEV": "/dev/null",
-                    "CRANVR_AUDIO_SOCKET": str(audio_sock),
-                },
-                timeout=8,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            lines = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertTrue(any(f"--audio-socket {audio_sock}" in line for line in lines), lines)
-            self.assertIn(f"AUDIO:{audio_sock} hw:Loopback,1,0", lines)
-
-    def test_session_sh_appends_wtsapi32_override_when_marker_present(self) -> None:
+    def test_session_sh_appends_wine_patches_or_wtsapi32_override_when_marker_present(self) -> None:
         session_sh = (HERE / "session.sh").read_text(encoding="utf-8")
         snippet = session_sh[
-            session_sh.index("if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wts-override") : session_sh.index(
+            session_sh.index("if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wine-patches") : session_sh.index(
                 "if [[ ( ${CRANOS_VENUS:-0}"
             )
         ]
@@ -1594,7 +1017,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             root = Path(td)
             (root / "mnt/etc").mkdir(parents=True)
             (root / "mnt/etc/cran-wts-override").write_text("1\n", encoding="utf-8")
-            patched = snippet.replace("/mnt/etc/cran-wts-override", f"{root}/mnt/etc/cran-wts-override")
+            patched = snippet.replace("/mnt/etc/", f"{root}/mnt/etc/")
             res = subprocess.run(
                 ["bash", "-c", f"set -euo pipefail; {patched}\nprintf '%s\\n' \"$WINEDLLOVERRIDES\""],
                 text=True,
@@ -1604,6 +1027,16 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), "mscoree,mshtml=;wtsapi32=n,b")
+            (root / "mnt/etc/cran-wine-patches").write_text("wined3d,wininet,wtsapi32,user32,opengl32\n", encoding="utf-8")
+            res2 = subprocess.run(
+                ["bash", "-c", f"set -euo pipefail; {patched}\nprintf '%s\\n' \"$WINEDLLOVERRIDES\""],
+                text=True,
+                capture_output=True,
+                env={"PATH": "/usr/bin:/bin", "WINEPREFIX": str(root / "pfx"), "WINEDLLOVERRIDES": "mscoree,mshtml="},
+                timeout=5,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(res2.stdout.strip(), "mscoree,mshtml=;wined3d,wininet,wtsapi32,user32,opengl32=n,b")
 
     def test_steam_sh_passes_cef_disable_gpu_and_xwayland_size_under_venus(self) -> None:
         steam_sh = (HERE / "steam.sh").read_text(encoding="utf-8")
@@ -2049,46 +1482,13 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         render_src = (HERE / "render.sh").read_text(encoding="utf-8")
         self.assertIn("if [[ ! -c /dev/dri/renderD128 ]]; then", render_src)
 
-    def test_live_grant_passthrough_and_host_steam_library_registration(self) -> None:
+    def test_live_grant_passthrough_and_rust_vr_launcher_delegation(self) -> None:
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
         self.assertIn("if [[ $CRANOS_OPEN_FILE == /grants/*", launch_src)
-        self.assertIn("mount -n --bind \"$vfs_base/grants\" /grants", launch_src)
-        self.assertIn("mount -n -t overlay -o \"lowerdir=$src,upperdir=$cow_upper,workdir=$cow_work\"", launch_src)
-
+        self.assertIn('mount -n --bind "$vfs_base/grants" /grants', launch_src)
+        self.assertIn('mount -n -t overlay -o "lowerdir=$src,upperdir=$cow_upper,workdir=$cow_work"', launch_src)
         steam_src = (HERE / "steam.sh").read_text(encoding="utf-8")
-        fn_start = steam_src.index("register_host_steam_library_vdf()")
-        fn_end = steam_src.index("\nmount_host_steam_libraries\n", fn_start)
-        fn_block = steam_src[fn_start:fn_end]
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            prefix = root / "prefix"
-            steam_dir = prefix / "drive_c/Program Files (x86)/Steam"
-            (steam_dir / "steamapps").mkdir(parents=True)
-            (steam_dir / "config").mkdir(parents=True)
-            host_root = root / "host"
-            (host_root / "steamwin/steamapps/common/Beat Saber").mkdir(parents=True)
-            script = (
-                "set -eu\n"
-                + fn_block
-                + "\nmount_host_steam_libraries\nmount_host_steam_libraries\n"
-            )
-            res = subprocess.run(
-                ["bash", "-c", script],
-                env={
-                    "PATH": "/usr/bin:/bin",
-                    "WINEPREFIX": str(prefix),
-                    "CRANOS_HOST_MOUNTS_ROOT": str(host_root),
-                },
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            drive_d = prefix / "dosdevices/d:"
-            self.assertTrue(drive_d.is_symlink())
-            self.assertEqual(drive_d.resolve(), (host_root / "steamwin").resolve())
-            vdf = (steam_dir / "steamapps/libraryfolders.vdf").read_text(encoding="utf-8")
-            self.assertEqual(vdf.count('"D:\\\\"'), 1, vdf)
+        self.assertIn('exec /usr/bin/cranvr-nvenc-host launch "$@"', steam_src)
 
     def test_live_snap_supervisor_wiring(self) -> None:
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")

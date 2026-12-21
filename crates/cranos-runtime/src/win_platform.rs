@@ -1,0 +1,604 @@
+//! Emulated PC/UEFI chipset & Hyper-V enlightenments for Windows 11 / OVMF AMD SVM guests:
+//! - HPET (`0xFED0_0000`, 10 MHz 64-bit main counter + 3 comparators)
+//! - ACPI PM1a (`0x0600..0x060C`, 3.579545 MHz PM timer + S5 clean shutdown detection)
+//! - CMOS/RTC (`0x70`/`0x71`, UTC clock + OVMF memory & SMP discovery registers)
+//! - QEMU `fw_cfg` (`0x510`/`0x511`/`0x514` DMA interface serving ACPI/E820 to unmodified OVMF)
+//! - Hyper-V CPUID (`0x4000_0000..0x4000_0006`) + Synthetic MSRs (`TIME_REF_COUNT`, `VP_INDEX`, ...)
+//! - Bochs VBE DISPI (`0x01CE`/`0x01CF`) linear framebuffer mode registers.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::guest_acpi::{
+    ACPI_PM1A_EVT_PORT, GuestAcpiConfig, build_fw_cfg_e820, build_guest_acpi,
+};
+use crate::guest_memory::GuestRamLayout;
+
+// ============================================================================
+// HPET (0xFED0_0000, 10 MHz counter => 100 ns per tick = 100_000_000 fs)
+// ============================================================================
+
+pub const HPET_MMIO_BASE: u64 = 0xFED0_0000;
+pub const HPET_MMIO_SIZE: u64 = 0x1000;
+const HPET_PERIOD_FS: u32 = 100_000_000; // 10 MHz (100 ns / tick)
+
+#[derive(Clone, Debug)]
+pub struct VirtualHpet {
+    config: u64,
+    isr: u64,
+    base_ns: u64,
+    frozen_counter: u64,
+    timer_cfg: [u64; 3],
+    timer_cmp: [u64; 3],
+}
+
+impl VirtualHpet {
+    pub const fn new(now_ns: u64) -> Self {
+        Self {
+            config: 0,
+            isr: 0,
+            base_ns: now_ns,
+            frozen_counter: 0,
+            timer_cfg: [0x0000_FFFF_0000_0030; 3], // 64-bit, periodic capable, IRQs 0..15 routable
+            timer_cmp: [u64::MAX; 3],
+        }
+    }
+
+    pub fn main_counter(&self, now_ns: u64) -> u64 {
+        if (self.config & 1) == 0 {
+            self.frozen_counter
+        } else {
+            self.frozen_counter
+                .saturating_add(now_ns.saturating_sub(self.base_ns) / 100)
+        }
+    }
+
+    pub fn read64(&self, offset: u64, now_ns: u64) -> u64 {
+        match offset {
+            // General Capabilities & ID: period=100ns, vendor=0x8086, leg_rt=1, count_size=64bit, 3 timers
+            0x000 => (u64::from(HPET_PERIOD_FS) << 32) | 0x8086_A201,
+            0x010 => self.config,
+            0x020 => self.isr,
+            0x0F0 => self.main_counter(now_ns),
+            0x100 => self.timer_cfg[0],
+            0x108 => self.timer_cmp[0],
+            0x120 => self.timer_cfg[1],
+            0x128 => self.timer_cmp[1],
+            0x140 => self.timer_cfg[2],
+            0x148 => self.timer_cmp[2],
+            _ => 0,
+        }
+    }
+
+    pub fn write64(&mut self, offset: u64, val: u64, now_ns: u64) {
+        match offset {
+            0x010 => {
+                let was_en = (self.config & 1) != 0;
+                let now_en = (val & 1) != 0;
+                if was_en && !now_en {
+                    self.frozen_counter = self.main_counter(now_ns);
+                } else if !was_en && now_en {
+                    self.base_ns = now_ns;
+                }
+                self.config = val & 0x3;
+            }
+            0x020 => self.isr &= !val,
+            0x0F0 => {
+                self.frozen_counter = val;
+                self.base_ns = now_ns;
+            }
+            0x100 => self.timer_cfg[0] = (self.timer_cfg[0] & 0xFFFF_FFFF_0000_0030) | (val & 0x7F4E),
+            0x108 => self.timer_cmp[0] = val,
+            0x120 => self.timer_cfg[1] = (self.timer_cfg[1] & 0xFFFF_FFFF_0000_0030) | (val & 0x7F4E),
+            0x128 => self.timer_cmp[1] = val,
+            0x140 => self.timer_cfg[2] = (self.timer_cfg[2] & 0xFFFF_FFFF_0000_0030) | (val & 0x7F4E),
+            0x148 => self.timer_cmp[2] = val,
+            _ => {}
+        }
+    }
+}
+
+// ============================================================================
+// ACPI PM1a + PM_TMR (0x0600..0x060C)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct AcpiPm {
+    pm1_sts: u16,
+    pm1_en: u16,
+    pm1_cnt: u16,
+    start_ns: u64,
+    pub shutdown_requested: bool,
+}
+
+impl AcpiPm {
+    pub const fn new(start_ns: u64) -> Self {
+        Self {
+            pm1_sts: 0,
+            pm1_en: 0,
+            pm1_cnt: 1, // SCI_EN=1
+            start_ns,
+            shutdown_requested: false,
+        }
+    }
+
+    pub fn read_offset(&self, offset: u16, now_ns: u64) -> u32 {
+        match offset {
+            0x00 => u32::from(self.pm1_sts),
+            0x02 => u32::from(self.pm1_en),
+            0x04 => u32::from(self.pm1_cnt),
+            0x08 => {
+                // 3.579545 MHz 24-bit monotonic ACPI PM timer.
+                let elapsed = u128::from(now_ns.saturating_sub(self.start_ns));
+                let ticks = (elapsed * 3_579_545) / 1_000_000_000;
+                (ticks as u32) & 0x00FF_FFFF
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn write_offset(&mut self, offset: u16, val: u32) {
+        match offset {
+            0x00 => self.pm1_sts &= !(val as u16),
+            0x02 => self.pm1_en = val as u16,
+            0x04 => {
+                self.pm1_cnt = val as u16;
+                let slp_en = (val & (1 << 13)) != 0;
+                let slp_typ = (val >> 10) & 7;
+                if slp_en && slp_typ == 5 {
+                    self.shutdown_requested = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn read(&self, port: u16, now_ns: u64) -> u32 {
+        match port.checked_sub(ACPI_PM1A_EVT_PORT) {
+            Some(off) if off < 0x10 => self.read_offset(off, now_ns),
+            _ => 0,
+        }
+    }
+
+    pub fn write(&mut self, port: u16, val: u32) {
+        if let Some(off) = port.checked_sub(ACPI_PM1A_EVT_PORT)
+            && off < 0x10
+        {
+            self.write_offset(off, val);
+        }
+    }
+}
+
+// ============================================================================
+// CMOS / RTC (0x70 / 0x71) — OVMF memory & SMP discovery + UTC wall clock
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RtcUtc {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct VirtualCmos {
+    index: u8,
+    ram: GuestRamLayout,
+    vcpu_count: u8,
+}
+
+impl VirtualCmos {
+    pub const fn new(ram: GuestRamLayout, vcpu_count: u8) -> Self {
+        Self {
+            index: 0,
+            ram,
+            vcpu_count,
+        }
+    }
+
+    pub fn write_index(&mut self, val: u8) {
+        self.index = val & 0x7F;
+    }
+
+    pub fn read_data(&self, utc: RtcUtc) -> u8 {
+        let bcd = |v: u8| ((v / 10) << 4) | (v % 10);
+        let low_mib = (self.ram.low_bytes() >> 20) as u32;
+        let above_16m_64k = low_mib.saturating_sub(16) * 16; // 64 KiB blocks above 16 MiB
+        let high_64k = self.ram.high_bytes() >> 16;
+        match self.index {
+            0x00 => bcd(utc.second),
+            0x02 => bcd(utc.minute),
+            0x04 => bcd(utc.hour),
+            0x07 => bcd(utc.day),
+            0x08 => bcd(utc.month),
+            0x09 => bcd((utc.year % 100) as u8),
+            0x0A => 0x26, // 32.768 kHz, UIP=0
+            0x0B => 0x02, // 24-hour BCD
+            0x0D => 0x80, // VRT=1 (battery good)
+            0x15 => 0x80, // Base mem low (640 KiB = 0x0280)
+            0x16 => 0x02,
+            0x17 | 0x30 => 0xFF, // Extended mem > 1 MiB (capped at 64 MiB in legacy reg)
+            0x18 | 0x31 => 0xFF,
+            0x32 => bcd((utc.year / 100) as u8),
+            0x34 => (above_16m_64k & 0xFF) as u8,
+            0x35 => ((above_16m_64k >> 8) & 0xFF) as u8,
+            0x5B => (high_64k & 0xFF) as u8,
+            0x5C => ((high_64k >> 8) & 0xFF) as u8,
+            0x5D => ((high_64k >> 16) & 0xFF) as u8,
+            0x5F => self.vcpu_count.saturating_sub(1), // OVMF SMP AP count (CPUs - 1)
+            _ => 0,
+        }
+    }
+}
+
+// ============================================================================
+// QEMU fw_cfg (0x510 selector, 0x511 data, 0x514..0x51B DMA)
+// ============================================================================
+
+pub const FW_CFG_SEL_PORT: u16 = 0x0510;
+pub const FW_CFG_DATA_PORT: u16 = 0x0511;
+pub const FW_CFG_DMA_HI_PORT: u16 = 0x0514;
+pub const FW_CFG_DMA_LO_PORT: u16 = 0x0518;
+
+const FW_CFG_SIGNATURE: u16 = 0x0000;
+const FW_CFG_ID: u16 = 0x0001;
+const FW_CFG_NB_CPUS: u16 = 0x0005;
+const FW_CFG_MAX_CPUS: u16 = 0x000F;
+const FW_CFG_FILE_DIR: u16 = 0x0019;
+const FW_CFG_FILE_FIRST: u16 = 0x0020;
+
+#[derive(Clone, Debug)]
+struct FwCfgFile {
+    select: u16,
+    name: String,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FwCfg {
+    selector: u16,
+    offset: usize,
+    vcpu_count: u16,
+    files: Vec<FwCfgFile>,
+    file_dir_blob: Vec<u8>,
+    dma_addr_hi: u32,
+}
+
+impl FwCfg {
+    pub fn new(acpi_cfg: &GuestAcpiConfig) -> Self {
+        let mut fc = Self {
+            selector: 0,
+            offset: 0,
+            vcpu_count: u16::from(acpi_cfg.vcpu_count.max(1)),
+            files: Vec::new(),
+            file_dir_blob: Vec::new(),
+            dma_addr_hi: 0,
+        };
+        let bundle = build_guest_acpi(acpi_cfg);
+        fc.add_file("etc/e820", build_fw_cfg_e820(acpi_cfg.ram));
+        fc.add_file("etc/acpi/tables", bundle.tables);
+        fc.add_file("etc/acpi/rsdp", bundle.rsdp);
+        fc.add_file("etc/table-loader", bundle.table_loader);
+        fc.rebuild_dir();
+        fc
+    }
+
+    pub fn add_file(&mut self, name: &str, data: Vec<u8>) {
+        let select = FW_CFG_FILE_FIRST + self.files.len() as u16;
+        self.files.push(FwCfgFile {
+            select,
+            name: String::from(name),
+            data,
+        });
+        self.rebuild_dir();
+    }
+
+    fn rebuild_dir(&mut self) {
+        let mut dir = Vec::with_capacity(4 + self.files.len() * 64);
+        dir.extend_from_slice(&(self.files.len() as u32).to_be_bytes());
+        for f in &self.files {
+            dir.extend_from_slice(&(f.data.len() as u32).to_be_bytes());
+            dir.extend_from_slice(&f.select.to_be_bytes());
+            dir.extend_from_slice(&0u16.to_be_bytes());
+            let mut name_buf = [0u8; 56];
+            let nb = f.name.as_bytes();
+            let n = nb.len().min(55);
+            name_buf[..n].copy_from_slice(&nb[..n]);
+            dir.extend_from_slice(&name_buf);
+        }
+        self.file_dir_blob = dir;
+    }
+
+    pub fn write_selector(&mut self, sel: u16) {
+        self.selector = sel;
+        self.offset = 0;
+    }
+
+    fn current_blob(&self) -> Vec<u8> {
+        match self.selector {
+            FW_CFG_SIGNATURE => b"QEMU".to_vec(),
+            // Bit 0 = traditional, Bit 1 = DMA interface supported.
+            FW_CFG_ID => 0x03u32.to_le_bytes().to_vec(),
+            FW_CFG_NB_CPUS | FW_CFG_MAX_CPUS => self.vcpu_count.to_le_bytes().to_vec(),
+            FW_CFG_FILE_DIR => self.file_dir_blob.clone(),
+            s if s >= FW_CFG_FILE_FIRST => self
+                .files
+                .iter()
+                .find(|f| f.select == s)
+                .map(|f| f.data.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn read_data_byte(&mut self) -> u8 {
+        let blob = self.current_blob();
+        let b = blob.get(self.offset).copied().unwrap_or(0);
+        self.offset = self.offset.saturating_add(1);
+        b
+    }
+
+    pub fn read_dma_sig(&self, port: u16) -> u32 {
+        // QEMU fw_cfg DMA register is big-endian on a little-endian x86 I/O bus:
+        // EDK2 checks `SwapBytes32(IoRead32(0x514)) == 0x51454D55 ("QEMU")` and
+        // `SwapBytes32(IoRead32(0x518)) == 0x20434647 (" CFG")`.
+        match port {
+            FW_CFG_DMA_HI_PORT => u32::from_le_bytes(*b"QEMU"),
+            FW_CFG_DMA_LO_PORT => u32::from_le_bytes(*b" CFG"),
+            _ => 0,
+        }
+    }
+
+    pub fn write_dma_hi(&mut self, val: u32) {
+        self.dma_addr_hi = val.swap_bytes();
+    }
+
+    /// Executes a `FW_CFG_DMA_ACCESS` descriptor at guest physical address `desc_gpa` when the
+    /// guest writes the low 32 bits to port `0x518`. `read_mem` / `write_mem` access guest RAM.
+    pub fn execute_dma<R, W>(&mut self, lo_be: u32, mut read_mem: R, mut write_mem: W)
+    where
+        R: FnMut(u64, &mut [u8]) -> bool,
+        W: FnMut(u64, &[u8]) -> bool,
+    {
+        let desc_gpa = (u64::from(self.dma_addr_hi) << 32) | u64::from(lo_be.swap_bytes());
+        self.dma_addr_hi = 0;
+        let mut raw = [0u8; 16];
+        if !read_mem(desc_gpa, &mut raw) {
+            return;
+        }
+        let control = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let length = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+        let addr = u64::from_be_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]);
+        if (control & 0x08) != 0 {
+            self.write_selector((control >> 16) as u16);
+        }
+        let mut status = 0u32;
+        if (control & 0x04) != 0 {
+            self.offset = self.offset.saturating_add(length);
+        } else if (control & 0x02) != 0 {
+            let blob = self.current_blob();
+            let mut buf = alloc::vec![0u8; length];
+            if self.offset < blob.len() {
+                let copy = (blob.len() - self.offset).min(length);
+                buf[..copy].copy_from_slice(&blob[self.offset..self.offset + copy]);
+            }
+            self.offset = self.offset.saturating_add(length);
+            if !write_mem(addr, &buf) {
+                status = 0x01; // ERROR
+            }
+        }
+        let _ = write_mem(desc_gpa, &status.to_be_bytes());
+    }
+}
+
+// ============================================================================
+// Hyper-V CPUID & Synthetic MSR Enlightenments (Windows 11 SMP performance)
+// ============================================================================
+
+pub const HV_X64_MSR_GUEST_OS_ID: u32 = 0x4000_0000;
+pub const HV_X64_MSR_HYPERCALL: u32 = 0x4000_0001;
+pub const HV_X64_MSR_VP_INDEX: u32 = 0x4000_0002;
+pub const HV_X64_MSR_TIME_REF_COUNT: u32 = 0x4000_0020;
+pub const HV_X64_MSR_REFERENCE_TSC: u32 = 0x4000_0021;
+pub const HV_X64_MSR_TSC_FREQUENCY: u32 = 0x4000_0022;
+pub const HV_X64_MSR_APIC_FREQUENCY: u32 = 0x4000_0023;
+pub const HV_X64_MSR_EOI: u32 = 0x4000_0070;
+pub const HV_X64_MSR_ICR: u32 = 0x4000_0071;
+pub const HV_X64_MSR_TPR: u32 = 0x4000_0072;
+
+#[derive(Clone, Debug)]
+pub struct HyperVState {
+    pub guest_os_id: u64,
+    pub hypercall_msr: u64,
+    pub reference_tsc_msr: u64,
+    pub start_ns: u64,
+    pub tsc_hz: u64,
+}
+
+impl HyperVState {
+    pub const fn new(start_ns: u64, tsc_hz: u64) -> Self {
+        Self {
+            guest_os_id: 0,
+            hypercall_msr: 0,
+            reference_tsc_msr: 0,
+            start_ns,
+            tsc_hz,
+        }
+    }
+
+    /// Evaluates Hyper-V CPUID leaves `0x4000_0000..=0x4000_0006`.
+    pub fn cpuid(&self, leaf: u32) -> Option<(u32, u32, u32, u32)> {
+        match leaf {
+            0x4000_0000 => Some((
+                0x4000_0006,
+                u32::from_le_bytes(*b"Micr"),
+                u32::from_le_bytes(*b"osof"),
+                u32::from_le_bytes(*b"t Hv"),
+            )),
+            0x4000_0001 => Some((u32::from_le_bytes(*b"Hv#1"), 0, 0, 0)),
+            0x4000_0002 => Some((0, 0, 0, 0)),
+            // Features: TimeRefCount (bit 1), ApicAccess (bit 4), Hypercall (bit 5),
+            // AccessVpIndex (bit 6), AccessFrequencyMsrs (bit 11).
+            0x4000_0003 => Some(((1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 11), 0, 0, 0)),
+            // Recommendations: RelaxedTiming (bit 5) + UseApicAccessMsrs (bit 3)
+            0x4000_0004 => Some(((1 << 3) | (1 << 5), 0x0000_0FFF, 0, 0)),
+            0x4000_0005 => Some((8, 8, 0, 0)), // Max VPs & logical processors
+            0x4000_0006 => Some((0, 0, 0, 0)),
+            _ => None,
+        }
+    }
+
+    pub fn read_msr(&self, msr: u32, vcpu_id: u32, now_ns: u64) -> Option<u64> {
+        match msr {
+            HV_X64_MSR_GUEST_OS_ID => Some(self.guest_os_id),
+            HV_X64_MSR_HYPERCALL => Some(self.hypercall_msr),
+            HV_X64_MSR_VP_INDEX => Some(u64::from(vcpu_id)),
+            // 100-nanosecond ticks since VM boot.
+            HV_X64_MSR_TIME_REF_COUNT => Some(now_ns.saturating_sub(self.start_ns) / 100),
+            HV_X64_MSR_REFERENCE_TSC => Some(self.reference_tsc_msr),
+            HV_X64_MSR_TSC_FREQUENCY => Some(self.tsc_hz),
+            HV_X64_MSR_APIC_FREQUENCY => Some(1_000_000_000),
+            _ => None,
+        }
+    }
+
+    pub fn write_msr(&mut self, msr: u32, val: u64) -> bool {
+        match msr {
+            HV_X64_MSR_GUEST_OS_ID => {
+                self.guest_os_id = val;
+                true
+            }
+            HV_X64_MSR_HYPERCALL => {
+                self.hypercall_msr = val;
+                true
+            }
+            HV_X64_MSR_REFERENCE_TSC => {
+                self.reference_tsc_msr = val;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+// ============================================================================
+// Bochs VBE DISPI (`0x01CE` index / `0x01CF` data) for OVMF GOP & Win11 BasicDisplay
+// ============================================================================
+
+pub const VBE_DISPI_INDEX_PORT: u16 = 0x01CE;
+pub const VBE_DISPI_DATA_PORT: u16 = 0x01CF;
+pub const BOCHS_FB_GPA: u64 = 0xC000_0000;
+pub const BOCHS_FB_SIZE: u64 = 16 << 20;
+
+#[derive(Clone, Debug)]
+pub struct BochsVbe {
+    index: u16,
+    pub xres: u16,
+    pub yres: u16,
+    pub bpp: u16,
+    pub enable: u16,
+    pub virt_width: u16,
+    pub virt_height: u16,
+    pub x_offset: u16,
+    pub y_offset: u16,
+}
+
+impl BochsVbe {
+    pub const fn new() -> Self {
+        Self {
+            index: 0,
+            xres: 1280,
+            yres: 720,
+            bpp: 32,
+            enable: 0,
+            virt_width: 1280,
+            virt_height: 720,
+            x_offset: 0,
+            y_offset: 0,
+        }
+    }
+
+    pub fn write_index(&mut self, idx: u16) {
+        self.index = idx;
+    }
+
+    pub fn read_data(&self) -> u16 {
+        match self.index {
+            0x0 => 0xB0C5, // VBE_DISPI_ID5
+            0x1 => self.xres,
+            0x2 => self.yres,
+            0x3 => self.bpp,
+            0x4 => self.enable,
+            0x6 => self.virt_width,
+            0x7 => self.virt_height,
+            0x8 => self.x_offset,
+            0x9 => self.y_offset,
+            0xA => (BOCHS_FB_SIZE >> 16) as u16, // VRAM in 64 KiB blocks
+            _ => 0,
+        }
+    }
+
+    pub fn write_data(&mut self, val: u16) {
+        match self.index {
+            0x1 => self.xres = val.clamp(320, 1920),
+            0x2 => self.yres = val.clamp(200, 1080),
+            0x3 => self.bpp = val,
+            0x4 => self.enable = val,
+            0x6 => self.virt_width = val.clamp(320, 1920),
+            0x7 => self.virt_height = val.clamp(200, 2160),
+            0x8 => self.x_offset = val,
+            0x9 => self.y_offset = val,
+            _ => {}
+        }
+    }
+}
+
+impl Default for BochsVbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_acpi::{ACPI_PM1A_CNT_PORT, ACPI_PM_TMR_PORT};
+
+    #[test]
+    fn hpet_pm_cmos_fwcfg_and_hyperv_respond_to_ovmf_and_windows_probes() {
+        let ram = GuestRamLayout::new(4096 << 20);
+        let cfg = GuestAcpiConfig::new(4, ram);
+
+        let mut hpet = VirtualHpet::new(1_000_000);
+        hpet.write64(0x010, 1, 1_000_000);
+        assert_eq!(hpet.read64(0x0F0, 2_000_000), 10_000);
+
+        let mut pm = AcpiPm::new(0);
+        assert_eq!(pm.read(ACPI_PM_TMR_PORT, 1_000_000_000), 3_579_545);
+        pm.write(ACPI_PM1A_CNT_PORT, (1 << 13) | (5 << 10));
+        assert!(pm.shutdown_requested);
+
+        let mut cmos = VirtualCmos::new(ram, 4);
+        cmos.write_index(0x5F);
+        assert_eq!(cmos.read_data(RtcUtc::default()), 3);
+
+        let mut fw = FwCfg::new(&cfg);
+        fw.write_selector(FW_CFG_SIGNATURE);
+        let sig = [
+            fw.read_data_byte(),
+            fw.read_data_byte(),
+            fw.read_data_byte(),
+            fw.read_data_byte(),
+        ];
+        assert_eq!(&sig, b"QEMU");
+
+        let hv = HyperVState::new(0, 3_500_000_000);
+        assert_eq!(hv.cpuid(0x4000_0001).unwrap().0, u32::from_le_bytes(*b"Hv#1"));
+        assert_eq!(hv.read_msr(HV_X64_MSR_TIME_REF_COUNT, 0, 50_000).unwrap(), 500);
+    }
+}

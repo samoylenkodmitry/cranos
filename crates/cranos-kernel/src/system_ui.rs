@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranpose::prelude::*;
+use cranos_runtime::audio::{MicSource, OutputSink};
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::gpu_protocol::displays::DisplayInventory;
 use cranos_runtime::linux_app::OpenVrRuntime;
@@ -34,6 +35,7 @@ pub enum SystemTab {
     #[default]
     Storage,
     Installer,
+    Audio,
     Network,
     Displays,
     Triage,
@@ -59,6 +61,7 @@ pub struct SystemViewProps {
     pub wifi_scans: Vec<WifiScanEntry>,
     pub wifi_saved: Vec<WifiSavedProfileSummary>,
     pub wifi_ui: WifiUiSnapshot,
+    pub audio: crate::audio::AudioUiSnapshot,
     pub active_input: InputTarget,
 }
 
@@ -87,6 +90,7 @@ pub fn SystemWindowView(
         wifi_scans,
         wifi_saved,
         wifi_ui,
+        audio,
         active_input,
     } = props;
     let accent_cyan = Color::from_rgb_u8(56, 189, 248);
@@ -116,6 +120,7 @@ pub fn SystemWindowView(
                             for (t, label) in [
                                 (SystemTab::Storage, "Storage & Containers"),
                                 (SystemTab::Installer, "Install Apps"),
+                                (SystemTab::Audio, "Audio"),
                                 (SystemTab::Network, "Network & Wi-Fi"),
                                 (SystemTab::Displays, "Displays"),
                                 (SystemTab::Triage, "Hardware Triage"),
@@ -1383,6 +1388,231 @@ pub fn SystemWindowView(
                                                 },
                                             );
                                         },
+                                    );
+                                }
+                            }
+                        },
+                    );
+                }
+                SystemTab::Audio => {
+                    let aud = audio.clone();
+                    let sh_a = Rc::clone(&shared);
+                    Column(
+                        body_card,
+                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(10.0)),
+                        move || {
+                            Text(
+                                String::from("CranOS Unified Audio Subsystem"),
+                                Modifier::empty(),
+                                de_txt(accent_cyan, 14.0),
+                            );
+                            Text(
+                                format!(
+                                    "Intel HDA: {}  |  CranVR Headset: {}  |  Active Route: {}{}",
+                                    if aud.hda_ready { &aud.hda_summary } else { "unavailable" },
+                                    if aud.headset_connected { "connected" } else { "disconnected" },
+                                    if aud.speakers_active { "Speakers " } else { "" },
+                                    if aud.headset_active { "Headset" } else if !aud.speakers_active { "Silent" } else { "" },
+                                ),
+                                Modifier::empty(),
+                                de_txt(text_muted, 11.5),
+                            );
+
+                            // Output Sink selector
+                            let s_sink = Rc::clone(&sh_a);
+                            let cur_cfg = aud.cfg;
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    Text(
+                                        String::from("Output Sink:"),
+                                        Modifier::empty(),
+                                        de_txt(text_primary, 12.0),
+                                    );
+                                    for sink in [
+                                        OutputSink::Auto,
+                                        OutputSink::Speakers,
+                                        OutputSink::Headset,
+                                        OutputSink::Both,
+                                    ] {
+                                        let sc = Rc::clone(&s_sink);
+                                        DeChip(
+                                            String::from(sink.label()),
+                                            cur_cfg.output_sink == sink,
+                                            accent_cyan,
+                                            move || {
+                                                let mut next = cur_cfg;
+                                                next.output_sink = sink;
+                                                next.muted = false;
+                                                sc.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SetAudioConfig(next));
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+
+                            // Master Volume + Mute + Test Chime
+                            let s_vol = Rc::clone(&sh_a);
+                            let cur_cfg = aud.cfg;
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    Text(
+                                        format!(
+                                            "Master Volume: {}%{}",
+                                            cur_cfg.volume_pct,
+                                            if cur_cfg.muted { " (Muted)" } else { "" }
+                                        ),
+                                        Modifier::empty(),
+                                        de_txt(text_primary, 12.0),
+                                    );
+                                    let sm = Rc::clone(&s_vol);
+                                    DeChip(
+                                        String::from(if cur_cfg.muted { "Unmute" } else { "Mute" }),
+                                        cur_cfg.muted,
+                                        accent_amber,
+                                        move || {
+                                            let mut next = cur_cfg;
+                                            next.muted = !next.muted;
+                                            sm.borrow_mut()
+                                                .actions
+                                                .push(UiAction::SetAudioConfig(next));
+                                        },
+                                    );
+                                    for pct in [0u8, 25, 50, 75, 100] {
+                                        let sv = Rc::clone(&s_vol);
+                                        DeChip(
+                                            format!("{pct}%"),
+                                            !cur_cfg.muted && cur_cfg.volume_pct == pct,
+                                            accent_green,
+                                            move || {
+                                                let mut next = cur_cfg;
+                                                next.volume_pct = pct;
+                                                next.muted = pct == 0;
+                                                sv.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SetAudioConfig(next));
+                                            },
+                                        );
+                                    }
+                                    let st = Rc::clone(&s_vol);
+                                    DeBtn(
+                                        String::from("Test Chime"),
+                                        Color::from_rgb_u8(20, 48, 72),
+                                        accent_cyan,
+                                        move || {
+                                            st.borrow_mut()
+                                                .actions
+                                                .push(UiAction::PlayAudioTestChime);
+                                        },
+                                    );
+                                },
+                            );
+
+                            // Microphone controls
+                            let s_mic = Rc::clone(&sh_a);
+                            let cur_cfg = aud.cfg;
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    Text(
+                                        String::from("Microphone:"),
+                                        Modifier::empty(),
+                                        de_txt(text_primary, 12.0),
+                                    );
+                                    let sm = Rc::clone(&s_mic);
+                                    DeChip(
+                                        String::from(if cur_cfg.mic_enabled {
+                                            "Mic On"
+                                        } else {
+                                            "Mic Muted"
+                                        }),
+                                        cur_cfg.mic_enabled,
+                                        if cur_cfg.mic_enabled {
+                                            accent_green
+                                        } else {
+                                            accent_amber
+                                        },
+                                        move || {
+                                            let mut next = cur_cfg;
+                                            next.mic_enabled = !next.mic_enabled;
+                                            sm.borrow_mut()
+                                                .actions
+                                                .push(UiAction::SetAudioConfig(next));
+                                        },
+                                    );
+                                    for src in [MicSource::Auto, MicSource::Headset, MicSource::Off]
+                                    {
+                                        let ss = Rc::clone(&s_mic);
+                                        DeChip(
+                                            String::from(src.label()),
+                                            cur_cfg.mic_source == src,
+                                            accent_cyan,
+                                            move || {
+                                                let mut next = cur_cfg;
+                                                next.mic_source = src;
+                                                if src != MicSource::Off {
+                                                    next.mic_enabled = true;
+                                                }
+                                                ss.borrow_mut()
+                                                    .actions
+                                                    .push(UiAction::SetAudioConfig(next));
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+
+                            Text(
+                                format!(
+                                    "Output Peak: {}%  |  Mic Peak: {}% ({} packets, {} B buffered)  |  Underruns: {}",
+                                    aud.out_peak_pct,
+                                    aud.mic_peak_pct,
+                                    aud.mic_packets,
+                                    aud.mic_buffered_bytes,
+                                    aud.underruns,
+                                ),
+                                Modifier::empty(),
+                                de_txt(text_muted, 11.5),
+                            );
+
+                            Text(
+                                format!("Active Mixed Streams ({}):", aud.active_streams.len()),
+                                Modifier::empty(),
+                                de_txt(text_primary, 12.0),
+                            );
+                            if aud.active_streams.is_empty() {
+                                Text(
+                                    String::from(
+                                        "No active playback streams. Native apps, Linux containers, and VR games mix automatically into this hub.",
+                                    ),
+                                    Modifier::empty(),
+                                    de_txt(text_muted, 11.0),
+                                );
+                            } else {
+                                for s in &aud.active_streams {
+                                    Text(
+                                        format!(
+                                            "  • {} #{} — gain {}%{} ({} frames queued)",
+                                            s.kind,
+                                            s.id,
+                                            s.gain_pct,
+                                            if s.muted { " [muted]" } else { "" },
+                                            s.queued_frames
+                                        ),
+                                        Modifier::empty(),
+                                        de_txt(text_primary, 11.5),
                                     );
                                 }
                             }

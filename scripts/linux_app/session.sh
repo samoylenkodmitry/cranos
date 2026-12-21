@@ -22,7 +22,12 @@ wait_for_display() {
     [[ -S $path ]] && kill -0 "$pid" 2>/dev/null
 }
 
-if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wts-override ]]; then
+if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wine-patches ]]; then
+    _cran_patches=$(< /mnt/etc/cran-wine-patches)
+    if [[ -n $_cran_patches ]]; then
+        export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};${_cran_patches}=n,b"
+    fi
+elif [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wts-override ]]; then
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=};wtsapi32=n,b"
 fi
 

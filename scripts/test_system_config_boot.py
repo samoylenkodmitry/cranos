@@ -141,7 +141,8 @@ def exercise_boot1(port, home_id, file_home_id, capture):
     assert prefs["fps"] == 90 and prefs["scale_pct"] == 85 and prefs["bitrate_mbps"] == 100, prefs
     assert prefs["codec"] == "h264" and prefs["predict_poses"] is True, prefs
 
-    # Test dynamic container management (POST /config/containers): reject invalid, add, edit, persist!
+    # Test dynamic container management (POST /config/containers): reject invalid (nvenc+vrbus
+    # without render=venus), add, edit, persist!
     code, bad_c = post_raw(
         port,
         "/config/containers",
@@ -152,7 +153,6 @@ def exercise_boot1(port, home_id, file_home_id, capture):
             "program": "bad",
             "label": "Bad",
             "audio": True,
-            "render": "venus",
             "nvenc": True,
             "vrbus": True,
             "memory_mib": 2048,

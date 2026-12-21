@@ -1065,6 +1065,10 @@ pub enum PendingHttpAction {
         conn_idx: usize,
         payload: String,
     },
+    VmUefiBoot {
+        conn_idx: usize,
+        payload: String,
+    },
     SystemConfig {
         conn_idx: usize,
         payload: String,
@@ -4324,6 +4328,19 @@ impl NetStack {
                 conn_idx,
                 payload: String::from(body_part),
             });
+        } else if method == "GET" && path_base == "/vm/uefi/status" {
+            let body = format!("{}\n", crate::svm_uefi::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/uefi/stop" {
+            let stopped = crate::svm_uefi::request_stop();
+            let body = format!("{{\"ok\":true,\"stopping\":{stopped}}}\n");
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/uefi/boot" {
+            self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
+            self.pending_http_actions.push(PendingHttpAction::VmUefiBoot {
+                conn_idx,
+                payload: String::from(body_part),
+            });
         } else if method == "POST" && path_base == "/vm/snapshot/app" {
             let parsed = serde_json::from_str::<serde_json::Value>(body_part).ok();
             let exit_after = parsed
@@ -4395,6 +4412,18 @@ impl NetStack {
                 Err(_) => String::from("{\"ok\":false,\"error\":\"invalid JSON body\"}\n"),
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &reply);
+        } else if method == "GET" && path_base == "/audio" {
+            let body = format!("{}\n", crate::audio::status_json());
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/audio" {
+            let (status, body) = match crate::audio::apply_http_json(body_part) {
+                Ok(json) => ("200 OK", format!("{json}\n")),
+                Err(err) => (
+                    "400 Bad Request",
+                    format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                ),
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "GET" && path_base == "/config" {
             let body = format!("{}\n", crate::system_config::status_json());
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

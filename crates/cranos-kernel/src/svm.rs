@@ -50,6 +50,7 @@ pub(crate) const HC_CANCEL_ON_DISPLAY: u64 = 0xC4A0_000E;
 pub(crate) const HC_GPU_SVC_SEND: u64 = 0xC4A0_000F;
 pub(crate) const HC_GPU_SVC_RECV: u64 = 0xC4A0_0010;
 pub(crate) const HC_AUDIO_SEND: u64 = 0xC4A0_0011;
+pub(crate) const HC_AUDIO_RECV: u64 = 0xC4A0_0020;
 pub(crate) const HC_VFS_RO: u64 = cranos_runtime::vfs_bridge::HC_VFS_RO;
 pub(crate) const HC_OPEN_INBOX_POLL: u64 = 0xC4A0_0013;
 pub(crate) const HC_OPEN_INBOX_READ: u64 = 0xC4A0_0014;
@@ -1631,13 +1632,13 @@ static CONTROL: [std::sync::OnceLock<SvmProbePages>; SLOTS + 1] =
     [const { std::sync::OnceLock::new() }; SLOTS + 1];
 static CONTROL_BUSY: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
 
-struct ControlPagesLease {
+pub(crate) struct ControlPagesLease {
     slot: usize,
-    pages: &'static SvmProbePages,
+    pub(crate) pages: &'static SvmProbePages,
 }
 
 impl ControlPagesLease {
-    fn acquire() -> Result<Self, String> {
+    pub(crate) fn acquire() -> Result<Self, String> {
         for slot in 0..SLOTS {
             if CONTROL_BUSY[slot]
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2636,7 +2637,7 @@ impl VmExecState<'_> {
                     unsafe { rd_u64(v, SAVE_RIP) + 3 }
                 };
                 match hc {
-                    HC_CLOCK | HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND => {
+                    HC_CLOCK | HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {
                         let result = (|| -> Option<u64> {
                             let Window::Application(id, ..) = self.window? else {
                                 return None;
@@ -2655,7 +2656,7 @@ impl VmExecState<'_> {
                             let gpa = unsafe {
                                 crate::svm_mmio::packet_page(&self.mem, cr3, self.regs.rbx)
                             }?;
-                            if hc == HC_NET_RECV {
+                            if hc == HC_NET_RECV || hc == HC_AUDIO_RECV {
                                 self.ensure_gpa_writable(gpa, len);
                             }
                             let (host, avail) = self.mem.translate_chunk(gpa, len)?;
@@ -2664,6 +2665,10 @@ impl VmExecState<'_> {
                             }
                             if hc == HC_AUDIO_SEND {
                                 return unsafe { crate::hda::stream::packet(id, host, len) };
+                            }
+                            if hc == HC_AUDIO_RECV {
+                                let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
+                                return Some(crate::audio::read_mic_pcm(dst) as u64);
                             }
                             let page = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
                             crate::net::guest::transfer(id, page, hc == HC_NET_SEND).map(|n| n as u64)

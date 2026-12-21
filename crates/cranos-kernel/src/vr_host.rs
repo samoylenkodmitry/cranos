@@ -34,7 +34,12 @@ use cranos_runtime::vr_presentation::{
 };
 use cranvr_common::menu::{Page, Request};
 use cranvr_host_core::app_model::{AppModel, AppSettings};
+use cranvr_host_core::bitrate;
+use cranvr_host_core::game_pace::GamePacer;
+use cranvr_host_core::hand_controller;
+use cranvr_host_core::ltr::{LtrTracker, Recovery as LtrRecovery};
 use cranvr_host_core::pages::{self as core_pages, Effect};
+use cranvr_host_core::pose::{DeviceMotion, Pose as CorePose, Quat, Vec3};
 use cranvr_host_core::recommend::{BenchmarkReport, RecommendState};
 use cranvr_host_core::{
     CaptureSource, DisplayRect, Rect as CoreRect, ResolvedCaptureSource, WindowInfo,
@@ -280,6 +285,21 @@ struct ActiveSession {
     timing: FrameTimingStats,
     game_horizon: GameHorizon,
     game_predictor: GamePredictor,
+    // Shared macOS/CranOS SOTA streaming controllers from `cranvr-host-core`.
+    bitrate_ctrl: Option<bitrate::Control>,
+    game_pacer: GamePacer,
+    ltr: LtrTracker,
+    latest_hands: Option<(u64, cranvr_proto::tracking::Hands)>,
+    sec_frames: u32,
+    sec_missed: u32,
+    sec_sent: u32,
+    sec_dropped: u32,
+    sec_network_ms_sum: f64,
+    sec_network_ms_n: u32,
+    paced_drops: u64,
+    ltr_refreshes_total: u64,
+    idr_recoveries_total: u64,
+    hand_fallback_frames: u64,
     last_raw_floor_y: Option<f32>,
     discovery_replies_session: u64,
 }
@@ -323,6 +343,20 @@ impl ActiveSession {
             timing: FrameTimingStats::new(),
             game_horizon: GameHorizon::new(),
             game_predictor: GamePredictor::new(),
+            bitrate_ctrl: None,
+            game_pacer: GamePacer::new_at_ns(11_111_111, cpu::now_nanos()),
+            ltr: LtrTracker::default(),
+            latest_hands: None,
+            sec_frames: 0,
+            sec_missed: 0,
+            sec_sent: 0,
+            sec_dropped: 0,
+            sec_network_ms_sum: 0.0,
+            sec_network_ms_n: 0,
+            paced_drops: 0,
+            ltr_refreshes_total: 0,
+            idr_recoveries_total: 0,
+            hand_fallback_frames: 0,
             last_raw_floor_y: None,
             discovery_replies_session: 0,
         }
@@ -1067,6 +1101,14 @@ impl VrHostState {
                 reconciled_stream_update = Some(desired);
             }
             if let Some(stream) = sess.stream.clone() {
+                let period_ns = (1_000_000_000.0 / f64::from(stream.refresh_hz.max(30.0))) as u64;
+                sess.game_pacer = GamePacer::new_at_ns(period_ns, now_ns);
+                sess.bitrate_ctrl = Some(bitrate::Control::new(
+                    stream.bitrate_bps,
+                    bitrate::start_for(stream.bitrate_bps, is_cable, stream.refresh_hz),
+                    stream.refresh_hz,
+                ));
+                sess.ltr.reset();
                 vr_runtime::on_session_connected(caps, stream);
             }
         }
@@ -1216,6 +1258,18 @@ impl VrHostState {
             }
             ClientMsg::RequestKeyFrame { stream, .. } => {
                 if stream == 0 {
+                    if let Some(sess) = self.session.as_mut() {
+                        match sess.ltr.request_recovery_ns(now_ns) {
+                            LtrRecovery::LtrRefresh => {
+                                sess.ltr_refreshes_total =
+                                    sess.ltr_refreshes_total.saturating_add(1);
+                            }
+                            LtrRecovery::Idr => {
+                                sess.idr_recoveries_total =
+                                    sess.idr_recoveries_total.saturating_add(1);
+                            }
+                        }
+                    }
                     vr_runtime::request_eye_keyframe();
                 } else {
                     if stream == DESKTOP_STREAM {
@@ -1332,10 +1386,52 @@ impl VrHostState {
             ClientDatagram::Loss(report) => {
                 if let Some(sess) = self.session.as_mut() {
                     sess.parity.on_report(&report);
+                    sess.sec_missed = sess.sec_missed.saturating_add(report.units_lost);
                 }
             }
             ClientDatagram::Tracking(mut t) => {
                 if let Some(sess) = self.session.as_mut() {
+                    // Shared macOS/CranOS hand-tracking -> controller fallback when controllers
+                    // are idle and fresh hand joints (< 250 ms) are tracked.
+                    const HAND_STALE_NS: u64 = 250_000_000;
+                    if let Some((hands_ns, ref hands)) = sess.latest_hands
+                        && now_ns.saturating_sub(hands_ns) <= HAND_STALE_NS
+                    {
+                        let head_pose = wire_motion_to_core(&t.head).pose;
+                        let mut synthesized = false;
+                        if t.left_grip.is_none()
+                            && let Some(ref lh) = hands.left
+                            && let Ok(joints) = lh.joints()
+                        {
+                            let hc = hand_controller::controller(
+                                true,
+                                &wire_motion_to_core(&lh.root),
+                                &joints,
+                                Some(&head_pose),
+                            );
+                            t.left_grip = Some(core_motion_to_wire(&hc.grip));
+                            t.left_aim = Some(core_motion_to_wire(&hc.aim));
+                            synthesized = true;
+                        }
+                        if t.right_grip.is_none()
+                            && let Some(ref rh) = hands.right
+                            && let Ok(joints) = rh.joints()
+                        {
+                            let hc = hand_controller::controller(
+                                false,
+                                &wire_motion_to_core(&rh.root),
+                                &joints,
+                                Some(&head_pose),
+                            );
+                            t.right_grip = Some(core_motion_to_wire(&hc.grip));
+                            t.right_aim = Some(core_motion_to_wire(&hc.aim));
+                            synthesized = true;
+                        }
+                        if synthesized {
+                            sess.hand_fallback_frames =
+                                sess.hand_fallback_frames.saturating_add(1);
+                        }
+                    }
                     sess.game_horizon
                         .note_tracking_sample(t.sample_time, t.display_time);
                     if self.stream_prefs.predict_poses && vr_runtime::is_game_running() {
@@ -1379,10 +1475,24 @@ impl VrHostState {
                     );
                     sess.game_horizon
                         .on_frame_shown(ft.tracking_sample, ft.display_time);
+                    sess.ltr.on_frame_confirmed(ft.frame);
+                    sess.sec_frames = sess.sec_frames.saturating_add(1);
+                    if ft.picked > ft.display_time || ft.decode_end > ft.display_time {
+                        sess.sec_missed = sess.sec_missed.saturating_add(1);
+                    }
+                    let rx_to_dec_ms =
+                        ft.decode_end.saturating_sub(ft.received) as f64 / 1_000_000.0;
+                    if rx_to_dec_ms.is_finite() && (0.0..=500.0).contains(&rx_to_dec_ms) {
+                        sess.sec_network_ms_sum += rx_to_dec_ms;
+                        sess.sec_network_ms_n = sess.sec_network_ms_n.saturating_add(1);
+                    }
                 }
             }
             ClientDatagram::InputHold(ih) => vr_runtime::push_input_hold(ih),
-            ClientDatagram::Microphone(mic) => vr_runtime::push_microphone(mic),
+            ClientDatagram::Microphone(mic) => {
+                crate::audio::push_mic_pcm(&mic.pcm);
+                vr_runtime::push_microphone(mic);
+            }
             ClientDatagram::DisplayMouse { stream, mouse } => {
                 let Some(sess) = self.session.as_mut() else {
                     return;
@@ -1440,9 +1550,13 @@ impl VrHostState {
                     );
                 }
             }
+            ClientDatagram::Hands(hands) => {
+                if let Some(sess) = self.session.as_mut() {
+                    sess.latest_hands = Some((now_ns, hands));
+                }
+            }
             ClientDatagram::Hello { .. }
             | ClientDatagram::Pong(_)
-            | ClientDatagram::Hands(_)
             | ClientDatagram::Body(_)
             | ClientDatagram::Face(_)
             | ClientDatagram::Eyes(_) => {}
@@ -2174,8 +2288,11 @@ impl VrHostState {
                     vr_menu::sync_settings_to_stream_prefs(&self.vr_settings, &mut self.stream_prefs);
                     let _ = self.apply_stream_prefs();
                 }
+                Effect::TellAudioOutput(output) => {
+                    crate::audio::on_vr_audio_output_choice(output);
+                    notice = Some(format!("Audio output set to {}.", output.name()));
+                }
                 Effect::TellConnection(_)
-                | Effect::TellAudioOutput(_)
                 | Effect::SetHeadsetCounters(_)
                 | Effect::ForgetSizes
                 | Effect::ForgetGameSize(_)
@@ -2321,7 +2438,15 @@ impl VrHostState {
         let prev_eye = sess.stream.as_ref().map(|s| s.eye_size);
         if prev_refresh.is_some_and(|r| (r - new_stream.refresh_hz).abs() > 0.5) {
             sess.game_horizon.reset_samples();
+            let period_ns =
+                (1_000_000_000.0 / f64::from(new_stream.refresh_hz.max(30.0))) as u64;
+            sess.game_pacer.set_period_at_ns(period_ns, cpu::now_nanos());
         }
+        sess.bitrate_ctrl = Some(bitrate::Control::new(
+            new_stream.bitrate_bps,
+            bitrate::start_for(new_stream.bitrate_bps, is_cable, new_stream.refresh_hz),
+            new_stream.refresh_hz,
+        ));
         if !self.stream_prefs.predict_poses {
             sess.game_predictor.reset();
         }
@@ -3498,6 +3623,11 @@ impl VrHostState {
                 sess.timing.reset();
                 sess.game_horizon.clear();
                 sess.game_predictor.reset();
+                sess.game_pacer.reset_at_ns(now_ns);
+                sess.ltr.reset();
+                if let Some(ctrl) = sess.bitrate_ctrl.as_mut() {
+                    ctrl.hold();
+                }
                 let _ = sess
                     .core
                     .send_control(&HostMsg::GameRuns(runs), &mut out_tcp);
@@ -3529,6 +3659,15 @@ impl VrHostState {
                 );
             }
             for eye in outbound.eye_frames {
+                if !eye.meta.key && !sess.game_pacer.ready_at_ns(now_ns) {
+                    sess.sec_dropped = sess.sec_dropped.saturating_add(1);
+                    sess.paced_drops = sess.paced_drops.saturating_add(1);
+                    continue;
+                }
+                sess.game_pacer.spend_at_ns(now_ns);
+                sess.sec_sent = sess.sec_sent.saturating_add(1);
+                sess.ltr
+                    .note_sent_ns(eye.meta.frame, i64::from(eye.meta.frame), now_ns);
                 if eye.meta.tracking_sample != 0 {
                     sess.game_horizon
                         .note_eye_frame_sent(eye.meta.tracking_sample);
@@ -3620,11 +3759,39 @@ impl VrHostState {
                 }
             }
 
-            // 5. Periodic 1 Hz telemetry & catalog menu refresh
+            // 5. Periodic 1 Hz telemetry, adaptive congestion bitrate control, & catalog menu refresh
             if now_ns.saturating_sub(sess.last_menu_status_ns) >= MENU_STATUS_INTERVAL_NS {
                 sess.eyes.sample(now_ns);
                 sess.displays.sample(now_ns);
                 sess.last_menu_status_ns = now_ns;
+                let sec = bitrate::Second {
+                    frames: core::mem::take(&mut sess.sec_frames),
+                    missed: core::mem::take(&mut sess.sec_missed),
+                    sent: core::mem::take(&mut sess.sec_sent),
+                    dropped: core::mem::take(&mut sess.sec_dropped),
+                    network_ms: if sess.sec_network_ms_n > 0 {
+                        core::mem::take(&mut sess.sec_network_ms_sum)
+                            / f64::from(core::mem::take(&mut sess.sec_network_ms_n))
+                    } else {
+                        sess.sec_network_ms_sum = 0.0;
+                        0.0
+                    },
+                };
+                if vr_runtime::is_game_running()
+                    && self.stream_prefs.bitrate_mbps.is_none()
+                    && let Some(ctrl) = sess.bitrate_ctrl.as_mut()
+                    && let Some(change) = ctrl.tick(Some(sec))
+                {
+                    let target = ctrl.target();
+                    if let Some(stream) = sess.stream.as_mut() {
+                        stream.bitrate_bps = target;
+                    }
+                    vr_runtime::update_adaptive_bitrate(target);
+                    kprintln!(
+                        "[vr] adaptive bitrate -> {} Mbps ({change:?})",
+                        target / 1_000_000
+                    );
+                }
                 let status = build_menu_status_json(sess);
                 let _ = sess
                     .core
@@ -4049,6 +4216,14 @@ pub fn status_json() -> String {
                 "timing": timing_json(s),
                 "capture_source": s.capture_source.key(),
                 "sync_headset_captures": s.sync_headset_captures,
+                "sota": {
+                    "adaptive_bitrate_bps": s.bitrate_ctrl.as_ref().map(bitrate::Control::target),
+                    "bitrate_ceiling_bps": s.bitrate_ctrl.as_ref().map(bitrate::Control::ceiling),
+                    "paced_drops": s.paced_drops,
+                    "ltr_refreshes": s.ltr_refreshes_total,
+                    "idr_recoveries": s.idr_recoveries_total,
+                    "hand_fallback_frames": s.hand_fallback_frames,
+                },
             })
         });
         serde_json::json!({
@@ -4785,6 +4960,28 @@ fn pose_to_motion(m: MotionPose) -> Motion {
         },
         linear_velocity: m.linear_velocity,
         angular_velocity: m.angular_velocity,
+    }
+}
+
+fn wire_motion_to_core(m: &Motion) -> DeviceMotion {
+    DeviceMotion {
+        pose: CorePose {
+            orientation: Quat::from_array(m.pose.orientation).normalize(),
+            position: Vec3::from_array(m.pose.position),
+        },
+        linear_velocity: Vec3::from_array(m.linear_velocity),
+        angular_velocity: Vec3::from_array(m.angular_velocity),
+    }
+}
+
+fn core_motion_to_wire(m: &DeviceMotion) -> Motion {
+    Motion {
+        pose: Pose {
+            orientation: m.pose.orientation.to_array(),
+            position: m.pose.position.to_array(),
+        },
+        linear_velocity: m.linear_velocity.to_array(),
+        angular_velocity: m.angular_velocity.to_array(),
     }
 }
 

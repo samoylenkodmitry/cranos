@@ -107,6 +107,7 @@ struct HdaController {
     codec_addr: u8,
     codec_vendor: u32,
     dac_nids: Vec<u8>,
+    dac_amps: Vec<(u8, u32)>,
     pin_nids: Vec<u8>,
     corb_phys: u64,
     rirb_phys: u64,
@@ -319,7 +320,7 @@ impl HdaController {
         None
     }
 
-    fn configure_output_path(&mut self, pin_nid: u8, pincap: u32, path: &[(u8, u8)]) -> Option<u8> {
+    fn configure_output_path(&mut self, pin_nid: u8, pincap: u32, path: &[(u8, u8)]) -> Option<(u8, u32)> {
         // Power pin to D0
         let _ = self.verb(pin_nid, 0x70500);
         if let Some(&(_, first_idx)) = path.first() {
@@ -340,7 +341,7 @@ impl HdaController {
         // Unmute pin output amplifier
         let _ = self.verb(pin_nid, 0x3B000);
 
-        let mut dac_nid = None;
+        let mut dac_info = None;
         for i in 0..path.len() {
             let (nid, _) = path[i];
             let _ = self.verb(nid, 0x70500); // D0
@@ -359,19 +360,21 @@ impl HdaController {
                 // Configure Audio Output DAC: Stream 1, Channel 0, 48 kHz 16-bit stereo
                 let _ = self.verb(nid, 0x70600 | (STREAM_TAG << 4));
                 let _ = self.verb(nid, 0x20000 | (FMT_48KHZ_16BIT_STEREO as u32));
-                // Compute comfortable ~70% volume from Output Amp Capabilities (param 0x12)
+                // Set DAC hardware amp to 0 dB / max clean step; software mixer scales live volume
+                // and `set_hw_volume` tracks user Master Volume + Mute on hardware DAC amps.
                 let amp_cap = self.get_param(nid, 0x12);
                 let nsteps = (amp_cap >> 8) & 0x7F;
+                let init_vol = crate::audio::config().volume_pct as u32;
                 let gain = if nsteps > 0 {
-                    ((nsteps * 70) / 100).clamp(1, nsteps).min(0x7F)
+                    ((nsteps * init_vol) / 100).min(nsteps).min(0x7F)
                 } else {
                     0
                 };
                 let _ = self.verb(nid, 0x3B000 | gain);
-                dac_nid = Some(nid);
+                dac_info = Some((nid, nsteps));
             }
         }
-        dac_nid
+        dac_info
     }
 
     fn stop_stream(&self) -> bool {
@@ -616,6 +619,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
             codec_addr: cad,
             codec_vendor: 0,
             dac_nids: Vec::new(),
+            dac_amps: Vec::new(),
             pin_nids: Vec::new(),
             corb_phys,
             rirb_phys,
@@ -700,13 +704,14 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
         for (_, pin_nid, pincap) in candidate_pins {
             let mut visited = Vec::new();
             if let Some(path) = ctrl.find_dac_path(pin_nid, 0, &mut visited)
-                && let Some(dac) = ctrl.configure_output_path(pin_nid, pincap, &path)
+                && let Some((dac, nsteps)) = ctrl.configure_output_path(pin_nid, pincap, &path)
             {
                 if !ctrl.pin_nids.contains(&pin_nid) {
                     ctrl.pin_nids.push(pin_nid);
                 }
                 if !ctrl.dac_nids.contains(&dac) {
                     ctrl.dac_nids.push(dac);
+                    ctrl.dac_amps.push((dac, nsteps));
                 }
             }
         }
@@ -759,6 +764,8 @@ pub fn init(pml4_phys: u64) -> bool {
                 *(&raw mut HDA_STATE) = Some(ctrl);
             }
             HDA_READY.store(true, Ordering::Release);
+            let cfg = crate::audio::config();
+            crate::audio::sync_from_system_config(cfg);
             return true;
         }
     }
@@ -804,6 +811,47 @@ pub fn claimed_pci_bdf() -> Option<(u8, u8, u8)> {
 }
 
 /// Immediately halts active HDA output DMA (safe to invoke on reboot/panic/ESC).
+/// Programs real Intel HDA DAC output amplifier gain and mute bits across all configured DACs.
+pub fn set_hw_volume(volume_pct: u8, muted: bool) {
+    if !is_ready() {
+        return;
+    }
+    let vol = u32::from(volume_pct.min(100));
+    unsafe {
+        if let Some(c) = (*(&raw mut HDA_STATE)).as_mut() {
+            let amps = c.dac_amps.clone();
+            for (nid, nsteps) in amps {
+                let payload = if muted || vol == 0 {
+                    0x3B080u32 // Output Left+Right amp mute bit (bit 7)
+                } else {
+                    let gain = if nsteps > 0 {
+                        ((nsteps * vol) / 100).min(nsteps).min(0x7F)
+                    } else {
+                        0
+                    };
+                    0x3B000u32 | gain
+                };
+                let _ = c.verb(nid, payload);
+            }
+        }
+    }
+}
+
+/// Stops local Intel HDA DMA playback without clearing CranVR headset audio state.
+pub fn stop_speakers_only() {
+    if !is_ready() {
+        return;
+    }
+    unsafe {
+        if let Some(c) = (*(&raw const HDA_STATE)).as_ref() {
+            let sd = c.sd_out_base;
+            let ctl = mmio_r32(sd, SD_CTL);
+            mmio_w32(sd, SD_CTL, ctl & !(1 << 1));
+            stream::RUNNING.store(false, Ordering::Release);
+        }
+    }
+}
+
 pub fn stop() {
     ASYNC_STOP_NS.store(0, Ordering::Release);
     if !is_ready() {
@@ -1122,29 +1170,37 @@ impl Output {
         {
             return Err(OutputError::Busy);
         }
-        // The device sees only its own DMA allocation. A zero tail keeps the
-        // clip from looping immediately if the desktop misses its deadline.
-        unsafe {
-            let c = (*(&raw const HDA_STATE)).as_ref().ok_or(OutputError::Unavailable)?;
-            if !c.dma_verified {
-                return Err(OutputError::Unavailable);
-            }
-            if !c.stop_stream() {
-                return Err(OutputError::Timeout);
-            }
-            let dst = c.pcm_phys as *mut u8;
-            core::ptr::copy_nonoverlapping(pcm.as_ptr(), dst, pcm.len());
-            core::ptr::write_bytes(dst.add(pcm.len()), 0, PCM_BUF_BYTES - pcm.len());
-            if !c.reset_and_start_stream(PCM_BUF_BYTES) {
-                return Err(OutputError::Timeout);
-            }
+        let (to_speakers, to_headset) = crate::audio::effective_sinks();
+        if !to_speakers && !to_headset {
+            return Ok(());
         }
-        let frames = pcm.len() / FRAME_BYTES;
-        let duration = frames as u64 * 1_000_000_000 / SAMPLE_RATE as u64;
         let now = cpu::now_nanos();
-        crate::vr_runtime::push_host_pcm_s16le(pcm, now);
-        OWNER.store(self.0, Ordering::Release);
-        ASYNC_STOP_NS.store(now + duration + 8_000_000, Ordering::Release);
+        if to_speakers {
+            // The device sees only its own DMA allocation. A zero tail keeps the
+            // clip from looping immediately if the desktop misses its deadline.
+            unsafe {
+                let c = (*(&raw const HDA_STATE)).as_ref().ok_or(OutputError::Unavailable)?;
+                if !c.dma_verified {
+                    return Err(OutputError::Unavailable);
+                }
+                if !c.stop_stream() {
+                    return Err(OutputError::Timeout);
+                }
+                let dst = c.pcm_phys as *mut u8;
+                core::ptr::copy_nonoverlapping(pcm.as_ptr(), dst, pcm.len());
+                core::ptr::write_bytes(dst.add(pcm.len()), 0, PCM_BUF_BYTES - pcm.len());
+                if !c.reset_and_start_stream(PCM_BUF_BYTES) {
+                    return Err(OutputError::Timeout);
+                }
+            }
+            let frames = pcm.len() / FRAME_BYTES;
+            let duration = frames as u64 * 1_000_000_000 / SAMPLE_RATE as u64;
+            OWNER.store(self.0, Ordering::Release);
+            ASYNC_STOP_NS.store(now + duration + 8_000_000, Ordering::Release);
+        }
+        if to_headset {
+            crate::vr_runtime::push_host_pcm_s16le(pcm, now);
+        }
         Ok(())
     }
 }
@@ -1159,43 +1215,60 @@ impl Drop for Output {
 /// Used by `cranpose-audio`'s bare-metal output backend (`demo_host`) without allocating.
 #[allow(dead_code)]
 pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
-    if !is_ready() || samples.len() < 2 {
+    let (to_speakers, to_headset) = crate::audio::effective_sinks();
+    if (!to_speakers && !to_headset) || samples.len() < 2 {
         return false;
     }
-    unsafe {
-        let Some(c) = (*(&raw const HDA_STATE)).as_ref() else {
-            return false;
-        };
-        let max_samples = (PCM_BUF_BYTES / 2) & !1usize;
-        let count = samples.len().min(max_samples) & !1usize;
-        if count == 0 {
-            return false;
+    let cfg = crate::audio::config();
+    let gain = f32::from(cfg.volume_pct.min(100)) / 100.0;
+    if to_speakers {
+        unsafe {
+            let Some(c) = (*(&raw const HDA_STATE)).as_ref() else {
+                return false;
+            };
+            let max_samples = (PCM_BUF_BYTES / 2) & !1usize;
+            let count = samples.len().min(max_samples) & !1usize;
+            if count == 0 {
+                return false;
+            }
+            if !c.stop_stream() {
+                return false;
+            }
+            let dst = c.pcm_phys as *mut i16;
+            for (i, &s) in samples[..count].iter().enumerate() {
+                let clamped = (s * gain).clamp(-1.0, 1.0);
+                dst.add(i).write_volatile((clamped * 32767.0) as i16);
+            }
+            let bytes = count * 2;
+            let frames = (count / 2) as u64;
+            let actual_ms = (frames * 1000) / 48_000;
+            let pcm_slice = core::slice::from_raw_parts(c.pcm_phys as *const u8, bytes);
+            if !c.reset_and_start_stream(bytes) {
+                return false;
+            }
+            let now = cpu::now_nanos();
+            if to_headset {
+                crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
+            }
+            ASYNC_STOP_NS.store(now + (actual_ms + 8) * 1_000_000, Ordering::Release);
+            return true;
         }
-        if !c.stop_stream() {
-            return false;
-        }
-        let dst = c.pcm_phys as *mut i16;
-        for (i, &s) in samples[..count].iter().enumerate() {
-            let clamped = s.clamp(-1.0, 1.0);
-            dst.add(i).write_volatile((clamped * 32767.0) as i16);
-        }
-        let bytes = count * 2;
-        let frames = (count / 2) as u64;
-        let actual_ms = (frames * 1000) / 48_000;
-        let pcm_slice = core::slice::from_raw_parts(c.pcm_phys as *const u8, bytes);
-        if !c.reset_and_start_stream(bytes) {
-            return false;
-        }
-        let now = cpu::now_nanos();
-        crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
-        ASYNC_STOP_NS.store(now + (actual_ms + 8) * 1_000_000, Ordering::Release);
-        true
     }
+    // Headset-only path when speakers are disabled or HDA hardware is absent.
+    let count = samples.len().min(PCM_BUF_BYTES / 2) & !1usize;
+    let mut pcm = Vec::with_capacity(count * 2);
+    for &s in &samples[..count] {
+        let clamped = (s * gain).clamp(-1.0, 1.0);
+        pcm.extend_from_slice(&((clamped * 32767.0) as i16).to_le_bytes());
+    }
+    crate::vr_runtime::push_host_pcm_s16le(&pcm, cpu::now_nanos());
+    true
 }
 
 /// Fires a non-blocking hardware DMA sound effect (single tone).
 pub fn play_sfx_async(freq_hz: f64, ms: u32, wave: WaveKind) -> bool {
-    if !is_ready() {
+    let (to_speakers, to_headset) = crate::audio::effective_sinks();
+    if !to_speakers && !to_headset {
         return false;
     }
     let mut ev = StepEvent::empty(ms.clamp(15, 2200));
@@ -1207,7 +1280,8 @@ pub fn play_sfx_async(freq_hz: f64, ms: u32, wave: WaveKind) -> bool {
 
 /// Fires a non-blocking polyphonic chord + drum hit (e.g. `"K+H+C3+E3+G3"`).
 pub fn play_chord_async(spec: &str, ms: u32, wave: WaveKind) -> bool {
-    if !is_ready() {
+    let (to_speakers, to_headset) = crate::audio::effective_sinks();
+    if !to_speakers && !to_headset {
         return false;
     }
     let ev = parse_step_event(spec, ms, wave);
@@ -1223,22 +1297,36 @@ pub fn play_drum_async(kind: &str) -> bool {
 }
 
 fn play_event_async(ev: StepEvent) -> bool {
-    unsafe {
-        let Some(c) = (*(&raw const HDA_STATE)).as_ref() else {
-            return false;
-        };
-        if !c.stop_stream() {
-            return false;
-        }
-        let (bytes, actual_ms) = render_events_into_pcm(c.pcm_phys, &[ev], 0.70);
-        let pcm_slice = core::slice::from_raw_parts(c.pcm_phys as *const u8, bytes);
-        if !c.reset_and_start_stream(bytes) {
-            return false;
-        }
-        let now = cpu::now_nanos();
-        crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
-        ASYNC_STOP_NS.store(now + (actual_ms + 15) * 1_000_000, Ordering::Release);
+    let (to_speakers, to_headset) = crate::audio::effective_sinks();
+    if !to_speakers && !to_headset {
+        return false;
     }
+    let cfg = crate::audio::config();
+    let vol = (f64::from(cfg.volume_pct.min(100)) / 100.0) * 0.70;
+    if to_speakers {
+        unsafe {
+            let Some(c) = (*(&raw const HDA_STATE)).as_ref() else {
+                return false;
+            };
+            if !c.stop_stream() {
+                return false;
+            }
+            let (bytes, actual_ms) = render_events_into_pcm(c.pcm_phys, &[ev], vol);
+            let pcm_slice = core::slice::from_raw_parts(c.pcm_phys as *const u8, bytes);
+            if !c.reset_and_start_stream(bytes) {
+                return false;
+            }
+            let now = cpu::now_nanos();
+            if to_headset {
+                crate::vr_runtime::push_host_pcm_s16le(pcm_slice, now);
+            }
+            ASYNC_STOP_NS.store(now + (actual_ms + 15) * 1_000_000, Ordering::Release);
+        }
+        return true;
+    }
+    let mut scratch = alloc::vec![0u8; PCM_BUF_BYTES];
+    let (bytes, _) = render_events_into_pcm(scratch.as_mut_ptr() as u64, &[ev], vol);
+    crate::vr_runtime::push_host_pcm_s16le(&scratch[..bytes], cpu::now_nanos());
     true
 }
 

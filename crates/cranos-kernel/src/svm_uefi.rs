@@ -1,0 +1,2592 @@
+//! Bare-metal AMD `SVM` UEFI (`OVMF.fd`) and Windows 11 guest hypervisor engine.
+//!
+//! Boots standard x86-64 UEFI firmware straight from the 16-bit real-mode reset vector
+//! (`CS=0xF000, base=0xFFFF_0000, RIP=0xFFF0`) through 32-bit PEI into 64-bit DXE and
+//! Windows 11 (`bootmgfw.efi` -> `winload.efi` -> `ntoskrnl.exe`) using:
+//! - Sparse 2 MiB demand-paged AMD `NPT` (dynamic RAM + OVMF flash + 16 MiB Bochs VBE FB)
+//! - Q35 virtual PCIe bus (`00:00.0` MCH, `00:02.0` Bochs VBE, `00:03.0` Virtual NVMe, `00:1F.0` LPC)
+//! - Inbox-driver NVMe 1.4 controller (`NvmExpressDxe` & Windows `stornvme.sys`) with CoW protection
+//! - ACPI 2.0+ (`RSDP/XSDT/FADT/MADT/MCFG/HPET/DSDT`) delivered via QEMU `fw_cfg` DMA
+//! - Intel 82093AA I/O APIC, xAPIC/x2APIC, Virtual HPET, CMOS/RTC, Hyper-V enlightenments
+//! - Live CranOS desktop window output via `live_window::publish_cpu_xrgb`
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::arch::asm;
+use core::arch::x86_64::{__cpuid_count, _rdtsc};
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll, Waker};
+
+use cranos_runtime::frame_pool::SparseVmId;
+use cranos_runtime::guest_acpi::{
+    ACPI_ECAM_BASE, ACPI_ECAM_SIZE, ACPI_RESET_PORT, GuestAcpiConfig,
+};
+use cranos_runtime::guest_mem::GuestMemTable;
+use cranos_runtime::guest_memory::{GuestRamLayout, MAX_GUEST_RAM_MIB};
+use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
+use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
+use cranos_runtime::pci_passthrough::AccessWidth;
+use cranos_runtime::surface::{KEY, convert_xrgb};
+use cranos_runtime::virtual_nvme::{
+    NVME_SECTOR_BYTES, NvmeBackend, NvmeGuestMem, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
+};
+use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
+use cranos_runtime::vlapic::{
+    APIC_BASE_EN, APIC_BASE_EXTD, VirtualLapic, X2APIC_MSR_BASE, X2APIC_MSR_END,
+};
+use cranos_runtime::win_platform::{
+    AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsVbe, FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT,
+    FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg, HPET_MMIO_BASE, HPET_MMIO_SIZE, HyperVState,
+    RtcUtc, VBE_DISPI_DATA_PORT, VBE_DISPI_INDEX_PORT, VirtualCmos, VirtualHpet,
+};
+
+use crate::npt::NptTable;
+use crate::svm::{
+    ControlPagesLease, EFER_LMA, EFER_SVME, GuestRegs, INTERCEPT_XSETBV, MSR_EFER,
+    MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR3, SAVE_CR4, SAVE_CS, SAVE_DR6, SAVE_DR7,
+    SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_G_PAT, SAVE_GDTR, SAVE_GS, SAVE_IDTR, SAVE_LDTR,
+    SAVE_RAX, SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SS, SAVE_TR, Uart16550, V_INTR_MASKING,
+    VMCB_CLEAN, VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1, VMCB_EXITINFO2, VMCB_EXITINTINFO,
+    VMCB_GUEST_ASID, VMCB_INT_CTL, VMCB_INT_SHADOW, VMCB_INTERCEPT_EXCEPTIONS,
+    VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA, VMCB_MSRPM_BASE_PA, VMCB_N_CR3,
+    VMCB_NEXT_RIP, VMCB_NP_ENABLE, VMCB_TLB_CONTROL, VMCB_TSC_OFFSET, VMEXIT_CPUID, VMEXIT_HLT,
+    VMEXIT_INTR, VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL,
+    VMEXIT_XSETBV, XsaveState, handle_guest_xsetbv, probe_host_xsave_avx, rd_u16, rd_u64,
+    rdmsr, require_svm_caps, run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, wrmsr,
+};
+use crate::sync::SpinMutex;
+use crate::{cpu, kprintln, live_window, mem};
+
+const MAX_OVMF_BYTES: usize = 8 << 20;
+const LAPIC_BASE: u64 = 0xFEE0_0000;
+const LAPIC_END: u64 = LAPIC_BASE + 0x1000;
+const BOCHS_FB_FRAMES: usize = (BOCHS_FB_SIZE / PAGE_2M) as usize;
+const MAX_DEBUG_LOG_BYTES: usize = 32 * 1024;
+const MAX_COW_PAGES: usize = 16_384; // 64 MiB safe in-RAM CoW overlay cap
+const VMEXIT_SHUTDOWN: u64 = 0x7F;
+const VMEXIT_VINTR: u64 = 0x64;
+const INTERCEPT_VINTR: u32 = 1 << 4;
+const V_IRQ_ARM: u32 = V_INTR_MASKING | (1 << 8) | (0xF << 16) | (1 << 20);
+const BASE_MISC1_INTERCEPTS: u32 =
+    (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31);
+const SLICE_BUDGET_NS: u64 = 4_000_000; // 4 ms cooperative slice so desktop stays 60+ fps
+const SLICE_MAX_EXITS: u32 = 2048; // Hard exit cap per cooperative slice (never starve Core 0)
+const FB_PRESENT_INTERVAL_NS: u64 = 16_666_667; // 60 Hz desktop window refresh
+const DEFAULT_FIRMWARE_PATH: &str = "vol0:/cranos/OVMF.fd";
+
+static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
+static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
+static UEFI_BG_TASK: SpinMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>> =
+    SpinMutex::new(None);
+
+/// Returns `true` while a UEFI / Windows 11 guest VM is actively executing.
+pub fn is_running() -> bool {
+    UEFI_RUNNING.load(Ordering::Acquire) || UEFI_BG_TASK.lock().is_some()
+}
+
+/// Spawns a UEFI / Windows 11 guest VM into the background desktop loop so the CranOS compositor
+/// presents its Bochs VBE GOP window live at 60 Hz while staying responsive to HTTP and input.
+pub fn spawn_background(
+    firmware_path: Option<String>,
+    disk_spec: Option<String>,
+    mem_mib: usize,
+    max_ms: u64,
+    open_window: bool,
+    title: Option<String>,
+) -> Result<String, String> {
+    let _caps = require_svm_caps()?;
+    if is_running() {
+        return Err(String::from(
+            "A UEFI / Windows VM is already running (POST /vm/uefi/stop first).",
+        ));
+    }
+    let fut = Box::pin(async move {
+        if let Err(err) = boot_uefi_vm_http(
+            firmware_path.as_deref(),
+            disk_spec.as_deref(),
+            mem_mib,
+            max_ms,
+            open_window,
+            title.as_deref(),
+        )
+        .await
+        {
+            let mut st = UEFI_STATUS.lock();
+            st.running = false;
+            st.last_error = err.clone();
+            kprintln!("[uefi] background VM error: {err}");
+        }
+    });
+    *UEFI_BG_TASK.lock() = Some(fut);
+    Ok(String::from(
+        "{\"ok\":true,\"started\":true,\"background\":true,\"status\":\"/vm/uefi/status\"}\n",
+    ))
+}
+
+/// Advances any background UEFI / Windows 11 guest VM by one 4 ms cooperative slice on BSP.
+pub fn poll() {
+    let mut task = UEFI_BG_TASK.lock().take();
+    if let Some(mut fut) = task.take() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        if matches!(fut.as_mut().poll(&mut cx), Poll::Pending) {
+            *UEFI_BG_TASK.lock() = Some(fut);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct UefiStatus {
+    running: bool,
+    firmware: String,
+    disk: String,
+    mem_mib: usize,
+    exits: u64,
+    elapsed_ms: u64,
+    vbe_enabled: bool,
+    vbe_width: u16,
+    vbe_height: u16,
+    vbe_bpp: u16,
+    bochs_fb_gpa: u64,
+    nvme_bar_gpa: u64,
+    nvme_reads: u64,
+    nvme_writes: u64,
+    frames_presented: u64,
+    shutdown_reason: String,
+    last_error: String,
+    last_exit_code: u64,
+    last_rip: u64,
+    debug_tail: String,
+    serial_tail: String,
+}
+
+static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
+    running: false,
+    firmware: String::new(),
+    disk: String::new(),
+    mem_mib: 0,
+    exits: 0,
+    elapsed_ms: 0,
+    vbe_enabled: false,
+    vbe_width: 0,
+    vbe_height: 0,
+    vbe_bpp: 0,
+    bochs_fb_gpa: 0,
+    nvme_bar_gpa: 0,
+    nvme_reads: 0,
+    nvme_writes: 0,
+    frames_presented: 0,
+    shutdown_reason: String::new(),
+    last_error: String::new(),
+    last_exit_code: 0,
+    last_rip: 0,
+    debug_tail: String::new(),
+    serial_tail: String::new(),
+});
+
+/// Requests clean termination of any running UEFI / Windows 11 guest VM.
+pub fn request_stop() -> bool {
+    if UEFI_RUNNING.load(Ordering::Acquire) {
+        UEFI_STOP_REQ.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns live JSON telemetry for `GET /vm/uefi/status`.
+pub fn status_json() -> String {
+    let st = UEFI_STATUS.lock();
+    serde_json::json!({
+        "running": st.running,
+        "firmware": st.firmware,
+        "disk": st.disk,
+        "mem_mib": st.mem_mib,
+        "exits": st.exits,
+        "elapsed_ms": st.elapsed_ms,
+        "vbe": {
+            "enabled": st.vbe_enabled,
+            "width": st.vbe_width,
+            "height": st.vbe_height,
+            "bpp": st.vbe_bpp,
+        },
+        "bochs_fb_gpa": format!("{:#x}", st.bochs_fb_gpa),
+        "nvme_bar_gpa": format!("{:#x}", st.nvme_bar_gpa),
+        "nvme_reads": st.nvme_reads,
+        "nvme_writes": st.nvme_writes,
+        "frames_presented": st.frames_presented,
+        "shutdown_reason": st.shutdown_reason,
+        "last_error": st.last_error,
+        "last_exit_code": format!("{:#x}", st.last_exit_code),
+        "last_rip": format!("{:#x}", st.last_rip),
+        "debug_tail": st.debug_tail,
+        "serial_tail": st.serial_tail,
+    })
+    .to_string()
+}
+
+struct SparseVmFramesGuard(SparseVmId);
+
+impl Drop for SparseVmFramesGuard {
+    fn drop(&mut self) {
+        let _ = mem::release_all_sparse_guest_frames(self.0);
+    }
+}
+
+struct RunningFlagGuard;
+
+impl Drop for RunningFlagGuard {
+    fn drop(&mut self) {
+        UEFI_RUNNING.store(false, Ordering::Release);
+        UEFI_STOP_REQ.store(false, Ordering::Release);
+        UEFI_STATUS.lock().running = false;
+    }
+}
+
+struct SvmEferGuard {
+    orig_efer: u64,
+}
+
+impl SvmEferGuard {
+    unsafe fn enable(hsave_pa: u64) -> Self {
+        let orig_efer = unsafe { rdmsr(MSR_EFER) };
+        if (orig_efer & EFER_SVME) == 0 {
+            unsafe { wrmsr(MSR_EFER, orig_efer | EFER_SVME) };
+        }
+        unsafe { wrmsr(MSR_VM_HSAVE_PA, hsave_pa) };
+        Self { orig_efer }
+    }
+}
+
+impl Drop for SvmEferGuard {
+    fn drop(&mut self) {
+        if (self.orig_efer & EFER_SVME) == 0 {
+            unsafe { wrmsr(MSR_EFER, self.orig_efer) };
+        }
+    }
+}
+
+/// Heap-allocated 64-byte-aligned execution state so `boot_uefi_vm_http`'s `async` frame stays
+/// tiny on the kernel stack and `XSAVEOPT64`/`XSAVE64` pointers are strictly 64-byte aligned.
+#[repr(C, align(64))]
+struct UefiExecBox {
+    host_xs: XsaveState,
+    guest_xs: XsaveState,
+    regs: GuestRegs,
+    pci: VirtualPciBus,
+    vbe: BochsVbe,
+    nvme: VirtualNvme,
+    ioapic: VirtualIoapic,
+    lapic: VirtualLapic,
+    hpet: VirtualHpet,
+    acpi_pm: AcpiPm,
+    cmos: VirtualCmos,
+    hyperv: HyperVState,
+    legacy: LegacyPcState,
+    mtrrs: ShadowMtrrs,
+    uart: Uart16550,
+    fw_cfg: FwCfg,
+}
+
+/// Non-destructive NVMe storage backend:
+/// - `Empty`: 0 sectors (pure OVMF firmware boot / UEFI shell)
+/// - `FileCow`: reads an ext4 disk image (`vol0:/cranos/win11.img`) with an in-RAM 4 KiB CoW overlay
+/// - `RawDiskCow`: reads a physical host NVMe drive (`disk:0` or `disk:1`) read-only with an in-RAM
+///   4 KiB CoW overlay so host Windows 11 partitions are NEVER mutated on physical media.
+enum UefiDiskBacking {
+    Empty,
+    FileCow {
+        file: crate::ext4::OpenFile,
+        total_sectors: u64,
+        cow: BTreeMap<u64, Box<[u8; 4096]>>,
+        reads: u64,
+        writes: u64,
+    },
+    RawDiskCow {
+        disk_idx: usize,
+        total_sectors: u64,
+        cow: BTreeMap<u64, Box<[u8; 4096]>>,
+        reads: u64,
+        writes: u64,
+    },
+}
+
+impl UefiDiskBacking {
+    fn open(spec: Option<&str>) -> Result<Self, String> {
+        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::Empty);
+        };
+        if let Some(idx_str) = raw.strip_prefix("disk:") {
+            let disk_idx = idx_str
+                .parse::<usize>()
+                .map_err(|_| format!("invalid disk index in '{raw}'"))?;
+            let info = crate::nvme::disk_info(disk_idx)
+                .ok_or_else(|| format!("NVMe disk:{disk_idx} not found"))?;
+            let total_sectors = (info.total_sectors * (info.sector_size as u64)) / NVME_SECTOR_BYTES;
+            return Ok(Self::RawDiskCow {
+                disk_idx,
+                total_sectors,
+                cow: BTreeMap::new(),
+                reads: 0,
+                writes: 0,
+            });
+        }
+        let file = crate::ext4::OpenFile::open(raw)
+            .map_err(|e| format!("failed to open disk image '{raw}': {e}"))?;
+        let total_sectors = file.size() / NVME_SECTOR_BYTES;
+        Ok(Self::FileCow {
+            file,
+            total_sectors,
+            cow: BTreeMap::new(),
+            reads: 0,
+            writes: 0,
+        })
+    }
+
+    fn stats(&self) -> (u64, u64) {
+        match self {
+            Self::Empty => (0, 0),
+            Self::FileCow { reads, writes, .. } | Self::RawDiskCow { reads, writes, .. } => {
+                (*reads, *writes)
+            }
+        }
+    }
+
+    fn read_backing_page(&mut self, page_idx: u64, dst: &mut [u8; 4096]) -> bool {
+        let byte_off = page_idx.saturating_mul(4096);
+        match self {
+            Self::Empty => {
+                dst.fill(0);
+                false
+            }
+            Self::FileCow { file, .. } => {
+                dst.fill(0);
+                let mut got = 0usize;
+                while got < 4096 {
+                    match file.read_at(byte_off + got as u64, &mut dst[got..]) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(_) => return false,
+                    }
+                }
+                true
+            }
+            Self::RawDiskCow { disk_idx, .. } => {
+                crate::nvme::read_bytes(*disk_idx, byte_off, dst).is_ok()
+            }
+        }
+    }
+}
+
+impl NvmeBackend for UefiDiskBacking {
+    fn total_sectors(&self) -> u64 {
+        match self {
+            Self::Empty => 0,
+            Self::FileCow { total_sectors, .. } | Self::RawDiskCow { total_sectors, .. } => {
+                *total_sectors
+            }
+        }
+    }
+
+    fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
+        let total = self.total_sectors();
+        let sectors = (dst.len() as u64) / NVME_SECTOR_BYTES;
+        if total == 0 || lba.saturating_add(sectors) > total {
+            return false;
+        }
+        let mut off = lba * NVME_SECTOR_BYTES;
+        let mut pos = 0usize;
+        let mut page_buf = [0u8; 4096];
+        while pos < dst.len() {
+            let page_idx = off >> 12;
+            let page_off = (off & 4095) as usize;
+            let take = (dst.len() - pos).min(4096 - page_off);
+            let cow_hit = match self {
+                Self::Empty => None,
+                Self::FileCow { cow, .. } | Self::RawDiskCow { cow, .. } => cow.get(&page_idx),
+            };
+            if let Some(page) = cow_hit {
+                dst[pos..pos + take].copy_from_slice(&page[page_off..page_off + take]);
+            } else {
+                if !self.read_backing_page(page_idx, &mut page_buf) {
+                    return false;
+                }
+                dst[pos..pos + take].copy_from_slice(&page_buf[page_off..page_off + take]);
+            }
+            off += take as u64;
+            pos += take;
+        }
+        match self {
+            Self::FileCow { reads, .. } | Self::RawDiskCow { reads, .. } => {
+                *reads = reads.saturating_add(1);
+            }
+            Self::Empty => {}
+        }
+        true
+    }
+
+    fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
+        let total = self.total_sectors();
+        let sectors = (src.len() as u64) / NVME_SECTOR_BYTES;
+        if total == 0 || lba.saturating_add(sectors) > total {
+            return false;
+        }
+        let mut off = lba * NVME_SECTOR_BYTES;
+        let mut pos = 0usize;
+        while pos < src.len() {
+            let page_idx = off >> 12;
+            let page_off = (off & 4095) as usize;
+            let take = (src.len() - pos).min(4096 - page_off);
+            let already = match self {
+                Self::Empty => return false,
+                Self::FileCow { cow, .. } | Self::RawDiskCow { cow, .. } => {
+                    cow.contains_key(&page_idx)
+                }
+            };
+            if !already {
+                let mut page = Box::new([0u8; 4096]);
+                if !self.read_backing_page(page_idx, &mut page) {
+                    return false;
+                }
+                let cow = match self {
+                    Self::FileCow { cow, .. } | Self::RawDiskCow { cow, .. } => cow,
+                    Self::Empty => return false,
+                };
+                if cow.len() >= MAX_COW_PAGES {
+                    return false;
+                }
+                cow.insert(page_idx, page);
+            }
+            let cow = match self {
+                Self::FileCow { cow, .. } | Self::RawDiskCow { cow, .. } => cow,
+                Self::Empty => return false,
+            };
+            if let Some(page) = cow.get_mut(&page_idx) {
+                page[page_off..page_off + take].copy_from_slice(&src[pos..pos + take]);
+            }
+            off += take as u64;
+            pos += take;
+        }
+        match self {
+            Self::FileCow { writes, .. } | Self::RawDiskCow { writes, .. } => {
+                *writes = writes.saturating_add(1);
+            }
+            Self::Empty => {}
+        }
+        true
+    }
+}
+
+/// Demand-paging wrapper around `NptTable` + `GuestMemTable` so `NvmeGuestMem`
+/// can fault demand-zeroed guest RAM chunks cleanly during NVMe DMA completions.
+struct SharedNvmeMem<'a> {
+    npt: &'a mut NptTable,
+    mem: &'a GuestMemTable,
+    vm_id: SparseVmId,
+}
+
+impl NvmeGuestMem for SharedNvmeMem<'_> {
+    fn read_gpa(&self, gpa: u64, dst: &mut [u8]) -> bool {
+        if self.mem.layout().gpa_to_offset(gpa, dst.len()).is_none() {
+            return false;
+        }
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let cur = gpa + pos as u64;
+            let rem = dst.len() - pos;
+            if let Some((hpa, avail)) = self.mem.translate_chunk(cur, rem) {
+                let take = avail.min(rem);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(hpa as *const u8, dst[pos..].as_mut_ptr(), take);
+                }
+                pos += take;
+            } else {
+                let page_rem = (PAGE_2M - (cur & (PAGE_2M - 1))) as usize;
+                let take = rem.min(page_rem);
+                dst[pos..pos + take].fill(0);
+                pos += take;
+            }
+        }
+        true
+    }
+
+    fn write_gpa(&mut self, gpa: u64, src: &[u8]) -> bool {
+        if self.mem.layout().gpa_to_offset(gpa, src.len()).is_none() {
+            return false;
+        }
+        if self
+            .npt
+            .ensure_ram_range_mapped_with(gpa, src.len(), || mem::alloc_sparse_guest_frame(self.vm_id))
+            .is_err()
+        {
+            return false;
+        }
+        unsafe { self.mem.write_bytes(gpa, src) }
+    }
+}
+
+#[inline]
+fn set_irr_bit(irr: &mut [u64; 4], vec: u8) {
+    irr[(vec >> 6) as usize] |= 1u64 << (vec & 63);
+}
+
+#[inline]
+fn clear_irr_bit(irr: &mut [u64; 4], vec: u8) {
+    irr[(vec >> 6) as usize] &= !(1u64 << (vec & 63));
+}
+
+/// Minimal 8259 PIC + 8254 PIT + i8042 PS/2 keyboard state for OVMF & Windows boot compatibility.
+struct LegacyPcState {
+    pic_imr_master: u8,
+    pic_imr_slave: u8,
+    port61: u8,
+    a20_port92: u8,
+    pit_latch: [u16; 3],
+    pit_toggle: [bool; 3],
+    ps2_out: VecDeque<u8>,
+    ps2_cmd: u8,
+    ps2_status_cfg: u8,
+    vga_misc: u8,
+    vga_seq_idx: u8,
+    vga_crtc_idx: u8,
+    vga_attr_flip: bool,
+}
+
+impl LegacyPcState {
+    fn new() -> Self {
+        Self {
+            pic_imr_master: 0xFF,
+            pic_imr_slave: 0xFF,
+            port61: 0x00,
+            a20_port92: 0x02, // A20 enabled
+            pit_latch: [0xFFFF; 3],
+            pit_toggle: [false; 3],
+            ps2_out: VecDeque::new(),
+            ps2_cmd: 0,
+            ps2_status_cfg: 0x45,
+            vga_misc: 0x67,
+            vga_seq_idx: 0,
+            vga_crtc_idx: 0,
+            vga_attr_flip: false,
+        }
+    }
+
+    fn push_scancode(&mut self, scancode: u8, pressed: bool) {
+        if self.ps2_out.len() < 64 {
+            let code = if pressed { scancode } else { scancode | 0x80 };
+            self.ps2_out.push_back(code);
+        }
+    }
+
+    fn read_port(&mut self, port: u16, now_ns: u64) -> u8 {
+        match port {
+            0x0021 => self.pic_imr_master,
+            0x00A1 => self.pic_imr_slave,
+            0x0040..=0x0042 => {
+                let ch = (port - 0x40) as usize;
+                // 1.193182 MHz PIT down-counter
+                let ticks = ((u128::from(now_ns) * 1_193_182) / 1_000_000_000) as u16;
+                let val = 0xFFFFu16.wrapping_sub(ticks);
+                self.pit_toggle[ch] = !self.pit_toggle[ch];
+                if self.pit_toggle[ch] {
+                    (val & 0xFF) as u8
+                } else {
+                    (val >> 8) as u8
+                }
+            }
+            0x0060 => self.ps2_out.pop_front().unwrap_or(0),
+            0x0061 => {
+                // Bit 4 toggles every ~15.085 us (DRAM refresh); Bit 5 = PIT ch2 output.
+                let toggle = ((now_ns / 15_085) & 1) as u8;
+                (self.port61 & 0x0F) | (toggle << 4) | (1 << 5)
+            }
+            0x0064 => {
+                let mut st = 0x14u8; // system flag + keyboard unlocked
+                if !self.ps2_out.is_empty() {
+                    st |= 0x01; // output buffer full
+                }
+                st
+            }
+            0x0092 => self.a20_port92,
+            0x03CC => self.vga_misc,
+            0x03DA => {
+                self.vga_attr_flip = false;
+                // Toggle retrace bits so VGA/OVMF waits never spin forever.
+                if ((now_ns / 8_000_000) & 1) == 0 { 0x09 } else { 0x00 }
+            }
+            _ => 0x00,
+        }
+    }
+
+    fn write_port(&mut self, port: u16, val: u8) {
+        match port {
+            0x0021 => self.pic_imr_master = val,
+            0x00A1 => self.pic_imr_slave = val,
+            0x0040..=0x0042 => {
+                let ch = (port - 0x40) as usize;
+                self.pit_latch[ch] = u16::from(val);
+            }
+            0x0043 => {
+                let ch = ((val >> 6) & 3) as usize;
+                if ch < 3 {
+                    self.pit_toggle[ch] = false;
+                }
+            }
+            0x0060 => {
+                if self.ps2_cmd == 0x60 {
+                    self.ps2_status_cfg = val;
+                    self.ps2_cmd = 0;
+                } else {
+                    self.ps2_out.push_back(0xFA); // ACK keyboard command
+                }
+            }
+            0x0061 => self.port61 = val & 0x0F,
+            0x0064 => match val {
+                0x20 => self.ps2_out.push_back(self.ps2_status_cfg),
+                0x60 => self.ps2_cmd = 0x60,
+                0xAA => self.ps2_out.push_back(0x55), // self-test OK
+                0xAB => self.ps2_out.push_back(0x00), // keyboard port OK
+                _ => self.ps2_cmd = 0,
+            },
+            0x0092 => self.a20_port92 = val | 0x02,
+            0x03C2 => self.vga_misc = val,
+            0x03C4 => self.vga_seq_idx = val,
+            0x03D4 => self.vga_crtc_idx = val,
+            _ => {}
+        }
+    }
+}
+
+/// Shadow MTRR state so OVMF `MtrrLib` configures cache attributes cleanly without `#GP`.
+struct ShadowMtrrs {
+    def_type: u64,
+    var_base: [u64; 8],
+    var_mask: [u64; 8],
+    fixed: [u64; 11],
+}
+
+impl ShadowMtrrs {
+    fn new() -> Self {
+        Self {
+            def_type: 0xC06, // MTRR enabled + fixed enabled + default WB
+            var_base: [0; 8],
+            var_mask: [0; 8],
+            fixed: [0x0606_0606_0606_0606; 11],
+        }
+    }
+
+    fn fixed_idx(msr: u32) -> Option<usize> {
+        match msr {
+            0x250 => Some(0),
+            0x258 => Some(1),
+            0x259 => Some(2),
+            0x268..=0x26F => Some(3 + (msr - 0x268) as usize),
+            _ => None,
+        }
+    }
+
+    fn read(&self, msr: u32) -> Option<u64> {
+        match msr {
+            0x00FE => Some(0x0508), // 8 variable MTRRs, fixed supported, WC supported
+            0x02FF => Some(self.def_type),
+            0x0200..=0x020F => {
+                let idx = ((msr - 0x0200) / 2) as usize;
+                if (msr & 1) == 0 {
+                    Some(self.var_base[idx])
+                } else {
+                    Some(self.var_mask[idx])
+                }
+            }
+            _ => Self::fixed_idx(msr).map(|i| self.fixed[i]),
+        }
+    }
+
+    fn write(&mut self, msr: u32, val: u64) -> bool {
+        match msr {
+            0x02FF => {
+                self.def_type = val;
+                true
+            }
+            0x0200..=0x020F => {
+                let idx = ((msr - 0x0200) / 2) as usize;
+                if (msr & 1) == 0 {
+                    self.var_base[idx] = val;
+                } else {
+                    self.var_mask[idx] = val;
+                }
+                true
+            }
+            _ => {
+                if let Some(i) = Self::fixed_idx(msr) {
+                    self.fixed[i] = val;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// Reads guest physical bytes from either guest RAM (`GuestMemTable`) or the OVMF flash buffer.
+unsafe fn read_phys_u8(
+    mem: &GuestMemTable,
+    flash_gpa: u64,
+    flash_frames: &[u64],
+    gpa: u64,
+) -> Option<u8> {
+    let flash_len = (flash_frames.len() as u64) * PAGE_2M;
+    if gpa >= flash_gpa && gpa < flash_gpa + flash_len {
+        let off = (gpa - flash_gpa) as usize;
+        let hpa = flash_frames[off >> 21] + ((off as u64) & (PAGE_2M - 1));
+        return Some(unsafe { core::ptr::read_volatile(hpa as *const u8) });
+    }
+    unsafe { mem.read_u8(gpa) }
+}
+
+/// Translates a guest linear address (`gva`) to GPA across ALL x86 execution modes:
+/// - Real mode / 32-bit flat protected mode (`CR0.PG == 0`): identity `gva`
+/// - 64-bit long mode (`EFER.LMA == 1`): 4-level page-table walk
+/// - 32-bit PAE paging (`CR4.PAE == 1`): 3-level 64-bit PTE walk
+/// - 32-bit legacy paging: 2-level 32-bit PDE/PTE walk
+unsafe fn translate_any_mode(
+    mem: &GuestMemTable,
+    cr0: u64,
+    cr3: u64,
+    cr4: u64,
+    efer: u64,
+    gva: u64,
+) -> Option<u64> {
+    if (cr0 & 0x8000_0000) == 0 {
+        return Some(gva & 0xFFFF_FFFF);
+    }
+    if (efer & EFER_LMA) != 0 {
+        return unsafe { crate::svm_mmio::translate_gva(mem, cr3, gva) };
+    }
+    let va32 = gva & 0xFFFF_FFFF;
+    if (cr4 & (1 << 5)) != 0 {
+        // 32-bit PAE
+        const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+        let pdpt = cr3 & 0xFFFF_FFE0;
+        let e3 = unsafe { mem.read_u64(pdpt + ((va32 >> 30) & 3) * 8)? };
+        if (e3 & 1) == 0 {
+            return None;
+        }
+        let e2 = unsafe { mem.read_u64((e3 & ADDR_MASK) + ((va32 >> 21) & 0x1FF) * 8)? };
+        if (e2 & 1) == 0 {
+            return None;
+        }
+        if (e2 & (1 << 7)) != 0 {
+            return Some((e2 & 0x000F_FFFF_FFE0_0000) | (va32 & 0x001F_FFFF));
+        }
+        let e1 = unsafe { mem.read_u64((e2 & ADDR_MASK) + ((va32 >> 12) & 0x1FF) * 8)? };
+        if (e1 & 1) == 0 {
+            return None;
+        }
+        Some((e1 & ADDR_MASK) | (va32 & 0xFFF))
+    } else {
+        // Legacy 32-bit 2-level paging
+        let pd = cr3 & 0xFFFF_F000;
+        let pde = unsafe { mem.read_u32(pd + ((va32 >> 22) & 0x3FF) * 4)? } as u64;
+        if (pde & 1) == 0 {
+            return None;
+        }
+        if (pde & (1 << 7)) != 0 {
+            return Some((pde & 0xFFC0_0000) | (va32 & 0x003F_FFFF));
+        }
+        let pte = unsafe { mem.read_u32((pde & 0xFFFF_F000) + ((va32 >> 12) & 0x3FF) * 4)? } as u64;
+        if (pte & 1) == 0 {
+            return None;
+        }
+        Some((pte & 0xFFFF_F000) | (va32 & 0xFFF))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn fetch_uefi_insn(
+    mem: &GuestMemTable,
+    flash_gpa: u64,
+    flash_frames: &[u64],
+    cr0: u64,
+    cr3: u64,
+    cr4: u64,
+    efer: u64,
+    cs_base: u64,
+    rip: u64,
+) -> Option<[u8; 15]> {
+    let linear = if (efer & EFER_LMA) != 0 {
+        rip
+    } else {
+        cs_base.wrapping_add(rip)
+    };
+    let mut buf = [0u8; 15];
+    for (i, slot) in buf.iter_mut().enumerate() {
+        let gpa = unsafe { translate_any_mode(mem, cr0, cr3, cr4, efer, linear.wrapping_add(i as u64))? };
+        *slot = unsafe { read_phys_u8(mem, flash_gpa, flash_frames, gpa)? };
+    }
+    Some(buf)
+}
+
+fn modrm_len_mode(code: &[u8], pos: usize, addr16: bool) -> Option<(u8, usize)> {
+    let m = *code.get(pos)?;
+    let md = m >> 6;
+    let reg = (m >> 3) & 7;
+    let rm = m & 7;
+    let mut len = 1usize;
+    if addr16 {
+        if md == 0 && rm == 6 {
+            len += 2;
+        } else if md == 1 {
+            len += 1;
+        } else if md == 2 {
+            len += 2;
+        }
+    } else {
+        if md != 3 && rm == 4 {
+            let sib = *code.get(pos + 1)?;
+            len += 1;
+            if md == 0 && (sib & 7) == 5 {
+                len += 4;
+            }
+        } else if md == 0 && rm == 5 {
+            len += 4;
+        }
+        len += match md {
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
+    }
+    (pos + len <= code.len()).then_some((reg, len))
+}
+
+fn read_gpr(idx: u8, rax: u64, rsp: u64, r: &GuestRegs) -> u64 {
+    match idx & 15 {
+        0 => rax,
+        1 => r.rcx,
+        2 => r.rdx,
+        3 => r.rbx,
+        4 => rsp,
+        5 => r.rbp,
+        6 => r.rsi,
+        7 => r.rdi,
+        8 => r.r8,
+        9 => r.r9,
+        10 => r.r10,
+        11 => r.r11,
+        12 => r.r12,
+        13 => r.r13,
+        14 => r.r14,
+        15 => r.r15,
+        _ => 0,
+    }
+}
+
+fn write_gpr(idx: u8, width: u8, val: u64, rax: &mut u64, rsp: &mut u64, r: &mut GuestRegs) {
+    let slot = match idx & 15 {
+        0 => rax,
+        1 => &mut r.rcx,
+        2 => &mut r.rdx,
+        3 => &mut r.rbx,
+        4 => rsp,
+        5 => &mut r.rbp,
+        6 => &mut r.rsi,
+        7 => &mut r.rdi,
+        8 => &mut r.r8,
+        9 => &mut r.r9,
+        10 => &mut r.r10,
+        11 => &mut r.r11,
+        12 => &mut r.r12,
+        13 => &mut r.r13,
+        14 => &mut r.r14,
+        15 => &mut r.r15,
+        _ => return,
+    };
+    *slot = match width {
+        1 => (*slot & !0xFF) | (val & 0xFF),
+        2 => (*slot & !0xFFFF) | (val & 0xFFFF),
+        4 => val & 0xFFFF_FFFF,
+        _ => val,
+    };
+}
+
+enum UefiMmioOp {
+    Read(u64, AccessWidth),
+    Write(u64, AccessWidth, u32),
+}
+
+/// Mode-aware (16-bit Real / 32-bit Protected / 64-bit Long) MMIO trap emulator for OVMF & Windows.
+#[allow(clippy::too_many_arguments)]
+fn emulate_uefi_mmio(
+    code: &[u8; 15],
+    long_mode: bool,
+    cs_default_32: bool,
+    gpa: u64,
+    rax: &mut u64,
+    rsp: &mut u64,
+    rflags: u64,
+    regs: &mut GuestRegs,
+    mut handler: impl FnMut(UefiMmioOp) -> Option<u32>,
+) -> Option<u64> {
+    let mut pos = 0usize;
+    let mut op_override = false;
+    let mut addr_override = false;
+    let mut rep = false;
+    let mut rex = 0u8;
+    while pos < 6 {
+        match code[pos] {
+            0x66 => {
+                op_override = true;
+                pos += 1;
+            }
+            0x67 => {
+                addr_override = true;
+                pos += 1;
+            }
+            0xF3 => {
+                rep = true;
+                pos += 1;
+            }
+            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0xF0 | 0xF2 => pos += 1,
+            b @ 0x40..=0x4F if long_mode => {
+                rex = b;
+                pos += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let rex_r = (rex & 0x04) << 1;
+    let rex_w = long_mode && (rex & 0x08) != 0;
+    let addr16 = !long_mode && (cs_default_32 == addr_override);
+    let op_bytes: u8 = if rex_w {
+        8
+    } else if long_mode || cs_default_32 {
+        if op_override { 2 } else { 4 }
+    } else if op_override {
+        4
+    } else {
+        2
+    };
+    let op = *code.get(pos)?;
+    pos += 1;
+    let len = match op {
+        0x8A => {
+            let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
+            let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Byte))?;
+            write_gpr(reg | rex_r, 1, u64::from(v), rax, rsp, regs);
+            pos + ml
+        }
+        0x8B => {
+            let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
+            match op_bytes {
+                8 => {
+                    let lo = u64::from(handler(UefiMmioOp::Read(gpa, AccessWidth::Dword))?);
+                    let hi = u64::from(handler(UefiMmioOp::Read(gpa.checked_add(4)?, AccessWidth::Dword))?);
+                    write_gpr(reg | rex_r, 8, (hi << 32) | lo, rax, rsp, regs);
+                }
+                2 => {
+                    let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Word))?;
+                    write_gpr(reg | rex_r, 2, u64::from(v), rax, rsp, regs);
+                }
+                _ => {
+                    let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Dword))?;
+                    write_gpr(reg | rex_r, 4, u64::from(v), rax, rsp, regs);
+                }
+            }
+            pos + ml
+        }
+        0x88 => {
+            let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
+            let v = (read_gpr(reg | rex_r, *rax, *rsp, regs) & 0xFF) as u32;
+            handler(UefiMmioOp::Write(gpa, AccessWidth::Byte, v))?;
+            pos + ml
+        }
+        0x89 => {
+            let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
+            let v = read_gpr(reg | rex_r, *rax, *rsp, regs);
+            match op_bytes {
+                8 => {
+                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, v as u32))?;
+                    handler(UefiMmioOp::Write(
+                        gpa.checked_add(4)?,
+                        AccessWidth::Dword,
+                        (v >> 32) as u32,
+                    ))?;
+                }
+                2 => {
+                    handler(UefiMmioOp::Write(gpa, AccessWidth::Word, (v & 0xFFFF) as u32))?;
+                }
+                _ => {
+                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, v as u32))?;
+                }
+            }
+            pos + ml
+        }
+        0xA0 => {
+            let moffs_len = if long_mode {
+                if addr_override { 4 } else { 8 }
+            } else if addr16 {
+                2
+            } else {
+                4
+            };
+            let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Byte))?;
+            write_gpr(0, 1, u64::from(v), rax, rsp, regs);
+            pos + moffs_len
+        }
+        0xA1 => {
+            let moffs_len = if long_mode {
+                if addr_override { 4 } else { 8 }
+            } else if addr16 {
+                2
+            } else {
+                4
+            };
+            match op_bytes {
+                8 => {
+                    let lo = u64::from(handler(UefiMmioOp::Read(gpa, AccessWidth::Dword))?);
+                    let hi = u64::from(handler(UefiMmioOp::Read(gpa.checked_add(4)?, AccessWidth::Dword))?);
+                    write_gpr(0, 8, (hi << 32) | lo, rax, rsp, regs);
+                }
+                2 => {
+                    let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Word))?;
+                    write_gpr(0, 2, u64::from(v), rax, rsp, regs);
+                }
+                _ => {
+                    let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Dword))?;
+                    write_gpr(0, 4, u64::from(v), rax, rsp, regs);
+                }
+            }
+            pos + moffs_len
+        }
+        0xA2 => {
+            let moffs_len = if long_mode {
+                if addr_override { 4 } else { 8 }
+            } else if addr16 {
+                2
+            } else {
+                4
+            };
+            handler(UefiMmioOp::Write(gpa, AccessWidth::Byte, (*rax & 0xFF) as u32))?;
+            pos + moffs_len
+        }
+        0xA3 => {
+            let moffs_len = if long_mode {
+                if addr_override { 4 } else { 8 }
+            } else if addr16 {
+                2
+            } else {
+                4
+            };
+            match op_bytes {
+                8 => {
+                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, *rax as u32))?;
+                    handler(UefiMmioOp::Write(
+                        gpa.checked_add(4)?,
+                        AccessWidth::Dword,
+                        (*rax >> 32) as u32,
+                    ))?;
+                }
+                2 => {
+                    handler(UefiMmioOp::Write(gpa, AccessWidth::Word, (*rax & 0xFFFF) as u32))?;
+                }
+                _ => {
+                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, *rax as u32))?;
+                }
+            }
+            pos + moffs_len
+        }
+        0xAA | 0xAB => {
+            // STOSB / STOSW / STOSD / STOSQ (used by OVMF SetMem on MMIO/VGA regions)
+            let step = if op == 0xAA { 1u64 } else { u64::from(op_bytes) };
+            let count = if rep {
+                let raw = if long_mode && !addr_override {
+                    regs.rcx
+                } else if addr16 {
+                    regs.rcx & 0xFFFF
+                } else {
+                    regs.rcx & 0xFFFF_FFFF
+                };
+                raw.min(4096)
+            } else {
+                1
+            };
+            let dir_neg = (rflags & (1 << 10)) != 0;
+            let mut cur_gpa = gpa;
+            for _ in 0..count {
+                match step {
+                    1 => {
+                        handler(UefiMmioOp::Write(cur_gpa, AccessWidth::Byte, (*rax & 0xFF) as u32))?;
+                    }
+                    2 => {
+                        handler(UefiMmioOp::Write(cur_gpa, AccessWidth::Word, (*rax & 0xFFFF) as u32))?;
+                    }
+                    8 => {
+                        handler(UefiMmioOp::Write(cur_gpa, AccessWidth::Dword, *rax as u32))?;
+                        handler(UefiMmioOp::Write(
+                            cur_gpa.checked_add(4)?,
+                            AccessWidth::Dword,
+                            (*rax >> 32) as u32,
+                        ))?;
+                    }
+                    _ => {
+                        handler(UefiMmioOp::Write(cur_gpa, AccessWidth::Dword, *rax as u32))?;
+                    }
+                }
+                cur_gpa = if dir_neg {
+                    cur_gpa.wrapping_sub(step)
+                } else {
+                    cur_gpa.wrapping_add(step)
+                };
+                regs.rdi = if dir_neg {
+                    regs.rdi.wrapping_sub(step)
+                } else {
+                    regs.rdi.wrapping_add(step)
+                };
+                if rep {
+                    regs.rcx = regs.rcx.wrapping_sub(1);
+                }
+            }
+            // If REP still has remaining iterations beyond 4096, re-execute same RIP next exit!
+            if rep && regs.rcx != 0 {
+                return Some(0);
+            }
+            pos
+        }
+        0xC6 => {
+            let (_, ml) = modrm_len_mode(code, pos, addr16)?;
+            let val = u32::from(*code.get(pos + ml)?);
+            handler(UefiMmioOp::Write(gpa, AccessWidth::Byte, val))?;
+            pos + ml + 1
+        }
+        0xC7 => {
+            let (_, ml) = modrm_len_mode(code, pos, addr16)?;
+            let imm_sz = if op_bytes == 2 { 2 } else { 4 };
+            let imm_slice = code.get(pos + ml..pos + ml + imm_sz)?;
+            if imm_sz == 2 {
+                let val = u32::from(u16::from_le_bytes([imm_slice[0], imm_slice[1]]));
+                handler(UefiMmioOp::Write(gpa, AccessWidth::Word, val))?;
+            } else {
+                let val = u32::from_le_bytes([imm_slice[0], imm_slice[1], imm_slice[2], imm_slice[3]]);
+                if op_bytes == 8 {
+                    let sign_ext = (val as i32 as i64) as u64;
+                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, sign_ext as u32))?;
+                    handler(UefiMmioOp::Write(
+                        gpa.checked_add(4)?,
+                        AccessWidth::Dword,
+                        (sign_ext >> 32) as u32,
+                    ))?;
+                } else {
+                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, val))?;
+                }
+            }
+            pos + ml + imm_sz
+        }
+        0x0F => {
+            let op2 = *code.get(pos)?;
+            pos += 1;
+            let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
+            let (width, sign_ext) = match op2 {
+                0xB6 => (AccessWidth::Byte, false),
+                0xB7 => (AccessWidth::Word, false),
+                0xBE => (AccessWidth::Byte, true),
+                0xBF => (AccessWidth::Word, true),
+                _ => return None,
+            };
+            let v = handler(UefiMmioOp::Read(gpa, width))?;
+            let val = if sign_ext {
+                match width {
+                    AccessWidth::Byte => (v as u8 as i8 as i64) as u64,
+                    _ => (v as u16 as i16 as i64) as u64,
+                }
+            } else {
+                u64::from(v)
+            };
+            let dst_w = if op_bytes == 8 {
+                8
+            } else if op_bytes == 2 {
+                2
+            } else {
+                4
+            };
+            write_gpr(reg | rex_r, dst_w, val, rax, rsp, regs);
+            pos + ml
+        }
+        0x80 | 0x81 | 0x83 => {
+            // Simple ALU read-modify-write (OR=1, AND=4, XOR=6) on MMIO flags.
+            let (subop, ml) = modrm_len_mode(code, pos, addr16)?;
+            let (width, imm_sz) = match op {
+                0x80 => (AccessWidth::Byte, 1usize),
+                0x83 => (
+                    if op_bytes == 2 { AccessWidth::Word } else { AccessWidth::Dword },
+                    1usize,
+                ),
+                _ => {
+                    if op_bytes == 2 {
+                        (AccessWidth::Word, 2usize)
+                    } else {
+                        (AccessWidth::Dword, 4usize)
+                    }
+                }
+            };
+            let imm_slice = code.get(pos + ml..pos + ml + imm_sz)?;
+            let imm = match imm_sz {
+                1 => {
+                    if op == 0x83 {
+                        (imm_slice[0] as i8 as i32) as u32
+                    } else {
+                        u32::from(imm_slice[0])
+                    }
+                }
+                2 => u32::from(u16::from_le_bytes([imm_slice[0], imm_slice[1]])),
+                _ => u32::from_le_bytes([imm_slice[0], imm_slice[1], imm_slice[2], imm_slice[3]]),
+            };
+            let cur = handler(UefiMmioOp::Read(gpa, width))?;
+            let next = match subop {
+                1 => cur | imm,
+                4 => cur & imm,
+                6 => cur ^ imm,
+                _ => return None,
+            };
+            handler(UefiMmioOp::Write(gpa, width, next))?;
+            pos + ml + imm_sz
+        }
+        _ => return None,
+    };
+    Some(len as u64)
+}
+
+fn push_capped_log(buf: &mut Vec<u8>, byte: u8) {
+    if buf.len() >= MAX_DEBUG_LOG_BYTES {
+        let drop_n = MAX_DEBUG_LOG_BYTES / 4;
+        buf.drain(..drop_n);
+    }
+    buf.push(byte);
+}
+
+fn tail_string(bytes: &[u8], max_chars: usize) -> String {
+    let start = bytes.len().saturating_sub(max_chars);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
+fn read_firmware_bytes(path: &str) -> Result<Vec<u8>, String> {
+    let esp_path = path.strip_prefix("esp:").or_else(|| path.strip_prefix("esp0:"));
+    if esp_path.is_some() || !path.contains(':') {
+        crate::fat32::read_file(esp_path.unwrap_or(path), MAX_OVMF_BYTES)
+            .map_err(|e| format!("fat32 read {path}: {e}"))
+    } else {
+        crate::ext4::read_file_all(path, MAX_OVMF_BYTES)
+            .map_err(|e| format!("ext4 read {path}: {e}"))
+    }
+}
+
+/// Maps the 16 MiB Bochs linear framebuffer across `BOCHS_FB_FRAMES` sparse 2 MiB frames at `gpa`.
+fn remap_bochs_fb(
+    npt: &mut NptTable,
+    old_gpa: u64,
+    new_gpa: u64,
+    fb_frames: &[u64; BOCHS_FB_FRAMES],
+) -> Result<(), String> {
+    if new_gpa == old_gpa || !new_gpa.is_multiple_of(PAGE_2M) {
+        return Ok(());
+    }
+    let mut diff = NptDiff::default();
+    if old_gpa != 0 {
+        diff.unmap_guest_ranges.push(old_gpa..old_gpa + BOCHS_FB_SIZE);
+    }
+    for (i, &hpa) in fb_frames.iter().enumerate() {
+        diff.map_spans.push(NptSpan {
+            guest_gpa: new_gpa + (i as u64) * PAGE_2M,
+            host_hpa: hpa,
+            page_size: NptPageSize::Page2M,
+            page_count: 1,
+            memory_type: NptMemoryType::WriteBack,
+            writable: true,
+        });
+    }
+    npt.apply_diff(&diff, || {})
+}
+
+/// Copies the guest's active 32bpp Bochs VBE framebuffer out of sparse 2 MiB frames into
+/// `scratch` (converting BGRX -> RGBA opaque for `live_window::publish_cpu_xrgb`).
+fn blit_bochs_fb_to_window(
+    id: cranos_runtime::surface::Binding,
+    vbe: &BochsVbe,
+    fb_frames: &[u64; BOCHS_FB_FRAMES],
+    scratch: &mut Vec<u8>,
+    now_ns: u64,
+) -> bool {
+    if (vbe.enable & 1) == 0 || vbe.bpp != 32 {
+        return false;
+    }
+    let w = u32::from(vbe.xres).clamp(320, 1920);
+    let h = u32::from(vbe.yres).clamp(200, 1080);
+    let stride_px = u32::from(vbe.virt_width.max(vbe.xres)) as usize;
+    let total_bytes = (w as usize) * (h as usize) * 4;
+    if total_bytes == 0 || total_bytes > BOCHS_FB_SIZE as usize {
+        return false;
+    }
+    scratch.resize(total_bytes, 0);
+    let row_bytes = (w as usize) * 4;
+    let stride_bytes = stride_px * 4;
+    let base_off = (usize::from(vbe.y_offset) * stride_bytes) + usize::from(vbe.x_offset) * 4;
+    for y in 0..(h as usize) {
+        let src_off = base_off + y * stride_bytes;
+        if src_off + row_bytes > BOCHS_FB_SIZE as usize {
+            break;
+        }
+        let dst_row = &mut scratch[y * row_bytes..(y + 1) * row_bytes];
+        let mut copied = 0usize;
+        while copied < row_bytes {
+            let cur = src_off + copied;
+            let frame_idx = cur >> 21;
+            let frame_off = cur & ((PAGE_2M as usize) - 1);
+            let take = (row_bytes - copied).min((PAGE_2M as usize) - frame_off);
+            let src_ptr = (fb_frames[frame_idx] + frame_off as u64) as *const u8;
+            unsafe {
+                core::ptr::copy_nonoverlapping(src_ptr, dst_row[copied..].as_mut_ptr(), take);
+            }
+            copied += take;
+        }
+        convert_xrgb(dst_row);
+    }
+    live_window::publish_cpu_xrgb(id, w, h, scratch, now_ns)
+}
+
+/// Boots an x86-64 UEFI (`OVMF.fd`) / Windows 11 guest VM under bare-metal AMD SVM.
+///
+/// Called from `POST /vm/uefi/boot` on BSP via `cranos_runtime::drive(...)` so the desktop,
+/// HTTP API, audio, and CranVR remain responsive during boot and interactive execution.
+pub async fn boot_uefi_vm_http(
+    firmware_path: Option<&str>,
+    disk_spec: Option<&str>,
+    mem_mib: usize,
+    max_ms: u64,
+    open_window: bool,
+    title: Option<&str>,
+) -> Result<String, String> {
+    let _caps = require_svm_caps()?;
+    if UEFI_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(String::from("A UEFI / Windows VM is already running (POST /vm/uefi/stop first)."));
+    }
+    let _running_guard = RunningFlagGuard;
+    UEFI_STOP_REQ.store(false, Ordering::Release);
+
+    let fw_path = firmware_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_FIRMWARE_PATH);
+    let fw_bytes = read_firmware_bytes(fw_path)?;
+    if fw_bytes.len() < 0x20000 || !fw_bytes.len().is_multiple_of(4096) {
+        return Err(format!(
+            "invalid OVMF firmware size {} B (expected 128 KiB..=8 MiB, 4 KiB aligned)",
+            fw_bytes.len()
+        ));
+    }
+    let mut disk = UefiDiskBacking::open(disk_spec)?;
+    let mem_mib = mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
+    let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
+    let ram_layout = GuestRamLayout::new(ram_bytes);
+
+    let control = ControlPagesLease::acquire()?;
+    let pages = control.pages;
+    let vm_id = mem::next_sparse_vm_id();
+    let _frames_guard = SparseVmFramesGuard(vm_id);
+
+    // 1. Build sparse 2 MiB demand-paged NPT (only 16 MiB pre-mapped upfront).
+    let mut npt = NptTable::new_guest_ram_sparse(ram_bytes, 16 << 20, || {
+        mem::alloc_sparse_guest_frame(vm_id)
+    })?;
+    let guest_mem: Arc<GuestMemTable> = npt.mem_table();
+
+    // 2. Allocate 2 MiB-aligned frames for OVMF firmware flash aligned to end at 4 GiB.
+    let fw_aligned_len = (fw_bytes.len() as u64).div_ceil(PAGE_2M) * PAGE_2M;
+    let fw_frame_count = (fw_aligned_len / PAGE_2M) as usize;
+    let flash_gpa = 0x1_0000_0000u64 - fw_aligned_len;
+    let mut flash_frames = Vec::with_capacity(fw_frame_count);
+    for _ in 0..fw_frame_count {
+        let hpa = mem::alloc_sparse_guest_frame(vm_id)
+            .ok_or_else(|| String::from("out of 2 MiB frames for OVMF firmware"))?;
+        unsafe {
+            crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize);
+        }
+        flash_frames.push(hpa);
+    }
+    // Place `fw_bytes` flush against 0x1_0000_0000 (reset vector 0xFFFF_FFF0 at end of image).
+    let fw_start_off = (fw_aligned_len as usize) - fw_bytes.len();
+    for (i, &b) in fw_bytes.iter().enumerate() {
+        let off = fw_start_off + i;
+        let hpa = flash_frames[off >> 21] + ((off as u64) & (PAGE_2M - 1));
+        unsafe {
+            core::ptr::write_volatile(hpa as *mut u8, b);
+        }
+    }
+
+    // 3. Allocate 16 MiB (8 x 2 MiB frames) for Bochs VBE linear GOP framebuffer.
+    let mut fb_frames = [0u64; BOCHS_FB_FRAMES];
+    for slot in &mut fb_frames {
+        let hpa = mem::alloc_sparse_guest_frame(vm_id)
+            .ok_or_else(|| String::from("out of 2 MiB frames for Bochs VBE framebuffer"))?;
+        unsafe {
+            crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize);
+        }
+        *slot = hpa;
+    }
+
+    // Install OVMF flash + initial Bochs FB into NPT.
+    {
+        let mut diff = NptDiff::default();
+        for (i, &hpa) in flash_frames.iter().enumerate() {
+            diff.map_spans.push(NptSpan {
+                guest_gpa: flash_gpa + (i as u64) * PAGE_2M,
+                host_hpa: hpa,
+                page_size: NptPageSize::Page2M,
+                page_count: 1,
+                memory_type: NptMemoryType::WriteBack,
+                writable: true,
+            });
+        }
+        for (i, &hpa) in fb_frames.iter().enumerate() {
+            diff.map_spans.push(NptSpan {
+                guest_gpa: BOCHS_FB_GPA + (i as u64) * PAGE_2M,
+                host_hpa: hpa,
+                page_size: NptPageSize::Page2M,
+                page_count: 1,
+                memory_type: NptMemoryType::WriteBack,
+                writable: true,
+            });
+        }
+        npt.apply_diff(&diff, || {})?;
+    }
+
+    // 4. Construct all virtual UEFI/Windows 11 platform devices & 64-byte-aligned XSAVE buffers on
+    //    the heap (never on the kernel stack inside an `async fn` polled via `pin!`).
+    let start_ns = cpu::now_nanos();
+    let tsc_hz = cpu::tsc_hz().max(1_000_000_000);
+    let acpi_cfg = GuestAcpiConfig::new(1, ram_layout);
+    let mut fw_cfg_init = FwCfg::new(&acpi_cfg);
+    // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
+    fw_cfg_init.add_file("opt/ovmf/X-PciMmio64Mb", b"2048\0".to_vec());
+    let mut exec = Box::new(UefiExecBox {
+        host_xs: XsaveState::reset_default(),
+        guest_xs: XsaveState::reset_default(),
+        regs: GuestRegs {
+            rdx: 0x0000_0600,
+            ..Default::default()
+        },
+        pci: VirtualPciBus::new(),
+        vbe: BochsVbe::new(),
+        nvme: VirtualNvme::new(disk.total_sectors()),
+        ioapic: VirtualIoapic::new(0),
+        lapic: VirtualLapic::new(0, tsc_hz),
+        hpet: VirtualHpet::new(start_ns),
+        acpi_pm: AcpiPm::new(start_ns),
+        cmos: VirtualCmos::new(ram_layout, 1),
+        hyperv: HyperVState::new(start_ns, tsc_hz),
+        legacy: LegacyPcState::new(),
+        mtrrs: ShadowMtrrs::new(),
+        uart: Uart16550::default(),
+        fw_cfg: fw_cfg_init,
+    });
+    if !((&exec.host_xs as *const XsaveState) as usize).is_multiple_of(64)
+        || !((&exec.guest_xs as *const XsaveState) as usize).is_multiple_of(64)
+    {
+        return Err(String::from("internal error: XSAVE state buffer not 64-byte aligned"));
+    }
+    let mut bochs_fb_gpa = exec.pci.bochs_fb_bar();
+    let mut lapic_irr = [0u64; 4];
+    let mut apic_base_msr: u64 = LAPIC_BASE | APIC_BASE_EN | (1 << 8);
+    let mut serial_out = Vec::<u8>::new();
+    let mut debug_out = Vec::<u8>::new();
+
+    // Optional live CranOS desktop window for Bochs VBE GOP display + keyboard input.
+    let win_title = String::from(
+        title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("UEFI / Windows 11"),
+    );
+    let mut window_sess = if open_window {
+        live_window::Lease::shared_group(cranos_runtime::lifecycle::allocate_id(), win_title).ok()
+    } else {
+        None
+    };
+    let mut fb_scratch = Vec::<u8>::new();
+    let mut last_fb_present_ns = 0u64;
+    let mut frames_presented = 0u64;
+    let mut logged_vbe = false;
+    let mut logged_nvme = false;
+
+    {
+        let mut st = UEFI_STATUS.lock();
+        *st = UefiStatus {
+            running: true,
+            firmware: String::from(fw_path),
+            disk: String::from(disk_spec.unwrap_or("")),
+            mem_mib,
+            bochs_fb_gpa,
+            nvme_bar_gpa: exec.pci.nvme_bar(),
+            ..UefiStatus::default()
+        };
+    }
+
+    // 5. Initialize IOPM (intercept all ports), MSRPM (intercept everything except fast syscall/FS/GS),
+    //    and VMCB at x86 16-bit hardware reset vector.
+    let vmcb = pages.vmcb_pa;
+    let host_vmcb = pages.host_vmcb_pa;
+    let hsave = pages.hsave_pa;
+    let host_xsave = probe_host_xsave_avx();
+    let use_v_intr_masking = crate::smp::lapic_timer_ready();
+    let base_int_ctl = if use_v_intr_masking { V_INTR_MASKING } else { 0 };
+    unsafe {
+        core::ptr::write_bytes(vmcb as *mut u8, 0, 4096);
+        core::ptr::write_bytes(host_vmcb as *mut u8, 0, 4096);
+        core::ptr::write_bytes(hsave as *mut u8, 0, 4096);
+        core::ptr::write_bytes(pages.iopm_pa as *mut u8, 0xFF, 3 * 4096);
+        // Use the shared fail-closed MSRPM builder: allows read-only IA32_TSC and VMLOAD/VMSAVE
+        // isolated MSRs, while strictly intercepting IA32_TSC writes and TSC_AUX so a guest can
+        // NEVER overwrite the physical host Ryzen TSC!
+        let msrpm = &mut *(pages.msrpm_pa as *mut [u8; cranos_runtime::svm_msrpm::MSRPM_BYTES]);
+        cranos_runtime::svm_msrpm::init_guest_msrpm(msrpm);
+
+        // Control Area (match svm.rs: intercept #DF, ASID=1, 1-byte TLB_CONTROL, VMCB_CLEAN=0).
+        wr_u32(vmcb, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
+        wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+        wr_u32(
+            vmcb,
+            VMCB_INTERCEPT_MISC2,
+            (1 << 0) | (1 << 1) | if host_xsave.is_some() { INTERCEPT_XSETBV } else { 0 },
+        );
+        wr_u64(vmcb, VMCB_IOPM_BASE_PA, pages.iopm_pa);
+        wr_u64(vmcb, VMCB_MSRPM_BASE_PA, pages.msrpm_pa);
+        wr_u64(vmcb, VMCB_TSC_OFFSET, 0u64.wrapping_sub(_rdtsc()));
+        wr_u32(vmcb, VMCB_GUEST_ASID, 1);
+        wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+        wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl);
+        wr_u64(vmcb, VMCB_NP_ENABLE, 1);
+        wr_u64(vmcb, VMCB_N_CR3, npt.root_pa());
+
+        // x86 16-bit Hardware Reset Vector -> OVMF SEC at 0xFFFF_FFF0
+        write_seg(vmcb, SAVE_CS, 0xF000, 0x009B, 0xFFFF, 0xFFFF_0000);
+        write_seg(vmcb, SAVE_DS, 0x0000, 0x0093, 0xFFFF, 0);
+        write_seg(vmcb, SAVE_ES, 0x0000, 0x0093, 0xFFFF, 0);
+        write_seg(vmcb, SAVE_FS, 0x0000, 0x0093, 0xFFFF, 0);
+        write_seg(vmcb, SAVE_GS, 0x0000, 0x0093, 0xFFFF, 0);
+        write_seg(vmcb, SAVE_SS, 0x0000, 0x0093, 0xFFFF, 0);
+        write_seg(vmcb, SAVE_LDTR, 0x0000, 0x0082, 0xFFFF, 0);
+        write_seg(vmcb, SAVE_TR, 0x0000, 0x008B, 0xFFFF, 0);
+        write_seg(vmcb, SAVE_GDTR, 0, 0, 0xFFFF, 0);
+        write_seg(vmcb, SAVE_IDTR, 0, 0, 0xFFFF, 0);
+        wr_u8(vmcb, SAVE_CPL, 0);
+        wr_u64(vmcb, SAVE_EFER, EFER_SVME);
+        wr_u64(vmcb, SAVE_CR0, 0x0000_0010); // ET=1 (cached WB for fast SEC/PEI)
+        wr_u64(vmcb, SAVE_CR3, 0);
+        wr_u64(vmcb, SAVE_CR4, 0);
+        wr_u64(vmcb, SAVE_DR6, 0xFFFF_0FF0);
+        wr_u64(vmcb, SAVE_DR7, 0x0400);
+        wr_u64(vmcb, SAVE_RFLAGS, 0x2);
+        wr_u64(vmcb, SAVE_RIP, 0xFFF0);
+        wr_u64(vmcb, SAVE_RSP, 0);
+        wr_u64(vmcb, SAVE_RAX, 0);
+        wr_u64(vmcb, SAVE_G_PAT, 0x0007_0406_0007_0406);
+    }
+
+    let _efer_guard = unsafe { SvmEferGuard::enable(hsave) };
+    let mut guest_xcr0 = 1u64;
+    let mut guest_tsc_aux = 0u64;
+
+    let deadline_ns = if max_ms > 0 {
+        Some(start_ns.saturating_add(max_ms.clamp(500, 600_000) * 1_000_000))
+    } else {
+        None
+    };
+
+    let mut exits = 0u64;
+    let mut slice_exits = 0u32;
+    let shutdown_reason;
+    let mut last_error = String::new();
+    let mut last_exit_code = 0u64;
+    let mut last_rip = 0xFFF0u64;
+    let mut slice_start_ns = start_ns;
+
+    kprintln!(
+        "[uefi] starting AMD SVM UEFI VM (fw='{}' {} KiB, disk='{}' {} sectors, ram={} MiB)",
+        fw_path,
+        fw_bytes.len() / 1024,
+        disk_spec.unwrap_or("none"),
+        disk.total_sectors(),
+        mem_mib
+    );
+
+    loop {
+        if UEFI_STOP_REQ.load(Ordering::Acquire) {
+            shutdown_reason = String::from("stopped by user");
+            break;
+        }
+        let now_ns = cpu::now_nanos();
+        if deadline_ns.is_some_and(|dl| now_ns >= dl) {
+            shutdown_reason = String::from("timeout");
+            break;
+        }
+        if let Some(ref sess) = window_sess {
+            // Drain keyboard events from the CranOS desktop window into i8042 PS/2.
+            // Note: `live_window::poll` returns `Some(0)` when the input queue is empty (`None`
+            // only if the window lease was closed).
+            for _ in 0..16 {
+                let Some(packed) = live_window::poll(sess.0) else {
+                    break;
+                };
+                if packed == 0 {
+                    break;
+                }
+                let kind = (packed >> 48) as u16;
+                let a = ((packed >> 24) & 0x00FF_FFFF) as u32;
+                let b = (packed & 0x00FF_FFFF) as u32;
+                if kind == KEY {
+                    exec.legacy.push_scancode((a & 0x7F) as u8, b != 0);
+                }
+            }
+            if (exec.vbe.enable & 1) != 0
+                && now_ns.saturating_sub(last_fb_present_ns) >= FB_PRESENT_INTERVAL_NS
+            {
+                if blit_bochs_fb_to_window(sess.0, &exec.vbe, &fb_frames, &mut fb_scratch, now_ns) {
+                    frames_presented = frames_presented.saturating_add(1);
+                }
+                last_fb_present_ns = now_ns;
+            }
+        }
+
+        // Advance Virtual LAPIC timer and check pending interrupts.
+        let now_tsc = unsafe { _rdtsc() };
+        if let Some(vec) = exec.lapic.poll_timer(now_tsc) {
+            set_irr_bit(&mut lapic_irr, vec);
+        }
+        if let Some(vec) = exec.lapic.select_deliverable(&lapic_irr) {
+            let rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
+            let shadow = unsafe { rd_u64(vmcb, VMCB_INT_SHADOW) };
+            if (rflags & (1 << 9)) != 0 && (shadow & 1) == 0 {
+                clear_irr_bit(&mut lapic_irr, vec);
+                exec.lapic.mark_in_service(vec);
+                unsafe {
+                    wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | u64::from(vec));
+                    wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl);
+                }
+            } else {
+                unsafe {
+                    wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR);
+                    wr_u32(vmcb, VMCB_INT_CTL, if use_v_intr_masking { V_IRQ_ARM } else { V_IRQ_ARM & !V_INTR_MASKING });
+                }
+            }
+        }
+
+        // Run one VMRUN hardware step (cooperative BSP VMs MUST keep VMCB_CLEAN=0 and SVME=1).
+        unsafe {
+            let cur_efer = rdmsr(MSR_EFER);
+            if (cur_efer & EFER_SVME) == 0 {
+                wrmsr(MSR_EFER, cur_efer | EFER_SVME);
+            }
+            wrmsr(MSR_VM_HSAVE_PA, hsave);
+            wr_u32(vmcb, VMCB_CLEAN, 0);
+            run_vmrun_with_state(
+                vmcb,
+                host_vmcb,
+                &mut exec.regs,
+                &mut exec.host_xs,
+                &mut exec.guest_xs,
+                host_xsave,
+                guest_xcr0,
+            );
+            wr_u8(vmcb, VMCB_TLB_CONTROL, 0);
+        }
+
+        exits = exits.saturating_add(1);
+        slice_exits = slice_exits.saturating_add(1);
+        let exit_code = unsafe { rd_u64(vmcb, VMCB_EXITCODE) };
+        let exit_info1 = unsafe { rd_u64(vmcb, VMCB_EXITINFO1) };
+        let exit_info2 = unsafe { rd_u64(vmcb, VMCB_EXITINFO2) };
+        let exit_int_info = unsafe { rd_u64(vmcb, VMCB_EXITINTINFO) };
+        if (exit_int_info & (1 << 31)) != 0 {
+            unsafe { wr_u64(vmcb, VMCB_EVENTINJ, exit_int_info) };
+        }
+        let rip = unsafe { rd_u64(vmcb, SAVE_RIP) };
+        let next_rip = unsafe { rd_u64(vmcb, VMCB_NEXT_RIP) };
+        last_exit_code = exit_code;
+        last_rip = rip;
+
+        match exit_code {
+            VMEXIT_INTR | VMEXIT_NMI => {
+                // Open a brief host interrupt window so physical LAPIC timer / IPI / NIC IRQs are
+                // serviced and EOI'd instead of re-triggering VMEXIT_INTR forever.
+                let host_if: u64;
+                unsafe {
+                    asm!("pushfq; pop {}", out(reg) host_if, options(nomem));
+                    if (host_if & 0x200) == 0 {
+                        asm!("sti; nop; nop; cli", options(nomem, nostack));
+                    } else {
+                        asm!("nop; nop", options(nomem, nostack));
+                    }
+                }
+            }
+            VMEXIT_PAUSE => {}
+            VMEXIT_VINTR => unsafe {
+                wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+                wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl);
+            },
+            VMEXIT_HLT => {
+                unsafe {
+                    let adv = if next_rip != 0 && next_rip != rip {
+                        next_rip
+                    } else {
+                        rip.wrapping_add(1)
+                    };
+                    wr_u64(vmcb, SAVE_RIP, adv);
+                }
+                slice_start_ns = 0;
+            }
+            0x48 | VMEXIT_SHUTDOWN => {
+                // 0x48 = #DF intercept (vector 8), 0x7F = SHUTDOWN
+                let cr0 = unsafe { rd_u64(vmcb, SAVE_CR0) };
+                let efer = unsafe { rd_u64(vmcb, SAVE_EFER) };
+                let cs_base = unsafe { rd_u64(vmcb, SAVE_CS + 8) };
+                last_error = format!(
+                    "guest fault exit={exit_code:#x} RIP={rip:#x} CS.base={cs_base:#x} CR0={cr0:#x} EFER={efer:#x}"
+                );
+                shutdown_reason = String::from("guest_fault");
+                break;
+            }
+            VMEXIT_CPUID => {
+                let leaf = unsafe { rd_u64(vmcb, SAVE_RAX) } as u32;
+                let sub = exec.regs.rcx as u32;
+                let (eax, ebx, ecx, edx) = if let Some(hv) = exec.hyperv.cpuid(leaf) {
+                    hv
+                } else {
+                    let res = __cpuid_count(leaf, sub);
+                    let (a, mut b, mut c, mut d) = (res.eax, res.ebx, res.ecx, res.edx);
+                    match leaf {
+                        0x0000_0001 => {
+                            b = (b & 0x0000_FFFF) | (1 << 16);
+                            c = (c | (1 << 31) | (1 << 21)) & !(1 << 5);
+                            d |= (1 << 9) | (1 << 12) | (1 << 16);
+                        }
+                        0x0000_000B | 0x0000_001F => {
+                            b = if sub == 0 { 1 } else { 0 };
+                            d = 0;
+                        }
+                        0x8000_0001 => {
+                            c &= !(1 << 2);
+                        }
+                        0x8000_0007 => {
+                            d |= 1 << 8;
+                        }
+                        0x8000_0008 => {
+                            c = 0;
+                        }
+                        _ => {}
+                    }
+                    (a, b, c, d)
+                };
+                unsafe {
+                    wr_u64(vmcb, SAVE_RAX, u64::from(eax));
+                    exec.regs.rbx = u64::from(ebx);
+                    exec.regs.rcx = u64::from(ecx);
+                    exec.regs.rdx = u64::from(edx);
+                    let adv = if next_rip != 0 && next_rip != rip {
+                        next_rip
+                    } else {
+                        rip.wrapping_add(2)
+                    };
+                    wr_u64(vmcb, SAVE_RIP, adv);
+                }
+            }
+            VMEXIT_XSETBV => unsafe {
+                handle_guest_xsetbv(vmcb, &exec.regs, host_xsave, &mut guest_xcr0);
+            },
+            VMEXIT_VMMCALL => unsafe {
+                wr_u64(vmcb, SAVE_RAX, 0);
+                let adv = if next_rip != 0 && next_rip != rip {
+                    next_rip
+                } else {
+                    rip.wrapping_add(3)
+                };
+                wr_u64(vmcb, SAVE_RIP, adv);
+            },
+            VMEXIT_MSR => {
+                let is_write = (exit_info1 & 1) != 0;
+                let msr = exec.regs.rcx as u32;
+                let now_msr = cpu::now_nanos();
+                let now_tsc = unsafe { _rdtsc() };
+                if is_write {
+                    let eax = unsafe { rd_u64(vmcb, SAVE_RAX) } & 0xFFFF_FFFF;
+                    let val = eax | ((exec.regs.rdx & 0xFFFF_FFFF) << 32);
+                    match msr {
+                        0x0010 => unsafe {
+                            // Virtualize guest IA32_TSC writes via VMCB_TSC_OFFSET so host physical
+                            // TSC stays monotonic and cpu::now_nanos() is never corrupted.
+                            wr_u64(vmcb, VMCB_TSC_OFFSET, val.wrapping_sub(now_tsc));
+                        },
+                        0xC000_0103 => {
+                            guest_tsc_aux = val & 0xFFFF_FFFF;
+                        }
+                        0x1B => {
+                            apic_base_msr = (val & !0xFFF) | (val & (APIC_BASE_EN | APIC_BASE_EXTD | (1 << 8)));
+                            exec.lapic.set_x2apic((val & APIC_BASE_EXTD) != 0);
+                        }
+                        X2APIC_MSR_BASE..=X2APIC_MSR_END => {
+                            let _ = exec.lapic.x2apic_write_msr(msr, val, now_tsc);
+                        }
+                        0xC000_0080 => unsafe {
+                            let cur_cr0 = rd_u64(vmcb, SAVE_CR0);
+                            let lma = if (cur_cr0 & 0x8000_0000) != 0 && (val & (1 << 8)) != 0 {
+                                EFER_LMA
+                            } else {
+                                0
+                            };
+                            wr_u64(vmcb, SAVE_EFER, val | EFER_SVME | lma);
+                        },
+                        _ => {
+                            if !exec.hyperv.write_msr(msr, val) {
+                                let _ = exec.mtrrs.write(msr, val);
+                            }
+                        }
+                    }
+                } else {
+                    let val = match msr {
+                        0x0010 => now_tsc.wrapping_add(unsafe { rd_u64(vmcb, VMCB_TSC_OFFSET) }),
+                        0xC000_0103 => guest_tsc_aux,
+                        0x1B => apic_base_msr,
+                        X2APIC_MSR_BASE..=X2APIC_MSR_END => exec
+                            .lapic
+                            .x2apic_read_msr(msr, now_tsc, &lapic_irr)
+                            .unwrap_or(0),
+                        0xC000_0080 => unsafe { rd_u64(vmcb, SAVE_EFER) & !EFER_SVME },
+                        0x01A0 => 0x0000_0001,
+                        _ => exec
+                            .hyperv
+                            .read_msr(msr, 0, now_msr)
+                            .or_else(|| exec.mtrrs.read(msr))
+                            .unwrap_or(0),
+                    };
+                    unsafe {
+                        wr_u64(vmcb, SAVE_RAX, val & 0xFFFF_FFFF);
+                    }
+                    exec.regs.rdx = val >> 32;
+                }
+                unsafe {
+                    let adv = if next_rip != 0 && next_rip != rip {
+                        next_rip
+                    } else {
+                        rip.wrapping_add(2)
+                    };
+                    wr_u64(vmcb, SAVE_RIP, adv);
+                }
+            }
+            VMEXIT_IOIO => {
+                let is_in = (exit_info1 & 1) != 0;
+                let is_str = (exit_info1 & (1 << 2)) != 0;
+                let is_rep = (exit_info1 & (1 << 3)) != 0;
+                let width: u8 = if (exit_info1 & (1 << 4)) != 0 {
+                    1
+                } else if (exit_info1 & (1 << 5)) != 0 {
+                    2
+                } else {
+                    4
+                };
+                let port = ((exit_info1 >> 16) & 0xFFFF) as u16;
+                let io_now = cpu::now_nanos();
+
+                if is_str {
+                    let cr0 = unsafe { rd_u64(vmcb, SAVE_CR0) };
+                    let cr3 = unsafe { rd_u64(vmcb, SAVE_CR3) };
+                    let cr4 = unsafe { rd_u64(vmcb, SAVE_CR4) };
+                    let efer = unsafe { rd_u64(vmcb, SAVE_EFER) };
+                    let rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
+                    let es_base = unsafe { rd_u64(vmcb, SAVE_ES + 8) };
+                    let ds_base = unsafe { rd_u64(vmcb, SAVE_DS + 8) };
+                    let dir_neg = (rflags & (1 << 10)) != 0;
+                    let step = u64::from(width);
+                    let addr_mask: u64 = if (exit_info1 & (1 << 7)) != 0 {
+                        0xFFFF
+                    } else if (exit_info1 & (1 << 8)) != 0 {
+                        0xFFFF_FFFF
+                    } else {
+                        u64::MAX
+                    };
+                    let mut rem = if is_rep { exec.regs.rcx & addr_mask } else { 1 };
+                    let count = rem.min(4096);
+                    let mut fb_remapped = false;
+                    for _ in 0..count {
+                        if is_in {
+                            let val = uefi_io_read(
+                                port,
+                                width,
+                                io_now,
+                                &mut exec.uart,
+                                &mut exec.cmos,
+                                &mut exec.fw_cfg,
+                                &mut exec.pci,
+                                &mut exec.vbe,
+                                &exec.acpi_pm,
+                                &mut exec.legacy,
+                            );
+                            let idx = exec.regs.rdi & addr_mask;
+                            let gva = if (efer & EFER_LMA) != 0 {
+                                idx
+                            } else {
+                                es_base.wrapping_add(idx)
+                            };
+                            if let Some(gpa) =
+                                unsafe { translate_any_mode(&guest_mem, cr0, cr3, cr4, efer, gva) }
+                            {
+                                let _ = npt.ensure_ram_range_mapped_with(gpa, usize::from(width), || {
+                                    mem::alloc_sparse_guest_frame(vm_id)
+                                });
+                                let bytes = val.to_le_bytes();
+                                let _ = unsafe {
+                                    guest_mem.write_bytes(gpa, &bytes[..usize::from(width)])
+                                };
+                            }
+                            let next_idx = if dir_neg {
+                                idx.wrapping_sub(step)
+                            } else {
+                                idx.wrapping_add(step)
+                            } & addr_mask;
+                            exec.regs.rdi = (exec.regs.rdi & !addr_mask) | next_idx;
+                        } else {
+                            let idx = exec.regs.rsi & addr_mask;
+                            let gva = if (efer & EFER_LMA) != 0 {
+                                idx
+                            } else {
+                                ds_base.wrapping_add(idx)
+                            };
+                            let mut bytes = [0u8; 4];
+                            if let Some(gpa) =
+                                unsafe { translate_any_mode(&guest_mem, cr0, cr3, cr4, efer, gva) }
+                            {
+                                let _ = unsafe {
+                                    guest_mem.read_bytes(gpa, &mut bytes[..usize::from(width)])
+                                };
+                            }
+                            let val = u32::from_le_bytes(bytes);
+                            if uefi_io_write(
+                                port,
+                                width,
+                                val,
+                                &mut exec.uart,
+                                &mut serial_out,
+                                &mut debug_out,
+                                &mut exec.cmos,
+                                &mut exec.fw_cfg,
+                                &mut exec.pci,
+                                &mut exec.vbe,
+                                &mut exec.acpi_pm,
+                                &mut exec.legacy,
+                                &mut npt,
+                                &guest_mem,
+                                vm_id,
+                                &mut bochs_fb_gpa,
+                                &fb_frames,
+                            ) {
+                                fb_remapped = true;
+                            }
+                            let next_idx = if dir_neg {
+                                idx.wrapping_sub(step)
+                            } else {
+                                idx.wrapping_add(step)
+                            } & addr_mask;
+                            exec.regs.rsi = (exec.regs.rsi & !addr_mask) | next_idx;
+                        }
+                        if is_rep {
+                            rem = rem.saturating_sub(1);
+                            exec.regs.rcx = (exec.regs.rcx & !addr_mask) | rem;
+                        }
+                    }
+                    if fb_remapped {
+                        unsafe {
+                            wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                        }
+                    }
+                    if !is_rep || rem == 0 {
+                        unsafe {
+                            wr_u64(vmcb, SAVE_RIP, exit_info2);
+                        }
+                    }
+                } else if is_in {
+                    let val = uefi_io_read(
+                        port,
+                        width,
+                        io_now,
+                        &mut exec.uart,
+                        &mut exec.cmos,
+                        &mut exec.fw_cfg,
+                        &mut exec.pci,
+                        &mut exec.vbe,
+                        &exec.acpi_pm,
+                        &mut exec.legacy,
+                    );
+                    unsafe {
+                        let cur = rd_u64(vmcb, SAVE_RAX);
+                        let next = match width {
+                            1 => (cur & !0xFF) | u64::from(val & 0xFF),
+                            2 => (cur & !0xFFFF) | u64::from(val & 0xFFFF),
+                            _ => u64::from(val),
+                        };
+                        wr_u64(vmcb, SAVE_RAX, next);
+                        wr_u64(vmcb, SAVE_RIP, exit_info2);
+                    }
+                } else {
+                    let val = unsafe { rd_u64(vmcb, SAVE_RAX) } as u32;
+                    if port == ACPI_RESET_PORT && (val & 0x04) != 0 {
+                        shutdown_reason = String::from("guest PCI reset (0xCF9)");
+                        break;
+                    }
+                    let fb_remapped = uefi_io_write(
+                        port,
+                        width,
+                        val,
+                        &mut exec.uart,
+                        &mut serial_out,
+                        &mut debug_out,
+                        &mut exec.cmos,
+                        &mut exec.fw_cfg,
+                        &mut exec.pci,
+                        &mut exec.vbe,
+                        &mut exec.acpi_pm,
+                        &mut exec.legacy,
+                        &mut npt,
+                        &guest_mem,
+                        vm_id,
+                        &mut bochs_fb_gpa,
+                        &fb_frames,
+                    );
+                    unsafe {
+                        if fb_remapped {
+                            wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                        }
+                        wr_u64(vmcb, SAVE_RIP, exit_info2);
+                    }
+                }
+                if exec.acpi_pm.shutdown_requested {
+                    shutdown_reason = String::from("ACPI S5 shutdown");
+                    break;
+                }
+            }
+            VMEXIT_NPF => {
+                let gpa = exit_info2;
+                let demand_handled = (exit_info1 & 1) == 0
+                    && matches!(
+                        npt.fault_demand_ram_with(gpa, || mem::alloc_sparse_guest_frame(vm_id)),
+                        Ok(true)
+                    );
+                if demand_handled {
+                    unsafe {
+                        wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                    }
+                } else if (exit_info1 & (1 << 4)) != 0 {
+                    // Instruction-fetch NPF to unmapped physical memory — fail closed cleanly!
+                    let cs_base = unsafe { rd_u64(vmcb, SAVE_CS + 8) };
+                    last_error = format!(
+                        "NPF exec fault at RIP={rip:#x} CS.base={cs_base:#x} GPA={gpa:#x} info1={exit_info1:#x}"
+                    );
+                    shutdown_reason = String::from("npf_exec_fault");
+                    break;
+                } else {
+                    // Emulate MMIO trap across 16-bit Real, 32-bit PEI, and 64-bit DXE/Windows!
+                    let cr0 = unsafe { rd_u64(vmcb, SAVE_CR0) };
+                    let cr3 = unsafe { rd_u64(vmcb, SAVE_CR3) };
+                    let cr4 = unsafe { rd_u64(vmcb, SAVE_CR4) };
+                    let efer = unsafe { rd_u64(vmcb, SAVE_EFER) };
+                    let cs_attrib = unsafe { rd_u16(vmcb, SAVE_CS + 2) };
+                    let cs_base = unsafe { rd_u64(vmcb, SAVE_CS + 8) };
+                    let rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
+                    let long_mode = (efer & EFER_LMA) != 0 && (cs_attrib & (1 << 9)) != 0;
+                    let cs_default_32 = (cs_attrib & (1 << 10)) != 0;
+
+                    let Some(code) = (unsafe {
+                        fetch_uefi_insn(
+                            &guest_mem,
+                            flash_gpa,
+                            &flash_frames,
+                            cr0,
+                            cr3,
+                            cr4,
+                            efer,
+                            cs_base,
+                            rip,
+                        )
+                    }) else {
+                        last_error = format!(
+                            "NPF insn fetch failed at RIP={rip:#x} CS={cs_base:#x} GPA={gpa:#x} info1={exit_info1:#x}"
+                        );
+                        shutdown_reason = String::from("npf_fetch_error");
+                        break;
+                    };
+
+                    let mut rax = unsafe { rd_u64(vmcb, SAVE_RAX) };
+                    let mut rsp = unsafe { rd_u64(vmcb, SAVE_RSP) };
+                    let mmio_now = cpu::now_nanos();
+                    let mmio_tsc = unsafe { _rdtsc() };
+                    let nvme_bar = exec.pci.nvme_bar();
+                    let bochs_mmio_bar = exec.pci.bochs_mmio_bar();
+                    let (ecam_base, ecam_size) =
+                        exec.pci.pciexbar().unwrap_or((ACPI_ECAM_BASE, ACPI_ECAM_SIZE));
+                    let mut pci_bar_changed = false;
+
+                    let decoded_len = emulate_uefi_mmio(
+                        &code,
+                        long_mode,
+                        cs_default_32,
+                        gpa,
+                        &mut rax,
+                        &mut rsp,
+                        rflags,
+                        &mut exec.regs,
+                        |op| match op {
+                            UefiMmioOp::Read(addr, width) => {
+                                let w_bytes = match width {
+                                    AccessWidth::Byte => 1,
+                                    AccessWidth::Word => 2,
+                                    AccessWidth::Dword => 4,
+                                };
+                                if (ecam_base..ecam_base + ecam_size).contains(&addr) {
+                                    Some(exec.pci.read_ecam(addr - ecam_base, w_bytes))
+                                } else if nvme_bar != 0
+                                    && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
+                                        .contains(&addr)
+                                {
+                                    let off = (addr - nvme_bar) & !3;
+                                    let shift = ((addr & 3) * 8) as u32;
+                                    Some(exec.nvme.read32(off) >> shift)
+                                } else if bochs_mmio_bar != 0
+                                    && (bochs_mmio_bar..bochs_mmio_bar + BOCHS_MMIO_SIZE)
+                                        .contains(&addr)
+                                {
+                                    let off = addr - bochs_mmio_bar;
+                                    if (0x0500..0x0520).contains(&off) {
+                                        let reg = ((off - 0x0500) / 2) as u16;
+                                        exec.vbe.write_index(reg);
+                                        Some(u32::from(exec.vbe.read_data()))
+                                    } else {
+                                        Some(0)
+                                    }
+                                } else if (IOAPIC_MMIO_BASE..IOAPIC_MMIO_BASE + IOAPIC_MMIO_SIZE)
+                                    .contains(&addr)
+                                {
+                                    Some(exec.ioapic.read32(addr - IOAPIC_MMIO_BASE))
+                                } else if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
+                                    .contains(&addr)
+                                {
+                                    let off = addr - HPET_MMIO_BASE;
+                                    let val64 = exec.hpet.read64(off & !7, mmio_now);
+                                    if (off & 4) != 0 {
+                                        Some((val64 >> 32) as u32)
+                                    } else {
+                                        Some(val64 as u32)
+                                    }
+                                } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
+                                    Some(exec.lapic.read32(
+                                        (addr - LAPIC_BASE) as u32,
+                                        mmio_tsc,
+                                        &lapic_irr,
+                                    ))
+                                } else if (0x000A_0000..0x000C_0000).contains(&addr) {
+                                    Some(0)
+                                } else {
+                                    Some(0xFFFF_FFFF)
+                                }
+                            }
+                            UefiMmioOp::Write(addr, width, val) => {
+                                let w_bytes = match width {
+                                    AccessWidth::Byte => 1,
+                                    AccessWidth::Word => 2,
+                                    AccessWidth::Dword => 4,
+                                };
+                                if (ecam_base..ecam_base + ecam_size).contains(&addr) {
+                                    exec.pci.write_ecam(addr - ecam_base, w_bytes, val);
+                                    pci_bar_changed = true;
+                                    Some(0)
+                                } else if nvme_bar != 0
+                                    && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
+                                        .contains(&addr)
+                                {
+                                    let off = (addr - nvme_bar) & !3;
+                                    let mut nvme_mem = SharedNvmeMem {
+                                        npt: &mut npt,
+                                        mem: &guest_mem,
+                                        vm_id,
+                                    };
+                                    exec.nvme.write32(off, val, &mut nvme_mem, &mut disk);
+                                    if exec.nvme.irq_pending {
+                                        exec.nvme.irq_pending = false;
+                                        if let Some(deliv) = exec.ioapic.pulse_irq(11) {
+                                            set_irr_bit(&mut lapic_irr, deliv.vector);
+                                        }
+                                    }
+                                    Some(0)
+                                } else if bochs_mmio_bar != 0
+                                    && (bochs_mmio_bar..bochs_mmio_bar + BOCHS_MMIO_SIZE)
+                                        .contains(&addr)
+                                {
+                                    let off = addr - bochs_mmio_bar;
+                                    if (0x0500..0x0520).contains(&off) {
+                                        let reg = ((off - 0x0500) / 2) as u16;
+                                        exec.vbe.write_index(reg);
+                                        exec.vbe.write_data(val as u16);
+                                    }
+                                    Some(0)
+                                } else if (IOAPIC_MMIO_BASE..IOAPIC_MMIO_BASE + IOAPIC_MMIO_SIZE)
+                                    .contains(&addr)
+                                {
+                                    if let Some(deliv) =
+                                        exec.ioapic.write32(addr - IOAPIC_MMIO_BASE, val)
+                                    {
+                                        set_irr_bit(&mut lapic_irr, deliv.vector);
+                                    }
+                                    Some(0)
+                                } else if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
+                                    .contains(&addr)
+                                {
+                                    let off = addr - HPET_MMIO_BASE;
+                                    let cur = exec.hpet.read64(off & !7, mmio_now);
+                                    let next = if (off & 4) != 0 {
+                                        (cur & 0xFFFF_FFFF) | (u64::from(val) << 32)
+                                    } else {
+                                        (cur & 0xFFFF_FFFF_0000_0000) | u64::from(val)
+                                    };
+                                    exec.hpet.write64(off & !7, next, mmio_now);
+                                    Some(0)
+                                } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
+                                    let off = (addr - LAPIC_BASE) as u32;
+                                    if off == 0xB0
+                                        && let Some(vec) = exec.lapic.highest_isr()
+                                        && let Some(deliv) = exec.ioapic.eoi(vec)
+                                    {
+                                        set_irr_bit(&mut lapic_irr, deliv.vector);
+                                    }
+                                    let _ = exec.lapic.write32(off, val, mmio_tsc);
+                                    Some(0)
+                                } else {
+                                    Some(0)
+                                }
+                            }
+                        },
+                    );
+
+                    if pci_bar_changed {
+                        let new_fb = exec.pci.bochs_fb_bar();
+                        let ecam_hit = exec
+                            .pci
+                            .pciexbar()
+                            .is_some_and(|(eb, es)| new_fb < eb + es && new_fb + BOCHS_FB_SIZE > eb);
+                        if !ecam_hit
+                            && new_fb != bochs_fb_gpa
+                            && new_fb != 0
+                            && new_fb.is_multiple_of(PAGE_2M)
+                        {
+                            if remap_bochs_fb(&mut npt, bochs_fb_gpa, new_fb, &fb_frames).is_ok() {
+                                kprintln!("[uefi] Bochs FB BAR0 remapped {:#x} -> {:#x}", bochs_fb_gpa, new_fb);
+                                bochs_fb_gpa = new_fb;
+                                unsafe {
+                                    wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ilen) = decoded_len {
+                        unsafe {
+                            wr_u64(vmcb, SAVE_RAX, rax);
+                            wr_u64(vmcb, SAVE_RSP, rsp);
+                            wr_u64(vmcb, SAVE_RIP, rip.wrapping_add(ilen));
+                        }
+                    } else {
+                        last_error = format!(
+                            "unsupported MMIO insn {:02x} {:02x} {:02x} {:02x} at RIP={rip:#x} GPA={gpa:#x} (LM={long_mode}, D32={cs_default_32})",
+                            code[0], code[1], code[2], code[3]
+                        );
+                        shutdown_reason = String::from("unsupported_mmio_insn");
+                        break;
+                    }
+                }
+            }
+            other => {
+                last_error = format!(
+                    "unexpected SVM exit {other:#x} info1={exit_info1:#x} info2={exit_info2:#x} RIP={rip:#x}"
+                );
+                shutdown_reason = format!("vmexit_{other:#x}");
+                break;
+            }
+        }
+
+        if !logged_vbe && (exec.vbe.enable & 1) != 0 {
+            logged_vbe = true;
+            kprintln!(
+                "[uefi] Bochs VBE GOP enabled: {}x{}x{} @ {:#x} (exit #{})",
+                exec.vbe.xres,
+                exec.vbe.yres,
+                exec.vbe.bpp,
+                bochs_fb_gpa,
+                exits
+            );
+        }
+        if !logged_nvme && disk.stats().0 > 0 {
+            logged_nvme = true;
+            kprintln!(
+                "[uefi] Virtual NVMe active: reads={} writes={} bar0={:#x} (exit #{})",
+                disk.stats().0,
+                disk.stats().1,
+                exec.pci.nvme_bar(),
+                exits
+            );
+        }
+        // Cooperative yield every 4 ms OR 2,048 exits so CranOS UI, networking, audio, and CranVR
+        // stay responsive even under tight guest spin/MMIO loops.
+        let post_ns = cpu::now_nanos();
+        if slice_start_ns == 0
+            || slice_exits >= SLICE_MAX_EXITS
+            || post_ns.saturating_sub(slice_start_ns) >= SLICE_BUDGET_NS
+        {
+            let (nr, nw) = disk.stats();
+            {
+                let mut st = UEFI_STATUS.lock();
+                st.exits = exits;
+                st.elapsed_ms = post_ns.saturating_sub(start_ns) / 1_000_000;
+                st.vbe_enabled = (exec.vbe.enable & 1) != 0;
+                st.vbe_width = exec.vbe.xres;
+                st.vbe_height = exec.vbe.yres;
+                st.vbe_bpp = exec.vbe.bpp;
+                st.bochs_fb_gpa = bochs_fb_gpa;
+                st.nvme_bar_gpa = exec.pci.nvme_bar();
+                st.nvme_reads = nr;
+                st.nvme_writes = nw;
+                st.frames_presented = frames_presented;
+                st.last_exit_code = last_exit_code;
+                st.last_rip = last_rip;
+                st.debug_tail = tail_string(&debug_out, 2048);
+                st.serial_tail = tail_string(&serial_out, 1024);
+            }
+            cranos_runtime::checkpoint().await;
+            slice_start_ns = cpu::now_nanos();
+            slice_exits = 0;
+        }
+    }
+
+    // Final framebuffer blit before teardown if VBE was enabled.
+    let end_ns = cpu::now_nanos();
+    if let Some(ref sess) = window_sess
+        && (exec.vbe.enable & 1) != 0
+        && blit_bochs_fb_to_window(sess.0, &exec.vbe, &fb_frames, &mut fb_scratch, end_ns)
+    {
+        frames_presented = frames_presented.saturating_add(1);
+    }
+    let _ = window_sess.take();
+
+    let (nr, nw) = disk.stats();
+    let elapsed_ms = end_ns.saturating_sub(start_ns) / 1_000_000;
+    let debug_tail = tail_string(&debug_out, 4096);
+    let serial_tail = tail_string(&serial_out, 2048);
+    {
+        let mut st = UEFI_STATUS.lock();
+        st.running = false;
+        st.exits = exits;
+        st.elapsed_ms = elapsed_ms;
+        st.vbe_enabled = (exec.vbe.enable & 1) != 0;
+        st.vbe_width = exec.vbe.xres;
+        st.vbe_height = exec.vbe.yres;
+        st.vbe_bpp = exec.vbe.bpp;
+        st.bochs_fb_gpa = bochs_fb_gpa;
+        st.nvme_bar_gpa = exec.pci.nvme_bar();
+        st.nvme_reads = nr;
+        st.nvme_writes = nw;
+        st.frames_presented = frames_presented;
+        st.shutdown_reason = shutdown_reason.clone();
+        st.last_error = last_error.clone();
+        st.last_exit_code = last_exit_code;
+        st.last_rip = last_rip;
+        st.debug_tail = debug_tail.clone();
+        st.serial_tail = serial_tail.clone();
+    }
+
+    kprintln!(
+        "[uefi] exited after {} ms ({} exits, vbe={}x{}x{} en={}, nvme r={} w={}, reason='{}')",
+        elapsed_ms,
+        exits,
+        exec.vbe.xres,
+        exec.vbe.yres,
+        exec.vbe.bpp,
+        (exec.vbe.enable & 1) != 0,
+        nr,
+        nw,
+        shutdown_reason
+    );
+
+    Ok(serde_json::json!({
+        "ok": last_error.is_empty(),
+        "firmware": fw_path,
+        "disk": disk_spec.unwrap_or(""),
+        "mem_mib": mem_mib,
+        "elapsed_ms": elapsed_ms,
+        "exits": exits,
+        "vbe": {
+            "enabled": (exec.vbe.enable & 1) != 0,
+            "width": exec.vbe.xres,
+            "height": exec.vbe.yres,
+            "bpp": exec.vbe.bpp,
+        },
+        "bochs_fb_gpa": format!("{:#x}", bochs_fb_gpa),
+        "nvme_bar_gpa": format!("{:#x}", exec.pci.nvme_bar()),
+        "nvme_reads": nr,
+        "nvme_writes": nw,
+        "frames_presented": frames_presented,
+        "shutdown_reason": shutdown_reason,
+        "last_error": last_error,
+        "last_exit_code": format!("{:#x}", last_exit_code),
+        "last_rip": format!("{:#x}", last_rip),
+        "debug_tail": debug_tail,
+        "serial_tail": serial_tail,
+    })
+    .to_string()
+        + "\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn uefi_io_read(
+    port: u16,
+    width: u8,
+    now_ns: u64,
+    uart: &mut Uart16550,
+    cmos: &mut VirtualCmos,
+    fw_cfg: &mut FwCfg,
+    pci: &mut VirtualPciBus,
+    vbe: &mut BochsVbe,
+    acpi_pm: &AcpiPm,
+    legacy: &mut LegacyPcState,
+) -> u32 {
+    match port {
+        0x03F8..=0x03FF => uart.read_port(port) as u32,
+        0x0402 => 0xE9, // QEMU/OVMF debugcon presence probe!
+        0x0071 => u32::from(cmos.read_data(RtcUtc {
+            year: 2026,
+            month: 12,
+            day: 21,
+            hour: 12,
+            minute: 0,
+            second: ((now_ns / 1_000_000_000) % 60) as u8,
+        })),
+        0x0CF8 => pci.read_cf8(),
+        0x0CFC..=0x0CFF => pci.read_cfc(port - 0x0CFC, width),
+        p if p == VBE_DISPI_DATA_PORT => u32::from(vbe.read_data()),
+        p if p == FW_CFG_DATA_PORT => u32::from(fw_cfg.read_data_byte()),
+        p if p == FW_CFG_DMA_HI_PORT || p == FW_CFG_DMA_LO_PORT => fw_cfg.read_dma_sig(port),
+        p if {
+            let pm = pci.pmbase();
+            (pm..pm.saturating_add(0x40)).contains(&p)
+        } =>
+        {
+            acpi_pm.read_offset(port - pci.pmbase(), now_ns)
+        }
+        0x0020..=0x0021
+        | 0x0040..=0x0043
+        | 0x0060..=0x0064
+        | 0x0092
+        | 0x00A0..=0x00A1
+        | 0x03B0..=0x03DF => u32::from(legacy.read_port(port, now_ns)),
+        _ => 0xFFFF_FFFF,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn uefi_io_write(
+    port: u16,
+    width: u8,
+    val: u32,
+    uart: &mut Uart16550,
+    serial_out: &mut Vec<u8>,
+    debug_out: &mut Vec<u8>,
+    cmos: &mut VirtualCmos,
+    fw_cfg: &mut FwCfg,
+    pci: &mut VirtualPciBus,
+    vbe: &mut BochsVbe,
+    acpi_pm: &mut AcpiPm,
+    legacy: &mut LegacyPcState,
+    npt: &mut NptTable,
+    guest_mem: &GuestMemTable,
+    vm_id: SparseVmId,
+    bochs_fb_gpa: &mut u64,
+    fb_frames: &[u64; BOCHS_FB_FRAMES],
+) -> bool {
+    let mut fb_remapped = false;
+    match port {
+        0x03F8..=0x03FF => uart.write_port(port, val as u8, serial_out),
+        0x0402 => push_capped_log(debug_out, val as u8),
+        0x0070 => cmos.write_index(val as u8),
+        0x0CF8 => pci.write_cf8(val),
+        0x0CFC..=0x0CFF => {
+            pci.write_cfc(port - 0x0CFC, width, val);
+            let new_fb = pci.bochs_fb_bar();
+            let ecam_hit = pci
+                .pciexbar()
+                .is_some_and(|(eb, es)| new_fb < eb + es && new_fb + BOCHS_FB_SIZE > eb);
+            if !ecam_hit && new_fb != *bochs_fb_gpa && new_fb != 0 && new_fb.is_multiple_of(PAGE_2M) {
+                if remap_bochs_fb(npt, *bochs_fb_gpa, new_fb, fb_frames).is_ok() {
+                    *bochs_fb_gpa = new_fb;
+                    fb_remapped = true;
+                }
+            }
+        }
+        p if p == VBE_DISPI_INDEX_PORT => vbe.write_index(val as u16),
+        p if p == VBE_DISPI_DATA_PORT => vbe.write_data(val as u16),
+        p if p == FW_CFG_SEL_PORT => fw_cfg.write_selector(val as u16),
+        p if p == FW_CFG_DMA_HI_PORT => fw_cfg.write_dma_hi(val),
+        p if p == FW_CFG_DMA_LO_PORT => {
+            let npt_cell = core::cell::RefCell::new(npt);
+            fw_cfg.execute_dma(
+                val,
+                |gpa, dst| {
+                    let _ = npt_cell.borrow_mut().ensure_ram_range_mapped_with(
+                        gpa,
+                        dst.len(),
+                        || mem::alloc_sparse_guest_frame(vm_id),
+                    );
+                    unsafe { guest_mem.read_bytes(gpa, dst) }
+                },
+                |gpa, src| {
+                    if npt_cell
+                        .borrow_mut()
+                        .ensure_ram_range_mapped_with(gpa, src.len(), || {
+                            mem::alloc_sparse_guest_frame(vm_id)
+                        })
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    unsafe { guest_mem.write_bytes(gpa, src) }
+                },
+            );
+        }
+        p if {
+            let pm = pci.pmbase();
+            (pm..pm.saturating_add(0x40)).contains(&p)
+        } =>
+        {
+            acpi_pm.write_offset(port - pci.pmbase(), val);
+        }
+        0x0020..=0x0021
+        | 0x0040..=0x0043
+        | 0x0060..=0x0064
+        | 0x0092
+        | 0x00A0..=0x00A1
+        | 0x03B0..=0x03DF => legacy.write_port(port, val as u8),
+        _ => {}
+    }
+    fb_remapped
+}

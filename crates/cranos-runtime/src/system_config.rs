@@ -2,6 +2,7 @@
 //!
 //! Stores per-container launch persistence defaults and CranVR runtime/stream/floor
 //! preferences in a CRC32-protected, versioned format validated before application.
+use crate::audio::{AudioConfig, MicSource, OutputSink};
 use crate::block_volume::crc32_ieee;
 use crate::intent::{IntentBinding, IntentTarget, IntentVerb, MAX_INTENT_BINDINGS, MediaType};
 use crate::linux_app::{Entry, OpenVrRuntime};
@@ -297,6 +298,7 @@ pub struct DisplayOutputPref {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SystemConfig {
     pub vr: VrConfig,
+    pub audio: AudioConfig,
     pub containers: Vec<ContainerPref>,
     pub intents: Vec<IntentBinding>,
     pub boot_apps: Vec<BootApp>,
@@ -512,6 +514,7 @@ impl SystemConfig {
 
     pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
         self.vr.validate()?;
+        self.audio.validate()?;
         if self.containers.len() > MAX_CONTAINER_PREFS {
             return Err("too many container preferences");
         }
@@ -526,7 +529,7 @@ impl SystemConfig {
             None => String::from("auto"),
         };
         let mut body = format!(
-            "vr.runtime={}\nvr.scale_pct={}\nvr.fps={}\nvr.bitrate_mbps={}\nvr.codec={}\nvr.predict_poses={}\nvr.floor_offset_mm={}\n",
+            "vr.runtime={}\nvr.scale_pct={}\nvr.fps={}\nvr.bitrate_mbps={}\nvr.codec={}\nvr.predict_poses={}\nvr.floor_offset_mm={}\naudio.volume_pct={}\naudio.muted={}\naudio.output_sink={}\naudio.mic_enabled={}\naudio.mic_source={}\n",
             self.vr.runtime.as_str(),
             self.vr.stream.scale_pct,
             self.vr.stream.refresh_hz,
@@ -534,6 +537,11 @@ impl SystemConfig {
             codec_as_str(self.vr.stream.preferred_codec),
             if self.vr.stream.predict_poses { "on" } else { "off" },
             self.vr.floor_offset_mm,
+            self.audio.volume_pct,
+            if self.audio.muted { "on" } else { "off" },
+            self.audio.output_sink.as_str(),
+            if self.audio.mic_enabled { "on" } else { "off" },
+            self.audio.mic_source.as_str(),
         );
         for (i, pref) in self.containers.iter().enumerate() {
             if !valid_container_key(&pref.key) {
@@ -661,6 +669,32 @@ impl SystemConfig {
                     cfg.vr.floor_offset_mm =
                         value.parse().map_err(|_| "invalid vr.floor_offset_mm")?;
                 }
+                "audio.volume_pct" => {
+                    cfg.audio.volume_pct =
+                        value.parse().map_err(|_| "invalid audio.volume_pct")?;
+                }
+                "audio.muted" => {
+                    cfg.audio.muted = match value {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err("invalid audio.muted"),
+                    };
+                }
+                "audio.output_sink" => {
+                    cfg.audio.output_sink =
+                        OutputSink::parse(value).ok_or("invalid audio.output_sink")?;
+                }
+                "audio.mic_enabled" => {
+                    cfg.audio.mic_enabled = match value {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err("invalid audio.mic_enabled"),
+                    };
+                }
+                "audio.mic_source" => {
+                    cfg.audio.mic_source =
+                        MicSource::parse(value).ok_or("invalid audio.mic_source")?;
+                }
                 _ if key.starts_with("container.") => {
                     let ckey = &key["container.".len()..];
                     let mode =
@@ -762,6 +796,7 @@ impl SystemConfig {
             }
         }
         cfg.vr.validate()?;
+        cfg.audio.validate()?;
         Ok(cfg)
     }
 }

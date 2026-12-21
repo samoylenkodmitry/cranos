@@ -31,6 +31,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
         stream: StreamPreferences::new(),
         floor_offset_mm: 0,
     },
+    audio: cranos_runtime::audio::AudioConfig::default_const(),
     containers: Vec::new(),
     intents: Vec::new(),
     boot_apps: Vec::new(),
@@ -119,6 +120,7 @@ pub fn restore() {
             );
             *CONFIG.lock() = cfg.clone();
             vr_host::sync_from_system_config(&cfg.vr);
+            crate::audio::sync_from_system_config(cfg.audio);
         }
         Err(err) => {
             kprintln!(
@@ -167,6 +169,7 @@ where
     mutate(&mut next).map_err(String::from)?;
     let saved = persist_config(next)?;
     vr_host::sync_from_system_config(&saved.vr);
+    crate::audio::sync_from_system_config(saved.audio);
     Ok(saved)
 }
 
@@ -194,8 +197,21 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
                 cfg.set_display_pref(pref)?;
             }
         }
-        cfg.vr.validate()
+        cfg.vr.validate()?;
+        cfg.audio.validate()
     })
+}
+
+/// Persists updated system audio settings triggered from the Audio panel, CranVR, or `/audio`.
+pub fn save_audio_config(audio_cfg: cranos_runtime::audio::AudioConfig) -> Result<(), String> {
+    audio_cfg.validate().map_err(String::from)?;
+    let mut next = CONFIG.lock().clone();
+    if next.audio == audio_cfg {
+        return Ok(());
+    }
+    next.audio = audio_cfg;
+    persist_config(next)?;
+    Ok(())
 }
 
 /// Persists updated VR stream preferences triggered from the in-headset CranVR menu or `/vr/stream`.
@@ -464,6 +480,13 @@ pub fn status_json() -> String {
             "codec": codec_as_str(cfg.vr.stream.preferred_codec),
             "predict_poses": cfg.vr.stream.predict_poses,
             "floor_offset_mm": cfg.vr.floor_offset_mm,
+        },
+        "audio": {
+            "volume_pct": cfg.audio.volume_pct,
+            "muted": cfg.audio.muted,
+            "output_sink": cfg.audio.output_sink.as_str(),
+            "mic_enabled": cfg.audio.mic_enabled,
+            "mic_source": cfg.audio.mic_source.as_str(),
         },
         "boot_apps": boot_apps_json,
         "container_prefs": prefs_json,

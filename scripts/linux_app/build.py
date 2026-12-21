@@ -244,12 +244,33 @@ class Image:
         self.write("prefix/drive_c/cranvr/opencomposite/bin/version.txt", "")
 
     def install_wts_override(self, dll_path):
-        """Install clean-room Win64 wtsapi32.dll override so SteamVR sees an unlocked console session."""
+        """Install Win64 wtsapi32.dll override from cranvr so SteamVR sees an unlocked session."""
         src = Path(dll_path)
         if not src.is_file():
             raise ValueError(f"missing wtsapi32.dll override: {src}")
         self.put(src, "prefix/drive_c/windows/system32/wtsapi32.dll", overwrite=True)
         self.write("etc/cran-wts-override", "1\n")
+
+    def install_wine_patches(self, patches_dir):
+        """Install cranvr's unified Wine 11.10 patched DLLs built by cranvr/scripts/build-wine-linux.sh."""
+        src = Path(patches_dir)
+        if not src.is_dir():
+            raise ValueError(f"missing --wine-patches directory: {src}")
+        dll_names = ("wined3d.dll", "wininet.dll", "wtsapi32.dll", "user32.dll", "opengl32.dll")
+        installed_dlls = []
+        for name in dll_names:
+            cand = src / name
+            if cand.is_file():
+                self.put(cand, f"prefix/drive_c/windows/system32/{name}", overwrite=True)
+                installed_dlls.append(name.removesuffix(".dll"))
+        unix_so = src / "opengl32.so"
+        if unix_so.is_file():
+            self.put(unix_so, "usr/lib/wine/x86_64-unix/opengl32.so", overwrite=True)
+        if not installed_dlls and not unix_so.is_file():
+            raise ValueError(f"no cranvr Wine patched DLLs found under {src}")
+        if "wtsapi32" in installed_dlls:
+            self.write("etc/cran-wts-override", "1\n")
+        self.write("etc/cran-wine-patches", ",".join(installed_dlls) + "\n")
 
     def audio(self, build, release):
         """Build ALSA loopback capture helper and package snd-aloop + dmix config for speaker or headset audio."""
@@ -548,7 +569,7 @@ def catalog_for(args):
                     options += "+nvenc"
                 options += "+vr=" + args.vr_peer
                 has_vr = True
-            if args.audio and not has_vr:
+            if args.audio:
                 options += "+audio"
             if openvr and has_vr:
                 options += "+openvr=" + openvr
@@ -659,6 +680,8 @@ def parse_args(argv=None):
                         help="optional directory containing basalt_openxr.dll, basalt_openxr.json, and OpenComposite vrclient_x64.dll (requires --wine or --steam)")
     parser.add_argument("--wine-wts-dll", type=Path,
                         help="optional prebuilt Win64 wtsapi32.dll override for unlocked SteamVR console sessions (requires --wine or --steam)")
+    parser.add_argument("--wine-patches", type=Path,
+                        help="optional directory of cranvr-built Wine 11.10 patched DLLs from cranvr/scripts/build-wine-linux.sh (requires --wine or --steam)")
     parser.add_argument("--vr-net", metavar="KERNEL_RELEASE",
                         help="include /mnt/net and tun.ko for scoped offline VR LAN grants without enabling +web")
     parser.add_argument("--vr-bus", action="store_true",
@@ -731,6 +754,10 @@ def parse_args(argv=None):
         parser.error("--wine-wts-dll needs --wine or --steam")
     if args.wine_wts_dll and not args.wine_wts_dll.is_file():
         parser.error(f"missing --wine-wts-dll file: {args.wine_wts_dll}")
+    if args.wine_patches and not (args.wine or args.steam):
+        parser.error("--wine-patches needs --wine or --steam")
+    if args.wine_patches and not args.wine_patches.is_dir():
+        parser.error(f"missing --wine-patches directory: {args.wine_patches}")
     if args.vr_net and args.web and args.vr_net != args.web:
         parser.error("--vr-net and --web need the same kernel release")
     if args.vr_net and args.wine and args.vr_net != args.wine:
@@ -824,19 +851,13 @@ def main():
                 image.install_steamvr_driver(args.steamvr_driver)
             if args.openxr_direct:
                 image.install_openxr_direct(args.openxr_direct)
+            if args.wine_patches:
+                image.install_wine_patches(args.wine_patches)
             wts_dll = args.wine_wts_dll
             if not wts_dll and args.steamvr_driver:
                 bundled_wts = args.steamvr_driver / "bin/win64/wtsapi32.dll"
                 if bundled_wts.is_file():
                     wts_dll = bundled_wts
-                elif shutil.which("x86_64-w64-mingw32-gcc"):
-                    built_wts = temp / "wtsapi32.dll"
-                    subprocess.run([
-                        "x86_64-w64-mingw32-gcc", "-shared", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-static-libgcc", HERE / "wtsapi32.c", HERE / "wtsapi32.def",
-                        "-ladvapi32", "-o", built_wts,
-                    ], check=True)
-                    wts_dll = built_wts
             if wts_dll:
                 image.install_wts_override(wts_dll)
         if release := audio_release(args):

@@ -20,10 +20,10 @@ cranos-boot-info = { path = "../cranos-boot-info" }
 cranos-llm = { path = "../cranos-llm", default-features = false }
 cranos-runtime = { path = "../cranos-runtime" }
 cranos-window = { path = "../cranos-window" }
-cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "55b0f29363abb793951ee7d7d4eb00d37c15f937" }
-cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "55b0f29363abb793951ee7d7d4eb00d37c15f937", default-features = false, features = ["pure-crypto"] }
-cranvr-host-core = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "55b0f29363abb793951ee7d7d4eb00d37c15f937", default-features = false, features = ["pure-crypto"] }
-cranvr-menu-ui = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "55b0f29363abb793951ee7d7d4eb00d37c15f937", default-features = false }
+cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "db69f9681c7b482215818cf0116730c08cc46cb3" }
+cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "db69f9681c7b482215818cf0116730c08cc46cb3", default-features = false, features = ["pure-crypto"] }
+cranvr-host-core = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "db69f9681c7b482215818cf0116730c08cc46cb3", default-features = false, features = ["pure-crypto"] }
+cranvr-menu-ui = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "db69f9681c7b482215818cf0116730c08cc46cb3", default-features = false }
 cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0732427cb9b66b51148c52eaa5655c7589f169de", default-features = false, features = ["renderer-pixels", "native-windows", "embedded-default-font", "host-timers"] }
 cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0732427cb9b66b51148c52eaa5655c7589f169de", default-features = false }
 cranpose-audio = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0732427cb9b66b51148c52eaa5655c7589f169de", default-features = false, optional = true }

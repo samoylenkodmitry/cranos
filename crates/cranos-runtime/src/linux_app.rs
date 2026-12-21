@@ -346,9 +346,6 @@ pub fn validate_entry(entry: &Entry) -> Result<(), &'static str> {
     if entry.vrbus && (!entry.nvenc || entry.render != Some(Backend::Venus)) {
         return Err("vrbus requires render=venus and nvenc");
     }
-    if entry.audio && (entry.vrbus || entry.vr_grant.is_some()) {
-        return Err("choose either local or headset audio");
-    }
     if entry.vrbus && entry.vr_grant.is_some() {
         return Err("vrbus cannot be combined with legacy vr peer grant");
     }
@@ -665,9 +662,6 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         if vrbus && (!nvenc || render != Some(Backend::Venus)) {
             return Err("vrbus requires render=venus and nvenc");
         }
-        if audio && (vrbus || vr_grant.is_some()) {
-            return Err("choose either local or headset audio");
-        }
         if vrbus && vr_grant.is_some() {
             return Err("vrbus cannot be combined with legacy vr peer grant");
         }
@@ -743,14 +737,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audio_is_opt_in_and_excludes_headset_routes() {
-        let entries = parse(b"disk a+audio A\ndisk b+web B").unwrap();
+    fn audio_is_opt_in_and_works_with_unified_headset_routing() {
+        let entries = parse(b"disk a+audio A\ndisk b+web B\ndisk c+audio+render=venus+nvenc+vrbus C").unwrap();
         assert!(entries[0].audio && !entries[0].web);
         assert!(entries[0].script().contains("test -f /mnt/etc/cran-audio-v1 || exit 78\nexport CRANOS_AUDIO=1"));
         assert!(!entries[1].script().contains("CRANOS_AUDIO"));
+        assert!(entries[2].audio && entries[2].vrbus);
         assert!(parse(b"disk a+audio+audio A").is_err());
-        assert!(parse(b"disk a+audio+render=venus+nvenc+vrbus A").is_err());
-        assert!(parse(b"disk a+audio+render=direct+vr=192.168.1.42:9950 A").is_err());
     }
 
     #[test]
@@ -1105,18 +1098,18 @@ mod tests {
         let formatted = format_catalog(&parsed).unwrap();
         assert_eq!(parse(formatted.as_bytes()).unwrap(), parsed);
 
-        // Constructing an invalid entry (audio + vrbus) fails closed.
+        // Constructing an invalid entry (vrbus without nvenc) fails closed.
         assert!(
             Entry::new(
                 "vr".into(),
                 "steam".into(),
                 "Bad VR".into(),
                 true,
-                true,
+                false,
                 false,
                 None,
                 Some(Backend::Venus),
-                true,
+                false,
                 true,
                 Some(OpenVrRuntime::OpenComposite),
                 None,

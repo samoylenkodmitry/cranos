@@ -23,6 +23,7 @@ fn system_config_roundtrip_and_corruption_rejection() {
             },
             floor_offset_mm: -140,
         },
+        audio: cranos_runtime::audio::AudioConfig::default(),
         containers: Vec::new(),
         intents: Vec::new(),
         boot_apps: Vec::new(),

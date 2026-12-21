@@ -85,3 +85,48 @@ fn loopback_bounds_recovery_and_counts_late_samples_once() {
     mirror.poll(u64::MAX, |_, _| panic!("expired"));
     assert_eq!(mirror.skipped_frames, 16 * 240);
 }
+
+#[test]
+fn output_sink_routing_and_scaled_mixer_obey_volume_and_mute() {
+    assert_eq!(OutputSink::Auto.resolve(false, true), (true, false));
+    assert_eq!(OutputSink::Auto.resolve(true, true), (false, true));
+    assert_eq!(OutputSink::Auto.resolve(true, false), (false, true));
+    assert_eq!(OutputSink::Both.resolve(true, true), (true, true));
+    assert_eq!(OutputSink::Speakers.resolve(true, true), (true, false));
+    assert_eq!(OutputSink::Headset.resolve(true, true), (false, true));
+
+    let mut m = mixer::Mixer::new();
+    let src = mixer::Source::Process(7);
+    assert!(m.open(src));
+    let mut pcm = Vec::new();
+    for _ in 0..4 {
+        pcm.extend_from_slice(&20_000i16.to_le_bytes());
+        pcm.extend_from_slice(&(-10_000i16).to_le_bytes());
+    }
+    assert_eq!(m.write(src, &pcm), Some(16));
+
+    let mut out = [[0i16; 2]; 2];
+    let peak = m.render_scaled(&mut out, 50, false);
+    assert_eq!(out[0], [10_000, -5_000]);
+    assert_eq!(peak, 10_000);
+
+    let peak_muted = m.render_scaled(&mut out, 80, true);
+    assert_eq!(out[0], [0, 0]);
+    assert_eq!(peak_muted, 0);
+}
+
+#[test]
+fn system_config_round_trips_audio_settings() {
+    use cranos_runtime::system_config::SystemConfig;
+    let mut cfg = SystemConfig::default();
+    cfg.audio = AudioConfig {
+        volume_pct: 65,
+        muted: true,
+        output_sink: OutputSink::Both,
+        mic_enabled: false,
+        mic_source: MicSource::Headset,
+    };
+    let encoded = cfg.encode().expect("encode SystemConfig with audio");
+    let decoded = SystemConfig::decode(&encoded).expect("decode SystemConfig with audio");
+    assert_eq!(decoded.audio, cfg.audio);
+}

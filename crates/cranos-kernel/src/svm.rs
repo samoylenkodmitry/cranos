@@ -5398,16 +5398,18 @@ pub async fn run_installed_with_handoff(
     } else {
         STOCK_GUEST_KERNEL_PATH
     };
-    let base_snap_candidate = if direct_gpu_hw.is_none() && !target.vrbus {
-        crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
-            target.image(),
-            image_size,
-            guest_mem_mib,
-            requested_vcpus,
-        )
-    } else {
-        None
-    };
+    let has_copied_file = matches!(handoff, Some(OpenHandoff::CopiedFile(..)));
+    let base_snap_candidate =
+        if direct_gpu_hw.is_none() && !target.vrbus && !has_copied_file && target.mounts.is_empty() {
+            crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
+                target.image(),
+                image_size,
+                guest_mem_mib,
+                requested_vcpus,
+            )
+        } else {
+            None
+        };
     let app_snap_candidate = if direct_gpu_hw.is_none() {
         crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
             &app_key,
@@ -5474,6 +5476,7 @@ pub async fn run_installed_with_handoff(
                 if !target.allow_grants { fl.push("no_grants"); }
                 if target.render == Some(cranos_runtime::render::Backend::Venus) { fl.push("venus"); }
                 fl.push("keep_alive");
+                fl.push("live_snap");
                 let flags_str = fl.join(",");
                 crate::vm_snapshot_host::make_base_launch_cookie(
                     restore_gen,

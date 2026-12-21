@@ -3,11 +3,12 @@ set -euo pipefail
 test "$UID" = 1000
 cd "$HOME"
 wl_pid=
+xwl_pid=
 server=
 bridge=
 client=
 cleanup() {
-    kill ${client:-} ${bridge:-} ${server:-} ${wl_pid:-} 2>/dev/null || true
+    kill ${client:-} ${bridge:-} ${xwl_pid:-} ${server:-} ${wl_pid:-} 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -71,7 +72,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         export GBM_BACKENDS_PATH=/usr/lib/gbm
         unset DISPLAY
         wl_args=(--width 1280 --height 720 --drm /dev/dri/renderD128 --socket "$wl_socket")
-        if [[ $app_name == shared.sh ]]; then
+        if [[ $app_name == shared.sh || ${CRANOS_KEEP_ALIVE:-0} == 1 ]]; then
             wl_args+=(--switch-windows)
         fi
         if [[ $app_name == chrome.sh && -z ${CRANOS_OPEN_HANDLER:-} ]]; then
@@ -119,8 +120,15 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
             # In-container keep-alive loop (#14): when an app exits, keep wl_headless alive
             # so the host container bar can relaunch or switch apps with one click.
             ctl=/tmp/cranos-ctl.fifo
-            rm -f "$ctl"
-            mkfifo -m 600 "$ctl"
+            for ((i=0;i<50;i++)); do
+                [[ -p $ctl ]] && break
+                sleep .01
+            done
+            if [[ ! -p $ctl ]] && command -v mkfifo >/dev/null 2>&1; then
+                mkfifo -m 600 "$ctl"
+            fi
+        fi
+        if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
             exec 3<>"$ctl"
             ctl_apps=()
             if [[ -n ${CRANOS_CTL_APPS:-} ]]; then
@@ -133,7 +141,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                         [[ -f $f ]] || continue
                         base=${f##*/}
                         prog=${base%.sh}
-                        if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == calc ]]; then
+                        if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == calc || $prog == wine || $prog == beatsaber ]]; then
                             continue
                         fi
                         printf '%s\n' "$prog"
@@ -152,7 +160,16 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                         target="/mnt/apps/${ctl_apps[$((idx - 1))]}.sh"
                     fi
                     if [[ -n $target && -f $target ]]; then
-                        /usr/bin/bash "$target" >> /tmp/output 2>&1 &
+                        if [[ -e ${target%.sh}.x11 && -x /usr/bin/Xwayland ]]; then
+                            if [[ -z ${xwl_pid:-} ]] || ! kill -0 "$xwl_pid" 2>/dev/null; then
+                                Xwayland :0 -shm -geometry 1280x720 -nolisten tcp -noreset >/tmp/xwayland.log 2>&1 &
+                                xwl_pid=$!
+                                wait_for_display "$xwl_pid" /tmp/.X11-unix/X0 || true
+                            fi
+                            ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=1280x720 DISPLAY=:0 GDK_BACKEND=x11 exec /usr/bin/bash "$target" ) >> /tmp/output 2>&1 &
+                        else
+                            /usr/bin/bash "$target" >> /tmp/output 2>&1 &
+                        fi
                         client=$!
                         printf '%s\n' "$client" >/tmp/cranos-app.pid
                     fi
@@ -197,8 +214,58 @@ bridge=$!
 printf '%s\n' "$bridge" >/tmp/cranos-x11.pid
 /usr/bin/bash "$1" > /tmp/output 2>&1 &
 client=$!
+printf '%s\n' "$client" >/tmp/cranos-app.pid
 rc=0
-if [[ -n $wl_pid ]]; then
+if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 ]]; then
+    ctl=/tmp/cranos-ctl.fifo
+    for ((i=0;i<50;i++)); do
+        [[ -p $ctl ]] && break
+        sleep .01
+    done
+    if [[ ! -p $ctl ]] && command -v mkfifo >/dev/null 2>&1; then
+        mkfifo -m 600 "$ctl"
+    fi
+fi
+if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
+    exec 3<>"$ctl"
+    ctl_apps=()
+    if [[ -n ${CRANOS_CTL_APPS:-} ]]; then
+        IFS=',' read -r -a ctl_apps <<< "$CRANOS_CTL_APPS"
+    else
+        while IFS= read -r prog; do
+            [[ -n $prog ]] && ctl_apps+=("$prog")
+        done < <(
+            for f in /mnt/apps/*.sh; do
+                [[ -f $f ]] || continue
+                base=${f##*/}
+                prog=${base%.sh}
+                if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == calc || $prog == wine || $prog == beatsaber ]]; then
+                    continue
+                fi
+                printf '%s\n' "$prog"
+            done | sort
+        )
+    fi
+    while kill -0 "$server" 2>/dev/null && kill -0 "$bridge" 2>/dev/null; do
+        if [[ -n ${wl_pid:-} ]] && ! kill -0 "$wl_pid" 2>/dev/null; then
+            break
+        fi
+        if IFS= read -r -t 0.25 idx <&3; then
+            target=""
+            if [[ $idx == 0 ]]; then
+                target="$1"
+            elif [[ $idx =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#ctl_apps[@]} )); then
+                target="/mnt/apps/${ctl_apps[$((idx - 1))]}.sh"
+            fi
+            if [[ -n $target && -f $target ]]; then
+                /usr/bin/bash "$target" >> /tmp/output 2>&1 &
+                client=$!
+                printf '%s\n' "$client" >/tmp/cranos-app.pid
+            fi
+        fi
+    done
+    exec 3>&- || true
+elif [[ -n $wl_pid ]]; then
     wait -n "$wl_pid" "$server" "$bridge" "$client" || rc=$?
 else
     wait -n "$server" "$bridge" "$client" || rc=$?

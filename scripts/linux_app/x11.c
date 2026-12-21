@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "frame_probe.h"
 #include "desktop_mirror.h"
@@ -281,6 +282,8 @@ static void xclip_tick(Display *d, struct x11_clip_state *xc) {
 #endif
 
 int main(void) {
+    unlink("/tmp/cranos-ctl.fifo");
+    (void)mkfifo("/tmp/cranos-ctl.fifo", 0600);
     struct desktop_mirror mirror = mirror_watch();
     Display *d = NULL;
     for (int i = 0; !d && i < 200; ++i) {

@@ -281,6 +281,20 @@ fn discover_windows_apps() -> Vec<AppRecord> {
     apps
 }
 
+fn is_legacy_unconfigured_image(image: &str) -> bool {
+    matches!(image, "desktop" | "vrprobe" | "vrquest" | "vrsteam")
+        || image.starts_with("vrbs")
+        || image.starts_with("vrgame")
+        || image.starts_with("backup")
+}
+
+fn is_internal_container_program(prog: &str) -> bool {
+    matches!(
+        prog,
+        "venuscheck" | "nvencprobe" | "shared" | "calc" | "wine" | "beatsaber"
+    )
+}
+
 /// Rescans Native, Linux/AUR container images, `LINUX.CFG`, and Windows NTFS applications,
 /// merging any user overrides persisted in `/esp/CRANCFG.DAT`.
 pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
@@ -296,10 +310,15 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
         }
     }
 
-    // Auto-discover every real program inside installed `vol0:/cranos/*.img` images.
+    // Auto-discover real programs inside configured or user-installed (`pkg_*`) `vol0:/cranos/*.img`
+    // images while skipping unconfigured historical/test images and already-configured duplicates.
     for img in ext4::discover_container_images() {
+        let already_configured = profiles.iter().any(|p| p.image == img.image);
+        if !already_configured && is_legacy_unconfigured_image(&img.image) {
+            continue;
+        }
         let default_prof_id = sanitize_id(&format!("{}_shared", img.image));
-        if !profiles.iter().any(|p| p.image == img.image) {
+        if !already_configured {
             let mut prof = ContainerProfile::new_default(
                 default_prof_id.clone(),
                 format!("{} Container", friendly_program_label(&img.image)),
@@ -320,11 +339,14 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
             .map(|p| p.id.clone())
             .unwrap_or(default_prof_id);
         for prog in &img.programs {
-            if matches!(prog.as_str(), "venuscheck" | "nvencprobe" | "shared" | "calc") {
+            if is_internal_container_program(prog) {
                 continue;
             }
             let id = sanitize_id(&format!("linux_{}_{}", img.image, prog));
-            if !merged_apps.iter().any(|a| a.id == id) {
+            let same_cmd_configured = merged_apps
+                .iter()
+                .any(|a| a.source == AppSource::Linux && a.command == *prog);
+            if !same_cmd_configured && !merged_apps.iter().any(|a| a.id == id) {
                 merged_apps.push(AppRecord {
                     id,
                     label: friendly_program_label(prog),
@@ -391,7 +413,7 @@ pub fn programs_for_image(image: &str) -> Vec<(String, String)> {
     let (profiles, apps, _) = snapshot();
     let mut progs: Vec<String> = Vec::new();
     for app in &apps {
-        if app.source != AppSource::Linux {
+        if app.source != AppSource::Linux || is_internal_container_program(&app.command) {
             continue;
         }
         let matches_img = match &app.container_target {
@@ -403,6 +425,16 @@ pub fn programs_for_image(image: &str) -> Vec<(String, String)> {
         };
         if matches_img && !progs.iter().any(|p| p == &app.command) {
             progs.push(app.command.clone());
+        }
+    }
+    if let Some(img) = ext4::discover_container_images()
+        .into_iter()
+        .find(|i| i.image == image)
+    {
+        for prog in img.programs {
+            if !is_internal_container_program(&prog) && !progs.iter().any(|p| p == &prog) {
+                progs.push(prog);
+            }
         }
     }
     progs.sort();

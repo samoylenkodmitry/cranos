@@ -953,13 +953,27 @@ fn ensure_gpu_compute_for_llm(
     }
     // If an idle non-display GPU-service micro-VM is holding the RTX slot, stop it cleanly
     // before initializing bare-metal GSP compute for LLM inference.
-    if iommu::is_gpu_assigned()
-        && let Ok(true) = gpu_bridge::stop_idle_service(false)
-    {
-        let deadline = cpu::now_nanos().saturating_add(2_500_000_000);
-        while iommu::is_gpu_assigned() && cpu::now_nanos() < deadline {
-            let _ = tools::poll_guest();
-            cpu::busy_wait_us(500);
+    if iommu::is_gpu_assigned() {
+        match gpu_bridge::stop_idle_service(false) {
+            Ok(true) => {
+                let deadline = cpu::now_nanos().saturating_add(2_500_000_000);
+                while iommu::is_gpu_assigned() && cpu::now_nanos() < deadline {
+                    let _ = tools::poll_guest();
+                    cpu::busy_wait_us(500);
+                }
+            }
+            Err(reason) => {
+                let mut s = shared.borrow_mut();
+                s.gpu_ready = false;
+                s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
+                s.desktop.show_toast(
+                    format!("LLM using CPU (RTX 2070 held by Venus display session: {reason})"),
+                    cpu::now_nanos(),
+                );
+                s.notify();
+                return false;
+            }
+            Ok(false) => {}
         }
     }
     init_gpu_and_update_ui(shared, ui, hw_fb, show_cursor, true)
@@ -6288,21 +6302,28 @@ fn kernel_main(
                 s.thermal_pill = power::format_header_pill();
                 s.notify();
                 force_render = true;
-            } else if now.saturating_sub(last_stream_render_ns) >= 33_000_000
-                || input::has_pending()
-            {
-                // Cap streaming UI redraws to ~30 Hz (or immediate when live input arrives)
-                // while keeping clock, toasts, and focused app carets responsive during decode.
-                last_stream_render_ns = now;
-                let clk = desktop::format_clock_utc();
-                if s.desktop.clock_text != clk {
-                    s.desktop.clock_text = clk;
+            } else {
+                let chat_win = &s.desktop.windows[desktop::AppId::Chat.index()];
+                let chat_visible =
+                    chat_win.open && !chat_win.minimized && chat_win.workspace == s.desktop.active_ws;
+                let cadence_ns = if active_api.is_some() && !chat_visible {
+                    250_000_000
+                } else {
+                    66_000_000
+                };
+                if now.saturating_sub(last_stream_render_ns) >= cadence_ns || input::has_pending() {
+                    // Throttle streaming UI redraws (~15 Hz interactive, ~4 Hz headless API)
+                    // and record timestamp AFTER render so desktop painting never stalls GPU decode.
+                    let clk = desktop::format_clock_utc();
+                    if s.desktop.clock_text != clk {
+                        s.desktop.clock_text = clk;
+                    }
+                    s.desktop.gpu = gpu_bridge::desktop_status();
+                    let _ = s.desktop.expire_toast(now);
+                    s.thermal_pill = power::format_header_pill();
+                    s.notify();
+                    force_render = true;
                 }
-                s.desktop.gpu = gpu_bridge::desktop_status();
-                let _ = s.desktop.expire_toast(now);
-                s.thermal_pill = power::format_header_pill();
-                s.notify();
-                force_render = true;
             }
         } else {
             // Caret blink + UTC clock & GPU status sync every 550ms while idle
@@ -6487,6 +6508,9 @@ fn kernel_main(
             };
             if need_scroll {
                 render_cranpose_frame(&mut ui, &mut hw_fb, cursor_moved);
+            }
+            if busy_streaming {
+                last_stream_render_ns = cpu::now_nanos();
             }
             if power::snapshot().is_hypervisor {
                 let diag = ui.debug_summary();

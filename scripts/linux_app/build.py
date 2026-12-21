@@ -96,7 +96,7 @@ class Image:
 
     def base(self, build):
         bridge = build / "bridge"
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "x11.c",
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "x11.c",
                         "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         self.binary(bridge, "x11")
         snap_wait = build / "cranos_snap_wait"

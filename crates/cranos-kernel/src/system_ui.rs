@@ -1048,10 +1048,20 @@ pub fn SystemWindowView(
                                             )
                                             .vertical_alignment(VerticalAlignment::CenterVertically),
                                         move || {
+                                            let mem_str = if mem == 0 {
+                                                String::from("Auto RAM")
+                                            } else {
+                                                format!("{mem} MiB")
+                                            };
+                                            let cpu_str = if vcpus == 0 {
+                                                String::from("Auto vCPU")
+                                            } else {
+                                                format!("{vcpus} vCPU")
+                                            };
                                             Text(
                                                 format!(
-                                                    "{}  ({} MiB, {} vCPU{})",
-                                                    label, mem, vcpus, home_tag
+                                                    "{}  ({}, {}{})",
+                                                    label, mem_str, cpu_str, home_tag
                                                 ),
                                                 Modifier::empty(),
                                                 de_txt(text_primary, 11.5),

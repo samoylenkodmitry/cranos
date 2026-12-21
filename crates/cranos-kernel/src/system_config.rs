@@ -735,11 +735,11 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
             };
             let effective_home = if home_dir.is_some() { None } else { home };
             let memory_mib = match obj.get("memory_mib") {
-                None => existing.as_ref().map_or(1344, |e| e.memory_mib),
+                None => existing.as_ref().map_or(0, |e| e.memory_mib),
                 Some(v) => v.as_u64().ok_or("invalid 'memory_mib'")? as usize,
             };
             let vcpus = match obj.get("vcpus") {
-                None => existing.as_ref().map_or(1, |e| e.vcpus),
+                None => existing.as_ref().map_or(0, |e| e.vcpus),
                 Some(v) => v.as_u64().ok_or("invalid 'vcpus'")? as usize,
             };
             let extra = existing.as_ref().and_then(|e| e.extra);

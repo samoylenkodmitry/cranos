@@ -4362,7 +4362,7 @@ impl NetStack {
                 };
                 usize::from(crate::vm_snapshot_host::delete_snapshot(name) || store_removed)
             } else {
-                crate::vm_snapshot_host::clear_snapshots()
+                crate::vm_snapshot_host::clear_snapshots() + crate::vm_snapshot_store::clear_slots()
             };
             let body = format!(
                 "{{\"ok\":true,\"removed\":{},\"snapshots\":{}}}\n",

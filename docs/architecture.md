@@ -1,109 +1,193 @@
-# CranOS as a daily driver
+# CranOS Architecture
 
-CranOS boots the machine and owns the devices throughout a session. The desktop must work with no model loaded and no guest running. A user can launch an installed app, edit a file and recover work after a failed update. A user can also start a game that requires SteamVR and return to that same desktop.
+CranOS is a bare-metal x86_64 Rust operating system designed for full software ownership: native Cranpose desktop and isolated processes, direct bare-metal GPU compute for local LLMs, hardware-accelerated isolated Linux/Wine/SteamVR containers with `<80 ms` persistent CoW snapshots, bare-metal CranVR headset streaming, and an offline self-hosting compiler/driver path.
 
-The [roadmap](https://github.com/samoylenkodmitry/cranos/issues/1) tracks delivery. This document specifies design targets. Each milestone below defines an observable result.
+## 1. System Layer Overview
 
-## Ownership
+```mermaid
+flowchart LR
+    subgraph L0["1. Boot & Hardware"]
+        UEFI["UEFI Firmware<br/>GOP · ACPI · SMBIOS"]
+        BOOT["cranos-boot<br/>ELF64 + Slot A/B/Recovery"]
+        HW["Silicon<br/>AMD Zen · RTX Turing · AMD-Vi<br/>NVMe · SATA · GbE · AX200 · HDA · xHCI"]
+    end
 
-| Owner | Contract | Failure boundary |
-| --- | --- | --- |
-| Kernel | Address spaces, CPU time, interrupt delivery, mappings and access checks | A faulting program loses its mappings. The desktop and other apps keep running. |
-| System services | Typed requests over versioned messages. Each instance receives explicit rights to specific resources. | The supervisor revokes handles at exit. A restarted service rejects stale handles. |
-| Application runtime | Package identity and immutable revisions, running instances, durable storage and recovery | A failed upgrade preserves the last working code and compatible data. |
-| Application | Domain logic, data schema and migration, views and background actions | A closed view releases its surface. The app can continue without a view. |
-| Cranpose | Composition and input inside the app. The platform supplies surfaces and service providers. | A stalled producer cannot block the compositor. |
-| Local model | Discover actions and request them through the same interface as other clients | The system records the outcome independently of chat. Unloading a model leaves the work intact. |
-| Compatibility service | Start a guest on demand. Grant only the devices and files needed for that session. | Cancellation releases memory and returns device ownership to CranOS. |
+    subgraph L1["2. Ring-0 Micro-Kernel & Runtime"]
+        MEM["FramePool (2 MiB)<br/>Upward Model Arena<br/>Top-Down Sparse/Contig VMs"]
+        SCHED["Preemptive Schedulers<br/>Native Ring-3 Processes<br/>Elastic AP vcpu_pool"]
+        SVM["AMD SVM + NPT Hypervisor<br/>Demand Paging · CoW Fork<br/>VirtIO-MMIO · Hypercalls"]
+        IO["Pure-Rust Drivers & FS<br/>NVMe Writeback · ext4/NTFS/exFAT/FAT32<br/>TCP/TLS 1.3 · Wi-Fi · HDA · xHCI"]
+    end
 
-Kernel-linked code is a bootstrap technique. A native program must eventually run as a separately installed process. Rust objects, callbacks and raw pointers stay inside their owning process. The portable interface uses bounded messages with explicit versions. A request names an instance, an operation and any required resource handles. The receiver validates lengths and rights. Identity comes from the caller's execution context. A display label conveys no authority.
+    subgraph L2["3. Execution Domains"]
+        DESK["Native Cranpose Desktop<br/>Floating/Tiled WM · Clipboard Gate<br/>Intents · Hardware Triage"]
+        USER["Native User Processes<br/>Ring-3 W^X+NX · Private Files"]
+        LLM["Native GGUF LLM Engine<br/>GSP-RM 570.144 + sm_75 SASS<br/>40L MoE Cache + DFlash2 + 16c AVX2"]
+        VR["Bare-Metal CranVR Host<br/>Proto v26 · Wi-Fi/USB<br/>Desktop + Stereo VR"]
+        CONT["Linux / Wine / SteamVR Containers<br/>Dynamic vCPUs & RAM · Mesa Venus<br/>Live Snapshots · Host VFS Grants"]
+    end
 
-## Desktop readiness
+    UEFI --> BOOT --> HW
+    HW <--> MEM & SCHED & SVM & IO
+    MEM & SCHED & IO --> DESK & USER & LLM & VR
+    MEM & SCHED & SVM & IO --> CONT
+```
 
-The [boot trace](boot-timing.md) separates the first desktop paint from the first regular input dispatch. A desktop readiness test opens and closes the launcher. A native launch has its own measurement through the first composited application frame.
+## 2. Boot Pipeline & Deferred Readiness
 
-## Ordered work and evidence
+CranOS separates **interactive desktop readiness (`74–99 ms`)** from slow peripheral enumeration (`xHCI`, Wi-Fi firmware, archive scans).
 
-### 1. Independent applications
+```mermaid
+sequenceDiagram
+    participant FW as UEFI Firmware
+    participant B as cranos-boot (Slot A/B)
+    participant K as cranos-kernel (BSP)
+    participant AP as AP Cores (SMP)
+    participant BG as Deferred / Prefetch
 
-The monitor and native apps share lifecycle controls. The guest window still has a separate runtime. The [first milestone](https://github.com/samoylenkodmitry/cranos/issues/7) covers installation and persistent revisions.
+    FW->>B: Load dist/cranos.efi (~154 ms)
+    B->>B: Verify Recovery/Stable/Candidate slot, map 1 GiB/2 MiB pages, ExitBootServices
+    B->>K: Jump to kernel entry (T = 0 ms)
+    K->>AP: SIPI bring-up + 1.42 us spin barrier (~33 ms)
+    K->>K: PCI, NVMe, ESP, Catalog, Cranpose UI, First Frame (~74–99 ms)
+    Note over K: Desktop interactive, mouse & keyboard live
+    K->>BG: Async core volumes, HDA, Ethernet DHCP (~125 ms)
+    K->>BG: Async xHCI HID, Intel AX200 Wi-Fi fw (~1.0–1.2 s -> CRANOS_READY)
+    K->>BG: Idle incremental prefetch vol0:/cranos/snapshots.img (8 MiB/tick, 0 boot delay)
+```
 
-1. Store bounded application bytes with an explicit schema. Keep revision selection independent of data. Read existing saved timers without rewriting them at boot. Reject unknown formats without reusing the slot. Preserve the prior pair on a failed write.
-2. Install a text editor and a timer on the same image. Each owns its data. A change to the text handler requires no kernel change. A failed update and a reboot must preserve edited Unicode text. Reopen both without the model or builder. The editor is an acceptance test.
-3. Unify identities and lifecycle across the monitor and interactive programs. Route launcher actions and chat to the same instance. Detach a view without losing background work. Stop the instance and verify that no service can still use its grants. Require an explicit [schema conversion](rust-apps.md#changing-a-field-schema) for an incompatible update. Test rollback with a full volume.
+- **Three-generation kernel safety**: Immutable embedded **Recovery** + **Stable** (last-known-good) + **Candidate** (trial with durable debit counter and hardware watchdog). Failed trial automatically rolls back to Stable; failed Stable boots Recovery.
 
-The EFI partition is transitional storage for small records. The [private file service](private-files.md) exercises a separate volume on disposable media. A separate data volume must support private namespaces and quotas before storing personal files. The recovery suite must cover full media, torn writes, upgrade and rollback. A checksum detects damage. It provides no publisher identity.
+## 3. Unified Physical Memory (`FramePool`) & Dynamic CPU Pool (`vcpu_pool`)
 
-### 2. Native applications and services
+No Linux container hardcodes fixed physical RAM or dedicated physical cores by default. Both memory and CPU are elastic host-wide pools.
 
-Run a separately compiled Cranpose app in user mode with the same application source as its desktop build. Start with input and a bounded surface queue. Give each surface an instance ID and generation. Test two windows with the same title. Reject input after close and reclaim every buffer after a fault.
+```mermaid
+flowchart TB
+    subgraph ARENA["Physical MODEL_ARENA (60+ GiB on 64 GiB Host, 2 MiB Frame Granule)"]
+        direction LR
+        M["GGUF Weights & KV Cache<br/>Grows Upward from 0"]
+        F["Free 2 MiB Frames<br/>Shared Dynamic Headroom"]
+        S["Sparse Demand-Paged & CoW VMs<br/>Allocated Top-Down on VMEXIT_NPF<br/>Reclaimed via virtio-balloon"]
+        C["Contiguous IOMMU Leases<br/>gpu-service / direct-gpu<br/>Quarantined on DMA Fault"]
+        M --- F --- S --- C
+    end
 
-The [desktop scheduler](scheduling.md) preempts a slow application. A view can request a timed frame. The compositor counts completed framebuffer updates independently of submitted images. The [private file service](private-files.md#device-ownership-and-cancellation) polls the controller between desktop turns. The [loader](processes.md#launch-and-cancellation) reads executable images and policy files between desktop updates. A concurrent save invalidates the pending snapshot.
+    subgraph CPUS["Physical CPU Cores (16c Zen 2)"]
+        BSP["Core 0 (BSP)<br/>Cranpose UI · Input · Network<br/>NVMe Coalescer · Hypercall Proxy"]
+        DED["Dedicated APs (On-Demand)<br/>gpu-service Micro-VM (when active)"]
+        POOL["Elastic Shared AP Pool (vcpu_pool)<br/>Preemptive Round-Robin over ALL App VMs<br/>Idle vCPUs Park in HLT (0 Core Cost)"]
+    end
+```
 
-Move one resource at a time behind a revocable service interface. Start with read-only telemetry. Add private files with explicit user grants for shared files. Test revocation during an in-flight request. The [audio boot test](audio.md) records a short clip from the Cranpose music player. Exercise continuous playback and measure underruns during storage activity. Keep private app source out of the public tree. The [isolation backlog](https://github.com/samoylenkodmitry/cranos/issues/2) covers driver mediation and process separation.
+- **Dynamic container sizing (`frame_pool::auto_guest_resources`)**: Every container with `ram=0` / `vcpus=0` (default) receives a host-scaled virtual E820 ceiling (`(arena/2).clamp(1 GiB, 8 GiB)`) backed by **zero** upfront physical frames beyond the initial `128 MiB` boot window, plus dynamic vCPUs up to `min(pool_aps, MAX_VM_VCPUS)` multiplexed across `vcpu_pool`.
+- **Reclamation**: `virtio-balloon` free-page reporting unmaps freed 2 MiB chunks back into `FramePool` (skipping immutable shared CoW snapshot frames).
 
-The [offline build volume](build-volume.md) holds a versioned sysroot outside the application workspace. A headless process receives read-only snapshots of selected inputs. The kernel verifies the bytes before execution. The volume grants no access to the underlying namespace.
+## 4. GPU Ownership & Acceleration Architecture
 
-### 3. Installed Linux applications
+A single physical RTX Turing GPU (`TU106M`) currently serves two acceleration domains with automatic activation and zero manual UI toggles:
 
-The [Linux launcher](linux-window.md) selects a read-only image and an entry point. Each guest uses the same X11 bridge for its clients. The desktop receives a surface with an instance identity. The kernel has no application-specific paths. The installed image contains the application and its userspace dependencies. CranOS supplies the guest kernel and owns the devices.
+```mermaid
+flowchart TB
+    GPU["Physical NVIDIA RTX GPU (TU106M, 8 GiB GDDR6)"]
 
-The first hardware test opened an offline archive in Chrome. Installed applications have separate lifetimes from compiler jobs. A running client renews its execution allowance when it yields after presenting a frame. The scheduler polls one runnable guest per desktop pass. The physical allocator gives each guest an independent reservation above the model and KV cache. Four slots accommodate two application sessions and a workspace job. One slot remains available for a future GPU service. Each slot has a private VMCB and nested page tables. The host flushes translations before a suspended guest resumes. Each session has its own input channel and pending frame. The foreground session receives desktop input. A trusted group can share one guest and its temporary home. A boot catalog grant enables public HTTP and HTTPS through the CranOS network stack. Closing the session releases the network mappings. The [home volume](linux-homes.md) uses a separate virtual block device. The catalog selects a provisioned volume ID independently of the read-only system image. The launcher can omit the grant for a temporary session. Guests in different sessions have independent homes and network grants. Members of a trusted group share the group's home. The host does not interpret the guest filesystem.
+    subgraph MODE1["Mode A: Bare-Metal Native Compute (Default for LLMs)"]
+        GSP["Direct GSP-RM 570.144 (Ring-0 nvgpu.rs)<br/>5-Level MMU · 54 Audited sm_75 SASS Kernels<br/>40L LFU-LRU MoE Cache + DFlash2 Q4_0"]
+        DMA["TURING_DMA_COPY_A (64 us UI Blit)<br/>GOP BAR1 [0..16 MiB) Preserved"]
+    end
 
-### 4. Steam and graphics
+    subgraph MODE2["Mode B: Virtualized Graphics (AMD-Vi GPU-Service)"]
+        IOMMU["AMD-Vi Hardware IOMMU Isolation"]
+        SVC["gpu-service Micro-VM (nvidia.ko + virglrenderer)"]
+        VENUS["Mesa Venus (capset 4) · Two-Phase NPT Blob Revocation"]
+        NVENC["Hardware NVENC + KMS Multi-Display"]
+    end
 
-The [Wine guest](windows.md) uses the existing Linux launcher. The boot catalog sets a memory limit for each application. The network grant can include a short range of public ports. The guest image supplies Wine and the Windows client. The Windows prefix follows the installation's [home grant](linux-homes.md). Temporary launches discard the overlay. The Steam client still needs a successful sign-in and a library check after restart.
+    GPU <-->|"Auto on Model Load<br/>Clean booter_unload on Release"| GSP
+    GSP --- DMA
+    GPU <-->|"Auto on Venus/VR Launch<br/>Resident once Display Owned"| IOMMU --> SVC
+    SVC --> VENUS & NVENC
+```
 
-Prove graphics ownership on a machine with one GPU. Chrome must report accelerated compositing and rasterization. Verify the renderer with actual GPU work in the guest. Count host desktop copies separately. Reserve desktop memory and bound inference submissions. Exercise model eviction and cancellation while the display stays responsive. Verify recovery after a lost GPU context. A reset round trip alone cannot demonstrate usable guest graphics.
+- **Automatic GPU ownership**:
+  - Loading a GGUF model automatically activates bare-metal GSP-RM (`nvgpu::init_gsp()`) when the GPU is idle (`RTX 2070 · Auto`), runs inference at up to **183.6 tok/s**, and cleanly releases GSP (`booter_unload`, keeping GOP BAR1 intact) on model unload.
+  - Launching any Venus/VR container automatically unloads bare-metal GSP if active, binds the GPU behind AMD-Vi into `gpu-service`, and exposes isolated Mesa Venus Vulkan + hardware NVENC to any number of concurrent Linux/Wine/SteamVR containers.
+  - **Hardware constraint on Turing**: Once `gpu-service` owns the physical display GPU, tearing it down via PCIe FLR resets `PDISP` (blanking eDP/HDMI until reboot), so `gpu-service` stays resident for the rest of the session (LLMs loaded afterward fall back cleanly to 16-core AVX2 CPU).
+  - **Target unification**: Replace the `gpu-service` Linux VM with a single native CranOS GPU/Vulkan driver owning display scanout, native Cranpose shaders, bare-metal LLM compute, and guest Venus queues simultaneously under one VRAM arbiter with zero mode switching.
 
-The [XRGB path](linux-window.md#graphics-checks) converts pixels after a client has rendered a frame. The host owns the copy engine and both buffers. A separate [render device](linux-render.md) lets Linux submit a restricted set of commands through its stock virtio GPU driver. The driver in CranOS for a QEMU display handles the opposite direction. The host keeps the physical PCI device.
+## 5. Isolated Containers & Instant (`<80 ms`) Live Snapshots
 
-The first Linux client uses the DRM interface for an offscreen texture clear. For full Vulkan and OpenGL acceleration across multiple isolated guests on one GPU, CranOS boots an on-demand Linux GPU-service micro-VM owning the physical GPU behind AMD-Vi and exposes pure [Mesa Venus](https://docs.mesa3d.org/drivers/venus.html) (`capset 4`) per app guest with two-phase NPT blob revocation and `cranos_pfnmap.ko` PFN translation. When the last Venus app guest exits, CranOS drains DMA, runs PCIe FLR, and restores bare-metal GPU ownership with zero Linux running at rest.
+Every Linux/Wine/AUR container shares the same generic snapshot pipeline — zero per-app hardcoding.
 
-Chrome on native Wayland reported hardware compositing, rasterization, WebGL and WebGPU on the physical RTX 2070. The opt-in Core WebGPU test verified 65,536 results. The scroll test counted 14 command buffers during input and zero at idle. The renderer sandbox checks passed in Linux KVM. Chrome's GPU process reported `Sandboxed: false` on physical CranOS in #94. GPU process isolation remains open.
+```mermaid
+sequenceDiagram
+    participant U as User / Desktop
+    participant H as AMD SVM Host (svm_smp / svm)
+    participant S as Store (vol0:/cranos/snapshots.img)
+    participant G as Guest (cranos_snap_wait + wl_headless/x11)
 
-The desktop still copies pixels on the host CPU. The optional #92 path skips a guest CPU copy for eligible frames. The [GPU service display worker](venus-guest.md#gpu-service-frame-transfer) can copy a fenced image into its own allocation on the render node. The renderer checks the client generation and creation sequence of each bound blob before the copy. The [guest page flip test](venus-guest.md#guest-page-flips-and-display-handback) verifies retirement and console restoration on a virtual display. The [optional compositor output](venus-guest.md#live-compositor-output) mirrors eligible surfaces through dedicated GPU images. The [GPU service display owner](venus-guest.md#gpu-service-display-owner) can bind one renderer generation to an active KMS console. The firmware console still needs a verified physical handback path. Cancellation must retire the affected buffers without stopping another client's display. Physical presentation must preserve the firmware console during recovery.
+    Note over U,G: Hibernate on Close (×) — Window closes in 14–23 ms
+    U->>H: Close app window
+    H->>G: HC_SNAPSHOT_POLL returns 2 (hibernate)
+    G->>G: SIGSTOP app -> SIGKILL gpu-process -> SIGUSR1 wl_headless -> unbind virtio_gpu -> sync()
+    G->>H: VMMCALL(HC_SNAPSHOT_READY, cookie_gva, LIVE_SESSION|EXIT)
+    H->>H: Quiesce all vCPUs (defer if VMCB_EVENTINJ armed), copy + 16c SHA-256 populated 2 MiB chunks
+    H->>S: Write CRANDSK2 payloads (no per-write flush) -> NVMe flush -> flip A/B CRANIDX1 bank
 
-The optional service image check asks the driver to validate the current return framebuffer without a mode change. The owner withholds the recovery receipt if the output or mode changes. CranOS must verify firmware recovery separately after the GPU resets.
+    Note over U,G: Instant Restore — 60.8 ms warm / 64.7 ms post-reboot first click
+    U->>H: Click app in Launcher
+    H->>H: Lookup RAM cache (prefetched at boot) -> verify image_size + home_write_seq
+    H->>H: Fork read-only 2 MiB NPT leaves (8–28 us), restore all vCPUs/LAPIC/VirtIO, inject fresh cookie
+    H->>G: Resume vCPUs (rax = 1); re-inject VMCB_EXITINTINFO on CoW NPF stack faults
+    G->>U: SIGHUP wl_headless/x11 -> immediate HC_PRESENT_XRGB cached frame (<20 ms)
+    G->>G: Rebind virtio_gpu -> SIGUSR2 vk_init -> SIGCONT app -> dispatch open_file/open_url
+```
 
-Separate the persistent game library from disposable guest memory. Run a Vulkan test in a guest under CranOS. Render into a buffer with explicit ownership and completion signals. Pass it to a hardware encoder without copying full frames through CPU memory. Measure submission delays and reclaim all allocations on guest failure. Keep the host in control of display recovery. Require working DMA isolation before any direct device assignment.
+- **Snapshot container format**:
+  - **`CRANSNP1` v2 manifest**: All `1..N` vCPU register/FXSAVE/XCR0 states, per-vCPU LAPIC/x2APIC/IRR/ISR/timer deadlines, PIC/PIT/UART/VirtIO queue rings, `cookie_gpa`, `app_key`, `image_size`, and `home_write_seq` (ext4 superblock fingerprint preventing stale-snapshot corruption of persistent homes).
+  - **`CRANDSK2` + `CRANIDX1` persistent store**: Raw verified non-sparse NVMe extents inside `vol0:/cranos/snapshots.img` with alternating power-loss-atomic A/B SHA-256 index banks, zero-copy `nvme::read_bytes_phys`, 16-core SHA-256 verification, and incremental post-boot background prefetch (`8 MiB`/tick).
+- **Hardware correctness invariants**:
+  - `VMCB_EXITINTINFO` (`0x088`) is re-injected into `VMCB_EVENTINJ` whenever a CoW write `VMEXIT_NPF` interrupts event delivery onto a read-only kernel stack (AMD APM §15.20).
+  - Every guest-RAM-writing hypercall (`HC_NET_RECV`, `HC_VFS_RO`, `HC_OPEN_INBOX_*`, `HC_CLIPBOARD_GET`, `HC_ZYGOTE_RECV`) privatizes CoW chunks before DMA/host writes.
 
-### 5. Quest and SteamVR
+## 6. Storage, Host VFS Grants & Clipboard Gate
 
-Keep the existing CranVR headset client and protocol. Separate the host's platform-specific frame source and encoder from tracking and transport. Use a real headset to measure a native test scene before introducing a game. Test network streaming first. Test USB networking with the same protocol next. Treat a launch from another host OS as a comparison measurement only.
+- **NVMe I/O**: Writeback mode (`nvme::write_bytes_noflush`) with advertised `VIRTIO_BLK_F_FLUSH` honoring explicit guest `VIRTIO_BLK_T_FLUSH` barriers and BSP contiguous write coalescing.
+- **Filesystems**: Pure-Rust `ext4`, `NTFS`, `exFAT`, `FAT32`, and `ISO 9660` drivers plus a host-mediated read-only/overlay-CoW VFS hypercall (`HC_VFS_RO`) that mounts host files, directories, and Windows Steam NTFS libraries directly into containers without copying.
+- **Persistence**: Per-container dedicated ext4 volumes (`home=<uuid>`), host directories (`home=dir:/...`), or ephemeral tmpfs overlays (`Temporary`), configurable live via `/EFI/cranos/LINUX.CFG` or `POST /config/containers`.
+- **Clipboard**: Container → CranOS history updates immediately; CranOS → container requires explicit manual approval (`Paste Clip`) unless set to `Auto` per container.
 
-The final test starts in the CranOS launcher. SteamVR runs in an isolated compatibility session under CranOS. Play Beat Saber with stereo video, sound, head tracking, controller input and haptics. Test both Wi-Fi and USB. Record headset refresh rate, missed frames, pose-to-display percentiles and audio dropouts. Disconnect and reconnect. Quit the game and verify desktop recovery, unchanged documents and released guest memory. Repeat with the model initially loaded. A missing headset leaves the hardware result pending.
+## 7. CranVR Bare-Metal Streaming & Game Compatibility
 
-### 6. A recoverable work session
+```mermaid
+flowchart LR
+    Q3["Meta Quest 3<br/>CranVR Client (Wi-Fi / USB)"]
+    HOST["CranOS Bare-Metal CranVR Host<br/>Proto v26 · Pose/Haptics · Audio · Virtual Desktop"]
+    GSVC["gpu-service (RTX 2070)<br/>Venus Vulkan + Hardware NVENC"]
+    GAME["Steam / Wine Container<br/>DXVK + BasaltVR OpenXR / OpenComposite<br/>Host NTFS Steam Library (Overlay CoW)"]
 
-The [kernel update protocol](kernel-updates.md) keeps the embedded Recovery kernel available during every trial. A successful promotion saves a verified Stable copy before the next candidate replaces B.
+    Q3 <-->|"UDP Video/Audio/Pose/Input"| HOST
+    HOST <-->|"VR-Bus (0xD000_6000) + NVENC (0xD000_5000)"| GSVC
+    GSVC <-->|"Venus + Shared dmabuf"| GAME
+```
 
-Boot a known-good slot. Edit and save a real document while playing audio. Disconnect storage, restore the connection and recover without corrupting the last saved file. Test sleep and resume, a failed system update and a restart without network access. Verify the backup on a separate volume. Keep a working recovery path until this passes. Record dropped audio, time to resume and any lost work.
+- **Shared CranVR integration**: CranOS runs the bare-metal CranVR protocol (`v26`) for both virtual desktop streaming and stereo VR games (`OpenXR Direct` via BasaltVR + OpenComposite, and `SteamVR`).
+- **Wine/DXVK patch alignment**: `cranvr` maintains 14 Wine 11.10 patches (8 macOS/MoltenVK/Rosetta2-specific, 6 cross-platform game/SteamVR fixes) plus `dxvk-3.2.1-venus-shared-buffer.patch`. CranOS should build its Linux Wine container DLLs directly from `cranvr`'s shared cross-platform patchset (`0001` HLSL `isnan`, `0004` `wininet` lock, `0006` `wtsapi32`, `0007` `user32` `DwmGetDxSharedSurface`, `0013` `opengl32` shared `GLsync`) rather than maintaining separate clean-room shims.
 
-## Change review
+## 8. Native Applications, Isolation & Self-Hosting
 
-Each platform change names a second consumer and a failure that the test can detect. The pull request records the last verified boundary. Tests distinguish a host simulation from an EFI boot and a physical device run. An untested milestone stays open. Existing app formats retain a reader or a tested migration path.
+- **Native Cranpose processes**: Independently compiled ELF binaries (`cranos-user`) run in isolated Ring-3 `W^X+NX` address spaces with preemptive scheduling, generation-checked surface bindings (`Binding`), bounded audio queues, and revocable per-app private file grants.
+- **Native self-hosting roadmap**: Offline content-addressed source/sysroot store (`source-store.md`), frozen dependency graphs (`build-volume.md`), isolated Ring-3 proc-macro workers, hosted `x86_64-unknown-cranos` PAL + native `rustc` (Cranelift/LLVM) toolchain, capability-based Ring-3 driver SDK with IOMMU isolation, and autonomous LLM driver generation/verification loop.
 
-## Application routing
+## 9. Crate & Module Map
 
-The desktop and the `application` tool address installed processes through the same catalog as native controls and monitors. The menu shows pinned entries and their kind. The `list` action includes unpinned entries. A monitor and a compiled program can have the same display name. The handle selects one registration on this boot.
-
-| Action | Required fields | Result |
-| --- | --- | --- |
-| `list` | None | Current registration handles with run and surface IDs. Zero indicates an inactive run or a detached view. |
-| `metrics` | `handle`, `run` | Read [scheduling counters](scheduling.md) and current frame availability for an independent process. |
-| `start` | `handle` | Start a background run or reuse the existing one. |
-| `open` | `handle` | Start if needed and attach a window. A repeated open reuses that window. |
-| `close` | `handle`, `run`, `surface` | Detach only the identified view. Background work continues. |
-| `invoke` | `handle`, `run`, `surface`, `control` and optional `input` | Invoke one of the listed controls. Use the returned surface ID for the next event. |
-| `stop` | `handle`, `run` | End one activation and retire its grants. A native app retains the last committed value. A monitor releases its samples. |
-
-Clients refresh the catalog after boot. A callback for a closed window cannot close a new window. A stop request from an earlier run cannot end its replacement. The service verifies those IDs under the same lock as the operation. The numbers carry no permissions. The telemetry adapter binds the selected source to a run. The current implementation enforces this rule inside the host. Separate process credentials remain part of milestone 2.
-
-The catalog exposes each native control label in `controls`. A monitor exposes an empty list. Invoking a control on a detached surface fails. The service also rejects an old ID after a successful edit replaces a window. The existing `rust_app` tool still supports programmatic input by name without a window.
-
-The telemetry service reserves one sample per due monitor under the registry lock. The provider reads outside the lock. Delivery checks the original run and its outstanding request. A closed view can still receive a reading. A new deadline leaves a gap for a missing reply. A stop revokes outstanding reads even if the replacement selects the same sensor.
-
-The bootstrap runner grants one invocation exclusive access to its pages. A fault discards the reply. The runner clears the whole region before releasing ownership. Each EFI boot checks the fault path and a successful reply. The [standalone shell](processes.md) uses a private address space per process. The [scheduler](scheduling.md) returns control to the desktop between turns. The older handler format still uses the bootstrap runner.
-
-The [lifecycle test](../scripts/test_lifecycle.py) needs a dedicated desktop with a pinned native program named Notes. It temporarily creates a monitor of the same name. It opens each row through the menu and checks the effects of stale commands. It removes the test monitor and leaves the native app stopped.
+| Path | Responsibility |
+| :--- | :--- |
+| `crates/cranos-boot` | Stage-1 UEFI loader, 1 GiB/2 MiB identity+high-half page tables, Slot A/B/Recovery selection |
+| `crates/cranos-boot-info` | Shared ABI structs, trial watchdog, slot metadata, power-loss-safe generation commit |
+| `crates/cranos-runtime` | `#![no_std]` pure logic: `frame_pool`, `vcpu_sched`, `vlapic`, `vm_snapshot` (`CRANSNP1`/`CRANDSK2`/`CRANIDX1`), `npt_plan`, `gpu_service`, `system_config`, `clipboard`, `audio`, `block_volume` |
+| `crates/cranos-kernel` | Bare-metal OS: `svm`/`svm_smp`/`npt`/`iommu`, `vm_snapshot_host`/`vm_snapshot_store`, `nvgpu*`, `gpu_bridge`, `nvme`/`ext4`/`ntfs`/`zim`, `net`/`tls`/`wifi`, `vr_host`, `desktop`/`ui` |
+| `crates/cranos-llm` | `#![no_std]` GGUF v2/v3 parser, tokenizers, AVX2/AVX-VNNI CPU kernels, KV prefix cache |
+| `crates/cranos-window` | Native Cranpose window/input/framebuffer contract |
+| `scripts/linux_app/` | Guest container builder (`build.py`), `wl_headless.c`, `cranos_snap_wait.c`, `x11.c`, `vfs_ro.c`, `net.c`, `vr_audio.c` |
+| `scripts/gpu_service/` | AMD-Vi `gpu-service` image builder, Venus/NVENC daemon, KMS display owner |

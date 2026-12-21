@@ -64,14 +64,14 @@ fn sparse_allocation_respects_model_floor_and_never_collides() {
 
 #[test]
 fn auto_guest_resources_scales_ram_and_vcpus_without_manual_knobs() {
-    // 52 GiB arena on 16-core machine, auto RAM + auto vCPUs.
+    // 52 GiB arena on 16-core machine: every container gets dynamic host-scaled ceiling & pool vCPUs.
     let gpu = auto_guest_resources(52usize << 30, 13, true, 0, 0);
     assert_eq!(gpu.virtual_ram_mib, 8192);
-    assert_eq!(gpu.vcpus, 6);
+    assert_eq!(gpu.vcpus, 8);
 
     let light = auto_guest_resources(52usize << 30, 13, false, 0, 0);
-    assert_eq!(light.virtual_ram_mib, 4096);
-    assert_eq!(light.vcpus, 4);
+    assert_eq!(light.virtual_ram_mib, 8192);
+    assert_eq!(light.vcpus, 8);
 
     // Graceful degradation when only 3 APs remain free, even if static vcpus=6 was configured.
     let clamped = auto_guest_resources(8usize << 30, 3, true, 0, 6);

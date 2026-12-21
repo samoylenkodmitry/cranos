@@ -91,8 +91,6 @@ pub enum UiAction {
     RescanModels,
     LoadModel(usize),
     UnloadModel,
-    GpuInit,
-    GpuUnload,
     #[cfg(feature = "desktop-demo")]
     OpenDemo {
         tab: Option<String>,
@@ -294,8 +292,8 @@ impl ContainerEditorDraft {
             image,
             program,
             label,
-            memory_mib: if has_venus { 2048 } else { 1344 },
-            vcpus: if has_venus { 2 } else { 1 },
+            memory_mib: 0,
+            vcpus: 0,
             render: if has_venus {
                 Some(cranos_runtime::render::Backend::Venus)
             } else {
@@ -1027,7 +1025,6 @@ fn ModelsWindowView(
                                 Modifier::empty(),
                                 de_txt(text_primary, 15.0),
                             );
-                            let sg2 = Rc::clone(&sg);
                             let sg3 = Rc::clone(&sg);
                             let gs3 = gs2.clone();
                             Row(
@@ -1036,36 +1033,24 @@ fn ModelsWindowView(
                                     .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                                     .vertical_alignment(VerticalAlignment::CenterVertically),
                                 move || {
+                                    let is_gpu_active = gpu_ready || gs3.starts_with("RTX");
                                     DePill(
                                         gs3.clone(),
                                         if gpu_ready {
                                             Color::from_rgb_u8(16, 56, 36)
+                                        } else if is_gpu_active {
+                                            Color::from_rgb_u8(16, 44, 62)
                                         } else {
                                             Color::from_rgb_u8(26, 36, 56)
                                         },
-                                        if gpu_ready { accent_green } else { text_muted },
+                                        if gpu_ready {
+                                            accent_green
+                                        } else if is_gpu_active {
+                                            accent_cyan
+                                        } else {
+                                            text_muted
+                                        },
                                     );
-                                    if gpu_ready {
-                                        let su = Rc::clone(&sg2);
-                                        DeBtn(
-                                            String::from("Unload GPU"),
-                                            Color::from_rgb_u8(62, 24, 38),
-                                            accent_rose,
-                                            move || {
-                                                su.borrow_mut().actions.push(UiAction::GpuUnload);
-                                            },
-                                        );
-                                    } else {
-                                        let si = Rc::clone(&sg2);
-                                        DeBtn(
-                                            String::from("Init GPU"),
-                                            Color::from_rgb_u8(16, 76, 52),
-                                            text_primary,
-                                            move || {
-                                                si.borrow_mut().actions.push(UiAction::GpuInit);
-                                            },
-                                        );
-                                    }
                                     let sr = Rc::clone(&sg3);
                                     let scanned = sr.borrow().models_scanned;
                                     DeBtn(

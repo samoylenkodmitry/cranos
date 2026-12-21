@@ -578,11 +578,14 @@ pub fn save_snapshot(
 }
 
 /// Loads and 16-core SHA-256-verifies a persisted snapshot for `app_key` from
-/// `vol0:/cranos/snapshots.img`, validating `expected_image_size` and `expected_home_write_seq`.
+/// `vol0:/cranos/snapshots.img`, validating `expected_image_size`, `expected_home_write_seq`,
+/// and the container's current dynamic or configured RAM/vCPU topology.
 pub fn load_snapshot(
     app_key: &str,
     expected_image_size: u64,
     expected_home_write_seq: u64,
+    expected_mem_mib: usize,
+    expected_vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
     let t0 = crate::cpu::now_nanos();
     // Adopt an in-progress background prefetch for `app_key` instead of re-reading already loaded chunks.
@@ -602,6 +605,12 @@ pub fn load_snapshot(
                 return None;
             }
             if expected_home_write_seq != 0 && s.slot.home_write_seq != expected_home_write_seq {
+                return None;
+            }
+            if expected_mem_mib != 0 && s.slot.mem_mib as usize != expected_mem_mib {
+                return None;
+            }
+            if expected_vcpus != 0 && s.slot.vcpu_count != expected_vcpus {
                 return None;
             }
             s
@@ -628,6 +637,24 @@ pub fn load_snapshot(
                     app_key,
                     slot.home_write_seq,
                     expected_home_write_seq
+                );
+                return None;
+            }
+            if expected_mem_mib != 0 && slot.mem_mib as usize != expected_mem_mib {
+                crate::kprintln!(
+                    "[vm-snapshot-store] ignoring stale '{}' (mem_mib {} != {})",
+                    app_key,
+                    slot.mem_mib,
+                    expected_mem_mib
+                );
+                return None;
+            }
+            if expected_vcpus != 0 && slot.vcpu_count != expected_vcpus {
+                crate::kprintln!(
+                    "[vm-snapshot-store] ignoring stale '{}' (vcpus {} != {})",
+                    app_key,
+                    slot.vcpu_count,
+                    expected_vcpus
                 );
                 return None;
             }
@@ -699,6 +726,21 @@ pub fn delete_slot(app_key: &str) -> bool {
     } else {
         false
     }
+}
+
+/// Clears all persisted slots from `vol0:/cranos/snapshots.img` via an atomic A/B index commit.
+pub fn clear_slots() -> usize {
+    *PREFETCH.lock() = None;
+    let mut guard = STORE.lock();
+    let Some(store) = ensure_store_open(&mut guard) else {
+        return 0;
+    };
+    let removed = store.index.slots.len();
+    if removed > 0 {
+        store.index.slots.clear();
+        let _ = store.commit_index();
+    }
+    removed
 }
 
 /// JSON summary of persisted slots in `vol0:/cranos/snapshots.img` for `/vm/snapshots`.

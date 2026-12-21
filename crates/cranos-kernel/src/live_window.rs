@@ -9,8 +9,8 @@ use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
 
-/// Height of the persistent in-container app icon launcher bar inside `GuestView` (`#14`).
-pub const CONTAINER_BAR_H: f32 = 34.0;
+/// Height of the compact active-windows switcher shown ONLY when 2+ guest windows/sessions are active.
+pub const ACTIVE_STRIP_H: f32 = 28.0;
 use cranos_runtime::system_config::{BootApp, container_key};
 use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
@@ -271,8 +271,118 @@ struct Window {
     render: Option<(Backend, Stats)>,
     inbox_supported: bool,
     live_grants_supported: bool,
+    client_decorations: bool,
+    active_windows: u32,
+    pending_move_drag: bool,
+    meta_dirty: bool,
     shared_title: Option<String>,
     open_inbox: VecDeque<OpenInboxItem>,
+}
+
+/// Bit flags carried by `HC_SURFACE_META` (`0xC4A0_0021`).
+pub const SURFACE_META_CSD: u64 = 1 << 0;
+pub const SURFACE_META_START_MOVE: u64 = 1 << 1;
+
+/// Live metadata for the currently focused container window, consumed by the Global System Menu Bar.
+#[derive(Clone, Debug)]
+pub struct FocusedContainerInfo {
+    pub binding: Binding,
+    pub app_index: Option<usize>,
+    pub label: String,
+    pub image: String,
+    pub saved: bool,
+    pub client_decorations: bool,
+    pub active_windows: u32,
+}
+
+/// Updates CSD decoration mode, active window count, and interactive move requests from `wl_headless` / `x11`.
+pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
+    let mut slot = windows();
+    if let Some(w) = slot.find(id) {
+        let csd = (flags & SURFACE_META_CSD) != 0;
+        let wins = active_windows.max(1);
+        if w.client_decorations != csd || w.active_windows != wins {
+            w.client_decorations = csd;
+            w.active_windows = wins;
+            w.meta_dirty = true;
+        }
+        if (flags & SURFACE_META_START_MOVE) != 0 {
+            w.pending_move_drag = true;
+        }
+    }
+}
+
+/// Returns `true` when the currently visible foreground guest surface draws its own client-side decorations.
+pub fn is_client_decorated() -> bool {
+    let slot = windows();
+    if slot.menu {
+        return false;
+    }
+    slot.items
+        .last()
+        .is_some_and(|w| w.front.is_some() && w.client_decorations)
+}
+
+/// Returns `true` and clears any pending `xdg_toplevel.move` drag request from the foreground guest.
+pub fn take_move_drag_request() -> bool {
+    let mut slot = windows();
+    if let Some(w) = slot.items.last_mut()
+        && w.pending_move_drag
+    {
+        w.pending_move_drag = false;
+        return true;
+    }
+    false
+}
+
+/// Returns active container metadata for the Global System Menu Bar's `Container` menu.
+pub fn focused_container_info() -> Option<FocusedContainerInfo> {
+    let slot = windows();
+    if slot.menu {
+        return None;
+    }
+    let w = slot.items.last()?;
+    let cat = catalog();
+    let (label, image) = w
+        .app
+        .and_then(|i| cat.get(i))
+        .map(|e| (e.label.clone(), String::from(e.image())))
+        .unwrap_or_else(|| {
+            (
+                w.shared_title
+                    .clone()
+                    .unwrap_or_else(|| String::from("Container")),
+                String::new(),
+            )
+        });
+    Some(FocusedContainerInfo {
+        binding: w.channel.id,
+        app_index: w.app,
+        label,
+        image,
+        saved: w.saved,
+        client_decorations: w.client_decorations,
+        active_windows: w.active_windows.max(1),
+    })
+}
+
+/// Lists all currently active running container sessions `(surface_id, label, is_foreground)`.
+pub fn active_sessions_info() -> Vec<(u64, String, bool)> {
+    let slot = windows();
+    let cat = catalog();
+    let last_idx = slot.items.len().saturating_sub(1);
+    slot.items
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let lbl = w
+                .shared_title
+                .clone()
+                .or_else(|| w.app.and_then(|idx| cat.get(idx)).map(|e| e.label.clone()))
+                .unwrap_or_else(|| format!("Container #{}", w.channel.id.surface));
+            (w.channel.id.surface, lbl, !slot.menu && i == last_idx)
+        })
+        .collect()
 }
 
 fn windows() -> SpinMutexGuard<'static, Windows> {
@@ -587,6 +697,10 @@ impl Lease {
             render: None,
             inbox_supported: false,
             live_grants_supported: false,
+            client_decorations: false,
+            active_windows: 1,
+            pending_move_drag: false,
+            meta_dirty: false,
             shared_title,
             open_inbox: VecDeque::new(),
         });
@@ -991,6 +1105,7 @@ pub fn sync(
         s.desktop.show_toast(message.clone(), cpu::now_nanos());
     }
     let menu = slot.menu;
+    let sessions_len = slot.items.len();
     let Some(w) = slot.items.last_mut() else {
         if closed.is_none() { return false; }
         s.desktop.close(AppId::Guest);
@@ -1011,7 +1126,7 @@ pub fn sync(
     let mut pending_frame = None;
     let mut can_fast_blit = false;
     let prev_size = w.size;
-    if !menu && d.is_visible(AppId::Guest) {
+    let top_chrome_meta = if !menu && d.is_visible(AppId::Guest) {
         let host = d.windows[AppId::Guest.index()];
         let rect = if d.layout == crate::desktop::LayoutMode::Floating && !host.maximized {
             host.rect
@@ -1021,9 +1136,23 @@ pub fn sync(
                 .find(|(app, _)| *app == AppId::Guest)
                 .map_or(host.rect, |(_, rect)| rect)
         };
+        if w.meta_dirty {
+            w.meta_dirty = false;
+            changed = true;
+        }
+        let show_strip = !menu && (w.active_windows >= 2 || sessions_len >= 2);
+        let strip_h = if show_strip { ACTIVE_STRIP_H } else { 0.0 };
+        let csd_active = !menu
+            && w.front.is_some()
+            && w.client_decorations
+            && d.layout == crate::desktop::LayoutMode::Floating
+            && !host.maximized;
+        let title_h = if csd_active { 0.0 } else { TITLE_BAR_H + 1.0 };
+        let top_chrome = title_h + strip_h;
+        let corner_r = if csd_active { 10 } else { 14 };
         let size = (
             rect.w as u32,
-            (rect.h - TITLE_BAR_H - 1. - CONTAINER_BAR_H).max(64.0) as u32,
+            (rect.h - top_chrome).max(64.0) as u32,
         );
         if size != w.viewport {
             w.viewport = size;
@@ -1041,16 +1170,20 @@ pub fn sync(
             && !d.has_popover()
             && d.toast_text.is_empty();
         pending_frame = w.channel.take();
-    }
+        (top_chrome, corner_r)
+    } else {
+        (TITLE_BAR_H + 1.0, 14)
+    };
+    let (top_chrome_px, corner_r) = (top_chrome_meta.0 as u32, top_chrome_meta.1);
     drop(slot);
     if let Some(frame) = pending_frame {
         if can_fast_blit
             && prev_size == (frame.width, frame.height)
             && ui.fast_blit_window_body(
                 AppId::Guest.title(),
-                TITLE_BAR_H as u32 + 1 + CONTAINER_BAR_H as u32,
-                2,
-                14,
+                top_chrome_px,
+                if corner_r == 10 { 1 } else { 2 },
+                corner_r,
                 frame.width,
                 frame.height,
                 &frame.pixels,
@@ -1083,7 +1216,7 @@ pub fn sync(
                         x as f32,
                         y as f32,
                         frame.width as f32,
-                        frame.height as f32 + TITLE_BAR_H + 1. + CONTAINER_BAR_H,
+                        frame.height as f32 + top_chrome_meta.0,
                     );
                 }
                 w.size = (frame.width, frame.height);
@@ -1316,115 +1449,72 @@ pub fn GuestView(
         view = Some((id, seq, Some(image)));
     }
     if let Some((id, seq, Some(image))) = view {
-        let active_image_name: Option<String> = {
+        let active_wins = {
             let slot = windows();
-            let cat = catalog();
-            slot.items
-                .last()
-                .and_then(|w| w.app.and_then(|i| cat.get(i)).map(|e| String::from(e.image())))
+            slot.items.last().map_or(1, |w| w.active_windows)
         };
-        let container_apps: Vec<(String, String)> = active_image_name
-            .as_deref()
-            .map(crate::app_registry::programs_for_image)
-            .unwrap_or_default();
-        let active_prog: Option<String> = {
-            let slot = windows();
-            let cat = catalog();
-            slot.items
-                .last()
-                .and_then(|w| w.app.and_then(|i| cat.get(i)).map(|e| String::from(e.program())))
-        };
+        let active_sessions = active_sessions_info();
+        let show_active_strip = active_wins >= 2 || active_sessions.len() >= 2;
         Column(
             Modifier::empty().fill_max_size(),
             ColumnSpec::default(),
             move || {
-                // Persistent frosted in-container app icon bar (#14): prevents fullscreen lock-in
-                // and lets users relaunch closed apps or switch apps inside the live container.
-                let apps_bar = container_apps.clone();
-                let act_p = active_prog.clone();
-                Row(
-                    Modifier::empty()
-                        .fill_max_width()
-                        .height(CONTAINER_BAR_H)
-                        .background(Color::from_rgb_u8(18, 26, 44).with_alpha(0.76))
-                        .padding_symmetric(8.0, 4.0),
-                    RowSpec::default()
-                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
-                        .vertical_alignment(VerticalAlignment::CenterVertically),
-                    move || {
-                        let apps_l = apps_bar.clone();
-                        let ap_l = act_p.clone();
-                        Row(
-                            Modifier::empty(),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
-                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                            move || {
-                                if apps_l.is_empty() {
-                                    DeBtn(
-                                        String::from("Relaunch"),
-                                        Color::from_rgb_u8(28, 42, 68),
-                                        Color::from_rgb_u8(226, 238, 255),
-                                        move || {
-                                            send_container_ctl(id, 0, false);
-                                        },
-                                    );
-                                } else {
-                                    for (idx, (prog, label)) in apps_l.iter().take(8).enumerate() {
-                                        let is_cur = ap_l.as_deref() == Some(prog.as_str());
-                                        let badge: String = label
-                                            .chars()
-                                            .take(2)
-                                            .collect::<String>()
-                                            .to_ascii_uppercase();
-                                        let btn_lbl = format!("[{badge}] {label}");
-                                        let idx_1 = if is_cur { 0 } else { (idx + 1) as u32 };
+                // Show an active-only window/session strip ONLY when 2+ windows or sessions are
+                // actually running — never list unlaunched installed apps inside container chrome.
+                if show_active_strip {
+                    let sessions_bar = active_sessions.clone();
+                    Row(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .height(ACTIVE_STRIP_H)
+                            .background(Color::from_rgb_u8(16, 24, 40).with_alpha(0.78))
+                            .padding_symmetric(8.0, 3.0),
+                        RowSpec::default()
+                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                        move || {
+                            let sbar = sessions_bar.clone();
+                            Row(
+                                Modifier::empty(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    for (surf_id, lbl, is_cur) in &sbar {
+                                        let sid = *surf_id;
+                                        let active = *is_cur;
                                         DeBtn(
-                                            btn_lbl,
-                                            if is_cur {
+                                            lbl.clone(),
+                                            if active {
                                                 Color::from_rgb_u8(22, 62, 86)
                                             } else {
                                                 Color::from_rgb_u8(24, 34, 52)
                                             },
-                                            if is_cur {
+                                            if active {
                                                 Color::from_rgb_u8(125, 211, 252)
                                             } else {
                                                 Color::from_rgb_u8(216, 228, 246)
                                             },
                                             move || {
-                                                send_container_ctl(id, idx_1, false);
+                                                select(from, sid);
                                             },
                                         );
                                     }
-                                }
-                            },
-                        );
-                        Row(
-                            Modifier::empty(),
-                            RowSpec::default()
-                                .horizontal_arrangement(LinearArrangement::spaced_by(6.0))
-                                .vertical_alignment(VerticalAlignment::CenterVertically),
-                            move || {
+                                },
+                            );
+                            if active_wins >= 2 {
                                 DeBtn(
-                                    String::from("Switch Win"),
+                                    format!("Next Window ({active_wins})"),
                                     Color::from_rgb_u8(26, 36, 56),
                                     Color::from_rgb_u8(190, 210, 238),
                                     move || {
                                         send_container_ctl(id, 0, true);
                                     },
                                 );
-                                DeBtn(
-                                    String::from("Apps"),
-                                    Color::from_rgb_u8(26, 36, 56),
-                                    Color::from_rgb_u8(125, 211, 252),
-                                    move || {
-                                        select(id.surface, 0);
-                                    },
-                                );
-                            },
-                        );
-                    },
-                );
+                            }
+                        },
+                    );
+                }
                 let img = image.clone();
                 Box(
                     Modifier::empty()
@@ -1494,9 +1584,17 @@ pub fn GuestView(
             } else if entries.is_empty() {
                 "No Linux containers configured yet. Click Manage & Add Containers to add apps from /cranos/*.img, or start the sketch pad."
             } else {
-                "Apps switches sessions. Saved homes persist files after close; click Configure to bind storage, GPU, RAM, or vCPUs."
+                "Saved homes persist files after close; click Configure to bind host folders, GPU, RAM, or vCPUs."
             };
             Text(help.to_owned(), Modifier::empty(), de_txt(ink, 14.));
+            let uefi_err = crate::svm_uefi::last_error();
+            if !uefi_err.is_empty() && !busy {
+                Text(
+                    format!("Windows 11 / UEFI notice: {uefi_err}"),
+                    Modifier::empty(),
+                    de_txt(Color::from_rgb_u8(251, 191, 36), 12.5),
+                );
+            }
             if !busy {
                 for &(index, surface, saved) in &running {
                     let select = resume.clone();

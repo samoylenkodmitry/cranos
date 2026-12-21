@@ -287,7 +287,14 @@ pub fn WindowFrame(
 ) {
     let (ar, ag, ab) = id.accent_rgb();
     let accent = Color::from_rgb_u8(ar, ag, ab);
-    let border_col = if focused {
+    let is_csd = id == AppId::Guest
+        && floating
+        && !maximized
+        && crate::live_window::is_client_decorated();
+    let corner_r = if is_csd { 10.0 } else { 14.0 };
+    let border_col = if is_csd {
+        Color::from_rgb_u8(255, 255, 255).with_alpha(if focused { 0.16 } else { 0.08 })
+    } else if focused {
         Color::from_rgb_u8(255, 255, 255).with_alpha(0.26)
     } else {
         Color::from_rgb_u8(255, 255, 255).with_alpha(0.12)
@@ -338,7 +345,11 @@ pub fn WindowFrame(
         .on_moved(move |sx, sy| {
             if !current() { return; }
             let mut s = s_move.borrow_mut();
-            let mut changed = s.desktop.sync_window_moved(id, sx, sy);
+            // Record the new floating coordinates without triggering a full-desktop
+            // Cranpose recomposition on every pointer move pixel: CranposeHost already
+            // composites cached window surfaces with damage rects at full 60+ FPS.
+            let _ = s.desktop.sync_window_moved(id, sx, sy);
+            let mut preview_changed = false;
             if drag_active.get_non_reactive() {
                 let (cx, cy) = crate::fb::live_cursor_pos();
                 let (sw, _) = crate::fb::screen_dims();
@@ -348,10 +359,10 @@ pub fn WindowFrame(
                     .snap_zone_for(cx as f32 / scale, cy as f32 / scale);
                 if s.desktop.snap_preview != zone {
                     s.desktop.snap_preview = zone;
-                    changed = true;
+                    preview_changed = true;
                 }
             }
-            if changed {
+            if preview_changed {
                 s.notify();
             }
         })
@@ -382,11 +393,11 @@ pub fn WindowFrame(
                 Modifier::empty()
                     .fill_max_size()
                     .background(body_bg)
-                    .rounded_corners(14.0)
+                    .rounded_corners(corner_r)
                     .border(
                         1.0,
                         border_col,
-                        RoundedCornerShape::uniform(14.0),
+                        RoundedCornerShape::uniform(corner_r),
                     )
                     .clip_to_bounds()
                     .pointer_input(("win_focus", id), move |scope| {
@@ -419,12 +430,13 @@ pub fn WindowFrame(
                     let s_dbl2 = Rc::clone(&s_dbl);
                     let s_drop2 = Rc::clone(&s_drop);
                     let sub = sub_outer.clone();
-                    Row(
-                        Modifier::empty()
-                            .fill_max_width()
-                            .height(TITLE_BAR_H)
-                            .background(title_bg)
-                            .padding_symmetric(12.0, 0.0),
+                    if !is_csd {
+                        Row(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .height(TITLE_BAR_H)
+                                .background(title_bg)
+                                .padding_symmetric(12.0, 0.0),
                         RowSpec::default()
                             .horizontal_arrangement(LinearArrangement::SpaceBetween)
                             .vertical_alignment(VerticalAlignment::CenterVertically),
@@ -614,7 +626,8 @@ pub fn WindowFrame(
                                 },
                             );
                         },
-                    );
+                        );
+                    }
 
                     Box(
                         Modifier::empty()

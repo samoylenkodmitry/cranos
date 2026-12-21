@@ -1,0 +1,315 @@
+//! Platform backends for Cranpose's `cranpose_services` & embedded Cranpose apps (e.g. `cranshot`).
+//!
+//! Wires bare-metal CranOS display geometry, zero-copy in-memory framebuffer capture,
+//! ESP-persisted key/value preferences (`/esp/CRANPREF.JSN`), document saving, and
+//! image clipboard export so unmodified multiplatform Cranpose apps run natively in CranOS.
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use cranos_runtime::host_desktop::DesktopPixelFormat;
+use cranpose_services::{
+    ContentError, ContentFolderRef, ContentFuture, ContentHandle, ContentSink, ContentSinkRef,
+    FilePicker, FilePickerError, FilePickerOptions, PickerFuture, PreferencesError,
+    PreferencesStore, SaveDocumentRequest, Screen, ScreenCapture, ScreenCaptureConfig,
+    ScreenCaptureError, ScreenCaptureEvent, ScreenCaptureState, ScreenId, Screens,
+    publish_screen_capture_event, set_platform_file_picker, set_platform_preferences,
+    set_platform_screen_capture, set_platform_screens,
+};
+use cranpose_ui::ImageBitmap;
+
+use crate::sync::SpinMutex;
+use crate::{clipboard, fat32, fb, power, vr_captures};
+
+const PREFS_ESP_PATH: &str = "/esp/CRANPREF.JSN";
+const MAX_PREFS_BYTES: usize = 64 * 1024;
+const CAPTURE_URI_PREFIX: &str = "cranos://capture/";
+
+static NEXT_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
+static CAPTURE_CACHE: SpinMutex<Option<(String, ImageBitmap)>> = SpinMutex::new(None);
+static LAST_SAVED_TOAST: SpinMutex<Option<String>> = SpinMutex::new(None);
+static SCREEN_METRICS: SpinMutex<(f32, f32, f32)> = SpinMutex::new((1920.0, 1080.0, 1.0));
+
+/// Updates the logical display dimensions and scale reported via `cranpose_services::screens()`.
+pub fn update_primary_screen(logical_w: f32, logical_h: f32, scale: f32) {
+    *SCREEN_METRICS.lock() = (logical_w.max(1.0), logical_h.max(1.0), scale.max(0.5));
+}
+
+/// Returns and clears any pending save notification toast produced by `CranosFilePicker`.
+pub fn take_toast() -> Option<String> {
+    LAST_SAVED_TOAST.lock().take()
+}
+
+struct CranosScreens;
+
+impl Screens for CranosScreens {
+    fn screens(&self) -> Vec<Screen> {
+        let (width, height, scale) = *SCREEN_METRICS.lock();
+        alloc::vec![Screen {
+            id: ScreenId::new(0),
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+            scale,
+        }]
+    }
+}
+
+fn capture_framebuffer_rgba_bitmap() -> Result<ImageBitmap, String> {
+    let (w, h, _stride, fmt, mut pixels) =
+        fb::snapshot_shadow_bytes().ok_or_else(|| String::from("framebuffer unavailable"))?;
+    // Convert BGRX8/RGBX8 shadow pixels into opaque RGBA8 in place.
+    match fmt {
+        DesktopPixelFormat::Bgrx8 => {
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 0xFF;
+            }
+        }
+        DesktopPixelFormat::Rgbx8 => {
+            for px in pixels.chunks_exact_mut(4) {
+                px[3] = 0xFF;
+            }
+        }
+    }
+    ImageBitmap::from_rgba8(w, h, pixels).map_err(|e| format!("bitmap build failed: {e}"))
+}
+
+struct CranosScreenCapture;
+
+impl ScreenCapture for CranosScreenCapture {
+    fn state(&self) -> ScreenCaptureState {
+        ScreenCaptureState::Idle
+    }
+
+    fn take_screenshot(&self, _config: ScreenCaptureConfig) -> Result<(), ScreenCaptureError> {
+        let bitmap = capture_framebuffer_rgba_bitmap().map_err(ScreenCaptureError::Failed)?;
+        let seq = NEXT_CAPTURE_SEQ.fetch_add(1, Ordering::AcqRel);
+        let uri = format!("{CAPTURE_URI_PREFIX}{seq}");
+        *CAPTURE_CACHE.lock() = Some((uri.clone(), bitmap));
+        publish_screen_capture_event(ScreenCaptureEvent::ScreenshotReady { path: uri });
+        Ok(())
+    }
+
+    fn start_recording(&self, _config: ScreenCaptureConfig) -> Result<(), ScreenCaptureError> {
+        Err(ScreenCaptureError::Unsupported)
+    }
+
+    fn stop_recording(&self) -> Result<(), ScreenCaptureError> {
+        Err(ScreenCaptureError::NotRecording)
+    }
+}
+
+struct CranosPreferences {
+    data: SpinMutex<BTreeMap<String, String>>,
+}
+
+impl CranosPreferences {
+    fn load() -> Self {
+        let map = fat32::read_file(PREFS_ESP_PATH, MAX_PREFS_BYTES)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, String>>(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            data: SpinMutex::new(map),
+        }
+    }
+
+    fn persist_locked(map: &BTreeMap<String, String>) -> Result<(), PreferencesError> {
+        let bytes = serde_json::to_vec(map)
+            .map_err(|e| PreferencesError::Io(format!("json encode: {e}")))?;
+        fat32::write_file_safe(PREFS_ESP_PATH, &bytes)
+            .map(|_| ())
+            .map_err(|e| PreferencesError::Io(e.to_string()))
+    }
+}
+
+impl PreferencesStore for CranosPreferences {
+    fn get(&self, key: &str) -> Option<String> {
+        self.data.lock().get(key).cloned()
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), PreferencesError> {
+        let mut map = self.data.lock();
+        map.insert(String::from(key), String::from(value));
+        let _ = Self::persist_locked(&map);
+        Ok(())
+    }
+
+    fn update_many(
+        &self,
+        values: &BTreeMap<String, String>,
+        removed: &[String],
+    ) -> Result<(), PreferencesError> {
+        let mut map = self.data.lock();
+        for key in removed {
+            map.remove(key);
+        }
+        for (k, v) in values {
+            map.insert(k.clone(), v.clone());
+        }
+        let _ = Self::persist_locked(&map);
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> Result<(), PreferencesError> {
+        let mut map = self.data.lock();
+        map.remove(key);
+        let _ = Self::persist_locked(&map);
+        Ok(())
+    }
+
+    fn keys(&self) -> Vec<String> {
+        self.data.lock().keys().cloned().collect()
+    }
+
+    fn clear(&self) -> Result<(), PreferencesError> {
+        let mut map = self.data.lock();
+        map.clear();
+        let _ = Self::persist_locked(&map);
+        Ok(())
+    }
+}
+
+struct CranosCaptureSink {
+    prefix: String,
+    ext: String,
+    mime: String,
+    buf: RefCell<Vec<u8>>,
+}
+
+impl ContentSink for CranosCaptureSink {
+    fn write_chunk(&self, bytes: Vec<u8>) -> ContentFuture<'_, Result<(), ContentError>> {
+        self.buf.borrow_mut().extend_from_slice(&bytes);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn finish(&self) -> ContentFuture<'_, Result<(), ContentError>> {
+        let bytes = core::mem::take(&mut *self.buf.borrow_mut());
+        let prefix = self.prefix.clone();
+        let ext = self.ext.clone();
+        let mime_static: &'static str = match self.mime.as_str() {
+            "image/jpeg" | "image/jpg" => "image/jpeg",
+            "image/webp" => "image/webp",
+            "video/mp4" => "video/mp4",
+            "" | "image/png" => "image/png",
+            _ => "application/octet-stream",
+        };
+        Box::pin(async move {
+            let saved = vr_captures::save_capture(
+                if prefix.is_empty() { "cranshot" } else { &prefix },
+                if ext.is_empty() { "png" } else { &ext },
+                mime_static,
+                "screenshot",
+                bytes,
+            )
+            .map_err(ContentError::Io)?;
+            *LAST_SAVED_TOAST.lock() = Some(saved.user_note("Saved cut"));
+            Ok(())
+        })
+    }
+}
+
+struct CranosFilePicker;
+
+impl FilePicker for CranosFilePicker {
+    fn pick_file(
+        &self,
+        _options: FilePickerOptions,
+    ) -> PickerFuture<Result<Option<ContentHandle>, FilePickerError>> {
+        Box::pin(async { Err(FilePickerError::UnsupportedPlatform) })
+    }
+
+    fn pick_folder(
+        &self,
+        _options: FilePickerOptions,
+    ) -> PickerFuture<Result<Option<ContentFolderRef>, FilePickerError>> {
+        Box::pin(async { Err(FilePickerError::UnsupportedPlatform) })
+    }
+
+    fn save_document(
+        &self,
+        request: SaveDocumentRequest,
+    ) -> PickerFuture<Result<Option<ContentSinkRef>, FilePickerError>> {
+        let ext = request
+            .file_name
+            .rsplit_once('.')
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .unwrap_or_else(|| String::from("png"));
+        let sink: ContentSinkRef = Rc::new(CranosCaptureSink {
+            prefix: String::from("cranshot"),
+            ext,
+            mime: request.mime_type,
+            buf: RefCell::new(Vec::new()),
+        });
+        Box::pin(async move { Ok(Some(sink)) })
+    }
+}
+
+/// Takes a captured screenshot bitmap previously produced by [`CranosScreenCapture`].
+pub fn take_cached_capture(uri: &str) -> Result<ImageBitmap, String> {
+    if let Some((cached_uri, bmp)) = CAPTURE_CACHE.lock().take()
+        && cached_uri == uri
+    {
+        return Ok(bmp);
+    }
+    Err(format!("capture image unavailable: {uri}"))
+}
+
+/// Encodes an RGBA8 [`ImageBitmap`] as PNG and publishes it to the CranOS host clipboard.
+pub fn copy_image_to_clipboard(source: &str, image: &ImageBitmap) -> Result<(), String> {
+    let rgba = image.rgba8_pixels();
+    let stride = (image.width() as usize).saturating_mul(4);
+    let png = vr_captures::encode_desktop_screenshot_png(
+        image.width(),
+        image.height(),
+        stride,
+        DesktopPixelFormat::Rgbx8,
+        &rgba,
+    )?;
+    clipboard::set_host_png(source, png).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Formats a UTC timestamped filename using CranOS's hardware RTC.
+pub fn default_capture_filename(prefix: &str, ext: &str) -> String {
+    let dt = power::rtc_utc();
+    if dt.year >= 2000 {
+        format!(
+            "{prefix} {:04}-{:02}-{:02} at {:02}.{:02}.{:02}.{ext}",
+            dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+        )
+    } else {
+        format!("{prefix}.{ext}")
+    }
+}
+
+/// Captures the live desktop framebuffer directly to persistent storage (fallback when no
+/// interactive screenshot app is embedded in the kernel binary).
+pub fn capture_desktop_png_now() -> Result<String, String> {
+    let (w, h, stride, fmt, pixels) =
+        fb::snapshot_shadow_bytes().ok_or_else(|| String::from("framebuffer unavailable"))?;
+    let png = vr_captures::encode_desktop_screenshot_png(w, h, stride, fmt, &pixels)?;
+    let _ = clipboard::set_host_png("CranOS", png.clone());
+    let saved = vr_captures::save_capture("cranos", "png", "image/png", "screenshot", png)?;
+    Ok(saved.user_note("Saved screenshot"))
+}
+
+/// Installs all CranOS platform backends for Cranpose apps (`Screens`, `ScreenCapture`,
+/// `PreferencesStore`, `FilePicker`) and initializes any registered embedded apps.
+pub fn install(logical_w: f32, logical_h: f32, scale: f32) {
+    update_primary_screen(logical_w, logical_h, scale);
+    set_platform_screens(Arc::new(CranosScreens));
+    set_platform_screen_capture(Arc::new(CranosScreenCapture));
+    set_platform_preferences(Arc::new(CranosPreferences::load()));
+    set_platform_file_picker(Rc::new(CranosFilePicker));
+    crate::embedded_apps::init_all();
+}

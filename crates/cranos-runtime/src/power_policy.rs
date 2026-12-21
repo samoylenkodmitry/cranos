@@ -77,11 +77,12 @@ pub struct WorkloadState {
     pub llm_busy: bool,
     pub cpu_active: bool,
     pub gpu_active: bool,
+    pub vr_active: bool,
 }
 
 impl WorkloadState {
     pub const fn is_active(self) -> bool {
-        self.llm_busy || self.cpu_active || self.gpu_active
+        self.llm_busy || self.cpu_active || self.gpu_active || self.vr_active
     }
 }
 
@@ -98,15 +99,18 @@ pub const fn is_within_hold(now_ns: u64, last_ns: u64, hold_ns: u64) -> bool {
 pub const fn evaluate_workload(
     now_ns: u64,
     llm_busy: bool,
+    vr_active: bool,
     last_busy_ns: u64,
     last_gpu_busy_ns: u64,
 ) -> WorkloadState {
-    let gpu_active = is_within_hold(now_ns, last_gpu_busy_ns, ACTIVE_HOLD_NS);
-    let cpu_active = llm_busy || gpu_active || is_within_hold(now_ns, last_busy_ns, ACTIVE_HOLD_NS);
+    let gpu_active = vr_active || is_within_hold(now_ns, last_gpu_busy_ns, ACTIVE_HOLD_NS);
+    let cpu_active =
+        llm_busy || gpu_active || is_within_hold(now_ns, last_busy_ns, ACTIVE_HOLD_NS);
     WorkloadState {
         llm_busy,
         cpu_active,
         gpu_active,
+        vr_active,
     }
 }
 
@@ -172,10 +176,10 @@ pub const fn select_pstate(
 
 /// Selects the `(cpu_curve, gpu_curve)` pair for dual-sensor fan control.
 ///
-/// `Auto` keeps the quiet laptop curve (`QUIET-90-84`, with firm safety clamps at 96/98 C CPU
-/// and 89/90 C GPU) for idle desktop, browsers, and GPU/VR workloads so fans stay whisper-quiet
-/// whenever temperatures remain in range. Bare-metal LLM inference engages `ActiveCpu`; explicit
-/// `Turbo` enables aggressive cooling on both fans.
+/// `Auto` keeps the quiet laptop curve for idle desktop and light apps so fans stay whisper-quiet,
+/// engages `ActiveCpu` during bare-metal LLM inference, and engages `(ActiveCpu, Turbo)` during
+/// active VR gaming so sustained CPU+GPU workloads hold full P0/boost clocks instead of hitting
+/// Tier 3 thermal throttling (`2200 MHz`). Explicit `Turbo`/`Quiet` always win.
 pub const fn select_fan_curves(
     profile: PowerProfile,
     workload: WorkloadState,
@@ -184,7 +188,9 @@ pub const fn select_fan_curves(
         PowerProfile::Turbo => (FanCurve::Turbo, FanCurve::Turbo),
         PowerProfile::Quiet => (FanCurve::Quiet, FanCurve::Quiet),
         PowerProfile::Auto => {
-            if workload.llm_busy {
+            if workload.vr_active {
+                (FanCurve::ActiveCpu, FanCurve::Turbo)
+            } else if workload.llm_busy {
                 (FanCurve::ActiveCpu, FanCurve::Quiet)
             } else {
                 (FanCurve::Quiet, FanCurve::Quiet)

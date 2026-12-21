@@ -126,8 +126,13 @@ if [[ ${CRANOS_AUDIO:-0} == 1 && -f /mnt/etc/cran-audio-v1 ]] ||
     for dev in /dev/snd/*; do
         [[ -c $dev ]] || continue
         chown 1000:1000 "$dev"
-        chmod 600 "$dev"
+        chmod 666 "$dev"
     done
+    # Always route VR game containers through CranOS's unified audio mixer (`--speakers`),
+    # which fans mixed PCM out to CranOS HDA speakers, Quest headset, or Both according to system audio config.
+    if [[ ${CRANOS_AUDIO:-0} != 1 && ${CRANOS_VR_BUS:-0} == 1 && -x /mnt/vr_audio && -f /mnt/etc/cran-audio-v1 ]]; then
+        export CRANOS_AUDIO=1
+    fi
     if [[ ${CRANOS_AUDIO:-0} == 1 ]]; then
         [[ -x /mnt/vr_audio && -c /dev/snd/pcmC0D1c ]] || exit 78
         setpriv --reuid=1000 --regid=1000 --clear-groups /mnt/vr_audio --speakers &
@@ -237,6 +242,38 @@ if [[ -n $vfs_base ]]; then
                 chown 1000:1000 "$dst" "$cow_upper" 2>/dev/null || true
             fi
         done
+    fi
+    # Surface every mounted host directory cleanly inside ~/Host/<alias> and both GTK-3 and Qt
+    # file-chooser sidebars so apps like KeePassXC, Firefox, and Chrome immediately see host files.
+    host_bookmarks=()
+    mkdir -p /tmp/home/Host /tmp/home/.config/gtk-3.0 /tmp/home/config/gtk-3.0
+    if [[ ${CRANOS_VFS_RO:-0} == 1 && -d /cranos ]]; then
+        ln -sfn /cranos /tmp/home/Host/CranOS
+        host_bookmarks+=("file:///cranos CranOS Host")
+    fi
+    if [[ -n ${CRANOS_MOUNTS:-} ]]; then
+        IFS=',' read -r -a cranos_bm_specs <<< "$CRANOS_MOUNTS"
+        for spec in "${cranos_bm_specs[@]}"; do
+            [[ -n $spec ]] || continue
+            alias="${spec%%:*}"
+            [[ -d "/host/$alias" ]] || continue
+            ln -sfn "/host/$alias" "/tmp/home/Host/$alias"
+            host_bookmarks+=("file:///host/$alias Host: $alias")
+        done
+    fi
+    if [[ ${#host_bookmarks[@]} -gt 0 ]]; then
+        printf '%s\n' "${host_bookmarks[@]}" > /tmp/home/.config/gtk-3.0/bookmarks
+        printf '%s\n' "${host_bookmarks[@]}" > /tmp/home/config/gtk-3.0/bookmarks
+        qt_urls="file:///tmp/home"
+        for bm in "${host_bookmarks[@]}"; do
+            qt_urls="$qt_urls, ${bm%% *}"
+        done
+        cat > /tmp/home/config/QtProject.conf <<QTCFG
+[FileDialog]
+shortcuts=$qt_urls
+QTCFG
+        cp /tmp/home/config/QtProject.conf /tmp/home/.config/QtProject.conf 2>/dev/null || true
+        chown -R 1000:1000 /tmp/home/Host /tmp/home/.config /tmp/home/config 2>/dev/null || true
     fi
 fi
 if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then

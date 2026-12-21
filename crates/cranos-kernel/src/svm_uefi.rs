@@ -85,6 +85,19 @@ static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_BG_TASK: SpinMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>> =
     SpinMutex::new(None);
 
+static UEFI_PENDING_TOAST_ERR: SpinMutex<Option<String>> = SpinMutex::new(None);
+
+/// Returns and clears any unacknowledged background UEFI/Windows VM error so the desktop UI
+/// surfaces it cleanly as a toast instead of failing silently.
+pub fn take_error_toast() -> Option<String> {
+    UEFI_PENDING_TOAST_ERR.lock().take()
+}
+
+/// Returns the most recent UEFI/Windows VM error message, if any.
+pub fn last_error() -> String {
+    UEFI_STATUS.lock().last_error.clone()
+}
+
 /// Returns `true` while a UEFI / Windows 11 guest VM is actively executing.
 pub fn is_running() -> bool {
     UEFI_RUNNING.load(Ordering::Acquire) || UEFI_BG_TASK.lock().is_some()
@@ -120,6 +133,8 @@ pub fn spawn_background(
             let mut st = UEFI_STATUS.lock();
             st.running = false;
             st.last_error = err.clone();
+            drop(st);
+            *UEFI_PENDING_TOAST_ERR.lock() = Some(format!("Windows 11 VM failed: {err}"));
             kprintln!("[uefi] background VM error: {err}");
         }
     });
@@ -317,12 +332,125 @@ enum UefiDiskBacking {
     },
 }
 
+/// Multi-namespace wrapper exposing 1..=N read-only CoW disks over one NVMe 1.4 controller.
+struct UefiDiskSet {
+    namespaces: Vec<UefiDiskBacking>,
+}
+
+impl UefiDiskSet {
+    fn open(spec: Option<&str>) -> Result<Self, String> {
+        let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self {
+                namespaces: alloc::vec![UefiDiskBacking::Empty],
+            });
+        };
+        if raw.eq_ignore_ascii_case("disk:auto") || raw.eq_ignore_ascii_case("auto") {
+            let mut namespaces = Vec::new();
+            // Prefer a dedicated Windows Boot Manager virtual ESP image on NSID 1 when staged
+            // so OVMF always chainloads bootmgfw.efi rather than host GRUB/CranOS, followed by
+            // all physical NVMe disks (CoW) so BCD locates the real Windows OS partition (`winsys`).
+            for esp_cand in [
+                "vol0:/cranos/win_boot_esp.img",
+                "vol0:/cranos/win_esp_test.img",
+            ] {
+                if let Ok(esp) = UefiDiskBacking::open(Some(esp_cand)) {
+                    namespaces.push(esp);
+                    break;
+                }
+            }
+            let count = crate::nvme::disk_count();
+            for idx in 0..count {
+                if let Ok(disk) = UefiDiskBacking::open(Some(&format!("disk:{idx}"))) {
+                    namespaces.push(disk);
+                }
+            }
+            if namespaces.is_empty() {
+                return Err(String::from("no NVMe disks or Windows image found for disk:auto"));
+            }
+            return Ok(Self { namespaces });
+        }
+        // Accept comma-separated multi-disk specs (e.g. "vol0:/cranos/win_boot_esp.img,disk:0,disk:1").
+        if raw.contains(',') {
+            let mut namespaces = Vec::new();
+            for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                namespaces.push(UefiDiskBacking::open(Some(part))?);
+            }
+            if namespaces.is_empty() {
+                namespaces.push(UefiDiskBacking::Empty);
+            }
+            return Ok(Self { namespaces });
+        }
+        Ok(Self {
+            namespaces: alloc::vec![UefiDiskBacking::open(Some(raw))?],
+        })
+    }
+
+    fn namespace_sector_counts(&self) -> Vec<u64> {
+        self.namespaces.iter().map(NvmeBackend::total_sectors).collect()
+    }
+
+    fn stats(&self) -> (u64, u64) {
+        self.namespaces.iter().fold((0u64, 0u64), |(r, w), ns| {
+            let (nr, nw) = ns.stats();
+            (r.saturating_add(nr), w.saturating_add(nw))
+        })
+    }
+}
+
+impl NvmeBackend for UefiDiskSet {
+    fn total_sectors(&self) -> u64 {
+        self.namespaces.first().map_or(0, NvmeBackend::total_sectors)
+    }
+
+    fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
+        self.read_ns_sectors(1, lba, dst)
+    }
+
+    fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
+        self.write_ns_sectors(1, lba, src)
+    }
+
+    fn namespace_count(&self) -> u32 {
+        self.namespaces.len().max(1) as u32
+    }
+
+    fn namespace_sectors(&self, nsid: u32) -> u64 {
+        if nsid >= 1 && (nsid as usize) <= self.namespaces.len() {
+            self.namespaces[(nsid - 1) as usize].total_sectors()
+        } else {
+            0
+        }
+    }
+
+    fn read_ns_sectors(&mut self, nsid: u32, lba: u64, dst: &mut [u8]) -> bool {
+        if nsid >= 1 && (nsid as usize) <= self.namespaces.len() {
+            self.namespaces[(nsid - 1) as usize].read_sectors(lba, dst)
+        } else {
+            false
+        }
+    }
+
+    fn write_ns_sectors(&mut self, nsid: u32, lba: u64, src: &[u8]) -> bool {
+        if nsid >= 1 && (nsid as usize) <= self.namespaces.len() {
+            self.namespaces[(nsid - 1) as usize].write_sectors(lba, src)
+        } else {
+            false
+        }
+    }
+}
+
 impl UefiDiskBacking {
     fn open(spec: Option<&str>) -> Result<Self, String> {
         let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(Self::Empty);
         };
-        if let Some(idx_str) = raw.strip_prefix("disk:") {
+        let disk_idx_str = raw
+            .strip_prefix("disk:")
+            .or_else(|| raw.strip_prefix("nvme").map(|s| s.strip_suffix(":cow").unwrap_or(s)));
+        if let Some(idx_str) = disk_idx_str
+            && idx_str.bytes().all(|b| b.is_ascii_digit())
+            && !idx_str.is_empty()
+        {
             let disk_idx = idx_str
                 .parse::<usize>()
                 .map_err(|_| format!("invalid disk index in '{raw}'"))?;
@@ -1393,7 +1521,7 @@ pub async fn boot_uefi_vm_http(
             fw_bytes.len()
         ));
     }
-    let mut disk = UefiDiskBacking::open(disk_spec)?;
+    let mut disk = UefiDiskSet::open(disk_spec)?;
     let mem_mib = mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
     let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
     let ram_layout = GuestRamLayout::new(ram_bytes);
@@ -1486,7 +1614,7 @@ pub async fn boot_uefi_vm_http(
         },
         pci: VirtualPciBus::new(),
         vbe: BochsVbe::new(),
-        nvme: VirtualNvme::new(disk.total_sectors()),
+        nvme: VirtualNvme::new_namespaces(disk.namespace_sector_counts()),
         ioapic: VirtualIoapic::new(0),
         lapic: VirtualLapic::new(0, tsc_hz),
         hpet: VirtualHpet::new(start_ns),

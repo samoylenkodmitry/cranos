@@ -6,7 +6,7 @@ use cranos_runtime::power_policy::{
 #[test]
 fn idle_boot_never_treats_zero_timestamp_as_active() {
     assert!(!is_within_hold(500_000_000, 0, ACTIVE_HOLD_NS));
-    let state = evaluate_workload(500_000_000, false, 0, 0);
+    let state = evaluate_workload(500_000_000, false, false, 0, 0);
     assert!(!state.is_active());
     assert_eq!(select_pstate(PowerProfile::Auto, state, 0, 2), (2, false));
     assert_eq!(
@@ -18,10 +18,11 @@ fn idle_boot_never_treats_zero_timestamp_as_active() {
 #[test]
 fn sustained_gpu_guest_boosts_cpu_pstate_while_keeping_quiet_auto_fan_curve() {
     let t0 = 10_000_000_000u64;
-    let state = evaluate_workload(t0 + 200_000_000, false, t0, t0);
+    let state = evaluate_workload(t0 + 200_000_000, false, false, t0, t0);
     assert!(state.cpu_active);
     assert!(state.gpu_active);
     assert!(!state.llm_busy);
+    assert!(!state.vr_active);
     assert_eq!(select_pstate(PowerProfile::Auto, state, 0, 2), (0, true));
     assert_eq!(select_pstate(PowerProfile::Auto, state, 1, 2), (0, false));
     assert_eq!(select_pstate(PowerProfile::Auto, state, 2, 2), (1, false));
@@ -33,9 +34,27 @@ fn sustained_gpu_guest_boosts_cpu_pstate_while_keeping_quiet_auto_fan_curve() {
 }
 
 #[test]
+fn active_vr_game_engages_active_cpu_and_turbo_gpu_fans_in_auto_profile() {
+    let t0 = 10_000_000_000u64;
+    let state = evaluate_workload(t0 + 200_000_000, false, true, t0, t0);
+    assert!(state.vr_active);
+    assert!(state.cpu_active);
+    assert!(state.gpu_active);
+    assert_eq!(select_pstate(PowerProfile::Auto, state, 0, 2), (0, true));
+    assert_eq!(
+        select_fan_curves(PowerProfile::Auto, state),
+        (FanCurve::ActiveCpu, FanCurve::Turbo)
+    );
+    assert_eq!(
+        select_fan_curves(PowerProfile::Quiet, state),
+        (FanCurve::Quiet, FanCurve::Quiet)
+    );
+}
+
+#[test]
 fn bare_metal_llm_engages_active_cpu_fan_while_keeping_gpu_fan_quiet() {
     let t0 = 10_000_000_000u64;
-    let state = evaluate_workload(t0 + 200_000_000, true, t0, 0);
+    let state = evaluate_workload(t0 + 200_000_000, true, false, t0, 0);
     assert!(state.llm_busy);
     assert!(state.cpu_active);
     assert!(!state.gpu_active);
@@ -49,7 +68,7 @@ fn bare_metal_llm_engages_active_cpu_fan_while_keeping_gpu_fan_quiet() {
 #[test]
 fn guest_returns_to_silent_idle_after_hold_window_expires() {
     let t0 = 10_000_000_000u64;
-    let state = evaluate_workload(t0 + ACTIVE_HOLD_NS, false, t0, t0);
+    let state = evaluate_workload(t0 + ACTIVE_HOLD_NS, false, false, t0, t0);
     assert!(!state.is_active());
     assert_eq!(select_pstate(PowerProfile::Auto, state, 0, 2), (2, false));
     assert_eq!(
@@ -64,6 +83,7 @@ fn quiet_and_turbo_profiles_preserve_explicit_user_choice() {
         llm_busy: false,
         cpu_active: true,
         gpu_active: true,
+        vr_active: false,
     };
     assert_eq!(select_pstate(PowerProfile::Quiet, active_gpu, 0, 2), (1, false));
     assert_eq!(select_pstate(PowerProfile::Quiet, active_gpu, 3, 2), (2, false));
@@ -76,6 +96,7 @@ fn quiet_and_turbo_profiles_preserve_explicit_user_choice() {
         llm_busy: false,
         cpu_active: false,
         gpu_active: false,
+        vr_active: false,
     };
     assert_eq!(select_pstate(PowerProfile::Turbo, active_gpu, 3, 2), (1, false));
     assert_eq!(

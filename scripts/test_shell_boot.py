@@ -17,7 +17,17 @@ from test_rust_app import Desktop
 from test_task_boot import probe
 
 WIN_RE = re.compile(r'"([^"]+)"@\((-?\d+),(-?\d+),(\d+)x(\d+),d=(\d+),v=(\d+)\)')
-POPOVER_TITLES = {"__launcher", "__quick_settings", "__context_menu", "__dock_overflow", "__toast"}
+POPOVER_TITLES = {
+    "__launcher",
+    "__quick_settings",
+    "__clipboard",
+    "__container_menu",
+    "__tray_menu",
+    "__app_menubar",
+    "__context_menu",
+    "__dock_overflow",
+    "__toast",
+}
 
 
 def host_windows(log_path):
@@ -100,11 +110,12 @@ def exercise_desktop(client, log_path, capture):
             assert time.monotonic() < end, f"no frame for {item}"
             time.sleep(0.02)
 
-    # 1. Clean daily shell defaults: no color theme field, 4 anchors only when idle.
+    # 1. Clean daily shell defaults: no color theme field, 4 anchors only, zero auto-opened windows on boot.
     state = d.get("/desktop")
     assert "theme" not in state, state
     assert state["dock_apps"] == ["launcher", "files", "chat", "models"], state
-    assert state["focused"] == "Models", state
+    assert state["focused"] == "none", state
+    assert all(not w["open"] for w in state["windows"]), state
 
     # 2. Click bottom-dock Apps anchor to toggle unified launcher.
     d.click(dock_button_center(1920, 1080, 0, 0))

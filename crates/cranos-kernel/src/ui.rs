@@ -115,6 +115,7 @@ pub enum UiAction {
     InstallerSearch,
     InstallerSelect(String, crate::app_installer::PackageSource),
     InstallerToggleOption(&'static str),
+    InstallerSetTargetContainer(Option<String>),
     InstallerInstall,
     RefreshVrMenu,
     VrMenuRequest(cranvr_common::menu::Request),
@@ -1483,7 +1484,18 @@ pub fn CranosApp(handle: UiHandle) {
     let clip_snap = Rc::new(crate::clipboard::ui_snapshot(
         crate::live_window::active_binding(),
     ));
-    let clipboard_open = shared.borrow().desktop.clipboard_open;
+    let (clipboard_open, container_menu_open, open_tray_id, open_menubar_menu) = {
+        let d = &shared.borrow().desktop;
+        (
+            d.clipboard_open,
+            d.container_menu_open,
+            d.open_tray_id,
+            d.open_menubar_menu,
+        )
+    };
+    let host_trays = Rc::new(cranpose::menu_host::trays());
+    let host_menu_bars = Rc::new(cranpose::menu_host::menu_bars());
+    let focused_container = crate::live_window::focused_container_info();
 
     // Snapshot lightweight shared state in a single short RefCell borrow
     let (
@@ -1741,6 +1753,9 @@ pub fn CranosApp(handle: UiHandle) {
             );
             let shared = Rc::clone(&shared);
             let clip_snap = Rc::clone(&clip_snap);
+            let host_trays = Rc::clone(&host_trays);
+            let host_menu_bars = Rc::clone(&host_menu_bars);
+            let focused_container = focused_container.clone();
             let status_label = status_label.clone();
             let sys = sys.clone();
             let thermal_pill = thermal_pill.clone();
@@ -1773,6 +1788,9 @@ pub fn CranosApp(handle: UiHandle) {
                     // ===== 1. FROSTED LIQUID GLASS TOP PANEL BAR (38 px) =====
                     let s_top = Rc::clone(&shared);
                     let clip_top_bar = Rc::clone(&clip_snap);
+                    let trays_top = Rc::clone(&host_trays);
+                    let bars_top = Rc::clone(&host_menu_bars);
+                    let fctr_top = focused_container.clone();
                     let st_lbl = status_label.clone();
                     let model_nm = sys.model_name.clone();
                     let th_pill = thermal_pill.clone();
@@ -1788,14 +1806,16 @@ pub fn CranosApp(handle: UiHandle) {
                     .horizontal_arrangement(LinearArrangement::SpaceBetween)
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    // Top-left: Apps launcher button + brand + active window + model status
+                    // Top-left: Global System Menu Bar (CranOS | Workspaces | Focused App | App MenuBar | Container)
                     let s_l = Rc::clone(&s_top);
+                    let bars_l = Rc::clone(&bars_top);
+                    let fctr_l = fctr_top.clone();
                     let stl = st_lbl.clone();
                     let mn = model_nm.clone();
                     Row(
                         Modifier::empty(),
                         RowSpec::default()
-                            .horizontal_arrangement(LinearArrangement::spaced_by(10.0))
+                            .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                             .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
                             let s_app = Rc::clone(&s_l);
@@ -1820,11 +1840,9 @@ pub fn CranosApp(handle: UiHandle) {
                                 ButtonSpec::default(),
                                 move || {
                                     let mut sh = s_app.borrow_mut();
-                                    sh.desktop.launcher_open = !sh.desktop.launcher_open;
-                                    sh.desktop.power_menu_open = false;
-                                    sh.desktop.clipboard_open = false;
-                                    sh.desktop.dock_overflow_open = false;
-                                    sh.desktop.context_menu = None;
+                                    let next = !sh.desktop.launcher_open;
+                                    sh.desktop.close_popovers();
+                                    sh.desktop.launcher_open = next;
                                     sh.notify();
                                 },
                                 move || {
@@ -1886,7 +1904,91 @@ pub fn CranosApp(handle: UiHandle) {
                                 },
                             );
                             if let Some(fid) = focused_app {
-                                Text(fid.title(), Modifier::empty(), de_txt(text_muted, 12.5));
+                                let app_title = if fid == AppId::Guest {
+                                    fctr_l
+                                        .as_ref()
+                                        .map(|c| c.label.clone())
+                                        .unwrap_or_else(|| String::from(fid.title()))
+                                } else {
+                                    String::from(fid.title())
+                                };
+                                Text(app_title, Modifier::empty(), de_txt(text_primary, 12.5));
+                            }
+                            if let Some(bar) = bars_l.last() {
+                                let owner = bar.owner;
+                                for (m_idx, menu) in bar.menus.iter().enumerate() {
+                                    let is_open = open_menubar_menu == Some((owner, m_idx));
+                                    let title = menu.title.clone();
+                                    let s_mb = Rc::clone(&s_l);
+                                    Button(
+                                        Modifier::empty()
+                                            .background(if is_open {
+                                                accent_cyan.with_alpha(0.26)
+                                            } else {
+                                                Color::from_rgb_u8(0, 0, 0).with_alpha(0.0)
+                                            })
+                                            .rounded_corners(6.0)
+                                            .padding_symmetric(8.0, 3.5),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            let mut sh = s_mb.borrow_mut();
+                                            let next = if sh.desktop.open_menubar_menu
+                                                == Some((owner, m_idx))
+                                            {
+                                                None
+                                            } else {
+                                                Some((owner, m_idx))
+                                            };
+                                            sh.desktop.close_popovers();
+                                            sh.desktop.open_menubar_menu = next;
+                                            sh.notify();
+                                        },
+                                        move || {
+                                            Text(
+                                                title.clone(),
+                                                Modifier::empty(),
+                                                de_txt(text_primary, 12.0),
+                                            );
+                                        },
+                                    );
+                                }
+                            }
+                            if focused_app == Some(AppId::Guest) && fctr_l.is_some() {
+                                let s_cm = Rc::clone(&s_l);
+                                Button(
+                                    Modifier::empty()
+                                        .background(if container_menu_open {
+                                            accent_cyan.with_alpha(0.28)
+                                        } else {
+                                            Color::from_rgb_u8(20, 30, 50)
+                                        })
+                                        .rounded_corners(6.0)
+                                        .border(
+                                            1.0,
+                                            if container_menu_open {
+                                                accent_cyan
+                                            } else {
+                                                Color::from_rgb_u8(42, 58, 86)
+                                            },
+                                            RoundedCornerShape::uniform(6.0),
+                                        )
+                                        .padding_symmetric(8.0, 3.5),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        let mut sh = s_cm.borrow_mut();
+                                        let next = !sh.desktop.container_menu_open;
+                                        sh.desktop.close_popovers();
+                                        sh.desktop.container_menu_open = next;
+                                        sh.notify();
+                                    },
+                                    move || {
+                                        Text(
+                                            "Container",
+                                            Modifier::empty(),
+                                            de_txt(text_primary, 12.0),
+                                        );
+                                    },
+                                );
                             }
                             DePill(stl.clone(), status_bg, status_fg);
                             if airgap_mode {
@@ -1902,9 +2004,10 @@ pub fn CranosApp(handle: UiHandle) {
                         },
                     );
 
-                    // Top-right: Float/Tile switch + LLM perf + thermal + clock + power popover
+                    // Top-right: Live App System Tray icons + GPU/Perf + Float/Tile + Audio + Clip + Thermal + Clock
                     let s_r = Rc::clone(&s_top);
                     let clip_r = Rc::clone(&clip_top_bar);
+                    let trays_r = Rc::clone(&trays_top);
                     let thp = th_pill.clone();
                     let cl = clk.clone();
                     Row(
@@ -1913,6 +2016,62 @@ pub fn CranosApp(handle: UiHandle) {
                             .horizontal_arrangement(LinearArrangement::spaced_by(8.0))
                             .vertical_alignment(VerticalAlignment::CenterVertically),
                         move || {
+                            for tray in trays_r.iter() {
+                                let owner = tray.owner;
+                                let is_open = open_tray_id == Some(owner);
+                                let has_menu = !tray.spec.menu.is_empty();
+                                let icon = tray.spec.icon.clone();
+                                let s_tr = Rc::clone(&s_r);
+                                Button(
+                                    Modifier::empty()
+                                        .background(if is_open {
+                                            accent_cyan.with_alpha(0.28)
+                                        } else {
+                                            Color::from_rgb_u8(18, 28, 46)
+                                        })
+                                        .rounded_corners(6.0)
+                                        .border(
+                                            1.0,
+                                            if is_open {
+                                                accent_cyan
+                                            } else {
+                                                Color::from_rgb_u8(36, 52, 78)
+                                            },
+                                            RoundedCornerShape::uniform(6.0),
+                                        )
+                                        .padding_symmetric(5.0, 3.0),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        if !has_menu {
+                                            let _ = cranpose::menu_host::invoke_tray_action(owner);
+                                            let mut sh = s_tr.borrow_mut();
+                                            sh.desktop.close_popovers();
+                                            sh.notify();
+                                        } else {
+                                            let mut sh = s_tr.borrow_mut();
+                                            let next = if sh.desktop.open_tray_id == Some(owner) {
+                                                None
+                                            } else {
+                                                Some(owner)
+                                            };
+                                            sh.desktop.close_popovers();
+                                            sh.desktop.open_tray_id = next;
+                                            sh.notify();
+                                        }
+                                    },
+                                    move || {
+                                        Image(
+                                            Painter::from_bitmap(icon.clone()),
+                                            None,
+                                            Modifier::empty().size_points(16.0, 16.0),
+                                            Alignment::CENTER,
+                                            ContentScale::Fit,
+                                            1.0,
+                                            None,
+                                        );
+                                    },
+                                );
+                            }
                             use crate::gpu_status::GpuStatus;
                             if gpu != GpuStatus::Idle {
                                 let color = match gpu {
@@ -1958,11 +2117,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     let mut sh = s_aud_top.borrow_mut();
                                     sh.system_tab = crate::system_ui::SystemTab::Audio;
                                     sh.desktop.open_or_focus(AppId::Triage);
-                                    sh.desktop.clipboard_open = false;
-                                    sh.desktop.power_menu_open = false;
-                                    sh.desktop.launcher_open = false;
-                                    sh.desktop.dock_overflow_open = false;
-                                    sh.desktop.context_menu = None;
+                                    sh.desktop.close_popovers();
                                     sh.notify();
                                 },
                             );
@@ -2000,11 +2155,9 @@ pub fn CranosApp(handle: UiHandle) {
                                 ButtonSpec::default(),
                                 move || {
                                     let mut sh = s_clip_top.borrow_mut();
-                                    sh.desktop.clipboard_open = !sh.desktop.clipboard_open;
-                                    sh.desktop.power_menu_open = false;
-                                    sh.desktop.launcher_open = false;
-                                    sh.desktop.dock_overflow_open = false;
-                                    sh.desktop.context_menu = None;
+                                    let next = !sh.desktop.clipboard_open;
+                                    sh.desktop.close_popovers();
+                                    sh.desktop.clipboard_open = next;
                                     sh.notify();
                                 },
                                 move || {
@@ -2033,11 +2186,9 @@ pub fn CranosApp(handle: UiHandle) {
                                     ButtonSpec::default(),
                                     move || {
                                         let mut sh = s_pw.borrow_mut();
-                                        sh.desktop.power_menu_open = !sh.desktop.power_menu_open;
-                                        sh.desktop.clipboard_open = false;
-                                        sh.desktop.launcher_open = false;
-                                        sh.desktop.dock_overflow_open = false;
-                                        sh.desktop.context_menu = None;
+                                        let next = !sh.desktop.power_menu_open;
+                                        sh.desktop.close_popovers();
+                                        sh.desktop.power_menu_open = next;
                                         sh.notify();
                                     },
                                     move || {
@@ -2059,11 +2210,9 @@ pub fn CranosApp(handle: UiHandle) {
                                 ButtonSpec::default(),
                                 move || {
                                     let mut sh = s_clk.borrow_mut();
-                                    sh.desktop.power_menu_open = !sh.desktop.power_menu_open;
-                                    sh.desktop.clipboard_open = false;
-                                    sh.desktop.launcher_open = false;
-                                    sh.desktop.dock_overflow_open = false;
-                                    sh.desktop.context_menu = None;
+                                    let next = !sh.desktop.power_menu_open;
+                                    sh.desktop.close_popovers();
+                                    sh.desktop.power_menu_open = next;
                                     sh.notify();
                                 },
                                 move || {
@@ -2109,6 +2258,9 @@ pub fn CranosApp(handle: UiHandle) {
             let ov_native_ws = overflow_native.clone();
             let clip_ws = Rc::clone(&clip_snap);
 
+            let host_trays_ws = Rc::clone(&host_trays);
+            let host_menu_bars_ws = Rc::clone(&host_menu_bars);
+            let focused_container_ws = focused_container.clone();
             let s_bg = Rc::clone(&s_ws);
             Box(
                 Modifier::empty()
@@ -2592,6 +2744,7 @@ pub fn CranosApp(handle: UiHandle) {
                     crate::tasks::TaskWindows(crate::tasks::view_revision());
                     crate::interactive::Windows(crate::interactive::revision());
                     crate::native::Windows(crate::native::revision());
+                    crate::embedded_apps::mount_all();
 
                     // Floating App Launcher Popover (top-left, AlwaysOnTop window surface)
                     if launcher_open {
@@ -3529,6 +3682,242 @@ pub fn CranosApp(handle: UiHandle) {
                         );
                     }
 
+                    // Global System Menu Bar: Container Popover (only when focused app is a container)
+                    if container_menu_open
+                        && let Some(info) = focused_container_ws.clone()
+                    {
+                        let s_cm = Rc::clone(&s_ws);
+                        let active_sessions = crate::live_window::active_sessions_info();
+                        let h = (196.0 + 34.0 * active_sessions.len().min(6) as f32)
+                            .min(ws_h - 16.0);
+                        let cm_cfg = WindowConfig::borderless("__container_menu", 284.0, h)
+                            .with_position(210.0, TOP_BAR_H + 8.0)
+                            .with_transparent(true)
+                            .with_shadow(false)
+                            .with_level(WindowLevel::AlwaysOnTop);
+                        Column(
+                            Modifier::empty()
+                                .window(cm_cfg)
+                                .width(284.0)
+                                .background(Color::from_rgb_u8(16, 23, 38).with_alpha(0.84))
+                                .rounded_corners(14.0)
+                                .border(
+                                    1.0,
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
+                                    RoundedCornerShape::uniform(14.0),
+                                )
+                                .padding(10.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(6.0)),
+                            move || {
+                                let mode_lbl = if info.saved { "Saved" } else { "Temporary" };
+                                let csd_lbl = if info.client_decorations { " · Borderless" } else { "" };
+                                let win_lbl = if info.active_windows > 1 {
+                                    format!(" · {} windows", info.active_windows)
+                                } else {
+                                    String::new()
+                                };
+                                Text(
+                                    format!("{}  ({}{}{})", info.label, mode_lbl, csd_lbl, win_lbl),
+                                    Modifier::empty().padding_symmetric(4.0, 2.0),
+                                    de_txt(accent_cyan, 11.5),
+                                );
+                                if !info.image.is_empty() {
+                                    Text(
+                                        format!("Image: {}.img", info.image),
+                                        Modifier::empty().padding_symmetric(4.0, 0.0),
+                                        de_txt(text_muted, 10.0),
+                                    );
+                                }
+                                if active_sessions.len() >= 2 {
+                                    Text(
+                                        "ACTIVE CONTAINERS",
+                                        Modifier::empty().padding_symmetric(4.0, 1.0),
+                                        de_txt(text_muted, 9.5),
+                                    );
+                                    let cur_surf = info.binding.surface;
+                                    for (surf, lbl, is_fg) in active_sessions.iter().take(6) {
+                                        let surf = *surf;
+                                        let is_fg = *is_fg;
+                                        let lbl = lbl.clone();
+                                        let s_sel = Rc::clone(&s_cm);
+                                        Button(
+                                            Modifier::empty()
+                                                .fill_max_width()
+                                                .background(if is_fg {
+                                                    accent_cyan.with_alpha(0.22)
+                                                } else {
+                                                    Color::from_rgb_u8(20, 30, 48)
+                                                })
+                                                .rounded_corners(7.0)
+                                                .padding_symmetric(9.0, 5.0),
+                                            ButtonSpec::default(),
+                                            move || {
+                                                let mut sh = s_sel.borrow_mut();
+                                                sh.desktop.close_popovers();
+                                                if !is_fg {
+                                                    sh.actions.push(UiAction::SelectGuest(cur_surf, surf));
+                                                }
+                                                sh.notify();
+                                            },
+                                            move || {
+                                                Text(
+                                                    if is_fg {
+                                                        format!("● {lbl}")
+                                                    } else {
+                                                        lbl.clone()
+                                                    },
+                                                    Modifier::empty(),
+                                                    de_txt(text_primary, 11.5),
+                                                );
+                                            },
+                                        );
+                                    }
+                                }
+                                if let Some(app_idx) = info.app_index {
+                                    let s_fs = Rc::clone(&s_cm);
+                                    DeBtn(
+                                        String::from("Filesystem Access & Settings..."),
+                                        Color::from_rgb_u8(20, 42, 66),
+                                        accent_cyan,
+                                        move || {
+                                            let mut sh = s_fs.borrow_mut();
+                                            sh.desktop.close_popovers();
+                                            sh.actions.push(UiAction::OpenContainerEditor(Some(app_idx)));
+                                            sh.notify();
+                                        },
+                                    );
+                                    let s_rel = Rc::clone(&s_cm);
+                                    let tmp_mode = !info.saved;
+                                    DeBtn(
+                                        String::from("Relaunch App"),
+                                        Color::from_rgb_u8(24, 36, 56),
+                                        text_primary,
+                                        move || {
+                                            let mut sh = s_rel.borrow_mut();
+                                            sh.desktop.close_popovers();
+                                            sh.actions.push(UiAction::StartGuest(Some(app_idx), tmp_mode));
+                                            sh.notify();
+                                        },
+                                    );
+                                }
+                                let s_all = Rc::clone(&s_cm);
+                                let cur_surf = info.binding.surface;
+                                DeBtn(
+                                    String::from("All Containers..."),
+                                    Color::from_rgb_u8(24, 36, 56),
+                                    text_primary,
+                                    move || {
+                                        let mut sh = s_all.borrow_mut();
+                                        sh.desktop.close_popovers();
+                                        sh.actions.push(UiAction::SelectGuest(cur_surf, 0));
+                                        sh.notify();
+                                    },
+                                );
+                                let s_cls = Rc::clone(&s_cm);
+                                DeBtn(
+                                    String::from("Close Container"),
+                                    Color::from_rgb_u8(84, 24, 36),
+                                    accent_rose,
+                                    move || {
+                                        let mut sh = s_cls.borrow_mut();
+                                        sh.desktop.close_popovers();
+                                        sh.actions.push(UiAction::CloseGuest(cur_surf));
+                                        sh.notify();
+                                    },
+                                );
+                            },
+                        );
+                    }
+
+                    // Global System Menu Bar: Live App System Tray Popover (top-right)
+                    if let Some(tray_owner) = open_tray_id
+                        && let Some(tray) = host_trays_ws.iter().find(|t| t.owner == tray_owner).cloned()
+                    {
+                        let s_tr = Rc::clone(&s_ws);
+                        let row_count = count_menu_entries(&tray.spec.menu);
+                        let h = (58.0 + 32.0 * row_count as f32).clamp(110.0, ws_h - 24.0);
+                        let tr_cfg = WindowConfig::borderless("__tray_menu", 268.0, h)
+                            .with_position((ws_w - 310.0).max(12.0), TOP_BAR_H + 8.0)
+                            .with_transparent(true)
+                            .with_shadow(false)
+                            .with_level(WindowLevel::AlwaysOnTop);
+                        Column(
+                            Modifier::empty()
+                                .window(tr_cfg)
+                                .width(268.0)
+                                .background(Color::from_rgb_u8(16, 23, 38).with_alpha(0.86))
+                                .rounded_corners(14.0)
+                                .border(
+                                    1.0,
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
+                                    RoundedCornerShape::uniform(14.0),
+                                )
+                                .padding(10.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(4.0)),
+                            move || {
+                                if !tray.spec.tooltip.is_empty() {
+                                    Text(
+                                        tray.spec.tooltip.clone(),
+                                        Modifier::empty().padding_symmetric(6.0, 2.0),
+                                        de_txt(text_muted, 10.5),
+                                    );
+                                }
+                                HostMenuEntriesView(
+                                    &tray.spec.menu,
+                                    Vec::new(),
+                                    HostMenuTarget::Tray(tray_owner),
+                                    Rc::clone(&s_tr),
+                                );
+                            },
+                        );
+                    }
+
+                    // Global System Menu Bar: Focused App MenuBar Dropdown Popover (top-left)
+                    if let Some((mb_owner, m_idx)) = open_menubar_menu
+                        && let Some(menu) = host_menu_bars_ws
+                            .iter()
+                            .find(|b| b.owner == mb_owner)
+                            .and_then(|b| b.menus.get(m_idx))
+                            .cloned()
+                    {
+                        let s_mb = Rc::clone(&s_ws);
+                        let row_count = count_menu_entries(&menu.entries);
+                        let h = (32.0 + 32.0 * row_count as f32).clamp(90.0, ws_h - 24.0);
+                        let mb_cfg = WindowConfig::borderless("__app_menubar", 260.0, h)
+                            .with_position((180.0 + (m_idx as f32) * 64.0).min(ws_w - 270.0), TOP_BAR_H + 8.0)
+                            .with_transparent(true)
+                            .with_shadow(false)
+                            .with_level(WindowLevel::AlwaysOnTop);
+                        Column(
+                            Modifier::empty()
+                                .window(mb_cfg)
+                                .width(260.0)
+                                .background(Color::from_rgb_u8(16, 23, 38).with_alpha(0.86))
+                                .rounded_corners(14.0)
+                                .border(
+                                    1.0,
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
+                                    RoundedCornerShape::uniform(14.0),
+                                )
+                                .padding(10.0),
+                            ColumnSpec::default()
+                                .vertical_arrangement(LinearArrangement::spaced_by(4.0)),
+                            move || {
+                                HostMenuEntriesView(
+                                    &menu.entries,
+                                    Vec::new(),
+                                    HostMenuTarget::MenuBar {
+                                        owner: mb_owner,
+                                        menu_index: m_idx,
+                                    },
+                                    Rc::clone(&s_mb),
+                                );
+                            },
+                        );
+                    }
+
                     // Right-click desktop wallpaper context menu (AlwaysOnTop window surface)
                     if let Some((cx, cy)) = context_menu {
                         let s_ctx = Rc::clone(&s_ws);
@@ -4187,4 +4576,173 @@ pub fn CranosApp(handle: UiHandle) {
             );
         },
     );
+}
+
+#[derive(Clone, Copy)]
+enum HostMenuTarget {
+    Tray(u64),
+    MenuBar { owner: u64, menu_index: usize },
+}
+
+fn count_menu_entries(entries: &[cranpose::menu_host::MenuEntry]) -> usize {
+    entries
+        .iter()
+        .map(|e| match e {
+            cranpose::menu_host::MenuEntry::Submenu(sub) => 1 + count_menu_entries(&sub.entries),
+            cranpose::menu_host::MenuEntry::Separator => 1,
+            _ => 1,
+        })
+        .sum()
+}
+
+fn format_shortcut_hint(sc: cranpose::menu_host::KeyShortcut) -> String {
+    let mut s = String::new();
+    if sc.modifiers.ctrl {
+        s.push_str("Ctrl+");
+    }
+    if sc.modifiers.alt {
+        s.push_str("Alt+");
+    }
+    if sc.modifiers.shift {
+        s.push_str("Shift+");
+    }
+    if sc.modifiers.meta {
+        s.push_str("Super+");
+    }
+    s.push_str(&format!("{:?}", sc.key));
+    s
+}
+
+#[composable]
+fn HostMenuEntriesView(
+    entries: &[cranpose::menu_host::MenuEntry],
+    prefix: Vec<usize>,
+    target: HostMenuTarget,
+    shared: Rc<RefCell<UiShared>>,
+) {
+    let text_primary = Color::from_rgb_u8(238, 244, 252);
+    let text_muted = Color::from_rgb_u8(138, 154, 180);
+    for (idx, entry) in entries.iter().enumerate() {
+        let mut path = prefix.clone();
+        path.push(idx);
+        match entry {
+            cranpose::menu_host::MenuEntry::Separator => {
+                Box(
+                    Modifier::empty()
+                        .fill_max_width()
+                        .height(1.0)
+                        .background(Color::from_rgb_u8(36, 50, 74)),
+                    BoxSpec::default(),
+                    || {},
+                );
+            }
+            cranpose::menu_host::MenuEntry::Item(item) => {
+                let enabled = item.enabled;
+                let label = item.label.clone();
+                let hint = item.shortcut.map(format_shortcut_hint);
+                let s_clk = Rc::clone(&shared);
+                let p_clk = path.clone();
+                Button(
+                    Modifier::empty()
+                        .fill_max_width()
+                        .background(Color::from_rgb_u8(20, 30, 48))
+                        .rounded_corners(7.0)
+                        .padding_symmetric(9.0, 5.5),
+                    ButtonSpec::default(),
+                    move || {
+                        if !enabled {
+                            return;
+                        }
+                        match target {
+                            HostMenuTarget::Tray(owner) => {
+                                let _ = cranpose::menu_host::invoke_tray_entry(owner, &p_clk);
+                            }
+                            HostMenuTarget::MenuBar { owner, menu_index } => {
+                                let _ = cranpose::menu_host::invoke_menu_bar_entry(
+                                    owner, menu_index, &p_clk,
+                                );
+                            }
+                        }
+                        let mut sh = s_clk.borrow_mut();
+                        sh.desktop.close_popovers();
+                        sh.notify();
+                    },
+                    move || {
+                        let label = label.clone();
+                        let hint = hint.clone();
+                        Row(
+                            Modifier::empty().fill_max_width(),
+                            RowSpec::default()
+                                .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                .vertical_alignment(VerticalAlignment::CenterVertically),
+                            move || {
+                                Text(
+                                    label.clone(),
+                                    Modifier::empty(),
+                                    de_txt(
+                                        if enabled { text_primary } else { text_muted },
+                                        11.5,
+                                    ),
+                                );
+                                if let Some(h) = hint.clone() {
+                                    Text(h, Modifier::empty(), de_txt(text_muted, 10.0));
+                                }
+                            },
+                        );
+                    },
+                );
+            }
+            cranpose::menu_host::MenuEntry::Check(item) => {
+                let enabled = item.enabled;
+                let label = if item.checked {
+                    format!("✓ {}", item.label)
+                } else {
+                    format!("   {}", item.label)
+                };
+                let s_clk = Rc::clone(&shared);
+                let p_clk = path.clone();
+                Button(
+                    Modifier::empty()
+                        .fill_max_width()
+                        .background(Color::from_rgb_u8(20, 30, 48))
+                        .rounded_corners(7.0)
+                        .padding_symmetric(9.0, 5.5),
+                    ButtonSpec::default(),
+                    move || {
+                        if !enabled {
+                            return;
+                        }
+                        match target {
+                            HostMenuTarget::Tray(owner) => {
+                                let _ = cranpose::menu_host::invoke_tray_entry(owner, &p_clk);
+                            }
+                            HostMenuTarget::MenuBar { owner, menu_index } => {
+                                let _ = cranpose::menu_host::invoke_menu_bar_entry(
+                                    owner, menu_index, &p_clk,
+                                );
+                            }
+                        }
+                        let mut sh = s_clk.borrow_mut();
+                        sh.desktop.close_popovers();
+                        sh.notify();
+                    },
+                    move || {
+                        Text(
+                            label.clone(),
+                            Modifier::empty(),
+                            de_txt(if enabled { text_primary } else { text_muted }, 11.5),
+                        );
+                    },
+                );
+            }
+            cranpose::menu_host::MenuEntry::Submenu(sub) => {
+                Text(
+                    sub.title.clone(),
+                    Modifier::empty().padding_symmetric(6.0, 2.0),
+                    de_txt(text_muted, 10.0),
+                );
+                HostMenuEntriesView(&sub.entries, path, target, Rc::clone(&shared));
+            }
+        }
+    }
 }

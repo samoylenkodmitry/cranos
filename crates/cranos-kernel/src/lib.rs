@@ -19,6 +19,7 @@ mod live_window;
 mod compose_rt;
 mod cpu;
 mod cranpose_host;
+pub mod cranpose_services_host;
 mod cranscript;
 mod crash_log;
 #[cfg(feature = "desktop-demo")]
@@ -29,6 +30,7 @@ mod desktop_bridge;
 mod desktop_md;
 mod elf_loader;
 mod elf_store;
+pub mod embedded_apps;
 mod exfat;
 mod ext4;
 mod fat32;
@@ -2237,6 +2239,7 @@ fn kernel_main(
         fb::register_live_fb(&mut hw_fb, cx as u32, cy as u32);
         run_external_app(app, &mut hw_fb, ui_scale, cx, cy, moved);
     }
+    cranpose_services_host::install(logical_w, logical_h, ui_scale);
     let mut ui = CranposeHost::new(
         boot_info.fb.width,
         boot_info.fb.height,
@@ -3696,10 +3699,11 @@ fn kernel_main(
                         let opts = app_installer::InstallOptions {
                             package: String::from(package),
                             source,
-                            share_with_chrome: val
-                                .get("share_with_chrome")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false),
+                            target_container: val
+                                .get("target_container")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(String::from),
                             web: val.get("web").and_then(|v| v.as_bool()).unwrap_or(true),
                             gpu: val.get("gpu").and_then(|v| v.as_bool()).unwrap_or(true),
                             audio: val.get("audio").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -4081,6 +4085,21 @@ fn kernel_main(
                                 continue;
                             }
                         }
+                    }
+                }
+                if let Some(ckey) = cranpose_host::keycode_to_cranpose_key(key) {
+                    let cmods = cranpose_ui::Modifiers {
+                        shift,
+                        ctrl,
+                        alt,
+                        meta: input::meta_pressed(),
+                    };
+                    if cranpose::menu_host::dispatch_shortcut(cranpose::menu_host::KeyShortcut::new(
+                        ckey, cmods,
+                    )) {
+                        shared.borrow_mut().notify();
+                        input_triggered_render = true;
+                        continue;
                     }
                 }
                 let guest_focused = ui.active_window_is(desktop::AppId::Guest.title())
@@ -4980,6 +4999,10 @@ fn kernel_main(
                     app_installer::toggle_option(opt);
                     shared.borrow_mut().notify();
                 }
+                UiAction::InstallerSetTargetContainer(target) => {
+                    app_installer::set_target_container(target);
+                    shared.borrow_mut().notify();
+                }
                 UiAction::InstallerInstall => {
                     let msg = match app_installer::selected_options() {
                         Some(opts) => match app_installer::start_install(opts) {
@@ -5131,6 +5154,7 @@ fn kernel_main(
                 UiAction::UpdateConfig(change) => {
                     match system_config::apply_change(change) {
                         Ok(_) => {
+                            let _ = app_registry::refresh();
                             let storage = system_config::discover_storage_snapshot();
                             let mut s = shared.borrow_mut();
                             s.storage_snapshot = storage;
@@ -6433,6 +6457,29 @@ fn kernel_main(
         }
         if desktop_bridge::sync_on_bsp(&mut shared.borrow_mut()) {
             force_render = true;
+        }
+        if live_window::take_move_drag_request() {
+            if ui.start_move_drag_by_title(desktop::AppId::Guest.title()) {
+                force_render = true;
+            }
+        }
+        if let Some(msg) = svm_uefi::take_error_toast()
+            .or_else(cranpose_services_host::take_toast)
+        {
+            let mut s = shared.borrow_mut();
+            s.desktop.show_toast(msg, cpu::now_nanos());
+            s.notify();
+            force_render = true;
+        }
+        {
+            static LAST_MENU_HOST_REV: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let cur_menu_rev = cranpose::menu_host::revision();
+            if cur_menu_rev != LAST_MENU_HOST_REV.load(core::sync::atomic::Ordering::Relaxed) {
+                LAST_MENU_HOST_REV.store(cur_menu_rev, core::sync::atomic::Ordering::Relaxed);
+                shared.borrow_mut().notify();
+                force_render = true;
+            }
         }
         {
             static LAST_CLIP_REV: core::sync::atomic::AtomicU64 =

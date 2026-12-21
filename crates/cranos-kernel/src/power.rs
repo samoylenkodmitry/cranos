@@ -728,9 +728,11 @@ pub fn tick(busy: bool) -> bool {
     if busy {
         LAST_BUSY_NS.store(now, Ordering::Relaxed);
     }
+    let vr_active = crate::vr_runtime::is_game_running();
     let workload = evaluate_workload(
         now,
         busy,
+        vr_active,
         LAST_BUSY_NS.load(Ordering::Relaxed),
         LAST_GPU_BUSY_NS.load(Ordering::Relaxed),
     );
@@ -844,8 +846,9 @@ pub fn tick(busy: bool) -> bool {
         let cur_cpu = LAST_CPU_DUTY.load(Ordering::Relaxed);
         let cur_gpu = LAST_GPU_DUTY.load(Ordering::Relaxed);
 
-        // Gentle silent ramp (+20/s up, -7/s down) matching thermal-throttle; faster in LLM/Turbo.
-        let up_rate: u64 = if (workload.llm_busy && prof != PowerProfile::Quiet)
+        // Gentle silent ramp (+20/s up, -7/s down) at idle; brisk cooling during LLM/VR/Turbo.
+        let up_rate: u64 = if ((workload.llm_busy || workload.vr_active)
+            && prof != PowerProfile::Quiet)
             || prof == PowerProfile::Turbo
         {
             80

@@ -15,14 +15,13 @@ use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, is_demo_or_combo_entry,
     sanitize_id, synthesize_from_linux_entries,
 };
-use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::system_config::BuiltinBootApp;
 use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
 
 use crate::desktop::AppId;
 use crate::sync::SpinMutex;
 use crate::ui::UiShared;
-use crate::{cpu, ext4, live_window, ntfs, system_config, tools, vr_captures, vr_games};
+use crate::{ext4, live_window, ntfs, system_config, tools, vr_games};
 
 #[derive(Clone, Debug, Default)]
 struct RegistryCache {
@@ -40,7 +39,7 @@ static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
 });
 
 fn native_apps() -> Vec<AppRecord> {
-    [
+    let mut out: Vec<AppRecord> = [
         ("chat", "AI Chat"),
         ("files", "Files"),
         ("web", "Web"),
@@ -63,7 +62,23 @@ fn native_apps() -> Vec<AppRecord> {
         steam_app_id: None,
         library_root: None,
     })
-    .collect()
+    .collect();
+    for app in crate::embedded_apps::registered() {
+        let id = format!("native_{}", app.id);
+        if !out.iter().any(|existing| existing.id == id) {
+            out.push(AppRecord {
+                id,
+                label: String::from(app.label),
+                source: AppSource::Native,
+                command: String::from(app.id),
+                backend: AppBackend::Native,
+                container_target: ContainerTarget::Dedicated,
+                steam_app_id: None,
+                library_root: None,
+            });
+        }
+    }
+    out
 }
 
 fn friendly_program_label(program: &str) -> String {
@@ -88,9 +103,11 @@ fn friendly_program_label(program: &str) -> String {
 }
 
 fn detect_win11_vm_available() -> bool {
-    ext4::OpenFile::open("vol0:/cranos/OVMF.fd").is_ok()
-        || ext4::OpenFile::open("vol0:/cranos/win11.img").is_ok()
-        || crate::nvme::disk_count() >= 2
+    let has_ovmf = ext4::OpenFile::open("vol0:/cranos/OVMF.fd").is_ok()
+        || crate::fat32::read_file("/esp/EFI/cranos/OVMF.fd", 16).is_ok();
+    let has_disk = ext4::OpenFile::open("vol0:/cranos/win11.img").is_ok()
+        || crate::nvme::disk_count() >= 1;
+    has_ovmf && has_disk
 }
 
 fn is_ignored_windows_exe(lower: &str) -> bool {
@@ -463,6 +480,10 @@ pub fn launch_app(
     };
     match app.backend {
         AppBackend::Native => {
+            if let Some(msg) = crate::embedded_apps::launch(&app.command) {
+                shared.borrow_mut().notify();
+                return Ok(msg);
+            }
             let builtin = BuiltinBootApp::parse(&app.command)
                 .ok_or_else(|| format!("Unknown native app '{}'", app.command))?;
             let id = AppId::from_builtin_boot_app(builtin);
@@ -478,10 +499,15 @@ pub fn launch_app(
                 s.notify();
                 return Ok(format!("Focused Windows 11 VM for {}", app.label));
             }
+            if !detect_win11_vm_available() {
+                return Err(String::from(
+                    "OVMF.fd not found in /cranos/OVMF.fd — stage UEFI firmware to launch Windows 11 VM",
+                ));
+            }
             let disk_spec = if ext4::OpenFile::open("vol0:/cranos/win11.img").is_ok() {
                 Some(String::from("vol0:/cranos/win11.img"))
             } else {
-                Some(String::from("nvme1:cow"))
+                Some(String::from("disk:auto"))
             };
             crate::svm_uefi::spawn_background(
                 None,
@@ -555,6 +581,17 @@ pub fn launch_app(
                     && e.program() == app.command
                     && target_image.is_none_or(|img| e.image() == img)
             }) {
+                // If this app's container is already running and no new file handoff is requested,
+                // simply focus and raise its existing window instead of launching a duplicate VM.
+                if open_file.is_none()
+                    && let Some(binding) = live_window::running_binding_for_app(idx)
+                {
+                    let _ = live_window::focus_live_surface(binding);
+                    let mut s = shared.borrow_mut();
+                    s.desktop.open_or_focus(AppId::Guest);
+                    s.notify();
+                    return Ok(format!("Focused {}", app.label));
+                }
                 let temp = system_config::default_temporary(&catalog[idx]);
                 let res = tools::start_guest_with_file(Some(idx), temp, open_file);
                 if res.starts_with("error:") {
@@ -585,57 +622,18 @@ pub fn launch_app(
     }
 }
 
-/// Executes the generic `HotkeyAction::Screenshot` binding (`#9`):
-/// captures the live desktop PNG, persists it, and hands it off to any registered `cranshot`
-/// app (or `image/png` intent handler targeting `cranshot`) without hardcoding `cranshot` in the kernel.
+/// Triggers an embedded interactive screenshot app if registered, otherwise captures
+/// the desktop framebuffer directly to persistent storage and copies PNG to clipboard.
 pub fn trigger_screenshot(shared: &Rc<RefCell<UiShared>>) {
-    let now = cpu::now_nanos();
-    match vr_captures::capture_desktop_screenshot_with_bytes("cranshot") {
-        Ok((saved, png_bytes)) => {
-            // Check if the user has `cranshot` registered as an app or image/png intent handler.
-            let (_, apps, _) = snapshot();
-            let cfg = system_config::snapshot();
-            let preferred_cranshot = match cfg.intent_binding(MediaType::ImagePng, IntentVerb::View)
-            {
-                Some(IntentTarget::Container { key: ckey }) if ckey.contains("cranshot") => apps
-                    .iter()
-                    .find(|a| a.command.eq_ignore_ascii_case("cranshot"))
-                    .map(|a| a.id.clone()),
-                _ => apps
-                    .iter()
-                    .find(|a| a.command.eq_ignore_ascii_case("cranshot"))
-                    .map(|a| a.id.clone()),
-            };
-            if let Some(app_id) = preferred_cranshot {
-                match launch_app(
-                    &app_id,
-                    Some((String::from("open/screenshot.png"), png_bytes)),
-                    shared,
-                ) {
-                    Ok(_) => {
-                        let mut s = shared.borrow_mut();
-                        s.desktop.show_toast(
-                            format!("{} — opened in Cranshot", saved.user_note("Screenshot")),
-                            now,
-                        );
-                        s.notify();
-                        return;
-                    }
-                    Err(err) => {
-                        crate::kprintln!("[screenshot] cranshot launch fallback: {err}");
-                    }
-                }
-            }
-            let mut s = shared.borrow_mut();
-            s.desktop
-                .show_toast(saved.user_note("Screenshot saved"), now);
-            s.notify();
-        }
-        Err(err) => {
-            let mut s = shared.borrow_mut();
-            s.desktop
-                .show_toast(format!("Screenshot failed: {err}"), now);
-            s.notify();
-        }
+    if crate::embedded_apps::trigger_screenshot() {
+        shared.borrow_mut().notify();
+        return;
     }
+    let msg = match crate::cranpose_services_host::capture_desktop_png_now() {
+        Ok(note) => note,
+        Err(err) => format!("Screenshot failed: {err}"),
+    };
+    let mut s = shared.borrow_mut();
+    s.desktop.show_toast(msg, crate::cpu::now_nanos());
+    s.notify();
 }

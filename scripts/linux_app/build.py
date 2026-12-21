@@ -27,6 +27,7 @@ def build_compositor(build):
         ("xdg-shell", "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"),
         ("linux-dmabuf-v1", "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml"),
         ("viewporter", "/usr/share/wayland-protocols/stable/viewporter/viewporter.xml"),
+        ("xdg-decoration-unstable-v1", "/usr/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"),
     ):
         subprocess.run(["wayland-scanner", "server-header", xml,
                         wl_dir / f"{name}-server-protocol.h"], check=True)
@@ -39,6 +40,7 @@ def build_compositor(build):
         wl_dir / "xdg-shell-protocol.c",
         wl_dir / "linux-dmabuf-v1-protocol.c",
         wl_dir / "viewporter-protocol.c",
+        wl_dir / "xdg-decoration-unstable-v1-protocol.c",
         "-o", wl_bin, "-lwayland-server", "-lxkbcommon", "-lvulkan",
     ], check=True)
     return wl_bin
@@ -53,9 +55,18 @@ def build_output(build):
 
 
 class Image:
-    def __init__(self, root, modules_root=None):
+    def __init__(self, root, modules_root=None, prebuilt_dir=None, extra_lib_dirs=()):
         self.root = root
         self.modules_root = modules_root.resolve() if modules_root else None
+        self.prebuilt_dir = Path(prebuilt_dir).resolve() if prebuilt_dir else None
+        self.extra_lib_dirs = tuple(str(Path(d)) for d in extra_lib_dirs)
+
+    def _prebuilt(self, name):
+        if self.prebuilt_dir:
+            cand = self.prebuilt_dir / name
+            if cand.is_file():
+                return cand
+        return None
 
     def target(self, name):
         dst = self.root / str(name).lstrip("/")
@@ -85,7 +96,10 @@ class Image:
     def binary(self, src, dst=None):
         # Use ldd only for the system packages below and our own X11 client.
         self.put(src, dst)
-        report = subprocess.check_output(["ldd", src], text=True, env={"PATH": "/usr/bin", "LC_ALL": "C"})
+        env = {"PATH": "/usr/bin", "LC_ALL": "C"}
+        if self.extra_lib_dirs:
+            env["LD_LIBRARY_PATH"] = ":".join(self.extra_lib_dirs)
+        report = subprocess.check_output(["ldd", src], text=True, env=env)
         if "not found" in report:
             raise RuntimeError(report)
         for name in re.findall(r"(/[^\s()]+) \(0x", report):
@@ -95,13 +109,17 @@ class Image:
         shutil.copytree(name, self.root / name.lstrip("/"))
 
     def base(self, build):
-        bridge = build / "bridge"
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "x11.c",
-                        "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
+        bridge = self._prebuilt("x11")
+        if bridge is None:
+            bridge = build / "bridge"
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "x11.c",
+                            "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         self.binary(bridge, "x11")
-        snap_wait = build / "cranos_snap_wait"
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_snap_wait.c",
-                        "-o", snap_wait], check=True)
+        snap_wait = self._prebuilt("cranos_snap_wait")
+        if snap_wait is None:
+            snap_wait = build / "cranos_snap_wait"
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_snap_wait.c",
+                            "-o", snap_wait], check=True)
         self.binary(snap_wait, "cranos_snap_wait")
         for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
@@ -144,7 +162,7 @@ class Image:
             self.binary("/usr/lib/" + lib)
         self.binary("/usr/bin/vulkaninfo")
         self.binary("/usr/bin/Xwayland")
-        self.binary(build_compositor(build), "wl_headless")
+        self.binary(self._prebuilt("wl_headless") or build_compositor(build), "wl_headless")
 
     def direct_graphics(self, build, release, worker):
         sys.path.insert(0, str(HERE.parent))
@@ -163,12 +181,14 @@ class Image:
     def venus_graphics(self, build, venus_dir, core_driver=None):
         for lib in ("dri/zink_dri.so", "dri/virtio_gpu_dri.so"):
             self.binary("/usr/lib/" + lib)
-        gbm_so = build / "venus_gbm.so"
-        subprocess.run([
-            "cc", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
-            HERE / "venus_gbm.c",
-            "-o", gbm_so, "-lvulkan", "-lpthread",
-        ], check=True)
+        gbm_so = self._prebuilt("venus_gbm.so")
+        if gbm_so is None:
+            gbm_so = build / "venus_gbm.so"
+            subprocess.run([
+                "cc", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                HERE / "venus_gbm.c",
+                "-o", gbm_so, "-lvulkan", "-lpthread",
+            ], check=True)
         self.binary(gbm_so, "usr/lib/gbm/venus_gbm.so")
         src = Path(venus_dir)
         lib64 = src / "lib/libvulkan_virtio.so"
@@ -274,11 +294,13 @@ class Image:
 
     def audio(self, build, release):
         """Build ALSA loopback capture helper and package snd-aloop + dmix config for speaker or headset audio."""
-        vr_audio_bin = build / "vr_audio"
-        subprocess.run([
-            "cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "vr_audio.c",
-            "-o", vr_audio_bin, "-lasound",
-        ], check=True)
+        vr_audio_bin = self._prebuilt("vr_audio")
+        if vr_audio_bin is None:
+            vr_audio_bin = build / "vr_audio"
+            subprocess.run([
+                "cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "vr_audio.c",
+                "-o", vr_audio_bin, "-lasound",
+            ], check=True)
         self.binary(vr_audio_bin, "vr_audio")
         for mod in ("soundcore", "snd", "snd-timer", "snd-pcm", "snd-aloop"):
             self.module(release, mod)
@@ -288,6 +310,8 @@ class Image:
         self.write("etc/asound.conf", """pcm.cranvr_dmix {
     type dmix
     ipc_key 48000
+    ipc_key_add_uid false
+    ipc_perm 0666
     slave {
         pcm "hw:Loopback,0,0"
         format S16_LE
@@ -311,11 +335,13 @@ ctl.!default {
 
     def vfs_ro(self, build, release):
         """Build read-only CranOS FUSE VFS bridge and package fuse.ko for +vfs=ro containers."""
-        vfs_bin = build / "vfs_ro"
-        subprocess.run([
-            "cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "vfs_ro.c",
-            "-o", vfs_bin,
-        ], check=True)
+        vfs_bin = self._prebuilt("vfs_ro")
+        if vfs_bin is None:
+            vfs_bin = build / "vfs_ro"
+            subprocess.run([
+                "cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "vfs_ro.c",
+                "-o", vfs_bin,
+            ], check=True)
         self.binary(vfs_bin, "vfs_ro")
         self.module(release, "fuse")
         self.write("etc/cran-vfs-ro-v1", "1\n")
@@ -385,6 +411,10 @@ ctl.!default {
             self.write("apps/steam.x11", "")
 
     def module(self, release, name):
+        prebuilt_ko = self._prebuilt(name + ".ko")
+        if prebuilt_ko is not None:
+            self.put(prebuilt_ko, name + ".ko")
+            return
         query = ["modinfo"]
         if self.modules_root:
             if not re.fullmatch(r"[0-9][a-zA-Z0-9._+-]*", release):
@@ -406,9 +436,11 @@ ctl.!default {
             self.put(module, target.name)
 
     def network(self, build, release, url):
-        bridge = build / "net"
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "net.c",
-                        "-o", bridge], check=True)
+        bridge = self._prebuilt("net")
+        if bridge is None:
+            bridge = build / "net"
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "net.c",
+                            "-o", bridge], check=True)
         self.binary(bridge, "net")
         self.module(release, "tun")
         self.put("/etc/ssl/certs/ca-certificates.crt")

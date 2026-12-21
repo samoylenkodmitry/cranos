@@ -563,9 +563,17 @@ def _run_pacman(cmd: list[str], *, runner=subprocess.check_output) -> str:
     return runner(cmd, text=True, env=env)
 
 
-def pacman_dependency_closure(packages: list[str], *, runner=subprocess.check_output) -> list[str]:
+def pacman_dependency_closure(
+    packages: list[str],
+    *,
+    sysroot: Path | None = None,
+    runner=subprocess.check_output,
+) -> list[str]:
     """Compute transitive runtime package closure (including virtual Provides) from local pacman DB."""
-    db_text = _run_pacman(["pacman", "-Qi"], runner=runner)
+    base_cmd = ["pacman"]
+    if sysroot is not None and sysroot != Path("/"):
+        base_cmd.extend(["--root", str(sysroot), "--dbpath", str(sysroot / "var/lib/pacman")])
+    db_text = _run_pacman([*base_cmd, "-Qi"], runner=runner)
     depends_map, provides_map = parse_pacman_qi_db(db_text)
 
     queue: list[str] = []
@@ -600,18 +608,37 @@ def collect_package_files(
     packages: list[str],
     *,
     include_deps: bool = True,
+    sysroot: Path | None = None,
     runner=subprocess.check_output,
 ) -> tuple[list[str], list[str]]:
     """Return (primary_files, all_allowed_files) from installed Arch/AUR packages."""
-    all_pkgs = pacman_dependency_closure(packages, runner=runner) if include_deps else list(packages)
+    base_cmd = ["pacman"]
+    prefix = ""
+    if sysroot is not None and sysroot != Path("/"):
+        base_cmd.extend(["--root", str(sysroot), "--dbpath", str(sysroot / "var/lib/pacman")])
+        prefix = str(sysroot).rstrip("/")
+    def _strip_root(p: str) -> str:
+        if prefix and p.startswith(prefix + "/"):
+            return p[len(prefix):]
+        return p
+    all_pkgs = (
+        pacman_dependency_closure(packages, sysroot=sysroot, runner=runner)
+        if include_deps
+        else list(packages)
+    )
     primary_pkg = all_pkgs[0] if all_pkgs else packages[0]
-    primary_ql = _run_pacman(["pacman", "-Ql", primary_pkg], runner=runner)
-    primary_files = [f for f in parse_pacman_ql_files(primary_ql) if is_allowed_package_path(f)]
+    primary_ql = _run_pacman([*base_cmd, "-Ql", primary_pkg], runner=runner)
+    primary_files = [
+        _strip_root(f)
+        for f in parse_pacman_ql_files(primary_ql)
+        if is_allowed_package_path(_strip_root(f))
+    ]
     seen: set[str] = set()
     all_files: list[str] = []
     if all_pkgs:
-        ql = _run_pacman(["pacman", "-Ql", *all_pkgs], runner=runner)
-        for path in parse_pacman_ql_files(ql):
+        ql = _run_pacman([*base_cmd, "-Ql", *all_pkgs], runner=runner)
+        for raw_path in parse_pacman_ql_files(ql):
+            path = _strip_root(raw_path)
             if is_allowed_package_path(path) and path not in seen:
                 seen.add(path)
                 all_files.append(path)
@@ -662,6 +689,10 @@ def parse_args(argv=None):
                         help="replace an existing catalog row matching (image, program, render, vrbus, openvr)")
     parser.add_argument("--clear-home", action="store_true",
                         help="explicitly remove an existing saved home binding when used with --replace")
+    parser.add_argument("--sysroot", type=Path, default=Path("/"),
+                        help="alternate Arch pacman sysroot containing installed packages (for in-CranOS pkgbuilder)")
+    parser.add_argument("--prebuilt-dir", type=Path,
+                        help="directory of precompiled CranOS guest helpers (x11, wl_headless, .ko) for headless packaging")
     args = parser.parse_args(argv)
     if args.venus_core_driver and not args.venus:
         parser.error("--venus-core-driver needs --venus")
@@ -693,20 +724,24 @@ def parse_args(argv=None):
 
 
 def build_container(args) -> tuple[Path, str]:
-    primary_files, all_files = collect_package_files(args.pkg, include_deps=not args.no_deps)
+    sysroot = getattr(args, "sysroot", Path("/")) or Path("/")
+    prebuilt_dir = getattr(args, "prebuilt_dir", None)
+    primary_files, all_files = collect_package_files(
+        args.pkg, include_deps=not args.no_deps, sysroot=sysroot,
+    )
     terminal_argv = parse_desktop_exec(args.terminal_emu) if args.terminal_emu else None
     members: list[tuple[str, list[str], bool]] = []
     if args.member:
         for spec in args.member:
             prog, raw_argv, member_x11 = parse_shared_member(spec)
-            resolved = resolve_executable(raw_argv)
-            if not Path(resolved[0]).exists():
+            resolved = resolve_executable(raw_argv, root=sysroot)
+            if not (sysroot / resolved[0].lstrip("/")).exists() and not Path(resolved[0]).exists():
                 raise SystemExit(f"Resolved member executable does not exist: {resolved[0]}")
             members.append((prog, resolved, member_x11 or bool(args.x11)))
         program_name = "shared"
         default_label = sanitize_label(" + ".join(m[0] for m in members[:3]), fallback="Shared Apps")
     else:
-        discovered = discover_desktop_app(primary_files, terminal_argv=terminal_argv)
+        discovered = discover_desktop_app(primary_files, root=sysroot, terminal_argv=terminal_argv)
         if args.exec_cmd:
             argv = parse_desktop_exec(args.exec_cmd)
             if terminal_argv:
@@ -718,10 +753,12 @@ def build_container(args) -> tuple[Path, str]:
             raise SystemExit(
                 f"No visible GUI .desktop entry found in package {args.pkg[0]!r}; pass --exec <command>"
             )
-        argv = resolve_executable(argv)
-        entry_bin = Path(argv[0])
+        argv = resolve_executable(argv, root=sysroot)
+        entry_bin = sysroot / argv[0].lstrip("/")
         if not entry_bin.exists():
-            raise SystemExit(f"Resolved executable does not exist: {entry_bin}")
+            entry_bin = Path(argv[0])
+        if not entry_bin.exists():
+            raise SystemExit(f"Resolved executable does not exist: {argv[0]}")
         program_name = args.program or sanitize_ident(entry_bin.name, fallback="app")
         members.append((program_name, argv, bool(args.x11)))
 
@@ -760,7 +797,8 @@ def build_container(args) -> tuple[Path, str]:
     with tempfile.TemporaryDirectory(dir=args.out.parent) as temporary:
         temp = Path(temporary)
         tree = temp / "tree"
-        img = linux_build.Image(tree)
+        extra_libs = (sysroot / "usr/lib",) if sysroot != Path("/") else ()
+        img = linux_build.Image(tree, prebuilt_dir=prebuilt_dir, extra_lib_dirs=extra_libs)
         img.base(temp)
         if args.venus:
             img.gpu_graphics(temp)
@@ -772,16 +810,18 @@ def build_container(args) -> tuple[Path, str]:
         if args.vfs_ro:
             img.vfs_ro(temp, args.vfs_ro)
         for rel in all_files:
-            src = Path(rel)
+            src = sysroot / rel.lstrip("/")
             if src.exists() or src.is_symlink():
-                copy_package_file(src, tree, rel)
+                copy_package_file(src, tree, rel, host_root=sysroot)
         # Ensure all dynamic libraries required by ELF entrypoints are present.
         for _prog, m_argv, _m_x11 in members:
-            m_bin = Path(m_argv[0])
+            m_bin = sysroot / m_argv[0].lstrip("/")
+            if not m_bin.exists():
+                m_bin = Path(m_argv[0])
             if is_elf_file(m_bin):
-                img.binary(str(m_bin))
+                img.binary(str(m_bin), m_argv[0].lstrip("/"))
             elif m_bin.is_file():
-                img.put(m_bin)
+                img.put(m_bin, m_argv[0].lstrip("/"))
         # Ensure standard X11 fonts for non-fontconfig X11 clients when installed on the host.
         for family in ("75dpi", "misc"):
             font_dir = Path("/usr/share/fonts") / family

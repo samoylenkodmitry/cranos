@@ -17,6 +17,8 @@
 
 #ifndef CRANOS_X11_TEST
 #include "clipboard_wire.h"
+#define HC_SURFACE_META 0xc4a00021ULL
+#define SURFACE_META_CSD 1ULL
 static volatile sig_atomic_t g_force_present = 0;
 static void on_x11_sighup(int sig) {
     (void)sig;
@@ -279,6 +281,53 @@ static void xclip_tick(Display *d, struct x11_clip_state *xc) {
         }
     }
 }
+
+static void x11_sync_surface_meta(Display *d, Window root, Atom a_motif,
+                                  int *last_csd, unsigned *last_wins) {
+    Window r_ret = None, p_ret = None, *children = NULL;
+    unsigned nchildren = 0;
+    if (!XQueryTree(d, root, &r_ret, &p_ret, &children, &nchildren))
+        return;
+    unsigned active_wins = 0;
+    int top_csd = 0;
+    for (unsigned i = 0; i < nchildren; ++i) {
+        XWindowAttributes attr;
+        if (!XGetWindowAttributes(d, children[i], &attr))
+            continue;
+        if (attr.map_state != IsViewable || attr.override_redirect ||
+            attr.width < 64 || attr.height < 64)
+            continue;
+        ++active_wins;
+        if (a_motif != None) {
+            Atom actual_type = None;
+            int actual_fmt = 0;
+            unsigned long nitems = 0, bytes_after = 0;
+            unsigned char *prop = NULL;
+            if (XGetWindowProperty(d, children[i], a_motif, 0, 5, False,
+                                   AnyPropertyType, &actual_type, &actual_fmt,
+                                   &nitems, &bytes_after, &prop) == Success && prop) {
+                if (actual_fmt == 32 && nitems >= 3) {
+                    const unsigned long *hints = (const unsigned long *)prop;
+                    /* MWM_HINTS_DECORATIONS (1<<1) with decorations == 0 means client-side decorated */
+                    if ((hints[0] & 2UL) != 0 && hints[2] == 0UL)
+                        top_csd = 1;
+                    else
+                        top_csd = 0;
+                }
+                XFree(prop);
+            }
+        }
+    }
+    if (children)
+        XFree(children);
+    if (active_wins == 0)
+        active_wins = 1;
+    if (top_csd != *last_csd || active_wins != *last_wins) {
+        *last_csd = top_csd;
+        *last_wins = active_wins;
+        (void)call(HC_SURFACE_META, top_csd ? SURFACE_META_CSD : 0ULL, (uint64_t)active_wins, 0);
+    }
+}
 #endif
 
 int main(void) {
@@ -319,6 +368,10 @@ int main(void) {
 #ifndef CRANOS_X11_TEST
     struct x11_clip_state xclip;
     xclip_init(d, root, &xclip);
+    Atom a_motif = XInternAtom(d, "_MOTIF_WM_HINTS", False);
+    int last_meta_csd = -1;
+    unsigned last_meta_wins = 0;
+    unsigned meta_ticks = 0;
     signal(SIGHUP, on_x11_sighup);
 #endif
     for (;;) {
@@ -348,6 +401,8 @@ int main(void) {
         }
 #ifndef CRANOS_X11_TEST
         xclip_tick(d, &xclip);
+        if ((++meta_ticks % 20u) == 1u)
+            x11_sync_surface_meta(d, root, a_motif, &last_meta_csd, &last_meta_wins);
 #endif
         // Keep damage pending until we actually sample the latest frame.
         if (dirty && (!started || !mirror.interval || mirror_ready(&mirror, probe_clock()))) {

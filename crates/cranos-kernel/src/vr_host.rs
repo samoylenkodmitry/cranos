@@ -3698,12 +3698,9 @@ impl VrHostState {
                 );
             }
             for eye in outbound.eye_frames {
-                if !eye.meta.key && !sess.game_pacer.ready_at_ns(now_ns) {
-                    sess.sec_dropped = sess.sec_dropped.saturating_add(1);
-                    sess.paced_drops = sess.paced_drops.saturating_add(1);
-                    vr_runtime::request_eye_keyframe();
-                    continue;
-                }
+                // Never discard an already-encoded NVENC eye P-frame on sub-ms delivery jitter:
+                // dropping a P-frame breaks the GOP, triggers an IDR storm, and halves bitrate.
+                // Capture/encoder pacing runs on the producer; track send timing cleanly here.
                 sess.game_pacer.spend_at_ns(now_ns);
                 sess.sec_sent = sess.sec_sent.saturating_add(1);
                 sess.ltr

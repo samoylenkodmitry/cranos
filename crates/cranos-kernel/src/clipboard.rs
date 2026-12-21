@@ -203,6 +203,24 @@ pub fn set_host_text(source: &str, text: &str) -> Result<u64, &'static str> {
     Ok(generation)
 }
 
+/// Sets a lossless `image/png` entry on CranOS's unified clipboard (e.g. from native `cranshot`).
+pub fn set_host_png(source: &str, png_bytes: Vec<u8>) -> Result<u64, &'static str> {
+    if png_bytes.is_empty() || png_bytes.len() > MAX_ENTRY_BYTES {
+        return Err("clipboard PNG out of bounds");
+    }
+    let now = crate::cpu::now_nanos();
+    let offerings = alloc::vec![cranos_runtime::clipboard::MimeOffering {
+        mime: String::from("image/png"),
+        data: png_bytes,
+    }];
+    let generation = CLIPBOARD
+        .lock()
+        .history
+        .push_offerings(String::from(source), None, now, offerings)?;
+    bump_revision();
+    Ok(generation)
+}
+
 /// Returns the current primary UTF-8 text on CranOS's clipboard, if any.
 pub fn current_text() -> Option<String> {
     CLIPBOARD

@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Build the disposable in-CranOS Arch/AUR package builder image (`pkgbuilder.img`).
+
+Packages pacman, curl, tar, python3, mkfs.ext4, Arch mirrorlist, CA certificates,
+precompiled CranOS guest helpers (`x11`, `cranos_snap_wait`, `wl_headless`,
+`venus_gbm.so`, `vr_audio`, `vfs_ro`, `net`, kernel `.ko` modules), optional Mesa
+Venus ICD directory, and `arch_pkg.py` + `build.py` + `pkgbuilder.sh` into a
+standalone read-only ext4 image that CranOS's App Installer runs on demand.
+"""
+import argparse
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import build as linux_build
+
+
+def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_dir) as temporary:
+        temp = Path(temporary)
+        tree = temp / "tree"
+        prebuilt = temp / "prebuilt"
+        prebuilt.mkdir()
+
+        # Precompile all CranOS guest helpers once so pkgbuilder packages Arch apps
+        # inside CranOS without needing gcc/wayland-protocols inside the guest.
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed",
+            HERE / "x11.c", "-o", prebuilt / "x11", "-lX11", "-lXtst", "-lXdamage",
+        ], check=True)
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+            HERE / "cranos_snap_wait.c", "-o", prebuilt / "cranos_snap_wait",
+        ], check=True)
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+            HERE / "net.c", "-o", prebuilt / "net",
+        ], check=True)
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+            HERE / "vfs_ro.c", "-o", prebuilt / "vfs_ro",
+        ], check=True)
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+            HERE / "vr_audio.c", "-o", prebuilt / "vr_audio", "-lasound",
+        ], check=True)
+        wl_bin = linux_build.build_compositor(temp)
+        shutil.copy2(wl_bin, prebuilt / "wl_headless")
+        if venus_dir is not None:
+            subprocess.run([
+                "cc", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                HERE / "venus_gbm.c", "-o", prebuilt / "venus_gbm.so", "-lvulkan", "-lpthread",
+            ], check=True)
+
+        img = linux_build.Image(tree, prebuilt_dir=prebuilt)
+        img.base(temp)
+        img.network(temp, krel, None)
+        img.vfs_ro(temp, krel)
+
+        # Copy prebuilt helpers & guest kernel modules into /mnt/prebuilt for arch_pkg.py.
+        for helper in prebuilt.iterdir():
+            if helper.is_file():
+                img.binary(helper, f"prebuilt/{helper.name}")
+        for mod in ("tun", "fuse", "soundcore", "snd", "snd-timer", "snd-pcm", "snd-aloop"):
+            ko_src = tree / f"{mod}.ko"
+            if not ko_src.is_file():
+                img.module(krel, mod)
+            if ko_src.is_file():
+                img.put(ko_src, f"prebuilt/{mod}.ko")
+
+        # Include Venus ICD assets if supplied so newly installed apps get Venus GPU acceleration.
+        if venus_dir is not None and venus_dir.is_dir():
+            shutil.copytree(venus_dir, tree / "venus", dirs_exist_ok=True)
+            img.gpu_graphics(temp)
+            img.venus_graphics(temp, venus_dir)
+        else:
+            img.software_graphics(None)
+
+        # Include ALSA configs + timezone file needed when arch_pkg.py runs inside pkgbuilder.
+        if Path("/usr/share/zoneinfo/UTC").is_file():
+            img.put("/usr/share/zoneinfo/UTC")
+        if Path("/usr/share/alsa/alsa.conf").is_file():
+            img.put("/usr/share/alsa/alsa.conf")
+            for sub in ("cards", "pcm", "ctl"):
+                if Path("/usr/share/alsa/" + sub).is_dir():
+                    img.directory("/usr/share/alsa/" + sub)
+
+        # Package pacman, python3, mkfs.ext4, curl, tar, coreutils, and Arch mirrorlist.
+        for prog in (
+            "pacman", "curl", "tar", "gzip", "xz", "zstd", "bsdtar", "mkfs.ext4",
+            "python3", "ldd", "find", "grep", "sed", "gawk", "awk", "tr", "cut",
+            "sort", "uniq", "mktemp", "mv", "tee", "head", "tail", "wc", "stat",
+            "sync", "env", "uname", "realpath", "readlink", "install", "dirname",
+            "basename", "sh", "rmdir", "touch", "xargs", "date", "id", "whoami",
+        ):
+            p = Path("/usr/bin") / prog
+            if p.is_file():
+                try:
+                    with p.open("rb") as f:
+                        is_elf = f.read(4) == b"\x7fELF"
+                    if is_elf:
+                        img.binary(p)
+                    else:
+                        img.put(p)
+                except Exception:
+                    img.put(p)
+
+        # Include Python standard library for arch_pkg.py / build.py.
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        py_lib = Path("/usr/lib") / py_ver
+        if py_lib.is_dir():
+            dst_py = tree / "usr/lib" / py_ver
+            shutil.copytree(
+                py_lib,
+                dst_py,
+                ignore=shutil.ignore_patterns(
+                    "__pycache__", "site-packages", "dist-packages", "test", "tests",
+                    "idlelib", "tkinter", "turtle*", "ensurepip",
+                ),
+                dirs_exist_ok=True,
+            )
+            for so in dst_py.rglob("*.so"):
+                try:
+                    img.binary(so, str(so.relative_to(tree)))
+                except Exception:
+                    pass
+
+        # Mirrorlist & TLS certificates for pacman + curl.
+        mirrorlist = Path("/etc/pacman.d/mirrorlist")
+        if mirrorlist.is_file():
+            img.put(mirrorlist, "etc/pacman.d/mirrorlist")
+        else:
+            img.write(
+                "etc/pacman.d/mirrorlist",
+                "Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n"
+                "Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch\n",
+            )
+
+        # Packaging scripts and app entrypoint.
+        for script in ("arch_pkg.py", "build.py", "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh"):
+            src = HERE / script
+            if src.is_file():
+                img.put(src, script)
+        img.put(HERE / "pkgbuilder.sh", "apps/pkgbuilder.sh")
+        (tree / "apps/pkgbuilder.sh").chmod(0o755)
+        img.write("apps/pkgbuilder.x11", "")
+
+        files_bytes = sum(
+            p.stat().st_size for p in tree.rglob("*") if p.is_file() and not p.is_symlink()
+        )
+        size = files_bytes + max(96 << 20, files_bytes // 5)
+        disk = out_dir / "pkgbuilder.img"
+        if disk.exists():
+            disk.unlink()
+        with disk.open("xb") as f:
+            f.truncate((size + (1 << 20) - 1) // (1 << 20) * (1 << 20))
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, disk], check=True)
+        cfg = (
+            "pkgbuilder pkgbuilder+web+vfs=ro+mount=cranos=/vol0/cranos:rw"
+            "+mount=esp=/esp:rw+ram=2048+vcpus=4 Arch Package Builder\n"
+        )
+        (out_dir / "LINUX.CFG.pkgbuilder").write_text(cfg, encoding="utf-8")
+        return disk
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, type=Path, help="output directory for pkgbuilder.img")
+    parser.add_argument("--krel", default=os.uname().release, help="guest kernel release for .ko modules")
+    parser.add_argument("--venus", type=Path, help="optional Mesa vulkan-virtio directory")
+    args = parser.parse_args()
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise SystemExit("build_pkgbuilder.py must run on an x86_64 Arch Linux machine")
+    disk = build_pkgbuilder_image(args.out, args.krel, args.venus)
+    print(f"Built {disk} ({disk.stat().st_size // (1 << 20)} MiB)")
+
+
+if __name__ == "__main__":
+    main()

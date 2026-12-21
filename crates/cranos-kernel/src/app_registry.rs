@@ -504,11 +504,14 @@ pub fn launch_app(
                     "OVMF.fd not found in /cranos/OVMF.fd — stage UEFI firmware to launch Windows 11 VM",
                 ));
             }
-            let disk_spec = if ext4::OpenFile::open("vol0:/cranos/win11.img").is_ok() {
-                Some(String::from("vol0:/cranos/win11.img"))
-            } else {
-                Some(String::from("disk:auto"))
-            };
+            // Never silently fall back to `disk:auto` (which exposes every physical NVMe drive)
+            // when launching an individual Windows app: require an explicit provisioned image.
+            if ext4::OpenFile::open("vol0:/cranos/win11.img").is_err() {
+                return Err(String::from(
+                    "Windows 11 managed image (/cranos/win11.img) is not provisioned. Import Windows into /cranos/win11.img or open the explicit temporary Physical Windows Desktop instead.",
+                ));
+            }
+            let disk_spec = Some(String::from("vol0:/cranos/win11.img"));
             crate::svm_uefi::spawn_background(
                 None,
                 disk_spec,

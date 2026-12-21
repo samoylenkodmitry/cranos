@@ -32,7 +32,7 @@ use cranos_runtime::guest_memory::{GuestRamLayout, MAX_GUEST_RAM_MIB};
 use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
 use cranos_runtime::pci_passthrough::AccessWidth;
-use cranos_runtime::surface::{KEY, convert_xrgb};
+use cranos_runtime::surface::{BUTTON, KEY, MOTION, WHEEL, convert_xrgb};
 use cranos_runtime::virtual_nvme::{
     NVME_SECTOR_BYTES, NvmeBackend, NvmeGuestMem, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
 };
@@ -82,6 +82,7 @@ const DEFAULT_FIRMWARE_PATH: &str = "vol0:/cranos/OVMF.fd";
 
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
+static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_BG_TASK: SpinMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>> =
     SpinMutex::new(None);
 
@@ -205,10 +206,21 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     serial_tail: String::new(),
 });
 
-/// Requests clean termination of any running UEFI / Windows 11 guest VM.
+/// Requests clean forced termination of any running UEFI / Windows 11 guest VM.
 pub fn request_stop() -> bool {
     if UEFI_RUNNING.load(Ordering::Acquire) {
         UEFI_STOP_REQ.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+/// Signals an ACPI power-button event (`PWRBTN_STS` + SCI IRQ 9) so Windows shuts down
+/// gracefully without discarding unsaved buffers.
+pub fn request_graceful_shutdown() -> bool {
+    if UEFI_RUNNING.load(Ordering::Acquire) {
+        UEFI_GRACEFUL_SHUTDOWN_REQ.store(true, Ordering::Release);
         true
     } else {
         false
@@ -669,7 +681,7 @@ fn clear_irr_bit(irr: &mut [u64; 4], vec: u8) {
     irr[(vec >> 6) as usize] &= !(1u64 << (vec & 63));
 }
 
-/// Minimal 8259 PIC + 8254 PIT + i8042 PS/2 keyboard state for OVMF & Windows boot compatibility.
+/// Minimal 8259 PIC + 8254 PIT + i8042 PS/2 keyboard & auxiliary mouse state for OVMF & Windows.
 struct LegacyPcState {
     pic_imr_master: u8,
     pic_imr_slave: u8,
@@ -677,9 +689,13 @@ struct LegacyPcState {
     a20_port92: u8,
     pit_latch: [u16; 3],
     pit_toggle: [bool; 3],
-    ps2_out: VecDeque<u8>,
+    /// `(byte, is_aux_mouse)` queue served through i8042 port `0x60`/`0x64`.
+    ps2_out: VecDeque<(u8, bool)>,
     ps2_cmd: u8,
     ps2_status_cfg: u8,
+    mouse_reporting: bool,
+    mouse_buttons: u8,
+    last_mouse_xy: Option<(i32, i32)>,
     vga_misc: u8,
     vga_seq_idx: u8,
     vga_crtc_idx: u8,
@@ -697,7 +713,10 @@ impl LegacyPcState {
             pit_toggle: [false; 3],
             ps2_out: VecDeque::new(),
             ps2_cmd: 0,
-            ps2_status_cfg: 0x45,
+            ps2_status_cfg: 0x47, // IRQ1 + IRQ12 + translation enabled
+            mouse_reporting: true,
+            mouse_buttons: 0,
+            last_mouse_xy: None,
             vga_misc: 0x67,
             vga_seq_idx: 0,
             vga_crtc_idx: 0,
@@ -705,11 +724,60 @@ impl LegacyPcState {
         }
     }
 
-    fn push_scancode(&mut self, scancode: u8, pressed: bool) {
-        if self.ps2_out.len() < 64 {
+    fn push_scancode(&mut self, scancode: u8, pressed: bool) -> Option<u8> {
+        if self.ps2_out.len() < 96 {
             let code = if pressed { scancode } else { scancode | 0x80 };
-            self.ps2_out.push_back(code);
+            self.ps2_out.push_back((code, false));
+            return Some(1);
         }
+        None
+    }
+
+    fn push_mouse_packet(&mut self, dx: i32, dy: i32) -> Option<u8> {
+        if !self.mouse_reporting || self.ps2_out.len() + 3 > 96 {
+            return None;
+        }
+        // PS/2 Y axis is inverted relative to screen coordinates (positive = up).
+        let dx = dx.clamp(-127, 127);
+        let dy = (-dy).clamp(-127, 127);
+        let mut b0 = 0x08u8 | (self.mouse_buttons & 0x07);
+        if dx < 0 {
+            b0 |= 0x10;
+        }
+        if dy < 0 {
+            b0 |= 0x20;
+        }
+        self.ps2_out.push_back((b0, true));
+        self.ps2_out.push_back((dx as i8 as u8, true));
+        self.ps2_out.push_back((dy as i8 as u8, true));
+        Some(12)
+    }
+
+    fn push_mouse_motion(&mut self, x: i32, y: i32) -> Option<u8> {
+        let prev = self.last_mouse_xy.replace((x, y));
+        let (dx, dy) = match prev {
+            Some((px, py)) => (x - px, y - py),
+            None => (0, 0),
+        };
+        if dx == 0 && dy == 0 {
+            return None;
+        }
+        self.push_mouse_packet(dx, dy)
+    }
+
+    fn push_mouse_button(&mut self, linux_code: u32, pressed: bool) -> Option<u8> {
+        let bit = match linux_code {
+            272 => 1u8 << 0, // Left
+            273 => 1u8 << 1, // Right
+            274 => 1u8 << 2, // Middle
+            _ => return None,
+        };
+        if pressed {
+            self.mouse_buttons |= bit;
+        } else {
+            self.mouse_buttons &= !bit;
+        }
+        self.push_mouse_packet(0, 0)
     }
 
     fn read_port(&mut self, port: u16, now_ns: u64) -> u8 {
@@ -728,7 +796,7 @@ impl LegacyPcState {
                     (val >> 8) as u8
                 }
             }
-            0x0060 => self.ps2_out.pop_front().unwrap_or(0),
+            0x0060 => self.ps2_out.pop_front().map_or(0, |(b, _)| b),
             0x0061 => {
                 // Bit 4 toggles every ~15.085 us (DRAM refresh); Bit 5 = PIT ch2 output.
                 let toggle = ((now_ns / 15_085) & 1) as u8;
@@ -736,8 +804,11 @@ impl LegacyPcState {
             }
             0x0064 => {
                 let mut st = 0x14u8; // system flag + keyboard unlocked
-                if !self.ps2_out.is_empty() {
+                if let Some(&(_, is_aux)) = self.ps2_out.front() {
                     st |= 0x01; // output buffer full
+                    if is_aux {
+                        st |= 0x20; // auxiliary mouse byte
+                    }
                 }
                 st
             }
@@ -770,16 +841,41 @@ impl LegacyPcState {
                 if self.ps2_cmd == 0x60 {
                     self.ps2_status_cfg = val;
                     self.ps2_cmd = 0;
+                } else if self.ps2_cmd == 0xD4 {
+                    self.ps2_cmd = 0;
+                    self.ps2_out.push_back((0xFA, true)); // ACK aux mouse cmd
+                    match val {
+                        0xFF => {
+                            self.mouse_reporting = false;
+                            self.ps2_out.push_back((0xAA, true));
+                            self.ps2_out.push_back((0x00, true)); // standard PS/2 mouse ID
+                        }
+                        0xF2 => self.ps2_out.push_back((0x00, true)), // Get Device ID
+                        0xF4 => self.mouse_reporting = true,          // Enable reporting
+                        0xF5 => self.mouse_reporting = false,         // Disable reporting
+                        0xE9 => {
+                            let status = (self.mouse_buttons & 0x07)
+                                | if self.mouse_reporting { 0x20 } else { 0 };
+                            self.ps2_out.push_back((status, true));
+                            self.ps2_out.push_back((0x02, true));
+                            self.ps2_out.push_back((100, true));
+                        }
+                        _ => {}
+                    }
                 } else {
-                    self.ps2_out.push_back(0xFA); // ACK keyboard command
+                    self.ps2_out.push_back((0xFA, false)); // ACK keyboard command
                 }
             }
             0x0061 => self.port61 = val & 0x0F,
             0x0064 => match val {
-                0x20 => self.ps2_out.push_back(self.ps2_status_cfg),
+                0x20 => self.ps2_out.push_back((self.ps2_status_cfg, false)),
                 0x60 => self.ps2_cmd = 0x60,
-                0xAA => self.ps2_out.push_back(0x55), // self-test OK
-                0xAB => self.ps2_out.push_back(0x00), // keyboard port OK
+                0xA7 => self.ps2_status_cfg |= 0x20, // disable aux port
+                0xA8 => self.ps2_status_cfg &= !0x20, // enable aux port
+                0xA9 => self.ps2_out.push_back((0x00, false)), // aux port test OK
+                0xAA => self.ps2_out.push_back((0x55, false)), // self-test OK
+                0xAB => self.ps2_out.push_back((0x00, false)), // keyboard port OK
+                0xD4 => self.ps2_cmd = 0xD4,                   // next byte goes to aux mouse
                 _ => self.ps2_cmd = 0,
             },
             0x0092 => self.a20_port92 = val | 0x02,
@@ -1509,6 +1605,7 @@ pub async fn boot_uefi_vm_http(
     }
     let _running_guard = RunningFlagGuard;
     UEFI_STOP_REQ.store(false, Ordering::Release);
+    UEFI_GRACEFUL_SHUTDOWN_REQ.store(false, Ordering::Release);
 
     let fw_path = firmware_path
         .map(str::trim)
@@ -1761,15 +1858,20 @@ pub async fn boot_uefi_vm_http(
             shutdown_reason = String::from("stopped by user");
             break;
         }
+        if UEFI_GRACEFUL_SHUTDOWN_REQ.swap(false, Ordering::AcqRel)
+            && exec.acpi_pm.press_power_button()
+            && let Some(deliv) = exec.ioapic.pulse_irq(9)
+        {
+            set_irr_bit(&mut lapic_irr, deliv.vector);
+        }
         let now_ns = cpu::now_nanos();
         if deadline_ns.is_some_and(|dl| now_ns >= dl) {
             shutdown_reason = String::from("timeout");
             break;
         }
         if let Some(ref sess) = window_sess {
-            // Drain keyboard events from the CranOS desktop window into i8042 PS/2.
-            // Note: `live_window::poll` returns `Some(0)` when the input queue is empty (`None`
-            // only if the window lease was closed).
+            // Drain keyboard and pointer events from the CranOS recovery desktop window into
+            // i8042 PS/2 keyboard (IRQ 1) and auxiliary mouse (IRQ 12).
             for _ in 0..16 {
                 let Some(packed) = live_window::poll(sess.0) else {
                     break;
@@ -1780,8 +1882,17 @@ pub async fn boot_uefi_vm_http(
                 let kind = (packed >> 48) as u16;
                 let a = ((packed >> 24) & 0x00FF_FFFF) as u32;
                 let b = (packed & 0x00FF_FFFF) as u32;
-                if kind == KEY {
-                    exec.legacy.push_scancode((a & 0x7F) as u8, b != 0);
+                let irq = match kind {
+                    KEY => exec.legacy.push_scancode((a & 0x7F) as u8, b != 0),
+                    MOTION => exec.legacy.push_mouse_motion(a as i32, b as i32),
+                    BUTTON => exec.legacy.push_mouse_button(a, b != 0),
+                    WHEEL => None,
+                    _ => None,
+                };
+                if let Some(gsi) = irq
+                    && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
+                {
+                    set_irr_bit(&mut lapic_irr, deliv.vector);
                 }
             }
             if (exec.vbe.enable & 1) != 0

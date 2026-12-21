@@ -79,6 +79,7 @@ pub mod vlapic;
 pub mod vm_snapshot;
 pub mod vulkan;
 pub mod wifi;
+pub mod win_lifecycle;
 pub mod win_platform;
 pub mod worker;
 pub mod xhci_quirks;

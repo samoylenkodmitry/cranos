@@ -371,7 +371,10 @@ pub struct DesktopState {
     pub dock_overflow_open: bool,
     pub container_menu_open: bool,
     pub open_tray_id: Option<u64>,
-    pub open_menubar_menu: Option<(u64, usize)>,
+    pub open_menubar_menu: Option<(u64, usize, u64, u64)>,
+    pub active_native_window: Option<cranpose::WindowState>,
+    pub active_native_title: Option<String>,
+    pub focus_gen: u64,
     pub context_menu: Option<(f32, f32)>,
     pub snap_preview: Option<SnapZone>,
     pub toast_text: String,
@@ -449,6 +452,9 @@ impl DesktopState {
             container_menu_open: false,
             open_tray_id: None,
             open_menubar_menu: None,
+            active_native_window: None,
+            active_native_title: None,
+            focus_gen: 1,
             context_menu: None,
             snap_preview: None,
             toast_text: String::new(),
@@ -491,6 +497,27 @@ impl DesktopState {
             .collect()
     }
 
+    pub fn bump_focus_gen(&mut self) {
+        self.focus_gen = self.focus_gen.wrapping_add(1).max(1);
+    }
+
+    pub fn sync_active_native_window(
+        &mut self,
+        top: Option<(&str, Option<cranpose::WindowState>)>,
+    ) -> bool {
+        let next_state = top.and_then(|(_, st)| st);
+        let next_title = top.map(|(t, _)| String::from(t));
+        if self.active_native_window != next_state || self.active_native_title != next_title {
+            self.active_native_window = next_state;
+            self.active_native_title = next_title;
+            self.bump_focus_gen();
+            self.open_menubar_menu = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn switch_workspace(&mut self, ws: u8) {
         let target = ws.min(1);
         if self.active_ws == target {
@@ -500,6 +527,7 @@ impl DesktopState {
         self.active_ws = target;
         self.layout = self.ws_layouts[target as usize];
         self.snap_preview = None;
+        self.bump_focus_gen();
         self.close_popovers();
         self.active_input = self
             .focused()
@@ -607,6 +635,7 @@ impl DesktopState {
         w.minimized = false;
         self.z_order.retain(|&x| x != id);
         self.z_order.push(id);
+        self.bump_focus_gen();
         self.active_input = id.default_input();
         if self.layout == LayoutMode::Tiled {
             self.layout_rev = self.layout_rev.wrapping_add(1);
@@ -621,6 +650,7 @@ impl DesktopState {
         w.minimized = false;
         w.maximized = false;
         self.z_order.retain(|&x| x != id);
+        self.bump_focus_gen();
         if self.layout == LayoutMode::Tiled {
             self.layout_rev = self.layout_rev.wrapping_add(1);
         }
@@ -634,6 +664,7 @@ impl DesktopState {
         let w = &mut self.windows[id.index()];
         if w.open {
             w.minimized = true;
+            self.bump_focus_gen();
             if self.layout == LayoutMode::Tiled {
                 self.layout_rev = self.layout_rev.wrapping_add(1);
             }
@@ -679,6 +710,7 @@ impl DesktopState {
         self.layout_rev = self.layout_rev.wrapping_add(1);
         self.z_order.retain(|&x| x != id);
         self.z_order.push(id);
+        self.bump_focus_gen();
         self.active_input = id.default_input();
     }
 
@@ -722,6 +754,7 @@ impl DesktopState {
         self.layout_rev = self.layout_rev.wrapping_add(1);
         self.z_order.retain(|&x| x != id);
         self.z_order.push(id);
+        self.bump_focus_gen();
         self.active_input = id.default_input();
         self.close_popovers();
     }

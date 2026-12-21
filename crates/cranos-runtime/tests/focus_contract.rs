@@ -1,0 +1,336 @@
+use cranos_runtime::focus_contract::{
+    ActivationTarget, AppCapabilities, KeyDownDecision, KeyDownInput, KeyRecipient,
+    KeyRecipientTracker, KeyUpDecision, MenuClickToken, MenuOwnerId, ModalScope,
+    NotificationClickResult, NotificationId, PointerButtonCode, ShellFocusState, WindowKind,
+};
+
+#[test]
+fn focus_a_to_b_to_a_rejects_stale_menu_click_with_unchanged_menu_rev() {
+    let mut shell = ShellFocusState::new();
+    let native_run = shell.start_run(
+        "native_fixture",
+        "Fixture Editor",
+        1,
+        true,
+        AppCapabilities {
+            can_new_window: true,
+            can_reactivate: true,
+        },
+    );
+    let guest_run = shell.start_run(
+        "linux_chrome",
+        "Google Chrome",
+        1,
+        false,
+        AppCapabilities::default(),
+    );
+
+    let menu_owner = MenuOwnerId(42);
+    let win_a = shell
+        .map_window(
+            native_run,
+            0,
+            WindowKind::Normal,
+            ModalScope::None,
+            false,
+            false,
+            Some(menu_owner),
+        )
+        .unwrap();
+    let win_b = shell
+        .map_window(
+            guest_run,
+            0,
+            WindowKind::Normal,
+            ModalScope::None,
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+
+    // Focus native window A and open its menu bar popover at Cranpose menu_rev=7.
+    shell.focus_window(win_a);
+    let snap_a1 = shell.snapshot(7);
+    assert_eq!(snap_a1.focused_label.as_deref(), Some("Fixture Editor"));
+    assert_eq!(snap_a1.menu_owner, Some(menu_owner));
+    let stale_token = MenuClickToken {
+        owner: menu_owner,
+        focus_gen: snap_a1.focus_gen,
+        menu_rev: snap_a1.menu_rev,
+    };
+
+    // Switch focus to Guest B -> Global Bar shows Guest B label, NOT native MenuBar.
+    shell.focus_window(win_b);
+    let snap_b = shell.snapshot(7);
+    assert_eq!(snap_b.focused_label.as_deref(), Some("Google Chrome"));
+    assert_eq!(snap_b.menu_owner, None);
+    assert!(!shell.validate_menu_click(stale_token, 7));
+
+    // Switch back to native A while the exact same Cranpose menu_rev=7 stays mounted.
+    shell.focus_window(win_a);
+    let snap_a2 = shell.snapshot(7);
+    assert_eq!(snap_a2.menu_owner, Some(menu_owner));
+    assert_ne!(snap_a2.focus_gen, snap_a1.focus_gen);
+    // Delayed click from first A MUST still fail!
+    assert!(!shell.validate_menu_click(stale_token, 7));
+    // Fresh token from second A succeeds.
+    let fresh_token = MenuClickToken {
+        owner: menu_owner,
+        focus_gen: snap_a2.focus_gen,
+        menu_rev: 7,
+    };
+    assert!(shell.validate_menu_click(fresh_token, 7));
+}
+
+#[test]
+fn shortcuts_key_down_recipient_repeat_suppression_and_blur_release() {
+    let mut shell = ShellFocusState::new();
+    let native_run = shell.start_run("native_fixture", "Fixture", 1, true, AppCapabilities::default());
+    let guest_run = shell.start_run("linux_app", "Guest App", 1, false, AppCapabilities::default());
+
+    let win_native = shell
+        .map_window(
+            native_run,
+            0,
+            WindowKind::Normal,
+            ModalScope::None,
+            false,
+            false,
+            Some(MenuOwnerId(10)),
+        )
+        .unwrap();
+    let win_guest = shell
+        .map_window(
+            guest_run,
+            0,
+            WindowKind::Normal,
+            ModalScope::None,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+
+    shell.focus_window(win_guest);
+    let snap_guest = shell.snapshot(1);
+    let mut tracker = KeyRecipientTracker::new();
+
+    // 1. Alt+L with intercept_in_guest=false passes through to guest (not stolen by host).
+    const KEY_L: u32 = 38;
+    assert_eq!(
+        tracker.on_key_down(
+            KeyDownInput {
+                key_code: KEY_L,
+                is_repeat: false,
+                matches_host_global: true,
+                one_shot_global: true,
+                intercept_in_guest: false,
+                matches_focused_menu_shortcut: false,
+            },
+            &snap_guest,
+        ),
+        KeyDownDecision::DeliverToGuest(win_guest)
+    );
+    assert!(tracker.is_held(KEY_L));
+    assert_eq!(tracker.on_key_up(KEY_L), KeyUpDecision::DeliverToGuest(win_guest));
+    assert!(!tracker.is_held(KEY_L));
+
+    // 2. PrintScreen with intercept_in_guest=true fires ONCE, suppresses repeat, consumes key-up.
+    const KEY_PRTSCR: u32 = 99;
+    assert_eq!(
+        tracker.on_key_down(
+            KeyDownInput {
+                key_code: KEY_PRTSCR,
+                is_repeat: false,
+                matches_host_global: true,
+                one_shot_global: true,
+                intercept_in_guest: true,
+                matches_focused_menu_shortcut: false,
+            },
+            &snap_guest,
+        ),
+        KeyDownDecision::InvokeHostGlobal
+    );
+    assert_eq!(
+        tracker.on_key_down(
+            KeyDownInput {
+                key_code: KEY_PRTSCR,
+                is_repeat: tracker.is_held(KEY_PRTSCR),
+                matches_host_global: true,
+                one_shot_global: true,
+                intercept_in_guest: true,
+                matches_focused_menu_shortcut: false,
+            },
+            &snap_guest,
+        ),
+        KeyDownDecision::Swallow
+    );
+    assert_eq!(tracker.on_key_up(KEY_PRTSCR), KeyUpDecision::Swallow);
+
+    // 3. Ctrl+S while guest focused goes to guest, NEVER stolen by unfocused native MenuBar.
+    const KEY_S: u32 = 31;
+    assert_eq!(
+        tracker.on_key_down(
+            KeyDownInput {
+                key_code: KEY_S,
+                is_repeat: false,
+                matches_host_global: false,
+                one_shot_global: false,
+                intercept_in_guest: false,
+                matches_focused_menu_shortcut: true,
+            },
+            &snap_guest,
+        ),
+        KeyDownDecision::DeliverToGuest(win_guest)
+    );
+    // Focus shifts to native while KEY_S is still held -> blur releases KEY_S strictly to guest,
+    // and the subsequent physical KeyUp never leaks into win_native.
+    let released = tracker.release_for_blur(win_guest);
+    assert_eq!(released, vec![(KEY_S, KeyRecipient::GuestWindow(win_guest))]);
+    shell.focus_window(win_native);
+    assert_eq!(tracker.on_key_up(KEY_S), KeyUpDecision::Swallow);
+
+    // 4. Now that native window owns focus, Ctrl+S triggers its focused MenuBar shortcut.
+    let snap_native = shell.snapshot(1);
+    assert_eq!(
+        tracker.on_key_down(
+            KeyDownInput {
+                key_code: KEY_S,
+                is_repeat: false,
+                matches_host_global: false,
+                one_shot_global: false,
+                intercept_in_guest: false,
+                matches_focused_menu_shortcut: true,
+            },
+            &snap_native,
+        ),
+        KeyDownDecision::InvokeFocusedMenuBar(win_native)
+    );
+}
+
+#[test]
+fn document_modal_blocks_only_parent_and_popup_is_excluded_from_dock() {
+    let mut shell = ShellFocusState::new();
+    let run_ed = shell.start_run("editor", "Editor", 1, false, AppCapabilities::default());
+    let run_other = shell.start_run("browser", "Browser", 1, false, AppCapabilities::default());
+
+    let doc1 = shell
+        .map_window(run_ed, 0, WindowKind::Normal, ModalScope::None, true, false, None)
+        .unwrap();
+    let doc2 = shell
+        .map_window(run_ed, 0, WindowKind::Normal, ModalScope::None, true, false, None)
+        .unwrap();
+    let browser = shell
+        .map_window(run_other, 0, WindowKind::Normal, ModalScope::None, true, true, None)
+        .unwrap();
+
+    // Document-scoped modal on doc1: blocks doc1, leaves doc2 and browser completely usable!
+    let save_modal = shell
+        .map_window(
+            run_ed,
+            0,
+            WindowKind::Dialog,
+            ModalScope::Window(doc1),
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+    assert!(shell.is_modal_blocked(doc1));
+    assert!(!shell.is_modal_blocked(doc2));
+    assert!(!shell.is_modal_blocked(browser));
+
+    // Clicking blocked doc1 redirects focus & input to save_modal.
+    assert_eq!(shell.focus_window(doc1), Some(save_modal));
+    assert_eq!(shell.snapshot(1).effective_target, Some(save_modal));
+
+    // Clicking sibling doc2 focuses doc2 directly without modal interference.
+    assert_eq!(shell.focus_window(doc2), Some(doc2));
+    assert_eq!(shell.snapshot(1).effective_target, Some(doc2));
+
+    // Context menu popup never shows as an independent Dock window.
+    let popup = shell
+        .map_window(run_ed, 0, WindowKind::Popup, ModalScope::None, true, true, None)
+        .unwrap();
+    let dock_wins = shell.dock_windows_for_app("editor");
+    assert!(!dock_wins.contains(&popup));
+    assert!(dock_wins.contains(&doc1));
+    assert!(dock_wins.contains(&doc2));
+
+    // Unmapping modal unblocks doc1 cleanly.
+    assert!(shell.unmap_window(save_modal));
+    assert!(!shell.is_modal_blocked(doc1));
+}
+
+#[test]
+fn close_to_tray_preserves_run_and_notification_expires_on_run_exit() {
+    let mut shell = ShellFocusState::new();
+    let tray_run = shell.start_run(
+        "native_tray_app",
+        "Tray Fixture",
+        1,
+        true,
+        AppCapabilities {
+            can_new_window: false,
+            can_reactivate: true,
+        },
+    );
+    let win = shell
+        .map_window(
+            tray_run,
+            1,
+            WindowKind::Normal,
+            ModalScope::None,
+            false,
+            false,
+            Some(MenuOwnerId(77)),
+        )
+        .unwrap();
+
+    // Cross-workspace activation raises window on workspace 1 even while on workspace 0.
+    shell.set_active_workspace(0);
+    assert_eq!(
+        shell.resolve_activation("native_tray_app"),
+        ActivationTarget::RaiseWindow {
+            window_id: win,
+            workspace: 1,
+            run_id: tray_run,
+        }
+    );
+
+    let notif = NotificationId(500);
+    assert!(shell.bind_notification(notif, tray_run));
+
+    // Close window to tray -> run stays alive with 0 windows; Dock reactivates exact run.
+    assert!(shell.unmap_window(win));
+    assert!(shell.run(tray_run).is_some());
+    assert_eq!(
+        shell.resolve_activation("native_tray_app"),
+        ActivationTarget::ReactivateRun(tray_run)
+    );
+    assert_eq!(
+        shell.click_notification(notif),
+        NotificationClickResult::ActivateRun {
+            run_id: tray_run,
+            window_id: None,
+        }
+    );
+
+    // Once the run exits, the notification expires (never targets a new run), while Dock launches fresh.
+    shell.exit_run(tray_run);
+    assert_eq!(shell.click_notification(notif), NotificationClickResult::Expired);
+    assert_eq!(
+        shell.resolve_activation("native_tray_app"),
+        ActivationTarget::LaunchFresh
+    );
+}
+
+#[test]
+fn pointer_button_codes_preserve_left_right_and_middle() {
+    assert_eq!(PointerButtonCode::from_host_index(0).linux_code(), 272);
+    assert_eq!(PointerButtonCode::from_host_index(1).linux_code(), 273);
+    assert_eq!(PointerButtonCode::from_host_index(2).linux_code(), 274);
+    assert_eq!(PointerButtonCode::from_host_index(3).linux_code(), 275);
+    assert_eq!(PointerButtonCode::from_host_index(4).linux_code(), 276);
+}

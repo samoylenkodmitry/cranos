@@ -599,18 +599,39 @@ pub fn launch_app(
                 }
                 return Ok(format!("Launching {}", app.label));
             }
-            // 2. Otherwise synthesize a clean launch Entry from the assigned or any shared ContainerProfile!
+            // 2. Otherwise synthesize a clean launch Entry from the assigned/shared/dedicated profile.
+            // Never fall back to `profiles.first()` for Dedicated launches (which could inherit an
+            // unrelated app's home volume or host mounts).
             let prof = match &app.container_target {
                 ContainerTarget::Assigned(pid) => profiles.iter().find(|p| p.id == *pid),
-                ContainerTarget::AnyShared => profiles.iter().find(|p| p.shared).or(profiles.first()),
-                ContainerTarget::Dedicated => profiles.first(),
+                ContainerTarget::AnyShared => profiles.iter().find(|p| p.shared),
+                ContainerTarget::Dedicated => profiles
+                    .iter()
+                    .find(|p| {
+                        catalog
+                            .iter()
+                            .any(|e| !is_demo_or_combo_entry(e) && e.image() == p.image && e.program() == app.command)
+                    })
+                    .or_else(|| {
+                        let imgs = ext4::discover_container_images();
+                        profiles.iter().find(|p| {
+                            imgs.iter()
+                                .any(|img| img.image == p.image && img.programs.iter().any(|pr| pr == &app.command))
+                        })
+                    }),
             }
-            .ok_or_else(|| format!("No container profile available for {}", app.label))?;
+            .ok_or_else(|| format!("No compatible container image/profile found for {}", app.label))?;
             let mut entry = prof
                 .to_launch_entry(&app.command, &app.label)
                 .map_err(String::from)?;
             if matches!(app.container_target, ContainerTarget::Dedicated) {
                 entry.share_group = None;
+                // Dedicated fallback derived from a shared profile must never inherit its home/mounts.
+                if prof.shared {
+                    entry.home = None;
+                    entry.home_dir = None;
+                    entry.mounts.clear();
+                }
             }
             let temporary = prof.persistence == cranos_runtime::system_config::LaunchPersistence::Temporary;
             let res = tools::start_custom_guest_entry(entry, temporary, open_file);

@@ -2273,6 +2273,8 @@ fn kernel_main(
     let mut cursor_moved = xhci_hids > 0;
     let mut last_usb_ctrls = xhci_ctrls;
     let mut last_usb_hids = xhci_hids;
+    let mut key_tracker = cranos_runtime::focus_contract::KeyRecipientTracker::new();
+    let mut was_guest_focused = false;
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
     trace.mark("ui");
     if diagnostics && power::snapshot().is_hypervisor {
@@ -4003,6 +4005,25 @@ fn kernel_main(
 
         // 1. Process hardware input events (USB xHCI, PS/2, COM1 serial)
         trace.dispatch();
+        if shared
+            .borrow_mut()
+            .desktop
+            .sync_active_native_window(ui.top_normal_window())
+        {
+            shared.borrow_mut().notify();
+        }
+        let now_guest_focused = ui.active_window_is(desktop::AppId::Guest.title())
+            && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
+            && !shared.borrow().desktop.has_popover();
+        if was_guest_focused && !now_guest_focused {
+            let guest_wid = cranos_runtime::focus_contract::HostWindowId(
+                desktop::AppId::Guest.index() as u64 + 1,
+            );
+            for (evdev_code, _) in key_tracker.release_for_blur(guest_wid) {
+                live_window::release_guest_evdev_key(evdev_code);
+            }
+        }
+        was_guest_focused = now_guest_focused;
         let mut first_action = None;
         let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {
@@ -4087,24 +4108,32 @@ fn kernel_main(
                         }
                     }
                 }
-                if let Some(ckey) = cranpose_host::keycode_to_cranpose_key(key) {
-                    let cmods = cranpose_ui::Modifiers {
-                        shift,
-                        ctrl,
-                        alt,
-                        meta: input::meta_pressed(),
-                    };
-                    if cranpose::menu_host::dispatch_shortcut(cranpose::menu_host::KeyShortcut::new(
-                        ckey, cmods,
-                    )) {
-                        shared.borrow_mut().notify();
-                        input_triggered_render = true;
-                        continue;
-                    }
-                }
                 let guest_focused = ui.active_window_is(desktop::AppId::Guest.title())
                     && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
                     && !shared.borrow().desktop.has_popover();
+                let focus_snap = {
+                    let s = shared.borrow();
+                    let foc = s.desktop.focused();
+                    let target = foc.map(|id| {
+                        cranos_runtime::focus_contract::HostWindowId(id.index() as u64 + 1)
+                    });
+                    cranos_runtime::focus_contract::FocusSnapshot {
+                        focused_window: target,
+                        effective_target: target,
+                        owning_run: None,
+                        owning_app: None,
+                        focused_label: foc.map(|id| String::from(id.title())),
+                        is_guest: guest_focused,
+                        menu_owner: None,
+                        focus_gen: s.desktop.focus_gen,
+                        menu_rev: cranpose::menu_host::revision(),
+                        has_host_popover: s.desktop.has_popover(),
+                        capabilities: Default::default(),
+                    }
+                };
+                let evdev_code = live_window::keycode_to_linux_evdev(key).unwrap_or(0);
+                // 1. Unified host-reserved global hotkeys run FIRST under explicit `intercept_in_guest`
+                //    policy, recording `HostIntercepted` so repeats are suppressed and KeyUp is consumed.
                 if let Some(key_tok) = key.hotkey_name() {
                     let mods = cranos_runtime::hotkeys::HotkeyModifiers {
                         ctrl,
@@ -4112,35 +4141,114 @@ fn kernel_main(
                         shift,
                         meta: input::meta_pressed(),
                     };
-                    let matched = system_config::effective_hotkeys().into_iter().find(|h| {
-                        (!guest_focused || h.intercept_in_guest) && h.chord.matches(mods, &key_tok)
-                    });
+                    let matched = system_config::effective_hotkeys()
+                        .into_iter()
+                        .find(|h| h.chord.matches(mods, &key_tok));
                     if let Some(binding) = matched {
-                        let mut s = shared.borrow_mut();
-                        match binding.action {
-                            cranos_runtime::hotkeys::HotkeyAction::Screenshot => {
-                                s.actions.push(UiAction::TriggerScreenshot);
+                        let decision = key_tracker.on_key_down(
+                            cranos_runtime::focus_contract::KeyDownInput {
+                                key_code: evdev_code,
+                                is_repeat: evdev_code != 0 && key_tracker.is_held(evdev_code),
+                                matches_host_global: true,
+                                one_shot_global: true,
+                                intercept_in_guest: binding.intercept_in_guest,
+                                matches_focused_menu_shortcut: false,
+                            },
+                            &focus_snap,
+                        );
+                        if decision == cranos_runtime::focus_contract::KeyDownDecision::InvokeHostGlobal {
+                            let mut s = shared.borrow_mut();
+                            match binding.action {
+                                cranos_runtime::hotkeys::HotkeyAction::Screenshot => {
+                                    s.actions.push(UiAction::TriggerScreenshot);
+                                }
+                                cranos_runtime::hotkeys::HotkeyAction::OpenLauncher => {
+                                    s.desktop.toggle_launcher();
+                                    s.notify();
+                                }
+                                cranos_runtime::hotkeys::HotkeyAction::ToggleLayout => {
+                                    s.actions.push(UiAction::ToggleLayout);
+                                }
+                                cranos_runtime::hotkeys::HotkeyAction::ToggleClipboard => {
+                                    s.desktop.toggle_clipboard();
+                                    s.notify();
+                                }
+                                cranos_runtime::hotkeys::HotkeyAction::OpenBuiltin(b) => {
+                                    s.actions.push(UiAction::WinOpen(
+                                        desktop::AppId::from_builtin_boot_app(b),
+                                    ));
+                                }
+                                cranos_runtime::hotkeys::HotkeyAction::LaunchApp(app_id) => {
+                                    s.actions.push(UiAction::LaunchAppRecord(app_id));
+                                }
                             }
-                            cranos_runtime::hotkeys::HotkeyAction::OpenLauncher => {
-                                s.desktop.toggle_launcher();
-                                s.notify();
-                            }
-                            cranos_runtime::hotkeys::HotkeyAction::ToggleLayout => {
-                                s.actions.push(UiAction::ToggleLayout);
-                            }
-                            cranos_runtime::hotkeys::HotkeyAction::ToggleClipboard => {
-                                s.desktop.toggle_clipboard();
-                                s.notify();
-                            }
-                            cranos_runtime::hotkeys::HotkeyAction::OpenBuiltin(b) => {
-                                s.actions.push(UiAction::WinOpen(desktop::AppId::from_builtin_boot_app(b)));
-                            }
-                            cranos_runtime::hotkeys::HotkeyAction::LaunchApp(app_id) => {
-                                s.actions.push(UiAction::LaunchAppRecord(app_id));
-                            }
+                            input_triggered_render = true;
+                            continue;
+                        } else if decision == cranos_runtime::focus_contract::KeyDownDecision::Swallow {
+                            continue;
                         }
-                        input_triggered_render = true;
-                        continue;
+                    }
+                }
+                // 2. App-registered Cranpose `GlobalShortcut`s run only when not shadowed by a guest
+                //    (or for explicit host-intercepted chords), never firing twice on PrintScreen.
+                if let Some(ckey) = cranpose_host::keycode_to_cranpose_key(key) {
+                    let cmods = cranpose_ui::Modifiers {
+                        shift,
+                        ctrl,
+                        alt,
+                        meta: input::meta_pressed(),
+                    };
+                    let sc = cranpose::menu_host::KeyShortcut::new(ckey, cmods);
+                    let registered = cranpose::menu_host::shortcuts()
+                        .iter()
+                        .any(|s| s.shortcut == sc);
+                    if registered {
+                        let intercept_guest = matches!(key, KeyCode::PrintScreen);
+                        let decision = key_tracker.on_key_down(
+                            cranos_runtime::focus_contract::KeyDownInput {
+                                key_code: evdev_code,
+                                is_repeat: evdev_code != 0 && key_tracker.is_held(evdev_code),
+                                matches_host_global: true,
+                                one_shot_global: true,
+                                intercept_in_guest: intercept_guest,
+                                matches_focused_menu_shortcut: false,
+                            },
+                            &focus_snap,
+                        );
+                        if decision == cranos_runtime::focus_contract::KeyDownDecision::InvokeHostGlobal
+                            && cranpose::menu_host::dispatch_shortcut(sc)
+                        {
+                            shared.borrow_mut().notify();
+                            input_triggered_render = true;
+                            continue;
+                        } else if decision == cranos_runtime::focus_contract::KeyDownDecision::Swallow {
+                            continue;
+                        }
+                    }
+                }
+                if evdev_code != 0 {
+                    let _ = key_tracker.on_key_down(
+                        cranos_runtime::focus_contract::KeyDownInput {
+                            key_code: evdev_code,
+                            is_repeat: key_tracker.is_held(evdev_code),
+                            matches_host_global: false,
+                            one_shot_global: false,
+                            intercept_in_guest: false,
+                            matches_focused_menu_shortcut: false,
+                        },
+                        &focus_snap,
+                    );
+                }
+            }
+            if let InputEvent::KeyUp { key } = ev {
+                if let Some(evdev_code) = live_window::keycode_to_linux_evdev(key) {
+                    match key_tracker.on_key_up(evdev_code) {
+                        cranos_runtime::focus_contract::KeyUpDecision::Swallow => continue,
+                        cranos_runtime::focus_contract::KeyUpDecision::DeliverToGuest(_) => {
+                            live_window::release_guest_evdev_key(evdev_code);
+                            continue;
+                        }
+                        cranos_runtime::focus_contract::KeyUpDecision::DeliverToNative(_) => {}
                     }
                 }
             }

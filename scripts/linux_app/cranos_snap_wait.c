@@ -602,30 +602,6 @@ static void export_base_launch_flags(const struct cranos_snap_cookie *c) {
     }
 }
 
-static int has_dri_card_and_render(void) {
-    DIR *dir = opendir("/dev/dri");
-    if (!dir) return 0;
-    struct dirent *de;
-    int has_render = 0;
-    int has_card = 0;
-    while ((de = readdir(dir)) != NULL) {
-        if (strncmp(de->d_name, "renderD", 7) == 0) has_render = 1;
-        else if (strncmp(de->d_name, "card", 4) == 0) has_card = 1;
-    }
-    closedir(dir);
-    return has_render && has_card;
-}
-
-static void wait_dri_card_and_render(int timeout_ms) {
-    int waited_us = 0;
-    while (waited_us < timeout_ms * 1000) {
-        if (has_dri_card_and_render())
-            return;
-        usleep(500);
-        waited_us += 500;
-    }
-}
-
 static int has_cranos_volume(void) {
     DIR *dir = opendir("/sys/class/block");
     if (!dir) return 0;
@@ -732,9 +708,9 @@ static int run_base_template(void) {
     mmio_bound = bind_unbound_virtio_mmio_devices();
     int dri_ok = 1;
     if (want_venus && strcmp(want_venus, "1") == 0) {
-        wait_dri_card_and_render(800);
+        wait_dri_render_state(1, 800);
         chmod_all_dri_nodes();
-        dri_ok = has_dri_card_and_render();
+        dri_ok = any_dri_render_node_exists();
     }
     int vol_ok = 1;
     if (strcmp(cookie->launch_home, "vol") == 0) {

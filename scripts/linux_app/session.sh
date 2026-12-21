@@ -134,19 +134,15 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
             if [[ -n ${CRANOS_CTL_APPS:-} ]]; then
                 IFS=',' read -r -a ctl_apps <<< "$CRANOS_CTL_APPS"
             else
-                while IFS= read -r prog; do
-                    [[ -n $prog ]] && ctl_apps+=("$prog")
-                done < <(
-                    for f in /mnt/apps/*.sh; do
-                        [[ -f $f ]] || continue
-                        base=${f##*/}
-                        prog=${base%.sh}
-                        if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == calc || $prog == wine || $prog == beatsaber ]]; then
-                            continue
-                        fi
-                        printf '%s\n' "$prog"
-                    done | sort
-                )
+                for f in /mnt/apps/*.sh; do
+                    [[ -f $f ]] || continue
+                    base=${f##*/}
+                    prog=${base%.sh}
+                    if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == calc || $prog == wine || $prog == beatsaber ]]; then
+                        continue
+                    fi
+                    ctl_apps+=("$prog")
+                done
             fi
             while kill -0 "$wl_pid" 2>/dev/null; do
                 if [[ -n ${bridge:-} ]] && ! kill -0 "$bridge" 2>/dev/null; then
@@ -232,19 +228,15 @@ if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
     if [[ -n ${CRANOS_CTL_APPS:-} ]]; then
         IFS=',' read -r -a ctl_apps <<< "$CRANOS_CTL_APPS"
     else
-        while IFS= read -r prog; do
-            [[ -n $prog ]] && ctl_apps+=("$prog")
-        done < <(
-            for f in /mnt/apps/*.sh; do
-                [[ -f $f ]] || continue
-                base=${f##*/}
-                prog=${base%.sh}
-                if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == calc || $prog == wine || $prog == beatsaber ]]; then
-                    continue
-                fi
-                printf '%s\n' "$prog"
-            done | sort
-        )
+        for f in /mnt/apps/*.sh; do
+            [[ -f $f ]] || continue
+            base=${f##*/}
+            prog=${base%.sh}
+            if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == calc || $prog == wine || $prog == beatsaber ]]; then
+                continue
+            fi
+            ctl_apps+=("$prog")
+        done
     fi
     while kill -0 "$server" 2>/dev/null && kill -0 "$bridge" 2>/dev/null; do
         if [[ -n ${wl_pid:-} ]] && ! kill -0 "$wl_pid" 2>/dev/null; then

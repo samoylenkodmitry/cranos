@@ -35,24 +35,9 @@ static STATE: SpinMutex<VrGamesState> = SpinMutex::new(VrGamesState {
     scanned: false,
 });
 
-/// Known Steam VR AppIDs with their canonical primary Windows executable relative to `installdir`
-/// and whether Unity 6000 / multi-pass fallback (`BASALT_MAX_ARRAY_SIZE=1`) is recommended.
+/// Looks up known Steam VR AppID metadata from shared `cranvr-host-core` (single source with macOS).
 fn known_vr_app(app_id: &str) -> Option<(&'static str, bool)> {
-    match app_id {
-        "620980" => Some(("Beat Saber.exe", false)),
-        "546560" => Some(("game/bin/win64/hlvr.exe", false)),
-        "555160" => Some(("Pavlov.exe", false)),
-        "438100" => Some(("VRChat.exe", false)),
-        "650000" => Some(("DOOMVFRx64.exe", false)),
-        "611660" => Some(("Fallout4VR.exe", false)),
-        "611670" => Some(("SkyrimVR.exe", false)),
-        "823500" => Some(("BONEWORKS.exe", false)),
-        "1079800" => Some(("Pistol Whip.exe", false)),
-        "450390" => Some(("TheLab.exe", false)),
-        "617830" => Some(("SHVR.exe", false)),
-        "1592190" => Some(("BONELAB_Steam_Windows64.exe", false)),
-        _ => None,
-    }
+    cranvr_host_core::known_vr_app(app_id).map(|k| (k.exe_rel, k.eye_per_pass_recommended))
 }
 
 /// Parses `"key" "value"` pairs from a Valve ACF/VDF manifest file.

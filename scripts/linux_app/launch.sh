@@ -3,11 +3,14 @@
 set -euo pipefail
 test -r /mnt/etc/cran-guest
 [[ $# -eq 1 && $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$ ]] || exit 64
-if [[ $1 != zygote ]]; then
+if [[ $1 == base ]]; then
+    [[ -x /mnt/cranos_snap_wait ]] || exit 64
+elif [[ $1 != zygote ]]; then
     [[ -f /mnt/apps/$1.sh ]] || exit 64
 else
     [[ -x /mnt/cranos_zygote ]] || exit 64
 fi
+if [[ ${CRANOS_SKIP_BASE_INIT:-0} != 1 ]]; then
 mkdir -p /etc
 for f in /mnt/etc/* /mnt/etc/.[!.]*; do
     [[ -e $f || -L $f ]] || continue
@@ -18,7 +21,7 @@ read -r uuid < /proc/sys/kernel/random/uuid
 printf '%s\n' "${uuid//-/}" >/etc/machine-id
 mkdir -p /var/tmp /var/cache /run
 chmod 1777 /var/tmp
-ln -s /mnt/opt /opt
+ln -sfn /mnt/opt /opt
 mkdir -p /tmp/.X11-unix /dev/shm /dev/pts /sys /run /tmp/home /tmp/run
 mount -n -t sysfs sysfs /sys
 mount -n -t tmpfs -o mode=1777,size=192m tmpfs /dev/shm
@@ -61,8 +64,13 @@ if [[ -c /dev/pts/ptmx ]]; then
     ln -sfn /dev/pts/ptmx /dev/ptmx 2>/dev/null || true
 fi
 chmod 666 /dev/ptmx /dev/pts/ptmx 2>/dev/null || true
+ip link set lo up
 # Keep private overlay metadata outside the user-writable directory.
 mkdir -m 700 /tmp/volume
+fi
+if [[ $1 == base ]]; then
+    exec /mnt/cranos_snap_wait --base-template
+fi
 if [[ ${CRANOS_HOME:-0} == 1 ]]; then
     # The volume grant has its own VirtIO serial. Linux may reorder disks.
     home_device=

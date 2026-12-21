@@ -28,6 +28,10 @@ fn system_config_roundtrip_and_corruption_rejection() {
         intents: Vec::new(),
         boot_apps: Vec::new(),
         displays: Vec::new(),
+        hotkeys: Vec::new(),
+        hotkeys_custom: false,
+        profiles: Vec::new(),
+        apps: Vec::new(),
     };
     cfg.set_boot_on_start(BootApp::Builtin(BuiltinBootApp::Files), true)
         .unwrap();
@@ -48,6 +52,37 @@ fn system_config_roundtrip_and_corruption_rejection() {
     let decoded = SystemConfig::decode(&encoded).unwrap();
     assert_eq!(decoded, cfg);
     assert!((decoded.vr.apply_floor_offset(-1.60) - (-1.74)).abs() < 1e-5);
+
+    // Hotkeys, separated ContainerProfiles, and AppRecords round-trip cleanly.
+    let mut rich = cfg.clone();
+    rich.set_hotkey(cranos_runtime::hotkeys::HotkeyBinding {
+        id: String::from("custom_shot"),
+        chord: cranos_runtime::hotkeys::HotkeyChord::parse("Ctrl+Shift+PrintScreen").unwrap(),
+        action: cranos_runtime::hotkeys::HotkeyAction::Screenshot,
+        intercept_in_guest: true,
+    })
+    .unwrap();
+    rich.upsert_profile(cranos_runtime::app_model::ContainerProfile::new_default(
+        String::from("desktop_shared"),
+        String::from("Shared Desktop"),
+        String::from("desktop"),
+    ))
+    .unwrap();
+    rich.upsert_app(cranos_runtime::app_model::AppRecord {
+        id: String::from("win_beatsaber"),
+        label: String::from("Beat Saber"),
+        source: cranos_runtime::app_model::AppSource::Windows,
+        command: String::from("/ntfs2/steamwin/steamapps/common/Beat Saber/Beat Saber.exe"),
+        backend: cranos_runtime::app_model::AppBackend::LinuxWine,
+        container_target: cranos_runtime::app_model::ContainerTarget::Assigned(String::from(
+            "desktop_shared",
+        )),
+        steam_app_id: Some(String::from("620980")),
+        library_root: Some(String::from("/ntfs2/steamwin")),
+    })
+    .unwrap();
+    let rich_enc = rich.encode().unwrap();
+    assert_eq!(SystemConfig::decode(&rich_enc).unwrap(), rich);
 
     // Flipping any byte in header or payload must fail closed on CRC32 / magic.
     for idx in [0usize, 7, 8, 12, encoded.len() - 1] {

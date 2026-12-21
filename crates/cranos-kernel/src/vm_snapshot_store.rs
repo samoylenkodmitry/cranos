@@ -743,6 +743,15 @@ pub fn clear_slots() -> usize {
     removed
 }
 
+/// Returns whether `app_key` has a persisted slot in `vol0:/cranos/snapshots.img`.
+pub fn has_slot(app_key: &str) -> bool {
+    let mut guard = STORE.lock();
+    let Some(store) = ensure_store_open(&mut guard) else {
+        return false;
+    };
+    store.index.slots.iter().any(|s| s.app_key == app_key)
+}
+
 /// JSON summary of persisted slots in `vol0:/cranos/snapshots.img` for `/vm/snapshots`.
 pub fn status_json() -> String {
     let mut guard = STORE.lock();

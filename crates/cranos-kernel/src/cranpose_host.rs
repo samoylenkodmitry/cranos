@@ -1748,9 +1748,28 @@ impl CranposeHost {
             }
         }
 
-        let Some(d) = damage else {
+        let Some(mut d) = damage else {
             return false;
         };
+        // Expand partial damage by frosted-glass halo radius when intersecting a transparent window
+        // so blurred backdrop edges stay completely seamless when underlying content changes.
+        const FROST_RADIUS: u32 = 7;
+        const FROST_HALO: i32 = (FROST_RADIUS * 2) as i32;
+        if self.router.windows.iter().any(|w| {
+            w.visible
+                && w.transparent
+                && w.damage_rect(scale, sw, sh)
+                    .is_some_and(|wd| intersect_rect(wd, d).is_some())
+        }) && let Some(expanded) = clip_rect(
+            d.x as i32 - FROST_HALO,
+            d.y as i32 - FROST_HALO,
+            (d.x + d.width) as i32 + FROST_HALO,
+            (d.y + d.height) as i32 + FROST_HALO,
+            sw,
+            sh,
+        ) {
+            d = expanded;
+        }
 
         hw_fb.hide_cursor();
         hw_fb.composite_rgba_rect(
@@ -1790,8 +1809,10 @@ impl CranposeHost {
                     fill_clipped(hw_fb, ox + ow, oy + 8, 4, oh, d, 0, 0, 0, 88);
                     fill_clipped(hw_fb, ox + 4, oy + oh, ow - 4, 8, d, 0, 0, 0, 88);
                 } else {
-                    fill_clipped(hw_fb, ox, oy + 4, ow + 6, oh + 6, d, 0, 0, 0, 44);
-                    fill_clipped(hw_fb, ox + 4, oy + 8, ow, oh, d, 0, 0, 0, 88);
+                    // Inset ambient shadow beneath rounded translucent glass windows so
+                    // rectangular shadow corners never protrude past the curved glass edges.
+                    fill_clipped(hw_fb, ox + 10, oy + oh - 4, (ow - 20).max(0), 14, d, 0, 0, 0, 42);
+                    fill_clipped(hw_fb, ox + 16, oy + oh + 2, (ow - 32).max(0), 10, d, 0, 0, 0, 26);
                 }
             }
             if win.decorations {
@@ -1851,6 +1872,19 @@ impl CranposeHost {
                 continue;
             };
             if let Some(vis) = intersect_rect(crect, d) {
+                if win.transparent {
+                    hw_fb.frost_shadow_behind_rgba_rect(
+                        vis.x as i32,
+                        vis.y as i32,
+                        vis.width,
+                        vis.height,
+                        (vis.x as i32 - cx_px) as u32,
+                        (vis.y as i32 - cy_px) as u32,
+                        cached.width,
+                        &cached.rgba,
+                        FROST_RADIUS,
+                    );
+                }
                 hw_fb.composite_rgba_rect(
                     vis.x as i32,
                     vis.y as i32,

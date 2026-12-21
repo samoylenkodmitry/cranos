@@ -115,10 +115,56 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         client=$!
         printf '%s\n' "$client" >/tmp/cranos-app.pid
         rc=0
-        if [[ -n $bridge ]]; then
-            wait -n "$wl_pid" "$bridge" "$client" || rc=$?
+        if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 ]]; then
+            # In-container keep-alive loop (#14): when an app exits, keep wl_headless alive
+            # so the host container bar can relaunch or switch apps with one click.
+            ctl=/tmp/cranos-ctl.fifo
+            rm -f "$ctl"
+            mkfifo -m 600 "$ctl"
+            exec 3<>"$ctl"
+            ctl_apps=()
+            if [[ -n ${CRANOS_CTL_APPS:-} ]]; then
+                IFS=',' read -r -a ctl_apps <<< "$CRANOS_CTL_APPS"
+            else
+                while IFS= read -r prog; do
+                    [[ -n $prog ]] && ctl_apps+=("$prog")
+                done < <(
+                    for f in /mnt/apps/*.sh; do
+                        [[ -f $f ]] || continue
+                        base=${f##*/}
+                        prog=${base%.sh}
+                        if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == calc ]]; then
+                            continue
+                        fi
+                        printf '%s\n' "$prog"
+                    done | sort
+                )
+            fi
+            while kill -0 "$wl_pid" 2>/dev/null; do
+                if [[ -n ${bridge:-} ]] && ! kill -0 "$bridge" 2>/dev/null; then
+                    break
+                fi
+                if IFS= read -r -t 0.25 idx <&3; then
+                    target=""
+                    if [[ $idx == 0 ]]; then
+                        target="$1"
+                    elif [[ $idx =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#ctl_apps[@]} )); then
+                        target="/mnt/apps/${ctl_apps[$((idx - 1))]}.sh"
+                    fi
+                    if [[ -n $target && -f $target ]]; then
+                        /usr/bin/bash "$target" >> /tmp/output 2>&1 &
+                        client=$!
+                        printf '%s\n' "$client" >/tmp/cranos-app.pid
+                    fi
+                fi
+            done
+            exec 3>&- || true
         else
-            wait -n "$wl_pid" "$client" || rc=$?
+            if [[ -n $bridge ]]; then
+                wait -n "$wl_pid" "$bridge" "$client" || rc=$?
+            else
+                wait -n "$wl_pid" "$client" || rc=$?
+            fi
         fi
         tail -n 32 /tmp/output
         exit "$rc"

@@ -20,7 +20,7 @@ use cranvr_host_core::app_model::{
     AppModel, AppSettings, GameEntry, HeadsetInfo, HostPlatform, NativeStatus, PairedHeadset,
     RecordingControls, SteamState, UsbStatus,
 };
-use cranvr_host_core::launch::{Engine, UNITY, UNREAL};
+use cranvr_host_core::launch::Engine;
 use cranvr_host_core::pages::{pages as core_pages, vr_menu_json as core_vr_menu_json};
 use cranvr_host_core::recommend::{LinkSnapshot, RecommendState, StreamPath};
 use cranvr_host_core::DesktopWindowEntry;
@@ -108,11 +108,11 @@ pub fn sync_settings_to_stream_prefs(settings: &AppSettings, prefs: &mut StreamP
     prefs.bitrate_mbps = if settings.mbps == 0 {
         None
     } else {
-        Some(settings.mbps.clamp(50, 300))
+        Some(settings.mbps.clamp(40, 300))
     };
-    if matches!(settings.stream_codec, StreamCodec::Hevc) {
-        prefs.preferred_codec = BusCodec::Hevc;
-    }
+    prefs.preferred_codec = match settings.stream_codec {
+        StreamCodec::Hevc | StreamCodec::Eac | StreamCodec::Auto => BusCodec::Hevc,
+    };
     prefs.predict_poses = settings.predict_poses;
 }
 
@@ -120,9 +120,7 @@ pub fn sync_settings_to_stream_prefs(settings: &AppSettings, prefs: &mut StreamP
 pub fn sync_stream_prefs_to_settings(prefs: StreamPreferences, settings: &mut AppSettings) {
     settings.fps = prefs.refresh_hz;
     settings.game_scale = f32::from(prefs.scale_pct) / 100.0;
-    if let Some(mbps) = prefs.bitrate_mbps {
-        settings.mbps = mbps;
-    }
+    settings.mbps = prefs.bitrate_mbps.unwrap_or(0);
     settings.stream_codec = match prefs.preferred_codec {
         BusCodec::Hevc => StreamCodec::Hevc,
         BusCodec::H264 => StreamCodec::Auto,
@@ -131,19 +129,7 @@ pub fn sync_stream_prefs_to_settings(prefs: StreamPreferences, settings: &mut Ap
 }
 
 fn detect_game_engine(game: &vr_games::DiscoveredVrGame) -> Option<Engine> {
-    let lower = game.exe_rel.to_ascii_lowercase();
-    if lower.contains("beat saber")
-        || lower.contains("boneworks")
-        || lower.contains("bonelab")
-        || lower.contains("pistol whip")
-        || lower.contains("vrchat")
-    {
-        Some(UNITY)
-    } else if lower.contains("pavlov") {
-        Some(UNREAL)
-    } else {
-        None
-    }
+    cranvr_host_core::detect_game_engine(&game.exe_rel)
 }
 
 fn host_lan_ipv4s() -> Vec<Ipv4Addr> {

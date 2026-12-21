@@ -3017,6 +3017,82 @@ pub fn start_guest_with_file_and_mounts(
     start_guest_inner(entry, temporary, open_file, None, extra_mounts)
 }
 
+/// Launches a synthesized [`cranos_runtime::linux_app::Entry`] produced from a separated
+/// `ContainerProfile` + `AppRecord` without requiring a hardcoded `LINUX.CFG` row.
+pub fn start_custom_guest_entry(
+    mut target: cranos_runtime::linux_app::Entry,
+    temporary: bool,
+    open_file: Option<(String, Vec<u8>)>,
+) -> String {
+    if temporary {
+        target.home = None;
+        target.home_dir = None;
+    }
+    let mut jobs = guests();
+    let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
+        return "error: all Linux application slots are in use".into();
+    };
+    let id = cranos_runtime::lifecycle::allocate_id();
+    let mut lease = match crate::live_window::Lease::shared_group(id, target.label.clone()) {
+        Ok(lease) => lease,
+        Err(reason) => return format!("error: {reason}"),
+    };
+    let surface = lease.0.surface;
+    let result = slot.start(|| {
+        (id, async move {
+            let handoff = open_file
+                .as_ref()
+                .map(|(rel, bytes)| crate::svm::OpenHandoff::CopiedFile(rel.as_str(), bytes.as_slice()));
+            if let Err(reason) = crate::svm::run_installed_with_handoff(&target, lease.0, handoff).await {
+                crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+                lease.failed(&reason);
+            }
+        })
+    });
+    match result {
+        Ok(_) => format!("session={id} queued surface_id={surface}"),
+        Err(reason) => format!("error: {reason}"),
+    }
+}
+
+/// Pre-warms an immutable, app-agnostic empty Linux base container snapshot (`base:{image}`)
+/// in the background so closing & relaunching ANY app in `image` starts in <150 ms with a fresh GPU.
+pub fn warm_base_container(image: &str) -> Result<String, String> {
+    let disk = format!("vol0:/cranos/{image}.img");
+    let Ok(f) = crate::ext4::OpenFile::open(&disk) else {
+        return Err(format!("container image '{disk}' not found"));
+    };
+    let image_size = f.size();
+    let (_, arena_cap) = crate::mem::model_arena_cap_range();
+    let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
+    let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, 0);
+    if crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
+        image,
+        image_size,
+        sized.virtual_ram_mib,
+        sized.vcpus,
+    )
+    .is_some()
+    {
+        return Ok(format!("base:{image} already warm"));
+    }
+    let mut jobs = guests();
+    let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
+        return Err(String::from("all Linux application slots are in use"));
+    };
+    let id = cranos_runtime::lifecycle::allocate_id();
+    let image_s = String::from(image);
+    slot.start(|| {
+        (id, async move {
+            if let Err(err) = crate::svm::capture_base_container_template(&image_s).await {
+                crate::kprintln!("[warm-pool] base:{image_s} capture skipped: {err}");
+            }
+        })
+    })
+    .map_err(String::from)?;
+    Ok(format!("warming base:{image} in background"))
+}
+
 /// Boots a warm Shared Container Host VM for `share_group` (e.g. `desktop`) running `/mnt/cranos_zygote`.
 pub fn start_zygote_group_vm(
     group: &str,

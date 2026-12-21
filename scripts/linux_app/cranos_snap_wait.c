@@ -43,8 +43,10 @@
 #define HC_SNAPSHOT_POLL             0xC4A0001FULL
 #define SNAP_FLAG_EXIT_AFTER_CAPTURE (1ULL << 0)
 #define SNAP_FLAG_LIVE_SESSION       (1ULL << 1)
+#define SNAP_FLAG_BASE_TEMPLATE      (1ULL << 2)
 
 #define SNAPSHOT_COOKIE_VERSION 1U
+#define SNAPSHOT_COOKIE_SHORT_LEN 64U
 #define SNAPSHOT_COOKIE_STR_LEN 384U
 
 #define MAX_SESSION_PIDS 1024
@@ -56,9 +58,11 @@ struct cranos_snap_cookie {
     uint64_t restore_gen;
     uint64_t epoch_secs;
     uint64_t rng64[4];
-    uint8_t  reserved[192];  /* offsets 64..256 */
-    char     open_url[SNAPSHOT_COOKIE_STR_LEN];  /* offsets 256..640 */
-    char     open_file[SNAPSHOT_COOKIE_STR_LEN]; /* offsets 640..1024 */
+    char     launch_program[SNAPSHOT_COOKIE_SHORT_LEN]; /* offsets 64..128 */
+    char     launch_home[SNAPSHOT_COOKIE_SHORT_LEN];    /* offsets 128..192 */
+    char     launch_flags[SNAPSHOT_COOKIE_SHORT_LEN];   /* offsets 192..256 */
+    char     open_url[SNAPSHOT_COOKIE_STR_LEN];         /* offsets 256..640 */
+    char     open_file[SNAPSHOT_COOKIE_STR_LEN];        /* offsets 640..1024 */
 };
 
 _Static_assert(sizeof(struct cranos_snap_cookie) == 1024, "cookie layout must match Rust");
@@ -83,16 +87,16 @@ static void prewarm_path(const char *path) {
     close(fd);
 }
 
-static void prewarm_default_chrome(void) {
-    static const char *paths[] = {
-        "/opt/google/chrome/chrome",
-        "/opt/google/chrome/icudtl.dat",
-        "/opt/google/chrome/v8_context_snapshot.bin",
-        "/opt/google/chrome/resources.pak",
-        "/opt/google/chrome/chrome_100_percent.pak",
-    };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        prewarm_path(paths[i]);
+static void prewarm_configured_paths(void) {
+    const char *raw = getenv("CRANOS_PREWARM_PATHS");
+    if (!raw || !raw[0]) return;
+    char buf[1024];
+    snprintf(buf, sizeof(buf), "%s", raw);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ":", &save); tok != NULL; tok = strtok_r(NULL, ":", &save)) {
+        if (tok[0] == '/') {
+            prewarm_path(tok);
+        }
     }
 }
 
@@ -384,24 +388,21 @@ static void log_serial_line(const char *line) {
 static void dispatch_restored_open_target(const struct cranos_snap_cookie *cookie) {
     const char *file_arg = cookie->open_file[0] ? cookie->open_file : NULL;
     const char *url_arg = cookie->open_url[0] ? cookie->open_url : NULL;
-    if (!file_arg && !url_arg) return;
+    const char *arg = file_arg ? file_arg : url_arg;
+    if (!arg) return;
+    const char *handler = getenv("CRANOS_OPEN_HANDLER");
+    if (!handler || !handler[0] || access(handler, X_OK) != 0)
+        return;
 
     pid_t helper = fork();
     if (helper != 0) return;
-    /* Child drops to unprivileged UID 1000 matching Chrome's SingletonSocket owner. */
+    /* Child drops to unprivileged UID 1000 matching the running desktop session. */
     if (setgid(1000) != 0 || setuid(1000) != 0)
         _exit(1);
     setenv("HOME", "/tmp/home", 1);
     setenv("XDG_RUNTIME_DIR", "/tmp/run", 1);
     setenv("WAYLAND_DISPLAY", "wayland-0", 1);
-    if (file_arg && access("/tmp/cranos-chrome-open.sh", X_OK) == 0) {
-        execl("/tmp/cranos-chrome-open.sh", "/tmp/cranos-chrome-open.sh", file_arg, (char *)NULL);
-    } else if (url_arg && access("/opt/google/chrome/chrome", X_OK) == 0) {
-        execl("/opt/google/chrome/chrome", "/opt/google/chrome/chrome",
-              "--user-data-dir=/tmp/home/profile",
-              "--ozone-platform=wayland",
-              url_arg, (char *)NULL);
-    }
+    execl(handler, handler, arg, (char *)NULL);
     _exit(0);
 }
 
@@ -573,10 +574,102 @@ static int run_live_session(int argc, char **argv, int cmd_idx) {
     }
 }
 
+static void export_base_launch_flags(const struct cranos_snap_cookie *c) {
+    if (strcmp(c->launch_home, "dir") == 0) {
+        setenv("CRANOS_DIR_HOME", "1", 1);
+        unsetenv("CRANOS_HOME");
+    } else if (strcmp(c->launch_home, "vol") == 0) {
+        setenv("CRANOS_HOME", "1", 1);
+        unsetenv("CRANOS_DIR_HOME");
+    } else {
+        unsetenv("CRANOS_HOME");
+        unsetenv("CRANOS_DIR_HOME");
+    }
+    char flags_copy[SNAPSHOT_COOKIE_SHORT_LEN];
+    snprintf(flags_copy, sizeof(flags_copy), "%s", c->launch_flags);
+    char *save = NULL;
+    for (char *tok = strtok_r(flags_copy, ",", &save); tok != NULL; tok = strtok_r(NULL, ",", &save)) {
+        if (strcmp(tok, "web") == 0) setenv("CRANOS_WEB", "1", 1);
+        else if (strcmp(tok, "audio") == 0) setenv("CRANOS_AUDIO", "1", 1);
+        else if (strcmp(tok, "vfs_ro") == 0) setenv("CRANOS_VFS_RO", "1", 1);
+        else if (strcmp(tok, "no_grants") == 0) setenv("CRANOS_GRANTS", "0", 1);
+        else if (strcmp(tok, "venus") == 0) {
+            setenv("CRANOS_VENUS", "1", 1);
+            setenv("CRANOS_WAYLAND", "1", 1);
+            setenv("CRANOS_WL_DIRECT", "1", 1);
+        } else if (strcmp(tok, "keep_alive") == 0) setenv("CRANOS_KEEP_ALIVE", "1", 1);
+        else if (strcmp(tok, "live_snap") == 0) setenv("CRANOS_LIVE_SNAP", "1", 1);
+    }
+}
+
+static int run_base_template(void) {
+    struct cranos_snap_cookie *cookie = NULL;
+    if (posix_memalign((void **)&cookie, 4096, 4096) != 0 || !cookie) {
+        return 1;
+    }
+    memset(cookie, 0, 4096);
+    memcpy(cookie->magic, "CRNSCKY1", 8);
+    cookie->version = SNAPSHOT_COOKIE_VERSION;
+    (void)madvise(cookie, 4096, MADV_NOHUGEPAGE);
+    (void)mlock(cookie, 4096);
+
+    /* Unbind virtio_gpu BEFORE capture so the immutable base snapshot has zero open DRM fds
+     * and every restored clone binds a pristine Venus GPU (/dev/dri/card0 + renderD128). */
+    char vgpu_dev[64];
+    vgpu_dev[0] = '\0';
+    if (find_virtio_gpu_dev(vgpu_dev, sizeof(vgpu_dev)) == 0) {
+        (void)write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/unbind", vgpu_dev);
+        wait_dri_render_state(0, 300);
+    }
+    sync();
+
+    uint64_t flags = SNAP_FLAG_BASE_TEMPLATE | SNAP_FLAG_EXIT_AFTER_CAPTURE;
+    uint64_t ret = vmcall2(HC_SNAPSHOT_READY, (uint64_t)(uintptr_t)cookie, flags);
+    if (ret != 1ULL) {
+        return 0;
+    }
+
+    int64_t t_wake0 = mono_ms();
+    apply_clone_cookie(cookie, 0);
+    export_base_launch_flags(cookie);
+
+    /* Rebind virtio_gpu against this clone's fresh Venus grant if Venus was requested. */
+    int bind_rc = 0;
+    int64_t t_bind0 = mono_ms();
+    const char *want_venus = getenv("CRANOS_VENUS");
+    if (vgpu_dev[0] != '\0' && want_venus && strcmp(want_venus, "1") == 0) {
+        bind_rc = write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/bind", vgpu_dev);
+        wait_dri_render_state(1, 600);
+        chmod_all_dri_nodes();
+    }
+    int64_t bind_ms = mono_ms() - t_bind0;
+
+    char prog[SNAPSHOT_COOKIE_SHORT_LEN];
+    snprintf(prog, sizeof(prog), "%s", cookie->launch_program);
+    if (!prog[0]) {
+        fprintf(stderr, "cranos_snap_wait --base-template: missing launch_program in cookie\n");
+        return 64;
+    }
+    char trace[320];
+    snprintf(trace, sizeof(trace),
+             "[base-wake] prog=%s home=%s flags=%s vgpu=%s bind_rc=%d bind_ms=%lld wake_ms=%lld\n",
+             prog, cookie->launch_home, cookie->launch_flags,
+             vgpu_dev[0] ? vgpu_dev : "none", bind_rc,
+             (long long)bind_ms, (long long)(mono_ms() - t_wake0));
+    log_serial_line(trace);
+
+    setenv("CRANOS_SKIP_BASE_INIT", "1", 1);
+    setenv("CRANOS_XRGB", "1", 1);
+    execl("/usr/bin/bash", "/usr/bin/bash", "/mnt/launch.sh", prog, (char *)NULL);
+    perror("cranos_snap_wait base exec /mnt/launch.sh");
+    return 127;
+}
+
 int main(int argc, char **argv) {
     int exit_after_capture = 0;
     int test_init = 0;
     int live_session = 0;
+    int base_template = 0;
     int cmd_idx = 1;
     if (getpid() == 1 && argc <= 1) {
         test_init = 1;
@@ -593,6 +686,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[cmd_idx], "--live-session") == 0) {
             live_session = 1;
             cmd_idx++;
+        } else if (strcmp(argv[cmd_idx], "--base-template") == 0) {
+            base_template = 1;
+            cmd_idx++;
         } else if (strcmp(argv[cmd_idx], "--") == 0) {
             cmd_idx++;
             break;
@@ -601,12 +697,15 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (base_template) {
+        return run_base_template();
+    }
     if (live_session) {
         return run_live_session(argc, argv, cmd_idx);
     }
 
     if (!test_init) {
-        prewarm_default_chrome();
+        prewarm_configured_paths();
     }
 
     /* Page-aligned writable cookie page so SVM packet_page() translates cleanly. */

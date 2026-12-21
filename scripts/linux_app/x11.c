@@ -4,6 +4,7 @@
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -428,6 +429,21 @@ int main(void) {
                         if (keys[i])
                             XTestFakeKeyEvent(d, i, keys[i] = 0, 0);
                 }
+                break;
+            case 8:
+                if (b == 0) {
+                    int cfd = open("/tmp/cranos-ctl.fifo", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+                    if (cfd >= 0) {
+                        char msg[32];
+                        int n = snprintf(msg, sizeof(msg), "%u\n", a);
+                        if (n > 0) {
+                            ssize_t wr = write(cfd, msg, (size_t)n);
+                            (void)wr;
+                        }
+                        close(cfd);
+                    }
+                }
+                break;
             }
             XFlush(d);
             probe_flush(&probe);

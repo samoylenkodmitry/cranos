@@ -56,6 +56,7 @@ fn scancode_set1(code: u8, shift: bool, extended: bool) -> Option<KeyCode> {
             0x49 => Some(KeyCode::PageUp),
             0x51 => Some(KeyCode::PageDown),
             0x53 => Some(KeyCode::Delete),
+            0x37 => Some(KeyCode::PrintScreen),
             _ => None,
         };
     }
@@ -108,6 +109,8 @@ fn scancode_set1(code: u8, shift: bool, extended: bool) -> Option<KeyCode> {
         0x42 => Some(KeyCode::F8),
         0x43 => Some(KeyCode::F9),
         0x44 => Some(KeyCode::F10),
+        0x57 => Some(KeyCode::F11),
+        0x58 => Some(KeyCode::F12),
         _ => None,
     }
 }

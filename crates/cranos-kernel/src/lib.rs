@@ -6,6 +6,7 @@ mod acpi;
 mod adb;
 mod ahci;
 mod app_installer;
+mod app_registry;
 mod audio;
 mod block;
 mod boot_slots;
@@ -1094,6 +1095,8 @@ struct BootAutostart {
     pending: Vec<cranos_runtime::system_config::BootApp>,
     net_deadline_ns: Option<u64>,
     prewarmed_gpu: bool,
+    warmed_base_pool: bool,
+    base_pool_after_ns: u64,
 }
 
 impl BootAutostart {
@@ -1106,6 +1109,8 @@ impl BootAutostart {
             },
             net_deadline_ns: None,
             prewarmed_gpu: false,
+            warmed_base_pool: !enabled || power::snapshot().is_hypervisor,
+            base_pool_after_ns: cpu::now_nanos().saturating_add(3_000_000_000),
         }
     }
 
@@ -1115,6 +1120,26 @@ impl BootAutostart {
         ui: &mut CranposeHost,
     ) -> bool {
         if self.pending.is_empty() {
+            if !self.warmed_base_pool && cpu::now_nanos() >= self.base_pool_after_ns {
+                self.warmed_base_pool = true;
+                if !live_window::has_apps() {
+                    let catalog = live_window::catalog();
+                    if let Some(primary) = catalog.iter().find(|e| {
+                        e.vr_grant.is_none()
+                            && !e.vrbus
+                            && e.render != Some(cranos_runtime::render::Backend::DirectGpu)
+                            && !cranos_runtime::app_model::is_demo_or_combo_entry(e)
+                    }) {
+                        let image = primary.image();
+                        if !vm_snapshot_host::has_base_snapshot(image) {
+                            match tools::warm_base_container(image) {
+                                Ok(msg) => kprintln!("[base-pool] {msg}"),
+                                Err(err) => kprintln!("[base-pool] skip auto-warm: {err}"),
+                            }
+                        }
+                    }
+                }
+            }
             return false;
         }
         let now = cpu::now_nanos();
@@ -1217,6 +1242,17 @@ impl BootAutostart {
                         }
                         let _ = raise_builtin_window(ui, desktop::AppId::Guest);
                         triggered_render = true;
+                    }
+                }
+                cranos_runtime::system_config::BootApp::App(app_id) => {
+                    match crate::app_registry::launch_app(&app_id, None, shared) {
+                        Ok(msg) => {
+                            kprintln!("[autostart] {msg} at {}ms", now / 1_000_000);
+                            triggered_render = true;
+                        }
+                        Err(err) => {
+                            kprintln!("[autostart] App '{app_id}' failed: {err}");
+                        }
                     }
                 }
             }
@@ -3997,11 +4033,82 @@ fn kernel_main(
                 }
                 continue;
             }
-            if let InputEvent::KeyDown { key, ctrl, alt, .. } = ev {
+            if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev {
                 if (key == KeyCode::Delete && ctrl && alt) || key == KeyCode::F10 {
                     shared.borrow_mut().actions.push(UiAction::Reboot);
                     input_triggered_render = true;
                     continue;
+                }
+                let recording_hk = shared.borrow().hotkey_recording_id.clone();
+                if let Some(rec_id) = recording_hk {
+                    if key == KeyCode::Escape {
+                        shared.borrow_mut().actions.push(UiAction::HotkeyCancelRecord);
+                        input_triggered_render = true;
+                        continue;
+                    }
+                    if let Some(key_tok) = key.hotkey_name() {
+                        let mods = cranos_runtime::hotkeys::HotkeyModifiers {
+                            ctrl,
+                            alt,
+                            shift,
+                            meta: input::meta_pressed(),
+                        };
+                        if let Ok(chord) = cranos_runtime::hotkeys::HotkeyChord::new(mods, key_tok) {
+                            let hks = system_config::effective_hotkeys();
+                            if let Some(mut cur) = hks.into_iter().find(|h| h.id == rec_id) {
+                                cur.chord = chord;
+                                let mut s = shared.borrow_mut();
+                                s.hotkey_recording_id = None;
+                                s.actions.push(UiAction::UpdateConfig(
+                                    system_config::ConfigChange::SetHotkey(cur),
+                                ));
+                                s.notify();
+                                input_triggered_render = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let guest_focused = ui.active_window_is(desktop::AppId::Guest.title())
+                    && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
+                    && !shared.borrow().desktop.has_popover();
+                if let Some(key_tok) = key.hotkey_name() {
+                    let mods = cranos_runtime::hotkeys::HotkeyModifiers {
+                        ctrl,
+                        alt,
+                        shift,
+                        meta: input::meta_pressed(),
+                    };
+                    let matched = system_config::effective_hotkeys().into_iter().find(|h| {
+                        (!guest_focused || h.intercept_in_guest) && h.chord.matches(mods, &key_tok)
+                    });
+                    if let Some(binding) = matched {
+                        let mut s = shared.borrow_mut();
+                        match binding.action {
+                            cranos_runtime::hotkeys::HotkeyAction::Screenshot => {
+                                s.actions.push(UiAction::TriggerScreenshot);
+                            }
+                            cranos_runtime::hotkeys::HotkeyAction::OpenLauncher => {
+                                s.desktop.toggle_launcher();
+                                s.notify();
+                            }
+                            cranos_runtime::hotkeys::HotkeyAction::ToggleLayout => {
+                                s.actions.push(UiAction::ToggleLayout);
+                            }
+                            cranos_runtime::hotkeys::HotkeyAction::ToggleClipboard => {
+                                s.desktop.toggle_clipboard();
+                                s.notify();
+                            }
+                            cranos_runtime::hotkeys::HotkeyAction::OpenBuiltin(b) => {
+                                s.actions.push(UiAction::WinOpen(desktop::AppId::from_builtin_boot_app(b)));
+                            }
+                            cranos_runtime::hotkeys::HotkeyAction::LaunchApp(app_id) => {
+                                s.actions.push(UiAction::LaunchAppRecord(app_id));
+                            }
+                        }
+                        input_triggered_render = true;
+                        continue;
+                    }
                 }
             }
             if matches!(ev, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. })
@@ -5855,6 +5962,96 @@ fn kernel_main(
                         );
                         let max_tok = shared.borrow().max_gen_tokens;
                         start_prompt(&shared, &mut session, prompt, false, false, max_tok);
+                    }
+                }
+                UiAction::LaunchAppRecord(app_id) => {
+                    let now = cpu::now_nanos();
+                    match app_registry::launch_app(&app_id, None, &shared) {
+                        Ok(msg) => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.close_popovers();
+                            s.desktop.show_toast(msg, now);
+                            s.notify();
+                        }
+                        Err(err) => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.show_toast(err, now);
+                            s.notify();
+                        }
+                    }
+                }
+                UiAction::RefreshApps => {
+                    let (_, apps, _) = app_registry::refresh();
+                    let mut s = shared.borrow_mut();
+                    s.desktop.show_toast(
+                        format!("Discovered {} application(s)", apps.len()),
+                        cpu::now_nanos(),
+                    );
+                    s.notify();
+                }
+                UiAction::WarmBaseContainer(image) => {
+                    let msg = match tools::warm_base_container(&image) {
+                        Ok(m) => m,
+                        Err(e) => format!("Warm pool failed: {e}"),
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.notify();
+                }
+                UiAction::TriggerScreenshot => {
+                    app_registry::trigger_screenshot(&shared);
+                }
+                UiAction::HotkeyStartRecord(id) => {
+                    let mut s = shared.borrow_mut();
+                    s.hotkey_recording_id = Some(id);
+                    s.notify();
+                }
+                UiAction::HotkeyCancelRecord => {
+                    let mut s = shared.borrow_mut();
+                    s.hotkey_recording_id = None;
+                    s.notify();
+                }
+                UiAction::HotkeyToggleGuest(id) => {
+                    if let Some(mut cur) = system_config::effective_hotkeys()
+                        .into_iter()
+                        .find(|h| h.id == id)
+                    {
+                        cur.intercept_in_guest = !cur.intercept_in_guest;
+                        let _ = system_config::apply_change(system_config::ConfigChange::SetHotkey(
+                            cur,
+                        ));
+                        shared.borrow_mut().notify();
+                    }
+                }
+                UiAction::HotkeyAddApp(app_id) => {
+                    let id = cranos_runtime::app_model::sanitize_id(&format!("hk_{app_id}"));
+                    let binding = cranos_runtime::hotkeys::HotkeyBinding {
+                        id: id.clone(),
+                        chord: cranos_runtime::hotkeys::HotkeyChord {
+                            mods: cranos_runtime::hotkeys::HotkeyModifiers {
+                                ctrl: true,
+                                alt: true,
+                                shift: false,
+                                meta: false,
+                            },
+                            key: String::from("f12"),
+                        },
+                        action: cranos_runtime::hotkeys::HotkeyAction::LaunchApp(app_id),
+                        intercept_in_guest: true,
+                    };
+                    match system_config::apply_change(system_config::ConfigChange::SetHotkey(
+                        binding,
+                    )) {
+                        Ok(_) => {
+                            let mut s = shared.borrow_mut();
+                            s.hotkey_recording_id = Some(id);
+                            s.notify();
+                        }
+                        Err(err) => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.show_toast(err, cpu::now_nanos());
+                            s.notify();
+                        }
                     }
                 }
                 UiAction::Reboot => {

@@ -206,6 +206,14 @@ pub enum UiAction {
     ClearClipboard,
     SetAudioConfig(cranos_runtime::audio::AudioConfig),
     PlayAudioTestChime,
+    LaunchAppRecord(String),
+    RefreshApps,
+    WarmBaseContainer(String),
+    TriggerScreenshot,
+    HotkeyStartRecord(String),
+    HotkeyCancelRecord,
+    HotkeyToggleGuest(String),
+    HotkeyAddApp(String),
     Reboot,
 }
 
@@ -413,6 +421,7 @@ pub struct UiShared {
     pub storage_snapshot: crate::system_config::StorageSnapshot,
     pub container_editor: Option<ContainerEditorDraft>,
     pub installer_query: String,
+    pub hotkey_recording_id: Option<String>,
     pub display_outputs: Option<Rc<cranos_runtime::gpu_protocol::displays::DisplayInventory>>,
     pub virtual_displays: Rc<Vec<crate::vr_host::VirtualDisplaySummary>>,
     pub vr_menu: Rc<crate::vr_host::LocalVrMenuSnapshot>,
@@ -483,6 +492,7 @@ impl UiShared {
             storage_snapshot: crate::system_config::StorageSnapshot::default(),
             container_editor: None,
             installer_query: String::new(),
+            hotkey_recording_id: None,
             display_outputs: None,
             virtual_displays: Rc::new(Vec::new()),
             vr_menu: Rc::new(crate::vr_host::LocalVrMenuSnapshot::default()),
@@ -674,12 +684,12 @@ fn ChatWindowView(
                         Column(
                             Modifier::empty()
                                 .fill_max_width()
-                                .background(Color::from_rgb_u8(16, 24, 40))
-                                .rounded_corners(10.0)
+                                .background(Color::from_rgb_u8(20, 30, 50).with_alpha(0.56))
+                                .rounded_corners(12.0)
                                 .border(
                                     1.0,
-                                    Color::from_rgb_u8(36, 50, 76),
-                                    RoundedCornerShape::uniform(10.0),
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.13),
+                                    RoundedCornerShape::uniform(12.0),
                                 )
                                 .padding(18.0),
                             ColumnSpec::default()
@@ -713,12 +723,12 @@ fn ChatWindowView(
                         Column(
                             Modifier::empty()
                                 .fill_max_width()
-                                .background(Color::from_rgb_u8(15, 23, 38))
-                                .rounded_corners(10.0)
+                                .background(Color::from_rgb_u8(20, 30, 50).with_alpha(0.56))
+                                .rounded_corners(12.0)
                                 .border(
                                     1.0,
-                                    Color::from_rgb_u8(32, 46, 70),
-                                    RoundedCornerShape::uniform(10.0),
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.13),
+                                    RoundedCornerShape::uniform(12.0),
                                 )
                                 .padding(18.0),
                             ColumnSpec::default()
@@ -773,14 +783,14 @@ fn ChatWindowView(
                     for m in &msgs {
                         let is_u = m.is_user;
                         let bg = if is_u {
-                            Color::from_rgb_u8(18, 30, 52)
+                            Color::from_rgb_u8(26, 42, 72).with_alpha(0.62)
                         } else {
-                            Color::from_rgb_u8(15, 22, 36)
+                            Color::from_rgb_u8(18, 28, 46).with_alpha(0.56)
                         };
                         let border = if is_u {
-                            accent_amber.with_alpha(0.35)
+                            accent_amber.with_alpha(0.38)
                         } else {
-                            Color::from_rgb_u8(34, 48, 72)
+                            Color::from_rgb_u8(255, 255, 255).with_alpha(0.12)
                         };
                         let role_lbl = if is_u { "YOU" } else { "CRANOS" };
                         let role_col = if is_u { accent_amber } else { accent };
@@ -853,12 +863,12 @@ fn ChatWindowView(
             Row(
                 Modifier::empty()
                     .fill_max_width()
-                    .background(Color::from_rgb_u8(15, 22, 36))
-                    .rounded_corners(9.0)
+                    .background(Color::from_rgb_u8(18, 28, 46).with_alpha(0.60))
+                    .rounded_corners(11.0)
                     .border(
                         1.0,
-                        Color::from_rgb_u8(30, 42, 64),
-                        RoundedCornerShape::uniform(9.0),
+                        Color::from_rgb_u8(255, 255, 255).with_alpha(0.14),
+                        RoundedCornerShape::uniform(11.0),
                     )
                     .padding(7.0),
                 RowSpec::default()
@@ -1006,8 +1016,8 @@ fn ModelsWindowView(
             Column(
                 Modifier::empty()
                     .fill_max_width()
-                    .background(Color::from_rgb_u8(16, 24, 40))
-                    .rounded_corners(10.0)
+                    .background(Color::from_rgb_u8(20, 30, 50).with_alpha(0.56))
+                    .rounded_corners(12.0)
                     .border(
                         1.0,
                         Color::from_rgb_u8(34, 48, 72),
@@ -1240,19 +1250,19 @@ fn ModelsWindowView(
                     Modifier::empty()
                         .fill_max_width()
                         .background(if is_active {
-                            Color::from_rgb_u8(20, 38, 42)
+                            Color::from_rgb_u8(20, 52, 54).with_alpha(0.64)
                         } else {
-                            Color::from_rgb_u8(16, 24, 40)
+                            Color::from_rgb_u8(20, 30, 50).with_alpha(0.54)
                         })
-                        .rounded_corners(9.0)
+                        .rounded_corners(11.0)
                         .border(
                             1.0,
                             if is_active {
-                                accent_green
+                                accent_green.with_alpha(0.75)
                             } else {
-                                Color::from_rgb_u8(34, 48, 72)
+                                Color::from_rgb_u8(255, 255, 255).with_alpha(0.12)
                             },
-                            RoundedCornerShape::uniform(9.0),
+                            RoundedCornerShape::uniform(11.0),
                         )
                         .padding_symmetric(14.0, 10.0),
                     RowSpec::default()
@@ -1583,7 +1593,7 @@ pub fn CranosApp(handle: UiHandle) {
 
     let (bgr, bgg, bgb) = DESKTOP_BG_RGB;
     let bg_wallpaper = Color::from_rgb_u8(bgr, bgg, bgb);
-    let bg_bar = Color::from_rgb_u8(10, 15, 28).with_alpha(0.95);
+    let bg_bar = Color::from_rgb_u8(14, 20, 34).with_alpha(0.72);
     let text_primary = Color::from_rgb_u8(238, 244, 252);
     let text_muted = Color::from_rgb_u8(138, 154, 180);
     let accent_cyan = Color::from_rgb_u8(accent_rgb.0, accent_rgb.1, accent_rgb.2);
@@ -1996,12 +2006,12 @@ pub fn CranosApp(handle: UiHandle) {
                 },
             );
 
-            // Top bar hairline
+            // Top bar specular glass hairline
             Box(
                 Modifier::empty()
                     .fill_max_width()
                     .height(1.0)
-                    .background(Color::from_rgb_u8(28, 40, 62)),
+                    .background(Color::from_rgb_u8(255, 255, 255).with_alpha(0.11)),
                 BoxSpec::default(),
                 || {},
             );
@@ -2059,40 +2069,40 @@ pub fn CranosApp(handle: UiHandle) {
                     }),
                 BoxSpec::default(),
                 move || {
-                    // Ambient geometric themed dark desktop wallpaper glows
+                    // Ambient macOS-inspired luminous aurora glows behind frosted glass windows
                     Box(
                         Modifier::empty()
                             .absolute_offset(-140.0, -160.0)
-                            .size_points(760.0, 760.0)
+                            .size_points(820.0, 820.0)
                             .background(
                                 Color::from_rgb_u8(glows[0].0, glows[0].1, glows[0].2)
-                                    .with_alpha(0.10),
+                                    .with_alpha(0.18),
                             )
-                            .rounded_corners(380.0),
+                            .rounded_corners(410.0),
                         BoxSpec::default(),
                         || {},
                     );
                     Box(
                         Modifier::empty()
-                            .absolute_offset(ws_w - 580.0, ws_h - 520.0)
-                            .size_points(780.0, 780.0)
+                            .absolute_offset(ws_w - 600.0, ws_h - 540.0)
+                            .size_points(820.0, 820.0)
                             .background(
                                 Color::from_rgb_u8(glows[1].0, glows[1].1, glows[1].2)
-                                    .with_alpha(0.09),
+                                    .with_alpha(0.16),
                             )
-                            .rounded_corners(390.0),
+                            .rounded_corners(410.0),
                         BoxSpec::default(),
                         || {},
                     );
                     Box(
                         Modifier::empty()
-                            .absolute_offset(ws_w * 0.36, ws_h * 0.14)
-                            .size_points(520.0, 520.0)
+                            .absolute_offset(ws_w * 0.34, ws_h * 0.12)
+                            .size_points(580.0, 580.0)
                             .background(
                                 Color::from_rgb_u8(glows[2].0, glows[2].1, glows[2].2)
-                                    .with_alpha(0.06),
+                                    .with_alpha(0.12),
                             )
-                            .rounded_corners(260.0),
+                            .rounded_corners(290.0),
                         BoxSpec::default(),
                         || {},
                     );
@@ -2429,13 +2439,14 @@ pub fn CranosApp(handle: UiHandle) {
                                 let tr = tri_ws.clone();
                                 let hm = sys_ws.has_model;
                                 let pl = pwr_ws.clone();
-                                let (sys_tab, stor_snap, cont_ed, inst_q, disp_out, virt_disp, wifi_ui, cur_input) = {
+                                let (sys_tab, stor_snap, cont_ed, inst_q, hk_rec, disp_out, virt_disp, wifi_ui, cur_input) = {
                                     let sh_b = s_ws.borrow();
                                     (
                                         sh_b.system_tab,
                                         sh_b.storage_snapshot.clone(),
                                         sh_b.container_editor.clone(),
                                         sh_b.installer_query.clone(),
+                                        sh_b.hotkey_recording_id.clone(),
                                         sh_b.display_outputs.clone(),
                                         Rc::clone(&sh_b.virtual_displays),
                                         sh_b.wifi.redacted_snapshot(),
@@ -2463,6 +2474,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     wifi_ui,
                                     audio: crate::audio::snapshot(),
                                     active_input: cur_input,
+                                    hotkey_recording_id: hk_rec,
                                 };
                                 let sh = Rc::clone(&s_ws);
                                 WindowFrame(
@@ -2559,11 +2571,17 @@ pub fn CranosApp(handle: UiHandle) {
                             .filter(|item| item.pinned)
                             .collect();
                         let container_catalog = crate::live_window::catalog();
-                        let container_count = container_catalog.len();
+                        let container_count = container_catalog
+                            .iter()
+                            .filter(|e| !cranos_runtime::app_model::is_demo_or_combo_entry(e))
+                            .count();
                         let boot_cfg = crate::system_config::snapshot();
                         let container_boot_count = container_catalog
                             .iter()
-                            .filter(|e| boot_cfg.container_boot_on_start(e))
+                            .filter(|e| {
+                                !cranos_runtime::app_model::is_demo_or_combo_entry(e)
+                                    && boot_cfg.container_boot_on_start(e)
+                            })
                             .count();
                         let menu_scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
                         let height = (620.0
@@ -2579,12 +2597,12 @@ pub fn CranosApp(handle: UiHandle) {
                             Modifier::empty()
                                 .window(launcher_cfg)
                                 .width(404.0)
-                                .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
-                                .rounded_corners(12.0)
+                                .background(Color::from_rgb_u8(16, 23, 38).with_alpha(0.76))
+                                .rounded_corners(15.0)
                                 .border(
                                     1.0,
-                                    accent_cyan.with_alpha(0.55),
-                                    RoundedCornerShape::uniform(12.0),
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
+                                    RoundedCornerShape::uniform(15.0),
                                 )
                                 .vertical_scroll(menu_scroll, false)
                                 .padding(12.0),
@@ -2749,6 +2767,9 @@ pub fn CranosApp(handle: UiHandle) {
                                     );
                                 }
                                 for (idx, entry) in container_catalog.iter().enumerate() {
+                                    if cranos_runtime::app_model::is_demo_or_combo_entry(entry) {
+                                        continue;
+                                    }
                                     let sm = Rc::clone(&s_menu);
                                     let label = entry.label.clone();
                                     let running = crate::live_window::is_app_running(idx);
@@ -3018,45 +3039,51 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                 }
 
-                                #[cfg(feature = "desktop-demo")]
                                 {
-                                    let sdm = Rc::clone(&s_menu);
-                                    let ac = Color::from_rgb_u8(56, 217, 169);
-                                    Button(
-                                        Modifier::empty()
-                                            .fill_max_width()
-                                            .background(Color::from_rgb_u8(16, 28, 42))
-                                            .rounded_corners(8.0)
-                                            .padding_symmetric(10.0, 7.0),
-                                        ButtonSpec::default(),
-                                        move || {
-                                            sdm.borrow_mut().actions.push(UiAction::OpenDemo {
-                                                tab: None,
-                                                gpu: false,
-                                            });
-                                        },
-                                        move || {
-                                            Row(
-                                                Modifier::empty().fill_max_width(),
-                                                RowSpec::default()
-                                                    .horizontal_arrangement(
-                                                        LinearArrangement::SpaceBetween,
-                                                    ),
+                                    let (_, reg_apps, _) = crate::app_registry::snapshot();
+                                    let win_apps: Vec<_> = reg_apps
+                                        .into_iter()
+                                        .filter(|a| a.source == cranos_runtime::app_model::AppSource::Windows)
+                                        .take(8)
+                                        .collect();
+                                    if !win_apps.is_empty() {
+                                        Text(
+                                            "WINDOWS & STEAM APPS",
+                                            Modifier::empty().padding_symmetric(4.0, 3.0),
+                                            de_txt(text_muted, 10.0),
+                                        );
+                                        for app in win_apps {
+                                            let sm = Rc::clone(&s_menu);
+                                            let aid = app.id.clone();
+                                            let lbl = app.label.clone();
+                                            let b_lbl = String::from(app.backend.label());
+                                            Button(
+                                                Modifier::empty()
+                                                    .fill_max_width()
+                                                    .background(Color::from_rgb_u8(18, 26, 44))
+                                                    .rounded_corners(8.0)
+                                                    .padding_symmetric(10.0, 6.0),
+                                                ButtonSpec::default(),
                                                 move || {
-                                                    Text(
-                                                        "Cranpose Demo (dev)",
-                                                        Modifier::empty(),
-                                                        de_txt(ac, 12.5),
-                                                    );
-                                                    Text(
-                                                        "Esc exits",
-                                                        Modifier::empty(),
-                                                        de_txt(text_muted, 10.5),
+                                                    sm.borrow_mut().actions.push(UiAction::LaunchAppRecord(aid.clone()));
+                                                },
+                                                move || {
+                                                    let l = lbl.clone();
+                                                    let b = b_lbl.clone();
+                                                    Row(
+                                                        Modifier::empty().fill_max_width(),
+                                                        RowSpec::default()
+                                                            .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                                            .vertical_alignment(VerticalAlignment::CenterVertically),
+                                                        move || {
+                                                            Text(l.clone(), Modifier::empty(), de_txt(text_primary, 12.0));
+                                                            Text(b.clone(), Modifier::empty(), de_txt(accent_cyan, 10.0));
+                                                        },
                                                     );
                                                 },
                                             );
-                                        },
-                                    );
+                                        }
+                                    }
                                 }
 
                                 Box(
@@ -3115,12 +3142,12 @@ pub fn CranosApp(handle: UiHandle) {
                             Modifier::empty()
                                 .window(cb_cfg)
                                 .width(420.0)
-                                .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
-                                .rounded_corners(12.0)
+                                .background(Color::from_rgb_u8(16, 23, 38).with_alpha(0.76))
+                                .rounded_corners(15.0)
                                 .border(
                                     1.0,
-                                    Color::from_rgb_u8(52, 68, 98),
-                                    RoundedCornerShape::uniform(12.0),
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
+                                    RoundedCornerShape::uniform(15.0),
                                 )
                                 .padding(12.0),
                             ColumnSpec::default()
@@ -3363,12 +3390,12 @@ pub fn CranosApp(handle: UiHandle) {
                             Modifier::empty()
                                 .window(pm_cfg)
                                 .width(306.0)
-                                .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
-                                .rounded_corners(12.0)
+                                .background(Color::from_rgb_u8(16, 23, 38).with_alpha(0.76))
+                                .rounded_corners(15.0)
                                 .border(
                                     1.0,
-                                    Color::from_rgb_u8(52, 68, 98),
-                                    RoundedCornerShape::uniform(12.0),
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
+                                    RoundedCornerShape::uniform(15.0),
                                 )
                                 .padding(14.0),
                             ColumnSpec::default()
@@ -3484,12 +3511,12 @@ pub fn CranosApp(handle: UiHandle) {
                             Modifier::empty()
                                 .window(ctx_cfg)
                                 .width(228.0)
-                                .background(Color::from_rgb_u8(13, 20, 36).with_alpha(0.98))
-                                .rounded_corners(11.0)
+                                .background(Color::from_rgb_u8(16, 23, 38).with_alpha(0.78))
+                                .rounded_corners(14.0)
                                 .border(
                                     1.0,
-                                    accent_cyan.with_alpha(0.45),
-                                    RoundedCornerShape::uniform(11.0),
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
+                                    RoundedCornerShape::uniform(14.0),
                                 )
                                 .padding(8.0),
                             ColumnSpec::default()
@@ -3606,12 +3633,12 @@ pub fn CranosApp(handle: UiHandle) {
                             Modifier::empty()
                                 .window(ov_cfg)
                                 .width(284.0)
-                                .background(Color::from_rgb_u8(13, 20, 35).with_alpha(0.98))
-                                .rounded_corners(12.0)
+                                .background(Color::from_rgb_u8(16, 23, 38).with_alpha(0.78))
+                                .rounded_corners(15.0)
                                 .border(
                                     1.0,
-                                    accent_cyan.with_alpha(0.55),
-                                    RoundedCornerShape::uniform(12.0),
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
+                                    RoundedCornerShape::uniform(15.0),
                                 )
                                 .vertical_scroll(ov_scroll, false)
                                 .padding(10.0),
@@ -3741,12 +3768,12 @@ pub fn CranosApp(handle: UiHandle) {
                             Modifier::empty()
                                 .window(toast_cfg)
                                 .width(292.0)
-                                .background(Color::from_rgb_u8(14, 28, 46).with_alpha(0.95))
-                                .rounded_corners(9.0)
+                                .background(Color::from_rgb_u8(18, 28, 46).with_alpha(0.76))
+                                .rounded_corners(12.0)
                                 .border(
                                     1.0,
-                                    accent_cyan.with_alpha(0.65),
-                                    RoundedCornerShape::uniform(9.0),
+                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.20),
+                                    RoundedCornerShape::uniform(12.0),
                                 )
                                 .padding_symmetric(12.0, 7.0),
                             BoxSpec::default(),
@@ -3776,12 +3803,12 @@ pub fn CranosApp(handle: UiHandle) {
                     let dock_native = dock_native.clone();
                     Row(
                         Modifier::empty()
-                            .background(Color::from_rgb_u8(13, 20, 36).with_alpha(0.94))
-                            .rounded_corners(15.0)
+                            .background(Color::from_rgb_u8(18, 25, 42).with_alpha(0.70))
+                            .rounded_corners(18.0)
                             .border(
                                 1.0,
-                                Color::from_rgb_u8(44, 60, 90),
-                                RoundedCornerShape::uniform(15.0),
+                                Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
+                                RoundedCornerShape::uniform(18.0),
                             )
                             .padding_symmetric(12.0, 6.0),
                         RowSpec::default()

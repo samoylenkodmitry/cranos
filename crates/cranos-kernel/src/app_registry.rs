@@ -1,0 +1,609 @@
+//! Unified application discovery, launch routing, and global screenshot handoff (`#3`, `#4`, `#9`, `#14`).
+//!
+//! Keeps **Apps** (Native, Linux/AUR, Windows) cleanly separated from **Containers**
+//! (`ContainerProfile`), filters out all dev demos and `"x+y"` combo entries, auto-discovers
+//! Linux container images and NTFS Windows/Steam apps, and lets each Windows app choose between
+//! `Linux + Wine` and `Windows 11 VM`.
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use cranos_runtime::app_model::{
+    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, is_demo_or_combo_entry,
+    sanitize_id, synthesize_from_linux_entries,
+};
+use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
+use cranos_runtime::system_config::BuiltinBootApp;
+use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
+
+use crate::desktop::AppId;
+use crate::sync::SpinMutex;
+use crate::ui::UiShared;
+use crate::{cpu, ext4, live_window, ntfs, system_config, tools, vr_captures, vr_games};
+
+#[derive(Clone, Debug, Default)]
+struct RegistryCache {
+    scanned: bool,
+    profiles: Vec<ContainerProfile>,
+    apps: Vec<AppRecord>,
+    win11_vm_available: bool,
+}
+
+static CACHE: SpinMutex<RegistryCache> = SpinMutex::new(RegistryCache {
+    scanned: false,
+    profiles: Vec::new(),
+    apps: Vec::new(),
+    win11_vm_available: false,
+});
+
+fn native_apps() -> Vec<AppRecord> {
+    [
+        ("chat", "AI Chat"),
+        ("files", "Files"),
+        ("web", "Web"),
+        ("models", "Models & AI"),
+        ("cranvr", "CranVR"),
+        ("kiwix", "Kiwix"),
+        ("triage", "System Settings"),
+        ("terminal", "Terminal"),
+        ("editor", "Code Editor"),
+        ("compose", "Compose Studio"),
+    ]
+    .into_iter()
+    .map(|(cmd, label)| AppRecord {
+        id: format!("native_{cmd}"),
+        label: String::from(label),
+        source: AppSource::Native,
+        command: String::from(cmd),
+        backend: AppBackend::Native,
+        container_target: ContainerTarget::Dedicated,
+        steam_app_id: None,
+        library_root: None,
+    })
+    .collect()
+}
+
+fn friendly_program_label(program: &str) -> String {
+    match program {
+        "chrome" => String::from("Google Chrome"),
+        "keepassxc" => String::from("KeePassXC"),
+        "firefox" => String::from("Firefox"),
+        "ranger" => String::from("Ranger"),
+        "steam" => String::from("Steam"),
+        "cranshot" => String::from("Cranshot"),
+        "vlc" => String::from("VLC"),
+        "gimp" => String::from("GIMP"),
+        "alacritty" => String::from("Alacritty"),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::from("App"),
+            }
+        }
+    }
+}
+
+fn detect_win11_vm_available() -> bool {
+    ext4::OpenFile::open("vol0:/cranos/OVMF.fd").is_ok()
+        || ext4::OpenFile::open("vol0:/cranos/win11.img").is_ok()
+        || crate::nvme::disk_count() >= 2
+}
+
+fn is_ignored_windows_exe(lower: &str) -> bool {
+    !lower.ends_with(".exe")
+        || lower.contains("unins")
+        || lower.contains("uninstall")
+        || lower.contains("crash")
+        || lower.contains("redist")
+        || lower.contains("vcredist")
+        || lower.contains("dxsetup")
+        || lower.contains("setup")
+        || lower.contains("helper")
+        || lower.contains("updater")
+        || lower.contains("elevate")
+        || lower.contains("unitycrashhandler")
+        || lower.starts_with("vc_")
+}
+
+fn discover_windows_apps() -> Vec<AppRecord> {
+    let mut apps = Vec::new();
+    let mut seen_steam_ids: Vec<String> = Vec::new();
+    let mut seen_exes: Vec<String> = Vec::new();
+
+    // 1. Scan all Windows Steam libraries across mounted NTFS volumes (VR + flat games).
+    let mut lib_roots: Vec<String> = Vec::new();
+    for entry in live_window::catalog().iter() {
+        for m in &entry.mounts {
+            let p = m.host_path.trim_end_matches('/');
+            if p.starts_with("/ntfs") && !lib_roots.iter().any(|r| r == p) {
+                lib_roots.push(String::from(p));
+            }
+        }
+    }
+    let vol_count = ntfs::volume_count().min(4);
+    for vol in 0..vol_count {
+        for suffix in [
+            "steamwin",
+            "SteamLibrary",
+            "Steam",
+            "Program Files (x86)/Steam",
+            "Games/SteamLibrary",
+        ] {
+            let cand = format!("/ntfs{vol}/{suffix}");
+            if !lib_roots.iter().any(|r| r == &cand) {
+                lib_roots.push(cand);
+            }
+        }
+    }
+
+    for root in &lib_roots {
+        let steamapps = format!("{root}/steamapps");
+        let Ok(files) = ntfs::list_dir(&steamapps) else {
+            continue;
+        };
+        for ent in files {
+            if ent.is_dir {
+                continue;
+            }
+            let Some(app_id) = ent
+                .name
+                .strip_prefix("appmanifest_")
+                .and_then(|s| s.strip_suffix(".acf"))
+            else {
+                continue;
+            };
+            if app_id == "250820" || app_id == "228980" || seen_steam_ids.iter().any(|s| s == app_id)
+            {
+                continue;
+            }
+            let Ok((bytes, _)) = ntfs::read_file_all(&format!("{steamapps}/{}", ent.name), 64 * 1024)
+            else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let Some(name) = vr_games::parse_vdf_value(&text, "name") else {
+                continue;
+            };
+            let Some(install_dir) = vr_games::parse_vdf_value(&text, "installdir") else {
+                continue;
+            };
+            let game_dir = format!("{root}/steamapps/common/{install_dir}");
+            let Ok(gfiles) = ntfs::list_dir(&game_dir) else {
+                continue;
+            };
+            let mut best_exe: Option<String> = None;
+            for gf in &gfiles {
+                if gf.is_dir {
+                    continue;
+                }
+                let low = gf.name.to_ascii_lowercase();
+                if is_ignored_windows_exe(&low) {
+                    continue;
+                }
+                if best_exe.is_none() || low.starts_with(&install_dir.to_ascii_lowercase()) {
+                    best_exe = Some(gf.name.clone());
+                }
+            }
+            let exe_path = match best_exe {
+                Some(exe) => format!("{game_dir}/{exe}"),
+                None => game_dir,
+            };
+            seen_steam_ids.push(String::from(app_id));
+            seen_exes.push(exe_path.clone());
+            apps.push(AppRecord {
+                id: sanitize_id(&format!("win_steam_{app_id}")),
+                label: name,
+                source: AppSource::Windows,
+                command: exe_path,
+                backend: AppBackend::LinuxWine,
+                container_target: ContainerTarget::AnyShared,
+                steam_app_id: Some(String::from(app_id)),
+                library_root: Some(root.clone()),
+            });
+            if apps.len() >= 48 {
+                break;
+            }
+        }
+    }
+
+    // 2. Scan top-level Windows desktop applications in Program Files (1 level deep).
+    for vol in 0..vol_count {
+        for pf in ["Program Files", "Program Files (x86)"] {
+            let base = format!("/ntfs{vol}/{pf}");
+            let Ok(dirs) = ntfs::list_dir(&base) else {
+                continue;
+            };
+            for dir in dirs.into_iter().filter(|d| d.is_dir).take(32) {
+                let low_dir = dir.name.to_ascii_lowercase();
+                if matches!(
+                    low_dir.as_str(),
+                    "common files"
+                        | "windowsapps"
+                        | "windows defender"
+                        | "windows nt"
+                        | "windows mail"
+                        | "windows multimedia platform"
+                        | "windows photo viewer"
+                        | "windows portable devices"
+                        | "windows security"
+                        | "internet explorer"
+                        | "reference assemblies"
+                        | "msbuild"
+                        | "steam"
+                ) {
+                    continue;
+                }
+                let app_dir = format!("{base}/{}", dir.name);
+                let Ok(items) = ntfs::list_dir(&app_dir) else {
+                    continue;
+                };
+                let mut picked: Option<String> = None;
+                for it in &items {
+                    if it.is_dir {
+                        continue;
+                    }
+                    let low = it.name.to_ascii_lowercase();
+                    if is_ignored_windows_exe(&low) {
+                        continue;
+                    }
+                    if picked.is_none() || low.starts_with(&low_dir) {
+                        picked = Some(it.name.clone());
+                    }
+                }
+                if let Some(exe) = picked {
+                    let full = format!("{app_dir}/{exe}");
+                    if seen_exes.iter().any(|p| p == &full) {
+                        continue;
+                    }
+                    seen_exes.push(full.clone());
+                    apps.push(AppRecord {
+                        id: sanitize_id(&format!("win_app_{}", dir.name)),
+                        label: dir.name,
+                        source: AppSource::Windows,
+                        command: full,
+                        backend: AppBackend::LinuxWine,
+                        container_target: ContainerTarget::AnyShared,
+                        steam_app_id: None,
+                        library_root: Some(app_dir),
+                    });
+                    if apps.len() >= 64 {
+                        return apps;
+                    }
+                }
+            }
+        }
+    }
+
+    apps
+}
+
+/// Rescans Native, Linux/AUR container images, `LINUX.CFG`, and Windows NTFS applications,
+/// merging any user overrides persisted in `/esp/CRANCFG.DAT`.
+pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
+    let catalog = live_window::catalog();
+    let cfg = system_config::snapshot();
+    let (mut profiles, mut apps) = synthesize_from_linux_entries(&catalog);
+
+    // Prepend built-in native apps.
+    let mut merged_apps = native_apps();
+    for a in apps.drain(..) {
+        if !merged_apps.iter().any(|e| e.id == a.id) {
+            merged_apps.push(a);
+        }
+    }
+
+    // Auto-discover every real program inside installed `vol0:/cranos/*.img` images.
+    for img in ext4::discover_container_images() {
+        let default_prof_id = sanitize_id(&format!("{}_shared", img.image));
+        if !profiles.iter().any(|p| p.image == img.image) {
+            let mut prof = ContainerProfile::new_default(
+                default_prof_id.clone(),
+                format!("{} Container", friendly_program_label(&img.image)),
+                img.image.clone(),
+            );
+            prof.audio = img.has_audio;
+            prof.vfs_ro = img.has_vfs_ro;
+            prof.render = if img.has_venus_core {
+                Some(cranos_runtime::render::Backend::Venus)
+            } else {
+                None
+            };
+            profiles.push(prof);
+        }
+        let assigned_prof = profiles
+            .iter()
+            .find(|p| p.image == img.image)
+            .map(|p| p.id.clone())
+            .unwrap_or(default_prof_id);
+        for prog in &img.programs {
+            if matches!(prog.as_str(), "venuscheck" | "nvencprobe" | "shared" | "calc") {
+                continue;
+            }
+            let id = sanitize_id(&format!("linux_{}_{}", img.image, prog));
+            if !merged_apps.iter().any(|a| a.id == id) {
+                merged_apps.push(AppRecord {
+                    id,
+                    label: friendly_program_label(prog),
+                    source: AppSource::Linux,
+                    command: prog.clone(),
+                    backend: if prog == "steam" || prog.contains("wine") {
+                        AppBackend::LinuxWine
+                    } else {
+                        AppBackend::LinuxContainer
+                    },
+                    container_target: ContainerTarget::Assigned(assigned_prof.clone()),
+                    steam_app_id: None,
+                    library_root: None,
+                });
+            }
+        }
+    }
+
+    // Auto-discover Windows Steam games and desktop apps from mounted NTFS volumes.
+    for wa in discover_windows_apps() {
+        if !merged_apps.iter().any(|a| a.id == wa.id) {
+            merged_apps.push(wa);
+        }
+    }
+
+    // Overlay user-saved profiles and app overrides from `CRANCFG.DAT`.
+    for prof in cfg.profiles {
+        if let Some(existing) = profiles.iter_mut().find(|p| p.id == prof.id) {
+            *existing = prof;
+        } else {
+            profiles.push(prof);
+        }
+    }
+    for app in cfg.apps {
+        if let Some(existing) = merged_apps.iter_mut().find(|a| a.id == app.id) {
+            *existing = app;
+        } else {
+            merged_apps.push(app);
+        }
+    }
+
+    let win11_ok = detect_win11_vm_available();
+    let mut cache = CACHE.lock();
+    cache.scanned = true;
+    cache.profiles = profiles.clone();
+    cache.apps = merged_apps.clone();
+    cache.win11_vm_available = win11_ok;
+    (profiles, merged_apps, win11_ok)
+}
+
+pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
+    {
+        let c = CACHE.lock();
+        if c.scanned {
+            return (c.profiles.clone(), c.apps.clone(), c.win11_vm_available);
+        }
+    }
+    refresh()
+}
+
+/// Lists sorted real app program names installed inside container image `image` (excluding demos/combos),
+/// used by the in-container app icon bar (`#14`) so users can relaunch closed apps or launch sibling apps.
+pub fn programs_for_image(image: &str) -> Vec<(String, String)> {
+    let (profiles, apps, _) = snapshot();
+    let mut progs: Vec<String> = Vec::new();
+    for app in &apps {
+        if app.source != AppSource::Linux {
+            continue;
+        }
+        let matches_img = match &app.container_target {
+            ContainerTarget::Assigned(pid) => profiles
+                .iter()
+                .find(|p| p.id == *pid)
+                .is_some_and(|p| p.image == image),
+            _ => false,
+        };
+        if matches_img && !progs.iter().any(|p| p == &app.command) {
+            progs.push(app.command.clone());
+        }
+    }
+    progs.sort();
+    progs
+        .into_iter()
+        .map(|prog| {
+            let label = apps
+                .iter()
+                .find(|a| a.source == AppSource::Linux && a.command == prog)
+                .map(|a| a.label.clone())
+                .unwrap_or_else(|| friendly_program_label(&prog));
+            (prog, label)
+        })
+        .collect()
+}
+
+/// Launches any registered/discovered app (Native, LinuxContainer, LinuxWine, or Windows11Vm).
+pub fn launch_app(
+    app_id: &str,
+    open_file: Option<(String, Vec<u8>)>,
+    shared: &Rc<RefCell<UiShared>>,
+) -> Result<String, String> {
+    let (profiles, apps, _) = snapshot();
+    let Some(app) = apps.into_iter().find(|a| a.id == app_id) else {
+        return Err(format!("Unknown application '{app_id}'"));
+    };
+    match app.backend {
+        AppBackend::Native => {
+            let builtin = BuiltinBootApp::parse(&app.command)
+                .ok_or_else(|| format!("Unknown native app '{}'", app.command))?;
+            let id = AppId::from_builtin_boot_app(builtin);
+            let mut s = shared.borrow_mut();
+            s.desktop.open_or_focus(id);
+            s.notify();
+            Ok(format!("Opened {}", app.label))
+        }
+        AppBackend::Windows11Vm => {
+            if crate::svm_uefi::is_running() {
+                let mut s = shared.borrow_mut();
+                s.desktop.open_or_focus(AppId::Guest);
+                s.notify();
+                return Ok(format!("Focused Windows 11 VM for {}", app.label));
+            }
+            let disk_spec = if ext4::OpenFile::open("vol0:/cranos/win11.img").is_ok() {
+                Some(String::from("vol0:/cranos/win11.img"))
+            } else {
+                Some(String::from("nvme1:cow"))
+            };
+            crate::svm_uefi::spawn_background(
+                None,
+                disk_spec,
+                4096,
+                0,
+                true,
+                Some(format!("Windows 11 — {}", app.label)),
+            )?;
+            let mut s = shared.borrow_mut();
+            s.desktop.open_or_focus(AppId::Guest);
+            s.notify();
+            Ok(format!("Starting Windows 11 VM for {}", app.label))
+        }
+        AppBackend::LinuxWine => {
+            // If this is a discovered Steam VR game, prefer direct OpenXR launch.
+            if let Some(ref sid) = app.steam_app_id
+                && vr_games::list().iter().any(|g| g.app_id == *sid)
+            {
+                return vr_games::launch_vr_game(sid, false);
+            }
+            // Otherwise launch inside the configured Wine/Steam container with the Windows app's volume auto-mounted.
+            let catalog = live_window::catalog();
+            let wine_idx = catalog
+                .iter()
+                .position(|e| !is_demo_or_combo_entry(e) && (e.program() == "steam" || e.program().contains("wine")))
+                .ok_or_else(|| String::from("No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image."))?;
+            let mut extra_mounts = Vec::new();
+            if let Some(ref root) = app.library_root {
+                let clean = root.trim_end_matches('/');
+                extra_mounts.push(ContainerMount {
+                    alias: String::from("winapp"),
+                    host_path: String::from(clean),
+                    mode: MountMode::CopyOnWrite,
+                });
+            }
+            let env_payload = open_file.or_else(|| {
+                if let Some(ref sid) = app.steam_app_id {
+                    let body = format!(
+                        "CRANVR_LAUNCH_APPID={sid}\nCRANVR_LAUNCH_NAME={}\n",
+                        app.label.replace('\n', " ")
+                    );
+                    Some((String::from("open/cranvr_launch.env"), body.into_bytes()))
+                } else {
+                    None
+                }
+            });
+            let temp = system_config::default_temporary(&catalog[wine_idx]);
+            let res = tools::start_guest_with_file_and_mounts(
+                Some(wine_idx),
+                temp,
+                env_payload,
+                extra_mounts,
+            );
+            if res.starts_with("error:") {
+                return Err(res);
+            }
+            Ok(format!("Launching {} via Linux + Wine", app.label))
+        }
+        AppBackend::LinuxContainer => {
+            let catalog = live_window::catalog();
+            // 1. Check if a direct LINUX.CFG entry matches this app's program + target profile image.
+            let target_image = match &app.container_target {
+                ContainerTarget::Assigned(pid) => {
+                    profiles.iter().find(|p| p.id == *pid).map(|p| p.image.as_str())
+                }
+                _ => None,
+            };
+            if let Some(idx) = catalog.iter().position(|e| {
+                !is_demo_or_combo_entry(e)
+                    && e.program() == app.command
+                    && target_image.is_none_or(|img| e.image() == img)
+            }) {
+                let temp = system_config::default_temporary(&catalog[idx]);
+                let res = tools::start_guest_with_file(Some(idx), temp, open_file);
+                if res.starts_with("error:") {
+                    return Err(res);
+                }
+                return Ok(format!("Launching {}", app.label));
+            }
+            // 2. Otherwise synthesize a clean launch Entry from the assigned or any shared ContainerProfile!
+            let prof = match &app.container_target {
+                ContainerTarget::Assigned(pid) => profiles.iter().find(|p| p.id == *pid),
+                ContainerTarget::AnyShared => profiles.iter().find(|p| p.shared).or(profiles.first()),
+                ContainerTarget::Dedicated => profiles.first(),
+            }
+            .ok_or_else(|| format!("No container profile available for {}", app.label))?;
+            let mut entry = prof
+                .to_launch_entry(&app.command, &app.label)
+                .map_err(String::from)?;
+            if matches!(app.container_target, ContainerTarget::Dedicated) {
+                entry.share_group = None;
+            }
+            let temporary = prof.persistence == cranos_runtime::system_config::LaunchPersistence::Temporary;
+            let res = tools::start_custom_guest_entry(entry, temporary, open_file);
+            if res.starts_with("error:") {
+                return Err(res);
+            }
+            Ok(format!("Launching {} in {}", app.label, prof.label))
+        }
+    }
+}
+
+/// Executes the generic `HotkeyAction::Screenshot` binding (`#9`):
+/// captures the live desktop PNG, persists it, and hands it off to any registered `cranshot`
+/// app (or `image/png` intent handler targeting `cranshot`) without hardcoding `cranshot` in the kernel.
+pub fn trigger_screenshot(shared: &Rc<RefCell<UiShared>>) {
+    let now = cpu::now_nanos();
+    match vr_captures::capture_desktop_screenshot_with_bytes("cranshot") {
+        Ok((saved, png_bytes)) => {
+            // Check if the user has `cranshot` registered as an app or image/png intent handler.
+            let (_, apps, _) = snapshot();
+            let cfg = system_config::snapshot();
+            let preferred_cranshot = match cfg.intent_binding(MediaType::ImagePng, IntentVerb::View)
+            {
+                Some(IntentTarget::Container { key: ckey }) if ckey.contains("cranshot") => apps
+                    .iter()
+                    .find(|a| a.command.eq_ignore_ascii_case("cranshot"))
+                    .map(|a| a.id.clone()),
+                _ => apps
+                    .iter()
+                    .find(|a| a.command.eq_ignore_ascii_case("cranshot"))
+                    .map(|a| a.id.clone()),
+            };
+            if let Some(app_id) = preferred_cranshot {
+                match launch_app(
+                    &app_id,
+                    Some((String::from("open/screenshot.png"), png_bytes)),
+                    shared,
+                ) {
+                    Ok(_) => {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.show_toast(
+                            format!("{} — opened in Cranshot", saved.user_note("Screenshot")),
+                            now,
+                        );
+                        s.notify();
+                        return;
+                    }
+                    Err(err) => {
+                        crate::kprintln!("[screenshot] cranshot launch fallback: {err}");
+                    }
+                }
+            }
+            let mut s = shared.borrow_mut();
+            s.desktop
+                .show_toast(saved.user_note("Screenshot saved"), now);
+            s.notify();
+        }
+        Err(err) => {
+            let mut s = shared.borrow_mut();
+            s.desktop
+                .show_toast(format!("Screenshot failed: {err}"), now);
+            s.notify();
+        }
+    }
+}

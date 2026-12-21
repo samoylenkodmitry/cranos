@@ -9,6 +9,7 @@ pub const WHEEL: u16 = 4;
 pub const RESIZE: u16 = 5;
 pub const FOCUS: u16 = 6;
 pub const TICK: u16 = 7;
+pub const CTL: u16 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {

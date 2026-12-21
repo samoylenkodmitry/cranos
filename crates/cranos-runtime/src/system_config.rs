@@ -2,8 +2,15 @@
 //!
 //! Stores per-container launch persistence defaults and CranVR runtime/stream/floor
 //! preferences in a CRC32-protected, versioned format validated before application.
+use crate::app_model::{
+    AppRecord, ContainerProfile, decode_app_field, decode_profile_field, encode_apps,
+    encode_profiles, valid_id,
+};
 use crate::audio::{AudioConfig, MicSource, OutputSink};
 use crate::block_volume::crc32_ieee;
+use crate::hotkeys::{
+    HotkeyBinding, MAX_HOTKEY_BINDINGS, default_hotkeys,
+};
 use crate::intent::{IntentBinding, IntentTarget, IntentVerb, MAX_INTENT_BINDINGS, MediaType};
 use crate::linux_app::{Entry, OpenVrRuntime};
 use crate::render::Backend;
@@ -39,7 +46,7 @@ pub fn stream_save_outcome(applied_msg: &str, save: Result<(), &str>) -> StreamS
 
 pub const STORE_PATH: &str = "/esp/CRANCFG.DAT";
 pub const MAGIC: &[u8; 8] = b"CRNCFG01";
-pub const MAX_BYTES: usize = 8192;
+pub const MAX_BYTES: usize = 32 * 1024;
 pub const MAX_CONTAINER_PREFS: usize = 32;
 pub const MAX_BOOT_APPS: usize = 32;
 pub const MAX_DISPLAY_PREFS: usize = 8;
@@ -157,6 +164,7 @@ impl BuiltinBootApp {
 pub enum BootApp {
     Builtin(BuiltinBootApp),
     Container(String),
+    App(String),
 }
 
 impl BootApp {
@@ -168,6 +176,12 @@ impl BootApp {
                     return Err("invalid boot app container key");
                 }
                 Ok(format!("container:{key}"))
+            }
+            Self::App(id) => {
+                if !valid_id(id) {
+                    return Err("invalid boot app id");
+                }
+                Ok(format!("app:{id}"))
             }
         }
     }
@@ -183,6 +197,12 @@ impl BootApp {
                 return Err("invalid boot app container key");
             }
             return Ok(Self::Container(String::from(key)));
+        }
+        if let Some(id) = s.strip_prefix("app:") {
+            if !valid_id(id) {
+                return Err("invalid boot app id");
+            }
+            return Ok(Self::App(String::from(id)));
         }
         Err("invalid boot app identifier")
     }
@@ -303,6 +323,10 @@ pub struct SystemConfig {
     pub intents: Vec<IntentBinding>,
     pub boot_apps: Vec<BootApp>,
     pub displays: Vec<DisplayOutputPref>,
+    pub hotkeys: Vec<HotkeyBinding>,
+    pub hotkeys_custom: bool,
+    pub profiles: Vec<ContainerProfile>,
+    pub apps: Vec<AppRecord>,
 }
 
 /// Canonical container identity key matching `linux_app::Entry` uniqueness semantics.
@@ -456,11 +480,99 @@ impl SystemConfig {
         self.boot_on_start(&BootApp::Container(key))
     }
 
+    pub fn effective_hotkeys(&self) -> Vec<HotkeyBinding> {
+        if self.hotkeys_custom {
+            self.hotkeys.clone()
+        } else {
+            default_hotkeys()
+        }
+    }
+
+    pub fn set_hotkey(&mut self, binding: HotkeyBinding) -> Result<(), &'static str> {
+        let _ = binding.encode_value()?;
+        if !self.hotkeys_custom {
+            self.hotkeys = default_hotkeys();
+            self.hotkeys_custom = true;
+        }
+        if let Some(existing) = self.hotkeys.iter_mut().find(|b| b.id == binding.id) {
+            *existing = binding;
+            return Ok(());
+        }
+        if self.hotkeys.len() >= MAX_HOTKEY_BINDINGS {
+            return Err("too many hotkey bindings");
+        }
+        self.hotkeys.push(binding);
+        Ok(())
+    }
+
+    pub fn remove_hotkey(&mut self, id: &str) -> bool {
+        if !self.hotkeys_custom {
+            self.hotkeys = default_hotkeys();
+            self.hotkeys_custom = true;
+        }
+        let before = self.hotkeys.len();
+        self.hotkeys.retain(|b| b.id != id);
+        self.hotkeys.len() != before
+    }
+
+    pub fn reset_hotkeys(&mut self) {
+        self.hotkeys.clear();
+        self.hotkeys_custom = false;
+    }
+
+    pub fn upsert_profile(&mut self, profile: ContainerProfile) -> Result<(), &'static str> {
+        if !valid_id(&profile.id) || !valid_id(&profile.image) {
+            return Err("invalid container profile id or image");
+        }
+        if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
+            *existing = profile;
+            return Ok(());
+        }
+        if self.profiles.len() >= crate::app_model::MAX_CONTAINER_PROFILES {
+            return Err("too many container profiles");
+        }
+        self.profiles.push(profile);
+        Ok(())
+    }
+
+    pub fn remove_profile(&mut self, id: &str) -> bool {
+        let before = self.profiles.len();
+        self.profiles.retain(|p| p.id != id);
+        self.profiles.len() != before
+    }
+
+    pub fn upsert_app(&mut self, app: AppRecord) -> Result<(), &'static str> {
+        if !valid_id(&app.id) {
+            return Err("invalid app id");
+        }
+        let _ = app.container_target.encode()?;
+        if let Some(existing) = self.apps.iter_mut().find(|a| a.id == app.id) {
+            *existing = app;
+            return Ok(());
+        }
+        if self.apps.len() >= crate::app_model::MAX_APP_RECORDS {
+            return Err("too many app records");
+        }
+        self.apps.push(app);
+        Ok(())
+    }
+
+    pub fn remove_app(&mut self, id: &str) -> bool {
+        let before = self.apps.len();
+        self.apps.retain(|a| a.id != id);
+        self.apps.len() != before
+    }
+
     pub fn set_boot_on_start(&mut self, app: BootApp, enabled: bool) -> Result<bool, &'static str> {
         if let BootApp::Container(ref key) = app
             && !valid_container_key(key)
         {
             return Err("invalid boot app container key");
+        }
+        if let BootApp::App(ref id) = app
+            && !valid_id(id)
+        {
+            return Err("invalid boot app id");
         }
         if enabled {
             if self.boot_on_start(&app) {
@@ -585,6 +697,12 @@ impl SystemConfig {
                     }
                     body.push_str(&format!("boot_app.container.{key}=on\n"));
                 }
+                BootApp::App(id) => {
+                    if !valid_id(id) {
+                        return Err("invalid boot app id");
+                    }
+                    body.push_str(&format!("boot_app.app.{id}=on\n"));
+                }
             }
         }
         for (i, disp) in self.displays.iter().enumerate() {
@@ -604,6 +722,20 @@ impl SystemConfig {
                 disp.layout.as_str(),
             ));
         }
+        if self.hotkeys_custom {
+            body.push_str("hotkeys.custom=on\n");
+            if self.hotkeys.len() > MAX_HOTKEY_BINDINGS {
+                return Err("too many hotkey bindings");
+            }
+            for (i, hk) in self.hotkeys.iter().enumerate() {
+                if self.hotkeys[..i].iter().any(|prev| prev.id == hk.id) {
+                    return Err("duplicate hotkey binding id");
+                }
+                body.push_str(&format!("hotkey.{}={}\n", hk.id, hk.encode_value()?));
+            }
+        }
+        encode_profiles(&self.profiles, &mut body)?;
+        encode_apps(&self.apps, &mut body)?;
         let payload = body.as_bytes();
         if 12 + payload.len() > MAX_BYTES {
             return Err("system config exceeds ESP size limit");
@@ -750,6 +882,11 @@ impl SystemConfig {
                             return Err("invalid boot app container key");
                         }
                         BootApp::Container(String::from(ckey))
+                    } else if let Some(aid) = rest.strip_prefix("app.") {
+                        if !valid_id(aid) {
+                            return Err("invalid boot app id");
+                        }
+                        BootApp::App(String::from(aid))
                     } else {
                         return Err("malformed boot_app config key");
                     };
@@ -791,6 +928,31 @@ impl SystemConfig {
                         millihz,
                         layout,
                     })?;
+                }
+                "hotkeys.custom" => {
+                    cfg.hotkeys_custom = match value {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err("invalid hotkeys.custom"),
+                    };
+                }
+                _ if key.starts_with("hotkey.") => {
+                    let id = &key["hotkey.".len()..];
+                    let binding = HotkeyBinding::decode_entry(id, value)?;
+                    if cfg.hotkeys.iter().any(|b| b.id == binding.id) {
+                        return Err("duplicate hotkey binding id");
+                    }
+                    if cfg.hotkeys.len() >= MAX_HOTKEY_BINDINGS {
+                        return Err("too many hotkey bindings");
+                    }
+                    cfg.hotkeys_custom = true;
+                    cfg.hotkeys.push(binding);
+                }
+                _ if key.starts_with("profile.") => {
+                    decode_profile_field(&mut cfg.profiles, &key["profile.".len()..], value)?;
+                }
+                _ if key.starts_with("app.") => {
+                    decode_app_field(&mut cfg.apps, &key["app.".len()..], value)?;
                 }
                 _ => return Err("unknown system config key"),
             }

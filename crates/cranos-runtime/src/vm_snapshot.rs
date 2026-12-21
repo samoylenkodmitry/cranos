@@ -16,6 +16,7 @@ pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 16;
 pub const SNAPSHOT_COOKIE_MAGIC: &[u8; 8] = b"CRNSCKY1";
 pub const SNAPSHOT_COOKIE_VERSION: u32 = 1;
 pub const SNAPSHOT_COOKIE_BYTES: usize = 1024;
+pub const SNAPSHOT_COOKIE_SHORT_BYTES: usize = 64;
 pub const SNAPSHOT_COOKIE_STR_BYTES: usize = 384;
 pub const HC_SNAPSHOT_READY: u64 = 0xC4A0_001B;
 /// Hypercall invoked by a live app supervisor to poll whether the host requested a
@@ -29,6 +30,9 @@ pub const SNAP_FLAG_EXIT_AFTER_CAPTURE: u64 = 1 << 0;
 /// snapshot (so the host persists it to the extent-mapped snapshot store and skips saving
 /// detached `virtio-gpu` state).
 pub const SNAP_FLAG_LIVE_SESSION: u64 = 1 << 1;
+/// Flag passed in `rcx` to `HC_SNAPSHOT_READY` marking a reusable app-agnostic empty container
+/// base template (`base:{image}`) captured with `virtio-gpu` unbound and no app or home mounted.
+pub const SNAP_FLAG_BASE_TEMPLATE: u64 = 1 << 2;
 pub const MAX_SNAPSHOT_VCPUS: usize = 16;
 pub const MAX_SNAPSHOT_CHUNKS: usize = 8192; // up to 16 GiB sparse RAM
 pub const MAX_SNAPSHOT_VIRTIO_DEVS: usize = 16;
@@ -287,6 +291,12 @@ pub struct SnapshotCookie {
     pub restore_gen: u64,
     pub epoch_secs: u64,
     pub rng64: [u64; 4],
+    /// Optional app program name injected on restore from a generic `base:{image}` warm template.
+    pub launch_program: String,
+    /// Optional home mode (`"dir"`, `"vol"`, or `""`) injected on restore from a base template.
+    pub launch_home: String,
+    /// Optional comma-separated launch flags (`"web,audio,venus,keep_alive"`) for base templates.
+    pub launch_flags: String,
     pub open_url: String,
     pub open_file: String,
 }
@@ -298,6 +308,9 @@ impl Default for SnapshotCookie {
             restore_gen: 0,
             epoch_secs: 0,
             rng64: [0; 4],
+            launch_program: String::new(),
+            launch_home: String::new(),
+            launch_flags: String::new(),
             open_url: String::new(),
             open_file: String::new(),
         }
@@ -307,6 +320,15 @@ impl Default for SnapshotCookie {
 impl SnapshotCookie {
     /// Serializes this cookie into the fixed 1024-byte wire layout shared with `cranos_snap_wait.c`.
     pub fn encode(&self) -> Result<[u8; SNAPSHOT_COOKIE_BYTES], &'static str> {
+        if self.launch_program.len() >= SNAPSHOT_COOKIE_SHORT_BYTES {
+            return Err("snapshot cookie launch_program exceeds 63 bytes");
+        }
+        if self.launch_home.len() >= SNAPSHOT_COOKIE_SHORT_BYTES {
+            return Err("snapshot cookie launch_home exceeds 63 bytes");
+        }
+        if self.launch_flags.len() >= SNAPSHOT_COOKIE_SHORT_BYTES {
+            return Err("snapshot cookie launch_flags exceeds 63 bytes");
+        }
         if self.open_url.len() >= SNAPSHOT_COOKIE_STR_BYTES {
             return Err("snapshot cookie open_url exceeds 383 bytes");
         }
@@ -323,7 +345,12 @@ impl SnapshotCookie {
             let off = 32 + i * 8;
             out[off..off + 8].copy_from_slice(&w.to_le_bytes());
         }
-        // Reserved bytes 64..256 remain zeroed for forward-compatible fields.
+        let prog_bytes = self.launch_program.as_bytes();
+        out[64..64 + prog_bytes.len()].copy_from_slice(prog_bytes);
+        let home_bytes = self.launch_home.as_bytes();
+        out[128..128 + home_bytes.len()].copy_from_slice(home_bytes);
+        let flag_bytes = self.launch_flags.as_bytes();
+        out[192..192 + flag_bytes.len()].copy_from_slice(flag_bytes);
         let url_bytes = self.open_url.as_bytes();
         out[256..256 + url_bytes.len()].copy_from_slice(url_bytes);
         let file_bytes = self.open_file.as_bytes();
@@ -351,6 +378,9 @@ impl SnapshotCookie {
         for slot in &mut rng64 {
             *slot = rd_u64(bytes, &mut pos)?;
         }
+        let launch_program = read_nul_utf8(&bytes[64..128])?;
+        let launch_home = read_nul_utf8(&bytes[128..192])?;
+        let launch_flags = read_nul_utf8(&bytes[192..256])?;
         let open_url = read_nul_utf8(&bytes[256..256 + SNAPSHOT_COOKIE_STR_BYTES])?;
         let open_file = read_nul_utf8(&bytes[640..640 + SNAPSHOT_COOKIE_STR_BYTES])?;
         Ok(Self {
@@ -358,6 +388,9 @@ impl SnapshotCookie {
             restore_gen,
             epoch_secs,
             rng64,
+            launch_program,
+            launch_home,
+            launch_flags,
             open_url,
             open_file,
         })

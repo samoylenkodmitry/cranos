@@ -1,6 +1,7 @@
 #![no_std]
 extern crate alloc;
 pub mod ap_service;
+pub mod app_model;
 pub mod application;
 pub mod audio;
 pub mod bar1_console;
@@ -35,6 +36,7 @@ pub mod guest_mem;
 pub mod guest_memory;
 pub mod guest_net;
 pub mod hid_mouse;
+pub mod hotkeys;
 pub mod intent;
 pub mod interactive;
 pub mod ioapic;

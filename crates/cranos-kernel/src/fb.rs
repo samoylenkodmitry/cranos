@@ -1914,6 +1914,8 @@ pub struct Framebuffer {
     ptr: *mut u32,
     shadow: Vec<u32>,
     publish_staging: Vec<u32>,
+    blur_a: Vec<u32>,
+    blur_b: Vec<u32>,
     frame_seq: u64,
     pub width: u32,
     pub height: u32,
@@ -1932,6 +1934,8 @@ impl Framebuffer {
             ptr: info.phys_addr as *mut u32,
             shadow: alloc::vec![0u32; px_count],
             publish_staging: Vec::new(),
+            blur_a: Vec::new(),
+            blur_b: Vec::new(),
             frame_seq: 1,
             width: info.width,
             height: info.height,
@@ -2257,6 +2261,171 @@ impl Framebuffer {
 
     /// Composites a sub-rectangle of row-major straight-alpha RGBA8 pixels into `self.shadow`.
     #[allow(clippy::too_many_arguments)]
+    /// Applies a fast 2-pass separable box blur to `self.shadow` behind any translucent pixels
+    /// (`0 < alpha < 255`) of a composited glass window/popover surface.
+    ///
+    /// Opaque pixels (`alpha == 255`, e.g. Linux container viewports) and fully transparent pixels
+    /// (`alpha == 0`, outside rounded glass corners) are left untouched with zero per-frame allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frost_shadow_behind_rgba_rect(
+        &mut self,
+        dst_x: i32,
+        dst_y: i32,
+        w: u32,
+        h: u32,
+        src_x: u32,
+        src_y: u32,
+        src_stride_px: u32,
+        rgba: &[u8],
+        radius: u32,
+    ) {
+        if w == 0 || h == 0 || radius == 0 {
+            return;
+        }
+        let fb_w = self.width as usize;
+        let fb_h = self.height as usize;
+        if self.shadow.len() != fb_w * fb_h {
+            return;
+        }
+        let x0 = dst_x.max(0).min(self.width as i32);
+        let y0 = dst_y.max(0).min(self.height as i32);
+        let x1 = dst_x.saturating_add(w as i32).max(0).min(self.width as i32);
+        let y1 = dst_y.saturating_add(h as i32).max(0).min(self.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let skip_x = (x0 - dst_x) as usize;
+        let skip_y = (y0 - dst_y) as usize;
+        let copy_w = (x1 - x0) as usize;
+        let copy_h = (y1 - y0) as usize;
+        let stride_bytes = (src_stride_px as usize) * 4;
+
+        // Fast check: skip blur completely if no pixel in the damaged rect is translucent.
+        let mut any_translucent = false;
+        'scan: for row in 0..copy_h {
+            let sy = src_y as usize + skip_y + row;
+            let row_off = sy.saturating_mul(stride_bytes) + (src_x as usize + skip_x) * 4;
+            if row_off + copy_w * 4 > rgba.len() {
+                break;
+            }
+            let slice = &rgba[row_off..row_off + copy_w * 4];
+            for px in slice.chunks_exact(4) {
+                let a = px[3];
+                if a > 0 && a < 255 {
+                    any_translucent = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !any_translucent {
+            return;
+        }
+
+        let r = (radius as usize).min(16);
+        let pad = r * 2;
+        let bx0 = (x0 as usize).saturating_sub(pad);
+        let by0 = (y0 as usize).saturating_sub(pad);
+        let bx1 = (x1 as usize + pad).min(fb_w);
+        let by1 = (y1 as usize + pad).min(fb_h);
+        let bw = bx1 - bx0;
+        let bh = by1 - by0;
+        let total = bw * bh;
+        if total == 0 {
+            return;
+        }
+        if self.blur_a.len() < total {
+            self.blur_a.resize(total, 0);
+        }
+        if self.blur_b.len() < total {
+            self.blur_b.resize(total, 0);
+        }
+
+        for row in 0..bh {
+            let s_off = (by0 + row) * fb_w + bx0;
+            let d_off = row * bw;
+            self.blur_a[d_off..d_off + bw].copy_from_slice(&self.shadow[s_off..s_off + bw]);
+        }
+
+        let diam = (r * 2 + 1) as u32;
+        let inv = ((1u32 << 16) + diam / 2) / diam;
+        let a = &mut self.blur_a[..total];
+        let b = &mut self.blur_b[..total];
+
+        for _pass in 0..2 {
+            // Horizontal O(1) sliding box blur: a -> b
+            for y in 0..bh {
+                let row_a = &a[y * bw..(y + 1) * bw];
+                let row_b = &mut b[y * bw..(y + 1) * bw];
+                let first = row_a[0];
+                let mut s0 = (first & 0xFF) * (r as u32 + 1);
+                let mut s1 = ((first >> 8) & 0xFF) * (r as u32 + 1);
+                let mut s2 = ((first >> 16) & 0xFF) * (r as u32 + 1);
+                for k in 1..=r {
+                    let p = row_a[k.min(bw - 1)];
+                    s0 += p & 0xFF;
+                    s1 += (p >> 8) & 0xFF;
+                    s2 += (p >> 16) & 0xFF;
+                }
+                for x in 0..bw {
+                    let c0 = ((s0 * inv) >> 16).min(255);
+                    let c1 = ((s1 * inv) >> 16).min(255);
+                    let c2 = ((s2 * inv) >> 16).min(255);
+                    row_b[x] = c0 | (c1 << 8) | (c2 << 16);
+                    let p_out = row_a[x.saturating_sub(r)];
+                    let p_in = row_a[(x + r + 1).min(bw - 1)];
+                    s0 = s0 + (p_in & 0xFF) - (p_out & 0xFF);
+                    s1 = s1 + ((p_in >> 8) & 0xFF) - ((p_out >> 8) & 0xFF);
+                    s2 = s2 + ((p_in >> 16) & 0xFF) - ((p_out >> 16) & 0xFF);
+                }
+            }
+            // Vertical O(1) sliding box blur: b -> a
+            for x in 0..bw {
+                let first = b[x];
+                let mut s0 = (first & 0xFF) * (r as u32 + 1);
+                let mut s1 = ((first >> 8) & 0xFF) * (r as u32 + 1);
+                let mut s2 = ((first >> 16) & 0xFF) * (r as u32 + 1);
+                for k in 1..=r {
+                    let p = b[k.min(bh - 1) * bw + x];
+                    s0 += p & 0xFF;
+                    s1 += (p >> 8) & 0xFF;
+                    s2 += (p >> 16) & 0xFF;
+                }
+                for y in 0..bh {
+                    let c0 = ((s0 * inv) >> 16).min(255);
+                    let c1 = ((s1 * inv) >> 16).min(255);
+                    let c2 = ((s2 * inv) >> 16).min(255);
+                    a[y * bw + x] = c0 | (c1 << 8) | (c2 << 16);
+                    let p_out = b[y.saturating_sub(r) * bw + x];
+                    let p_in = b[(y + r + 1).min(bh - 1) * bw + x];
+                    s0 = s0 + (p_in & 0xFF) - (p_out & 0xFF);
+                    s1 = s1 + ((p_in >> 8) & 0xFF) - ((p_out >> 8) & 0xFF);
+                    s2 = s2 + ((p_in >> 16) & 0xFF) - ((p_out >> 16) & 0xFF);
+                }
+            }
+        }
+
+        // Write blurred backdrop back into shadow ONLY where the window surface is translucent.
+        let off_x = x0 as usize - bx0;
+        let off_y = y0 as usize - by0;
+        for row in 0..copy_h {
+            let sy = src_y as usize + skip_y + row;
+            let row_off = sy.saturating_mul(stride_bytes) + (src_x as usize + skip_x) * 4;
+            if row_off + copy_w * 4 > rgba.len() {
+                break;
+            }
+            let src_slice = &rgba[row_off..row_off + copy_w * 4];
+            let blur_row = &self.blur_a[(off_y + row) * bw + off_x..];
+            let sh_off = (y0 as usize + row) * fb_w + (x0 as usize);
+            let sh_row = &mut self.shadow[sh_off..sh_off + copy_w];
+            for col in 0..copy_w {
+                let alpha = src_slice[col * 4 + 3];
+                if alpha > 0 && alpha < 255 {
+                    sh_row[col] = blur_row[col];
+                }
+            }
+        }
+    }
+
     pub fn composite_rgba_rect(
         &mut self,
         dst_x: i32,

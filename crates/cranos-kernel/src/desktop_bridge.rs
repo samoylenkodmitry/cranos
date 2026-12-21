@@ -1000,6 +1000,10 @@ fn map_cranvr_keycode(code: u16, shift: bool) -> Option<KeyCode> {
         68 => Some(KeyCode::F8),
         69 => Some(KeyCode::F9),
         70 => Some(KeyCode::F10),
+        71 => Some(KeyCode::F11),
+        72 => Some(KeyCode::F12),
+        73 => Some(KeyCode::F13),
+        74 => Some(KeyCode::PrintScreen),
         _ => None,
     }
 }

@@ -8,8 +8,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::app_model::{AppRecord, ContainerProfile};
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::capture_storage::WritableVolumeInfo;
+use cranos_runtime::hotkeys::HotkeyBinding;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
 use cranos_runtime::render::Backend;
@@ -36,6 +38,10 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     intents: Vec::new(),
     boot_apps: Vec::new(),
     displays: Vec::new(),
+    hotkeys: Vec::new(),
+    hotkeys_custom: false,
+    profiles: Vec::new(),
+    apps: Vec::new(),
 });
 
 #[derive(Clone, Debug)]
@@ -98,6 +104,13 @@ pub enum ConfigChange {
         enabled: bool,
     },
     SetDisplayMode(DisplayOutputPref),
+    SetHotkey(HotkeyBinding),
+    RemoveHotkey(String),
+    ResetHotkeys,
+    UpsertProfile(ContainerProfile),
+    RemoveProfile(String),
+    UpsertApp(AppRecord),
+    RemoveApp(String),
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -149,6 +162,18 @@ pub fn boot_apps() -> Vec<BootApp> {
     CONFIG.lock().boot_apps.clone()
 }
 
+pub fn effective_hotkeys() -> Vec<HotkeyBinding> {
+    CONFIG.lock().effective_hotkeys()
+}
+
+pub fn profiles() -> Vec<ContainerProfile> {
+    CONFIG.lock().profiles.clone()
+}
+
+pub fn apps() -> Vec<AppRecord> {
+    CONFIG.lock().apps.clone()
+}
+
 pub fn apply_vr_floor(raw_y: f32) -> f32 {
     CONFIG.lock().vr.apply_floor_offset(raw_y)
 }
@@ -195,6 +220,27 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             }
             ConfigChange::SetDisplayMode(pref) => {
                 cfg.set_display_pref(pref)?;
+            }
+            ConfigChange::SetHotkey(binding) => {
+                cfg.set_hotkey(binding)?;
+            }
+            ConfigChange::RemoveHotkey(id) => {
+                cfg.remove_hotkey(&id);
+            }
+            ConfigChange::ResetHotkeys => {
+                cfg.reset_hotkeys();
+            }
+            ConfigChange::UpsertProfile(profile) => {
+                cfg.upsert_profile(profile)?;
+            }
+            ConfigChange::RemoveProfile(id) => {
+                cfg.remove_profile(&id);
+            }
+            ConfigChange::UpsertApp(app) => {
+                cfg.upsert_app(app)?;
+            }
+            ConfigChange::RemoveApp(id) => {
+                cfg.remove_app(&id);
             }
         }
         cfg.vr.validate()?;

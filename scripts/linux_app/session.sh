@@ -120,8 +120,15 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
             # In-container keep-alive loop (#14): when an app exits, keep wl_headless alive
             # so the host container bar can relaunch or switch apps with one click.
             ctl=/tmp/cranos-ctl.fifo
-            rm -f "$ctl"
-            mkfifo -m 600 "$ctl"
+            for ((i=0;i<50;i++)); do
+                [[ -p $ctl ]] && break
+                sleep .01
+            done
+            if [[ ! -p $ctl ]] && command -v mkfifo >/dev/null 2>&1; then
+                mkfifo -m 600 "$ctl"
+            fi
+        fi
+        if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
             exec 3<>"$ctl"
             ctl_apps=()
             if [[ -n ${CRANOS_CTL_APPS:-} ]]; then
@@ -211,8 +218,15 @@ printf '%s\n' "$client" >/tmp/cranos-app.pid
 rc=0
 if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 ]]; then
     ctl=/tmp/cranos-ctl.fifo
-    rm -f "$ctl"
-    mkfifo -m 600 "$ctl"
+    for ((i=0;i<50;i++)); do
+        [[ -p $ctl ]] && break
+        sleep .01
+    done
+    if [[ ! -p $ctl ]] && command -v mkfifo >/dev/null 2>&1; then
+        mkfifo -m 600 "$ctl"
+    fi
+fi
+if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
     exec 3<>"$ctl"
     ctl_apps=()
     if [[ -n ${CRANOS_CTL_APPS:-} ]]; then

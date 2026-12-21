@@ -4592,6 +4592,8 @@ static int on_venus_reattach(int sig, void *data) {
 }
 
 int main(int argc, char **argv) {
+    unlink("/tmp/cranos-ctl.fifo");
+    (void)mkfifo("/tmp/cranos-ctl.fifo", 0600);
     struct server_state srv;
     memset(&srv, 0, sizeof(srv));
     /* Default 1280x720 keeps width 64-px / 256-byte aligned (5120 B/row) for linear dmabufs. */

@@ -1484,13 +1484,24 @@ pub fn CranosApp(handle: UiHandle) {
     let clip_snap = Rc::new(crate::clipboard::ui_snapshot(
         crate::live_window::active_binding(),
     ));
-    let (clipboard_open, container_menu_open, open_tray_id, open_menubar_menu) = {
+    let (
+        clipboard_open,
+        container_menu_open,
+        open_tray_id,
+        open_menubar_menu,
+        active_native_window,
+        active_native_title,
+        cur_focus_gen,
+    ) = {
         let d = &shared.borrow().desktop;
         (
             d.clipboard_open,
             d.container_menu_open,
             d.open_tray_id,
             d.open_menubar_menu,
+            d.active_native_window,
+            Rc::new(d.active_native_title.clone()),
+            d.focus_gen,
         )
     };
     let host_trays = Rc::new(cranpose::menu_host::trays());
@@ -1781,6 +1792,7 @@ pub fn CranosApp(handle: UiHandle) {
             let overflow_native = overflow_native.clone();
             let vis_dynamic_apps = vis_dynamic_apps.clone();
             let vis_running_native = vis_running_native.clone();
+            let active_native_title_col = Rc::clone(&active_native_title);
             Column(
                 Modifier::empty().fill_max_size(),
                 ColumnSpec::default(),
@@ -1790,6 +1802,7 @@ pub fn CranosApp(handle: UiHandle) {
                     let clip_top_bar = Rc::clone(&clip_snap);
                     let trays_top = Rc::clone(&host_trays);
                     let bars_top = Rc::clone(&host_menu_bars);
+                    let nt_top = Rc::clone(&active_native_title_col);
                     let fctr_top = focused_container.clone();
                     let st_lbl = status_label.clone();
                     let model_nm = sys.model_name.clone();
@@ -1809,6 +1822,7 @@ pub fn CranosApp(handle: UiHandle) {
                     // Top-left: Global System Menu Bar (CranOS | Workspaces | Focused App | App MenuBar | Container)
                     let s_l = Rc::clone(&s_top);
                     let bars_l = Rc::clone(&bars_top);
+                    let nt_l = Rc::clone(&nt_top);
                     let fctr_l = fctr_top.clone();
                     let stl = st_lbl.clone();
                     let mn = model_nm.clone();
@@ -1903,21 +1917,43 @@ pub fn CranosApp(handle: UiHandle) {
                                     }
                                 },
                             );
+                            let focused_bar = if focused_app == Some(AppId::Guest) {
+                                None
+                            } else if let Some(active_win) = active_native_window {
+                                bars_l.iter().find(|b| b.window == Some(active_win))
+                            } else {
+                                None
+                            };
+                            let nt_opt = nt_l.as_deref();
                             if let Some(fid) = focused_app {
                                 let app_title = if fid == AppId::Guest {
                                     fctr_l
                                         .as_ref()
                                         .map(|c| c.label.clone())
                                         .unwrap_or_else(|| String::from(fid.title()))
+                                } else if let Some(nt) = nt_opt
+                                    && focused_bar.is_some()
+                                    && !nt.is_empty()
+                                {
+                                    String::from(nt)
                                 } else {
                                     String::from(fid.title())
                                 };
                                 Text(app_title, Modifier::empty(), de_txt(text_primary, 12.5));
+                            } else if let Some(nt) = nt_opt
+                                && focused_bar.is_some()
+                                && !nt.is_empty()
+                            {
+                                Text(String::from(nt), Modifier::empty(), de_txt(text_primary, 12.5));
                             }
-                            if let Some(bar) = bars_l.last() {
+                            if let Some(bar) = focused_bar {
                                 let owner = bar.owner;
                                 for (m_idx, menu) in bar.menus.iter().enumerate() {
-                                    let is_open = open_menubar_menu == Some((owner, m_idx));
+                                    let is_open = matches!(
+                                        open_menubar_menu,
+                                        Some((o, i, fg, _))
+                                            if o == owner && i == m_idx && fg == cur_focus_gen
+                                    );
                                     let title = menu.title.clone();
                                     let s_mb = Rc::clone(&s_l);
                                     Button(
@@ -1932,12 +1968,17 @@ pub fn CranosApp(handle: UiHandle) {
                                         ButtonSpec::default(),
                                         move || {
                                             let mut sh = s_mb.borrow_mut();
-                                            let next = if sh.desktop.open_menubar_menu
-                                                == Some((owner, m_idx))
-                                            {
+                                            let fg = sh.desktop.focus_gen;
+                                            let mrev = cranpose::menu_host::revision();
+                                            let already = matches!(
+                                                sh.desktop.open_menubar_menu,
+                                                Some((o, i, f, _))
+                                                    if o == owner && i == m_idx && f == fg
+                                            );
+                                            let next = if already {
                                                 None
                                             } else {
-                                                Some((owner, m_idx))
+                                                Some((owner, m_idx, fg, mrev))
                                             };
                                             sh.desktop.close_popovers();
                                             sh.desktop.open_menubar_menu = next;
@@ -3875,7 +3916,9 @@ pub fn CranosApp(handle: UiHandle) {
                     }
 
                     // Global System Menu Bar: Focused App MenuBar Dropdown Popover (top-left)
-                    if let Some((mb_owner, m_idx)) = open_menubar_menu
+                    if let Some((mb_owner, m_idx, mb_focus_gen, mb_menu_rev)) = open_menubar_menu
+                        && mb_focus_gen == cur_focus_gen
+                        && mb_menu_rev == cranpose::menu_host::revision()
                         && let Some(menu) = host_menu_bars_ws
                             .iter()
                             .find(|b| b.owner == mb_owner)
@@ -3911,6 +3954,8 @@ pub fn CranosApp(handle: UiHandle) {
                                     HostMenuTarget::MenuBar {
                                         owner: mb_owner,
                                         menu_index: m_idx,
+                                        focus_gen: mb_focus_gen,
+                                        menu_rev: mb_menu_rev,
                                     },
                                     Rc::clone(&s_mb),
                                 );
@@ -4581,7 +4626,12 @@ pub fn CranosApp(handle: UiHandle) {
 #[derive(Clone, Copy)]
 enum HostMenuTarget {
     Tray(u64),
-    MenuBar { owner: u64, menu_index: usize },
+    MenuBar {
+        owner: u64,
+        menu_index: usize,
+        focus_gen: u64,
+        menu_rev: u64,
+    },
 }
 
 fn count_menu_entries(entries: &[cranpose::menu_host::MenuEntry]) -> usize {
@@ -4657,10 +4707,19 @@ fn HostMenuEntriesView(
                             HostMenuTarget::Tray(owner) => {
                                 let _ = cranpose::menu_host::invoke_tray_entry(owner, &p_clk);
                             }
-                            HostMenuTarget::MenuBar { owner, menu_index } => {
-                                let _ = cranpose::menu_host::invoke_menu_bar_entry(
-                                    owner, menu_index, &p_clk,
-                                );
+                            HostMenuTarget::MenuBar {
+                                owner,
+                                menu_index,
+                                focus_gen,
+                                menu_rev,
+                            } => {
+                                let valid = s_clk.borrow().desktop.focus_gen == focus_gen
+                                    && cranpose::menu_host::revision() == menu_rev;
+                                if valid {
+                                    let _ = cranpose::menu_host::invoke_menu_bar_entry(
+                                        owner, menu_index, &p_clk,
+                                    );
+                                }
                             }
                         }
                         let mut sh = s_clk.borrow_mut();
@@ -4716,10 +4775,19 @@ fn HostMenuEntriesView(
                             HostMenuTarget::Tray(owner) => {
                                 let _ = cranpose::menu_host::invoke_tray_entry(owner, &p_clk);
                             }
-                            HostMenuTarget::MenuBar { owner, menu_index } => {
-                                let _ = cranpose::menu_host::invoke_menu_bar_entry(
-                                    owner, menu_index, &p_clk,
-                                );
+                            HostMenuTarget::MenuBar {
+                                owner,
+                                menu_index,
+                                focus_gen,
+                                menu_rev,
+                            } => {
+                                let valid = s_clk.borrow().desktop.focus_gen == focus_gen
+                                    && cranpose::menu_host::revision() == menu_rev;
+                                if valid {
+                                    let _ = cranpose::menu_host::invoke_menu_bar_entry(
+                                        owner, menu_index, &p_clk,
+                                    );
+                                }
                             }
                         }
                         let mut sh = s_clk.borrow_mut();

@@ -5,6 +5,7 @@ use crate::desktop_apps::{DeBtn, DeCheckbox, de_txt};
 use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
+use cranos_runtime::focus_contract::PointerButtonCode;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
@@ -1047,6 +1048,71 @@ pub fn keyboard(d: &DesktopState, ev: InputEvent) -> bool {
     true
 }
 
+/// Maps a [`KeyCode`] to its Linux evdev key code for recipient tracking and blur release.
+pub fn keycode_to_linux_evdev(key: KeyCode) -> Option<u32> {
+    match key {
+        KeyCode::Escape => Some(1),
+        KeyCode::Enter => Some(28),
+        KeyCode::Backspace => Some(14),
+        KeyCode::Tab => Some(15),
+        KeyCode::Left => Some(105),
+        KeyCode::Right => Some(106),
+        KeyCode::Up => Some(103),
+        KeyCode::Down => Some(108),
+        KeyCode::Delete => Some(111),
+        KeyCode::Home => Some(102),
+        KeyCode::End => Some(107),
+        KeyCode::PageUp => Some(104),
+        KeyCode::PageDown => Some(109),
+        KeyCode::F1 => Some(59),
+        KeyCode::F2 => Some(60),
+        KeyCode::F3 => Some(61),
+        KeyCode::F4 => Some(62),
+        KeyCode::F5 => Some(63),
+        KeyCode::F6 => Some(64),
+        KeyCode::F7 => Some(65),
+        KeyCode::F8 => Some(66),
+        KeyCode::F9 => Some(67),
+        KeyCode::F10 => Some(68),
+        KeyCode::F11 => Some(87),
+        KeyCode::F12 => Some(88),
+        KeyCode::F13 => Some(183),
+        KeyCode::PrintScreen => Some(99),
+        KeyCode::Char(' ') => Some(57),
+        KeyCode::Char(c) => {
+            let c = c.to_ascii_lowercase();
+            for (plain, shifted, base) in [
+                ("1234567890-=", "!@#$%^&*()_+", 2),
+                ("qwertyuiop[]", "QWERTYUIOP{}", 16),
+                ("asdfghjkl;'`", "ASDFGHJKL:\"~", 30),
+                ("\\", "|", 43),
+                ("zxcvbnm,./", "ZXCVBNM<>?", 44),
+            ] {
+                if let Some(i) = plain.find(c).or_else(|| shifted.find(c)) {
+                    return Some(base + i as u32);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Sends a targeted key-up for a specific Linux evdev key code to the active guest on blur.
+pub fn release_guest_evdev_key(code: u32) {
+    let mut slot = windows();
+    let Some(w) = slot.items.last_mut() else {
+        return;
+    };
+    if w.channel.id.instance == 0 {
+        return;
+    }
+    let id = w.channel.id;
+    let now = cpu::now_nanos();
+    w.channel.push(id, KEY, code, 0, now);
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
+}
+
 fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
     let mut slot = windows();
     if slot.menu { return; }
@@ -1065,8 +1131,12 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
     let y = ((pos.y * fh as f32 / vh as f32) as u32).min(fh - 1);
     let now = cpu::now_nanos();
     let button = match kind {
-        PointerEventKind::Down => Some(1),
-        PointerEventKind::Up | PointerEventKind::Cancel => Some(0),
+        PointerEventKind::Down => Some((PointerButtonCode::Primary.linux_code(), 1)),
+        PointerEventKind::Up | PointerEventKind::Cancel => {
+            Some((PointerButtonCode::Primary.linux_code(), 0))
+        }
+        PointerEventKind::ButtonDown(btn) => Some((pointer_button_linux_code(btn), 1)),
+        PointerEventKind::ButtonUp(btn) => Some((pointer_button_linux_code(btn), 0)),
         PointerEventKind::Move | PointerEventKind::Scroll => None,
         _ => return,
     };
@@ -1081,11 +1151,21 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
             }
         }
     }
-    if let Some(pressed) = button {
-        w.channel.push(id, BUTTON, 272, pressed, now);
+    if let Some((btn_code, pressed)) = button {
+        w.channel.push(id, BUTTON, btn_code, pressed, now);
     }
     drop(slot);
     crate::gpu_bridge::wake_smp_client_vcpu();
+}
+
+fn pointer_button_linux_code(btn: cranpose_foundation::PointerButton) -> u32 {
+    match btn {
+        cranpose_foundation::PointerButton::Primary => PointerButtonCode::Primary.linux_code(),
+        cranpose_foundation::PointerButton::Secondary => PointerButtonCode::Secondary.linux_code(),
+        cranpose_foundation::PointerButton::Middle => PointerButtonCode::Middle.linux_code(),
+        cranpose_foundation::PointerButton::Back => PointerButtonCode::Back.linux_code(),
+        cranpose_foundation::PointerButton::Forward => PointerButtonCode::Forward.linux_code(),
+    }
 }
 
 /// Apply lifecycle transitions and consume only the latest complete frame.

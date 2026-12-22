@@ -54,6 +54,19 @@ def package(path, payload):
     archive(path, [(".PKGINFO", info), ("usr/bin/hello", payload)])
 
 
+def write_database(path, packages):
+    """Write a pacman database that matches the published files, as any mirror can."""
+    entries = []
+    for file, name, version, arch in packages:
+        data = file.read_bytes()
+        fields = {"FILENAME": file.name, "NAME": name, "VERSION": version, "ARCH": arch,
+                  "PACKAGER": "Test <packager@example.org>", "CSIZE": len(data), "ISIZE": 6,
+                  "SHA256SUM": hashlib.sha256(data).hexdigest()}
+        desc = "".join(f"%{key}%\n{value}\n\n" for key, value in fields.items())
+        entries.append((f"{name}-{version}/desc", desc.encode()))
+    archive(path, entries)
+
+
 @unittest.skipIf(MISSING and not os.environ.get("CI"), f"needs {', '.join(MISSING)}")
 class SignatureTests(unittest.TestCase):
     @classmethod
@@ -109,15 +122,8 @@ class SignatureTests(unittest.TestCase):
         if altered:
             # The mirror changes one byte of the program and leaves a well-formed package.
             package(published, b"jello\n")
-        # The mirror also controls the database. Its checksum always matches the file.
-        data = published.read_bytes()
-        fields = {"FILENAME": PACKAGE, "NAME": "hello", "VERSION": "1.0-1", "ARCH": "any",
-                  "PACKAGER": "Test <packager@example.org>", "CSIZE": len(data), "ISIZE": 6,
-                  "SHA256SUM": hashlib.sha256(data).hexdigest()}
-        desc = "".join(f"%{key}%\n{value}\n\n" for key, value in fields.items()).encode()
-        archive(root / "mirror/extra/extra.db", [("hello-1.0-1/desc", desc)])
-        other = desc.replace(b"hello", b"other")
-        archive(root / "mirror/core/core.db", [("other-1.0-1/desc", other)])
+        write_database(root / "mirror/extra/extra.db", [(published, "hello", "1.0-1", "any")])
+        write_database(root / "mirror/core/core.db", [(published, "other", "1.0-1", "any")])
 
         job = root / "job.json"
         job.write_text(json.dumps({"package": "hello", "job_id": 7}))

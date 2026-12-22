@@ -2430,9 +2430,9 @@ pub async fn boot_uefi_vm_http(
                     set_irr_bit(&mut lapic_irr, deliv.vector);
                 }
             }
-            if (exec.vbe.enable & 1) != 0
-                && now_ns.saturating_sub(last_fb_present_ns) >= FB_PRESENT_INTERVAL_NS
-            {
+            if (exec.vbe.enable & 1) == 0 {
+                fb_buf.invalidate();
+            } else if now_ns.saturating_sub(last_fb_present_ns) >= FB_PRESENT_INTERVAL_NS {
                 match blit_bochs_fb_to_window(
                     sess.0,
                     &exec.vbe,

@@ -384,3 +384,120 @@ fn bochs_fb_skips_identical_frames_but_catches_far_pixel_and_mode_change() {
         .unwrap();
     assert_eq!((w, h, changed), (480, 640, true));
 }
+
+#[test]
+fn cow_overlay_writes_are_atomic_on_capacity_or_edge_backing_failure() {
+    // 1. Capacity exceeded on multi-page write must not install page 0.
+    let mut small = CowOverlay::new(1);
+    assert!(!small.write_range(0, &[0x55u8; 8192], |_, _| true));
+    assert_eq!(small.page_count(), 0);
+    let mut check = [0u8; 4096];
+    assert!(small.read_range(0, &mut check, |_, dst| {
+        dst.fill(0x11);
+        true
+    }));
+    assert_eq!(check, [0x11u8; 4096]);
+
+    // 2. Partial dirty page 0 + full clean page 1 + partial clean page 2 whose backing read fails
+    //    must leave page 0 untouched and install neither page 1 nor page 2.
+    let mut ov = CowOverlay::new(4);
+    assert!(ov.write_range(0, &[0xAAu8; 4096], |_, _| true));
+    assert_eq!(ov.page_count(), 1);
+
+    let mut backing_calls = Vec::new();
+    let payload = [0x33u8; 5120]; // bytes 3584..8704 => page 0 tail (512B), full page 1 (4096B), page 2 head (512B)
+    assert!(!ov.write_range(3584, &payload, |off, _| {
+        backing_calls.push(off);
+        false
+    }));
+    assert_eq!(backing_calls, vec![8192], "only clean partial page 2 should read backing");
+    assert_eq!(ov.page_count(), 1, "failed write must not install page 1 or page 2");
+
+    let mut page0 = [0u8; 4096];
+    assert!(ov.read_range(0, &mut page0, |_, _| panic!("page 0 should still be dirty")));
+    assert_eq!(page0, [0xAAu8; 4096], "page 0 must be completely unchanged on failed write");
+
+    // 3. When page 2 backing read succeeds, full interior page 1 still skips backing read.
+    let mut ok_calls = Vec::new();
+    assert!(ov.write_range(3584, &payload, |off, dst| {
+        ok_calls.push(off);
+        dst.fill(0x77);
+        true
+    }));
+    assert_eq!(ok_calls, vec![8192]);
+    assert_eq!(ov.page_count(), 3);
+    let mut verify = [0u8; 3 * 4096];
+    assert!(ov.read_range(0, &mut verify, |_, _| panic!("all 3 pages are now in overlay")));
+    assert_eq!(&verify[..3584], &[0xAAu8; 3584]);
+    assert_eq!(&verify[3584..8704], &[0x33u8; 5120]);
+    assert_eq!(&verify[8704..], &[0x77u8; 3584]);
+}
+
+#[test]
+fn bochs_fb_validates_full_rectangle_and_invalidates_on_oob_or_disable() {
+    use cranos_runtime::win_platform::BOCHS_FB_SIZE;
+
+    let mut vbe = BochsVbe::new();
+    vbe.xres = 1024;
+    vbe.yres = 480;
+    vbe.virt_width = 1024;
+    vbe.bpp = 32;
+    vbe.enable = 1;
+    vbe.y_offset = 3616; // 3616*4096 + 480*4096 == 4096*4096 == 16 MiB exact end
+
+    let mut fb = BochsFbBuffer::new();
+    let pattern_reader = |off: usize, dst: &mut [u8]| {
+        assert!(off + dst.len() <= BOCHS_FB_SIZE as usize);
+        let row = (off / 4096) as u8;
+        dst.fill(row);
+    };
+
+    // Exact 16 MiB boundary succeeds.
+    assert_eq!(fb.update(&vbe, pattern_reader), Some((1024, 480, true)));
+    let snap_valid = fb.rgba().to_vec();
+    assert_eq!(fb.update(&vbe, pattern_reader), Some((1024, 480, false)));
+
+    // y_offset = 3617 overflows 16 MiB on the bottom row: must return None without reading or mutating cached rows.
+    vbe.y_offset = 3617;
+    assert_eq!(
+        fb.update(&vbe, |_, _| panic!("out-of-bounds y_offset must reject before reading VRAM")),
+        None
+    );
+    assert_eq!(fb.rgba(), snap_valid.as_slice());
+
+    // Returning to valid y_offset = 3616 after invalidation must report changed=true even with identical bytes.
+    vbe.y_offset = 3616;
+    assert_eq!(fb.update(&vbe, pattern_reader), Some((1024, 480, true)));
+
+    // x_offset + xres > virt_width (stride 1032, x_offset 9, xres 1024 => 1033 > 1032) must reject before reading.
+    vbe.y_offset = 0;
+    vbe.virt_width = 1032;
+    vbe.x_offset = 9;
+    assert_eq!(
+        fb.update(&vbe, |_, _| panic!("row-wrapping x_offset must reject before reading VRAM")),
+        None
+    );
+
+    // Valid x_offset = 8 (8 + 1024 == 1032) succeeds.
+    vbe.x_offset = 8;
+    let stride_reader = |off: usize, dst: &mut [u8]| {
+        assert!(off + dst.len() <= BOCHS_FB_SIZE as usize);
+        dst.fill(0x42);
+    };
+    assert_eq!(fb.update(&vbe, stride_reader), Some((1024, 480, true)));
+    assert_eq!(fb.update(&vbe, stride_reader), Some((1024, 480, false)));
+
+    // Disable then re-enable with identical guest bytes must invalidate and present the first re-enabled frame.
+    vbe.enable = 0;
+    assert_eq!(fb.update(&vbe, stride_reader), None);
+    vbe.enable = 1;
+    assert_eq!(fb.update(&vbe, stride_reader), Some((1024, 480, true)));
+    assert_eq!(fb.update(&vbe, stride_reader), Some((1024, 480, false)));
+
+    // Same-slice register disable + re-enable via Bochs DISPI port (without an intervening update)
+    // must also present the first re-enabled frame even with identical bytes.
+    vbe.write_index(0x4);
+    vbe.write_data(0);
+    vbe.write_data(1);
+    assert_eq!(fb.update(&vbe, stride_reader), Some((1024, 480, true)));
+}

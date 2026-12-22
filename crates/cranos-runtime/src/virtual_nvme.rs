@@ -174,33 +174,88 @@ impl CowOverlay {
         true
     }
 
-    /// Writes `src` into the overlay starting at `byte_off`, populating clean partial pages
-    /// via `read_backing` and skipping backing reads for full 4 KiB aligned overwrites.
+    /// Atomically writes `src` into the overlay starting at `byte_off`.
+    ///
+    /// Checks `max_pages` capacity and stages any clean partial edge pages (first/last) via
+    /// `read_backing` before mutating existing pages or installing new ones, so a capacity or
+    /// backing-read failure leaves the overlay completely unchanged. Aligned full 4 KiB pages
+    /// still skip backing reads.
     pub fn write_range<F>(&mut self, byte_off: u64, src: &[u8], mut read_backing: F) -> bool
     where
         F: FnMut(u64, &mut [u8]) -> bool,
     {
+        if src.is_empty() {
+            return true;
+        }
+        let Some(end_off) = byte_off.checked_add(src.len() as u64) else {
+            return false;
+        };
+        let first_page = byte_off >> 12;
+        let last_page = (end_off - 1) >> 12;
+
+        // 1. Validate overlay page capacity up front so partial writes never commit.
+        let mut new_pages = 0usize;
+        let mut p = first_page;
+        while p <= last_page {
+            if !self.pages.contains_key(&p) {
+                new_pages = new_pages.saturating_add(1);
+                if self.pages.len().saturating_add(new_pages) > self.max_pages {
+                    return false;
+                }
+            }
+            if p == u64::MAX {
+                break;
+            }
+            p += 1;
+        }
+
+        // 2. Stage clean partial first/last pages before mutating any existing overlay state.
+        let first_off = (byte_off & 4095) as usize;
+        let first_take = src.len().min(4096 - first_off);
+        let mut staged_first =
+            if !self.pages.contains_key(&first_page) && (first_off != 0 || first_take != 4096) {
+                let mut page = Box::new([0u8; 4096]);
+                if !read_backing(first_page.saturating_mul(4096), &mut *page) {
+                    return false;
+                }
+                Some(page)
+            } else {
+                None
+            };
+
+        let last_len = ((end_off - 1) & 4095) as usize + 1;
+        let mut staged_last =
+            if last_page != first_page && !self.pages.contains_key(&last_page) && last_len < 4096 {
+                let mut page = Box::new([0u8; 4096]);
+                if !read_backing(last_page.saturating_mul(4096), &mut *page) {
+                    return false;
+                }
+                Some(page)
+            } else {
+                None
+            };
+
+        // 3. Commit all pages infallibly now that capacity and edge reads succeeded.
         let mut off = byte_off;
         let mut pos = 0usize;
         while pos < src.len() {
             let page_idx = off >> 12;
             let page_off = (off & 4095) as usize;
             let take = (src.len() - pos).min(4096 - page_off);
-            if !self.pages.contains_key(&page_idx) {
-                if self.pages.len() >= self.max_pages {
-                    return false;
-                }
-                let mut page = Box::new([0u8; 4096]);
-                if (page_off != 0 || take != 4096)
-                    && !read_backing(page_idx.saturating_mul(4096), &mut *page)
+            let page = self.pages.entry(page_idx).or_insert_with(|| {
+                if page_idx == first_page
+                    && let Some(p) = staged_first.take()
                 {
-                    return false;
+                    p
+                } else if page_idx == last_page
+                    && let Some(p) = staged_last.take()
+                {
+                    p
+                } else {
+                    Box::new([0u8; 4096])
                 }
-                self.pages.insert(page_idx, page);
-            }
-            if let Some(page) = self.pages.get_mut(&page_idx) {
-                page[page_off..page_off + take].copy_from_slice(&src[pos..pos + take]);
-            }
+            });
+            page[page_off..page_off + take].copy_from_slice(&src[pos..pos + take]);
             off = off.saturating_add(take as u64);
             pos += take;
         }

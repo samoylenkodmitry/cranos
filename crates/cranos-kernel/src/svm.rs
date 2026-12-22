@@ -500,6 +500,16 @@ pub(crate) unsafe fn handle_storage_svc_send(
     gva: u64,
     len: usize,
 ) -> Option<u64> {
+    let reply = unsafe { read_storage_svc_reply(mem, cr3, gva, len) };
+    crate::storage_bridge::handle_send(reply).then_some(0)
+}
+
+unsafe fn read_storage_svc_reply(
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    len: usize,
+) -> Option<([u8; cranos_runtime::vfs_bridge::HEADER_BYTES], Vec<u8>)> {
     if !(cranos_runtime::vfs_bridge::HEADER_BYTES
         ..=cranos_runtime::vfs_bridge::MAX_VFS_BULK_BUF_BYTES)
         .contains(&len)
@@ -508,8 +518,10 @@ pub(crate) unsafe fn handle_storage_svc_send(
     }
     let mut hdr = [0u8; cranos_runtime::vfs_bridge::HEADER_BYTES];
     unsafe { read_guest_user_bytes(mem, cr3, gva, &mut hdr)? };
-    let pay_len = (u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize)
-        .min(len - cranos_runtime::vfs_bridge::HEADER_BYTES);
+    let pay_len = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
+    if pay_len > len - cranos_runtime::vfs_bridge::HEADER_BYTES {
+        return None;
+    }
     let mut payload = alloc::vec![0u8; pay_len];
     if pay_len > 0 {
         unsafe {
@@ -521,7 +533,7 @@ pub(crate) unsafe fn handle_storage_svc_send(
             )?;
         }
     }
-    Some(if crate::storage_bridge::handle_send(&hdr, payload) { 0 } else { u64::MAX })
+    Some((hdr, payload))
 }
 
 pub(crate) fn handle_zygote_hello(binding: cranos_runtime::surface::Binding, caps: u32) -> u64 {

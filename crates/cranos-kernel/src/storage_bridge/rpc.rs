@@ -1,0 +1,155 @@
+//! One host caller at a time shares the VFS2 buffer with one storage worker.
+//! All state changes hold the frame lock. Pollers can check the atomic state
+//! without taking that lock on every spin or every idle guest hypercall.
+
+use crate::sync::SpinMutex;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+use cranos_runtime::vfs_bridge::STATUS_EIO;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum RpcState {
+    Idle = 0,
+    RequestReady = 1,
+    InFlight = 2,
+    ReplyReady = 3,
+    Aborted = 4,
+}
+
+/// Arguments and payload of a single VFS2 operation.
+#[derive(Debug)]
+pub struct VfsMessage {
+    pub status: i16,
+    pub arg0: u64,
+    pub arg1: u32,
+    pub aux0: u32,
+    pub aux1: u32,
+    pub payload: Vec<u8>,
+}
+
+struct Frame {
+    generation: u64,
+    op: u16,
+    data: Option<VfsMessage>,
+    // VFS2 has no request ID. After a timeout the worker still owes one
+    // SEND for its last RECV. No later RECV may overtake that reply.
+    discard_reply: bool,
+}
+
+impl Frame {
+    const fn empty(generation: u64) -> Self {
+        Self {
+            generation,
+            op: 0,
+            data: None,
+            discard_reply: false,
+        }
+    }
+}
+
+pub(super) struct RpcMailbox {
+    state: AtomicU32,
+    frame: SpinMutex<Frame>,
+}
+
+impl RpcMailbox {
+    pub(super) const fn new() -> Self {
+        Self {
+            state: AtomicU32::new(RpcState::Aborted as u32),
+            frame: SpinMutex::new(Frame::empty(0)),
+        }
+    }
+
+    pub(super) fn start(&self, generation: u64) {
+        let mut frame = self.frame.lock();
+        *frame = Frame::empty(generation);
+        self.state.store(RpcState::Idle as u32, Ordering::Release);
+    }
+
+    pub(super) fn abort(&self, generation: u64) {
+        let frame = self.frame.lock();
+        if frame.generation == generation {
+            self.state
+                .store(RpcState::Aborted as u32, Ordering::Release);
+        }
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == RpcState::RequestReady as u32
+    }
+
+    pub(super) fn submit(&self, generation: u64, op: u16, data: VfsMessage) -> Result<(), i16> {
+        let mut frame = self.frame.lock();
+        if frame.generation != generation
+            || self.state.load(Ordering::Relaxed) != RpcState::Idle as u32
+        {
+            return Err(STATUS_EIO);
+        }
+        frame.op = op;
+        frame.data = Some(data);
+        // The sender checks SERVICE_POLLING next. The sleeping vCPU clears
+        // that flag before its final pending() check. Order both pairs so
+        // at least one CPU observes the other CPU's store.
+        self.state
+            .store(RpcState::RequestReady as u32, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub(super) fn receive(&self) -> Option<(u16, VfsMessage)> {
+        if !self.pending() {
+            return None;
+        }
+        let mut frame = self.frame.lock();
+        if !self.pending() || frame.discard_reply {
+            return None;
+        }
+        let data = frame.data.take()?;
+        self.state
+            .store(RpcState::InFlight as u32, Ordering::Release);
+        Some((frame.op, data))
+    }
+
+    /// The service advances to its next receive even if SEND fails to copy
+    /// guest memory. A failed SEND consumes the outstanding reply too.
+    pub(super) fn complete(&self, reply: Option<(u16, VfsMessage)>) -> bool {
+        let mut frame = self.frame.lock();
+        if core::mem::take(&mut frame.discard_reply) {
+            return false;
+        }
+        if self.state.load(Ordering::Relaxed) != RpcState::InFlight as u32 {
+            return false;
+        }
+        frame.data = reply.and_then(|(op, data)| (op == frame.op).then_some(data));
+        self.state
+            .store(RpcState::ReplyReady as u32, Ordering::Release);
+        frame.data.is_some()
+    }
+
+    /// A published reply wins a concurrent timeout. A stopped session stays
+    /// aborted until a new storage VM starts.
+    pub(super) fn poll(&self, generation: u64, expired: bool) -> Option<Result<VfsMessage, i16>> {
+        let state = self.state.load(Ordering::Acquire);
+        if !expired
+            && (state == RpcState::RequestReady as u32 || state == RpcState::InFlight as u32)
+        {
+            return None;
+        }
+        let mut frame = self.frame.lock();
+        let state = self.state.load(Ordering::Relaxed);
+        if frame.generation != generation || state == RpcState::Aborted as u32 {
+            return Some(Err(STATUS_EIO));
+        }
+        let result = if state == RpcState::ReplyReady as u32 {
+            frame.data.take().ok_or(STATUS_EIO)
+        } else {
+            if state == RpcState::InFlight as u32 {
+                frame.discard_reply = true;
+            }
+            frame.data = None;
+            Err(STATUS_EIO)
+        };
+        self.state.store(RpcState::Idle as u32, Ordering::Release);
+        Some(result)
+    }
+}

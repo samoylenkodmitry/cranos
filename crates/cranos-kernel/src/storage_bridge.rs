@@ -23,6 +23,9 @@ use cranos_runtime::vfs_bridge::{
 
 use crate::sync::SpinMutex;
 
+mod rpc;
+use rpc::{RpcMailbox, VfsMessage};
+
 /// `storage-service` handshake registering mounted `(vol_name, rw)` partitions.
 pub(crate) const HC_STORAGE_SVC_HELLO: u64 = 0xC4A0_0015;
 /// `storage-service` poll/fetch of the next host-validated `VFS2` request frame.
@@ -183,52 +186,8 @@ impl StoragePartBlkChannel {
 
 pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChannel::new();
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RpcState {
-    Idle = 0,
-    RequestReady = 1,
-    InFlight = 2,
-    ReplyReady = 3,
-    Aborted = 4,
-}
-
-struct RpcFrame {
-    op: u16,
-    status: i16,
-    arg0: u64,
-    arg1: u32,
-    aux0: u32,
-    aux1: u32,
-    payload: Vec<u8>,
-}
-
-impl RpcFrame {
-    const fn empty() -> Self {
-        Self {
-            op: 0,
-            status: 0,
-            arg0: 0,
-            arg1: 0,
-            aux0: 0,
-            aux1: 0,
-            payload: Vec::new(),
-        }
-    }
-}
-
-/// Result returned by `storage-service` for one host-validated `VFS2` POSIX RPC.
-pub struct ServiceVfsReply {
-    pub status: i16,
-    pub arg0: u64,
-    pub arg1: u32,
-    pub aux0: u32,
-    pub aux1: u32,
-    pub payload: Vec<u8>,
-}
-
 static RPC_CALLER_LOCK: SpinMutex<()> = SpinMutex::new(());
-static RPC_STATE: AtomicU32 = AtomicU32::new(RpcState::Idle as u32);
-static RPC_FRAME: SpinMutex<RpcFrame> = SpinMutex::new(RpcFrame::empty());
+static RPC: RpcMailbox = RpcMailbox::new();
 
 fn wake_service_vcpu0() {
     if SERVICE_POLLING.load(Ordering::SeqCst) {
@@ -255,7 +214,7 @@ pub(crate) fn set_service_polling(polling: bool) {
 
 #[inline]
 pub(crate) fn has_pending_rpc_for_service() -> bool {
-    RPC_STATE.load(Ordering::Acquire) == RpcState::RequestReady as u32
+    RPC.pending()
 }
 
 #[inline]
@@ -365,8 +324,8 @@ pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
     SERVICE_READY.store(false, Ordering::Release);
     SERVICE_STOPPING.store(false, Ordering::Release);
     STORAGE_PART_BLK_CHANNEL.reset();
-    RPC_STATE.store(RpcState::Idle as u32, Ordering::Release);
     let (generation, slots) = LEASES.lock().claim_partitions_for_service();
+    RPC.start(generation);
     ACTIVE_GEN.store(generation, Ordering::Release);
     (generation, slots)
 }
@@ -378,7 +337,7 @@ pub(crate) fn end_service_session(generation: u64) {
     SERVICE_POLLING.store(false, Ordering::SeqCst);
     set_service_wake_target(None, None);
     STORAGE_PART_BLK_CHANNEL.abort();
-    RPC_STATE.store(RpcState::Aborted as u32, Ordering::Release);
+    RPC.abort(generation);
     let _ = LEASES.lock().release_service_generation(generation);
     let _ = ACTIVE_GEN.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
 }
@@ -422,62 +381,45 @@ pub(crate) fn handle_hello(report: &[u8]) -> u64 {
 }
 
 /// Handles `HC_STORAGE_SVC_RECV`: copies the pending `VFS2` request frame to the service buffer.
-/// Returns `Some(total_bytes)` when a request was delivered, or `None` when idle.
 pub(crate) fn handle_recv(max_buf: usize) -> Option<(Vec<u8>, [u8; HEADER_BYTES])> {
-    if RPC_STATE
-        .compare_exchange(
-            RpcState::RequestReady as u32,
-            RpcState::InFlight as u32,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return None;
-    }
-    let frame = RPC_FRAME.lock();
+    let (op, mut frame) = RPC.receive()?;
     let max_pay = max_buf.saturating_sub(HEADER_BYTES).min(MAX_VFS_BULK_PAYLOAD_BYTES);
-    let take = frame.payload.len().min(max_pay);
+    frame.payload.truncate(max_pay);
     let hdr = cranos_runtime::vfs_bridge::encode_reply_header_v2(
         cranos_runtime::vfs_bridge::VfsReplyHeader {
             magic: VFS2_MAGIC,
-            op: frame.op,
+            op,
             status: STATUS_OK,
             arg0: frame.arg0,
             arg1: frame.arg1,
-            payload_len: take,
+            payload_len: frame.payload.len(),
             aux0: frame.aux0,
             aux1: frame.aux1,
         },
     );
-    let payload = frame.payload[..take].to_vec();
-    Some((payload, hdr))
+    Some((frame.payload, hdr))
 }
 
 /// Handles `HC_STORAGE_SVC_SEND`: records the reply frame and wakes the waiting BSP caller.
-pub(crate) fn handle_send(hdr: &[u8; HEADER_BYTES], payload: Vec<u8>) -> bool {
-    if RPC_STATE.load(Ordering::Acquire) != RpcState::InFlight as u32 {
-        return false;
-    }
-    let op = u16::from_le_bytes([hdr[4], hdr[5]]);
-    let status = i16::from_le_bytes([hdr[6], hdr[7]]);
-    let arg0 = u64::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]]);
-    let arg1 = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
-    let aux0 = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
-    let aux1 = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
-    {
-        let mut frame = RPC_FRAME.lock();
-        frame.op = op;
-        frame.status = status;
-        frame.arg0 = arg0;
-        frame.arg1 = arg1;
-        frame.aux0 = aux0;
-        frame.aux1 = aux1;
-        frame.payload = payload;
-    }
-    RPC_STATE.store(RpcState::ReplyReady as u32, Ordering::Release);
+pub(crate) fn handle_send(reply: Option<([u8; HEADER_BYTES], Vec<u8>)>) -> bool {
+    let message = reply.and_then(|(hdr, payload)| {
+        if hdr[..4] != VFS2_MAGIC.to_le_bytes() {
+            return None;
+        }
+        let op = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let data = VfsMessage {
+            status: i16::from_le_bytes([hdr[6], hdr[7]]),
+            arg0: u64::from_le_bytes(hdr[8..16].try_into().ok()?),
+            arg1: u32::from_le_bytes(hdr[16..20].try_into().ok()?),
+            aux0: u32::from_le_bytes(hdr[24..28].try_into().ok()?),
+            aux1: u32::from_le_bytes(hdr[28..32].try_into().ok()?),
+            payload,
+        };
+        Some((op, data))
+    });
+    let accepted = RPC.complete(message);
     crate::smp::wake_bsp();
-    true
+    accepted
 }
 
 /// Executes one host-validated `VFS2` POSIX RPC on `storage-service`, pumping
@@ -491,63 +433,44 @@ pub fn execute_vfs2_rpc(
     aux0: u32,
     aux1: u32,
     payload: Vec<u8>,
-) -> Result<ServiceVfsReply, i16> {
-    if op != OP_SYNC_UNMOUNT {
-        let Some((_, rw)) = active_service_vol(vol_name) else {
+) -> Result<VfsMessage, i16> {
+    let _serial = RPC_CALLER_LOCK.lock();
+    let generation = if op == OP_SYNC_UNMOUNT {
+        if !SERVICE_READY.load(Ordering::Acquire) {
+            return Err(STATUS_EIO);
+        }
+        ACTIVE_GEN.load(Ordering::Acquire)
+    } else {
+        let Some((generation, rw)) = active_service_vol(vol_name) else {
             return Err(STATUS_EIO);
         };
         if require_rw && !rw {
             return Err(STATUS_EROFS);
         }
-    } else if !SERVICE_READY.load(Ordering::Acquire) {
-        return Err(STATUS_EIO);
-    }
-
-    let _serial = RPC_CALLER_LOCK.lock();
-    if RPC_STATE.load(Ordering::Acquire) == RpcState::Aborted as u32 {
-        return Err(STATUS_EIO);
-    }
-    {
-        let mut frame = RPC_FRAME.lock();
-        frame.op = op;
-        frame.status = STATUS_OK;
-        frame.arg0 = arg0;
-        frame.arg1 = arg1;
-        frame.aux0 = aux0;
-        frame.aux1 = aux1;
-        frame.payload = payload;
-    }
-    RPC_STATE.store(RpcState::RequestReady as u32, Ordering::Release);
+        generation
+    };
+    let request = VfsMessage {
+        status: STATUS_OK,
+        arg0,
+        arg1,
+        aux0,
+        aux1,
+        payload,
+    };
+    RPC.submit(generation, op, request)?;
     wake_service_vcpu0();
 
     let deadline_ns = crate::cpu::now_nanos().saturating_add(15_000_000_000);
     let mut last_power_ns = crate::cpu::now_nanos();
     loop {
         while STORAGE_PART_BLK_CHANNEL.service_once() {}
-        let st = RPC_STATE.load(Ordering::Acquire);
-        if st == RpcState::ReplyReady as u32 {
-            let reply = {
-                let mut frame = RPC_FRAME.lock();
-                ServiceVfsReply {
-                    status: frame.status,
-                    arg0: frame.arg0,
-                    arg1: frame.arg1,
-                    aux0: frame.aux0,
-                    aux1: frame.aux1,
-                    payload: core::mem::take(&mut frame.payload),
-                }
-            };
-            RPC_STATE.store(RpcState::Idle as u32, Ordering::Release);
-            return Ok(reply);
-        }
         let now = crate::cpu::now_nanos();
+        if let Some(result) = RPC.poll(generation, now >= deadline_ns) {
+            return result;
+        }
         if now.saturating_sub(last_power_ns) >= 250_000_000 {
             let _ = crate::power::tick(true);
             last_power_ns = now;
-        }
-        if st == RpcState::Aborted as u32 || now >= deadline_ns {
-            RPC_STATE.store(RpcState::Idle as u32, Ordering::Release);
-            return Err(STATUS_EIO);
         }
         core::hint::spin_loop();
     }

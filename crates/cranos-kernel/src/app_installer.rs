@@ -455,7 +455,8 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     if !valid_package_name(&opts.package) {
         return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
     }
-    let used = plan_install(&live_window::catalog(), &package_image(&opts.package))?;
+    let image = package_image(&opts.package);
+    let used = plan_install(&live_window::catalog(), &image)?;
     let job_id = {
         let mut st = STATE.lock();
         st.job_seq = st.job_seq.saturating_add(1);
@@ -473,6 +474,8 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         "job_id": job_id,
         "package": opts.package,
         "source": opts.source.as_str(),
+        "image": image,
+        "program": used.program,
         "target_container": opts.target_container,
         "target_image": target_image,
         "web": opts.web || used.web,

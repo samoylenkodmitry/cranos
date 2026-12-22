@@ -552,30 +552,41 @@ pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
     Ok(out)
 }
 
-/// Guest support that the in-guest package builder can put into an image.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ImageSupport {
+/// The parts of a package image used by its existing entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageUse {
+    pub program: Option<String>,
     pub web: bool,
     pub audio: bool,
     pub venus: bool,
 }
 
-/// Returns the image name that `pkgbuilder.sh` gives to `package`.
+/// Returns the image name of an installed package. Two packages never share a name, also on a
+/// volume that ignores case: `_` starts an escape for each character outside of `[a-z0-9-]`.
 pub fn package_image(package: &str) -> String {
-    let id = package.chars().map(|c| {
-        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' }
-    });
-    "pkg_".chars().chain(id).collect()
+    let mut image = String::from("pkg_");
+    for c in package.chars() {
+        match c {
+            '_' => image.push_str("__"),
+            '.' => image.push_str("_d"),
+            '+' => image.push_str("_p"),
+            '@' => image.push_str("_a"),
+            c => image.push(c),
+        }
+    }
+    image
 }
 
-/// Returns the support used by the existing entries of `image`. The installer calls it before a
-/// build replaces the installed file. An error means that the new image could not serve an entry,
-/// or that the catalog has no room for a new one.
-pub fn plan_install(entries: &[Entry], image: &str) -> Result<ImageSupport, String> {
-    let mut support = ImageSupport::default();
-    let mut program = None;
+/// Returns what a new build of `image` must keep for the existing entries. The installer calls it
+/// before a build replaces the installed file. An error means that the new image could not serve an
+/// entry, or that the catalog cannot take a new one.
+pub fn plan_install(entries: &[Entry], image: &str) -> Result<ImageUse, String> {
+    if !identifier(image) {
+        return Err(format!("The image name '{image}' is too long"));
+    }
+    let mut used = ImageUse::default();
     for entry in entries.iter().filter(|e| e.image == image) {
-        if program.get_or_insert(&entry.program) != &&entry.program {
+        if used.program.get_or_insert_with(|| entry.program.clone()) != &entry.program {
             return Err(format!("{image}.img serves more than one program. Rebuild it on a host."));
         }
         if entry.nvenc
@@ -589,14 +600,14 @@ pub fn plan_install(entries: &[Entry], image: &str) -> Result<ImageSupport, Stri
                 entry.label
             ));
         }
-        support.web |= entry.web;
-        support.audio |= entry.audio;
-        support.venus |= entry.render == Some(Backend::Venus);
+        used.web |= entry.web;
+        used.audio |= entry.audio;
+        used.venus |= entry.render == Some(Backend::Venus);
     }
-    if program.is_none() && entries.len() >= MAX_ENTRIES {
+    if used.program.is_none() && entries.len() >= MAX_ENTRIES {
         return Err(String::from("LINUX.CFG has no room for another container"));
     }
-    Ok(support)
+    Ok(used)
 }
 
 /// What [`register_install`] did with the catalog. Both variants carry the label in the catalog.
@@ -897,24 +908,26 @@ mod tests {
         assert!(parse(b"disk a+audio+audio A").is_err());
     }
 
-    const BARE: ImageSupport = ImageSupport { web: false, audio: false, venus: false };
-
     #[test]
     fn a_second_install_changes_no_entry_and_builds_the_support_in_use() {
-        for (catalog, support) in [
-            ("pkg_shop shop Mine", BARE),
-            ("pkg_shop shop+web+grants=off+mount=docs=/vol0/docs:ro+ports=27015-27050+ram=4096 Mine",
-             ImageSupport { web: true, ..BARE }),
-            ("pkg_shop shop+audio+vfs=ro+home=dir:/vol0/cranos/homes/pkg_shop Mine",
-             ImageSupport { audio: true, ..BARE }),
-            ("pkg_shop shop+home=00112233445566778899aabbccddeeff Mine", BARE),
-            ("pkg_shop shop CPU\npkg_shop shop+render=venus GPU", ImageSupport { venus: true, ..BARE }),
+        for (catalog, web, audio, venus) in [
+            ("pkg_shop shop Mine", false, false, false),
+            (
+                "pkg_shop shop+web+grants=off+mount=docs=/vol0/docs:ro+ports=27015-27050+ram=4096 Mine",
+                true,
+                false,
+                false,
+            ),
+            ("pkg_shop shop+audio+vfs=ro+home=dir:/vol0/cranos/homes/pkg_shop Mine", false, true, false),
+            ("pkg_shop shop+home=00112233445566778899aabbccddeeff Mine", false, false, false),
+            ("pkg_shop shop CPU\npkg_shop shop+render=venus GPU", false, false, true),
             // The needs of another image do not count.
-            ("pkg_shop shop Mine\nvr game+web+audio+render=venus+nvenc+vrbus Game", BARE),
+            ("pkg_shop shop Mine\nvr game+web+audio+render=venus+nvenc+vrbus Game", false, false, false),
         ] {
             let mut entries = parse(catalog.as_bytes()).unwrap();
             let before = entries.clone();
-            assert_eq!(plan_install(&entries, "pkg_shop"), Ok(support), "{catalog}");
+            let used = ImageUse { program: Some("shop".into()), web, audio, venus };
+            assert_eq!(plan_install(&entries, "pkg_shop"), Ok(used), "{catalog}");
             let new = parse(b"pkg_shop shop+web+audio+render=venus+clip=auto Shop").unwrap().remove(0);
             assert_eq!(
                 register_install(&mut entries, new),
@@ -948,9 +961,17 @@ mod tests {
     }
 
     #[test]
-    fn the_image_name_matches_the_package_builder() {
+    fn each_package_has_its_own_valid_image_name() {
         assert_eq!(package_image("firefox"), "pkg_firefox");
-        assert_eq!(package_image("gtk+3.0@x-y_z"), "pkg_gtk_3_0_x-y_z");
+        assert_eq!(package_image("7zip-gui"), "pkg_7zip-gui");
+        assert_eq!(package_image("gtk+3.0@x_z"), "pkg_gtk_p3_d0_ax__z");
+        let packages = ["a_b", "a.b", "a+b", "a@b", "a-b", "ab", "a_.b", "a._b", "a_db", "a__b", "a_pb"];
+        for (n, package) in packages.iter().enumerate() {
+            assert!(plan_install(&[], &package_image(package)).is_ok());
+            assert!(packages[..n].iter().all(|p| package_image(p) != package_image(package)));
+        }
+        assert!(plan_install(&[], &package_image(&"x".repeat(44))).is_ok());
+        assert!(plan_install(&[], &package_image(&"x".repeat(45))).is_err());
     }
 
     #[test]

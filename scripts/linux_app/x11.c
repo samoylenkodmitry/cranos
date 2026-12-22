@@ -346,6 +346,27 @@ static int x11_error(Display *d, XErrorEvent *error) {
     return 0;
 }
 
+// Shows the lowest window. A window manager must do this itself, because it
+// decides the order and the keyboard focus of its windows.
+static void next_window(Display *d, Window root) {
+    Atom type = None;
+    int format = 0;
+    unsigned long count = 0, rest = 0;
+    unsigned char *list = NULL;
+    XGetWindowProperty(d, root, XInternAtom(d, "_NET_CLIENT_LIST_STACKING", False), 0, 1, False,
+                       XA_WINDOW, &type, &format, &count, &rest, &list);
+    if (type == XA_WINDOW && format == 32 && count) {
+        XEvent ev = {.xclient = {.type = ClientMessage, .window = *(Window *)list, .format = 32}};
+        ev.xclient.message_type = XInternAtom(d, "_NET_ACTIVE_WINDOW", False);
+        ev.xclient.data.l[0] = 2; // The user asks, not an application.
+        XSendEvent(d, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+    } else {
+        XCirculateSubwindowsUp(d, root);
+    }
+    if (list)
+        XFree(list);
+}
+
 static int run_x11(const char *ctl_fifo, const char *first_frame) {
     struct desktop_mirror mirror = mirror_watch();
     Display *d = NULL;
@@ -511,9 +532,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                 }
                 break;
             case 8:
-                // "Next Window": show the lowest window that another one covers.
                 if (b)
-                    XCirculateSubwindowsUp(d, root);
+                    next_window(d, root);
                 else if (ctl_fifo) {
                     int cfd = open(ctl_fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
                     if (cfd >= 0) {

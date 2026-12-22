@@ -211,6 +211,15 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     0
 }
 
+/// Returns `true` when the application of `entry` runs in a guest of its group.
+pub fn is_member_running(entry: &Entry) -> bool {
+    GROUPS.lock().iter().any(|g| {
+        entry.share_group.as_deref() == Some(g.table.group.as_str())
+            && entry.image() == g.table.image
+            && g.table.is_running(entry.program())
+    })
+}
+
 /// Returns the host of the saved home of `entry`, also while it starts, and if the program of
 /// `entry` runs in it.
 pub fn find_home_host(entry: &Entry) -> Option<(Binding, bool)> {

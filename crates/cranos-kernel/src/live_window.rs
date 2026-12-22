@@ -137,9 +137,10 @@ pub fn is_app_running(index: usize) -> bool {
 /// Returns `true` when a guest uses catalog entry `index`, alone or for all applications of its home.
 pub fn is_in_use(index: usize) -> bool {
     is_app_running(index)
-        || catalog()
-            .get(index)
-            .is_some_and(|entry| crate::zygote_bridge::find_home_host(entry).is_some())
+        || catalog().get(index).is_some_and(|entry| {
+            crate::zygote_bridge::find_home_host(entry).is_some()
+                || crate::zygote_bridge::is_member_running(entry)
+        })
 }
 
 /// Returns the foreground-most active [`Binding`] for catalog entry `index`, if running.

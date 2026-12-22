@@ -89,13 +89,27 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
         assert(top_window() == cover);
         ++scans;
     }
-    // Every event poll sends one "Next Window" until both windows were on top.
+    // Every event poll sends one "Next Window".
     if (scans > 6 && op == 0xc4a00002ULL) {
         XSync(client, False);
-        if (switches)
+        if (switches && switches < 3)
             assert(top_window() == (switches & 1 ? covered : cover));
         if (switches == 2) {
             puts("PASS the next window comes to the top");
+            // A window manager lists its windows. It gets a request instead.
+            Window list[2] = {covered, cover};
+            XSelectInput(client, DefaultRootWindow(client), SubstructureNotifyMask);
+            XChangeProperty(client, DefaultRootWindow(client),
+                            XInternAtom(client, "_NET_CLIENT_LIST_STACKING", False), XA_WINDOW, 32,
+                            PropModeReplace, (const unsigned char *)list, 2);
+            XSync(client, False);
+        }
+        XEvent ev;
+        if (switches == 3) {
+            assert(XCheckTypedEvent(client, ClientMessage, &ev));
+            assert(ev.xclient.window == covered && ev.xclient.data.l[0] == 2);
+            assert(ev.xclient.message_type == XInternAtom(client, "_NET_ACTIVE_WINDOW", False));
+            puts("PASS the window manager gets the request for the lowest window");
             exit(0);
         }
         ++switches;

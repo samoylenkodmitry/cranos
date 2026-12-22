@@ -303,7 +303,7 @@ impl CranposeWgpuHost {
                         win.content_x_px,
                         win.content_y_px,
                         win.transparent,
-                    );
+                    )?;
                     self.router.mark_presented(win.id);
                 }
             }
@@ -331,17 +331,33 @@ impl CranposeWgpuHost {
 
     pub fn tick(&mut self) -> bool {
         if self.pending_flip {
-            if let Ok(Some(ps)) = self.target.flip_paced(true, true) {
-                self.pending_flip = ps.skipped_busy;
-                return !ps.skipped_busy;
+            match self.target.flip_paced(true, true) {
+                Ok(Some(ps)) => {
+                    self.pending_flip = ps.skipped_busy;
+                    return !ps.skipped_busy;
+                }
+                Ok(None) => {
+                    self.pending_flip = false;
+                    return false;
+                }
+                Err(_) => {
+                    // Keep `pending_flip = true` and visible front intact to retry next tick.
+                    return false;
+                }
             }
-            return false;
         }
-        if let Ok(true) = self.render_frame()
-            && let Ok(Some(ps)) = self.target.flip_paced(true, true)
-        {
-            self.pending_flip = ps.skipped_busy;
-            return !ps.skipped_busy;
+        if let Ok(true) = self.render_frame() {
+            match self.target.flip_paced(true, true) {
+                Ok(Some(ps)) => {
+                    self.pending_flip = ps.skipped_busy;
+                    return !ps.skipped_busy;
+                }
+                Ok(None) => return false,
+                Err(_) => {
+                    self.pending_flip = true;
+                    return false;
+                }
+            }
         }
         false
     }

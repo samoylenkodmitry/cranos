@@ -68,6 +68,7 @@ mod nvgpu_qwen4;
 mod nvgpu_qwen4_b_kernels;
 mod nvgpu_qwen4_cache;
 mod nvgpu_qwen4_v2_kernels;
+mod gpu_compositor;
 mod nvgpu_ui;
 mod nvgpu_ui_kernels;
 mod nvme;
@@ -374,7 +375,11 @@ fn render_cranpose_frame(
     show_cursor: bool,
 ) -> bool {
     let painted = ui.tick_and_present(cpu::now_nanos(), hw_fb, false, show_cursor);
-    if painted && ui.active_window_is(desktop::AppId::Guest.title()) {
+    if painted
+        && ui
+            .active_window_state()
+            .is_some_and(live_window::is_dedicated_guest_window)
+    {
         live_window::presented();
     }
     painted
@@ -1073,7 +1078,18 @@ fn show_chat(s: &mut UiShared) {
 }
 
 fn is_builtin_window(id: desktop::AppId, title: &str, state: Option<cranpose::WindowState>) -> bool {
-    title == id.title() && !state.is_some_and(applications::owns_window_state)
+    if let Some(st) = state {
+        if desktop_apps::is_builtin_window_state(id, st) {
+            return true;
+        }
+        if desktop_apps::builtin_window_state(id).is_some()
+            || applications::owns_window_state(st)
+            || live_window::v2_host_id_for_state(st).is_some()
+        {
+            return false;
+        }
+    }
+    title == id.title()
 }
 
 fn raise_builtin_window(ui: &mut CranposeHost, id: desktop::AppId) -> bool {
@@ -4017,13 +4033,15 @@ fn kernel_main(
         }
         let v2_active_wid = if !shared.borrow().desktop.has_popover() {
             ui.top_normal_window()
-                .and_then(|(title, _)| live_window::parse_v2_window_title(title))
+                .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
         } else {
             None
         };
         let now_guest_target = if let Some(v2_wid) = v2_active_wid {
             Some(v2_wid)
-        } else if ui.active_window_is(desktop::AppId::Guest.title())
+        } else if ui
+            .active_window_state()
+            .is_some_and(live_window::is_dedicated_guest_window)
             && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
             && !shared.borrow().desktop.has_popover()
         {
@@ -4132,12 +4150,14 @@ fn kernel_main(
                 }
                 let v2_focused_wid = if !shared.borrow().desktop.has_popover() {
                     ui.top_normal_window()
-                        .and_then(|(title, _)| live_window::parse_v2_window_title(title))
+                        .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
                 } else {
                     None
                 };
                 let guest_focused = v2_focused_wid.is_some()
-                    || (ui.active_window_is(desktop::AppId::Guest.title())
+                    || (ui
+                        .active_window_state()
+                        .is_some_and(live_window::is_dedicated_guest_window)
                         && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
                         && !shared.borrow().desktop.has_popover());
                 let focus_snap = {
@@ -4293,7 +4313,7 @@ fn kernel_main(
             if matches!(ev, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. }) {
                 let v2_wid = if !shared.borrow().desktop.has_popover() {
                     ui.top_normal_window()
-                        .and_then(|(title, _)| live_window::parse_v2_window_title(title))
+                        .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
                 } else {
                     None
                 };
@@ -4302,7 +4322,9 @@ fn kernel_main(
                 {
                     continue;
                 }
-                if ui.active_window_is(desktop::AppId::Guest.title())
+                if ui
+                    .active_window_state()
+                    .is_some_and(live_window::is_dedicated_guest_window)
                     && live_window::keyboard(&shared.borrow().desktop, ev)
                 {
                     continue;
@@ -6624,15 +6646,17 @@ fn kernel_main(
         if desktop_bridge::sync_on_bsp(&mut shared.borrow_mut()) {
             force_render = true;
         }
-        if live_window::take_move_drag_request() {
-            if ui.start_move_drag_by_title(desktop::AppId::Guest.title()) {
-                force_render = true;
-            }
+        if live_window::take_move_drag_request()
+            && let Some(ws) = live_window::dedicated_guest_window_state()
+            && ui.start_move_drag_by_state(ws)
+        {
+            force_render = true;
         }
-        if let Some(v2_hid) = live_window::take_v2_move_drag_request() {
-            if ui.start_move_drag_by_title(&live_window::v2_window_title(v2_hid)) {
-                force_render = true;
-            }
+        if let Some(v2_hid) = live_window::take_v2_move_drag_request()
+            && let Some(ws) = live_window::v2_window_state(v2_hid)
+            && ui.start_move_drag_by_state(ws)
+        {
+            force_render = true;
         }
         if let Some(msg) = svm_uefi::take_error_toast()
             .or_else(cranpose_services_host::take_toast)

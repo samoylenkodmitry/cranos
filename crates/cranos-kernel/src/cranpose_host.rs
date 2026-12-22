@@ -77,8 +77,12 @@ enum ActiveDrag {
     },
 }
 
+static NEXT_NATIVE_HOST_WINDOW_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1u64 << 48);
+
 struct ManagedWindow {
     id: NodeId,
+    native_host_id: cranos_runtime::focus_contract::HostWindowId,
     window: HostWindow,
     revision: u64,
     title: String,
@@ -802,28 +806,42 @@ impl WindowRouter {
     ) -> bool {
         let bit = button_bit(button);
         if pressed {
-            let target = self.hit_test(self.cursor_x, self.cursor_y);
+            // Multi-button capture: if a button is already held on an existing captured root,
+            // preserve that original capture target through the last released button instead of
+            // overwriting capture with another window under the cursor.
+            let target = if self.pressed_buttons != 0
+                && let Some(pr) = self.pressed_root
+                && self.root_exists(pr)
+            {
+                pr
+            } else {
+                self.hit_test(self.cursor_x, self.cursor_y)
+            };
+            let first_press = self.pressed_buttons == 0;
             if target != self.hovered_root {
                 let _ = self.leave_root(shell, self.hovered_root);
                 self.hovered_root = target;
             }
-            match target {
-                RootId::Window(id) => {
-                    self.raise_window(shell, id);
-                }
-                RootId::Primary => {
-                    if self.active_root != RootId::Primary {
-                        self.active_root = RootId::Primary;
-                        self.window_host
-                            .in_scope(|| shell.set_active_root(RootId::Primary));
-                        self.z_dirty = true;
+            if first_press {
+                match target {
+                    RootId::Window(id) => {
+                        self.raise_window(shell, id);
                     }
-                    if let Some(ref mut cb) = self.on_primary_press {
-                        cb(button, self.cursor_y);
+                    RootId::Primary => {
+                        if self.active_root != RootId::Primary {
+                            self.active_root = RootId::Primary;
+                            self.window_host
+                                .in_scope(|| shell.set_active_root(RootId::Primary));
+                            self.z_dirty = true;
+                        }
+                        if let Some(ref mut cb) = self.on_primary_press {
+                            cb(button, self.cursor_y);
+                        }
                     }
                 }
             }
-            if let RootId::Window(id) = target
+            if first_press
+                && let RootId::Window(id) = target
                 && button == PointerButton::Primary
                 && let Some(idx) = self.window_index(id)
                 && self.windows[idx].decorations
@@ -866,7 +884,9 @@ impl WindowRouter {
                 }
             }
             self.pressed_buttons |= bit;
-            self.pressed_root = Some(target);
+            if first_press {
+                self.pressed_root = Some(target);
+            }
             let _ = self.deliver_cursor(shell, target, self.cursor_x, self.cursor_y, false);
 
             let drag_req = Rc::new(Cell::new(false));
@@ -1159,6 +1179,9 @@ impl WindowRouter {
             };
             let mut managed = ManagedWindow {
                 id,
+                native_host_id: cranos_runtime::focus_contract::HostWindowId(
+                    NEXT_NATIVE_HOST_WINDOW_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+                ),
                 window: req.clone(),
                 revision: req.revision(),
                 title: String::from(req.title()),
@@ -1268,6 +1291,7 @@ struct CachedSurface {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    content_rev: u64,
 }
 
 impl CachedSurface {
@@ -1277,6 +1301,7 @@ impl CachedSurface {
             width,
             height,
             rgba: vec![0u8; width as usize * height as usize * 4],
+            content_rev: 1,
         }
     }
 
@@ -1289,6 +1314,7 @@ impl CachedSurface {
         self.height = height;
         self.rgba.resize(width as usize * height as usize * 4, 0);
         self.rgba.fill(0);
+        self.content_rev = self.content_rev.wrapping_add(1).max(1);
         true
     }
 
@@ -1307,6 +1333,9 @@ impl CachedSurface {
             }
             changed = union_rect(changed, area);
             renderer.draw_picture_area_in_frame(&self.picture, area, &mut self.rgba, self.width);
+        }
+        if changed.is_some() {
+            self.content_rev = self.content_rev.wrapping_add(1).max(1);
         }
         changed
     }
@@ -1447,21 +1476,24 @@ impl CranposeHost {
         self.router.top_normal_window()
     }
 
-    pub fn active_window_is(&self, title: &str) -> bool {
-        self.router.windows.iter().any(|w| {
-            w.visible && self.router.active_root() == RootId::Window(w.id) && w.title == title
-        })
+    /// Returns the typed [`cranpose::WindowState`] of the currently focused visible window.
+    pub fn active_window_state(&self) -> Option<cranpose::WindowState> {
+        self.router
+            .windows
+            .iter()
+            .find(|w| w.visible && self.router.active_root() == RootId::Window(w.id))
+            .and_then(|w| w.window.state())
     }
 
-    /// Initiates an interactive floating move drag for the visible window named `title`
-    /// using the live cursor position (used when a CSD guest invokes `xdg_toplevel.move`).
-    pub fn start_move_drag_by_title(&mut self, title: &str) -> bool {
+    /// Initiates an interactive floating move drag for the visible window matching typed
+    /// [`cranpose::WindowState`] using the live cursor position (never matching by title string).
+    pub fn start_move_drag_by_state(&mut self, state: cranpose::WindowState) -> bool {
         let Some(win) = self
             .router
             .windows
             .iter()
             .rev()
-            .find(|w| w.visible && w.title == title)
+            .find(|w| w.visible && w.window.state() == Some(state))
         else {
             return false;
         };
@@ -1477,12 +1509,12 @@ impl CranposeHost {
     }
 
     /// Fast-blits a 1:1 RGBA8 body frame straight into the window's cached surface,
-    /// `hw_fb.shadow`, and BAR1 VRAM when the active borderless window is unobstructed,
-    /// skipping `ImageBitmap` hashing and Cranpose recomposition (~0.4 ms vs ~18 ms).
+    /// `hw_fb.shadow`, and BAR1 VRAM when the active borderless window matching `state` is
+    /// unobstructed, skipping `ImageBitmap` hashing and Cranpose recomposition (~0.4 ms vs ~18 ms).
     #[allow(clippy::too_many_arguments)]
-    pub fn fast_blit_window_body(
+    pub fn fast_blit_window_body_by_state(
         &mut self,
-        title: &str,
+        state: cranpose::WindowState,
         body_top_px: u32,
         border_inset_px: u32,
         corner_radius_px: u32,
@@ -1516,7 +1548,7 @@ impl CranposeHost {
             w.visible
                 && w.presented
                 && !w.decorations
-                && w.title == title
+                && w.window.state() == Some(state)
                 && self.router.active_root == RootId::Window(w.id)
         }) else {
             return false;
@@ -1581,6 +1613,19 @@ impl CranposeHost {
                 let dst_off = (body_top_px as usize + row) * stride_bytes + bot_x * 4;
                 cached.rgba[dst_off..dst_off + bot_w * 4]
                     .copy_from_slice(&rgba[src_off..src_off + bot_w * 4]);
+            }
+        }
+        cached.content_rev = cached.content_rev.wrapping_add(1).max(1);
+
+        // When the RTX GPU compositor is active, present through its atomic 3-slot swapchain
+        // instead of bypassing directly to BAR1 so capture leases & visible_seq stay consistent!
+        if crate::nvgpu_ui::is_ready()
+            && self.router.windows.iter().all(|w| !w.visible || !w.decorations)
+        {
+            match self.try_present_gpu(hw_fb, false, show_cursor, false) {
+                crate::gpu_compositor::GpuComposeOutcome::Presented { .. }
+                | crate::gpu_compositor::GpuComposeOutcome::Idle => return true,
+                crate::gpu_compositor::GpuComposeOutcome::UseCpuFallback => {}
             }
         }
 
@@ -1674,6 +1719,90 @@ impl CranposeHost {
             }
         }
         sync.layout_changed
+    }
+
+    fn try_present_gpu(
+        &mut self,
+        hw_fb: &mut fb::Framebuffer,
+        force_full: bool,
+        show_cursor: bool,
+        pace_vsync: bool,
+    ) -> crate::gpu_compositor::GpuComposeOutcome {
+        const GPU_FROST_RADIUS: u8 = 7;
+        let scale = self.router.scale;
+        let active_root = self.router.active_root;
+        let mut focused_host_id = None;
+        let mut layers: Vec<crate::gpu_compositor::DesktopLayerInput<'_>> =
+            Vec::with_capacity(self.router.windows.len());
+        for win in &self.router.windows {
+            let Some((_, cached)) = self.window_surfaces.iter().find(|(id, _)| *id == win.id)
+            else {
+                continue;
+            };
+            let host_id = win
+                .window
+                .state()
+                .and_then(crate::live_window::v2_host_id_for_state)
+                .unwrap_or(win.native_host_id);
+            if win.visible && active_root == RootId::Window(win.id) {
+                focused_host_id = Some(host_id);
+            }
+            let (cx, cy) = win.content_origin();
+            layers.push(crate::gpu_compositor::DesktopLayerInput {
+                host_id,
+                node_id: win.native_host_id.0,
+                dst_x: libm::roundf(cx * scale) as i32,
+                dst_y: libm::roundf(cy * scale) as i32,
+                width: cached.width,
+                height: cached.height,
+                content_rev: cached.content_rev,
+                visible: win.visible,
+                translucent: win.transparent,
+                backdrop_blur_radius: if win.transparent { GPU_FROST_RADIUS } else { 0 },
+                rgba: &cached.rgba,
+            });
+        }
+        let had_cursor = show_cursor || fb::is_live_cursor_active();
+        if had_cursor {
+            hw_fb.hide_cursor();
+        }
+        let outcome = crate::gpu_compositor::compose_and_present(
+            self.width_px,
+            self.height_px,
+            &self.primary.rgba,
+            self.primary.content_rev,
+            &layers,
+            focused_host_id,
+            force_full,
+            pace_vsync,
+        );
+        match outcome {
+            crate::gpu_compositor::GpuComposeOutcome::Presented {
+                skipped_busy: false,
+            } => {
+                for win in &self.router.windows {
+                    if win.visible
+                        && let Some(state) = win.window.state()
+                    {
+                        crate::native::composited(state);
+                    }
+                }
+                crate::native::presented();
+                if had_cursor {
+                    let (cx, cy) = fb::live_cursor_pos();
+                    hw_fb.draw_cursor_direct(cx, cy, false);
+                }
+            }
+            crate::gpu_compositor::GpuComposeOutcome::Presented { skipped_busy: true }
+            | crate::gpu_compositor::GpuComposeOutcome::Idle => {
+                if had_cursor {
+                    let (cx, cy) = fb::live_cursor_pos();
+                    hw_fb.draw_cursor_direct(cx, cy, false);
+                }
+            }
+            crate::gpu_compositor::GpuComposeOutcome::UseCpuFallback => {}
+        }
+        outcome
     }
 
     pub fn tick_and_present(
@@ -1771,10 +1900,42 @@ impl CranposeHost {
             }
         }
 
-        let Some(mut d) = damage else {
+        let gpu_retry = crate::gpu_compositor::has_pending_retry();
+        let cpu_takeover_pending = crate::gpu_compositor::needs_cpu_full_redraw()
+            && !crate::gpu_compositor::prefers_gpu();
+        if damage.is_none() && !gpu_retry && !cpu_takeover_pending {
+            return false;
+        }
+
+        // Fast zero-readback RTX GPU compositor path for daily desktop borderless windows!
+        if crate::nvgpu_ui::is_ready()
+            && self.router.windows.iter().all(|w| !w.visible || !w.decorations)
+        {
+            match self.try_present_gpu(hw_fb, force_full, show_cursor, false) {
+                crate::gpu_compositor::GpuComposeOutcome::Presented { skipped_busy } => {
+                    return !skipped_busy;
+                }
+                crate::gpu_compositor::GpuComposeOutcome::Idle => return false,
+                crate::gpu_compositor::GpuComposeOutcome::UseCpuFallback => {}
+            }
+        }
+
+        let cpu_takeover_full = crate::gpu_compositor::take_cpu_full_redraw_needed();
+        let Some(mut d) = (if cpu_takeover_full {
+            Some(PixelRect {
+                x: 0,
+                y: 0,
+                width: sw,
+                height: sh,
+            })
+        } else {
+            damage
+        }) else {
             return false;
         };
-        // Expand partial damage by frosted-glass halo radius when intersecting a transparent window
+        let cpu_t0 = crate::cpu::now_nanos();
+        // Expand partial damage by frosted-glass halo radius when intersecting a transparent
+        // window's blur influence neighborhood (including changes just outside the glass edge!)
         // so blurred backdrop edges stay completely seamless when underlying content changes.
         const FROST_RADIUS: u32 = 7;
         const FROST_HALO: i32 = (FROST_RADIUS * 2) as i32;
@@ -1782,7 +1943,17 @@ impl CranposeHost {
             w.visible
                 && w.transparent
                 && w.damage_rect(scale, sw, sh)
-                    .is_some_and(|wd| intersect_rect(wd, d).is_some())
+                    .and_then(|wd| {
+                        clip_rect(
+                            wd.x as i32 - FROST_HALO,
+                            wd.y as i32 - FROST_HALO,
+                            (wd.x + wd.width) as i32 + FROST_HALO,
+                            (wd.y + wd.height) as i32 + FROST_HALO,
+                            sw,
+                            sh,
+                        )
+                    })
+                    .is_some_and(|influence| intersect_rect(influence, d).is_some())
         }) && let Some(expanded) = clip_rect(
             d.x as i32 - FROST_HALO,
             d.y as i32 - FROST_HALO,
@@ -1926,6 +2097,9 @@ impl CranposeHost {
         }
 
         hw_fb.flush_shadow_rect(d.x, d.y, d.width, d.height);
+        crate::gpu_compositor::record_cpu_frame_us(
+            crate::cpu::now_nanos().saturating_sub(cpu_t0) / 1000,
+        );
         crate::native::presented();
         if show_cursor || fb::is_live_cursor_active() {
             let (cx, cy) = fb::live_cursor_pos();

@@ -133,8 +133,8 @@ const FWSEC_CMD_FRTS: u32 = 0x15;
 const FWSEC_CMD_SB: u32 = 0x19;
 const FWSEC_APPIF_DMEMMAPPER: u32 = 4;
 
-// GOP framebuffer reservation at bottom of VRAM.
-pub const GOP_VRAM_RESERVE: u64 = 16 << 20;
+// Default ceiling of usable GDDR6 below top-of-VRAM GSP WPR2 (8,000 MiB on 8 GiB TU106M).
+pub const DEFAULT_VRAM_TOTAL_BYTES: u64 = 0x1_F400_0000;
 
 static GPU_READY: AtomicBool = AtomicBool::new(false);
 static mut GPU_STATE: Option<NvGpuState> = None;

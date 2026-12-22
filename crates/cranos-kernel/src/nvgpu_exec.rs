@@ -11,19 +11,43 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, fence};
 
 use crate::cpu;
+use crate::fb;
 use crate::kprintln;
 use crate::mem;
 use crate::nvgpu::{
-    self, GOP_VRAM_RESERVE, flush_dma_pub, pramin_read, pramin_write, rd32_pub, wr32_pub,
+    self, DEFAULT_VRAM_TOTAL_BYTES, flush_dma_pub, pramin_read, pramin_write, rd32_pub, wr32_pub,
 };
 use crate::nvgpu_kernels::{self, NvKernelBlob};
+use cranos_runtime::vram_layout::{DEFAULT_PT_VRAM_BYTES, VramLayout, VramLayoutRequest};
 
-// Reserve [0 .. 16 MiB) for UEFI GOP framebuffer, [16 MiB .. 48 MiB) strictly for GPU page
-// tables (monotonic, never reset by bench/model reload), and [48 MiB .. 8,000 MiB) for data.
-const PT_VRAM_BASE: u64 = GOP_VRAM_RESERVE;
-const PT_VRAM_LIMIT: u64 = GOP_VRAM_RESERVE + (32 << 20); // 32 MiB = 8,192 4 KiB PT pages
-const VRAM_ALLOC_BASE: u64 = PT_VRAM_LIMIT;
-const VRAM_ALLOC_LIMIT: u64 = 0x1_F400_0000; // 8,000 MiB (7,952 MiB usable GDDR6)
+const MIN_UI_POOL_BYTES: u64 = 64 << 20;
+
+/// Computes one non-overlapping physical VRAM layout from live UEFI GOP geometry BEFORE GPU
+/// page tables or the GDDR6 compute/LLM arena are placed.
+fn compute_live_vram_layout() -> Result<VramLayout, String> {
+    let (fb_off, pitch_bytes, scanout_rows) = match (fb::live_fb_info(), nvgpu::gpu_bar1_phys()) {
+        (Some(info), Some(bar1_base)) if info.stride > 0 && info.height > 0 => {
+            let off = info
+                .bar1_ptr
+                .checked_sub(bar1_base)
+                .filter(|&o| (o & 0xFFF) == 0)
+                .unwrap_or(0);
+            (off, (info.stride as u64) * 4, info.height as u64)
+        }
+        _ => (0, 1920 * 4, 1080),
+    };
+    VramLayout::compute(VramLayoutRequest {
+        fb_off,
+        pitch_bytes,
+        scanout_rows,
+        total_vram_bytes: DEFAULT_VRAM_TOTAL_BYTES,
+        pt_bytes: DEFAULT_PT_VRAM_BYTES,
+        min_ui_pool_bytes: MIN_UI_POOL_BYTES,
+        swap_slots: 3,
+        swap_include_block_linear: true,
+    })
+    .map_err(|e| format!("VramLayout::compute failed ({e:?}) for off={fb_off:#x} pitch={pitch_bytes} rows={scanout_rows}"))
+}
 
 // All GPU VAs stay inside [64 GiB .. 512 GiB) (< 1 TiB = 1 << 40) so addr >> 8 fits in 32 bits
 // for QMDV02_03, SEND_PCAS_A, GP_ENTRY, and RELEASE0_ADDRESS.
@@ -158,6 +182,7 @@ impl PtNode {
 
 struct GpuMmu {
     bar0: u64,
+    layout: VramLayout,
     pt_vram_cur: u64,
     vram_cur: u64,
     va_cur: u64,
@@ -169,11 +194,12 @@ struct GpuMmu {
 }
 
 impl GpuMmu {
-    fn new(bar0: u64) -> Result<Self, String> {
+    fn new(bar0: u64, layout: VramLayout) -> Result<Self, String> {
         let mut mmu = Self {
             bar0,
-            pt_vram_cur: PT_VRAM_BASE,
-            vram_cur: VRAM_ALLOC_BASE,
+            layout,
+            pt_vram_cur: layout.pt_vram_base,
+            vram_cur: layout.vram_alloc_base,
             va_cur: GPU_VA_ALLOC_BASE,
             root: PtNode::new(0),
             model_vram_mark: 0,
@@ -186,7 +212,7 @@ impl GpuMmu {
     fn alloc_pt_page(&mut self) -> Result<u64, String> {
         let pa = self.pt_vram_cur;
         let end = pa + 0x1000;
-        if end > PT_VRAM_LIMIT {
+        if end > self.layout.pt_vram_limit {
             return Err(String::from("GPU page-table VRAM pool exhausted"));
         }
         self.pt_vram_cur = end;
@@ -201,11 +227,11 @@ impl GpuMmu {
         let s = align_up(size.max(1), 0x1000);
         let pa = align_up(self.vram_cur, a);
         let end = pa.checked_add(s).ok_or_else(|| String::from("VRAM overflow"))?;
-        if end > VRAM_ALLOC_LIMIT {
+        if end > self.layout.vram_alloc_limit {
             return Err(format!(
                 "VRAM exhausted: need {} MiB, only {} MiB left",
                 s >> 20,
-                VRAM_ALLOC_LIMIT.saturating_sub(pa) >> 20
+                self.layout.vram_alloc_limit.saturating_sub(pa) >> 20
             ));
         }
         self.vram_cur = end;
@@ -854,6 +880,9 @@ pub struct LoadedKernels {
     pub gqa_attn_f16_hd128: u64,
     pub argmax_f32: u64,
     pub ui_aurora_1080p: u64,
+    pub ui_composite_rect: u64,
+    pub ui_frost_box_h: u64,
+    pub ui_frost_box_v_masked: u64,
     pub ui_glass_blur_h: u64,
     pub ui_glass_blur_v_tint: u64,
 }
@@ -911,6 +940,11 @@ impl ComputeState {
         self.bar0
     }
 
+    #[inline]
+    pub fn vram_layout(&self) -> VramLayout {
+        self.mmu.layout
+    }
+
     pub fn alloc_vram_mapped(&mut self, size: u64, align: u64) -> Result<(u64, u64), String> {
         self.mmu.valloc_vram(size, align, false, false)
     }
@@ -945,12 +979,16 @@ impl ComputeState {
         self.alloc_vram_kind_inner(size, align, kind, false)
     }
 
-    /// Maps an alias of reserved UEFI GOP VRAM using an explicit Turing `NV_MMU_VER2_PTE_KIND`.
+    /// Maps an alias of the fixed UI VRAM reservation (`[0 .. layout.pt_vram_base)`) using an
+    /// explicit Turing `NV_MMU_VER2_PTE_KIND`.
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
     pub fn map_vram_fixed_kind(&mut self, phys: u64, size: u64, kind: u8) -> Result<u64, String> {
         let sz = align_up(size.max(1), 0x1000);
-        if (phys & 0xFFF) != 0 || phys.saturating_add(sz) > GOP_VRAM_RESERVE {
-            return Err(format!("map_vram_fixed_kind out of GOP reserve: phys={:#x} sz={:#x}", phys, sz));
+        if !self.mmu.layout.covers_fixed_ui_range(phys, sz) {
+            return Err(format!(
+                "map_vram_fixed_kind out of UI reserve: phys={:#x} sz={:#x} limit={:#x}",
+                phys, sz, self.mmu.layout.pt_vram_base
+            ));
         }
         let va = self.mmu.alloc_va(sz, 0x1000);
         self.mmu.map_range_kind(va, phys, sz, false, false, false, false, kind)?;
@@ -961,14 +999,14 @@ impl ComputeState {
         self.mmu.valloc_sysmem(size, align)
     }
 
-    /// Maps an existing reserved UEFI GOP VRAM range inside `[0 .. GOP_VRAM_RESERVE)` without
+    /// Maps an existing fixed UI VRAM range inside `[0 .. layout.pt_vram_base)` without
     /// advancing the LLM model VRAM allocation cursor.
     pub fn map_vram_fixed(&mut self, phys: u64, size: u64, uncached: bool) -> Result<u64, String> {
         let sz = align_up(size.max(1), 0x1000);
-        if (phys & 0xFFF) != 0 || phys.saturating_add(sz) > GOP_VRAM_RESERVE {
+        if !self.mmu.layout.covers_fixed_ui_range(phys, sz) {
             return Err(format!(
-                "map_vram_fixed out of GOP reserve: phys={:#x} sz={:#x}",
-                phys, sz
+                "map_vram_fixed out of UI reserve: phys={:#x} sz={:#x} limit={:#x}",
+                phys, sz, self.mmu.layout.pt_vram_base
             ));
         }
         let align = if (phys & ((2 << 20) - 1)) == 0 && sz >= (2 << 20) {
@@ -1053,11 +1091,18 @@ impl ComputeState {
     }
 
     pub fn vram_used_mib(&self) -> u64 {
-        (self.mmu.vram_cur - VRAM_ALLOC_BASE) >> 20
+        self.mmu
+            .vram_cur
+            .saturating_sub(self.mmu.layout.vram_alloc_base)
+            >> 20
     }
 
     pub fn vram_free_mib(&self) -> u64 {
-        VRAM_ALLOC_LIMIT.saturating_sub(self.mmu.vram_cur) >> 20
+        self.mmu
+            .layout
+            .vram_alloc_limit
+            .saturating_sub(self.mmu.vram_cur)
+            >> 20
     }
 
     pub fn dma_copy_sync(&mut self, dst_va: u64, src_va: u64, len: usize) -> Result<(), String> {
@@ -1678,7 +1723,21 @@ pub fn init_compute() -> Result<String, String> {
 fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     let bar0 = nvgpu::gpu_bar0().ok_or_else(|| String::from("GSP bar0 unavailable"))?;
     let mut nh: u32 = 0xCF00_0000;
-    let mut mmu = GpuMmu::new(bar0)?;
+    let vram_layout = compute_live_vram_layout()?;
+    kprintln!(
+        "[nvgpu] vram_layout: gop=[{:#x}..{:#x}) scratch=[{:#x}..{:#x}) ui_pool=[{:#x}..{:#x}) pt=[{:#x}..{:#x}) arena=[{:#x}..{:#x})",
+        vram_layout.fb_off,
+        vram_layout.gop_end,
+        vram_layout.gop_scratch_base,
+        vram_layout.gop_scratch_end,
+        vram_layout.ui_pool_base,
+        vram_layout.ui_pool_end,
+        vram_layout.pt_vram_base,
+        vram_layout.pt_vram_limit,
+        vram_layout.vram_alloc_base,
+        vram_layout.vram_alloc_limit,
+    );
+    let mut mmu = GpuMmu::new(bar0, vram_layout)?;
 
     // --- 1. Private client: golden GR context image (TU106 r570) ---
     alloc_rm_client(PRIV_ROOT)?;
@@ -1957,7 +2016,9 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         };
         // Follow RAMFC USERD base if GSP programmed a non-zero offset within VRAM.
         let r_userd_u64 = u64::from_le_bytes(r_userd) & !0xFFu64;
-        let eff_userd_pa = if r_userd_u64 >= VRAM_ALLOC_BASE && r_userd_u64 < VRAM_ALLOC_LIMIT {
+        let eff_userd_pa = if r_userd_u64 >= vram_layout.vram_alloc_base
+            && r_userd_u64 < vram_layout.vram_alloc_limit
+        {
             r_userd_u64
         } else {
             userd_pa
@@ -2021,6 +2082,15 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         gqa_attn_f16_hd128: upload_kernel(&mut mmu, &nvgpu_kernels::K_GQA_ATTN_F16_HD128)?,
         argmax_f32: upload_kernel(&mut mmu, &nvgpu_kernels::K_ARGMAX_F32)?,
         ui_aurora_1080p: upload_kernel(&mut mmu, &crate::nvgpu_ui_kernels::K_UI_AURORA_1080P)?,
+        ui_composite_rect: upload_kernel(
+            &mut mmu,
+            &crate::nvgpu_ui_kernels::K_UI_COMPOSITE_RECT,
+        )?,
+        ui_frost_box_h: upload_kernel(&mut mmu, &crate::nvgpu_ui_kernels::K_UI_FROST_BOX_H)?,
+        ui_frost_box_v_masked: upload_kernel(
+            &mut mmu,
+            &crate::nvgpu_ui_kernels::K_UI_FROST_BOX_V_MASKED,
+        )?,
         ui_glass_blur_h: upload_kernel(&mut mmu, &crate::nvgpu_ui_kernels::K_UI_GLASS_BLUR_H)?,
         ui_glass_blur_v_tint: upload_kernel(
             &mut mmu,
@@ -2089,7 +2159,10 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     mmu.model_vram_mark = align_up(mmu.vram_cur, 2 << 20);
     mmu.vram_cur = mmu.model_vram_mark;
 
-    let free_mib = VRAM_ALLOC_LIMIT.saturating_sub(mmu.vram_cur) >> 20;
+    let free_mib = vram_layout
+        .vram_alloc_limit
+        .saturating_sub(mmu.vram_cur)
+        >> 20;
     let note = format!(
         "compute=0xC5C0(tok={:#x},get={}) copy=0xC5B5(tok={:#x},get={}) pstate={:#x}->{:#x} free_vram={}MiB kernels=12",
         compute_ch.token,

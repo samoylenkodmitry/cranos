@@ -116,9 +116,11 @@ def exercise(port, capture, phase):
         s.click(SHARE, "grant")
         waiting = s.wait(reader, pending=True)
         s.click(REVOKE, "pending-revoke")
+        # The file dialog covers the reader. The compositor can defer a
+        # published frame until the reader becomes visible again.
+        s.click(CLOSE, "after-revoke")
         done = s.wait(reader, after=waiting["presented"])
         assert done["frames"] >= waiting["frames"] + 2, (waiting, done)
-        s.click(CLOSE, "after-revoke")
         # This reader would stay purple after ever receiving a successful read.
         s.find(DENIED, "cancelled")
         print("PASS revoked an in-flight shared read before delivery", flush=True)
@@ -126,8 +128,8 @@ def exercise(port, capture, phase):
         done = s.wait(reader)
     s.click(FILES, "reopen")
     s.click(SHARE, "allow")
-    s.wait(reader, after=done["presented"])
     s.click(CLOSE, "delivery")
+    s.wait(reader, after=done["presented"])
     s.find(DELIVERED, "received")
     s.click(FILES, "revoke-source")
     s.click(REVOKE, "revoke")

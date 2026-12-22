@@ -752,6 +752,20 @@ def finalize_runtime_caches(tree: Path, sysroot: Path = Path("/")) -> None:
             if src_cache.is_file():
                 shutil.copy2(src_cache, loaders_cache)
 
+    # gdk-pixbuf finds the type of every image through mime.cache. GTK 3 aborts without it,
+    # because it cannot load its fallback icon. The cache must cover every package in this
+    # image, so a copy from the builder host is not a valid substitute.
+    mime_dir = tree / "usr/share/mime"
+    if any((mime_dir / "packages").glob("*.xml")):
+        tool = shutil.which("update-mime-database")
+        if not tool:
+            raise SystemExit("update-mime-database is missing. Install shared-mime-info on the builder.")
+        env = dict(os.environ, PKGSYSTEM_ENABLE_FSYNC="0")
+        proc = subprocess.run([tool, str(mime_dir)], env=env, check=False)
+        cache = mime_dir / "mime.cache"
+        if proc.returncode != 0 or not cache.is_file() or cache.stat().st_size == 0:
+            raise SystemExit(f"update-mime-database failed with exit code {proc.returncode}")
+
     immodules_dir = tree / "usr/lib/gtk-3.0/3.0.0"
     immodules_cache = immodules_dir / "immodules.cache"
     if (immodules_dir / "immodules").is_dir() and not immodules_cache.exists():

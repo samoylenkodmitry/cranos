@@ -11,6 +11,35 @@ else
     [[ -x /mnt/cranos_zygote ]] || exit 64
 fi
 if [[ ${CRANOS_SKIP_BASE_INIT:-0} != 1 ]]; then
+# GTK starts bwrap for each image. The kernel rejects its pivot_root call on the initramfs
+# root. bwrap also needs a real /usr with the usual links to it. Build that root here and
+# mount it over the old one, as switch_root does. A chroot without the move would disable
+# user namespaces and the Chrome sandbox.
+if [[ ${CRANOS_ROOT_MOVED:-0} != 1 ]]; then
+    mkdir /guest_root
+    mount -n -t tmpfs -o mode=0755 tmpfs /guest_root
+    cd /guest_root
+    for path in /*; do
+        name=${path#/}
+        case $name in
+            guest_root|usr|bin|sbin|lib|lib64) continue ;;
+        esac
+        if [[ -d $path && ! -L $path ]]; then
+            mkdir "$name"
+            mount -n --rbind "$path" "$name"
+        else
+            cp -a "$path" "$name"
+        fi
+    done
+    mkdir usr
+    mount -n --rbind /mnt/usr usr
+    ln -s usr/bin bin
+    ln -s usr/bin sbin
+    ln -s usr/lib lib
+    ln -s usr/lib lib64
+    mount -n --move . /
+    CRANOS_ROOT_MOVED=1 exec chroot . /usr/bin/bash /mnt/launch.sh "$@"
+fi
 mkdir -p /etc
 for f in /mnt/etc/* /mnt/etc/.[!.]*; do
     [[ -e $f || -L $f ]] || continue

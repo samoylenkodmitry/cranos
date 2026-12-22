@@ -152,7 +152,8 @@ class SignatureTests(unittest.TestCase):
         script = root / "pkgbuilder.sh"
         script.write_text(config(text))
         subprocess.run(["fakeroot", "--", "bash", script], timeout=60, stderr=subprocess.DEVNULL, env={
-            "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "CRANOS_INSTALL_JOB": str(job),
+            # Ubuntu keeps debugfs in /usr/sbin.
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8", "CRANOS_INSTALL_JOB": str(job),
             "CRANOS_IMAGES_OUT": str(root / "out")})
         raw = (root / "out/CRANINST.OK").read_bytes()
         # The kernel reads no more than 4096 bytes.

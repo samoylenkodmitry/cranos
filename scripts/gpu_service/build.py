@@ -73,20 +73,27 @@ VIRGL_MIRROR_SHA256 = "a3486ff05c01d6a091176128d569138b01a36f173d56fd3195f1f24e4
 QUEUE_SHA256 = "287d392c5058e57ff7a0cefbba1a54eb5c4b35e985d10d868dbd9b713d72f1df"
 
 
+def verified_virgl(data: bytes, *expected: str) -> bytes:
+    if hashlib.sha256(data).hexdigest() not in expected:
+        raise ValueError(f"Unexpected SHA-256 for {VIRGL_TAG}")
+    return data
+
+
 def download_virgl() -> bytes:
     try:
         with urlopen(VIRGL_URL, timeout=20) as response:
-            return response.read(4 << 20)
-    except (OSError, HTTPException) as exc:
+            return verified_virgl(response.read(4 << 20), VIRGL_SHA256)
+    except (OSError, HTTPException, ValueError) as exc:
         print(f"GitLab download failed ({exc}). Trying the Gentoo mirror.", flush=True)
     with urlopen(VIRGL_MIRROR, timeout=20) as response:
-        return response.read(4 << 20)
+        return verified_virgl(response.read(4 << 20), VIRGL_MIRROR_SHA256)
 
 
 def prepare_virgl(build_dir: Path, archive: Path | None) -> Path:
-    data = download_virgl() if archive is None else archive.read_bytes()
-    if hashlib.sha256(data).hexdigest() not in (VIRGL_SHA256, VIRGL_MIRROR_SHA256):
-        raise ValueError(f"Unexpected SHA-256 for {VIRGL_TAG}")
+    if archive is None:
+        data = download_virgl()
+    else:
+        data = verified_virgl(archive.read_bytes(), VIRGL_SHA256, VIRGL_MIRROR_SHA256)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
         tar.extractall(build_dir, filter="data")
     src = build_dir / VIRGL_SOURCE

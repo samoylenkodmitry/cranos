@@ -26,6 +26,7 @@ pub mod gpu_service;
 pub mod host_desktop;
 pub mod host_nvenc;
 pub mod nvenc_bridge;
+pub mod uefi_mmio;
 pub mod venus_bridge;
 pub mod vfs_bridge;
 pub mod video_meter;

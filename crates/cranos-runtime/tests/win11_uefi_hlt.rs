@@ -1,10 +1,14 @@
 use cranos_runtime::virtual_nvme::{
     COW_BYTES_PER_PAGE, COW_HOST_RESERVE_BYTES, COW_INDEX_BYTES_PER_PAGE, COW_MAX_BUDGET_BYTES,
-    COW_PAGE_BYTES, CowBudget, CowOverlay, CowReject, CowRejectReason,
+    COW_PAGE_BYTES, CowBudget, CowOverlay, CowReject, CowRejectReason, NVME_SECTOR_BYTES,
+    NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VirtualNvme,
 };
+use cranos_runtime::virtual_pci::VirtualPciBus;
 use cranos_runtime::vlapic::{VcpuEntryAction, VcpuHltController, VirtualLapic};
 use cranos_runtime::win_platform::{
-    BochsFbBuffer, BochsVbe, FixedGuestFit, FixedGuestRect, FixedGuestWorkspace,
+    BOCHS_FB_GPA, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS, FixedGuestFit, FixedGuestRect,
+    FixedGuestWorkspace, WarmResetBudget, WarmResetOutcome, WarmResetSource,
+    ovmf_varstore_header_len, ovmf_varstore_len,
 };
 
 const RFLAGS_IF: u64 = 1 << 9;
@@ -1025,4 +1029,372 @@ fn fixed_guest_fit_preserves_manual_resizes_and_refuses_tiled_oversized_or_clipp
         None,
         "window clipped past x=0 must not be jumped"
     );
+}
+
+struct CowMemBackend {
+    base: Vec<u8>,
+    cow: CowOverlay,
+    budget: CowBudget,
+}
+
+impl CowMemBackend {
+    fn new(sectors: usize, budget: CowBudget) -> Self {
+        Self {
+            base: vec![0xA5; sectors * (NVME_SECTOR_BYTES as usize)],
+            cow: CowOverlay::new_shared(),
+            budget,
+        }
+    }
+}
+
+impl NvmeBackend for CowMemBackend {
+    fn total_sectors(&self) -> u64 {
+        (self.base.len() / (NVME_SECTOR_BYTES as usize)) as u64
+    }
+
+    fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
+        let base = &self.base;
+        self.cow.read_range(lba * NVME_SECTOR_BYTES, dst, |off, out| {
+            let s = off as usize;
+            if s.checked_add(out.len()).is_none_or(|e| e > base.len()) {
+                return false;
+            }
+            out.copy_from_slice(&base[s..s + out.len()]);
+            true
+        })
+    }
+
+    fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
+        let base = &self.base;
+        self.cow
+            .write_range_budgeted(
+                lba * NVME_SECTOR_BYTES,
+                src,
+                &mut self.budget,
+                || usize::MAX,
+                |off, out| {
+                    let s = off as usize;
+                    if s.checked_add(out.len()).is_none_or(|e| e > base.len()) {
+                        return false;
+                    }
+                    out.copy_from_slice(&base[s..s + out.len()]);
+                    true
+                },
+            )
+            .is_ok()
+    }
+}
+
+struct FlatGuestRam(Vec<u8>);
+
+impl NvmeGuestMem for FlatGuestRam {
+    fn read_gpa(&self, gpa: u64, dst: &mut [u8]) -> bool {
+        let off = gpa as usize;
+        if off.saturating_add(dst.len()) > self.0.len() {
+            return false;
+        }
+        dst.copy_from_slice(&self.0[off..off + dst.len()]);
+        true
+    }
+
+    fn write_gpa(&mut self, gpa: u64, src: &[u8]) -> bool {
+        let off = gpa as usize;
+        if off.saturating_add(src.len()) > self.0.len() {
+            return false;
+        }
+        self.0[off..off + src.len()].copy_from_slice(src);
+        true
+    }
+}
+
+fn write_sqe(ram: &mut FlatGuestRam, sq_base: u64, slot: u64, sqe: [u32; 16]) {
+    let off = (sq_base + slot * 64) as usize;
+    for (i, w) in sqe.iter().enumerate() {
+        ram.0[off + i * 4..off + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+fn read_cqe_status(ram: &FlatGuestRam, cq_base: u64, slot: u64) -> (u16, u16) {
+    let off = (cq_base + slot * 16) as usize;
+    let dw3 = u32::from_le_bytes(ram.0[off + 12..off + 16].try_into().unwrap());
+    ((dw3 & 0xFFFF) as u16, ((dw3 >> 17) & 0x7FFF) as u16)
+}
+
+fn init_nvme_io_queues(
+    nvme: &mut VirtualNvme,
+    ram: &mut FlatGuestRam,
+    backend: &mut CowMemBackend,
+) {
+    let asq = 0x1000u64;
+    let acq = 0x2000u64;
+    let io_cq = 0x3000u64;
+    let io_sq = 0x4000u64;
+
+    nvme.write32(0x24, (15 << 16) | 15, ram, backend); // AQA: 16 entries each
+    nvme.write32(0x28, asq as u32, ram, backend);
+    nvme.write32(0x2C, 0, ram, backend);
+    nvme.write32(0x30, acq as u32, ram, backend);
+    nvme.write32(0x34, 0, ram, backend);
+    nvme.write32(0x14, (4 << 20) | (6 << 16) | 1, ram, backend); // CC.EN = 1
+    assert_eq!(nvme.read32(0x1C) & 1, 1, "CSTS.RDY must come up");
+
+    // Admin 0x05: Create IO CQ 1
+    let mut cqe_cmd = [0u32; 16];
+    cqe_cmd[0] = 0x05 | (1 << 16);
+    cqe_cmd[6] = io_cq as u32;
+    cqe_cmd[10] = (15 << 16) | 1;
+    cqe_cmd[11] = 0x03; // PC | IEN
+    write_sqe(ram, asq, 0, cqe_cmd);
+    nvme.write32(0x1000, 1, ram, backend);
+    assert_eq!(read_cqe_status(ram, acq, 0), (1, 0));
+
+    // Admin 0x01: Create IO SQ 1 -> CQ 1
+    let mut sqe_cmd = [0u32; 16];
+    sqe_cmd[0] = 0x01 | (2 << 16);
+    sqe_cmd[6] = io_sq as u32;
+    sqe_cmd[10] = (15 << 16) | 1;
+    sqe_cmd[11] = (1 << 16) | 0x01; // CQID=1 | PC
+    write_sqe(ram, asq, 1, sqe_cmd);
+    nvme.write32(0x1000, 2, ram, backend);
+    assert_eq!(read_cqe_status(ram, acq, 1), (2, 0));
+    nvme.write32(0x1004, 2, ram, backend); // ack admin CQ
+}
+
+#[test]
+fn warm_reset_preserves_cow_writes_while_resetting_nvme_controller_and_queues() {
+    let budget = CowBudget::new(64, 0);
+    let mut backend = CowMemBackend::new(64, budget);
+    let specs = vec![NvmeNamespaceSpec::from_identity(
+        backend.total_sectors(),
+        b"win11-warm-reset-disk",
+    )];
+
+    // Boot #1: initialize NVMe controller, write a signature payload to LBA 10..12.
+    {
+        let mut ram = FlatGuestRam(vec![0u8; 0x10000]);
+        let mut nvme = VirtualNvme::new_namespace_specs(specs.clone());
+        init_nvme_io_queues(&mut nvme, &mut ram, &mut backend);
+
+        let write_buf = 0x6000u64;
+        for (i, b) in ram.0[write_buf as usize..write_buf as usize + 1024]
+            .iter_mut()
+            .enumerate()
+        {
+            *b = ((i * 7 + 0x31) & 0xFF) as u8;
+        }
+        let mut wr = [0u32; 16];
+        wr[0] = 0x01 | (10 << 16); // NVM Write, cid=10
+        wr[1] = 1; // nsid=1
+        wr[6] = write_buf as u32;
+        wr[10] = 10; // LBA 10
+        wr[12] = 1; // NLB=1 (2 sectors = 1024 B)
+        write_sqe(&mut ram, 0x4000, 0, wr);
+        nvme.write32(0x1008, 1, &mut ram, &mut backend);
+        assert_eq!(read_cqe_status(&ram, 0x3000, 0), (10, 0));
+        assert!(nvme.irq_asserted(), "unacked IO CQE leaves IRQ asserted before reset");
+        assert!(backend.cow.page_count() >= 1);
+    }
+
+    // Boot #2 after in-place warm reset: fresh RAM + fresh VirtualNvme, same CoW backend.
+    let mut ram2 = FlatGuestRam(vec![0u8; 0x10000]);
+    let mut nvme2 = VirtualNvme::new_namespace_specs(specs);
+    assert_eq!(nvme2.read32(0x1C), 0, "fresh NVMe controller must start disabled (CSTS=0)");
+    assert!(!nvme2.irq_asserted(), "warm reset must clear pre-reset NVMe IRQ");
+
+    init_nvme_io_queues(&mut nvme2, &mut ram2, &mut backend);
+    let read_buf = 0x7000u64;
+    let mut rd = [0u32; 16];
+    rd[0] = 0x02 | (20 << 16); // NVM Read, cid=20
+    rd[1] = 1;
+    rd[6] = read_buf as u32;
+    rd[10] = 10;
+    rd[12] = 1;
+    write_sqe(&mut ram2, 0x4000, 0, rd);
+    nvme2.write32(0x1008, 1, &mut ram2, &mut backend);
+    assert_eq!(read_cqe_status(&ram2, 0x3000, 0), (20, 0));
+
+    for i in 0..1024usize {
+        assert_eq!(
+            ram2.0[read_buf as usize + i],
+            ((i * 7 + 0x31) & 0xFF) as u8,
+            "byte {i} written before warm reset must survive in CoW overlay"
+        );
+    }
+    let sec = NVME_SECTOR_BYTES as usize;
+    assert!(
+        backend.base[10 * sec..12 * sec].iter().all(|&b| b == 0xA5),
+        "underlying read-only disk image must remain untouched across warm reset"
+    );
+}
+
+#[test]
+fn warm_reset_restores_remapped_bochs_fb_bar_and_forces_fresh_vbe_present() {
+    let mut pci = VirtualPciBus::new();
+    let mut vbe = BochsVbe::new();
+    let mut fb_buf = BochsFbBuffer::new();
+    assert_eq!(pci.bochs_fb_bar(), BOCHS_FB_GPA);
+
+    // Boot #1: OVMF remaps Bochs FB BAR0 (`00:02.0`, reg 0x10) away from default `BOCHS_FB_GPA`.
+    pci.write_cf8(0x8000_0000 | (2 << 11) | 0x10);
+    pci.write_cfc(0, 4, 0x8000_0000);
+    assert_eq!(pci.bochs_fb_bar(), 0x8000_0000);
+
+    // Enable 320x200x32 VBE and present the same pixel frame twice (second blit skips as unchanged).
+    vbe.write_index(1);
+    vbe.write_data(320);
+    vbe.write_index(2);
+    vbe.write_data(200);
+    vbe.write_index(3);
+    vbe.write_data(32);
+    vbe.write_index(6);
+    vbe.write_data(320);
+    vbe.write_index(4);
+    vbe.write_data(0x41);
+    let pixels = vec![0x33u8; 320 * 200 * 4];
+    assert_eq!(
+        fb_buf.update(&vbe, |off, dst| dst.copy_from_slice(&pixels[off..off + dst.len()])),
+        Some((320, 200, true))
+    );
+    assert_eq!(
+        fb_buf.update(&vbe, |off, dst| dst.copy_from_slice(&pixels[off..off + dst.len()])),
+        Some((320, 200, false))
+    );
+
+    // In-place warm reset reconstructs PCI, VBE, and BochsFbBuffer.
+    pci = VirtualPciBus::new();
+    vbe = BochsVbe::new();
+    fb_buf = BochsFbBuffer::new();
+    assert_eq!(pci.bochs_fb_bar(), BOCHS_FB_GPA, "warm reset must restore default Bochs FB BAR0");
+    assert_eq!(vbe.enable & 1, 0, "warm reset must disable Bochs VBE until firmware re-enables it");
+    assert_eq!(
+        fb_buf.update(&vbe, |off, dst| dst.copy_from_slice(&pixels[off..off + dst.len()])),
+        None
+    );
+
+    // Boot #2 re-enables VBE with the exact same mode and pixel bytes: must still report changed=true!
+    vbe.write_index(1);
+    vbe.write_data(320);
+    vbe.write_index(2);
+    vbe.write_data(200);
+    vbe.write_index(3);
+    vbe.write_data(32);
+    vbe.write_index(6);
+    vbe.write_data(320);
+    vbe.write_index(4);
+    vbe.write_data(0x41);
+    assert_eq!(
+        fb_buf.update(&vbe, |off, dst| dst.copy_from_slice(&pixels[off..off + dst.len()])),
+        Some((320, 200, true)),
+        "first frame after warm reset must force a desktop present even for identical pixels"
+    );
+}
+
+#[test]
+fn warm_reset_budget_enforces_precedence_and_bounds_reset_loops() {
+    let mut budget = WarmResetBudget::new(DEFAULT_MAX_WARM_RESETS);
+    assert_eq!(budget.max_resets(), 4);
+    assert_eq!(budget.count(), 0);
+    assert_eq!(budget.last_source(), None);
+
+    // Precedence: user stop > fatal CoW > session deadline > in-place reset (and none consume budget).
+    assert_eq!(
+        budget.decide(WarmResetSource::PciCf9, true, true, true),
+        WarmResetOutcome::StopRequested
+    );
+    assert_eq!(
+        budget.decide(WarmResetSource::Ps2Fe, false, true, true),
+        WarmResetOutcome::FatalCow
+    );
+    assert_eq!(
+        budget.decide(WarmResetSource::Port92, false, false, true),
+        WarmResetOutcome::TimedOut
+    );
+    assert_eq!(budget.count(), 0);
+    assert_eq!(budget.last_source(), None);
+
+    // All three reset sources advance the counter up to the configured limit.
+    let sources = [
+        (WarmResetSource::PciCf9, "pci_cf9"),
+        (WarmResetSource::Ps2Fe, "ps2_fe"),
+        (WarmResetSource::Port92, "port92"),
+        (WarmResetSource::PciCf9, "pci_cf9"),
+    ];
+    for (idx, (src, tag)) in sources.into_iter().enumerate() {
+        assert_eq!(src.as_str(), tag);
+        assert_eq!(
+            budget.decide(src, false, false, false),
+            WarmResetOutcome::ResetInPlace {
+                count: (idx + 1) as u32,
+                source: src,
+            }
+        );
+        assert_eq!(budget.count(), (idx + 1) as u32);
+        assert_eq!(budget.last_source(), Some(src));
+    }
+
+    // 5th reset exceeds the limit cleanly instead of bootlooping forever.
+    assert_eq!(
+        budget.decide(WarmResetSource::Ps2Fe, false, false, false),
+        WarmResetOutcome::LimitReached {
+            limit: DEFAULT_MAX_WARM_RESETS,
+            source: WarmResetSource::Ps2Fe,
+        }
+    );
+    assert_eq!(budget.count(), DEFAULT_MAX_WARM_RESETS);
+    assert_eq!(budget.last_source(), Some(WarmResetSource::Ps2Fe));
+
+    // Even at the limit, user stop / fatal CoW / timeout still win with their exact outcome.
+    assert_eq!(
+        budget.decide(WarmResetSource::PciCf9, true, false, false),
+        WarmResetOutcome::StopRequested
+    );
+    assert_eq!(
+        budget.decide(WarmResetSource::PciCf9, false, true, false),
+        WarmResetOutcome::FatalCow
+    );
+    assert_eq!(
+        budget.decide(WarmResetSource::PciCf9, false, false, true),
+        WarmResetOutcome::TimedOut
+    );
+}
+
+#[test]
+fn ovmf_varstore_len_parses_valid_fvh_prefix_and_rejects_malformed_headers() {
+    fn stamp_fvh_header(buf: &mut [u8], fv_len: u64, header_len: u16) {
+        buf[..0x48].fill(0);
+        buf[0x20..0x28].copy_from_slice(&fv_len.to_le_bytes());
+        buf[0x28..0x2C].copy_from_slice(b"_FVH");
+        buf[0x30..0x32].copy_from_slice(&header_len.to_le_bytes());
+        let mut sum = 0u16;
+        for chunk in buf[..usize::from(header_len)].chunks_exact(2) {
+            sum = sum.wrapping_add(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        buf[0x32..0x34].copy_from_slice(&0u16.wrapping_sub(sum).to_le_bytes());
+    }
+
+    let mut fw = vec![0u8; 4 << 20];
+    // No _FVH signature -> 0
+    assert_eq!(ovmf_varstore_len(&fw), 0);
+
+    // Valid unified OVMF.fd leading _FVH with FvLength = 0x84000 (528 KiB) and valid checksum.
+    stamp_fvh_header(&mut fw, 0x84000, 0x48);
+    assert_eq!(ovmf_varstore_header_len(&fw[..0x48]), Some(0x84000));
+    assert_eq!(ovmf_varstore_len(&fw), 0x84000);
+
+    // Corrupted byte 0 (e.g., CFI flash probe left behind) invalidates checksum -> rejected.
+    fw[0] = 0x70;
+    assert_eq!(ovmf_varstore_header_len(&fw[..0x48]), None);
+    assert_eq!(ovmf_varstore_len(&fw), 0);
+
+    // Unaligned FvLength -> 0
+    stamp_fvh_header(&mut fw, 0x84001, 0x48);
+    assert_eq!(ovmf_varstore_len(&fw), 0);
+
+    // FvLength larger than half the firmware image -> 0 (protect OVMF_CODE)
+    stamp_fvh_header(&mut fw, (2 << 20) + 4096, 0x48);
+    assert_eq!(ovmf_varstore_len(&fw), 0);
+
+    // Truncated firmware -> 0
+    stamp_fvh_header(&mut fw, 0x84000, 0x48);
+    assert_eq!(ovmf_varstore_len(&fw[..0x40]), 0);
 }

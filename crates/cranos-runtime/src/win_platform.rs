@@ -1114,6 +1114,7 @@ pub struct Ps2Controller {
     wire_mouse_buttons: u8,
     last_mouse_xy: Option<(i32, i32)>,
     pending_irq: Option<u8>,
+    reset_requested: bool,
 }
 
 impl Ps2Controller {
@@ -1142,7 +1143,13 @@ impl Ps2Controller {
             wire_mouse_buttons: 0,
             last_mouse_xy: None,
             pending_irq: None,
+            reset_requested: false,
         }
+    }
+
+    /// Consumes a pending i8042 CPU reset pulse (`0x64` command `0xFE`), if requested.
+    pub fn take_reset_request(&mut self) -> bool {
+        core::mem::take(&mut self.reset_requested)
     }
 
     /// Returns the active PS/2 mouse device ID (`0x00` standard 3-byte, `0x03` IntelliMouse wheel).
@@ -1362,6 +1369,7 @@ impl Ps2Controller {
                 self.cfg &= !0x10; // enable keyboard clock
                 self.pump_pending();
             }
+            0xFE => self.reset_requested = true, // pulse CPU reset line
             _ => {}
         }
     }
@@ -1723,6 +1731,151 @@ impl Ps2Controller {
 impl Default for Ps2Controller {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Default maximum in-place guest warm resets per UEFI VM session to prevent infinite bootloops.
+pub const DEFAULT_MAX_WARM_RESETS: u32 = 4;
+
+/// Platform port or controller mechanism that requested a guest warm reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmResetSource {
+    /// PCI Reset Control register (`0xCF9`, bit 2 = `RST_CPU`).
+    PciCf9,
+    /// 8042 PS/2 keyboard controller command `0xFE` (CPU reset pulse).
+    Ps2Fe,
+    /// System Control Port A (`0x92`, bit 0 rising edge fast reset).
+    Port92,
+}
+
+impl WarmResetSource {
+    /// Stable machine-readable tag for logs and `/vm/uefi/status`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PciCf9 => "pci_cf9",
+            Self::Ps2Fe => "ps2_fe",
+            Self::Port92 => "port92",
+        }
+    }
+}
+
+/// Decision produced when a guest triggers a platform warm reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmResetOutcome {
+    /// User stop request takes priority over guest reset.
+    StopRequested,
+    /// Fatal CoW overlay exhaustion takes priority over guest reset.
+    FatalCow,
+    /// Session wall timeout takes priority over guest reset.
+    TimedOut,
+    /// Reset vCPU, guest RAM, OVMF, and virtual devices in place while preserving the CoW disk.
+    ResetInPlace { count: u32, source: WarmResetSource },
+    /// Session warm-reset budget reached; terminate cleanly to avoid an infinite bootloop.
+    LimitReached { limit: u32, source: WarmResetSource },
+}
+
+/// Bounds in-place guest warm resets across a single UEFI VM session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarmResetBudget {
+    max_resets: u32,
+    resets: u32,
+    last_source: Option<WarmResetSource>,
+}
+
+impl WarmResetBudget {
+    /// Creates a warm-reset budget allowing up to `max_resets` in-place resets.
+    pub const fn new(max_resets: u32) -> Self {
+        Self {
+            max_resets,
+            resets: 0,
+            last_source: None,
+        }
+    }
+
+    /// Number of in-place warm resets performed so far in this session.
+    pub const fn count(&self) -> u32 {
+        self.resets
+    }
+
+    /// Configured maximum in-place warm resets for this session.
+    pub const fn max_resets(&self) -> u32 {
+        self.max_resets
+    }
+
+    /// Source of the most recent reset request, if any.
+    pub const fn last_source(&self) -> Option<WarmResetSource> {
+        self.last_source
+    }
+
+    /// Resolves a guest warm-reset request with strict precedence:
+    /// user stop > fatal CoW exhaustion > session deadline > bounded in-place reset.
+    pub fn decide(
+        &mut self,
+        source: WarmResetSource,
+        stop_requested: bool,
+        fatal_cow: bool,
+        timed_out: bool,
+    ) -> WarmResetOutcome {
+        if stop_requested {
+            return WarmResetOutcome::StopRequested;
+        }
+        if fatal_cow {
+            return WarmResetOutcome::FatalCow;
+        }
+        if timed_out {
+            return WarmResetOutcome::TimedOut;
+        }
+        self.last_source = Some(source);
+        if self.resets >= self.max_resets {
+            return WarmResetOutcome::LimitReached {
+                limit: self.max_resets,
+                source,
+            };
+        }
+        self.resets += 1;
+        WarmResetOutcome::ResetInPlace {
+            count: self.resets,
+            source,
+        }
+    }
+}
+
+/// Validates an `EFI_FIRMWARE_VOLUME_HEADER` (`_FVH`) 16-bit header checksum and returns its
+/// declared `FvLength` in bytes when well-formed.
+pub fn ovmf_varstore_header_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 0x48 || &buf[0x28..0x2C] != b"_FVH" {
+        return None;
+    }
+    let header_len = usize::from(u16::from_le_bytes([buf[0x30], buf[0x31]]));
+    if header_len < 0x48 || !header_len.is_multiple_of(2) || header_len > buf.len() {
+        return None;
+    }
+    let mut sum = 0u16;
+    for chunk in buf[..header_len].chunks_exact(2) {
+        sum = sum.wrapping_add(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    if sum != 0 {
+        return None;
+    }
+    let fv_len = u64::from_le_bytes([
+        buf[0x20], buf[0x21], buf[0x22], buf[0x23], buf[0x24], buf[0x25], buf[0x26], buf[0x27],
+    ]);
+    usize::try_from(fv_len).ok()
+}
+
+/// Parses the leading `EFI_FIRMWARE_VOLUME_HEADER` (`_FVH`) of a unified OVMF image to locate the
+/// writable UEFI variable store prefix (`0..len`) so same-session NVRAM variables survive an
+/// in-place warm reset while the immutable `OVMF_CODE` tail reloads pristine.
+///
+/// Returns `0` when the image has no valid leading firmware volume or exceeds half the image.
+pub fn ovmf_varstore_len(fw: &[u8]) -> usize {
+    let Some(len) = ovmf_varstore_header_len(fw) else {
+        return 0;
+    };
+    if len >= 4096 && len <= fw.len() / 2 && len.is_multiple_of(4096) {
+        len
+    } else {
+        0
     }
 }
 

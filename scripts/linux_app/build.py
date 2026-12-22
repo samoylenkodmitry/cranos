@@ -151,7 +151,7 @@ class Image:
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_zygote.c",
                             "-ldl", "-o", zygote], check=True)
         self.binary(zygote, "cranos_zygote")
-        for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount", "umount", "rm",
+        for program in ("bash", "cp", "cat", "chmod", "chown", "chroot", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
             self.binary("/usr/bin/" + program)
         self.put("/usr/bin/bash", "usr/bin/sh")

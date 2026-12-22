@@ -480,6 +480,42 @@ def test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache():
         assert (tree / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache").read_text(encoding="utf-8") == "# cache\n"
 
 
+def test_finalize_runtime_caches_builds_the_mime_cache_from_every_package():
+    def run(tool):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree, sysroot = root / "tree", root / "sysroot"
+            packages = tree / "usr/share/mime/packages"
+            packages.mkdir(parents=True)
+            # The second app of a shared image brings its own type.
+            (packages / "freedesktop.org.xml").write_text("image/png\n", encoding="utf-8")
+            (packages / "second-app.xml").write_text("application/x-second\n", encoding="utf-8")
+            # The builder host does not know the second app. Its cache must never reach the image.
+            (sysroot / "usr/share/mime").mkdir(parents=True)
+            (sysroot / "usr/share/mime/mime.cache").write_bytes(b"HOST")
+            script = root / "update-mime-database"
+            script.write_text(f"#!/bin/sh\n{tool}\n", encoding="utf-8")
+            script.chmod(0o755)
+            orig_which = arch_pkg.shutil.which
+            arch_pkg.shutil.which = lambda name: (
+                str(script) if tool and name == "update-mime-database" else None
+            )
+            try:
+                arch_pkg.finalize_runtime_caches(tree, sysroot=sysroot)
+            finally:
+                arch_pkg.shutil.which = orig_which
+            return (tree / "usr/share/mime/mime.cache").read_text(encoding="utf-8")
+
+    assert run('cat "$1"/packages/*.xml > "$1/mime.cache"') == "image/png\napplication/x-second\n"
+    for broken in ("", "exit 0", ': > "$1/mime.cache"', 'echo partial > "$1/mime.cache"; exit 1'):
+        try:
+            run(broken)
+        except SystemExit as exc:
+            assert "update-mime-database" in str(exc)
+        else:
+            raise AssertionError(f"accepted a broken MIME cache from {broken!r}")
+
+
 def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
     import os
     import shutil
@@ -531,6 +567,7 @@ def main():
     test_builtin_kernel_module_is_skipped_cleanly()
     test_keepassxc_native_messaging_manifest()
     test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache()
+    test_finalize_runtime_caches_builds_the_mime_cache_from_every_package()
     test_image_base_installs_executable_cranos_zygote_from_prebuilt()
     print("PASS test_arch_pkg")
 

@@ -1229,6 +1229,80 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
             )
 
 
+class TestGuestRoot(unittest.TestCase):
+    """bwrap needs a root outside the initramfs, a real /usr and relative links to it."""
+
+    def _run(self, old: Path, new: Path, env: str = ""):
+        start = LAUNCH_SH.index("if [[ ${CRANOS_ROOT_MOVED:-0} != 1 ]]; then\n")
+        block = LAUNCH_SH[start : LAUNCH_SH.index("mkdir -p /etc\n", start)]
+        block = (
+            block.replace("/guest_root", str(new))
+            .replace("in /*;", f"in {old}/*;")
+            .replace("${path#/}", "${path##*/}")
+        )
+        tools = old.parent / "tools"
+        tools.mkdir()
+        chroot = tools / "chroot"
+        chroot.write_text('#!/bin/bash\necho "chroot $* moved=$CRANOS_ROOT_MOVED"\n', encoding="utf-8")
+        chroot.chmod(0o755)
+        return subprocess.run(
+            ["bash", "-c", f"set -euo pipefail\n{env}\nPATH={tools}:$PATH\n"
+             f'mount() {{ echo "mount $*"; }}\n{block}\necho continued', "/mnt/queues/launch.sh", "firefox"],
+            text=True, capture_output=True, timeout=5,
+        )
+
+    def test_moves_a_merged_usr_tree_over_the_initramfs_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            old, new = base / "old", base / "new"
+            for name in ("dev", "mnt", "proc", "tmp", "work"):
+                (old / name).mkdir(parents=True)
+            # The initramfs links these names to absolute paths below /mnt.
+            for name, target in (("usr", "/mnt/usr"), ("bin", "/mnt/usr/bin"),
+                                 ("lib", "/mnt/usr/lib"), ("lib64", "/mnt/usr/lib")):
+                (old / name).symlink_to(target)
+            (old / "render.sh").write_text("hook", encoding="utf-8")
+            res = self._run(old, new)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            lines = res.stdout.splitlines()
+            self.assertEqual(lines[0], f"mount -n -t tmpfs -o mode=0755 tmpfs {new}")
+            self.assertEqual(sorted(lines[1:6]), [
+                f"mount -n --rbind {old}/{name} {name}" for name in ("dev", "mnt", "proc", "tmp", "work")])
+            self.assertEqual(lines[6:], [
+                "mount -n --rbind /mnt/usr usr",
+                "mount -n --move . /",
+                "chroot . /usr/bin/bash /mnt/queues/launch.sh firefox moved=1",
+            ])
+            self.assertTrue((new / "usr").is_dir() and not (new / "usr").is_symlink())
+            links = {p.name: str(p.readlink()) for p in new.iterdir() if p.is_symlink()}
+            self.assertEqual(links, {"bin": "usr/bin", "sbin": "usr/bin", "lib": "usr/lib", "lib64": "usr/lib"})
+            self.assertEqual((new / "render.sh").read_text(encoding="utf-8"), "hook")
+
+    def test_base_image_carries_every_command_of_the_root_step(self) -> None:
+        start = LAUNCH_SH.index("if [[ ${CRANOS_ROOT_MOVED:-0} != 1 ]]; then\n")
+        block = LAUNCH_SH[start : LAUNCH_SH.index("mkdir -p /etc\n", start)]
+        builder = (HERE / "build.py").read_text(encoding="utf-8")
+        listed = re.search(r'for program in \(("bash".*?)\):\n', builder, re.S)
+        tools = set(re.findall(r'"([^"]+)"', listed.group(1)))
+        shell = {"if", "fi", "for", "do", "done", "case", "esac", "else", "cd"}
+        used = set()
+        for line in block.splitlines():
+            line = re.sub(r"^CRANOS_ROOT_MOVED=1 exec ", "", line.strip())
+            word = line.split(" ")[0]
+            if re.fullmatch(r"[a-z_]+", word) and word not in shell:
+                used.add(word)
+        self.assertEqual(used, {"mkdir", "mount", "cp", "ln", "chroot"})
+        self.assertLessEqual(used, tools)
+
+    def test_runs_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            (base / "old").mkdir()
+            res = self._run(base / "old", base / "new", "CRANOS_ROOT_MOVED=1")
+            self.assertEqual((res.returncode, res.stdout), (0, "continued\n"), res.stderr)
+            self.assertFalse((base / "new").exists())
+
+
 class TestGuestTmpfsScaling(unittest.TestCase):
     def _run_tmpfs_setup_block(self, mounts_text: str, meminfo_text: str, mount_rc: int = 0):
         start_marker = "mount -n -t tmpfs -o mode=1777,size=192m tmpfs /dev/shm\n"

@@ -580,7 +580,9 @@ fn fixed_guest_fit_centers_first_frame_tracks_mode_and_strip_and_clamps_dragged_
     );
     assert!(r3.y + r3.h <= 976.0);
 
-    // 4. Maximize then un-maximize (restoring saved floating rect) must NOT falsely count as manual resize.
+    // 4. Maximize -> guest mode changes to 1024x768 -> restore saved floating rect while guest
+    //    stays at 1024x768: must fit to 1024x(768+63) immediately on restore without waiting for
+    //    another mode switch.
     let mut maximized = default_guest_ws(
         FixedGuestRect {
             x: 10.0,
@@ -593,17 +595,122 @@ fn fixed_guest_fit_centers_first_frame_tracks_mode_and_strip_and_clamps_dragged_
     maximized.floating_unmaximized = false;
     assert_eq!(fit.on_frame(1024, 768, maximized), None);
 
-    // Back to floating with saved r3, next mode change to 1280x800 (chrome 35) still auto-fits cleanly.
     let r4 = fit
-        .on_frame(1280, 800, default_guest_ws(r3, 35.0))
-        .expect("un-maximizing back to saved rect should preserve auto-fit");
+        .on_frame(1024, 768, default_guest_ws(r3, 63.0))
+        .expect("restoring after a mode switch while maximized must fit to the new guest mode");
     assert_eq!(
         r4,
         FixedGuestRect {
             x: 640.0,
             y: 113.0,
+            w: 1024.0,
+            h: 831.0,
+        }
+    );
+
+    // 5. Ordinary maximize -> restore with NO guest mode or chrome change must not move an
+    //    already fitted window (even after the user dragged it to a custom floating position).
+    let moved = FixedGuestRect {
+        x: 120.0,
+        y: 44.0,
+        w: r4.w,
+        h: r4.h,
+    };
+    assert_eq!(fit.on_frame(1024, 768, maximized), None);
+    assert_eq!(
+        fit.on_frame(1024, 768, default_guest_ws(moved, 63.0)),
+        None,
+        "ordinary maximize/restore without a guest mode change must not move the window"
+    );
+}
+
+#[test]
+fn fixed_guest_fit_handles_tiled_first_frame_then_floating_and_clipped_recovery() {
+    let default_rect = FixedGuestRect {
+        x: 320.0,
+        y: 110.5,
+        w: 1280.0,
+        h: 755.0,
+    };
+
+    // 1. First frame arrives tiled; switching to floating at the SAME guest mode must still fit 1:1.
+    let mut fit_tiled = FixedGuestFit::new();
+    let mut tiled_ws = default_guest_ws(
+        FixedGuestRect {
+            x: 10.0,
+            y: 10.0,
+            w: 945.0,
+            h: 956.0,
+        },
+        35.0,
+    );
+    tiled_ws.floating_unmaximized = false;
+    assert_eq!(fit_tiled.on_frame(1280, 800, tiled_ws), None);
+
+    let fitted = fit_tiled
+        .on_frame(1280, 800, default_guest_ws(default_rect, 35.0))
+        .expect("switching from tiled to floating at the same guest mode must fit 1:1");
+    assert_eq!(
+        fitted,
+        FixedGuestRect {
+            x: 320.0,
+            y: 70.0,
             w: 1280.0,
             h: 835.0,
+        }
+    );
+    assert_eq!(fit_tiled.on_frame(1280, 800, default_guest_ws(fitted, 35.0)), None);
+
+    // 2. Manual size made before maximize + guest mode change stays preserved after restore.
+    let mut fit_manual = FixedGuestFit::new();
+    let initial = fit_manual
+        .on_frame(1280, 800, default_guest_ws(default_rect, 35.0))
+        .unwrap();
+    let manual = FixedGuestRect {
+        x: 100.0,
+        y: 50.0,
+        w: 900.0,
+        h: 620.0,
+    };
+    assert_eq!(fit_manual.on_frame(1280, 800, default_guest_ws(manual, 35.0)), None);
+    let mut max_ws = default_guest_ws(initial, 35.0);
+    max_ws.floating_unmaximized = false;
+    assert_eq!(fit_manual.on_frame(1024, 768, max_ws), None);
+    assert_eq!(
+        fit_manual.on_frame(1024, 768, default_guest_ws(manual, 35.0)),
+        None,
+        "manual resize must survive maximize + guest mode switch + restore"
+    );
+
+    // 3. Mode switch while dragged clipped does not jump the clipped window, but recovers 1:1
+    //    once dragged back inside the workspace without recentering away from the user's origin.
+    let mut fit_clip = FixedGuestFit::new();
+    let r1 = fit_clip
+        .on_frame(1280, 800, default_guest_ws(default_rect, 35.0))
+        .unwrap();
+    let clipped = FixedGuestRect {
+        x: 800.0,
+        y: 70.0,
+        w: r1.w,
+        h: r1.h,
+    };
+    assert_eq!(fit_clip.on_frame(1024, 768, default_guest_ws(clipped, 35.0)), None);
+    let dragged_in = FixedGuestRect {
+        x: 200.0,
+        y: 70.0,
+        w: r1.w,
+        h: r1.h,
+    };
+    let recovered = fit_clip
+        .on_frame(1024, 768, default_guest_ws(dragged_in, 35.0))
+        .expect("returning unclipped after a mode change while clipped should recover 1:1");
+    assert_eq!(
+        recovered,
+        FixedGuestRect {
+            x: 200.0,
+            y: 70.0,
+            w: 1024.0,
+            h: 803.0,
         }
     );
 }

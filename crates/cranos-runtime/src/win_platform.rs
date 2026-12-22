@@ -656,6 +656,7 @@ pub struct BochsVbe {
     pub virt_height: u16,
     pub x_offset: u16,
     pub y_offset: u16,
+    enable_gen: u64,
 }
 
 impl BochsVbe {
@@ -670,6 +671,7 @@ impl BochsVbe {
             virt_height: 720,
             x_offset: 0,
             y_offset: 0,
+            enable_gen: 0,
         }
     }
 
@@ -698,7 +700,12 @@ impl BochsVbe {
             0x1 => self.xres = val.clamp(320, 1920),
             0x2 => self.yres = val.clamp(200, 1080),
             0x3 => self.bpp = val,
-            0x4 => self.enable = val,
+            0x4 => {
+                if (self.enable & 1) != (val & 1) {
+                    self.enable_gen = self.enable_gen.wrapping_add(1);
+                }
+                self.enable = val;
+            }
             0x6 => self.virt_width = val.clamp(320, 1920),
             0x7 => self.virt_height = val.clamp(200, 2160),
             0x8 => self.x_offset = val,
@@ -711,6 +718,120 @@ impl BochsVbe {
 impl Default for BochsVbe {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Incremental RGBA scanout buffer for [`BochsVbe`] that converts BGRX rows in place
+/// and skips redundant host presents when neither pixels nor mode geometry changed.
+#[derive(Clone, Debug, Default)]
+pub struct BochsFbBuffer {
+    rgba: Vec<u8>,
+    row_buf: Vec<u8>,
+    last_dims: (u32, u32),
+    last_stride_px: usize,
+    last_offsets: (u16, u16),
+    last_enable_gen: u64,
+    has_frame: bool,
+}
+
+impl BochsFbBuffer {
+    /// Creates an empty scanout buffer.
+    pub const fn new() -> Self {
+        Self {
+            rgba: Vec::new(),
+            row_buf: Vec::new(),
+            last_dims: (0, 0),
+            last_stride_px: 0,
+            last_offsets: (0, 0),
+            last_enable_gen: 0,
+            has_frame: false,
+        }
+    }
+
+    /// Returns the most recently converted RGBA framebuffer bytes.
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    /// Marks the last frame unpublished so the next [`Self::update`] forces a present
+    /// (for example after host-window backpressure rejects a frame).
+    pub fn invalidate(&mut self) {
+        self.has_frame = false;
+    }
+
+    /// Reads the active 32bpp [`BochsVbe`] scanout via `read_vram(byte_offset, dst_row)`,
+    /// converts BGRX pixels to opaque RGBA, and returns `Some((width, height, changed))`.
+    ///
+    /// Validates the full scanout rectangle (`x_offset + width <= stride_px` and last scanline
+    /// within [`BOCHS_FB_SIZE`]) before mutating any cached rows, and invalidates cached state
+    /// whenever the mode is disabled or out of bounds so re-enabling always presents freshly.
+    pub fn update<F>(&mut self, vbe: &BochsVbe, mut read_vram: F) -> Option<(u32, u32, bool)>
+    where
+        F: FnMut(usize, &mut [u8]),
+    {
+        if (vbe.enable & 1) == 0 || vbe.bpp != 32 {
+            self.invalidate();
+            return None;
+        }
+        let w = u32::from(vbe.xres).clamp(320, 1920);
+        let h = u32::from(vbe.yres).clamp(200, 1080);
+        let stride_px = u32::from(vbe.virt_width.max(vbe.xres)) as usize;
+        let x_off_px = usize::from(vbe.x_offset);
+        let y_off_px = usize::from(vbe.y_offset);
+        if x_off_px.checked_add(w as usize).is_none_or(|end_x| end_x > stride_px) {
+            self.invalidate();
+            return None;
+        }
+        let row_bytes = (w as usize).checked_mul(4)?;
+        let total_bytes = row_bytes.checked_mul(h as usize)?;
+        let stride_bytes = stride_px.checked_mul(4)?;
+        let x_off_bytes = x_off_px.checked_mul(4)?;
+        let base_off = y_off_px
+            .checked_mul(stride_bytes)
+            .and_then(|yb| yb.checked_add(x_off_bytes));
+        let last_end = y_off_px
+            .checked_add((h as usize).saturating_sub(1))
+            .and_then(|last_y| last_y.checked_mul(stride_bytes))
+            .and_then(|yb| yb.checked_add(x_off_bytes))
+            .and_then(|start| start.checked_add(row_bytes));
+        let (Some(base_off), Some(last_end)) = (base_off, last_end) else {
+            self.invalidate();
+            return None;
+        };
+        if total_bytes == 0 || last_end > BOCHS_FB_SIZE as usize {
+            self.invalidate();
+            return None;
+        }
+
+        let mode_changed = !self.has_frame
+            || self.last_enable_gen != vbe.enable_gen
+            || self.last_dims != (w, h)
+            || self.last_stride_px != stride_px
+            || self.last_offsets != (vbe.x_offset, vbe.y_offset)
+            || self.rgba.len() != total_bytes;
+        if mode_changed {
+            self.rgba.resize(total_bytes, 0);
+        }
+        self.row_buf.resize(row_bytes, 0);
+
+        let mut changed = mode_changed;
+        for y in 0..(h as usize) {
+            let src_off = base_off + y * stride_bytes;
+            let row = &mut self.row_buf[..row_bytes];
+            read_vram(src_off, row);
+            crate::surface::convert_xrgb(row);
+            let dst_row = &mut self.rgba[y * row_bytes..(y + 1) * row_bytes];
+            if mode_changed || dst_row != row {
+                dst_row.copy_from_slice(row);
+                changed = true;
+            }
+        }
+        self.last_dims = (w, h);
+        self.last_stride_px = stride_px;
+        self.last_offsets = (vbe.x_offset, vbe.y_offset);
+        self.last_enable_gen = vbe.enable_gen;
+        self.has_frame = true;
+        Some((w, h, changed))
     }
 }
 

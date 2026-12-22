@@ -4,7 +4,8 @@
 //! DMA lets both EDK2 OVMF and Windows 11 boot straight from a CranOS disk image using inbox drivers
 //! with zero slipstreamed storage drivers.
 
-use alloc::collections::VecDeque;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -108,6 +109,158 @@ pub trait NvmeBackend {
 pub trait NvmeGuestMem {
     fn read_gpa(&self, gpa: u64, dst: &mut [u8]) -> bool;
     fn write_gpa(&mut self, gpa: u64, src: &[u8]) -> bool;
+}
+
+/// Non-destructive 4 KiB page Copy-on-Write overlay for a single virtual NVMe namespace.
+///
+/// Dirty 4 KiB pages are served from RAM while maximal contiguous clean runs are coalesced
+/// into single backing reads so multi-sector guest requests avoid per-page I/O overhead.
+#[derive(Clone, Debug)]
+pub struct CowOverlay {
+    pages: BTreeMap<u64, Box<[u8; 4096]>>,
+    max_pages: usize,
+}
+
+impl CowOverlay {
+    /// Creates an empty overlay capped at `max_pages` dirty 4 KiB pages.
+    pub const fn new(max_pages: usize) -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            max_pages,
+        }
+    }
+
+    /// Number of dirty 4 KiB pages currently held in RAM.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Reads `dst.len()` bytes starting at `byte_off`, serving dirty 4 KiB pages from
+    /// memory and coalescing contiguous clean spans into single `read_backing` calls.
+    pub fn read_range<F>(&self, byte_off: u64, dst: &mut [u8], mut read_backing: F) -> bool
+    where
+        F: FnMut(u64, &mut [u8]) -> bool,
+    {
+        let mut off = byte_off;
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let page_idx = off >> 12;
+            let page_off = (off & 4095) as usize;
+            let take = (dst.len() - pos).min(4096 - page_off);
+            if let Some(page) = self.pages.get(&page_idx) {
+                dst[pos..pos + take].copy_from_slice(&page[page_off..page_off + take]);
+                off = off.saturating_add(take as u64);
+                pos += take;
+                continue;
+            }
+            let run_start_off = off;
+            let run_start_pos = pos;
+            off = off.saturating_add(take as u64);
+            pos += take;
+            while pos < dst.len() {
+                let next_page = off >> 12;
+                if self.pages.contains_key(&next_page) {
+                    break;
+                }
+                let next_off = (off & 4095) as usize;
+                let step = (dst.len() - pos).min(4096 - next_off);
+                off = off.saturating_add(step as u64);
+                pos += step;
+            }
+            if !read_backing(run_start_off, &mut dst[run_start_pos..pos]) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Atomically writes `src` into the overlay starting at `byte_off`.
+    ///
+    /// Checks `max_pages` capacity and stages any clean partial edge pages (first/last) via
+    /// `read_backing` before mutating existing pages or installing new ones, so a capacity or
+    /// backing-read failure leaves the overlay completely unchanged. Aligned full 4 KiB pages
+    /// still skip backing reads.
+    pub fn write_range<F>(&mut self, byte_off: u64, src: &[u8], mut read_backing: F) -> bool
+    where
+        F: FnMut(u64, &mut [u8]) -> bool,
+    {
+        if src.is_empty() {
+            return true;
+        }
+        let Some(end_off) = byte_off.checked_add(src.len() as u64) else {
+            return false;
+        };
+        let first_page = byte_off >> 12;
+        let last_page = (end_off - 1) >> 12;
+
+        // 1. Validate overlay page capacity up front so partial writes never commit.
+        let mut new_pages = 0usize;
+        let mut p = first_page;
+        while p <= last_page {
+            if !self.pages.contains_key(&p) {
+                new_pages = new_pages.saturating_add(1);
+                if self.pages.len().saturating_add(new_pages) > self.max_pages {
+                    return false;
+                }
+            }
+            if p == u64::MAX {
+                break;
+            }
+            p += 1;
+        }
+
+        // 2. Stage clean partial first/last pages before mutating any existing overlay state.
+        let first_off = (byte_off & 4095) as usize;
+        let first_take = src.len().min(4096 - first_off);
+        let mut staged_first =
+            if !self.pages.contains_key(&first_page) && (first_off != 0 || first_take != 4096) {
+                let mut page = Box::new([0u8; 4096]);
+                if !read_backing(first_page.saturating_mul(4096), &mut *page) {
+                    return false;
+                }
+                Some(page)
+            } else {
+                None
+            };
+
+        let last_len = ((end_off - 1) & 4095) as usize + 1;
+        let mut staged_last =
+            if last_page != first_page && !self.pages.contains_key(&last_page) && last_len < 4096 {
+                let mut page = Box::new([0u8; 4096]);
+                if !read_backing(last_page.saturating_mul(4096), &mut *page) {
+                    return false;
+                }
+                Some(page)
+            } else {
+                None
+            };
+
+        // 3. Commit all pages infallibly now that capacity and edge reads succeeded.
+        let mut off = byte_off;
+        let mut pos = 0usize;
+        while pos < src.len() {
+            let page_idx = off >> 12;
+            let page_off = (off & 4095) as usize;
+            let take = (src.len() - pos).min(4096 - page_off);
+            let page = self.pages.entry(page_idx).or_insert_with(|| {
+                if page_idx == first_page
+                    && let Some(p) = staged_first.take()
+                {
+                    p
+                } else if page_idx == last_page
+                    && let Some(p) = staged_last.take()
+                {
+                    p
+                } else {
+                    Box::new([0u8; 4096])
+                }
+            });
+            page[page_off..page_off + take].copy_from_slice(&src[pos..pos + take]);
+            off = off.saturating_add(take as u64);
+            pos += take;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

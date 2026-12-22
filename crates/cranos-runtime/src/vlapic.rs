@@ -662,3 +662,150 @@ impl HaltPollState {
         }
     }
 }
+
+/// Decision returned by [`VcpuHltController::prepare_entry`] right before `VMRUN`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VcpuEntryAction {
+    /// Guest remains halted: do not enter `VMRUN` and do not advance guest `RIP`.
+    /// Yield cooperatively until a valid wake event arrives.
+    StayHalted,
+    /// Enter `VMRUN` immediately.
+    Run {
+        /// Newly accepted interrupt vector to write into `VMCB_EVENTINJ` (already cleared
+        /// from `irr` and marked in-service in LAPIC `ISR`). Always `None` when a prior
+        /// `VMCB_EVENTINJ` replay is already pending.
+        inject_vector: Option<u8>,
+        /// Optional `(vector, ignore_tpr)` requesting `V_IRQ` + `INTERCEPT_VINTR` when
+        /// delivery is blocked by `RFLAGS.IF=0`, interrupt shadow, or guest `TPR` (`CR8`).
+        arm_vintr: Option<(u8, bool)>,
+    },
+}
+
+/// Explicit per-vCPU `HLT` state machine and interrupt-delivery planner for cooperative
+/// AMD `SVM` guests.
+///
+/// Preserves the architectural halted state across host yields so truly idle or masked
+/// guests never execute spurious `VMRUN` slices or advance `RIP`, while immediately
+/// waking within the same cooperative slice when a deliverable interrupt or pending
+/// `EVENTINJ` replay is already ready.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VcpuHltController {
+    halted: bool,
+    hlt_since_yield: bool,
+    hlt_count: u64,
+    hlt_immediate_wakes: u64,
+}
+
+impl VcpuHltController {
+    /// Creates a running (non-halted) controller with zeroed counters.
+    pub const fn new() -> Self {
+        Self {
+            halted: false,
+            hlt_since_yield: false,
+            hlt_count: 0,
+            hlt_immediate_wakes: 0,
+        }
+    }
+
+    /// Returns `true` while the vCPU is in the architectural halted state.
+    pub const fn is_halted(&self) -> bool {
+        self.halted
+    }
+
+    /// Total `VMEXIT_HLT` transitions recorded for this vCPU.
+    pub const fn hlt_count(&self) -> u64 {
+        self.hlt_count
+    }
+
+    /// Number of `HLT` exits woken within the same cooperative slice without yielding.
+    pub const fn hlt_immediate_wakes(&self) -> u64 {
+        self.hlt_immediate_wakes
+    }
+
+    /// Records a `VMEXIT_HLT` after the caller has retired `HLT` (`SAVE_RIP` advanced).
+    pub fn on_vmexit_hlt(&mut self) {
+        self.halted = true;
+        self.hlt_since_yield = true;
+        self.hlt_count = self.hlt_count.saturating_add(1);
+    }
+
+    /// Marks that the cooperative slice yielded to the host scheduler.
+    ///
+    /// Preserves `halted` across the checkpoint while ensuring any later wakeup is
+    /// not counted as an immediate same-slice wake.
+    pub fn on_yield(&mut self) {
+        self.hlt_since_yield = false;
+    }
+
+    /// Evaluates pending `EVENTINJ` replay and virtual LAPIC interrupt delivery right
+    /// before `VMRUN`, reusing [`VirtualLapic::select_deliverable`].
+    pub fn prepare_entry(
+        &mut self,
+        lapic: &mut VirtualLapic,
+        irr: &mut [u64; 4],
+        rflags: u64,
+        int_shadow: u64,
+        eventinj_valid: bool,
+    ) -> VcpuEntryAction {
+        if eventinj_valid {
+            self.wake_if_halted();
+            return VcpuEntryAction::Run {
+                inject_vector: None,
+                arm_vintr: None,
+            };
+        }
+
+        if let Some(vec) = lapic.select_deliverable(irr) {
+            let if_enabled = (rflags & (1 << 9)) != 0;
+            let shadow_clear = (int_shadow & 1) == 0;
+            if if_enabled && shadow_clear {
+                let word = (vec >> 6) as usize;
+                let bit = vec & 63;
+                irr[word] &= !(1u64 << bit);
+                lapic.mark_in_service(vec);
+                self.wake_if_halted();
+                return VcpuEntryAction::Run {
+                    inject_vector: Some(vec),
+                    arm_vintr: None,
+                };
+            }
+            if self.halted {
+                return VcpuEntryAction::StayHalted;
+            }
+            return VcpuEntryAction::Run {
+                inject_vector: None,
+                arm_vintr: Some((vec, true)),
+            };
+        }
+
+        if self.halted {
+            return VcpuEntryAction::StayHalted;
+        }
+
+        if lapic.software_enabled()
+            && let Some(pending_vec) = highest_bit(irr)
+            && pending_vec >= 0x10
+            && (pending_vec >> 4) > (lapic.highest_isr().unwrap_or(0) >> 4)
+        {
+            return VcpuEntryAction::Run {
+                inject_vector: None,
+                arm_vintr: Some((pending_vec, false)),
+            };
+        }
+
+        VcpuEntryAction::Run {
+            inject_vector: None,
+            arm_vintr: None,
+        }
+    }
+
+    fn wake_if_halted(&mut self) {
+        if self.halted {
+            self.halted = false;
+            if self.hlt_since_yield {
+                self.hlt_immediate_wakes = self.hlt_immediate_wakes.saturating_add(1);
+                self.hlt_since_yield = false;
+            }
+        }
+    }
+}

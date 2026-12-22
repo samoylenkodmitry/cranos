@@ -32,6 +32,7 @@ use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::surface::{BUTTON, FOCUS, KEY, MOTION, WHEEL};
+use cranos_runtime::uefi_mmio::{UefiMmioBus, UefiMmioContext, UefiMmioOp, emulate_uefi_mmio};
 use cranos_runtime::virtual_nvme::{
     CowBudget, CowOverlay, CowReject, CowRejectReason, NVME_SECTOR_BYTES, NvmeBackend,
     NvmeGuestMem, NvmeNamespaceSpec, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
@@ -1277,414 +1278,98 @@ unsafe fn fetch_uefi_insn(
     Some(buf)
 }
 
-fn modrm_len_mode(code: &[u8], pos: usize, addr16: bool) -> Option<(u8, usize)> {
-    let m = *code.get(pos)?;
-    let md = m >> 6;
-    let reg = (m >> 3) & 7;
-    let rm = m & 7;
-    let mut len = 1usize;
-    if addr16 {
-        if md == 0 && rm == 6 {
-            len += 2;
-        } else if md == 1 {
-            len += 1;
-        } else if md == 2 {
-            len += 2;
-        }
-    } else {
-        if md != 3 && rm == 4 {
-            let sib = *code.get(pos + 1)?;
-            len += 1;
-            if md == 0 && (sib & 7) == 5 {
-                len += 4;
-            }
-        } else if md == 0 && rm == 5 {
-            len += 4;
-        }
-        len += match md {
-            1 => 1,
-            2 => 4,
-            _ => 0,
-        };
+fn regs_to_array(rax: u64, rsp: u64, r: &GuestRegs) -> [u64; 16] {
+    [
+        rax, r.rcx, r.rdx, r.rbx, rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12,
+        r.r13, r.r14, r.r15,
+    ]
+}
+
+fn array_to_regs(gprs: &[u64; 16], rax: &mut u64, rsp: &mut u64, r: &mut GuestRegs) {
+    *rax = gprs[0];
+    r.rcx = gprs[1];
+    r.rdx = gprs[2];
+    r.rbx = gprs[3];
+    *rsp = gprs[4];
+    r.rbp = gprs[5];
+    r.rsi = gprs[6];
+    r.rdi = gprs[7];
+    r.r8 = gprs[8];
+    r.r9 = gprs[9];
+    r.r10 = gprs[10];
+    r.r11 = gprs[11];
+    r.r12 = gprs[12];
+    r.r13 = gprs[13];
+    r.r14 = gprs[14];
+    r.r15 = gprs[15];
+}
+
+struct SvmUefiMmioBus<'a, F> {
+    npt: &'a mut NptTable,
+    guest_mem: &'a GuestMemTable,
+    vm_id: SparseVmId,
+    cr0: u64,
+    cr3: u64,
+    cr4: u64,
+    efer: u64,
+    ram_tlb_flush: bool,
+    mmio_fn: F,
+}
+
+impl<F> UefiMmioBus for SvmUefiMmioBus<'_, F>
+where
+    F: FnMut(UefiMmioOp, &mut NptTable) -> Option<u64>,
+{
+    fn mmio(&mut self, op: UefiMmioOp) -> Option<u64> {
+        (self.mmio_fn)(op, self.npt)
     }
-    (pos + len <= code.len()).then_some((reg, len))
-}
 
-fn read_gpr(idx: u8, rax: u64, rsp: u64, r: &GuestRegs) -> u64 {
-    match idx & 15 {
-        0 => rax,
-        1 => r.rcx,
-        2 => r.rdx,
-        3 => r.rbx,
-        4 => rsp,
-        5 => r.rbp,
-        6 => r.rsi,
-        7 => r.rdi,
-        8 => r.r8,
-        9 => r.r9,
-        10 => r.r10,
-        11 => r.r11,
-        12 => r.r12,
-        13 => r.r13,
-        14 => r.r14,
-        15 => r.r15,
-        _ => 0,
+    fn translate_gva(&self, gva: u64) -> Option<u64> {
+        unsafe { translate_any_mode(self.guest_mem, self.cr0, self.cr3, self.cr4, self.efer, gva) }
     }
-}
 
-fn write_gpr(idx: u8, width: u8, val: u64, rax: &mut u64, rsp: &mut u64, r: &mut GuestRegs) {
-    let slot = match idx & 15 {
-        0 => rax,
-        1 => &mut r.rcx,
-        2 => &mut r.rdx,
-        3 => &mut r.rbx,
-        4 => rsp,
-        5 => &mut r.rbp,
-        6 => &mut r.rsi,
-        7 => &mut r.rdi,
-        8 => &mut r.r8,
-        9 => &mut r.r9,
-        10 => &mut r.r10,
-        11 => &mut r.r11,
-        12 => &mut r.r12,
-        13 => &mut r.r13,
-        14 => &mut r.r14,
-        15 => &mut r.r15,
-        _ => return,
-    };
-    *slot = match width {
-        1 => (*slot & !0xFF) | (val & 0xFF),
-        2 => (*slot & !0xFFFF) | (val & 0xFFFF),
-        4 => val & 0xFFFF_FFFF,
-        _ => val,
-    };
-}
-
-enum UefiMmioOp {
-    Read(u64, AccessWidth),
-    Write(u64, AccessWidth, u32),
-    Read64(u64),
-    Write64(u64, u64),
-}
-
-/// Mode-aware (16-bit Real / 32-bit Protected / 64-bit Long) MMIO trap emulator for OVMF & Windows.
-#[allow(clippy::too_many_arguments)]
-fn emulate_uefi_mmio(
-    code: &[u8; 15],
-    long_mode: bool,
-    cs_default_32: bool,
-    gpa: u64,
-    rax: &mut u64,
-    rsp: &mut u64,
-    rflags: u64,
-    regs: &mut GuestRegs,
-    mut handler: impl FnMut(UefiMmioOp) -> Option<u64>,
-) -> Option<u64> {
-    let mut pos = 0usize;
-    let mut op_override = false;
-    let mut addr_override = false;
-    let mut rep = false;
-    let mut rex = 0u8;
-    while pos < 6 {
-        match code[pos] {
-            0x66 => {
-                op_override = true;
-                pos += 1;
+    fn read_ram_linear(&mut self, gva: u64, dst: &mut [u8]) -> bool {
+        let mut off = 0usize;
+        while off < dst.len() {
+            let cur_va = gva.wrapping_add(off as u64);
+            let chunk = (4096usize - ((cur_va as usize) & 0xFFF)).min(dst.len() - off);
+            let Some(pa) = self.translate_gva(cur_va) else {
+                return false;
+            };
+            let mem = SharedNvmeMem {
+                npt: self.npt,
+                mem: self.guest_mem,
+                vm_id: self.vm_id,
+            };
+            if !mem.read_gpa(pa, &mut dst[off..off + chunk]) {
+                return false;
             }
-            0x67 => {
-                addr_override = true;
-                pos += 1;
-            }
-            0xF3 => {
-                rep = true;
-                pos += 1;
-            }
-            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0xF0 | 0xF2 => pos += 1,
-            b @ 0x40..=0x4F if long_mode => {
-                rex = b;
-                pos += 1;
-                break;
-            }
-            _ => break,
+            off += chunk;
         }
+        true
     }
-    let rex_r = (rex & 0x04) << 1;
-    let rex_w = long_mode && (rex & 0x08) != 0;
-    let addr16 = !long_mode && (cs_default_32 == addr_override);
-    let op_bytes: u8 = if rex_w {
-        8
-    } else if long_mode || cs_default_32 {
-        if op_override { 2 } else { 4 }
-    } else if op_override {
-        4
-    } else {
-        2
-    };
-    let op = *code.get(pos)?;
-    pos += 1;
-    let len = match op {
-        0x8A => {
-            let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
-            let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Byte))?;
-            write_gpr(reg | rex_r, 1, v, rax, rsp, regs);
-            pos + ml
-        }
-        0x8B => {
-            let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
-            match op_bytes {
-                8 => {
-                    let v = handler(UefiMmioOp::Read64(gpa))?;
-                    write_gpr(reg | rex_r, 8, v, rax, rsp, regs);
-                }
-                2 => {
-                    let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Word))?;
-                    write_gpr(reg | rex_r, 2, v, rax, rsp, regs);
-                }
-                _ => {
-                    let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Dword))?;
-                    write_gpr(reg | rex_r, 4, v, rax, rsp, regs);
-                }
+
+    fn write_ram_linear(&mut self, gva: u64, src: &[u8]) -> bool {
+        let mut off = 0usize;
+        while off < src.len() {
+            let cur_va = gva.wrapping_add(off as u64);
+            let chunk = (4096usize - ((cur_va as usize) & 0xFFF)).min(src.len() - off);
+            let Some(pa) = self.translate_gva(cur_va) else {
+                return false;
+            };
+            let mut mem = SharedNvmeMem {
+                npt: self.npt,
+                mem: self.guest_mem,
+                vm_id: self.vm_id,
+            };
+            if !mem.write_gpa(pa, &src[off..off + chunk]) {
+                return false;
             }
-            pos + ml
+            self.ram_tlb_flush = true;
+            off += chunk;
         }
-        0x88 => {
-            let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
-            let v = (read_gpr(reg | rex_r, *rax, *rsp, regs) & 0xFF) as u32;
-            handler(UefiMmioOp::Write(gpa, AccessWidth::Byte, v))?;
-            pos + ml
-        }
-        0x89 => {
-            let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
-            let v = read_gpr(reg | rex_r, *rax, *rsp, regs);
-            match op_bytes {
-                8 => {
-                    handler(UefiMmioOp::Write64(gpa, v))?;
-                }
-                2 => {
-                    handler(UefiMmioOp::Write(gpa, AccessWidth::Word, (v & 0xFFFF) as u32))?;
-                }
-                _ => {
-                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, v as u32))?;
-                }
-            }
-            pos + ml
-        }
-        0xA0 => {
-            let moffs_len = if long_mode {
-                if addr_override { 4 } else { 8 }
-            } else if addr16 {
-                2
-            } else {
-                4
-            };
-            let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Byte))?;
-            write_gpr(0, 1, v, rax, rsp, regs);
-            pos + moffs_len
-        }
-        0xA1 => {
-            let moffs_len = if long_mode {
-                if addr_override { 4 } else { 8 }
-            } else if addr16 {
-                2
-            } else {
-                4
-            };
-            match op_bytes {
-                8 => {
-                    let v = handler(UefiMmioOp::Read64(gpa))?;
-                    write_gpr(0, 8, v, rax, rsp, regs);
-                }
-                2 => {
-                    let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Word))?;
-                    write_gpr(0, 2, v, rax, rsp, regs);
-                }
-                _ => {
-                    let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Dword))?;
-                    write_gpr(0, 4, v, rax, rsp, regs);
-                }
-            }
-            pos + moffs_len
-        }
-        0xA2 => {
-            let moffs_len = if long_mode {
-                if addr_override { 4 } else { 8 }
-            } else if addr16 {
-                2
-            } else {
-                4
-            };
-            handler(UefiMmioOp::Write(gpa, AccessWidth::Byte, (*rax & 0xFF) as u32))?;
-            pos + moffs_len
-        }
-        0xA3 => {
-            let moffs_len = if long_mode {
-                if addr_override { 4 } else { 8 }
-            } else if addr16 {
-                2
-            } else {
-                4
-            };
-            match op_bytes {
-                8 => {
-                    handler(UefiMmioOp::Write64(gpa, *rax))?;
-                }
-                2 => {
-                    handler(UefiMmioOp::Write(gpa, AccessWidth::Word, (*rax & 0xFFFF) as u32))?;
-                }
-                _ => {
-                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, *rax as u32))?;
-                }
-            }
-            pos + moffs_len
-        }
-        0xAA | 0xAB => {
-            // STOSB / STOSW / STOSD / STOSQ (used by OVMF SetMem on MMIO/VGA regions)
-            let step = if op == 0xAA { 1u64 } else { u64::from(op_bytes) };
-            let count = if rep {
-                let raw = if long_mode && !addr_override {
-                    regs.rcx
-                } else if addr16 {
-                    regs.rcx & 0xFFFF
-                } else {
-                    regs.rcx & 0xFFFF_FFFF
-                };
-                raw.min(4096)
-            } else {
-                1
-            };
-            let dir_neg = (rflags & (1 << 10)) != 0;
-            let mut cur_gpa = gpa;
-            for _ in 0..count {
-                match step {
-                    1 => {
-                        handler(UefiMmioOp::Write(cur_gpa, AccessWidth::Byte, (*rax & 0xFF) as u32))?;
-                    }
-                    2 => {
-                        handler(UefiMmioOp::Write(cur_gpa, AccessWidth::Word, (*rax & 0xFFFF) as u32))?;
-                    }
-                    8 => {
-                        handler(UefiMmioOp::Write64(cur_gpa, *rax))?;
-                    }
-                    _ => {
-                        handler(UefiMmioOp::Write(cur_gpa, AccessWidth::Dword, *rax as u32))?;
-                    }
-                }
-                cur_gpa = if dir_neg {
-                    cur_gpa.wrapping_sub(step)
-                } else {
-                    cur_gpa.wrapping_add(step)
-                };
-                regs.rdi = if dir_neg {
-                    regs.rdi.wrapping_sub(step)
-                } else {
-                    regs.rdi.wrapping_add(step)
-                };
-                if rep {
-                    regs.rcx = regs.rcx.wrapping_sub(1);
-                }
-            }
-            // If REP still has remaining iterations beyond 4096, re-execute same RIP next exit!
-            if rep && regs.rcx != 0 {
-                return Some(0);
-            }
-            pos
-        }
-        0xC6 => {
-            let (_, ml) = modrm_len_mode(code, pos, addr16)?;
-            let val = u32::from(*code.get(pos + ml)?);
-            handler(UefiMmioOp::Write(gpa, AccessWidth::Byte, val))?;
-            pos + ml + 1
-        }
-        0xC7 => {
-            let (_, ml) = modrm_len_mode(code, pos, addr16)?;
-            let imm_sz = if op_bytes == 2 { 2 } else { 4 };
-            let imm_slice = code.get(pos + ml..pos + ml + imm_sz)?;
-            if imm_sz == 2 {
-                let val = u32::from(u16::from_le_bytes([imm_slice[0], imm_slice[1]]));
-                handler(UefiMmioOp::Write(gpa, AccessWidth::Word, val))?;
-            } else {
-                let val = u32::from_le_bytes([imm_slice[0], imm_slice[1], imm_slice[2], imm_slice[3]]);
-                if op_bytes == 8 {
-                    let sign_ext = (val as i32 as i64) as u64;
-                    handler(UefiMmioOp::Write64(gpa, sign_ext))?;
-                } else {
-                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, val))?;
-                }
-            }
-            pos + ml + imm_sz
-        }
-        0x0F => {
-            let op2 = *code.get(pos)?;
-            pos += 1;
-            let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
-            let (width, sign_ext) = match op2 {
-                0xB6 => (AccessWidth::Byte, false),
-                0xB7 => (AccessWidth::Word, false),
-                0xBE => (AccessWidth::Byte, true),
-                0xBF => (AccessWidth::Word, true),
-                _ => return None,
-            };
-            let v = handler(UefiMmioOp::Read(gpa, width))? as u32;
-            let val = if sign_ext {
-                match width {
-                    AccessWidth::Byte => (v as u8 as i8 as i64) as u64,
-                    _ => (v as u16 as i16 as i64) as u64,
-                }
-            } else {
-                u64::from(v)
-            };
-            let dst_w = if op_bytes == 8 {
-                8
-            } else if op_bytes == 2 {
-                2
-            } else {
-                4
-            };
-            write_gpr(reg | rex_r, dst_w, val, rax, rsp, regs);
-            pos + ml
-        }
-        0x80 | 0x81 | 0x83 => {
-            // Simple ALU read-modify-write (OR=1, AND=4, XOR=6) on MMIO flags.
-            let (subop, ml) = modrm_len_mode(code, pos, addr16)?;
-            let (width, imm_sz) = match op {
-                0x80 => (AccessWidth::Byte, 1usize),
-                0x83 => (
-                    if op_bytes == 2 { AccessWidth::Word } else { AccessWidth::Dword },
-                    1usize,
-                ),
-                _ => {
-                    if op_bytes == 2 {
-                        (AccessWidth::Word, 2usize)
-                    } else {
-                        (AccessWidth::Dword, 4usize)
-                    }
-                }
-            };
-            let imm_slice = code.get(pos + ml..pos + ml + imm_sz)?;
-            let imm = match imm_sz {
-                1 => {
-                    if op == 0x83 {
-                        (imm_slice[0] as i8 as i32) as u32
-                    } else {
-                        u32::from(imm_slice[0])
-                    }
-                }
-                2 => u32::from(u16::from_le_bytes([imm_slice[0], imm_slice[1]])),
-                _ => u32::from_le_bytes([imm_slice[0], imm_slice[1], imm_slice[2], imm_slice[3]]),
-            };
-            let cur = handler(UefiMmioOp::Read(gpa, width))? as u32;
-            let next = match subop {
-                1 => cur | imm,
-                4 => cur & imm,
-                6 => cur ^ imm,
-                _ => return None,
-            };
-            handler(UefiMmioOp::Write(gpa, width, next))?;
-            pos + ml + imm_sz
-        }
-        _ => return None,
-    };
-    Some(len as u64)
+        true
+    }
 }
 
 fn push_capped_log(buf: &mut Vec<u8>, byte: u8) {
@@ -3485,6 +3170,11 @@ pub async fn boot_uefi_vm_http(
 
                     let mut rax = unsafe { rd_u64(vmcb, SAVE_RAX) };
                     let mut rsp = unsafe { rd_u64(vmcb, SAVE_RSP) };
+                    let ds_base = unsafe { rd_u64(vmcb, SAVE_DS + 8) };
+                    let es_base = unsafe { rd_u64(vmcb, SAVE_ES + 8) };
+                    let ss_base = unsafe { rd_u64(vmcb, SAVE_SS + 8) };
+                    let fs_base = unsafe { rd_u64(vmcb, SAVE_FS + 8) };
+                    let gs_base = unsafe { rd_u64(vmcb, SAVE_GS + 8) };
                     let mmio_now = cpu::now_nanos();
                     let mmio_tsc = unsafe { _rdtsc() };
                     let nvme_bar = exec.pci.nvme_bar();
@@ -3493,17 +3183,31 @@ pub async fn boot_uefi_vm_http(
                     let (ecam_base, ecam_size) =
                         exec.pci.pciexbar().unwrap_or((ACPI_ECAM_BASE, ACPI_ECAM_SIZE));
                     let mut pci_bar_changed = false;
-
-                    let decoded_len = emulate_uefi_mmio(
-                        &code,
+                    let mmio_ctx = UefiMmioContext {
                         long_mode,
                         cs_default_32,
                         gpa,
-                        &mut rax,
-                        &mut rsp,
+                        is_write: (exit_info1 & 2) != 0,
                         rflags,
-                        &mut exec.regs,
-                        |op| match op {
+                        cs_base,
+                        ds_base,
+                        es_base,
+                        ss_base,
+                        fs_base,
+                        gs_base,
+                    };
+                    let mut gprs = regs_to_array(rax, rsp, &exec.regs);
+                    let (decoded_len, ram_tlb_flush) = {
+                        let mut mmio_bus = SvmUefiMmioBus {
+                            npt: &mut npt,
+                            guest_mem: &guest_mem,
+                            vm_id,
+                            cr0,
+                            cr3,
+                            cr4,
+                            efer,
+                            ram_tlb_flush: false,
+                            mmio_fn: |op, npt: &mut NptTable| match op {
                             UefiMmioOp::Read64(addr) => {
                                 if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
                                     .contains(&addr)
@@ -3546,7 +3250,7 @@ pub async fn boot_uefi_vm_http(
                                 {
                                     let off = (addr - nvme_bar) & !3;
                                     let mut nvme_mem = SharedNvmeMem {
-                                        npt: &mut npt,
+                                        npt,
                                         mem: &guest_mem,
                                         vm_id,
                                     };
@@ -3569,7 +3273,7 @@ pub async fn boot_uefi_vm_http(
                                 {
                                     let off = (addr - xhci_bar) & !7;
                                     let mut xhci_mem = SharedNvmeMem {
-                                        npt: &mut npt,
+                                        npt,
                                         mem: &guest_mem,
                                         vm_id,
                                     };
@@ -3727,7 +3431,7 @@ pub async fn boot_uefi_vm_http(
                                 {
                                     let off = (addr - nvme_bar) & !3;
                                     let mut nvme_mem = SharedNvmeMem {
-                                        npt: &mut npt,
+                                        npt,
                                         mem: &guest_mem,
                                         vm_id,
                                     };
@@ -3750,7 +3454,7 @@ pub async fn boot_uefi_vm_http(
                                 {
                                     let off = (addr - xhci_bar) & !3;
                                     let mut xhci_mem = SharedNvmeMem {
-                                        npt: &mut npt,
+                                        npt,
                                         mem: &guest_mem,
                                         vm_id,
                                     };
@@ -3822,8 +3526,17 @@ pub async fn boot_uefi_vm_http(
                                     Some(0)
                                 }
                             }
-                        },
-                    );
+                            },
+                        };
+                        let len = emulate_uefi_mmio(&code, &mmio_ctx, &mut gprs, &mut mmio_bus);
+                        (len, mmio_bus.ram_tlb_flush)
+                    };
+                    array_to_regs(&gprs, &mut rax, &mut rsp, &mut exec.regs);
+                    if ram_tlb_flush {
+                        unsafe {
+                            wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                        }
+                    }
 
                     if pci_bar_changed {
                         let new_fb = exec.pci.bochs_fb_bar();

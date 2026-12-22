@@ -50,7 +50,21 @@ struct QueueState {
     enabled: bool,
 }
 
+impl QueueState {
+    /// Returns true when a CQ can take one more entry. One slot always stays empty, because a
+    /// ring with `head == tail` is an empty ring.
+    fn has_room(&self) -> bool {
+        self.enabled && (self.tail + 1) % self.size != self.head
+    }
+}
+
 const MAX_IO_QUEUES: usize = 4;
+/// Largest 0-based queue size (`CAP.MQES`). A ring needs two entries, so zero is invalid.
+const MQES: u32 = 63;
+/// `CSTS.CFS`: the controller hit a fatal error and waits for a reset.
+const CSTS_CFS: u32 = 1 << 1;
+/// Command Specific status "Invalid Queue Size".
+const INVALID_QUEUE_SIZE: u16 = 0x0102;
 
 #[derive(Clone, Debug)]
 pub struct VirtualNvme {
@@ -65,6 +79,7 @@ pub struct VirtualNvme {
     admin_cq: QueueState,
     io_sq: [QueueState; MAX_IO_QUEUES],
     io_cq: [QueueState; MAX_IO_QUEUES],
+    next_sq: [usize; MAX_IO_QUEUES], // per CQ: the SQ index that takes the next free slot
     pub irq_pending: bool,
 }
 
@@ -95,6 +110,7 @@ impl VirtualNvme {
             admin_cq: cq_init,
             io_sq: [QueueState::default(); MAX_IO_QUEUES],
             io_cq: [cq_init; MAX_IO_QUEUES],
+            next_sq: [0; MAX_IO_QUEUES],
             irq_pending: false,
         }
     }
@@ -102,12 +118,8 @@ impl VirtualNvme {
     pub fn read32(&self, off: u64) -> u32 {
         // NVMe 1.4 CAP register:
         //   MQES=63 (64 entries), CQR=1, TO=10 (5s), DSTRD=0 (4B stride),
-        //   CSS=1<<37 (NVM Command Set), MPSMIN=0 (4 KiB), MPSMAX=4 (64 KiB).
-        let cap: u64 = 0x003Fu64
-            | (1u64 << 16)
-            | (10u64 << 24)
-            | (1u64 << 37)
-            | (4u64 << 52);
+        //   CSS=1<<37 (NVM Command Set), MPSMIN=MPSMAX=0 (`prp_transfer` walks 4 KiB pages).
+        let cap: u64 = u64::from(MQES) | (1u64 << 16) | (10u64 << 24) | (1u64 << 37);
         match off {
             0x00 => cap as u32,
             0x04 => (cap >> 32) as u32,
@@ -143,9 +155,12 @@ impl VirtualNvme {
                 let was_en = (self.cc & 1) != 0;
                 self.cc = val;
                 let now_en = (val & 1) != 0;
-                if now_en && !was_en {
-                    let asqs = ((self.aqa & 0x0FFF) + 1) as u16;
-                    let acqs = (((self.aqa >> 16) & 0x0FFF) + 1) as u16;
+                let asqs = ((self.aqa & 0x0FFF) + 1) as u16;
+                let acqs = (((self.aqa >> 16) & 0x0FFF) + 1) as u16;
+                if now_en && !was_en && (asqs < 2 || acqs < 2) {
+                    // A one-entry ring can never carry a command or a completion.
+                    self.csts = CSTS_CFS;
+                } else if now_en && !was_en {
                     self.admin_sq = QueueState {
                         base_gpa: self.asq & !0xFFF,
                         size: asqs,
@@ -196,6 +211,7 @@ impl VirtualNvme {
             0x1004 => {
                 if self.admin_cq.enabled && self.admin_cq.size > 0 {
                     self.admin_cq.head = (val as u16) % self.admin_cq.size;
+                    self.process_admin(mem);
                     if self.all_cqs_empty() {
                         self.irq_pending = false;
                     }
@@ -209,13 +225,14 @@ impl VirtualNvme {
                     if is_cq {
                         if self.io_cq[idx].enabled && self.io_cq[idx].size > 0 {
                             self.io_cq[idx].head = (val as u16) % self.io_cq[idx].size;
+                            self.process_io(idx, mem, backend);
                             if self.all_cqs_empty() {
                                 self.irq_pending = false;
                             }
                         }
                     } else if self.io_sq[idx].enabled && self.io_sq[idx].size > 0 {
                         self.io_sq[idx].tail = (val as u16) % self.io_sq[idx].size;
-                        self.process_io(idx, mem, backend);
+                        self.process_io(usize::from(self.io_sq[idx].cq_idx), mem, backend);
                     }
                 }
             }
@@ -223,6 +240,8 @@ impl VirtualNvme {
         }
     }
 
+    /// Writes one completion. The caller checks `has_room` before it runs the command. A failed
+    /// guest write leaves the CQ and the interrupt untouched and returns false.
     fn post_cqe<M: NvmeGuestMem>(
         cq: &mut QueueState,
         sq_id: u16,
@@ -232,10 +251,7 @@ impl VirtualNvme {
         status: u16,
         mem: &mut M,
         irq_pending: &mut bool,
-    ) {
-        if !cq.enabled || cq.size == 0 {
-            return;
-        }
+    ) -> bool {
         let mut cqe = [0u8; 16];
         cqe[0..4].copy_from_slice(&dw0.to_le_bytes());
         cqe[8..10].copy_from_slice(&sq_head.to_le_bytes());
@@ -244,16 +260,22 @@ impl VirtualNvme {
         let sf = (status << 1) | u16::from(cq.phase);
         cqe[14..16].copy_from_slice(&sf.to_le_bytes());
         let gpa = cq.base_gpa + u64::from(cq.tail) * 16;
-        let _ = mem.write_gpa(gpa, &cqe);
+        if !mem.write_gpa(gpa, &cqe) {
+            return false;
+        }
         cq.tail = (cq.tail + 1) % cq.size;
         if cq.tail == 0 {
             cq.phase = !cq.phase;
         }
         *irq_pending = true;
+        true
     }
 
     fn process_admin<M: NvmeGuestMem>(&mut self, mem: &mut M) {
-        while self.admin_sq.head != self.admin_sq.tail {
+        while self.csts & CSTS_CFS == 0
+            && self.admin_cq.has_room()
+            && self.admin_sq.head != self.admin_sq.tail
+        {
             let gpa = self.admin_sq.base_gpa + u64::from(self.admin_sq.head) * 64;
             let mut sqe = [0u8; 64];
             if !mem.read_gpa(gpa, &mut sqe) {
@@ -318,10 +340,12 @@ impl VirtualNvme {
                         _ => (0, 0x0002), // Invalid Field
                     }
                 }
+                // CREATE I/O CQ or SQ with a 0-based size outside the advertised range
+                0x05 | 0x01 if !(1..=MQES).contains(&(cdw10 >> 16)) => (0, INVALID_QUEUE_SIZE),
                 0x05 => {
                     // CREATE I/O CQ (QID 1..=MAX_IO_QUEUES)
                     let qid = (cdw10 & 0xFFFF) as u16;
-                    let qsize = ((cdw10 >> 16) + 1) as u16;
+                    let qsize = (cdw10 >> 16) as u16 + 1;
                     if qid >= 1 && usize::from(qid) <= MAX_IO_QUEUES {
                         self.io_cq[usize::from(qid - 1)] = QueueState {
                             base_gpa: prp1 & !0xFFF,
@@ -340,7 +364,7 @@ impl VirtualNvme {
                 0x01 => {
                     // CREATE I/O SQ (QID 1..=MAX_IO_QUEUES, bound to matching CQID)
                     let qid = (cdw10 & 0xFFFF) as u16;
-                    let qsize = ((cdw10 >> 16) + 1) as u16;
+                    let qsize = (cdw10 >> 16) as u16 + 1;
                     let cqid = (cdw11 >> 16) as u16;
                     if qid >= 1
                         && usize::from(qid) <= MAX_IO_QUEUES
@@ -406,7 +430,7 @@ impl VirtualNvme {
             };
 
             let sq_head = self.admin_sq.head;
-            Self::post_cqe(
+            if !Self::post_cqe(
                 &mut self.admin_cq,
                 0,
                 sq_head,
@@ -415,7 +439,9 @@ impl VirtualNvme {
                 status,
                 mem,
                 &mut self.irq_pending,
-            );
+            ) {
+                self.csts |= CSTS_CFS;
+            }
         }
     }
 
@@ -480,19 +506,31 @@ impl VirtualNvme {
         true
     }
 
+    /// Runs the SQs bound to CQ `cq_idx` in turn, one command each, while the CQ has room.
+    /// A command that finds no free slot stays in its SQ until the host moves the CQ head.
     fn process_io<M: NvmeGuestMem, B: NvmeBackend>(
         &mut self,
-        qidx: usize,
+        cq_idx: usize,
         mem: &mut M,
         backend: &mut B,
     ) {
-        while self.io_sq[qidx].head != self.io_sq[qidx].tail {
-            let gpa = self.io_sq[qidx].base_gpa + u64::from(self.io_sq[qidx].head) * 64;
+        let mut idle = 0;
+        while idle < MAX_IO_QUEUES && self.csts & CSTS_CFS == 0 && self.io_cq[cq_idx].has_room() {
+            let qidx = self.next_sq[cq_idx];
+            self.next_sq[cq_idx] = (qidx + 1) % MAX_IO_QUEUES;
+            idle += 1;
+            let sq = self.io_sq[qidx];
+            if !sq.enabled || usize::from(sq.cq_idx) != cq_idx || sq.head == sq.tail {
+                continue;
+            }
+            let gpa = sq.base_gpa + u64::from(sq.head) * 64;
             let mut sqe = [0u8; 64];
             if !mem.read_gpa(gpa, &mut sqe) {
-                break;
+                continue;
             }
-            self.io_sq[qidx].head = (self.io_sq[qidx].head + 1) % self.io_sq[qidx].size;
+            idle = 0;
+            let sq_head = (sq.head + 1) % sq.size;
+            self.io_sq[qidx].head = sq_head;
 
             let opcode = sqe[0];
             let cid = u16::from_le_bytes([sqe[2], sqe[3]]);
@@ -550,9 +588,7 @@ impl VirtualNvme {
                 _ => 0x0001,
             };
 
-            let sq_head = self.io_sq[qidx].head;
-            let cq_idx = (self.io_sq[qidx].cq_idx as usize).min(MAX_IO_QUEUES - 1);
-            Self::post_cqe(
+            if !Self::post_cqe(
                 &mut self.io_cq[cq_idx],
                 (qidx + 1) as u16,
                 sq_head,
@@ -561,7 +597,9 @@ impl VirtualNvme {
                 status,
                 mem,
                 &mut self.irq_pending,
-            );
+            ) {
+                self.csts |= CSTS_CFS;
+            }
         }
     }
 }
@@ -786,5 +824,259 @@ mod tests {
         nvme.write32(0x1008, 2, &mut mem, &mut disks);
         assert_eq!(&mem.0[0x10000..0x10008], b"ESP_NS01");
         assert_eq!(&mem.0[0x11000..0x11008], b"WIN_NS02");
+    }
+
+    /// Guest RAM that refuses writes inside `deny`, and a disk that counts backend writes.
+    struct Rig {
+        ram: Mem,
+        deny: core::ops::Range<u64>,
+    }
+    impl NvmeGuestMem for Rig {
+        fn read_gpa(&self, gpa: u64, dst: &mut [u8]) -> bool {
+            self.ram.read_gpa(gpa, dst)
+        }
+        fn write_gpa(&mut self, gpa: u64, src: &[u8]) -> bool {
+            !self.deny.contains(&gpa) && self.ram.write_gpa(gpa, src)
+        }
+    }
+    struct CountingDisk {
+        disk: Disk,
+        writes: Vec<u64>,
+    }
+    impl NvmeBackend for CountingDisk {
+        fn total_sectors(&self) -> u64 {
+            self.disk.total_sectors()
+        }
+        fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
+            self.disk.read_sectors(lba, dst)
+        }
+        fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
+            self.writes.push(lba);
+            self.disk.write_sectors(lba, src)
+        }
+    }
+
+    const ASQ: u64 = 0x1000;
+    const ACQ: u64 = 0x2000;
+    const IO_CQ: u64 = 0x6000;
+    const IO_SQ: [u64; 2] = [0x7000, 0x8000];
+
+    fn rig() -> (Rig, CountingDisk, VirtualNvme) {
+        let disk = CountingDisk {
+            disk: Disk(vec![0u8; 64 << 10]),
+            writes: Vec::new(),
+        };
+        let nvme = VirtualNvme::new(disk.total_sectors());
+        (
+            Rig {
+                ram: Mem(vec![0u8; 256 << 10]),
+                deny: 0..0,
+            },
+            disk,
+            nvme,
+        )
+    }
+
+    /// Enables the controller with 0-based admin queue sizes.
+    fn enable(nvme: &mut VirtualNvme, m: &mut Rig, d: &mut CountingDisk, asqs: u32, acqs: u32) {
+        nvme.write32(0x24, (acqs << 16) | asqs, m, d);
+        nvme.write32(0x28, ASQ as u32, m, d);
+        nvme.write32(0x30, ACQ as u32, m, d);
+        nvme.write32(0x14, 1, m, d);
+    }
+
+    fn sqe(opcode: u8, cid: u16, nsid: u32, prp1: u64, cdw10: u32, cdw11: u32) -> [u8; 64] {
+        let mut e = [0u8; 64];
+        e[0] = opcode;
+        e[2..4].copy_from_slice(&cid.to_le_bytes());
+        e[4..8].copy_from_slice(&nsid.to_le_bytes());
+        e[24..32].copy_from_slice(&prp1.to_le_bytes());
+        e[40..44].copy_from_slice(&cdw10.to_le_bytes());
+        e[44..48].copy_from_slice(&cdw11.to_le_bytes());
+        e
+    }
+
+    /// Reads one CQE as `(cid, sq_id, sq_head, status, phase)`.
+    fn cqe(m: &Rig, cq: u64, slot: u64) -> (u16, u16, u16, u16, u16) {
+        let mut e = [0u8; 16];
+        assert!(m.read_gpa(cq + slot * 16, &mut e));
+        let h = |i: usize| u16::from_le_bytes([e[i], e[i + 1]]);
+        (h(12), h(10), h(8), h(14) >> 1, h(14) & 1)
+    }
+
+    /// Creates I/O CQ 1 with two entries and binds I/O SQ 1 and SQ 2 (16 entries) to it.
+    fn shared_two_entry_cq(nvme: &mut VirtualNvme, m: &mut Rig, d: &mut CountingDisk) {
+        enable(nvme, m, d, 15, 15);
+        m.write_gpa(ASQ, &sqe(0x05, 1, 0, IO_CQ, (1 << 16) | 1, 1));
+        m.write_gpa(
+            ASQ + 64,
+            &sqe(0x01, 2, 0, IO_SQ[0], (15 << 16) | 1, (1 << 16) | 1),
+        );
+        m.write_gpa(
+            ASQ + 128,
+            &sqe(0x01, 3, 0, IO_SQ[1], (15 << 16) | 2, (1 << 16) | 1),
+        );
+        nvme.write32(0x1000, 3, m, d);
+        for slot in 0..3 {
+            assert_eq!(cqe(m, ACQ, slot).3, 0);
+        }
+        nvme.write32(0x1004, 3, m, d);
+        nvme.irq_pending = false;
+    }
+
+    #[test]
+    fn full_admin_cq_holds_commands_until_the_host_frees_a_slot() {
+        let (mut m, mut d, mut nvme) = rig();
+        enable(&mut nvme, &mut m, &mut d, 15, 1);
+        for i in 0..3u16 {
+            m.write_gpa(
+                ASQ + u64::from(i) * 64,
+                &sqe(0x06, 101 + i, 0, 0x4000, 1, 0),
+            );
+        }
+        nvme.write32(0x1000, 3, &mut m, &mut d);
+        // One slot always stays empty. CID 101 is unread, so CID 102 and 103 must wait.
+        assert_eq!(cqe(&m, ACQ, 0), (101, 0, 1, 0, 1));
+        assert_eq!(cqe(&m, ACQ, 1), (0, 0, 0, 0, 0));
+        assert!(core::mem::take(&mut nvme.irq_pending));
+
+        nvme.write32(0x1004, 1, &mut m, &mut d);
+        assert_eq!(cqe(&m, ACQ, 0), (101, 0, 1, 0, 1));
+        assert_eq!(cqe(&m, ACQ, 1), (102, 0, 2, 0, 1));
+        assert!(core::mem::take(&mut nvme.irq_pending));
+
+        // The ring wraps. The phase flips only for the new entry.
+        nvme.write32(0x1004, 0, &mut m, &mut d);
+        assert_eq!(cqe(&m, ACQ, 0), (103, 0, 3, 0, 0));
+        assert!(core::mem::take(&mut nvme.irq_pending));
+
+        nvme.write32(0x1004, 1, &mut m, &mut d);
+        assert!(!nvme.irq_pending);
+    }
+
+    #[test]
+    fn submission_queues_share_a_full_cq_in_turn() {
+        let (mut m, mut d, mut nvme) = rig();
+        shared_two_entry_cq(&mut nvme, &mut m, &mut d);
+        // SQ 1 writes LBA 10..13 with CID 10..13. SQ 2 writes LBA 20..23 with CID 20..23.
+        for (q, base) in IO_SQ.iter().zip([10u16, 20]) {
+            for i in 0..3u16 {
+                m.write_gpa(
+                    q + u64::from(i) * 64,
+                    &sqe(0x01, base + i, 1, 0x10000, u32::from(base + i), 0),
+                );
+            }
+        }
+        nvme.write32(0x1008, 3, &mut m, &mut d);
+        nvme.write32(0x1010, 3, &mut m, &mut d);
+        // A command without a free CQ slot must not reach the disk.
+        assert_eq!(d.writes, [10]);
+
+        let mut seen = Vec::new();
+        for n in 0..6u32 {
+            assert!(core::mem::take(&mut nvme.irq_pending));
+            let (cid, sq_id, sq_head, status, phase) = cqe(&m, IO_CQ, u64::from(n % 2));
+            assert_eq!((status, u32::from(phase)), (0, 1 - (n / 2) % 2));
+            seen.push((cid, sq_id, sq_head));
+            nvme.write32(0x100C, (n + 1) % 2, &mut m, &mut d);
+        }
+        assert_eq!(
+            seen,
+            [
+                (10, 1, 1),
+                (20, 2, 1),
+                (11, 1, 2),
+                (21, 2, 2),
+                (12, 1, 3),
+                (22, 2, 3)
+            ]
+        );
+        assert_eq!(d.writes, [10, 20, 11, 21, 12, 22]);
+        assert!(!nvme.irq_pending);
+    }
+
+    #[test]
+    fn failed_cqe_write_is_fatal_until_reset_and_never_repeats_the_disk_write() {
+        let (mut m, mut d, mut nvme) = rig();
+        shared_two_entry_cq(&mut nvme, &mut m, &mut d);
+        m.write_gpa(IO_SQ[0], &sqe(0x01, 10, 1, 0x10000, 10, 0));
+        m.write_gpa(IO_SQ[0] + 64, &sqe(0x01, 11, 1, 0x10000, 11, 0));
+        m.deny = IO_CQ..IO_CQ + 0x1000;
+        nvme.write32(0x1008, 2, &mut m, &mut d);
+        assert_eq!(
+            nvme.read32(0x1C),
+            0b11,
+            "RDY stays set and CFS reports the fault"
+        );
+        assert!(!nvme.irq_pending);
+        assert_eq!((nvme.io_cq[0].tail, nvme.io_cq[0].phase), (0, true));
+        assert_eq!(d.writes, [10]);
+
+        // Working RAM alone does not revive the controller. Only a reset does.
+        m.deny = 0..0;
+        nvme.write32(0x1008, 2, &mut m, &mut d);
+        nvme.write32(0x100C, 0, &mut m, &mut d);
+        nvme.write32(0x1010, 1, &mut m, &mut d);
+        nvme.write32(0x1000, 4, &mut m, &mut d);
+        assert_eq!(d.writes, [10]);
+        assert_eq!(cqe(&m, ACQ, 3), (0, 0, 0, 0, 0));
+        assert!(!nvme.irq_pending);
+
+        nvme.write32(0x14, 0, &mut m, &mut d);
+        assert_eq!(nvme.read32(0x1C), 0);
+        shared_two_entry_cq(&mut nvme, &mut m, &mut d);
+        nvme.write32(0x1008, 1, &mut m, &mut d);
+        assert_eq!(cqe(&m, IO_CQ, 0), (10, 1, 1, 0, 1));
+        assert_eq!(
+            d.writes,
+            [10, 10],
+            "the host repeats the write after the reset"
+        );
+    }
+
+    #[test]
+    fn queue_sizes_outside_the_advertised_range_are_rejected() {
+        let (mut m, mut d, mut nvme) = rig();
+        assert_eq!(nvme.read32(0x00) & 0xFFFF, 63, "MQES");
+        assert_eq!(
+            (nvme.read32(0x04) >> 20) & 0xF,
+            0,
+            "MPSMAX: the PRP walker needs 4 KiB pages"
+        );
+        enable(&mut nvme, &mut m, &mut d, 15, 15);
+        // `(opcode, QSIZE, status)`. QSIZE is 0-based, so zero means one entry.
+        let cases = [
+            (0x05, 0, 0x0102),
+            (0x05, 64, 0x0102),
+            (0x05, 0xFFFF, 0x0102),
+            (0x05, 63, 0),
+            (0x01, 0, 0x0102),
+            (0x01, 64, 0x0102),
+            (0x01, 0xFFFF, 0x0102),
+            (0x01, 1, 0),
+        ];
+        for (i, (opcode, qsize, status)) in cases.into_iter().enumerate() {
+            let slot = i as u64;
+            m.write_gpa(
+                ASQ + slot * 64,
+                &sqe(opcode, 1, 0, 0x6000, (qsize << 16) | 1, (1 << 16) | 1),
+            );
+            nvme.write32(0x1000, i as u32 + 1, &mut m, &mut d);
+            assert_eq!(
+                cqe(&m, ACQ, slot).3,
+                status,
+                "opcode {opcode:#x} QSIZE {qsize:#x}"
+            );
+        }
+
+        // A one-entry admin queue can never carry a completion. The controller refuses to start.
+        for (asqs, acqs) in [(0, 15), (15, 0)] {
+            nvme.write32(0x14, 0, &mut m, &mut d);
+            enable(&mut nvme, &mut m, &mut d, asqs, acqs);
+            assert_eq!(nvme.read32(0x1C), 0b10);
+        }
+        nvme.write32(0x14, 0, &mut m, &mut d);
+        enable(&mut nvme, &mut m, &mut d, 1, 1);
+        assert_eq!(nvme.read32(0x1C), 1);
     }
 }

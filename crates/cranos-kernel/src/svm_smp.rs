@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
+use cranos_runtime::guest_user::CopyError;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{DEFAULT_SLICE_US, InitialVcpuState};
@@ -53,7 +54,7 @@ use crate::svm::{
     SAVE_DR6, SAVE_DR7, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_FS_BASE, SAVE_G_PAT, SAVE_GDTR,
     SAVE_GS, SAVE_GS_BASE, SAVE_IDTR, SAVE_KERNEL_GS_BASE, SAVE_LDTR, SAVE_LSTAR, SAVE_RAX,
     SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SFMASK, SAVE_SS, SAVE_STAR, SAVE_TR, SvmProbePages,
-    Uart16550, V_INTR_MASKING, VMCB_CLEAN, VMCB_CLEAN_ALL, VMCB_CLEAN_CRX, VMCB_CLEAN_INTERCEPTS,
+    Uart16550, V_INTR_MASKING, VMCB_CLEAN, VMCB_CLEAN_ALL, VMCB_CLEAN_CR2, VMCB_CLEAN_CRX, VMCB_CLEAN_INTERCEPTS,
     VMCB_CLEAN_NP, VMCB_CLEAN_TPR_IRQ, VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1,
     VMCB_EXITINFO2, VMCB_EXITINTINFO, VMCB_GUEST_ASID, VMCB_INT_CTL, VMCB_INT_SHADOW, VMCB_INTERCEPT_EXCEPTIONS,
     VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA, VMCB_MSRPM_BASE_PA, VMCB_N_CR3,
@@ -65,7 +66,7 @@ use crate::svm::{
     handle_guest_xsetbv, handle_open_inbox_poll, handle_open_inbox_read,
     handle_storage_svc_hello, handle_storage_svc_recv, handle_storage_svc_send,
     handle_vfs_ro_hypercall, handle_zygote_event, handle_zygote_hello, handle_zygote_recv,
-    pending_device_irq, probe_host_xsave_avx, rd_u64, rdmsr,
+    inject_user_page_fault, pending_device_irq, probe_host_xsave_avx, rd_u64, rdmsr,
     run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, wrmsr,
 };
 use crate::storage_bridge::{
@@ -2764,38 +2765,27 @@ pub(super) unsafe fn run_vcpu_slice(
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
-                        HC_STORAGE_SVC_HELLO => {
-                            let val = if shared.storage_service_ctrl {
-                                let cr3 = rd_u64(v, SAVE_CR3);
-                                handle_storage_svc_hello(&shared.mem, cr3, regs.rbx, regs.rcx as usize)
-                                    .unwrap_or(u64::MAX)
-                            } else {
-                                u64::MAX
+                        HC_STORAGE_SVC_HELLO | HC_STORAGE_SVC_RECV | HC_STORAGE_SVC_SEND => {
+                            let handler = match hc {
+                                HC_STORAGE_SVC_HELLO => handle_storage_svc_hello,
+                                HC_STORAGE_SVC_RECV => handle_storage_svc_recv,
+                                _ => handle_storage_svc_send,
                             };
-                            wr_u64(v, SAVE_RAX, val);
-                            wr_u64(v, SAVE_RIP, next_pc);
-                        }
-                        HC_STORAGE_SVC_RECV => {
-                            let val = if shared.storage_service_ctrl {
-                                let cr3 = rd_u64(v, SAVE_CR3);
-                                handle_storage_svc_recv(&shared.mem, cr3, regs.rbx, regs.rcx as usize)
-                                    .unwrap_or(u64::MAX)
+                            let result = if shared.storage_service_ctrl {
+                                handler(&shared.mem, rd_u64(v, SAVE_CR3), regs.rbx, regs.rcx as usize)
                             } else {
-                                u64::MAX
+                                Err(CopyError::Address)
                             };
-                            wr_u64(v, SAVE_RAX, val);
-                            wr_u64(v, SAVE_RIP, next_pc);
-                        }
-                        HC_STORAGE_SVC_SEND => {
-                            let val = if shared.storage_service_ctrl {
-                                let cr3 = rd_u64(v, SAVE_CR3);
-                                handle_storage_svc_send(&shared.mem, cr3, regs.rbx, regs.rcx as usize)
-                                    .unwrap_or(u64::MAX)
-                            } else {
-                                u64::MAX
-                            };
-                            wr_u64(v, SAVE_RAX, val);
-                            wr_u64(v, SAVE_RIP, next_pc);
+                            match result {
+                                Err(CopyError::Page(fault)) if inject_user_page_fault(v, fault) => {
+                                    vmcb_clean &= !VMCB_CLEAN_CR2;
+                                    crate::storage_bridge::note_page_fault(fault);
+                                }
+                                _ => {
+                                    wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
+                                    wr_u64(v, SAVE_RIP, next_pc);
+                                }
+                            }
                         }
                         HC_SNAPSHOT_POLL => {
                             let val = match shared.pooled_slot {
@@ -3283,6 +3273,9 @@ pub(super) unsafe fn run_vcpu_slice(
         }
 
         shared.exit_stats().flush_from(local_exits);
+        if shared.storage_service_ctrl && shared.stop.load(Ordering::Acquire) {
+            crate::storage_bridge::service_stopped();
+        }
         if slice_result == VcpuSliceResult::Exited && vcpu_id == 0 {
             let mut dev = shared.devices.lock();
             dev.guest_rax = rd_u64(v, SAVE_RAX);

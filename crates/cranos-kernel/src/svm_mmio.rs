@@ -16,6 +16,7 @@ use crate::svm::GuestRegs;
 use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow};
 use cranos_runtime::guest_mem::GuestMemTable;
+use cranos_runtime::guest_user::Access;
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
 use cranos_runtime::storage_service::{
@@ -1817,64 +1818,30 @@ unsafe fn service_blk_dev(
 }
 
 pub unsafe fn translate_gva(mem: &GuestMemTable, cr3: u64, gva: u64) -> Option<u64> {
-    unsafe { translate(mem, cr3, gva, 1) }
+    unsafe { cranos_runtime::guest_user::any_gpa(mem, cr3, gva) }
 }
 
 /// The returned GPA can belong to a shared aperture. Only the current
 /// guest's NPT and a live grant can authorize an actual read.
 pub unsafe fn user_read_gpa(mem: &GuestMemTable, cr3: u64, gva: u64) -> Option<u64> {
-    if gva >= 1 << 47 {
-        return None;
-    }
-    unsafe { translate(mem, cr3, gva, 5) }
+    unsafe { cranos_runtime::guest_user::user_gpa(mem, cr3, gva, Access::Read) }.ok()
 }
 
 /// Translates a writable user virtual address (`Present | Writable | User`) to its guest GPA.
 pub unsafe fn user_write_gpa(mem: &GuestMemTable, cr3: u64, gva: u64) -> Option<u64> {
-    if gva >= 1 << 47 {
-        return None;
-    }
-    unsafe { translate(mem, cr3, gva, 7) }
+    unsafe { cranos_runtime::guest_user::user_gpa(mem, cr3, gva, Access::Write) }.ok()
 }
 
 // Guest packet buffers must occupy one resident, writable user page. A
 // single vCPU owns the page tables until the next VMRUN. No mapping lives
 // across a scheduling point.
 pub unsafe fn packet_page(mem: &GuestMemTable, cr3: u64, gva: u64) -> Option<u64> {
-    if gva >= 1 << 47 || gva & 4095 != 0 {
+    if gva & 4095 != 0 {
         return None;
     }
-    let gpa = unsafe { translate(mem, cr3, gva, 7)? };
+    let gpa = unsafe { user_write_gpa(mem, cr3, gva)? };
     mem.layout().gpa_to_offset(gpa, 4096)?;
     Some(gpa)
-}
-
-unsafe fn translate(mem: &GuestMemTable, cr3: u64, gva: u64, required: u64) -> Option<u64> {
-    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-    let pml4 = cr3 & ADDR_MASK;
-    let e4 = unsafe { mem.read_u64(pml4 + ((gva >> 39) & 0x1FF) * 8)? };
-    if (e4 & required) != required {
-        return None;
-    }
-    let e3 = unsafe { mem.read_u64((e4 & ADDR_MASK) + ((gva >> 30) & 0x1FF) * 8)? };
-    if (e3 & required) != required {
-        return None;
-    }
-    if (e3 & (1 << 7)) != 0 {
-        return Some((e3 & 0x000F_FFFF_C000_0000) | (gva & 0x3FFF_FFFF));
-    }
-    let e2 = unsafe { mem.read_u64((e3 & ADDR_MASK) + ((gva >> 21) & 0x1FF) * 8)? };
-    if (e2 & required) != required {
-        return None;
-    }
-    if (e2 & (1 << 7)) != 0 {
-        return Some((e2 & 0x000F_FFFF_FFE0_0000) | (gva & 0x001F_FFFF));
-    }
-    let e1 = unsafe { mem.read_u64((e2 & ADDR_MASK) + ((gva >> 12) & 0x1FF) * 8)? };
-    if (e1 & required) != required {
-        return None;
-    }
-    Some((e1 & ADDR_MASK) | (gva & 0xFFF))
 }
 
 unsafe fn fetch_guest_insn(mem: &GuestMemTable, cr3: u64, rip: u64) -> Option<[u8; 15]> {

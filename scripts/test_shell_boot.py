@@ -10,6 +10,7 @@ import tempfile
 import time
 
 from cranos_ctl import CranosClient
+from linux_guest import start_entry, surfaces, wait_released
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
 from test_linux_app import picker, region
@@ -381,19 +382,21 @@ def exercise_two_guests(client, log_path, capture):
 
     # Position Guest at known coordinates (x=400, y=72, 1120x735) so menu button probe is deterministic.
     d.post("/desktop", {"action": "open", "app": "guest", "surface_id": 0, "x": 400, "y": 72, "w": 1120, "h": 735})
+    blue = bytes((149, 88, 33))
     menu1 = d.screen("guest-menu-1")
-    rows = menu_buttons(menu1, bytes((149, 88, 33)))
-    assert len(rows) >= 2, f"expected >=2 catalog rows in GuestView: {rows}"
+    # The launcher hides XCalc. Only Chrome has a row.
+    rows = menu_buttons(menu1, blue)
+    assert len(rows) == 1, f"expected the Chrome row in GuestView: {rows}"
 
-    # 2. Launch Guest 1 (Calculator) via real mouse click in GuestView.
-    d.click(rows[1])
+    # 2. Launch Guest 1 (Calculator) through the menu request, which needs no launcher row.
+    programs = [row["key"].partition("+")[0] for row in d.get("/config")["catalog"]]
+    s1 = start_entry(d, programs.index("desktop/calc"))
     g1 = wait_guest_frame(0)
-    s1 = g1["surface_id"]
+    assert g1["surface_id"] == s1, g1
     print(f"PASS Guest 1 launched (surface={s1})", flush=True)
 
-    # 3. Open Guest titlebar Apps picker and launch Guest 2 (Calculator #2) concurrently.
+    # 3. Open Guest titlebar Apps picker and launch Guest 2 (Chrome) concurrently via a real click.
     bmp_btn = d.screen("guest-apps-btn")
-    blue = bytes((149, 88, 33))
     clicked_apps = False
     for y in range(90, 160):
         row = region(bmp_btn, 1300, y, 220, 1)
@@ -406,8 +409,8 @@ def exercise_two_guests(client, log_path, capture):
     assert vm_win()["menu"], vm_win()
     menu2 = d.screen("guest-menu-2")
     rows2 = menu_buttons(menu2, blue)
-    assert len(rows2) >= 2, rows2
-    d.click(rows2[1])
+    assert len(rows2) == 1, rows2
+    d.click(rows2[0])
     g2 = wait_guest_frame(1)
     s2 = g2["surface_id"]
     assert s2 != s1 and len(g2["sessions"]) == 2, g2
@@ -461,19 +464,23 @@ def exercise_two_guests(client, log_path, capture):
     d.post("/desktop", {"action": "move_ws", "app": "guest", "id": 1, "surface_id": vm_win()["surface_id"]})
     d.post("/desktop", {"action": "workspace", "id": 1})
 
-    # 7. Close both running guests cleanly -> zero VM arena leaked.
-    while vm_win()["active"]:
-        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": vm_win()["surface_id"]})
-        time.sleep(0.2)
-    end = time.monotonic() + 15
-    while d.get("/vm/status")["vm_arena_used_bytes"] != 0:
-        assert time.monotonic() < end, d.get("/vm/status")
-        time.sleep(0.1)
+    # 7. Close both running guests cleanly -> zero VM arena leaked. A close can wait two seconds
+    #    for its snapshot, so request each close once and wait for that session to leave.
+    while (info := vm_win())["active"]:
+        closing = info["surface_id"]
+        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": closing})
+        end = time.monotonic() + 15
+        while closing in surfaces(vm_win()):
+            assert time.monotonic() < end, vm_win()
+            time.sleep(0.05)
+    # Without the snapshots, the launch below is a cold start.
+    wait_released(d)
 
     # 8. Start a third launch (Chrome) and immediately cancel before first frame -> clean release!
     d.post("/desktop", {"action": "open", "app": "guest", "surface_id": 0, "x": 400, "y": 72, "w": 1120, "h": 735})
     menu_cancel = d.screen("guest-menu-cancel")
     rows_c = menu_buttons(menu_cancel, blue)
+    assert len(rows_c) == 1, rows_c
     d.click(rows_c[0])
     end = time.monotonic() + 10
     while not vm_win()["active"]:

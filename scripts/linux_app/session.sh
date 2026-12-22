@@ -24,6 +24,21 @@ wait_for_display() {
     [[ -S $path ]] && kill -0 "$pid" 2>/dev/null
 }
 
+# A keep-alive session runs until a display process ends. Name that process as
+# the last output line, so that the host log and the window hold the reason.
+display_failed() {
+    local status
+    while (( $# )); do
+        if [[ -n $2 ]] && ! kill -0 "$2" 2>/dev/null; then
+            status=0
+            wait "$2" || status=$?
+            printf '%s ended with status %s\n' "$1" "$status"
+        fi
+        shift 2
+    done
+    exit 13
+}
+
 if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wine-patches ]]; then
     _cran_patches=$(< /mnt/etc/cran-wine-patches)
     if [[ -n $_cran_patches ]]; then
@@ -175,6 +190,8 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                 fi
             done
             exec 3>&- || true
+            tail -n 32 /tmp/output
+            display_failed wl_headless "$wl_pid" observer "$bridge"
         else
             if [[ -n $bridge ]]; then
                 wait -n "$wl_pid" "$bridge" "$client" || rc=$?
@@ -260,6 +277,8 @@ if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
         fi
     done
     exec 3>&- || true
+    tail -n 32 /tmp/output
+    display_failed "X server" "$server" "X11 bridge" "$bridge" wl_headless "$wl_pid"
 elif [[ -n $wl_pid ]]; then
     wait -n "$wl_pid" "$server" "$bridge" "$client" || rc=$?
 else

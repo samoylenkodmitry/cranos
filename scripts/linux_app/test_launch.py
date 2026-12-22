@@ -469,6 +469,41 @@ time.sleep(10)
                     text=True, capture_output=True, timeout=6)
                 self.assertEqual(result.stdout.strip(), exchange)
 
+    def test_keep_alive_session_reports_the_display_process_that_ended(self):
+        session = (HERE / "session.sh").read_text(encoding="utf-8").replace('test "$UID" = 1000', ":")
+        session = session.replace("/dev/dri/renderD128", "/dev/null").replace("/usr/bin/bash", "/bin/bash")
+        server = f"#!{sys.executable}\n" + """
+import os, socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+s.bind(os.environ.get("WAYLAND_DISPLAY") or sys.argv[0] + ".socket")
+time.sleep(float(os.environ["SERVER_SECONDS"]))
+sys.exit(4)
+"""
+        wayland = {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1"}
+        for env, bridge, seconds, reason in (
+            ({}, "sleep .3; exit 7", "5", "X11 bridge ended with status 7"),
+            ({}, "exec sleep 5", ".3", "X server ended with status 4"),
+            (wayland, "sleep .3; exit 7", "5", "observer ended with status 7"),
+            (wayland, "exec sleep 5", ".3", "wl_headless ended with status 4"),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory(dir="/tmp") as td:
+                root = Path(td)
+                for name, text in (("wl_headless" if env else "Xvfb", server), ("x11", f"#!/bin/bash\n{bridge}\n")):
+                    (root / name).write_text(text)
+                    (root / name).chmod(0o755)
+                client = root / "client.sh"
+                client.write_text("echo client output\n")
+                script = (session.replace("/tmp/", td + "/").replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
+                          .replace("/mnt/", td + "/"))
+                result = subprocess.run(
+                    ["bash", "-c", script, "session", str(client)],
+                    env={"HOME": td, "XDG_RUNTIME_DIR": td, "PATH": f"{td}:/usr/bin:/bin",
+                         "CRANOS_KEEP_ALIVE": "1", "CRANOS_WL_OBSERVER": f"{td}/x11",
+                         "SERVER_SECONDS": seconds, **env},
+                    text=True, capture_output=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout.splitlines()),
+                                 (13, ["client output", reason]), result.stderr)
+
     def test_display_needs_a_live_process_and_socket(self):
         session = (HERE / "session.sh").read_text(encoding="utf-8")
         start = session.index("wait_for_display() {")

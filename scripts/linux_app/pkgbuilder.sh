@@ -92,18 +92,31 @@ fi
 serial_log "starting $PKG ($SOURCE, out=$OUT_DIR, target_image=${TARGET_IMAGE:-isolated})"
 exec >>"$LOG_FILE" 2>&1
 
-trap 'rc=$?; if [[ $rc != 0 ]]; then tail -n 12 "$LOG_FILE" >/dev/ttyS0 2>/dev/null || true; cp -f "$LOG_FILE" "$OUT_DIR/pkgbuilder.log" 2>/dev/null || true; serial_log "failed rc=$rc"; write_receipt 0 "$PKG" "" "" "" "build exited with status $rc (see pkgbuilder.log)"; fi' EXIT
+trap 'rc=$?; if [[ $rc != 0 ]]; then tail -n 12 "$LOG_FILE" >/dev/ttyS0 2>/dev/null || true; cp -f "$LOG_FILE" "$OUT_DIR/pkgbuilder.log" 2>/dev/null || true; reason="${FAIL_REASON:-build exited with status $rc (see pkgbuilder.log)}"; serial_log "failed rc=$rc: $reason"; write_receipt 0 "$PKG" "" "" "" "$reason"; fi' EXIT
 
 SYSROOT="/tmp/sysroot"
 PKGCACHE="/tmp/pkgcache"
 PACMAN_CONF="/tmp/pacman.conf"
+PACMAN_GPG="/tmp/pacman-gnupg"
+FAIL_REASON=""
 mount -n -o remount,size=75% /tmp 2>/dev/null || true
 mkdir -p "$SYSROOT/var/lib/pacman" "$SYSROOT/var/cache/pacman/pkg" "$PKGCACHE"
 
+# The image holds the public Arch keyring. gpg writes locks and trust updates next to it.
+FAIL_REASON="pkgbuilder.img has no usable Arch keyring"
+mkdir -m 700 "$PACMAN_GPG"
+cp /mnt/etc/pacman.d/gnupg/{pubring.gpg,trustdb.gpg,gpg.conf} "$PACMAN_GPG/"
+FAIL_REASON=""
+
+# Arch signs packages and does not sign its databases. A mirror can therefore choose the
+# checksums in a database. Only the package signature proves the origin of a file.
+# LocalFileSigLevel covers the package that makepkg builds in this guest.
 cat >"$PACMAN_CONF" <<'EOF'
 [options]
 Architecture = x86_64
-SigLevel = Never
+GPGDir = /tmp/pacman-gnupg
+SigLevel = Required DatabaseOptional
+LocalFileSigLevel = Optional
 ParallelDownloads = 4
 NoExtract = usr/share/man/* usr/share/doc/* usr/share/gtk-doc/* usr/share/info/* usr/include/*
 
@@ -114,6 +127,20 @@ Include = /mnt/etc/pacman.d/mirrorlist
 Include = /mnt/etc/pacman.d/mirrorlist
 EOF
 cp -f "$PACMAN_CONF" /etc/pacman.conf
+
+# The receipt repeats the last two errors of pacman. They name the package and the cause.
+# An error can follow a prompt on the same line because --noconfirm prints no line break.
+# The kernel reads 4096 bytes of the receipt, so keep the text short and plain ASCII.
+run_pacman() {
+    if pacman --config "$PACMAN_CONF" --root "$SYSROOT" --dbpath "$SYSROOT/var/lib/pacman" \
+        --cachedir "$PKGCACHE" --noconfirm "$@"; then
+        return 0
+    fi
+    FAIL_REASON="$(sed -n 's/^\(.*\[Y\/n\] \)\{0,1\}error: //p' "$LOG_FILE" | tail -n 2 | tr '\n' ';' \
+        | tr -cd '\40-\176' | sed 's/;$//; s/;/; /g' | cut -c1-400)"
+    FAIL_REASON="pacman: ${FAIL_REASON:-failed without an error message (see pkgbuilder.log)}"
+    return 1
+}
 
 if [[ $SOURCE == aur ]]; then
     mkdir -p /tmp/aur-build
@@ -127,13 +154,10 @@ if [[ $SOURCE == aur ]]; then
     fi
     makepkg -s --noconfirm --needed
     PKG_TAR="$(ls -1 *.pkg.tar.* | head -n1)"
-    pacman --config "$PACMAN_CONF" --root "$SYSROOT" --dbpath "$SYSROOT/var/lib/pacman" \
-        --cachedir "$PKGCACHE" -Sy --noconfirm --needed
-    pacman --config "$PACMAN_CONF" --root "$SYSROOT" --dbpath "$SYSROOT/var/lib/pacman" \
-        --cachedir "$PKGCACHE" -U --noconfirm "$PKG_TAR"
+    run_pacman -Sy --needed
+    run_pacman -U "$PKG_TAR"
 else
-    pacman --config "$PACMAN_CONF" --root "$SYSROOT" --dbpath "$SYSROOT/var/lib/pacman" \
-        --cachedir "$PKGCACHE" -Sy --noconfirm --needed "$PKG"
+    run_pacman -Sy --needed "$PKG"
 fi
 rm -rf "$PKGCACHE"
 

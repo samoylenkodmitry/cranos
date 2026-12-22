@@ -136,7 +136,7 @@ sequenceDiagram
 
     Note over U,G: Instant Restore — 60.8 ms warm / 64.7 ms post-reboot first click
     U->>H: Click app in Launcher
-    H->>H: Lookup RAM cache (prefetched at boot) -> verify image_size + home_write_seq
+    H->>H: Check the guest image fingerprint and home write sequence before restore
     H->>H: Fork read-only 2 MiB NPT leaves (8–28 us), restore all vCPUs/LAPIC/VirtIO, inject fresh cookie
     H->>G: Resume vCPUs (rax = 1); re-inject VMCB_EXITINTINFO on CoW NPF stack faults
     G->>U: SIGHUP wl_headless/x11 -> immediate HC_PRESENT_XRGB cached frame (<20 ms)
@@ -144,7 +144,8 @@ sequenceDiagram
 ```
 
 - **Snapshot container format**:
-  - **`CRANSNP1` v2 manifest**: All `1..N` vCPU register/FXSAVE/XCR0 states, per-vCPU LAPIC/x2APIC/IRR/ISR/timer deadlines, PIC/PIT/UART/VirtIO queue rings, `cookie_gpa`, `app_key`, `image_size`, and `home_write_seq` (ext4 superblock fingerprint preventing stale-snapshot corruption of persistent homes).
+  - The `CRANSNP1` v4 manifest records the guest image size and the SHA-256 digest of its 1 KiB ext4 superblock. Each image build creates a filesystem UUID. The digest also covers the write time. Image builders must issue a new UUID when replacing content outside the filesystem.
+  - The host checks the container key and image identity before any base or application restore. It also checks guest memory, vCPU count and the home volume fingerprint. A mismatch or an unreadable image identity forces a cold launch. The decoder still accepts v1 through v3 manifests. Installed guests cold start once because those manifests lack an image fingerprint. The slot index and home volume formats stay unchanged.
   - **`CRANDSK2` + `CRANIDX1` persistent store**: Raw verified non-sparse NVMe extents inside `vol0:/cranos/snapshots.img` with alternating power-loss-atomic A/B SHA-256 index banks, zero-copy `nvme::read_bytes_phys`, 16-core SHA-256 verification, and incremental post-boot background prefetch (`8 MiB`/tick).
 - **Hardware correctness invariants**:
   - `VMCB_EXITINTINFO` (`0x088`) is re-injected into `VMCB_EVENTINJ` whenever a CoW write `VMEXIT_NPF` interrupts event delivery onto a read-only kernel stack (AMD APM §15.20).

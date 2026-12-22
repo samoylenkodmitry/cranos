@@ -3390,7 +3390,7 @@ extern "C" fn smp_vcpu_entry(ctx: *mut ()) {
 
 pub(crate) struct SmpSnapshotCaptureCfg {
     pub app_key: String,
-    pub image_size: u64,
+    pub image: cranos_runtime::vm_snapshot::SnapshotImage,
     pub persist_to_store: bool,
 }
 
@@ -3543,7 +3543,7 @@ unsafe fn perform_pooled_snapshot_capture(
             uart_lcr,
         };
         let app_key = capture_cfg.map_or_else(String::new, |c| c.app_key.clone());
-        let image_size = capture_cfg.map_or(0, |c| c.image_size);
+        let image = capture_cfg.map(|c| c.image).unwrap_or_default();
         let lapic0 = smp_vcpus.first().map_or_else(LapicSnapshot::default, |s| s.lapic);
         let plat = PlatformSnapshot {
             pic_icw_step: dev.pic_icw_step,
@@ -3560,14 +3560,14 @@ unsafe fn perform_pooled_snapshot_capture(
             virtio_devs,
             smp_vcpus,
             app_key,
-            image_size,
+            image,
             home_write_seq,
         };
         (dev_snap, plat)
     };
 
     let app_key = capture_cfg.map_or_else(|| String::from("smp_app"), |c| c.app_key.clone());
-    let image_size = capture_cfg.map_or(0, |c| c.image_size);
+    let image_size = platform_snap.image.size;
     let is_base_template = (flags & cranos_runtime::vm_snapshot::SNAP_FLAG_BASE_TEMPLATE) != 0;
     let snap_name = if is_base_template {
         if app_key.starts_with("base:") {

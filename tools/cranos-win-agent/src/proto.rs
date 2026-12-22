@@ -661,6 +661,21 @@ impl HostFrameDecoder {
     }
 }
 
+/// Returns `true` when an incoming targeted `EV_KEY` key-down should re-assert Win32 foreground
+/// focus on `target_hwnd` before synthesizing `SendInput(KEYBDINPUT)`.
+///
+/// Preserves transient owned popups/flyouts (`fg_owner_hwnd == target_hwnd`) while recovering from
+/// Windows's cross-process foreground lock or post-modal focus handoff lag when another top-level
+/// window (or desktop) holds Win32 foreground.
+pub fn should_refocus_before_key(
+    target_hwnd: u64,
+    fg_hwnd: u64,
+    fg_owner_hwnd: u64,
+    pressed: bool,
+) -> bool {
+    pressed && target_hwnd != 0 && fg_hwnd != target_hwnd && fg_owner_hwnd != target_hwnd
+}
+
 impl Default for HostFrameDecoder {
     fn default() -> Self {
         Self::new()

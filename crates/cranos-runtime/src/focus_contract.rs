@@ -1013,6 +1013,31 @@ pub fn resolve_v2_focus_after_sync(
         .map(|w| resolve_blocking_modal(windows, w.host_id))
 }
 
+/// Removes ONLY entries belonging to `departing_session_id` (including its top-level windows,
+/// owned dialogs, and popups) while preserving every sibling guest session's windows intact.
+///
+/// Returns `(removed_host_ids, next_focused)` where `next_focused` preserves any surviving
+/// sibling guest focus or falls back to the highest surviving focus-eligible window.
+pub fn purge_v2_session_windows(
+    windows: &[V2WindowEntry],
+    prev_focused: Option<HostWindowId>,
+    departing_session_id: u64,
+) -> (Vec<HostWindowId>, Option<HostWindowId>) {
+    let prev_owner_chain = capture_focused_owner_chain(windows, prev_focused);
+    let mut removed = Vec::new();
+    let mut surviving = Vec::with_capacity(windows.len());
+    for entry in windows {
+        if entry.session_id == departing_session_id {
+            removed.push(entry.host_id);
+        } else {
+            surviving.push(entry.clone());
+        }
+    }
+    let next_focused =
+        resolve_v2_focus_after_sync(&surviving, prev_focused, &prev_owner_chain, &[]);
+    (removed, next_focused)
+}
+
 fn truncate_dock_label(name: &str, max_chars: usize) -> String {
     if name.chars().count() <= max_chars {
         return String::from(name);

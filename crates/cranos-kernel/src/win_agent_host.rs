@@ -50,6 +50,7 @@ struct WinAgentCommandQueue {
     active_binding: Option<Binding>,
     recovery_desktop_active: bool,
     recovery_desktop_req: Option<bool>,
+    recovery_ui_rev: u64,
     launches: Vec<QueuedLaunchReq>,
     launch_labels: Vec<(u32, String)>,
 }
@@ -59,6 +60,7 @@ static QUEUE: SpinMutex<WinAgentCommandQueue> = SpinMutex::new(WinAgentCommandQu
     active_binding: None,
     recovery_desktop_active: false,
     recovery_desktop_req: None,
+    recovery_ui_rev: 0,
     launches: Vec::new(),
     launch_labels: Vec::new(),
 });
@@ -153,18 +155,35 @@ pub fn set_recovery_desktop(open: bool) -> Result<(), String> {
     }
     let mut q = QUEUE.lock();
     q.recovery_desktop_req = Some(open);
-    if open {
-        q.recovery_desktop_active = true;
+    if q.recovery_desktop_active != open {
+        q.recovery_desktop_active = open;
+        q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
     }
     drop(q);
     crate::smp::wake_bsp();
     Ok(())
 }
 
+/// Returns the active Windows VM [`Binding`] whose floating v2 windows are currently hidden
+/// behind the explicit Recovery Desktop GOP view, or `None` when Recovery Desktop is inactive.
+pub fn recovery_desktop_binding() -> Option<Binding> {
+    let q = QUEUE.lock();
+    if q.recovery_desktop_active {
+        q.active_binding
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when the user has explicitly opened the direct GOP Recovery Desktop so the
-/// compositor displays the full VM framebuffer instead of v2 windows.
+/// compositor displays the full VM framebuffer instead of that Windows guest's v2 windows.
 pub fn recovery_desktop_active() -> bool {
-    QUEUE.lock().recovery_desktop_active
+    recovery_desktop_binding().is_some()
+}
+
+/// Monotonic revision bumped whenever Recovery Desktop visibility toggles or resets on VM exit.
+pub fn recovery_ui_rev() -> u64 {
+    QUEUE.lock().recovery_ui_rev
 }
 
 /// Resolves the friendly application label for a Windows v2 window's `(binding, launch_id)`.
@@ -183,24 +202,42 @@ pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> 
         .map(|(_, lbl)| lbl.clone())
 }
 
-/// Clears global queue & Recovery Desktop state when the UEFI / Windows VM exits.
-pub fn clear_global_state() {
+/// Clears global queue & Recovery Desktop state when the departing Windows VM binding exits.
+pub fn clear_global_state_for_binding(binding: Option<Binding>) {
     let mut q = QUEUE.lock();
+    if let Some(b) = binding
+        && q.active_binding.is_some()
+        && q.active_binding != Some(b)
+    {
+        return;
+    }
+    let was_recovery = q.recovery_desktop_active;
     q.active_binding = None;
     q.recovery_desktop_active = false;
     q.recovery_desktop_req = None;
+    if was_recovery {
+        q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
+    }
     q.launches.clear();
     q.launch_labels.clear();
+}
+
+/// Clears global queue & Recovery Desktop state when the UEFI / Windows VM exits.
+pub fn clear_global_state() {
+    clear_global_state_for_binding(None);
 }
 
 /// Per-VM coordinator bridging [`LocalTcpServer`] (`10.77.0.1:47701`), [`AgentStreamDecoder`],
 /// [`WindowsEnvController`], and CranOS's shared `live_window` Wire ABI v2 table.
 pub struct WinAgentHost {
     enabled: bool,
+    binding: Option<Binding>,
     tcp: LocalTcpServer,
     decoder: AgentStreamDecoder,
     ctrl: WindowsEnvController,
     ever_connected: bool,
+    recovery_opened: bool,
+    cleaned_up: bool,
     session_gen_counter: u64,
     agent_gen_counter: u64,
     last_win_session: Option<(u32, u64)>,
@@ -221,16 +258,23 @@ pub struct WinAgentHost {
 impl WinAgentHost {
     pub fn new(session_id: u64, binding: Option<Binding>, enabled: bool) -> Self {
         let mut q = QUEUE.lock();
+        let was_recovery = q.recovery_desktop_active;
         q.active_binding = binding;
         q.recovery_desktop_active = false;
         q.recovery_desktop_req = None;
+        if was_recovery {
+            q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
+        }
         drop(q);
         Self {
             enabled,
+            binding,
             tcp: LocalTcpServer::new(WIN_AGENT_TCP_PORT),
             decoder: AgentStreamDecoder::new_host(),
             ctrl: WindowsEnvController::new(EnvId(session_id)),
             ever_connected: false,
+            recovery_opened: false,
+            cleaned_up: false,
             session_gen_counter: 0,
             agent_gen_counter: 0,
             last_win_session: None,
@@ -247,6 +291,36 @@ impl WinAgentHost {
             launches_failed: 0,
             last_launch_error: String::new(),
         }
+    }
+
+    /// Returns `true` once whenever Recovery Desktop was freshly opened so the caller can
+    /// invalidate its Bochs VBE diff cache and immediately blit a fresh GOP frame.
+    pub fn take_recovery_opened(&mut self) -> bool {
+        core::mem::take(&mut self.recovery_opened)
+    }
+
+    /// Idempotently unmaps ONLY this departing VM binding's v2 windows (including any owned
+    /// dialogs), clears its queued launches and labels, resets TCP/controller state, and wakes
+    /// BSP so Cranpose removes stale windows immediately without affecting any sibling guest.
+    pub fn shutdown_cleanup(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        let b = self.binding;
+        self.unmap_all_v2_windows(b);
+        if let Some(binding) = b {
+            let _ = live_window::purge_v2_binding(binding);
+        }
+        self.tcp.reset();
+        self.decoder.reset();
+        self.active_agent_gen = None;
+        self.active_session_gen = None;
+        self.held_raw_desktop_keys.clear();
+        self.pending_desktop_key_releases.clear();
+        self.ctrl.on_vm_stopped();
+        clear_global_state_for_binding(b);
+        crate::smp::wake_bsp();
     }
 
     pub const fn is_enabled(&self) -> bool {
@@ -302,6 +376,9 @@ impl WinAgentHost {
             return;
         }
         self.unmap_all_v2_windows(binding);
+        if let Some(b) = binding {
+            let _ = live_window::purge_v2_binding(b);
+        }
         self.tcp.reset();
         self.decoder.reset();
         self.ctrl.on_agent_disconnected();
@@ -355,14 +432,35 @@ impl WinAgentHost {
         if let Some(open) = recovery_req {
             if open {
                 self.ctrl.open_recovery_desktop();
-                QUEUE.lock().recovery_desktop_active = true;
+                self.recovery_opened = true;
+                {
+                    let mut q = QUEUE.lock();
+                    if !q.recovery_desktop_active {
+                        q.recovery_desktop_active = true;
+                        q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
+                    }
+                }
+                crate::smp::wake_bsp();
                 kprintln!("[win-agent] switched InputOwner -> RecoveryDesktop");
             } else if let Some(releases) = self.ctrl.focus_reconciled_agent() {
                 self.pending_desktop_key_releases.extend(releases);
-                QUEUE.lock().recovery_desktop_active = false;
+                {
+                    let mut q = QUEUE.lock();
+                    if q.recovery_desktop_active {
+                        q.recovery_desktop_active = false;
+                        q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
+                    }
+                }
+                crate::smp::wake_bsp();
                 kprintln!("[win-agent] switched InputOwner -> MultiWindowAgent");
             } else {
-                QUEUE.lock().recovery_desktop_active = false;
+                let mut q = QUEUE.lock();
+                if q.recovery_desktop_active {
+                    q.recovery_desktop_active = false;
+                    q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
+                }
+                drop(q);
+                crate::smp::wake_bsp();
             }
         }
 
@@ -804,6 +902,12 @@ impl WinAgentHost {
             | AgentFrame::LaunchApp { .. }
             | AgentFrame::HeartbeatAck { .. } => {}
         }
+    }
+}
+
+impl Drop for WinAgentHost {
+    fn drop(&mut self) {
+        self.shutdown_cleanup();
     }
 }
 

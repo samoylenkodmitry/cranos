@@ -4,7 +4,7 @@ use cranos_runtime::focus_contract::{
     MenuClickToken, MenuOwnerId, ModalScope, NotificationClickResult, NotificationId,
     PointerButtonCode, RunId, ShellFocusState, V2WindowEntry, WindowKind, build_v2_dock_tasks,
     capture_focused_owner_chain, compute_dock_layout, release_chord, resolve_blocking_modal,
-    resolve_global_bar_app_label, resolve_v2_focus_after_sync,
+    resolve_global_bar_app_label, resolve_v2_focus_after_sync, purge_v2_session_windows,
 };
 
 #[test]
@@ -772,4 +772,112 @@ fn colliding_dock_labels_fit_max_chars_even_for_large_host_ids() {
             t.dock_label
         );
     }
+}
+
+#[test]
+fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibling_guest_and_focus() {
+    let linux_session = 17u64;
+    let win_session = 42u64;
+    let windows = [
+        v2_win_scoped(
+            1000,
+            linux_session,
+            1,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Mousepad",
+            "notes.txt",
+        ),
+        v2_win_scoped(
+            1001,
+            linux_session,
+            2,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Galculator",
+            "Galculator",
+        ),
+        v2_win_scoped(
+            1002,
+            linux_session,
+            1,
+            Some(1000),
+            WindowKind::Dialog,
+            ModalScope::Window(HostWindowId(1000)),
+            "Mousepad",
+            "Save Changes",
+        ),
+        v2_win_scoped(
+            1005,
+            win_session,
+            1,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Notepad",
+            "Untitled - Notepad",
+        ),
+        v2_win_scoped(
+            1006,
+            win_session,
+            2,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Character Map",
+            "Character Map",
+        ),
+        v2_win_scoped(
+            1007,
+            win_session,
+            1,
+            Some(1005),
+            WindowKind::Dialog,
+            ModalScope::Window(HostWindowId(1005)),
+            "Notepad",
+            "Save as",
+        ),
+        v2_win_scoped(
+            1008,
+            win_session,
+            1,
+            Some(1005),
+            WindowKind::Popup,
+            ModalScope::None,
+            "Notepad",
+            "File menu",
+        ),
+    ];
+
+    // 1. Departing Windows session was focused on its modal 1007: ALL Windows entries (including
+    //    dialogs & popups) are removed, sibling Linux windows & modal survive untouched, and focus
+    //    falls back cleanly to the highest surviving focus-eligible sibling window (1002).
+    let (removed, next_focus) =
+        purge_v2_session_windows(&windows, Some(HostWindowId(1007)), win_session);
+    assert_eq!(
+        removed,
+        vec![
+            HostWindowId(1005),
+            HostWindowId(1006),
+            HostWindowId(1007),
+            HostWindowId(1008),
+        ]
+    );
+    assert_eq!(next_focus, Some(HostWindowId(1002)));
+
+    // 2. Sibling Linux guest Galculator (1001) was focused when Windows exited: sibling focus
+    //    remains completely undisturbed on 1001.
+    let (removed2, next_focus2) =
+        purge_v2_session_windows(&windows, Some(HostWindowId(1001)), win_session);
+    assert_eq!(removed2.len(), 4);
+    assert_eq!(next_focus2, Some(HostWindowId(1001)));
+
+    // 3. When the departing Windows session is the only session, focus clears to None cleanly.
+    let win_only = &windows[3..];
+    let (removed3, next_focus3) =
+        purge_v2_session_windows(win_only, Some(HostWindowId(1005)), win_session);
+    assert_eq!(removed3.len(), 4);
+    assert_eq!(next_focus3, None);
 }

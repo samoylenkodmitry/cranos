@@ -4038,6 +4038,9 @@ fn kernel_main(
         if let Some((_, ws)) = live_window::take_v2_pending_raise() {
             let _ = ui.raise_window_by_state(ws);
         }
+        if let Some(ws) = live_window::take_pending_guest_raise() {
+            let _ = ui.raise_window_by_state(ws);
+        }
         let v2_active_wid = if !shared.borrow().desktop.has_popover() {
             ui.top_normal_window()
                 .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
@@ -6776,6 +6779,16 @@ fn kernel_main(
         } else if !busy_streaming || force_render {
             if render_cranpose_frame(&mut ui, &mut hw_fb, cursor_moved) {
                 trace.presented(response, tsc_hz);
+            }
+            let mut post_raise = false;
+            if let Some((_, ws)) = live_window::take_v2_pending_raise() {
+                post_raise |= ui.raise_window_by_state(ws);
+            }
+            if let Some(ws) = live_window::take_pending_guest_raise() {
+                post_raise |= ui.raise_window_by_state(ws);
+            }
+            if post_raise {
+                render_cranpose_frame(&mut ui, &mut hw_fb, cursor_moved);
             }
             let need_scroll = {
                 let mut s = shared.borrow_mut();

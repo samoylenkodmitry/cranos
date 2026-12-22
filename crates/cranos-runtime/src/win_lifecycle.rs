@@ -1072,18 +1072,28 @@ impl WindowsEnvController {
         }
     }
 
+    /// Resets transient session, window, input, and launch state when the Windows VM exits
+    /// (normal stop, `cow_overlay_full`, timeout, or early error).
+    pub fn on_vm_stopped(&mut self) {
+        self.phase = EnvPhase::Stopped;
+        self.input_owner = InputOwner::None;
+        self.previews_masked = false;
+        self.windows.clear();
+        self.active_grants.clear();
+        self.held_desktop_keys.clear();
+        self.held_agent_keys.clear();
+        self.queued_launches.clear();
+        self.queued_closes.clear();
+        self.coalesced_raises.clear();
+    }
+
     /// Force-stops the VM ONLY with explicit user confirmation (required even with 0 grants
     /// because unsaved local work may exist inside guest RAM).
     pub fn request_force_stop(&mut self, explicit_user_confirmation: bool) -> Result<(), &'static str> {
         if !explicit_user_confirmation {
             return Err("force-stop requires explicit confirmation to protect unsaved work");
         }
-        self.phase = EnvPhase::Stopped;
-        self.input_owner = InputOwner::None;
-        self.windows.clear();
-        self.active_grants.clear();
-        self.held_desktop_keys.clear();
-        self.held_agent_keys.clear();
+        self.on_vm_stopped();
         Ok(())
     }
 }

@@ -2829,6 +2829,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                 }
                 .flush_xhci_reports(&mut xhci_mem);
             }
+            if agent_host.take_recovery_opened() {
+                fb_buf.invalidate();
+            }
             if (exec.vbe.enable & 1) == 0 {
                 fb_buf.invalidate();
             } else if now_ns.saturating_sub(last_fb_present_ns) >= FB_PRESENT_INTERVAL_NS {
@@ -4615,6 +4618,11 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         {
             frames_presented = frames_presented.saturating_add(1);
         }
+        // Unmap only this departing Windows VM binding's v2 windows & labels before dropping
+        // the window lease and reporting final telemetry so `cow_overlay_full`, stop, timeout,
+        // or error exits leave zero stale floating windows or Dock tasks while preserving any
+        // sibling guest's windows intact.
+        agent_host.shutdown_cleanup();
         let _ = window_sess.take();
         let _ = net_lease.take();
 

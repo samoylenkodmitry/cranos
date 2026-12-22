@@ -5,7 +5,8 @@ use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
 use cranos_win_agent::proto::{
     FrameEncoding, HostFrame, HostFrameDecoder, MAX_PIXEL_PAYLOAD, WIN_FRAME_PREFIX_BYTES,
     WIN32_MOUSEEVENTF_HWHEEL, WIN32_MOUSEEVENTF_WHEEL, downsample_bgra_box2x2, encode_rle_bgra,
-    fnv1a_64, map_motion_to_window_offset, select_wire_frame, translate_wheel_event,
+    fnv1a_64, map_motion_to_window_offset, select_wire_frame, should_refocus_before_key,
+    translate_wheel_event,
 };
 
 #[test]
@@ -230,4 +231,27 @@ fn large_incompressible_3000x1600_frame_keeps_fixed_geometry_box_filter_and_exac
     // Unscaled 1:1 1281x721:
     assert_eq!(map_motion_to_window_offset(640, 360, 1281, 721, 1281, 721), (640, 360));
     assert_eq!(map_motion_to_window_offset(1280, 720, 1281, 721, 1281, 721), (1280, 720));
+}
+
+#[test]
+fn should_refocus_before_key_reasserts_on_key_down_while_preserving_owned_popups() {
+    let notepad = 0x1001u64;
+    let charmap = 0x2002u64;
+    let file_menu_popup = 0x3003u64;
+
+    // Post-modal or sibling foreground: key-down MUST re-assert foreground focus on Notepad.
+    assert!(should_refocus_before_key(notepad, charmap, 0, true));
+    assert!(should_refocus_before_key(notepad, 0, 0, true));
+
+    // Already foreground: no redundant focus churn.
+    assert!(!should_refocus_before_key(notepad, notepad, 0, true));
+
+    // Owned popup/menu/flyout foreground: NEVER steal focus back from Notepad's own popup!
+    assert!(!should_refocus_before_key(notepad, file_menu_popup, notepad, true));
+
+    // Key-up never triggers foreground refocus.
+    assert!(!should_refocus_before_key(notepad, charmap, 0, false));
+
+    // Zero target HWND never triggers refocus.
+    assert!(!should_refocus_before_key(0, charmap, 0, true));
 }

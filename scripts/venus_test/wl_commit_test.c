@@ -34,9 +34,36 @@ static VkResult fake_status(void) {
 #define vkQueueSubmit(queue, n, info, fence) ((void)(info), submit())
 #define vkGetFenceStatus(device, fence) fake_status()
 #define vkWaitForFences(...) (abort(), VK_ERROR_UNKNOWN)
+#define CRANOS_TEST_VMMCALL 1
 #define main compositor_main
 #include "../linux_app/wl_headless.c"
 #undef main
+
+static CranosWindowMetaV2 recorded_metas[32];
+static unsigned recorded_meta_count;
+static uint64_t next_test_host_token = 700;
+
+static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
+    (void)stride;
+    if (op == CRANOS_HC_WINDOW_META_V2 && dims == sizeof(CranosWindowMetaV2)) {
+        const CranosWindowMetaV2 *m = (const CranosWindowMetaV2 *)ptr;
+        if (recorded_meta_count < 32)
+            recorded_metas[recorded_meta_count++] = *m;
+        if (m->op == CRANOS_META_OP_MAP)
+            return next_test_host_token++;
+        return 0;
+    }
+    return 0;
+}
+
+static uint64_t cranos_vmmcall_poll_v2(uint64_t *out_rdx, uint64_t *out_r8,
+                                       uint64_t *out_r9, uint64_t *out_r10) {
+    if (out_rdx) *out_rdx = 0;
+    if (out_r8)  *out_r8  = 0;
+    if (out_r9)  *out_r9  = 0;
+    if (out_r10) *out_r10 = 0;
+    return 0;
+}
 
 static struct server_state srv;
 static struct wl_event_loop *loop;
@@ -493,6 +520,134 @@ static void check_output_retirement(void) {
     close(pair[1]);
 }
 
+static struct surface_state *toplevel_surface(const char *title, const char *app_id) {
+    struct surface_state *s = surface();
+    s->xdg_surface = wl_resource_create(client, &xdg_surface_interface, 2, 0);
+    assert(s->xdg_surface);
+    wl_resource_set_implementation(s->xdg_surface, &xdg_surface_impl, s, xdg_surface_destroy_handler);
+    s->xdg_toplevel = wl_resource_create(client, &xdg_toplevel_interface, 2, 0);
+    assert(s->xdg_toplevel);
+    wl_resource_set_implementation(s->xdg_toplevel, &toplevel_impl, s, xdg_toplevel_destroy_handler);
+    toplevel_set_title(client, s->xdg_toplevel, title);
+    toplevel_set_app_id(client, s->xdg_toplevel, app_id);
+    return s;
+}
+
+static void drain_wire(void) {
+    wl_client_flush(client);
+    uint8_t sink[256];
+    while (recv(wire, sink, sizeof(sink), MSG_DONTWAIT) > 0) {
+    }
+}
+
+static void check_v2_modal_sibling_and_cancelled_close(void) {
+    int prev_v2 = srv.wm_v2;
+    int prev_hc = srv.hypercall;
+    if (!srv.client_launches.next)
+        wl_list_init(&srv.client_launches);
+    srv.wm_v2 = 1;
+    srv.hypercall = 1;
+    recorded_meta_count = 0;
+
+    struct wl_resource *wm_dialog =
+        wl_resource_create(client, &cranos_xdg_wm_dialog_v1_interface_def, 1, 0);
+    assert(wm_dialog);
+    wl_resource_set_implementation(wm_dialog, &xdg_wm_dialog_v1_impl, &srv, NULL);
+
+    struct surface_state *owner = toplevel_surface("Note 1", "org.example.editor");
+    struct surface_state *sibling = toplevel_surface("Note 2", "org.example.editor");
+    struct surface_state *modal = toplevel_surface("Save Changes?", "org.example.editor");
+
+    assert(wm_v2_ensure_mapped(owner));
+    assert(wm_v2_ensure_mapped(sibling));
+
+    // Link modal to owner via xdg_toplevel.set_parent + xdg_dialog_v1.set_modal before map.
+    toplevel_set_parent(client, modal->xdg_toplevel, owner->xdg_toplevel);
+    xdg_wm_dialog_get_xdg_dialog(client, wm_dialog, 0, modal->xdg_toplevel);
+    struct wl_resource *dlg_res = modal->xdg_dialog;
+    assert(dlg_res != NULL);
+    xdg_dialog_set_modal(client, dlg_res);
+    // Initial configure must never detach xdg_dialog or clear is_modal.
+    send_xdg_configure(modal);
+    assert(modal->xdg_dialog == dlg_res);
+    assert(wl_resource_get_user_data(dlg_res) == modal);
+    assert(modal->is_modal == 1);
+    assert(wm_v2_ensure_mapped(modal));
+
+    assert(recorded_meta_count == 3);
+    assert(recorded_metas[0].op == CRANOS_META_OP_MAP && recorded_metas[0].kind == CRANOS_WIN_KIND_NORMAL &&
+           recorded_metas[0].modal_scope == CRANOS_MODAL_NONE);
+    assert(recorded_metas[1].op == CRANOS_META_OP_MAP && recorded_metas[1].kind == CRANOS_WIN_KIND_NORMAL &&
+           recorded_metas[1].modal_scope == CRANOS_MODAL_NONE);
+    assert(recorded_metas[2].op == CRANOS_META_OP_MAP &&
+           recorded_metas[2].kind == CRANOS_WIN_KIND_DIALOG &&
+           recorded_metas[2].parent_local_id == owner->local_win_id &&
+           recorded_metas[2].modal_scope == CRANOS_MODAL_PARENT_WINDOW);
+
+    // Focus activation and resize configures must preserve xdg_dialog and is_modal.
+    uint64_t focus_ev = (6ULL << 48) | (1ULL << 24);
+    wm_v2_dispatch_event(&srv, focus_ev, modal->local_win_id, modal->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED);
+    assert(modal->xdg_dialog == dlg_res);
+    assert(wl_resource_get_user_data(dlg_res) == modal);
+    assert(modal->is_modal == 1);
+    uint64_t resize_ev = (5ULL << 48) | (480ULL << 24) | 320ULL;
+    wm_v2_dispatch_event(&srv, resize_ev, modal->local_win_id, modal->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED);
+    assert(modal->xdg_dialog == dlg_res);
+    assert(wl_resource_get_user_data(dlg_res) == modal);
+    assert(modal->is_modal == 1);
+
+    // Dynamic unset_modal -> set_modal on the original xdg_dialog handle emits OP_UPDATE.
+    xdg_dialog_unset_modal(client, dlg_res);
+    xdg_dialog_set_modal(client, dlg_res);
+    assert(recorded_meta_count == 5);
+    assert(recorded_metas[3].op == CRANOS_META_OP_UPDATE &&
+           recorded_metas[3].modal_scope == CRANOS_MODAL_NONE);
+    assert(recorded_metas[4].op == CRANOS_META_OP_UPDATE &&
+           recorded_metas[4].parent_local_id == owner->local_win_id &&
+           recorded_metas[4].modal_scope == CRANOS_MODAL_PARENT_WINDOW);
+
+    // Cancelled individual close on sibling sends xdg_toplevel.close to sibling ONLY and leaves it mapped.
+    drain_wire();
+    uint64_t close_ev = ((uint64_t)CRANOS_EV_CLOSE_REQUEST) << 48;
+    wm_v2_dispatch_event(&srv, close_ev, sibling->local_win_id, sibling->host_token, 1000, 0);
+    wl_client_flush(client);
+    uint32_t msg[2] = {0, 0};
+    ssize_t n = recv(wire, msg, sizeof(msg), MSG_DONTWAIT);
+    assert(n == 8 && msg[0] == wl_resource_get_id(sibling->xdg_toplevel) &&
+           (msg[1] & 0xffff) == XDG_TOPLEVEL_CLOSE);
+    assert(sibling->v2_mapped && owner->v2_mapped && modal->v2_mapped);
+    assert(recorded_meta_count == 5);
+
+    // Closing modal emits OP_UNMAP for modal ONLY; owner and sibling stay mapped.
+    uint32_t modal_id = modal->local_win_id;
+    uint64_t modal_tok = modal->host_token;
+    wl_resource_destroy(modal->xdg_toplevel);
+    assert(!modal->v2_mapped && owner->v2_mapped && sibling->v2_mapped);
+    assert(recorded_meta_count == 6 &&
+           recorded_metas[5].op == CRANOS_META_OP_UNMAP &&
+           recorded_metas[5].local_win_id == modal_id &&
+           recorded_metas[5].host_token == modal_tok);
+
+    // Closing sibling individually unmaps sibling ONLY; owner stays mapped.
+    uint32_t sib_id = sibling->local_win_id;
+    wl_resource_destroy(sibling->xdg_toplevel);
+    assert(!sibling->v2_mapped && owner->v2_mapped);
+    assert(recorded_meta_count == 7 &&
+           recorded_metas[6].op == CRANOS_META_OP_UNMAP &&
+           recorded_metas[6].local_win_id == sib_id);
+
+    wl_resource_destroy(owner->xdg_toplevel);
+    wl_resource_destroy(modal->resource);
+    wl_resource_destroy(sibling->resource);
+    wl_resource_destroy(owner->resource);
+    wl_resource_destroy(wm_dialog);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+}
+
 int main(void) {
     check_output_retirement();
     check_readback();
@@ -611,6 +766,7 @@ int main(void) {
     expect_release(third);
 
     check_vr_windows(second);
+    check_v2_modal_sibling_and_cancelled_close();
     wl_event_source_remove(srv.fence_timer);
     srv.shutting_down = 1;
     wl_client_destroy(client);

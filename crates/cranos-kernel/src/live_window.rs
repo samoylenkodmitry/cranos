@@ -7,8 +7,10 @@ use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
-    TargetedButtonAction, WindowKind, decide_targeted_window_button, release_chord,
-    resolve_global_bar_app_label,
+    TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
+    capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible,
+    release_chord, resolve_blocking_modal, resolve_global_bar_app_label,
+    resolve_v2_focus_after_sync,
 };
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
@@ -387,12 +389,14 @@ struct V2HostWindow {
     host_id: HostWindowId,
     binding: Binding,
     local_win_id: u32,
+    parent_host_id: Option<HostWindowId>,
     launch_id: u32,
     kind: WindowKind,
     modal_scope: ModalScope,
     csd: bool,
     resizable: bool,
     grab_input: bool,
+    app_label: String,
     title: String,
     app_id: String,
     rect: WinRect,
@@ -409,14 +413,32 @@ struct V2HostWindow {
 struct V2HostWindowsState {
     windows: Vec<V2HostWindow>,
     focused: Option<HostWindowId>,
+    pending_raise: Option<HostWindowId>,
     layout_rev: u64,
 }
 
 static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWindowsState {
     windows: Vec::new(),
     focused: None,
+    pending_raise: None,
     layout_rev: 1,
 });
+
+fn v2_window_entries_locked(st: &V2HostWindowsState) -> Vec<V2WindowEntry> {
+    st.windows
+        .iter()
+        .map(|w| V2WindowEntry {
+            host_id: w.host_id,
+            session_id: w.binding.surface,
+            run_id: cranos_runtime::focus_contract::RunId(u64::from(w.launch_id)),
+            parent_host_id: w.parent_host_id,
+            kind: w.kind,
+            modal_scope: w.modal_scope,
+            app_label: w.app_label.clone(),
+            title: w.title.clone(),
+        })
+        .collect()
+}
 
 static GRAB_DISMISS_GATE: SpinMutex<GrabDismissGate> = SpinMutex::new(GrabDismissGate::new());
 static GRAB_DISMISS_GATE_VR_TARGETED: SpinMutex<GrabDismissGate> =
@@ -696,12 +718,69 @@ pub fn v2_host_windows_for_bridge() -> Vec<(HostWindowId, Binding, String, WinRe
         .collect()
 }
 
-/// Read-only snapshot of mapped Wire ABI v2 windows for `/desktop` (`focused_window_id` +
-/// `managed_windows`), keeping legacy `/desktop` `focused`/`windows` fields unchanged.
-pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>) {
-    let (focused_id, snap) = {
+/// Returns the count of ordinary top-level v2 windows eligible for Dock task buttons.
+pub fn v2_dock_task_count() -> usize {
+    let st = V2_HOST_WINDOWS.lock();
+    let entries = v2_window_entries_locked(&st);
+    entries.iter().filter(|w| is_v2_dock_eligible(w)).count()
+}
+
+/// Builds stable-ordered Dock task entries for ordinary top-level v2 windows.
+pub fn v2_dock_tasks(max_chars: usize) -> Vec<V2DockTask> {
+    let st = V2_HOST_WINDOWS.lock();
+    let entries = v2_window_entries_locked(&st);
+    build_v2_dock_tasks(&entries, st.focused, max_chars)
+}
+
+/// Resolves `host_id` through any active blocking modal chain without mutating state.
+/// Returns `None` if `host_id` is no longer mapped.
+pub fn resolve_v2_focus_target(host_id: HostWindowId) -> Option<HostWindowId> {
+    let st = V2_HOST_WINDOWS.lock();
+    if !st.windows.iter().any(|w| w.host_id == host_id) {
+        return None;
+    }
+    let entries = v2_window_entries_locked(&st);
+    Some(resolve_blocking_modal(&entries, host_id))
+}
+
+/// Activates a v2 Dock task button (or raises its active blocking modal dialog when blocked).
+/// Returns the effective [`HostWindowId`] that received focus and should be raised in Cranpose.
+pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
+    let eff = resolve_v2_focus_target(host_id)?;
+    {
+        let mut st = V2_HOST_WINDOWS.lock();
+        st.pending_raise = Some(eff);
+    }
+    set_v2_focus(Some(eff));
+    Some(eff)
+}
+
+/// Consumes a pending programmatic Cranpose raise once the target window has a bound state.
+pub fn take_v2_pending_raise() -> Option<(HostWindowId, cranpose::WindowState)> {
+    let mut st = V2_HOST_WINDOWS.lock();
+    let hid = st.pending_raise?;
+    if !st.windows.iter().any(|w| w.host_id == hid) {
+        st.pending_raise = None;
+        return None;
+    }
+    let ws = st
+        .windows
+        .iter()
+        .find(|w| w.host_id == hid)
+        .and_then(|w| w.window_state)?;
+    st.pending_raise = None;
+    Some((hid, ws))
+}
+
+/// Read-only snapshot of mapped Wire ABI v2 windows and Dock tasks for `/desktop`
+/// (`focused_window_id`, `managed_windows`, and `dock_tasks`), keeping legacy `/desktop`
+/// `focused`/`windows` fields unchanged.
+pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
+    let (focused_id, snap, dock_tasks) = {
         let st = V2_HOST_WINDOWS.lock();
-        (st.focused.map(|id| id.0), st.windows.clone())
+        let entries = v2_window_entries_locked(&st);
+        let tasks = build_v2_dock_tasks(&entries, st.focused, 9);
+        (st.focused.map(|id| id.0), st.windows.clone(), tasks)
     };
     let rows = snap
         .iter()
@@ -712,10 +791,21 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>) {
                 WindowKind::Popup => "popup",
                 WindowKind::Tooltip => "tooltip",
             };
-            let app_label = resolve_v2_window_app_label(w.binding, w.launch_id, &w.app_id);
+            let modal_scope = match w.modal_scope {
+                ModalScope::None => String::from("none"),
+                ModalScope::Window(owner) => alloc::format!("window:{}", owner.0),
+                ModalScope::Run(run) => alloc::format!("run:{}", run.0),
+            };
+            let app_label = if !w.app_label.is_empty() {
+                w.app_label.clone()
+            } else {
+                resolve_v2_window_app_label(w.binding, w.launch_id, &w.app_id)
+            };
             serde_json::json!({
                 "host_id": w.host_id.0,
                 "local_win_id": w.local_win_id,
+                "parent_host_id": w.parent_host_id.map(|id| id.0),
+                "modal_scope": modal_scope,
                 "launch_id": w.launch_id,
                 "session_surface": w.binding.surface,
                 "app_id": w.app_id,
@@ -732,7 +822,23 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>) {
             .to_string()
         })
         .collect();
-    (focused_id, rows)
+    let dock_rows = dock_tasks
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "host_id": t.host_id.0,
+                "effective_target_id": t.effective_target_id.0,
+                "app_label": t.app_label,
+                "title": t.title,
+                "dock_badge": t.dock_badge,
+                "dock_label": t.dock_label,
+                "focused": t.focused,
+                "blocked_by_modal": t.blocked_by_modal,
+            })
+            .to_string()
+        })
+        .collect();
+    (focused_id, rows, dock_rows)
 }
 
 /// Records updated floating coordinates of a v2 window without triggering full recomposition.
@@ -919,12 +1025,9 @@ pub fn pointer_v2_targeted_button(
         let inside = st.windows.iter().any(|w| {
             w.host_id == host_id && matches!(w.kind, WindowKind::Popup) && w.grab_input
         });
-        let modal = st
-            .windows
-            .iter()
-            .rev()
-            .find(|w| w.modal_scope == ModalScope::Window(host_id))
-            .map(|w| w.host_id);
+        let entries = v2_window_entries_locked(&st);
+        let eff = resolve_blocking_modal(&entries, host_id);
+        let modal = (eff != host_id).then_some(eff);
         (any, inside, modal)
     };
     match decide_targeted_window_button(
@@ -942,6 +1045,7 @@ pub fn pointer_v2_targeted_button(
         }
         TargetedButtonAction::ConsumeRelease => false,
         TargetedButtonAction::FocusModal(modal_child) => {
+            V2_HOST_WINDOWS.lock().pending_raise = Some(modal_child);
             set_v2_focus(Some(modal_child));
             false
         }
@@ -976,20 +1080,36 @@ pub fn pointer_v2_targeted_wheel(host_id: HostWindowId, scroll_delta: i8) {
     let _ = push_v2_event_by_host_id(host_id, WHEEL, code, count, 0);
 }
 
-/// Updates v2 shell focus to `next` (or blurs previous v2 focus when `next` is `None`).
+/// Updates v2 shell focus to `next` (or blurs previous v2 focus when `next` is `None`),
+/// always redirecting through any active blocking modal chain.
 pub fn set_v2_focus(next: Option<HostWindowId>) {
-    let prev = {
+    let (prev, effective_next) = {
         let mut st = V2_HOST_WINDOWS.lock();
-        if st.focused == next {
+        let resolved = next.and_then(|hid| {
+            if !st.windows.iter().any(|w| w.host_id == hid) {
+                return None;
+            }
+            let entries = v2_window_entries_locked(&st);
+            Some(resolve_blocking_modal(&entries, hid))
+        });
+        if st.focused == resolved {
+            if let (Some(req), Some(eff)) = (next, resolved)
+                && eff != req
+            {
+                st.pending_raise = Some(eff);
+            }
             return;
         }
         let old = st.focused;
-        if let Some(hid) = next {
+        if let Some(hid) = resolved {
             if let Some(pos) = st.windows.iter().position(|w| w.host_id == hid) {
                 if !matches!(st.windows[pos].kind, WindowKind::Tooltip) {
                     let w = st.windows.remove(pos);
                     st.windows.push(w);
                     st.focused = Some(hid);
+                    if next != Some(hid) {
+                        st.pending_raise = Some(hid);
+                    }
                 } else {
                     return;
                 }
@@ -999,12 +1119,14 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
         } else {
             st.focused = None;
         }
-        old
+        (old, st.focused)
     };
-    if let Some(old_id) = prev {
+    if let Some(old_id) = prev
+        && Some(old_id) != effective_next
+    {
         let _ = push_v2_event_by_host_id(old_id, FOCUS, 0, 0, 0);
     }
-    if let Some(new_id) = next {
+    if let Some(new_id) = effective_next {
         let _ = focus_v2_window(new_id);
     }
 }
@@ -1075,14 +1197,14 @@ pub fn keyboard_v2(host_id: HostWindowId, ev: InputEvent) -> bool {
 pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scroll: Point) {
     let mut modal_redirect: Option<HostWindowId> = None;
     let dims = {
-        let st = V2_HOST_WINDOWS.lock();
+        let mut st = V2_HOST_WINDOWS.lock();
         if matches!(kind, PointerEventKind::Down | PointerEventKind::ButtonDown(_)) {
-            modal_redirect = st
-                .windows
-                .iter()
-                .rev()
-                .find(|w| w.modal_scope == ModalScope::Window(host_id))
-                .map(|w| w.host_id);
+            let entries = v2_window_entries_locked(&st);
+            let eff = resolve_blocking_modal(&entries, host_id);
+            if eff != host_id {
+                modal_redirect = Some(eff);
+                st.pending_raise = Some(eff);
+            }
         }
         st.windows
             .iter()
@@ -1197,6 +1319,11 @@ fn sync_v2_windows(
     allow_fast_blit: bool,
 ) -> bool {
     let snaps = v2_windows_snapshot();
+    // Resolve installed app labels before locking `V2_HOST_WINDOWS` to preserve lock ordering.
+    let snap_labels: Vec<String> = snaps
+        .iter()
+        .map(|sn| resolve_v2_window_app_label(sn.binding, sn.launch_id, &sn.app_id))
+        .collect();
     let work_w = s.desktop.screen_w.max(640.0);
     let work_h = (s.desktop.screen_h - TOP_BAR_H - 56.0).max(400.0);
 
@@ -1209,30 +1336,28 @@ fn sync_v2_windows(
 
     let mut changed = false;
     let mut newly_focused: Option<HostWindowId> = None;
+    let mut focus_cleared = false;
     let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, Vec<u8>, bool, bool)> = Vec::new();
-    let focused_before = V2_HOST_WINDOWS.lock().focused;
+    let focused_before;
 
     {
         let mut st = V2_HOST_WINDOWS.lock();
+        focused_before = st.focused;
+        // Capture the focused owner chain BEFORE removing any unmapped windows so closing a
+        // modal dialog (or a nested modal and its immediate owner together) restores focus to
+        // the nearest surviving eligible owner without background modals stealing focus.
+        let prev_entries = v2_window_entries_locked(&st);
+        let prev_owner_chain = capture_focused_owner_chain(&prev_entries, focused_before);
+
         let old_len = st.windows.len();
         st.windows
             .retain(|hw| snaps.iter().any(|sn| sn.host_id == hw.host_id));
         if st.windows.len() != old_len {
             changed = true;
-            if let Some(fid) = st.focused
-                && !st.windows.iter().any(|w| w.host_id == fid)
-            {
-                st.focused = st
-                    .windows
-                    .iter()
-                    .rev()
-                    .find(|w| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog))
-                    .map(|w| w.host_id);
-                newly_focused = st.focused;
-            }
         }
 
-        for sn in &snaps {
+        let mut newly_mapped: Vec<HostWindowId> = Vec::new();
+        for (sn, app_label) in snaps.iter().zip(snap_labels.iter()) {
             let is_overlay = matches!(sn.kind, WindowKind::Popup | WindowKind::Tooltip);
             let existing = st.windows.iter().position(|w| w.host_id == sn.host_id);
             let parent_rect = sn
@@ -1241,15 +1366,25 @@ fn sync_v2_windows(
 
             if let Some(idx) = existing {
                 let hw = &mut st.windows[idx];
-                if hw.title != sn.title || hw.app_id != sn.app_id || hw.csd != sn.csd {
+                if hw.title != sn.title
+                    || hw.app_id != sn.app_id
+                    || hw.app_label != *app_label
+                    || hw.csd != sn.csd
+                    || hw.kind != sn.kind
+                    || hw.parent_host_id != sn.parent_host_id
+                    || hw.modal_scope != sn.modal_scope
+                {
                     hw.title = sn.title.clone();
                     hw.app_id = sn.app_id.clone();
+                    hw.app_label = app_label.clone();
                     hw.csd = sn.csd;
+                    hw.kind = sn.kind;
+                    hw.parent_host_id = sn.parent_host_id;
+                    hw.modal_scope = sn.modal_scope;
                     changed = true;
                 }
                 hw.resizable = sn.resizable;
                 hw.grab_input = sn.grab_input;
-                hw.modal_scope = sn.modal_scope;
                 if is_overlay
                     && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
                 {
@@ -1310,12 +1445,14 @@ fn sync_v2_windows(
                     host_id: sn.host_id,
                     binding: sn.binding,
                     local_win_id: sn.local_win_id,
+                    parent_host_id: sn.parent_host_id,
                     launch_id: sn.launch_id,
                     kind: sn.kind,
                     modal_scope: sn.modal_scope,
                     csd: sn.csd,
                     resizable: sn.resizable,
                     grab_input: sn.grab_input,
+                    app_label: app_label.clone(),
                     title: sn.title.clone(),
                     app_id: sn.app_id.clone(),
                     rect,
@@ -1329,10 +1466,7 @@ fn sync_v2_windows(
                     window_state: None,
                 });
                 st.layout_rev = st.layout_rev.wrapping_add(1);
-                if !is_overlay {
-                    st.focused = Some(sn.host_id);
-                    newly_focused = Some(sn.host_id);
-                }
+                newly_mapped.push(sn.host_id);
                 changed = true;
             }
 
@@ -1362,6 +1496,29 @@ fn sync_v2_windows(
                 ));
             }
         }
+
+        let cur_entries = v2_window_entries_locked(&st);
+        let next_focused = resolve_v2_focus_after_sync(
+            &cur_entries,
+            focused_before,
+            &prev_owner_chain,
+            &newly_mapped,
+        );
+        if next_focused != focused_before {
+            st.focused = next_focused;
+            if let Some(nf) = next_focused {
+                if let Some(pos) = st.windows.iter().position(|w| w.host_id == nf) {
+                    let w = st.windows.remove(pos);
+                    st.windows.push(w);
+                }
+                st.pending_raise = Some(nf);
+                newly_focused = Some(nf);
+            } else {
+                st.pending_raise = None;
+                focus_cleared = true;
+            }
+            changed = true;
+        }
     }
 
     if let Some(new_foc) = newly_focused {
@@ -1371,6 +1528,15 @@ fn sync_v2_windows(
             let _ = push_v2_event_by_host_id(old_foc, FOCUS, 0, 0, 0);
         }
         let _ = focus_v2_window(new_foc);
+    } else if focus_cleared
+        && let Some(old_foc) = focused_before
+    {
+        let _ = push_v2_event_by_host_id(old_foc, FOCUS, 0, 0, 0);
+    }
+
+    if let Some((_, ws)) = take_v2_pending_raise() {
+        let _ = ui.raise_window_by_state(ws);
+        changed = true;
     }
 
     for (hid, seq, gw, gh, pixels, csd, can_fb) in frames_to_build {

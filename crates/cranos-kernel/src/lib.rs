@@ -4034,9 +4034,21 @@ fn kernel_main(
         {
             shared.borrow_mut().notify();
         }
+        if let Some((_, ws)) = live_window::take_v2_pending_raise() {
+            let _ = ui.raise_window_by_state(ws);
+        }
         let v2_active_wid = if !shared.borrow().desktop.has_popover() {
             ui.top_normal_window()
                 .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
+                .and_then(|wid| {
+                    let eff = live_window::resolve_v2_focus_target(wid)?;
+                    if eff != wid
+                        && let Some(ws) = live_window::v2_window_state(eff)
+                    {
+                        let _ = ui.raise_window_by_state(ws);
+                    }
+                    Some(eff)
+                })
         } else {
             None
         };
@@ -4154,6 +4166,7 @@ fn kernel_main(
                 let v2_focused_wid = if !shared.borrow().desktop.has_popover() {
                     ui.top_normal_window()
                         .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
+                        .and_then(live_window::resolve_v2_focus_target)
                 } else {
                     None
                 };
@@ -4317,6 +4330,7 @@ fn kernel_main(
                 let v2_wid = if !shared.borrow().desktop.has_popover() {
                     ui.top_normal_window()
                         .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
+                        .and_then(live_window::resolve_v2_focus_target)
                 } else {
                     None
                 };
@@ -5525,6 +5539,25 @@ fn kernel_main(
                         && let Some(state) = applications::window_state(handle)
                     {
                         let _ = ui.raise_window_by_state(state);
+                    }
+                }
+                UiAction::FocusV2Window(host_id) => {
+                    {
+                        let mut s = shared.borrow_mut();
+                        s.desktop.close_popovers();
+                        s.notify();
+                    }
+                    if let Some(eff) = live_window::activate_v2_dock_task(host_id) {
+                        if eff != host_id
+                            && let Some(owner_state) = live_window::v2_window_state(host_id)
+                        {
+                            let _ = ui.raise_window_by_state(owner_state);
+                        }
+                        if let Some((_, state)) = live_window::take_v2_pending_raise() {
+                            let _ = ui.raise_window_by_state(state);
+                        } else if let Some(state) = live_window::v2_window_state(eff) {
+                            let _ = ui.raise_window_by_state(state);
+                        }
                     }
                 }
                 UiAction::WinOpen(id) => {

@@ -151,6 +151,7 @@ pub enum UiAction {
     SwitchWorkspace(u8),
     ToggleLayout,
     OpenApplication(u64),
+    FocusV2Window(cranos_runtime::focus_contract::HostWindowId),
     KiwixSearch,
     KiwixRescan,
     KiwixHistoryBack,
@@ -1377,61 +1378,19 @@ fn native_dock_labels(
         .collect()
 }
 
-struct DockLayout {
-    btn_w: f32,
-    gap: f32,
-    vis_dynamic_apps: usize,
-    vis_running_native: usize,
-    max_chars: usize,
-}
-
-fn compute_dock_layout(screen_w: f32, dyn_apps: usize, run_native: usize) -> DockLayout {
-    let anchors = 1 + DAILY_DOCK_APPS.len();
-    let total_dyn = dyn_apps + run_native;
-    let total_btns = anchors + total_dyn;
-    let inner_w = (screen_w - 24.0).max(320.0) - 24.0;
-    let need = |n: usize, bw: f32, gap: f32, div: bool| -> f32 {
-        n as f32 * bw
-            + (n.saturating_sub(1)) as f32 * gap
-            + if div { 1.0 + gap } else { 0.0 }
-    };
-    if need(total_btns, 76.0, 8.0, total_dyn > 0) <= inner_w {
-        return DockLayout {
-            btn_w: 76.0,
-            gap: 8.0,
-            vis_dynamic_apps: dyn_apps,
-            vis_running_native: run_native,
-            max_chars: 9,
-        };
-    }
-    let gap = 6.0;
-    let min_bw = 70.0;
-    let avail = (inner_w - if total_dyn > 0 { 1.0 + gap } else { 0.0 }).max(280.0);
-    let max_btns = (((avail + gap) / (min_bw + gap)) as usize).max(anchors + 1);
-    if total_btns <= max_btns {
-        let bw = ((avail - (total_btns.saturating_sub(1)) as f32 * gap) / total_btns as f32)
-            .clamp(min_bw, 76.0);
-        return DockLayout {
-            btn_w: bw,
-            gap,
-            vis_dynamic_apps: dyn_apps,
-            vis_running_native: run_native,
-            max_chars: if bw < 72.0 { 8 } else { 9 },
-        };
-    }
-    // Reserve 1 slot for the "+N" overflow button so total dock width never exceeds screen_w.
-    let vis_slots = max_btns.saturating_sub(anchors + 1);
-    let vis_dynamic_apps = dyn_apps.min(vis_slots);
-    let vis_running_native = run_native.min(vis_slots.saturating_sub(vis_dynamic_apps));
-    let shown = anchors + vis_dynamic_apps + vis_running_native + 1;
-    let bw = ((avail - (shown.saturating_sub(1)) as f32 * gap) / shown as f32).clamp(min_bw, 76.0);
-    DockLayout {
-        btn_w: bw,
-        gap,
-        vis_dynamic_apps,
-        vis_running_native,
-        max_chars: if bw < 72.0 { 8 } else { 9 },
-    }
+fn compute_dock_layout(
+    screen_w: f32,
+    dyn_apps: usize,
+    run_native: usize,
+    run_v2: usize,
+) -> cranos_runtime::focus_contract::DockLayoutPlan {
+    cranos_runtime::focus_contract::compute_dock_layout(
+        screen_w,
+        1 + DAILY_DOCK_APPS.len(),
+        dyn_apps,
+        run_native,
+        run_v2,
+    )
 }
 
 #[composable]
@@ -1690,8 +1649,16 @@ pub fn CranosApp(handle: UiHandle) {
         .into_iter()
         .filter(|item| item.status.run.is_some())
         .collect();
-    let dock_layout = compute_dock_layout(ws_w, dynamic_apps.len(), running_native.len());
+    let v2_task_count = crate::live_window::v2_dock_task_count();
+    let dock_layout = compute_dock_layout(
+        ws_w,
+        dynamic_apps.len(),
+        running_native.len(),
+        v2_task_count,
+    );
     let native_labels = native_dock_labels(&running_native, dock_layout.max_chars);
+    let v2_tasks = crate::live_window::v2_dock_tasks(dock_layout.max_chars);
+    let vis_v2_len = dock_layout.vis_v2_tasks.min(v2_tasks.len());
     let overflow_apps: Vec<AppId> = dynamic_apps[dock_layout.vis_dynamic_apps..].to_vec();
     let overflow_native: Vec<(u64, String, Option<u64>, bool)> = running_native
         [dock_layout.vis_running_native..]
@@ -1707,7 +1674,8 @@ pub fn CranosApp(handle: UiHandle) {
             )
         })
         .collect();
-    let overflow_count = overflow_apps.len() + overflow_native.len();
+    let overflow_v2 = v2_tasks[vis_v2_len..].to_vec();
+    let overflow_count = overflow_apps.len() + overflow_native.len() + overflow_v2.len();
     let vis_dynamic_apps: Vec<AppId> = dynamic_apps[..dock_layout.vis_dynamic_apps].to_vec();
     let vis_running_native: Vec<(u64, String, String)> = running_native
         [..dock_layout.vis_running_native]
@@ -1721,6 +1689,7 @@ pub fn CranosApp(handle: UiHandle) {
             )
         })
         .collect();
+    let vis_v2_tasks = v2_tasks[..vis_v2_len].to_vec();
 
     let glows = DESKTOP_GLOW_RGBS;
     Box(
@@ -1790,8 +1759,10 @@ pub fn CranosApp(handle: UiHandle) {
             let toast_text = toast_text.clone();
             let overflow_apps = overflow_apps.clone();
             let overflow_native = overflow_native.clone();
+            let overflow_v2 = overflow_v2.clone();
             let vis_dynamic_apps = vis_dynamic_apps.clone();
             let vis_running_native = vis_running_native.clone();
+            let vis_v2_tasks = vis_v2_tasks.clone();
             let active_native_title_col = Rc::clone(&active_native_title);
             Column(
                 Modifier::empty().fill_max_size(),
@@ -2302,6 +2273,7 @@ pub fn CranosApp(handle: UiHandle) {
             let toast_ws = toast_text.clone();
             let ov_apps_ws = overflow_apps.clone();
             let ov_native_ws = overflow_native.clone();
+            let ov_v2_ws = overflow_v2.clone();
             let clip_ws = Rc::clone(&clip_snap);
 
             let host_trays_ws = Rc::clone(&host_trays);
@@ -4094,6 +4066,7 @@ pub fn CranosApp(handle: UiHandle) {
                         let s_ov = Rc::clone(&s_ws);
                         let ov_apps = ov_apps_ws.clone();
                         let ov_native = ov_native_ws.clone();
+                        let ov_v2 = ov_v2_ws.clone();
                         let ov_scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
                         let pop_h = (52.0 + 38.0 * overflow_count as f32).min(ws_h - 24.0);
                         let pop_x = (ws_w - 296.0).max(12.0);
@@ -4225,6 +4198,70 @@ pub fn CranosApp(handle: UiHandle) {
                                         },
                                     );
                                 }
+                                for task in &ov_v2 {
+                                    let sov = Rc::clone(&s_ov);
+                                    let host_id = task.host_id;
+                                    let label = if !task.title.is_empty()
+                                        && !task.app_label.is_empty()
+                                        && !task.title.eq_ignore_ascii_case(&task.app_label)
+                                    {
+                                        format!("{} — {}", task.app_label, task.title)
+                                    } else if !task.title.is_empty() {
+                                        task.title.clone()
+                                    } else {
+                                        task.app_label.clone()
+                                    };
+                                    let status = if task.blocked_by_modal {
+                                        "Dialog"
+                                    } else if task.focused {
+                                        "Active"
+                                    } else {
+                                        "Window"
+                                    };
+                                    let ac = if task.blocked_by_modal {
+                                        accent_amber
+                                    } else {
+                                        accent_green
+                                    };
+                                    Button(
+                                        Modifier::empty()
+                                            .fill_max_width()
+                                            .background(Color::from_rgb_u8(20, 30, 50))
+                                            .rounded_corners(8.0)
+                                            .padding_symmetric(10.0, 7.0),
+                                        ButtonSpec::default(),
+                                        move || {
+                                            sov.borrow_mut()
+                                                .actions
+                                                .push(UiAction::FocusV2Window(host_id));
+                                        },
+                                        move || {
+                                            let label = label.clone();
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default()
+                                                    .horizontal_arrangement(
+                                                        LinearArrangement::SpaceBetween,
+                                                    )
+                                                    .vertical_alignment(
+                                                        VerticalAlignment::CenterVertically,
+                                                    ),
+                                                move || {
+                                                    Text(
+                                                        label.clone(),
+                                                        Modifier::empty(),
+                                                        de_txt(text_primary, 12.0),
+                                                    );
+                                                    Text(
+                                                        status,
+                                                        Modifier::empty(),
+                                                        de_txt(ac, 10.5),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
                             },
                         );
                     }
@@ -4263,6 +4300,7 @@ pub fn CranosApp(handle: UiHandle) {
             let s_dock = Rc::clone(&shared);
             let dock_dyn = vis_dynamic_apps.clone();
             let dock_native = vis_running_native.clone();
+            let dock_v2 = vis_v2_tasks.clone();
             let dock_btn_w = dock_layout.btn_w;
             let dock_gap = dock_layout.gap;
             Box(
@@ -4275,6 +4313,7 @@ pub fn CranosApp(handle: UiHandle) {
                     let sd = Rc::clone(&s_dock);
                     let dock_dyn = dock_dyn.clone();
                     let dock_native = dock_native.clone();
+                    let dock_v2 = dock_v2.clone();
                     Row(
                         Modifier::empty()
                             .glass_material(GlassMaterial::new(
@@ -4368,6 +4407,7 @@ pub fn CranosApp(handle: UiHandle) {
                             // Anchors 2-4: Pinned daily apps (Files, AI Chat, Models) + visible dynamic apps
                             let has_dynamic = !dock_dyn.is_empty()
                                 || !dock_native.is_empty()
+                                || !dock_v2.is_empty()
                                 || overflow_count > 0;
                             for (section_idx, list) in [
                                 DAILY_DOCK_APPS.as_slice(),
@@ -4523,10 +4563,95 @@ pub fn CranosApp(handle: UiHandle) {
                                                     Modifier::empty(),
                                                     de_txt(text_primary, 10.0),
                                                 );
+                                                    Box(
+                                                        Modifier::empty()
+                                                            .size_points(6.0, 3.0)
+                                                            .background(ac.with_alpha(0.75))
+                                                            .rounded_corners(2.0),
+                                                        BoxSpec::default(),
+                                                        || {},
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                }
+
+                            // Running ordinary top-level v2 guest windows (Linux and Windows)
+                            for task in &dock_v2 {
+                                let sdv = Rc::clone(&sd);
+                                let host_id = task.host_id;
+                                let badge = task.dock_badge.clone();
+                                let label = task.dock_label.clone();
+                                let is_foc = task.focused;
+                                let blocked = task.blocked_by_modal;
+                                let ac = if blocked { accent_amber } else { accent_green };
+                                Button(
+                                    Modifier::empty()
+                                        .width(dock_btn_w)
+                                        .background(if is_foc {
+                                            ac.with_alpha(0.22)
+                                        } else {
+                                            Color::from_rgb_u8(20, 30, 50)
+                                        })
+                                        .rounded_corners(10.0)
+                                        .border(
+                                            1.0,
+                                            if is_foc {
+                                                ac.with_alpha(0.85)
+                                            } else {
+                                                ac.with_alpha(0.45)
+                                            },
+                                            RoundedCornerShape::uniform(10.0),
+                                        )
+                                        .padding_symmetric(6.0, 4.0),
+                                    ButtonSpec::default(),
+                                    move || {
+                                        sdv.borrow_mut()
+                                            .actions
+                                            .push(UiAction::FocusV2Window(host_id));
+                                    },
+                                    move || {
+                                        let badge = badge.clone();
+                                        let label = label.clone();
+                                        Column(
+                                            Modifier::empty().fill_max_width(),
+                                            ColumnSpec::default()
+                                                .horizontal_alignment(
+                                                    HorizontalAlignment::CenterHorizontally,
+                                                )
+                                                .vertical_arrangement(
+                                                    LinearArrangement::spaced_by(2.0),
+                                                ),
+                                            move || {
+                                                Text(
+                                                    badge.clone(),
+                                                    Modifier::empty(),
+                                                    de_txt(ac, 11.5),
+                                                );
+                                                Text(
+                                                    label.clone(),
+                                                    Modifier::empty(),
+                                                    de_txt(
+                                                        if is_foc {
+                                                            text_primary
+                                                        } else {
+                                                            text_muted
+                                                        },
+                                                        10.0,
+                                                    ),
+                                                );
                                                 Box(
                                                     Modifier::empty()
-                                                        .size_points(6.0, 3.0)
-                                                        .background(ac.with_alpha(0.75))
+                                                        .size_points(
+                                                            if is_foc { 18.0 } else { 6.0 },
+                                                            3.0,
+                                                        )
+                                                        .background(if is_foc {
+                                                            ac
+                                                        } else {
+                                                            ac.with_alpha(0.75)
+                                                        })
                                                         .rounded_corners(2.0),
                                                     BoxSpec::default(),
                                                     || {},

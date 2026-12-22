@@ -14,7 +14,7 @@ use core::cell::RefCell;
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, ResolvedLinuxPlacement,
     apply_saved_app_overrides, resolve_linux_placement, resolve_wine_placement, sanitize_id,
-    synthesize_from_linux_entries,
+    LinuxIds, synthesize_linux_catalog,
 };
 use cranos_runtime::system_config::BuiltinBootApp;
 use cranos_runtime::win_lifecycle::{
@@ -352,7 +352,8 @@ fn is_internal_container_program(prog: &str) -> bool {
 pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     let catalog = live_window::catalog();
     let cfg = system_config::snapshot();
-    let (mut profiles, mut apps) = synthesize_from_linux_entries(&catalog);
+    let mut ids = LinuxIds::new(&cfg);
+    let (mut profiles, mut apps) = synthesize_linux_catalog(&catalog, &mut ids);
 
     // Prepend built-in native apps.
     let mut merged_apps = native_apps();
@@ -394,7 +395,7 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
             if is_internal_container_program(prog) {
                 continue;
             }
-            let id = sanitize_id(&format!("linux_{}_{}", img.image, prog));
+            let id = ids.app_id(&img.image, prog);
             let same_cmd_configured = merged_apps
                 .iter()
                 .any(|a| a.source == AppSource::Linux && a.command == *prog);

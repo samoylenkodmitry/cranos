@@ -1278,6 +1278,22 @@ class TestGuestRoot(unittest.TestCase):
             self.assertEqual(links, {"bin": "usr/bin", "sbin": "usr/bin", "lib": "usr/lib", "lib64": "usr/lib"})
             self.assertEqual((new / "render.sh").read_text(encoding="utf-8"), "hook")
 
+    def test_base_image_carries_every_command_of_the_root_step(self) -> None:
+        start = LAUNCH_SH.index("if [[ ${CRANOS_ROOT_MOVED:-0} != 1 ]]; then\n")
+        block = LAUNCH_SH[start : LAUNCH_SH.index("mkdir -p /etc\n", start)]
+        builder = (HERE / "build.py").read_text(encoding="utf-8")
+        listed = re.search(r'for program in \(("bash".*?)\):\n', builder, re.S)
+        tools = set(re.findall(r'"([^"]+)"', listed.group(1)))
+        shell = {"if", "fi", "for", "do", "done", "case", "esac", "else", "cd"}
+        used = set()
+        for line in block.splitlines():
+            line = re.sub(r"^CRANOS_ROOT_MOVED=1 exec ", "", line.strip())
+            word = line.split(" ")[0]
+            if re.fullmatch(r"[a-z_]+", word) and word not in shell:
+                used.add(word)
+        self.assertEqual(used, {"mkdir", "mount", "cp", "ln", "chroot"})
+        self.assertLessEqual(used, tools)
+
     def test_runs_once(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()

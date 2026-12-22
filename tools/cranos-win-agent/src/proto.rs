@@ -299,10 +299,78 @@ pub fn encode_rle_bgra(bgra: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Selects a bounded wire frame encoding guaranteed to satisfy
-/// `WIN_FRAME_PREFIX_BYTES + data.len() <= MAX_PIXEL_PAYLOAD`, so even an incompressible
-/// 3000×1600 alternating-pixel window never triggers `PayloadTooLarge` or disconnects siblings.
-/// When both RLE and Raw exceed the 16 MiB frame cap, box-downsamples 2×2 until it fits.
+/// Returns the deterministic transmitted raster dimensions `(wire_w, wire_h)` for a given raw
+/// Win32 window capture size `(raw_w, raw_h)`.
+///
+/// Depends strictly on `(raw_w, raw_h)` — NEVER on pixel compressibility — so switching between
+/// solid and noisy/alternating content never changes window geometry or shifts pointer offsets.
+/// Any window whose raw BGRA buffer fits inside `MAX_WIN_FRAME_DATA_BYTES` (16 MiB - 32) stays
+/// 1:1 exact; larger windows halve via `div_ceil(2)` until raw bytes fit within the cap.
+pub fn wire_raster_dims(raw_w: u32, raw_h: u32) -> Option<(u32, u32)> {
+    if raw_w == 0 || raw_h == 0 {
+        return None;
+    }
+    let mut w = raw_w;
+    let mut h = raw_h;
+    for _ in 0..4 {
+        let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if bytes <= MAX_WIN_FRAME_DATA_BYTES {
+            return Some((w, h));
+        }
+        w = w.div_ceil(2).max(1);
+        h = h.div_ceil(2).max(1);
+    }
+    None
+}
+
+/// 2×2 box-average downsampler (rounding half-up, handling odd trailing columns/rows by averaging
+/// only in-bounds source pixels so 1-px hairlines and alternating lines are retained).
+pub fn downsample_bgra_box2x2(width: u32, height: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    let nw = width.div_ceil(2).max(1) as usize;
+    let nh = height.div_ceil(2).max(1) as usize;
+    let stride = w * 4;
+    let mut out = Vec::with_capacity(nw * nh * 4);
+    for oy in 0..nh {
+        let y0 = oy * 2;
+        let y1 = (y0 + 1).min(h - 1);
+        let has_y1 = y0 + 1 < h;
+        for ox in 0..nw {
+            let x0 = ox * 2;
+            let x1 = (x0 + 1).min(w - 1);
+            let has_x1 = x0 + 1 < w;
+            let mut acc = [0u32; 4];
+            let mut count = 0u32;
+            let coords = [
+                (x0, y0, true),
+                (x1, y0, has_x1),
+                (x0, y1, has_y1),
+                (x1, y1, has_x1 && has_y1),
+            ];
+            for (sx, sy, valid) in coords {
+                if valid {
+                    let off = sy * stride + sx * 4;
+                    acc[0] += u32::from(src[off]);
+                    acc[1] += u32::from(src[off + 1]);
+                    acc[2] += u32::from(src[off + 2]);
+                    acc[3] += u32::from(src[off + 3]);
+                    count += 1;
+                }
+            }
+            let half = count / 2;
+            out.push(((acc[0] + half) / count) as u8);
+            out.push(((acc[1] + half) / count) as u8);
+            out.push(((acc[2] + half) / count) as u8);
+            out.push(((acc[3] + half) / count) as u8);
+        }
+    }
+    (nw as u32, nh as u32, out)
+}
+
+/// Selects a deterministic, bounded wire frame guaranteed to satisfy
+/// `WIN_FRAME_PREFIX_BYTES + data.len() <= MAX_PIXEL_PAYLOAD` while keeping transmitted raster
+/// dimensions invariant across solid vs noisy pixel content.
 pub fn select_wire_frame(
     width: u32,
     height: u32,
@@ -312,38 +380,66 @@ pub fn select_wire_frame(
     if width == 0 || height == 0 || bgra.len() != expected {
         return None;
     }
+    let (target_w, target_h) = wire_raster_dims(width, height)?;
     let mut cur_w = width;
     let mut cur_h = height;
     let mut cur_buf: Option<Vec<u8>> = None;
-    for _ in 0..4 {
+    while cur_w > target_w || cur_h > target_h {
         let src: &[u8] = cur_buf.as_deref().unwrap_or(bgra);
-        // Only run RLE when raw is reasonably sized or when checking if RLE fits under the cap.
-        let rle = encode_rle_bgra(src);
-        if !rle.is_empty() && rle.len() < src.len() && rle.len() <= MAX_WIN_FRAME_DATA_BYTES {
-            return Some((cur_w, cur_h, FrameEncoding::RleBgra, rle));
-        }
-        if src.len() <= MAX_WIN_FRAME_DATA_BYTES {
-            let owned = cur_buf.unwrap_or_else(|| bgra.to_vec());
-            return Some((cur_w, cur_h, FrameEncoding::RawBgra, owned));
-        }
-        // Downsample 2×2 (nearest/stride-2) so the next attempt fits well inside 16 MiB - 32.
-        let nw = (cur_w / 2).max(1);
-        let nh = (cur_h / 2).max(1);
-        let mut next = Vec::with_capacity((nw as usize) * (nh as usize) * 4);
-        let stride = (cur_w as usize) * 4;
-        for y in 0..nh as usize {
-            let sy = (y * 2).min(cur_h as usize - 1);
-            let row = &src[sy * stride..(sy + 1) * stride];
-            for x in 0..nw as usize {
-                let sx = (x * 2).min(cur_w as usize - 1) * 4;
-                next.extend_from_slice(&row[sx..sx + 4]);
-            }
-        }
+        let (nw, nh, next) = downsample_bgra_box2x2(cur_w, cur_h, src);
         cur_w = nw;
         cur_h = nh;
         cur_buf = Some(next);
     }
+    let src: &[u8] = cur_buf.as_deref().unwrap_or(bgra);
+    let rle = encode_rle_bgra(src);
+    if !rle.is_empty() && rle.len() < src.len() && rle.len() <= MAX_WIN_FRAME_DATA_BYTES {
+        return Some((cur_w, cur_h, FrameEncoding::RleBgra, rle));
+    }
+    if src.len() <= MAX_WIN_FRAME_DATA_BYTES {
+        let owned = cur_buf.unwrap_or_else(|| bgra.to_vec());
+        return Some((cur_w, cur_h, FrameEncoding::RawBgra, owned));
+    }
     None
+}
+
+fn scale_axis_inclusive(v: u32, src_len: u32, dst_len: u32) -> i32 {
+    if src_len <= 1 || dst_len <= 1 || v == 0 {
+        return 0;
+    }
+    if v >= src_len - 1 {
+        return (dst_len - 1) as i32;
+    }
+    let scaled = (u64::from(v) * u64::from(dst_len) + u64::from(src_len) / 2) / u64::from(src_len);
+    scaled.min(u64::from(dst_len - 1)) as i32
+}
+
+/// Maps a host `MOTION (ev_x, ev_y)` coordinate in transmitted frame space `(sent_w, sent_h)`
+/// back into the live Win32 window rectangle `(win_w, win_h)`, preserving edges and centers
+/// accurately on both even and odd dimensions (and staying exact 1:1 when unscaled).
+pub fn map_motion_to_window_offset(
+    ev_x: u32,
+    ev_y: u32,
+    sent_w: u32,
+    sent_h: u32,
+    win_w: i32,
+    win_h: i32,
+) -> (i32, i32) {
+    if win_w <= 0 || win_h <= 0 {
+        return (0, 0);
+    }
+    let dst_w = win_w as u32;
+    let dst_h = win_h as u32;
+    if sent_w == 0 || sent_h == 0 || (sent_w == dst_w && sent_h == dst_h) {
+        return (
+            ev_x.min(dst_w.saturating_sub(1)) as i32,
+            ev_y.min(dst_h.saturating_sub(1)) as i32,
+        );
+    }
+    (
+        scale_axis_inclusive(ev_x, sent_w, dst_w),
+        scale_axis_inclusive(ev_y, sent_h, dst_h),
+    )
 }
 
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {

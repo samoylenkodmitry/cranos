@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_win_agent::proto::{
     EV_BUTTON, EV_CLOSE_REQUEST, EV_FOCUS, EV_KEY, EV_MOTION, EV_RESIZE, EV_WHEEL,
     GuestSessionState, MODAL_SCOPE_NONE, MODAL_SCOPE_WINDOW, WIN_KIND_DIALOG, WIN_KIND_NORMAL,
-    WindowContinuityProof, fnv1a_64, translate_wheel_event,
+    WindowContinuityProof, fnv1a_64, map_motion_to_window_offset, translate_wheel_event,
 };
 
 pub type BOOL = i32;
@@ -1059,14 +1059,17 @@ fn focus_hwnd(hwnd: HWND) {
     }
 }
 
-fn move_cursor_window_local(hwnd: HWND, x: u32, y: u32) {
+fn move_cursor_window_local(hwnd: HWND, x: u32, y: u32, sent_w: u32, sent_h: u32) {
     unsafe {
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect) == 0 {
             return;
         }
-        let sx = rect.left.saturating_add(x as i32);
-        let sy = rect.top.saturating_add(y as i32);
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        let (dx, dy) = map_motion_to_window_offset(x, y, sent_w, sent_h, win_w, win_h);
+        let sx = rect.left.saturating_add(dx);
+        let sy = rect.top.saturating_add(dy);
         let scr_w = GetSystemMetrics(SM_CXSCREEN).max(1);
         let scr_h = GetSystemMetrics(SM_CYSCREEN).max(1);
         let abs_x = ((sx as i64 * 65535) / (scr_w as i64 - 1).max(1)).clamp(0, 65535) as i32;
@@ -1112,7 +1115,14 @@ fn evdev_to_scancode(code: u32) -> Option<(WORD, bool)> {
     }
 }
 
-pub fn dispatch_win_event(hwnd_raw: u64, kind: u16, a: u32, b: u32) {
+pub fn dispatch_win_event(
+    hwnd_raw: u64,
+    kind: u16,
+    a: u32,
+    b: u32,
+    sent_w: u32,
+    sent_h: u32,
+) {
     let hwnd = hwnd_raw as usize as HWND;
     match kind {
         EV_CLOSE_REQUEST => unsafe {
@@ -1137,7 +1147,7 @@ pub fn dispatch_win_event(hwnd_raw: u64, kind: u16, a: u32, b: u32) {
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         },
-        EV_MOTION => move_cursor_window_local(hwnd, a, b),
+        EV_MOTION => move_cursor_window_local(hwnd, a, b, sent_w, sent_h),
         EV_BUTTON => {
             focus_hwnd(hwnd);
             let pressed = b != 0;

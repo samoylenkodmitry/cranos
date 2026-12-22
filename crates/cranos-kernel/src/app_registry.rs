@@ -12,11 +12,11 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranos_runtime::app_model::{
-    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, ResolvedLinuxPlacement,
-    apply_saved_app_overrides, resolve_linux_placement, resolve_wine_placement, sanitize_id,
-    LinuxIds, synthesize_linux_catalog,
+    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, LinuxIds,
+    ResolvedLinuxPlacement, apply_saved_app_overrides, resolve_linux_placement,
+    resolve_windows_placement, resolve_wine_placement, sanitize_id, synthesize_linux_catalog,
 };
-use cranos_runtime::system_config::{BuiltinBootApp, LaunchPersistence};
+use cranos_runtime::system_config::BuiltinBootApp;
 use cranos_runtime::win_lifecycle::{WindowsReuseDecision, check_running_windows_reuse};
 
 use crate::desktop::AppId;
@@ -534,51 +534,12 @@ pub fn launch_app(
                     app.label
                 ));
             }
-            let (profile_id, is_shared, overlay_id, image_path) = match &app.container_target {
-                ContainerTarget::Dedicated => {
-                    let pid = format!("win11_ded_{}", app.id);
-                    let ov = format!("{pid}.overlay");
-                    (pid, false, ov, String::from("vol0:/cranos/win11.img"))
-                }
-                ContainerTarget::Assigned(p) => {
-                    let prof = profiles.iter().find(|pr| pr.id == *p);
-                    let temporary = prof
-                        .is_some_and(|pr| pr.persistence == LaunchPersistence::Temporary);
-                    let img = prof
-                        .map(|pr| pr.image.trim())
-                        .filter(|s| s.ends_with(".img") && !s.is_empty())
-                        .unwrap_or("vol0:/cranos/win11.img");
-                    let ov = if temporary {
-                        format!("ephemeral:{p}")
-                    } else {
-                        format!("{p}.overlay")
-                    };
-                    (p.clone(), true, ov, String::from(img))
-                }
-                ContainerTarget::AnyShared => {
-                    let prof = profiles.iter().find(|pr| {
-                        pr.shared && pr.image.to_ascii_lowercase().contains("win")
-                    });
-                    let pid = prof.map_or_else(|| String::from("win11_shared"), |pr| pr.id.clone());
-                    let temporary = prof
-                        .is_some_and(|pr| pr.persistence == LaunchPersistence::Temporary);
-                    let img = prof
-                        .map(|pr| pr.image.trim())
-                        .filter(|s| s.ends_with(".img") && !s.is_empty())
-                        .unwrap_or("vol0:/cranos/win11.img");
-                    let ov = if temporary {
-                        format!("ephemeral:{pid}")
-                    } else {
-                        format!("{pid}.overlay")
-                    };
-                    (pid, true, ov, String::from(img))
-                }
-            };
+            let placement = resolve_windows_placement(&app, &profiles)?;
             let requested_backing = crate::svm_uefi::resolve_managed_image_backing(
-                &profile_id,
-                &image_path,
-                &overlay_id,
-                is_shared,
+                &placement.profile_id,
+                &placement.image_path,
+                &placement.overlay_id,
+                placement.shared,
                 true,
             )?;
             let active_backing = crate::svm_uefi::active_backing_mode();
@@ -606,7 +567,7 @@ pub fn launch_app(
             }
             crate::svm_uefi::spawn_background(crate::svm_uefi::UefiVmLaunchConfig {
                 firmware_path: None,
-                disk_spec: Some(image_path),
+                disk_spec: Some(placement.image_path),
                 mem_mib: 4096,
                 max_ms: 0,
                 open_window: true,

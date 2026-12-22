@@ -64,6 +64,8 @@ fn main() {
         proof: WindowContinuityProof,
         commit_seq: u64,
         last_frame_hash: u64,
+        last_sent_w: u32,
+        last_sent_h: u32,
         last_capture_submit: Instant,
     }
 
@@ -106,6 +108,8 @@ fn main() {
                     proof: d.proof,
                     commit_seq: 0,
                     last_frame_hash: 0,
+                    last_sent_w: 0,
+                    last_sent_h: 0,
                     last_capture_submit: Instant::now() - Duration::from_secs(1),
                 },
             );
@@ -209,7 +213,7 @@ fn main() {
                             && let Some(tw) = windows_by_hwnd.get(&hwnd)
                             && tw.host_token == host_token
                         {
-                            dispatch_win_event(hwnd, kind, a, b);
+                            dispatch_win_event(hwnd, kind, a, b, tw.last_sent_w, tw.last_sent_h);
                         }
                     }
                     HostFrame::LaunchApp {
@@ -372,6 +376,8 @@ fn main() {
                                     proof: d.proof,
                                     commit_seq: 0,
                                     last_frame_hash: 0,
+                                    last_sent_w: 0,
+                                    last_sent_h: 0,
                                     last_capture_submit: Instant::now() - Duration::from_secs(1),
                                 },
                             );
@@ -417,6 +423,8 @@ fn main() {
                         continue;
                     };
                     tw.last_frame_hash = cap.hash;
+                    tw.last_sent_w = fw;
+                    tw.last_sent_h = fh;
                     tw.commit_seq = tw.commit_seq.saturating_add(1);
                     tx_queue.extend_from_slice(&encode_win_frame(
                         tw.local_win_id,

@@ -1,3 +1,8 @@
+use cranos_runtime::app_model::{
+    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, DEFAULT_WIN11_IMAGE_PATH,
+    is_windows_vm_profile, resolve_windows_placement,
+};
+use cranos_runtime::system_config::LaunchPersistence;
 use cranos_runtime::win_lifecycle::{
     AccessBoundaryLevel, ActiveWindowsBacking, AgentGen, AtomicImportManager, BaseRevision, EnvId,
     EnvPhase, FileRequestState, ImageOrigin, InputOwner, InputRouteResult, LauncherAction, RunId,
@@ -503,6 +508,93 @@ fn lock_holds_queued_launches_until_unlocked_and_disconnect_drops_stale_closes()
     assert!(ctrl.enqueue_close_request(h1));
     assert_eq!(ctrl.drain_ready_closes(), vec![h1]);
     assert!(ctrl.drain_ready_closes().is_empty());
+}
+
+#[test]
+fn windows_placement_respects_profile_shared_rejects_deleted_or_wine_and_skips_linux_wine_in_any_shared() {
+    let mut linux_wine = ContainerProfile::new_default(
+        String::from("wine_box"),
+        String::from("Wine Box"),
+        String::from("linux-wine.img"),
+    );
+    linux_wine.shared = true;
+    let mut win_shared = ContainerProfile::new_default(
+        String::from("win_main"),
+        String::from("Win11 Main"),
+        String::from("vol0:/cranos/win11.img"),
+    );
+    win_shared.shared = true;
+    let mut win_isolated = ContainerProfile::new_default(
+        String::from("win_bank"),
+        String::from("Win11 Bank"),
+        String::from("vol0:/cranos/win11_bank.img"),
+    );
+    win_isolated.shared = false;
+    win_isolated.persistence = LaunchPersistence::Temporary;
+
+    assert!(!is_windows_vm_profile(&linux_wine));
+    assert!(is_windows_vm_profile(&win_shared));
+    assert!(is_windows_vm_profile(&win_isolated));
+
+    let profiles = vec![linux_wine.clone(), win_shared.clone(), win_isolated.clone()];
+    let mk_app = |target: ContainerTarget| AppRecord {
+        id: String::from("win_notepad"),
+        label: String::from("Notepad"),
+        source: AppSource::Windows,
+        command: String::from("notepad.exe"),
+        backend: AppBackend::Windows11Vm,
+        container_target: target,
+        steam_app_id: None,
+        library_root: None,
+    };
+
+    // 1. Assigned(win_bank) with p.shared == false MUST stay shared == false and refuse ReuseActive!
+    let p_bank = resolve_windows_placement(&mk_app(ContainerTarget::Assigned(String::from("win_bank"))), &profiles)
+        .expect("dedicated assigned win profile");
+    assert!(!p_bank.shared);
+    assert!(p_bank.temporary);
+    assert_eq!(p_bank.overlay_id, "ephemeral:win_bank");
+    let bank_backing = ActiveWindowsBacking::ManagedImage {
+        profile_id: p_bank.profile_id,
+        image_path: p_bank.image_path,
+        overlay_id: p_bank.overlay_id,
+        base_rev_tag: String::from("len=1:hdr=1"),
+        shared: p_bank.shared,
+        agent_enabled: true,
+    };
+    assert!(check_running_windows_reuse(Some(&bank_backing), &bank_backing).is_err());
+
+    // 2. Assigned(deleted) MUST be rejected cleanly (never silently falling back to default image!).
+    assert!(
+        resolve_windows_placement(
+            &mk_app(ContainerTarget::Assigned(String::from("deleted_profile"))),
+            &profiles
+        )
+        .is_err()
+    );
+
+    // 3. Assigned(wine_box) MUST be rejected because linux-wine.img is not a Windows VM image!
+    assert!(
+        resolve_windows_placement(
+            &mk_app(ContainerTarget::Assigned(String::from("wine_box"))),
+            &profiles
+        )
+        .is_err()
+    );
+
+    // 4. AnyShared with linux-wine listed BEFORE vol0:/cranos/win11.img MUST pick win_main, NOT linux-wine!
+    let p_any = resolve_windows_placement(&mk_app(ContainerTarget::AnyShared), &profiles)
+        .expect("any shared picks managed win11 profile");
+    assert_eq!(p_any.profile_id, "win_main");
+    assert_eq!(p_any.image_path, "vol0:/cranos/win11.img");
+    assert!(p_any.shared);
+
+    // 5. AnyShared when NO Windows profile exists keeps explicit default path available.
+    let p_default = resolve_windows_placement(&mk_app(ContainerTarget::AnyShared), &[linux_wine])
+        .expect("unassigned default fallback");
+    assert_eq!(p_default.profile_id, "win11_shared");
+    assert_eq!(p_default.image_path, DEFAULT_WIN11_IMAGE_PATH);
+    assert!(p_default.shared);
 }
 
 #[test]

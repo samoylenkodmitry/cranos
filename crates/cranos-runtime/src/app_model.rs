@@ -793,6 +793,137 @@ pub fn decode_app_field(
     Ok(())
 }
 
+/// Default managed Windows 11 disk image path used for unassigned/dedicated Windows apps.
+pub const DEFAULT_WIN11_IMAGE_PATH: &str = "vol0:/cranos/win11.img";
+
+/// Authoritative resolved placement for a Windows 11 VM application launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedWindowsPlacement {
+    pub profile_id: String,
+    pub image_path: String,
+    pub overlay_id: String,
+    pub shared: bool,
+    pub temporary: bool,
+}
+
+fn normalize_windows_image_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(":/") {
+        String::from(trimmed)
+    } else {
+        format!("vol0:/cranos/{trimmed}")
+    }
+}
+
+/// Returns `true` strictly when `profile` represents a managed Windows VM disk image
+/// (not a Linux container image, not a Wine profile, and not a physical/mixed disk spec).
+pub fn is_windows_vm_profile(profile: &ContainerProfile) -> bool {
+    let raw = profile.image.trim();
+    if raw.is_empty() || raw.contains(',') || profile.vrbus || profile.openvr.is_some() {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower == "auto" || lower.starts_with("disk:") || lower.starts_with("nvme") {
+        return false;
+    }
+    if !lower.ends_with(".img") {
+        return false;
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let stem = file_name.strip_suffix(".img").unwrap_or(file_name);
+    stem == "win11"
+        || stem.starts_with("win11_")
+        || stem.starts_with("win11-")
+        || stem == "windows"
+        || stem.starts_with("windows_")
+        || stem.starts_with("windows-")
+        || stem.starts_with("windows11")
+}
+
+/// Resolves the exact managed Windows 11 VM placement for `app`:
+/// - `Assigned(pid)` MUST resolve an existing, Windows-compatible profile and preserves `profile.shared`.
+/// - `AnyShared` selects the first shared managed Windows profile (never a Linux/Wine profile),
+///   falling back to the explicit default shared `vol0:/cranos/win11.img` when none is configured.
+/// - `Dedicated` always yields `shared: false` with an app-scoped profile & overlay ID.
+pub fn resolve_windows_placement(
+    app: &AppRecord,
+    profiles: &[ContainerProfile],
+) -> Result<ResolvedWindowsPlacement, String> {
+    if app.backend != AppBackend::Windows11Vm {
+        return Err(format!(
+            "Application '{}' is not configured for the Windows 11 VM backend.",
+            app.label
+        ));
+    }
+    match &app.container_target {
+        ContainerTarget::Assigned(pid) => {
+            let Some(prof) = profiles.iter().find(|p| p.id == *pid) else {
+                return Err(format!(
+                    "Assigned Windows container profile '{pid}' does not exist."
+                ));
+            };
+            if !is_windows_vm_profile(prof) {
+                return Err(format!(
+                    "Assigned profile '{pid}' ('{}') is not a compatible managed Windows 11 image.",
+                    prof.image
+                ));
+            }
+            let temporary = prof.persistence == LaunchPersistence::Temporary;
+            let overlay_id = if temporary {
+                format!("ephemeral:{}", prof.id)
+            } else {
+                format!("{}.overlay", prof.id)
+            };
+            Ok(ResolvedWindowsPlacement {
+                profile_id: prof.id.clone(),
+                image_path: normalize_windows_image_path(&prof.image),
+                overlay_id,
+                shared: prof.shared,
+                temporary,
+            })
+        }
+        ContainerTarget::AnyShared => {
+            if let Some(prof) = profiles
+                .iter()
+                .find(|p| p.shared && is_windows_vm_profile(p))
+            {
+                let temporary = prof.persistence == LaunchPersistence::Temporary;
+                let overlay_id = if temporary {
+                    format!("ephemeral:{}", prof.id)
+                } else {
+                    format!("{}.overlay", prof.id)
+                };
+                Ok(ResolvedWindowsPlacement {
+                    profile_id: prof.id.clone(),
+                    image_path: normalize_windows_image_path(&prof.image),
+                    overlay_id,
+                    shared: true,
+                    temporary,
+                })
+            } else {
+                Ok(ResolvedWindowsPlacement {
+                    profile_id: String::from("win11_shared"),
+                    image_path: String::from(DEFAULT_WIN11_IMAGE_PATH),
+                    overlay_id: String::from("win11_shared.overlay"),
+                    shared: true,
+                    temporary: false,
+                })
+            }
+        }
+        ContainerTarget::Dedicated => {
+            let pid = format!("win11_ded_{}", app.id);
+            let overlay_id = format!("{pid}.overlay");
+            Ok(ResolvedWindowsPlacement {
+                profile_id: pid,
+                image_path: String::from(DEFAULT_WIN11_IMAGE_PATH),
+                overlay_id,
+                shared: false,
+                temporary: false,
+            })
+        }
+    }
+}
+
 /// Authoritative resolved placement for a Linux or Wine application launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]

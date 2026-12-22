@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
 use cranos_win_agent::proto::{
     FrameEncoding, HostFrame, HostFrameDecoder, MAX_PIXEL_PAYLOAD, WIN_FRAME_PREFIX_BYTES,
-    WIN32_MOUSEEVENTF_HWHEEL, WIN32_MOUSEEVENTF_WHEEL, encode_rle_bgra, fnv1a_64,
-    select_wire_frame, translate_wheel_event,
+    WIN32_MOUSEEVENTF_HWHEEL, WIN32_MOUSEEVENTF_WHEEL, downsample_bgra_box2x2, encode_rle_bgra,
+    fnv1a_64, map_motion_to_window_offset, select_wire_frame, translate_wheel_event,
 };
 
 #[test]
@@ -176,23 +176,58 @@ fn wheel_translation_covers_all_four_directions_and_counts() {
 }
 
 #[test]
-fn large_incompressible_3000x1600_frame_stays_within_16_mib_wire_cap() {
-    // Alternating pixels prevent RLE compression (3000 * 1600 * 4 = 19,200,000 bytes > 16 MiB).
+fn large_incompressible_3000x1600_frame_keeps_fixed_geometry_box_filter_and_exact_motion_map() {
+    // 1. Both solid and alternating-pixel 3000x1600 captures MUST produce the EXACT SAME
+    //    transmitted raster dimensions (1500x800) so geometry never flips on pixel content!
     let w = 3000u32;
     let h = 1600u32;
-    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for i in 0..(w as usize) * (h as usize) {
-        if i % 2 == 0 {
-            bgra.extend_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
-        } else {
-            bgra.extend_from_slice(&[0xE0, 0xD0, 0xC0, 0xFF]);
+    let solid = [0x40u8, 0x80, 0xC0, 0xFF].repeat((w as usize) * (h as usize));
+    let mut alternating = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            if (x + y) % 2 == 0 {
+                alternating.extend_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+            } else {
+                alternating.extend_from_slice(&[0xE0, 0xD0, 0xC0, 0xFF]);
+            }
         }
     }
-    let (fw, fh, _enc, data) = select_wire_frame(w, h, &bgra).expect("bounded wire frame");
-    assert!(fw > 0 && fh > 0 && fw <= w && fh <= h);
-    assert!(
-        WIN_FRAME_PREFIX_BYTES + data.len() <= MAX_PIXEL_PAYLOAD,
-        "wire payload {} exceeds 16 MiB cap",
-        WIN_FRAME_PREFIX_BYTES + data.len()
-    );
+    let (sw, sh, _senc, sdata) = select_wire_frame(w, h, &solid).expect("solid bounded");
+    let (aw, ah, _aenc, adata) = select_wire_frame(w, h, &alternating).expect("alt bounded");
+    assert_eq!((sw, sh), (1500, 800));
+    assert_eq!((aw, ah), (1500, 800));
+    assert!(WIN_FRAME_PREFIX_BYTES + sdata.len() <= MAX_PIXEL_PAYLOAD);
+    assert!(WIN_FRAME_PREFIX_BYTES + adata.len() <= MAX_PIXEL_PAYLOAD);
+
+    // 2. Box filter preserves alternating 1-px lines instead of dropping odd columns/rows!
+    let mut stripe = Vec::with_capacity(5 * 3 * 4);
+    for y in 0..3 {
+        for x in 0..5 {
+            if x % 2 == 1 {
+                stripe.extend_from_slice(&[200, 100, 40, 255]);
+            } else {
+                stripe.extend_from_slice(&[0, 0, 0, 255]);
+            }
+            let _ = y;
+        }
+    }
+    let (bw, bh, box_px) = downsample_bgra_box2x2(5, 3, &stripe);
+    assert_eq!((bw, bh), (3, 2)); // ceil(5/2)=3, ceil(3/2)=2
+    // First 2x2 block averages two [0,0,0] and two [200,100,40] pixels -> [100, 50, 20, 255].
+    assert_eq!(&box_px[0..4], &[100, 50, 20, 255]);
+    // Trailing odd column (x=4) averages only in-bounds column x=4 ([0,0,0,255]).
+    assert_eq!(&box_px[8..12], &[0, 0, 0, 255]);
+
+    // 3. Inverse MOTION pointer mapping preserves edges and centers on BOTH even and odd sizes!
+    // Even 3000x1600 <-> 1500x800:
+    assert_eq!(map_motion_to_window_offset(0, 0, 1500, 800, 3000, 1600), (0, 0));
+    assert_eq!(map_motion_to_window_offset(750, 400, 1500, 800, 3000, 1600), (1500, 800));
+    assert_eq!(map_motion_to_window_offset(1499, 799, 1500, 800, 3000, 1600), (2999, 1599));
+    // Odd 3001x1601 <-> 1501x801:
+    assert_eq!(map_motion_to_window_offset(0, 0, 1501, 801, 3001, 1601), (0, 0));
+    assert_eq!(map_motion_to_window_offset(750, 400, 1501, 801, 3001, 1601), (1500, 800));
+    assert_eq!(map_motion_to_window_offset(1500, 800, 1501, 801, 3001, 1601), (3000, 1600));
+    // Unscaled 1:1 1281x721:
+    assert_eq!(map_motion_to_window_offset(640, 360, 1281, 721, 1281, 721), (640, 360));
+    assert_eq!(map_motion_to_window_offset(1280, 720, 1281, 721, 1281, 721), (1280, 720));
 }

@@ -8,7 +8,7 @@
 //! - Targeted keyboard/pointer input (`SendInput`) and graceful cancellable `PostMessageW(WM_CLOSE)`
 
 #![cfg(windows)]
-#![allow(non_snake_case, non_camel_case_types, dead_code)]
+#![allow(non_snake_case, non_camel_case_types, dead_code, clippy::upper_case_acronyms)]
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_win_agent::proto::{
     EV_BUTTON, EV_CLOSE_REQUEST, EV_FOCUS, EV_KEY, EV_MOTION, EV_RESIZE, EV_WHEEL,
     GuestSessionState, MODAL_SCOPE_NONE, MODAL_SCOPE_WINDOW, WIN_KIND_DIALOG, WIN_KIND_NORMAL,
-    WindowContinuityProof, fnv1a_64, map_motion_to_window_offset, translate_wheel_event,
+    WindowContinuityProof, fnv1a_64, map_motion_to_window_offset, should_refocus_before_key,
+    translate_wheel_event,
 };
 
 pub type BOOL = i32;
@@ -74,6 +75,9 @@ const SWP_NOSIZE: UINT = 0x0001;
 const SWP_NOMOVE: UINT = 0x0002;
 const SWP_NOZORDER: UINT = 0x0004;
 const SWP_NOACTIVATE: UINT = 0x0010;
+const SWP_SHOWWINDOW: UINT = 0x0040;
+const HWND_TOPMOST: HWND = (-1isize) as HWND;
+const HWND_NOTOPMOST: HWND = (-2isize) as HWND;
 const SW_RESTORE: i32 = 9;
 const INPUT_MOUSE: DWORD = 0;
 const INPUT_KEYBOARD: DWORD = 1;
@@ -236,6 +240,7 @@ struct SID_AND_ATTRIBUTES {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentProcessId() -> DWORD;
+    fn GetCurrentThreadId() -> DWORD;
     fn GetCurrentProcess() -> HANDLE;
     fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
     fn ProcessIdToSessionId(dwProcessId: DWORD, pSessionId: *mut DWORD) -> BOOL;
@@ -337,6 +342,7 @@ unsafe extern "system" {
         lpEnumFunc: unsafe extern "system" fn(HWND, LPARAM) -> BOOL,
         lParam: LPARAM,
     ) -> BOOL;
+    fn IsWindow(hWnd: HWND) -> BOOL;
     fn IsWindowVisible(hWnd: HWND) -> BOOL;
     fn IsIconic(hWnd: HWND) -> BOOL;
     fn IsWindowEnabled(hWnd: HWND) -> BOOL;
@@ -349,7 +355,10 @@ unsafe extern "system" {
     fn GetPropW(hWnd: HWND, lpString: *const u16) -> HANDLE;
     fn SetPropW(hWnd: HWND, lpString: *const u16, hData: HANDLE) -> BOOL;
     fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
+    fn GetForegroundWindow() -> HWND;
+    fn AttachThreadInput(idAttach: DWORD, idAttachTo: DWORD, fAttach: BOOL) -> BOOL;
     fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    fn SetActiveWindow(hWnd: HWND) -> HWND;
     fn BringWindowToTop(hWnd: HWND) -> BOOL;
     fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     fn SetWindowPos(
@@ -1051,11 +1060,67 @@ pub fn capture_window_bgra(hwnd_raw: u64) -> Option<CapturedPixels> {
 
 fn focus_hwnd(hwnd: HWND) {
     unsafe {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return;
+        }
         if IsIconic(hwnd) != 0 {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        if GetForegroundWindow() == hwnd {
+            return;
+        }
+        // Attach input queues across the current foreground thread and target window thread so
+        // `SetForegroundWindow` bypasses Windows's cross-process foreground lock without sending
+        // synthetic Alt keys (which activate Win32/WinUI menus) or calling `SetFocus(top_hwnd)`
+        // (which can move keyboard focus off child edit controls like WinUI RichEdit).
+        let cur_tid = GetCurrentThreadId();
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, null_mut())
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, null_mut());
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, TRUE) != 0;
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, TRUE) != 0;
+
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+
+        if GetForegroundWindow() != hwnd {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, FALSE);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, FALSE);
+        }
     }
 }
 
@@ -1215,6 +1280,20 @@ pub fn dispatch_win_event(
         }
         EV_KEY => {
             if let Some((scan, ext)) = evdev_to_scancode(a) {
+                if b != 0 {
+                    let (fg_raw, fg_owner_raw) = unsafe {
+                        let fg = GetForegroundWindow();
+                        let fg_owner = if !fg.is_null() {
+                            GetWindow(fg, GW_OWNER)
+                        } else {
+                            null_mut()
+                        };
+                        (fg as usize as u64, fg_owner as usize as u64)
+                    };
+                    if should_refocus_before_key(hwnd_raw, fg_raw, fg_owner_raw, true) {
+                        focus_hwnd(hwnd);
+                    }
+                }
                 let mut flags = KEYEVENTF_SCANCODE;
                 if ext {
                     flags |= KEYEVENTF_EXTENDEDKEY;

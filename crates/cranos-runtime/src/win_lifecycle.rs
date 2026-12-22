@@ -486,7 +486,7 @@ pub struct WindowsEnvController {
     previews_masked: bool,
     host_file_grants_enabled: bool,
     held_desktop_keys: BTreeSet<u32>,
-    held_agent_keys: BTreeSet<u32>,
+    held_agent_keys: BTreeSet<(HostWindowId, u32)>,
     active_grants: BTreeSet<(RunId, GrantId)>,
     windows: Vec<ManagedWin32Window>,
     requests: Vec<FileRequest>,
@@ -835,10 +835,20 @@ impl WindowsEnvController {
         }
     }
 
-    /// Opens the direct GOP/HID recovery desktop, atomically taking `InputOwner::RecoveryDesktop`.
-    pub fn open_recovery_desktop(&mut self) {
-        self.held_agent_keys.clear();
+    /// Opens the direct GOP/HID recovery desktop, atomically taking `InputOwner::RecoveryDesktop`
+    /// and returning every `(host_id, evdev_code)` still held in an agent window so the host can
+    /// emit matching key-up releases to the Windows agent before desktop input begins.
+    pub fn open_recovery_desktop(&mut self) -> Vec<(HostWindowId, u32)> {
+        let releases = if matches!(self.input_owner, InputOwner::MultiWindowAgent(_)) {
+            core::mem::take(&mut self.held_agent_keys)
+                .into_iter()
+                .collect()
+        } else {
+            self.held_agent_keys.clear();
+            Vec::new()
+        };
         self.input_owner = InputOwner::RecoveryDesktop;
+        releases
     }
 
     /// Dismisses the "open unconfirmed" notice ONLY — preserves the grant on its original run
@@ -1008,13 +1018,15 @@ impl WindowsEnvController {
         summary
     }
 
-    /// Switches input cleanly from `RecoveryDesktop` (or `None`) to the active reconciled
-    /// `MultiWindowAgent(agent_gen)`, returning every held desktop key code that must be released
-    /// on the working recovery desktop seat BEFORE the agent begins receiving input.
-    pub fn focus_reconciled_agent(&mut self) -> Option<Vec<u32>> {
-        let EnvPhase::Ready { agent_gen, .. } = self.phase else {
-            return None;
-        };
+    /// Leaves `InputOwner::RecoveryDesktop` cleanly, returning every held recovery-desktop key
+    /// code that must be released on the desktop seat first.
+    ///
+    /// - When `Ready { agent_gen, .. }`, immediately switches to `MultiWindowAgent(agent_gen)`.
+    /// - When not `Ready` (e.g. `Locked`, `Degraded`, or `AgentConnectedAwaitingDesktop`),
+    ///   switches to `InputOwner::None` so the next unlocked matching `on_desktop_ready(..., true)`
+    ///   restores `MultiWindowAgent`, while a user who leaves RecoveryDesktop open remains in
+    ///   `InputOwner::RecoveryDesktop` across unlock/readiness.
+    pub fn leave_recovery_desktop(&mut self) -> Vec<u32> {
         let releases: Vec<u32> = if self.input_owner == InputOwner::RecoveryDesktop {
             core::mem::take(&mut self.held_desktop_keys)
                 .into_iter()
@@ -1023,8 +1035,21 @@ impl WindowsEnvController {
             Vec::new()
         };
         self.held_agent_keys.clear();
-        self.input_owner = InputOwner::MultiWindowAgent(agent_gen);
-        Some(releases)
+        self.input_owner = match self.phase {
+            EnvPhase::Ready { agent_gen, .. } => InputOwner::MultiWindowAgent(agent_gen),
+            _ => InputOwner::None,
+        };
+        releases
+    }
+
+    /// Switches input cleanly from `RecoveryDesktop` (or `None`) to the active reconciled
+    /// `MultiWindowAgent(agent_gen)`, returning every held desktop key code that must be released
+    /// on the working recovery desktop seat BEFORE the agent begins receiving input.
+    pub fn focus_reconciled_agent(&mut self) -> Option<Vec<u32>> {
+        let EnvPhase::Ready { .. } = self.phase else {
+            return None;
+        };
+        Some(self.leave_recovery_desktop())
     }
 
     /// Routes a key transition strictly to the current single `InputOwner`.
@@ -1055,9 +1080,9 @@ impl WindowsEnvController {
                     return InputRouteResult::DroppedDisabledOrUnowned;
                 }
                 if pressed {
-                    self.held_agent_keys.insert(evdev_code);
+                    self.held_agent_keys.insert((wid, evdev_code));
                 } else {
-                    self.held_agent_keys.remove(&evdev_code);
+                    self.held_agent_keys.retain(|&(_, code)| code != evdev_code);
                 }
                 InputRouteResult::DeliveredToAgent(agent_gen, wid)
             }
@@ -1072,18 +1097,28 @@ impl WindowsEnvController {
         }
     }
 
+    /// Resets transient session, window, input, and launch state when the Windows VM exits
+    /// (normal stop, `cow_overlay_full`, timeout, or early error).
+    pub fn on_vm_stopped(&mut self) {
+        self.phase = EnvPhase::Stopped;
+        self.input_owner = InputOwner::None;
+        self.previews_masked = false;
+        self.windows.clear();
+        self.active_grants.clear();
+        self.held_desktop_keys.clear();
+        self.held_agent_keys.clear();
+        self.queued_launches.clear();
+        self.queued_closes.clear();
+        self.coalesced_raises.clear();
+    }
+
     /// Force-stops the VM ONLY with explicit user confirmation (required even with 0 grants
     /// because unsaved local work may exist inside guest RAM).
     pub fn request_force_stop(&mut self, explicit_user_confirmation: bool) -> Result<(), &'static str> {
         if !explicit_user_confirmation {
             return Err("force-stop requires explicit confirmation to protect unsaved work");
         }
-        self.phase = EnvPhase::Stopped;
-        self.input_owner = InputOwner::None;
-        self.windows.clear();
-        self.active_grants.clear();
-        self.held_desktop_keys.clear();
-        self.held_agent_keys.clear();
+        self.on_vm_stopped();
         Ok(())
     }
 }

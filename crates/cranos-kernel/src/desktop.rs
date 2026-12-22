@@ -1544,8 +1544,9 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         None => String::from("null"),
     };
     out.push_str(&alloc::format!(
-        "],\"focused_window_id\":{},\"managed_windows\":[{}],\"dock_tasks\":[{}],\"ui_present\":{{\"mode\":\"{}\",\"last_us\":{},\"avg_us\":{},\"gpu_blits\":{},\"cpu_blits\":{},\"total_bytes\":{}}}}}\n",
+        "],\"focused_window_id\":{},\"recovery_desktop\":{},\"managed_windows\":[{}],\"dock_tasks\":[{}],\"ui_present\":{{\"mode\":\"{}\",\"last_us\":{},\"avg_us\":{},\"gpu_blits\":{},\"cpu_blits\":{},\"total_bytes\":{}}}}}\n",
         foc_wid_json,
+        crate::win_agent_host::recovery_desktop_active(),
         managed_rows.join(","),
         dock_task_rows.join(","),
         ps.mode, ps.last_us, ps.avg_us, ps.gpu_blits, ps.cpu_blits, ps.total_bytes

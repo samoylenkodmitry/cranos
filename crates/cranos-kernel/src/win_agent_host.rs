@@ -50,6 +50,7 @@ struct WinAgentCommandQueue {
     active_binding: Option<Binding>,
     recovery_desktop_active: bool,
     recovery_desktop_req: Option<bool>,
+    recovery_ui_rev: u64,
     launches: Vec<QueuedLaunchReq>,
     launch_labels: Vec<(u32, String)>,
 }
@@ -59,6 +60,7 @@ static QUEUE: SpinMutex<WinAgentCommandQueue> = SpinMutex::new(WinAgentCommandQu
     active_binding: None,
     recovery_desktop_active: false,
     recovery_desktop_req: None,
+    recovery_ui_rev: 0,
     launches: Vec::new(),
     launch_labels: Vec::new(),
 });
@@ -153,18 +155,35 @@ pub fn set_recovery_desktop(open: bool) -> Result<(), String> {
     }
     let mut q = QUEUE.lock();
     q.recovery_desktop_req = Some(open);
-    if open {
-        q.recovery_desktop_active = true;
+    if q.recovery_desktop_active != open {
+        q.recovery_desktop_active = open;
+        q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
     }
     drop(q);
     crate::smp::wake_bsp();
     Ok(())
 }
 
+/// Returns the active Windows VM [`Binding`] whose floating v2 windows are currently hidden
+/// behind the explicit Recovery Desktop GOP view, or `None` when Recovery Desktop is inactive.
+pub fn recovery_desktop_binding() -> Option<Binding> {
+    let q = QUEUE.lock();
+    if q.recovery_desktop_active {
+        q.active_binding
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when the user has explicitly opened the direct GOP Recovery Desktop so the
-/// compositor displays the full VM framebuffer instead of v2 windows.
+/// compositor displays the full VM framebuffer instead of that Windows guest's v2 windows.
 pub fn recovery_desktop_active() -> bool {
-    QUEUE.lock().recovery_desktop_active
+    recovery_desktop_binding().is_some()
+}
+
+/// Monotonic revision bumped whenever Recovery Desktop visibility toggles or resets on VM exit.
+pub fn recovery_ui_rev() -> u64 {
+    QUEUE.lock().recovery_ui_rev
 }
 
 /// Resolves the friendly application label for a Windows v2 window's `(binding, launch_id)`.
@@ -183,24 +202,42 @@ pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> 
         .map(|(_, lbl)| lbl.clone())
 }
 
-/// Clears global queue & Recovery Desktop state when the UEFI / Windows VM exits.
-pub fn clear_global_state() {
+/// Clears global queue & Recovery Desktop state when the departing Windows VM binding exits.
+pub fn clear_global_state_for_binding(binding: Option<Binding>) {
     let mut q = QUEUE.lock();
+    if let Some(b) = binding
+        && q.active_binding.is_some()
+        && q.active_binding != Some(b)
+    {
+        return;
+    }
+    let was_recovery = q.recovery_desktop_active;
     q.active_binding = None;
     q.recovery_desktop_active = false;
     q.recovery_desktop_req = None;
+    if was_recovery {
+        q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
+    }
     q.launches.clear();
     q.launch_labels.clear();
+}
+
+/// Clears global queue & Recovery Desktop state when the UEFI / Windows VM exits.
+pub fn clear_global_state() {
+    clear_global_state_for_binding(None);
 }
 
 /// Per-VM coordinator bridging [`LocalTcpServer`] (`10.77.0.1:47701`), [`AgentStreamDecoder`],
 /// [`WindowsEnvController`], and CranOS's shared `live_window` Wire ABI v2 table.
 pub struct WinAgentHost {
     enabled: bool,
+    binding: Option<Binding>,
     tcp: LocalTcpServer,
     decoder: AgentStreamDecoder,
     ctrl: WindowsEnvController,
     ever_connected: bool,
+    recovery_opened: bool,
+    cleaned_up: bool,
     session_gen_counter: u64,
     agent_gen_counter: u64,
     last_win_session: Option<(u32, u64)>,
@@ -209,6 +246,7 @@ pub struct WinAgentHost {
     local_to_host: Vec<MappedWinLink>,
     held_raw_desktop_keys: Vec<u32>,
     pending_desktop_key_releases: Vec<u32>,
+    pending_agent_key_releases: Vec<(u32, u64, u32)>,
     last_heartbeat_tx_ns: u64,
     frames_decoded: u64,
     events_sent: u64,
@@ -221,16 +259,23 @@ pub struct WinAgentHost {
 impl WinAgentHost {
     pub fn new(session_id: u64, binding: Option<Binding>, enabled: bool) -> Self {
         let mut q = QUEUE.lock();
+        let was_recovery = q.recovery_desktop_active;
         q.active_binding = binding;
         q.recovery_desktop_active = false;
         q.recovery_desktop_req = None;
+        if was_recovery {
+            q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
+        }
         drop(q);
         Self {
             enabled,
+            binding,
             tcp: LocalTcpServer::new(WIN_AGENT_TCP_PORT),
             decoder: AgentStreamDecoder::new_host(),
             ctrl: WindowsEnvController::new(EnvId(session_id)),
             ever_connected: false,
+            recovery_opened: false,
+            cleaned_up: false,
             session_gen_counter: 0,
             agent_gen_counter: 0,
             last_win_session: None,
@@ -239,6 +284,7 @@ impl WinAgentHost {
             local_to_host: Vec::new(),
             held_raw_desktop_keys: Vec::new(),
             pending_desktop_key_releases: Vec::new(),
+            pending_agent_key_releases: Vec::new(),
             last_heartbeat_tx_ns: 0,
             frames_decoded: 0,
             events_sent: 0,
@@ -247,6 +293,37 @@ impl WinAgentHost {
             launches_failed: 0,
             last_launch_error: String::new(),
         }
+    }
+
+    /// Returns `true` once whenever Recovery Desktop was freshly opened so the caller can
+    /// invalidate its Bochs VBE diff cache and immediately blit a fresh GOP frame.
+    pub fn take_recovery_opened(&mut self) -> bool {
+        core::mem::take(&mut self.recovery_opened)
+    }
+
+    /// Idempotently unmaps ONLY this departing VM binding's v2 windows (including any owned
+    /// dialogs), clears its queued launches and labels, resets TCP/controller state, and wakes
+    /// BSP so Cranpose removes stale windows immediately without affecting any sibling guest.
+    pub fn shutdown_cleanup(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        let b = self.binding;
+        self.unmap_all_v2_windows(b);
+        if let Some(binding) = b {
+            let _ = live_window::purge_v2_binding(binding);
+        }
+        self.tcp.reset();
+        self.decoder.reset();
+        self.active_agent_gen = None;
+        self.active_session_gen = None;
+        self.held_raw_desktop_keys.clear();
+        self.pending_desktop_key_releases.clear();
+        self.pending_agent_key_releases.clear();
+        self.ctrl.on_vm_stopped();
+        clear_global_state_for_binding(b);
+        crate::smp::wake_bsp();
     }
 
     pub const fn is_enabled(&self) -> bool {
@@ -302,12 +379,16 @@ impl WinAgentHost {
             return;
         }
         self.unmap_all_v2_windows(binding);
+        if let Some(b) = binding {
+            let _ = live_window::purge_v2_binding(b);
+        }
         self.tcp.reset();
         self.decoder.reset();
         self.ctrl.on_agent_disconnected();
         self.active_agent_gen = None;
         self.held_raw_desktop_keys.clear();
         self.pending_desktop_key_releases.clear();
+        self.pending_agent_key_releases.clear();
     }
 
     /// Processes a TCP lifecycle event returned by `GuestEthBridge::handle_tx_frame_with_tcp`.
@@ -354,15 +435,51 @@ impl WinAgentHost {
         }
         if let Some(open) = recovery_req {
             if open {
-                self.ctrl.open_recovery_desktop();
-                QUEUE.lock().recovery_desktop_active = true;
+                let agent_releases = self.ctrl.open_recovery_desktop();
+                for (host_id, evdev_code) in agent_releases {
+                    if let Some(link) = self
+                        .local_to_host
+                        .iter()
+                        .find(|l| l.host_id == host_id)
+                    {
+                        let entry = (link.local_win_id, link.host_token, evdev_code);
+                        if !self.pending_agent_key_releases.contains(&entry) {
+                            self.pending_agent_key_releases.push(entry);
+                        }
+                    }
+                }
+                self.recovery_opened = true;
+                {
+                    let mut q = QUEUE.lock();
+                    if !q.recovery_desktop_active {
+                        q.recovery_desktop_active = true;
+                        q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
+                    }
+                }
+                crate::smp::wake_bsp();
                 kprintln!("[win-agent] switched InputOwner -> RecoveryDesktop");
-            } else if let Some(releases) = self.ctrl.focus_reconciled_agent() {
-                self.pending_desktop_key_releases.extend(releases);
-                QUEUE.lock().recovery_desktop_active = false;
-                kprintln!("[win-agent] switched InputOwner -> MultiWindowAgent");
             } else {
-                QUEUE.lock().recovery_desktop_active = false;
+                let releases = self.ctrl.leave_recovery_desktop();
+                for code in releases
+                    .into_iter()
+                    .chain(core::mem::take(&mut self.held_raw_desktop_keys))
+                {
+                    if !self.pending_desktop_key_releases.contains(&code) {
+                        self.pending_desktop_key_releases.push(code);
+                    }
+                }
+                {
+                    let mut q = QUEUE.lock();
+                    if q.recovery_desktop_active {
+                        q.recovery_desktop_active = false;
+                        q.recovery_ui_rev = q.recovery_ui_rev.wrapping_add(1).max(1);
+                    }
+                }
+                crate::smp::wake_bsp();
+                kprintln!(
+                    "[win-agent] left RecoveryDesktop (InputOwner -> {:?})",
+                    self.ctrl.input_owner()
+                );
             }
         }
 
@@ -402,8 +519,34 @@ impl WinAgentHost {
             }
         }
 
-        // 4. When unlocked & Ready, flush queued app launches (preserving unsent launches under
-        //    TX backpressure!) and forward targeted v2 events without dropping on full queue.
+        // 4. Flush any urgent agent key-up releases emitted on switch into RecoveryDesktop
+        //    (must run even though `input_owner` is already `RecoveryDesktop` so held modifiers
+        //    like Shift never stick inside Windows), then when Ready flush launches & v2 events.
+        if self.tcp.is_connected() && !self.pending_agent_key_releases.is_empty() {
+            while let Some(&(local_win_id, host_token, evdev_code)) =
+                self.pending_agent_key_releases.first()
+            {
+                if !self.tcp.can_send_urgent() {
+                    break;
+                }
+                let wire_ev = AgentFrame::WinEvent {
+                    kind: KEY,
+                    a: evdev_code,
+                    b: 0,
+                    local_win_id,
+                    host_token,
+                    scale_milli: cranos_runtime::window_protocol_v2::SCALE_1X_MILLI,
+                    state_flags: 0,
+                };
+                if self.tcp.send_urgent(&wire_ev.encode(), now_ns) {
+                    self.pending_agent_key_releases.remove(0);
+                    self.events_sent = self.events_sent.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+        }
+
         if self.tcp.is_connected() && matches!(self.ctrl.phase(), EnvPhase::Ready { .. }) {
             while let Some(launch) = self.ctrl.peek_ready_launch() {
                 let encoded = AgentFrame::LaunchApp {
@@ -533,6 +676,7 @@ impl WinAgentHost {
     fn handle_disconnect(&mut self, _binding: Option<Binding>) {
         self.decoder.reset();
         self.active_agent_gen = None;
+        self.pending_agent_key_releases.clear();
         self.ctrl.on_agent_disconnected();
     }
 
@@ -804,6 +948,12 @@ impl WinAgentHost {
             | AgentFrame::LaunchApp { .. }
             | AgentFrame::HeartbeatAck { .. } => {}
         }
+    }
+}
+
+impl Drop for WinAgentHost {
+    fn drop(&mut self) {
+        self.shutdown_cleanup();
     }
 }
 

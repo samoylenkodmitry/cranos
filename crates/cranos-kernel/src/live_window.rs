@@ -9,8 +9,8 @@ use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
     capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible,
-    release_chord, resolve_blocking_modal, resolve_global_bar_app_label,
-    resolve_v2_focus_after_sync,
+    is_v2_focus_eligible, purge_v2_session_windows, release_chord, resolve_blocking_modal,
+    resolve_global_bar_app_label, resolve_v2_focus_after_sync,
 };
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
@@ -22,10 +22,12 @@ use cranos_runtime::window_protocol_v2::{
 };
 use alloc::rc::Rc;
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT_V2_HOST_WINDOW_ID: AtomicU64 = AtomicU64::new(1000);
 static DEDICATED_GUEST_WINDOW_STATE: SpinMutex<Option<cranpose::WindowState>> = SpinMutex::new(None);
+static LAST_RECOVERY_UI_REV: AtomicU64 = AtomicU64::new(0);
+static PENDING_GUEST_RAISE: AtomicBool = AtomicBool::new(false);
 
 /// Binds the Cranpose [`cranpose::WindowState`] of the legacy dedicated Guest window so focus,
 /// move drags, and fast blits key strictly on typed identity instead of window titles.
@@ -49,21 +51,34 @@ pub fn bind_v2_window_state(host_id: HostWindowId, state: cranpose::WindowState)
     }
 }
 
+/// Consumes a pending raise of the dedicated `AppId::Guest` window (for example, when explicit
+/// Windows Recovery Desktop surfaces the GOP window) once its `WindowState` is mounted.
+pub fn take_pending_guest_raise() -> Option<cranpose::WindowState> {
+    if !PENDING_GUEST_RAISE.load(Ordering::Relaxed) || foreground_uses_v2() {
+        return None;
+    }
+    let ws = dedicated_guest_window_state()?;
+    PENDING_GUEST_RAISE.store(false, Ordering::Relaxed);
+    Some(ws)
+}
+
 /// Resolves the authoritative v2 [`HostWindowId`] for a mapped Cranpose [`cranpose::WindowState`].
 pub fn v2_host_id_for_state(state: cranpose::WindowState) -> Option<HostWindowId> {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     let st = V2_HOST_WINDOWS.lock();
     st.windows
         .iter()
-        .find(|w| w.window_state == Some(state))
+        .find(|w| rec_binding != Some(w.binding) && w.window_state == Some(state))
         .map(|w| w.host_id)
 }
 
 /// Resolves the bound Cranpose [`cranpose::WindowState`] for a mapped v2 [`HostWindowId`].
 pub fn v2_window_state(host_id: HostWindowId) -> Option<cranpose::WindowState> {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     let st = V2_HOST_WINDOWS.lock();
     st.windows
         .iter()
-        .find(|w| w.host_id == host_id)
+        .find(|w| rec_binding != Some(w.binding) && w.host_id == host_id)
         .and_then(|w| w.window_state)
 }
 
@@ -413,15 +428,19 @@ struct V2HostWindow {
 struct V2HostWindowsState {
     windows: Vec<V2HostWindow>,
     focused: Option<HostWindowId>,
+    saved_recovery_focus: Option<HostWindowId>,
     pending_raise: Option<HostWindowId>,
     layout_rev: u64,
+    synced_layout_rev: u64,
 }
 
 static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWindowsState {
     windows: Vec::new(),
     focused: None,
+    saved_recovery_focus: None,
     pending_raise: None,
     layout_rev: 1,
+    synced_layout_rev: 1,
 });
 
 fn v2_window_entries_locked(st: &V2HostWindowsState) -> Vec<V2WindowEntry> {
@@ -667,17 +686,61 @@ pub fn push_v2_event_by_host_id(
     false
 }
 
+/// Removes ONLY v2 host windows (top-level windows, dialogs, and popups) belonging to departing
+/// `binding`, preserving every sibling guest session's windows, dialogs, and focus untouched.
+pub fn purge_v2_binding(binding: Binding) -> bool {
+    let (removed_any, prev_focused, next_focused) = {
+        let mut st = V2_HOST_WINDOWS.lock();
+        let entries = v2_window_entries_locked(&st);
+        let (removed, next_foc) =
+            purge_v2_session_windows(&entries, st.focused, binding.surface);
+        if removed.is_empty() {
+            return false;
+        }
+        let prev_foc = st.focused;
+        st.windows.retain(|w| w.binding != binding);
+        if st
+            .saved_recovery_focus
+            .is_some_and(|hid| removed.contains(&hid))
+        {
+            st.saved_recovery_focus = None;
+        }
+        st.focused = next_foc;
+        if st
+            .pending_raise
+            .is_some_and(|hid| removed.contains(&hid))
+            || next_foc != prev_foc
+        {
+            st.pending_raise = next_foc;
+        }
+        st.layout_rev = st.layout_rev.wrapping_add(1);
+        (true, prev_foc, next_foc)
+    };
+    if removed_any {
+        if let Some(new_foc) = next_focused
+            && Some(new_foc) != prev_focused
+        {
+            let _ = focus_v2_window(new_foc);
+        }
+        crate::smp::wake_bsp();
+    }
+    removed_any
+}
+
 /// Returns `true` when the active foreground guest session (and not the catalog picker or
 /// explicit Windows Recovery Desktop) uses v2.
 pub fn foreground_uses_v2() -> bool {
-    if crate::win_agent_host::recovery_desktop_active() {
-        return false;
-    }
     let slot = windows();
     if slot.menu {
         return false;
     }
-    slot.items.last().is_some_and(|w| !w.v2.windows().is_empty())
+    let Some(w) = slot.items.last() else {
+        return false;
+    };
+    if crate::win_agent_host::recovery_desktop_binding() == Some(w.channel.id) {
+        return false;
+    }
+    !w.v2.windows().is_empty()
 }
 
 /// Drains any pending `META_OP_START_MOVE` drag request targeting a specific v2 [`HostWindowId`].
@@ -715,10 +778,14 @@ fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id:
 /// Global System Menu Bar, resolving installed application identity via `(binding, launch_id)`
 /// rather than the window's document title.
 pub fn v2_focused_label() -> Option<(HostWindowId, String, Binding)> {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     let (hid, binding, launch_id, app_id) = {
         let st = V2_HOST_WINDOWS.lock();
         let hid = st.focused?;
         let w = st.windows.iter().find(|w| w.host_id == hid)?;
+        if rec_binding == Some(w.binding) {
+            return None;
+        }
         (hid, w.binding, w.launch_id, w.app_id.clone())
     };
     let lbl = resolve_v2_window_app_label(binding, launch_id, &app_id);
@@ -770,12 +837,27 @@ pub fn resolve_v2_focus_target(host_id: HostWindowId) -> Option<HostWindowId> {
 }
 
 /// Activates a v2 Dock task button (or raises its active blocking modal dialog when blocked).
+/// If the target window belongs to a Windows guest currently showing Recovery Desktop, exits
+/// Recovery Desktop first so the floating v2 windows remount and receive focus cleanly.
 /// Returns the effective [`HostWindowId`] that received focus and should be raised in Cranpose.
 pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
     let eff = resolve_v2_focus_target(host_id)?;
-    {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
+    let exit_recovery = {
         let mut st = V2_HOST_WINDOWS.lock();
+        let hidden = rec_binding.is_some()
+            && st
+                .windows
+                .iter()
+                .any(|w| w.host_id == eff && rec_binding == Some(w.binding));
+        if hidden {
+            st.saved_recovery_focus = Some(eff);
+        }
         st.pending_raise = Some(eff);
+        hidden
+    };
+    if exit_recovery {
+        let _ = crate::win_agent_host::set_recovery_desktop(false);
     }
     set_v2_focus(Some(eff));
     Some(eff)
@@ -783,17 +865,17 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
 
 /// Consumes a pending programmatic Cranpose raise once the target window has a bound state.
 pub fn take_v2_pending_raise() -> Option<(HostWindowId, cranpose::WindowState)> {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     let mut st = V2_HOST_WINDOWS.lock();
     let hid = st.pending_raise?;
-    if !st.windows.iter().any(|w| w.host_id == hid) {
+    let Some(hw) = st.windows.iter().find(|w| w.host_id == hid) else {
         st.pending_raise = None;
         return None;
+    };
+    if rec_binding == Some(hw.binding) {
+        return None;
     }
-    let ws = st
-        .windows
-        .iter()
-        .find(|w| w.host_id == hid)
-        .and_then(|w| w.window_state)?;
+    let ws = hw.window_state?;
     st.pending_raise = None;
     Some((hid, ws))
 }
@@ -802,11 +884,17 @@ pub fn take_v2_pending_raise() -> Option<(HostWindowId, cranpose::WindowState)> 
 /// (`focused_window_id`, `managed_windows`, and `dock_tasks`), keeping legacy `/desktop`
 /// `focused`/`windows` fields unchanged.
 pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     let (focused_id, snap, dock_tasks) = {
         let st = V2_HOST_WINDOWS.lock();
         let entries = v2_window_entries_locked(&st);
-        let tasks = build_v2_dock_tasks(&entries, st.focused, 9);
-        (st.focused.map(|id| id.0), st.windows.clone(), tasks)
+        let visible_focused = st.focused.filter(|&hid| {
+            st.windows
+                .iter()
+                .any(|w| w.host_id == hid && rec_binding != Some(w.binding))
+        });
+        let tasks = build_v2_dock_tasks(&entries, visible_focused, 9);
+        (visible_focused.map(|id| id.0), st.windows.clone(), tasks)
     };
     let rows = snap
         .iter()
@@ -840,6 +928,7 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
                 "kind": kind,
                 "csd": w.csd,
                 "focused": focused_id == Some(w.host_id.0),
+                "hidden_by_recovery": rec_binding == Some(w.binding),
                 "x": w.rect.x as i32,
                 "y": w.rect.y as i32,
                 "w": w.rect.w as i32,
@@ -1337,6 +1426,96 @@ pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scr
     }
 }
 
+fn reconcile_recovery_desktop_transition(s: &mut UiShared) -> bool {
+    let cur_rev = crate::win_agent_host::recovery_ui_rev();
+    let prev_rev = LAST_RECOVERY_UI_REV.load(Ordering::Relaxed);
+    if cur_rev == prev_rev {
+        return false;
+    }
+    LAST_RECOVERY_UI_REV.store(cur_rev, Ordering::Relaxed);
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
+    if let Some(rb) = rec_binding {
+        let blurred_v2 = {
+            let mut st = V2_HOST_WINDOWS.lock();
+            let mut blurred = None;
+            if let Some(foc) = st.focused
+                && st.windows.iter().any(|w| w.host_id == foc && w.binding == rb)
+            {
+                if st.saved_recovery_focus.is_none() {
+                    st.saved_recovery_focus = Some(foc);
+                }
+                st.focused = None;
+                blurred = Some(foc);
+            }
+            if let Some(pr) = st.pending_raise
+                && st.windows.iter().any(|w| w.host_id == pr && w.binding == rb)
+            {
+                st.pending_raise = None;
+            }
+            for hw in &mut st.windows {
+                if hw.binding == rb {
+                    hw.window_state = None;
+                }
+            }
+            st.layout_rev = st.layout_rev.wrapping_add(1);
+            blurred
+        };
+        if let Some(old_foc) = blurred_v2 {
+            let _ = push_v2_event_by_host_id(old_foc, FOCUS, 0, 0, 0);
+        }
+        {
+            let mut slot = windows();
+            if let Some(pos) = slot.items.iter().position(|w| w.channel.id == rb) {
+                slot.items[pos].v2_modifiers = [false; 3];
+                let last = slot.items.len().saturating_sub(1);
+                if pos != last {
+                    slot.blur();
+                    let mut target = slot.items.remove(pos);
+                    target.drawn = 0;
+                    slot.items.push(target);
+                } else if let Some(w) = slot.items.last_mut() {
+                    w.drawn = 0;
+                }
+                slot.menu = false;
+            }
+        }
+        *DEDICATED_GUEST_WINDOW_STATE.lock() = None;
+        PENDING_GUEST_RAISE.store(true, Ordering::Relaxed);
+        s.desktop.close_popovers();
+        s.desktop.open_or_focus(AppId::Guest);
+        true
+    } else {
+        PENDING_GUEST_RAISE.store(false, Ordering::Relaxed);
+        *DEDICATED_GUEST_WINDOW_STATE.lock() = None;
+        let restored_foc = {
+            let mut st = V2_HOST_WINDOWS.lock();
+            let saved = st.saved_recovery_focus.take().or(st.focused);
+            let entries = v2_window_entries_locked(&st);
+            let next = resolve_v2_focus_after_sync(&entries, saved, &[], &[]).or_else(|| {
+                entries
+                    .iter()
+                    .rev()
+                    .find(|w| is_v2_focus_eligible(w.kind))
+                    .map(|w| resolve_blocking_modal(&entries, w.host_id))
+            });
+            st.focused = next;
+            if let Some(nf) = next {
+                if let Some(pos) = st.windows.iter().position(|w| w.host_id == nf) {
+                    let w = st.windows.remove(pos);
+                    st.windows.push(w);
+                }
+                st.pending_raise = Some(nf);
+            }
+            st.layout_rev = st.layout_rev.wrapping_add(1);
+            next
+        };
+        if let Some(nf) = restored_foc {
+            let _ = focus_v2_window(nf);
+        }
+        true
+    }
+}
+
 fn sync_v2_windows(
     s: &mut UiShared,
     hw_fb: &mut crate::fb::Framebuffer,
@@ -1344,6 +1523,7 @@ fn sync_v2_windows(
     show_cursor: bool,
     allow_fast_blit: bool,
 ) -> bool {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     let snaps = v2_windows_snapshot();
     // Resolve installed app labels before locking `V2_HOST_WINDOWS` to preserve lock ordering.
     let snap_labels: Vec<String> = snaps
@@ -1368,6 +1548,10 @@ fn sync_v2_windows(
 
     {
         let mut st = V2_HOST_WINDOWS.lock();
+        if st.synced_layout_rev != st.layout_rev {
+            st.synced_layout_rev = st.layout_rev;
+            changed = true;
+        }
         focused_before = st.focused;
         // Capture the focused owner chain BEFORE removing any unmapped windows so closing a
         // modal dialog (or a nested modal and its immediate owner together) restores focus to
@@ -1506,6 +1690,7 @@ fn sync_v2_windows(
                     && hw.frame_geom_h == frame.geom_h;
                 let can_fb = allow_fast_blit
                     && !changed
+                    && rec_binding != Some(sn.binding)
                     && same_size
                     && st.focused == Some(sn.host_id)
                     && !is_overlay
@@ -1523,12 +1708,35 @@ fn sync_v2_windows(
             }
         }
 
-        let cur_entries = v2_window_entries_locked(&st);
+        let cur_entries: Vec<V2WindowEntry> = st
+            .windows
+            .iter()
+            .filter(|w| rec_binding != Some(w.binding))
+            .map(|w| V2WindowEntry {
+                host_id: w.host_id,
+                session_id: w.binding.surface,
+                run_id: cranos_runtime::focus_contract::RunId(u64::from(w.launch_id)),
+                parent_host_id: w.parent_host_id,
+                kind: w.kind,
+                modal_scope: w.modal_scope,
+                app_label: w.app_label.clone(),
+                title: w.title.clone(),
+            })
+            .collect();
+        let visible_newly_mapped: Vec<HostWindowId> = newly_mapped
+            .iter()
+            .copied()
+            .filter(|&hid| {
+                st.windows
+                    .iter()
+                    .any(|w| w.host_id == hid && rec_binding != Some(w.binding))
+            })
+            .collect();
         let next_focused = resolve_v2_focus_after_sync(
             &cur_entries,
             focused_before,
             &prev_owner_chain,
-            &newly_mapped,
+            &visible_newly_mapped,
         );
         if next_focused != focused_before {
             st.focused = next_focused;
@@ -1545,6 +1753,7 @@ fn sync_v2_windows(
             }
             changed = true;
         }
+        st.synced_layout_rev = st.layout_rev;
     }
 
     if let Some(new_foc) = newly_focused {
@@ -1619,9 +1828,16 @@ fn sync_v2_windows(
 #[composable(no_skip)]
 pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
     let _ = revision;
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     let (wins, focused_id, layout_rev) = {
         let st = V2_HOST_WINDOWS.lock();
-        (st.windows.clone(), st.focused, st.layout_rev)
+        let visible: Vec<V2HostWindow> = st
+            .windows
+            .iter()
+            .filter(|w| rec_binding != Some(w.binding))
+            .cloned()
+            .collect();
+        (visible, st.focused, st.layout_rev)
     };
     for win in wins {
         let hid = win.host_id;
@@ -2397,6 +2613,7 @@ impl Drop for Lease {
         }
         slots.closed = Some(self.1.take().unwrap_or_default());
         drop(slots);
+        let _ = purge_v2_binding(self.0);
         crate::clipboard::unregister_container(self.0);
     }
 }
@@ -2908,6 +3125,7 @@ pub fn sync(
     show_cursor: bool,
     allow_fast_blit: bool,
 ) -> bool {
+    let recovery_changed = reconcile_recovery_desktop_transition(s);
     let mut slot = windows();
     let closed = slot.closed.take();
     if let Some(message) = closed.as_ref().filter(|s| !s.is_empty()) {
@@ -2916,26 +3134,37 @@ pub fn sync(
     let menu = slot.menu;
     let sessions_len = slot.items.len();
     let Some(w) = slot.items.last_mut() else {
-        if closed.is_none() { return false; }
-        s.desktop.close(AppId::Guest);
+        drop(slot);
+        let v2_changed = sync_v2_windows(s, hw_fb, ui, show_cursor, allow_fast_blit);
+        if closed.is_none() && !v2_changed && !recovery_changed {
+            return false;
+        }
+        if closed.is_some() {
+            s.desktop.close(AppId::Guest);
+        }
         s.notify();
         return true;
     };
     let id = w.channel.id;
+    let fg_uses_v2 = !menu
+        && crate::win_agent_host::recovery_desktop_binding() != Some(id)
+        && !w.v2.windows().is_empty();
     let now = cpu::now_nanos();
     w.max_tick_us = w.max_tick_us.max(now.saturating_sub(w.last_tick) / 1000);
     w.last_tick = now;
-    let mut changed = w.opening || closed.is_some();
+    let mut changed = w.opening || closed.is_some() || recovery_changed;
     let d = &mut s.desktop;
     if w.opening {
-        d.open_or_focus(AppId::Guest);
+        if !fg_uses_v2 {
+            d.open_or_focus(AppId::Guest);
+        }
         w.opening = false;
     }
-    w.focus(!menu && focused(d), now);
+    w.focus(!menu && !fg_uses_v2 && focused(d), now);
     let mut pending_frame = None;
     let mut can_fast_blit = false;
     let prev_size = w.size;
-    let top_chrome_meta = if !menu && d.is_visible(AppId::Guest) {
+    let top_chrome_meta = if !menu && !fg_uses_v2 && d.is_visible(AppId::Guest) {
         let host = d.windows[AppId::Guest.index()];
         let rect = if d.layout == crate::desktop::LayoutMode::Floating && !host.maximized {
             host.rect
@@ -3066,6 +3295,11 @@ pub fn sync(
         }
     }
     let v2_changed = sync_v2_windows(s, hw_fb, ui, show_cursor, allow_fast_blit);
+    if let Some(ws) = take_pending_guest_raise()
+        && ui.raise_window_by_state(ws)
+    {
+        changed = true;
+    }
     if changed || v2_changed {
         s.notify();
     }

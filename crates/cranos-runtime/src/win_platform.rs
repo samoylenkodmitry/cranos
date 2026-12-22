@@ -1582,22 +1582,28 @@ impl Ps2Controller {
 
     /// Injects a Linux evdev key event translated to Set 1 or raw Set 2 (matching `cfg` and `F0`).
     ///
-    /// Releases are always retained under queue pressure so modifiers cannot stick in the guest.
+    /// Releases for currently held keys are always retained under queue pressure (even while the
+    /// keyboard clock is temporarily stopped with `0xAD`), while unmatched releases (including
+    /// releases of presses dropped past capacity) are ignored to keep the queue strictly bounded.
     pub fn push_evdev_key(&mut self, evdev_code: u32, pressed: bool) {
-        if !self.kbd_scanning || (self.cfg & 0x10) != 0 {
-            return;
-        }
         let Some((extended, make)) = evdev_to_xt_set1(evdev_code) else {
             return;
         };
-        if pressed && self.pending_kbd.len() >= PS2_MAX_PENDING_KBD_PRESSES {
-            return;
-        }
         let bank = usize::from(extended);
         let bit = 1u128 << (make & 0x7F);
+        let was_held = (self.held_keys[bank] & bit) != 0;
         if pressed {
+            if !self.kbd_scanning
+                || (self.cfg & 0x10) != 0
+                || self.pending_kbd.len() >= PS2_MAX_PENDING_KBD_PRESSES
+            {
+                return;
+            }
             self.held_keys[bank] |= bit;
         } else {
+            if !was_held {
+                return;
+            }
             self.held_keys[bank] &= !bit;
         }
         self.pending_kbd.push_back((extended, make, pressed));
@@ -1651,13 +1657,15 @@ impl Ps2Controller {
         if next == self.mouse_buttons {
             return;
         }
+        if pressed && (!self.mouse_reporting || (self.cfg & 0x20) != 0) {
+            return;
+        }
         self.mouse_buttons = next;
-        if !self.mouse_reporting || (self.cfg & 0x20) != 0 {
+        if !self.mouse_reporting {
             self.wire_mouse_buttons = next;
             return;
         }
         if self.pending_aux.len() >= PS2_MAX_PENDING_AUX {
-            // Never drop a button state update under extreme burst pressure: coalesce with trailing Buttons.
             if let Some(PendingAux::Buttons(last)) = self.pending_aux.back_mut() {
                 *last = next;
             } else {
@@ -1687,20 +1695,17 @@ impl Ps2Controller {
     /// Handles host window focus transitions (`FOCUS(0)` / `FOCUS(1)`).
     ///
     /// Always resets the pointer delta anchor so re-entering the window cannot jump from a stale
-    /// coordinate, and on focus loss (`focused == false`) synthesizes paired break scancodes and a
-    /// button-release packet for every key and button currently held by the guest.
+    /// coordinate, and on focus loss (`focused == false`) queues paired break scancodes and a
+    /// button-release packet for every previously delivered key and button (even if the port clock
+    /// is currently stopped via `0xAD`/`0xA7`, so re-enabling via `0xAE`/`0xA8` delivers them).
     pub fn on_focus_change(&mut self, focused: bool) {
         self.last_mouse_xy = None;
         if focused {
             return;
         }
-        let kbd_active = self.kbd_scanning && (self.cfg & 0x10) == 0;
         for bank in 0..2usize {
             let mut mask = self.held_keys[bank];
             self.held_keys[bank] = 0;
-            if !kbd_active {
-                continue;
-            }
             while mask != 0 {
                 let make = mask.trailing_zeros() as u8;
                 mask &= mask - 1;
@@ -1709,10 +1714,10 @@ impl Ps2Controller {
         }
         if self.mouse_buttons != 0 {
             self.mouse_buttons = 0;
-            if self.mouse_reporting && (self.cfg & 0x20) == 0 {
-                self.pending_aux.push_back(PendingAux::Buttons(0));
+            if let Some(PendingAux::Buttons(last)) = self.pending_aux.back_mut() {
+                *last = 0;
             } else {
-                self.wire_mouse_buttons = 0;
+                self.pending_aux.push_back(PendingAux::Buttons(0));
             }
         }
         self.pump_pending();

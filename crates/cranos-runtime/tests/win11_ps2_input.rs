@@ -389,3 +389,61 @@ fn large_jumps_wheel_32_burst_releases_and_raw_set2_stay_lossless() {
     }
     assert_eq!(raw_set2, vec![0x1C, 0xF0, 0x1C, 0xE0, 0x75, 0xE0, 0xF0, 0x75]);
 }
+
+#[test]
+fn clock_stopped_focus_loss_delivers_releases_on_reenable_and_overflow_pairs_stay_balanced() {
+    // 1. Ctrl down delivered -> 0xAD (disable kbd clock) -> FOCUS(0) -> 0xAE (enable kbd clock) -> 0x9D delivered.
+    let mut ps2 = Ps2Controller::new();
+    ps2.push_evdev_key(29, true);
+    assert_eq!(ps2.take_pending_irq(), Some(1));
+    assert_eq!(ps2.read_data(), 0x1D);
+    assert_eq!(ps2.take_pending_irq(), None);
+
+    ps2.write_cmd(0xAD);
+    ps2.on_focus_change(false);
+    assert_eq!(ps2.read_status() & 0x01, 0, "clock stopped: release must wait in pending queue");
+    assert_eq!(ps2.take_pending_irq(), None);
+
+    ps2.write_cmd(0xAE);
+    assert_eq!(ps2.take_pending_irq(), Some(1));
+    assert_eq!(ps2.read_data(), 0x9D);
+    assert_eq!(ps2.take_pending_irq(), None);
+
+    // 2. Left button down delivered -> 0xA7 (disable aux clock) -> FOCUS(0) -> 0xA8 (enable aux clock) -> release delivered.
+    ps2.push_mouse_button(272, true);
+    assert_eq!(ps2.take_pending_irq(), Some(12));
+    assert_eq!(ps2.read_data(), 0x09);
+    assert_eq!(ps2.read_data(), 0x00);
+    assert_eq!(ps2.read_data(), 0x00);
+    assert_eq!(ps2.take_pending_irq(), None);
+
+    ps2.write_cmd(0xA7);
+    ps2.on_focus_change(false);
+    assert_eq!(ps2.read_status() & 0x01, 0, "aux clock stopped: button release must wait");
+    assert_eq!(ps2.take_pending_irq(), None);
+
+    ps2.write_cmd(0xA8);
+    assert_eq!(ps2.take_pending_irq(), Some(12));
+    assert_eq!(ps2.read_data(), 0x08);
+    assert_eq!(ps2.read_data(), 0x00);
+    assert_eq!(ps2.read_data(), 0x00);
+    assert_eq!(ps2.take_pending_irq(), None);
+
+    // 3. 400 press/release pairs without reading: dropped presses must also skip their unmatched releases.
+    let mut flood = Ps2Controller::new();
+    for _ in 0..400 {
+        flood.push_evdev_key(30, true);
+        flood.push_evdev_key(30, false);
+    }
+    let mut makes = 0usize;
+    let mut breaks = 0usize;
+    while (flood.read_status() & 0x01) != 0 {
+        match flood.read_data() {
+            0x1E => makes += 1,
+            0x9E => breaks += 1,
+            other => panic!("unexpected scancode {other:#x}"),
+        }
+    }
+    assert!(makes > 0 && makes <= 180, "makes must be bounded, got {makes}");
+    assert_eq!(makes, breaks, "every delivered make must match exactly one break");
+}

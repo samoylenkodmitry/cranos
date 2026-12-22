@@ -562,9 +562,15 @@ pub struct ImageUse {
 }
 
 /// Returns the image name of an installed package. Two packages never share a name, also on a
-/// volume that ignores case: `_` starts an escape for each character outside of `[a-z0-9-]`.
+/// volume that ignores case. A name with another character than `[a-z0-9-]` gets the `pkg2_`
+/// prefix and escapes. Older installs replaced these characters by `_` below `pkg_`, so the
+/// package of such an image is unknown.
 pub fn package_image(package: &str) -> String {
-    let mut image = String::from("pkg_");
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    if package.chars().all(plain) {
+        return format!("pkg_{package}");
+    }
+    let mut image = String::from("pkg2_");
     for c in package.chars() {
         match c {
             '_' => image.push_str("__"),
@@ -964,7 +970,9 @@ mod tests {
     fn each_package_has_its_own_valid_image_name() {
         assert_eq!(package_image("firefox"), "pkg_firefox");
         assert_eq!(package_image("7zip-gui"), "pkg_7zip-gui");
-        assert_eq!(package_image("gtk+3.0@x_z"), "pkg_gtk_p3_d0_ax__z");
+        assert_eq!(package_image("gtk+3.0@x_z"), "pkg2_gtk_p3_d0_ax__z");
+        // An older install of "pkg+lib" is pkg_pkg_lib. No package takes that image over.
+        assert_eq!(package_image("pkg+lib"), "pkg2_pkg_plib");
         let packages = ["a_b", "a.b", "a+b", "a@b", "a-b", "ab", "a_.b", "a._b", "a_db", "a__b", "a_pb"];
         for (n, package) in packages.iter().enumerate() {
             assert!(plan_install(&[], &package_image(package)).is_ok());

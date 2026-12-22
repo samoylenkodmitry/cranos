@@ -172,6 +172,8 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
             if src.is_file():
                 img.put(src, script)
         img.put(HERE / "pkgbuilder.sh", "apps/pkgbuilder.sh")
+        # The kernel looks for this file before it sends an image name and a program name.
+        img.write("cran-install-names-v1", "1\n")
         (tree / "apps/pkgbuilder.sh").chmod(0o755)
         img.write("apps/pkgbuilder.x11", "")
 

@@ -1231,6 +1231,11 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
 
 
 class TestPackageBuilder(unittest.TestCase):
+    def test_the_kernel_and_the_builder_agree_on_the_names_marker(self):
+        kernel = (HERE.parents[1] / "crates/cranos-kernel/src/app_installer.rs").read_text(encoding="utf-8")
+        marker = re.search(r'BUILDER_NAMES_MARKER: &str = "([^"]+)"', kernel)[1]
+        self.assertIn(f'img.write("{marker}"', (HERE / "build_pkgbuilder.py").read_text(encoding="utf-8"))
+
     def test_a_builder_without_venus_keeps_the_image_of_a_gpu_container(self):
         if subprocess.run(["bash", "-c", "type readarray"], capture_output=True).returncode:
             self.skipTest("needs bash 4")

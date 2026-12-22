@@ -17,6 +17,8 @@ use cranos_runtime::linux_app::{InstalledEntry, package_image, plan_install};
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, live_window, system_config, web};
 
+/// `build_pkgbuilder.py` adds this file with a `pkgbuilder.sh` that obeys the names in a job.
+const BUILDER_NAMES_MARKER: &str = "cran-install-names-v1";
 pub const INSTALL_JOB_ESP_PATH: &str = "/esp/CRANINST.JSN";
 pub const INSTALL_DONE_ESP_PATH: &str = "/esp/CRANINST.OK";
 pub const INSTALL_DONE_VOL_PATH: &str = "/vol0/cranos/CRANINST.OK";
@@ -457,6 +459,7 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     }
     let image = package_image(&opts.package);
     let used = plan_install(&live_window::catalog(), &image)?;
+    let needs_names = used.program.is_some() || !image.starts_with("pkg_");
     let job_id = {
         let mut st = STATE.lock();
         st.job_seq = st.job_seq.saturating_add(1);
@@ -507,6 +510,11 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         .get(builder_idx)
         .cloned()
         .ok_or_else(|| String::from("pkgbuilder catalog entry missing"))?;
+    // An older builder ignores the image and program names in the job. It could replace the image
+    // of another package, or build an image without the program of the existing entry.
+    if needs_names && !ext4::container_image_has_root_file(&builder_entry.disk(), BUILDER_NAMES_MARKER) {
+        return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
+    }
     builder_entry.memory_mib = builder_entry.memory_mib.max(8192);
     builder_entry.vcpus = builder_entry.vcpus.max(4);
     builder_entry

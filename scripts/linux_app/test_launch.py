@@ -485,6 +485,8 @@ sys.exit(4)
             ({}, "exec sleep 5", ".3", "X server ended with status 4"),
             (wayland, "sleep .3; exit 7", "5", "observer ended with status 7"),
             (wayland, "exec sleep 5", ".3", "wl_headless ended with status 4"),
+            # The Venus test observer passes with status 0.
+            (wayland, "sleep .3; exit 0", "5", None),
         ):
             with self.subTest(reason=reason), tempfile.TemporaryDirectory(dir="/tmp") as td:
                 root = Path(td)
@@ -502,7 +504,8 @@ sys.exit(4)
                          "SERVER_SECONDS": seconds, **env},
                     text=True, capture_output=True, timeout=10)
                 self.assertEqual((result.returncode, result.stdout.splitlines()),
-                                 (13, ["client output", reason]), result.stderr)
+                                 (13, ["client output", reason]) if reason else (0, ["client output"]),
+                                 result.stderr)
 
     def test_display_needs_a_live_process_and_socket(self):
         session = (HERE / "session.sh").read_text(encoding="utf-8")

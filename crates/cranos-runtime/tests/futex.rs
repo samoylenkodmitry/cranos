@@ -257,3 +257,52 @@ fn timeout_vs_wake_race_resolves_once_and_reuses_tiny_table() {
         assert_eq!(table.active_waiters(), 0);
     }
 }
+
+#[test]
+fn tight_poller_does_not_starve_wait_and_wake() {
+    use core::sync::atomic::AtomicBool;
+
+    // Reproduces the 16-core multi-CCD Zen 2 starvation scenario: a tight
+    // `waiting_on()` poller continuously acquiring/releasing the table lock
+    // must never starve a waiter parking on an unchanged word or its waker.
+    let table = Arc::new(FutexTable::<16>::new());
+    let word = Arc::new(AtomicU32::new(7));
+    let done = Arc::new(AtomicBool::new(false));
+    let t_poll = Arc::clone(&table);
+    let w_poll = Arc::clone(&word);
+    let d_poll = Arc::clone(&done);
+    let poller = thread::spawn(move || {
+        let mut polls = 0u64;
+        while !d_poll.load(Ordering::Relaxed) {
+            let _ = t_poll.waiting_on(w_poll.as_ptr());
+            polls += 1;
+        }
+        polls
+    });
+
+    let start = Instant::now();
+    for round in 0..200u32 {
+        let t_w = Arc::clone(&table);
+        let w_w = Arc::clone(&word);
+        let waiter = thread::spawn(move || unsafe {
+            let ts = Timespec {
+                tv_sec: 2,
+                tv_nsec: 0,
+            };
+            t_w.wait(w_w.as_ptr(), 7, Some(ts), FUTEX_RELATIVE_TIMEOUT, || {
+                start.elapsed().as_nanos() as u64
+            })
+        });
+
+        while table.waiting_on(word.as_ptr()) == 0 {
+            core::hint::spin_loop();
+        }
+        assert_eq!(table.wake(word.as_ptr(), 1), 1, "round {round}: expected wake");
+        assert_eq!(waiter.join().unwrap(), 0, "round {round}: waiter timed out under poller contention");
+    }
+
+    done.store(true, Ordering::Release);
+    let polls = poller.join().unwrap();
+    assert!(polls > 0);
+    assert_eq!(table.active_waiters(), 0);
+}

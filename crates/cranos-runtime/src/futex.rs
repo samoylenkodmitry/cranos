@@ -8,7 +8,7 @@
 //! - Zero heap allocation, zero TLS dependency, zero logging recursion.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering, fence};
 
 /// Flag for [`FutexTable::wait`] indicating `timeout` is relative to `now_ns`.
 pub const FUTEX_RELATIVE_TIMEOUT: u32 = 1;
@@ -47,27 +47,26 @@ impl WaiterSlot {
     }
 }
 
+/// Fair FIFO ticket spinlock preventing cross-CCX/CCD starvation under heavy
+/// multi-core contention (e.g., a hot `waiting_on()` poller alongside `wait()`).
 struct TableLock {
-    locked: AtomicBool,
+    next_ticket: AtomicU32,
+    now_serving: AtomicU32,
 }
 
 impl TableLock {
     const fn new() -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            next_ticket: AtomicU32::new(0),
+            now_serving: AtomicU32::new(0),
         }
     }
 
     #[inline]
     fn lock(&self) {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            while self.locked.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
-            }
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        while self.now_serving.load(Ordering::Acquire) != ticket {
+            core::hint::spin_loop();
         }
         // Full barrier so store-then-wake / load-then-wait pairs stay ordered on weak memory models.
         fence(Ordering::SeqCst);
@@ -75,7 +74,8 @@ impl TableLock {
 
     #[inline]
     fn unlock(&self) {
-        self.locked.store(false, Ordering::Release);
+        let next = self.now_serving.load(Ordering::Relaxed).wrapping_add(1);
+        self.now_serving.store(next, Ordering::Release);
     }
 }
 

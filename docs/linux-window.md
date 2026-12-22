@@ -57,7 +57,7 @@ The [host test](../scripts/linux_app/test_pkgbuilder.py) runs the installer scri
 ```sh
 bash scripts/linux_app/render_initrd.sh 6.18.65-1-lts dist/linux/CRANOSBL.CPO
 bash scripts/storage_service/build_storage_initrd.sh dist/linux/STORAGE.CPO
-python3 scripts/test_app_installer.py --efi dist/cranos.efi --kernel /cranos/vmlinuz-cranos-app \
+python3 scripts/test_app_installer.py --efi dist/cranos.efi --kernel dist/linux-app-6.18.65/bzImage \
   --initrd dist/linux/CRANOSBL.CPO --storage-initrd dist/linux/STORAGE.CPO \
   --builder dist/linux/pkgbuilder/pkgbuilder.img --capture dist/linux/installer-test \
   --altered /var/cache/pacman/pkg/adwaita-cursors-51.0-1-any.pkg.tar.zst

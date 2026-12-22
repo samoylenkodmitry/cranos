@@ -115,7 +115,9 @@ python3 scripts/test_linux_app.py --efi dist/cranos.efi \
   --bundle dist/linux/group --capture dist/linux/group-test --web --parallel --shared
 ```
 
-The test gives QEMU 8 GiB. It checks input after a focus change and cancellation of a third guest. It closes the oldest guest first and verifies that the surviving program accepts more input. It prints the guest memory after each step. The shared test checks both programs in one guest. It uses Alt+Tab to change the focus.
+The test gives QEMU 8 GiB. It checks input after a focus change and cancellation of a third guest. It closes the oldest guest first and verifies that the surviving program accepts more input. It prints the guest memory after each step.
+
+The `--parallel --shared` test keeps the dedicated XCalc open while Chrome and a second XCalc share one guest. It uses Alt+Tab inside that guest. It closes Chrome and switches between the calculators. Each calculator must keep its own value. Only the shared guest has web access. The dedicated calculator must accept keyboard input after the shared guest closes. The `--shared` option alone tests the group in one guest.
 
 ## Public web access
 

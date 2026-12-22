@@ -211,6 +211,7 @@ pub enum UiAction {
     PlayAudioTestChime,
     LaunchAppRecord(String),
     RefreshApps,
+    SetWinRecoveryDesktop(bool),
     WarmBaseContainer(String),
     TriggerScreenshot,
     HotkeyStartRecord(String),
@@ -3247,11 +3248,14 @@ pub fn CranosApp(handle: UiHandle) {
 
                                 {
                                     let (_, reg_apps, _) = crate::app_registry::snapshot();
-                                    let win_apps: Vec<_> = reg_apps
+                                    let mut win_apps: Vec<_> = reg_apps
                                         .into_iter()
                                         .filter(|a| a.source == cranos_runtime::app_model::AppSource::Windows)
-                                        .take(8)
                                         .collect();
+                                    win_apps.sort_by_key(|a| {
+                                        u8::from(a.backend != cranos_runtime::app_model::AppBackend::Windows11Vm)
+                                    });
+                                    win_apps.truncate(8);
                                     if !win_apps.is_empty() {
                                         Text(
                                             "WINDOWS & STEAM APPS",
@@ -3711,7 +3715,12 @@ pub fn CranosApp(handle: UiHandle) {
                     {
                         let s_cm = Rc::clone(&s_ws);
                         let active_sessions = crate::live_window::active_sessions_info();
-                        let h = (196.0 + 34.0 * active_sessions.len().min(6) as f32)
+                        let win_agent_vm_running = crate::svm_uefi::is_running()
+                            && crate::svm_uefi::is_agent_mode_enabled();
+                        let win_recovery_open = crate::win_agent_host::recovery_desktop_active();
+                        let h = (196.0
+                            + 34.0 * active_sessions.len().min(6) as f32
+                            + if win_agent_vm_running { 40.0 } else { 0.0 })
                             .min(ws_h - 16.0);
                         let cm_cfg = WindowConfig::borderless("__container_menu", 284.0, h)
                             .with_position(210.0, TOP_BAR_H + 8.0)
@@ -3820,6 +3829,34 @@ pub fn CranosApp(handle: UiHandle) {
                                             let mut sh = s_rel.borrow_mut();
                                             sh.desktop.close_popovers();
                                             sh.actions.push(UiAction::StartGuest(Some(app_idx), tmp_mode));
+                                            sh.notify();
+                                        },
+                                    );
+                                }
+                                if win_agent_vm_running {
+                                    let s_rec = Rc::clone(&s_cm);
+                                    let next_open = !win_recovery_open;
+                                    DeBtn(
+                                        if win_recovery_open {
+                                            String::from("Return to App Windows")
+                                        } else {
+                                            String::from("Open Recovery Desktop")
+                                        },
+                                        if win_recovery_open {
+                                            Color::from_rgb_u8(16, 78, 52)
+                                        } else {
+                                            Color::from_rgb_u8(78, 56, 16)
+                                        },
+                                        if win_recovery_open {
+                                            accent_green
+                                        } else {
+                                            accent_amber
+                                        },
+                                        move || {
+                                            let mut sh = s_rec.borrow_mut();
+                                            sh.desktop.close_popovers();
+                                            sh.actions
+                                                .push(UiAction::SetWinRecoveryDesktop(next_open));
                                             sh.notify();
                                         },
                                     );

@@ -95,6 +95,8 @@ const MOUSEEVENTF_WHEEL: DWORD = 0x0800;
 const MOUSEEVENTF_ABSOLUTE: DWORD = 0x8000;
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
+const ERROR_ALREADY_EXISTS: DWORD = 183;
+const ATTACH_PARENT_PROCESS: DWORD = u32::MAX;
 
 static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
 static SESSION_LOGOFF: AtomicBool = AtomicBool::new(false);
@@ -283,6 +285,12 @@ unsafe extern "system" {
     fn ResumeThread(hThread: HANDLE) -> DWORD;
     fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
     fn GetLastError() -> DWORD;
+    fn CreateMutexW(
+        lpMutexAttributes: *mut c_void,
+        bInitialOwner: BOOL,
+        lpName: *const u16,
+    ) -> HANDLE;
+    fn AttachConsole(dwProcessId: DWORD) -> BOOL;
 }
 
 #[link(name = "advapi32")]
@@ -1320,4 +1328,43 @@ pub fn dispatch_win_event(
         }
         _ => {}
     }
+}
+
+/// Per-session named Win32 mutex preventing duplicate interactive `cranos-win-agent.exe`
+/// instances across logon autostart and manual troubleshooting runs.
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    pub fn acquire(name: &str) -> Result<Option<Self>, DWORD> {
+        let wide = to_wide_nul(name);
+        let h = unsafe { CreateMutexW(null_mut(), FALSE, wide.as_ptr()) };
+        if h.is_null() {
+            return Err(unsafe { GetLastError() });
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(h);
+            }
+            return Ok(None);
+        }
+        Ok(Some(Self { handle: h }))
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = null_mut();
+        }
+    }
+}
+
+/// Attaches stdout/stderr to the parent console when launched interactively with `--console`.
+pub fn attach_parent_console() -> bool {
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
 }

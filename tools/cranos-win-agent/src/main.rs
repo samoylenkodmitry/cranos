@@ -5,6 +5,8 @@
 //! metadata and concurrent `PrintWindow` frames, dispatches targeted input and graceful
 //! cancellable `WM_CLOSE`, and launches per-`run_id` Windows apps inside Job Objects.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(windows)]
 mod win32;
 
@@ -22,33 +24,84 @@ fn main() {
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
     use cranos_win_agent::proto::{
-        AGENT_STREAM_MAGIC, GuestSessionState, HostFrame, HostFrameDecoder, META_FLAG_CSD,
-        META_FLAG_RESIZABLE, META_OP_MAP, META_OP_UNMAP, META_OP_UPDATE, WindowContinuityProof,
-        WindowMetaV2, copy_c_utf8, encode_heartbeat_ack, encode_hello, encode_launch_failed,
-        encode_launch_started, encode_run_exited, encode_session_state, encode_win_frame,
-        encode_win_meta, select_wire_frame,
+        AGENT_STREAM_MAGIC, DEFAULT_MAX_LOG_BYTES, GuestSessionState, HostFrame, HostFrameDecoder,
+        META_FLAG_CSD, META_FLAG_RESIZABLE, META_OP_MAP, META_OP_UNMAP, META_OP_UPDATE,
+        WindowContinuityProof, WindowMetaV2, append_bounded_log, copy_c_utf8, encode_heartbeat_ack,
+        encode_hello, encode_launch_failed, encode_launch_started, encode_run_exited,
+        encode_session_state, encode_win_frame, encode_win_meta, parse_cli_args,
+        select_wire_frame,
     };
 
     use win32::{
-        CapturedPixels, DiscoveredWin, RunTracker, SessionMonitor, capture_window_bgra,
-        dispatch_win_event, enumerate_visible_windows, query_session_identity,
+        CapturedPixels, DiscoveredWin, RunTracker, SessionMonitor, SingleInstanceGuard,
+        attach_parent_console, capture_window_bgra, dispatch_win_event, enumerate_visible_windows,
+        query_session_identity,
     };
 
-    let mut addr = String::from("10.77.0.1:47701");
-    let mut include_unmanaged = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--addr"
-            && let Some(v) = args.next()
-        {
-            addr = v;
-        } else if arg == "--include-unmanaged" {
-            include_unmanaged = true;
+    struct AgentLogger {
+        path: Option<std::path::PathBuf>,
+        mirror_stderr: bool,
+        start: Instant,
+    }
+
+    impl AgentLogger {
+        fn new(explicit_path: Option<String>, mirror_stderr: bool) -> Self {
+            let path = explicit_path.map(std::path::PathBuf::from).or_else(|| {
+                std::env::var_os("LOCALAPPDATA").map(|base| {
+                    std::path::PathBuf::from(base)
+                        .join("CranOS")
+                        .join("win-agent.log")
+                })
+            });
+            Self {
+                path,
+                mirror_stderr,
+                start: Instant::now(),
+            }
+        }
+
+        fn log(&self, msg: &str) {
+            let line = format!("[{:>8}ms] {}", self.start.elapsed().as_millis(), msg);
+            if self.mirror_stderr {
+                eprintln!("{line}");
+            }
+            if let Some(ref p) = self.path {
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let existing = std::fs::read_to_string(p).unwrap_or_default();
+                let next = append_bounded_log(&existing, &line, DEFAULT_MAX_LOG_BYTES);
+                let _ = std::fs::write(p, next);
+            }
         }
     }
 
+    let opts = parse_cli_args(std::env::args().skip(1));
+    let console_attached = opts.attach_console && attach_parent_console();
+    let logger = AgentLogger::new(opts.log_path.clone(), console_attached);
+
+    let _single_instance = match SingleInstanceGuard::acquire("Local\\CranOSWinAgentV1") {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            logger.log("another cranos-win-agent instance is already active in this session; exiting");
+            return;
+        }
+        Err(code) => {
+            logger.log(&format!(
+                "single-instance mutex creation failed (win32 error {code}); continuing"
+            ));
+            None
+        }
+    };
+
+    let addr = opts.addr;
+    let include_unmanaged = opts.include_unmanaged;
+
     let monitor = SessionMonitor::new();
     let (win_session_id, user_sid_hash) = query_session_identity();
+    logger.log(&format!(
+        "starting cranos-win-agent addr={addr} session_id={win_session_id} include_unmanaged={include_unmanaged}"
+    ));
     let mut runs = RunTracker::new();
     let capture_pool: CapturePool<u64, CapturedPixels> = CapturePool::new(DEFAULT_CAPTURE_WORKERS);
 
@@ -129,6 +182,7 @@ fn main() {
         backoff_ms = 250;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_nonblocking(true);
+        logger.log(&format!("connected to gateway {addr}"));
 
         boot_nonce = boot_nonce.wrapping_add(1);
         let live_snapshot: Vec<(u64, WindowContinuityProof)> = windows_by_hwnd
@@ -174,10 +228,13 @@ fn main() {
 
             while let Ok(Some(frame)) = decoder.pop() {
                 match frame {
-                    HostFrame::HelloAck { .. } => {
+                    HostFrame::HelloAck { agent_gen, .. } => {
                         hello_acked = true;
                         let st = monitor.current_state();
                         last_state = Some(st);
+                        logger.log(&format!(
+                            "hello acked gen={agent_gen} initial_state={st:?}"
+                        ));
                         tx_queue.extend_from_slice(&encode_session_state(
                             st,
                             win_session_id,
@@ -224,10 +281,16 @@ fn main() {
                         working_dir,
                     } => match runs.launch_app(run_id, &exe_path, &args, &working_dir) {
                         Ok(pid) => {
+                            logger.log(&format!(
+                                "launched run_id={run_id} pid={pid} exe={exe_path}"
+                            ));
                             tx_queue
                                 .extend_from_slice(&encode_launch_started(req_id, run_id, pid));
                         }
                         Err((code, msg)) => {
+                            logger.log(&format!(
+                                "launch failed run_id={run_id} exe={exe_path} code={code}: {msg}"
+                            ));
                             tx_queue.extend_from_slice(&encode_launch_failed(
                                 req_id, run_id, code, &msg,
                             ));
@@ -453,6 +516,7 @@ fn main() {
             std::thread::sleep(Duration::from_millis(4));
         }
 
+        logger.log("gateway connection closed; reconnecting");
         std::thread::sleep(Duration::from_millis(250));
     }
 }

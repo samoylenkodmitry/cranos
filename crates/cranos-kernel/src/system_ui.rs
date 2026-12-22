@@ -360,20 +360,65 @@ pub fn SystemWindowView(
                                 );
                             }
 
-                            // Windows apps & Steam games
-                            let win_apps: Vec<_> = all_apps
+                            // Windows apps & Steam games (managed Windows 11 VM entries first)
+                            let mut win_apps: Vec<_> = all_apps
                                 .iter()
                                 .filter(|a| a.source == AppSource::Windows)
                                 .cloned()
                                 .collect();
-                            Text(
-                                format!(
-                                    "Windows Apps & Steam Games ({})  ·  Win11 VM: {}",
-                                    win_apps.len(),
-                                    if win11_avail { "Ready" } else { "OVMF/disk missing" }
-                                ),
-                                Modifier::empty(),
-                                de_txt(accent_amber, 12.5),
+                            win_apps.sort_by_key(|a| u8::from(a.backend != AppBackend::Windows11Vm));
+                            let win_agent_vm_running = crate::svm_uefi::is_running()
+                                && crate::svm_uefi::is_agent_mode_enabled();
+                            let win_recovery_open =
+                                crate::win_agent_host::recovery_desktop_active();
+                            let sh_win_hdr = Rc::clone(&sh_a);
+                            let win_hdr_lbl = format!(
+                                "Windows Apps & Steam Games ({})  ·  Win11 VM: {}",
+                                win_apps.len(),
+                                if win11_avail {
+                                    "Managed image ready"
+                                } else {
+                                    "OVMF or managed win11.img missing"
+                                }
+                            );
+                            Row(
+                                Modifier::empty().fill_max_width(),
+                                RowSpec::default()
+                                    .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                    .vertical_alignment(VerticalAlignment::CenterVertically),
+                                move || {
+                                    Text(
+                                        win_hdr_lbl.clone(),
+                                        Modifier::empty(),
+                                        de_txt(accent_amber, 12.5),
+                                    );
+                                    if win_agent_vm_running {
+                                        let s_rec = Rc::clone(&sh_win_hdr);
+                                        let next_open = !win_recovery_open;
+                                        DeBtn(
+                                            if win_recovery_open {
+                                                String::from("Return to App Windows")
+                                            } else {
+                                                String::from("Open Recovery Desktop")
+                                            },
+                                            if win_recovery_open {
+                                                Color::from_rgb_u8(16, 78, 52)
+                                            } else {
+                                                Color::from_rgb_u8(78, 56, 16)
+                                            },
+                                            if win_recovery_open {
+                                                accent_green
+                                            } else {
+                                                accent_amber
+                                            },
+                                            move || {
+                                                s_rec.borrow_mut().actions.push(
+                                                    UiAction::SetWinRecoveryDesktop(next_open),
+                                                );
+                                            },
+                                        );
+                                    }
+                                },
                             );
                             if win_apps.is_empty() {
                                 Text(
@@ -481,28 +526,74 @@ pub fn SystemWindowView(
                                                         },
                                                     );
                                                 }
-                                                let s2 = Rc::clone(&sh_r);
-                                                let mut next_app = a_tog.clone();
-                                                let next_lbl = if a_tog.backend == AppBackend::Windows11Vm {
-                                                    String::from("Use Linux + Wine")
-                                                } else {
-                                                    String::from("Use Windows 11 VM")
-                                                };
-                                                DeBtn(
-                                                    next_lbl,
-                                                    Color::from_rgb_u8(34, 42, 68),
-                                                    accent_amber,
-                                                    move || {
-                                                        next_app.backend = if next_app.backend == AppBackend::Windows11Vm {
-                                                            AppBackend::LinuxWine
-                                                        } else {
-                                                            AppBackend::Windows11Vm
-                                                        };
-                                                        s2.borrow_mut().actions.push(UiAction::UpdateConfig(
-                                                            ConfigChange::UpsertApp(next_app.clone()),
-                                                        ));
-                                                    },
-                                                );
+                                                let ps_tog = ps_w.clone();
+                                                let trimmed_cmd =
+                                                    a_tog.command.trim().trim_matches('"').trim();
+                                                let is_host_volume = trimmed_cmd
+                                                    .split_once(':')
+                                                    .is_some_and(|(drive, _)| {
+                                                        drive.len() != 1
+                                                            || !drive.as_bytes()[0]
+                                                                .is_ascii_alphabetic()
+                                                    });
+                                                let can_use_wine = a_tog.steam_app_id.is_some()
+                                                    || trimmed_cmd.starts_with('/')
+                                                    || is_host_volume
+                                                    || a_tog
+                                                        .library_root
+                                                        .as_deref()
+                                                        .is_some_and(|r| r.trim().starts_with('/'));
+                                                let show_recovery_toggle =
+                                                    (can_use_wine && a_tog.backend == AppBackend::Windows11Vm)
+                                                        || (!can_use_wine
+                                                            && a_tog.backend != AppBackend::Windows11Vm);
+                                                if show_recovery_toggle {
+                                                    let s2 = Rc::clone(&sh_r);
+                                                    let mut next_app = a_tog.clone();
+                                                    let next_lbl = if a_tog.backend == AppBackend::Windows11Vm {
+                                                        String::from("Use Linux + Wine")
+                                                    } else {
+                                                        String::from("Use Windows 11 VM")
+                                                    };
+                                                    DeBtn(
+                                                        next_lbl,
+                                                        Color::from_rgb_u8(34, 42, 68),
+                                                        accent_amber,
+                                                        move || {
+                                                            if next_app.backend == AppBackend::Windows11Vm {
+                                                                next_app.backend = AppBackend::LinuxWine;
+                                                                if let ContainerTarget::Assigned(ref pid) = next_app.container_target
+                                                                    && !ps_tog.iter().any(|p| {
+                                                                        p.id == *pid
+                                                                            && !cranos_runtime::app_model::is_windows_vm_profile(p)
+                                                                    })
+                                                                {
+                                                                    next_app.container_target = ContainerTarget::AnyShared;
+                                                                }
+                                                            } else {
+                                                                next_app.backend = AppBackend::Windows11Vm;
+                                                                if let ContainerTarget::Assigned(ref pid) = next_app.container_target
+                                                                    && !ps_tog.iter().any(|p| {
+                                                                        p.id == *pid
+                                                                            && cranos_runtime::app_model::is_windows_vm_profile(p)
+                                                                    })
+                                                                {
+                                                                    next_app.container_target = ps_tog
+                                                                        .iter()
+                                                                        .find(|p| {
+                                                                            p.shared
+                                                                                && cranos_runtime::app_model::is_windows_vm_profile(p)
+                                                                        })
+                                                                        .map(|p| ContainerTarget::Assigned(p.id.clone()))
+                                                                        .unwrap_or(ContainerTarget::AnyShared);
+                                                                }
+                                                            }
+                                                            s2.borrow_mut().actions.push(UiAction::UpdateConfig(
+                                                                ConfigChange::UpsertApp(next_app.clone()),
+                                                            ));
+                                                        },
+                                                    );
+                                                }
                                             },
                                         );
                                     },
@@ -758,6 +849,55 @@ pub fn SystemWindowView(
                             let stor_svc = crate::storage_bridge::snapshot_status();
                             let sh_svc = Rc::clone(&sh_s);
                             let svc_running = stor_svc.state != "stopped";
+                            if crate::svm_uefi::is_running() && crate::svm_uefi::is_agent_mode_enabled() {
+                                let win_rec_open = crate::win_agent_host::recovery_desktop_active();
+                                let sh_wrec = Rc::clone(&sh_s);
+                                Row(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(Color::from_rgb_u8(20, 30, 48).with_alpha(0.9))
+                                        .rounded_corners(8.0)
+                                        .padding_symmetric(10.0, 6.0),
+                                    RowSpec::default()
+                                        .horizontal_arrangement(LinearArrangement::SpaceBetween)
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        Text(
+                                            if win_rec_open {
+                                                String::from("Windows 11 VM: Recovery Desktop active")
+                                            } else {
+                                                String::from("Windows 11 VM: Multi-window agent mode active")
+                                            },
+                                            Modifier::empty(),
+                                            de_txt(accent_cyan, 11.5),
+                                        );
+                                        let s_rec = Rc::clone(&sh_wrec);
+                                        let next_open = !win_rec_open;
+                                        DeBtn(
+                                            if win_rec_open {
+                                                String::from("Return to App Windows")
+                                            } else {
+                                                String::from("Open Recovery Desktop")
+                                            },
+                                            if win_rec_open {
+                                                Color::from_rgb_u8(16, 78, 52)
+                                            } else {
+                                                Color::from_rgb_u8(78, 56, 16)
+                                            },
+                                            if win_rec_open {
+                                                accent_green
+                                            } else {
+                                                accent_amber
+                                            },
+                                            move || {
+                                                s_rec.borrow_mut().actions.push(
+                                                    UiAction::SetWinRecoveryDesktop(next_open),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            }
                             Row(
                                 Modifier::empty().fill_max_width(),
                                 RowSpec::default()

@@ -676,6 +676,104 @@ pub fn should_refocus_before_key(
     pressed && target_hwnd != 0 && fg_hwnd != target_hwnd && fg_owner_hwnd != target_hwnd
 }
 
+pub const DEFAULT_AGENT_ADDR: &str = "10.77.0.1:47701";
+pub const DEFAULT_MAX_LOG_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentCliOptions {
+    pub addr: String,
+    pub include_unmanaged: bool,
+    pub attach_console: bool,
+    pub log_path: Option<String>,
+}
+
+impl Default for AgentCliOptions {
+    fn default() -> Self {
+        Self {
+            addr: String::from(DEFAULT_AGENT_ADDR),
+            include_unmanaged: false,
+            attach_console: false,
+            log_path: None,
+        }
+    }
+}
+
+/// Parses `cranos-win-agent.exe` CLI flags (`--addr`, `--include-unmanaged`, `--console`, `--log`).
+pub fn parse_cli_args<I, S>(args: I) -> AgentCliOptions
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut opts = AgentCliOptions::default();
+    let mut iter = args.into_iter();
+    while let Some(raw) = iter.next() {
+        let arg = raw.as_ref();
+        if arg == "--addr" {
+            if let Some(v) = iter.next() {
+                let s = v.as_ref().trim();
+                if !s.is_empty() {
+                    opts.addr = String::from(s);
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--addr=") {
+            let s = v.trim();
+            if !s.is_empty() {
+                opts.addr = String::from(s);
+            }
+        } else if arg == "--include-unmanaged" {
+            opts.include_unmanaged = true;
+        } else if arg == "--console" {
+            opts.attach_console = true;
+        } else if arg == "--log" {
+            if let Some(v) = iter.next() {
+                let s = v.as_ref().trim();
+                if !s.is_empty() {
+                    opts.log_path = Some(String::from(s));
+                }
+            }
+        } else if let Some(v) = arg.strip_prefix("--log=") {
+            let s = v.trim();
+            if !s.is_empty() {
+                opts.log_path = Some(String::from(s));
+            }
+        }
+    }
+    opts
+}
+
+/// Appends `line` (ensuring a trailing `\n`) to `existing` while keeping the resulting byte count
+/// `<= max_bytes` by trimming whole leading lines (or tail UTF-8 bytes when a single line exceeds
+/// `max_bytes`).
+pub fn append_bounded_log(existing: &str, line: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut combined = String::with_capacity(existing.len() + line.len() + 2);
+    combined.push_str(existing);
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        combined.push('\n');
+    }
+    combined.push_str(line);
+    if !line.ends_with('\n') {
+        combined.push('\n');
+    }
+    if combined.len() <= max_bytes {
+        return combined;
+    }
+    let excess = combined.len() - max_bytes;
+    let mut cut = excess;
+    while cut < combined.len() && !combined.is_char_boundary(cut) {
+        cut += 1;
+    }
+    if let Some(nl_rel) = combined[cut..].find('\n') {
+        let after_nl = cut + nl_rel + 1;
+        if after_nl < combined.len() {
+            return String::from(&combined[after_nl..]);
+        }
+    }
+    String::from(&combined[cut..])
+}
+
 impl Default for HostFrameDecoder {
     fn default() -> Self {
         Self::new()

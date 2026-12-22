@@ -125,7 +125,27 @@ impl UefiMmioBus for MockMmioBus {
         true
     }
 
+    fn can_write_ram_linear(&self, gva: u64, len: usize) -> bool {
+        let mut off = 0usize;
+        while off < len {
+            let cur_va = gva.wrapping_add(off as u64);
+            let chunk = (4096 - ((cur_va as usize) & 0xFFF)).min(len - off);
+            let Some(pa) = self.translate_gva(cur_va) else {
+                return false;
+            };
+            let s = pa as usize;
+            if s.checked_add(chunk).is_none_or(|e| e > self.ram.len()) {
+                return false;
+            }
+            off += chunk;
+        }
+        true
+    }
+
     fn write_ram_linear(&mut self, gva: u64, src: &[u8]) -> bool {
+        if !self.can_write_ram_linear(gva, src.len()) {
+            return false;
+        }
         let mut off = 0usize;
         while off < src.len() {
             let cur_va = gva.wrapping_add(off as u64);
@@ -134,9 +154,6 @@ impl UefiMmioBus for MockMmioBus {
                 return false;
             };
             let s = pa as usize;
-            if s.checked_add(chunk).is_none_or(|e| e > self.ram.len()) {
-                return false;
-            }
             self.ram[s..s + chunk].copy_from_slice(&src[off..off + chunk]);
             off += chunk;
         }
@@ -152,7 +169,7 @@ fn pad15(bytes: &[u8]) -> [u8; 15] {
 
 #[test]
 fn rep_movsd_reads_xhci_xecp_capabilities_into_discontiguous_ram_pages() {
-    // Exact instruction Windows 11 `USBXHCI.SYS` executed on bare-metal samarch:
+    // Exact instruction Windows 11 `USBXHCI.SYS` executed on bare-metal hardware:
     // `f3 a5 48 8b` (`REP MOVSD`) at `GPA = 0x7_FFFF_8020` (xHCI BAR0 `0x7_FFFF_8000` + `0x20`).
     const XHCI_BAR: u64 = 0x7_FFFF_8000;
     const XHCI_VA: u64 = 0xFFFF_F806_8000_0000;
@@ -332,6 +349,63 @@ fn rep_movs_supports_all_widths_both_directions_df1_zero_count_and_chunking() {
         emulate_uefi_mmio(&pad15(&[0xF3, 0xA5]), &ctx_pf2, &mut regs_pf, &mut bus_pf),
         None
     );
+
+    // 6. Split-page destination atomicity: MMIO -> RAM, F3 A5, count=2, dst=0x1FFA where VA
+    //    page 0x1000 -> PA 0x6000 and VA page 0x2000 is absent!
+    //    Element 0 (0x1FFA..0x1FFE) writes [1,2,3,4]; Element 1 (0x1FFE..0x2002) straddles absent
+    //    page 0x2000, so it MUST abort BEFORE reading the second MMIO register AND BEFORE writing
+    //    either half ([1,2,3,4,0,0] at 0x6FFA..0x7000, exactly 1 MMIO read, RCX=1, RDI=0x1FFE)!
+    let mut bus_split = MockMmioBus::new(MMIO, 0x4000, 0x10000);
+    bus_split.mmio_regs[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    bus_split.map_page(0x1000, 0x6000);
+    bus_split.unmap_page(0x2000);
+    let mut regs_split = [0u64; 16];
+    regs_split[1] = 2;
+    regs_split[6] = MMIO;
+    regs_split[7] = 0x1FFA;
+    assert_eq!(
+        emulate_uefi_mmio(&pad15(&[0xF3, 0xA5]), &ctx0, &mut regs_split, &mut bus_split),
+        Some(0)
+    );
+    assert_eq!(regs_split[1], 1, "second element must remain pending");
+    assert_eq!(regs_split[6], MMIO + 4);
+    assert_eq!(regs_split[7], 0x1FFE);
+    assert_eq!(
+        bus_split.mmio_ops.len(),
+        1,
+        "must not issue a side-effecting second MMIO read when split destination is unmapped"
+    );
+    assert_eq!(
+        bus_split.read_ram_bytes(0x6FFA, 6),
+        &[1, 2, 3, 4, 0, 0],
+        "must not partially write the first half of the interrupted split dword"
+    );
+
+    // Mirror RAM -> MMIO split-page source atomicity: count=2, src=0x1FFA -> absent 0x2000 must
+    // emit only ONE MMIO write!
+    let mut bus_split_w = MockMmioBus::new(MMIO, 0x4000, 0x10000);
+    bus_split_w.ram[0x6FFA..0x7000].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+    bus_split_w.map_page(0x1000, 0x6000);
+    bus_split_w.unmap_page(0x2000);
+    let mut regs_split_w = [0u64; 16];
+    regs_split_w[1] = 2;
+    regs_split_w[6] = 0x1FFA;
+    regs_split_w[7] = MMIO;
+    let ctx_w = UefiMmioContext {
+        long_mode: true,
+        gpa: MMIO,
+        is_write: true,
+        ..UefiMmioContext::default()
+    };
+    assert_eq!(
+        emulate_uefi_mmio(&pad15(&[0xF3, 0xA5]), &ctx_w, &mut regs_split_w, &mut bus_split_w),
+        Some(0)
+    );
+    assert_eq!(regs_split_w[1], 1);
+    assert_eq!(regs_split_w[6], 0x1FFE);
+    assert_eq!(regs_split_w[7], MMIO + 4);
+    assert_eq!(bus_split_w.mmio_ops.len(), 1);
+    assert_eq!(&bus_split_w.mmio_regs[0..8], &[1, 2, 3, 4, 0, 0, 0, 0]);
 }
 
 #[test]

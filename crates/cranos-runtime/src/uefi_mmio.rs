@@ -50,8 +50,12 @@ pub trait UefiMmioBus {
     /// page boundaries and demand-allocated sparse RAM frames.
     fn read_ram_linear(&mut self, gva: u64, dst: &mut [u8]) -> bool;
 
+    /// Checks whether the entire guest RAM range `[gva, gva + len)` is backed by mapped guest
+    /// virtual and physical RAM pages without performing any side effects or partial writes.
+    fn can_write_ram_linear(&self, gva: u64, len: usize) -> bool;
+
     /// Writes `src` into guest RAM starting at linear address `gva`, handling 4 KiB page
-    /// boundaries and demand-allocated sparse RAM frames.
+    /// boundaries and demand-allocated sparse RAM frames atomically across split pages.
     fn write_ram_linear(&mut self, gva: u64, src: &[u8]) -> bool;
 }
 
@@ -340,6 +344,11 @@ pub fn emulate_uefi_mmio<B: UefiMmioBus>(
                             None => return (done > 0).then_some(0),
                         }
                     };
+                    // Validate the complete destination element before issuing a side-effecting
+                    // MMIO read or writing either half of a page-straddling RAM destination.
+                    if !bus.can_write_ram_linear(dst_linear, usize::from(step)) {
+                        return (done > 0).then_some(0);
+                    }
                     let Some(val) = read_mmio_step(bus, mmio_gpa, step) else {
                         return (done > 0).then_some(0);
                     };

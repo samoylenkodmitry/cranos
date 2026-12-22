@@ -1349,25 +1349,59 @@ where
         true
     }
 
+    fn can_write_ram_linear(&self, gva: u64, len: usize) -> bool {
+        let mut off = 0usize;
+        while off < len {
+            let cur_va = gva.wrapping_add(off as u64);
+            let chunk = (4096usize - ((cur_va as usize) & 0xFFF)).min(len - off);
+            let Some(pa) = self.translate_gva(cur_va) else {
+                return false;
+            };
+            if self.guest_mem.layout().gpa_to_offset(pa, chunk).is_none() {
+                return false;
+            }
+            off += chunk;
+        }
+        true
+    }
+
     fn write_ram_linear(&mut self, gva: u64, src: &[u8]) -> bool {
+        // Two-phase atomic page-straddling write: translate and ensure every spanned page is
+        // backed in NPT before writing any byte to guest RAM.
+        let mut segs: [(u64, usize, usize); 2] = [(0, 0, 0); 2];
+        let mut n_segs = 0usize;
         let mut off = 0usize;
         while off < src.len() {
+            if n_segs >= segs.len() {
+                return false;
+            }
             let cur_va = gva.wrapping_add(off as u64);
             let chunk = (4096usize - ((cur_va as usize) & 0xFFF)).min(src.len() - off);
             let Some(pa) = self.translate_gva(cur_va) else {
                 return false;
             };
-            let mut mem = SharedNvmeMem {
-                npt: self.npt,
-                mem: self.guest_mem,
-                vm_id: self.vm_id,
-            };
-            if !mem.write_gpa(pa, &src[off..off + chunk]) {
+            if self.guest_mem.layout().gpa_to_offset(pa, chunk).is_none() {
                 return false;
             }
-            self.ram_tlb_flush = true;
+            if self
+                .npt
+                .ensure_ram_range_mapped_with(pa, chunk, || {
+                    mem::alloc_sparse_guest_frame(self.vm_id)
+                })
+                .is_err()
+            {
+                return false;
+            }
+            segs[n_segs] = (pa, off, chunk);
+            n_segs += 1;
             off += chunk;
         }
+        for &(pa, seg_off, chunk) in &segs[..n_segs] {
+            if !unsafe { self.guest_mem.write_bytes(pa, &src[seg_off..seg_off + chunk]) } {
+                return false;
+            }
+        }
+        self.ram_tlb_flush = true;
         true
     }
 }

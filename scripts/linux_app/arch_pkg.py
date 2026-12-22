@@ -723,6 +723,43 @@ def parse_args(argv=None):
     return args
 
 
+def finalize_runtime_caches(tree: Path, sysroot: Path = Path("/")) -> None:
+    """Compile or copy post-install GLib/GDK/GTK runtime caches missing from `pacman -Ql`."""
+    schemas_dir = tree / "usr/share/glib-2.0/schemas"
+    compiled_schemas = schemas_dir / "gschemas.compiled"
+    if schemas_dir.is_dir() and not compiled_schemas.exists() and any(schemas_dir.glob("*.gschema.xml")):
+        tool = shutil.which("glib-compile-schemas")
+        if tool:
+            subprocess.run([tool, str(schemas_dir)], check=False)
+        if not compiled_schemas.exists():
+            src_compiled = sysroot / "usr/share/glib-2.0/schemas/gschemas.compiled"
+            if src_compiled.is_file():
+                shutil.copy2(src_compiled, compiled_schemas)
+
+    pixbuf_dir = tree / "usr/lib/gdk-pixbuf-2.0/2.10.0"
+    loaders_dir = pixbuf_dir / "loaders"
+    loaders_cache = pixbuf_dir / "loaders.cache"
+    if loaders_dir.is_dir() and not loaders_cache.exists():
+        tool = shutil.which("gdk-pixbuf-query-loaders")
+        if tool:
+            env = dict(os.environ)
+            env["GDK_PIXBUF_MODULEDIR"] = str(loaders_dir)
+            proc = subprocess.run([tool], env=env, capture_output=True, text=True, check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                loaders_cache.write_text(proc.stdout.replace(str(tree), ""), encoding="utf-8")
+        if not loaders_cache.exists():
+            src_cache = sysroot / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+            if src_cache.is_file():
+                shutil.copy2(src_cache, loaders_cache)
+
+    immodules_dir = tree / "usr/lib/gtk-3.0/3.0.0"
+    immodules_cache = immodules_dir / "immodules.cache"
+    if (immodules_dir / "immodules").is_dir() and not immodules_cache.exists():
+        src_im = sysroot / "usr/lib/gtk-3.0/3.0.0/immodules.cache"
+        if src_im.is_file():
+            shutil.copy2(src_im, immodules_cache)
+
+
 def build_container(args) -> tuple[Path, str]:
     sysroot = getattr(args, "sysroot", Path("/")) or Path("/")
     prebuilt_dir = getattr(args, "prebuilt_dir", None)
@@ -840,6 +877,7 @@ def build_container(args) -> tuple[Path, str]:
             install_keepassxc_native_messaging(tree)
         if len(members) >= 2:
             img.shared_session([m[0] for m in members])
+        finalize_runtime_caches(tree, sysroot=sysroot)
 
         files_bytes = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file() and not p.is_symlink())
         size = files_bytes + max(128 << 20, files_bytes // 6)

@@ -21,6 +21,38 @@ pub enum OpenVrRuntime {
     SteamVr,
 }
 
+/// Structured Wine executable launch metadata carried separately from any document handoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WineLaunchSpec {
+    pub exe: String,
+    pub workdir: Option<String>,
+    pub args: Vec<String>,
+}
+
+impl WineLaunchSpec {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let valid_field = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 512
+                && !s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+        };
+        if !valid_field(&self.exe) {
+            return Err("invalid Wine executable path");
+        }
+        if let Some(ref wd) = self.workdir
+            && !valid_field(wd)
+        {
+            return Err("invalid Wine working directory");
+        }
+        for arg in &self.args {
+            if !valid_field(arg) {
+                return Err("invalid Wine argument");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     image: String,
@@ -43,6 +75,7 @@ pub struct Entry {
     pub vr_grant: Option<VrPeerGrant>,
     pub memory_mib: usize,
     pub vcpus: usize,
+    pub wine_launch: Option<WineLaunchSpec>,
 }
 
 impl Entry {
@@ -87,9 +120,18 @@ impl Entry {
             vr_grant,
             memory_mib,
             vcpus,
+            wine_launch: None,
         };
         validate_entry(&entry)?;
         Ok(entry)
+    }
+
+    /// Attaches an explicit validated Wine executable + workdir + args launch specification,
+    /// kept completely separate from any document (`CRANOS_OPEN_FILE`).
+    pub fn with_wine_launch(mut self, spec: WineLaunchSpec) -> Result<Self, &'static str> {
+        spec.validate()?;
+        self.wine_launch = Some(spec);
+        Ok(self)
     }
 
     /// Sets the host-to-container clipboard transfer policy (`Manual` vs `Auto`).
@@ -222,6 +264,20 @@ impl Entry {
             Some(OpenVrRuntime::SteamVr) => "export CRANVR_OPENVR=steamvr\n",
             None => "",
         };
+        let wine_env = match self.wine_launch.as_ref() {
+            Some(spec) if spec.validate().is_ok() => {
+                let mut out = format!("export CRANOS_WINE_EXE={}\n", shell_single_quote(&spec.exe));
+                if let Some(ref wd) = spec.workdir {
+                    out.push_str(&format!("export CRANOS_WINE_WORKDIR={}\n", shell_single_quote(wd)));
+                }
+                if !spec.args.is_empty() {
+                    let joined = spec.args.join(" ");
+                    out.push_str(&format!("export CRANOS_WINE_ARGS={}\n", shell_single_quote(&joined)));
+                }
+                out
+            }
+            _ => String::new(),
+        };
         let open_file = match open_rel_path {
             Some(path) if is_safe_grant_open_path(path) => {
                 format!("export CRANOS_OPEN_FILE='{path}'\n")
@@ -230,10 +286,24 @@ impl Entry {
             _ => String::new(),
         };
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{DEVPTS_SETUP}{grant}{audio}{vfs_ro}{grants}{mounts}{share}{home}{render}{nvenc}{vrbus}{vr}{openvr}{open_file}exec bash /mnt/launch.sh {}\n",
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{DEVPTS_SETUP}{grant}{audio}{vfs_ro}{grants}{mounts}{share}{home}{render}{nvenc}{vrbus}{vr}{openvr}{wine_env}{open_file}exec bash /mnt/launch.sh {}\n",
             self.program
         )
     }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\"'\"'");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 pub fn is_safe_grant_open_path(path: &str) -> bool {
@@ -714,6 +784,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             vr_grant,
             memory_mib: memory.unwrap_or(0),
             vcpus: vcpus.unwrap_or(0),
+            wine_launch: None,
         });
     }
     Ok(entries)

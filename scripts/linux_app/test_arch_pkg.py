@@ -453,6 +453,74 @@ def test_keepassxc_native_messaging_manifest():
             assert "chrome-extension://oboonakemofpalcgghocfoadofidjkkk/" in data["allowed_origins"]
 
 
+def test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sysroot = root / "sysroot"
+        tree = root / "tree"
+        (sysroot / "usr/share/glib-2.0/schemas").mkdir(parents=True)
+        (sysroot / "usr/share/glib-2.0/schemas/gschemas.compiled").write_bytes(b"GVDB-TEST")
+        (sysroot / "usr/lib/gdk-pixbuf-2.0/2.10.0").mkdir(parents=True)
+        (sysroot / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache").write_text("# cache\n", encoding="utf-8")
+
+        (tree / "usr/share/glib-2.0/schemas").mkdir(parents=True)
+        (tree / "usr/share/glib-2.0/schemas/org.example.gschema.xml").write_text(
+            "<schemalist/>", encoding="utf-8"
+        )
+        (tree / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders").mkdir(parents=True)
+
+        orig_which = arch_pkg.shutil.which
+        arch_pkg.shutil.which = lambda _name: None
+        try:
+            arch_pkg.finalize_runtime_caches(tree, sysroot=sysroot)
+        finally:
+            arch_pkg.shutil.which = orig_which
+
+        assert (tree / "usr/share/glib-2.0/schemas/gschemas.compiled").read_bytes() == b"GVDB-TEST"
+        assert (tree / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache").read_text(encoding="utf-8") == "# cache\n"
+
+
+def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
+    import os
+    import shutil
+    import build as linux_build
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tree = root / "tree"
+        prebuilt = root / "prebuilt"
+        build_dir = root / "build"
+        prebuilt.mkdir()
+        build_dir.mkdir()
+        for helper in ("x11", "cranos_snap_wait", "cranos_zygote"):
+            p = prebuilt / helper
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        img = linux_build.Image(tree, prebuilt_dir=prebuilt)
+        recorded: list[tuple[Path, str | None]] = []
+
+        def fake_binary(src, dest=None):
+            src_p = Path(src)
+            recorded.append((src_p, dest))
+            if dest in ("x11", "cranos_snap_wait", "cranos_zygote"):
+                dst = tree / dest
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_p, dst)
+
+        img.binary = fake_binary
+        img.put = lambda *_a, **_kw: None
+        img.directory = lambda *_a, **_kw: None
+        img.write = lambda *_a, **_kw: None
+        img.base(build_dir)
+
+        dests = [dest for _, dest in recorded if dest is not None]
+        for helper in ("x11", "cranos_snap_wait", "cranos_zygote"):
+            assert helper in dests, f"missing {helper} in Image.base destinations: {dests}"
+            out_file = tree / helper
+            assert out_file.is_file() and os.access(out_file, os.X_OK), f"{out_file} must be executable"
+
+
 def main():
     test_desktop_discovery_and_exec_parsing()
     test_path_and_symlink_isolation()
@@ -462,6 +530,8 @@ def main():
     test_audio_shared_group_and_terminal_wrapper()
     test_builtin_kernel_module_is_skipped_cleanly()
     test_keepassxc_native_messaging_manifest()
+    test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache()
+    test_image_base_installs_executable_cranos_zygote_from_prebuilt()
     print("PASS test_arch_pkg")
 
 

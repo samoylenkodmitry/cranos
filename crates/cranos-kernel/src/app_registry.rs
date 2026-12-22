@@ -12,11 +12,13 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranos_runtime::app_model::{
-    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, is_demo_or_combo_entry,
-    sanitize_id, synthesize_from_linux_entries,
+    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, ResolvedLinuxPlacement,
+    resolve_linux_placement, resolve_wine_placement, sanitize_id, synthesize_from_linux_entries,
 };
 use cranos_runtime::system_config::BuiltinBootApp;
-use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
+use cranos_runtime::win_lifecycle::{
+    ActiveWindowsBacking, WindowsReuseDecision, check_running_windows_reuse,
+};
 
 use crate::desktop::AppId;
 use crate::sync::SpinMutex;
@@ -525,11 +527,18 @@ pub fn launch_app(
             Ok(format!("Opened {}", app.label))
         }
         AppBackend::Windows11Vm => {
-            if crate::svm_uefi::is_running() {
-                let mut s = shared.borrow_mut();
-                s.desktop.open_or_focus(AppId::Guest);
-                s.notify();
-                return Ok(format!("Focused Windows 11 VM for {}", app.label));
+            let requested_backing =
+                ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/win11.img"));
+            let active_backing = crate::svm_uefi::active_backing_mode();
+            match check_running_windows_reuse(active_backing.as_ref(), &requested_backing) {
+                Ok(WindowsReuseDecision::ReuseActive) => {
+                    let mut s = shared.borrow_mut();
+                    s.desktop.open_or_focus(AppId::Guest);
+                    s.notify();
+                    return Ok(format!("Focused Windows 11 VM for {}", app.label));
+                }
+                Err(reason) => return Err(String::from(reason)),
+                Ok(WindowsReuseDecision::ColdStart) => {}
             }
             if !detect_win11_vm_available() {
                 return Err(String::from(
@@ -564,116 +573,125 @@ pub fn launch_app(
             {
                 return vr_games::launch_vr_game(sid, false);
             }
-            // Otherwise launch inside the configured Wine/Steam container with the Windows app's volume auto-mounted.
             let catalog = live_window::catalog();
-            let wine_idx = catalog
-                .iter()
-                .position(|e| !is_demo_or_combo_entry(e) && (e.program() == "steam" || e.program().contains("wine")))
-                .ok_or_else(|| String::from("No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image."))?;
-            let mut extra_mounts = Vec::new();
-            if let Some(ref root) = app.library_root {
-                let clean = root.trim_end_matches('/');
-                extra_mounts.push(ContainerMount {
-                    alias: String::from("winapp"),
-                    host_path: String::from(clean),
-                    mode: MountMode::CopyOnWrite,
-                });
-            }
-            let env_payload = open_file.or_else(|| {
-                if let Some(ref sid) = app.steam_app_id {
-                    let body = format!(
-                        "CRANVR_LAUNCH_APPID={sid}\nCRANVR_LAUNCH_NAME={}\n",
-                        app.label.replace('\n', " ")
+            let discovered: Vec<(String, Vec<String>)> = ext4::discover_container_images()
+                .into_iter()
+                .map(|img| (img.image, img.programs))
+                .collect();
+            let placement = resolve_wine_placement(&app, &profiles, &catalog, &discovered)?;
+            let payload = if app.steam_app_id.is_some() {
+                open_file.or_else(|| {
+                    app.steam_app_id.as_ref().map(|sid| {
+                        let body = format!(
+                            "CRANVR_LAUNCH_APPID={sid}\nCRANVR_LAUNCH_NAME={}\n",
+                            app.label.replace('\n', " ")
+                        );
+                        (String::from("open/cranvr_launch.env"), body.into_bytes())
+                    })
+                })
+            } else {
+                open_file
+            };
+            match placement {
+                ResolvedLinuxPlacement::CatalogEntry {
+                    catalog_index,
+                    profile_id,
+                    ..
+                } => {
+                    let temp = system_config::default_temporary(&catalog[catalog_index]);
+                    let res = tools::start_guest_with_file_for_profile(
+                        Some(catalog_index),
+                        temp,
+                        payload,
+                        Some(profile_id),
                     );
-                    Some((String::from("open/cranvr_launch.env"), body.into_bytes()))
-                } else {
-                    None
+                    if res.starts_with("error:") {
+                        return Err(res);
+                    }
+                    Ok(format!("Launching {} via Linux + Wine", app.label))
                 }
-            });
-            let temp = system_config::default_temporary(&catalog[wine_idx]);
-            let res = tools::start_guest_with_file_and_mounts(
-                Some(wine_idx),
-                temp,
-                env_payload,
-                extra_mounts,
-            );
-            if res.starts_with("error:") {
-                return Err(res);
+                ResolvedLinuxPlacement::Synthesized {
+                    entry,
+                    profile_id,
+                    profile_label,
+                    temporary,
+                } => {
+                    let res = tools::start_custom_guest_entry_for_profile(
+                        entry,
+                        temporary,
+                        payload,
+                        Some(profile_id),
+                    );
+                    if res.starts_with("error:") {
+                        return Err(res);
+                    }
+                    Ok(format!("Launching {} in {} (Linux + Wine)", app.label, profile_label))
+                }
             }
-            Ok(format!("Launching {} via Linux + Wine", app.label))
         }
         AppBackend::LinuxContainer => {
             let catalog = live_window::catalog();
-            // 1. Check if a direct LINUX.CFG entry matches this app's program + target profile image.
-            let target_image = match &app.container_target {
-                ContainerTarget::Assigned(pid) => {
-                    profiles.iter().find(|p| p.id == *pid).map(|p| p.image.as_str())
+            let discovered: Vec<(String, Vec<String>)> = ext4::discover_container_images()
+                .into_iter()
+                .map(|img| (img.image, img.programs))
+                .collect();
+            let placement = resolve_linux_placement(&app, &profiles, &catalog, &discovered)?;
+            match placement {
+                ResolvedLinuxPlacement::CatalogEntry {
+                    catalog_index,
+                    profile_id,
+                    ..
+                } => {
+                    if open_file.is_none()
+                        && let Some(binding) =
+                            live_window::running_binding_for_app_and_profile(catalog_index, &profile_id)
+                    {
+                        let _ = live_window::focus_live_surface(binding);
+                        let mut s = shared.borrow_mut();
+                        s.desktop.open_or_focus(AppId::Guest);
+                        s.notify();
+                        return Ok(format!("Focused {}", app.label));
+                    }
+                    let temp = system_config::default_temporary(&catalog[catalog_index]);
+                    let res = tools::start_guest_with_file_for_profile(
+                        Some(catalog_index),
+                        temp,
+                        open_file,
+                        Some(profile_id),
+                    );
+                    if res.starts_with("error:") {
+                        return Err(res);
+                    }
+                    Ok(format!("Launching {}", app.label))
                 }
-                _ => None,
-            };
-            if let Some(idx) = catalog.iter().position(|e| {
-                !is_demo_or_combo_entry(e)
-                    && e.program() == app.command
-                    && target_image.is_none_or(|img| e.image() == img)
-            }) {
-                // If this app's container is already running and no new file handoff is requested,
-                // simply focus and raise its existing window instead of launching a duplicate VM.
-                if open_file.is_none()
-                    && let Some(binding) = live_window::running_binding_for_app(idx)
-                {
-                    let _ = live_window::focus_live_surface(binding);
-                    let mut s = shared.borrow_mut();
-                    s.desktop.open_or_focus(AppId::Guest);
-                    s.notify();
-                    return Ok(format!("Focused {}", app.label));
-                }
-                let temp = system_config::default_temporary(&catalog[idx]);
-                let res = tools::start_guest_with_file(Some(idx), temp, open_file);
-                if res.starts_with("error:") {
-                    return Err(res);
-                }
-                return Ok(format!("Launching {}", app.label));
-            }
-            // 2. Otherwise synthesize a clean launch Entry from the assigned/shared/dedicated profile.
-            // Never fall back to `profiles.first()` for Dedicated launches (which could inherit an
-            // unrelated app's home volume or host mounts).
-            let prof = match &app.container_target {
-                ContainerTarget::Assigned(pid) => profiles.iter().find(|p| p.id == *pid),
-                ContainerTarget::AnyShared => profiles.iter().find(|p| p.shared),
-                ContainerTarget::Dedicated => profiles
-                    .iter()
-                    .find(|p| {
-                        catalog
-                            .iter()
-                            .any(|e| !is_demo_or_combo_entry(e) && e.image() == p.image && e.program() == app.command)
-                    })
-                    .or_else(|| {
-                        let imgs = ext4::discover_container_images();
-                        profiles.iter().find(|p| {
-                            imgs.iter()
-                                .any(|img| img.image == p.image && img.programs.iter().any(|pr| pr == &app.command))
-                        })
-                    }),
-            }
-            .ok_or_else(|| format!("No compatible container image/profile found for {}", app.label))?;
-            let mut entry = prof
-                .to_launch_entry(&app.command, &app.label)
-                .map_err(String::from)?;
-            if matches!(app.container_target, ContainerTarget::Dedicated) {
-                entry.share_group = None;
-                // Dedicated fallback derived from a shared profile must never inherit its home/mounts.
-                if prof.shared {
-                    entry.home = None;
-                    entry.home_dir = None;
-                    entry.mounts.clear();
+                ResolvedLinuxPlacement::Synthesized {
+                    entry,
+                    profile_id,
+                    profile_label,
+                    temporary,
+                } => {
+                    if open_file.is_none()
+                        && let Some(binding) =
+                            live_window::running_binding_for_profile(&profile_id, entry.program())
+                    {
+                        let _ = live_window::focus_live_surface(binding);
+                        let mut s = shared.borrow_mut();
+                        s.desktop.open_or_focus(AppId::Guest);
+                        s.notify();
+                        return Ok(format!("Focused {}", app.label));
+                    }
+                    let res = tools::start_custom_guest_entry_for_profile(
+                        entry,
+                        temporary,
+                        open_file,
+                        Some(profile_id),
+                    );
+                    if res.starts_with("error:") {
+                        return Err(res);
+                    }
+                    Ok(format!("Launching {} in {}", app.label, profile_label))
                 }
             }
-            let temporary = prof.persistence == cranos_runtime::system_config::LaunchPersistence::Temporary;
-            let res = tools::start_custom_guest_entry(entry, temporary, open_file);
-            if res.starts_with("error:") {
-                return Err(res);
-            }
-            Ok(format!("Launching {} in {}", app.label, prof.label))
         }
     }
 }

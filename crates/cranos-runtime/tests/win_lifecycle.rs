@@ -1,10 +1,12 @@
 use cranos_runtime::win_lifecycle::{
-    AccessBoundaryLevel, AgentGen, AtomicImportManager, BaseRevision, EnvId, EnvPhase,
-    FileRequestState, ImageOrigin, InputOwner, InputRouteResult, LauncherAction, RunId,
+    AccessBoundaryLevel, ActiveWindowsBacking, AgentGen, AtomicImportManager, BaseRevision, EnvId,
+    EnvPhase, FileRequestState, ImageOrigin, InputOwner, InputRouteResult, LauncherAction, RunId,
     SessionGen, StorageLeaseTable, StorageMountError, WindowContinuityProof, WindowsBackingMode,
-    WindowsEnvController, derive_access_boundary, resolve_launcher_action,
+    WindowsEnvController, WindowsReuseDecision, check_running_windows_reuse,
+    classify_uefi_disk_spec, derive_access_boundary, resolve_launcher_action,
     validate_persistent_overlay,
 };
+use cranos_runtime::win_platform::VirtualHpet;
 
 fn base_rev(seed: u8) -> BaseRevision {
     BaseRevision {
@@ -262,4 +264,84 @@ fn failure_trace_ctrl_held_disconnect_recovery_desktop_dismiss_notice_and_safe_r
     assert_eq!(switched.retired_host_ids.len(), 2);
     assert!(ctrl.requests().is_empty());
     assert!(!ctrl.is_grant_active(r1, g1));
+}
+
+#[test]
+fn active_temporary_physical_windows_desktop_is_never_substituted_for_managed_app() {
+    let win11 = ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/win11.img"));
+    let other_img = ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/other.img"));
+
+    // All physical/mixed specs classify as PhysicalOrMixed (including `auto`, `AUTO`, and mixed comma lists).
+    for spec in [
+        None,
+        Some(""),
+        Some("auto"),
+        Some("AUTO"),
+        Some("disk:auto"),
+        Some("DISK:AUTO"),
+        Some("disk:0"),
+        Some("nvme0:cow"),
+        Some("vol0:/cranos/win_boot_esp.img,disk:0"),
+        Some("vol0:/cranos/win_boot_esp.img, vol0:/cranos/win11.img"),
+    ] {
+        assert_eq!(
+            classify_uefi_disk_spec(spec),
+            ActiveWindowsBacking::PhysicalOrMixed,
+            "spec={spec:?} must not classify as ManagedImage"
+        );
+    }
+    assert_eq!(classify_uefi_disk_spec(Some("vol0:/cranos/win11.img")), win11);
+
+    assert_eq!(
+        check_running_windows_reuse(None, &win11),
+        Ok(WindowsReuseDecision::ColdStart)
+    );
+    assert_eq!(
+        check_running_windows_reuse(Some(&win11), &win11),
+        Ok(WindowsReuseDecision::ReuseActive)
+    );
+    // Different managed image MUST NOT be reused.
+    assert!(check_running_windows_reuse(Some(&other_img), &win11).is_err());
+    // Active physical or mixed VM MUST NOT be substituted for a managed Windows app.
+    assert!(
+        check_running_windows_reuse(Some(&ActiveWindowsBacking::PhysicalOrMixed), &win11).is_err()
+    );
+    assert!(
+        check_running_windows_reuse(Some(&win11), &ActiveWindowsBacking::PhysicalOrMixed).is_err()
+    );
+}
+
+#[test]
+fn hpet_fires_promptly_on_both_64bit_and_32bit_oneshot_and_periodic_writes() {
+    let mut hpet = VirtualHpet::new(0);
+    hpet.write64(0x010, 0x3, 0);
+    hpet.write64(0x100, 1 << 2, 0);
+    hpet.write32(0x108, 1000, 0);
+    assert_eq!(hpet.poll_irqs(50_000), [None, None, None]);
+    assert_eq!(hpet.poll_irqs(100_000), [Some(2), None, None]);
+    assert_eq!(hpet.poll_irqs(200_000), [None, None, None]);
+
+    hpet.write64(0x100, (1 << 2) | (1 << 3) | (1 << 6), 200_000);
+    hpet.write64(0x108, 2_500, 200_000);
+    hpet.write64(0x108, 500, 200_000);
+    assert_eq!(hpet.poll_irqs(250_000), [Some(2), None, None]);
+    assert_eq!(hpet.poll_irqs(290_000), [None, None, None]);
+    assert_eq!(hpet.poll_irqs(300_000), [Some(2), None, None]);
+
+    // Explicit 32-bit comparator with distant deadline > 2^31 ticks ahead must NOT fire early!
+    let mut h32 = VirtualHpet::new(0);
+    h32.write64(0x100, 0x104, 0); // INT_ENB_CNF (bit 2) | Tn_32MODE_CNF (bit 8), route GSI 0
+    h32.write32(0x108, 0xF000_0000, 0);
+    h32.write64(0x010, 1, 0);
+    assert_eq!(h32.poll_irqs(100), [None, None, None]); // tick 1: must NOT fire early
+    assert_eq!(h32.poll_irqs(0xEFFF_FFFFu64 * 100), [None, None, None]);
+    assert_eq!(h32.poll_irqs(0xF000_0000u64 * 100), [Some(0), None, None]);
+
+    // 32-bit comparator wrap across 2^32 boundary fires only after wrap reaches comparator.
+    h32.write64(0x0F0, 0xFFFF_FF00, 0xF000_0000u64 * 100);
+    h32.write32(0x108, 0x0000_0100, 0xF000_0000u64 * 100);
+    let base_ns = 0xF000_0000u64 * 100;
+    assert_eq!(h32.poll_irqs(base_ns + 0x0FF * 100), [None, None, None]); // 0xFFFF_FFFF
+    assert_eq!(h32.poll_irqs(base_ns + 0x1FF * 100), [None, None, None]); // 0x1_0000_00FF
+    assert_eq!(h32.poll_irqs(base_ns + 0x200 * 100), [Some(0), None, None]); // 0x1_0000_0100
 }

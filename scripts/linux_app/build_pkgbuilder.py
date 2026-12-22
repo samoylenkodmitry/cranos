@@ -43,6 +43,10 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         ], check=True)
         subprocess.run([
             "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+            HERE / "cranos_zygote.c", "-ldl", "-o", prebuilt / "cranos_zygote",
+        ], check=True)
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror",
             HERE / "net.c", "-o", prebuilt / "net",
         ], check=True)
         subprocess.run([
@@ -114,6 +118,7 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
             "sort", "uniq", "mktemp", "mv", "tee", "head", "tail", "wc", "stat",
             "sync", "env", "uname", "realpath", "readlink", "install", "dirname",
             "basename", "sh", "rmdir", "touch", "xargs", "date", "id", "whoami",
+            "glib-compile-schemas", "gdk-pixbuf-query-loaders",
         ):
             p = Path("/usr/bin") / prog
             if p.is_file():

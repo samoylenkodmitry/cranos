@@ -73,6 +73,9 @@ struct zygote_spawn_req {
     char home_subpath[256];
     char mounts_csv[512];
     char open_file[512];
+    char wine_exe[512];
+    char wine_workdir[512];
+    char wine_args[512];
 };
 
 static inline uint16_t rd_u16(const uint8_t *p) {
@@ -147,6 +150,12 @@ static int decode_spawn_req(const uint8_t *frame, size_t frame_len, struct zygot
     if (read_len_str(pay, pay_len, &pos, out->open_file, sizeof(out->open_file)) != 0) return -EINVAL;
     if (pos + 4 > pay_len) return -EINVAL;
     out->mem_limit_mib = rd_u32(pay + pos);
+    pos += 4;
+    if (pos < pay_len) {
+        if (read_len_str(pay, pay_len, &pos, out->wine_exe, sizeof(out->wine_exe)) != 0) return -EINVAL;
+        if (read_len_str(pay, pay_len, &pos, out->wine_workdir, sizeof(out->wine_workdir)) != 0) return -EINVAL;
+        if (read_len_str(pay, pay_len, &pos, out->wine_args, sizeof(out->wine_args)) != 0) return -EINVAL;
+    }
     if (!valid_ident(out->program, 48)) return -EINVAL;
     return 0;
 }
@@ -192,6 +201,12 @@ static int g_wl_ctl_fd = -1;
 static pid_t g_xwayland_pid = -1;
 static pid_t g_wm_pid = -1;
 static uint32_t g_caps = 0;
+
+static uint64_t monotonic_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
 
 static int wl_ctl_cmd(const char *cmd, const char *expect_prefix, int timeout_ms) {
     if (g_wl_ctl_fd < 0)
@@ -255,12 +270,6 @@ static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
         : "b"(rbx), "c"(rcx)
         : "memory", "cc");
     return ret;
-}
-
-static uint64_t monotonic_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
 }
 
 static void send_event(uint16_t op, uint32_t app_id, uint64_t arg0, uint32_t arg1, const char *msg) {
@@ -348,6 +357,55 @@ static void setup_cgroup2(void) {
     }
 }
 
+static int ensure_xwayland_started(void) {
+    if (g_xwayland_pid > 0 && kill(g_xwayland_pid, 0) == 0 && access("/tmp/.X11-unix/X0", F_OK) == 0) {
+        return 0;
+    }
+    if ((g_caps & CAP_WAYLAND) == 0 || access("/usr/bin/Xwayland", X_OK) != 0) {
+        return -1;
+    }
+    pid_t xp = fork();
+    if (xp < 0) {
+        return -1;
+    }
+    if (xp == 0) {
+        if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
+        char *argv[] = {
+            "/usr/bin/Xwayland", ":0",
+            "-shm", "-geometry", "1280x720",
+            "-nolisten", "tcp", "-noreset",
+            NULL,
+        };
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    g_xwayland_pid = xp;
+    if (wait_for_socket(g_xwayland_pid, "/tmp/.X11-unix/X0", 3000) != 0) {
+        if (g_xwayland_pid > 0) {
+            kill(g_xwayland_pid, SIGTERM);
+            g_xwayland_pid = -1;
+        }
+        return -1;
+    }
+    g_caps |= CAP_X11;
+    if (g_wm_pid <= 0 && access("/usr/bin/xfwm4", X_OK) == 0) {
+        pid_t wp = fork();
+        if (wp == 0) {
+            if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
+            setenv("DISPLAY", ":0", 1);
+            setenv("GDK_BACKEND", "x11", 1);
+            unsetenv("WAYLAND_DISPLAY");
+            char *argv[] = {
+                "/usr/bin/xfwm4", "--compositor=off", "--sm-client-disable", NULL
+            };
+            execv(argv[0], argv);
+            _exit(127);
+        }
+        g_wm_pid = wp;
+    }
+    return 0;
+}
+
 static void start_warm_display_stack(void) {
     int has_dri = (access("/dev/dri/renderD128", R_OK | W_OK) == 0);
     int has_wl = (access("/mnt/wl_headless", X_OK) == 0);
@@ -411,23 +469,11 @@ static void start_warm_display_stack(void) {
         if (wait_for_socket(g_wl_pid, "/tmp/run/cranos-zygote-0", 4000) == 0) {
             g_caps |= CAP_WAYLAND | CAP_VENUS;
             setenv("WAYLAND_DISPLAY", "cranos-zygote-0", 1);
+            /* Advertise CAP_X11 when Xwayland is installed, but start Xwayland lazily
+             * on the first X11 app spawn so Wayland-only shared containers never map an
+             * idle rootful Xwayland window. */
             if (has_xwayland) {
-                pid_t xp = fork();
-                if (xp == 0) {
-                    if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
-                    char *argv[] = {
-                        "/usr/bin/Xwayland", ":0",
-                        "-shm", "-geometry", "1280x720",
-                        "-nolisten", "tcp", "-noreset",
-                        NULL,
-                    };
-                    execv(argv[0], argv);
-                    _exit(127);
-                }
-                g_xwayland_pid = xp;
-                if (wait_for_socket(g_xwayland_pid, "/tmp/.X11-unix/X0", 3000) == 0) {
-                    g_caps |= CAP_X11;
-                }
+                g_caps |= CAP_X11;
             }
         }
     } else if (has_xvfb) {
@@ -458,23 +504,22 @@ static void start_warm_display_stack(void) {
                 }
                 g_wl_pid = bp;
             }
+            if (access("/usr/bin/xfwm4", X_OK) == 0) {
+                pid_t wp = fork();
+                if (wp == 0) {
+                    if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
+                    setenv("DISPLAY", ":0", 1);
+                    setenv("GDK_BACKEND", "x11", 1);
+                    unsetenv("WAYLAND_DISPLAY");
+                    char *argv[] = {
+                        "/usr/bin/xfwm4", "--compositor=off", "--sm-client-disable", NULL
+                    };
+                    execv(argv[0], argv);
+                    _exit(127);
+                }
+                g_wm_pid = wp;
+            }
         }
-    }
-
-    if ((g_caps & CAP_X11) != 0 && access("/usr/bin/xfwm4", X_OK) == 0) {
-        pid_t wp = fork();
-        if (wp == 0) {
-            if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
-            setenv("DISPLAY", ":0", 1);
-            setenv("GDK_BACKEND", "x11", 1);
-            unsetenv("WAYLAND_DISPLAY");
-            char *argv[] = {
-                "/usr/bin/xfwm4", "--compositor=off", "--sm-client-disable", NULL
-            };
-            execv(argv[0], argv);
-            _exit(127);
-        }
-        g_wm_pid = wp;
     }
 }
 
@@ -530,6 +575,10 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
     snprintf(x11_marker, sizeof(x11_marker), "/mnt/apps/%s.x11", req->program);
     int force_x11 = ((req->flags & SPAWN_FLAG_X11) != 0) || (access(x11_marker, F_OK) == 0);
     int use_wayland = (!force_x11 && (g_caps & CAP_WAYLAND) != 0);
+    if (!use_wayland && ensure_xwayland_started() != 0) {
+        send_event(EVT_ERROR, req->app_id, (uint64_t)(-ENOENT), 0, "Xwayland failed to start");
+        return;
+    }
     char wl_display_name[64];
     snprintf(wl_display_name, sizeof(wl_display_name), "cranos-zygote-0");
     int has_launch_sock = 0;
@@ -591,6 +640,21 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         } else {
             unsetenv("CRANOS_OPEN_FILE");
         }
+        if (req->wine_exe[0] != '\0') {
+            setenv("CRANOS_WINE_EXE", req->wine_exe, 1);
+        } else {
+            unsetenv("CRANOS_WINE_EXE");
+        }
+        if (req->wine_workdir[0] != '\0') {
+            setenv("CRANOS_WINE_WORKDIR", req->wine_workdir, 1);
+        } else {
+            unsetenv("CRANOS_WINE_WORKDIR");
+        }
+        if (req->wine_args[0] != '\0') {
+            setenv("CRANOS_WINE_ARGS", req->wine_args, 1);
+        } else {
+            unsetenv("CRANOS_WINE_ARGS");
+        }
         if ((req->flags & SPAWN_FLAG_WEB) != 0) {
             setenv("CRANOS_WEB", "1", 1);
         } else {
@@ -606,6 +670,9 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         if (use_wayland) {
             setenv("CRANOS_WAYLAND", "1", 1);
             setenv("WAYLAND_DISPLAY", wl_display_name, 1);
+            setenv("MOZ_ENABLE_WAYLAND", "1", 1);
+            setenv("GDK_BACKEND", "wayland", 1);
+            setenv("QT_QPA_PLATFORM", "wayland", 1);
             unsetenv("DISPLAY");
         } else {
             unsetenv("WAYLAND_DISPLAY");
@@ -616,7 +683,7 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         if (chdir("/tmp/home") != 0) {
             (void)chdir("/tmp");
         }
-        if (req->open_file[0] != '\0') {
+        if (req->open_file[0] != '\0' && strcmp(req->program, "wine") != 0) {
             char *argv[] = { "/usr/bin/bash", app_script, (char *)req->open_file, NULL };
             execv(argv[0], argv);
         } else {

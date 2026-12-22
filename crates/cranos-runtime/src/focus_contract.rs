@@ -618,3 +618,141 @@ impl PointerButtonCode {
         }
     }
 }
+
+/// Decision returned by [`GrabDismissGate`] for a pointer button transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrabDismissOutcome {
+    /// Forward the event normally to the target window (v2 or native).
+    Dispatch,
+    /// Outside click over an active grabbing popup: dismiss all grabbing popups and CONSUME
+    /// this press (do NOT focus or deliver to any underlying v2 or native window).
+    DismissAndConsumePress,
+    /// Matching release of a press previously consumed for grab dismissal: CONSUME it.
+    ConsumeRelease,
+}
+
+/// Tracks pointer button presses consumed to dismiss grabbing popups so neither the press
+/// nor its matching release leaks through to any underlying v2 or native window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GrabDismissGate {
+    suppressed_buttons: u16,
+}
+
+impl GrabDismissGate {
+    pub const fn new() -> Self {
+        Self {
+            suppressed_buttons: 0,
+        }
+    }
+
+    /// Evaluates a pointer press/release against active grabbing popups.
+    ///
+    /// - `button_bit`: `0..16` (e.g. `0`=Primary, `1`=Secondary, `2`=Middle, `3`=Back, `4`=Forward).
+    /// - `pressed`: `true` on button down, `false` on button up.
+    /// - `has_grabbing_popup`: `true` if any grabbing popup is currently mapped.
+    /// - `inside_grabbing_popup`: `true` if the pointer target/coords fall inside a grabbing popup.
+    pub fn on_button(
+        &mut self,
+        button_bit: u8,
+        pressed: bool,
+        has_grabbing_popup: bool,
+        inside_grabbing_popup: bool,
+    ) -> GrabDismissOutcome {
+        let mask = 1u16.checked_shl(u32::from(button_bit)).unwrap_or(0);
+        if pressed {
+            if has_grabbing_popup && !inside_grabbing_popup {
+                self.suppressed_buttons |= mask;
+                return GrabDismissOutcome::DismissAndConsumePress;
+            }
+            GrabDismissOutcome::Dispatch
+        } else if mask != 0 && (self.suppressed_buttons & mask) != 0 {
+            self.suppressed_buttons &= !mask;
+            GrabDismissOutcome::ConsumeRelease
+        } else {
+            GrabDismissOutcome::Dispatch
+        }
+    }
+
+    pub const fn has_suppressed_buttons(&self) -> bool {
+        self.suppressed_buttons != 0
+    }
+
+    /// Marks `button_bit` as consumed on press so its matching release is also consumed
+    /// (used when a press is redirected to a blocking modal window).
+    pub fn suppress_button(&mut self, button_bit: u8) {
+        if let Some(mask) = 1u16.checked_shl(u32::from(button_bit)) {
+            self.suppressed_buttons |= mask;
+        }
+    }
+}
+
+/// Unified button-edge dispatch decision for targeted pointer delivery (`HostWindowId`)
+/// combining [`GrabDismissGate`] with explicit modal redirection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetedButtonAction {
+    /// Dismiss active grabbing popups and consume the press (no focus, no button event).
+    DismissGrabbingPopups,
+    /// Consume the matching release of a press previously consumed for grab dismissal.
+    ConsumeRelease,
+    /// Redirect focus to the active blocking modal window instead of delivering to the target.
+    FocusModal(HostWindowId),
+    /// Focus the target (on press) and deliver the Linux evdev button edge.
+    DeliverButton {
+        host_id: HostWindowId,
+        linux_code: u32,
+        pressed: bool,
+        focus_target: bool,
+    },
+}
+
+/// Evaluates a single targeted window button edge against active grabbing popups and
+/// modal-blocking state so CranVR targeted panel clicks follow the exact same grab-dismissal
+/// rules as physical and desktop pointer input.
+pub fn decide_targeted_window_button(
+    gate: &mut GrabDismissGate,
+    host_id: HostWindowId,
+    button_bit: u8,
+    pressed: bool,
+    has_grabbing_popup: bool,
+    target_is_grabbing_popup: bool,
+    blocking_modal: Option<HostWindowId>,
+) -> TargetedButtonAction {
+    match gate.on_button(button_bit, pressed, has_grabbing_popup, target_is_grabbing_popup) {
+        GrabDismissOutcome::DismissAndConsumePress => TargetedButtonAction::DismissGrabbingPopups,
+        GrabDismissOutcome::ConsumeRelease => TargetedButtonAction::ConsumeRelease,
+        GrabDismissOutcome::Dispatch => {
+            if pressed && let Some(modal) = blocking_modal {
+                gate.suppress_button(button_bit);
+                return TargetedButtonAction::FocusModal(modal);
+            }
+            TargetedButtonAction::DeliverButton {
+                host_id,
+                linux_code: PointerButtonCode::from_host_index(button_bit).linux_code(),
+                pressed,
+                focus_target: pressed,
+            }
+        }
+    }
+}
+
+/// Resolves the Global System Menu Bar application label from installed launch/session identity,
+/// never preferring a window's document title (which belongs in window chrome and switchers).
+pub fn resolve_global_bar_app_label(
+    launch_label: Option<&str>,
+    session_label: Option<&str>,
+    wayland_app_id: Option<&str>,
+) -> String {
+    if let Some(lbl) = launch_label.map(str::trim).filter(|s| !s.is_empty()) {
+        return String::from(lbl);
+    }
+    if let Some(lbl) = session_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("Shared:"))
+    {
+        return String::from(lbl);
+    }
+    if let Some(aid) = wayland_app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return String::from(aid);
+    }
+    String::from("Application")
+}

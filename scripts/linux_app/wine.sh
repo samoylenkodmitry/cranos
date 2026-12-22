@@ -21,9 +21,7 @@ if [[ -n ${CRANOS_WINE_WORKDIR:-} && -d ${CRANOS_WINE_WORKDIR:-} ]]; then
 fi
 
 target_argv=()
-if [[ $# -gt 0 ]]; then
-    target_argv=("$@")
-elif [[ -n ${CRANOS_WINE_EXE:-} ]]; then
+if [[ -n ${CRANOS_WINE_EXE:-} ]]; then
     target_argv=("$CRANOS_WINE_EXE")
     if [[ -n ${CRANOS_WINE_ARGS:-} ]]; then
         # Split whitespace-delimited arguments explicitly without glob expansion.
@@ -32,9 +30,12 @@ elif [[ -n ${CRANOS_WINE_EXE:-} ]]; then
         set +f
         target_argv+=("${extra_args[@]}")
     fi
+elif [[ $# -gt 0 && ( $# -gt 1 || "$1" != "${CRANOS_OPEN_FILE:-}" ) ]]; then
+    target_argv=("$@")
 elif [[ -n ${CRANOS_OPEN_FILE:-} ]]; then
     [[ -r $CRANOS_OPEN_FILE ]] || exit 2
-    target_argv=("$CRANOS_OPEN_FILE")
+    # Never place a document path in executable position; delegate to Wine's URL/shell opener.
+    target_argv=("start" "/unix" "$CRANOS_OPEN_FILE")
     unset CRANOS_OPEN_FILE
 else
     target_argv=("winecfg.exe")

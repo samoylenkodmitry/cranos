@@ -145,6 +145,12 @@ class Image:
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_snap_wait.c",
                             "-o", snap_wait], check=True)
         self.binary(snap_wait, "cranos_snap_wait")
+        zygote = self._prebuilt("cranos_zygote")
+        if zygote is None:
+            zygote = build / "cranos_zygote"
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_zygote.c",
+                            "-ldl", "-o", zygote], check=True)
+        self.binary(zygote, "cranos_zygote")
         for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
             self.binary("/usr/bin/" + program)

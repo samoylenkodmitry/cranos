@@ -12,7 +12,7 @@ use cranos_runtime::surface::Binding;
 use cranos_runtime::zygote::{
     MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SPAWN_FLAG_AUDIO, SPAWN_FLAG_DIR_HOME,
     SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, ZygoteAppState,
-    ZygoteEvent, ZygoteGroupTable, decode_event, encode_command,
+    ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
 };
 
 use crate::sync::SpinMutex;
@@ -46,11 +46,13 @@ impl Drop for ZygoteHostGuard {
     }
 }
 
-/// Registers a newly launching shared Zygote host VM for `(group, image)`.
+/// Registers a newly launching shared Zygote host VM for `(group, image)` with its exact
+/// VM-level capabilities (`host_caps`).
 pub(crate) fn register_group_vm(
     group: &str,
     image: &str,
     binding: Binding,
+    host_caps: ZygoteHostCaps,
 ) -> Result<ZygoteHostGuard, String> {
     let mut guard = GROUPS.lock();
     if guard.iter().any(|g| g.table.group == group) {
@@ -63,7 +65,12 @@ pub(crate) fn register_group_vm(
     guard.push(GroupSlot {
         binding,
         pooled_slot: None,
-        table: ZygoteGroupTable::new(String::from(group), String::from(image), generation),
+        table: ZygoteGroupTable::new_with_caps(
+            String::from(group),
+            String::from(image),
+            generation,
+            host_caps,
+        ),
     });
     Ok(ZygoteHostGuard { binding, generation })
 }
@@ -157,9 +164,48 @@ pub fn find_ready_group(group: &str, image: &str) -> Option<Binding> {
         .map(|g| g.binding)
 }
 
-/// Enqueues a `<50 ms` Zygote `fork()` spawn inside a warm shared group host for `entry`.
-pub fn enqueue_spawn_entry(
+/// Returns the [`Binding`] of a ready shared Zygote host matching `(group, image)` AND whose
+/// VM-level capabilities (`host_caps`) satisfy [`cranos_runtime::app_model::can_dispatch_to_warm_zygote`].
+pub fn find_ready_group_matching(
     group: &str,
+    image: &str,
+    entry: &Entry,
+    has_copied_open_file: bool,
+) -> Option<Binding> {
+    GROUPS
+        .lock()
+        .iter()
+        .find(|g| {
+            g.table.ready
+                && g.table.group == group
+                && g.table.image == image
+                && cranos_runtime::app_model::can_dispatch_to_warm_zygote(
+                    entry,
+                    has_copied_open_file,
+                    &g.table.host_caps,
+                )
+        })
+        .map(|g| g.binding)
+}
+
+/// Resolves the installed application label for `(binding, launch_id)` inside a Zygote session.
+pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> {
+    if launch_id == 0 {
+        return None;
+    }
+    let guard = GROUPS.lock();
+    guard
+        .iter()
+        .find(|g| g.binding == binding)
+        .and_then(|g| g.table.app_label(launch_id))
+        .map(String::from)
+}
+
+/// Enqueues a `<50 ms` Zygote `fork()` spawn pinned to the exact running `host_binding`,
+/// re-verifying readiness and `host_caps` under lock so a host restart between grant minting
+/// and enqueue never delivers to a replacement VM or mismatched policy.
+pub fn enqueue_spawn_entry_on_binding(
+    host_binding: Binding,
     catalog_index: Option<usize>,
     entry: &Entry,
     open_file: Option<&str>,
@@ -185,17 +231,49 @@ pub fn enqueue_spawn_entry(
         .map(|m| format!("{}:{}", m.alias, m.mode.as_str()))
         .collect::<Vec<_>>()
         .join(",");
-    enqueue_spawn_raw(
-        group,
-        catalog_index,
-        entry.program(),
-        &entry.label,
-        flags,
-        entry.memory_mib as u32,
-        entry.home_dir.as_deref().unwrap_or(""),
-        &mounts_csv,
-        open_file.unwrap_or(""),
-    )
+    let (wine_exe, wine_workdir, wine_args) = match entry.wine_launch.as_ref() {
+        Some(spec) => (
+            spec.exe.as_str(),
+            spec.workdir.as_deref().unwrap_or(""),
+            spec.args.join(" "),
+        ),
+        None => ("", "", String::new()),
+    };
+
+    let mut guard = GROUPS.lock();
+    let Some(slot) = guard
+        .iter_mut()
+        .find(|g| g.binding == host_binding && g.table.ready)
+    else {
+        return Err(String::from("pinned zygote host binding is no longer ready"));
+    };
+    if !cranos_runtime::app_model::can_dispatch_to_warm_zygote(entry, false, &slot.table.host_caps) {
+        return Err(String::from("pinned zygote host capabilities do not match launch entry"));
+    }
+    let binding = slot.binding;
+    let pooled = slot.pooled_slot;
+    let app_id = slot
+        .table
+        .enqueue_spawn_with_wine(
+            binding.surface,
+            catalog_index,
+            String::from(entry.program()),
+            entry.label.clone(),
+            flags,
+            entry.memory_mib as u32,
+            String::from(entry.home_dir.as_deref().unwrap_or("")),
+            mounts_csv,
+            String::from(open_file.unwrap_or("")),
+            String::from(wine_exe),
+            String::from(wine_workdir),
+            wine_args,
+        )
+        .map_err(String::from)?;
+    drop(guard);
+    if let Some(p) = pooled {
+        let _ = crate::svm_smp::wake_app_vcpu0(p);
+    }
+    Ok((binding, app_id))
 }
 
 /// Enqueues a direct Zygote `CMD_SPAWN` in `group` and immediately wakes its AP vCPU0.
@@ -211,6 +289,38 @@ pub fn enqueue_spawn_raw(
     mounts_csv: &str,
     open_file: &str,
 ) -> Result<(Binding, u32), String> {
+    enqueue_spawn_raw_with_wine(
+        group,
+        catalog_index,
+        program,
+        label,
+        flags,
+        mem_limit_mib,
+        home_subpath,
+        mounts_csv,
+        open_file,
+        "",
+        "",
+        "",
+    )
+}
+
+/// Enqueues a direct Zygote `CMD_SPAWN` with optional Wine executable/workdir/args metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_spawn_raw_with_wine(
+    group: &str,
+    catalog_index: Option<usize>,
+    program: &str,
+    label: &str,
+    flags: u32,
+    mem_limit_mib: u32,
+    home_subpath: &str,
+    mounts_csv: &str,
+    open_file: &str,
+    wine_exe: &str,
+    wine_workdir: &str,
+    wine_args: &str,
+) -> Result<(Binding, u32), String> {
     let mut guard = GROUPS.lock();
     let Some(slot) = guard
         .iter_mut()
@@ -222,7 +332,7 @@ pub fn enqueue_spawn_raw(
     let pooled = slot.pooled_slot;
     let app_id = slot
         .table
-        .enqueue_spawn(
+        .enqueue_spawn_with_wine(
             binding.surface,
             catalog_index,
             String::from(program),
@@ -232,6 +342,9 @@ pub fn enqueue_spawn_raw(
             String::from(home_subpath),
             String::from(mounts_csv),
             String::from(open_file),
+            String::from(wine_exe),
+            String::from(wine_workdir),
+            String::from(wine_args),
         )
         .map_err(String::from)?;
     drop(guard);

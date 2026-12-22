@@ -39,6 +39,26 @@ int main(void) {
     assert(strcmp(req.home_subpath, "chrome") == 0);
     assert(strcmp(req.mounts_csv, "steamwin:cow,ntfs2:rw") == 0);
     assert(strcmp(req.open_file, "/grants/1/doc.pdf") == 0);
+    assert(req.wine_exe[0] == '\0');
+
+    /* Extended Wine spawn with separate exe/workdir/args + document */
+    pay = 0;
+    append_str(p, &pay, "wine");
+    append_str(p, &pay, "");
+    append_str(p, &pay, "winapp:cow");
+    append_str(p, &pay, "/grants/2/notes.txt");
+    wr_u32(p + pay, 1024U);
+    pay += 4;
+    append_str(p, &pay, "/host/winapp/Editor.exe");
+    append_str(p, &pay, "/host/winapp");
+    append_str(p, &pay, "--fast");
+    wr_u16(frame + 6, (uint16_t)pay);
+    assert(decode_spawn_req(frame, ZYGOTE_HEADER_BYTES + pay, &req) == 0);
+    assert(strcmp(req.program, "wine") == 0);
+    assert(strcmp(req.open_file, "/grants/2/notes.txt") == 0);
+    assert(strcmp(req.wine_exe, "/host/winapp/Editor.exe") == 0);
+    assert(strcmp(req.wine_workdir, "/host/winapp") == 0);
+    assert(strcmp(req.wine_args, "--fast") == 0);
 
     /* Reject traversal program name */
     pay = 0;

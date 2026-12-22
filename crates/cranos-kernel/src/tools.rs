@@ -2997,7 +2997,7 @@ pub fn start_guest_with_grant(
     host_path: String,
     is_dir: bool,
 ) -> String {
-    start_guest_inner(entry, temporary, None, Some((host_path, is_dir)), Vec::new())
+    start_guest_inner(entry, temporary, None, Some((host_path, is_dir)), Vec::new(), None)
 }
 
 pub fn start_guest_with_file(
@@ -3005,7 +3005,16 @@ pub fn start_guest_with_file(
     temporary: bool,
     open_file: Option<(String, Vec<u8>)>,
 ) -> String {
-    start_guest_inner(entry, temporary, open_file, None, Vec::new())
+    start_guest_inner(entry, temporary, open_file, None, Vec::new(), None)
+}
+
+pub fn start_guest_with_file_for_profile(
+    entry: Option<usize>,
+    temporary: bool,
+    open_file: Option<(String, Vec<u8>)>,
+    profile_id: Option<String>,
+) -> String {
+    start_guest_inner(entry, temporary, open_file, None, Vec::new(), profile_id)
 }
 
 pub fn start_guest_with_file_and_mounts(
@@ -3014,26 +3023,66 @@ pub fn start_guest_with_file_and_mounts(
     open_file: Option<(String, Vec<u8>)>,
     extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
 ) -> String {
-    start_guest_inner(entry, temporary, open_file, None, extra_mounts)
+    start_guest_inner(entry, temporary, open_file, None, extra_mounts, None)
 }
 
 /// Launches a synthesized [`cranos_runtime::linux_app::Entry`] produced from a separated
 /// `ContainerProfile` + `AppRecord` without requiring a hardcoded `LINUX.CFG` row.
 pub fn start_custom_guest_entry(
+    target: cranos_runtime::linux_app::Entry,
+    temporary: bool,
+    open_file: Option<(String, Vec<u8>)>,
+) -> String {
+    start_custom_guest_entry_for_profile(target, temporary, open_file, None)
+}
+
+/// Launches a synthesized [`cranos_runtime::linux_app::Entry`] tagged with its resolved
+/// `profile_id`, routing into a ready warm shared Zygote host when `share_group` matches.
+pub fn start_custom_guest_entry_for_profile(
     mut target: cranos_runtime::linux_app::Entry,
     temporary: bool,
     open_file: Option<(String, Vec<u8>)>,
+    profile_id: Option<String>,
 ) -> String {
     if temporary {
         target.home = None;
         target.home_dir = None;
+    }
+    if let Some(ref group) = target.share_group
+        && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(
+            group,
+            target.image(),
+            &target,
+            open_file.is_some(),
+        )
+        && let Ok((binding, app_id)) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
+            host_binding,
+            None,
+            &target,
+            None,
+        )
+    {
+        let _ = crate::live_window::focus_surface(binding.surface);
+        return format!(
+            "zygote_group={group} app_id={app_id} surface_id={}",
+            binding.surface
+        );
     }
     let mut jobs = guests();
     let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
         return "error: all Linux application slots are in use".into();
     };
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = match crate::live_window::Lease::shared_group(id, target.label.clone()) {
+    let lease = match profile_id {
+        Some(pid) => crate::live_window::Lease::profile_app(
+            id,
+            target.label.clone(),
+            pid,
+            String::from(target.program()),
+        ),
+        None => crate::live_window::Lease::shared_group(id, target.label.clone()),
+    };
+    let mut lease = match lease {
         Ok(lease) => lease,
         Err(reason) => return format!("error: {reason}"),
     };
@@ -3136,6 +3185,7 @@ fn start_guest_inner(
     open_file: Option<(String, Vec<u8>)>,
     live_grant: Option<(String, bool)>,
     extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
+    profile_id: Option<String>,
 ) -> String {
     let Some(index) = entry else {
         return submit_build(r#"{"action":"window","inputs":""}"#).result_text;
@@ -3160,24 +3210,42 @@ fn start_guest_inner(
         }
     }
     if let Some(ref group) = target.share_group
-        && let Some(host_binding) = crate::zygote_bridge::find_ready_group(group, target.image())
-    {
-        let grant_path = if let Some((ref host_path, is_dir)) = live_grant {
-            crate::vfs_ro::add_live_grant(host_binding, host_path, is_dir).ok()
-        } else {
-            None
-        };
-        if let Ok((binding, app_id)) = crate::zygote_bridge::enqueue_spawn_entry(
+        && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(
             group,
-            Some(index),
+            target.image(),
             &target,
-            grant_path.as_deref(),
-        ) {
-            let _ = crate::live_window::focus_surface(binding.surface);
-            return format!(
-                "zygote_group={group} app_id={app_id} surface_id={}",
-                binding.surface
-            );
+            open_file.is_some(),
+        )
+    {
+        let grant_result = match live_grant {
+            Some((ref host_path, is_dir)) => {
+                crate::vfs_ro::add_live_grant(host_binding, host_path, is_dir).map(Some)
+            }
+            None => Ok(None),
+        };
+        match grant_result {
+            Ok(grant_path) => {
+                if let Ok((binding, app_id)) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
+                    host_binding,
+                    Some(index),
+                    &target,
+                    grant_path.as_deref(),
+                ) {
+                    let _ = crate::live_window::focus_surface(binding.surface);
+                    return format!(
+                        "zygote_group={group} app_id={app_id} surface_id={}",
+                        binding.surface
+                    );
+                }
+            }
+            Err(reason) => {
+                // Fail closed on policy/path denial (never enqueue an empty spawn without the
+                // requested document); only fall back to cold launch when the warm host exited
+                // mid-flight and no longer holds a VFS lease.
+                if !reason.contains("no active VFS lease") {
+                    return format!("error: {reason}");
+                }
+            }
         }
     }
     let mut jobs = guests();
@@ -3185,7 +3253,12 @@ fn start_guest_inner(
         return "error: all Linux application slots are in use".into();
     };
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = match crate::live_window::Lease::application(id, index, target.has_persistent_home()) {
+    let mut lease = match crate::live_window::Lease::application_for_profile(
+        id,
+        index,
+        target.has_persistent_home(),
+        profile_id,
+    ) {
         Ok(lease) => lease,
         Err(reason) => return format!("error: {reason}"),
     };

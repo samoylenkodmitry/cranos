@@ -879,3 +879,76 @@ impl WindowsEnvController {
         Ok(())
     }
 }
+
+/// Parsed backing classification of an actively running UEFI/Windows VM instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActiveWindowsBacking {
+    /// Single CranOS-managed Windows image path (e.g. `vol0:/cranos/win11.img`).
+    ManagedImage(String),
+    /// Temporary physical disks (`auto`, `disk:*`, `nvme*`), empty disk, or mixed/multi-disk set.
+    PhysicalOrMixed,
+}
+
+/// Result of validating whether a Windows launch request may reuse the active UEFI VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowsReuseDecision {
+    /// No Windows VM is currently running; proceed with cold boot validation.
+    ColdStart,
+    /// An already-running Windows VM matches the exact requested backing boundary; safe to reuse.
+    ReuseActive,
+}
+
+fn is_physical_disk_token(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    lower == "auto" || lower.starts_with("disk:") || lower.starts_with("nvme")
+}
+
+/// Classifies a UEFI VM `disk_spec` matching `UefiDiskSet::open` semantics:
+/// only a single non-physical managed image path qualifies as [`ActiveWindowsBacking::ManagedImage`];
+/// `auto` (any case), `disk:*`, `nvme*`, empty, and multi-disk/mixed comma lists classify as
+/// [`ActiveWindowsBacking::PhysicalOrMixed`].
+pub fn classify_uefi_disk_spec(disk_spec: Option<&str>) -> ActiveWindowsBacking {
+    let Some(raw) = disk_spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ActiveWindowsBacking::PhysicalOrMixed;
+    };
+    if is_physical_disk_token(raw) {
+        return ActiveWindowsBacking::PhysicalOrMixed;
+    }
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 1 || is_physical_disk_token(parts[0]) {
+        return ActiveWindowsBacking::PhysicalOrMixed;
+    }
+    ActiveWindowsBacking::ManagedImage(String::from(parts[0]))
+}
+
+/// Verifies that an active Windows VM matches the exact requested backing boundary before reusing it.
+/// Prevents a managed Windows app (or file handoff) from silently substituting an active
+/// temporary Physical Windows Desktop, mixed disk set, or a different managed image.
+pub fn check_running_windows_reuse(
+    active: Option<&ActiveWindowsBacking>,
+    requested: &ActiveWindowsBacking,
+) -> Result<WindowsReuseDecision, &'static str> {
+    match (active, requested) {
+        (None, _) => Ok(WindowsReuseDecision::ColdStart),
+        (
+            Some(ActiveWindowsBacking::ManagedImage(active_img)),
+            ActiveWindowsBacking::ManagedImage(req_img),
+        ) if active_img == req_img => Ok(WindowsReuseDecision::ReuseActive),
+        (Some(ActiveWindowsBacking::ManagedImage(_)), ActiveWindowsBacking::ManagedImage(_)) => {
+            Err("A different managed Windows image is currently running; stop it before launching this Windows app.")
+        }
+        (Some(ActiveWindowsBacking::PhysicalOrMixed), ActiveWindowsBacking::ManagedImage(_)) => {
+            Err("Temporary Physical Windows Desktop (or mixed disk VM) is running; stop it before launching a managed Windows app or delivering files to it.")
+        }
+        (Some(ActiveWindowsBacking::ManagedImage(_)), ActiveWindowsBacking::PhysicalOrMixed) => {
+            Err("A managed Windows 11 VM is already running; stop it before opening the temporary Physical Windows Desktop.")
+        }
+        (Some(ActiveWindowsBacking::PhysicalOrMixed), ActiveWindowsBacking::PhysicalOrMixed) => {
+            Ok(WindowsReuseDecision::ReuseActive)
+        }
+    }
+}

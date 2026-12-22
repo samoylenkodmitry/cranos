@@ -1,7 +1,8 @@
 use cranos_runtime::focus_contract::{
-    ActivationTarget, AppCapabilities, KeyDownDecision, KeyDownInput, KeyRecipient,
-    KeyRecipientTracker, KeyUpDecision, MenuClickToken, MenuOwnerId, ModalScope,
-    NotificationClickResult, NotificationId, PointerButtonCode, ShellFocusState, WindowKind,
+    ActivationTarget, AppCapabilities, GrabDismissGate, GrabDismissOutcome, KeyDownDecision,
+    KeyDownInput, KeyRecipient, KeyRecipientTracker, KeyUpDecision, MenuClickToken, MenuOwnerId,
+    ModalScope, NotificationClickResult, NotificationId, PointerButtonCode, ShellFocusState,
+    WindowKind, resolve_global_bar_app_label,
 };
 
 #[test]
@@ -333,4 +334,75 @@ fn pointer_button_codes_preserve_left_right_and_middle() {
     assert_eq!(PointerButtonCode::from_host_index(2).linux_code(), 274);
     assert_eq!(PointerButtonCode::from_host_index(3).linux_code(), 275);
     assert_eq!(PointerButtonCode::from_host_index(4).linux_code(), 276);
+}
+
+#[test]
+fn grabbed_popup_outside_click_consumes_press_and_release_before_underlying_counter() {
+    fn dispatch_click(
+        gate: &mut GrabDismissGate,
+        popup_grabbing: &mut bool,
+        underlying_press_seen: &mut bool,
+        underlying_button_clicks: &mut u32,
+        inside_popup: bool,
+    ) {
+        match gate.on_button(0, true, *popup_grabbing, inside_popup) {
+            GrabDismissOutcome::DismissAndConsumePress => {
+                *popup_grabbing = false;
+            }
+            GrabDismissOutcome::ConsumeRelease => {}
+            GrabDismissOutcome::Dispatch => {
+                if !inside_popup {
+                    *underlying_press_seen = true;
+                }
+            }
+        }
+        match gate.on_button(0, false, *popup_grabbing, inside_popup) {
+            GrabDismissOutcome::DismissAndConsumePress | GrabDismissOutcome::ConsumeRelease => {}
+            GrabDismissOutcome::Dispatch => {
+                if !inside_popup && *underlying_press_seen {
+                    *underlying_button_clicks += 1;
+                    *underlying_press_seen = false;
+                }
+            }
+        }
+    }
+
+    let mut gate = GrabDismissGate::new();
+    let mut popup_grabbing = true;
+    let mut underlying_button_clicks = 0u32;
+    let mut underlying_press_seen = false;
+
+    // Click inside grabbed popup dispatches normally and keeps popup open.
+    dispatch_click(&mut gate, &mut popup_grabbing, &mut underlying_press_seen, &mut underlying_button_clicks, true);
+    assert!(popup_grabbing);
+    assert_eq!(underlying_button_clicks, 0);
+
+    // 1st outside click over underlying native or v2 counter button: dismisses popup and leaves counter at 0!
+    dispatch_click(&mut gate, &mut popup_grabbing, &mut underlying_press_seen, &mut underlying_button_clicks, false);
+    assert!(!popup_grabbing);
+    assert!(!underlying_press_seen);
+    assert_eq!(underlying_button_clicks, 0);
+    assert!(!gate.has_suppressed_buttons());
+
+    // 2nd click over the same underlying button: increments counter exactly once!
+    dispatch_click(&mut gate, &mut popup_grabbing, &mut underlying_press_seen, &mut underlying_button_clicks, false);
+    assert_eq!(underlying_button_clicks, 1);
+}
+
+#[test]
+fn global_menu_bar_uses_installed_app_label_not_document_title() {
+    let bar_a = resolve_global_bar_app_label(Some("Editor A"), Some("Shared: desktop"), Some("org.example.editor"));
+    let bar_b = resolve_global_bar_app_label(Some("Viewer B"), Some("Shared: desktop"), Some("org.example.viewer"));
+    assert_eq!(bar_a, "Editor A");
+    assert_eq!(bar_b, "Viewer B");
+    assert_ne!(bar_a, bar_b);
+
+    assert_eq!(
+        resolve_global_bar_app_label(None, Some("Google Chrome"), Some("google-chrome")),
+        "Google Chrome"
+    );
+    assert_eq!(
+        resolve_global_bar_app_label(None, Some("Shared: desktop"), Some("org.keepassxc.KeePassXC")),
+        "org.keepassxc.KeePassXC"
+    );
 }

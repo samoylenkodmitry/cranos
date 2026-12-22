@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use crate::block_volume;
 use crate::clipboard::ClipboardPolicy;
-use crate::linux_app::{Entry, OpenVrRuntime};
+use crate::linux_app::{Entry, OpenVrRuntime, WineLaunchSpec};
 use crate::render::Backend;
 use crate::system_config::LaunchPersistence;
 use crate::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
@@ -264,16 +264,12 @@ pub fn is_demo_or_combo_entry(entry: &Entry) -> bool {
         return true;
     }
     let lower = entry.label.to_ascii_lowercase();
-    if lower.contains(" + ")
+    lower.contains(" + ")
         || lower.contains("chrome,calc")
         || lower.contains("gpu check")
         || lower.contains("venus check")
         || lower.contains("nvenc probe")
         || lower.contains("demo")
-    {
-        return true;
-    }
-    false
 }
 
 /// Synthesizes clean separated [`ContainerProfile`] and [`AppRecord`] lists from legacy `LINUX.CFG`
@@ -340,11 +336,7 @@ pub fn synthesize_from_linux_entries(
             } else {
                 AppBackend::LinuxContainer
             };
-            let target = if entry.share_group.is_some() {
-                ContainerTarget::Assigned(prof_id)
-            } else {
-                ContainerTarget::Assigned(prof_id)
-            };
+            let target = ContainerTarget::Assigned(prof_id);
             apps.push(AppRecord {
                 id: app_id,
                 label: entry.label.clone(),
@@ -645,6 +637,372 @@ pub fn decode_app_field(
         _ => return Err("unknown app field"),
     }
     Ok(())
+}
+
+/// Authoritative resolved placement for a Linux or Wine application launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum ResolvedLinuxPlacement {
+    /// Exact match against an existing `LINUX.CFG` entry (image, program, sharing, home, mounts, caps).
+    CatalogEntry {
+        catalog_index: usize,
+        profile_id: String,
+        profile_label: String,
+        share_group: Option<String>,
+        image: String,
+    },
+    /// Clean synthesized entry carrying the resolved profile's exact boundary (and optional Wine spec).
+    Synthesized {
+        entry: Entry,
+        profile_id: String,
+        profile_label: String,
+        temporary: bool,
+    },
+}
+
+/// Resolved Wine executable + workdir + Copy-on-Write library mount for a Windows [`AppRecord`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedWineLaunch {
+    pub mount: Option<ContainerMount>,
+    pub spec: WineLaunchSpec,
+}
+
+fn image_supports_program(
+    image: &str,
+    program: &str,
+    catalog: &[Entry],
+    discovered_image_programs: &[(String, Vec<String>)],
+) -> bool {
+    catalog
+        .iter()
+        .any(|e| !is_demo_or_combo_entry(e) && e.image() == image && e.program() == program)
+        || discovered_image_programs
+            .iter()
+            .any(|(img, progs)| img == image && progs.iter().any(|p| p == program))
+}
+
+fn image_supports_wine(
+    image: &str,
+    catalog: &[Entry],
+    discovered_image_programs: &[(String, Vec<String>)],
+) -> bool {
+    catalog.iter().any(|e| {
+        !is_demo_or_combo_entry(e)
+            && e.image() == image
+            && (e.program() == "wine" || e.program() == "steam" || e.program().contains("wine"))
+    }) || discovered_image_programs.iter().any(|(img, progs)| {
+        img == image
+            && progs
+                .iter()
+                .any(|p| p == "wine" || p == "steam" || p.contains("wine"))
+    })
+}
+
+fn has_unsafe_path_segments(path: &str) -> bool {
+    path.is_empty()
+        || path.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+        || path
+            .split(['/', '\\'])
+            .any(|seg| seg == "..")
+}
+
+/// Resolves a non-Steam Windows [`AppRecord`]'s executable strictly inside its granted
+/// `library_root` (mapped at `/host/winapp/...`), keeping executable + workdir + args completely
+/// separate from any document handoff (`CRANOS_OPEN_FILE`).
+pub fn resolve_wine_app_launch(app: &AppRecord) -> Result<ResolvedWineLaunch, &'static str> {
+    let cmd = app.command.trim();
+    if has_unsafe_path_segments(cmd) {
+        return Err("invalid Wine executable path");
+    }
+    if let Some(ref root) = app.library_root {
+        let clean_root = root.trim().trim_end_matches('/');
+        if !clean_root.starts_with('/') || has_unsafe_path_segments(clean_root) {
+            return Err("invalid Wine library root");
+        }
+        let prefix = format!("{clean_root}/");
+        let Some(rel) = cmd.strip_prefix(&prefix) else {
+            return Err("Wine executable escapes its granted library root");
+        };
+        if rel.is_empty() || has_unsafe_path_segments(rel) {
+            return Err("invalid relative Wine executable path");
+        }
+        let guest_exe = format!("/host/winapp/{rel}");
+        let guest_workdir = guest_exe
+            .rfind('/')
+            .filter(|&pos| pos > 0)
+            .map(|pos| String::from(&guest_exe[..pos]));
+        let spec = WineLaunchSpec {
+            exe: guest_exe,
+            workdir: guest_workdir,
+            args: Vec::new(),
+        };
+        spec.validate()?;
+        Ok(ResolvedWineLaunch {
+            mount: Some(ContainerMount {
+                alias: String::from("winapp"),
+                host_path: String::from(clean_root),
+                mode: MountMode::CopyOnWrite,
+            }),
+            spec,
+        })
+    } else {
+        let bytes = cmd.as_bytes();
+        let is_win_drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if !is_win_drive {
+            return Err("Wine executable requires a granted library root or Windows drive path");
+        }
+        let spec = WineLaunchSpec {
+            exe: String::from(cmd),
+            workdir: None,
+            args: Vec::new(),
+        };
+        spec.validate()?;
+        Ok(ResolvedWineLaunch { mount: None, spec })
+    }
+}
+
+fn entry_matches_profile_boundary(catalog_entry: &Entry, expected: &Entry) -> bool {
+    !is_demo_or_combo_entry(catalog_entry)
+        && catalog_entry.program() == expected.program()
+        && catalog_entry.image() == expected.image()
+        && catalog_entry.share_group == expected.share_group
+        && catalog_entry.home == expected.home
+        && catalog_entry.home_dir == expected.home_dir
+        && catalog_entry.mounts == expected.mounts
+        && catalog_entry.web == expected.web
+        && catalog_entry.audio == expected.audio
+        && catalog_entry.vfs_ro == expected.vfs_ro
+        && catalog_entry.allow_grants == expected.allow_grants
+        && catalog_entry.clipboard_policy == expected.clipboard_policy
+        && catalog_entry.render == expected.render
+        && catalog_entry.nvenc == expected.nvenc
+        && catalog_entry.vrbus == expected.vrbus
+        && catalog_entry.openvr == expected.openvr
+        && catalog_entry.memory_mib == expected.memory_mib
+        && catalog_entry.vcpus == expected.vcpus
+        && catalog_entry.wine_launch == expected.wine_launch
+}
+
+/// Returns `true` ONLY when a warm shared Zygote host VM with `host_caps` can faithfully honor
+/// every VM-level capability, storage boundary, and file handoff of `entry` without widening
+/// permissions (`web`, `audio`, `vfs_ro`, `allow_grants`, `clipboard_policy`, `render`, `nvenc`,
+/// `vrbus`, `openvr`) or dropping profile mounts, persistent home, or copied file bytes.
+pub fn can_dispatch_to_warm_zygote(
+    entry: &Entry,
+    has_copied_open_file: bool,
+    host_caps: &crate::zygote::ZygoteHostCaps,
+) -> bool {
+    entry.share_group.is_some()
+        && !has_copied_open_file
+        && entry.mounts.is_empty()
+        && entry.home.is_none()
+        && entry.home_dir.is_none()
+        && host_caps.matches_entry(entry)
+}
+
+/// Resolves container placement for a [`AppBackend::LinuxContainer`] app BEFORE any direct
+/// catalog lookup:
+/// - Missing/deleted `Assigned(pid)` fails closed immediately (never falls back to row 0).
+/// - Two profiles sharing the same image with different sharing/home/mounts never collide.
+/// - `Dedicated` never matches a shared catalog entry and never inherits a shared home/mounts.
+pub fn resolve_linux_placement(
+    app: &AppRecord,
+    profiles: &[ContainerProfile],
+    catalog: &[Entry],
+    discovered_image_programs: &[(String, Vec<String>)],
+) -> Result<ResolvedLinuxPlacement, String> {
+    let prof = match &app.container_target {
+        ContainerTarget::Assigned(pid) => profiles.iter().find(|p| p.id == *pid).ok_or_else(|| {
+            format!("Assigned container profile '{pid}' not found for {}", app.label)
+        })?,
+        ContainerTarget::AnyShared => profiles
+            .iter()
+            .find(|p| p.shared && image_supports_program(&p.image, &app.command, catalog, discovered_image_programs))
+            .or_else(|| profiles.iter().find(|p| p.shared))
+            .ok_or_else(|| format!("No compatible shared container profile found for {}", app.label))?,
+        ContainerTarget::Dedicated => profiles
+            .iter()
+            .find(|p| image_supports_program(&p.image, &app.command, catalog, discovered_image_programs))
+            .ok_or_else(|| format!("No compatible container image/profile found for {}", app.label))?,
+    };
+
+    let mut expected = prof
+        .to_launch_entry(&app.command, &app.label)
+        .map_err(String::from)?;
+    let temporary = prof.persistence == LaunchPersistence::Temporary;
+    if matches!(app.container_target, ContainerTarget::Dedicated) {
+        expected.share_group = None;
+        if prof.shared {
+            expected.home = None;
+            expected.home_dir = None;
+            expected.mounts.clear();
+        }
+    }
+    if temporary {
+        expected.home = None;
+        expected.home_dir = None;
+    }
+
+    let allow_catalog = !matches!(app.container_target, ContainerTarget::Dedicated) || !prof.shared;
+    if allow_catalog
+        && let Some(idx) = catalog
+            .iter()
+            .position(|e| entry_matches_profile_boundary(e, &expected))
+    {
+        return Ok(ResolvedLinuxPlacement::CatalogEntry {
+            catalog_index: idx,
+            profile_id: prof.id.clone(),
+            profile_label: prof.label.clone(),
+            share_group: expected.share_group,
+            image: prof.image.clone(),
+        });
+    }
+
+    Ok(ResolvedLinuxPlacement::Synthesized {
+        entry: expected,
+        profile_id: prof.id.clone(),
+        profile_label: prof.label.clone(),
+        temporary,
+    })
+}
+
+/// Resolves container placement + separated Wine executable launch spec for a
+/// [`AppBackend::LinuxWine`] app using the exact same fail-closed profile contract.
+pub fn resolve_wine_placement(
+    app: &AppRecord,
+    profiles: &[ContainerProfile],
+    catalog: &[Entry],
+    discovered_image_programs: &[(String, Vec<String>)],
+) -> Result<ResolvedLinuxPlacement, String> {
+    let prof = match &app.container_target {
+        ContainerTarget::Assigned(pid) => profiles.iter().find(|p| p.id == *pid).ok_or_else(|| {
+            format!("Assigned Wine container profile '{pid}' not found for {}", app.label)
+        })?,
+        ContainerTarget::AnyShared => profiles
+            .iter()
+            .find(|p| p.shared && image_supports_wine(&p.image, catalog, discovered_image_programs))
+            .or_else(|| {
+                profiles
+                    .iter()
+                    .find(|p| image_supports_wine(&p.image, catalog, discovered_image_programs))
+            })
+            .ok_or_else(|| {
+                String::from(
+                    "No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image.",
+                )
+            })?,
+        ContainerTarget::Dedicated => profiles
+            .iter()
+            .find(|p| image_supports_wine(&p.image, catalog, discovered_image_programs))
+            .ok_or_else(|| {
+                String::from(
+                    "No Linux+Wine container configured; switch backend to Windows 11 VM or add a Wine image.",
+                )
+            })?,
+    };
+
+    let program = if app.steam_app_id.is_some() || app.command == "steam" {
+        "steam"
+    } else {
+        "wine"
+    };
+    let mut expected = prof
+        .to_launch_entry(program, &app.label)
+        .map_err(String::from)?;
+    let temporary = prof.persistence == LaunchPersistence::Temporary;
+    if matches!(app.container_target, ContainerTarget::Dedicated) {
+        expected.share_group = None;
+        if prof.shared {
+            expected.home = None;
+            expected.home_dir = None;
+            expected.mounts.clear();
+        }
+    }
+    if temporary {
+        expected.home = None;
+        expected.home_dir = None;
+    }
+
+    if program == "wine" && app.command != "wine" && !app.command.is_empty() {
+        let mut resolved = resolve_wine_app_launch(app).map_err(String::from)?;
+        if let Some(m) = resolved.mount.take() {
+            let req_path = m.host_path.trim_end_matches('/');
+            if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == m.alias) {
+                if existing_alias.host_path.trim_end_matches('/') != req_path
+                    || existing_alias.mode != m.mode
+                {
+                    return Err(format!(
+                        "Container profile '{}' mount alias '{}' ({}:{:?}) conflicts with required Wine root '{req_path}'",
+                        prof.id, existing_alias.alias, existing_alias.host_path, existing_alias.mode
+                    ));
+                }
+            } else if let Some(existing_path) = expected
+                .mounts
+                .iter()
+                .find(|e| e.host_path.trim_end_matches('/') == req_path && e.mode == m.mode)
+            {
+                let old_prefix = format!("/host/{}/", m.alias);
+                let new_prefix = format!("/host/{}/", existing_path.alias);
+                if let Some(rel) = resolved.spec.exe.strip_prefix(&old_prefix) {
+                    resolved.spec.exe = format!("{new_prefix}{rel}");
+                    resolved.spec.workdir = resolved
+                        .spec
+                        .exe
+                        .rfind('/')
+                        .filter(|&p| p > 0)
+                        .map(|p| String::from(&resolved.spec.exe[..p]));
+                }
+            } else if expected.mounts.len() >= MAX_CONTAINER_MOUNTS {
+                return Err(format!(
+                    "Container profile '{}' mount table is full ({MAX_CONTAINER_MOUNTS}); cannot mount Wine root '{req_path}'",
+                    prof.id
+                ));
+            } else {
+                expected.mounts.push(m);
+            }
+        }
+        expected = expected
+            .with_wine_launch(resolved.spec)
+            .map_err(String::from)?;
+    } else if let Some(ref root) = app.library_root {
+        let clean = root.trim().trim_end_matches('/');
+        if !clean.is_empty() {
+            let m = ContainerMount {
+                alias: String::from("winapp"),
+                host_path: String::from(clean),
+                mode: MountMode::CopyOnWrite,
+            };
+            if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == m.alias) {
+                if existing_alias.host_path.trim_end_matches('/') != clean
+                    || existing_alias.mode != m.mode
+                {
+                    return Err(format!(
+                        "Container profile '{}' mount alias '{}' conflicts with required Windows library root '{clean}'",
+                        prof.id, existing_alias.alias
+                    ));
+                }
+            } else if !expected
+                .mounts
+                .iter()
+                .any(|e| e.host_path.trim_end_matches('/') == clean && e.mode == m.mode)
+            {
+                if expected.mounts.len() >= MAX_CONTAINER_MOUNTS {
+                    return Err(format!(
+                        "Container profile '{}' mount table is full ({MAX_CONTAINER_MOUNTS}); cannot mount Windows library root '{clean}'",
+                        prof.id
+                    ));
+                }
+                expected.mounts.push(m);
+            }
+        }
+    }
+
+    Ok(ResolvedLinuxPlacement::Synthesized {
+        entry: expected,
+        profile_id: prof.id.clone(),
+        profile_label: prof.label.clone(),
+        temporary,
+    })
 }
 
 #[cfg(test)]

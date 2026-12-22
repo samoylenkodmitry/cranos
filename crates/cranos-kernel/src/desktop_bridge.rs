@@ -172,43 +172,38 @@ fn emit_input_actions(actions: &[HostInputAction]) {
                     meta,
                 });
             }
-            HostInputAction::WindowPointer {
+            HostInputAction::WindowPointerMotion {
                 identity,
                 local_x,
                 local_y,
-                buttons,
+                ..
+            } => {
+                if let WindowIdentity::HostWindow(host_id) = identity {
+                    live_window::pointer_v2_targeted_motion(host_id, local_x, local_y);
+                }
+            }
+            HostInputAction::WindowPointerButton {
+                identity,
+                button,
+                pressed,
+                ..
+            } => {
+                if let WindowIdentity::HostWindow(host_id) = identity
+                    && live_window::pointer_v2_targeted_button(host_id, button, pressed)
+                    && pressed
+                {
+                    BRIDGE
+                        .lock()
+                        .push_pending(PendingBridgeAction::Ui(UiAction::WinOpen(AppId::Guest)));
+                }
+            }
+            HostInputAction::WindowPointerWheel {
+                identity,
                 scroll_delta,
                 ..
             } => {
                 if let WindowIdentity::HostWindow(host_id) = identity {
-                    let _ = live_window::push_v2_event_by_host_id(
-                        host_id,
-                        cranos_runtime::surface::MOTION,
-                        local_x.max(0) as u32,
-                        local_y.max(0) as u32,
-                        0,
-                    );
-                    for bit in 0..3u8 {
-                        let code = cranos_runtime::focus_contract::PointerButtonCode::from_host_index(bit)
-                            .linux_code();
-                        let pressed = u32::from((buttons & (1u8 << bit)) != 0);
-                        let _ = live_window::push_v2_event_by_host_id(
-                            host_id,
-                            cranos_runtime::surface::BUTTON,
-                            code,
-                            pressed,
-                            u64::from(pressed),
-                        );
-                    }
-                    if scroll_delta != 0 {
-                        let _ = live_window::push_v2_event_by_host_id(
-                            host_id,
-                            cranos_runtime::surface::WHEEL,
-                            (scroll_delta as i32 as u32) & 0xFF_FFFF,
-                            0,
-                            0,
-                        );
-                    }
+                    live_window::pointer_v2_targeted_wheel(host_id, scroll_delta);
                 }
             }
         }
@@ -537,7 +532,7 @@ pub fn inject_window_pointer(
     buttons: u8,
     scroll_y: f32,
 ) -> Result<(), BridgeStatus> {
-    let action = {
+    let actions = {
         let mut st = BRIDGE.lock();
         let res = st
             .policy
@@ -545,11 +540,40 @@ pub fn inject_window_pointer(
         if res == Err(BridgeStatus::Denied) {
             st.denied_calls = st.denied_calls.wrapping_add(1);
         }
-        let action = res?;
+        let actions = res?;
         st.mouse_packets = st.mouse_packets.wrapping_add(1);
-        action
+        for action in &actions {
+            if let HostInputAction::WindowPointerButton { pressed, .. } = *action {
+                if pressed {
+                    st.mouse_button_downs = st.mouse_button_downs.wrapping_add(1);
+                } else {
+                    st.mouse_button_ups = st.mouse_button_ups.wrapping_add(1);
+                }
+            }
+        }
+        actions
     };
-    emit_input_actions(&[action]);
+    emit_input_actions(&actions);
+    Ok(())
+}
+
+/// Releases any held targeted-window pointer buttons for `window_id` when a VR ray leaves the panel.
+pub fn release_window_pointer(grant_id: u64, window_id: u32) -> Result<(), BridgeStatus> {
+    let actions = {
+        let mut st = BRIDGE.lock();
+        let res = st.policy.release_window_pointer(grant_id, window_id);
+        if res == Err(BridgeStatus::Denied) {
+            st.denied_calls = st.denied_calls.wrapping_add(1);
+        }
+        let actions = res?;
+        for action in &actions {
+            if let HostInputAction::WindowPointerButton { pressed: false, .. } = *action {
+                st.mouse_button_ups = st.mouse_button_ups.wrapping_add(1);
+            }
+        }
+        actions
+    };
+    emit_input_actions(&actions);
     Ok(())
 }
 

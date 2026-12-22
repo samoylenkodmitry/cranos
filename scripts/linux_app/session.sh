@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 test "$UID" = 1000
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/share:/usr/local/share}"
 cd "$HOME"
 wl_pid=
 xwl_pid=
@@ -68,6 +69,8 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
             wl_socket=cranos-group-0
         fi
         export WAYLAND_DISPLAY=$wl_socket
+        export MOZ_ENABLE_WAYLAND=1
+        export GDK_BACKEND=wayland
         export GBM_BACKEND=$gbm_backend
         export GBM_BACKENDS_PATH=/usr/lib/gbm
         unset DISPLAY

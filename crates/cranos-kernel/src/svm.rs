@@ -7772,7 +7772,6 @@ pub async fn run_zygote_group_vm(
     use_web: bool,
     id: cranos_runtime::surface::Binding,
 ) -> Result<(), String> {
-    let _guard = crate::zygote_bridge::register_group_vm(group, image, id)?;
     let entry = cranos_runtime::linux_app::Entry::new(
         String::from(image),
         String::from("zygote"),
@@ -7796,6 +7795,8 @@ pub async fn run_zygote_group_vm(
     )
     .and_then(|e| e.with_policy(true, Vec::new(), Some(String::from(group))))
     .map_err(String::from)?;
+    let host_caps = cranos_runtime::zygote::ZygoteHostCaps::from_entry(&entry);
+    let _guard = crate::zygote_bridge::register_group_vm(group, image, id, host_caps)?;
     run_installed_with_handoff(&entry, id, None).await
 }
 

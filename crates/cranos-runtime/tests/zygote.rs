@@ -16,9 +16,28 @@ fn zygote_commands_and_events_round_trip_and_reject_malformed_inputs() {
         home_subpath: String::from("chrome"),
         mounts_csv: String::from("steamwin:cow,ntfs2:rw"),
         open_file: String::from("/grants/1/report.pdf"),
+        wine_exe: String::new(),
+        wine_workdir: String::new(),
+        wine_args: String::new(),
     };
     let wire = encode_command(&spawn).unwrap();
     assert_eq!(decode_command(&wire).unwrap(), spawn);
+
+    let wine_spawn = ZygoteCommand::Spawn {
+        app_id: 8,
+        surface_id: 42,
+        flags: SPAWN_FLAG_WAYLAND,
+        mem_limit_mib: 0,
+        program: String::from("wine"),
+        home_subpath: String::new(),
+        mounts_csv: String::from("winapp:cow"),
+        open_file: String::from("/grants/2/notes.txt"),
+        wine_exe: String::from("/host/winapp/Editor.exe"),
+        wine_workdir: String::from("/host/winapp"),
+        wine_args: String::from("--readonly"),
+    };
+    let wine_wire = encode_command(&wine_spawn).unwrap();
+    assert_eq!(decode_command(&wine_wire).unwrap(), wine_spawn);
 
     let bad_prog = ZygoteCommand::Spawn {
         app_id: 1,
@@ -29,6 +48,9 @@ fn zygote_commands_and_events_round_trip_and_reject_malformed_inputs() {
         home_subpath: String::new(),
         mounts_csv: String::new(),
         open_file: String::new(),
+        wine_exe: String::new(),
+        wine_workdir: String::new(),
+        wine_args: String::new(),
     };
     assert!(encode_command(&bad_prog).is_err());
 
@@ -140,4 +162,50 @@ fn zygote_group_table_enforces_readiness_limits_and_independent_lifecycle() {
             String::new(),
         )
         .is_ok());
+}
+
+#[test]
+fn zygote_host_caps_captures_vm_policy_and_rejects_mismatched_entries() {
+    use cranos_runtime::clipboard::ClipboardPolicy;
+    use cranos_runtime::linux_app::Entry;
+    use cranos_runtime::render::Backend;
+    use cranos_runtime::zygote::ZygoteHostCaps;
+
+    let host_entry = Entry::new(
+        String::from("shared_chrome_keepassxc"),
+        String::from("zygote"),
+        String::from("Shared: desktop"),
+        true,
+        false,
+        false,
+        None,
+        Some(Backend::Venus),
+        false,
+        false,
+        None,
+        None,
+        None,
+        0,
+        0,
+    )
+    .unwrap()
+    .with_policy(true, Vec::new(), Some(String::from("desktop")))
+    .unwrap();
+
+    let caps = ZygoteHostCaps::from_entry(&host_entry);
+    let grp = ZygoteGroupTable::new_with_caps(
+        String::from("desktop"),
+        String::from("shared_chrome_keepassxc"),
+        1,
+        caps,
+    );
+    assert!(grp.host_caps.matches_entry(&host_entry));
+
+    let mut no_grants = host_entry.clone();
+    no_grants.allow_grants = false;
+    assert!(!grp.host_caps.matches_entry(&no_grants));
+
+    let mut auto_clip = host_entry.clone();
+    auto_clip.clipboard_policy = ClipboardPolicy::Auto;
+    assert!(!grp.host_caps.matches_entry(&auto_clip));
 }

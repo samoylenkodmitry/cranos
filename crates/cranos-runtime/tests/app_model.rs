@@ -1,11 +1,12 @@
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, ResolvedLinuxPlacement,
-    resolve_linux_placement, resolve_wine_placement,
+    can_dispatch_to_warm_zygote, resolve_linux_placement, resolve_wine_placement,
 };
+use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::LaunchPersistence;
-use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
+use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use cranos_runtime::zygote::{
     CAP_WAYLAND, SPAWN_FLAG_WAYLAND, ZygoteCommand, ZygoteGroupTable, decode_command,
     encode_command,
@@ -129,6 +130,34 @@ fn placement_isolates_same_image_profiles_and_fails_closed_on_deleted_profile() 
     let err = resolve_linux_placement(&app_personal, &profiles_after_delete, &catalog, &discovered)
         .expect_err("deleted assigned profile must fail closed");
     assert!(err.contains("prof_personal"), "unexpected error: {err}");
+
+    // Effective policy differences (`allow_grants=false` or `ClipboardPolicy::Auto`) MUST NOT
+    // match a catalog row with grants enabled / Manual clipboard!
+    let cat_no_home = vec![make_catalog_chrome(Some("work"), None)];
+    let mut prof_no_grants = make_profile("work_nogrants", "venus", true, Some("work"), None);
+    prof_no_grants.allow_grants = false;
+    let mut prof_auto_clip = make_profile("work_autoclip", "venus", true, Some("work"), None);
+    prof_auto_clip.clipboard_policy = ClipboardPolicy::Auto;
+    let policy_profiles = vec![prof_no_grants, prof_auto_clip];
+    for (pid, expect_grants, expect_clip) in [
+        ("work_nogrants", false, ClipboardPolicy::Manual),
+        ("work_autoclip", true, ClipboardPolicy::Auto),
+    ] {
+        let app = AppRecord {
+            container_target: ContainerTarget::Assigned(String::from(pid)),
+            ..app_work.clone()
+        };
+        match resolve_linux_placement(&app, &policy_profiles, &cat_no_home, &discovered).unwrap() {
+            ResolvedLinuxPlacement::Synthesized { entry, profile_id, .. } => {
+                assert_eq!(profile_id, pid);
+                assert_eq!(entry.allow_grants, expect_grants);
+                assert_eq!(entry.clipboard_policy, expect_clip);
+            }
+            ResolvedLinuxPlacement::CatalogEntry { catalog_index, .. } => {
+                panic!("profile '{pid}' with distinct policy must not match catalog row {catalog_index}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -276,7 +305,43 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
     // An executable outside `library_root` fails closed.
     let escape_app = AppRecord {
         command: String::from("/ntfs2/Windows/System32/cmd.exe"),
-        ..editor_app
+        ..editor_app.clone()
     };
     assert!(resolve_wine_placement(&escape_app, &profiles, &catalog, &discovered).is_err());
+
+    // Conflicting `winapp=/ntfs2/old:cow` mount in profile MUST fail closed (never back `/host/winapp` with old!).
+    let mut conflict_prof = profiles[0].clone();
+    conflict_prof.mounts.push(ContainerMount {
+        alias: String::from("winapp"),
+        host_path: String::from("/ntfs2/old"),
+        mode: MountMode::CopyOnWrite,
+    });
+    let new_root_app = AppRecord {
+        command: String::from("/ntfs2/new/Editor.exe"),
+        library_root: Some(String::from("/ntfs2/new")),
+        ..editor_app.clone()
+    };
+    let conflict_err = resolve_wine_placement(&new_root_app, &[conflict_prof], &catalog, &discovered)
+        .expect_err("conflicting winapp alias must be rejected");
+    assert!(conflict_err.contains("conflicts"), "unexpected error: {conflict_err}");
+
+    // A full mount table missing the required Wine root MUST fail closed.
+    let mut full_prof = profiles[0].clone();
+    for i in 0..MAX_CONTAINER_MOUNTS {
+        full_prof.mounts.push(ContainerMount {
+            alias: format!("m{i}"),
+            host_path: format!("/ntfs2/dir{i}"),
+            mode: MountMode::ReadOnly,
+        });
+    }
+    let full_err = resolve_wine_placement(&new_root_app, &[full_prof], &catalog, &discovered)
+        .expect_err("full mount table missing winapp root must fail closed");
+    assert!(full_err.contains("full"), "unexpected error: {full_err}");
+
+    // Warm Zygote dispatch guard refuses entries needing profile mounts, persistent homes, or copied files.
+    assert!(!can_dispatch_to_warm_zygote(&ed_entry, false));
+    assert!(!can_dispatch_to_warm_zygote(&ed_entry, true));
+    let plain_shared = make_catalog_chrome(Some("desktop"), None);
+    assert!(can_dispatch_to_warm_zygote(&plain_shared, false));
+    assert!(!can_dispatch_to_warm_zygote(&plain_shared, true));
 }

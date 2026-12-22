@@ -772,8 +772,25 @@ fn entry_matches_profile_boundary(catalog_entry: &Entry, expected: &Entry) -> bo
         && catalog_entry.web == expected.web
         && catalog_entry.audio == expected.audio
         && catalog_entry.vfs_ro == expected.vfs_ro
+        && catalog_entry.allow_grants == expected.allow_grants
+        && catalog_entry.clipboard_policy == expected.clipboard_policy
         && catalog_entry.render == expected.render
+        && catalog_entry.nvenc == expected.nvenc
+        && catalog_entry.vrbus == expected.vrbus
+        && catalog_entry.openvr == expected.openvr
+        && catalog_entry.memory_mib == expected.memory_mib
+        && catalog_entry.vcpus == expected.vcpus
         && catalog_entry.wine_launch == expected.wine_launch
+}
+
+/// Returns `true` ONLY when a warm shared Zygote host VM can faithfully honor the full launch
+/// entry and file handoff without dropping profile mounts, persistent home, or copied file bytes.
+pub fn can_dispatch_to_warm_zygote(entry: &Entry, has_copied_open_file: bool) -> bool {
+    entry.share_group.is_some()
+        && !has_copied_open_file
+        && entry.mounts.is_empty()
+        && entry.home.is_none()
+        && entry.home_dir.is_none()
 }
 
 /// Resolves container placement for a [`AppBackend::LinuxContainer`] app BEFORE any direct
@@ -900,13 +917,40 @@ pub fn resolve_wine_placement(
     }
 
     if program == "wine" && app.command != "wine" && !app.command.is_empty() {
-        let resolved = resolve_wine_app_launch(app).map_err(String::from)?;
-        if let Some(m) = resolved.mount {
-            let exists = expected
+        let mut resolved = resolve_wine_app_launch(app).map_err(String::from)?;
+        if let Some(m) = resolved.mount.take() {
+            let req_path = m.host_path.trim_end_matches('/');
+            if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == m.alias) {
+                if existing_alias.host_path.trim_end_matches('/') != req_path
+                    || existing_alias.mode != m.mode
+                {
+                    return Err(format!(
+                        "Container profile '{}' mount alias '{}' ({}:{:?}) conflicts with required Wine root '{req_path}'",
+                        prof.id, existing_alias.alias, existing_alias.host_path, existing_alias.mode
+                    ));
+                }
+            } else if let Some(existing_path) = expected
                 .mounts
                 .iter()
-                .any(|e| e.alias == m.alias || e.host_path.trim_end_matches('/') == m.host_path.trim_end_matches('/'));
-            if !exists && expected.mounts.len() < MAX_CONTAINER_MOUNTS {
+                .find(|e| e.host_path.trim_end_matches('/') == req_path && e.mode == m.mode)
+            {
+                let old_prefix = format!("/host/{}/", m.alias);
+                let new_prefix = format!("/host/{}/", existing_path.alias);
+                if let Some(rel) = resolved.spec.exe.strip_prefix(&old_prefix) {
+                    resolved.spec.exe = format!("{new_prefix}{rel}");
+                    resolved.spec.workdir = resolved
+                        .spec
+                        .exe
+                        .rfind('/')
+                        .filter(|&p| p > 0)
+                        .map(|p| String::from(&resolved.spec.exe[..p]));
+                }
+            } else if expected.mounts.len() >= MAX_CONTAINER_MOUNTS {
+                return Err(format!(
+                    "Container profile '{}' mount table is full ({MAX_CONTAINER_MOUNTS}); cannot mount Wine root '{req_path}'",
+                    prof.id
+                ));
+            } else {
                 expected.mounts.push(m);
             }
         }
@@ -921,11 +965,26 @@ pub fn resolve_wine_placement(
                 host_path: String::from(clean),
                 mode: MountMode::CopyOnWrite,
             };
-            let exists = expected
+            if let Some(existing_alias) = expected.mounts.iter().find(|e| e.alias == m.alias) {
+                if existing_alias.host_path.trim_end_matches('/') != clean
+                    || existing_alias.mode != m.mode
+                {
+                    return Err(format!(
+                        "Container profile '{}' mount alias '{}' conflicts with required Windows library root '{clean}'",
+                        prof.id, existing_alias.alias
+                    ));
+                }
+            } else if !expected
                 .mounts
                 .iter()
-                .any(|e| e.alias == m.alias || e.host_path.trim_end_matches('/') == clean);
-            if !exists && expected.mounts.len() < MAX_CONTAINER_MOUNTS {
+                .any(|e| e.host_path.trim_end_matches('/') == clean && e.mode == m.mode)
+            {
+                if expected.mounts.len() >= MAX_CONTAINER_MOUNTS {
+                    return Err(format!(
+                        "Container profile '{}' mount table is full ({MAX_CONTAINER_MOUNTS}); cannot mount Windows library root '{clean}'",
+                        prof.id
+                    ));
+                }
                 expected.mounts.push(m);
             }
         }

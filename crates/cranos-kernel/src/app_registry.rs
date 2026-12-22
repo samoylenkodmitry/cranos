@@ -527,10 +527,10 @@ pub fn launch_app(
             Ok(format!("Opened {}", app.label))
         }
         AppBackend::Windows11Vm => {
-            match check_running_windows_reuse(
-                crate::svm_uefi::active_backing_mode(),
-                ActiveWindowsBacking::ManagedImage,
-            ) {
+            let requested_backing =
+                ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/win11.img"));
+            let active_backing = crate::svm_uefi::active_backing_mode();
+            match check_running_windows_reuse(active_backing.as_ref(), &requested_backing) {
                 Ok(WindowsReuseDecision::ReuseActive) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.open_or_focus(AppId::Guest);
@@ -593,9 +593,18 @@ pub fn launch_app(
                 open_file
             };
             match placement {
-                ResolvedLinuxPlacement::CatalogEntry { catalog_index, .. } => {
+                ResolvedLinuxPlacement::CatalogEntry {
+                    catalog_index,
+                    profile_id,
+                    ..
+                } => {
                     let temp = system_config::default_temporary(&catalog[catalog_index]);
-                    let res = tools::start_guest_with_file(Some(catalog_index), temp, payload);
+                    let res = tools::start_guest_with_file_for_profile(
+                        Some(catalog_index),
+                        temp,
+                        payload,
+                        Some(profile_id),
+                    );
                     if res.starts_with("error:") {
                         return Err(res);
                     }
@@ -628,9 +637,14 @@ pub fn launch_app(
                 .collect();
             let placement = resolve_linux_placement(&app, &profiles, &catalog, &discovered)?;
             match placement {
-                ResolvedLinuxPlacement::CatalogEntry { catalog_index, .. } => {
+                ResolvedLinuxPlacement::CatalogEntry {
+                    catalog_index,
+                    profile_id,
+                    ..
+                } => {
                     if open_file.is_none()
-                        && let Some(binding) = live_window::running_binding_for_app(catalog_index)
+                        && let Some(binding) =
+                            live_window::running_binding_for_app_and_profile(catalog_index, &profile_id)
                     {
                         let _ = live_window::focus_live_surface(binding);
                         let mut s = shared.borrow_mut();
@@ -639,7 +653,12 @@ pub fn launch_app(
                         return Ok(format!("Focused {}", app.label));
                     }
                     let temp = system_config::default_temporary(&catalog[catalog_index]);
-                    let res = tools::start_guest_with_file(Some(catalog_index), temp, open_file);
+                    let res = tools::start_guest_with_file_for_profile(
+                        Some(catalog_index),
+                        temp,
+                        open_file,
+                        Some(profile_id),
+                    );
                     if res.starts_with("error:") {
                         return Err(res);
                     }

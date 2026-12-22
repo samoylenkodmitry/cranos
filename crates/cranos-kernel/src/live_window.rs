@@ -112,6 +112,20 @@ pub fn running_binding_for_app(index: usize) -> Option<Binding> {
         .map(|w| w.channel.id)
 }
 
+pub fn running_binding_for_app_and_profile(index: usize, profile_id: &str) -> Option<Binding> {
+    windows()
+        .items
+        .iter()
+        .rev()
+        .find(|w| {
+            w.app == Some(index)
+                && w.profile_id
+                    .as_deref()
+                    .is_none_or(|pid| pid == profile_id)
+        })
+        .map(|w| w.channel.id)
+}
+
 /// Returns the foreground-most active [`Binding`] for a synthesized `(profile_id, program)` run.
 pub fn running_binding_for_profile(profile_id: &str, program: &str) -> Option<Binding> {
     windows()
@@ -1792,8 +1806,13 @@ impl Lease {
         Self::open(instance, origin, None, false, None, None, None)
     }
 
-    pub fn application(instance: u64, index: usize, saved: bool) -> Result<Self, &'static str> {
-        Self::open(instance, None, Some(index), saved, None, None, None)
+    pub fn application_for_profile(
+        instance: u64,
+        index: usize,
+        saved: bool,
+        profile_id: Option<String>,
+    ) -> Result<Self, &'static str> {
+        Self::open(instance, None, Some(index), saved, None, profile_id, None)
     }
 
     pub fn shared_group(instance: u64, title: String) -> Result<Self, &'static str> {

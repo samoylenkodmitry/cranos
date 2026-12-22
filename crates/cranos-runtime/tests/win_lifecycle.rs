@@ -268,39 +268,46 @@ fn failure_trace_ctrl_held_disconnect_recovery_desktop_dismiss_notice_and_safe_r
 
 #[test]
 fn active_temporary_physical_windows_desktop_is_never_substituted_for_managed_app() {
-    assert_eq!(
-        classify_uefi_disk_spec(Some("disk:auto")),
-        ActiveWindowsBacking::PhysicalTemporary
-    );
-    assert_eq!(
-        classify_uefi_disk_spec(Some("vol0:/cranos/win11.img")),
-        ActiveWindowsBacking::ManagedImage
-    );
+    let win11 = ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/win11.img"));
+    let other_img = ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/other.img"));
+
+    // All physical/mixed specs classify as PhysicalOrMixed (including `auto`, `AUTO`, and mixed comma lists).
+    for spec in [
+        None,
+        Some(""),
+        Some("auto"),
+        Some("AUTO"),
+        Some("disk:auto"),
+        Some("DISK:AUTO"),
+        Some("disk:0"),
+        Some("nvme0:cow"),
+        Some("vol0:/cranos/win_boot_esp.img,disk:0"),
+        Some("vol0:/cranos/win_boot_esp.img, vol0:/cranos/win11.img"),
+    ] {
+        assert_eq!(
+            classify_uefi_disk_spec(spec),
+            ActiveWindowsBacking::PhysicalOrMixed,
+            "spec={spec:?} must not classify as ManagedImage"
+        );
+    }
+    assert_eq!(classify_uefi_disk_spec(Some("vol0:/cranos/win11.img")), win11);
 
     assert_eq!(
-        check_running_windows_reuse(None, ActiveWindowsBacking::ManagedImage),
+        check_running_windows_reuse(None, &win11),
         Ok(WindowsReuseDecision::ColdStart)
     );
     assert_eq!(
-        check_running_windows_reuse(
-            Some(ActiveWindowsBacking::ManagedImage),
-            ActiveWindowsBacking::ManagedImage,
-        ),
+        check_running_windows_reuse(Some(&win11), &win11),
         Ok(WindowsReuseDecision::ReuseActive)
     );
+    // Different managed image MUST NOT be reused.
+    assert!(check_running_windows_reuse(Some(&other_img), &win11).is_err());
+    // Active physical or mixed VM MUST NOT be substituted for a managed Windows app.
     assert!(
-        check_running_windows_reuse(
-            Some(ActiveWindowsBacking::PhysicalTemporary),
-            ActiveWindowsBacking::ManagedImage,
-        )
-        .is_err()
+        check_running_windows_reuse(Some(&ActiveWindowsBacking::PhysicalOrMixed), &win11).is_err()
     );
     assert!(
-        check_running_windows_reuse(
-            Some(ActiveWindowsBacking::ManagedImage),
-            ActiveWindowsBacking::PhysicalTemporary,
-        )
-        .is_err()
+        check_running_windows_reuse(Some(&win11), &ActiveWindowsBacking::PhysicalOrMixed).is_err()
     );
 }
 
@@ -321,8 +328,20 @@ fn hpet_fires_promptly_on_both_64bit_and_32bit_oneshot_and_periodic_writes() {
     assert_eq!(hpet.poll_irqs(290_000), [None, None, None]);
     assert_eq!(hpet.poll_irqs(300_000), [Some(2), None, None]);
 
-    hpet.write64(0x120, (1 << 2) | (1 << 8), 300_000);
-    hpet.write32(0x128, 3_500, 300_000);
-    assert_eq!(hpet.poll_irqs(349_999), [None, None, None]);
-    assert_eq!(hpet.poll_irqs(350_000), [Some(2), Some(8), None]);
+    // Explicit 32-bit comparator with distant deadline > 2^31 ticks ahead must NOT fire early!
+    let mut h32 = VirtualHpet::new(0);
+    h32.write64(0x100, 0x104, 0); // INT_ENB_CNF (bit 2) | Tn_32MODE_CNF (bit 8), route GSI 0
+    h32.write32(0x108, 0xF000_0000, 0);
+    h32.write64(0x010, 1, 0);
+    assert_eq!(h32.poll_irqs(100), [None, None, None]); // tick 1: must NOT fire early
+    assert_eq!(h32.poll_irqs(0xEFFF_FFFFu64 * 100), [None, None, None]);
+    assert_eq!(h32.poll_irqs(0xF000_0000u64 * 100), [Some(0), None, None]);
+
+    // 32-bit comparator wrap across 2^32 boundary fires only after wrap reaches comparator.
+    h32.write64(0x0F0, 0xFFFF_FF00, 0xF000_0000u64 * 100);
+    h32.write32(0x108, 0x0000_0100, 0xF000_0000u64 * 100);
+    let base_ns = 0xF000_0000u64 * 100;
+    assert_eq!(h32.poll_irqs(base_ns + 0x0FF * 100), [None, None, None]); // 0xFFFF_FFFF
+    assert_eq!(h32.poll_irqs(base_ns + 0x1FF * 100), [None, None, None]); // 0x1_0000_00FF
+    assert_eq!(h32.poll_irqs(base_ns + 0x200 * 100), [Some(0), None, None]); // 0x1_0000_0100
 }

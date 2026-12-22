@@ -2997,7 +2997,7 @@ pub fn start_guest_with_grant(
     host_path: String,
     is_dir: bool,
 ) -> String {
-    start_guest_inner(entry, temporary, None, Some((host_path, is_dir)), Vec::new())
+    start_guest_inner(entry, temporary, None, Some((host_path, is_dir)), Vec::new(), None)
 }
 
 pub fn start_guest_with_file(
@@ -3005,7 +3005,16 @@ pub fn start_guest_with_file(
     temporary: bool,
     open_file: Option<(String, Vec<u8>)>,
 ) -> String {
-    start_guest_inner(entry, temporary, open_file, None, Vec::new())
+    start_guest_inner(entry, temporary, open_file, None, Vec::new(), None)
+}
+
+pub fn start_guest_with_file_for_profile(
+    entry: Option<usize>,
+    temporary: bool,
+    open_file: Option<(String, Vec<u8>)>,
+    profile_id: Option<String>,
+) -> String {
+    start_guest_inner(entry, temporary, open_file, None, Vec::new(), profile_id)
 }
 
 pub fn start_guest_with_file_and_mounts(
@@ -3014,7 +3023,7 @@ pub fn start_guest_with_file_and_mounts(
     open_file: Option<(String, Vec<u8>)>,
     extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
 ) -> String {
-    start_guest_inner(entry, temporary, open_file, None, extra_mounts)
+    start_guest_inner(entry, temporary, open_file, None, extra_mounts, None)
 }
 
 /// Launches a synthesized [`cranos_runtime::linux_app::Entry`] produced from a separated
@@ -3039,7 +3048,7 @@ pub fn start_custom_guest_entry_for_profile(
         target.home = None;
         target.home_dir = None;
     }
-    if open_file.is_none()
+    if cranos_runtime::app_model::can_dispatch_to_warm_zygote(&target, open_file.is_some())
         && let Some(ref group) = target.share_group
         && crate::zygote_bridge::find_ready_group(group, target.image()).is_some()
         && let Ok((binding, app_id)) =
@@ -3168,6 +3177,7 @@ fn start_guest_inner(
     open_file: Option<(String, Vec<u8>)>,
     live_grant: Option<(String, bool)>,
     extra_mounts: Vec<cranos_runtime::vfs_bridge::ContainerMount>,
+    profile_id: Option<String>,
 ) -> String {
     let Some(index) = entry else {
         return submit_build(r#"{"action":"window","inputs":""}"#).result_text;
@@ -3191,7 +3201,8 @@ fn start_guest_inner(
             target.mounts.push(mount);
         }
     }
-    if let Some(ref group) = target.share_group
+    if cranos_runtime::app_model::can_dispatch_to_warm_zygote(&target, open_file.is_some())
+        && let Some(ref group) = target.share_group
         && let Some(host_binding) = crate::zygote_bridge::find_ready_group(group, target.image())
     {
         let grant_path = if let Some((ref host_path, is_dir)) = live_grant {
@@ -3217,7 +3228,12 @@ fn start_guest_inner(
         return "error: all Linux application slots are in use".into();
     };
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = match crate::live_window::Lease::application(id, index, target.has_persistent_home()) {
+    let mut lease = match crate::live_window::Lease::application_for_profile(
+        id,
+        index,
+        target.has_persistent_home(),
+        profile_id,
+    ) {
         Ok(lease) => lease,
         Err(reason) => return format!("error: {reason}"),
     };

@@ -30,6 +30,7 @@ pub struct VirtualHpet {
     frozen_counter: u64,
     timer_cfg: [u64; 3],
     timer_cmp: [u64; 3],
+    timer_next_match: [u64; 3],
     timer_period: [u64; 3],
     timer_armed: [bool; 3],
 }
@@ -43,8 +44,22 @@ impl VirtualHpet {
             frozen_counter: 0,
             timer_cfg: [0x0000_FFFF_0000_0030; 3], // 64-bit, periodic capable, IRQs 0..15 routable
             timer_cmp: [0; 3],
+            timer_next_match: [0; 3],
             timer_period: [0; 3],
             timer_armed: [false; 3],
+        }
+    }
+
+    const fn next_full_match(now_cnt: u64, cmp_val: u64, mode32: bool) -> u64 {
+        if !mode32 {
+            return cmp_val;
+        }
+        let cmp32 = cmp_val & 0xFFFF_FFFF;
+        let cand = (now_cnt & !0xFFFF_FFFF) | cmp32;
+        if cand < now_cnt {
+            cand.saturating_add(1u64 << 32)
+        } else {
+            cand
         }
     }
 
@@ -90,11 +105,23 @@ impl VirtualHpet {
             0x0F0 => {
                 self.frozen_counter = val;
                 self.base_ns = now_ns;
+                for i in 0..3 {
+                    if self.timer_armed[i] {
+                        let mode32 = (self.timer_cfg[i] & (1 << 8)) != 0;
+                        self.timer_next_match[i] = Self::next_full_match(val, self.timer_cmp[i], mode32);
+                    }
+                }
             }
             0x100 | 0x120 | 0x140 => {
                 let idx = ((offset - 0x100) / 0x20) as usize;
                 self.timer_cfg[idx] =
                     (self.timer_cfg[idx] & 0xFFFF_FFFF_0000_0030) | (val & 0x7F4E);
+                if self.timer_armed[idx] {
+                    let mode32 = (self.timer_cfg[idx] & (1 << 8)) != 0;
+                    let now_cnt = self.main_counter(now_ns);
+                    self.timer_next_match[idx] =
+                        Self::next_full_match(now_cnt, self.timer_cmp[idx], mode32);
+                }
             }
             0x108 | 0x128 | 0x148 => {
                 let idx = ((offset - 0x108) / 0x20) as usize;
@@ -102,14 +129,17 @@ impl VirtualHpet {
                 let v = if mode32 { val & 0xFFFF_FFFF } else { val };
                 let periodic = (self.timer_cfg[idx] & (1 << 3)) != 0;
                 let val_set = (self.timer_cfg[idx] & (1 << 6)) != 0;
+                let now_cnt = self.main_counter(now_ns);
                 if periodic && val_set {
                     // First comparator write sets initial match value; subsequent write sets period.
                     self.timer_cmp[idx] = v;
+                    self.timer_next_match[idx] = Self::next_full_match(now_cnt, v, mode32);
                     self.timer_cfg[idx] &= !(1 << 6);
                 } else if periodic {
                     self.timer_period[idx] = v.max(1);
                 } else {
                     self.timer_cmp[idx] = v;
+                    self.timer_next_match[idx] = Self::next_full_match(now_cnt, v, mode32);
                 }
                 self.timer_armed[idx] = true;
             }
@@ -157,33 +187,23 @@ impl VirtualHpet {
         let now_cnt = self.main_counter(now_ns);
         let legacy_rt = (self.config & 2) != 0;
         for i in 0..3 {
-            if !self.timer_armed[i] {
+            if !self.timer_armed[i] || now_cnt < self.timer_next_match[i] {
                 continue;
             }
             let cfg = self.timer_cfg[i];
             let mode32 = (cfg & (1 << 8)) != 0;
-            let due = if mode32 {
-                ((now_cnt as u32).wrapping_sub(self.timer_cmp[i] as u32) as i32) >= 0
-            } else {
-                now_cnt >= self.timer_cmp[i]
-            };
-            if !due {
-                continue;
-            }
             let periodic = (cfg & (1 << 3)) != 0;
             if periodic && self.timer_period[i] > 0 {
-                let period = self.timer_period[i];
-                if mode32 {
-                    let p32 = (period as u32).max(1);
-                    let over = (now_cnt as u32).wrapping_sub(self.timer_cmp[i] as u32);
-                    let steps = (over / p32).wrapping_add(1);
-                    self.timer_cmp[i] =
-                        u64::from((self.timer_cmp[i] as u32).wrapping_add(steps.wrapping_mul(p32)));
+                let period = if mode32 {
+                    u64::from((self.timer_period[i] as u32).max(1))
                 } else {
-                    let over = now_cnt.saturating_sub(self.timer_cmp[i]);
-                    let steps = (over / period).saturating_add(1);
-                    self.timer_cmp[i] = self.timer_cmp[i].saturating_add(steps.saturating_mul(period));
-                }
+                    self.timer_period[i]
+                };
+                let over = now_cnt.saturating_sub(self.timer_next_match[i]);
+                let steps = (over / period).saturating_add(1);
+                let next_full = self.timer_next_match[i].saturating_add(steps.saturating_mul(period));
+                self.timer_next_match[i] = next_full;
+                self.timer_cmp[i] = if mode32 { next_full & 0xFFFF_FFFF } else { next_full };
             } else {
                 self.timer_armed[i] = false;
             }

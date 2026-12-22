@@ -1519,7 +1519,10 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             fake_wine = fake_bin / "wine"
             fake_wine.write_text(
                 f"#!/usr/bin/env bash\nprintf 'DISPLAY=%s WAYLAND=%s\\n' \"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" > {shlex.quote(str(log))}\n"
-                f"for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\" >> {shlex.quote(str(log))}; done\n",
+                f"for a in \"$@\"; do\n"
+                f"  printf 'ARG=%s\\n' \"$a\" >> {shlex.quote(str(log))}\n"
+                f"  if [[ -f $a ]]; then printf 'CONTENT=%s\\n' \"$(cat \"$a\")\" >> {shlex.quote(str(log))}; fi\n"
+                f"done\n",
                 encoding="utf-8",
             )
             fake_wine.chmod(0o755)
@@ -1547,10 +1550,10 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(
                 log.read_text(encoding="utf-8").splitlines()[1:],
-                ["ARG=start", "ARG=/unix", f"ARG={doc1}"],
+                ["ARG=start", "ARG=/unix", f"ARG={doc1}", "CONTENT=hello"],
             )
 
-            # 1c. Two distinct EXEs with distinct documents keep executable, args, and document separated.
+            # 1c. Two distinct EXEs with distinct documents keep executable, args, and real document contents separated.
             doc2 = root / "doc2.svg"
             doc2.write_text("<svg/>", encoding="utf-8")
             env_a = dict(
@@ -1565,7 +1568,13 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             self.assertIn("WAYLAND=wayland-l42", lines_a[0])
             self.assertEqual(
                 lines_a[1:],
-                ["ARG=C:\\Program Files\\Demo\\Editor.exe", "ARG=--windowed", "ARG=--fast", f"ARG={doc1}"],
+                [
+                    "ARG=C:\\Program Files\\Demo\\Editor.exe",
+                    "ARG=--windowed",
+                    "ARG=--fast",
+                    f"ARG={doc1}",
+                    "CONTENT=hello",
+                ],
             )
 
             env_b = dict(
@@ -1582,7 +1591,7 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(
                 log.read_text(encoding="utf-8").splitlines()[1:],
-                ["ARG=/host/winapp/Viewer.exe", f"ARG={doc2}"],
+                ["ARG=/host/winapp/Viewer.exe", f"ARG={doc2}", "CONTENT=<svg/>"],
             )
 
         # 2. chrome.sh fails closed (exit 2) when CRANOS_OPEN_FILE is unreadable.

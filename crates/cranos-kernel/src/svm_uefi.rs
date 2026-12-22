@@ -107,13 +107,13 @@ pub fn is_running() -> bool {
     UEFI_RUNNING.load(Ordering::Acquire) || UEFI_BG_TASK.lock().is_some()
 }
 
-/// Returns the active backing classification (`ManagedImage` vs `PhysicalTemporary`) if a
+/// Returns the active backing classification (`ManagedImage(path)` vs `PhysicalOrMixed`) if a
 /// UEFI / Windows 11 guest VM is currently running or queued to boot.
 pub fn active_backing_mode() -> Option<ActiveWindowsBacking> {
     if !is_running() {
         return None;
     }
-    *UEFI_ACTIVE_BACKING.lock()
+    UEFI_ACTIVE_BACKING.lock().clone()
 }
 
 /// Spawns a UEFI / Windows 11 guest VM into the background desktop loop so the CranOS compositor
@@ -394,6 +394,7 @@ struct UefiExecBox {
 enum UefiDiskBacking {
     Empty,
     FileCow {
+        path: String,
         file: crate::ext4::OpenFile,
         total_sectors: u64,
         cow: BTreeMap<u64, Box<[u8; 4096]>>,
@@ -472,6 +473,17 @@ impl UefiDiskSet {
             (r.saturating_add(nr), w.saturating_add(nw))
         })
     }
+
+    /// Derives the exact reuse classification from the parsed and opened NVMe namespace set.
+    fn active_backing(&self) -> ActiveWindowsBacking {
+        if self.namespaces.len() == 1
+            && let UefiDiskBacking::FileCow { path, .. } = &self.namespaces[0]
+        {
+            ActiveWindowsBacking::ManagedImage(path.clone())
+        } else {
+            ActiveWindowsBacking::PhysicalOrMixed
+        }
+    }
 }
 
 impl NvmeBackend for UefiDiskSet {
@@ -546,6 +558,7 @@ impl UefiDiskBacking {
             .map_err(|e| format!("failed to open disk image '{raw}': {e}"))?;
         let total_sectors = file.size() / NVME_SECTOR_BYTES;
         Ok(Self::FileCow {
+            path: String::from(raw),
             file,
             total_sectors,
             cow: BTreeMap::new(),
@@ -1689,6 +1702,7 @@ pub async fn boot_uefi_vm_http(
         ));
     }
     let mut disk = UefiDiskSet::open(disk_spec)?;
+    *UEFI_ACTIVE_BACKING.lock() = Some(disk.active_backing());
     let mem_mib = mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
     let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
     let ram_layout = GuestRamLayout::new(ram_bytes);

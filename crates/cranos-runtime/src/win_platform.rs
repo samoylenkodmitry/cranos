@@ -1696,6 +1696,19 @@ impl Ps2Controller {
         self.push_aux_delta(0, 0, dz);
     }
 
+    /// Releases only held PS/2 mouse buttons, clears the relative pointer anchor, and drops any
+    /// unsent queued auxiliary motion/wheel entries without touching held keyboard keys (used when
+    /// handing pointer input off to the USB HID tablet).
+    pub fn release_mouse_only(&mut self) {
+        self.last_mouse_xy = None;
+        self.mouse_buttons = 0;
+        self.pending_aux.clear();
+        if self.wire_mouse_buttons != 0 {
+            self.pending_aux.push_back(PendingAux::Buttons(0));
+            self.pump_pending();
+        }
+    }
+
     /// Handles host window focus transitions (`FOCUS(0)` / `FOCUS(1)`).
     ///
     /// Always resets the pointer delta anchor so re-entering the window cannot jump from a stale
@@ -1731,6 +1744,169 @@ impl Ps2Controller {
 impl Default for Ps2Controller {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Endpoint-preserving viewport-to-guest coordinate mapper for fixed-mode guest windows (such as
+/// UEFI / Windows 11). Handles `0` and `1`-pixel viewports or frames without division by zero,
+/// maps exact corners `(0, 0)` and `(vw-1, vh-1)` to `(0, 0)` and `(fw-1, fh-1)`, and preserves
+/// center alignment across arbitrary window resizes.
+pub fn map_viewport_to_guest(
+    pos_x: f32,
+    pos_y: f32,
+    viewport_w: u32,
+    viewport_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<(u32, u32)> {
+    if viewport_w == 0 || viewport_h == 0 || frame_w == 0 || frame_h == 0 {
+        return None;
+    }
+    let map_axis = |pos: f32, v: u32, f: u32| -> u32 {
+        if !pos.is_finite() || v <= 1 || f <= 1 {
+            return 0;
+        }
+        let max_v = (v - 1) as f32;
+        let max_f = (f - 1) as f32;
+        let clamped = pos.clamp(0.0, max_v);
+        if v == f {
+            (clamped + 0.5) as u32
+        } else {
+            (((clamped * max_f) / max_v) + 0.5) as u32
+        }
+        .min(f - 1)
+    };
+    Some((
+        map_axis(pos_x, viewport_w, frame_w),
+        map_axis(pos_y, viewport_h, frame_h),
+    ))
+}
+
+/// Maps a guest framebuffer coordinate `(x, y)` inside `frame_w x frame_h` into USB HID absolute
+/// tablet coordinates `(0..=32767, 0..=32767)`.
+///
+/// Maps exact corners `0 -> 0` and `dim - 1 -> 32767`, handles `dim <= 1` without division by
+/// zero, and centers interior pixels on `((2*c + 1) * 32767) / (2 * dim)` so Windows `win32k`
+/// `MOUSE_MOVE_ABSOLUTE` reconstructs every guest pixel with zero rounding error.
+pub fn map_guest_to_hid_abs(x: u32, y: u32, frame_w: u32, frame_h: u32) -> (u16, u16) {
+    let map_axis = |c: u32, dim: u32| -> u16 {
+        if dim <= 1 {
+            return 0;
+        }
+        let clamped = c.min(dim - 1);
+        if clamped == 0 {
+            0
+        } else if clamped == dim - 1 {
+            32767
+        } else {
+            (((2 * u64::from(clamped) + 1) * 32767) / (2 * u64::from(dim))) as u16
+        }
+    };
+    (map_axis(x, frame_w), map_axis(y, frame_h))
+}
+
+/// Coordinates exclusive pointer routing between legacy relative PS/2 mouse (`IRQ 12`) and the
+/// inbox USB HID Absolute Tablet (`00:04.0` xHCI) while keeping PS/2 keyboard (`IRQ 1`) always
+/// active.
+///
+/// Ensures a single clean button-release handoff when switching routes (never touching held
+/// keyboard keys) and releases all held buttons on the active route plus all PS/2 keys on focus
+/// loss (`FOCUS(0)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WinPointerRouter {
+    using_tablet: bool,
+}
+
+impl WinPointerRouter {
+    /// Creates a router starting on the legacy PS/2 mouse until the USB HID tablet configures.
+    pub const fn new() -> Self {
+        Self { using_tablet: false }
+    }
+
+    /// Returns `true` when pointer events are currently routed to the USB HID Absolute Tablet.
+    pub const fn using_tablet(&self) -> bool {
+        self.using_tablet
+    }
+
+    /// Synchronizes route selection with `xhci.tablet_active()`, performing a one-shot mouse
+    /// release on the outgoing route whenever the active device transitions.
+    pub fn sync_route(
+        &mut self,
+        ps2: &mut Ps2Controller,
+        xhci: &mut crate::virtual_xhci::VirtualXhci,
+    ) -> bool {
+        let active = xhci.tablet_active();
+        if active && !self.using_tablet {
+            ps2.release_mouse_only();
+            self.using_tablet = true;
+        } else if !active && self.using_tablet {
+            xhci.release_all_buttons();
+            ps2.release_mouse_only();
+            self.using_tablet = false;
+        }
+        self.using_tablet
+    }
+
+    /// Routes a guest-space pointer move event `(x, y)` inside `frame_w x frame_h`.
+    pub fn push_motion(
+        &mut self,
+        x: u32,
+        y: u32,
+        frame_w: u32,
+        frame_h: u32,
+        ps2: &mut Ps2Controller,
+        xhci: &mut crate::virtual_xhci::VirtualXhci,
+    ) {
+        if self.sync_route(ps2, xhci) {
+            xhci.push_abs_motion(x, y, frame_w, frame_h);
+        } else {
+            // Keep tablet coordinate warm so first post-handoff click/wheel has exact position.
+            xhci.push_abs_motion(x, y, frame_w, frame_h);
+            ps2.push_mouse_motion(x as i32, y as i32);
+        }
+    }
+
+    /// Routes a Linux evdev mouse button event (`272`=left, `273`=right, `274`=middle).
+    pub fn push_button(
+        &mut self,
+        evdev_code: u32,
+        pressed: bool,
+        ps2: &mut Ps2Controller,
+        xhci: &mut crate::virtual_xhci::VirtualXhci,
+    ) {
+        if self.sync_route(ps2, xhci) {
+            xhci.push_button(evdev_code, pressed);
+        } else {
+            ps2.push_mouse_button(evdev_code, pressed);
+        }
+    }
+
+    /// Routes an X11 discrete wheel event (`4`=up, `5`=down).
+    pub fn push_wheel(
+        &mut self,
+        x11_code: u32,
+        count: u32,
+        ps2: &mut Ps2Controller,
+        xhci: &mut crate::virtual_xhci::VirtualXhci,
+    ) {
+        if self.sync_route(ps2, xhci) {
+            xhci.push_wheel(x11_code, count);
+        } else {
+            ps2.push_mouse_wheel(x11_code, count);
+        }
+    }
+
+    /// Routes a host focus change: always releases held PS/2 keys (and any held PS/2 mouse
+    /// buttons) via `ps2.on_focus_change`, and releases held tablet buttons when unfocused.
+    pub fn on_focus_change(
+        &mut self,
+        focused: bool,
+        ps2: &mut Ps2Controller,
+        xhci: &mut crate::virtual_xhci::VirtualXhci,
+    ) {
+        let _ = self.sync_route(ps2, xhci);
+        ps2.on_focus_change(focused);
+        xhci.on_focus_change(focused);
     }
 }
 

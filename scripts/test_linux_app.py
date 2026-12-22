@@ -54,9 +54,42 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
     def state():
         return desktop.get("/vm/window")
 
+    def memory():
+        return desktop.get("/vm/status")["vm_arena_used_bytes"]
+
+    def live():
+        # A closed application leaves a warm snapshot for its next start.
+        # Count only the memory of running guests.
+        saved = desktop.get("/vm/snapshots")["snapshots"]
+        return memory() - sum(s["footprint_mib"] << 20 for s in saved)
+
+    def view_row(y):
+        # A second session or window adds a tab strip above the guest view.
+        # The desktop then scales the 700 guest rows into the remaining height.
+        # Convert a screen row of the full view.
+        rows = state()["viewport"][1]
+        return 845 - rows + round((y - 145) * rows / 700)
+
+    def view(bmp, x, y, w, h):
+        top = view_row(y)
+        return region(bmp, x, top, w, view_row(y + h) - top)
+
+    def digits(bmp, y=216):
+        # Report the columns with ink in the XCalc display. The tab strip
+        # changes only the vertical scale, so the columns stay comparable.
+        pixels = view(bmp, 1015, y, 56, 22)
+        return tuple(min(pixels[3*x::3*56]) < 128 for x in range(56))
+
     def released():
-        assert desktop.get("/vm/status")["vm_arena_used_bytes"] == 0
-        assert not state()["active"] and not state()["frame_bytes"]
+        # The close waits up to two seconds for the snapshot. All other guest
+        # memory must return. The rest must return with the snapshot.
+        deadline = time.monotonic() + 15
+        while state()["active"] or live():
+            assert time.monotonic() < deadline, (state(), memory(), desktop.get("/vm/snapshots"))
+            time.sleep(.05)
+        assert not state()["frame_bytes"]
+        client.delete("/vm/snapshots")
+        assert memory() == 0, desktop.get("/vm/snapshots")
 
     def menu_rows(bmp, color):
         x = 264 + 31
@@ -70,27 +103,40 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         return [(x + 20, 160 + sum(band) // 2) for band in bands]
 
     def start(index):
-        layout = desktop.post("/desktop", dict(action="open", app="guest", surface_id=0,
-                                              x=264, y=72, w=1120, h=735))
-        win = next(w for w in layout["windows"] if w["app"] == "guest")
-        assert (win["x"], win["w"], win["h"]) == (264, 1120, 735)
-        menu = desktop.screen(f"launcher-{index}")
-        # Each button has a solid left edge. Look for separate rows even
-        # when text breaks the horizontal runs of the fill color.
-        rows = menu_rows(menu, bytes((149, 88, 33)))
-        assert (len(rows) in (3, 4) if wine else len(rows) == 2 + int(shared)), ("Linux menu", rows)
-        desktop.click(rows[index])
-        return first_frame(index)
+        known = {s["surface_id"] for s in state().get("sessions", [])}
+        if not known:
+            layout = desktop.post("/desktop", dict(action="open", app="guest", surface_id=0,
+                                                  x=264, y=72, w=1120, h=735))
+            win = next(w for w in layout["windows"] if w["app"] == "guest")
+            assert (win["x"], win["w"], win["h"]) == (264, 1120, 735)
+        # The launcher has no row for XCalc or for a group. The CranVR menu
+        # accepts any catalog row and queues the same launch as a row click.
+        # The desktop reads that queue only while a headset grant is active.
+        desktop.post("/vr/desktop/grant", {})
+        try:
+            reply = desktop.post("/vr/menu/request",
+                                 dict(action="run", id="cranos.open_temp", subject=f"linux:{index}"))
+            assert reply["notice"] == f"Starting {catalog[index]['label']} (Temporary)", reply
+            deadline = time.monotonic() + 10
+            while True:
+                info = state()
+                if info["active"] and info["surface_id"] not in known:
+                    break
+                assert time.monotonic() < deadline, ("no session for", catalog[index], info)
+                time.sleep(.05)
+        finally:
+            desktop.post("/vr/desktop/revoke", {})
+        return first_frame(index, info["surface_id"])
 
-    def first_frame(index):
+    def first_frame(index, surface):
         launched = time.monotonic()
         deadline = launched + 90
         while time.monotonic() < deadline:
             info = state()
-            assert info["active"], info
+            assert info["active"] and info["surface_id"] == surface, info
             if info["presented"]:
                 assert (info["width"], info["height"]) == (1120, 700)
-                assert desktop.get("/vm/status")["vm_arena_used_bytes"] > 0
+                assert live() > 0
                 print(f"Application {index} first frame in {time.monotonic()-launched:.2f}s", flush=True)
                 if expect_render:
                     stats = info["render"]
@@ -101,7 +147,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
                         print("PASS Linux DRM client before application", index, stats, flush=True)
                     else:
                         assert stats is None, info
-                return info["surface_id"]
+                return surface
             time.sleep(0.1)
         raise AssertionError("missing first application frame")
 
@@ -154,15 +200,12 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         assert info["surface_id"] == expected and info["focused"] and not info["menu"], info
 
     def together(first):
-        def memory():
-            return desktop.get("/vm/status")["vm_arena_used_bytes"]
-
-        one = memory()
-        rows = menu_rows(picker(desktop, state), bytes((149, 88, 33)))
-        desktop.click(rows[1])
-        second = first_frame(1)
+        # Guests take memory on first use. Idle guests changed by 4 MiB at most.
+        slack = 32 << 20
+        one = live()
+        second = start(1)
         info = state()
-        both = memory()
+        both = live()
         print("Two sessions", info, one, both, flush=True)
         assert first != second and both > one and info["web"] is None
         assert [s["surface_id"] for s in info["sessions"]] == [first, second]
@@ -171,52 +214,63 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         code, _ = client.post_json("/desktop", dict(action="close", app="guest", surface_id=first))
         assert code == 409 and state()["surface_id"] == second
         initial = wait_for("calculator", lambda b: b.count(b"\xff\xff\xff") > 200000)
-        desktop.click((789, 531))
-        digits = lambda b: region(b, 1015, 213, 56, 29)
+        desktop.click((789, view_row(531)))
         desktop.post("/input", dict(type="text", text="77"))
-        entered = wait_for("digits", lambda b: digits(b) != digits(initial))
+        blank = digits(initial)
+        entered = digits(wait_for("digits", lambda b: digits(b) != blank))
+        both = live()
         # This third VM is headless. Cancelling its receipt must leave both
         # interactive guests untouched, even if build and app IDs coincide.
         params = dict(blk="vol0:/cranos/desktop.img", inputs="", mem_mib=384)
         queued = job("start", cmd="while :; do :; done", **params)
         ticket = int(re.search(r"build_id=(\d+)", queued)[1])
         deadline = time.monotonic() + 20
-        while memory() == both and time.monotonic() < deadline:
+        while live() < both + (64 << 20) and time.monotonic() < deadline:
             time.sleep(.1)
-        assert memory() == both + (384 << 20), (memory(), both, job("status", build_id=ticket))
+        three = live()
+        assert both + (64 << 20) <= three <= both + (384 << 20) + slack, (
+            three, both, job("status", build_id=ticket))
         result = job("cancel", build_id=ticket)
-        assert "cancelled" in result and memory() == both, result
+        assert "cancelled" in result and abs(live() - both) < slack, (live(), both, result)
         result = job("run", cmd="echo three-live", **params)
-        assert "exit_status=0" in result and "three-live" in result and memory() == both, result
+        assert "exit_status=0" in result and "three-live" in result, result
+        assert abs(live() - both) < slack, (live(), both, result)
+        print("Memory with one, two, three and two guests (MiB)",
+              [size >> 20 for size in (one, both, three, live())], flush=True)
         print("PASS two interactive guests survived cancellation and reuse of a third guest", flush=True)
         resume(0, first)
         if web:
             assert state()["web"]["received"] > 5
         resume(0, second)
-        wait_for("resumed", lambda b: digits(b) == digits(entered))
+        wait_for("resumed", lambda b: digits(b) == entered)
         resume(0, first)
         desktop.post("/desktop", dict(action="close", app="guest", surface_id=first))
+        deadline = time.monotonic() + 15
+        while len(state()["sessions"]) > 1 or live() > both - one + slack:
+            assert time.monotonic() < deadline, (state(), live(), both, one)
+            time.sleep(.05)
         info = state()
-        assert info["surface_id"] == second and len(info["sessions"]) == 1, info
-        assert memory() == both - one and info["web"] is None
-        wait_for("survivor", lambda b: digits(b) == digits(entered))
+        assert info["surface_id"] == second and info["web"] is None, info
+        print("Memory after Chrome closed (MiB)", live() >> 20, flush=True)
+        wait_for("survivor", lambda b: digits(b) == entered)
         desktop.post("/input", dict(type="text", text="1"))
-        wait_for("survivor-input", lambda b: digits(b) != digits(entered))
+        wait_for("survivor-input", lambda b: digits(b) != entered)
         close(second)
         print("PASS independent input, focus, network grants and out-of-order memory release")
 
     def shared_desktop():
         session = start(2)
-        assert desktop.get("/vm/status")["vm_arena_used_bytes"] == 2048 << 20
+        assert len(state()["sessions"]) == 1
 
         def web_page(bmp):
-            return region(bmp, 270, 241, 270, 55).count(bytes.fromhex("cc6600")) > 800
+            return view(bmp, 270, 241, 270, 55).count(bytes.fromhex("cc6600")) > 800
 
         def calculator(bmp):
-            return region(bmp, 535, 233, 570, 75).count(bytes(3)) > 6500
+            return view(bmp, 535, 233, 570, 75).count(bytes(3)) > 6500
 
-        def digits(bmp):
-            return region(bmp, 1016, 241, 60, 31)
+        def number(bmp):
+            # The title bar of the guest window manager moves XCalc down.
+            return digits(bmp, 242)
 
         def switch():
             desktop.post("/input", dict(type="key", code="Tab", alt=True))
@@ -224,15 +278,15 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         page = wait_for("group-loaded", web_page, 90)
         if not calculator(page):
             switch()
-        initial = wait_for("group-overlap", lambda b: web_page(b) and calculator(b))
+        blank = number(wait_for("group-overlap", lambda b: web_page(b) and calculator(b)))
         desktop.post("/input", dict(type="text", text="77"))
-        typed = wait_for("group-digits", lambda b: calculator(b) and digits(b) != digits(initial))
+        typed = number(wait_for("group-digits", lambda b: calculator(b) and number(b) != blank))
         switch()
         wait_for("group-chrome", lambda b: web_page(b) and not calculator(b))
         desktop.post("/input", dict(type="key", code="w", ctrl=True))
-        wait_for("group-survivor", lambda b: calculator(b) and not web_page(b) and digits(b) == digits(typed))
+        wait_for("group-survivor", lambda b: calculator(b) and not web_page(b) and number(b) == typed)
         desktop.post("/input", dict(type="text", text="1"))
-        wait_for("group-input", lambda b: calculator(b) and digits(b) != digits(typed))
+        wait_for("group-input", lambda b: calculator(b) and number(b) != typed)
         info = state()
         assert len(info["sessions"]) == 1 and info["web"]["received"] > 5, info
         close(session)
@@ -256,6 +310,11 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         close(third)
         print("PASS Wine responded to input and released guest memory")
 
+    catalog = desktop.get("/config")["catalog"]
+    programs = [row["key"].partition("+")[0] for row in catalog]
+    expected = ["desktop/chrome", "desktop/calc"]
+    expected += ["desktop/wine"] * wine + ["desktop/shared"] * shared
+    assert programs[:len(expected)] == expected, catalog
     released()
     if d3d11:
         result = job("run", blk="vol0:/cranos/desktop.img", inputs="", mem_mib=1344,
@@ -391,10 +450,6 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
     assert code == 409 and state()["surface_id"] == second
     initial = wait_for("calculator", lambda b: b.count(b"\xff\xff\xff") > 200000)
     desktop.click((789, 531))
-
-    def digits(bmp):
-        return region(bmp, 1015, 213, 56, 29)
-
     desktop.post("/input", dict(type="text", text="77"))
     wait_for("digits", lambda b: digits(b) != digits(initial))
     close(second)

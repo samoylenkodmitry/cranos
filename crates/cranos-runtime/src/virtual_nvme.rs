@@ -4,12 +4,78 @@
 //! DMA lets both EDK2 OVMF and Windows 11 boot straight from a CranOS disk image using inbox drivers
 //! with zero slipstreamed storage drivers.
 
+use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
+use sha2::{Digest, Sha256};
 
 pub const VIRTUAL_NVME_BAR0_GPA: u64 = 0xC200_0000;
 pub const VIRTUAL_NVME_BAR0_SIZE: u64 = 0x4000;
 pub const NVME_SECTOR_BYTES: u64 = 512;
+/// Maximum single data transfer size matching Identify Controller `MDTS = 5` (`2^5 * 4 KiB = 128 KiB`).
+pub const NVME_MAX_TRANSFER_BYTES: usize = 128 << 10;
+
+/// Stable geometry and persistent identifiers for one virtual NVMe namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvmeNamespaceSpec {
+    pub sectors: u64,
+    pub nguid: [u8; 16],
+    pub uuid: [u8; 16],
+}
+
+impl NvmeNamespaceSpec {
+    /// Derives deterministic, reorder-invariant 16-byte NGUID and RFC 9562 §5.5 version-8 UUID
+    /// from a stable backing identity.
+    pub fn from_identity(sectors: u64, identity: &[u8]) -> Self {
+        let mut h_nguid = Sha256::new();
+        h_nguid.update(b"cranos-nvme-nguid-v1\0");
+        h_nguid.update(identity);
+        let d_nguid = h_nguid.finalize();
+        let mut nguid = [0u8; 16];
+        nguid.copy_from_slice(&d_nguid[..16]);
+        if nguid == [0u8; 16] {
+            nguid[15] = 1;
+        }
+
+        let mut h_uuid = Sha256::new();
+        h_uuid.update(b"cranos-nvme-uuid-v1\0");
+        h_uuid.update(identity);
+        let d_uuid = h_uuid.finalize();
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&d_uuid[..16]);
+        uuid[6] = (uuid[6] & 0x0F) | 0x80; // RFC 9562 §5.5 version 8 (SHA-256 derived)
+        uuid[8] = (uuid[8] & 0x3F) | 0x80; // RFC 9562 variant
+        Self {
+            sectors,
+            nguid,
+            uuid,
+        }
+    }
+
+    /// Derives a stable namespace identity from a distinct virtual disk instance ID combined with
+    /// an optional LBA 1 GPT header (`"EFI PART"`). Including `backing_id` distinguishes two
+    /// clones that share an identical GPT Disk GUID while staying invariant across namespace
+    /// reordering and physical disk index changes.
+    pub fn from_backing_and_gpt(
+        sectors: u64,
+        backing_id: &[u8],
+        gpt_lba1: Option<&[u8]>,
+    ) -> Self {
+        let mut key = Vec::with_capacity(backing_id.len() + 32);
+        key.extend_from_slice(b"inst:");
+        key.extend_from_slice(backing_id);
+        if let Some(sec) = gpt_lba1
+            && sec.len() >= 72
+            && &sec[0..8] == b"EFI PART"
+            && sec[56..72] != [0u8; 16]
+        {
+            key.extend_from_slice(b"\0gpt:");
+            key.extend_from_slice(&sec[56..72]);
+        }
+        Self::from_identity(sectors, &key)
+    }
+}
 
 /// Backing storage interface for virtual NVMe namespaces (`NSID 1..=N`).
 pub trait NvmeBackend {
@@ -30,6 +96,11 @@ pub trait NvmeBackend {
     }
     fn write_ns_sectors(&mut self, nsid: u32, lba: u64, src: &[u8]) -> bool {
         nsid == 1 && self.write_sectors(lba, src)
+    }
+    /// Optional advisory Dataset Management (Deallocate / TRIM) hint for namespace `nsid`.
+    /// Default is a no-op returning `true` (e.g., CoW overlays do not reclaim overlay pages).
+    fn deallocate_ns_sectors(&mut self, _nsid: u32, _lba: u64, _sector_count: u32) -> bool {
+        true
     }
 }
 
@@ -64,16 +135,67 @@ impl QueueState {
 }
 
 const MAX_IO_QUEUES: usize = 4;
+/// Maximum concurrent Asynchronous Event Requests (matches Identify Controller `AERL = 3`).
+const MAX_PENDING_AERS: usize = 4;
 /// Largest 0-based queue size (`CAP.MQES`). A ring needs two entries, so zero is invalid.
 const MQES: u32 = 63;
 /// `CSTS.CFS`: the controller hit a fatal error and waits for a reset.
 const CSTS_CFS: u32 = 1 << 1;
 /// Command Specific status "Invalid Queue Size".
 const INVALID_QUEUE_SIZE: u16 = 0x0102;
+/// Generic status "Invalid Field in Command".
+const INVALID_FIELD: u16 = 0x0002;
+/// Generic status "Data Transfer Error".
+const DATA_TRANSFER_ERROR: u16 = 0x0004;
+/// Generic status "Internal Error".
+const INTERNAL_ERROR: u16 = 0x0006;
+/// Generic status "Command Abort Requested" (NVMe 1.4c §5.1).
+const COMMAND_ABORT_REQUESTED: u16 = 0x0007;
+/// Generic status "Invalid Namespace or Format".
+const INVALID_NAMESPACE: u16 = 0x000B;
+/// Generic status "Command Sequence Error".
+const COMMAND_SEQUENCE_ERROR: u16 = 0x000C;
+/// Generic status "LBA Out of Range".
+const LBA_OUT_OF_RANGE: u16 = 0x0080;
+/// Command Specific status "Invalid Queue Identifier".
+const INVALID_QUEUE_ID: u16 = 0x0101;
+/// Command Specific status "Asynchronous Event Request Limit Exceeded".
+const AER_LIMIT_EXCEEDED: u16 = 0x0105;
+/// Command Specific status "Invalid Log Page".
+const INVALID_LOG_PAGE: u16 = 0x0109;
+/// Command Specific status "Invalid Queue Deletion".
+const INVALID_QUEUE_DELETION: u16 = 0x010C;
+
+#[derive(Clone, Copy, Debug)]
+struct FeatureRegs {
+    arbitration: u32,
+    power_mgmt: u32,
+    temp_thresh: u32,
+    error_recovery: u32,
+    irq_coalescing: u32,
+    irq_vec_cfg: u32,
+    write_atomicity: u32,
+    async_event_cfg: u32,
+}
+
+impl Default for FeatureRegs {
+    fn default() -> Self {
+        Self {
+            arbitration: 0,
+            power_mgmt: 0,
+            temp_thresh: 343, // 70 C warning threshold in Kelvin
+            error_recovery: 0,
+            irq_coalescing: 0,
+            irq_vec_cfg: 0,
+            write_atomicity: 0,
+            async_event_cfg: 0,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct VirtualNvme {
-    ns_sectors: Vec<u64>,
+    namespaces: Vec<NvmeNamespaceSpec>,
     cc: u32,
     csts: u32,
     intms: u32,
@@ -85,6 +207,11 @@ pub struct VirtualNvme {
     io_sq: [QueueState; MAX_IO_QUEUES],
     io_cq: [QueueState; MAX_IO_QUEUES],
     next_sq: [usize; MAX_IO_QUEUES], // per CQ: the SQ index that takes the next free slot
+    num_queues_granted: Option<(u16, u16)>, // (nsqa_0based, ncqa_0based)
+    io_queues_created: bool,
+    pending_aers: Vec<u16>,
+    pending_admin_cqes: VecDeque<(u16, u16, u32, u16)>, // (sq_head, cid, dw0, status)
+    features: FeatureRegs,
     interrupting_cqe_posts: u64,
     pub irq_pending: bool,
 }
@@ -95,17 +222,34 @@ impl VirtualNvme {
     }
 
     pub fn new_namespaces(ns_sectors: Vec<u64>) -> Self {
+        let specs = if ns_sectors.is_empty() {
+            vec![NvmeNamespaceSpec::from_identity(0, b"cranos-default-ns-1")]
+        } else {
+            ns_sectors
+                .into_iter()
+                .enumerate()
+                .map(|(i, sectors)| {
+                    let id = format!("cranos-default-ns-{}", i + 1);
+                    NvmeNamespaceSpec::from_identity(sectors, id.as_bytes())
+                })
+                .collect()
+        };
+        Self::new_namespace_specs(specs)
+    }
+
+    /// Creates a Virtual NVMe controller with explicit per-namespace stable identities.
+    pub fn new_namespace_specs(specs: Vec<NvmeNamespaceSpec>) -> Self {
         let cq_init = QueueState {
             phase: true,
             ..QueueState::default()
         };
-        let ns_sectors = if ns_sectors.is_empty() {
-            vec![0]
+        let namespaces = if specs.is_empty() {
+            vec![NvmeNamespaceSpec::from_identity(0, b"cranos-default-ns-1")]
         } else {
-            ns_sectors
+            specs
         };
         Self {
-            ns_sectors,
+            namespaces,
             cc: 0,
             csts: 0,
             intms: 0,
@@ -117,9 +261,19 @@ impl VirtualNvme {
             io_sq: [QueueState::default(); MAX_IO_QUEUES],
             io_cq: [cq_init; MAX_IO_QUEUES],
             next_sq: [0; MAX_IO_QUEUES],
+            num_queues_granted: None,
+            io_queues_created: false,
+            pending_aers: Vec::new(),
+            pending_admin_cqes: VecDeque::new(),
+            features: FeatureRegs::default(),
             interrupting_cqe_posts: 0,
             irq_pending: false,
         }
+    }
+
+    /// Number of currently queued Asynchronous Event Requests awaiting events or reset.
+    pub fn pending_aer_count(&self) -> usize {
+        self.pending_aers.len()
     }
 
     pub fn read32(&self, off: u64) -> u32 {
@@ -204,6 +358,11 @@ impl VirtualNvme {
                         enabled: true,
                     };
                     self.next_sq = [0; MAX_IO_QUEUES];
+                    self.num_queues_granted = None;
+                    self.io_queues_created = false;
+                    self.pending_aers.clear();
+                    self.pending_admin_cqes.clear();
+                    self.features = FeatureRegs::default();
                     self.irq_pending = false;
                     self.csts = 1; // RDY=1
                 } else if !now_en {
@@ -223,6 +382,11 @@ impl VirtualNvme {
                         ..QueueState::default()
                     }; MAX_IO_QUEUES];
                     self.next_sq = [0; MAX_IO_QUEUES];
+                    self.num_queues_granted = None;
+                    self.io_queues_created = false;
+                    self.pending_aers.clear();
+                    self.pending_admin_cqes.clear();
+                    self.features = FeatureRegs::default();
                 }
                 if ((val >> 14) & 3) != 0 {
                     // SHN requested -> immediately report shutdown complete (SHST=2).
@@ -309,10 +473,26 @@ impl VirtualNvme {
     }
 
     fn process_admin<M: NvmeGuestMem>(&mut self, mem: &mut M) {
-        while self.csts & CSTS_CFS == 0
-            && self.admin_cq.has_room()
-            && self.admin_sq.head != self.admin_sq.tail
-        {
+        while self.csts & CSTS_CFS == 0 && self.admin_cq.has_room() {
+            if let Some((sq_head, cid, dw0, status)) = self.pending_admin_cqes.pop_front() {
+                if !Self::post_cqe(
+                    &mut self.admin_cq,
+                    0,
+                    sq_head,
+                    cid,
+                    dw0,
+                    status,
+                    mem,
+                    &mut self.irq_pending,
+                    &mut self.interrupting_cqe_posts,
+                ) {
+                    self.csts |= CSTS_CFS;
+                }
+                continue;
+            }
+            if self.admin_sq.head == self.admin_sq.tail {
+                break;
+            }
             let gpa = self.admin_sq.base_gpa + u64::from(self.admin_sq.head) * 64;
             let mut sqe = [0u8; 64];
             if !mem.read_gpa(gpa, &mut sqe) {
@@ -325,70 +505,189 @@ impl VirtualNvme {
             let cid = u16::from_le_bytes([sqe[2], sqe[3]]);
             let nsid = u32::from_le_bytes([sqe[4], sqe[5], sqe[6], sqe[7]]);
             let prp1 = u64::from_le_bytes(sqe[24..32].try_into().unwrap());
+            let prp2 = u64::from_le_bytes(sqe[32..40].try_into().unwrap());
             let cdw10 = u32::from_le_bytes(sqe[40..44].try_into().unwrap());
             let cdw11 = u32::from_le_bytes(sqe[44..48].try_into().unwrap());
+            let cdw12 = u32::from_le_bytes(sqe[48..52].try_into().unwrap());
+            let cdw13 = u32::from_le_bytes(sqe[52..56].try_into().unwrap());
+
+            if opcode == 0x0C {
+                // ASYNCHRONOUS EVENT REQUEST: keep queued pending without blocking subsequent
+                // Admin commands; reject only when exceeding `AERL + 1`.
+                if self.pending_aers.len() < MAX_PENDING_AERS {
+                    self.pending_aers.push(cid);
+                    continue;
+                }
+                let sq_head = self.admin_sq.head;
+                if !Self::post_cqe(
+                    &mut self.admin_cq,
+                    0,
+                    sq_head,
+                    cid,
+                    0,
+                    AER_LIMIT_EXCEEDED,
+                    mem,
+                    &mut self.irq_pending,
+                    &mut self.interrupting_cqe_posts,
+                ) {
+                    self.csts |= CSTS_CFS;
+                }
+                continue;
+            }
+
+            if opcode == 0x08 {
+                // ADMIN ABORT (NVMe 1.4c §5.1): if target is a pending AER on SQ 0, complete the
+                // target FIRST with Command Abort Requested (0x0007), then queue the Abort CQE
+                // with DW0 bit 0 = 0 (aborted) so even a 2-entry Admin CQ delivers them in order.
+                let sqid = (cdw10 & 0xFFFF) as u16;
+                let target_cid = (cdw10 >> 16) as u16;
+                let sq_head = self.admin_sq.head;
+                if sqid == 0
+                    && let Some(pos) = self.pending_aers.iter().position(|&c| c == target_cid)
+                {
+                    self.pending_aers.remove(pos);
+                    if !Self::post_cqe(
+                        &mut self.admin_cq,
+                        0,
+                        sq_head,
+                        target_cid,
+                        0,
+                        COMMAND_ABORT_REQUESTED,
+                        mem,
+                        &mut self.irq_pending,
+                        &mut self.interrupting_cqe_posts,
+                    ) {
+                        self.csts |= CSTS_CFS;
+                    } else {
+                        self.pending_admin_cqes.push_back((sq_head, cid, 0, 0));
+                    }
+                } else if !Self::post_cqe(
+                    &mut self.admin_cq,
+                    0,
+                    sq_head,
+                    cid,
+                    1, // DW0 bit 0 = 1: command was not aborted
+                    0,
+                    mem,
+                    &mut self.irq_pending,
+                    &mut self.interrupting_cqe_posts,
+                ) {
+                    self.csts |= CSTS_CFS;
+                }
+                continue;
+            }
+
+            let max_granted_sq = self
+                .num_queues_granted
+                .map_or(MAX_IO_QUEUES, |(nsqa, _)| usize::from(nsqa) + 1);
+            let max_granted_cq = self
+                .num_queues_granted
+                .map_or(MAX_IO_QUEUES, |(_, ncqa)| usize::from(ncqa) + 1);
 
             let (dw0, status) = match opcode {
                 0x06 => {
-                    // IDENTIFY
+                    // IDENTIFY (transferred through PRP1/PRP2 with DMA error propagation)
                     let cns = cdw10 & 0xFF;
                     let mut buf = vec![0u8; 4096];
-                    match cns {
-                        0x00 if nsid >= 1 && (nsid as usize) <= self.ns_sectors.len() => {
-                            // Identify Namespace `nsid` (1-based)
-                            let sectors = self.ns_sectors[(nsid - 1) as usize];
-                            buf[0..8].copy_from_slice(&sectors.to_le_bytes()); // NSZE
-                            buf[8..16].copy_from_slice(&sectors.to_le_bytes()); // NCAP
-                            buf[16..24].copy_from_slice(&sectors.to_le_bytes()); // NUSE
-                            buf[26] = 0; // FLBAS = LBA Format 0 (512 bytes)
-                            // LBAF0: LBADS = 9 (2^9 = 512 B)
-                            buf[128..132].copy_from_slice(&(9u32 << 16).to_le_bytes());
-                            let _ = mem.write_gpa(prp1, &buf);
-                            (0, 0)
+                    let prep_status = match cns {
+                        0x00 => {
+                            if nsid >= 1 && (nsid as usize) <= self.namespaces.len() {
+                                let ns = self.namespaces[(nsid - 1) as usize];
+                                buf[0..8].copy_from_slice(&ns.sectors.to_le_bytes()); // NSZE
+                                buf[8..16].copy_from_slice(&ns.sectors.to_le_bytes()); // NCAP
+                                buf[16..24].copy_from_slice(&ns.sectors.to_le_bytes()); // NUSE
+                                buf[26] = 0; // FLBAS = LBA Format 0 (512 bytes)
+                                buf[104..120].copy_from_slice(&ns.nguid); // NGUID (matches CNS 0x03)
+                                buf[128..132].copy_from_slice(&(9u32 << 16).to_le_bytes()); // LBAF0 512B
+                                0
+                            } else {
+                                INVALID_NAMESPACE
+                            }
                         }
                         0x01 => {
-                            // Identify Controller
+                            // Identify Controller (NVMe 1.4c Figure 251)
                             buf[0..2].copy_from_slice(&0x1B36u16.to_le_bytes()); // VID
-                            buf[2..4].copy_from_slice(&0x1B36u16.to_le_bytes()); // SSVID
+                            buf[2..4].copy_from_slice(&0x1AF4u16.to_le_bytes()); // SSVID (matches PCI 0x2C)
                             buf[4..24].copy_from_slice(b"CRANOS-NVME-00000001"); // SN
                             buf[24..64].copy_from_slice(b"CranOS Virtual NVMe Disk                ");
                             buf[64..72].copy_from_slice(b"1.0.0   "); // FR
                             buf[77] = 5; // MDTS = 2^5 * 4 KiB = 128 KiB
+                            buf[78..80].copy_from_slice(&1u16.to_le_bytes()); // CNTLID = 1
                             buf[80..84].copy_from_slice(&0x0001_0400u32.to_le_bytes()); // VER 1.4
+                            buf[258] = 3; // ACL: 4 concurrent Abort commands
+                            buf[259] = (MAX_PENDING_AERS - 1) as u8; // AERL = 3 (4 concurrent AERs)
+                            buf[260] = 0x03; // FRMW: bit 0 = slot 1 RO, bits [3:1] = 1 slot
+                            buf[261] = 0x06; // LPA: bit 1 = LID 05 CSE + bit 2 = Extended Log Page
+                            buf[262] = 63; // ELPE: 64 error log entries
                             buf[512] = 0x66; // SQES (min 64B, max 64B)
                             buf[513] = 0x44; // CQES (min 16B, max 16B)
-                            let nn = self.ns_sectors.len().max(1) as u32;
+                            let nn = self.namespaces.len().max(1) as u32;
                             buf[516..520].copy_from_slice(&nn.to_le_bytes()); // NN = namespace count
-                            let _ = mem.write_gpa(prp1, &buf);
-                            (0, 0)
+                            // ONCS: bit 2 = Dataset Management only; leave Write Zeroes & others clear.
+                            buf[520..522].copy_from_slice(&0x0004u16.to_le_bytes());
+                            buf[525] = 0; // VWC = 0
+                            let subnqn = b"nqn.2026-12.org.cranos:nvme-00000001\0";
+                            buf[768..768 + subnqn.len()].copy_from_slice(subnqn);
+                            buf[2048..2050].copy_from_slice(&2500u16.to_le_bytes()); // PSD0 MP=25W
+                            0
                         }
                         0x02 => {
-                            // Active Namespace ID List (NSIDs > nsid in ascending order)
-                            let mut off = 0usize;
-                            for idx in 0..self.ns_sectors.len() {
-                                let id = (idx + 1) as u32;
-                                if id > nsid && off + 4 <= buf.len() {
-                                    buf[off..off + 4].copy_from_slice(&id.to_le_bytes());
-                                    off += 4;
+                            if nsid >= 0xFFFF_FFFE {
+                                INVALID_NAMESPACE
+                            } else {
+                                // Active Namespace ID List (NSIDs > nsid in ascending order)
+                                let mut off = 0usize;
+                                for idx in 0..self.namespaces.len() {
+                                    let id = (idx + 1) as u32;
+                                    if id > nsid && off + 4 <= buf.len() {
+                                        buf[off..off + 4].copy_from_slice(&id.to_le_bytes());
+                                        off += 4;
+                                    }
                                 }
+                                0
                             }
-                            let _ = mem.write_gpa(prp1, &buf);
-                            (0, 0)
                         }
-                        _ => (0, 0x0002), // Invalid Field
+                        0x03 => {
+                            // Namespace Identification Descriptor List (NGUID + UUID)
+                            if nsid >= 1 && (nsid as usize) <= self.namespaces.len() {
+                                let ns = self.namespaces[(nsid - 1) as usize];
+                                // Descriptor 1: NIDT = 0x02 (NGUID), NIDL = 16
+                                buf[0] = 0x02;
+                                buf[1] = 16;
+                                buf[4..20].copy_from_slice(&ns.nguid);
+                                // Descriptor 2: NIDT = 0x03 (UUID), NIDL = 16
+                                buf[20] = 0x03;
+                                buf[21] = 16;
+                                buf[24..40].copy_from_slice(&ns.uuid);
+                                0
+                            } else {
+                                INVALID_NAMESPACE
+                            }
+                        }
+                        _ => INVALID_FIELD,
+                    };
+                    if prep_status != 0 {
+                        (0, prep_status)
+                    } else if Self::prp_transfer(prp1, prp2, &mut buf, true, mem) {
+                        (0, 0)
+                    } else {
+                        (0, DATA_TRANSFER_ERROR)
                     }
                 }
                 // CREATE I/O CQ or SQ with a 0-based size outside the advertised range
                 0x05 | 0x01 if !(1..=MQES).contains(&(cdw10 >> 16)) => (0, INVALID_QUEUE_SIZE),
                 0x05 => {
-                    // CREATE I/O CQ (QID 1..=MAX_IO_QUEUES): CAP.CQR=1 requires PC (bit 0) = 1.
+                    // CREATE I/O CQ (QID 1..=max_granted_cq): CAP.CQR=1 requires PC (bit 0) = 1.
                     let qid = (cdw10 & 0xFFFF) as u16;
                     let qsize = (cdw10 >> 16) as u16 + 1;
                     let pc = (cdw11 & 1) != 0;
                     let ien = (cdw11 & 2) != 0;
                     if !pc {
-                        (0, 0x0002) // Invalid Field in Command
-                    } else if qid >= 1 && usize::from(qid) <= MAX_IO_QUEUES {
+                        (0, INVALID_FIELD)
+                    } else if qid >= 1
+                        && usize::from(qid) <= max_granted_cq
+                        && !self.io_cq[usize::from(qid - 1)].enabled
+                    {
                         self.io_cq[usize::from(qid - 1)] = QueueState {
                             base_gpa: prp1 & !0xFFF,
                             size: qsize,
@@ -399,21 +698,23 @@ impl VirtualNvme {
                             ien,
                             enabled: true,
                         };
+                        self.io_queues_created = true;
                         (0, 0)
                     } else {
-                        (0, 0x0101) // Invalid Queue Identifier
+                        (0, INVALID_QUEUE_ID)
                     }
                 }
                 0x01 => {
-                    // CREATE I/O SQ (QID 1..=MAX_IO_QUEUES, bound to matching CQID): PC = 1 required.
+                    // CREATE I/O SQ (QID 1..=max_granted_sq, bound to matching CQID): PC = 1 required.
                     let qid = (cdw10 & 0xFFFF) as u16;
                     let qsize = (cdw10 >> 16) as u16 + 1;
                     let pc = (cdw11 & 1) != 0;
                     let cqid = (cdw11 >> 16) as u16;
                     if !pc {
-                        (0, 0x0002)
+                        (0, INVALID_FIELD)
                     } else if qid >= 1
-                        && usize::from(qid) <= MAX_IO_QUEUES
+                        && usize::from(qid) <= max_granted_sq
+                        && !self.io_sq[usize::from(qid - 1)].enabled
                         && cqid >= 1
                         && usize::from(cqid) <= MAX_IO_QUEUES
                         && self.io_cq[usize::from(cqid - 1)].enabled
@@ -428,50 +729,156 @@ impl VirtualNvme {
                             ien: false,
                             enabled: true,
                         };
+                        self.io_queues_created = true;
                         (0, 0)
                     } else {
-                        (0, 0x0101)
+                        (0, INVALID_QUEUE_ID)
                     }
                 }
                 0x00 => {
                     // DELETE I/O SQ
                     let qid = (cdw10 & 0xFFFF) as u16;
-                    if qid >= 1 && usize::from(qid) <= MAX_IO_QUEUES {
+                    if qid >= 1
+                        && usize::from(qid) <= MAX_IO_QUEUES
+                        && self.io_sq[usize::from(qid - 1)].enabled
+                    {
                         self.io_sq[usize::from(qid - 1)].enabled = false;
                         (0, 0)
                     } else {
-                        (0, 0x0101)
+                        (0, INVALID_QUEUE_ID)
                     }
                 }
                 0x04 => {
-                    // DELETE I/O CQ
+                    // DELETE I/O CQ (reject if any enabled I/O SQ still points at this CQ)
                     let qid = (cdw10 & 0xFFFF) as u16;
-                    if qid >= 1 && usize::from(qid) <= MAX_IO_QUEUES {
-                        self.io_cq[usize::from(qid - 1)].enabled = false;
-                        (0, 0)
+                    if qid >= 1
+                        && usize::from(qid) <= MAX_IO_QUEUES
+                        && self.io_cq[usize::from(qid - 1)].enabled
+                    {
+                        let cq_idx = qid - 1;
+                        if self.io_sq.iter().any(|sq| sq.enabled && sq.cq_idx == cq_idx) {
+                            (0, INVALID_QUEUE_DELETION)
+                        } else {
+                            self.io_cq[usize::from(cq_idx)].enabled = false;
+                            (0, 0)
+                        }
                     } else {
-                        (0, 0x0101)
+                        (0, INVALID_QUEUE_ID)
                     }
                 }
                 0x09 => {
-                    // SET FEATURES (FID 7 = Number of Queues -> 0-based count of SQs & CQs)
-                    let fid = cdw10 & 0xFF;
-                    if fid == 0x07 {
-                        let max_q = (MAX_IO_QUEUES as u32) - 1;
-                        ((max_q << 16) | max_q, 0)
-                    } else {
-                        (0, 0)
+                    // SET FEATURES
+                    let fid = (cdw10 & 0xFF) as u8;
+                    match fid {
+                        0x07 => {
+                            // Number of Queues: reject late Set after any I/O queue creation;
+                            // clamp on first Set and keep grant stable until reset.
+                            if self.io_queues_created {
+                                (0, COMMAND_SEQUENCE_ERROR)
+                            } else {
+                                let nsqr = (cdw11 & 0xFFFF) as u16;
+                                let ncqr = ((cdw11 >> 16) & 0xFFFF) as u16;
+                                if nsqr == 0xFFFF || ncqr == 0xFFFF {
+                                    (0, INVALID_FIELD)
+                                } else {
+                                    let (nsqa, ncqa) =
+                                        *self.num_queues_granted.get_or_insert_with(|| {
+                                            let max_q = (MAX_IO_QUEUES - 1) as u16;
+                                            (nsqr.min(max_q), ncqr.min(max_q))
+                                        });
+                                    ((u32::from(ncqa) << 16) | u32::from(nsqa), 0)
+                                }
+                            }
+                        }
+                        0x01 => {
+                            self.features.arbitration = cdw11;
+                            (0, 0)
+                        }
+                        0x02 => {
+                            self.features.power_mgmt = cdw11;
+                            (0, 0)
+                        }
+                        0x04 => {
+                            self.features.temp_thresh = cdw11;
+                            (0, 0)
+                        }
+                        0x05 => {
+                            self.features.error_recovery = cdw11;
+                            (0, 0)
+                        }
+                        0x08 => {
+                            self.features.irq_coalescing = cdw11;
+                            (0, 0)
+                        }
+                        0x09 => {
+                            self.features.irq_vec_cfg = cdw11;
+                            (0, 0)
+                        }
+                        0x0A => {
+                            self.features.write_atomicity = cdw11;
+                            (0, 0)
+                        }
+                        0x0B => {
+                            self.features.async_event_cfg = cdw11;
+                            (0, 0)
+                        }
+                        _ => (0, INVALID_FIELD),
                     }
                 }
                 0x0A => {
                     // GET FEATURES
-                    (0, 0)
+                    let fid = (cdw10 & 0xFF) as u8;
+                    match fid {
+                        0x07 => {
+                            let max_q = (MAX_IO_QUEUES - 1) as u16;
+                            let (nsqa, ncqa) = self.num_queues_granted.unwrap_or((max_q, max_q));
+                            ((u32::from(ncqa) << 16) | u32::from(nsqa), 0)
+                        }
+                        0x01 => (self.features.arbitration, 0),
+                        0x02 => (self.features.power_mgmt, 0),
+                        0x04 => (self.features.temp_thresh, 0),
+                        0x05 => (self.features.error_recovery, 0),
+                        0x08 => (self.features.irq_coalescing, 0),
+                        0x09 => (self.features.irq_vec_cfg, 0),
+                        0x0A => (self.features.write_atomicity, 0),
+                        0x0B => (self.features.async_event_cfg, 0),
+                        _ => (0, INVALID_FIELD),
+                    }
                 }
                 0x02 => {
-                    // GET LOG PAGE (zeroed page)
-                    let zeros = vec![0u8; 512];
-                    let _ = mem.write_gpa(prp1, &zeros);
-                    (0, 0)
+                    // GET LOG PAGE: bounded zero-based NUMDL/NUMDU + dword-aligned LPOL/LPOU via PRP
+                    let lid = (cdw10 & 0xFF) as u8;
+                    let numdl = (cdw10 >> 16) & 0xFFFF;
+                    let numdu = cdw11 & 0xFFFF;
+                    let numd = (u64::from(numdu) << 16) | u64::from(numdl);
+                    let byte_len = numd.saturating_add(1).saturating_mul(4);
+                    let log_off = (u64::from(cdw13) << 32) | u64::from(cdw12);
+                    if nsid != 0
+                        && nsid != 0xFFFF_FFFF
+                        && (nsid as usize) > self.namespaces.len()
+                    {
+                        (0, INVALID_NAMESPACE)
+                    } else if (log_off & 3) != 0
+                        || byte_len == 0
+                        || byte_len > NVME_MAX_TRANSFER_BYTES as u64
+                    {
+                        (0, INVALID_FIELD)
+                    } else if let Some(page) = Self::build_log_page(lid) {
+                        let mut out = vec![0u8; byte_len as usize];
+                        if let Ok(off) = usize::try_from(log_off)
+                            && off < page.len()
+                        {
+                            let copy_len = (page.len() - off).min(out.len());
+                            out[..copy_len].copy_from_slice(&page[off..off + copy_len]);
+                        }
+                        if Self::prp_transfer(prp1, prp2, &mut out, true, mem) {
+                            (0, 0)
+                        } else {
+                            (0, DATA_TRANSFER_ERROR)
+                        }
+                    } else {
+                        (0, INVALID_LOG_PAGE)
+                    }
                 }
                 _ => (0, 0x0001), // Invalid Opcode
             };
@@ -493,6 +900,40 @@ impl VirtualNvme {
         }
     }
 
+    fn build_log_page(lid: u8) -> Option<Vec<u8>> {
+        match lid {
+            0x01 => Some(vec![0u8; 4096]), // Error Information (64 empty 64-byte slots)
+            0x02 => {
+                // SMART / Health Information (512 bytes)
+                let mut buf = vec![0u8; 512];
+                buf[1..3].copy_from_slice(&308u16.to_le_bytes()); // Composite Temperature: 308 K (35 C)
+                buf[3] = 100; // Available Spare: 100%
+                buf[4] = 10; // Available Spare Threshold: 10%
+                Some(buf)
+            }
+            0x03 => {
+                // Firmware Slot Information (512 bytes)
+                let mut buf = vec![0u8; 512];
+                buf[0] = 0x01; // Active Firmware Info: slot 1 active
+                buf[8..16].copy_from_slice(b"1.0.0   "); // FRS1 matches Identify FR
+                Some(buf)
+            }
+            0x04 => Some(vec![0u8; 4096]), // Changed Namespace List (empty)
+            0x05 => {
+                // Commands Supported and Effects (256 Admin + 256 I/O 4-byte descriptors)
+                let mut buf = vec![0u8; 4096];
+                for op in [0x00usize, 0x01, 0x02, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0A, 0x0C] {
+                    buf[op * 4] = 0x01; // CSUPP
+                }
+                for op in [0x00usize, 0x01, 0x02, 0x09] {
+                    buf[1024 + op * 4] = 0x01; // CSUPP
+                }
+                Some(buf)
+            }
+            _ => None,
+        }
+    }
+
     /// Walks NVMe PRP1 + PRP2 (single page or PRP list) transferring `data` to/from guest RAM.
     fn prp_transfer<M: NvmeGuestMem>(
         prp1: u64,
@@ -502,6 +943,9 @@ impl VirtualNvme {
         mem: &mut M,
     ) -> bool {
         let mut remaining = data.len();
+        if remaining == 0 {
+            return true;
+        }
         let mut off = 0usize;
         // First page: starts at prp1 (may be unaligned within 4 KiB page).
         let first_len = (4096 - (prp1 as usize & 0xFFF)).min(remaining);
@@ -519,14 +963,21 @@ impl VirtualNvme {
             return true;
         }
         if remaining <= 4096 {
+            if (prp2 & 0xFFF) != 0 {
+                return false;
+            }
             return if to_guest {
                 mem.write_gpa(prp2, &data[off..off + remaining])
             } else {
                 mem.read_gpa(prp2, &mut data[off..off + remaining])
             };
         }
+        if (prp2 & 7) != 0 {
+            return false;
+        }
         // PRP2 points to a PRP List of 64-bit page addresses (chained at the last entry of a page).
         let mut list_gpa = prp2;
+        let mut chain_hops = 0usize;
         while remaining > 0 {
             let entry_in_page = ((list_gpa & 0xFFF) / 8) as usize;
             let mut raw = [0u8; 8];
@@ -535,8 +986,15 @@ impl VirtualNvme {
             }
             let next_addr = u64::from_le_bytes(raw);
             if entry_in_page == 511 && remaining > 4096 {
+                chain_hops += 1;
+                if chain_hops > 64 || (next_addr & 7) != 0 {
+                    return false;
+                }
                 list_gpa = next_addr;
                 continue;
+            }
+            if (next_addr & 0xFFF) != 0 {
+                return false;
             }
             let chunk = remaining.min(4096);
             let ok = if to_guest {
@@ -586,6 +1044,8 @@ impl VirtualNvme {
             let nsid = u32::from_le_bytes([sqe[4], sqe[5], sqe[6], sqe[7]]);
             let prp1 = u64::from_le_bytes(sqe[24..32].try_into().unwrap());
             let prp2 = u64::from_le_bytes(sqe[32..40].try_into().unwrap());
+            let cdw10 = u32::from_le_bytes(sqe[40..44].try_into().unwrap());
+            let cdw11 = u32::from_le_bytes(sqe[44..48].try_into().unwrap());
             let slba = u64::from_le_bytes(sqe[40..48].try_into().unwrap());
             let nlb = u32::from_le_bytes([sqe[48], sqe[49], 0, 0]) + 1;
             let byte_len = (nlb as usize).saturating_mul(NVME_SECTOR_BYTES as usize);
@@ -594,16 +1054,22 @@ impl VirtualNvme {
             let status = match opcode {
                 0x00 => {
                     // FLUSH
-                    if backend.flush() { 0 } else { 0x0006 }
+                    if nsid == 0 || nsid > backend.namespace_count() {
+                        INVALID_NAMESPACE
+                    } else if backend.flush() {
+                        0
+                    } else {
+                        INTERNAL_ERROR
+                    }
                 }
                 0x02 => {
                     // READ
-                    if nsid == 0
-                        || nsid > backend.namespace_count()
-                        || slba.saturating_add(u64::from(nlb)) > ns_total
-                        || byte_len > (256 << 10)
-                    {
-                        0x0080 // LBA Out of Range
+                    if nsid == 0 || nsid > backend.namespace_count() {
+                        INVALID_NAMESPACE
+                    } else if byte_len > NVME_MAX_TRANSFER_BYTES {
+                        INVALID_FIELD
+                    } else if slba.saturating_add(u64::from(nlb)) > ns_total {
+                        LBA_OUT_OF_RANGE
                     } else {
                         let mut buf = vec![0u8; byte_len];
                         if backend.read_ns_sectors(nsid, slba, &mut buf)
@@ -611,18 +1077,18 @@ impl VirtualNvme {
                         {
                             0
                         } else {
-                            0x0004
+                            DATA_TRANSFER_ERROR
                         }
                     }
                 }
                 0x01 => {
                     // WRITE
-                    if nsid == 0
-                        || nsid > backend.namespace_count()
-                        || slba.saturating_add(u64::from(nlb)) > ns_total
-                        || byte_len > (256 << 10)
-                    {
-                        0x0080
+                    if nsid == 0 || nsid > backend.namespace_count() {
+                        INVALID_NAMESPACE
+                    } else if byte_len > NVME_MAX_TRANSFER_BYTES {
+                        INVALID_FIELD
+                    } else if slba.saturating_add(u64::from(nlb)) > ns_total {
+                        LBA_OUT_OF_RANGE
                     } else {
                         let mut buf = vec![0u8; byte_len];
                         if Self::prp_transfer(prp1, prp2, &mut buf, false, mem)
@@ -630,7 +1096,48 @@ impl VirtualNvme {
                         {
                             0
                         } else {
-                            0x0004
+                            DATA_TRANSFER_ERROR
+                        }
+                    }
+                }
+                0x09 => {
+                    // DATASET MANAGEMENT (Deallocate / TRIM)
+                    if nsid == 0 || nsid > backend.namespace_count() {
+                        INVALID_NAMESPACE
+                    } else {
+                        let nr = (cdw10 & 0xFF) as usize + 1;
+                        let ad = (cdw11 & (1 << 2)) != 0;
+                        let mut ranges = vec![0u8; nr * 16];
+                        if !Self::prp_transfer(prp1, prp2, &mut ranges, false, mem) {
+                            DATA_TRANSFER_ERROR
+                        } else {
+                            let mut parsed = Vec::with_capacity(nr);
+                            let mut range_err = 0u16;
+                            for chunk in ranges.chunks_exact(16) {
+                                let r_nlb = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+                                let r_slba = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                                if r_slba.saturating_add(u64::from(r_nlb)) > ns_total {
+                                    range_err = LBA_OUT_OF_RANGE;
+                                    break;
+                                }
+                                parsed.push((r_slba, r_nlb));
+                            }
+                            if range_err != 0 {
+                                range_err
+                            } else if !ad {
+                                0
+                            } else {
+                                let mut ok = true;
+                                for (r_slba, r_nlb) in parsed {
+                                    if r_nlb > 0
+                                        && !backend.deallocate_ns_sectors(nsid, r_slba, r_nlb)
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok { 0 } else { INTERNAL_ERROR }
+                            }
                         }
                     }
                 }

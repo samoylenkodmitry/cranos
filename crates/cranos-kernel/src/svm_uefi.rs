@@ -34,7 +34,8 @@ use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAG
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::surface::{BUTTON, KEY, MOTION, WHEEL, convert_xrgb};
 use cranos_runtime::virtual_nvme::{
-    NVME_SECTOR_BYTES, NvmeBackend, NvmeGuestMem, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
+    NVME_SECTOR_BYTES, NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VIRTUAL_NVME_BAR0_SIZE,
+    VirtualNvme,
 };
 use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
 use cranos_runtime::vlapic::{
@@ -410,6 +411,7 @@ enum UefiDiskBacking {
     },
     RawDiskCow {
         disk_idx: usize,
+        hw_identity: String,
         total_sectors: u64,
         cow: BTreeMap<u64, Box<[u8; 4096]>>,
         reads: u64,
@@ -470,8 +472,11 @@ impl UefiDiskSet {
         })
     }
 
-    fn namespace_sector_counts(&self) -> Vec<u64> {
-        self.namespaces.iter().map(NvmeBackend::total_sectors).collect()
+    fn namespace_specs(&mut self) -> Vec<NvmeNamespaceSpec> {
+        self.namespaces
+            .iter_mut()
+            .map(UefiDiskBacking::namespace_spec)
+            .collect()
     }
 
     fn stats(&self) -> (u64, u64) {
@@ -553,8 +558,16 @@ impl UefiDiskBacking {
             let info = crate::nvme::disk_info(disk_idx)
                 .ok_or_else(|| format!("NVMe disk:{disk_idx} not found"))?;
             let total_sectors = (info.total_sectors * (info.sector_size as u64)) / NVME_SECTOR_BYTES;
+            let hw_identity = format!(
+                "nvme:{}:{}:ns{}:{}",
+                info.serial.trim(),
+                info.model.trim(),
+                info.nsid,
+                total_sectors
+            );
             return Ok(Self::RawDiskCow {
                 disk_idx,
+                hw_identity,
                 total_sectors,
                 cow: BTreeMap::new(),
                 reads: 0,
@@ -572,6 +585,19 @@ impl UefiDiskBacking {
             reads: 0,
             writes: 0,
         })
+    }
+
+    fn namespace_spec(&mut self) -> NvmeNamespaceSpec {
+        let sectors = self.total_sectors();
+        let backing_id = match self {
+            Self::Empty => String::from("cranos:uefi:empty"),
+            Self::FileCow { path, .. } => format!("cranos:uefi:file:{path}"),
+            Self::RawDiskCow { hw_identity, .. } => format!("cranos:uefi:{hw_identity}"),
+        };
+        let mut page0 = [0u8; 4096];
+        let gpt_lba1 = (sectors >= 2 && self.read_backing_page(0, &mut page0))
+            .then_some(&page0[512..1024]);
+        NvmeNamespaceSpec::from_backing_and_gpt(sectors, backing_id.as_bytes(), gpt_lba1)
     }
 
     fn stats(&self) -> (u64, u64) {
@@ -1802,7 +1828,7 @@ pub async fn boot_uefi_vm_http(
         },
         pci: VirtualPciBus::new(),
         vbe: BochsVbe::new(),
-        nvme: VirtualNvme::new_namespaces(disk.namespace_sector_counts()),
+        nvme: VirtualNvme::new_namespace_specs(disk.namespace_specs()),
         ioapic: VirtualIoapic::new(0),
         lapic: VirtualLapic::new(0, tsc_hz),
         hpet: VirtualHpet::new(start_ns),

@@ -28,7 +28,13 @@ impl Control {
         }
     }
 
-    pub(super) unsafe fn write(&mut self, offset: u32, value: u32, mem: &GuestMemTable) {
+    pub(super) unsafe fn write(
+        &mut self,
+        offset: u32,
+        value: u32,
+        mem: &GuestMemTable,
+        prepare: &mut impl FnMut(u64, usize) -> bool,
+    ) {
         if offset == 0x70 && value == 0 {
             self.device = Device::default();
         }
@@ -38,6 +44,16 @@ impl Control {
         if self.dev.status & 4 == 0 || self.dev.drv_feat[0] & 1 == 0 {
             return;
         }
+        let q = &self.dev.queues[index];
+        let used_len = 4 + q.num as usize * 8;
+        if !q.ready
+            || q.num == 0
+            || mem.layout().gpa_to_offset(q.device, used_len).is_none()
+            || !prepare(q.device, used_len)
+            || !mem.is_range_backed(q.device, used_len)
+        {
+            return;
+        }
 
         // A malformed ring cannot keep control of a scheduler slice.
         for _ in 0..self.dev.queues[index].num {
@@ -45,7 +61,7 @@ impl Control {
                 break;
             };
             let written = if index == 0 {
-                unsafe { self.service(head, mem) }.unwrap_or(0)
+                unsafe { self.service(head, mem, prepare) }.unwrap_or(0)
             } else {
                 0
             };
@@ -56,17 +72,19 @@ impl Control {
         }
     }
 
-    unsafe fn service(&mut self, head: u16, mem: &GuestMemTable) -> Option<u32> {
-        let base = mem.linear_base()?;
-        let size = mem.ram_bytes();
+    unsafe fn service(
+        &mut self,
+        head: u16,
+        mem: &GuestMemTable,
+        prepare: &mut impl FnMut(u64, usize) -> bool,
+    ) -> Option<u32> {
         let (bytes, out) = unsafe { read_request(&self.dev.queues[0], head, mem) }?;
-        // This VM is stopped. The request and all device state live outside
-        // its RAM, even when the response and the backing store overlap.
-        let ram = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, size) };
-        let reply = self.device.execute(&bytes, ram, self.clear);
+        let written = unsafe {
+            self.device
+                .service_guest(&bytes, out, mem, self.clear, prepare)
+        }?;
         crate::live_window::record_render(self.owner, self.backend, self.device.stats());
-        ram[out..out + reply.len()].copy_from_slice(&reply);
-        Some(reply.len() as u32)
+        Some(written)
     }
 }
 
@@ -74,7 +92,7 @@ unsafe fn read_request(
     q: &SplitQueue,
     mut index: u16,
     mem: &GuestMemTable,
-) -> Option<(Vec<u8>, usize)> {
+) -> Option<(Vec<u8>, u64)> {
     let mut request = Vec::new();
     let layout = mem.layout();
     for _ in 0..q.num {
@@ -83,9 +101,9 @@ unsafe fn read_request(
         if len == 0 {
             return None;
         }
-        let off = layout.gpa_to_offset(addr, len)?;
+        layout.gpa_to_offset(addr, len)?;
         if flags == VRING_DESC_F_WRITE && len >= 24 && request.len() >= 24 {
-            return Some((request, off));
+            return Some((request, addr));
         }
         if flags != VRING_DESC_F_NEXT || request.len().checked_add(len)? > MAX_REQUEST {
             return None;

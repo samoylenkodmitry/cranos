@@ -1,7 +1,7 @@
 //! Headless virtio-gpu control queue. Implement only full RGBA8 texture
 //! clears and readback. No advertised OpenGL or Vulkan capability sets.
 //! The backend sees dimensions and a color, never client addresses or code.
-use crate::guest_memory::GuestRamLayout;
+use crate::guest_mem::GuestMemTable;
 use alloc::{vec, vec::Vec};
 
 pub const MAX_BYTES: usize = 256 * 1024;
@@ -54,7 +54,7 @@ struct Texture {
     context: Option<u32>,
     width: u32,
     height: u32,
-    pages: Vec<(usize, usize)>,
+    pages: Vec<(u64, usize)>,
     pixels: Vec<u8>,
     valid: bool,
 }
@@ -91,6 +91,43 @@ impl Device {
     /// Return a 24 byte control header even for invalid requests. Only echo
     /// a single-timeline fence, after the backend has finished.
     pub fn execute(&mut self, bytes: &[u8], ram: &mut [u8], clear: Clear) -> [u8; 24] {
+        let mem = GuestMemTable::linear(ram.as_mut_ptr() as u64, ram.len());
+        // The exclusive slice owns all guest bytes for this call.
+        unsafe { self.execute_guest(bytes, &mem, clear, &mut |_, _| true) }
+    }
+
+    /// Execute a copied request and return the number of reply bytes written.
+    /// The descriptor must hold a 24-byte header. Check the destination before
+    /// executing a command that could change device state.
+    ///
+    /// # Safety
+    /// The caller must keep the mappings stable through each transfer.
+    /// A successful prepare must grant private, writable, identity-mapped
+    /// RAM for the range, disjoint from the request and the device.
+    pub unsafe fn service_guest(
+        &mut self,
+        bytes: &[u8],
+        out: u64,
+        mem: &GuestMemTable,
+        clear: Clear,
+        prepare: &mut impl FnMut(u64, usize) -> bool,
+    ) -> Option<u32> {
+        mem.layout().gpa_to_offset(out, 24)?;
+        if !prepare(out, 24) || !mem.is_range_backed(out, 24) {
+            return None;
+        }
+        let reply = unsafe { self.execute_guest(bytes, mem, clear, prepare) };
+        // A reply may overlap texture backing. Write it after the pixels.
+        unsafe { mem.write_bytes(out, &reply) }.then_some(reply.len() as u32)
+    }
+
+    unsafe fn execute_guest(
+        &mut self,
+        bytes: &[u8],
+        mem: &GuestMemTable,
+        clear: Clear,
+        prepare: &mut impl FnMut(u64, usize) -> bool,
+    ) -> [u8; 24] {
         let mut response = [0; 24];
         let mut code = INVALID;
         if (24..=MAX_REQUEST).contains(&bytes.len()) && bytes.len() % 4 == 0 {
@@ -103,10 +140,10 @@ impl Device {
                 response[8..16].copy_from_slice(&bytes[8..16]);
             }
             if words[1] <= 1 {
-                code = self
-                    .command(words[0], words[4], &words[6..], ram, clear)
-                    .err()
-                    .unwrap_or(OK);
+                code =
+                    unsafe { self.command(words[0], words[4], &words[6..], mem, clear, prepare) }
+                        .err()
+                        .unwrap_or(OK);
                 if code == OK {
                     self.stats.clears += u64::from(words[0] == SUBMIT);
                     self.stats.readbacks += u64::from(words[0] == READ);
@@ -127,13 +164,14 @@ impl Device {
             .ok_or(RESOURCE)
     }
 
-    fn command(
+    unsafe fn command(
         &mut self,
         op: u32,
         ctx: u32,
         v: &[u32],
-        ram: &mut [u8],
+        mem: &GuestMemTable,
         clear: Clear,
+        prepare: &mut impl FnMut(u64, usize) -> bool,
     ) -> Result<(), u32> {
         // Do not retry a timed out device or return a previous frame.
         if self.failed && matches!(op, SUBMIT | READ) {
@@ -191,16 +229,17 @@ impl Device {
                 }
                 let mut pages = Vec::new();
                 let mut total = 0usize;
-                let layout = GuestRamLayout::new(ram.len());
+                let layout = mem.layout();
                 for e in entries.chunks_exact(4) {
                     let gpa = e[0] as u64 | (e[1] as u64) << 32;
                     let len = e[2] as usize;
                     if !gpa.is_multiple_of(4096) || len == 0 || !len.is_multiple_of(4096) {
                         return Err(INVALID);
                     }
-                    let off = layout.gpa_to_offset(gpa, len).ok_or(INVALID)?;
+                    layout.gpa_to_offset(gpa, len).ok_or(INVALID)?;
                     total = total.checked_add(len).ok_or(INVALID)?;
-                    pages.push((off, len));
+                    // Private frames can change between attachment and readback.
+                    pages.push((gpa, len));
                 }
                 if total != t.pixels.len().next_multiple_of(4096) {
                     return Err(INVALID);
@@ -238,12 +277,21 @@ impl Device {
                 if b != t.full_box() || !t.valid || t.pages.is_empty() {
                     return Err(INVALID);
                 }
+                // Resolve all demand and copy-on-write faults before the first pixel.
+                for &(gpa, len) in &t.pages {
+                    if mem.layout().gpa_to_offset(gpa, len).is_none()
+                        || !prepare(gpa, len)
+                        || !mem.is_range_backed(gpa, len)
+                    {
+                        return Err(INVALID);
+                    }
+                }
                 let mut bytes = &t.pixels[..];
-                for &(base, len) in &t.pages {
+                for &(gpa, len) in &t.pages {
                     let size = len.min(bytes.len());
-                    ram.get_mut(base..base + size)
-                        .ok_or(INVALID)?
-                        .copy_from_slice(&bytes[..size]);
+                    if !unsafe { mem.write_bytes(gpa, &bytes[..size]) } {
+                        return Err(INVALID);
+                    }
                     bytes = &bytes[size..];
                 }
             }
@@ -283,14 +331,17 @@ mod tests {
     const READ_ALL: [u32; 12] = [0, 0, 0, 64, 32, 1, 0, 0, 5, 0, 0, 0];
     const PAGES: [u32; 10] = [5, 2, 8192, 0, 4096, 0, 0, 0, 4096, 0];
 
+    fn request(op: u32, ctx: u32, args: &[u32]) -> Vec<u8> {
+        [op, 1, 21, 42, ctx, 0]
+            .iter()
+            .chain(args)
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
+    }
+
     impl Guest {
         fn send(&mut self, op: u32, ctx: u32, args: &[u32]) -> u32 {
-            let header = [op, 1, 21, 42, ctx, 0];
-            let bytes: Vec<_> = header
-                .iter()
-                .chain(args)
-                .flat_map(|w| w.to_le_bytes())
-                .collect();
+            let bytes = request(op, ctx, args);
             let response = self.dev.execute(&bytes, &mut self.ram, self.clear);
             assert_eq!(&response[4..16], &bytes[4..16]);
             u32::from_le_bytes(response[..4].try_into().unwrap())
@@ -310,6 +361,73 @@ mod tests {
             assert_eq!(g.send(ATTACH_CONTEXT, 3, &[5, 0]), OK);
             g
         }
+    }
+
+    #[test]
+    fn sparse_high_ram_splits_fences_and_pixels_across_noncontiguous_frames() {
+        use crate::guest_memory::{HIGH_RAM_GPA_BASE, LOW_RAM_MAX_BYTES};
+        use crate::npt_plan::PAGE_2M;
+
+        let mem = GuestMemTable::sparse((LOW_RAM_MAX_BYTES + 2 * PAGE_2M) as usize);
+        let first = (LOW_RAM_MAX_BYTES / PAGE_2M) as usize;
+        let split = HIGH_RAM_GPA_BASE + PAGE_2M;
+        let mut frames = vec![0x32u8; (2 * PAGE_2M) as usize];
+        let base = frames.as_mut_ptr() as u64;
+        mem.set_chunk_hpa(first, base + PAGE_2M);
+        let mut g = Guest::new();
+        let backing = request(BACKING, 0, &[5, 1, (split - 4096) as u32, 1, 8192, 0]);
+        let out = split - 12;
+        // An absent second frame must leave both the reply and texture unchanged.
+        let mut attach = || unsafe {
+            g.dev
+                .service_guest(&backing, out, &mem, g.clear, &mut |_, _| true)
+        };
+        assert_eq!(attach(), None);
+        assert_eq!(unsafe { mem.read_u32(out) }, Some(0x32323232));
+        mem.set_chunk_hpa(first + 1, base);
+        assert_eq!(attach(), Some(24));
+        assert_eq!(unsafe { mem.read_u32(out) }, Some(OK));
+        assert_eq!(unsafe { mem.read_u64(out + 8) }, Some((42 << 32) | 21));
+
+        assert_eq!(g.send(SUBMIT, 3, &CLEAR), OK);
+        let read = request(READ, 3, &READ_ALL);
+        let written = unsafe {
+            g.dev
+                .service_guest(&read, HIGH_RAM_GPA_BASE, &mem, g.clear, &mut |_, _| true)
+        };
+        assert_eq!(written, Some(24));
+        assert_eq!(unsafe { mem.read_u32(HIGH_RAM_GPA_BASE) }, Some(OK));
+        for page in [&frames[..4096], &frames[frames.len() - 4096..]] {
+            assert!(
+                page.chunks_exact(4)
+                    .all(|p| p == 0x733811abu32.to_le_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn failed_private_mapping_returns_a_fenced_error_before_any_pixels_change() {
+        let mut g = Guest::new();
+        assert_eq!(g.send(BACKING, 0, &PAGES), OK);
+        assert_eq!(g.send(SUBMIT, 3, &CLEAR), OK);
+        let mem = GuestMemTable::linear(g.ram.as_mut_ptr() as u64, g.ram.len());
+        let read = request(READ, 3, &READ_ALL);
+        let mut prepare = |gpa, _| gpa != 0; // Second backing page remains shared.
+        let written = unsafe {
+            g.dev
+                .service_guest(&read, 4096, &mem, g.clear, &mut prepare)
+        };
+        assert_eq!(written, Some(24));
+        assert_eq!(&g.ram[4096..4100], &INVALID.to_le_bytes());
+        assert_eq!(&g.ram[4100..4112], &read[4..16]);
+        assert!(
+            g.ram[..4096]
+                .iter()
+                .chain(&g.ram[8192..])
+                .all(|b| *b == 0x32)
+        );
+        assert_eq!(g.dev.stats().readbacks, 0);
+        assert_eq!(g.dev.stats().errors, 1);
     }
 
     #[test]

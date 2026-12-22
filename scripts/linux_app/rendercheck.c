@@ -40,7 +40,16 @@ static void render(int fd, uint32_t width, uint32_t height, uint32_t rgba) {
     };
     check(ioctl(fd, DRM_IOCTL_VIRTGPU_EXECBUFFER, &submit) == 0, "submit");
     struct pollfd fence = {.fd = submit.fence_fd, .events = POLLIN};
-    check(poll(&fence, 1, 3000) == 1 && fence.revents == POLLIN, "render fence");
+    int ready = poll(&fence, 1, 3000);
+    check(ready >= 0, "poll render fence");
+    if (ready == 0) {
+        fprintf(stderr, "render fence timed out after 3000 ms\n");
+        exit(1);
+    }
+    if (fence.revents != POLLIN) {
+        fprintf(stderr, "render fence returned events %#x\n", (unsigned)fence.revents);
+        exit(1);
+    }
     close(fence.fd);
     struct drm_virtgpu_3d_transfer_from_host read = {
         .bo_handle = tex.bo_handle, .box = {.w = width, .h = height, .d = 1},

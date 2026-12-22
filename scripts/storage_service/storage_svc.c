@@ -79,6 +79,31 @@ static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
     return ret;
 }
 
+#ifdef STORAGE_TEST_FAULTS
+#include <signal.h>
+#include <sys/mman.h>
+
+/* A page fault in a hypercall gives back one page, so every page of a frame interrupts the call. */
+static void give_page_back(int sig, siginfo_t *info, void *context) {
+    (void)sig;
+    (void)context;
+    void *page = (void *)((uintptr_t)info->si_addr & ~(uintptr_t)4095);
+    if (mprotect(page, 4096, PROT_READ | PROT_WRITE) != 0) _exit(1);
+}
+
+static uint64_t buffer_call(uint64_t nr, uint8_t *buf, uint64_t len) {
+    struct sigaction action = {.sa_sigaction = give_page_back, .sa_flags = SA_SIGINFO};
+    if (sigaction(SIGSEGV, &action, NULL) != 0 || mprotect(buf, VFS_BUF_BYTES, PROT_NONE) != 0) _exit(1);
+    uint64_t ret = vmcall2(nr, (uint64_t)(uintptr_t)buf, len);
+    if (mprotect(buf, VFS_BUF_BYTES, PROT_READ | PROT_WRITE) != 0) _exit(1);
+    return ret;
+}
+#else
+static uint64_t buffer_call(uint64_t nr, uint8_t *buf, uint64_t len) {
+    return vmcall2(nr, (uint64_t)(uintptr_t)buf, len);
+}
+#endif
+
 static inline uint16_t rd_u16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
@@ -599,12 +624,12 @@ int main(void) {
         vmcall2(HC_SHUTDOWN, 1, 0);
         return 1;
     }
-    /* Pre-fault every page of the RPC buffer once so hypercalls never fault. */
+    /* Linux can still move a page later. The hypercall then raises a normal page fault. */
     memset(buf, 0, VFS_BUF_BYTES);
 
     unsigned idle_spins = 0;
     for (;;) {
-        uint64_t got = vmcall2(HC_STORAGE_SVC_RECV, (uint64_t)(uintptr_t)buf, VFS_BUF_BYTES);
+        uint64_t got = buffer_call(HC_STORAGE_SVC_RECV, buf, VFS_BUF_BYTES);
         if (got == 0) {
             idle_spins++;
             if (idle_spins < 64) {
@@ -622,9 +647,13 @@ int main(void) {
             break;
         }
         idle_spins = 0;
+#ifdef STORAGE_TEST_EXIT_AFTER
+        static unsigned requests;
+        if (++requests > STORAGE_TEST_EXIT_AFTER) break;
+#endif
         int should_exit = handle_rpc(buf);
         uint32_t out_pay = rd_u32(buf + 20);
-        vmcall2(HC_STORAGE_SVC_SEND, (uint64_t)(uintptr_t)buf, VFS_HEADER_BYTES + out_pay);
+        buffer_call(HC_STORAGE_SVC_SEND, buf, VFS_HEADER_BYTES + out_pay);
         if (should_exit) {
             break;
         }

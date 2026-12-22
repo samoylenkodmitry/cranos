@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_runtime::ap_service::ApBlkMailbox;
+use cranos_runtime::guest_user::PageFault;
 use cranos_runtime::storage_service::{
     FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, StorageLeaseTable,
 };
@@ -380,24 +381,50 @@ pub(crate) fn handle_hello(report: &[u8]) -> u64 {
     confirmed
 }
 
-/// Handles `HC_STORAGE_SVC_RECV`: copies the pending `VFS2` request frame to the service buffer.
-pub(crate) fn handle_recv(max_buf: usize) -> Option<(Vec<u8>, [u8; HEADER_BYTES])> {
-    let (op, mut frame) = RPC.receive()?;
+/// Handles `HC_STORAGE_SVC_RECV`: passes the pending `VFS2` request frame to `deliver` and returns
+/// its length, or `0` without a request.
+pub(crate) fn handle_recv<E>(
+    max_buf: usize,
+    deliver: impl FnOnce(&[u8; HEADER_BYTES], &[u8]) -> Result<(), E>,
+) -> Result<usize, E> {
     let max_pay = max_buf.saturating_sub(HEADER_BYTES).min(MAX_VFS_BULK_PAYLOAD_BYTES);
-    frame.payload.truncate(max_pay);
-    let hdr = cranos_runtime::vfs_bridge::encode_reply_header_v2(
-        cranos_runtime::vfs_bridge::VfsReplyHeader {
-            magic: VFS2_MAGIC,
-            op,
-            status: STATUS_OK,
-            arg0: frame.arg0,
-            arg1: frame.arg1,
-            payload_len: frame.payload.len(),
-            aux0: frame.aux0,
-            aux1: frame.aux1,
-        },
-    );
-    Some((frame.payload, hdr))
+    let received = RPC.receive(|op, frame| {
+        let payload = &frame.payload[..frame.payload.len().min(max_pay)];
+        let hdr = cranos_runtime::vfs_bridge::encode_reply_header_v2(
+            cranos_runtime::vfs_bridge::VfsReplyHeader {
+                magic: VFS2_MAGIC,
+                op,
+                status: STATUS_OK,
+                arg0: frame.arg0,
+                arg1: frame.arg1,
+                payload_len: payload.len(),
+                aux0: frame.aux0,
+                aux1: frame.aux1,
+            },
+        );
+        deliver(&hdr, payload).map(|()| HEADER_BYTES + payload.len())
+    })?;
+    Ok(received.unwrap_or(0))
+}
+
+/// Counts the hypercalls that the storage program repeats after a page fault.
+pub(crate) fn note_page_fault(fault: PageFault) {
+    static FAULTS: AtomicU64 = AtomicU64::new(0);
+    let count = FAULTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        crate::kprintln!(
+            "[storage-service] page fault {count} in a hypercall: address={:#x} error={:#x}",
+            fault.address,
+            fault.error_code
+        );
+    }
+}
+
+/// Ends the open request when the storage guest stops. `tools::poll_guest` then finishes the
+/// session, because it polls each guest that is not ready.
+pub(crate) fn service_stopped() {
+    SERVICE_READY.store(false, Ordering::Release);
+    RPC.abort(ACTIVE_GEN.load(Ordering::Acquire));
 }
 
 /// Handles `HC_STORAGE_SVC_SEND`: records the reply frame and wakes the waiting BSP caller.

@@ -40,6 +40,7 @@ pub mod guest_acpi;
 pub mod guest_mem;
 pub mod guest_memory;
 pub mod guest_net;
+pub mod guest_user;
 pub mod hid_mouse;
 pub mod hotkeys;
 pub mod intent;

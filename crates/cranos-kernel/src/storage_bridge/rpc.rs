@@ -96,22 +96,31 @@ impl RpcMailbox {
         Ok(())
     }
 
-    pub(super) fn receive(&self) -> Option<(u16, VfsMessage)> {
+    /// Hands the waiting request to `deliver`. A failed delivery leaves the request in place, so the
+    /// worker gets it again at its next receive.
+    pub(super) fn receive<T, E>(
+        &self,
+        deliver: impl FnOnce(u16, &VfsMessage) -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
         if !self.pending() {
-            return None;
+            return Ok(None);
         }
         let mut frame = self.frame.lock();
         if !self.pending() || frame.discard_reply {
-            return None;
+            return Ok(None);
         }
-        let data = frame.data.take()?;
+        let Some(data) = &frame.data else {
+            return Ok(None);
+        };
+        let delivered = deliver(frame.op, data)?;
+        frame.data = None;
         self.state
             .store(RpcState::InFlight as u32, Ordering::Release);
-        Some((frame.op, data))
+        Ok(Some(delivered))
     }
 
-    /// The service advances to its next receive even if SEND fails to copy
-    /// guest memory. A failed SEND consumes the outstanding reply too.
+    /// The service advances to its next receive after a SEND without a usable
+    /// reply. Such a SEND consumes the outstanding reply too.
     pub(super) fn complete(&self, reply: Option<(u16, VfsMessage)>) -> bool {
         let mut frame = self.frame.lock();
         if core::mem::take(&mut frame.discard_reply) {

@@ -489,9 +489,8 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         "auto_clipboard": opts.auto_clipboard,
     });
     let payload = job.to_string();
-    let _ = fat32::write_file_safe(INSTALL_JOB_ESP_PATH, payload.as_bytes());
-
     let Some(builder_idx) = find_pkgbuilder_entry() else {
+        let _ = fat32::write_file_safe(INSTALL_JOB_ESP_PATH, payload.as_bytes());
         let mut st = STATE.lock();
         st.status = format!(
             "Job staged for '{}' — stage pkgbuilder.img in /cranos to build inside CranOS",
@@ -515,6 +514,8 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     if needs_names && !ext4::container_image_has_root_file(&builder_entry.disk(), BUILDER_NAMES_MARKER) {
         return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
     }
+    // The builder falls back to this file, so a refused job must not reach it.
+    let _ = fat32::write_file_safe(INSTALL_JOB_ESP_PATH, payload.as_bytes());
     builder_entry.memory_mib = builder_entry.memory_mib.max(8192);
     builder_entry.vcpus = builder_entry.vcpus.max(4);
     builder_entry

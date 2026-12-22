@@ -193,8 +193,10 @@ read -r PROG LABEL <<< "$PROG_LABEL"
 serial_log "writing $OUT_DIR/${IMG_NAME}.img..."
 mkdir -p "$OUT_DIR"
 cp -f "$STAGE_OUT/${IMG_NAME}.img" "$OUT_DIR/${IMG_NAME}.img.tmp"
+# The volume is a FUSE mount. A plain sync stops in this guest, so name the file and the directory.
+sync "$OUT_DIR/${IMG_NAME}.img.tmp"
 mv -f "$OUT_DIR/${IMG_NAME}.img.tmp" "$OUT_DIR/${IMG_NAME}.img"
-sync
+sync "$OUT_DIR"
 rm -rf "$STAGE_OUT" "$SYSROOT" "$PKGCACHE"
 write_receipt 1 "$PKG" "$IMG_NAME" "$PROG" "$LABEL" ""
 trap - EXIT

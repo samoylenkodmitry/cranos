@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 
 use cranos_runtime::linux_app::{InstalledEntry, package_image, plan_install};
 
+use crate::svm_mmio::ImageReplacement;
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, live_window, system_config, web};
 
@@ -125,7 +126,6 @@ struct InstallerState {
     auto_clipboard: bool,
     installing: Option<InstallOptions>,
     active_out_vol: String,
-    job_seq: u64,
     active_job_id: u64,
 }
 
@@ -144,7 +144,6 @@ static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     auto_clipboard: false,
     installing: None,
     active_out_vol: String::new(),
-    job_seq: 0,
     active_job_id: 0,
 });
 
@@ -460,11 +459,10 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     let image = package_image(&opts.package);
     let used = plan_install(&live_window::catalog(), &image)?;
     let needs_names = used.program.is_some() || !image.starts_with("pkg_");
-    let job_id = {
-        let mut st = STATE.lock();
-        st.job_seq = st.job_seq.saturating_add(1);
-        st.job_seq
-    };
+    let out_vol = preferred_native_home_vol();
+    let replaces = ImageReplacement::new(&format!("/{out_vol}/cranos/images/{image}.img"))
+        .map_err(|e| format!("Cannot install '{}': {e}", opts.package))?;
+    let job_id = replaces.id();
     let target_profile = opts.target_container.as_deref().and_then(|pid| {
         crate::app_registry::snapshot()
             .0
@@ -504,7 +502,6 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         ));
     };
 
-    let out_vol = preferred_native_home_vol();
     let mut builder_entry = live_window::catalog()
         .get(builder_idx)
         .cloned()
@@ -516,6 +513,8 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     }
     // The builder falls back to this file, so a refused job must not reach it.
     let _ = fat32::write_file_safe(INSTALL_JOB_ESP_PATH, payload.as_bytes());
+    // The job numbers start again at each boot, so an old receipt could match this job.
+    clear_receipts(&out_vol);
     builder_entry.memory_mib = builder_entry.memory_mib.max(8192);
     builder_entry.vcpus = builder_entry.vcpus.max(4);
     builder_entry
@@ -532,10 +531,10 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         mode: cranos_runtime::vfs_bridge::MountMode::ReadOnly,
     });
 
-    let started = crate::tools::start_custom_guest_entry(
+    let started = crate::tools::start_builder_guest(
         builder_entry,
-        true,
-        Some((String::from("open/craninst.json"), payload.into_bytes())),
+        (String::from("open/craninst.json"), payload.into_bytes()),
+        replaces,
     );
     if started.starts_with("error:") {
         return Err(format!("Failed to start pkgbuilder container: {started}"));
@@ -601,6 +600,26 @@ fn preferred_native_home_vol() -> String {
     String::from("vol0")
 }
 
+fn receipt_path(out_vol: &str) -> String {
+    format!("/{out_vol}/cranos/images/CRANINST.OK")
+}
+
+fn clear_receipts(out_vol: &str) {
+    let _ = crate::storage_bridge::host_vfs_op("unlink", &receipt_path(out_vol), None, &[]);
+    let _ = fat32::write_file_safe(INSTALL_DONE_ESP_PATH, b"{}");
+}
+
+fn read_receipt(out_vol: &str, package: &str, job_id: u64) -> Option<serde_json::Value> {
+    let raw = crate::storage_bridge::try_read_text_live(&receipt_path(out_vol), 4096)
+        .and_then(|r| r.ok())
+        .map(|s| s.into_bytes())
+        .or_else(|| ext4::read_file_all(INSTALL_DONE_VOL_PATH, 4096).ok())
+        .or_else(|| fat32::read_file(INSTALL_DONE_ESP_PATH, 4096).ok())?;
+    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let same_job = val.get("job_id").and_then(|v| v.as_u64()).is_none_or(|id| id == job_id);
+    (val.get("package").and_then(|v| v.as_str()) == Some(package) && same_job).then_some(val)
+}
+
 /// Polls `/vol0/cranos/CRANINST.OK` (and ESP fallback) for a completed `pkgbuilder`
 /// installation receipt and hot-registers the newly built image into `LINUX.CFG` + Launcher.
 pub fn poll_install_completion() -> Option<String> {
@@ -612,32 +631,21 @@ pub fn poll_install_completion() -> Option<String> {
             st.active_job_id,
         )
     };
-    let live_done_path = if !active_out_vol.is_empty() {
-        Some(format!("/{active_out_vol}/cranos/images/CRANINST.OK"))
-    } else {
-        None
+    // The builder writes the receipt before it ends, so look at the guest first.
+    let builder_runs = ImageReplacement::is_running(active_job_id);
+    let Some(val) = read_receipt(&active_out_vol, &pending.package, active_job_id) else {
+        if builder_runs {
+            return None;
+        }
+        let msg = format!("Install failed for '{}': the builder ended without a result", pending.package);
+        let mut st = STATE.lock();
+        st.installing = None;
+        st.status = msg.clone();
+        st.error = Some(msg.clone());
+        return Some(msg);
     };
-    let raw = live_done_path
-        .as_deref()
-        .and_then(|p| crate::storage_bridge::try_read_text_live(p, 4096))
-        .and_then(|r| r.ok())
-        .map(|s| s.into_bytes())
-        .or_else(|| ext4::read_file_all(INSTALL_DONE_VOL_PATH, 4096).ok())
-        .or_else(|| fat32::read_file(INSTALL_DONE_ESP_PATH, 4096).ok())?;
-    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    let done_pkg = val.get("package").and_then(|v| v.as_str())?;
-    if done_pkg != pending.package {
-        return None;
-    }
-    if let Some(done_job_id) = val.get("job_id").and_then(|v| v.as_u64())
-        && done_job_id != active_job_id
-    {
-        return None;
-    }
-    if let Some(p) = live_done_path.as_deref() {
-        let _ = crate::storage_bridge::host_vfs_op("unlink", p, None, &[]);
-    }
-    let _ = fat32::write_file_safe(INSTALL_DONE_ESP_PATH, b"{}");
+    clear_receipts(&active_out_vol);
+    ImageReplacement::end(active_job_id);
     let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     if !ok {
         let err = val

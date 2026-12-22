@@ -13,9 +13,11 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering
 
 use crate::npt::NptTable;
 use crate::svm::GuestRegs;
+use crate::sync::SpinMutex;
 use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow};
 use cranos_runtime::guest_mem::GuestMemTable;
+use cranos_runtime::image_lease::ImageLeases;
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
 use cranos_runtime::storage_service::{
@@ -334,9 +336,55 @@ pub enum GuestDiskFile {
     Ext4(crate::ext4::OpenFile),
     Storage {
         vol: alloc::string::String,
-        svc_path: alloc::string::String,
+        image: OpenImage,
         len: u64,
     },
+}
+
+static IMAGES: SpinMutex<ImageLeases> = SpinMutex::new(ImageLeases::new());
+
+/// The path of an image that a guest reads. No install replaces the file while this value lives.
+pub struct OpenImage(alloc::string::String);
+
+impl OpenImage {
+    fn new(svc_path: alloc::string::String) -> Result<Self, alloc::string::String> {
+        IMAGES.lock().open(&svc_path)?;
+        Ok(Self(svc_path))
+    }
+}
+
+impl Drop for OpenImage {
+    fn drop(&mut self) {
+        IMAGES.lock().close(&self.0);
+    }
+}
+
+/// The right of one install to replace an image. No guest opens the image while this value lives.
+pub struct ImageReplacement(u64);
+
+impl ImageReplacement {
+    pub fn new(svc_path: &str) -> Result<Self, alloc::string::String> {
+        IMAGES.lock().replace(svc_path).map(Self)
+    }
+
+    pub fn id(&self) -> u64 {
+        self.0
+    }
+
+    /// Ends the install before the builder guest is gone.
+    pub fn end(id: u64) {
+        IMAGES.lock().end_replace(id);
+    }
+
+    pub fn is_running(id: u64) -> bool {
+        IMAGES.lock().is_replacing(id)
+    }
+}
+
+impl Drop for ImageReplacement {
+    fn drop(&mut self) {
+        Self::end(self.0);
+    }
 }
 
 impl GuestDiskFile {
@@ -352,7 +400,7 @@ impl GuestDiskFile {
             .unwrap_or("");
         if let Some((vol, svc_path, len)) = crate::storage_bridge::find_live_container_image(img_name)
         {
-            return Ok(Self::Storage { vol, svc_path, len });
+            return Ok(Self::Storage { vol, image: OpenImage::new(svc_path)?, len });
         }
         Err(alloc::format!("container image not found: {path}"))
     }
@@ -376,8 +424,8 @@ impl GuestDiskFile {
     pub fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
         match self {
             Self::Ext4(f) => f.read_at(offset, dst),
-            Self::Storage { vol, svc_path, .. } => {
-                crate::storage_bridge::read_file_range(vol, svc_path, offset, dst)
+            Self::Storage { vol, image, .. } => {
+                crate::storage_bridge::read_file_range(vol, &image.0, offset, dst)
             }
         }
     }

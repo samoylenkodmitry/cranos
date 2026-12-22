@@ -23,6 +23,8 @@ use cranos_runtime::guest::Budget;
 use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
+use cranos_runtime::guest_user::{self, CopyError, PageFault};
+use cranos_runtime::vfs_bridge::{HEADER_BYTES, MAX_VFS_BULK_BUF_BYTES};
 
 pub(crate) const MSR_EFER: u32 = 0xC000_0080;
 const MSR_VM_CR: u32 = 0xC001_0114;
@@ -91,6 +93,7 @@ pub(crate) const VMCB_CLEAN_INTERCEPTS: u32 = 1 << 0;
 pub(crate) const VMCB_CLEAN_TPR_IRQ: u32 = 1 << 3;
 pub(crate) const VMCB_CLEAN_NP: u32 = 1 << 4;
 pub(crate) const VMCB_CLEAN_CRX: u32 = 1 << 5;
+pub(crate) const VMCB_CLEAN_CR2: u32 = 1 << 9;
 pub(crate) const VMCB_CLEAN_ALL: u32 = 0x0FFF;
 
 // VMCB State Save Area base and offsets (AMD APM Vol 2, Table B-2).
@@ -305,24 +308,7 @@ unsafe fn read_guest_user_bytes(
     gva: u64,
     dst: &mut [u8],
 ) -> Option<()> {
-    if dst.is_empty() {
-        return Some(());
-    }
-    if gva.checked_add(dst.len() as u64)? >= (1u64 << 47) {
-        return None;
-    }
-    let mut off = 0usize;
-    while off < dst.len() {
-        let va = gva + off as u64;
-        let page_rem = 4096usize - ((va as usize) & 4095);
-        let take = (dst.len() - off).min(page_rem);
-        let gpa = unsafe { crate::svm_mmio::user_read_gpa(mem, cr3, va)? };
-        if !unsafe { mem.read_bytes(gpa, &mut dst[off..off + take]) } {
-            return None;
-        }
-        off += take;
-    }
-    Some(())
+    unsafe { guest_user::read(mem, cr3, gva, dst) }.ok()
 }
 
 unsafe fn write_guest_user_bytes(
@@ -331,24 +317,24 @@ unsafe fn write_guest_user_bytes(
     gva: u64,
     src: &[u8],
 ) -> Option<()> {
-    if src.is_empty() {
-        return Some(());
+    unsafe { guest_user::write(mem, cr3, gva, src) }.ok()
+}
+
+/// Raises `fault` at the current instruction of a guest program. The guest kernel resolves it and
+/// the program runs the same hypercall again. Returns `false` when the guest cannot take the fault.
+pub(crate) unsafe fn inject_user_page_fault(vmcb_pa: u64, fault: PageFault) -> bool {
+    const VALID: u64 = 1 << 31;
+    let from_program = unsafe { rd_u8(vmcb_pa, SAVE_CPL) } == 3;
+    if !from_program || unsafe { rd_u64(vmcb_pa, VMCB_EVENTINJ) } & VALID != 0 {
+        return false;
     }
-    if gva.checked_add(src.len() as u64)? >= (1u64 << 47) {
-        return None;
+    // Valid | ErrorCodeValid | Exception (3) | Vector 14.
+    let event = VALID | (1 << 11) | (3 << 8) | 14 | u64::from(fault.error_code) << 32;
+    unsafe {
+        wr_u64(vmcb_pa, SAVE_CR2, fault.address);
+        wr_u64(vmcb_pa, VMCB_EVENTINJ, event);
     }
-    let mut off = 0usize;
-    while off < src.len() {
-        let va = gva + off as u64;
-        let page_rem = 4096usize - ((va as usize) & 4095);
-        let take = (src.len() - off).min(page_rem);
-        let gpa = unsafe { crate::svm_mmio::user_write_gpa(mem, cr3, va)? };
-        if !unsafe { mem.write_bytes(gpa, &src[off..off + take]) } {
-            return None;
-        }
-        off += take;
-    }
-    Some(())
+    true
 }
 
 pub(crate) unsafe fn handle_vfs_ro_hypercall(
@@ -454,15 +440,13 @@ pub(crate) unsafe fn handle_storage_svc_hello(
     cr3: u64,
     gva: u64,
     len: usize,
-) -> Option<u64> {
+) -> Result<u64, CopyError> {
     if len > 4096 {
-        return None;
+        return Err(CopyError::Address);
     }
     let mut buf = alloc::vec![0u8; len];
-    if len > 0 {
-        unsafe { read_guest_user_bytes(mem, cr3, gva, &mut buf)? };
-    }
-    Some(crate::storage_bridge::handle_hello(&buf))
+    unsafe { guest_user::read(mem, cr3, gva, &mut buf)? };
+    Ok(crate::storage_bridge::handle_hello(&buf))
 }
 
 pub(crate) unsafe fn handle_storage_svc_recv(
@@ -470,28 +454,15 @@ pub(crate) unsafe fn handle_storage_svc_recv(
     cr3: u64,
     gva: u64,
     cap: usize,
-) -> Option<u64> {
-    if !(cranos_runtime::vfs_bridge::HEADER_BYTES
-        ..=cranos_runtime::vfs_bridge::MAX_VFS_BULK_BUF_BYTES)
-        .contains(&cap)
-    {
-        return None;
+) -> Result<u64, CopyError> {
+    if !(HEADER_BYTES..=MAX_VFS_BULK_BUF_BYTES).contains(&cap) {
+        return Err(CopyError::Address);
     }
-    let Some((payload, hdr)) = crate::storage_bridge::handle_recv(cap) else {
-        return Some(0);
-    };
-    unsafe {
-        write_guest_user_bytes(mem, cr3, gva, &hdr)?;
-        if !payload.is_empty() {
-            write_guest_user_bytes(
-                mem,
-                cr3,
-                gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
-                &payload,
-            )?;
-        }
-    }
-    Some((cranos_runtime::vfs_bridge::HEADER_BYTES + payload.len()) as u64)
+    let len = crate::storage_bridge::handle_recv(cap, |hdr, payload| unsafe {
+        guest_user::write(mem, cr3, gva, hdr)?;
+        guest_user::write(mem, cr3, gva + HEADER_BYTES as u64, payload)
+    })?;
+    Ok(len as u64)
 }
 
 pub(crate) unsafe fn handle_storage_svc_send(
@@ -499,9 +470,14 @@ pub(crate) unsafe fn handle_storage_svc_send(
     cr3: u64,
     gva: u64,
     len: usize,
-) -> Option<u64> {
-    let reply = unsafe { read_storage_svc_reply(mem, cr3, gva, len) };
-    crate::storage_bridge::handle_send(reply).then_some(0)
+) -> Result<u64, CopyError> {
+    let reply = match unsafe { read_storage_svc_reply(mem, cr3, gva, len) } {
+        // The program sends the same reply again, so the request stays open.
+        Err(fault @ CopyError::Page(_)) => return Err(fault),
+        Err(CopyError::Address) => None,
+        Ok(reply) => Some(reply),
+    };
+    if crate::storage_bridge::handle_send(reply) { Ok(0) } else { Err(CopyError::Address) }
 }
 
 unsafe fn read_storage_svc_reply(
@@ -509,31 +485,19 @@ unsafe fn read_storage_svc_reply(
     cr3: u64,
     gva: u64,
     len: usize,
-) -> Option<([u8; cranos_runtime::vfs_bridge::HEADER_BYTES], Vec<u8>)> {
-    if !(cranos_runtime::vfs_bridge::HEADER_BYTES
-        ..=cranos_runtime::vfs_bridge::MAX_VFS_BULK_BUF_BYTES)
-        .contains(&len)
-    {
-        return None;
+) -> Result<([u8; HEADER_BYTES], Vec<u8>), CopyError> {
+    if !(HEADER_BYTES..=MAX_VFS_BULK_BUF_BYTES).contains(&len) {
+        return Err(CopyError::Address);
     }
-    let mut hdr = [0u8; cranos_runtime::vfs_bridge::HEADER_BYTES];
-    unsafe { read_guest_user_bytes(mem, cr3, gva, &mut hdr)? };
+    let mut hdr = [0u8; HEADER_BYTES];
+    unsafe { guest_user::read(mem, cr3, gva, &mut hdr)? };
     let pay_len = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
-    if pay_len > len - cranos_runtime::vfs_bridge::HEADER_BYTES {
-        return None;
+    if pay_len > len - HEADER_BYTES {
+        return Err(CopyError::Address);
     }
     let mut payload = alloc::vec![0u8; pay_len];
-    if pay_len > 0 {
-        unsafe {
-            read_guest_user_bytes(
-                mem,
-                cr3,
-                gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
-                &mut payload,
-            )?;
-        }
-    }
-    Some((hdr, payload))
+    unsafe { guest_user::read(mem, cr3, gva + HEADER_BYTES as u64, &mut payload)? };
+    Ok((hdr, payload))
 }
 
 pub(crate) fn handle_zygote_hello(binding: cranos_runtime::surface::Binding, caps: u32) -> u64 {

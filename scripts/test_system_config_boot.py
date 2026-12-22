@@ -222,6 +222,7 @@ def exercise_boot1(port, home_id, file_home_id, capture):
     )
     assert code == 200 and edited_c["catalog"][1]["label"] == "Configured Notes", (code, edited_c)
     assert edited_c["catalog"][1]["memory_mib"] == 2048 and edited_c["catalog"][1]["vcpus"] == 2, edited_c["catalog"][1]
+    assert edited_c["catalog"][1]["clipboard_policy"] == "auto", edited_c["catalog"][1]
 
     # Open System & Triage window and Guest launcher and confirm UI renders cleanly.
     code, _ = post_raw(port, "/desktop", {"action": "open", "app": "triage"})
@@ -260,6 +261,7 @@ def exercise_boot2_persisted(port):
     assert cfg["catalog"][0]["boot_on_start"] is True, cfg["catalog"][0]
     assert len(cfg["catalog"]) == 3, cfg["catalog"]
     assert cfg["catalog"][1]["label"] == "Configured Notes", cfg["catalog"][1]
+    assert cfg["catalog"][1]["clipboard_policy"] == "auto", cfg["catalog"][1]
     assert cfg["catalog"][1]["memory_mib"] == 2048 and cfg["catalog"][1]["vcpus"] == 2, cfg["catalog"][1]
     assert cfg["catalog"][2]["label"] == "Dynamic Editor" and cfg["catalog"][2]["vfs_ro"] is True, cfg["catalog"][2]
     assert cfg["catalog"][2]["allow_grants"] is True, cfg["catalog"][2]
@@ -426,7 +428,7 @@ def main():
         cfg_file = tmp / "LINUX.CFG"
         cfg_file.write_text(
             f"desktop calc+home={home_id} Calculator\n"
-            "desktop notes Scratch Notes\n",
+            "desktop notes+clip=auto Scratch Notes\n",
             encoding="utf-8",
         )
         esp = tmp / "esp.img"

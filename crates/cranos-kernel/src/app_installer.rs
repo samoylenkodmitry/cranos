@@ -21,8 +21,6 @@ use crate::{ext4, fat32, live_window, system_config, web};
 /// `build_pkgbuilder.py` adds this file with a `pkgbuilder.sh` that obeys the names in a job.
 const BUILDER_NAMES_MARKER: &str = "cran-install-names-v1";
 pub const INSTALL_JOB_ESP_PATH: &str = "/esp/CRANINST.JSN";
-pub const INSTALL_DONE_ESP_PATH: &str = "/esp/CRANINST.OK";
-pub const INSTALL_DONE_VOL_PATH: &str = "/vol0/cranos/CRANINST.OK";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackageSource {
@@ -511,10 +509,14 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     if needs_names && !ext4::container_image_has_root_file(&builder_entry.disk(), BUILDER_NAMES_MARKER) {
         return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
     }
+    // Older builders write no job number, so a receipt from before must not stay.
+    let receipt = receipt_path(&out_vol);
+    let _ = crate::storage_bridge::host_vfs_op("unlink", &receipt, None, &[]);
+    if matches!(crate::storage_bridge::try_read_text_live(&receipt, 1), Some(Ok(_))) {
+        return Err(format!("Cannot remove the old install result {receipt}"));
+    }
     // The builder falls back to this file, so a refused job must not reach it.
     let _ = fat32::write_file_safe(INSTALL_JOB_ESP_PATH, payload.as_bytes());
-    // The job numbers start again at each boot, so an old receipt could match this job.
-    clear_receipts(&out_vol);
     builder_entry.memory_mib = builder_entry.memory_mib.max(8192);
     builder_entry.vcpus = builder_entry.vcpus.max(4);
     builder_entry
@@ -604,24 +606,22 @@ fn receipt_path(out_vol: &str) -> String {
     format!("/{out_vol}/cranos/images/CRANINST.OK")
 }
 
-fn clear_receipts(out_vol: &str) {
-    let _ = crate::storage_bridge::host_vfs_op("unlink", &receipt_path(out_vol), None, &[]);
-    let _ = fat32::write_file_safe(INSTALL_DONE_ESP_PATH, b"{}");
-}
-
-fn read_receipt(out_vol: &str, package: &str, job_id: u64) -> Option<serde_json::Value> {
+/// Reads what the builder left about `job_id`. The error says why there is no usable result.
+fn read_receipt(out_vol: &str, package: &str, job_id: u64) -> Result<serde_json::Value, String> {
     let raw = crate::storage_bridge::try_read_text_live(&receipt_path(out_vol), 4096)
-        .and_then(|r| r.ok())
-        .map(|s| s.into_bytes())
-        .or_else(|| ext4::read_file_all(INSTALL_DONE_VOL_PATH, 4096).ok())
-        .or_else(|| fat32::read_file(INSTALL_DONE_ESP_PATH, 4096).ok())?;
-    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        .unwrap_or_else(|| Err(format!("/{out_vol} is not mounted")))
+        .map_err(|e| format!("the builder ended without a result ({e})"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|_| String::from("the builder left a broken result"))?;
     let same_job = val.get("job_id").and_then(|v| v.as_u64()).is_none_or(|id| id == job_id);
-    (val.get("package").and_then(|v| v.as_str()) == Some(package) && same_job).then_some(val)
+    if val.get("package").and_then(|v| v.as_str()) != Some(package) || !same_job {
+        return Err(String::from("the builder left the result of another install"));
+    }
+    Ok(val)
 }
 
-/// Polls `/vol0/cranos/CRANINST.OK` (and ESP fallback) for a completed `pkgbuilder`
-/// installation receipt and hot-registers the newly built image into `LINUX.CFG` + Launcher.
+/// Waits for the end of the builder guest, then reads its receipt and adds the new image to
+/// `LINUX.CFG` and the launcher. The builder can still replace the image until its guest ends.
 pub fn poll_install_completion() -> Option<String> {
     let (pending, active_out_vol, active_job_id) = {
         let st = STATE.lock();
@@ -631,33 +631,26 @@ pub fn poll_install_completion() -> Option<String> {
             st.active_job_id,
         )
     };
-    // The builder writes the receipt before it ends, so look at the guest first.
-    let builder_runs = ImageReplacement::is_running(active_job_id);
-    let Some(val) = read_receipt(&active_out_vol, &pending.package, active_job_id) else {
-        if builder_runs {
-            return None;
-        }
-        let msg = format!("Install failed for '{}': the builder ended without a result", pending.package);
-        let mut st = STATE.lock();
-        st.installing = None;
-        st.status = msg.clone();
-        st.error = Some(msg.clone());
-        return Some(msg);
-    };
-    clear_receipts(&active_out_vol);
-    ImageReplacement::end(active_job_id);
-    let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    if !ok {
-        let err = val
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("package build failed");
-        let mut st = STATE.lock();
-        st.installing = None;
-        st.status = format!("Install failed for '{}'", pending.package);
-        st.error = Some(String::from(err));
-        return Some(format!("Install failed: {err}"));
+    if ImageReplacement::is_running(active_job_id) {
+        return None;
     }
+    let result = read_receipt(&active_out_vol, &pending.package, active_job_id).and_then(|val| {
+        if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(val);
+        }
+        let error = val.get("error").and_then(|v| v.as_str()).unwrap_or("package build failed");
+        Err(String::from(error))
+    });
+    let val = match result {
+        Ok(val) => val,
+        Err(err) => {
+            let mut st = STATE.lock();
+            st.installing = None;
+            st.status = format!("Install failed for '{}'", pending.package);
+            st.error = Some(err.clone());
+            return Some(format!("Install failed: {err}"));
+        }
+    };
 
     let image = val
         .get("image")

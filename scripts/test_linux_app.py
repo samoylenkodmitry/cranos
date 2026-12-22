@@ -203,6 +203,16 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         filled = wait_for("digits", lambda b: digits(b) != blank)
         entered = digits(filled)
         with_strip = display(filled)
+        # The live window still owns this catalog slot. A new program must
+        # never inherit its focus or inbox through the old index.
+        edit = dict(action="upsert", index=1)
+        for change in (dict(program="notes"), dict(web=True), dict(share_group="work")):
+            code, body = client.post_json("/config/containers", {**edit, **change})
+            assert code == 400 and "Stop the running container" in body, (change, code, body)
+        assert desktop.get("/config")["catalog"] == catalog
+        renamed = desktop.post("/config/containers", dict(edit, label="Live Calculator"))
+        assert renamed["catalog"][1] == dict(catalog[1], label="Live Calculator")
+        assert state()["surface_id"] == second
         both = live()
         # This third VM is headless. Cancelling its receipt must leave both
         # interactive guests untouched, even if build and app IDs coincide.
@@ -246,6 +256,9 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         desktop.post("/input", dict(type="text", text="1"))
         wait_for("survivor-input", lambda b: display(b) != without_strip)
         close(second)
+        changed = desktop.post("/config/containers", dict(edit, program="notes"))
+        assert changed["catalog"][1]["program"] == "notes"
+        print("PASS live rename, rejected changes to a running guest and replacement after close")
         print("PASS independent input, focus, network grants and out-of-order memory release")
 
     def shared_desktop(dedicated=None):

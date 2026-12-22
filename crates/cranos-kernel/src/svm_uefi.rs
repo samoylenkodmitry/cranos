@@ -76,6 +76,7 @@ use crate::svm::{
     rdmsr, require_svm_caps, run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, wrmsr,
 };
 use crate::sync::SpinMutex;
+use crate::win_agent_host::{WinAgentHost, WinAgentTelemetry};
 use crate::{cpu, kprintln, live_window, mem};
 
 const MAX_OVMF_BYTES: usize = 8 << 20;
@@ -130,34 +131,41 @@ pub fn active_backing_mode() -> Option<ActiveWindowsBacking> {
     UEFI_ACTIVE_BACKING.lock().clone()
 }
 
+/// Launch parameters for a bare-metal AMD SVM UEFI / Windows 11 guest VM.
+#[derive(Clone, Debug)]
+pub struct UefiVmLaunchConfig {
+    pub firmware_path: Option<String>,
+    pub disk_spec: Option<String>,
+    pub mem_mib: usize,
+    pub max_ms: u64,
+    pub open_window: bool,
+    pub title: Option<String>,
+    /// Enables the VM-private `10.77.0.1:47701` Windows multi-window agent endpoint and keeps the
+    /// e1000 local link UP offline. Desktop-only VMs leave this `false` to preserve `#327`
+    /// host-link-loss semantics unchanged.
+    pub agent_mode: bool,
+    /// Optional explicit backing identity (e.g. dedicated vs profile-scoped managed image)
+    /// checked by `check_running_windows_reuse`.
+    pub backing_override: Option<ActiveWindowsBacking>,
+}
+
 /// Spawns a UEFI / Windows 11 guest VM into the background desktop loop so the CranOS compositor
-/// presents its Bochs VBE GOP window live at 60 Hz while staying responsive to HTTP and input.
-pub fn spawn_background(
-    firmware_path: Option<String>,
-    disk_spec: Option<String>,
-    mem_mib: usize,
-    max_ms: u64,
-    open_window: bool,
-    title: Option<String>,
-) -> Result<String, String> {
+/// presents its Bochs VBE GOP window (and any v2 Windows agent app windows) live at 60 Hz while
+/// staying responsive to HTTP and input.
+pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let _caps = require_svm_caps()?;
     if is_running() {
         return Err(String::from(
             "A UEFI / Windows VM is already running (POST /vm/uefi/stop first).",
         ));
     }
-    *UEFI_ACTIVE_BACKING.lock() = Some(classify_uefi_disk_spec(disk_spec.as_deref()));
+    let backing = cfg
+        .backing_override
+        .clone()
+        .unwrap_or_else(|| classify_uefi_disk_spec(cfg.disk_spec.as_deref()));
+    *UEFI_ACTIVE_BACKING.lock() = Some(backing);
     let fut = Box::pin(async move {
-        if let Err(err) = boot_uefi_vm_http(
-            firmware_path.as_deref(),
-            disk_spec.as_deref(),
-            mem_mib,
-            max_ms,
-            open_window,
-            title.as_deref(),
-        )
-        .await
-        {
+        if let Err(err) = boot_uefi_vm_http(cfg).await {
             *UEFI_ACTIVE_BACKING.lock() = None;
             let mut st = UEFI_STATUS.lock();
             st.running = false;
@@ -214,6 +222,7 @@ struct UefiStatus {
     e1000_arp_replies: u64,
     net_lease_active: bool,
     net_lease_recoveries: u64,
+    agent: WinAgentTelemetry,
     nvme_reads: u64,
     nvme_writes: u64,
     nvme_read_us: u64,
@@ -287,6 +296,24 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     e1000_arp_replies: 0,
     net_lease_active: false,
     net_lease_recoveries: 0,
+    agent: WinAgentTelemetry {
+        agent_mode: false,
+        agent_connected: false,
+        agent_phase: String::new(),
+        input_owner: String::new(),
+        host_file_grants_enabled: false,
+        agent_gen: 0,
+        session_gen: 0,
+        mapped_windows: 0,
+        frames_decoded: 0,
+        events_sent: 0,
+        launches_sent: 0,
+        launches_succeeded: 0,
+        launches_failed: 0,
+        forced_resets: 0,
+        concurrent_syn_resets: 0,
+        last_launch_error: String::new(),
+    },
     nvme_reads: 0,
     nvme_writes: 0,
     nvme_read_us: 0,
@@ -491,6 +518,27 @@ pub fn status_json() -> String {
             serde_json::json!(st.net_lease_recoveries),
         );
         obj.insert(
+            String::from("win_agent"),
+            serde_json::json!({
+                "enabled": st.agent.agent_mode,
+                "connected": st.agent.agent_connected,
+                "phase": st.agent.agent_phase,
+                "input_owner": st.agent.input_owner,
+                "host_file_grants_enabled": st.agent.host_file_grants_enabled,
+                "agent_gen": st.agent.agent_gen,
+                "session_gen": st.agent.session_gen,
+                "mapped_windows": st.agent.mapped_windows,
+                "frames_decoded": st.agent.frames_decoded,
+                "events_sent": st.agent.events_sent,
+                "launches_sent": st.agent.launches_sent,
+                "launches_succeeded": st.agent.launches_succeeded,
+                "launches_failed": st.agent.launches_failed,
+                "forced_resets": st.agent.forced_resets,
+                "concurrent_syn_resets": st.agent.concurrent_syn_resets,
+                "last_launch_error": st.agent.last_launch_error,
+            }),
+        );
+        obj.insert(
             String::from("nvme_pci"),
             serde_json::json!(st.nvme_pci_summary),
         );
@@ -520,6 +568,7 @@ impl Drop for RunningFlagGuard {
         UEFI_RUNNING.store(false, Ordering::Release);
         UEFI_STOP_REQ.store(false, Ordering::Release);
         *UEFI_ACTIVE_BACKING.lock() = None;
+        crate::win_agent_host::clear_global_state();
         UEFI_STATUS.lock().running = false;
     }
 }
@@ -711,13 +760,15 @@ impl UefiDiskSet {
     }
 
     /// Derives the exact reuse classification from the parsed and opened NVMe namespace set.
-    fn active_backing(&self) -> ActiveWindowsBacking {
+    fn active_backing(&self, raw_spec: Option<&str>) -> ActiveWindowsBacking {
         if self.namespaces.len() == 1
             && let UefiDiskBacking::FileCow { path, .. } = &self.namespaces[0]
         {
-            ActiveWindowsBacking::ManagedImage(path.clone())
+            ActiveWindowsBacking::managed_shared("win11_shared", path.clone(), "default", "unpinned")
         } else {
-            ActiveWindowsBacking::PhysicalOrMixed
+            ActiveWindowsBacking::LegacyWholeDisk {
+                disk_spec: String::from(raw_spec.unwrap_or("").trim()),
+            }
         }
     }
 }
@@ -1656,6 +1707,7 @@ struct UefiScalarSnap {
     last_rip: u64,
     net_lease_active: bool,
     net_lease_recoveries: u64,
+    agent: WinAgentTelemetry,
 }
 
 struct UefiDebugView<'a> {
@@ -1699,6 +1751,7 @@ impl UefiDebugView<'_> {
         st.e1000_arp_replies = eth_stats.arp_replies;
         st.net_lease_active = snap.net_lease_active;
         st.net_lease_recoveries = snap.net_lease_recoveries;
+        st.agent = snap.agent.clone();
         st.nvme_reads = nr;
         st.nvme_writes = nw;
         st.nvme_read_us = nr_us;
@@ -1890,14 +1943,15 @@ impl UefiDebugView<'_> {
 ///
 /// Called from `POST /vm/uefi/boot` on BSP via `cranos_runtime::drive(...)` so the desktop,
 /// HTTP API, audio, and CranVR remain responsive during boot and interactive execution.
-pub async fn boot_uefi_vm_http(
-    firmware_path: Option<&str>,
-    disk_spec: Option<&str>,
-    mem_mib: usize,
-    max_ms: u64,
-    open_window: bool,
-    title: Option<&str>,
-) -> Result<String, String> {
+pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
+    let firmware_path = cfg.firmware_path.as_deref();
+    let disk_spec = cfg.disk_spec.as_deref();
+    let mem_mib = cfg.mem_mib;
+    let max_ms = cfg.max_ms;
+    let open_window = cfg.open_window;
+    let title = cfg.title.as_deref();
+    let agent_mode = cfg.agent_mode;
+
     let _caps = require_svm_caps()?;
     if UEFI_RUNNING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1906,7 +1960,11 @@ pub async fn boot_uefi_vm_http(
         return Err(String::from("A UEFI / Windows VM is already running (POST /vm/uefi/stop first)."));
     }
     let _running_guard = RunningFlagGuard;
-    *UEFI_ACTIVE_BACKING.lock() = Some(classify_uefi_disk_spec(disk_spec));
+    *UEFI_ACTIVE_BACKING.lock() = Some(
+        cfg.backing_override
+            .clone()
+            .unwrap_or_else(|| classify_uefi_disk_spec(disk_spec)),
+    );
     UEFI_STOP_REQ.store(false, Ordering::Release);
     UEFI_GRACEFUL_SHUTDOWN_REQ.store(false, Ordering::Release);
 
@@ -1922,7 +1980,11 @@ pub async fn boot_uefi_vm_http(
         ));
     }
     let mut disk = UefiDiskSet::open(disk_spec)?;
-    *UEFI_ACTIVE_BACKING.lock() = Some(disk.active_backing());
+    *UEFI_ACTIVE_BACKING.lock() = Some(
+        cfg.backing_override
+            .clone()
+            .unwrap_or_else(|| disk.active_backing(disk_spec)),
+    );
     let mem_mib = mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
     let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
     let ram_layout = GuestRamLayout::new(ram_bytes);
@@ -1972,6 +2034,8 @@ pub async fn boot_uefi_vm_http(
         instance: session_id,
         surface: 0,
     });
+    let win_binding = window_sess.as_ref().map(|sess| sess.0);
+    let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode);
     let mut net_lease =
         crate::net::guest::Lease::open_with_grants(net_binding, true, None, None).ok();
     let mut net_recovery = GuestNetRecovery::new(DEFAULT_NET_RECOVERY_INTERVAL_NS);
@@ -2022,31 +2086,40 @@ pub async fn boot_uefi_vm_http(
             set_irr_bit(lapic_irr, deliv.vector);
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn forward_e1000_tx_frame(
         frame: &[u8],
         eth_bridge: &mut GuestEthBridge,
+        agent_host: &mut WinAgentHost,
+        win_binding: Option<Binding>,
         net_lease: &mut Option<crate::net::guest::Lease>,
         net_recovery: &mut GuestNetRecovery,
         now_ns: u64,
     ) -> bool {
         let mut lease_lost = false;
-        eth_bridge.handle_tx_frame(frame, |ip_pkt| {
-            let Some(lease) = net_lease.as_ref() else {
-                return false;
-            };
-            match crate::net::guest::transfer(lease.binding(), ip_pkt, true) {
-                Some(n) => n > 0,
-                None => {
-                    lease_lost = true;
-                    false
+        let tcp_ev = eth_bridge.handle_tx_frame_with_tcp(
+            frame,
+            agent_host.tcp_opt_mut(),
+            now_ns,
+            |ip_pkt| {
+                let Some(lease) = net_lease.as_ref() else {
+                    return false;
+                };
+                match crate::net::guest::transfer(lease.binding(), ip_pkt, true) {
+                    Some(n) => n > 0,
+                    None => {
+                        lease_lost = true;
+                        false
+                    }
                 }
-            }
-        });
+            },
+        );
+        agent_host.on_tcp_event(tcp_ev, win_binding);
         if lease_lost {
             let _ = net_lease.take();
             net_recovery.note_lost(now_ns);
         }
-        lease_lost
+        lease_lost && !agent_host.is_enabled()
     }
     fn is_cfc_e1000_write(pci: &VirtualPciBus, port: u16) -> bool {
         if !(0x0CFC..=0x0CFF).contains(&port) {
@@ -2063,6 +2136,8 @@ pub async fn boot_uefi_vm_http(
         pci: &mut VirtualPciBus,
         e1000: &mut VirtualE1000,
         eth_bridge: &mut GuestEthBridge,
+        agent_host: &mut WinAgentHost,
+        win_binding: Option<Binding>,
         net_lease: &mut Option<crate::net::guest::Lease>,
         net_recovery: &mut GuestNetRecovery,
         now_ns: u64,
@@ -2071,13 +2146,21 @@ pub async fn boot_uefi_vm_http(
         lapic_irr: &mut [u64; 4],
     ) {
         let bm = pci.e1000_bus_master();
-        let mut lease_lost = false;
+        let mut drop_link = false;
         e1000.set_bus_master(bm, mem, |frame| {
-            if forward_e1000_tx_frame(frame, eth_bridge, net_lease, net_recovery, now_ns) {
-                lease_lost = true;
+            if forward_e1000_tx_frame(
+                frame,
+                eth_bridge,
+                agent_host,
+                win_binding,
+                net_lease,
+                net_recovery,
+                now_ns,
+            ) {
+                drop_link = true;
             }
         });
-        if lease_lost {
+        if drop_link {
             e1000.set_link_up(false);
         }
         apply_e1000_irq(pci, e1000, ioapic, lapic_irr);
@@ -2087,6 +2170,7 @@ pub async fn boot_uefi_vm_http(
         pci: &mut VirtualPciBus,
         e1000: &mut VirtualE1000,
         eth_bridge: &mut GuestEthBridge,
+        agent_mode: bool,
         net_lease: &mut Option<crate::net::guest::Lease>,
         net_recovery: &mut GuestNetRecovery,
         now_ns: u64,
@@ -2136,7 +2220,9 @@ pub async fn boot_uefi_vm_http(
                     None => {
                         let _ = net_lease.take();
                         net_recovery.note_lost(now_ns);
-                        e1000.set_link_up(false);
+                        if !agent_mode {
+                            e1000.set_link_up(false);
+                        }
                         break;
                     }
                 }
@@ -2411,7 +2497,7 @@ pub async fn boot_uefi_vm_http(
             vbe: BochsVbe::new(),
             nvme: VirtualNvme::new_namespace_specs(disk.namespace_specs()),
             xhci: VirtualXhci::new(),
-            e1000: VirtualE1000::new(net_lease.is_some()),
+            e1000: VirtualE1000::new(net_lease.is_some() || agent_mode),
             eth_bridge: GuestEthBridge::new(GUEST_MAC),
             pointer_route: WinPointerRouter::new(),
             ioapic: VirtualIoapic::new(0),
@@ -2585,6 +2671,18 @@ pub async fn boot_uefi_vm_http(
             shutdown_reason = String::from("timeout");
             break;
         }
+        // Advance the VM-private Windows multi-window agent (TCP framing, DesktopReady gating,
+        // queued launches, and Wire ABI v2 window events).
+        agent_host.poll(win_binding, &mut exec.eth_bridge, now_ns);
+        for rel_key in agent_host.take_desktop_key_releases() {
+            exec.legacy.ps2.push_evdev_key(rel_key, false);
+            if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
+                && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
+            {
+                set_irr_bit(&mut lapic_irr, deliv.vector);
+            }
+        }
+
         if let Some(ref sess) = window_sess {
             // Keep pointer route synchronized (one-shot PS/2 mouse release on USB tablet handoff).
             let _ = exec.pointer_route.sync_route(&mut exec.legacy.ps2, &mut exec.xhci);
@@ -2595,10 +2693,10 @@ pub async fn boot_uefi_vm_http(
             }
             let fb_w = u32::from(exec.vbe.xres).clamp(320, 1920);
             let fb_h = u32::from(exec.vbe.yres).clamp(200, 1080);
+            let allow_desktop_input = !agent_host.agent_owns_input();
             // Drain keyboard and pointer events from the CranOS desktop window:
-            // - Keyboard ALWAYS routes through i8042 PS/2 (IRQ 1)
-            // - Pointer routes through Virtual xHCI USB HID Absolute Tablet once configured,
-            //   or legacy i8042 PS/2 auxiliary mouse (IRQ 12) during early boot / OVMF.
+            // - Suppressed when MultiWindowAgent owns input so events never duplicate!
+            // - Keyboard routes through i8042 PS/2 (IRQ 1); pointer through xHCI HID / PS/2.
             for _ in 0..16 {
                 let Some(packed) = live_window::poll(sess.0) else {
                     break;
@@ -2606,11 +2704,17 @@ pub async fn boot_uefi_vm_http(
                 if packed == 0 {
                     break;
                 }
+                if !allow_desktop_input {
+                    continue;
+                }
                 let kind = (packed >> 48) as u16;
                 let a = ((packed >> 24) & 0x00FF_FFFF) as u32;
                 let b = (packed & 0x00FF_FFFF) as u32;
                 match kind {
-                    KEY => exec.legacy.ps2.push_evdev_key(a, b != 0),
+                    KEY => {
+                        agent_host.note_desktop_key(a, b != 0);
+                        exec.legacy.ps2.push_evdev_key(a, b != 0);
+                    }
                     MOTION => exec.pointer_route.push_motion(
                         a,
                         b,
@@ -2697,7 +2801,9 @@ pub async fn boot_uefi_vm_http(
         {
             net_lease = Some(lease);
             net_recovery.note_recovered();
-            exec.e1000.set_link_up(true);
+            if !exec.e1000.link_up() {
+                exec.e1000.set_link_up(true);
+            }
             apply_e1000_irq(&mut exec.pci, &exec.e1000, &mut exec.ioapic, &mut lapic_irr);
             kprintln!(
                 "[uefi] Virtual e1000 network lease recovered (#{} on binding {:?})",
@@ -2706,8 +2812,8 @@ pub async fn boot_uefi_vm_http(
             );
         }
 
-        // Pump Intel 82540EM RX (local ARP/DHCP/ICMP + host `net::guest` lease) independently
-        // of window/pointer activity so inbound traffic always wakes a halted vCPU via GSI 16.
+        // Pump Intel 82540EM RX (local ARP/DHCP/ICMP/agent TCP + host `net::guest` lease)
+        // independently of window/pointer activity so inbound traffic always wakes a halted vCPU.
         let e1000_rx_refilled = exec.e1000.take_rx_refilled();
         let poll_host_net = net_lease.is_some()
             && (hlt_ctrl.is_halted()
@@ -2717,7 +2823,14 @@ pub async fn boot_uefi_vm_http(
         if poll_host_net {
             last_net_rx_poll_ns = now_ns;
         }
-        if poll_host_net || exec.eth_bridge.has_local_rx() || e1000_rx_refilled {
+        if poll_host_net
+            || exec.eth_bridge.has_local_rx()
+            || agent_host.has_outbound_tcp()
+            || e1000_rx_refilled
+        {
+            if let Some(tcp) = agent_host.tcp_opt_mut() {
+                exec.eth_bridge.drain_local_tcp(tcp);
+            }
             let mut e1000_mem = SharedNvmeMem {
                 npt: &mut npt,
                 mem: &guest_mem,
@@ -2727,6 +2840,7 @@ pub async fn boot_uefi_vm_http(
                 &mut exec.pci,
                 &mut exec.e1000,
                 &mut exec.eth_bridge,
+                agent_mode,
                 &mut net_lease,
                 &mut net_recovery,
                 now_ns,
@@ -2782,6 +2896,7 @@ pub async fn boot_uefi_vm_http(
                     last_rip,
                     net_lease_active: net_lease.is_some(),
                     net_lease_recoveries: net_recovery.recoveries(),
+                    agent: agent_host.telemetry(),
                 };
                 let dbg_view = UefiDebugView {
                     vmcb,
@@ -3311,6 +3426,8 @@ pub async fn boot_uefi_vm_http(
                                         if forward_e1000_tx_frame(
                                             frame,
                                             &mut exec.eth_bridge,
+                                            &mut agent_host,
+                                            win_binding,
                                             &mut net_lease,
                                             &mut net_recovery,
                                             io_now,
@@ -3360,6 +3477,8 @@ pub async fn boot_uefi_vm_http(
                                         &mut exec.pci,
                                         &mut exec.e1000,
                                         &mut exec.eth_bridge,
+                                        &mut agent_host,
+                                        win_binding,
                                         &mut net_lease,
                                         &mut net_recovery,
                                         io_now,
@@ -3468,6 +3587,8 @@ pub async fn boot_uefi_vm_http(
                                 if forward_e1000_tx_frame(
                                     frame,
                                     &mut exec.eth_bridge,
+                                    &mut agent_host,
+                                    win_binding,
                                     &mut net_lease,
                                     &mut net_recovery,
                                     io_now,
@@ -3516,6 +3637,8 @@ pub async fn boot_uefi_vm_http(
                                 &mut exec.pci,
                                 &mut exec.e1000,
                                 &mut exec.eth_bridge,
+                                &mut agent_host,
+                                win_binding,
                                 &mut net_lease,
                                 &mut net_recovery,
                                 io_now,
@@ -3795,6 +3918,8 @@ pub async fn boot_uefi_vm_http(
                                         if forward_e1000_tx_frame(
                                             frame,
                                             &mut exec.eth_bridge,
+                                            &mut agent_host,
+                                            win_binding,
                                             &mut net_lease,
                                             &mut net_recovery,
                                             mmio_now,
@@ -3837,6 +3962,8 @@ pub async fn boot_uefi_vm_http(
                                             &mut exec.pci,
                                             &mut exec.e1000,
                                             &mut exec.eth_bridge,
+                                            &mut agent_host,
+                                            win_binding,
                                             &mut net_lease,
                                             &mut net_recovery,
                                             mmio_now,
@@ -3971,6 +4098,8 @@ pub async fn boot_uefi_vm_http(
                                             &mut exec.pci,
                                             &mut exec.e1000,
                                             &mut exec.eth_bridge,
+                                            &mut agent_host,
+                                            win_binding,
                                             &mut net_lease,
                                             &mut net_recovery,
                                             mmio_now,
@@ -4090,6 +4219,8 @@ pub async fn boot_uefi_vm_http(
                                         if forward_e1000_tx_frame(
                                             frame,
                                             &mut exec.eth_bridge,
+                                            &mut agent_host,
+                                            win_binding,
                                             &mut net_lease,
                                             &mut net_recovery,
                                             mmio_now,
@@ -4293,6 +4424,7 @@ pub async fn boot_uefi_vm_http(
                 last_rip,
                 net_lease_active: net_lease.is_some(),
                 net_lease_recoveries: net_recovery.recoveries(),
+                agent: agent_host.telemetry(),
             };
             let dbg_view = UefiDebugView {
                 vmcb,
@@ -4388,6 +4520,7 @@ pub async fn boot_uefi_vm_http(
             if let Some(ref lease) = net_lease {
                 lease.reset_session();
             }
+            agent_host.on_warm_reset(win_binding);
             drop(exec);
             drop(guest_mem);
             drop(npt);
@@ -4449,6 +4582,7 @@ pub async fn boot_uefi_vm_http(
                 last_rip,
                 net_lease_active: net_lease.is_some(),
                 net_lease_recoveries: net_recovery.recoveries(),
+                agent: agent_host.telemetry(),
             };
             let dbg_view = UefiDebugView {
                 vmcb,

@@ -16,6 +16,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::guest_net::{CLIENT_IP, GATEWAY_IP, MTU};
+use crate::guest_tcp::{LocalTcpServer, TcpEvent};
 
 /// Default unicast MAC address assigned to a CranOS UEFI / Windows 11 guest NIC.
 pub const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
@@ -35,6 +36,7 @@ pub const MAX_ETH_FRAME_LEN: usize = ETHER_HDR_LEN + MTU;
 const ETH_TYPE_IPV4: u16 = 0x0800;
 const ETH_TYPE_ARP: u16 = 0x0806;
 const IP_PROTO_ICMP: u8 = 1;
+const IP_PROTO_TCP: u8 = 6;
 const IP_PROTO_UDP: u8 = 17;
 const DHCP_SERVER_PORT: u16 = 67;
 const DHCP_CLIENT_PORT: u16 = 68;
@@ -204,19 +206,54 @@ impl GuestEthBridge {
     /// Local ARP, DHCPv4, and gateway ICMP Echo requests are answered directly into `local_rx`.
     /// Routable IPv4 packets have trailing Ethernet padding stripped to the IPv4 `Total Length`
     /// and are passed to `forward_ipv4`.
-    pub fn handle_tx_frame<F>(&mut self, frame: &[u8], mut forward_ipv4: F)
+    pub fn handle_tx_frame<F>(&mut self, frame: &[u8], forward_ipv4: F)
+    where
+        F: FnMut(&mut [u8]) -> bool,
+    {
+        let _ = self.handle_tx_frame_with_tcp(frame, None, 0, forward_ipv4);
+    }
+
+    /// Processes one guest-transmitted Ethernet II frame with an optional VM-private local TCP
+    /// service bound to `GATEWAY_IP_ADDR:port` (e.g. `10.77.0.1:47701`).
+    ///
+    /// Packets addressed to `(GATEWAY_IP_ADDR, local_tcp.local_port())` are terminated locally
+    /// inside this VM bridge — even when external routing (`forward_ipv4`) is offline — and never
+    /// traverse `guest_net` or any host OS listener.
+    pub fn handle_tx_frame_with_tcp<F>(
+        &mut self,
+        frame: &[u8],
+        local_tcp: Option<&mut LocalTcpServer>,
+        now_ns: u64,
+        mut forward_ipv4: F,
+    ) -> TcpEvent
     where
         F: FnMut(&mut [u8]) -> bool,
     {
         if frame.len() < ETHER_HDR_LEN {
-            return;
+            return TcpEvent::None;
         }
         self.stats.tx_frames = self.stats.tx_frames.saturating_add(1);
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
         match ethertype {
-            ETH_TYPE_ARP => self.handle_arp(frame),
-            ETH_TYPE_IPV4 => self.handle_ipv4_tx(frame, &mut forward_ipv4),
-            _ => {}
+            ETH_TYPE_ARP => {
+                self.handle_arp(frame);
+                TcpEvent::None
+            }
+            ETH_TYPE_IPV4 => self.handle_ipv4_tx(frame, local_tcp, now_ns, &mut forward_ipv4),
+            _ => TcpEvent::None,
+        }
+    }
+
+    /// Drains pending outbound IPv4 segments from a VM-private [`LocalTcpServer`] into `local_rx`
+    /// as Ethernet II frames without exceeding `MAX_LOCAL_RX`.
+    pub fn drain_local_tcp(&mut self, local_tcp: &mut LocalTcpServer) {
+        while self.local_rx.len() < MAX_LOCAL_RX {
+            let Some(ipv4) = local_tcp.pop_out_ipv4() else {
+                break;
+            };
+            if let Some(frame) = self.wrap_ipv4_rx(&ipv4) {
+                self.local_rx.push_back(frame);
+            }
         }
     }
 
@@ -278,21 +315,27 @@ impl GuestEthBridge {
         self.enqueue_local_rx(reply);
     }
 
-    fn handle_ipv4_tx<F>(&mut self, frame: &[u8], forward_ipv4: &mut F)
+    fn handle_ipv4_tx<F>(
+        &mut self,
+        frame: &[u8],
+        local_tcp: Option<&mut LocalTcpServer>,
+        now_ns: u64,
+        forward_ipv4: &mut F,
+    ) -> TcpEvent
     where
         F: FnMut(&mut [u8]) -> bool,
     {
         if frame.len() < ETHER_HDR_LEN + 20 {
-            return;
+            return TcpEvent::None;
         }
         let ip = &frame[ETHER_HDR_LEN..];
         if (ip[0] >> 4) != 4 {
-            return;
+            return TcpEvent::None;
         }
         let ihl = usize::from(ip[0] & 0x0F) * 4;
         let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
         if ihl < 20 || total_len < ihl || total_len > MTU || total_len > ip.len() {
-            return;
+            return TcpEvent::None;
         }
         // Strip trailing Ethernet padding cleanly to the IPv4 Total Length!
         let ip_pkt = &ip[..total_len];
@@ -311,7 +354,7 @@ impl GuestEthBridge {
                     src_mac.copy_from_slice(&frame[6..12]);
                     self.handle_dhcp(src_mac, src_ip, &ip_pkt[28..20 + udp_len]);
                 }
-                return;
+                return TcpEvent::None;
             }
         }
 
@@ -326,7 +369,21 @@ impl GuestEthBridge {
             let mut src_mac = [0u8; 6];
             src_mac.copy_from_slice(&frame[6..12]);
             self.handle_icmp_echo(src_mac, src_ip, &ip_pkt[20..]);
-            return;
+            return TcpEvent::None;
+        }
+
+        // 2b. VM-private local TCP endpoint on gateway `10.77.0.1:<local_port>`.
+        if proto == IP_PROTO_TCP
+            && dst_ip == GATEWAY_IP_ADDR
+            && total_len >= ihl + 20
+            && let Some(server) = local_tcp
+        {
+            let dst_port = u16::from_be_bytes([ip_pkt[ihl + 2], ip_pkt[ihl + 3]]);
+            if dst_port == server.local_port() {
+                let ev = server.handle_ipv4_tcp(ip_pkt, now_ns);
+                self.drain_local_tcp(server);
+                return ev;
+            }
         }
 
         // 3. Filter local broadcast / multicast / non-client noise before touching `guest_net`.
@@ -338,7 +395,7 @@ impl GuestEthBridge {
             || (dst_ip[0] == 169 && dst_ip[1] == 254)
             || dst_ip == GUEST_IP
         {
-            return;
+            return TcpEvent::None;
         }
 
         let mut buf = [0u8; MTU];
@@ -348,6 +405,7 @@ impl GuestEthBridge {
         } else {
             self.stats.l3_dropped = self.stats.l3_dropped.saturating_add(1);
         }
+        TcpEvent::None
     }
 
     fn handle_icmp_echo(&mut self, dst_mac: [u8; 6], dst_ip: [u8; 4], icmp: &[u8]) {

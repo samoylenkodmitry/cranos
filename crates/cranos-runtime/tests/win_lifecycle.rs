@@ -144,7 +144,37 @@ fn failure_trace_ctrl_held_disconnect_recovery_desktop_dismiss_notice_and_safe_r
     assert_eq!(ctrl.queued_raises(), &[r1]);
 
     ctrl.on_agent_connected(s1, a1);
+    assert_eq!(
+        ctrl.phase(),
+        EnvPhase::AgentConnectedAwaitingDesktop {
+            session_gen: s1,
+            agent_gen: a1
+        }
+    );
+    assert_eq!(ctrl.input_owner(), InputOwner::None);
+    // Stale or locked DesktopReady must NOT mark the environment Ready.
+    assert!(!ctrl.on_desktop_ready(s1, a2, true));
+    assert!(!ctrl.on_desktop_ready(s1, a1, false));
+    assert_eq!(ctrl.phase(), EnvPhase::Locked { session_gen: s1 });
+    assert!(ctrl.previews_masked());
+    // Unlocked matching DesktopReady promotes to Ready and hands input to MultiWindowAgent.
+    assert!(ctrl.on_desktop_ready(s1, a1, true));
+    assert_eq!(
+        ctrl.phase(),
+        EnvPhase::Ready {
+            session_gen: s1,
+            agent_gen: a1
+        }
+    );
     assert_eq!(ctrl.input_owner(), InputOwner::MultiWindowAgent(a1));
+
+    // Host file grants stay disabled by default for the first trusted-guest-session proof.
+    assert!(!ctrl.host_file_grants_enabled());
+    assert!(
+        ctrl.try_enqueue_file_request(r1, s1, "C:\\Users\\s\\blocked.txt")
+            .is_err()
+    );
+    ctrl.set_host_file_grants_enabled(true);
 
     let p1 = WindowContinuityProof {
         hwnd: 0x1001,
@@ -221,6 +251,16 @@ fn failure_trace_ctrl_held_disconnect_recovery_desktop_dismiss_notice_and_safe_r
     assert_eq!(summary.retired_host_ids, vec![h2]);
     assert_eq!(summary.fresh_host_ids.len(), 1);
     assert_eq!(summary.uncertain_requests, vec![q1]);
+    // Reconnect stays in AgentConnectedAwaitingDesktop until unlocked DesktopReady arrives,
+    // and never hijacks RecoveryDesktop.
+    assert_eq!(
+        ctrl.phase(),
+        EnvPhase::AgentConnectedAwaitingDesktop {
+            session_gen: s1,
+            agent_gen: a2
+        }
+    );
+    assert!(ctrl.on_desktop_ready(s1, a2, true));
     // InputOwner stays RecoveryDesktop (NO focus hijack or input duplication!).
     assert_eq!(ctrl.input_owner(), InputOwner::RecoveryDesktop);
     assert_eq!(
@@ -268,10 +308,64 @@ fn failure_trace_ctrl_held_disconnect_recovery_desktop_dismiss_notice_and_safe_r
 
 #[test]
 fn active_temporary_physical_windows_desktop_is_never_substituted_for_managed_app() {
-    let win11 = ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/win11.img"));
-    let other_img = ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/other.img"));
+    let win11 = ActiveWindowsBacking::managed_shared(
+        "win11_shared",
+        "vol0:/cranos/win11.img",
+        "default",
+        "unpinned",
+    );
+    let other_img = ActiveWindowsBacking::managed_shared(
+        "win11_shared",
+        "vol0:/cranos/other.img",
+        "default",
+        "unpinned",
+    );
+    let other_profile = ActiveWindowsBacking::managed_shared(
+        "win11_work",
+        "vol0:/cranos/win11.img",
+        "default",
+        "unpinned",
+    );
+    let other_overlay = ActiveWindowsBacking::managed_shared(
+        "win11_shared",
+        "vol0:/cranos/win11.img",
+        "ov-2",
+        "unpinned",
+    );
+    let other_rev = ActiveWindowsBacking::managed_shared(
+        "win11_shared",
+        "vol0:/cranos/win11.img",
+        "default",
+        "rev-2",
+    );
+    let dedicated_same_img = ActiveWindowsBacking::managed_dedicated(
+        "win11_shared",
+        "vol0:/cranos/win11.img",
+        "default",
+        "unpinned",
+    );
+    let phys_a = ActiveWindowsBacking::PhysicalPartitionEphemeral {
+        profile_id: String::from("win11_temp"),
+        disk_id: 1,
+        partition_guid: [0x11; 16],
+        overlay_id: String::from("tmp-1"),
+        shared: true,
+    };
+    let phys_b = ActiveWindowsBacking::PhysicalPartitionEphemeral {
+        profile_id: String::from("win11_temp"),
+        disk_id: 1,
+        partition_guid: [0x22; 16],
+        overlay_id: String::from("tmp-1"),
+        shared: true,
+    };
+    let whole_disk_0 = ActiveWindowsBacking::LegacyWholeDisk {
+        disk_spec: String::from("disk:0"),
+    };
+    let whole_disk_1 = ActiveWindowsBacking::LegacyWholeDisk {
+        disk_spec: String::from("disk:1"),
+    };
 
-    // All physical/mixed specs classify as PhysicalOrMixed (including `auto`, `AUTO`, and mixed comma lists).
+    // All physical/mixed specs classify as LegacyWholeDisk (including `auto`, `AUTO`, and mixed comma lists).
     for spec in [
         None,
         Some(""),
@@ -284,9 +378,11 @@ fn active_temporary_physical_windows_desktop_is_never_substituted_for_managed_ap
         Some("vol0:/cranos/win_boot_esp.img,disk:0"),
         Some("vol0:/cranos/win_boot_esp.img, vol0:/cranos/win11.img"),
     ] {
-        assert_eq!(
-            classify_uefi_disk_spec(spec),
-            ActiveWindowsBacking::PhysicalOrMixed,
+        assert!(
+            matches!(
+                classify_uefi_disk_spec(spec),
+                ActiveWindowsBacking::LegacyWholeDisk { .. }
+            ),
             "spec={spec:?} must not classify as ManagedImage"
         );
     }
@@ -300,15 +396,93 @@ fn active_temporary_physical_windows_desktop_is_never_substituted_for_managed_ap
         check_running_windows_reuse(Some(&win11), &win11),
         Ok(WindowsReuseDecision::ReuseActive)
     );
-    // Different managed image MUST NOT be reused.
+    // Exact profile, image, overlay, base_rev, and sharing match required:
     assert!(check_running_windows_reuse(Some(&other_img), &win11).is_err());
-    // Active physical or mixed VM MUST NOT be substituted for a managed Windows app.
-    assert!(
-        check_running_windows_reuse(Some(&ActiveWindowsBacking::PhysicalOrMixed), &win11).is_err()
+    assert!(check_running_windows_reuse(Some(&other_profile), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&other_overlay), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&other_rev), &win11).is_err());
+    // Dedicated launch (`shared == false`) NEVER silently attaches to any running VM!
+    assert!(check_running_windows_reuse(Some(&win11), &dedicated_same_img).is_err());
+    assert!(check_running_windows_reuse(Some(&dedicated_same_img), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&dedicated_same_img), &dedicated_same_img).is_err());
+    // Two different physical partitions or whole-disk sets are never conflated!
+    assert_eq!(
+        check_running_windows_reuse(Some(&phys_a), &phys_a),
+        Ok(WindowsReuseDecision::ReuseActive)
     );
-    assert!(
-        check_running_windows_reuse(Some(&win11), &ActiveWindowsBacking::PhysicalOrMixed).is_err()
+    assert!(check_running_windows_reuse(Some(&phys_a), &phys_b).is_err());
+    assert!(check_running_windows_reuse(Some(&phys_a), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&whole_disk_0), &whole_disk_1).is_err());
+    assert_eq!(
+        check_running_windows_reuse(Some(&whole_disk_0), &whole_disk_0),
+        Ok(WindowsReuseDecision::ReuseActive)
     );
+    // Active whole-disk desktop MUST NOT be substituted for a managed Windows app or vice versa.
+    assert!(check_running_windows_reuse(Some(&whole_disk_0), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&win11), &whole_disk_0).is_err());
+}
+
+#[test]
+fn lock_holds_queued_launches_until_unlocked_and_disconnect_drops_stale_closes() {
+    let mut ctrl = WindowsEnvController::new(EnvId(7));
+    let s1 = SessionGen(20);
+    let a1 = AgentGen(1);
+    let a2 = AgentGen(2);
+    let r1 = RunId(301);
+    let r2 = RunId(302);
+
+    // Queue app launch before agent connects: held until unlocked DesktopReady.
+    let q_launch = ctrl.enqueue_app_launch(r1, "notepad.exe", vec![], "");
+    assert_eq!(ctrl.queued_launches().len(), 1);
+    assert!(ctrl.drain_ready_launches().is_empty());
+
+    ctrl.on_agent_connected(s1, a1);
+    assert!(ctrl.drain_ready_launches().is_empty());
+
+    // Lock arrives before DesktopReady: still held!
+    ctrl.on_session_locked();
+    assert_eq!(ctrl.phase(), EnvPhase::Locked { session_gen: s1 });
+    assert!(ctrl.drain_ready_launches().is_empty());
+
+    // Unlock + DesktopReady releases the queued launch once.
+    assert!(ctrl.on_desktop_ready(s1, a1, true));
+    let drained = ctrl.drain_ready_launches();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].req_id, q_launch);
+    assert_eq!(drained[0].run_id, r1);
+    assert!(ctrl.drain_ready_launches().is_empty());
+
+    // Map window and enqueue a close request, then drop agent before close drains:
+    // stale close bound to A1 MUST be discarded on disconnect and never replayed on A2!
+    let p1 = WindowContinuityProof {
+        hwnd: 0x2001,
+        pid: 5100,
+        process_create_time_100ns: 12345,
+        win_token_prop: 0xDEAD_0001,
+    };
+    let h1 = ctrl.map_window(r1, s1, p1);
+    assert!(ctrl.enqueue_close_request(h1));
+    assert_eq!(ctrl.queued_closes().len(), 1);
+
+    // Enqueue a second launch during Degraded state: held until reconnect + DesktopReady.
+    ctrl.on_agent_disconnected();
+    assert!(ctrl.queued_closes().is_empty());
+    assert!(!ctrl.enqueue_close_request(h1));
+    ctrl.enqueue_app_launch(r2, "calc.exe", vec![], "");
+    assert!(ctrl.drain_ready_launches().is_empty());
+
+    ctrl.on_agent_reconnected(s1, a2, &[(r1, p1)], &[]);
+    assert!(ctrl.drain_ready_launches().is_empty());
+    assert!(ctrl.on_desktop_ready(s1, a2, true));
+    let after_reconnect = ctrl.drain_ready_launches();
+    assert_eq!(after_reconnect.len(), 1);
+    assert_eq!(after_reconnect[0].run_id, r2);
+    assert!(ctrl.drain_ready_closes().is_empty());
+
+    // Fresh close on A2 drains once.
+    assert!(ctrl.enqueue_close_request(h1));
+    assert_eq!(ctrl.drain_ready_closes(), vec![h1]);
+    assert!(ctrl.drain_ready_closes().is_empty());
 }
 
 #[test]

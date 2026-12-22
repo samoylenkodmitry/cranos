@@ -1,0 +1,494 @@
+//! Framed binary wire protocol shared with `cranos-runtime::win_agent_proto` and
+//! `cranos-runtime::window_protocol_v2` (zero external dependencies).
+
+pub const AGENT_STREAM_MAGIC: [u8; 8] = *b"CRNW2\x00\x01\x00";
+pub const AGENT_PROTO_VERSION: u16 = 1;
+pub const WM_V2_VERSION: u32 = 2;
+pub const FRAME_HDR_BYTES: usize = 8;
+pub const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
+pub const MAX_PIXEL_PAYLOAD: usize = 16 * 1024 * 1024;
+
+pub const CAP_TRUSTED_GUEST_SESSION: u32 = 1 << 0;
+pub const CAP_MULTIWINDOW_V2: u32 = 1 << 1;
+pub const CAP_LAUNCH_APP: u32 = 1 << 2;
+pub const CAP_MODAL_SCOPE: u32 = 1 << 3;
+pub const CAP_CONTINUITY: u32 = 1 << 4;
+pub const CAP_RLE_BGRA: u32 = 1 << 5;
+pub const FIRST_PROOF_AGENT_CAPS: u32 = CAP_TRUSTED_GUEST_SESSION
+    | CAP_MULTIWINDOW_V2
+    | CAP_LAUNCH_APP
+    | CAP_MODAL_SCOPE
+    | CAP_CONTINUITY
+    | CAP_RLE_BGRA;
+
+pub const MSG_HELLO: u16 = 1;
+pub const MSG_HELLO_ACK: u16 = 2;
+pub const MSG_SESSION_STATE: u16 = 3;
+pub const MSG_WIN_META: u16 = 4;
+pub const MSG_WIN_MAPPED: u16 = 5;
+pub const MSG_WIN_FRAME: u16 = 6;
+pub const MSG_WIN_EVENT: u16 = 7;
+pub const MSG_LAUNCH_APP: u16 = 8;
+pub const MSG_LAUNCH_RESULT: u16 = 9;
+pub const MSG_RUN_EXITED: u16 = 10;
+pub const MSG_HEARTBEAT: u16 = 11;
+pub const MSG_HEARTBEAT_ACK: u16 = 12;
+
+pub const META_OP_MAP: u32 = 1;
+pub const META_OP_UPDATE: u32 = 2;
+pub const META_OP_UNMAP: u32 = 3;
+
+pub const WIN_KIND_NORMAL: u32 = 0;
+pub const WIN_KIND_DIALOG: u32 = 1;
+
+pub const MODAL_SCOPE_NONE: u32 = 0;
+pub const MODAL_SCOPE_WINDOW: u32 = 1;
+
+pub const META_FLAG_RESIZABLE: u32 = 1 << 1;
+
+// Wire ABI v2 event kinds matching `cranos_runtime::surface` + `window_protocol_v2`
+pub const EV_MOTION: u16 = 1;
+pub const EV_BUTTON: u16 = 2;
+pub const EV_WHEEL: u16 = 3;
+pub const EV_KEY: u16 = 4;
+pub const EV_FOCUS: u16 = 5;
+pub const EV_RESIZE: u16 = 6;
+pub const EV_CLOSE_REQUEST: u16 = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GuestSessionState {
+    AwaitingSignIn = 0,
+    DesktopReadyUnlocked = 1,
+    Locked = 2,
+    SigningOut = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameEncoding {
+    RawBgra = 0,
+    RleBgra = 1,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowContinuityProof {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub process_create_time_100ns: u64,
+    pub win_token_prop: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowMetaV2 {
+    pub op: u32,
+    pub local_win_id: u32,
+    pub parent_local_id: u32,
+    pub launch_id: u32,
+    pub kind: u32,
+    pub modal_scope: u32,
+    pub flags: u32,
+    pub host_token: u64,
+    pub title: [u8; 64],
+    pub app_id: [u8; 48],
+}
+
+impl WindowMetaV2 {
+    pub fn encode_200(&self) -> [u8; 200] {
+        let mut out = [0u8; 200];
+        out[0..4].copy_from_slice(&WM_V2_VERSION.to_le_bytes());
+        out[4..8].copy_from_slice(&self.op.to_le_bytes());
+        out[8..12].copy_from_slice(&self.local_win_id.to_le_bytes());
+        out[12..16].copy_from_slice(&self.parent_local_id.to_le_bytes());
+        out[16..20].copy_from_slice(&self.launch_id.to_le_bytes());
+        out[20..24].copy_from_slice(&self.kind.to_le_bytes());
+        out[24..28].copy_from_slice(&self.modal_scope.to_le_bytes());
+        out[28..32].copy_from_slice(&self.flags.to_le_bytes());
+        out[64..72].copy_from_slice(&self.host_token.to_le_bytes());
+        out[80..144].copy_from_slice(&self.title);
+        out[144..192].copy_from_slice(&self.app_id);
+        out
+    }
+}
+
+pub fn copy_c_utf8<const N: usize>(s: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    let bytes = s.as_bytes();
+    let max = bytes.len().min(N.saturating_sub(1));
+    let mut len = max;
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    out[..len].copy_from_slice(&bytes[..len]);
+    out
+}
+
+fn push_proof(out: &mut Vec<u8>, p: WindowContinuityProof) {
+    out.extend_from_slice(&p.hwnd.to_le_bytes());
+    out.extend_from_slice(&p.pid.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&p.process_create_time_100ns.to_le_bytes());
+    out.extend_from_slice(&p.win_token_prop.to_le_bytes());
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(len as u16).to_le_bytes());
+    out.extend_from_slice(&bytes[..len]);
+}
+
+fn wrap_frame(msg_type: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FRAME_HDR_BYTES + payload.len());
+    out.extend_from_slice(&msg_type.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn encode_hello(
+    win_session_id: u32,
+    user_sid_hash: u64,
+    agent_boot_nonce: u64,
+    live_windows: &[(u64, WindowContinuityProof)],
+    completed_receipts: &[u64],
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&AGENT_PROTO_VERSION.to_le_bytes());
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    payload.extend_from_slice(&FIRST_PROOF_AGENT_CAPS.to_le_bytes());
+    payload.extend_from_slice(&win_session_id.to_le_bytes());
+    let wcnt = live_windows.len().min(128) as u16;
+    let rcnt = completed_receipts.len().min(256) as u16;
+    payload.extend_from_slice(&wcnt.to_le_bytes());
+    payload.extend_from_slice(&rcnt.to_le_bytes());
+    payload.extend_from_slice(&user_sid_hash.to_le_bytes());
+    payload.extend_from_slice(&agent_boot_nonce.to_le_bytes());
+    for &(run_id, proof) in live_windows.iter().take(128) {
+        payload.extend_from_slice(&run_id.to_le_bytes());
+        push_proof(&mut payload, proof);
+    }
+    for &req_id in completed_receipts.iter().take(256) {
+        payload.extend_from_slice(&req_id.to_le_bytes());
+    }
+    wrap_frame(MSG_HELLO, &payload)
+}
+
+pub fn encode_session_state(
+    state: GuestSessionState,
+    win_session_id: u32,
+    user_sid_hash: u64,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(16);
+    payload.push(state as u8);
+    payload.extend_from_slice(&[0u8; 3]);
+    payload.extend_from_slice(&win_session_id.to_le_bytes());
+    payload.extend_from_slice(&user_sid_hash.to_le_bytes());
+    wrap_frame(MSG_SESSION_STATE, &payload)
+}
+
+pub fn encode_win_meta(meta: &WindowMetaV2, proof: WindowContinuityProof) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(200 + 32);
+    payload.extend_from_slice(&meta.encode_200());
+    push_proof(&mut payload, proof);
+    wrap_frame(MSG_WIN_META, &payload)
+}
+
+pub fn encode_win_frame(
+    local_win_id: u32,
+    host_token: u64,
+    commit_seq: u64,
+    width: u32,
+    height: u32,
+    encoding: FrameEncoding,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(32 + data.len());
+    payload.extend_from_slice(&local_win_id.to_le_bytes());
+    payload.push(encoding as u8);
+    payload.extend_from_slice(&[0u8; 3]);
+    payload.extend_from_slice(&host_token.to_le_bytes());
+    payload.extend_from_slice(&commit_seq.to_le_bytes());
+    payload.extend_from_slice(&width.to_le_bytes());
+    payload.extend_from_slice(&height.to_le_bytes());
+    payload.extend_from_slice(data);
+    wrap_frame(MSG_WIN_FRAME, &payload)
+}
+
+pub fn encode_launch_started(req_id: u64, run_id: u64, pid: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(24);
+    payload.extend_from_slice(&req_id.to_le_bytes());
+    payload.extend_from_slice(&run_id.to_le_bytes());
+    payload.push(0);
+    payload.extend_from_slice(&[0u8; 3]);
+    payload.extend_from_slice(&pid.to_le_bytes());
+    wrap_frame(MSG_LAUNCH_RESULT, &payload)
+}
+
+pub fn encode_launch_failed(req_id: u64, run_id: u64, code: u32, message: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(32 + message.len());
+    payload.extend_from_slice(&req_id.to_le_bytes());
+    payload.extend_from_slice(&run_id.to_le_bytes());
+    payload.push(2);
+    payload.extend_from_slice(&[0u8; 3]);
+    payload.extend_from_slice(&code.to_le_bytes());
+    push_str(&mut payload, message);
+    wrap_frame(MSG_LAUNCH_RESULT, &payload)
+}
+
+pub fn encode_run_exited(run_id: u64, exit_code: i32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(12);
+    payload.extend_from_slice(&run_id.to_le_bytes());
+    payload.extend_from_slice(&exit_code.to_le_bytes());
+    wrap_frame(MSG_RUN_EXITED, &payload)
+}
+
+pub fn encode_heartbeat_ack(millis: u64) -> Vec<u8> {
+    wrap_frame(MSG_HEARTBEAT_ACK, &millis.to_le_bytes())
+}
+
+/// Encodes tightly packed BGRA8 pixels into bounded 5-byte RLE spans `[count-1, B, G, R, A]`.
+pub fn encode_rle_bgra(bgra: &[u8]) -> Vec<u8> {
+    if !bgra.len().is_multiple_of(4) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(bgra.len() / 8 + 16);
+    let mut i = 0usize;
+    while i < bgra.len() {
+        let px = [bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]];
+        let mut run = 1usize;
+        while run < 256
+            && i + run * 4 + 4 <= bgra.len()
+            && bgra[i + run * 4..i + run * 4 + 4] == px
+        {
+            run += 1;
+        }
+        out.push((run - 1) as u8);
+        out.extend_from_slice(&px);
+        i += run * 4;
+    }
+    out
+}
+
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostFrame {
+    HelloAck {
+        agent_gen: u64,
+        caps: u32,
+    },
+    WinMapped {
+        local_win_id: u32,
+        host_id: u64,
+        host_token: u64,
+    },
+    WinEvent {
+        kind: u16,
+        a: u32,
+        b: u32,
+        local_win_id: u32,
+        host_token: u64,
+        scale_milli: u64,
+        state_flags: u64,
+    },
+    LaunchApp {
+        req_id: u64,
+        run_id: u64,
+        exe_path: String,
+        args: Vec<String>,
+        working_dir: String,
+    },
+    Heartbeat {
+        millis: u64,
+    },
+    HeartbeatAck {
+        millis: u64,
+    },
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Some(s)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        let b = self.take(2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        let b = self.take(8)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn string(&mut self) -> Option<String> {
+        let len = usize::from(self.u16()?);
+        let bytes = self.take(len)?;
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+    fn is_eof(&self) -> bool {
+        self.pos == self.buf.len()
+    }
+}
+
+pub struct HostFrameDecoder {
+    buf: Vec<u8>,
+    read_off: usize,
+}
+
+impl HostFrameDecoder {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            read_off: 0,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) {
+        if self.read_off > 0 && self.read_off == self.buf.len() {
+            self.buf.clear();
+            self.read_off = 0;
+        }
+        self.buf.extend_from_slice(chunk);
+    }
+
+    pub fn pop(&mut self) -> Result<Option<HostFrame>, &'static str> {
+        let avail = self.buf.len().saturating_sub(self.read_off);
+        if avail < FRAME_HDR_BYTES {
+            return Ok(None);
+        }
+        let hdr = &self.buf[self.read_off..self.read_off + FRAME_HDR_BYTES];
+        let msg_type = u16::from_le_bytes([hdr[0], hdr[1]]);
+        let flags = u16::from_le_bytes([hdr[2], hdr[3]]);
+        let payload_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if flags != 0 || payload_len > MAX_CONTROL_PAYLOAD {
+            return Err("invalid host frame header");
+        }
+        let total = FRAME_HDR_BYTES + payload_len;
+        if avail < total {
+            return Ok(None);
+        }
+        let payload = &self.buf[self.read_off + FRAME_HDR_BYTES..self.read_off + total];
+        let mut c = Cursor::new(payload);
+        let frame = match msg_type {
+            MSG_HELLO_ACK => {
+                let agent_gen = c.u64().ok_or("bad hello_ack")?;
+                let caps = c.u32().ok_or("bad hello_ack")?;
+                if !c.is_eof() {
+                    return Err("trailing hello_ack bytes");
+                }
+                HostFrame::HelloAck { agent_gen, caps }
+            }
+            MSG_WIN_MAPPED => {
+                let local_win_id = c.u32().ok_or("bad win_mapped")?;
+                let _pad = c.u32().ok_or("bad win_mapped")?;
+                let host_id = c.u64().ok_or("bad win_mapped")?;
+                let host_token = c.u64().ok_or("bad win_mapped")?;
+                if !c.is_eof() {
+                    return Err("trailing win_mapped bytes");
+                }
+                HostFrame::WinMapped {
+                    local_win_id,
+                    host_id,
+                    host_token,
+                }
+            }
+            MSG_WIN_EVENT => {
+                let kind = c.u16().ok_or("bad win_event")?;
+                let _pad = c.u16().ok_or("bad win_event")?;
+                let a = c.u32().ok_or("bad win_event")?;
+                let b = c.u32().ok_or("bad win_event")?;
+                let local_win_id = c.u32().ok_or("bad win_event")?;
+                let host_token = c.u64().ok_or("bad win_event")?;
+                let scale_milli = c.u64().ok_or("bad win_event")?;
+                let state_flags = c.u64().ok_or("bad win_event")?;
+                if !c.is_eof() {
+                    return Err("trailing win_event bytes");
+                }
+                HostFrame::WinEvent {
+                    kind,
+                    a,
+                    b,
+                    local_win_id,
+                    host_token,
+                    scale_milli,
+                    state_flags,
+                }
+            }
+            MSG_LAUNCH_APP => {
+                let req_id = c.u64().ok_or("bad launch_app")?;
+                let run_id = c.u64().ok_or("bad launch_app")?;
+                let exe_path = c.string().ok_or("bad launch_app")?;
+                let working_dir = c.string().ok_or("bad launch_app")?;
+                let argc = usize::from(c.u16().ok_or("bad launch_app")?);
+                if argc > 64 {
+                    return Err("too many launch args");
+                }
+                let mut args = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    args.push(c.string().ok_or("bad launch_app arg")?);
+                }
+                if !c.is_eof() {
+                    return Err("trailing launch_app bytes");
+                }
+                HostFrame::LaunchApp {
+                    req_id,
+                    run_id,
+                    exe_path,
+                    args,
+                    working_dir,
+                }
+            }
+            MSG_HEARTBEAT => {
+                let millis = c.u64().ok_or("bad heartbeat")?;
+                HostFrame::Heartbeat { millis }
+            }
+            MSG_HEARTBEAT_ACK => {
+                let millis = c.u64().ok_or("bad heartbeat_ack")?;
+                HostFrame::HeartbeatAck { millis }
+            }
+            _ => return Err("unknown host message type"),
+        };
+        self.read_off += total;
+        if self.read_off == self.buf.len() {
+            self.buf.clear();
+            self.read_off = 0;
+        } else if self.read_off >= 32 * 1024 {
+            self.buf.drain(..self.read_off);
+            self.read_off = 0;
+        }
+        Ok(Some(frame))
+    }
+}
+
+impl Default for HostFrameDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}

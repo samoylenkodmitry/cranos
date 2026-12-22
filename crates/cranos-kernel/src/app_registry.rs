@@ -529,15 +529,40 @@ pub fn launch_app(
             Ok(format!("Opened {}", app.label))
         }
         AppBackend::Windows11Vm => {
-            let requested_backing =
-                ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/win11.img"));
+            let (profile_id, is_shared) = match &app.container_target {
+                ContainerTarget::Dedicated => (format!("win11_ded_{}", app.id), false),
+                ContainerTarget::Assigned(p) => (p.clone(), true),
+                ContainerTarget::AnyShared => (String::from("win11_shared"), true),
+            };
+            let requested_backing = if is_shared {
+                ActiveWindowsBacking::managed_shared(
+                    profile_id,
+                    "vol0:/cranos/win11.img",
+                    "default",
+                    "unpinned",
+                )
+            } else {
+                ActiveWindowsBacking::managed_dedicated(
+                    profile_id,
+                    "vol0:/cranos/win11.img",
+                    "default",
+                    "unpinned",
+                )
+            };
+            let win_exe = host_path_to_windows_exe(&app.command);
             let active_backing = crate::svm_uefi::active_backing_mode();
             match check_running_windows_reuse(active_backing.as_ref(), &requested_backing) {
                 Ok(WindowsReuseDecision::ReuseActive) => {
+                    let _ = crate::win_agent_host::enqueue_app_launch(
+                        app.label.clone(),
+                        win_exe,
+                        Vec::new(),
+                        String::new(),
+                    );
                     let mut s = shared.borrow_mut();
                     s.desktop.open_or_focus(AppId::Guest);
                     s.notify();
-                    return Ok(format!("Focused Windows 11 VM for {}", app.label));
+                    return Ok(format!("Launching {} in active Windows 11 environment", app.label));
                 }
                 Err(reason) => return Err(String::from(reason)),
                 Ok(WindowsReuseDecision::ColdStart) => {}
@@ -554,15 +579,22 @@ pub fn launch_app(
                     "Windows 11 managed image (/cranos/win11.img) is not provisioned. Import Windows into /cranos/win11.img or open the explicit temporary Physical Windows Desktop instead.",
                 ));
             }
-            let disk_spec = Some(String::from("vol0:/cranos/win11.img"));
-            crate::svm_uefi::spawn_background(
-                None,
-                disk_spec,
-                4096,
-                0,
-                true,
-                Some(format!("Windows 11 — {}", app.label)),
-            )?;
+            crate::svm_uefi::spawn_background(crate::svm_uefi::UefiVmLaunchConfig {
+                firmware_path: None,
+                disk_spec: Some(String::from("vol0:/cranos/win11.img")),
+                mem_mib: 4096,
+                max_ms: 0,
+                open_window: true,
+                title: Some(format!("Windows 11 — {}", app.label)),
+                agent_mode: true,
+                backing_override: Some(requested_backing),
+            })?;
+            let _ = crate::win_agent_host::enqueue_app_launch(
+                app.label.clone(),
+                win_exe,
+                Vec::new(),
+                String::new(),
+            );
             let mut s = shared.borrow_mut();
             s.desktop.open_or_focus(AppId::Guest);
             s.notify();
@@ -696,6 +728,17 @@ pub fn launch_app(
             }
         }
     }
+}
+
+fn host_path_to_windows_exe(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix("/ntfs")
+        && let Some(slash) = rest.find('/')
+    {
+        let rel = &rest[slash + 1..];
+        return format!("C:\\{}", rel.replace('/', "\\"));
+    }
+    String::from(trimmed)
 }
 
 /// Triggers an embedded interactive screenshot app if registered, otherwise captures

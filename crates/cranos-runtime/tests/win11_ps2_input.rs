@@ -467,3 +467,22 @@ fn clock_stopped_focus_loss_delivers_releases_on_reenable_and_overflow_pairs_sta
     assert_eq!([paused.read_data(), paused.read_data(), paused.read_data()], [0x08, 0x00, 0x00]);
     assert_eq!(paused.take_pending_irq(), None);
 }
+
+#[test]
+fn ps2_command_0xfe_requests_cpu_reset_without_confusing_aux_or_kbd_0xfe() {
+    let mut ps2 = Ps2Controller::new();
+    assert!(!ps2.take_reset_request());
+
+    // Aux resend (`0xD4` -> `0xFE`) and keyboard data `0xFE` must NOT assert CPU reset.
+    ps2.write_cmd(0xD4);
+    ps2.write_data(0xFE);
+    assert!(!ps2.take_reset_request());
+
+    ps2.write_data(0xFE);
+    assert!(!ps2.take_reset_request());
+
+    // Controller command `0xFE` pulses the CPU reset line once (one-shot consumption).
+    ps2.write_cmd(0xFE);
+    assert!(ps2.take_reset_request());
+    assert!(!ps2.take_reset_request());
+}

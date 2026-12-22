@@ -1614,7 +1614,7 @@ pub(super) unsafe fn run_vcpu_slice(
                     break;
                 }
                 if now.wrapping_sub(preempt_start) >= preempt_cycles {
-                    if pool::has_runnable_fast() {
+                    if pool::needs_worker(now) {
                         slice_result = VcpuSliceResult::Preempted;
                         break;
                     }
@@ -1825,7 +1825,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         continue;
                     }
                     if let Some(ap_idx) = pool_ap_idx
-                        && (pool::has_runnable_fast() || pool::is_worker_draining_fast(ap_idx))
+                        && (pool::needs_worker(check_now) || pool::is_worker_draining_fast(ap_idx))
                     {
                         let cycles_1ms = (shared.tsc_hz / 1000).max(1);
                         let deadline_tsc = match (vlapic.next_timer_deadline(), need_1ms_poll) {
@@ -1866,7 +1866,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                             if poll_now.wrapping_sub(check_now) >= poll_budget
                                 || pool_ap_idx.is_some_and(|ap| {
-                                    pool::has_runnable_fast() || pool::is_worker_draining_fast(ap)
+                                    pool::needs_worker(poll_now) || pool::is_worker_draining_fast(ap)
                                 })
                             {
                                 break;

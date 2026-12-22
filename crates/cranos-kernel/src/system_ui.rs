@@ -315,7 +315,12 @@ pub fn SystemWindowView(
                                                     ContainerTarget::AnyShared => String::from("Target: Any Shared"),
                                                     ContainerTarget::Dedicated => String::from("Target: Dedicated"),
                                                 };
-                                                let first_prof = ps.first().map(|p| p.id.clone());
+                                                let first_prof = ps
+                                                    .iter()
+                                                    .find(|p| {
+                                                        !cranos_runtime::app_model::is_windows_vm_profile(p)
+                                                    })
+                                                    .map(|p| p.id.clone());
                                                 DeBtn(
                                                     target_lbl,
                                                     Color::from_rgb_u8(24, 34, 52),
@@ -380,6 +385,7 @@ pub fn SystemWindowView(
                             for app in win_apps.iter().take(32) {
                                 let app_c = app.clone();
                                 let sh_row = Rc::clone(&sh_a);
+                                let profs_win = profiles.clone();
                                 Row(
                                     Modifier::empty()
                                         .fill_max_width()
@@ -392,8 +398,9 @@ pub fn SystemWindowView(
                                     move || {
                                         let lbl = app_c.label.clone();
                                         let sub = format!(
-                                            "{}  ·  {}",
+                                            "{}  ·  {}  ·  {}",
                                             app_c.backend.label(),
+                                            app_c.container_target.label(),
                                             app_c.steam_app_id.as_deref().unwrap_or(&app_c.command)
                                         );
                                         Column(Modifier::empty(), ColumnSpec::default(), move || {
@@ -403,6 +410,8 @@ pub fn SystemWindowView(
                                         let sh_r = Rc::clone(&sh_row);
                                         let a_run = app_c.clone();
                                         let a_tog = app_c.clone();
+                                        let a_cyc = app_c.clone();
+                                        let ps_w = profs_win.clone();
                                         Row(
                                             Modifier::empty(),
                                             RowSpec::default()
@@ -418,6 +427,60 @@ pub fn SystemWindowView(
                                                         s1.borrow_mut().actions.push(UiAction::LaunchAppRecord(aid.clone()));
                                                     },
                                                 );
+                                                if a_cyc.backend == AppBackend::Windows11Vm {
+                                                    let s_tgt = Rc::clone(&sh_r);
+                                                    let mut next_tgt_app = a_cyc.clone();
+                                                    let target_lbl = match &a_cyc.container_target {
+                                                        ContainerTarget::Assigned(pid) => {
+                                                            format!("Target: {pid}")
+                                                        }
+                                                        ContainerTarget::AnyShared => {
+                                                            String::from("Target: Any Shared")
+                                                        }
+                                                        ContainerTarget::Dedicated => {
+                                                            String::from("Target: Dedicated")
+                                                        }
+                                                    };
+                                                    let compat_win_prof = ps_w
+                                                        .iter()
+                                                        .find(|p| {
+                                                            cranos_runtime::app_model::is_windows_vm_profile(p)
+                                                        })
+                                                        .map(|p| p.id.clone());
+                                                    DeBtn(
+                                                        target_lbl,
+                                                        Color::from_rgb_u8(24, 34, 52),
+                                                        accent_cyan,
+                                                        move || {
+                                                            next_tgt_app.container_target =
+                                                                match &next_tgt_app.container_target {
+                                                                    ContainerTarget::Assigned(_) => {
+                                                                        ContainerTarget::AnyShared
+                                                                    }
+                                                                    ContainerTarget::AnyShared => {
+                                                                        ContainerTarget::Dedicated
+                                                                    }
+                                                                    ContainerTarget::Dedicated => {
+                                                                        match compat_win_prof.clone() {
+                                                                            Some(pid) => {
+                                                                                ContainerTarget::Assigned(pid)
+                                                                            }
+                                                                            None => {
+                                                                                ContainerTarget::AnyShared
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                };
+                                                            s_tgt.borrow_mut().actions.push(
+                                                                UiAction::UpdateConfig(
+                                                                    ConfigChange::UpsertApp(
+                                                                        next_tgt_app.clone(),
+                                                                    ),
+                                                                ),
+                                                            );
+                                                        },
+                                                    );
+                                                }
                                                 let s2 = Rc::clone(&sh_r);
                                                 let mut next_app = a_tog.clone();
                                                 let next_lbl = if a_tog.backend == AppBackend::Windows11Vm {

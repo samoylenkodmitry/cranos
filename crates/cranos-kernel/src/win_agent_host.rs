@@ -1,0 +1,834 @@
+//! Host-side bridge for the driverless interactive-user-session Windows 11 multi-window agent
+//! (`cranos-win-agent.exe`) over the VM-private loopback TCP endpoint (`10.77.0.1:47701`).
+//!
+//! Responsibilities:
+//! - Owns the per-VM [`LocalTcpServer`], [`AgentStreamDecoder`], and [`WindowsEnvController`].
+//! - Never opens a host OS/network listener and keeps host file grants disabled until agent
+//!   identity and session handoff are independently verified.
+//! - Gates app launches and multi-window input strictly on unlocked matching `DesktopReady`.
+//! - Bridges `WinMeta` / `WinFrame` / `WinEvent` directly into CranOS's shared Wire ABI v2
+//!   compositor (`live_window::handle_meta_v2_result`, `present_v2`, `poll_event_v2`).
+//! - Coordinates explicit `RecoveryDesktop` switching without input duplication or stuck keys.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use cranos_runtime::focus_contract::HostWindowId;
+use cranos_runtime::guest_eth::GuestEthBridge;
+use cranos_runtime::guest_tcp::{LocalTcpServer, TcpEvent, WIN_AGENT_TCP_PORT};
+use cranos_runtime::surface::{Binding, KEY};
+use cranos_runtime::win_agent_proto::{
+    AGENT_PROTO_VERSION, AgentFrame, AgentStreamDecoder, FIRST_PROOF_HOST_CAPS, GuestSessionState,
+    LaunchOutcome, decode_frame_to_rgba8,
+};
+use cranos_runtime::win_lifecycle::{
+    AgentGen, EnvId, EnvPhase, InputOwner, InputRouteResult, RequestId, RunId, SessionGen,
+    WindowContinuityProof, WindowsEnvController,
+};
+use cranos_runtime::window_protocol_v2::{
+    CLOSE_REQUEST, MetaOpV2, MetaResultV2, PRESENT_FLAG_OPAQUE, PixelFormatV2, PresentV2,
+    WM_V2_VERSION, WindowMetaV2,
+};
+
+use crate::sync::SpinMutex;
+use crate::{kprintln, live_window};
+
+const HEARTBEAT_INTERVAL_NS: u64 = 5_000_000_000;
+
+#[derive(Clone, Debug)]
+struct QueuedLaunchReq {
+    run_id: u64,
+    exe_path: String,
+    args: Vec<String>,
+    working_dir: String,
+}
+
+#[derive(Default)]
+struct WinAgentCommandQueue {
+    next_run_id: u64,
+    active_binding: Option<Binding>,
+    recovery_desktop_active: bool,
+    recovery_desktop_req: Option<bool>,
+    launches: Vec<QueuedLaunchReq>,
+    launch_labels: Vec<(u32, String)>,
+}
+
+static QUEUE: SpinMutex<WinAgentCommandQueue> = SpinMutex::new(WinAgentCommandQueue {
+    next_run_id: 1,
+    active_binding: None,
+    recovery_desktop_active: false,
+    recovery_desktop_req: None,
+    launches: Vec::new(),
+    launch_labels: Vec::new(),
+});
+
+/// Snapshot of Windows multi-window agent runtime health exposed via `GET /vm/uefi/status`.
+#[derive(Clone, Debug, Default)]
+pub struct WinAgentTelemetry {
+    pub agent_mode: bool,
+    pub agent_connected: bool,
+    pub agent_phase: String,
+    pub input_owner: String,
+    pub host_file_grants_enabled: bool,
+    pub agent_gen: u64,
+    pub session_gen: u64,
+    pub mapped_windows: usize,
+    pub frames_decoded: u64,
+    pub events_sent: u64,
+    pub launches_sent: u64,
+    pub launches_succeeded: u64,
+    pub launches_failed: u64,
+    pub forced_resets: u64,
+    pub concurrent_syn_resets: u64,
+    pub last_launch_error: String,
+}
+
+#[derive(Clone, Debug)]
+struct MappedWinLink {
+    local_win_id: u32,
+    host_id: HostWindowId,
+    host_token: u64,
+}
+
+/// Queues a per-application launch into the active Windows 11 VM's multi-window agent.
+/// Rejects empty commands and refuses enqueueing into a desktop-only VM (`agent_mode == false`)
+/// unless `allow_before_boot` is set by the atomic cold-start launcher.
+pub fn enqueue_app_launch(
+    label: String,
+    exe_path: String,
+    args: Vec<String>,
+    working_dir: String,
+    allow_before_boot: bool,
+) -> Result<u64, String> {
+    if exe_path.trim().is_empty() {
+        return Err(String::from("exe_path must not be empty"));
+    }
+    if !allow_before_boot {
+        if !crate::svm_uefi::is_running() {
+            return Err(String::from("No Windows 11 VM is currently running."));
+        }
+        if !crate::svm_uefi::is_agent_mode_enabled() {
+            return Err(String::from(
+                "Active Windows 11 VM is desktop-only (multi-window agent mode is disabled).",
+            ));
+        }
+    }
+    let mut q = QUEUE.lock();
+    let run_id = q.next_run_id.max(1);
+    q.next_run_id = run_id.wrapping_add(1).max(1);
+    let launch_id = (run_id & 0xFFFF_FFFF) as u32;
+    let display_label = if label.trim().is_empty() {
+        exe_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&exe_path)
+            .strip_suffix(".exe")
+            .unwrap_or(&exe_path)
+            .into()
+    } else {
+        label
+    };
+    q.launch_labels.retain(|(id, _)| *id != launch_id);
+    if q.launch_labels.len() >= 128 {
+        q.launch_labels.remove(0);
+    }
+    q.launch_labels.push((launch_id, display_label.clone()));
+    q.launches.push(QueuedLaunchReq {
+        run_id,
+        exe_path,
+        args,
+        working_dir,
+    });
+    drop(q);
+    crate::smp::wake_bsp();
+    Ok(run_id)
+}
+
+/// Requests opening (`open = true`) or leaving (`open = false`) the explicit Recovery Desktop
+/// view while keeping the Windows VM, open windows, and unsaved state alive.
+pub fn set_recovery_desktop(open: bool) -> Result<(), String> {
+    if !crate::svm_uefi::is_running() {
+        return Err(String::from("No Windows 11 VM is currently running."));
+    }
+    let mut q = QUEUE.lock();
+    q.recovery_desktop_req = Some(open);
+    if open {
+        q.recovery_desktop_active = true;
+    }
+    drop(q);
+    crate::smp::wake_bsp();
+    Ok(())
+}
+
+/// Returns `true` when the user has explicitly opened the direct GOP Recovery Desktop so the
+/// compositor displays the full VM framebuffer instead of v2 windows.
+pub fn recovery_desktop_active() -> bool {
+    QUEUE.lock().recovery_desktop_active
+}
+
+/// Resolves the friendly application label for a Windows v2 window's `(binding, launch_id)`.
+pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> {
+    if launch_id == 0 {
+        return None;
+    }
+    let q = QUEUE.lock();
+    if q.active_binding != Some(binding) {
+        return None;
+    }
+    q.launch_labels
+        .iter()
+        .rev()
+        .find(|(id, _)| *id == launch_id)
+        .map(|(_, lbl)| lbl.clone())
+}
+
+/// Clears global queue & Recovery Desktop state when the UEFI / Windows VM exits.
+pub fn clear_global_state() {
+    let mut q = QUEUE.lock();
+    q.active_binding = None;
+    q.recovery_desktop_active = false;
+    q.recovery_desktop_req = None;
+    q.launches.clear();
+    q.launch_labels.clear();
+}
+
+/// Per-VM coordinator bridging [`LocalTcpServer`] (`10.77.0.1:47701`), [`AgentStreamDecoder`],
+/// [`WindowsEnvController`], and CranOS's shared `live_window` Wire ABI v2 table.
+pub struct WinAgentHost {
+    enabled: bool,
+    tcp: LocalTcpServer,
+    decoder: AgentStreamDecoder,
+    ctrl: WindowsEnvController,
+    ever_connected: bool,
+    session_gen_counter: u64,
+    agent_gen_counter: u64,
+    last_win_session: Option<(u32, u64)>,
+    active_session_gen: Option<SessionGen>,
+    active_agent_gen: Option<AgentGen>,
+    local_to_host: Vec<MappedWinLink>,
+    held_raw_desktop_keys: Vec<u32>,
+    pending_desktop_key_releases: Vec<u32>,
+    last_heartbeat_tx_ns: u64,
+    frames_decoded: u64,
+    events_sent: u64,
+    launches_sent: u64,
+    launches_succeeded: u64,
+    launches_failed: u64,
+    last_launch_error: String,
+}
+
+impl WinAgentHost {
+    pub fn new(session_id: u64, binding: Option<Binding>, enabled: bool) -> Self {
+        let mut q = QUEUE.lock();
+        q.active_binding = binding;
+        q.recovery_desktop_active = false;
+        q.recovery_desktop_req = None;
+        drop(q);
+        Self {
+            enabled,
+            tcp: LocalTcpServer::new(WIN_AGENT_TCP_PORT),
+            decoder: AgentStreamDecoder::new_host(),
+            ctrl: WindowsEnvController::new(EnvId(session_id)),
+            ever_connected: false,
+            session_gen_counter: 0,
+            agent_gen_counter: 0,
+            last_win_session: None,
+            active_session_gen: None,
+            active_agent_gen: None,
+            local_to_host: Vec::new(),
+            held_raw_desktop_keys: Vec::new(),
+            pending_desktop_key_releases: Vec::new(),
+            last_heartbeat_tx_ns: 0,
+            frames_decoded: 0,
+            events_sent: 0,
+            launches_sent: 0,
+            launches_succeeded: 0,
+            launches_failed: 0,
+            last_launch_error: String::new(),
+        }
+    }
+
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn tcp_opt_mut(&mut self) -> Option<&mut LocalTcpServer> {
+        self.enabled.then_some(&mut self.tcp)
+    }
+
+    /// Returns `true` when outbound TCP segments, unread TCP bytes, or buffered coalesced wire
+    /// frames remain queued for immediate follow-up polling.
+    pub fn has_pending_work(&self) -> bool {
+        self.enabled
+            && (self.tcp.has_out_ipv4()
+                || self.tcp.has_rx_bytes()
+                || self.decoder.buffered_bytes() > 0)
+    }
+
+    /// Returns `true` when multi-window agent currently owns keyboard/pointer input (so direct
+    /// GOP/HID desktop input must not duplicate events into Windows).
+    pub fn agent_owns_input(&self) -> bool {
+        self.enabled && matches!(self.ctrl.input_owner(), InputOwner::MultiWindowAgent(_))
+    }
+
+    /// Records every direct GOP desktop key event (pre-sign-in, locked, degraded, or explicit
+    /// RecoveryDesktop) so switching into `MultiWindowAgent` emits exact PS/2 key-up releases first.
+    pub fn note_desktop_key(&mut self, evdev_code: u32, pressed: bool) {
+        if !self.enabled {
+            return;
+        }
+        if pressed {
+            if !self.held_raw_desktop_keys.contains(&evdev_code) {
+                self.held_raw_desktop_keys.push(evdev_code);
+            }
+        } else {
+            self.held_raw_desktop_keys.retain(|&c| c != evdev_code);
+        }
+        if self.ctrl.input_owner() == InputOwner::RecoveryDesktop {
+            let _ = self.ctrl.route_key(evdev_code, pressed, None);
+        }
+    }
+
+    /// Drains any PS/2 key-up releases that must be injected into the desktop seat before
+    /// `MultiWindowAgent` begins receiving input.
+    pub fn take_desktop_key_releases(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.pending_desktop_key_releases)
+    }
+
+    /// Resets transient TCP & agent state across a VM warm reset (preserving queued launches).
+    pub fn on_warm_reset(&mut self, binding: Option<Binding>) {
+        if !self.enabled {
+            return;
+        }
+        self.unmap_all_v2_windows(binding);
+        self.tcp.reset();
+        self.decoder.reset();
+        self.ctrl.on_agent_disconnected();
+        self.active_agent_gen = None;
+        self.held_raw_desktop_keys.clear();
+        self.pending_desktop_key_releases.clear();
+    }
+
+    /// Processes a TCP lifecycle event returned by `GuestEthBridge::handle_tx_frame_with_tcp`.
+    pub fn on_tcp_event(&mut self, ev: TcpEvent, binding: Option<Binding>) {
+        if !self.enabled {
+            return;
+        }
+        match ev {
+            TcpEvent::Connected => {
+                self.decoder.reset();
+            }
+            TcpEvent::Disconnected => {
+                self.handle_disconnect(binding);
+            }
+            TcpEvent::None | TcpEvent::DataAvailable => {}
+        }
+    }
+
+    /// Advances the Windows agent state machine: drains queued launches/recovery toggles,
+    /// decodes inbound wire frames, bridges `live_window` v2 events, and polls TCP timers.
+    pub fn poll(
+        &mut self,
+        binding: Option<Binding>,
+        eth_bridge: &mut GuestEthBridge,
+        now_ns: u64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let was_agent_owner = matches!(self.ctrl.input_owner(), InputOwner::MultiWindowAgent(_));
+
+        // 1. Drain global command queue (app launches + recovery desktop toggles).
+        let (pending_launches, recovery_req) = {
+            let mut q = QUEUE.lock();
+            if q.active_binding.is_none() {
+                q.active_binding = binding;
+            }
+            (core::mem::take(&mut q.launches), q.recovery_desktop_req.take())
+        };
+        for req in pending_launches {
+            let _ = self
+                .ctrl
+                .enqueue_app_launch(RunId(req.run_id), req.exe_path, req.args, req.working_dir);
+        }
+        if let Some(open) = recovery_req {
+            if open {
+                self.ctrl.open_recovery_desktop();
+                QUEUE.lock().recovery_desktop_active = true;
+                kprintln!("[win-agent] switched InputOwner -> RecoveryDesktop");
+            } else if let Some(releases) = self.ctrl.focus_reconciled_agent() {
+                self.pending_desktop_key_releases.extend(releases);
+                QUEUE.lock().recovery_desktop_active = false;
+                kprintln!("[win-agent] switched InputOwner -> MultiWindowAgent");
+            } else {
+                QUEUE.lock().recovery_desktop_active = false;
+            }
+        }
+
+        // 2. Poll TCP retransmit timers.
+        if self.tcp.poll_timers(now_ns) {
+            self.handle_disconnect(binding);
+        }
+
+        // 3. Feed inbound TCP bytes into the byte-0-validating stream decoder, and ALWAYS drain
+        //    complete buffered frames on subsequent polls even when no new TCP bytes arrived
+        //    (preventing >32-frame coalesced bursts from stalling in the decoder buffer).
+        if self.tcp.has_rx_bytes() {
+            let chunk = self.tcp.take_rx_bytes(256 * 1024);
+            if let Err(err) = self.decoder.push_bytes(&chunk) {
+                kprintln!("[win-agent] stream error on push ({err:?}) — resetting TCP");
+                self.tcp.force_reset();
+                self.handle_disconnect(binding);
+            }
+        }
+        if self.tcp.is_connected() && self.decoder.buffered_bytes() > 0 {
+            for _ in 0..32 {
+                match self.decoder.pop_frame() {
+                    Ok(Some(frame)) => {
+                        self.handle_frame(frame, binding, now_ns);
+                        if !self.tcp.is_connected() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        kprintln!("[win-agent] stream error on decode ({err:?}) — resetting TCP");
+                        self.tcp.force_reset();
+                        self.handle_disconnect(binding);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 4. When unlocked & Ready, flush queued app launches (preserving unsent launches under
+        //    TX backpressure!) and forward targeted v2 events without dropping on full queue.
+        if self.tcp.is_connected() && matches!(self.ctrl.phase(), EnvPhase::Ready { .. }) {
+            while let Some(launch) = self.ctrl.peek_ready_launch() {
+                let encoded = AgentFrame::LaunchApp {
+                    req_id: launch.req_id.0,
+                    run_id: launch.run_id.0,
+                    exe_path: launch.exe_path.clone(),
+                    args: launch.args.clone(),
+                    working_dir: launch.working_dir.clone(),
+                }
+                .encode();
+                if self.tcp.send_normal(&encoded, now_ns) {
+                    let _ = self.ctrl.pop_ready_launch();
+                    self.launches_sent = self.launches_sent.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(b) = binding {
+                for _ in 0..32 {
+                    if !self.tcp.can_send_urgent() {
+                        break;
+                    }
+                    let Some(ev) = live_window::poll_event_v2(b) else {
+                        break;
+                    };
+                    if ev.rax == 0 {
+                        break;
+                    }
+                    let kind = ev.kind();
+                    let local_win_id = ev.local_win_id();
+                    let host_id = self
+                        .local_to_host
+                        .iter()
+                        .find(|l| l.local_win_id == local_win_id && l.host_token == ev.r8)
+                        .map(|l| l.host_id);
+                    let allow = if kind == KEY {
+                        matches!(
+                            self.ctrl.route_key(ev.a(), ev.b() != 0, host_id),
+                            InputRouteResult::DeliveredToAgent(_, _)
+                        )
+                    } else if kind == CLOSE_REQUEST {
+                        host_id.is_some()
+                    } else {
+                        host_id.is_some()
+                            && matches!(self.ctrl.input_owner(), InputOwner::MultiWindowAgent(_))
+                    };
+                    if !allow {
+                        continue;
+                    }
+                    let wire_ev = AgentFrame::WinEvent {
+                        kind,
+                        a: ev.a(),
+                        b: ev.b(),
+                        local_win_id,
+                        host_token: ev.r8,
+                        scale_milli: ev.r9,
+                        state_flags: ev.r10,
+                    };
+                    if self.tcp.send_urgent(&wire_ev.encode(), now_ns) {
+                        self.events_sent = self.events_sent.saturating_add(1);
+                    }
+                }
+            }
+
+            if now_ns.saturating_sub(self.last_heartbeat_tx_ns) >= HEARTBEAT_INTERVAL_NS {
+                self.last_heartbeat_tx_ns = now_ns;
+                let hb = AgentFrame::Heartbeat {
+                    millis: now_ns / 1_000_000,
+                };
+                let _ = self.tcp.send_urgent(&hb.encode(), now_ns);
+            }
+        }
+
+        // 5. If input just transitioned into MultiWindowAgent (from sign-in or RecoveryDesktop),
+        //    queue exact PS/2 key-up releases for any keys still held on the direct GOP desktop.
+        if !was_agent_owner && matches!(self.ctrl.input_owner(), InputOwner::MultiWindowAgent(_)) {
+            for code in core::mem::take(&mut self.held_raw_desktop_keys) {
+                if !self.pending_desktop_key_releases.contains(&code) {
+                    self.pending_desktop_key_releases.push(code);
+                }
+            }
+        }
+
+        // 6. Drain outbound TCP segments into the VM-private Ethernet bridge RX queue.
+        eth_bridge.drain_local_tcp(&mut self.tcp);
+    }
+
+    /// Captures live status telemetry for `GET /vm/uefi/status`.
+    pub fn telemetry(&self) -> WinAgentTelemetry {
+        let phase_str = match self.ctrl.phase() {
+            EnvPhase::Stopped => "stopped",
+            EnvPhase::Booting => "booting",
+            EnvPhase::AwaitingSignIn => "awaiting_sign_in",
+            EnvPhase::AgentConnectedAwaitingDesktop { .. } => "agent_connected_awaiting_desktop",
+            EnvPhase::Ready { .. } => "ready",
+            EnvPhase::Locked { .. } => "locked",
+            EnvPhase::Degraded { .. } => "degraded",
+            EnvPhase::ShuttingDownGraceful => "shutting_down",
+        };
+        let owner_str = match self.ctrl.input_owner() {
+            InputOwner::None => "none",
+            InputOwner::MultiWindowAgent(_) => "agent",
+            InputOwner::RecoveryDesktop => "recovery_desktop",
+        };
+        let tcp_stats = self.tcp.stats();
+        WinAgentTelemetry {
+            agent_mode: self.enabled,
+            agent_connected: self.tcp.is_connected() && self.active_agent_gen.is_some(),
+            agent_phase: String::from(phase_str),
+            input_owner: String::from(owner_str),
+            host_file_grants_enabled: self.ctrl.host_file_grants_enabled(),
+            agent_gen: self.active_agent_gen.map_or(0, |g| g.0),
+            session_gen: self.active_session_gen.map_or(0, |s| s.0),
+            mapped_windows: self.local_to_host.len(),
+            frames_decoded: self.frames_decoded,
+            events_sent: self.events_sent,
+            launches_sent: self.launches_sent,
+            launches_succeeded: self.launches_succeeded,
+            launches_failed: self.launches_failed,
+            forced_resets: tcp_stats.forced_resets,
+            concurrent_syn_resets: tcp_stats.concurrent_syn_resets,
+            last_launch_error: self.last_launch_error.clone(),
+        }
+    }
+
+    fn handle_disconnect(&mut self, _binding: Option<Binding>) {
+        self.decoder.reset();
+        self.active_agent_gen = None;
+        self.ctrl.on_agent_disconnected();
+    }
+
+    fn unmap_all_v2_windows(&mut self, binding: Option<Binding>) {
+        let Some(b) = binding else {
+            self.local_to_host.clear();
+            return;
+        };
+        for link in core::mem::take(&mut self.local_to_host) {
+            let unmap = build_unmap_meta(link.local_win_id, link.host_token);
+            let _ = live_window::handle_meta_v2_result(b, &unmap);
+            self.ctrl.unmap_window(link.host_id);
+        }
+    }
+
+    fn handle_frame(&mut self, frame: AgentFrame, binding: Option<Binding>, now_ns: u64) {
+        match frame {
+            AgentFrame::Hello {
+                proto_ver,
+                caps,
+                win_session_id,
+                user_sid_hash,
+                live_windows,
+                completed_receipts,
+                ..
+            } => {
+                if proto_ver != AGENT_PROTO_VERSION {
+                    kprintln!("[win-agent] unsupported protocol version {proto_ver} — resetting");
+                    self.tcp.force_reset();
+                    self.handle_disconnect(binding);
+                    return;
+                }
+                let sgen = if self.last_win_session == Some((win_session_id, user_sid_hash))
+                    && let Some(existing) = self.active_session_gen
+                {
+                    existing
+                } else {
+                    self.session_gen_counter = self.session_gen_counter.saturating_add(1);
+                    self.last_win_session = Some((win_session_id, user_sid_hash));
+                    SessionGen(self.session_gen_counter)
+                };
+                self.agent_gen_counter = self.agent_gen_counter.saturating_add(1);
+                let agen = AgentGen(self.agent_gen_counter);
+                self.active_session_gen = Some(sgen);
+                self.active_agent_gen = Some(agen);
+
+                if self.ever_connected {
+                    let proofs: Vec<(RunId, WindowContinuityProof)> = live_windows
+                        .into_iter()
+                        .map(|(rid, p)| (RunId(rid), p))
+                        .collect();
+                    let receipts: Vec<RequestId> =
+                        completed_receipts.into_iter().map(RequestId).collect();
+                    let summary = self
+                        .ctrl
+                        .on_agent_reconnected(sgen, agen, &proofs, &receipts);
+                    if let Some(b) = binding {
+                        for retired in &summary.retired_host_ids {
+                            if let Some(pos) =
+                                self.local_to_host.iter().position(|l| l.host_id == *retired)
+                            {
+                                let link = self.local_to_host.swap_remove(pos);
+                                let unmap = build_unmap_meta(link.local_win_id, link.host_token);
+                                let _ = live_window::handle_meta_v2_result(b, &unmap);
+                            }
+                        }
+                    }
+                    for survived in &summary.survived_host_ids {
+                        if let Some(link) =
+                            self.local_to_host.iter().find(|l| l.host_id == *survived)
+                        {
+                            let min_commit_seq = binding
+                                .map_or(0, |b| live_window::v2_newest_commit_seq(b, link.host_id));
+                            let mapped = AgentFrame::WinMapped {
+                                local_win_id: link.local_win_id,
+                                host_id: link.host_id.0,
+                                host_token: link.host_token,
+                                min_commit_seq,
+                            };
+                            let _ = self.tcp.send_urgent(&mapped.encode(), now_ns);
+                        }
+                    }
+                    kprintln!(
+                        "[win-agent] reconnected gen={} session={} survived={} retired={} fresh={}",
+                        agen.0,
+                        sgen.0,
+                        summary.survived_host_ids.len(),
+                        summary.retired_host_ids.len(),
+                        summary.fresh_host_ids.len(),
+                    );
+                } else {
+                    self.ever_connected = true;
+                    self.ctrl.on_agent_connected(sgen, agen);
+                    kprintln!(
+                        "[win-agent] connected gen={} session={} (win_session={} caps={:#x})",
+                        agen.0,
+                        sgen.0,
+                        win_session_id,
+                        caps & FIRST_PROOF_HOST_CAPS
+                    );
+                }
+                let ack = AgentFrame::HelloAck {
+                    agent_gen: agen.0,
+                    caps: caps & FIRST_PROOF_HOST_CAPS,
+                };
+                let _ = self.tcp.send_urgent(&ack.encode(), now_ns);
+            }
+            AgentFrame::SessionState {
+                state,
+                win_session_id,
+                user_sid_hash,
+            } => {
+                let (Some(sgen), Some(agen)) = (self.active_session_gen, self.active_agent_gen)
+                else {
+                    return;
+                };
+                if self.last_win_session != Some((win_session_id, user_sid_hash)) {
+                    self.ctrl.on_session_locked();
+                    return;
+                }
+                match state {
+                    GuestSessionState::DesktopReadyUnlocked => {
+                        if self.ctrl.on_desktop_ready(sgen, agen, true) {
+                            kprintln!(
+                                "[win-agent] DesktopReadyUnlocked (gen={} session={} owner={:?})",
+                                agen.0,
+                                sgen.0,
+                                self.ctrl.input_owner()
+                            );
+                        }
+                    }
+                    GuestSessionState::Locked
+                    | GuestSessionState::SigningOut
+                    | GuestSessionState::AwaitingSignIn => {
+                        self.ctrl.on_session_locked();
+                        kprintln!("[win-agent] session state -> {state:?} (locked/masked)");
+                    }
+                }
+            }
+            AgentFrame::WinMeta { meta, proof } => {
+                let (Some(b), Some(sgen)) = (binding, self.active_session_gen) else {
+                    return;
+                };
+                match live_window::handle_meta_v2_result(b, &meta) {
+                    MetaResultV2::Mapped {
+                        host_id,
+                        host_token,
+                    } => {
+                        self.ctrl.register_mapped_window(
+                            host_id,
+                            RunId(u64::from(meta.launch_id)),
+                            sgen,
+                            proof,
+                        );
+                        self.local_to_host
+                            .retain(|l| l.local_win_id != meta.local_win_id);
+                        self.local_to_host.push(MappedWinLink {
+                            local_win_id: meta.local_win_id,
+                            host_id,
+                            host_token,
+                        });
+                        let reply = AgentFrame::WinMapped {
+                            local_win_id: meta.local_win_id,
+                            host_id: host_id.0,
+                            host_token,
+                            min_commit_seq: 0,
+                        };
+                        let _ = self.tcp.send_urgent(&reply.encode(), now_ns);
+                        kprintln!(
+                            "[win-agent] mapped local={} host={} launch={} kind={} modal={} title='{}'",
+                            meta.local_win_id,
+                            host_id.0,
+                            meta.launch_id,
+                            meta.kind,
+                            meta.modal_scope,
+                            meta.title_str()
+                        );
+                    }
+                    MetaResultV2::Unmapped(host_id) => {
+                        self.local_to_host.retain(|l| l.host_id != host_id);
+                        self.ctrl.unmap_window(host_id);
+                        kprintln!(
+                            "[win-agent] unmapped local={} host={}",
+                            meta.local_win_id,
+                            host_id.0
+                        );
+                    }
+                    MetaResultV2::Updated(_)
+                    | MetaResultV2::StartMove(_)
+                    | MetaResultV2::StartResize { .. }
+                    | MetaResultV2::AckedConfigure { .. }
+                    | MetaResultV2::Rejected => {}
+                }
+            }
+            AgentFrame::WinFrame {
+                local_win_id,
+                host_token,
+                commit_seq,
+                width,
+                height,
+                encoding,
+                data,
+            } => {
+                if self.ctrl.previews_masked() {
+                    return;
+                }
+                let Some(b) = binding else {
+                    return;
+                };
+                let Some(rgba) = decode_frame_to_rgba8(width, height, encoding, &data) else {
+                    return;
+                };
+                let desc = PresentV2 {
+                    version: WM_V2_VERSION,
+                    local_win_id,
+                    host_token,
+                    commit_seq,
+                    pixels_gva: 1,
+                    pixel_format: PixelFormatV2::Xrgb8888 as u32,
+                    stride_bytes: width.saturating_mul(4),
+                    raster_w: width,
+                    raster_h: height,
+                    logical_buffer_w: width,
+                    logical_buffer_h: height,
+                    geom_x: 0,
+                    geom_y: 0,
+                    geom_w: width,
+                    geom_h: height,
+                    opaque_flags: PRESENT_FLAG_OPAQUE,
+                    reserved: 0,
+                };
+                if live_window::present_v2(b, &desc, rgba) == 0 {
+                    self.frames_decoded = self.frames_decoded.saturating_add(1);
+                }
+            }
+            AgentFrame::LaunchResult {
+                req_id,
+                run_id,
+                outcome,
+            } => match outcome {
+                LaunchOutcome::Started { pid } => {
+                    self.launches_succeeded = self.launches_succeeded.saturating_add(1);
+                    kprintln!("[win-agent] launch req={req_id} run={run_id} started pid={pid}");
+                }
+                LaunchOutcome::Adopted { existing_run_id } => {
+                    self.launches_succeeded = self.launches_succeeded.saturating_add(1);
+                    kprintln!(
+                        "[win-agent] launch req={req_id} run={run_id} adopted into run={existing_run_id}"
+                    );
+                }
+                LaunchOutcome::Failed { code, message } => {
+                    self.launches_failed = self.launches_failed.saturating_add(1);
+                    self.last_launch_error = format!("code={code}: {message}");
+                    kprintln!(
+                        "[win-agent] launch req={req_id} run={run_id} failed code={code}: {message}"
+                    );
+                }
+            },
+            AgentFrame::RunExited { run_id, exit_code } => {
+                kprintln!("[win-agent] run={run_id} exited code={exit_code}");
+            }
+            AgentFrame::Heartbeat { millis } => {
+                let ack = AgentFrame::HeartbeatAck { millis };
+                let _ = self.tcp.send_urgent(&ack.encode(), now_ns);
+            }
+            AgentFrame::HelloAck { .. }
+            | AgentFrame::WinMapped { .. }
+            | AgentFrame::WinEvent { .. }
+            | AgentFrame::LaunchApp { .. }
+            | AgentFrame::HeartbeatAck { .. } => {}
+        }
+    }
+}
+
+fn build_unmap_meta(local_win_id: u32, host_token: u64) -> WindowMetaV2 {
+    WindowMetaV2 {
+        version: WM_V2_VERSION,
+        op: MetaOpV2::Unmap as u32,
+        local_win_id,
+        parent_local_id: 0,
+        launch_id: 0,
+        kind: 0,
+        modal_scope: 0,
+        flags: 0,
+        min_w: 0,
+        min_h: 0,
+        max_w: 0,
+        max_h: 0,
+        anchor_x: 0,
+        anchor_y: 0,
+        anchor_w: 0,
+        anchor_h: 0,
+        host_token,
+        configure_serial: 0,
+        title: [0u8; 64],
+        app_id: [0u8; 48],
+        reserved: [0u8; 8],
+    }
+}

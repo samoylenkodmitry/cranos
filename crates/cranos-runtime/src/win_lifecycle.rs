@@ -384,6 +384,11 @@ pub enum EnvPhase {
     Stopped,
     Booting,
     AwaitingSignIn,
+    /// Agent socket connected and handshaked, waiting for positive unlocked `DesktopReady`.
+    AgentConnectedAwaitingDesktop {
+        session_gen: SessionGen,
+        agent_gen: AgentGen,
+    },
     Ready {
         session_gen: SessionGen,
         agent_gen: AgentGen,
@@ -395,6 +400,17 @@ pub enum EnvPhase {
         session_gen: SessionGen,
     },
     ShuttingDownGraceful,
+}
+
+/// Pending per-app launch queued while the Windows environment is booting, locked, or awaiting
+/// unlocked `DesktopReady`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAppLaunch {
+    pub req_id: RequestId,
+    pub run_id: RunId,
+    pub exe_path: String,
+    pub args: Vec<String>,
+    pub working_dir: String,
 }
 
 /// Lifecycle state of a single file-open request (`RequestId`).
@@ -468,11 +484,14 @@ pub struct WindowsEnvController {
     phase: EnvPhase,
     input_owner: InputOwner,
     previews_masked: bool,
+    host_file_grants_enabled: bool,
     held_desktop_keys: BTreeSet<u32>,
     held_agent_keys: BTreeSet<u32>,
     active_grants: BTreeSet<(RunId, GrantId)>,
     windows: Vec<ManagedWin32Window>,
     requests: Vec<FileRequest>,
+    queued_launches: Vec<PendingAppLaunch>,
+    queued_closes: Vec<(AgentGen, HostWindowId)>,
     coalesced_raises: Vec<RunId>,
     next_req_id: u64,
     next_grant_id: u64,
@@ -486,16 +505,37 @@ impl WindowsEnvController {
             phase: EnvPhase::Booting,
             input_owner: InputOwner::None,
             previews_masked: false,
+            host_file_grants_enabled: false,
             held_desktop_keys: BTreeSet::new(),
             held_agent_keys: BTreeSet::new(),
             active_grants: BTreeSet::new(),
             windows: Vec::new(),
             requests: Vec::new(),
+            queued_launches: Vec::new(),
+            queued_closes: Vec::new(),
             coalesced_raises: Vec::new(),
             next_req_id: 1,
             next_grant_id: 1,
             next_host_id: 2000,
         }
+    }
+
+    pub const fn host_file_grants_enabled(&self) -> bool {
+        self.host_file_grants_enabled
+    }
+
+    /// Explicitly enables or disables host file grants. The first vertical Windows proof keeps
+    /// host file grants disabled (`false`) until verified agent identity and session handoff exist.
+    pub fn set_host_file_grants_enabled(&mut self, enabled: bool) {
+        self.host_file_grants_enabled = enabled;
+    }
+
+    pub fn queued_launches(&self) -> &[PendingAppLaunch] {
+        &self.queued_launches
+    }
+
+    pub fn queued_closes(&self) -> &[(AgentGen, HostWindowId)] {
+        &self.queued_closes
     }
 
     pub const fn phase(&self) -> EnvPhase {
@@ -537,8 +577,46 @@ impl WindowsEnvController {
         &self.coalesced_raises
     }
 
-    /// Opens initial authenticated session `(session_gen, agent_gen)`.
+    /// Records initial agent connection `(session_gen, agent_gen)` in
+    /// [`EnvPhase::AgentConnectedAwaitingDesktop`]. Does NOT mark the environment `Ready` or grant
+    /// `InputOwner::MultiWindowAgent` until an explicit unlocked matching [`Self::on_desktop_ready`]
+    /// arrives.
     pub fn on_agent_connected(&mut self, session_gen: SessionGen, agent_gen: AgentGen) {
+        self.phase = EnvPhase::AgentConnectedAwaitingDesktop {
+            session_gen,
+            agent_gen,
+        };
+        self.previews_masked = false;
+    }
+
+    /// Applies a positive `DesktopReady` signal from the connected agent.
+    /// Transitions to [`EnvPhase::Ready`] ONLY when `unlocked == true` and `(session_gen,
+    /// agent_gen)` matches the active connected agent; otherwise locks or ignores stale events.
+    pub fn on_desktop_ready(
+        &mut self,
+        session_gen: SessionGen,
+        agent_gen: AgentGen,
+        unlocked: bool,
+    ) -> bool {
+        let matches_active = match self.phase {
+            EnvPhase::AgentConnectedAwaitingDesktop {
+                session_gen: sg,
+                agent_gen: ag,
+            }
+            | EnvPhase::Ready {
+                session_gen: sg,
+                agent_gen: ag,
+            } => sg == session_gen && ag == agent_gen,
+            EnvPhase::Locked { session_gen: sg } => sg == session_gen,
+            _ => false,
+        };
+        if !matches_active {
+            return false;
+        }
+        if !unlocked {
+            self.on_session_locked();
+            return false;
+        }
         self.phase = EnvPhase::Ready {
             session_gen,
             agent_gen,
@@ -547,6 +625,126 @@ impl WindowsEnvController {
         if self.input_owner == InputOwner::None {
             self.input_owner = InputOwner::MultiWindowAgent(agent_gen);
         }
+        true
+    }
+
+    /// Queues an individual Windows application launch (held until [`EnvPhase::Ready`]).
+    pub fn enqueue_app_launch(
+        &mut self,
+        run_id: RunId,
+        exe_path: impl Into<String>,
+        args: Vec<String>,
+        working_dir: impl Into<String>,
+    ) -> RequestId {
+        let req_id = RequestId(self.next_req_id);
+        self.next_req_id += 1;
+        self.queued_launches.push(PendingAppLaunch {
+            req_id,
+            run_id,
+            exe_path: exe_path.into(),
+            args,
+            working_dir: working_dir.into(),
+        });
+        req_id
+    }
+
+    /// Peeks the next queued app launch ONLY when the session is unlocked and [`EnvPhase::Ready`].
+    /// Callers must call [`Self::pop_ready_launch`] only after the wire send succeeds so TX
+    /// backpressure never silently drops a pending launch.
+    pub fn peek_ready_launch(&self) -> Option<&PendingAppLaunch> {
+        if !matches!(self.phase, EnvPhase::Ready { .. }) {
+            return None;
+        }
+        self.queued_launches.first()
+    }
+
+    /// Removes the front queued app launch once it has been accepted by the transport.
+    pub fn pop_ready_launch(&mut self) -> Option<PendingAppLaunch> {
+        if !matches!(self.phase, EnvPhase::Ready { .. }) || self.queued_launches.is_empty() {
+            return None;
+        }
+        Some(self.queued_launches.remove(0))
+    }
+
+    /// Drains queued app launches ONLY when the session is unlocked and [`EnvPhase::Ready`].
+    pub fn drain_ready_launches(&mut self) -> Vec<PendingAppLaunch> {
+        if !matches!(self.phase, EnvPhase::Ready { .. }) {
+            return Vec::new();
+        }
+        core::mem::take(&mut self.queued_launches)
+    }
+
+    /// Queues a graceful close targeting `host_id` bound to the active `AgentGen`.
+    pub fn enqueue_close_request(&mut self, host_id: HostWindowId) -> bool {
+        let EnvPhase::Ready { agent_gen, .. } = self.phase else {
+            return false;
+        };
+        if !self
+            .windows
+            .iter()
+            .any(|w| w.host_id == host_id && !w.disabled_placeholder)
+        {
+            return false;
+        }
+        self.queued_closes.push((agent_gen, host_id));
+        true
+    }
+
+    /// Drains queued graceful closes belonging to the current ready `AgentGen`.
+    pub fn drain_ready_closes(&mut self) -> Vec<HostWindowId> {
+        let EnvPhase::Ready { agent_gen, .. } = self.phase else {
+            return Vec::new();
+        };
+        let mut ready = Vec::new();
+        self.queued_closes.retain(|&(ag, hid)| {
+            if ag == agent_gen {
+                ready.push(hid);
+                false
+            } else {
+                false
+            }
+        });
+        ready
+    }
+
+    /// Guarded file-grant enqueue returning `Err` when host file grants are disabled (the default
+    /// for the first trusted-guest-session proof).
+    pub fn try_enqueue_file_request(
+        &mut self,
+        run_id: RunId,
+        session_gen: SessionGen,
+        path: impl Into<String>,
+    ) -> Result<(RequestId, GrantId), &'static str> {
+        if !self.host_file_grants_enabled {
+            return Err("Host file grants are disabled until Windows agent identity and session handoff are verified.");
+        }
+        Ok(self.enqueue_file_request(run_id, session_gen, path))
+    }
+
+    /// Maps a live top-level Win32 window with an externally allocated shell [`HostWindowId`]
+    /// (keeping `live_window` as the single authoritative ID allocator across all providers).
+    pub fn register_mapped_window(
+        &mut self,
+        host_id: HostWindowId,
+        run_id: RunId,
+        session_gen: SessionGen,
+        proof: WindowContinuityProof,
+    ) {
+        self.windows.retain(|w| w.host_id != host_id);
+        self.windows.push(ManagedWin32Window {
+            host_id,
+            run_id,
+            session_gen,
+            proof,
+            disabled_placeholder: false,
+        });
+    }
+
+    /// Removes an unmapped top-level Win32 window from the active controller table.
+    pub fn unmap_window(&mut self, host_id: HostWindowId) -> bool {
+        let before = self.windows.len();
+        self.windows.retain(|w| w.host_id != host_id);
+        self.windows.len() != before
     }
 
     /// Maps a live top-level Win32 window with its stamped continuity proof.
@@ -611,7 +809,8 @@ impl WindowsEnvController {
     ///   cannot receive synthetic releases).
     pub fn on_agent_disconnected(&mut self) {
         let session_gen = match self.phase {
-            EnvPhase::Ready { session_gen, .. }
+            EnvPhase::AgentConnectedAwaitingDesktop { session_gen, .. }
+            | EnvPhase::Ready { session_gen, .. }
             | EnvPhase::Locked { session_gen }
             | EnvPhase::Degraded { session_gen } => session_gen,
             _ => return,
@@ -621,6 +820,8 @@ impl WindowsEnvController {
             self.input_owner = InputOwner::None;
         }
         self.held_agent_keys.clear();
+        // Discard any undelivered close requests bound to the dropped agent generation.
+        self.queued_closes.clear();
         for w in &mut self.windows {
             w.disabled_placeholder = true;
         }
@@ -682,7 +883,10 @@ impl WindowsEnvController {
     /// Same-user lock: masks pixels in previews/CranVR and suspends agent input & handoffs.
     pub fn on_session_locked(&mut self) {
         let session_gen = match self.phase {
-            EnvPhase::Ready { session_gen, .. } | EnvPhase::Degraded { session_gen } => session_gen,
+            EnvPhase::AgentConnectedAwaitingDesktop { session_gen, .. }
+            | EnvPhase::Ready { session_gen, .. }
+            | EnvPhase::Locked { session_gen }
+            | EnvPhase::Degraded { session_gen } => session_gen,
             _ => return,
         };
         self.phase = EnvPhase::Locked { session_gen };
@@ -691,6 +895,7 @@ impl WindowsEnvController {
             self.input_owner = InputOwner::None;
         }
         self.held_agent_keys.clear();
+        self.queued_closes.clear();
     }
 
     /// Reconnects a fresh agent generation `agent_gen` for `session_gen`, reconciling windows via
@@ -704,17 +909,19 @@ impl WindowsEnvController {
         completed_receipts: &[RequestId],
     ) -> ReconcileSummary {
         let prev_session = match self.phase {
-            EnvPhase::Ready { session_gen: s, .. }
+            EnvPhase::AgentConnectedAwaitingDesktop { session_gen: s, .. }
+            | EnvPhase::Ready { session_gen: s, .. }
             | EnvPhase::Locked { session_gen: s }
             | EnvPhase::Degraded { session_gen: s } => Some(s),
             _ => None,
         };
         let same_session = prev_session == Some(session_gen);
-        self.phase = EnvPhase::Ready {
+        self.phase = EnvPhase::AgentConnectedAwaitingDesktop {
             session_gen,
             agent_gen,
         };
         self.previews_masked = false;
+        self.queued_closes.clear();
 
         let mut summary = ReconcileSummary {
             survived_host_ids: Vec::new(),
@@ -732,6 +939,7 @@ impl WindowsEnvController {
                 .extend(self.windows.iter().map(|w| w.host_id));
             self.windows.clear();
             self.requests.retain(|r| r.session_gen == session_gen);
+            self.queued_launches.clear();
             self.active_grants.clear();
             for &(run_id, proof) in live_windows {
                 let hid = self.map_window(run_id, session_gen, proof);
@@ -880,13 +1088,84 @@ impl WindowsEnvController {
     }
 }
 
-/// Parsed backing classification of an actively running UEFI/Windows VM instance.
+/// Parsed backing and profile identity of an actively running UEFI/Windows VM instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveWindowsBacking {
-    /// Single CranOS-managed Windows image path (e.g. `vol0:/cranos/win11.img`).
-    ManagedImage(String),
-    /// Temporary physical disks (`auto`, `disk:*`, `nvme*`), empty disk, or mixed/multi-disk set.
-    PhysicalOrMixed,
+    /// CranOS-managed Windows image bound to an exact profile, overlay, base revision, sharing
+    /// mode, and whether the VM-private multi-window agent endpoint is active.
+    ManagedImage {
+        profile_id: String,
+        image_path: String,
+        overlay_id: String,
+        base_rev_tag: String,
+        shared: bool,
+        agent_enabled: bool,
+    },
+    /// Temporary physical partition backing bound to an exact profile, partition, overlay,
+    /// sharing mode, and agent capability.
+    PhysicalPartitionEphemeral {
+        profile_id: String,
+        disk_id: u32,
+        partition_guid: [u8; 16],
+        overlay_id: String,
+        shared: bool,
+        agent_enabled: bool,
+    },
+    /// Explicitly selected whole-disk/mixed desktop VM (never silently reused by individual app launches).
+    LegacyWholeDisk { disk_spec: String },
+}
+
+impl ActiveWindowsBacking {
+    /// Convenience constructor for an agent-enabled shared managed image.
+    pub fn managed_shared(
+        profile_id: impl Into<String>,
+        image_path: impl Into<String>,
+        overlay_id: impl Into<String>,
+        base_rev_tag: impl Into<String>,
+    ) -> Self {
+        Self::ManagedImage {
+            profile_id: profile_id.into(),
+            image_path: image_path.into(),
+            overlay_id: overlay_id.into(),
+            base_rev_tag: base_rev_tag.into(),
+            shared: true,
+            agent_enabled: true,
+        }
+    }
+
+    /// Convenience constructor for a desktop-only (no agent) managed image VM.
+    pub fn managed_desktop_only(
+        profile_id: impl Into<String>,
+        image_path: impl Into<String>,
+        overlay_id: impl Into<String>,
+        base_rev_tag: impl Into<String>,
+    ) -> Self {
+        Self::ManagedImage {
+            profile_id: profile_id.into(),
+            image_path: image_path.into(),
+            overlay_id: overlay_id.into(),
+            base_rev_tag: base_rev_tag.into(),
+            shared: true,
+            agent_enabled: false,
+        }
+    }
+
+    /// Convenience constructor for an agent-enabled dedicated managed image (never shared).
+    pub fn managed_dedicated(
+        profile_id: impl Into<String>,
+        image_path: impl Into<String>,
+        overlay_id: impl Into<String>,
+        base_rev_tag: impl Into<String>,
+    ) -> Self {
+        Self::ManagedImage {
+            profile_id: profile_id.into(),
+            image_path: image_path.into(),
+            overlay_id: overlay_id.into(),
+            base_rev_tag: base_rev_tag.into(),
+            shared: false,
+            agent_enabled: true,
+        }
+    }
 }
 
 /// Result of validating whether a Windows launch request may reuse the active UEFI VM.
@@ -894,7 +1173,7 @@ pub enum ActiveWindowsBacking {
 pub enum WindowsReuseDecision {
     /// No Windows VM is currently running; proceed with cold boot validation.
     ColdStart,
-    /// An already-running Windows VM matches the exact requested backing boundary; safe to reuse.
+    /// An already-running Windows VM matches the exact requested profile & backing boundary; safe to reuse.
     ReuseActive,
 }
 
@@ -903,16 +1182,28 @@ fn is_physical_disk_token(tok: &str) -> bool {
     lower == "auto" || lower.starts_with("disk:") || lower.starts_with("nvme")
 }
 
-/// Classifies a UEFI VM `disk_spec` matching `UefiDiskSet::open` semantics:
+/// Classifies a raw UEFI VM `disk_spec` matching `UefiDiskSet::open` semantics:
 /// only a single non-physical managed image path qualifies as [`ActiveWindowsBacking::ManagedImage`];
 /// `auto` (any case), `disk:*`, `nvme*`, empty, and multi-disk/mixed comma lists classify as
-/// [`ActiveWindowsBacking::PhysicalOrMixed`].
+/// [`ActiveWindowsBacking::LegacyWholeDisk`].
 pub fn classify_uefi_disk_spec(disk_spec: Option<&str>) -> ActiveWindowsBacking {
+    classify_uefi_disk_spec_with_mode(disk_spec, false)
+}
+
+/// Classifies a raw UEFI VM `disk_spec` together with whether the VM-private agent endpoint is enabled.
+pub fn classify_uefi_disk_spec_with_mode(
+    disk_spec: Option<&str>,
+    agent_enabled: bool,
+) -> ActiveWindowsBacking {
     let Some(raw) = disk_spec.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ActiveWindowsBacking::PhysicalOrMixed;
+        return ActiveWindowsBacking::LegacyWholeDisk {
+            disk_spec: String::new(),
+        };
     };
     if is_physical_disk_token(raw) {
-        return ActiveWindowsBacking::PhysicalOrMixed;
+        return ActiveWindowsBacking::LegacyWholeDisk {
+            disk_spec: String::from(raw),
+        };
     }
     let parts: Vec<&str> = raw
         .split(',')
@@ -920,35 +1211,146 @@ pub fn classify_uefi_disk_spec(disk_spec: Option<&str>) -> ActiveWindowsBacking 
         .filter(|s| !s.is_empty())
         .collect();
     if parts.len() != 1 || is_physical_disk_token(parts[0]) {
-        return ActiveWindowsBacking::PhysicalOrMixed;
+        return ActiveWindowsBacking::LegacyWholeDisk {
+            disk_spec: String::from(raw),
+        };
     }
-    ActiveWindowsBacking::ManagedImage(String::from(parts[0]))
+    ActiveWindowsBacking::ManagedImage {
+        profile_id: String::from("win11_shared"),
+        image_path: String::from(parts[0]),
+        overlay_id: String::from("win11_shared.overlay"),
+        base_rev_tag: String::from("unpinned"),
+        shared: true,
+        agent_enabled,
+    }
 }
 
-/// Verifies that an active Windows VM matches the exact requested backing boundary before reusing it.
-/// Prevents a managed Windows app (or file handoff) from silently substituting an active
-/// temporary Physical Windows Desktop, mixed disk set, or a different managed image.
+/// Verifies that an active Windows VM matches the exact requested profile and resolved backing
+/// boundary before reusing it:
+/// - Managed app launches require matching `profile_id`, `image_path`, `overlay_id`, `base_rev_tag`,
+///   and `shared == true` on both sides.
+/// - Temporary physical partition launches require matching `profile_id`, `disk_id`,
+///   `partition_guid`, `overlay_id`, and `shared == true` on both sides.
+/// - A dedicated launch (`shared == false`) NEVER silently attaches to a running VM — it returns a
+///   clear busy error until multi-VM support exists.
+/// - An explicit whole-disk desktop VM matches only an identical explicit whole-disk desktop request.
 pub fn check_running_windows_reuse(
     active: Option<&ActiveWindowsBacking>,
     requested: &ActiveWindowsBacking,
 ) -> Result<WindowsReuseDecision, &'static str> {
+    let Some(active) = active else {
+        return Ok(WindowsReuseDecision::ColdStart);
+    };
     match (active, requested) {
-        (None, _) => Ok(WindowsReuseDecision::ColdStart),
         (
-            Some(ActiveWindowsBacking::ManagedImage(active_img)),
-            ActiveWindowsBacking::ManagedImage(req_img),
-        ) if active_img == req_img => Ok(WindowsReuseDecision::ReuseActive),
-        (Some(ActiveWindowsBacking::ManagedImage(_)), ActiveWindowsBacking::ManagedImage(_)) => {
-            Err("A different managed Windows image is currently running; stop it before launching this Windows app.")
+            ActiveWindowsBacking::ManagedImage {
+                profile_id: ap,
+                image_path: ai,
+                overlay_id: ao,
+                base_rev_tag: ab,
+                shared: ash,
+                agent_enabled: a_ag,
+            },
+            ActiveWindowsBacking::ManagedImage {
+                profile_id: rp,
+                image_path: ri,
+                overlay_id: ro,
+                base_rev_tag: rb,
+                shared: rsh,
+                agent_enabled: r_ag,
+            },
+        ) => {
+            if *r_ag && !*a_ag {
+                return Err(
+                    "Busy: a desktop-only Windows 11 VM (without multi-window agent) is running; stop it before launching an individual Windows app.",
+                );
+            }
+            if *a_ag != *r_ag {
+                return Err(
+                    "Busy: a Windows 11 multi-window app VM is running; stop it before opening a desktop-only VM.",
+                );
+            }
+            if !ash || !rsh {
+                return Err(
+                    "Busy: a Windows 11 VM is already running; stop it before launching a dedicated Windows app.",
+                );
+            }
+            if ap == rp && ai == ri && ao == ro && ab == rb {
+                Ok(WindowsReuseDecision::ReuseActive)
+            } else {
+                Err(
+                    "Busy: a different managed Windows profile, overlay, or base revision is currently running; stop it first.",
+                )
+            }
         }
-        (Some(ActiveWindowsBacking::PhysicalOrMixed), ActiveWindowsBacking::ManagedImage(_)) => {
-            Err("Temporary Physical Windows Desktop (or mixed disk VM) is running; stop it before launching a managed Windows app or delivering files to it.")
+        (
+            ActiveWindowsBacking::PhysicalPartitionEphemeral {
+                profile_id: ap,
+                disk_id: ad,
+                partition_guid: ag,
+                overlay_id: ao,
+                shared: ash,
+                agent_enabled: a_ag,
+            },
+            ActiveWindowsBacking::PhysicalPartitionEphemeral {
+                profile_id: rp,
+                disk_id: rd,
+                partition_guid: rg,
+                overlay_id: ro,
+                shared: rsh,
+                agent_enabled: r_ag,
+            },
+        ) => {
+            if *r_ag && !*a_ag {
+                return Err(
+                    "Busy: a desktop-only temporary physical Windows VM (without multi-window agent) is running; stop it first.",
+                );
+            }
+            if *a_ag != *r_ag {
+                return Err(
+                    "Busy: a temporary physical Windows VM with a different agent mode is running; stop it first.",
+                );
+            }
+            if !ash || !rsh {
+                return Err(
+                    "Busy: a Windows 11 VM is already running; stop it before launching a dedicated Windows app.",
+                );
+            }
+            if ap == rp && ad == rd && ag == rg && ao == ro {
+                Ok(WindowsReuseDecision::ReuseActive)
+            } else {
+                Err(
+                    "Busy: a different temporary physical Windows profile, partition, or overlay is currently running; stop it first.",
+                )
+            }
         }
-        (Some(ActiveWindowsBacking::ManagedImage(_)), ActiveWindowsBacking::PhysicalOrMixed) => {
-            Err("A managed Windows 11 VM is already running; stop it before opening the temporary Physical Windows Desktop.")
+        (
+            ActiveWindowsBacking::LegacyWholeDisk { disk_spec: ad },
+            ActiveWindowsBacking::LegacyWholeDisk { disk_spec: rd },
+        ) => {
+            if ad == rd {
+                Ok(WindowsReuseDecision::ReuseActive)
+            } else {
+                Err(
+                    "Busy: a different explicit Windows desktop disk set is currently running; stop it first.",
+                )
+            }
         }
-        (Some(ActiveWindowsBacking::PhysicalOrMixed), ActiveWindowsBacking::PhysicalOrMixed) => {
-            Ok(WindowsReuseDecision::ReuseActive)
-        }
+        (ActiveWindowsBacking::LegacyWholeDisk { .. }, _) => Err(
+            "Temporary Physical Windows Desktop (or mixed disk VM) is running; stop it before launching an individual Windows app.",
+        ),
+        (_, ActiveWindowsBacking::LegacyWholeDisk { .. }) => Err(
+            "A Windows 11 app environment is already running; stop it before opening the explicit whole-disk Windows Desktop.",
+        ),
+        (
+            ActiveWindowsBacking::ManagedImage { .. },
+            ActiveWindowsBacking::PhysicalPartitionEphemeral { .. },
+        )
+        | (
+            ActiveWindowsBacking::PhysicalPartitionEphemeral { .. },
+            ActiveWindowsBacking::ManagedImage { .. },
+        ) => Err(
+            "Busy: a Windows 11 VM with a different backing mode is currently running; stop it first.",
+        ),
     }
 }

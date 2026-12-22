@@ -1,10 +1,15 @@
+use cranos_runtime::app_model::{
+    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, DEFAULT_WIN11_IMAGE_PATH,
+    is_windows_vm_profile, resolve_windows_placement,
+};
+use cranos_runtime::system_config::LaunchPersistence;
 use cranos_runtime::win_lifecycle::{
     AccessBoundaryLevel, ActiveWindowsBacking, AgentGen, AtomicImportManager, BaseRevision, EnvId,
     EnvPhase, FileRequestState, ImageOrigin, InputOwner, InputRouteResult, LauncherAction, RunId,
     SessionGen, StorageLeaseTable, StorageMountError, WindowContinuityProof, WindowsBackingMode,
     WindowsEnvController, WindowsReuseDecision, check_running_windows_reuse,
-    classify_uefi_disk_spec, derive_access_boundary, resolve_launcher_action,
-    validate_persistent_overlay,
+    classify_uefi_disk_spec, classify_uefi_disk_spec_with_mode, derive_access_boundary,
+    resolve_launcher_action, validate_persistent_overlay,
 };
 use cranos_runtime::win_platform::VirtualHpet;
 
@@ -144,7 +149,37 @@ fn failure_trace_ctrl_held_disconnect_recovery_desktop_dismiss_notice_and_safe_r
     assert_eq!(ctrl.queued_raises(), &[r1]);
 
     ctrl.on_agent_connected(s1, a1);
+    assert_eq!(
+        ctrl.phase(),
+        EnvPhase::AgentConnectedAwaitingDesktop {
+            session_gen: s1,
+            agent_gen: a1
+        }
+    );
+    assert_eq!(ctrl.input_owner(), InputOwner::None);
+    // Stale or locked DesktopReady must NOT mark the environment Ready.
+    assert!(!ctrl.on_desktop_ready(s1, a2, true));
+    assert!(!ctrl.on_desktop_ready(s1, a1, false));
+    assert_eq!(ctrl.phase(), EnvPhase::Locked { session_gen: s1 });
+    assert!(ctrl.previews_masked());
+    // Unlocked matching DesktopReady promotes to Ready and hands input to MultiWindowAgent.
+    assert!(ctrl.on_desktop_ready(s1, a1, true));
+    assert_eq!(
+        ctrl.phase(),
+        EnvPhase::Ready {
+            session_gen: s1,
+            agent_gen: a1
+        }
+    );
     assert_eq!(ctrl.input_owner(), InputOwner::MultiWindowAgent(a1));
+
+    // Host file grants stay disabled by default for the first trusted-guest-session proof.
+    assert!(!ctrl.host_file_grants_enabled());
+    assert!(
+        ctrl.try_enqueue_file_request(r1, s1, "C:\\Users\\s\\blocked.txt")
+            .is_err()
+    );
+    ctrl.set_host_file_grants_enabled(true);
 
     let p1 = WindowContinuityProof {
         hwnd: 0x1001,
@@ -221,6 +256,16 @@ fn failure_trace_ctrl_held_disconnect_recovery_desktop_dismiss_notice_and_safe_r
     assert_eq!(summary.retired_host_ids, vec![h2]);
     assert_eq!(summary.fresh_host_ids.len(), 1);
     assert_eq!(summary.uncertain_requests, vec![q1]);
+    // Reconnect stays in AgentConnectedAwaitingDesktop until unlocked DesktopReady arrives,
+    // and never hijacks RecoveryDesktop.
+    assert_eq!(
+        ctrl.phase(),
+        EnvPhase::AgentConnectedAwaitingDesktop {
+            session_gen: s1,
+            agent_gen: a2
+        }
+    );
+    assert!(ctrl.on_desktop_ready(s1, a2, true));
     // InputOwner stays RecoveryDesktop (NO focus hijack or input duplication!).
     assert_eq!(ctrl.input_owner(), InputOwner::RecoveryDesktop);
     assert_eq!(
@@ -268,10 +313,72 @@ fn failure_trace_ctrl_held_disconnect_recovery_desktop_dismiss_notice_and_safe_r
 
 #[test]
 fn active_temporary_physical_windows_desktop_is_never_substituted_for_managed_app() {
-    let win11 = ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/win11.img"));
-    let other_img = ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/other.img"));
+    let win11 = ActiveWindowsBacking::managed_shared(
+        "win11_shared",
+        "vol0:/cranos/win11.img",
+        "win11_shared.overlay",
+        "unpinned",
+    );
+    let win11_desktop_only = ActiveWindowsBacking::managed_desktop_only(
+        "win11_shared",
+        "vol0:/cranos/win11.img",
+        "win11_shared.overlay",
+        "unpinned",
+    );
+    let other_img = ActiveWindowsBacking::managed_shared(
+        "win11_shared",
+        "vol0:/cranos/other.img",
+        "win11_shared.overlay",
+        "unpinned",
+    );
+    let other_profile = ActiveWindowsBacking::managed_shared(
+        "win11_work",
+        "vol0:/cranos/win11.img",
+        "win11_shared.overlay",
+        "unpinned",
+    );
+    let other_overlay = ActiveWindowsBacking::managed_shared(
+        "win11_shared",
+        "vol0:/cranos/win11.img",
+        "ov-2",
+        "unpinned",
+    );
+    let other_rev = ActiveWindowsBacking::managed_shared(
+        "win11_shared",
+        "vol0:/cranos/win11.img",
+        "win11_shared.overlay",
+        "rev-2",
+    );
+    let dedicated_same_img = ActiveWindowsBacking::managed_dedicated(
+        "win11_shared",
+        "vol0:/cranos/win11.img",
+        "win11_shared.overlay",
+        "unpinned",
+    );
+    let phys_a = ActiveWindowsBacking::PhysicalPartitionEphemeral {
+        profile_id: String::from("win11_temp"),
+        disk_id: 1,
+        partition_guid: [0x11; 16],
+        overlay_id: String::from("tmp-1"),
+        shared: true,
+        agent_enabled: true,
+    };
+    let phys_b = ActiveWindowsBacking::PhysicalPartitionEphemeral {
+        profile_id: String::from("win11_temp"),
+        disk_id: 1,
+        partition_guid: [0x22; 16],
+        overlay_id: String::from("tmp-1"),
+        shared: true,
+        agent_enabled: true,
+    };
+    let whole_disk_0 = ActiveWindowsBacking::LegacyWholeDisk {
+        disk_spec: String::from("disk:0"),
+    };
+    let whole_disk_1 = ActiveWindowsBacking::LegacyWholeDisk {
+        disk_spec: String::from("disk:1"),
+    };
 
-    // All physical/mixed specs classify as PhysicalOrMixed (including `auto`, `AUTO`, and mixed comma lists).
+    // All physical/mixed specs classify as LegacyWholeDisk (including `auto`, `AUTO`, and mixed comma lists).
     for spec in [
         None,
         Some(""),
@@ -284,13 +391,22 @@ fn active_temporary_physical_windows_desktop_is_never_substituted_for_managed_ap
         Some("vol0:/cranos/win_boot_esp.img,disk:0"),
         Some("vol0:/cranos/win_boot_esp.img, vol0:/cranos/win11.img"),
     ] {
-        assert_eq!(
-            classify_uefi_disk_spec(spec),
-            ActiveWindowsBacking::PhysicalOrMixed,
+        assert!(
+            matches!(
+                classify_uefi_disk_spec(spec),
+                ActiveWindowsBacking::LegacyWholeDisk { .. }
+            ),
             "spec={spec:?} must not classify as ManagedImage"
         );
     }
-    assert_eq!(classify_uefi_disk_spec(Some("vol0:/cranos/win11.img")), win11);
+    assert_eq!(
+        classify_uefi_disk_spec(Some("vol0:/cranos/win11.img")),
+        win11_desktop_only
+    );
+    assert_eq!(
+        classify_uefi_disk_spec_with_mode(Some("vol0:/cranos/win11.img"), true),
+        win11
+    );
 
     assert_eq!(
         check_running_windows_reuse(None, &win11),
@@ -300,15 +416,185 @@ fn active_temporary_physical_windows_desktop_is_never_substituted_for_managed_ap
         check_running_windows_reuse(Some(&win11), &win11),
         Ok(WindowsReuseDecision::ReuseActive)
     );
-    // Different managed image MUST NOT be reused.
+    // Desktop-only VM (`agent_enabled: false`) MUST NEVER be reused for an agent app launch!
+    assert!(check_running_windows_reuse(Some(&win11_desktop_only), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&win11), &win11_desktop_only).is_err());
+    // Exact profile, image, overlay, base_rev, and sharing match required:
     assert!(check_running_windows_reuse(Some(&other_img), &win11).is_err());
-    // Active physical or mixed VM MUST NOT be substituted for a managed Windows app.
-    assert!(
-        check_running_windows_reuse(Some(&ActiveWindowsBacking::PhysicalOrMixed), &win11).is_err()
+    assert!(check_running_windows_reuse(Some(&other_profile), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&other_overlay), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&other_rev), &win11).is_err());
+    // Dedicated launch (`shared == false`) NEVER silently attaches to any running VM!
+    assert!(check_running_windows_reuse(Some(&win11), &dedicated_same_img).is_err());
+    assert!(check_running_windows_reuse(Some(&dedicated_same_img), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&dedicated_same_img), &dedicated_same_img).is_err());
+    // Two different physical partitions or whole-disk sets are never conflated!
+    assert_eq!(
+        check_running_windows_reuse(Some(&phys_a), &phys_a),
+        Ok(WindowsReuseDecision::ReuseActive)
     );
-    assert!(
-        check_running_windows_reuse(Some(&win11), &ActiveWindowsBacking::PhysicalOrMixed).is_err()
+    assert!(check_running_windows_reuse(Some(&phys_a), &phys_b).is_err());
+    assert!(check_running_windows_reuse(Some(&phys_a), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&whole_disk_0), &whole_disk_1).is_err());
+    assert_eq!(
+        check_running_windows_reuse(Some(&whole_disk_0), &whole_disk_0),
+        Ok(WindowsReuseDecision::ReuseActive)
     );
+    // Active whole-disk desktop MUST NOT be substituted for a managed Windows app or vice versa.
+    assert!(check_running_windows_reuse(Some(&whole_disk_0), &win11).is_err());
+    assert!(check_running_windows_reuse(Some(&win11), &whole_disk_0).is_err());
+}
+
+#[test]
+fn lock_holds_queued_launches_until_unlocked_and_disconnect_drops_stale_closes() {
+    let mut ctrl = WindowsEnvController::new(EnvId(7));
+    let s1 = SessionGen(20);
+    let a1 = AgentGen(1);
+    let a2 = AgentGen(2);
+    let r1 = RunId(301);
+    let r2 = RunId(302);
+
+    // Queue app launch before agent connects: held until unlocked DesktopReady.
+    let q_launch = ctrl.enqueue_app_launch(r1, "notepad.exe", vec![], "");
+    assert_eq!(ctrl.queued_launches().len(), 1);
+    assert!(ctrl.drain_ready_launches().is_empty());
+
+    ctrl.on_agent_connected(s1, a1);
+    assert!(ctrl.drain_ready_launches().is_empty());
+
+    // Lock arrives before DesktopReady: still held!
+    ctrl.on_session_locked();
+    assert_eq!(ctrl.phase(), EnvPhase::Locked { session_gen: s1 });
+    assert!(ctrl.drain_ready_launches().is_empty());
+
+    // Unlock + DesktopReady releases the queued launch once (peek stays pending until popped).
+    assert!(ctrl.on_desktop_ready(s1, a1, true));
+    assert_eq!(ctrl.peek_ready_launch().map(|l| l.req_id), Some(q_launch));
+    assert_eq!(ctrl.queued_launches().len(), 1);
+    let popped = ctrl.pop_ready_launch().expect("pop ready launch");
+    assert_eq!(popped.req_id, q_launch);
+    assert_eq!(popped.run_id, r1);
+    assert!(ctrl.peek_ready_launch().is_none());
+    assert!(ctrl.drain_ready_launches().is_empty());
+
+    // Map window and enqueue a close request, then drop agent before close drains:
+    // stale close bound to A1 MUST be discarded on disconnect and never replayed on A2!
+    let p1 = WindowContinuityProof {
+        hwnd: 0x2001,
+        pid: 5100,
+        process_create_time_100ns: 12345,
+        win_token_prop: 0xDEAD_0001,
+    };
+    let h1 = ctrl.map_window(r1, s1, p1);
+    assert!(ctrl.enqueue_close_request(h1));
+    assert_eq!(ctrl.queued_closes().len(), 1);
+
+    // Enqueue a second launch during Degraded state: held until reconnect + DesktopReady.
+    ctrl.on_agent_disconnected();
+    assert!(ctrl.queued_closes().is_empty());
+    assert!(!ctrl.enqueue_close_request(h1));
+    ctrl.enqueue_app_launch(r2, "calc.exe", vec![], "");
+    assert!(ctrl.drain_ready_launches().is_empty());
+
+    ctrl.on_agent_reconnected(s1, a2, &[(r1, p1)], &[]);
+    assert!(ctrl.drain_ready_launches().is_empty());
+    assert!(ctrl.on_desktop_ready(s1, a2, true));
+    let after_reconnect = ctrl.drain_ready_launches();
+    assert_eq!(after_reconnect.len(), 1);
+    assert_eq!(after_reconnect[0].run_id, r2);
+    assert!(ctrl.drain_ready_closes().is_empty());
+
+    // Fresh close on A2 drains once.
+    assert!(ctrl.enqueue_close_request(h1));
+    assert_eq!(ctrl.drain_ready_closes(), vec![h1]);
+    assert!(ctrl.drain_ready_closes().is_empty());
+}
+
+#[test]
+fn windows_placement_respects_profile_shared_rejects_deleted_or_wine_and_skips_linux_wine_in_any_shared() {
+    let mut linux_wine = ContainerProfile::new_default(
+        String::from("wine_box"),
+        String::from("Wine Box"),
+        String::from("linux-wine.img"),
+    );
+    linux_wine.shared = true;
+    let mut win_shared = ContainerProfile::new_default(
+        String::from("win_main"),
+        String::from("Win11 Main"),
+        String::from("vol0:/cranos/win11.img"),
+    );
+    win_shared.shared = true;
+    let mut win_isolated = ContainerProfile::new_default(
+        String::from("win_bank"),
+        String::from("Win11 Bank"),
+        String::from("vol0:/cranos/win11_bank.img"),
+    );
+    win_isolated.shared = false;
+    win_isolated.persistence = LaunchPersistence::Temporary;
+
+    assert!(!is_windows_vm_profile(&linux_wine));
+    assert!(is_windows_vm_profile(&win_shared));
+    assert!(is_windows_vm_profile(&win_isolated));
+
+    let profiles = vec![linux_wine.clone(), win_shared.clone(), win_isolated.clone()];
+    let mk_app = |target: ContainerTarget| AppRecord {
+        id: String::from("win_notepad"),
+        label: String::from("Notepad"),
+        source: AppSource::Windows,
+        command: String::from("notepad.exe"),
+        backend: AppBackend::Windows11Vm,
+        container_target: target,
+        steam_app_id: None,
+        library_root: None,
+    };
+
+    // 1. Assigned(win_bank) with p.shared == false MUST stay shared == false and refuse ReuseActive!
+    let p_bank = resolve_windows_placement(&mk_app(ContainerTarget::Assigned(String::from("win_bank"))), &profiles)
+        .expect("dedicated assigned win profile");
+    assert!(!p_bank.shared);
+    assert!(p_bank.temporary);
+    assert_eq!(p_bank.overlay_id, "ephemeral:win_bank");
+    let bank_backing = ActiveWindowsBacking::ManagedImage {
+        profile_id: p_bank.profile_id,
+        image_path: p_bank.image_path,
+        overlay_id: p_bank.overlay_id,
+        base_rev_tag: String::from("len=1:hdr=1"),
+        shared: p_bank.shared,
+        agent_enabled: true,
+    };
+    assert!(check_running_windows_reuse(Some(&bank_backing), &bank_backing).is_err());
+
+    // 2. Assigned(deleted) MUST be rejected cleanly (never silently falling back to default image!).
+    assert!(
+        resolve_windows_placement(
+            &mk_app(ContainerTarget::Assigned(String::from("deleted_profile"))),
+            &profiles
+        )
+        .is_err()
+    );
+
+    // 3. Assigned(wine_box) MUST be rejected because linux-wine.img is not a Windows VM image!
+    assert!(
+        resolve_windows_placement(
+            &mk_app(ContainerTarget::Assigned(String::from("wine_box"))),
+            &profiles
+        )
+        .is_err()
+    );
+
+    // 4. AnyShared with linux-wine listed BEFORE vol0:/cranos/win11.img MUST pick win_main, NOT linux-wine!
+    let p_any = resolve_windows_placement(&mk_app(ContainerTarget::AnyShared), &profiles)
+        .expect("any shared picks managed win11 profile");
+    assert_eq!(p_any.profile_id, "win_main");
+    assert_eq!(p_any.image_path, "vol0:/cranos/win11.img");
+    assert!(p_any.shared);
+
+    // 5. AnyShared when NO Windows profile exists keeps explicit default path available.
+    let p_default = resolve_windows_placement(&mk_app(ContainerTarget::AnyShared), &[linux_wine])
+        .expect("unassigned default fallback");
+    assert_eq!(p_default.profile_id, "win11_shared");
+    assert_eq!(p_default.image_path, DEFAULT_WIN11_IMAGE_PATH);
+    assert!(p_default.shared);
 }
 
 #[test]

@@ -84,6 +84,7 @@ mod svm;
 mod svm_mmio;
 mod svm_smp;
 mod svm_uefi;
+mod win_agent_host;
 mod sandbox;
 mod search_index;
 mod serial;
@@ -3526,28 +3527,28 @@ fn kernel_main(
                         .as_ref()
                         .and_then(|v| v.get("title").and_then(|x| x.as_str()))
                         .map(String::from);
+                    let agent_mode = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("agent").and_then(|x| x.as_bool()))
+                        .unwrap_or(false);
+                    let cfg = svm_uefi::UefiVmLaunchConfig {
+                        firmware_path: firmware,
+                        disk_spec: disk,
+                        mem_mib,
+                        max_ms,
+                        open_window,
+                        title,
+                        agent_mode,
+                        backing_override: None,
+                    };
                     let reply = if background {
-                        match svm_uefi::spawn_background(
-                            firmware,
-                            disk,
-                            mem_mib,
-                            max_ms,
-                            open_window,
-                            title,
-                        ) {
+                        match svm_uefi::spawn_background(cfg) {
                             Ok(json) => json,
                             Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
                         }
                     } else {
                         match cranos_runtime::drive(
-                            Box::pin(svm_uefi::boot_uefi_vm_http(
-                                firmware.as_deref(),
-                                disk.as_deref(),
-                                mem_mib,
-                                max_ms,
-                                open_window,
-                                title.as_deref(),
-                            )),
+                            Box::pin(svm_uefi::boot_uefi_vm_http(cfg)),
                             || {
                                 net::poll();
                                 Ok(())

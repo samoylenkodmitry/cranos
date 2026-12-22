@@ -479,6 +479,36 @@ pub struct V2WindowSnapshot {
     pub front: Option<Arc<FrameV2>>,
 }
 
+/// Processes a parsed [`WindowMetaV2`] descriptor for session `id` and returns the detailed
+/// [`MetaResultV2`] (including both `host_id` and `host_token` on `OP_MAP`).
+pub fn handle_meta_v2_result(id: Binding, meta: &WindowMetaV2) -> MetaResultV2 {
+    if !meta.validate() {
+        return MetaResultV2::Rejected;
+    }
+    let mut slot = windows();
+    let Some(w) = slot.find(id) else {
+        return MetaResultV2::Rejected;
+    };
+    let res = w.v2.handle_meta(meta, || {
+        HostWindowId(NEXT_V2_HOST_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
+    });
+    match res {
+        MetaResultV2::Mapped { .. }
+        | MetaResultV2::Updated(_)
+        | MetaResultV2::Unmapped(_)
+        | MetaResultV2::StartResize { .. }
+        | MetaResultV2::AckedConfigure { .. } => {
+            w.active_windows = w.v2.windows().len().max(1) as u32;
+            w.meta_dirty = true;
+        }
+        MetaResultV2::StartMove(host_id) => {
+            w.pending_v2_move = Some(host_id);
+        }
+        MetaResultV2::Rejected => {}
+    }
+    res
+}
+
 /// Processes a `HC_WINDOW_META_V2 (0xC4A0_0022)` descriptor for session `id`.
 /// Returns the allocated `host_token` (> 0) on `OP_MAP`, `0` on other accepted ops,
 /// or `u64::MAX` on rejection.
@@ -486,32 +516,23 @@ pub fn handle_meta_v2(id: Binding, raw: &[u8]) -> u64 {
     let Some(meta) = WindowMetaV2::from_bytes(raw) else {
         return u64::MAX;
     };
-    let mut slot = windows();
-    let Some(w) = slot.find(id) else {
-        return u64::MAX;
-    };
-    match w.v2.handle_meta(&meta, || {
-        HostWindowId(NEXT_V2_HOST_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
-    }) {
-        MetaResultV2::Mapped { host_token, .. } => {
-            w.active_windows = w.v2.windows().len().max(1) as u32;
-            w.meta_dirty = true;
-            host_token
-        }
-        MetaResultV2::StartMove(host_id) => {
-            w.pending_v2_move = Some(host_id);
-            0
-        }
-        MetaResultV2::Updated(_)
+    match handle_meta_v2_result(id, &meta) {
+        MetaResultV2::Mapped { host_token, .. } => host_token,
+        MetaResultV2::StartMove(_)
+        | MetaResultV2::Updated(_)
         | MetaResultV2::Unmapped(_)
         | MetaResultV2::StartResize { .. }
-        | MetaResultV2::AckedConfigure { .. } => {
-            w.active_windows = w.v2.windows().len().max(1) as u32;
-            w.meta_dirty = true;
-            0
-        }
+        | MetaResultV2::AckedConfigure { .. } => 0,
         MetaResultV2::Rejected => u64::MAX,
     }
+}
+
+/// Returns the highest `commit_seq` accepted so far for `(id, host_id)` (`0` if none yet).
+pub fn v2_newest_commit_seq(id: Binding, host_id: HostWindowId) -> u64 {
+    let mut slot = windows();
+    slot.find(id)
+        .and_then(|w| w.v2.by_host_id(host_id))
+        .map_or(0, |s| s.newest_accepted_seq)
 }
 
 /// Pops the next targeted `HC_WINDOW_POLL_V2 (0xC4A0_0023)` event for session `id`.
@@ -646,8 +667,12 @@ pub fn push_v2_event_by_host_id(
     false
 }
 
-/// Returns `true` when the active foreground guest session (and not the catalog picker) uses v2.
+/// Returns `true` when the active foreground guest session (and not the catalog picker or
+/// explicit Windows Recovery Desktop) uses v2.
 pub fn foreground_uses_v2() -> bool {
+    if crate::win_agent_host::recovery_desktop_active() {
+        return false;
+    }
     let slot = windows();
     if slot.menu {
         return false;
@@ -667,7 +692,8 @@ pub fn take_v2_move_drag_request() -> Option<HostWindowId> {
 }
 
 fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id: &str) -> String {
-    let launch_lbl = crate::zygote_bridge::app_label_for_launch(binding, launch_id);
+    let launch_lbl = crate::zygote_bridge::app_label_for_launch(binding, launch_id)
+        .or_else(|| crate::win_agent_host::app_label_for_launch(binding, launch_id));
     let session_lbl = {
         let slot = windows();
         slot.items.iter().find(|w| w.channel.id == binding).and_then(|w| {

@@ -12,14 +12,12 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranos_runtime::app_model::{
-    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, ResolvedLinuxPlacement,
-    apply_saved_app_overrides, resolve_linux_placement, resolve_wine_placement, sanitize_id,
-    LinuxIds, synthesize_linux_catalog,
+    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, LinuxIds,
+    ResolvedLinuxPlacement, apply_saved_app_overrides, resolve_linux_placement,
+    resolve_windows_placement, resolve_wine_placement, sanitize_id, synthesize_linux_catalog,
 };
 use cranos_runtime::system_config::BuiltinBootApp;
-use cranos_runtime::win_lifecycle::{
-    ActiveWindowsBacking, WindowsReuseDecision, check_running_windows_reuse,
-};
+use cranos_runtime::win_lifecycle::{WindowsReuseDecision, check_running_windows_reuse};
 
 use crate::desktop::AppId;
 use crate::sync::SpinMutex;
@@ -529,15 +527,35 @@ pub fn launch_app(
             Ok(format!("Opened {}", app.label))
         }
         AppBackend::Windows11Vm => {
-            let requested_backing =
-                ActiveWindowsBacking::ManagedImage(String::from("vol0:/cranos/win11.img"));
+            let win_exe = host_path_to_windows_exe(&app.command);
+            if win_exe.trim().is_empty() {
+                return Err(format!(
+                    "Application '{}' has no Windows executable command configured.",
+                    app.label
+                ));
+            }
+            let placement = resolve_windows_placement(&app, &profiles)?;
+            let requested_backing = crate::svm_uefi::resolve_managed_image_backing(
+                &placement.profile_id,
+                &placement.image_path,
+                &placement.overlay_id,
+                placement.shared,
+                true,
+            )?;
             let active_backing = crate::svm_uefi::active_backing_mode();
             match check_running_windows_reuse(active_backing.as_ref(), &requested_backing) {
                 Ok(WindowsReuseDecision::ReuseActive) => {
+                    crate::win_agent_host::enqueue_app_launch(
+                        app.label.clone(),
+                        win_exe,
+                        Vec::new(),
+                        String::new(),
+                        false,
+                    )?;
                     let mut s = shared.borrow_mut();
                     s.desktop.open_or_focus(AppId::Guest);
                     s.notify();
-                    return Ok(format!("Focused Windows 11 VM for {}", app.label));
+                    return Ok(format!("Launching {} in active Windows 11 environment", app.label));
                 }
                 Err(reason) => return Err(String::from(reason)),
                 Ok(WindowsReuseDecision::ColdStart) => {}
@@ -547,21 +565,22 @@ pub fn launch_app(
                     "OVMF.fd not found in /cranos/OVMF.fd — stage UEFI firmware to launch Windows 11 VM",
                 ));
             }
-            // Never silently fall back to `disk:auto` (which exposes every physical NVMe drive)
-            // when launching an individual Windows app: require an explicit provisioned image.
-            if ext4::OpenFile::open("vol0:/cranos/win11.img").is_err() {
-                return Err(String::from(
-                    "Windows 11 managed image (/cranos/win11.img) is not provisioned. Import Windows into /cranos/win11.img or open the explicit temporary Physical Windows Desktop instead.",
-                ));
-            }
-            let disk_spec = Some(String::from("vol0:/cranos/win11.img"));
-            crate::svm_uefi::spawn_background(
-                None,
-                disk_spec,
-                4096,
-                0,
+            crate::svm_uefi::spawn_background(crate::svm_uefi::UefiVmLaunchConfig {
+                firmware_path: None,
+                disk_spec: Some(placement.image_path),
+                mem_mib: 4096,
+                max_ms: 0,
+                open_window: true,
+                title: Some(format!("Windows 11 — {}", app.label)),
+                agent_mode: true,
+                backing_override: Some(requested_backing),
+            })?;
+            crate::win_agent_host::enqueue_app_launch(
+                app.label.clone(),
+                win_exe,
+                Vec::new(),
+                String::new(),
                 true,
-                Some(format!("Windows 11 — {}", app.label)),
             )?;
             let mut s = shared.borrow_mut();
             s.desktop.open_or_focus(AppId::Guest);
@@ -696,6 +715,17 @@ pub fn launch_app(
             }
         }
     }
+}
+
+fn host_path_to_windows_exe(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix("/ntfs")
+        && let Some(slash) = rest.find('/')
+    {
+        let rel = &rest[slash + 1..];
+        return format!("C:\\{}", rel.replace('/', "\\"));
+    }
+    String::from(trimmed)
 }
 
 /// Triggers an embedded interactive screenshot app if registered, otherwise captures

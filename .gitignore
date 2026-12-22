@@ -1,5 +1,7 @@
 /target
 /dist
+/build
+/tools/cranos-win-agent/target
 *.img
 *.efi
 *.ppm

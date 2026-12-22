@@ -4429,6 +4429,54 @@ impl NetStack {
             let sent = crate::svm_uefi::request_graceful_shutdown();
             let body = format!("{{\"ok\":true,\"graceful_shutdown\":{sent}}}\n");
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/uefi/launch_app" {
+            let parsed = serde_json::from_str::<serde_json::Value>(body_part).ok();
+            let exe = parsed
+                .as_ref()
+                .and_then(|v| v.get("exe").and_then(|x| x.as_str()))
+                .unwrap_or("");
+            let label = parsed
+                .as_ref()
+                .and_then(|v| v.get("label").and_then(|x| x.as_str()))
+                .unwrap_or("");
+            let cwd = parsed
+                .as_ref()
+                .and_then(|v| v.get("cwd").and_then(|x| x.as_str()))
+                .unwrap_or("");
+            let args: Vec<String> = parsed
+                .as_ref()
+                .and_then(|v| v.get("args").and_then(|x| x.as_array()))
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let body = if !crate::svm_uefi::is_running() {
+                String::from("{\"ok\":false,\"error\":\"no running Windows 11 VM\"}\n")
+            } else {
+                match crate::win_agent_host::enqueue_app_launch(
+                    String::from(label),
+                    String::from(exe),
+                    args,
+                    String::from(cwd),
+                    false,
+                ) {
+                    Ok(run_id) => format!("{{\"ok\":true,\"run_id\":{run_id}}}\n"),
+                    Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+                }
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/uefi/recovery_desktop" {
+            let open = serde_json::from_str::<serde_json::Value>(body_part)
+                .ok()
+                .and_then(|v| v.get("open").and_then(|x| x.as_bool()))
+                .unwrap_or(true);
+            let body = match crate::win_agent_host::set_recovery_desktop(open) {
+                Ok(()) => format!("{{\"ok\":true,\"recovery_desktop\":{open}}}\n"),
+                Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),
+            };
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/vm/uefi/boot" {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions.push(PendingHttpAction::VmUefiBoot {

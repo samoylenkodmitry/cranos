@@ -3,9 +3,10 @@ use std::time::{Duration, Instant};
 
 use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
 use cranos_win_agent::proto::{
-    FrameEncoding, HostFrame, HostFrameDecoder, MAX_PIXEL_PAYLOAD, WIN_FRAME_PREFIX_BYTES,
-    WIN32_MOUSEEVENTF_HWHEEL, WIN32_MOUSEEVENTF_WHEEL, downsample_bgra_box2x2, encode_rle_bgra,
-    fnv1a_64, map_motion_to_window_offset, select_wire_frame, should_refocus_before_key,
+    AgentCliOptions, DEFAULT_AGENT_ADDR, FrameEncoding, HostFrame, HostFrameDecoder,
+    MAX_PIXEL_PAYLOAD, WIN_FRAME_PREFIX_BYTES, WIN32_MOUSEEVENTF_HWHEEL, WIN32_MOUSEEVENTF_WHEEL,
+    append_bounded_log, downsample_bgra_box2x2, encode_rle_bgra, fnv1a_64,
+    map_motion_to_window_offset, parse_cli_args, select_wire_frame, should_refocus_before_key,
     translate_wheel_event,
 };
 
@@ -254,4 +255,50 @@ fn should_refocus_before_key_reasserts_on_key_down_while_preserving_owned_popups
 
     // Zero target HWND never triggers refocus.
     assert!(!should_refocus_before_key(0, charmap, 0, true));
+}
+
+#[test]
+fn cli_args_and_bounded_log_behave_deterministically() {
+    assert_eq!(
+        parse_cli_args(Vec::<&str>::new()),
+        AgentCliOptions {
+            addr: String::from(DEFAULT_AGENT_ADDR),
+            include_unmanaged: false,
+            attach_console: false,
+            log_path: None,
+        }
+    );
+
+    let parsed = parse_cli_args([
+        "--addr",
+        "10.77.0.1:48000",
+        "--include-unmanaged",
+        "--console",
+        "--log=C:\\Temp\\agent.log",
+    ]);
+    assert_eq!(parsed.addr, "10.77.0.1:48000");
+    assert!(parsed.include_unmanaged);
+    assert!(parsed.attach_console);
+    assert_eq!(parsed.log_path.as_deref(), Some("C:\\Temp\\agent.log"));
+
+    let parsed_eq = parse_cli_args(["--addr=10.77.0.1:47702", "--log", "D:\\win-agent.log"]);
+    assert_eq!(parsed_eq.addr, "10.77.0.1:47702");
+    assert!(!parsed_eq.attach_console);
+    assert_eq!(parsed_eq.log_path.as_deref(), Some("D:\\win-agent.log"));
+
+    // Bounded log appends cleanly and drops oldest complete lines when exceeding cap.
+    let mut log = String::new();
+    for i in 0..10 {
+        log = append_bounded_log(&log, &format!("line-{i:02}"), 24);
+        assert!(log.len() <= 24);
+    }
+    assert!(log.ends_with("line-09\n"));
+    assert!(log.contains("line-08\n"));
+    assert!(!log.contains("line-00"));
+
+    // UTF-8 boundary and zero-cap edge cases never panic.
+    let utf8_tail = append_bounded_log("", "héllo-world-🚀", 10);
+    assert!(utf8_tail.len() <= 10);
+    assert!(utf8_tail.ends_with('\n'));
+    assert_eq!(append_bounded_log("abc\n", "def", 0), "");
 }

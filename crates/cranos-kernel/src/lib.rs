@@ -6255,6 +6255,23 @@ fn kernel_main(
                     );
                     s.notify();
                 }
+                UiAction::SetWinRecoveryDesktop(open) => {
+                    let now = cpu::now_nanos();
+                    let msg = match win_agent_host::set_recovery_desktop(open) {
+                        Ok(()) => {
+                            if open {
+                                String::from("Opened Windows 11 Recovery Desktop")
+                            } else {
+                                String::from("Returned to Windows 11 App Windows")
+                            }
+                        }
+                        Err(err) => err,
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.desktop.close_popovers();
+                    s.desktop.show_toast(msg, now);
+                    s.notify();
+                }
                 UiAction::WarmBaseContainer(image) => {
                     let msg = match tools::warm_base_container(&image) {
                         Ok(m) => m,

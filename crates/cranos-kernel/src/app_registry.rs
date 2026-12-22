@@ -12,9 +12,10 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranos_runtime::app_model::{
-    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, LinuxIds,
-    ResolvedLinuxPlacement, apply_saved_app_overrides, resolve_linux_placement,
-    resolve_windows_placement, resolve_wine_placement, sanitize_id, synthesize_linux_catalog,
+    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, DEFAULT_WIN11_IMAGE_PATH,
+    LinuxIds, ResolvedLinuxPlacement, apply_saved_app_overrides, is_windows_vm_profile,
+    resolve_linux_placement, resolve_windows_placement, resolve_wine_placement, sanitize_id,
+    synthesize_linux_catalog,
 };
 use cranos_runtime::system_config::BuiltinBootApp;
 use cranos_runtime::win_lifecycle::{WindowsReuseDecision, check_running_windows_reuse};
@@ -103,12 +104,73 @@ fn friendly_program_label(program: &str) -> String {
     }
 }
 
+fn has_ovmf_firmware() -> bool {
+    crate::svm_uefi::resolve_default_firmware_path().is_some()
+}
+
+fn normalize_windows_image_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(":/") {
+        String::from(trimmed)
+    } else {
+        format!("vol0:/cranos/{trimmed}")
+    }
+}
+
+fn has_any_managed_windows_image(profiles: &[ContainerProfile]) -> bool {
+    for prof in profiles {
+        if is_windows_vm_profile(prof) {
+            let path = normalize_windows_image_path(&prof.image);
+            if ext4::OpenFile::open(&path).is_ok() {
+                return true;
+            }
+        }
+    }
+    ext4::OpenFile::open(DEFAULT_WIN11_IMAGE_PATH).is_ok()
+}
+
+fn pick_fresh_shared_windows_profile_id(profiles: &[ContainerProfile]) -> String {
+    if !profiles.iter().any(|p| p.id == "win11_shared") {
+        return String::from("win11_shared");
+    }
+    if !profiles.iter().any(|p| p.id == "win11_managed") {
+        return String::from("win11_managed");
+    }
+    for n in 1..=64u32 {
+        let cand = format!("win11_managed_{n}");
+        if !profiles.iter().any(|p| p.id == cand) {
+            return cand;
+        }
+    }
+    String::from("win11_managed_default")
+}
+
+/// Resolves a compatible **shared** managed Windows 11 profile for default guest apps:
+/// 1. First existing saved `shared && is_windows_vm_profile` whose image is readable.
+/// 2. Otherwise the default `vol0:/cranos/win11.img` under a fresh, non-colliding shared profile ID
+///    (never reusing a stale or non-Windows `"win11_shared"` entry).
+/// Never probes physical host NVMe disks and never binds shared default apps to a dedicated image.
+fn managed_shared_windows_profile_source(
+    profiles: &[ContainerProfile],
+) -> Option<(String, String, bool)> {
+    for prof in profiles {
+        if prof.shared && is_windows_vm_profile(prof) {
+            let path = normalize_windows_image_path(&prof.image);
+            if ext4::OpenFile::open(&path).is_ok() {
+                return Some((prof.id.clone(), path, false));
+            }
+        }
+    }
+    if ext4::OpenFile::open(DEFAULT_WIN11_IMAGE_PATH).is_ok() {
+        let fresh_id = pick_fresh_shared_windows_profile_id(profiles);
+        return Some((fresh_id, String::from(DEFAULT_WIN11_IMAGE_PATH), true));
+    }
+    None
+}
+
 fn detect_win11_vm_available() -> bool {
-    let has_ovmf = ext4::OpenFile::open("vol0:/cranos/OVMF.fd").is_ok()
-        || crate::fat32::read_file("/esp/EFI/cranos/OVMF.fd", 16).is_ok();
-    let has_disk = ext4::OpenFile::open("vol0:/cranos/win11.img").is_ok()
-        || crate::nvme::disk_count() >= 1;
-    has_ovmf && has_disk
+    let cfg = system_config::snapshot();
+    has_ovmf_firmware() && has_any_managed_windows_image(&cfg.profiles)
 }
 
 fn is_ignored_windows_exe(lower: &str) -> bool {
@@ -416,14 +478,8 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
         }
     }
 
-    // Auto-discover Windows Steam games and desktop apps from mounted NTFS volumes.
-    for wa in discover_windows_apps() {
-        if !merged_apps.iter().any(|a| a.id == wa.id) {
-            merged_apps.push(wa);
-        }
-    }
-
-    // Overlay user-saved profiles and app overrides from `CRANCFG.DAT`.
+    // Overlay user-saved container profiles from `CRANCFG.DAT` before checking managed Windows
+    // disk images so custom managed `.img` profiles are discovered truthfully.
     for prof in cfg.profiles {
         if let Some(existing) = profiles.iter_mut().find(|p| p.id == prof.id) {
             *existing = prof;
@@ -431,9 +487,51 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
             profiles.push(prof);
         }
     }
+
+    // Register explicit shared managed Windows 11 profile + built-in guest programs ONLY when a
+    // compatible shared managed Windows image exists on storage (never physical host disks, and
+    // never binding both default guest programs onto a dedicated profile or stale profile ID).
+    if let Some((prof_id, img_path, needs_insert)) = managed_shared_windows_profile_source(&profiles) {
+        if needs_insert {
+            let mut prof = ContainerProfile::new_default(
+                prof_id.clone(),
+                String::from("Windows 11"),
+                img_path,
+            );
+            prof.shared = true;
+            prof.render = None;
+            profiles.push(prof);
+        }
+        for (id, label, command) in [
+            ("win11_notepad", "Notepad", "notepad.exe"),
+            ("win11_charmap", "Character Map", "charmap.exe"),
+        ] {
+            if !merged_apps.iter().any(|a| a.id == id) {
+                merged_apps.push(AppRecord {
+                    id: String::from(id),
+                    label: String::from(label),
+                    source: AppSource::Windows,
+                    command: String::from(command),
+                    backend: AppBackend::Windows11Vm,
+                    container_target: ContainerTarget::Assigned(prof_id.clone()),
+                    steam_app_id: None,
+                    library_root: None,
+                });
+            }
+        }
+    }
+
+    // Auto-discover Windows Steam games and desktop apps from mounted NTFS volumes (strictly
+    // `LinuxWine`; host NTFS paths are never routed into managed Windows 11 VM images).
+    for wa in discover_windows_apps() {
+        if !merged_apps.iter().any(|a| a.id == wa.id) {
+            merged_apps.push(wa);
+        }
+    }
+
     apply_saved_app_overrides(&mut merged_apps, cfg.apps);
 
-    let win11_ok = detect_win11_vm_available();
+    let win11_ok = has_ovmf_firmware() && has_any_managed_windows_image(&profiles);
     let mut cache = CACHE.lock();
     cache.scanned = true;
     cache.profiles = profiles.clone();

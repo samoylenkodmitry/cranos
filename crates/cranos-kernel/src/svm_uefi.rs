@@ -98,6 +98,19 @@ const NET_RX_POLL_INTERVAL_NS: u64 = 250_000; // 4 kHz active-loop RX poll; HLT/
 const NET_RX_BURST_MAX: usize = 16;
 const DEBUG_SNAPSHOT_INTERVAL_NS: u64 = 250_000_000; // Throttle heavy guest-memory status snapshots
 const DEFAULT_FIRMWARE_PATH: &str = "vol0:/cranos/OVMF.fd";
+const ESP_FIRMWARE_PATH: &str = "/esp/EFI/cranos/OVMF.fd";
+
+/// Resolves the first readable default OVMF firmware image (`vol0:/cranos/OVMF.fd`, then
+/// `/esp/EFI/cranos/OVMF.fd`) so availability detection and cold-start loading stay identical.
+pub fn resolve_default_firmware_path() -> Option<&'static str> {
+    if crate::ext4::OpenFile::open(DEFAULT_FIRMWARE_PATH).is_ok() {
+        Some(DEFAULT_FIRMWARE_PATH)
+    } else if crate::fat32::read_file(ESP_FIRMWARE_PATH, 16).is_ok() {
+        Some(ESP_FIRMWARE_PATH)
+    } else {
+        None
+    }
+}
 
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
 static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
@@ -2030,10 +2043,10 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     UEFI_STOP_REQ.store(false, Ordering::Release);
     UEFI_GRACEFUL_SHUTDOWN_REQ.store(false, Ordering::Release);
 
-    let fw_path = firmware_path
+    let fw_path: &str = firmware_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_FIRMWARE_PATH);
+        .unwrap_or_else(|| resolve_default_firmware_path().unwrap_or(DEFAULT_FIRMWARE_PATH));
     let fw_bytes = read_firmware_bytes(fw_path)?;
     if fw_bytes.len() < 0x20000 || !fw_bytes.len().is_multiple_of(4096) {
         return Err(format!(

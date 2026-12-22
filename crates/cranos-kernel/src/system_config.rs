@@ -332,10 +332,19 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
     let mut next: Vec<Entry> = live_window::catalog().to_vec();
     match index {
         Some(idx) => {
-            if idx >= next.len() {
-                return Err(String::from("container index out of range"));
+            let current = next.get_mut(idx).ok_or("container index out of range")?;
+            // Focus and file delivery find the running guest by this index.
+            // Only its display label can change while it owns the slot.
+            if live_window::is_app_running(idx) {
+                current.label.clone_from(&entry.label);
+                if *current != entry {
+                    return Err(String::from(
+                        "Stop the running container before changing its program or settings",
+                    ));
+                }
+            } else {
+                *current = entry;
             }
-            next[idx] = entry;
         }
         None => next.push(entry),
     }
@@ -447,6 +456,7 @@ pub fn status_json() -> String {
                 "audio": entry.audio,
                 "vfs_ro": entry.vfs_ro,
                 "allow_grants": entry.allow_grants,
+                "clipboard_policy": entry.clipboard_policy.as_str(),
                 "share_group": entry.share_group,
                 "mounts": entry.mounts.iter().map(|m| serde_json::json!({
                     "alias": m.alias,
@@ -823,6 +833,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
             };
             let extra = existing.as_ref().and_then(|e| e.extra);
             let vr_grant = existing.as_ref().and_then(|e| e.vr_grant);
+            let clipboard_policy = existing.map(|e| e.clipboard_policy).unwrap_or_default();
 
             let entry = Entry::new(
                 image,
@@ -842,6 +853,7 @@ pub fn apply_container_json(body: &str) -> Result<String, String> {
                 vcpus,
             )
             .and_then(|e| e.with_policy(allow_grants, mounts, share_group))
+            .map(|e| e.with_clipboard_policy(clipboard_policy))
             .and_then(|e| e.with_home_dir(home_dir))
             .map_err(String::from)?;
             upsert_container_entry(index, entry)?;

@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cranos_runtime::linux_app::{ImageSupport, InstalledEntry, package_image, plan_install};
+use cranos_runtime::linux_app::{InstalledEntry, package_image, plan_install};
 
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, live_window, system_config, web};
@@ -455,11 +455,7 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     if !valid_package_name(&opts.package) {
         return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
     }
-    let support = plan_install(
-        &live_window::catalog(),
-        &package_image(&opts.package),
-        ImageSupport { web: opts.web, audio: opts.audio, venus: opts.gpu },
-    )?;
+    let used = plan_install(&live_window::catalog(), &package_image(&opts.package))?;
     let job_id = {
         let mut st = STATE.lock();
         st.job_seq = st.job_seq.saturating_add(1);
@@ -479,9 +475,10 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         "source": opts.source.as_str(),
         "target_container": opts.target_container,
         "target_image": target_image,
-        "web": support.web,
-        "gpu": support.venus,
-        "audio": support.audio,
+        "web": opts.web || used.web,
+        "gpu": opts.gpu || used.venus,
+        "gpu_in_use": used.venus,
+        "audio": opts.audio || used.audio,
         "persistent_home": opts.persistent_home,
         "auto_clipboard": opts.auto_clipboard,
     });

@@ -72,6 +72,7 @@ print("1" if j.get("web", True) else "0")
 print("1" if j.get("gpu", True) else "0")
 print("1" if j.get("audio", True) else "0")
 print(int(j.get("job_id", 0)))
+print("1" if j.get("gpu_in_use") else "0")
 PY
 )"
 readarray -t JOB <<< "$JOB_OUT"
@@ -83,9 +84,15 @@ USE_WEB="${JOB[3]:-1}"
 USE_GPU="${JOB[4]:-1}"
 USE_AUDIO="${JOB[5]:-1}"
 JOB_ID="${JOB[6]:-0}"
+GPU_IN_USE="${JOB[7]:-0}"
 
 if [[ ! $PKG =~ ^[a-z0-9][a-z0-9@._+-]{0,63}$ ]]; then
     write_receipt 0 "${PKG:-unknown}" "" "" "" "invalid package name"
+    exit 1
+fi
+# An installed container needs Venus. Keep its image when this builder has no driver for a new one.
+if [[ $GPU_IN_USE == 1 && ! -d /mnt/venus ]]; then
+    write_receipt 0 "$PKG" "" "" "" "pkgbuilder.img has no Venus driver for the installed container"
     exit 1
 fi
 

@@ -553,7 +553,7 @@ pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
 }
 
 /// Guest support that the in-guest package builder can put into an image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImageSupport {
     pub web: bool,
     pub audio: bool,
@@ -568,16 +568,11 @@ pub fn package_image(package: &str) -> String {
     "pkg_".chars().chain(id).collect()
 }
 
-/// Plans the build of `image` before the installer replaces the installed file.
-///
-/// The result is `requested` plus the support used by the existing entries of `image`. An error
-/// means that the new image could not serve an entry, or that the catalog has no room for one.
-pub fn plan_install(
-    entries: &[Entry],
-    image: &str,
-    requested: ImageSupport,
-) -> Result<ImageSupport, String> {
-    let mut support = requested;
+/// Returns the support used by the existing entries of `image`. The installer calls it before a
+/// build replaces the installed file. An error means that the new image could not serve an entry,
+/// or that the catalog has no room for a new one.
+pub fn plan_install(entries: &[Entry], image: &str) -> Result<ImageSupport, String> {
+    let mut support = ImageSupport::default();
     let mut program = None;
     for entry in entries.iter().filter(|e| e.image == image) {
         if program.get_or_insert(&entry.program) != &&entry.program {
@@ -906,7 +901,6 @@ mod tests {
 
     #[test]
     fn a_second_install_changes_no_entry_and_builds_the_support_in_use() {
-        let full = ImageSupport { web: true, audio: true, venus: true };
         for (catalog, support) in [
             ("pkg_shop shop Mine", BARE),
             ("pkg_shop shop+web+grants=off+mount=docs=/vol0/docs:ro+ports=27015-27050+ram=4096 Mine",
@@ -920,8 +914,7 @@ mod tests {
         ] {
             let mut entries = parse(catalog.as_bytes()).unwrap();
             let before = entries.clone();
-            assert_eq!(plan_install(&entries, "pkg_shop", BARE), Ok(support), "{catalog}");
-            assert_eq!(plan_install(&entries, "pkg_shop", full), Ok(full), "{catalog}");
+            assert_eq!(plan_install(&entries, "pkg_shop"), Ok(support), "{catalog}");
             let new = parse(b"pkg_shop shop+web+audio+render=venus+clip=auto Shop").unwrap().remove(0);
             assert_eq!(
                 register_install(&mut entries, new),
@@ -945,13 +938,13 @@ mod tests {
             "pkg_shop shop A\npkg_shop editor B",
         ] {
             let entries = parse(catalog.as_bytes()).unwrap();
-            assert!(plan_install(&entries, "pkg_shop", BARE).is_err(), "{catalog}");
-            assert!(plan_install(&entries, "pkg_other", BARE).is_ok(), "{catalog}");
+            assert!(plan_install(&entries, "pkg_shop").is_err(), "{catalog}");
+            assert!(plan_install(&entries, "pkg_other").is_ok(), "{catalog}");
         }
         let full: String = (0..MAX_ENTRIES).map(|n| format!("pkg_{n} app App {n}\n")).collect();
         let entries = parse(full.as_bytes()).unwrap();
-        assert!(plan_install(&entries, "pkg_new", BARE).is_err());
-        assert!(plan_install(&entries, "pkg_0", BARE).is_ok());
+        assert!(plan_install(&entries, "pkg_new").is_err());
+        assert!(plan_install(&entries, "pkg_0").is_ok());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -1227,6 +1228,27 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
                 ),
                 lines,
             )
+
+
+class TestPackageBuilder(unittest.TestCase):
+    def test_a_builder_without_venus_keeps_the_image_of_a_gpu_container(self):
+        if subprocess.run(["bash", "-c", "type readarray"], capture_output=True).returncode:
+            self.skipTest("needs bash 4")
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            image = out / "pkg_shop.img"
+            image.write_text("installed")
+            job = out / "job.json"
+            job.write_text(json.dumps({"package": "shop", "job_id": 7, "gpu": True, "gpu_in_use": True}))
+            env = {**os.environ, "CRANOS_INSTALL_JOB": str(job), "CRANOS_IMAGES_OUT": td}
+            run = subprocess.run(["bash", HERE / "pkgbuilder.sh"], env=env, capture_output=True, timeout=30)
+            receipt = json.loads((out / "CRANINST.OK").read_text())
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertEqual((receipt["ok"], receipt["job_id"]), (False, 7))
+            self.assertIn("no Venus driver", receipt["error"])
+            self.assertEqual(image.read_text(), "installed")
+            self.assertEqual(sorted(p.name for p in out.iterdir()),
+                             ["CRANINST.OK", "job.json", "pkg_shop.img"])
 
 
 class TestGuestRoot(unittest.TestCase):

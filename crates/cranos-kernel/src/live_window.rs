@@ -366,6 +366,7 @@ struct Window {
     profile_program: Option<String>,
     fixed_mode: bool,
     fixed_fit: cranos_runtime::win_platform::FixedGuestFit,
+    pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
     v2: WindowSurfaceTableV2,
     pending_v2_move: Option<HostWindowId>,
@@ -1752,6 +1753,9 @@ impl Window {
         if self.focused == focused { return; }
         self.focused = focused;
         self.modifiers = [false; 3];
+        if !focused {
+            self.pressed_buttons = 0;
+        }
         let id = self.channel.id;
         if id.instance != 0 {
             self.channel.push(id, FOCUS, focused as u32, 0, now);
@@ -2140,6 +2144,7 @@ impl Lease {
             profile_program,
             fixed_mode,
             fixed_fit: cranos_runtime::win_platform::FixedGuestFit::new(),
+            pressed_buttons: 0,
             open_inbox: VecDeque::new(),
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,
@@ -2573,16 +2578,59 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
     if vw == 0 || vh == 0 || fw == 0 || fh == 0 {
         return;
     }
-    let x = ((pos.x * fw as f32 / vw as f32) as u32).min(fw - 1);
-    let y = ((pos.y * fh as f32 / vh as f32) as u32).min(fh - 1);
+    let (x, y) = if w.fixed_mode {
+        let Some(mapped) =
+            cranos_runtime::win_platform::map_viewport_to_guest(pos.x, pos.y, vw, vh, fw, fh)
+        else {
+            return;
+        };
+        mapped
+    } else {
+        (
+            ((pos.x * fw as f32 / vw as f32) as u32).min(fw - 1),
+            ((pos.y * fh as f32 / vh as f32) as u32).min(fh - 1),
+        )
+    };
     let now = cpu::now_nanos();
+    const TRACKED_BUTTONS: [u32; 5] = [
+        PointerButtonCode::Primary.linux_code(),
+        PointerButtonCode::Secondary.linux_code(),
+        PointerButtonCode::Middle.linux_code(),
+        PointerButtonCode::Back.linux_code(),
+        PointerButtonCode::Forward.linux_code(),
+    ];
+    let mut release_all_mask = 0u8;
     let button = match kind {
-        PointerEventKind::Down => Some((PointerButtonCode::Primary.linux_code(), 1)),
-        PointerEventKind::Up | PointerEventKind::Cancel => {
+        PointerEventKind::Down => {
+            w.pressed_buttons |= 1 << 0;
+            Some((PointerButtonCode::Primary.linux_code(), 1))
+        }
+        PointerEventKind::Up => {
+            w.pressed_buttons &= !(1 << 0);
             Some((PointerButtonCode::Primary.linux_code(), 0))
         }
-        PointerEventKind::ButtonDown(btn) => Some((pointer_button_linux_code(btn), 1)),
-        PointerEventKind::ButtonUp(btn) => Some((pointer_button_linux_code(btn), 0)),
+        PointerEventKind::Cancel => {
+            release_all_mask = if w.pressed_buttons != 0 {
+                core::mem::take(&mut w.pressed_buttons)
+            } else {
+                1 << 0
+            };
+            None
+        }
+        PointerEventKind::ButtonDown(btn) => {
+            let code = pointer_button_linux_code(btn);
+            if let Some(bit) = TRACKED_BUTTONS.iter().position(|&c| c == code) {
+                w.pressed_buttons |= 1 << bit;
+            }
+            Some((code, 1))
+        }
+        PointerEventKind::ButtonUp(btn) => {
+            let code = pointer_button_linux_code(btn);
+            if let Some(bit) = TRACKED_BUTTONS.iter().position(|&c| c == code) {
+                w.pressed_buttons &= !(1 << bit);
+            }
+            Some((code, 0))
+        }
         PointerEventKind::Move | PointerEventKind::Scroll => None,
         _ => return,
     };
@@ -2597,7 +2645,13 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
             }
         }
     }
-    if let Some((btn_code, pressed)) = button {
+    if release_all_mask != 0 {
+        for (bit, &code) in TRACKED_BUTTONS.iter().enumerate() {
+            if (release_all_mask & (1 << bit)) != 0 {
+                w.channel.push(id, BUTTON, code, 0, now);
+            }
+        }
+    } else if let Some((btn_code, pressed)) = button {
         w.channel.push(id, BUTTON, btn_code, pressed, now);
     }
     drop(slot);

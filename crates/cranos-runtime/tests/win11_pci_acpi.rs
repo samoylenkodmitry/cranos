@@ -10,6 +10,7 @@ use cranos_runtime::virtual_pci::{
     MsiDelivery, NVME_MSI_CAP_OFF, PCI_CAP_ID_MSI, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_ENABLE,
     PCI_STATUS_CAP_LIST, VirtualPciBus,
 };
+use cranos_runtime::virtual_xhci::{VIRTUAL_XHCI_BAR0_GPA, VIRTUAL_XHCI_BAR0_SIZE};
 
 fn ecam_off(dev: u8, reg: u16) -> u64 {
     (u64::from(dev) << 15) | u64::from(reg)
@@ -33,6 +34,21 @@ fn dsdt_contains_valid_pci0_prt_for_nvme_inta_gsi_11_and_clean_windows() {
             || VIRTUAL_NVME_BAR0_GPA >= ACPI_ECAM_BASE + ACPI_ECAM_SIZE,
         "default NVMe BAR0 must not overlap ECAM"
     );
+    assert!(
+        VIRTUAL_XHCI_BAR0_GPA >= u64::from(cfg.pci_mmio32_start)
+            && VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE - 1 <= u64::from(cfg.pci_mmio32_end),
+        "default xHCI BAR0 must lie strictly inside PCI0 32-bit _CRS window"
+    );
+    assert!(
+        VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE <= ACPI_ECAM_BASE
+            || VIRTUAL_XHCI_BAR0_GPA >= ACPI_ECAM_BASE + ACPI_ECAM_SIZE,
+        "default xHCI BAR0 must not overlap ECAM"
+    );
+    assert!(
+        VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE <= VIRTUAL_NVME_BAR0_GPA
+            || VIRTUAL_XHCI_BAR0_GPA >= VIRTUAL_NVME_BAR0_GPA + VIRTUAL_NVME_BAR0_SIZE,
+        "default xHCI BAR0 must not overlap NVMe BAR0"
+    );
 
     let bundle = build_guest_acpi(&cfg);
     // Locate DSDT inside `etc/acpi/tables` and verify its 8-bit ACPI checksum.
@@ -50,26 +66,107 @@ fn dsdt_contains_valid_pci0_prt_for_nvme_inta_gsi_11_and_clean_windows() {
         "DSDT checksum must be 0"
     );
 
-    // Locate `Name(_PRT, Package(1) { Package(4) { 0x0003FFFF, 0, 0, 11 } })` inside PCI0.
-    let expected_prt: [u8; 20] = [
+    // Locate `Name(_PRT, Package(2) { {0x0003FFFF, 0, 0, 11}, {0x0004FFFF, 0, 0, 10} })` inside PCI0.
+    let expected_prt: [u8; 32] = [
         0x08, b'_', b'P', b'R', b'T', // NameOp "_PRT"
-        0x12, 0x0E, 0x01, // PackageOp, PkgLen=14, NumElements=1
+        0x12, 0x1A, 0x02, // PackageOp, PkgLen=26, NumElements=2
         0x12, 0x0B, 0x04, // Inner PackageOp, PkgLen=11, NumElements=4
-        0x0C, 0xFF, 0xFF, 0x03, 0x00, // DWord 0x0003FFFF (device 3, all funcs)
+        0x0C, 0xFF, 0xFF, 0x03, 0x00, // DWord 0x0003FFFF (device 3 NVMe, all funcs)
         0x00, // Pin 0 (INTA)
         0x00, // Source 0 (direct GSI)
         0x0A, 0x0B, // Byte 11 (GSI 11)
+        0x12, 0x0B, 0x04, // Inner PackageOp, PkgLen=11, NumElements=4
+        0x0C, 0xFF, 0xFF, 0x04, 0x00, // DWord 0x0004FFFF (device 4 xHCI, all funcs)
+        0x00, // Pin 0 (INTA)
+        0x00, // Source 0 (direct GSI)
+        0x0A, 0x0A, // Byte 10 (GSI 10)
     ];
     assert!(
         dsdt.windows(expected_prt.len()).any(|w| w == expected_prt),
-        "DSDT PCI0 must encode ACPI 6.6 §6.2.14 _PRT entry {{0x0003FFFF, 0, 0, 11}}"
+        "DSDT PCI0 must encode ACPI 6.6 §6.2.14 _PRT entries for NVMe (GSI 11) and xHCI (GSI 10)"
     );
 
-    // Bochs VGA (`00:02.0`) advertises Interrupt Pin = 0 and NVMe (`00:03.0`) advertises INTA (1).
+    // Bochs VGA (`00:02.0`) advertises Interrupt Pin = 0; NVMe (`00:03.0`) INTA -> GSI 11;
+    // xHCI (`00:04.0`) INTA -> GSI 10.
     let pci = VirtualPciBus::new();
     assert_eq!(pci.read_cfg(0, 2, 0, 0x3D, 1), 0);
     assert_eq!(pci.read_cfg(0, 3, 0, 0x3D, 1), 1);
     assert_eq!(pci.read_cfg(0, 3, 0, 0x3C, 1), 11);
+    assert_eq!(pci.read_cfg(0, 4, 0, 0x3D, 1), 1);
+    assert_eq!(pci.read_cfg(0, 4, 0, 0x3C, 1), 10);
+}
+
+#[test]
+fn xhci_pci_device_config_sbrn_bar0_relocation_and_gsi10_msi_routing() {
+    let mut pci = VirtualPciBus::new();
+    let mut ioapic = VirtualIoapic::new(0);
+    let cfg = GuestAcpiConfig::new(1, GuestRamLayout::new(4096 << 20));
+
+    // 1. Vendor/Device (`1B36:000D`), class `0C:03:30` (xHCI), Rev 1, SBRN=0x30 (RO), FLADJ=0x20.
+    assert_eq!(pci.read_ecam(ecam_off(4, 0x00), 4), 0x000D_1B36);
+    assert_eq!(pci.read_ecam(ecam_off(4, 0x08), 4), 0x0C03_3001);
+    assert_eq!(pci.read_ecam(ecam_off(4, 0x60), 1), 0x30);
+    assert_eq!(pci.read_ecam(ecam_off(4, 0x61), 1), 0x20);
+    // SBRN (`0x60`) MUST stay read-only under 8/16/32-bit writes across ECAM and CFC.
+    pci.write_ecam(ecam_off(4, 0x60), 1, 0x20);
+    pci.write_ecam(ecam_off(4, 0x60), 2, 0x2520);
+    assert_eq!(pci.read_ecam(ecam_off(4, 0x60), 1), 0x30);
+    assert_eq!(pci.read_ecam(ecam_off(4, 0x61), 1), 0x25);
+    pci.write_cf8(cf8_addr(4, 0x60));
+    pci.write_cfc(0, 4, 0x0000_2010);
+    assert_eq!(pci.read_ecam(ecam_off(4, 0x60), 1), 0x30);
+    assert_eq!(pci.read_ecam(ecam_off(4, 0x61), 1), 0x20);
+
+    // 2. 64-bit 16 KiB BAR0 sizing, MEM_ENABLE gating, and 64-bit high-aperture relocation.
+    assert_eq!(
+        pci.read_ecam(ecam_off(4, 0x10), 4),
+        (VIRTUAL_XHCI_BAR0_GPA as u32) | 0x04
+    );
+    assert_eq!(pci.xhci_bar(), VIRTUAL_XHCI_BAR0_GPA);
+    let cmd = pci.read_ecam(ecam_off(4, 0x04), 2) as u16;
+    pci.write_ecam(ecam_off(4, 0x04), 2, u32::from(cmd & !PCI_CMD_MEM_ENABLE));
+    assert_eq!(pci.xhci_bar(), 0);
+    assert_eq!(pci.xhci_bar_raw(), VIRTUAL_XHCI_BAR0_GPA);
+
+    pci.write_ecam(ecam_off(4, 0x10), 4, 0xFFFF_FFFF);
+    pci.write_ecam(ecam_off(4, 0x14), 4, 0xFFFF_FFFF);
+    assert_eq!(
+        pci.read_ecam(ecam_off(4, 0x10), 4),
+        (!(VIRTUAL_XHCI_BAR0_SIZE as u32 - 1)) | 0x04
+    );
+    assert_eq!(pci.read_ecam(ecam_off(4, 0x14), 4), 0xFFFF_FFFF);
+
+    let high_gpa = cfg.pci_mmio64_start + 0x0200_0000;
+    pci.write_ecam(ecam_off(4, 0x10), 4, high_gpa as u32);
+    pci.write_ecam(ecam_off(4, 0x14), 4, (high_gpa >> 32) as u32);
+    pci.write_ecam(ecam_off(4, 0x04), 2, u32::from(cmd | PCI_CMD_MEM_ENABLE));
+    assert_eq!(pci.xhci_bar(), high_gpa);
+
+    // 3. GSI 10 legacy level-triggered INTA + INTX_DISABLE + MSI mode switch (vector 0x71).
+    let reg_lo = 0x10u32 + 10 * 2;
+    ioapic.write32(0x00, reg_lo + 1);
+    ioapic.write32(0x10, 0);
+    ioapic.write32(0x00, reg_lo);
+    let _ = ioapic.write32(0x10, (1 << 15) | 0x4A);
+
+    let u1 = pci.recompute_xhci_irq(true, true);
+    assert!(u1.ioapic_level && u1.msi.is_none());
+    assert_eq!(pci.read_ecam(ecam_off(4, 0x06), 2) & 0x0008, 0x0008);
+    assert_eq!(ioapic.set_irq(10, u1.ioapic_level).map(|d| d.vector), Some(0x4A));
+    // EOI while asserted retriggers level-triggered GSI 10.
+    assert_eq!(ioapic.eoi(0x4A).map(|d| d.vector), Some(0x4A));
+
+    // Switch to MSI on 00:04.0 while interrupt is already asserted -> drops INTx, fires MSI 0x71.
+    pci.write_ecam(ecam_off(4, 0x44), 4, 0xFEE0_0000);
+    pci.write_ecam(ecam_off(4, 0x48), 4, 0x0000_0000);
+    pci.write_ecam(ecam_off(4, 0x4C), 2, 0x0071);
+    pci.write_ecam(ecam_off(4, 0x50), 4, 0x0000_0000);
+    pci.write_ecam(ecam_off(4, 0x42), 2, 0x0001);
+    let u_msi = pci.recompute_xhci_irq(true, false);
+    assert!(!u_msi.ioapic_level);
+    assert_eq!(u_msi.msi.map(|m| m.vector), Some(0x71));
+    assert!(ioapic.set_irq(10, false).is_none());
+    assert!(ioapic.eoi(0x4A).is_none());
 }
 
 #[test]

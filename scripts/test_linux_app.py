@@ -74,10 +74,13 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         top = view_row(y)
         return region(bmp, x, top, w, view_row(y + h) - top)
 
+    def display(bmp, y=216):
+        return view(bmp, 1015, y, 56, 22)
+
     def digits(bmp, y=216):
-        # Report the columns with ink in the XCalc display. The tab strip
-        # changes only the vertical scale, so the columns stay comparable.
-        pixels = view(bmp, 1015, y, 56, 22)
+        # The tab strip changes the height. Use ink columns for the initial
+        # input check and compare full display pixels at matching heights.
+        pixels = display(bmp, y)
         return tuple(min(pixels[3*x::3*56]) < 128 for x in range(56))
 
     def released():
@@ -177,7 +180,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
     def wheel(delta):
         desktop.post("/input", dict(type="mouse", action="wheel", x=845, y=593, delta=delta))
 
-    def close(surface):
+    def close(surface, survivor=None):
         status = state()
         assert status["surface_id"] == surface and not status["rejected"]
         print("Closing", status, flush=True)
@@ -190,7 +193,18 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
             else:
                 assert cpu > 0 and not gpu, status
         desktop.post("/desktop", dict(action="close", app="guest", surface_id=surface))
-        released()
+        if survivor is None:
+            released()
+            return
+        deadline = time.monotonic() + 15
+        while True:
+            info = state()
+            ids = [s["surface_id"] for s in info.get("sessions", [])]
+            assert survivor in ids, info
+            if ids == [survivor] and info["surface_id"] == survivor and info["focused"]:
+                return
+            assert time.monotonic() < deadline, info
+            time.sleep(.05)
 
     def resume(index, expected):
         rows = menu_rows(picker(desktop, state), bytes((86, 103, 24)))
@@ -217,7 +231,9 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         desktop.click((789, view_row(531)))
         desktop.post("/input", dict(type="text", text="77"))
         blank = digits(initial)
-        entered = digits(wait_for("digits", lambda b: digits(b) != blank))
+        filled = wait_for("digits", lambda b: digits(b) != blank)
+        entered = digits(filled)
+        with_strip = display(filled)
         both = live()
         # This third VM is headless. Cancelling its receipt must leave both
         # interactive guests untouched, even if build and app IDs coincide.
@@ -252,15 +268,21 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         info = state()
         assert info["surface_id"] == second and info["web"] is None, info
         print("Memory after Chrome closed (MiB)", live() >> 20, flush=True)
-        wait_for("survivor", lambda b: digits(b) == entered)
+        survivor = wait_for("survivor", lambda b: digits(b) == entered)
+        without_strip = display(survivor)
+        if shared:
+            # Keep the dedicated XCalc alive while the same program runs in the group.
+            shared_desktop((second, with_strip))
+            wait_for("dedicated-survivor", lambda b: display(b) == without_strip)
         desktop.post("/input", dict(type="text", text="1"))
-        wait_for("survivor-input", lambda b: digits(b) != entered)
+        wait_for("survivor-input", lambda b: display(b) != without_strip)
         close(second)
         print("PASS independent input, focus, network grants and out-of-order memory release")
 
-    def shared_desktop():
+    def shared_desktop(dedicated=None):
         session = start(2)
-        assert len(state()["sessions"]) == 1
+        expected = 1 if dedicated is None else 2
+        assert len(state()["sessions"]) == expected
 
         def web_page(bmp):
             return view(bmp, 270, 241, 270, 55).count(bytes.fromhex("cc6600")) > 800
@@ -279,17 +301,31 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         if not calculator(page):
             switch()
         blank = number(wait_for("group-overlap", lambda b: web_page(b) and calculator(b)))
-        desktop.post("/input", dict(type="text", text="77"))
+        desktop.post("/input", dict(type="text", text="44"))
         typed = number(wait_for("group-digits", lambda b: calculator(b) and number(b) != blank))
         switch()
         wait_for("group-chrome", lambda b: web_page(b) and not calculator(b))
         desktop.post("/input", dict(type="key", code="w", ctrl=True))
         wait_for("group-survivor", lambda b: calculator(b) and not web_page(b) and number(b) == typed)
         desktop.post("/input", dict(type="text", text="1"))
-        wait_for("group-input", lambda b: calculator(b) and number(b) != typed)
+        updated = wait_for("group-input", lambda b: calculator(b) and number(b) != typed)
         info = state()
-        assert len(info["sessions"]) == 1 and info["web"]["received"] > 5, info
-        close(session)
+        assert len(info["sessions"]) == expected and info["web"]["received"] > 5, info
+        if dedicated is None:
+            close(session)
+        else:
+            other, saved = dedicated
+            group_value = display(updated, 242)
+            assert session != other and group_value != saved
+            resume(0, other)
+            assert state()["web"] is None
+            wait_for("dedicated-resumed", lambda b: display(b) == saved)
+            resume(0, session)
+            assert state()["web"]["received"] > 5
+            wait_for("group-resumed", lambda b: calculator(b) and display(b, 242) == group_value)
+            close(session, survivor=other)
+            assert state()["web"] is None
+            print("PASS dedicated and shared XCalc retained separate values and network grants")
         print("PASS one shared Linux guest with both clients, focus changes and independent client exit")
 
     def wine_settings():
@@ -383,8 +419,6 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         wait_for("chrome-gpu", ready)
         if parallel:
             together(first)
-            if shared:
-                shared_desktop()
             return
         close(first)
         second = start(1)

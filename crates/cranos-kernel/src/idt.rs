@@ -735,6 +735,15 @@ pub(crate) fn arm_recovery_ownership_probe() {
     FAULT_RECOVERY_ACTIVE.store(true, Ordering::Release);
 }
 
+/// Matches ONLY Ring-0 `#GP` (vector 13) at `safe_rdmsr_local_raw`'s `rdmsr` instruction,
+/// leaving unrelated exceptions such as NMI (vector 2) on their normal dispatch path.
+#[inline]
+fn is_safe_rdmsr_fixup(vector: u64, cs: u64, rip: u64) -> bool {
+    vector == 13
+        && (cs & 3) == 0
+        && rip == core::ptr::addr_of!(__cranos_safe_rdmsr_fault_ip) as u64
+}
+
 /// Executes on a non-owner AP core while BSP owns both recovery slots; verifies every
 /// claim attempt is rejected and both a valid and a `#GP`-rejected `safe_rdmsr_local`
 /// complete cleanly without clearing BSP's recovery state or corrupting AP TLS.
@@ -751,11 +760,12 @@ pub(crate) fn probe_non_owner_recovery_on_current_core() -> (bool, bool) {
         && !try_claim_ring3_recovery(13, KERNEL_CS as u64, xe.saturating_sub(1), ap_fs, false)
         && !try_claim_ring3_recovery(0x80, USER_CS as u64, 0x1000, ap_fs, true)
         && !try_claim_ring0_recovery(6, KERNEL_CS as u64, ordinary_rip, ap_fs);
-    // Exercise both a valid MSR read (IA32_EFER + IA32_FS_BASE) and a `#GP`-rejected MSR read
-    // while BSP owns `FAULT_RECOVERY_ACTIVE` + `RING3_SANDBOX_ACTIVE`.
+    // Exercise both valid MSR reads (IA32_EFER + IA32_FS_BASE) and an architecturally
+    // write-only MSR read (IA32_X2APIC_EOI = 0x80B, guaranteed `#GP(0)` on x86-64 hardware,
+    // KVM, and QEMU TCG) while BSP owns `FAULT_RECOVERY_ACTIVE` + `RING3_SANDBOX_ACTIVE`.
     let efer_ok = safe_rdmsr_local(0xC000_0080).is_some_and(|v| (v & 0x500) == 0x500);
     let fs_msr_ok = safe_rdmsr_local(MSR_FS_BASE) == Some(ap_fs);
-    let invalid_rejected = safe_rdmsr_local(0x1234_5678).is_none();
+    let invalid_rejected = safe_rdmsr_local(0x80B).is_none();
     let fs_preserved = crate::core_tls::current_fs_base() == ap_fs;
     let msr_ok = efer_ok && fs_msr_ok && invalid_rejected && fs_preserved;
     (claims_rejected, msr_ok)
@@ -803,6 +813,13 @@ pub(crate) fn finish_recovery_ownership_probe() -> bool {
     let owner_r0_claim = try_claim_ring0_recovery(6, KERNEL_CS as u64, ordinary_rip, bsp_fs)
         && !FAULT_RECOVERY_ACTIVE.load(Ordering::Acquire);
 
+    // 5. Verify local MSR fixup narrows to `#GP` (13) and leaves NMI (2) at the same RIP untouched.
+    let msr_fault_ip = core::ptr::addr_of!(__cranos_safe_rdmsr_fault_ip) as u64;
+    let msr_fixup_narrow = is_safe_rdmsr_fixup(13, KERNEL_CS as u64, msr_fault_ip)
+        && !is_safe_rdmsr_fixup(2, KERNEL_CS as u64, msr_fault_ip)
+        && !is_safe_rdmsr_fixup(13, USER_CS as u64, msr_fault_ip)
+        && !is_safe_rdmsr_fixup(13, KERNEL_CS as u64, ordinary_rip);
+
     RING3_SANDBOX_ACTIVE.store(false, Ordering::Release);
     RING3_OWNER_FS.store(0, Ordering::Release);
     FAULT_RECOVERY_ACTIVE.store(false, Ordering::Release);
@@ -814,6 +831,7 @@ pub(crate) fn finish_recovery_ownership_probe() -> bool {
         && win_no_steal_r0
         && owner_r3_claim
         && owner_r0_claim
+        && msr_fixup_narrow
 }
 
 #[unsafe(no_mangle)]
@@ -931,12 +949,9 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
     let cr2: u64;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
 
-    // Lock-free per-core MSR read exception fixup (safe concurrently on all APs and BSP
-    // without touching global recovery slots or LAST_FAULT).
-    if frame.vector != 8
-        && (frame.cs & 3) == 0
-        && frame.rip == core::ptr::addr_of!(__cranos_safe_rdmsr_fault_ip) as u64
-    {
+    // Lock-free per-core MSR read `#GP` (vector 13) exception fixup (safe concurrently on all
+    // APs and BSP without touching global recovery slots or LAST_FAULT).
+    if is_safe_rdmsr_fixup(frame.vector, frame.cs, frame.rip) {
         frame.rip = core::ptr::addr_of!(__cranos_safe_rdmsr_fixup_ip) as u64;
         return 1;
     }

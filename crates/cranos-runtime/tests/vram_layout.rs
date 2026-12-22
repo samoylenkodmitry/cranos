@@ -221,6 +221,44 @@ fn pool_defers_retirement_until_gpu_fence_and_capture_unpin_and_coalesces_over_5
     assert_eq!(pool.free_bytes(), cap);
     assert_eq!(pool.free_fragment_count(), 1);
 
+    // Verify cancelling a failed unsubmitted mapping OR freeing a single live completed handle
+    // rolls back ONLY that allocation and NEVER reclaims an unrelated retired span waiting on
+    // fence N+1!
+    let unrelated = pool.alloc(4 << 20, 4096, 10).unwrap();
+    assert!(pool.retire_handle(unrelated.handle(), 42, None));
+    let failed_map = pool.alloc(4 << 20, 4096, 11).unwrap();
+    assert!(pool.cancel_unsubmitted(failed_map.id));
+    assert!(!pool.cancel_unsubmitted(failed_map.id));
+    let single_buf = pool.alloc(2 << 20, 4096, 12).unwrap();
+    assert!(pool.free_live_handle(single_buf.handle()));
+    assert!(!pool.free_live_handle(single_buf.handle()));
+    assert_eq!(pool.live_count(), 0);
+    assert_eq!(pool.pending_retire_count(), 1);
+    assert_eq!(pool.pending_retire_bytes(), 4 << 20);
+    // Unrelated span still waits for fence 42!
+    assert_eq!(pool.reclaim(41, &[0, 0, 0]), 0);
+    assert_eq!(pool.pending_retire_count(), 1);
+    assert_eq!(pool.reclaim(42, &[0, 0, 0]), 1);
+    assert_eq!(pool.pending_retire_count(), 0);
+    assert_eq!(pool.free_bytes(), cap);
+    assert_eq!(pool.free_fragment_count(), 1);
+
+    // Detach + reattach generation guard: a stale handle from an older pool generation with the
+    // same numeric `id == 1` MUST NOT free or retire the freshly reattached pool's live buffer!
+    let stale_old_gen = pool.alloc(4 << 20, 4096, 13).unwrap().handle();
+    let mut reattached = UiVramPool::new(base, cap);
+    assert_ne!(reattached.generation(), pool.generation());
+    let fresh_live = reattached.alloc(4 << 20, 4096, 1).unwrap();
+    assert_eq!(fresh_live.id, 1);
+    assert!(!reattached.free_live_handle(stale_old_gen));
+    assert!(!reattached.retire_handle(stale_old_gen, 0, None));
+    assert_eq!(reattached.live_count(), 1);
+    assert_eq!(reattached.live_bytes(), 4 << 20);
+    assert!(reattached.free_live_handle(fresh_live.handle()));
+    assert_eq!(reattached.live_count(), 0);
+    assert_eq!(reattached.free_bytes(), cap);
+    assert!(pool.free_live_handle(stale_old_gen));
+
     // 500 repeated open/resize/close cycles across 4 windows: steady-state VRAM must stay flat.
     let mut fence = 100u64;
     for cycle in 0..500u64 {

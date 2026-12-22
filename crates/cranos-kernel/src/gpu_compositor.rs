@@ -30,8 +30,8 @@ use crate::nvgpu_ui;
 use crate::sync::SpinMutex;
 use crate::vram_arbiter::{self, UiVramSlice};
 use cranos_runtime::compositor::{
-    CompositorBackendKind, CompositorScene, PixelRect, SWAPCHAIN_SLOTS, WindowMapSpec,
-    WindowProvider,
+    CompositorBackendKind, CompositorScene, FrameSubmission, PixelRect, SWAPCHAIN_SLOTS,
+    WindowMapSpec, WindowProvider,
 };
 use cranos_runtime::focus_contract::{HostWindowId, RunId};
 use cranos_runtime::vram_layout::TextureFootprint;
@@ -132,9 +132,43 @@ impl FrameTimingRing {
     }
 }
 
+struct RetiredScene {
+    scene: CompositorScene,
+    swap_slots: [Option<UiVramSlice>; SWAPCHAIN_SLOTS],
+    primary_tex: Option<RetainedVramTexture>,
+    window_textures: Vec<RetainedWindowTexture>,
+}
+
+impl RetiredScene {
+    fn can_reclaim(&self) -> bool {
+        self.scene.active_capture_lease_count() == 0
+            && self.scene.gpu_completed_fence() >= self.scene.last_queued_fence()
+    }
+
+    fn retire_all_into_pool(&mut self) {
+        let completed = self.scene.gpu_completed_fence();
+        let last_q = self.scene.last_queued_fence();
+        for (idx, slot) in self.swap_slots.iter_mut().enumerate() {
+            if let Some(s) = slot.take() {
+                let f = self.scene.slot_last_gpu_fence(idx).unwrap_or(last_q);
+                vram_arbiter::retire_persistent_ui(s, f, None);
+            }
+        }
+        if let Some(p) = self.primary_tex.take() {
+            vram_arbiter::retire_persistent_ui(p.slice, last_q, None);
+        }
+        for wt in self.window_textures.drain(..) {
+            vram_arbiter::retire_persistent_ui(wt.slice, last_q, None);
+        }
+        let pins = self.scene.slot_capture_pins();
+        vram_arbiter::reclaim_persistent_ui(completed, &pins);
+    }
+}
+
 struct GpuCompositorState {
     preferred_backend: CompositorBackendKind,
     active_backend: CompositorBackendKind,
+    active_scene_gen: u64,
     width: u32,
     height: u32,
     swap_pitch_bytes: u32,
@@ -142,7 +176,9 @@ struct GpuCompositorState {
     swap_slots: [Option<UiVramSlice>; SWAPCHAIN_SLOTS],
     primary_tex: Option<RetainedVramTexture>,
     window_textures: Vec<RetainedWindowTexture>,
+    retired_scenes: Vec<RetiredScene>,
     needs_full_gop_sync: bool,
+    cpu_needs_full_redraw: bool,
     has_pending_retry: bool,
     logged_gpu_active: bool,
     gpu_timing: FrameTimingRing,
@@ -159,6 +195,7 @@ impl GpuCompositorState {
         Self {
             preferred_backend: CompositorBackendKind::GpuTexturedQuad,
             active_backend: CompositorBackendKind::CpuReference,
+            active_scene_gen: 0,
             width: 0,
             height: 0,
             swap_pitch_bytes: 0,
@@ -166,7 +203,9 @@ impl GpuCompositorState {
             swap_slots: [None; SWAPCHAIN_SLOTS],
             primary_tex: None,
             window_textures: Vec::new(),
+            retired_scenes: Vec::new(),
             needs_full_gop_sync: true,
+            cpu_needs_full_redraw: false,
             has_pending_retry: false,
             logged_gpu_active: false,
             gpu_timing: FrameTimingRing::new(),
@@ -179,31 +218,61 @@ impl GpuCompositorState {
         }
     }
 
-    fn release_all_vram(&mut self) {
-        for slot in &mut self.swap_slots {
-            if let Some(s) = slot.take() {
-                vram_arbiter::retire_persistent_ui(s.pool_alloc_id, 0, None);
+    fn drain_retired_scenes(&mut self) {
+        let mut i = 0;
+        while i < self.retired_scenes.len() {
+            if self.retired_scenes[i].can_reclaim() {
+                let mut dead = self.retired_scenes.swap_remove(i);
+                dead.retire_all_into_pool();
+            } else {
+                i += 1;
             }
         }
-        if let Some(p) = self.primary_tex.take() {
-            vram_arbiter::retire_persistent_ui(p.slice.pool_alloc_id, 0, None);
+    }
+
+    /// Moves the currently active scene into `retired_scenes` so any in-flight `CaptureLease`
+    /// or GPU fence continues reading immutable VRAM until its real leases and fences drain.
+    fn retire_active_scene(&mut self) {
+        if let Some(scene) = self.scene.take() {
+            let mut retired = RetiredScene {
+                scene,
+                swap_slots: [
+                    self.swap_slots[0].take(),
+                    self.swap_slots[1].take(),
+                    self.swap_slots[2].take(),
+                ],
+                primary_tex: self.primary_tex.take(),
+                window_textures: core::mem::take(&mut self.window_textures),
+            };
+            if retired.can_reclaim() {
+                retired.retire_all_into_pool();
+            } else {
+                self.retired_scenes.push(retired);
+            }
         }
-        for wt in self.window_textures.drain(..) {
-            vram_arbiter::retire_persistent_ui(wt.slice.pool_alloc_id, 0, None);
-        }
-        vram_arbiter::reclaim_persistent_ui(u64::MAX, &[0, 0, 0]);
-        self.scene = None;
         self.width = 0;
         self.height = 0;
         self.swap_pitch_bytes = 0;
         self.needs_full_gop_sync = true;
         self.has_pending_retry = false;
+        if self.active_backend == CompositorBackendKind::GpuTexturedQuad {
+            self.cpu_needs_full_redraw = true;
+        }
         self.active_backend = CompositorBackendKind::CpuReference;
         GPU_VISIBLE_SEQ.store(0, Ordering::Release);
         SHADOW_SYNCED_SEQ.store(0, Ordering::Release);
     }
 
+    fn force_detach_all(&mut self) {
+        self.retire_active_scene();
+        for mut dead in self.retired_scenes.drain(..) {
+            dead.retire_all_into_pool();
+        }
+        self.active_scene_gen = self.active_scene_gen.wrapping_add(1);
+    }
+
     fn ensure_initialized(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.drain_retired_scenes();
         if self.scene.is_some()
             && self.width == width
             && self.height == height
@@ -226,8 +295,10 @@ impl GpuCompositorState {
             (fp.pitch_size, 4096),
         ];
         let bundle = vram_arbiter::alloc_persistent_ui_bundle(&reqs, false, 1)?;
-        // Bundle succeeded -> cleanly retire any old resources (e.g. previous resolution).
-        self.release_all_vram();
+        // Bundle succeeded -> move old scene to deferred retirement (never reclaiming while
+        // any CaptureLease or GPU fence is still live!).
+        self.retire_active_scene();
+        self.active_scene_gen = self.active_scene_gen.wrapping_add(1).max(1);
         self.swap_slots = [Some(bundle[0]), Some(bundle[1]), Some(bundle[2])];
         self.primary_tex = Some(RetainedVramTexture {
             width,
@@ -250,12 +321,18 @@ static GPU_VISIBLE_SEQ: AtomicU64 = AtomicU64::new(0);
 static SHADOW_SYNCED_SEQ: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_READS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_IN_FLIGHT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static INJECT_ALLOC_FAIL: AtomicBool = AtomicBool::new(false);
 
-/// Tears down GPU compositor VRAM allocations cleanly on GPU detach/unload.
+/// Tears down GPU compositor VRAM allocations cleanly on GPU detach/unload, waiting briefly
+/// for any in-flight capture DMA readback to finish before GSP/VRAM teardown.
 pub fn on_gpu_detach() {
+    let deadline = cpu::now_nanos().saturating_add(500_000_000);
+    while CAPTURE_IN_FLIGHT.load(Ordering::Acquire) > 0 && cpu::now_nanos() < deadline {
+        core::hint::spin_loop();
+    }
     let mut st = STATE.lock();
-    st.release_all_vram();
+    st.force_detach_all();
     st.logged_gpu_active = false;
 }
 
@@ -264,17 +341,39 @@ pub fn is_gpu_active() -> bool {
     STATE.lock().active_backend == CompositorBackendKind::GpuTexturedQuad
 }
 
-/// Returns `true` if a previous GPU frame deferred (`skipped_busy`) and needs an immediate retry.
+/// Returns `true` if a previous GPU frame deferred (`skipped_busy`) or was blocked by capture
+/// back-pressure and needs an immediate retry.
 pub fn has_pending_retry() -> bool {
     STATE.lock().has_pending_retry
 }
 
-/// Records CPU reference compositor frame duration (microseconds) for paired telemetry.
+/// Returns `true` if the user/policy currently prefers the GPU textured-quad backend.
+pub fn prefers_gpu() -> bool {
+    STATE.lock().preferred_backend == CompositorBackendKind::GpuTexturedQuad
+}
+
+/// Returns `true` if a pending CPU takeover full-screen redraw has not yet run.
+pub fn needs_cpu_full_redraw() -> bool {
+    STATE.lock().cpu_needs_full_redraw
+}
+
+/// Returns `true` once when the CPU reference path takes over after GPU frames (so the CPU
+/// path paints a full-screen frame into `fb.shadow` instead of leaving stale corners).
+pub fn take_cpu_full_redraw_needed() -> bool {
+    let mut st = STATE.lock();
+    let needed = st.cpu_needs_full_redraw;
+    st.cpu_needs_full_redraw = false;
+    needed
+}
+
+/// Records CPU reference compositor frame duration (microseconds) for paired telemetry,
+/// marking `needs_full_gop_sync` so returning to GPU performs a clean full-screen present.
 pub fn record_cpu_frame_us(us: u64) {
     let mut st = STATE.lock();
     st.active_backend = CompositorBackendKind::CpuReference;
+    st.needs_full_gop_sync = true;
+    st.cpu_needs_full_redraw = false;
     st.cpu_timing.record(us);
-    // CPU path rendered straight into `fb.shadow`, so GPU shadow sync is not stale.
     let cur = GPU_VISIBLE_SEQ.load(Ordering::Acquire);
     SHADOW_SYNCED_SEQ.store(cur, Ordering::Release);
 }
@@ -284,16 +383,35 @@ pub fn set_preferred_backend(kind: CompositorBackendKind) {
     let mut st = STATE.lock();
     st.preferred_backend = kind;
     if kind == CompositorBackendKind::CpuReference {
+        if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
+            st.cpu_needs_full_redraw = true;
+        }
         st.active_backend = CompositorBackendKind::CpuReference;
         st.has_pending_retry = false;
+        st.needs_full_gop_sync = true;
     } else {
         st.needs_full_gop_sync = true;
+        st.has_pending_retry = true;
     }
 }
 
 /// Arms a one-shot transactional allocation failure for live recovery verification.
 pub fn inject_next_alloc_failure() {
     INJECT_ALLOC_FAIL.store(true, Ordering::Release);
+}
+
+fn abort_to_cpu_fallback(
+    st: &mut GpuCompositorState,
+    sub: FrameSubmission,
+) -> GpuComposeOutcome {
+    if let Some(ab) = st.scene.as_mut().unwrap().abort_frame(sub) {
+        vram_arbiter::clamp_aborted_ui_fence(ab.aborted_fence, ab.fallback_fence);
+    }
+    if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
+        st.cpu_needs_full_redraw = true;
+    }
+    st.fallback_frames += 1;
+    GpuComposeOutcome::UseCpuFallback
 }
 
 /// Uploads tightly packed RGBA8/BGRA8 rows into a Turing 256-byte-pitched VRAM texture.
@@ -346,18 +464,126 @@ pub fn compose_and_present(
         return GpuComposeOutcome::UseCpuFallback;
     }
     if !vram_arbiter::can_submit_ui_gpu() {
+        if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
+            st.cpu_needs_full_redraw = true;
+        }
         st.fallback_frames += 1;
         return GpuComposeOutcome::UseCpuFallback;
     }
     if let Err(e) = st.ensure_initialized(width, height) {
+        if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
+            st.cpu_needs_full_redraw = true;
+        }
         st.alloc_failures += 1;
         st.fallback_frames += 1;
         kprintln!("[gpu-compositor] alloc failed (keeping fallback intact): {}", e);
         return GpuComposeOutcome::UseCpuFallback;
     }
 
-    // 1. Sync authoritative window list, geometry, and content revisions into CompositorScene.
-    let mut retire_ids: Vec<(u64, u64)> = Vec::new();
+    // 1a. Transactional VRAM pre-allocation & upload for any newly mapped or resized window
+    // BEFORE mutating `CompositorScene` or retiring any existing backing! If allocation or
+    // upload fails (including forced alloc failure on resize), the previous backing and scene
+    // stay 100% intact and the following repaint retries cleanly.
+    struct PreparedLayerBacking {
+        host_id: HostWindowId,
+        width: u32,
+        height: u32,
+        pitch_bytes: u32,
+        slice: UiVramSlice,
+        content_rev: u64,
+        uploaded_bytes: u64,
+    }
+    let mut prepared_backings: Vec<PreparedLayerBacking> = Vec::new();
+    let mut next_gen_hint = st.scene.as_ref().unwrap().next_backing_gen();
+    for layer in layers {
+        let needs_new_slice = match st.scene.as_ref().unwrap().window(layer.host_id) {
+            None => true,
+            Some(ex) => {
+                ex.surface_w != layer.width
+                    || ex.surface_h != layer.height
+                    || !st
+                        .window_textures
+                        .iter()
+                        .any(|wt| wt.host_id == layer.host_id && wt.backing_gen == ex.backing_gen)
+            }
+        };
+        if !needs_new_slice {
+            continue;
+        }
+        if INJECT_ALLOC_FAIL.swap(false, Ordering::AcqRel) {
+            for p in prepared_backings.drain(..) {
+                vram_arbiter::free_persistent_ui_slice(p.slice);
+            }
+            if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
+                st.cpu_needs_full_redraw = true;
+            }
+            st.alloc_failures += 1;
+            st.fallback_frames += 1;
+            return GpuComposeOutcome::UseCpuFallback;
+        }
+        let Some(fp) = TextureFootprint::compute(layer.width, layer.height, 4, false) else {
+            continue;
+        };
+        let slice = match vram_arbiter::alloc_persistent_ui(
+            fp.pitch_size,
+            4096,
+            0,
+            false,
+            next_gen_hint,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                for p in prepared_backings.drain(..) {
+                    vram_arbiter::free_persistent_ui_slice(p.slice);
+                }
+                if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
+                    st.cpu_needs_full_redraw = true;
+                }
+                st.alloc_failures += 1;
+                st.fallback_frames += 1;
+                kprintln!(
+                    "[gpu-compositor] transactional window tex alloc failed (old backing intact): {}",
+                    e
+                );
+                return GpuComposeOutcome::UseCpuFallback;
+            }
+        };
+        next_gen_hint = next_gen_hint.wrapping_add(1);
+        match upload_rgba_pitched(
+            slice.gpu_va,
+            fp.pitch_bytes as u32,
+            layer.width,
+            layer.height,
+            layer.rgba,
+        ) {
+            Ok(bytes) => {
+                prepared_backings.push(PreparedLayerBacking {
+                    host_id: layer.host_id,
+                    width: layer.width,
+                    height: layer.height,
+                    pitch_bytes: fp.pitch_bytes as u32,
+                    slice,
+                    content_rev: layer.content_rev,
+                    uploaded_bytes: bytes,
+                });
+            }
+            Err(_) => {
+                vram_arbiter::free_persistent_ui_slice(slice);
+                for p in prepared_backings.drain(..) {
+                    vram_arbiter::free_persistent_ui_slice(p.slice);
+                }
+                if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
+                    st.cpu_needs_full_redraw = true;
+                }
+                st.fallback_frames += 1;
+                return GpuComposeOutcome::UseCpuFallback;
+            }
+        }
+    }
+
+    // 1b. Commit authoritative window list, geometry, and content revisions into CompositorScene.
+    let mut frame_uploads = 0u64;
+    let mut retire_slices: Vec<(UiVramSlice, u64)> = Vec::new();
     let ordered_ids: Vec<HostWindowId> = layers.iter().map(|l| l.host_id).collect();
     {
         let scene = st.scene.as_mut().unwrap();
@@ -373,7 +599,7 @@ pub fn compose_and_present(
             scene.unmap_window(sid);
             for wt in &st.window_textures {
                 if wt.host_id == sid {
-                    retire_ids.push((wt.slice.pool_alloc_id, rf));
+                    retire_slices.push((wt.slice, rf));
                 }
             }
             st.window_textures.retain(|wt| wt.host_id != sid);
@@ -394,12 +620,51 @@ pub fn compose_and_present(
                         cur_gen = new_gen;
                         for wt in &st.window_textures {
                             if wt.host_id == layer.host_id && wt.backing_gen != new_gen {
-                                retire_ids.push((wt.slice.pool_alloc_id, rf));
+                                retire_slices.push((wt.slice, rf));
                             }
                         }
                         st.window_textures
                             .retain(|wt| wt.host_id != layer.host_id || wt.backing_gen == new_gen);
+                        if let Some(pos) = prepared_backings
+                            .iter()
+                            .position(|p| p.host_id == layer.host_id)
+                        {
+                            let prep = prepared_backings.swap_remove(pos);
+                            let rev = scene.window(layer.host_id).map_or(1, |w| w.content_rev);
+                            let _ = scene.mark_layer_uploaded(layer.host_id, new_gen, rev);
+                            frame_uploads += 1;
+                            st.uploads += 1;
+                            st.upload_bytes = st.upload_bytes.saturating_add(prep.uploaded_bytes);
+                            st.window_textures.push(RetainedWindowTexture {
+                                host_id: layer.host_id,
+                                backing_gen: new_gen,
+                                width: prep.width,
+                                height: prep.height,
+                                pitch_bytes: prep.pitch_bytes,
+                                slice: prep.slice,
+                                last_seen_content_rev: prep.content_rev,
+                            });
+                        }
                     }
+                } else if let Some(pos) = prepared_backings
+                    .iter()
+                    .position(|p| p.host_id == layer.host_id)
+                {
+                    let prep = prepared_backings.swap_remove(pos);
+                    let rev = scene.window(layer.host_id).map_or(1, |w| w.content_rev);
+                    let _ = scene.mark_layer_uploaded(layer.host_id, cur_gen, rev);
+                    frame_uploads += 1;
+                    st.uploads += 1;
+                    st.upload_bytes = st.upload_bytes.saturating_add(prep.uploaded_bytes);
+                    st.window_textures.push(RetainedWindowTexture {
+                        host_id: layer.host_id,
+                        backing_gen: cur_gen,
+                        width: prep.width,
+                        height: prep.height,
+                        pitch_bytes: prep.pitch_bytes,
+                        slice: prep.slice,
+                        last_seen_content_rev: prep.content_rev,
+                    });
                 }
                 let _ = scene.move_window(layer.host_id, layer.dst_x, layer.dst_y);
                 let seen_rev = st
@@ -427,6 +692,26 @@ pub fn compose_and_present(
                     opacity: 255,
                     backdrop_blur_radius: layer.backdrop_blur_radius,
                 });
+                if let Some(pos) = prepared_backings
+                    .iter()
+                    .position(|p| p.host_id == layer.host_id)
+                    && let Some(mapped) = scene.window(layer.host_id).map(|w| (w.backing_gen, w.content_rev))
+                {
+                    let prep = prepared_backings.swap_remove(pos);
+                    let _ = scene.mark_layer_uploaded(layer.host_id, mapped.0, mapped.1);
+                    frame_uploads += 1;
+                    st.uploads += 1;
+                    st.upload_bytes = st.upload_bytes.saturating_add(prep.uploaded_bytes);
+                    st.window_textures.push(RetainedWindowTexture {
+                        host_id: layer.host_id,
+                        backing_gen: mapped.0,
+                        width: prep.width,
+                        height: prep.height,
+                        pitch_bytes: prep.pitch_bytes,
+                        slice: prep.slice,
+                        last_seen_content_rev: prep.content_rev,
+                    });
+                }
                 if !layer.visible {
                     let _ = scene.set_visible(layer.host_id, false);
                 }
@@ -444,18 +729,44 @@ pub fn compose_and_present(
             scene.mark_background_dirty(PixelRect::new(0, 0, width, height));
         }
     }
-    for (alloc_id, rf) in retire_ids {
-        vram_arbiter::retire_persistent_ui(alloc_id, rf, None);
+    for p in prepared_backings.drain(..) {
+        vram_arbiter::free_persistent_ui_slice(p.slice);
+    }
+    for (slice, rf) in retire_slices {
+        vram_arbiter::retire_persistent_ui(slice, rf, None);
     }
 
     // 2. Plan frame via shared CompositorScene.
-    let Some((sub, planned)) = st.scene.as_mut().unwrap().begin_frame() else {
+    // Distinguish back-pressure (unpresented damage waiting for capture-pinned or busy slots)
+    // from genuinely idle so pending updates always present once a capture drops!
+    let Some((mut sub, mut planned)) = st.scene.as_mut().unwrap().begin_frame() else {
+        if st.scene.as_ref().unwrap().has_unpresented_damage() {
+            st.has_pending_retry = true;
+            return GpuComposeOutcome::Presented { skipped_busy: true };
+        }
         st.has_pending_retry = false;
         return GpuComposeOutcome::Idle;
     };
 
-    // 3. Upload ONLY changed textures (primary if dirty + layers with `needs_upload == true`).
-    let mut frame_uploads = 0u64;
+    // 2b. If a partial frosted frame expands `read_bounds` beyond `sub.damage` AND two aligned
+    // work areas cannot fit inside transient `gop_scratch`, replan as full-screen damage with
+    // all visible layers so `back_va` never suffers clamped border blur outside `sub.damage`.
+    let rb0 = sub.read_bounds;
+    let rb0_bytes = (rb0.width as u64)
+        .saturating_mul(rb0.height as u64)
+        .saturating_mul(4);
+    let rb0_aligned = (rb0_bytes + 4095) & !4095;
+    let fits_work_scratch = nvgpu_ui::gop_scratch_region()
+        .is_some_and(|(_, scr_bytes)| rb0_aligned.saturating_mul(2) <= scr_bytes);
+    if rb0 != sub.damage
+        && !fits_work_scratch
+        && let Some((full_sub, full_planned)) = st.scene.as_mut().unwrap().replan_full_screen(sub)
+    {
+        sub = full_sub;
+        planned = full_planned;
+    }
+
+    // 3. Upload ONLY changed textures (primary if dirty + existing layers with `needs_upload`).
     if let Some(ref mut ptex) = st.primary_tex
         && ptex.uploaded_rev != primary_content_rev
     {
@@ -472,70 +783,17 @@ pub fn compose_and_present(
                 st.uploads += 1;
                 st.upload_bytes = st.upload_bytes.saturating_add(bytes);
             }
-            Err(_) => {
-                if let Some(ab) = st.scene.as_mut().unwrap().abort_frame(sub) {
-                    vram_arbiter::clamp_aborted_ui_fence(ab.aborted_fence, ab.fallback_fence);
-                }
-                st.fallback_frames += 1;
-                return GpuComposeOutcome::UseCpuFallback;
-            }
+            Err(_) => return abort_to_cpu_fallback(st, sub),
         }
     }
 
     for pl in &planned {
-        let has_tex = st
-            .window_textures
-            .iter()
-            .any(|wt| wt.host_id == pl.window_id && wt.backing_gen == pl.backing_gen);
-        if !pl.needs_upload && has_tex {
+        if !pl.needs_upload {
             continue;
         }
         let Some(input) = layers.iter().find(|l| l.host_id == pl.window_id) else {
             continue;
         };
-        if !has_tex {
-            if INJECT_ALLOC_FAIL.swap(false, Ordering::AcqRel) {
-                if let Some(ab) = st.scene.as_mut().unwrap().abort_frame(sub) {
-                    vram_arbiter::clamp_aborted_ui_fence(ab.aborted_fence, ab.fallback_fence);
-                }
-                st.alloc_failures += 1;
-                st.fallback_frames += 1;
-                return GpuComposeOutcome::UseCpuFallback;
-            }
-            let Some(fp) = TextureFootprint::compute(input.width, input.height, 4, false) else {
-                continue;
-            };
-            let slice = match vram_arbiter::alloc_persistent_ui(
-                fp.pitch_size,
-                4096,
-                0,
-                false,
-                pl.backing_gen,
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    if let Some(ab) = st.scene.as_mut().unwrap().abort_frame(sub) {
-                        vram_arbiter::clamp_aborted_ui_fence(ab.aborted_fence, ab.fallback_fence);
-                    }
-                    st.alloc_failures += 1;
-                    st.fallback_frames += 1;
-                    kprintln!(
-                        "[gpu-compositor] window tex alloc failed (aborted cleanly): {}",
-                        e
-                    );
-                    return GpuComposeOutcome::UseCpuFallback;
-                }
-            };
-            st.window_textures.push(RetainedWindowTexture {
-                host_id: pl.window_id,
-                backing_gen: pl.backing_gen,
-                width: input.width,
-                height: input.height,
-                pitch_bytes: fp.pitch_bytes as u32,
-                slice,
-                last_seen_content_rev: 0,
-            });
-        }
         if let Some(wt) = st
             .window_textures
             .iter_mut()
@@ -559,13 +817,7 @@ pub fn compose_and_present(
                         pl.content_rev,
                     );
                 }
-                Err(_) => {
-                    if let Some(ab) = st.scene.as_mut().unwrap().abort_frame(sub) {
-                        vram_arbiter::clamp_aborted_ui_fence(ab.aborted_fence, ab.fallback_fence);
-                    }
-                    st.fallback_frames += 1;
-                    return GpuComposeOutcome::UseCpuFallback;
-                }
+                Err(_) => return abort_to_cpu_fallback(st, sub),
             }
         }
     }
@@ -614,11 +866,7 @@ pub fn compose_and_present(
     )
     .is_err()
     {
-        if let Some(ab) = st.scene.as_mut().unwrap().abort_frame(sub) {
-            vram_arbiter::clamp_aborted_ui_fence(ab.aborted_fence, ab.fallback_fence);
-        }
-        st.fallback_frames += 1;
-        return GpuComposeOutcome::UseCpuFallback;
+        return abort_to_cpu_fallback(st, sub);
     }
 
     for pl in &planned {
@@ -668,11 +916,7 @@ pub fn compose_and_present(
             )
             .is_err()
         {
-            if let Some(ab) = st.scene.as_mut().unwrap().abort_frame(sub) {
-                vram_arbiter::clamp_aborted_ui_fence(ab.aborted_fence, ab.fallback_fence);
-            }
-            st.fallback_frames += 1;
-            return GpuComposeOutcome::UseCpuFallback;
+            return abort_to_cpu_fallback(st, sub);
         }
         if nvgpu_ui::composite_vram_rect(
             target_va,
@@ -691,11 +935,7 @@ pub fn compose_and_present(
         )
         .is_err()
         {
-            if let Some(ab) = st.scene.as_mut().unwrap().abort_frame(sub) {
-                vram_arbiter::clamp_aborted_ui_fence(ab.aborted_fence, ab.fallback_fence);
-            }
-            st.fallback_frames += 1;
-            return GpuComposeOutcome::UseCpuFallback;
+            return abort_to_cpu_fallback(st, sub);
         }
     }
 
@@ -717,11 +957,7 @@ pub fn compose_and_present(
             255,
         );
         if copy_res.is_err() {
-            if let Some(ab) = st.scene.as_mut().unwrap().abort_frame(sub) {
-                vram_arbiter::clamp_aborted_ui_fence(ab.aborted_fence, ab.fallback_fence);
-            }
-            st.fallback_frames += 1;
-            return GpuComposeOutcome::UseCpuFallback;
+            return abort_to_cpu_fallback(st, sub);
         }
     }
 
@@ -757,11 +993,13 @@ pub fn compose_and_present(
     let elapsed_us = cpu::now_nanos().saturating_sub(t0) / 1000;
     if committed {
         st.needs_full_gop_sync = false;
-        st.has_pending_retry = false;
+        st.cpu_needs_full_redraw = true;
+        st.has_pending_retry = st.scene.as_ref().unwrap().has_unpresented_damage();
         st.active_backend = CompositorBackendKind::GpuTexturedQuad;
         st.gpu_timing.record(elapsed_us);
         let vseq = st.scene.as_ref().unwrap().visible_seq();
         GPU_VISIBLE_SEQ.store(vseq, Ordering::Release);
+        st.drain_retired_scenes();
         if !st.logged_gpu_active {
             st.logged_gpu_active = true;
             kprintln!(
@@ -785,38 +1023,63 @@ pub fn compose_and_present(
 /// Synchronizes the live completed GPU front swapchain slot into `fb::Framebuffer::shadow`
 /// **strictly on demand** for capture consumers (`/screen.bmp`, VNC, Cranshot, CranVR).
 ///
-/// Acquires an opaque single-use [`CaptureLease`] pinning the front slot immutable across
-/// concurrent flips, downloads once per unique `visible_seq`, and releases the lease.
-pub fn sync_front_to_shadow_if_needed() {
+/// Returns `true` when `fb.shadow` holds a synchronized CPU-readable frame (including when the
+/// CPU backend is active or when the cache already matches `visible_seq`), or `false` if GPU
+/// readback could not run right now (caller should keep VNC/CranVR requests pending!).
+///
+/// Acquires an opaque single-use [`CaptureLease`] pinning the owning scene's front slot
+/// immutable across concurrent flips and mode switches, validates `(scene_gen, visible_seq)`
+/// before publishing bytes into `fb.shadow`, and routes lease release back to the exact owning
+/// scene (even if moved into `retired_scenes` during a concurrent mode switch).
+pub fn sync_front_to_shadow_if_needed() -> bool {
     let cur_seq = GPU_VISIBLE_SEQ.load(Ordering::Acquire);
     if cur_seq == 0 {
-        return;
+        return true;
     }
     if SHADOW_SYNCED_SEQ.load(Ordering::Acquire) == cur_seq {
         CAPTURE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-        return;
+        return true;
     }
     if !nvgpu_ui::is_ready() || !vram_arbiter::can_submit_ui_gpu() {
-        return;
+        return false;
     }
 
+    CAPTURE_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
     // Acquire opaque CaptureLease under short lock, then run PCIe readback OUTSIDE the lock
     // while `lease` pins `slot` immutable!
-    let (lease, slot_va, pitch_bytes, width, height) = {
+    let acquired = {
         let mut guard = STATE.lock();
         let st = &mut *guard;
-        let Some(ref mut scene) = st.scene else {
-            return;
-        };
-        if scene.visible_seq() == 0 {
-            return;
+        if st.active_backend != CompositorBackendKind::GpuTexturedQuad {
+            None
+        } else if let Some(ref mut scene) = st.scene {
+            if scene.visible_seq() == 0 {
+                None
+            } else {
+                let lease = scene.acquire_capture_lease();
+                if let Some(slot_slice) = st.swap_slots[lease.slot()] {
+                    Some((
+                        st.active_scene_gen,
+                        lease,
+                        slot_slice.gpu_va,
+                        st.swap_pitch_bytes,
+                        st.width,
+                        st.height,
+                    ))
+                } else {
+                    let _ = scene.release_capture_lease(lease);
+                    None
+                }
+            }
+        } else {
+            None
         }
-        let lease = scene.acquire_capture_lease();
-        let Some(slot_slice) = st.swap_slots[lease.slot()] else {
-            let _ = scene.release_capture_lease(lease);
-            return;
-        };
-        (lease, slot_slice.gpu_va, st.swap_pitch_bytes, st.width, st.height)
+    };
+    let Some((scene_gen, lease, slot_va, pitch_bytes, width, height)) = acquired else {
+        CAPTURE_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        // If CPU backend took over concurrently, shadow is already valid!
+        return GPU_VISIBLE_SEQ.load(Ordering::Acquire) == 0
+            || SHADOW_SYNCED_SEQ.load(Ordering::Acquire) == GPU_VISIBLE_SEQ.load(Ordering::Acquire);
     };
 
     let pitch = pitch_bytes as usize;
@@ -824,26 +1087,71 @@ pub fn sync_front_to_shadow_if_needed() {
     let h = height as usize;
     let mut raw = vec![0u8; pitch.saturating_mul(h)];
     let dl_ok = nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(slot_va, &mut raw)).is_ok();
-    if dl_ok {
-        let mut packed = vec![0u32; w.saturating_mul(h)];
+    let packed = if dl_ok {
+        let mut pbuf = vec![0u32; w.saturating_mul(h)];
         for y in 0..h {
             let row_off = y * pitch;
             for x in 0..w {
                 let p = row_off + x * 4;
-                packed[y * w + x] = u32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]]);
+                pbuf[y * w + x] = u32::from_le_bytes([raw[p], raw[p + 1], raw[p + 2], raw[p + 3]]);
             }
         }
-        fb::write_shadow_pixels_no_seq(&packed);
-        SHADOW_SYNCED_SEQ.store(lease.visible_seq(), Ordering::Release);
-        CAPTURE_READS.fetch_add(1, Ordering::Relaxed);
-    }
+        Some(pbuf)
+    } else {
+        None
+    };
 
-    let mut st = STATE.lock();
-    if let Some(ref mut scene) = st.scene {
-        let _ = scene.release_capture_lease(lease);
-        let pins = scene.slot_capture_pins();
-        vram_arbiter::reclaim_persistent_ui(scene.gpu_completed_fence(), &pins);
-    }
+    let lease_seq = lease.visible_seq();
+    let up_to_date = {
+        let mut guard = STATE.lock();
+        let st = &mut *guard;
+        let mut published = false;
+        // Validate scene generation & sequence BEFORE publishing into `fb.shadow` so a stale
+        // read from a superseded scene or CPU takeover can NEVER overwrite newer shadow bytes!
+        if let Some(ref pbuf) = packed
+            && st.active_scene_gen == scene_gen
+            && st.active_backend == CompositorBackendKind::GpuTexturedQuad
+            && SHADOW_SYNCED_SEQ.load(Ordering::Acquire) < lease_seq
+        {
+            fb::write_shadow_pixels_no_seq(pbuf);
+            SHADOW_SYNCED_SEQ.store(lease_seq, Ordering::Release);
+            CAPTURE_READS.fetch_add(1, Ordering::Relaxed);
+            published = true;
+        }
+        // Route lease release back to its exact owning scene (active OR retired during readback!).
+        let mut remaining = Some(lease);
+        if let Some(ref mut scene) = st.scene
+            && let Some(l) = remaining.take()
+        {
+            match scene.release_capture_lease(l) {
+                Ok(()) => {
+                    let pins = scene.slot_capture_pins();
+                    vram_arbiter::reclaim_persistent_ui(scene.gpu_completed_fence(), &pins);
+                    if scene.has_unpresented_damage() {
+                        st.has_pending_retry = true;
+                    }
+                }
+                Err(returned) => remaining = Some(returned),
+            }
+        }
+        if let Some(mut l) = remaining {
+            for r in &mut st.retired_scenes {
+                match r.scene.release_capture_lease(l) {
+                    Ok(()) => {
+                        break;
+                    }
+                    Err(returned) => l = returned,
+                }
+            }
+        }
+        st.drain_retired_scenes();
+        published
+            || (st.active_scene_gen == scene_gen
+                && st.active_backend == CompositorBackendKind::GpuTexturedQuad
+                && SHADOW_SYNCED_SEQ.load(Ordering::Acquire) >= lease_seq)
+    };
+    CAPTURE_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    up_to_date
 }
 
 /// Live JSON telemetry for `GET /gpu/compositor` (backend, sequence, timings, VRAM pool, pins).

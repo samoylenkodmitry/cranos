@@ -403,6 +403,7 @@ pub struct CompositorScene {
     /// Pending damage accumulated since the previous `begin_frame()` sync.
     unflushed_damage: Option<PixelRect>,
     damage_epoch: u64,
+    presented_damage_epoch: u64,
     slots: [SlotDamageState; SWAPCHAIN_SLOTS],
     front_slot: usize,
     in_flight: Option<InFlightFrame>,
@@ -437,6 +438,7 @@ impl CompositorScene {
             pointer_capture: None,
             unflushed_damage: Some(full),
             damage_epoch: 1,
+            presented_damage_epoch: 0,
             slots,
             front_slot: 0,
             in_flight: None,
@@ -491,6 +493,16 @@ impl CompositorScene {
 
     pub const fn aborted_frames(&self) -> u64 {
         self.aborted_frames
+    }
+
+    pub const fn next_backing_gen(&self) -> u64 {
+        self.next_backing_gen
+    }
+
+    /// Returns `true` when scene mutations exist that have not yet been committed to the live
+    /// visible front buffer (distinguishes swapchain/capture back-pressure from genuinely idle).
+    pub const fn has_unpresented_damage(&self) -> bool {
+        self.presented_damage_epoch < self.damage_epoch
     }
 
     pub fn active_capture_lease_count(&self) -> usize {
@@ -996,6 +1008,65 @@ impl CompositorScene {
         Some((submission, layers))
     }
 
+    /// Upgrades an unqueued in-flight partial frame plan to full-screen damage and all visible
+    /// layers (e.g. when a large partial frost `read_bounds` cannot fit two work buffers inside
+    /// transient `gop_scratch`, avoiding clamped halo corruption outside `damage`).
+    ///
+    /// Invalidates the old partial `submission` serial so only the returned full-screen
+    /// [`FrameSubmission`] can be queued, aborted, or committed.
+    pub fn replan_full_screen(
+        &mut self,
+        submission: FrameSubmission,
+    ) -> Option<(FrameSubmission, Vec<PlannedLayer>)> {
+        if submission.scene_id != self.scene_id {
+            return None;
+        }
+        let inf = self.in_flight?;
+        if inf.submission != submission || inf.queued {
+            return None;
+        }
+        let full = PixelRect::new(0, 0, self.screen_w, self.screen_h);
+        let mut layers = Vec::with_capacity(self.windows.len());
+        for win in &self.windows {
+            if !win.visible {
+                continue;
+            }
+            if let Some(wb) = win.screen_bounds(self.screen_w, self.screen_h)
+                && wb.intersect(full).is_some()
+            {
+                let needs_upload = win.uploaded_rev != win.content_rev;
+                layers.push(PlannedLayer {
+                    window_id: win.id,
+                    backing_gen: win.backing_gen,
+                    content_rev: win.content_rev,
+                    needs_upload,
+                    dst_x: win.dst_x,
+                    dst_y: win.dst_y,
+                    src_crop: win.src_crop,
+                    opacity: win.opacity,
+                    translucent: win.translucent,
+                    backdrop_blur_radius: win.backdrop_blur_radius,
+                });
+            }
+        }
+        let plan_serial = self.next_plan_serial;
+        self.next_plan_serial = self.next_plan_serial.wrapping_add(1).max(1);
+        let upgraded = FrameSubmission {
+            scene_id: self.scene_id,
+            plan_serial,
+            back_slot: submission.back_slot,
+            gpu_fence: submission.gpu_fence,
+            damage: full,
+            read_bounds: full,
+            submitted_damage_epoch: submission.submitted_damage_epoch,
+        };
+        self.in_flight = Some(InFlightFrame {
+            submission: upgraded,
+            queued: false,
+        });
+        Some((upgraded, layers))
+    }
+
     /// Marks `submission` as actually submitted to the GPU queue, locking `submission.back_slot`
     /// against reuse until `on_gpu_fence_complete(submission.gpu_fence)` signals.
     pub fn mark_queued(&mut self, submission: FrameSubmission) -> bool {
@@ -1129,6 +1200,9 @@ impl CompositorScene {
             slot.pending_damage = post;
             self.front_slot = submission.back_slot;
             self.visible_seq += 1;
+            if submission.submitted_damage_epoch > self.presented_damage_epoch {
+                self.presented_damage_epoch = submission.submitted_damage_epoch;
+            }
             let front = &mut self.slots[self.front_slot];
             front.visible_seq = self.visible_seq;
             front.slot_gen = front.slot_gen.wrapping_add(1).max(1);

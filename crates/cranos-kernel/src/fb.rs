@@ -120,6 +120,9 @@ pub fn sync_initial_desktop_snapshot_on_bsp() {
     if PUBLISHED_SNAPSHOT_SEQ.load(Ordering::Acquire) >= DESKTOP_CONTENT_SEQ.load(Ordering::Acquire) {
         return;
     }
+    if !crate::gpu_compositor::sync_front_to_shadow_if_needed() {
+        return;
+    }
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
@@ -794,7 +797,9 @@ pub(crate) fn live_fb_info() -> Option<LiveFbInfo> {
 
 /// Zero-copy read-only borrow of the live desktop RAM shadow buffer (`width * height * 4` bytes).
 pub(crate) fn with_shadow_bytes<R>(f: impl FnOnce(u32, u32, usize, &[u8]) -> R) -> Option<R> {
-    crate::gpu_compositor::sync_front_to_shadow_if_needed();
+    if !crate::gpu_compositor::sync_front_to_shadow_if_needed() {
+        return None;
+    }
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return None;
@@ -847,7 +852,9 @@ pub(crate) fn for_each_cursor_pixel(mut f: impl FnMut(u32, u32, u32)) {
 
 /// Copies the live desktop RAM shadow buffer into a packed byte buffer for PNG capture.
 pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFormat, Vec<u8>)> {
-    crate::gpu_compositor::sync_front_to_shadow_if_needed();
+    if !crate::gpu_compositor::sync_front_to_shadow_if_needed() {
+        return None;
+    }
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return None;
@@ -894,8 +901,9 @@ pub(crate) fn mark_live_content_completed() {
     fb.frame_seq = fb.frame_seq.wrapping_add(1);
     let seq = DESKTOP_CONTENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     if SNAPSHOT_PUBLISH_ENABLED.load(Ordering::Acquire) {
-        crate::gpu_compositor::sync_front_to_shadow_if_needed();
-        fb.publish_shadow_snapshot(seq);
+        if crate::gpu_compositor::sync_front_to_shadow_if_needed() {
+            fb.publish_shadow_snapshot(seq);
+        }
     } else if !fb.publish_staging.is_empty() {
         fb.publish_staging = Vec::new();
     }
@@ -2742,7 +2750,9 @@ pub fn encode_topdown_bmp(width: u32, height: u32, pixels: &[u8], is_bgra: bool)
 /// Encodes the current RAM shadow framebuffer (with cursor composited) into a standard
 /// bottom-up 24-bit BGR BMP image at `scale` (1 = full native, 2 = half-res, 4 = quarter-res).
 pub fn encode_screen_bmp(scale: u32) -> Option<Vec<u8>> {
-    crate::gpu_compositor::sync_front_to_shadow_if_needed();
+    if !crate::gpu_compositor::sync_front_to_shadow_if_needed() {
+        return None;
+    }
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return None;

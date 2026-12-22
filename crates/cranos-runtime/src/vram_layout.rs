@@ -16,6 +16,9 @@
 //! every capture reader pin on that slot is released.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_POOL_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Default alignment granularity for top-level VRAM regions (2 MiB huge-page boundary).
 pub const VRAM_REGION_ALIGN: u64 = 2 << 20;
@@ -295,13 +298,32 @@ impl VramLayout {
     }
 }
 
+/// Generation-tagged handle uniquely identifying one [`UiVramPool`] allocation across GPU
+/// detach/reattach cycles (so a late `Drop` from an older pool generation can never free or
+/// retire an allocation belonging to a freshly created pool).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramAllocHandle {
+    pub pool_gen: u64,
+    pub id: u64,
+}
+
 /// Opaque handle to one persistent UI VRAM allocation inside [`UiVramPool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VramAllocation {
     pub id: u64,
+    pub pool_gen: u64,
     pub phys_offset: u64,
     pub size: u64,
     pub backing_gen: u64,
+}
+
+impl VramAllocation {
+    pub const fn handle(self) -> VramAllocHandle {
+        VramAllocHandle {
+            pool_gen: self.pool_gen,
+            id: self.id,
+        }
+    }
 }
 
 /// Allocation errors returned by [`UiVramPool`].
@@ -332,6 +354,7 @@ struct RetiredSpan {
 ///   retire_after_gpu_fence` AND any pinned capture slot has `pin_count == 0`.
 /// - Zero leak across repeated resize/close cycles: adjacent free spans coalesce immediately.
 pub struct UiVramPool {
+    generation: u64,
     base: u64,
     capacity: u64,
     next_id: u64,
@@ -350,6 +373,7 @@ impl UiVramPool {
             });
         }
         Self {
+            generation: NEXT_POOL_GEN.fetch_add(1, Ordering::Relaxed),
             base,
             capacity,
             next_id: 1,
@@ -357,6 +381,10 @@ impl UiVramPool {
             live: Vec::new(),
             retired: Vec::new(),
         }
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub const fn base(&self) -> u64 {
@@ -417,6 +445,7 @@ impl UiVramPool {
                 }
                 let alloc = VramAllocation {
                     id: self.next_id,
+                    pool_gen: self.generation,
                     phys_offset: aligned_start,
                     size: need,
                     backing_gen,
@@ -471,6 +500,43 @@ impl UiVramPool {
             pinned_slot,
         });
         true
+    }
+
+    /// Moves a live allocation into the deferred retirement queue after verifying its pool
+    /// generation (protecting against late drops from an older pool after detach/reattach).
+    pub fn retire_handle(
+        &mut self,
+        handle: VramAllocHandle,
+        retire_after_gpu_fence: u64,
+        pinned_slot: Option<usize>,
+    ) -> bool {
+        if handle.pool_gen != self.generation || handle.id == 0 {
+            return false;
+        }
+        self.retire(handle.id, retire_after_gpu_fence, pinned_slot)
+    }
+
+    /// Immediately rolls back a single unsubmitted live allocation (e.g. after a GPU page-table
+    /// mapping failure) WITHOUT touching or reclaiming any unrelated retired spans waiting on
+    /// in-flight GPU fences or capture pins.
+    pub fn cancel_unsubmitted(&mut self, alloc_id: u64) -> bool {
+        let Some(pos) = self.live.iter().position(|a| a.id == alloc_id) else {
+            return false;
+        };
+        let alloc = self.live.swap_remove(pos);
+        self.return_span(alloc.phys_offset, alloc.size);
+        true
+    }
+
+    /// Immediately frees ONE completed live allocation identified by its generation-tagged
+    /// [`VramAllocHandle`] (e.g. a synchronously-idle `wgpu` buffer/texture destructor) WITHOUT
+    /// touching or reclaiming any unrelated retired spans in the shared pool, and rejecting
+    /// stale handles from older pool generations after GPU detach/reattach.
+    pub fn free_live_handle(&mut self, handle: VramAllocHandle) -> bool {
+        if handle.pool_gen != self.generation || handle.id == 0 {
+            return false;
+        }
+        self.cancel_unsubmitted(handle.id)
     }
 
     /// Reclaims every retired allocation whose GPU fence has completed and whose optional

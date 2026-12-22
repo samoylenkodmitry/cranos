@@ -244,6 +244,12 @@ impl VncSession {
         if incremental && cur_seq == self.last_frame_seq {
             return;
         }
+        // Synchronize the live GPU front swapchain slot into `fb.shadow` ONCE before tile
+        // hashing and encoding. If GPU readback is busy or fails, keep `pending_fbu` and
+        // `last_frame_seq` pending so a VNC-only viewer never misses a GPU update!
+        if !crate::gpu_compositor::sync_front_to_shadow_if_needed() {
+            return;
+        }
         let (fw, fh) = fb::screen_dims();
         if fw == 0 || fh == 0 {
             return;

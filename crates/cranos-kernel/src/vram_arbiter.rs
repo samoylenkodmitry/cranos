@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::nvgpu_exec;
 use crate::nvgpu_ui;
 use crate::sync::SpinMutex;
-use cranos_runtime::vram_layout::{UiVramPool, VramAllocation};
+use cranos_runtime::vram_layout::{UiVramPool, VramAllocHandle, VramAllocation};
 
 const MAX_OPT_IN_UI_POOL_MIB: u32 = 64;
 
@@ -51,6 +51,9 @@ pub struct UiVramSlice {
     pub from_gop_reserve: bool,
     /// Non-zero allocation ID when owned by the persistent free-list [`UiVramPool`].
     pub pool_alloc_id: u64,
+    /// Generation of the [`UiVramPool`] instance that issued `pool_alloc_id` (protects
+    /// against late destructors freeing a freshly reattached pool's allocation).
+    pub pool_gen: u64,
 }
 
 struct PersistentPoolState {
@@ -179,6 +182,7 @@ fn map_persistent_alloc(
         size: alloc.size,
         from_gop_reserve: true,
         pool_alloc_id: alloc.id,
+        pool_gen: alloc.pool_gen,
     })
 }
 
@@ -206,11 +210,10 @@ pub fn alloc_persistent_ui(
     match map_persistent_alloc(base_phys, base_va, alloc, kind, zero) {
         Ok(slice) => Ok(slice),
         Err(e) => {
-            // Roll back on mapping failure so zero pool space leaks.
+            // Roll back ONLY this unsubmitted allocation — never touch unrelated retired spans!
             let mut g = PERSISTENT_POOL.lock();
             if let Some(st) = g.as_mut() {
-                let _ = st.pool.retire(alloc.id, 0, None);
-                let _ = st.pool.reclaim(u64::MAX, &[]);
+                let _ = st.pool.cancel_unsubmitted(alloc.id);
             }
             Err(e)
         }
@@ -237,25 +240,59 @@ pub fn alloc_persistent_ui_bundle(
         (st.base_phys, st.base_va, allocs)
     };
     let mut slices = Vec::with_capacity(allocs.len());
-    for alloc in allocs {
-        slices.push(map_persistent_alloc(base_phys, base_va, alloc, 0, zero)?);
+    for (idx, alloc) in allocs.iter().copied().enumerate() {
+        match map_persistent_alloc(base_phys, base_va, alloc, 0, zero) {
+            Ok(slice) => slices.push(slice),
+            Err(e) => {
+                // Roll back ONLY this unsubmitted bundle without disturbing unrelated retirements.
+                let mut g = PERSISTENT_POOL.lock();
+                if let Some(st) = g.as_mut() {
+                    for a in &allocs {
+                        let _ = st.pool.cancel_unsubmitted(a.id);
+                    }
+                    let _ = idx;
+                }
+                return Err(e);
+            }
+        }
     }
     Ok(slices)
 }
 
 /// Defers retirement of a persistent UI VRAM slice until BOTH `gpu_completed_fence >=
 /// retire_after_gpu_fence` AND any pinned capture slot has an explicit `0` pin count.
+/// Silently ignores stale slices from an older pool generation after GPU detach/reattach.
 pub fn retire_persistent_ui(
-    alloc_id: u64,
+    slice: UiVramSlice,
     retire_after_gpu_fence: u64,
     pinned_slot: Option<usize>,
 ) -> bool {
-    if alloc_id == 0 {
+    if slice.pool_alloc_id == 0 || slice.pool_gen == 0 {
         return false;
     }
+    let handle = VramAllocHandle {
+        pool_gen: slice.pool_gen,
+        id: slice.pool_alloc_id,
+    };
     let mut g = PERSISTENT_POOL.lock();
     g.as_mut()
-        .is_some_and(|st| st.pool.retire(alloc_id, retire_after_gpu_fence, pinned_slot))
+        .is_some_and(|st| st.pool.retire_handle(handle, retire_after_gpu_fence, pinned_slot))
+}
+
+/// Immediately frees ONE completed or unsubmitted persistent UI VRAM slice (e.g. a dropped
+/// `wgpu` buffer/texture or rolled-back pre-allocation) WITHOUT touching or reclaiming any
+/// unrelated retired spans in the shared pool, and ignoring stale handles from older pools.
+pub fn free_persistent_ui_slice(slice: UiVramSlice) -> bool {
+    if slice.pool_alloc_id == 0 || slice.pool_gen == 0 {
+        return false;
+    }
+    let handle = VramAllocHandle {
+        pool_gen: slice.pool_gen,
+        id: slice.pool_alloc_id,
+    };
+    let mut g = PERSISTENT_POOL.lock();
+    g.as_mut()
+        .is_some_and(|st| st.pool.free_live_handle(handle))
 }
 
 /// Reclaims all retired persistent UI VRAM slices whose GPU fence completed and whose capture
@@ -291,11 +328,13 @@ pub fn persistent_pool_stats() -> (u64, u64, u64, u64, usize) {
     })
 }
 
-/// Allocates aligned UI GPU VRAM honoring `VramPoolMode`:
+/// Allocates aligned long-lived UI GPU VRAM honoring `VramPoolMode`:
 /// 1. Prefers the persistent free-list `ui_pool` when available (`0 MiB` LLM cost, survives
 ///    `reset_gop_scratch()`).
-/// 2. Falls back to transient `gop_scratch` (`0 MiB` LLM cost).
-/// 3. Falls back to the main GDDR6 arena only in `DesktopOnly` mode or inside `opt_in_ui_pool_mib`.
+/// 2. Falls back to the main GDDR6 arena only in `DesktopOnly` mode or inside `opt_in_ui_pool_mib`.
+///
+/// Transient `gop_scratch` is strictly reserved for per-frame GPU scratch (`nvgpu_ui` frost
+/// H-pass and compositor work areas) and is NEVER handed out to long-lived allocations.
 #[allow(dead_code)]
 pub fn alloc_ui_vram(size: u64, align: u64) -> Result<UiVramSlice, String> {
     alloc_ui_vram_inner(size, align, 0, true)
@@ -324,36 +363,14 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
         return Ok(slice);
     }
 
-    // 2. Fall back to transient GOP scratch region.
-    if let Some((base_phys, base_va, total_bytes)) = nvgpu_ui::gop_scratch_phys_region() {
-        let cur = GOP_BUMP_OFF.load(Ordering::Acquire);
-        let aligned = (cur + align - 1) & !(align - 1);
-        if aligned.saturating_add(sz) <= total_bytes {
-            let gpu_va = if kind == 0 {
-                base_va + aligned
-            } else {
-                nvgpu_exec::with_compute(|st| {
-                    let va = st.map_vram_fixed_kind(base_phys + aligned, sz, kind)?;
-                    st.flush_tlb();
-                    Ok(va)
-                })?
-            };
-            GOP_BUMP_OFF.store(aligned + sz, Ordering::Release);
-            return Ok(UiVramSlice {
-                gpu_va,
-                size: sz,
-                from_gop_reserve: true,
-                pool_alloc_id: 0,
-            });
-        }
-    }
-
+    // 2. Never hand out transient `gop_scratch` to long-lived allocations (frost & work scratch
+    //    overwrite `[gop_scratch_base .. gop_scratch_end)` on every frosted frame).
     if mode() == VramPoolMode::LlmLoaded {
         let cap = (opt_in_ui_pool_mib() as u64) << 20;
         let used = ARENA_UI_USED_BYTES.load(Ordering::Acquire);
         if used.saturating_add(sz) > cap {
             return Err(format!(
-                "UI VRAM request {} KiB exceeds UI pool, GOP scratch, and opt-in pool ({} MiB) while LLM is loaded",
+                "UI VRAM request {} KiB exceeds persistent UI pool and opt-in pool ({} MiB) while LLM is loaded",
                 sz >> 10,
                 cap >> 20
             ));
@@ -385,6 +402,7 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
         size: sz,
         from_gop_reserve: false,
         pool_alloc_id: 0,
+        pool_gen: 0,
     })
 }
 

@@ -1901,7 +1901,9 @@ impl CranposeHost {
         }
 
         let gpu_retry = crate::gpu_compositor::has_pending_retry();
-        if damage.is_none() && !gpu_retry {
+        let cpu_takeover_pending = crate::gpu_compositor::needs_cpu_full_redraw()
+            && !crate::gpu_compositor::prefers_gpu();
+        if damage.is_none() && !gpu_retry && !cpu_takeover_pending {
             return false;
         }
 
@@ -1918,7 +1920,17 @@ impl CranposeHost {
             }
         }
 
-        let Some(mut d) = damage else {
+        let cpu_takeover_full = crate::gpu_compositor::take_cpu_full_redraw_needed();
+        let Some(mut d) = (if cpu_takeover_full {
+            Some(PixelRect {
+                x: 0,
+                y: 0,
+                width: sw,
+                height: sh,
+            })
+        } else {
+            damage
+        }) else {
             return false;
         };
         let cpu_t0 = crate::cpu::now_nanos();

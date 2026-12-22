@@ -519,29 +519,33 @@ impl DoubleBufferedTarget {
         }
         if !crate::nvgpu_ui::is_ready() {
             let px = read_texture_bgra(&self.textures[completed]);
-            if let Ok(elapsed_us) = crate::virtio_gpu::present_2d(self.width, self.height, &px, true) {
-                self.advance_front(completed);
-                return Ok(Some(crate::nvgpu_ui::PresentStats {
-                    elapsed_us,
-                    skipped_busy: false,
-                    present_seq: self.flips,
-                }));
+            match crate::virtio_gpu::present_2d(self.width, self.height, &px, true) {
+                Ok(elapsed_us) => {
+                    self.advance_front(completed);
+                    return Ok(Some(crate::nvgpu_ui::PresentStats {
+                        elapsed_us,
+                        skipped_busy: false,
+                        present_seq: self.flips,
+                    }));
+                }
+                Err(err) => {
+                    self.skipped_presents += 1;
+                    return Err(err);
+                }
             }
-            self.advance_front(completed);
-            return Ok(None);
         }
         let Some(ct) = self.textures[completed].as_custom::<CranosTexture>() else {
-            return Ok(None);
+            return Err(String::from("swapchain slot is not a CranosTexture"));
         };
         let is_bl = ct.inner.active_bl.load(Ordering::Acquire);
         let (src_va, stride) = if is_bl {
             let Some(bl) = ct.inner.bl_vram.lock().ok().and_then(|g| *g) else {
-                return Ok(None);
+                return Err(String::from("swapchain slot missing block-linear VRAM backing"));
             };
             (bl.gpu_va, ct.inner.bl_row_stride)
         } else {
             let Some(v) = ct.inner.vram else {
-                return Ok(None);
+                return Err(String::from("swapchain slot missing pitch VRAM backing"));
             };
             (v.gpu_va, ct.inner.pitch_bytes)
         };
@@ -643,20 +647,21 @@ pub struct BenchLegStats {
 /// Composites a secondary `CranposeWgpuHost` BGRA8 premultiplied window texture onto `dst`.
 ///
 /// Fast path (GPU attached): executes directly in GDDR6 VRAM via `sm_75` `ui_composite_rect`
-/// with **zero PCIe readbacks** and **zero CPU pixel loops**. Falls back to the CPU shadow
-/// reference formula only when running without an attached Turing GPU (e.g. QEMU).
+/// with **zero PCIe readbacks** and **zero CPU pixel loops**, propagating any BL->pitch copy
+/// or GPU composite error instead of writing RAM shadow behind an attached VRAM swapchain.
+/// Falls back to the CPU shadow reference formula only when no Turing GPU is attached (QEMU).
 pub fn composite_texture_over(
     dst: &wgpu::Texture,
     src: &wgpu::Texture,
     dst_x: i32,
     dst_y: i32,
     transparent: bool,
-) {
+) -> Result<(), String> {
     let (Some(dct), Some(sct)) = (
         dst.as_custom::<CranosTexture>(),
         src.as_custom::<CranosTexture>(),
     ) else {
-        return;
+        return Err(String::from("composite_texture_over: non-CranosTexture surface"));
     };
     let (dw, dh) = (dct.inner.width as i32, dct.inner.height as i32);
     let (sw, sh) = (sct.inner.width as i32, sct.inner.height as i32);
@@ -665,23 +670,32 @@ pub fn composite_texture_over(
     let x1 = dst_x.saturating_add(sw).max(0).min(dw);
     let y1 = dst_y.saturating_add(sh).max(0).min(dh);
     if x1 <= x0 || y1 <= y0 {
-        return;
+        return Ok(());
     }
     let vis_w = (x1 - x0) as u32;
     let vis_h = (y1 - y0) as u32;
     let src_x = (x0 - dst_x) as u32;
     let src_y = (y0 - dst_y) as u32;
 
-    // Zero-readback GPU in-VRAM composite path!
-    if crate::nvgpu_ui::is_ready()
-        && vram_arbiter::can_submit_ui_gpu()
-        && let (Some(dst_vram), Some(src_vram)) = (dct.inner.vram, sct.inner.vram)
-    {
+    // Zero-readback GPU in-VRAM composite path! When an RTX GPU is attached, NEVER silently
+    // write only RAM shadow while `flip_paced` still scans out VRAM.
+    if crate::nvgpu_ui::is_ready() {
+        if !vram_arbiter::can_submit_ui_gpu() {
+            return Err(String::from("composite_texture_over: GPU busy with LLM compute"));
+        }
+        let (Some(dst_vram), Some(src_vram)) = (dct.inner.vram, sct.inner.vram) else {
+            return Err(String::from("composite_texture_over: missing VRAM texture backing"));
+        };
         // Ensure pitch-linear copies are up to date if either texture last rendered as block-linear.
-        let _ = nvgpu_exec::with_compute(|st| {
-            if sct.inner.active_bl.load(Ordering::Acquire)
-                && let Some(bl) = sct.inner.bl_vram.lock().ok().and_then(|g| *g)
-            {
+        nvgpu_exec::with_compute(|st| {
+            if sct.inner.active_bl.load(Ordering::Acquire) {
+                let bl = sct
+                    .inner
+                    .bl_vram
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .ok_or_else(|| String::from("source BL backing missing"))?;
                 st.dma_copy_bl_to_pitch_sync(
                     src_vram.gpu_va,
                     bl.gpu_va,
@@ -691,9 +705,14 @@ pub fn composite_texture_over(
                     sct.inner.height,
                 )?;
             }
-            if dct.inner.active_bl.load(Ordering::Acquire)
-                && let Some(bl) = dct.inner.bl_vram.lock().ok().and_then(|g| *g)
-            {
+            if dct.inner.active_bl.load(Ordering::Acquire) {
+                let bl = dct
+                    .inner
+                    .bl_vram
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .ok_or_else(|| String::from("dest BL backing missing"))?;
                 st.dma_copy_bl_to_pitch_sync(
                     dst_vram.gpu_va,
                     bl.gpu_va,
@@ -705,8 +724,8 @@ pub fn composite_texture_over(
                 dct.inner.active_bl.store(false, Ordering::Release);
             }
             Ok(())
-        });
-        if crate::nvgpu_ui::composite_vram_rect(
+        })?;
+        crate::nvgpu_ui::composite_vram_rect(
             dst_vram.gpu_va,
             dct.inner.pitch_bytes / 4,
             src_vram.gpu_va,
@@ -720,14 +739,11 @@ pub fn composite_texture_over(
             transparent,
             false,
             255,
-        )
-        .is_ok()
-        {
-            return;
-        }
+        )?;
+        return Ok(());
     }
 
-    // CPU shadow reference fallback (QEMU / no RTX attached).
+    // CPU shadow reference fallback (headless / QEMU without RTX GPU attached).
     let src_px = sct
         .inner
         .shadow
@@ -750,6 +766,7 @@ pub fn composite_texture_over(
             transparent,
         );
     }
+    Ok(())
 }
 
 fn upload_crnv_blob(raw: &[u8]) -> Option<UploadedStage> {
@@ -1217,8 +1234,9 @@ impl Drop for BufferInner {
         if let Some(v) = self.vram
             && v.pool_alloc_id != 0
         {
-            vram_arbiter::retire_persistent_ui(v.pool_alloc_id, 0, None);
-            vram_arbiter::reclaim_persistent_ui(u64::MAX, &[0, 0, 0]);
+            // Free ONLY this buffer's generation-checked allocation without touching any
+            // unrelated retired spans in the shared persistent UI pool.
+            vram_arbiter::free_persistent_ui_slice(v);
         }
     }
 }
@@ -1356,15 +1374,14 @@ impl Drop for TextureInner {
         if let Some(v) = self.vram
             && v.pool_alloc_id != 0
         {
-            vram_arbiter::retire_persistent_ui(v.pool_alloc_id, 0, None);
+            vram_arbiter::free_persistent_ui_slice(v);
         }
         if let Ok(guard) = self.bl_vram.lock()
             && let Some(bl) = *guard
             && bl.pool_alloc_id != 0
         {
-            vram_arbiter::retire_persistent_ui(bl.pool_alloc_id, 0, None);
+            vram_arbiter::free_persistent_ui_slice(bl);
         }
-        vram_arbiter::reclaim_persistent_ui(u64::MAX, &[0, 0, 0]);
     }
 }
 

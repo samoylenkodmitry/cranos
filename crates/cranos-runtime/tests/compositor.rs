@@ -1013,3 +1013,237 @@ fn animated_window_120_commits_causes_zero_uploads_of_static_sibling() {
     assert_eq!(h.upload_counts[&w_anim], 121);
     assert_eq!(h.front_pixels(), h.independent_full_redraw().as_slice());
 }
+
+#[test]
+fn capture_backpressure_retains_unpresented_damage_until_release() {
+    let mut h = SimHarness::new(96, 64);
+    let w1 = HostWindowId(1);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w1,
+        run_id: RunId(1),
+        menu_owner: None,
+        provider: WindowProvider::Native { node_id: 1 },
+        title: "Doc".into(),
+        dst_x: 8,
+        dst_y: 8,
+        width: 24,
+        height: 20,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
+    let g1 = h.scene.window(w1).unwrap().backing_gen;
+    h.set_source(w1, g1, 24, 20, [210, 60, 80, 255]);
+
+    // Step through slots so we pin BOTH non-front slots via two active capture leases:
+    // flip 1 -> front=1 (pin slot 1), flip 2 -> front=2 (pin slot 2), flip 3 -> front=0 (unpinned).
+    assert!(h.step_frame(true).is_some());
+    let lease_a = h.scene.acquire_capture_lease();
+    assert_eq!(lease_a.slot(), h.scene.front_slot());
+
+    assert!(h.scene.move_window(w1, 16, 12));
+    assert!(h.step_frame(true).is_some());
+    let lease_b = h.scene.acquire_capture_lease();
+    assert_eq!(lease_b.slot(), h.scene.front_slot());
+    assert_ne!(lease_a.slot(), lease_b.slot());
+
+    assert!(h.scene.move_window(w1, 24, 16));
+    assert!(h.step_frame(true).is_some());
+    assert_ne!(h.scene.front_slot(), lease_a.slot());
+    assert_ne!(h.scene.front_slot(), lease_b.slot());
+    assert!(!h.scene.has_unpresented_damage());
+
+    // Now BOTH non-front slots are pinned! Apply a final window move (no further input will arrive).
+    assert!(h.scene.move_window(w1, 56, 32));
+    assert!(
+        h.scene.has_unpresented_damage(),
+        "new damage must be reported unpresented while non-front slots are pinned"
+    );
+    assert!(
+        h.scene.begin_frame().is_none(),
+        "begin_frame must refuse to overwrite either capture-pinned non-front slot"
+    );
+    // Back-pressure MUST NOT look idle!
+    assert!(h.scene.has_unpresented_damage());
+
+    // Release one capture lease with ZERO subsequent input -> pending move reaches screen cleanly!
+    assert!(h.scene.release_capture_lease(lease_a).is_ok());
+    assert!(h.scene.has_unpresented_damage());
+    let final_sub = h.step_frame(true).expect("unpinned slot must now present pending damage");
+    assert_eq!(final_sub.back_slot, h.scene.front_slot());
+    assert!(!h.scene.has_unpresented_damage());
+    assert_eq!(
+        h.front_pixels(),
+        h.independent_full_redraw().as_slice(),
+        "last change before back-pressure must reach the visible front once capture drops"
+    );
+    assert!(h.scene.release_capture_lease(lease_b).is_ok());
+}
+
+#[test]
+fn large_partial_frost_replans_full_screen_without_halo_error() {
+    // Exact Astra Turn 62 scenario:
+    // 1920x1080 desktop with a bright vertical stripe at x=135 on a dark background,
+    // opaque 1600x904 app at (150, 90) underneath a full-screen radius-7 frosted glass pane.
+    let (w, h_px) = (1920u32, 1080u32);
+    let mut h = SimHarness::new(w, h_px);
+    for y in 0..h_px as usize {
+        for x in 0..w as usize {
+            let off = (y * w as usize + x) * 4;
+            if x == 135 {
+                h.bg[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            } else {
+                h.bg[off..off + 4].copy_from_slice(&[20, 30, 45, 255]);
+            }
+        }
+    }
+
+    let w_app = HostWindowId(10);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_app,
+        run_id: RunId(10),
+        menu_owner: None,
+        provider: WindowProvider::Native { node_id: 10 },
+        title: "App".into(),
+        dst_x: 150,
+        dst_y: 90,
+        width: 1600,
+        height: 904,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
+    let g_app = h.scene.window(w_app).unwrap().backing_gen;
+    h.set_source(w_app, g_app, 1600, 904, [40, 80, 120, 255]);
+
+    let w_glass = HostWindowId(20);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_glass,
+        run_id: RunId(20),
+        menu_owner: None,
+        provider: WindowProvider::Native { node_id: 20 },
+        title: "Glass".into(),
+        dst_x: 0,
+        dst_y: 0,
+        width: w,
+        height: h_px,
+        translucent: true,
+        opacity: 255,
+        backdrop_blur_radius: 7,
+    }));
+    let g_glass = h.scene.window(w_glass).unwrap().backing_gen;
+    // Premultiplied translucent frost overlay (alpha = 128).
+    h.set_source(w_glass, g_glass, w, h_px, [32, 48, 64, 128]);
+
+    // Warm all 3 swapchain slots cleanly.
+    for _ in 0..3 {
+        assert!(h.step_frame(true).is_some());
+    }
+
+    // Mutate ONLY the opaque app inside the screen.
+    h.set_source(w_app, g_app, 1600, 904, [120, 60, 40, 255]);
+    assert!(h.scene.mark_content_dirty(w_app, g_app, None));
+
+    let (partial_sub, _partial_layers) = h.scene.begin_frame().unwrap();
+    assert_eq!(partial_sub.damage, PixelRect::new(143, 83, 1614, 918));
+    assert_eq!(partial_sub.read_bounds, PixelRect::new(136, 76, 1628, 932));
+    let rb = partial_sub.read_bounds;
+    let rb_aligned = ((rb.width as u64 * rb.height as u64 * 4) + 4095) & !4095;
+    let gop_scratch_8mib = 8u64 << 20;
+    assert!(
+        rb_aligned * 2 > gop_scratch_8mib,
+        "two work areas ({}) must exceed 8 MiB gop_scratch ({})",
+        rb_aligned * 2,
+        gop_scratch_8mib
+    );
+
+    // Replan to full-screen damage + all visible layers; old partial handle is invalidated.
+    let (full_sub, full_layers) = h
+        .scene
+        .replan_full_screen(partial_sub)
+        .expect("replan_full_screen must succeed on unqueued partial plan");
+    assert_eq!(full_sub.damage, PixelRect::new(0, 0, w, h_px));
+    assert_eq!(full_sub.read_bounds, PixelRect::new(0, 0, w, h_px));
+    assert_eq!(full_layers.len(), 2);
+    assert!(!h.scene.mark_queued(partial_sub));
+
+    h.upload_planned(&full_layers);
+    h.render_submission(full_sub, &full_layers);
+    assert!(h.scene.mark_queued(full_sub));
+    let _ = h.scene.on_gpu_fence_complete(full_sub.gpu_fence);
+    assert!(h.scene.commit_present(full_sub, true));
+
+    let oracle = h.independent_full_redraw();
+    let probe_off = (500usize * w as usize + 136) * 4;
+    assert_eq!(
+        &h.front_pixels()[probe_off..probe_off + 4],
+        &oracle[probe_off..probe_off + 4],
+        "halo edge pixel (136, 500) must have zero clamping error after full-screen replan"
+    );
+    assert_eq!(
+        h.front_pixels(),
+        oracle.as_slice(),
+        "replanned full-screen frosted frame must match standalone oracle with 0 pixel errors"
+    );
+}
+
+#[test]
+fn transactional_resize_alloc_failure_preserves_old_backing_and_repaints_on_retry() {
+    use cranos_runtime::vram_layout::{TextureFootprint, UiVramPool, VramAllocError};
+
+    let mut scene = CompositorScene::new(128, 96);
+    let win = HostWindowId(1);
+    assert!(scene.map_window(WindowMapSpec {
+        id: win,
+        run_id: RunId(1),
+        menu_owner: None,
+        provider: WindowProvider::Native { node_id: 1 },
+        title: "Resizable".into(),
+        dst_x: 0,
+        dst_y: 0,
+        width: 64,
+        height: 64,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
+    let old_gen = scene.window(win).unwrap().backing_gen;
+    let fp_old = TextureFootprint::compute(64, 64, 4, false).unwrap();
+    let fp_new = TextureFootprint::compute(128, 96, 4, false).unwrap();
+    // Pool fits old + blocker, NOT old + blocker + new -> forces resize alloc failure.
+    let cap = fp_old.pitch_size + fp_new.pitch_size;
+    let mut pool = UiVramPool::new(64 << 20, cap);
+    let old_alloc = pool.alloc(fp_old.pitch_size, 4096, old_gen).unwrap();
+    let blocker = pool.alloc(fp_new.pitch_size - 4096, 4096, 999).unwrap();
+
+    // Attempt transactional resize (reserve replacement BEFORE mutating scene or retiring old).
+    let attempt = pool.alloc(fp_new.pitch_size, 4096, scene.next_backing_gen());
+    assert_eq!(attempt, Err(VramAllocError::OutOfSpace));
+    // Old backing & scene dimensions remain 100% intact!
+    assert_eq!(scene.window(win).unwrap().surface_w, 64);
+    assert_eq!(scene.window(win).unwrap().surface_h, 64);
+    assert_eq!(scene.window(win).unwrap().backing_gen, old_gen);
+    assert_eq!(pool.pending_retire_count(), 0);
+    assert_eq!(pool.live_count(), 2);
+
+    // Free blocker and retry resize -> allocates replacement FIRST, then resizes scene and
+    // retires old backing at the active GPU fence.
+    assert!(pool.free_live_handle(blocker.handle()));
+    let new_alloc = pool
+        .alloc(fp_new.pitch_size, 4096, scene.next_backing_gen())
+        .unwrap();
+    let rf = scene.active_retire_fence();
+    let new_gen = scene.resize_window(win, 128, 96).unwrap();
+    assert_eq!(new_gen, new_alloc.backing_gen);
+    assert!(pool.retire_handle(old_alloc.handle(), rf, None));
+    assert_eq!(pool.live_count(), 1);
+    assert_eq!(pool.pending_retire_count(), 1);
+
+    let (sub, _) = scene.begin_frame().unwrap();
+    assert!(scene.mark_queued(sub));
+    let _ = scene.on_gpu_fence_complete(sub.gpu_fence);
+    assert!(scene.commit_present(sub, true));
+    assert_eq!(pool.reclaim(scene.gpu_completed_fence(), &[0, 0, 0]), 1);
+    assert_eq!(pool.live_bytes(), fp_new.pitch_size);
+    assert_eq!(pool.pending_retire_count(), 0);
+}

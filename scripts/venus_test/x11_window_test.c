@@ -11,15 +11,14 @@ static Status window_attributes(Display *, Window, XWindowAttributes *);
 #define CRANOS_X11_CALL_TEST
 #define XQueryTree query_tree
 #define XGetWindowAttributes window_attributes
-#define main run_x11
 #include "../linux_app/x11.c"
-#undef main
 #undef XGetWindowAttributes
 #undef XQueryTree
 
 static Display *client;
 static Window stable, victim;
-static unsigned scans, lost_before_attributes, lost_before_property, reports;
+static unsigned scans, lost_before_attributes, lost_before_property;
+static uint64_t reported_windows, reported_flags;
 
 static Window window(int x) {
     Window w = XCreateSimpleWindow(client, DefaultRootWindow(client), x, 0, 100, 100, 0, 0, 0x1122cc);
@@ -35,6 +34,12 @@ static void destroy(void) {
 }
 
 static Status query_tree(Display *d, Window root, Window *r, Window *p, Window **children, unsigned *n) {
+    // Check the host's last observation before the next scan creates a new window.
+    if (scans != 0) {
+        int only_stable = scans == 2 || scans == 4;
+        assert(reported_windows == (only_stable ? 1u : 2u));
+        assert(reported_flags == (only_stable ? SURFACE_META_CSD : 0));
+    }
     if (!victim)
         victim = window(100);
     Status ok = XQueryTree(d, root, r, p, children, n);
@@ -57,15 +62,14 @@ static Status window_attributes(Display *d, Window w, XWindowAttributes *attr) {
 }
 
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
-    (void)dims;
     (void)stride;
     if (op == HC_SURFACE_META) {
-        ++reports;
-        assert(ptr == 0);
+        reported_windows = dims;
+        reported_flags = ptr;
     }
     if (scans == 6) {
-        assert(lost_before_attributes == 1 && lost_before_property == 1 && reports);
-        puts("PASS window destroyed before its attributes and before its property");
+        assert(lost_before_attributes == 1 && lost_before_property == 1);
+        puts("PASS window count and decorations after destruction during either lookup");
         exit(0);
     }
     return 0;
@@ -76,5 +80,11 @@ int main(void) {
     assert(client);
     stable = window(0);
     assert(stable);
-    return run_x11();
+    // The lower window draws its own title. The upper window has no Motif hints.
+    Atom motif = XInternAtom(client, "_MOTIF_WM_HINTS", False);
+    unsigned long hints[5] = {2, 0, 0, 0, 0};
+    XChangeProperty(client, stable, motif, motif, 32, PropModeReplace,
+                    (const unsigned char *)hints, 5);
+    XSync(client, False);
+    return run_x11(NULL);
 }

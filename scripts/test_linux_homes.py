@@ -72,19 +72,25 @@ printf -v now '%(%s)T' -1
 (( now >= 1704067200 ))
 test ! -e "$HOME/calculator"
 /mnt/origin &
-exec /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \\
-    --no-default-browser-check --disable-background-networking --disable-sync \\
-    --ozone-platform=x11 --window-position=0,0 --window-size=1120,700 http://127.0.0.1:8123/
+export CRANOS_OPEN_URL=http://127.0.0.1:8123/
+exec /usr/bin/bash /mnt/chrome.sh
 """)
+    # Start the launcher of the image. A stopped guest leaves the profile lock
+    # of Chrome in the home. The launcher removes it. Otherwise Chrome waits
+    # 20 s for a process with the same number and then ends without a window.
+    launcher = tmp / "launcher"
+    subprocess.run(["debugfs", "-R", f"dump /apps/chrome.sh {launcher}", image], check=True)
+    assert "SingletonLock" in launcher.read_text()
     (tmp / "calculator").write_text("""set -eu
 test ! -e "$HOME/profile"
 echo test > "$HOME/calculator"
 exec /usr/bin/xcalc -geometry 540x580+285+60
 """)
     (tmp / "origin").chmod(0o755)
-    for name in ("storage.html", "browser", "calculator"):
+    for name in ("storage.html", "browser", "calculator", "launcher"):
         (tmp / name).chmod(0o644)
-    commands = ("write origin /origin\nwrite storage.html /storage.html\nrm /apps/chrome.sh\nwrite browser /apps/chrome.sh\n"
+    commands = ("write origin /origin\nwrite storage.html /storage.html\n"
+                "write launcher /chrome.sh\nrm /apps/chrome.sh\nwrite browser /apps/chrome.sh\n"
                 "rm /apps/calc.sh\nwrite calculator /apps/calc.sh\n")
     subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, input=commands, text=True, check=True)
     return image

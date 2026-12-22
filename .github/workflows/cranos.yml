@@ -61,10 +61,6 @@ jobs:
           persist-credentials: false
       - name: Build and exercise the pinned Venus renderer and server
         run: |
-          # Draft check only. Simulate an unavailable first mirror on this runner.
-          trial=$(mktemp --suffix=.sources)
-          sed -E 's|^URIs:.*|URIs: file:///missing-ubuntu-mirror/|' /etc/apt/sources.list.d/ubuntu.sources > "$trial"
-          sed -i "s|^sources=/etc/apt/sources.list.d/ubuntu.sources|sources=$trial|" .github/scripts/install-ubuntu.sh
           bash .github/scripts/install-ubuntu.sh meson ninja-build patch pkg-config libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers
           python3 scripts/gpu_service/test_virgl_image.py
 

@@ -196,6 +196,11 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         assert job("status", build_id=build) == previous
         code, _ = client.post_json("/desktop", dict(action="close", app="guest", surface_id=first))
         assert code == 409 and state()["surface_id"] == second
+        for surface in (first, second):
+            code, _ = client.post_json("/desktop", dict(action="focus", app="guest", surface_id=surface))
+            assert code == 200 and state()["surface_id"] == surface
+        code, _ = client.post_json("/desktop", dict(action="focus", app="guest", surface_id=second + 1000))
+        assert code == 409 and state()["surface_id"] == second
         initial = wait_for("calculator", lambda b: b.count(b"\xff\xff\xff") > 200000)
         desktop.click((789, view_row(531)))
         desktop.post("/input", dict(type="text", text="77"))

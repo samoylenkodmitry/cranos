@@ -184,7 +184,7 @@ A local model can call `vm_exec` with action `window`. The following request to 
 
 The receipt includes a `build_id` and a `surface_id`. The caller supplies the build ID for `status` or `cancel`. An explicit `cmd` replaces the example. Window jobs start with an empty input selection unless the request supplies `inputs`. The command runs in the existing builder environment. A custom program must implement the display protocol below. A regular command with no frames exits without a persistent view. The `start` action still runs background commands without a window.
 
-`GET /vm/window` reports the current instance and surface ID. The desktop API requires that surface ID for operations on an active guest. An expired ID returns HTTP 409. A request to `POST /desktop` can resize the window. The example assumes a surface ID of 7.
+`GET /vm/window` reports the current instance and surface ID. The desktop API requires that surface ID for operations on an active guest. A `focus` request can also name another surface ID from the `sessions` list. That guest then becomes the current one. An expired ID returns HTTP 409. A request to `POST /desktop` can resize the window. The example assumes a surface ID of 7.
 
 ```json
 {"action":"focus","app":"guest","surface_id":7,"x":100,"y":72,"w":624,"h":398}

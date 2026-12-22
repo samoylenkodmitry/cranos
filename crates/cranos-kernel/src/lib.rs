@@ -3010,8 +3010,11 @@ fn kernel_main(
                             .to_ascii_lowercase();
                         let app_opt = tools::extract_json_str(&payload, "app")
                             .and_then(|a| desktop::AppId::parse(&a));
+                        let surface = tools::extract_json_u64(&payload, "surface_id").unwrap_or(0);
                         if app_opt == Some(desktop::AppId::Guest)
-                            && tools::extract_json_u64(&payload, "surface_id").unwrap_or(0) != live_window::surface()
+                            && surface != live_window::surface()
+                            // Only a focus request may name a guest behind the current one.
+                            && !(act == "focus" && live_window::focus_surface(surface))
                         {
                             net::finish_http_response(conn_idx, "409 Conflict", "application/json",
                                 br#"{"error":"missing or expired surface_id"}"#);

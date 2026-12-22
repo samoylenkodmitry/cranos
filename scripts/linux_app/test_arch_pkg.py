@@ -516,6 +516,38 @@ def test_finalize_runtime_caches_builds_the_mime_cache_from_every_package():
             raise AssertionError(f"accepted a broken MIME cache from {broken!r}")
 
 
+def test_every_package_of_a_container_starts_its_own_application():
+    desktop = {"shop": "Shop", "editor": "Editor", "words": None}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "usr/bin").mkdir(parents=True)
+        for name in ("shop", "editor"):
+            (root / "usr/bin" / name).write_text("")
+        saved = arch_pkg.collect_package_files, arch_pkg.discover_desktop_app
+        arch_pkg.collect_package_files = lambda names, **_: (names, names)
+        arch_pkg.discover_desktop_app = lambda files, **_: (
+            desktop[files[0]] and (desktop[files[0]], [f"/usr/bin/{files[0]}"]))
+        run = lambda listed: arch_pkg.package_members(listed, sysroot=root, terminal_argv=None, x11=False)
+        try:
+            members, packages, label = run({
+                "shop": ("official", "old-name"), "words": ("official", ""), "editor": ("aur", "")})
+            assert members == [("old-name", ["/usr/bin/shop"], False), ("editor", ["/usr/bin/editor"], False)]
+            assert packages == {"shop": ("official", "old-name"), "words": ("official", ""),
+                                "editor": ("aur", "editor")}, packages
+            assert label == "Editor"
+            # The last package decides about the catalog entry.
+            assert run({"shop": ("official", "shop"), "words": ("official", "")})[2] == ""
+            for listed in ({"words": ("official", "")}, {"shop": ("official", ""), "words": ("official", "words")},
+                           {"shop": ("official", "editor"), "editor": ("official", "")}):
+                try:
+                    run(listed)
+                except SystemExit:
+                    continue
+                raise AssertionError(f"accepted {listed}")
+        finally:
+            arch_pkg.collect_package_files, arch_pkg.discover_desktop_app = saved
+
+
 def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
     import os
     import shutil
@@ -568,6 +600,7 @@ def main():
     test_keepassxc_native_messaging_manifest()
     test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache()
     test_finalize_runtime_caches_builds_the_mime_cache_from_every_package()
+    test_every_package_of_a_container_starts_its_own_application()
     test_image_base_installs_executable_cranos_zygote_from_prebuilt()
     print("PASS test_arch_pkg")
 

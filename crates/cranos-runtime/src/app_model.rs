@@ -229,6 +229,56 @@ impl ContainerProfile {
         }
         Ok(entry)
     }
+
+    /// Returns the catalog entry of an application in this container.
+    pub fn app_entry(&self, program: &str, app_label: &str) -> Result<Entry, &'static str> {
+        let mut entry = self.to_launch_entry(program, app_label)?;
+        if self.persistence == LaunchPersistence::Temporary {
+            entry.home = None;
+            entry.home_dir = None;
+        }
+        Ok(entry)
+    }
+
+    /// Returns the catalog entry of an application that a package adds to this container. A saved
+    /// home belongs to one application, so the new one gets its own folder below `homes`.
+    pub fn added_entry(&self, program: &str, app_label: &str, homes: &str) -> Result<Entry, String> {
+        let entry = self.app_entry(program, app_label)?;
+        if self.shared && (entry.has_persistent_home() || !entry.mounts.is_empty()) {
+            // The host of a group takes no such application. See `can_dispatch_to_warm_zygote`.
+            return Err(format!(
+                "'{}' is a shared container with a saved home or a mount. It cannot take another application yet.",
+                self.label
+            ));
+        }
+        if !entry.has_persistent_home() {
+            return Ok(entry);
+        }
+        Ok(entry.with_home_dir(Some(format!("{homes}/{}_{program}", self.image)))?)
+    }
+}
+
+/// Finds the container for a new package: the one with the ID `wanted`, or the only one with an
+/// image of that name.
+pub fn install_target<'a>(
+    profiles: &'a [ContainerProfile],
+    wanted: &str,
+) -> Result<&'a ContainerProfile, String> {
+    let found = profiles.iter().find(|p| p.id == wanted).map_or_else(
+        || {
+            let mut same_image = profiles.iter().filter(|p| p.image == wanted);
+            match (same_image.next(), same_image.next()) {
+                (Some(_), Some(_)) => Err(format!("More than one container uses {wanted}.img. Choose one of them.")),
+                (Some(only), None) => Ok(only),
+                (None, _) => Err(format!("There is no container '{wanted}'")),
+            }
+        },
+        Ok,
+    )?;
+    if found.image == "pkgbuilder" {
+        return Err(String::from("The package builder cannot take an application"));
+    }
+    Ok(found)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -930,7 +980,7 @@ pub fn resolve_linux_placement(
     };
 
     let mut expected = prof
-        .to_launch_entry(&app.command, &app.label)
+        .app_entry(&app.command, &app.label)
         .map_err(String::from)?;
     let temporary = prof.persistence == LaunchPersistence::Temporary;
     if matches!(app.container_target, ContainerTarget::Dedicated) {
@@ -940,10 +990,6 @@ pub fn resolve_linux_placement(
             expected.home_dir = None;
             expected.mounts.clear();
         }
-    }
-    if temporary {
-        expected.home = None;
-        expected.home_dir = None;
     }
 
     let allow_catalog = !matches!(app.container_target, ContainerTarget::Dedicated) || !prof.shared;
@@ -1147,6 +1193,70 @@ pub fn apply_saved_app_overrides(discovered: &mut Vec<AppRecord>, saved_apps: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_package_finds_its_container_by_id_or_by_a_unique_image() {
+        let entries = crate::linux_app::parse(
+            b"pkg_a one A\npkg_a two B\npkg_b app C\npkg_c app+share=work D\npkg_c other+share=work E",
+        )
+        .unwrap();
+        let (mut profiles, _) = synthesize_from_linux_entries(&entries);
+        let id = |wanted: &str| install_target(&profiles, wanted).map(|p| p.id.as_str());
+        assert_eq!(id("pkg_a_two"), Ok("pkg_a_two"));
+        assert_eq!(id("pkg_b"), Ok("pkg_b_app"));
+        assert_eq!(id("pkg_c"), Ok("pkg_c_work"));
+        assert!(id("pkg_a").unwrap_err().contains("More than one container"));
+        assert!(id("pkg_").is_err() && id("").is_err());
+        // A container can have the image name of another one as its ID.
+        profiles[2].id = String::from("pkg_c");
+        assert_eq!(install_target(&profiles, "pkg_c").unwrap().image, "pkg_b");
+        profiles[2].image = String::from("pkgbuilder");
+        assert!(install_target(&profiles, "pkg_c").is_err());
+    }
+
+    #[test]
+    fn an_added_application_starts_with_the_settings_of_its_container() {
+        for (row, home, same_container) in [
+            ("pkg_a one+web+audio+vfs=ro+share=work+render=venus+clip=auto+ram=2048+vcpus=2 A", None, true),
+            ("pkg_a one+web+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/pkg_a A", Some("/vol0/homes/pkg_a_two"), false),
+            ("pkg_a one+home=00112233445566778899aabbccddeeff A", Some("/vol0/homes/pkg_a_two"), false),
+        ] {
+            let mut entries = crate::linux_app::parse(row.as_bytes()).unwrap();
+            let before = entries[0].clone();
+            let (profiles, _) = synthesize_from_linux_entries(&entries);
+            let target = install_target(&profiles, "pkg_a").unwrap();
+            let added = target.added_entry("two", "B", "/vol0/homes").unwrap();
+            crate::linux_app::register_install(&mut entries, added);
+            let saved = crate::linux_app::format_catalog(&entries).unwrap();
+            assert_eq!(crate::linux_app::parse(saved.as_bytes()).unwrap(), entries);
+            assert_eq!(entries[0], before);
+            assert_eq!((entries[1].home, entries[1].home_dir.as_deref()), (None, home));
+            let settings = |e: &Entry| (e.web, e.audio, e.vfs_ro, e.allow_grants, e.render, e.memory_mib, e.vcpus);
+            assert_eq!(settings(&entries[1]), settings(&before));
+            assert_eq!(entries[1].mounts, before.mounts);
+            assert_eq!(entries[1].clipboard_policy, before.clipboard_policy);
+
+            // The host of a share group can run both. Other applications have a container each.
+            let (after, apps) = synthesize_from_linux_entries(&entries);
+            assert_eq!(after[0], profiles[0]);
+            assert_eq!(after.len(), if same_container { 1 } else { 2 });
+            let placed = resolve_linux_placement(&apps[1], &after, &entries, &[]).unwrap();
+            let ResolvedLinuxPlacement::CatalogEntry { catalog_index, profile_id, .. } = placed else {
+                panic!("no catalog entry: {placed:?}");
+            };
+            assert_eq!(catalog_index, 1);
+            assert_eq!(profile_id == profiles[0].id, same_container);
+        }
+
+        let entries = crate::linux_app::parse(b"pkg_a one+share=work+home=dir:/vol0/homes/pkg_a A").unwrap();
+        let (mut profiles, _) = synthesize_from_linux_entries(&entries);
+        assert!(profiles[0].added_entry("two", "B", "/vol0/homes").is_err());
+        profiles[0].persistence = LaunchPersistence::Temporary;
+        assert_eq!(profiles[0].added_entry("two", "B", "/vol0/homes").unwrap().home_dir, None);
+        let entries = crate::linux_app::parse(b"pkg_a one+share=work+mount=docs=/vol0/docs:ro A").unwrap();
+        let (profiles, _) = synthesize_from_linux_entries(&entries);
+        assert!(profiles[0].added_entry("two", "B", "/vol0/homes").is_err());
+    }
 
     #[test]
     fn filters_combos_and_demos_cleanly() {

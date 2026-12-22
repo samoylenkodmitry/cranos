@@ -52,6 +52,14 @@ pacman requires a valid Arch signature on every downloaded package. Arch does no
 
 The image is the only source of keys. A package from a new Arch packager fails with `required key missing from keyring` until you rebuild `pkgbuilder.img` with a current archlinux-keyring package.
 
+The App Installer can add a package to a container that it built earlier. Each image holds a list of its packages in `/cran-packages-v1`. The installer builds all of them again together with the new one, so every package of the container gets its current version. An image from an older installer has no list. Install its own package again first.
+
+- The new application gets the settings of the container. It starts in a separate guest with its own home folder.
+- In a container with a share group, a running group host starts the application in its guest. Without a host the application starts in a separate guest.
+- A container with a share group takes no other application when it has a saved home or a mount. The group host supports neither.
+- The installer refuses an image from a host build, an image in use and an unknown container before it starts the builder.
+- A package without an application, such as a dictionary, adds no entry to the launcher.
+
 The [host test](../scripts/linux_app/test_pkgbuilder.py) runs the installer script against a local mirror with altered and unsigned packages. The [boot test](../scripts/test_app_installer.py) needs KVM with nested AMD SVM. It offers an altered Arch package to the installer inside CranOS and then installs a package from the public mirrors. It also needs the [CranOS guest kernel](guest-kernel.md). The storage service cannot use the stock Arch kernel because that kernel builds `virtio_mmio` as a module.
 
 ```sh

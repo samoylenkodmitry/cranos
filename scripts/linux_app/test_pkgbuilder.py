@@ -23,20 +23,24 @@ if str(HERE) not in sys.path:
 
 import build as linux_build
 import build_pkgbuilder
+import image_packages
 
-TOOLS = ("pacman", "pacman-key", "gpg", "gpgconf", "fakeroot")
+TOOLS = ("pacman", "pacman-key", "gpg", "gpgconf", "fakeroot", "mkfs.ext4", "debugfs")
 MISSING = [tool for tool in TOOLS if shutil.which(tool) is None]
-PACKAGE = "hello-1.0-1-any.pkg.tar.xz"
-# The packager stub copies this file from the sysroot into the image.
+# The packager stub copies one file of each package from the sysroot into the image.
 STUB = """
 import sys
 from pathlib import Path
 args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 out = Path(args["--out"])
 out.mkdir()
-installed = Path(args["--sysroot"]) / "usr/bin/hello"
-(out / (args["--image"] + ".img")).write_bytes(installed.read_bytes())
-(out / "LINUX.CFG").write_text(args["--image"] + " " + args.get("--program", "hello") + "+web Hello\\n")
+listed = [line.split() for line in Path(args["--packages"]).read_text().splitlines()]
+files = [Path(args["--sysroot"], "usr/bin", package).read_bytes() for package, _, _ in listed]
+(out / (args["--image"] + ".img")).write_bytes(b"".join(files))
+package, _, program = listed[-1]
+program = package if program == "-" else program
+row = "" if package == "words" else f"{args['--image']} {program}+web Hello World\\n"
+(out / "LINUX.CFG").write_text(row)
 """
 
 
@@ -48,10 +52,10 @@ def archive(path, files):
             tar.addfile(info, io.BytesIO(data))
 
 
-def package(path, payload):
-    info = (b"pkgname = hello\npkgver = 1.0-1\npkgdesc = Signature test\narch = any\n"
-            b"builddate = 1700000000\nsize = 6\n")
-    archive(path, [(".PKGINFO", info), ("usr/bin/hello", payload)])
+def package(path, name, payload):
+    info = (f"pkgname = {name}\npkgver = 1.0-1\npkgdesc = Signature test\narch = any\n"
+            "builddate = 1700000000\nsize = 6\n")
+    archive(path, [(".PKGINFO", info.encode()), (f"usr/bin/{name}", payload)])
 
 
 def write_database(path, packages):
@@ -106,24 +110,39 @@ class SignatureTests(unittest.TestCase):
             cls.gpg("--local-user", signer, "--quick-sign-key", fingerprint)
         return fingerprint
 
-    def install(self, *, signer=None, altered=False, config=lambda text: text, names=None):
-        """Publish one package, run the installer on it, and return (receipt, image, log)."""
+    def install(self, *, signer=None, altered=False, config=lambda text: text, names=None, installed=None):
+        """Publish the packages, install one of them, and return (receipt, images, log).
+
+        `installed` holds the files of the image that the container has before the install.
+        """
         root = Path(tempfile.mkdtemp(dir=self.base))
         for name in ("tmp", "etc", "dev", "host", "out", "mirror/core", "mirror/extra"):
             (root / name).mkdir(parents=True)
         shutil.copytree(self.tree, root / "mnt")
         (root / "mnt/arch_pkg.py").write_text(STUB)
+        shutil.copy2(HERE / "image_packages.py", root / "mnt")
+        if installed is not None:
+            for name, text in installed.items():
+                (root / "old").mkdir(exist_ok=True)
+                (root / "old" / name).write_text(text)
+            image = root / "out/pkg_shop.img"
+            image.write_bytes(bytes(8 << 20))
+            subprocess.run(["mkfs.ext4", "-q", "-F", "-d", root / "old", image], check=True)
+            self.old_image = image.read_bytes()
         (root / "mnt/etc/pacman.d/mirrorlist").write_text(f"Server = file://{root}/mirror/$repo\n")
 
-        published = root / "mirror/extra" / PACKAGE
-        package(published, b"hello\n")
-        if signer:
-            self.gpg("--local-user", signer, "--detach-sign", published)
-        if altered:
-            # The mirror changes one byte of the program and leaves a well-formed package.
-            package(published, b"jello\n")
-        write_database(root / "mirror/extra/extra.db", [(published, "hello", "1.0-1", "any")])
-        write_database(root / "mirror/core/core.db", [(published, "other", "1.0-1", "any")])
+        published = []
+        for name in ("hello", "other", "words"):
+            file = root / f"mirror/extra/{name}-1.0-1-any.pkg.tar.xz"
+            package(file, name, f"{name}\n".encode())
+            if signer:
+                self.gpg("--local-user", signer, "--detach-sign", file)
+            if altered:
+                # The mirror changes one byte of the program and leaves a well-formed package.
+                package(file, name, b"jello\n")
+            published.append((file, name, "1.0-1", "any"))
+        write_database(root / "mirror/extra/extra.db", published)
+        write_database(root / "mirror/core/core.db", [(published[0][0], "base", "1.0-1", "any")])
 
         job = root / "job.json"
         job.write_text(json.dumps({"package": "hello", "job_id": 7, **(names or {})}))
@@ -133,13 +152,14 @@ class SignatureTests(unittest.TestCase):
         script = root / "pkgbuilder.sh"
         script.write_text(config(text))
         subprocess.run(["fakeroot", "--", "bash", script], timeout=60, stderr=subprocess.DEVNULL, env={
-            "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "CRANOS_INSTALL_JOB": str(job),
+            # Ubuntu keeps debugfs in /usr/sbin.
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8", "CRANOS_INSTALL_JOB": str(job),
             "CRANOS_IMAGES_OUT": str(root / "out")})
         raw = (root / "out/CRANINST.OK").read_bytes()
         # The kernel reads no more than 4096 bytes.
         self.assertLess(len(raw), 4096)
         receipt = json.loads(raw)
-        self.assertEqual((receipt["package"], receipt["job_id"]), ("hello", 7))
+        self.assertEqual((receipt["package"], receipt["job_id"]), ((names or {}).get("package", "hello"), 7))
         images = {path.name: path.read_bytes() for path in (root / "out").glob("*.img*")}
         log = root / "tmp/cranos-pkgbuilder.log"
         return receipt, images, log.read_text() if log.exists() else ""
@@ -162,8 +182,43 @@ class SignatureTests(unittest.TestCase):
         self.assertEqual((receipt["image"], receipt["program"]), ("pkg2_a_pb", "old-name"))
         self.assertEqual(images, {"pkg2_a_pb.img": b"hello\n"})
 
+    def test_a_package_joins_an_existing_container(self):
+        job = {"image": "pkg_shop", "programs": ["old-name"], "add": True}
+        listed = {image_packages.NAME: "other official old-name\n"}
+        receipt, images, log = self.install(signer=self.packager, names=job, installed=listed)
+        self.assertTrue(receipt["ok"], log)
+        self.assertEqual((receipt["image"], receipt["program"], receipt["label"]),
+                         ("pkg_shop", "hello", "Hello World"))
+        self.assertEqual(images, {"pkg_shop.img": b"other\nhello\n"})
+
+        # A dictionary has no application, so the catalog gets no entry.
+        receipt, images, log = self.install(signer=self.packager, names={**job, "package": "words"},
+                                            installed=listed)
+        self.assertEqual((receipt["ok"], receipt["program"], receipt["label"]), (True, "", ""), log)
+        self.assertEqual(images, {"pkg_shop.img": b"other\nwords\n"})
+
+    def test_a_second_install_keeps_the_other_packages_of_the_container(self):
+        receipt, images, log = self.install(
+            signer=self.packager, names={"image": "pkg_shop", "programs": ["hello-app", "other-app"]},
+            installed={image_packages.NAME: "hello official hello-app\nother official other-app\n"})
+        self.assertEqual((receipt["ok"], receipt.get("program")), (True, "hello-app"), log)
+        self.assertEqual(images, {"pkg_shop.img": b"other\nhello\n"})
+
+    def test_a_failed_addition_keeps_the_installed_image(self):
+        job = {"image": "pkg_shop", "programs": ["other"], "add": True}
+        listed = {image_packages.NAME: "other official other\n"}
+        for reason, signer, installed in (
+                ("no package list", self.packager, {"readme": "built on a host"}),
+                ("does not name the program other", self.packager, {image_packages.NAME: "words official -\n"}),
+                ("^pacman: ", None, listed)):
+            receipt, images, log = self.install(signer=signer, names=job, installed=installed)
+            self.assertFalse(receipt["ok"], log)
+            self.assertRegex(receipt["error"], reason, log)
+            self.assertEqual(images, {"pkg_shop.img": self.old_image})
+
     def test_a_name_with_a_path_is_rejected(self):
-        for names in ({"image": "../pkg"}, {"image": "pkg", "program": "a/b"}):
+        for names in ({"image": "../pkg"}, {"image": "pkg", "program": "a/b"},
+                      {"image": "pkg", "programs": ["a", "--add"]}):
             receipt, images, _ = self.install(signer=self.packager, names=names)
             self.assertEqual((receipt["ok"], receipt["error"]), (False, "invalid image or program name"))
             self.assertEqual(images, {})

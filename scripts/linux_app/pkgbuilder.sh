@@ -67,28 +67,28 @@ import json, sys
 j = json.load(open(sys.argv[1], encoding="utf-8"))
 print(j.get("package", ""))
 print(j.get("source", "official"))
-print(j.get("target_image") or "")
 print("1" if j.get("web", True) else "0")
 print("1" if j.get("gpu", True) else "0")
 print("1" if j.get("audio", True) else "0")
 print(int(j.get("job_id", 0)))
 print("1" if j.get("gpu_in_use") else "0")
 print(j.get("image") or "")
-print(j.get("program") or "")
+print("1" if j.get("add") else "0")
+print(" ".join(j.get("programs") or filter(None, [j.get("program")])))
 PY
 )"
 readarray -t JOB <<< "$JOB_OUT"
 
 PKG="${JOB[0]:-}"
 SOURCE="${JOB[1]:-official}"
-TARGET_IMAGE="${JOB[2]:-}"
-USE_WEB="${JOB[3]:-1}"
-USE_GPU="${JOB[4]:-1}"
-USE_AUDIO="${JOB[5]:-1}"
-JOB_ID="${JOB[6]:-0}"
-GPU_IN_USE="${JOB[7]:-0}"
-IMG_NAME="${JOB[8]:-}"
-PROGRAM="${JOB[9]:-}"
+USE_WEB="${JOB[2]:-1}"
+USE_GPU="${JOB[3]:-1}"
+USE_AUDIO="${JOB[4]:-1}"
+JOB_ID="${JOB[5]:-0}"
+GPU_IN_USE="${JOB[6]:-0}"
+IMG_NAME="${JOB[7]:-}"
+ADD="${JOB[8]:-0}"
+read -ra PROGRAMS <<< "${JOB[9]:-}"
 
 if [[ ! $PKG =~ ^[a-z0-9][a-z0-9@._+-]{0,63}$ ]]; then
     write_receipt 0 "${PKG:-unknown}" "" "" "" "invalid package name"
@@ -96,7 +96,7 @@ if [[ ! $PKG =~ ^[a-z0-9][a-z0-9@._+-]{0,63}$ ]]; then
 fi
 SAFE_ID="${PKG//[^a-zA-Z0-9_-]/_}"
 IMG_NAME="${IMG_NAME:-pkg_$SAFE_ID}"
-if [[ ! $IMG_NAME =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ || ! $PROGRAM =~ ^([a-zA-Z0-9][a-zA-Z0-9_-]*)?$ ]]; then
+if [[ ! "$IMG_NAME ${PROGRAMS[*]}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*\ ([a-zA-Z0-9][a-zA-Z0-9_-]*\ ?)*$ ]]; then
     write_receipt 0 "$PKG" "" "" "" "invalid image or program name"
     exit 1
 fi
@@ -106,7 +106,15 @@ if [[ $GPU_IN_USE == 1 && ! -d /mnt/venus ]]; then
     exit 1
 fi
 
-serial_log "starting $PKG ($SOURCE, out=$OUT_DIR, target_image=${TARGET_IMAGE:-isolated})"
+PACKAGES="/tmp/cranos-packages"
+PLAN=("$OUT_DIR/$IMG_NAME.img" "$PKG" "$SOURCE" "${PROGRAMS[@]}")
+if [[ $ADD == 1 ]]; then PLAN+=(--add); fi
+if ! python3 -B /mnt/image_packages.py "${PLAN[@]}" >"$PACKAGES" 2>/tmp/cranos-plan-error; then
+    write_receipt 0 "$PKG" "" "" "" "$(tail -n 1 /tmp/cranos-plan-error | cut -c1-400)"
+    exit 1
+fi
+
+serial_log "starting $PKG ($SOURCE, out=$OUT_DIR, image=$IMG_NAME, add=$ADD)"
 exec >>"$LOG_FILE" 2>&1
 
 trap 'rc=$?; if [[ $rc != 0 ]]; then tail -n 12 "$LOG_FILE" >/dev/ttyS0 2>/dev/null || true; cp -f "$LOG_FILE" "$OUT_DIR/pkgbuilder.log" 2>/dev/null || true; reason="${FAIL_REASON:-build exited with status $rc (see pkgbuilder.log)}"; serial_log "failed rc=$rc: $reason"; write_receipt 0 "$PKG" "" "" "" "$reason"; fi' EXIT
@@ -159,23 +167,25 @@ run_pacman() {
     return 1
 }
 
-if [[ $SOURCE == aur ]]; then
+OFFICIAL=()
+AUR=()
+while read -r name source _; do
+    if [[ $source == aur ]]; then AUR+=("$name"); else OFFICIAL+=("$name"); fi
+done <"$PACKAGES"
+if [[ ${#AUR[@]} != 0 ]] && ! command -v makepkg >/dev/null 2>&1; then
+    FAIL_REASON="AUR build requires makepkg toolchain in pkgbuilder.img"
+    exit 1
+fi
+run_pacman -Sy --needed "${OFFICIAL[@]}"
+for name in "${AUR[@]}"; do
     mkdir -p /tmp/aur-build
     cd /tmp/aur-build
-    curl -fsSL "https://aur.archlinux.org/cgit/aur.git/snapshot/${PKG}.tar.gz" -o "${PKG}.tar.gz"
-    tar -xzf "${PKG}.tar.gz"
-    cd "$PKG"
-    if ! command -v makepkg >/dev/null 2>&1; then
-        write_receipt 0 "$PKG" "" "" "" "AUR build requires makepkg toolchain in pkgbuilder.img"
-        exit 1
-    fi
+    curl -fsSL "https://aur.archlinux.org/cgit/aur.git/snapshot/$name.tar.gz" -o "$name.tar.gz"
+    tar -xzf "$name.tar.gz"
+    cd "$name"
     makepkg -s --noconfirm --needed
-    PKG_TAR="$(ls -1 *.pkg.tar.* | head -n1)"
-    run_pacman -Sy --needed
-    run_pacman -U "$PKG_TAR"
-else
-    run_pacman -Sy --needed "$PKG"
-fi
+    run_pacman -U "$(ls -1 *.pkg.tar.* | head -n1)"
+done
 rm -rf "$PKGCACHE"
 
 KREL="$(uname -r)"
@@ -185,7 +195,7 @@ rmdir "$STAGE_OUT"
 ARGS=(
     --out "$STAGE_OUT"
     --image "$IMG_NAME"
-    --pkg "$PKG"
+    --packages "$PACKAGES"
     --sysroot "$SYSROOT"
     --prebuilt-dir /mnt/prebuilt
 )
@@ -193,26 +203,13 @@ if [[ $USE_WEB == 1 ]]; then ARGS+=(--web "$KREL"); fi
 if [[ $USE_GPU == 1 && -d /mnt/venus ]]; then ARGS+=(--venus /mnt/venus); fi
 if [[ $USE_AUDIO == 1 ]]; then ARGS+=(--audio "$KREL"); fi
 ARGS+=(--vfs-ro "$KREL")
-# A package update can rename its executable. The entry of the user keeps its program name.
-if [[ -n $PROGRAM ]]; then ARGS+=(--program "$PROGRAM"); fi
 
 serial_log "packaging $IMG_NAME via arch_pkg.py..."
 python3 -B /mnt/arch_pkg.py "${ARGS[@]}"
 
-PROG_LABEL="$(python3 - "$STAGE_OUT/LINUX.CFG" "$SAFE_ID" "$PKG" <<'PY'
-import sys
-cfg_path, fallback_prog, fallback_label = sys.argv[1:4]
-try:
-    line = open(cfg_path, encoding="utf-8").readline().strip()
-    parts = line.split(None, 2)
-    prog = parts[1].split("+", 1)[0]
-    label = parts[2]
-    print(prog, label)
-except Exception:
-    print(fallback_prog, fallback_label)
-PY
-)"
-read -r PROG LABEL <<< "$PROG_LABEL"
+# The catalog is empty after a package without an application, such as a dictionary.
+read -r _ PROG LABEL <"$STAGE_OUT/LINUX.CFG" || true
+PROG="${PROG%%+*}"
 
 serial_log "writing $OUT_DIR/${IMG_NAME}.img..."
 mkdir -p "$OUT_DIR"

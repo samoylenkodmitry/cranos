@@ -12,14 +12,18 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::app_model::{
+    ContainerProfile, ContainerTarget, install_target, matches_linux_install,
+};
 use cranos_runtime::linux_app::{InstalledEntry, package_image, plan_install};
 
-use crate::svm_mmio::ImageReplacement;
+use crate::svm_mmio::{GuestDiskFile, ImageReplacement};
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, live_window, system_config, web};
 
 /// `build_pkgbuilder.py` adds this file with a `pkgbuilder.sh` that obeys the names in a job.
 const BUILDER_NAMES_MARKER: &str = "cran-install-names-v1";
+const BUILDER_PACKAGES_MARKER: &str = "cran-install-packages-v1";
 pub const INSTALL_JOB_ESP_PATH: &str = "/esp/CRANINST.JSN";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +129,7 @@ struct InstallerState {
     installing: Option<InstallOptions>,
     active_out_vol: String,
     active_job_id: u64,
+    active_target: Option<ContainerProfile>,
 }
 
 static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
@@ -143,6 +148,7 @@ static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     installing: None,
     active_out_vol: String::new(),
     active_job_id: 0,
+    active_target: None,
 });
 
 /// Curated daily-driver packages shown before any live search query is typed.
@@ -272,6 +278,23 @@ pub fn select_package(name: &str, source: PackageSource) {
     st.selected_pkg = Some(String::from(name));
     st.selected_source = source;
     st.error = None;
+}
+
+/// Tells the user what an install into `target` changes.
+pub fn target_note(target: &ContainerProfile, profiles: &[ContainerProfile]) -> String {
+    let others: Vec<&str> = profiles
+        .iter()
+        .filter(|p| p.image == target.image && p.id != target.id)
+        .map(|p| p.label.as_str())
+        .collect();
+    let mut note = format!("Adds the package to {}.img. The settings come from '{}'.", target.image, target.label);
+    if !others.is_empty() {
+        note.push_str(&format!(" The image is also used by {}.", others.join(", ")));
+    }
+    if !target.shared {
+        note.push_str(" The application gets its own session and its own home.");
+    }
+    note
 }
 
 pub fn set_target_container(profile_id: Option<String>) {
@@ -454,37 +477,44 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     if !valid_package_name(&opts.package) {
         return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
     }
-    let image = package_image(&opts.package);
-    let used = plan_install(&live_window::catalog(), &image)?;
-    let needs_names = used.program.is_some() || !image.starts_with("pkg_");
+    let target = match opts.target_container.as_deref() {
+        Some(wanted) => Some(install_target(&crate::app_registry::snapshot().0, wanted)?.clone()),
+        None => None,
+    };
+    let added = target.as_ref().map(|t| t.added_entry("app", "App", &homes_dir())).transpose()?;
+    let image = target.as_ref().map_or_else(|| package_image(&opts.package), |t| t.image.clone());
+    let used = plan_install(&live_window::catalog(), &image, added.as_ref())?;
+    if target.is_some() && !crate::storage_bridge::is_service_ready() {
+        crate::tools::start_storage_service_vm()?;
+        return Err(String::from("The storage service starts now. Install again in a few seconds."));
+    }
     let out_vol = preferred_native_home_vol();
+    if let Some(entry) = &added {
+        // A guest prefers an image from a host build. The installer writes to one folder only.
+        match GuestDiskFile::open(&entry.disk())? {
+            GuestDiskFile::Storage { vol, .. } if vol == out_vol => {}
+            _ => return Err(format!("The installer did not build {image}.img. Add the package on a host.")),
+        }
+    }
     let replaces = ImageReplacement::new(&format!("/{out_vol}/cranos/images/{image}.img"))
         .map_err(|e| format!("Cannot install '{}': {e}", opts.package))?;
     // The builder repeats this number in its result. It is random, because a result file can
     // survive a reboot.
     let job_id = replaces.id();
-    let target_profile = opts.target_container.as_deref().and_then(|pid| {
-        crate::app_registry::snapshot()
-            .0
-            .into_iter()
-            .find(|p| p.id == pid || p.image == pid)
-    });
-    let target_image = target_profile.as_ref().map(|p| p.image.clone());
-    let target_label = target_profile.as_ref().map(|p| p.label.clone());
+    // The settings of an existing container replace the choices for a new one.
+    let choice = |chosen: bool| chosen && target.is_none();
     let job = serde_json::json!({
         "job_id": job_id,
         "package": opts.package,
         "source": opts.source.as_str(),
         "image": image,
-        "program": used.program,
-        "target_container": opts.target_container,
-        "target_image": target_image,
-        "web": opts.web || used.web,
-        "gpu": opts.gpu || used.venus,
+        "program": used.programs.first(),
+        "programs": used.programs,
+        "add": target.is_some(),
+        "web": choice(opts.web) || used.web,
+        "gpu": choice(opts.gpu) || used.venus,
         "gpu_in_use": used.venus,
-        "audio": opts.audio || used.audio,
-        "persistent_home": opts.persistent_home,
-        "auto_clipboard": opts.auto_clipboard,
+        "audio": choice(opts.audio) || used.audio,
     });
     let payload = job.to_string();
     let Some(builder_idx) = find_pkgbuilder_entry() else {
@@ -506,9 +536,16 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         .get(builder_idx)
         .cloned()
         .ok_or_else(|| String::from("pkgbuilder catalog entry missing"))?;
-    // An older builder ignores the image and program names in the job. It could replace the image
-    // of another package, or build an image without the program of the existing entry.
-    if needs_names && !ext4::container_image_has_root_file(&builder_entry.disk(), BUILDER_NAMES_MARKER) {
+    // An older builder ignores the names in the job. It could replace the image of another package,
+    // or build an image without the programs of the existing entries.
+    let marker = if target.is_some() || used.programs.len() > 1 {
+        Some(BUILDER_PACKAGES_MARKER)
+    } else if !used.programs.is_empty() || !image.starts_with("pkg_") {
+        Some(BUILDER_NAMES_MARKER)
+    } else {
+        None
+    };
+    if marker.is_some_and(|m| !ext4::container_image_has_root_file(&builder_entry.disk(), m)) {
         return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
     }
     // The builder falls back to this file, so a refused job must not reach it.
@@ -538,12 +575,12 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         return Err(format!("Failed to start pkgbuilder container: {started}"));
     }
 
-    let msg = if let Some(lbl) = target_label {
+    let msg = if let Some(t) = &target {
         format!(
-            "Installing '{}' ({}) into container '{}'...",
+            "Installing '{}' ({}) into {image}.img of '{}'...",
             opts.package,
             opts.source.label(),
-            lbl
+            t.label
         )
     } else {
         format!(
@@ -556,6 +593,7 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     st.installing = Some(opts);
     st.active_out_vol = out_vol;
     st.active_job_id = job_id;
+    st.active_target = target;
     st.status = msg.clone();
     st.error = None;
     Ok(msg)
@@ -598,6 +636,10 @@ fn preferred_native_home_vol() -> String {
     String::from("vol0")
 }
 
+fn homes_dir() -> String {
+    format!("/{}/cranos/homes", preferred_native_home_vol())
+}
+
 fn receipt_path(out_vol: &str) -> String {
     format!("/{out_vol}/cranos/images/CRANINST.OK")
 }
@@ -631,6 +673,7 @@ pub fn poll_install_completion() -> Option<String> {
     if ImageReplacement::is_running(active_job_id) {
         return None;
     }
+    let target = STATE.lock().active_target.take();
     let result = read_receipt(&active_out_vol, &pending.package, active_job_id).and_then(|val| {
         if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(val);
@@ -663,6 +706,15 @@ pub fn poll_install_completion() -> Option<String> {
         .and_then(|v| v.as_str())
         .unwrap_or(&pending.package);
 
+    if program.is_empty() {
+        let msg = format!("Added '{}' to {image}.img. It has no application of its own.", pending.package);
+        let mut st = STATE.lock();
+        st.installing = None;
+        st.status = msg.clone();
+        st.error = None;
+        return Some(msg);
+    }
+
     let mut row = format!("{image} {program}");
     if pending.web {
         row.push_str("+web");
@@ -677,16 +729,24 @@ pub fn poll_install_completion() -> Option<String> {
         row.push_str("+clip=auto");
     }
     if pending.persistent_home {
-        let home_vol = preferred_native_home_vol();
-        row.push_str(&format!("+home=dir:/{home_vol}/cranos/homes/{image}"));
+        row.push_str(&format!("+home=dir:{}/{image}", homes_dir()));
     }
     row.push(' ');
     row.push_str(label);
 
-    let registered = cranos_runtime::linux_app::parse(row.as_bytes())
-        .map_err(String::from)
-        .and_then(|mut parsed| parsed.pop().ok_or_else(|| String::from("empty catalog row")))
-        .and_then(system_config::register_installed_entry);
+    let entry = match &target {
+        Some(target) => target.added_entry(program, label, &homes_dir()),
+        None => cranos_runtime::linux_app::parse(row.as_bytes())
+            .map_err(String::from)
+            .and_then(|mut parsed| parsed.pop().ok_or_else(|| String::from("empty catalog row"))),
+    };
+    let registered = entry.and_then(system_config::register_installed_entry).and_then(|done| {
+        // An existing entry keeps the choice of the user.
+        if let Some(target) = target.filter(|t| t.shared && matches!(done, InstalledEntry::Added(_))) {
+            join_container(&target, program)?;
+        }
+        Ok(done)
+    });
     let (result_msg, error) = match registered {
         Ok(InstalledEntry::Added(label)) => {
             (format!("Installed '{label}' — ready to launch in Apps"), None)
@@ -705,6 +765,23 @@ pub fn poll_install_completion() -> Option<String> {
     st.status = result_msg.clone();
     st.error = error;
     Some(result_msg)
+}
+
+/// Assigns the application to a shared container. The catalog names a container after its image and
+/// group, so a container with a name from the user needs a saved choice.
+fn join_container(target: &ContainerProfile, program: &str) -> Result<(), String> {
+    let assigned = ContainerTarget::Assigned(target.id.clone());
+    let Some(mut app) =
+        crate::app_registry::snapshot().1.into_iter().find(|a| matches_linux_install(a, &target.image, program))
+    else {
+        return Err(format!("the launcher has no entry for {program}"));
+    };
+    if app.container_target != assigned {
+        app.container_target = assigned;
+        system_config::apply_change(system_config::ConfigChange::UpsertApp(app))?;
+        crate::app_registry::refresh();
+    }
+    Ok(())
 }
 
 pub fn status_json() -> String {

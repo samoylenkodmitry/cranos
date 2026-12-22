@@ -50,6 +50,9 @@
 #define CAP_NET     (1U << 4)
 #define CAP_CGROUP2 (1U << 5)
 
+/* The image builder writes this name into the image when it finds it in this program. */
+__attribute__((used)) static const char GROUP_HOME[] = "cran-group-home-v1";
+
 #define CMD_SPAWN     1U
 #define CMD_KILL      2U
 #define CMD_OPEN_FILE 4U

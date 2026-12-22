@@ -152,7 +152,9 @@ class Image:
                             "-ldl", "-o", zygote], check=True)
         self.binary(zygote, "cranos_zygote")
         # The kernel looks for this file before it gives a saved home to a group of applications.
-        self.write("cran-group-home-v1", "1\n")
+        # An older prebuilt supervisor does not hold the name and cannot run such a group.
+        if b"cran-group-home-v1" in Path(zygote).read_bytes():
+            self.write("cran-group-home-v1", "1\n")
         for program in ("bash", "cp", "cat", "chmod", "chown", "chroot", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
             self.binary("/usr/bin/" + program)

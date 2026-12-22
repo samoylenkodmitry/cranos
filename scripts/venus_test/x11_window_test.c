@@ -2,6 +2,7 @@
 // reads the window list. The bridge must keep the session alive. Then the host
 // asks for the next window.
 #include <X11/Xlib.h>
+#include <X11/keysym.h>
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@ static Window stable, victim;
 static unsigned scans, lost_before_attributes, lost_before_property;
 static uint64_t reported_windows, reported_flags;
 static Window covered, cover;
+static unsigned keycode;
 static unsigned switches;
 
 static Window window(int x) {
@@ -86,16 +88,30 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
         XDestroyWindow(client, victim);
         covered = window(0);
         cover = window(0);
+        // The last pointer position is outside the lower window.
+        XMoveWindow(client, cover, 50, 0);
+        XSelectInput(client, covered, KeyPressMask);
+        XSelectInput(client, cover, KeyPressMask);
+        XWarpPointer(client, None, cover, 0, 0, 0, 0, 90, 50);
+        keycode = XKeysymToKeycode(client, XK_a);
+        XSync(client, False);
         assert(top_window() == cover);
         ++scans;
     }
     // Every event poll sends one "Next Window".
     if (scans > 6 && op == 0xc4a00002ULL) {
         XSync(client, False);
-        if (switches && switches < 3)
-            assert(top_window() == (switches & 1 ? covered : cover));
+        if (switches && switches < 3) {
+            Window top = switches & 1 ? covered : cover;
+            XEvent key;
+            assert(top_window() == top);
+            XTestFakeKeyEvent(client, keycode, True, 0);
+            XTestFakeKeyEvent(client, keycode, False, 0);
+            XSync(client, False);
+            assert(XCheckTypedEvent(client, KeyPress, &key) && key.xkey.window == top);
+        }
         if (switches == 2) {
-            puts("PASS the next window comes to the top");
+            puts("PASS the next window comes to the top and gets the keys");
             // A window manager lists its windows. It gets a request instead.
             Window list[2] = {covered, cover};
             XSelectInput(client, DefaultRootWindow(client), SubstructureNotifyMask);

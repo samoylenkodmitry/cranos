@@ -15,6 +15,11 @@
 #include "frame_probe.h"
 #include "desktop_mirror.h"
 
+static int is_app_window(const XWindowAttributes *attr) {
+    return attr->map_state == IsViewable && !attr->override_redirect &&
+           attr->width >= 64 && attr->height >= 64;
+}
+
 #ifndef CRANOS_X11_TEST
 #include "clipboard_wire.h"
 #define HC_SURFACE_META 0xc4a00021ULL
@@ -296,8 +301,7 @@ static void x11_sync_surface_meta(Display *d, Window root, Atom a_motif,
         XWindowAttributes attr;
         if (!XGetWindowAttributes(d, children[i], &attr))
             continue;
-        if (attr.map_state != IsViewable || attr.override_redirect ||
-            attr.width < 64 || attr.height < 64)
+        if (!is_app_window(&attr))
             continue;
         int csd = 0;
         if (a_motif != None) {
@@ -360,11 +364,26 @@ static void next_window(Display *d, Window root) {
         ev.xclient.message_type = XInternAtom(d, "_NET_ACTIVE_WINDOW", False);
         ev.xclient.data.l[0] = 2; // The user asks, not an application.
         XSendEvent(d, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &ev);
-    } else {
-        XCirculateSubwindowsUp(d, root);
+        XFree(list);
+        return;
     }
     if (list)
         XFree(list);
+    Window r, p, *children = NULL;
+    unsigned n = 0;
+    if (!XQueryTree(d, root, &r, &p, &children, &n))
+        return;
+    for (unsigned i = 0; i < n; ++i) {
+        XWindowAttributes attr;
+        if (!XGetWindowAttributes(d, children[i], &attr) || !is_app_window(&attr))
+            continue;
+        XRaiseWindow(d, children[i]);
+        // Without a window manager the keys go to the window below the pointer.
+        XWarpPointer(d, None, children[i], 0, 0, 0, 0, attr.width / 2, attr.height / 2);
+        break;
+    }
+    if (children)
+        XFree(children);
 }
 
 static int run_x11(const char *ctl_fifo, const char *first_frame) {

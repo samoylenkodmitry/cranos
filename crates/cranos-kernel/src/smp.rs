@@ -72,9 +72,12 @@ const AP_IDLE_SPINS: u32 = 16_000;
 /// quietest idle P-state (`max_p`, boost off) so parked SMT siblings never vote for P0/boost
 /// and every physical core can power-gate into hardware CC6.
 fn sync_amd_idle_msrs_on_ap() {
+    // Exercise the lock-free per-core MSR fixup on every AP before readiness
+    // (never touches BSP's `FAULT_RECOVERY_ACTIVE` slot).
+    let _ = crate::idt::safe_rdmsr_local(0xC000_0080);
     let want_base = AMD_CSTATE_BASE_MSR.load(Ordering::Acquire);
     if want_base != 0
-        && let Ok(cur) = crate::ring0::safe_rdmsr(MSR_AMD_CSTATE_BASE_ADDR)
+        && let Some(cur) = crate::idt::safe_rdmsr_local(MSR_AMD_CSTATE_BASE_ADDR)
         && cur != want_base
     {
         unsafe { cpu::wrmsr(MSR_AMD_CSTATE_BASE_ADDR, want_base) };
@@ -82,14 +85,14 @@ fn sync_amd_idle_msrs_on_ap() {
     }
     let want_cfg = AMD_CSTATE_CFG_MSR.load(Ordering::Acquire);
     if want_cfg != 0
-        && let Ok(cur) = crate::ring0::safe_rdmsr(MSR_AMD_CSTATE_CFG)
+        && let Some(cur) = crate::idt::safe_rdmsr_local(MSR_AMD_CSTATE_CFG)
         && cur != want_cfg
     {
         unsafe { cpu::wrmsr(MSR_AMD_CSTATE_CFG, want_cfg) };
     }
     let max_p = AMD_IDLE_MAX_PSTATE.load(Ordering::Acquire);
     if max_p != u32::MAX {
-        if let Ok(hwcr) = crate::ring0::safe_rdmsr(MSR_AMD_HWCR) {
+        if let Some(hwcr) = crate::idt::safe_rdmsr_local(MSR_AMD_HWCR) {
             let next = hwcr | HWCR_CPB_DIS;
             if next != hwcr {
                 unsafe { cpu::wrmsr(MSR_AMD_HWCR, next) };
@@ -239,6 +242,7 @@ struct ApMailbox {
     stack_top: u64,        // +16
     worker_id: u32,        // +24
     reply: bringup::Reply, // +28
+    tls_base: u64,         // +32
 }
 
 type WorkFn = fn(worker_id: usize, total_workers: usize, ctx: *const ());
@@ -300,6 +304,11 @@ fn is_smt_secondary_thread() -> bool {
 
 extern "C" fn ap_entry(worker_id: u32) -> ! {
     gdt::load_ap();
+    // gdt::load_ap() zeroes FS, which clears IA32_FS_BASE. Load this AP's unique
+    // bootstrap TLS block immediately before any Rust code can touch `%fs:` TLS
+    // and before `reply.report` hands the mailbox back to BSP.
+    let tls_base = unsafe { (*(MAILBOX_PHYS as *const ApMailbox)).tls_base };
+    unsafe { crate::core_tls::load_fs_base(tls_base) };
     idt::load();
     cpu::enable_simd_on_current_core();
     cpu::enable_nxe_on_current_core();
@@ -701,6 +710,12 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
         cpu::busy_wait_us,
         |id, stack_top| {
             let slot = physical_cores();
+            // Allocate a distinct TLS block per AP startup entry (including SMT
+            // siblings and late APs) so parked siblings never alias a primary core's
+            // `%fs:` TCB even though `slot` stays unchanged for siblings.
+            let Some(tls_base) = crate::core_tls::alloc_ap_tcb() else {
+                return false;
+            };
             let mailbox = MAILBOX_PHYS as *mut ApMailbox;
             // Only one processor receives a startup vector at a time.
             // The previous reply ends that processor's access to the mailbox.
@@ -711,6 +726,7 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
                     stack_top,
                     worker_id: slot as u32,
                     reply: bringup::Reply::new(),
+                    tls_base,
                 });
             }
             core::sync::atomic::fence(Ordering::SeqCst);

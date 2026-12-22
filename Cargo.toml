@@ -40,14 +40,17 @@ perf-compare-cranpose = [
 
 [patch.crates-io]
 web-time = { path = "crates/cranos-web-time" }
-cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9bd78aa19477500926d12409593f4f239e929c12" }
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9bd78aa19477500926d12409593f4f239e929c12" }
-cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9bd78aa19477500926d12409593f4f239e929c12" }
+cranpose-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "411ffc927b1c17936d779f4c26d34ba9199537d8" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "411ffc927b1c17936d779f4c26d34ba9199537d8" }
+cranpose-tiny-skia = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "411ffc927b1c17936d779f4c26d34ba9199537d8" }
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("cranos"))'] }
 
 [profile.release]
 opt-level = 3

@@ -100,7 +100,10 @@ jobs:
           "$RUNNER_TEMP/wifi_rings"
       - run: cargo +nightly test -p cranos-llm --test quant_simd_parity
       - run: clang --target=x86_64-unknown-linux-gnu -ffreestanding -fsyntax-only scripts/cranos_builder_init.c
+      - run: python3 scripts/test_sync_bounds.py
+      - run: python3 scripts/check_kernel_atomics.py --self-test
       - run: bash scripts/build.sh
+      - run: python3 scripts/check_kernel_atomics.py
       - name: Boot disposable QEMU sessions and verify task windows and inference
         run: |
           # This job needs only Ubuntu packages. Ignore unrelated runner feeds.
@@ -211,6 +214,8 @@ jobs:
           python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel
           python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
+          python3 scripts/test_smp_sync_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
+            --stalled dist/stalled.elf --cpus 2 --min-cores 2
           python3 scripts/test_shell_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --capture "$RUNNER_TEMP/shell"
       - name: Exercise private files with disposable NVMe storage

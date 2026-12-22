@@ -8,3 +8,6 @@ license.workspace = true
 
 [dev-dependencies]
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true

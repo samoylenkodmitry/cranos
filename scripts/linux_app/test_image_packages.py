@@ -44,7 +44,8 @@ class PlanTests(unittest.TestCase):
             plan(SHOP, ["shop", "editor"], "shop", "official", False)
 
     def test_a_broken_list_is_rejected(self):
-        for text in ("shop\n", "shop mirror shop\n", "shop official shop more\n"):
+        for text in ("shop\n", "shop mirror shop\n", "shop official shop more\n",
+                     "words official -\nwords aur -\n"):
             with self.assertRaises(ValueError):
                 image_packages.parse(text)
         installed = {**SHOP, "words": ("aur", "")}

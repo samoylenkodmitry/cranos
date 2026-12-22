@@ -244,15 +244,15 @@ impl ContainerProfile {
     /// home belongs to one application, so the new one gets its own folder below `homes`.
     pub fn added_entry(&self, program: &str, app_label: &str, homes: &str) -> Result<Entry, String> {
         let entry = self.app_entry(program, app_label)?;
-        if !entry.has_persistent_home() {
-            return Ok(entry);
-        }
-        if self.shared {
-            // The guest of a group mounts no home, so a second application would start on its own.
+        if self.shared && (entry.has_persistent_home() || !entry.mounts.is_empty()) {
+            // The host of a group takes no such application. See `can_dispatch_to_warm_zygote`.
             return Err(format!(
-                "'{}' is a shared container with a saved home. It cannot take another application yet.",
+                "'{}' is a shared container with a saved home or a mount. It cannot take another application yet.",
                 self.label
             ));
+        }
+        if !entry.has_persistent_home() {
+            return Ok(entry);
         }
         Ok(entry.with_home_dir(Some(format!("{homes}/{}_{program}", self.image)))?)
     }
@@ -1115,7 +1115,7 @@ mod tests {
     fn an_added_application_starts_with_the_settings_of_its_container() {
         for (row, home, same_container) in [
             ("pkg_a one+web+audio+vfs=ro+share=work+render=venus+clip=auto+ram=2048+vcpus=2 A", None, true),
-            ("pkg_a one+web+grants=off+home=dir:/vol0/homes/pkg_a A", Some("/vol0/homes/pkg_a_two"), false),
+            ("pkg_a one+web+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/pkg_a A", Some("/vol0/homes/pkg_a_two"), false),
             ("pkg_a one+home=00112233445566778899aabbccddeeff A", Some("/vol0/homes/pkg_a_two"), false),
         ] {
             let mut entries = crate::linux_app::parse(row.as_bytes()).unwrap();
@@ -1130,9 +1130,10 @@ mod tests {
             assert_eq!((entries[1].home, entries[1].home_dir.as_deref()), (None, home));
             let settings = |e: &Entry| (e.web, e.audio, e.vfs_ro, e.allow_grants, e.render, e.memory_mib, e.vcpus);
             assert_eq!(settings(&entries[1]), settings(&before));
+            assert_eq!(entries[1].mounts, before.mounts);
             assert_eq!(entries[1].clipboard_policy, before.clipboard_policy);
 
-            // Only a share group puts two applications into one guest.
+            // The host of a share group can run both. Other applications have a container each.
             let (after, apps) = synthesize_from_linux_entries(&entries);
             assert_eq!(after[0], profiles[0]);
             assert_eq!(after.len(), if same_container { 1 } else { 2 });
@@ -1149,6 +1150,9 @@ mod tests {
         assert!(profiles[0].added_entry("two", "B", "/vol0/homes").is_err());
         profiles[0].persistence = LaunchPersistence::Temporary;
         assert_eq!(profiles[0].added_entry("two", "B", "/vol0/homes").unwrap().home_dir, None);
+        let entries = crate::linux_app::parse(b"pkg_a one+share=work+mount=docs=/vol0/docs:ro A").unwrap();
+        let (profiles, _) = synthesize_from_linux_entries(&entries);
+        assert!(profiles[0].added_entry("two", "B", "/vol0/homes").is_err());
     }
 
     #[test]

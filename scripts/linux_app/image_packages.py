@@ -23,7 +23,7 @@ def parse(text: str) -> dict[str, tuple[str, str]]:
     packages = {}
     for line in text.splitlines():
         fields = line.split()
-        if len(fields) != 3 or fields[1] not in SOURCES:
+        if len(fields) != 3 or fields[1] not in SOURCES or fields[0] in packages:
             raise ValueError("the package list of the image is broken")
         package, source, program = fields
         packages[package] = (source, "" if program == "-" else program)

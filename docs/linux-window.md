@@ -54,8 +54,9 @@ The image is the only source of keys. A package from a new Arch packager fails w
 
 The App Installer can add a package to a container that it built earlier. Each image holds a list of its packages in `/cran-packages-v1`. The installer builds all of them again together with the new one, so every package of the container gets its current version. An image from an older installer has no list. Install its own package again first.
 
-- The new application gets the settings of the container. A container without a share group starts it in a separate guest with its own home folder.
-- A container with a share group and a saved home takes no other application. The guest of a group mounts no home.
+- The new application gets the settings of the container. It starts in a separate guest with its own home folder.
+- In a container with a share group, a running group host starts the application in its guest. Without a host the application starts in a separate guest.
+- A container with a share group takes no other application when it has a saved home or a mount. The group host supports neither.
 - The installer refuses an image from a host build, an image in use and an unknown container before it starts the builder.
 - A package without an application, such as a dictionary, adds no entry to the launcher.
 

@@ -660,18 +660,18 @@ fn read_receipt(out_vol: &str, package: &str, job_id: u64) -> Result<serde_json:
 /// Waits for the end of the builder guest, then reads its receipt and adds the new image to
 /// `LINUX.CFG` and the launcher. The builder can still replace the image until its guest ends.
 pub fn poll_install_completion() -> Option<String> {
-    let (pending, active_out_vol, active_job_id, target) = {
+    let (pending, active_out_vol, active_job_id) = {
         let st = STATE.lock();
         (
             st.installing.clone()?,
             st.active_out_vol.clone(),
             st.active_job_id,
-            st.active_target.clone(),
         )
     };
     if ImageReplacement::is_running(active_job_id) {
         return None;
     }
+    let target = STATE.lock().active_target.take();
     let result = read_receipt(&active_out_vol, &pending.package, active_job_id).and_then(|val| {
         if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(val);
@@ -765,12 +765,15 @@ pub fn poll_install_completion() -> Option<String> {
     Some(result_msg)
 }
 
-/// Starts the application in the guest of a shared container. The catalog names a container after
-/// its image and group, so a container with a name from the user needs a saved choice.
+/// Assigns the application to a shared container. The catalog names a container after its image and
+/// group, so a container with a name from the user needs a saved choice.
 fn join_container(target: &ContainerProfile, program: &str) -> Result<(), String> {
     let id = sanitize_id(&format!("linux_{}_{program}", target.image));
     let assigned = ContainerTarget::Assigned(target.id.clone());
-    let Some(mut app) = crate::app_registry::snapshot().1.into_iter().find(|a| a.id == id) else {
+    // Two long names can give the same ID, so compare the program too.
+    let Some(mut app) =
+        crate::app_registry::snapshot().1.into_iter().find(|a| a.id == id && a.command == program)
+    else {
         return Err(format!("the launcher has no entry for {program}"));
     };
     if app.container_target != assigned {

@@ -2695,6 +2695,7 @@ pub fn SystemWindowView(
                                         let joined = target_cid
                                             .as_ref()
                                             .and_then(|id| profiles_inst.iter().find(|p| p.id == *id));
+                                        let joins = joined.is_some();
                                         if let Some(target) = joined {
                                             Text(
                                                 crate::app_installer::target_note(target, &profiles_inst),
@@ -2749,7 +2750,6 @@ pub fn SystemWindowView(
                                         }
                                         let s2 = Rc::clone(&s_opt);
                                         let t_lbl = target_cid.clone();
-                                        let joins = t_lbl.is_some();
                                         Row(
                                             Modifier::empty().fill_max_width(),
                                             RowSpec::default()

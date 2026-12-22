@@ -281,6 +281,7 @@ fn tight_poller_does_not_starve_wait_and_wake() {
     });
 
     let start = Instant::now();
+    let mut failure: Option<String> = None;
     for round in 0..200u32 {
         let t_w = Arc::clone(&table);
         let w_w = Arc::clone(&word);
@@ -294,15 +295,36 @@ fn tight_poller_does_not_starve_wait_and_wake() {
             })
         });
 
-        while table.waiting_on(word.as_ptr()) == 0 {
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while table.waiting_on(word.as_ptr()) == 0
+            && !waiter.is_finished()
+            && Instant::now() < wait_deadline
+        {
             core::hint::spin_loop();
         }
-        assert_eq!(table.wake(word.as_ptr(), 1), 1, "round {round}: expected wake");
-        assert_eq!(waiter.join().unwrap(), 0, "round {round}: waiter timed out under poller contention");
+        if table.waiting_on(word.as_ptr()) == 0 {
+            let _ = table.wake(word.as_ptr(), 1);
+            let waiter_res = waiter.join();
+            failure = Some(format!(
+                "round {round}: waiter never observed in waiting_on (waiter_res={waiter_res:?})"
+            ));
+            break;
+        }
+        let woken = table.wake(word.as_ptr(), 1);
+        let ret = waiter.join().unwrap();
+        if woken != 1 || ret != 0 {
+            failure = Some(format!(
+                "round {round}: expected woken=1 ret=0, got woken={woken} ret={ret}"
+            ));
+            break;
+        }
     }
 
     done.store(true, Ordering::Release);
     let polls = poller.join().unwrap();
+    if let Some(err) = failure {
+        panic!("{err}");
+    }
     assert!(polls > 0);
     assert_eq!(table.active_waiters(), 0);
 }

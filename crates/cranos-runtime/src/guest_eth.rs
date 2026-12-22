@@ -48,6 +48,66 @@ const DHCP_MSG_INFORM: u8 = 8;
 const DHCP_LEASE_SECS: u32 = 86_400;
 const MAX_LOCAL_RX: usize = 64;
 
+/// Default bounded retry interval (1 second) for re-acquiring a guest network lease after a
+/// host cable change, airgap exit, or late host DHCP startup.
+pub const DEFAULT_NET_RECOVERY_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// Bounded retry timer for re-acquiring a single guest `net::guest::Lease` binding after loss
+/// or offline startup without spinning the host network lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestNetRecovery {
+    interval_ns: u64,
+    last_attempt_ns: Option<u64>,
+    recoveries: u64,
+}
+
+impl GuestNetRecovery {
+    /// Creates a recovery tracker with `interval_ns` minimum spacing between lease probes.
+    pub const fn new(interval_ns: u64) -> Self {
+        Self {
+            interval_ns,
+            last_attempt_ns: None,
+            recoveries: 0,
+        }
+    }
+
+    /// Records the initial boot lease acquisition attempt so an offline start backs off cleanly.
+    pub fn note_initial(&mut self, now_ns: u64, acquired: bool) {
+        self.last_attempt_ns = if acquired { None } else { Some(now_ns) };
+    }
+
+    /// Records a runtime lease loss (e.g., `transfer` returned `None`) and arms the retry timer.
+    pub fn note_lost(&mut self, now_ns: u64) {
+        self.last_attempt_ns = Some(now_ns);
+    }
+
+    /// Returns `true` when no lease is active and at least `interval_ns` has elapsed since the
+    /// last attempt or loss, advancing the backoff timestamp on `true`.
+    pub fn should_retry(&mut self, now_ns: u64, lease_active: bool) -> bool {
+        if lease_active {
+            return false;
+        }
+        let due = self
+            .last_attempt_ns
+            .is_none_or(|prev| now_ns.saturating_sub(prev) >= self.interval_ns);
+        if due {
+            self.last_attempt_ns = Some(now_ns);
+        }
+        due
+    }
+
+    /// Records a successful lease recovery on the existing guest binding.
+    pub fn note_recovered(&mut self) {
+        self.last_attempt_ns = None;
+        self.recoveries = self.recoveries.saturating_add(1);
+    }
+
+    /// Returns total completed lease recoveries for this guest session (`0` on clean initial boot).
+    pub const fn recoveries(&self) -> u64 {
+        self.recoveries
+    }
+}
+
 /// Telemetry counters for the guest L2 Ethernet bridge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GuestEthStats {

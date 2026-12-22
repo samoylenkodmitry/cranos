@@ -294,6 +294,7 @@ pub struct VirtualE1000 {
     mac: [u8; 6],
     eeprom: [u16; 64],
     link_up: bool,
+    bus_master_enabled: bool,
     ioaddr: u32,
 
     ctrl: u32,
@@ -372,6 +373,7 @@ impl VirtualE1000 {
             mac,
             eeprom,
             link_up,
+            bus_master_enabled: true,
             ioaddr: 0,
             ctrl: 0,
             ctrl_ext: 0,
@@ -455,6 +457,33 @@ impl VirtualE1000 {
             self.link_up = up;
             self.sync_phy_link();
             self.raise_icr(ICR_LSC);
+        }
+    }
+
+    /// Returns `true` when PCI Bus Master Enable (DMA) is currently active on this NIC.
+    pub const fn bus_master_enabled(&self) -> bool {
+        self.bus_master_enabled
+    }
+
+    /// Synchronizes PCI Command bit 2 (Bus Master Enable).
+    ///
+    /// MMIO and I/O register accesses remain independent of bus mastering, while TX/RX descriptor
+    /// DMA is gated off while disabled. Transitioning `false -> true` immediately processes any
+    /// TX descriptors already posted to `TDT` and marks RX ready for refill without requiring
+    /// another tail write.
+    pub fn set_bus_master<M: NvmeGuestMem, F: FnMut(&[u8])>(
+        &mut self,
+        enabled: bool,
+        mem: &mut M,
+        mut on_tx: F,
+    ) {
+        let was_enabled = self.bus_master_enabled;
+        self.bus_master_enabled = enabled;
+        if enabled && !was_enabled {
+            if (self.rctl & RCTL_EN) != 0 && self.rx_available_descs() > 0 {
+                self.rx_refilled = true;
+            }
+            self.process_tx_ring(mem, &mut on_tx);
         }
     }
 
@@ -917,9 +946,10 @@ impl VirtualE1000 {
         }
     }
 
-    /// Returns `true` when RX is enabled and at least one RX descriptor is available in the ring.
+    /// Returns `true` when PCI bus mastering and RX are enabled and at least one RX descriptor is
+    /// available in the ring.
     pub fn can_receive_frame(&self) -> bool {
-        self.rx_available_descs() > 0
+        self.bus_master_enabled && self.rx_available_descs() > 0
     }
 
     fn rx_desc_count(&self) -> u32 {
@@ -1003,7 +1033,7 @@ impl VirtualE1000 {
         if frame.len() < 14 || frame.len() > MAX_RX_PACKET_BYTES {
             return true;
         }
-        if (self.rctl & RCTL_EN) == 0 {
+        if (self.rctl & RCTL_EN) == 0 || !self.bus_master_enabled {
             return false;
         }
         let max_len = if (self.rctl & RCTL_LPE) != 0 {
@@ -1147,7 +1177,7 @@ impl VirtualE1000 {
     }
 
     fn process_tx_ring<M: NvmeGuestMem, F: FnMut(&[u8])>(&mut self, mem: &mut M, on_tx: &mut F) {
-        if (self.tctl & TCTL_EN) == 0 {
+        if (self.tctl & TCTL_EN) == 0 || !self.bus_master_enabled {
             return;
         }
         let count = self.tdlen / 16;

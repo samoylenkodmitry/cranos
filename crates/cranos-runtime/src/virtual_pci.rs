@@ -29,6 +29,8 @@ pub const BOCHS_MMIO_SIZE: u64 = 0x1000;
 pub const PCI_CMD_IO_ENABLE: u16 = 0x0001;
 /// PCI Command register bit 1 (Memory Space Enable).
 pub const PCI_CMD_MEM_ENABLE: u16 = 0x0002;
+/// PCI Command register bit 2 (Bus Master Enable).
+pub const PCI_CMD_BUS_MASTER: u16 = 0x0004;
 /// PCI Command register bit 10 (Legacy INTx Disable).
 pub const PCI_CMD_INTX_DISABLE: u16 = 0x0400;
 /// PCI Status register bit 4 (Capabilities List present).
@@ -781,6 +783,11 @@ impl VirtualPciBus {
         } else {
             raw as u16
         }
+    }
+
+    /// Returns `true` when `00:05.0` Intel 82540EM has PCI Command bit 2 (Bus Master Enable) set.
+    pub fn e1000_bus_master(&self) -> bool {
+        (self.devices[IDX_E1000].command() & PCI_CMD_BUS_MASTER) != 0
     }
 
     /// Recomputes `00:05.0` Intel 82540EM legacy PCI INTA# level (GSI 16), updating PCI Status

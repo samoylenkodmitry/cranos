@@ -1,6 +1,7 @@
 use cranos_runtime::guest_eth::{
-    ETHER_HDR_LEN, GATEWAY_IP_ADDR, GATEWAY_MAC, GUEST_IP, GUEST_MAC, GuestEthBridge,
-    MIN_ETH_FRAME_LEN, SUBNET_MASK, ipv4_checksum, ipv4_transport_checksum,
+    DEFAULT_NET_RECOVERY_INTERVAL_NS, ETHER_HDR_LEN, GATEWAY_IP_ADDR, GATEWAY_MAC, GUEST_IP,
+    GUEST_MAC, GuestEthBridge, GuestNetRecovery, MIN_ETH_FRAME_LEN, SUBNET_MASK, ipv4_checksum,
+    ipv4_transport_checksum,
 };
 use cranos_runtime::guest_net::{Link, MTU, Router};
 use cranos_runtime::ioapic::VirtualIoapic;
@@ -9,7 +10,7 @@ use cranos_runtime::virtual_e1000::{
     VirtualE1000, ethernet_crc32,
 };
 use cranos_runtime::virtual_nvme::NvmeGuestMem;
-use cranos_runtime::virtual_pci::VirtualPciBus;
+use cranos_runtime::virtual_pci::{PCI_CMD_BUS_MASTER, VirtualPciBus};
 use cranos_runtime::vlapic::{VcpuEntryAction, VcpuHltController, VirtualLapic};
 
 struct FlatMem(Vec<u8>);
@@ -692,4 +693,112 @@ fn e1000_masked_irq_unmask_icr_clear_and_halted_rx_wakeup_without_tx_or_input() 
     );
     assert_eq!(nic.read32(0x2810), 2, "both RX frames must have advanced RDH");
     let _ = ICR_TXDW; // keep import exercised
+}
+
+#[test]
+fn e1000_bus_master_gates_tx_rx_dma_independently_of_mmio_io_and_completes_once_on_enable() {
+    let mut pci = VirtualPciBus::new();
+    let mut nic = VirtualE1000::new(true);
+    let mut bridge = GuestEthBridge::new(GUEST_MAC);
+    let mut mem = FlatMem::new(256 * 1024);
+    setup_rings(&mut nic, &mut mem, 8, 1 << 26);
+
+    // Disable PCI Bus Master Enable (bit 2) while leaving MEM_ENABLE and IO_ENABLE active.
+    let cmd = pci.read_ecam((5u64 << 15) | 0x04, 2) as u16;
+    pci.write_ecam((5u64 << 15) | 0x04, 2, u32::from(cmd & !PCI_CMD_BUS_MASTER));
+    assert!(!pci.e1000_bus_master());
+    assert_ne!(pci.e1000_bar(), 0, "MMIO BAR0 stays active while bus mastering is off");
+    assert_ne!(pci.e1000_io_bar(), 0, "I/O BAR2 stays active while bus mastering is off");
+
+    let mut sent = Vec::new();
+    nic.set_bus_master(false, &mut mem, |f| sent.push(f.to_vec()));
+    assert!(!nic.bus_master_enabled());
+
+    // MMIO and BAR2 I/O register accesses still function normally while bus mastering is off.
+    nic.io_write32(0, 0x00D0, &mut mem, |_| {});
+    nic.io_write32(4, ICR_TXDW | ICR_RXT0, &mut mem, |_| {});
+    assert_eq!(nic.read32(0x00D0), ICR_TXDW | ICR_RXT0);
+
+    // Post one TX descriptor (`TDT = 1`) and attempt one RX delivery while bus mastering is off.
+    let tx_pkt = build_ipv4_tcp_frame(GUEST_IP, PUBLIC_PEER, 54000, 443, 0x02, 1, &[], true);
+    assert!(mem.write_gpa(0x3_0000, &tx_pkt));
+    let mut tx_d = [0u8; 16];
+    tx_d[0..8].copy_from_slice(&0x3_0000u64.to_le_bytes());
+    tx_d[8..10].copy_from_slice(&(tx_pkt.len() as u16).to_le_bytes());
+    tx_d[11] = (1 << 0) | (1 << 3); // EOP | RS
+    assert!(mem.write_gpa(0x1000, &tx_d));
+    nic.write32(0x3818, 1, &mut mem, |f| sent.push(f.to_vec()));
+
+    let rx_src = build_ipv4_tcp_frame(PUBLIC_PEER, GUEST_IP, 443, 54000, 0x12, 1, b"hi", true);
+    let rx_frame = bridge.wrap_ipv4_rx(&rx_src[ETHER_HDR_LEN..]).unwrap();
+    assert!(!nic.can_receive_frame(), "RX pump must stall while bus mastering is off");
+    assert!(!nic.receive_frame(&rx_frame, &mut mem));
+
+    // Zero DMA progress occurred while bus mastering was disabled.
+    assert!(sent.is_empty());
+    assert_eq!(nic.read32(0x3810), 0, "TDH must stay 0 while bus mastering is off");
+    assert_eq!(nic.read32(0x2810), 0, "RDH must stay 0 while bus mastering is off");
+    let mut tx_check = [0u8; 16];
+    assert!(mem.read_gpa(0x1000, &mut tx_check));
+    assert_eq!(tx_check[12] & 1, 0, "DD must stay 0 while bus mastering is off");
+    assert_eq!(nic.read32(0x00C0), 0, "no spurious TX/RX/RXO causes while bus mastering is off");
+
+    // Re-enable PCI Bus Master Enable WITHOUT another TDT or RDT write -> completes ONCE!
+    pci.write_ecam((5u64 << 15) | 0x04, 2, u32::from(cmd | PCI_CMD_BUS_MASTER));
+    assert!(pci.e1000_bus_master());
+    nic.set_bus_master(true, &mut mem, |f| sent.push(f.to_vec()));
+    assert_eq!(sent.len(), 1, "posted TX must complete once when bus mastering enables");
+    assert_eq!(nic.read32(0x3810), 1);
+    assert!(mem.read_gpa(0x1000, &mut tx_check));
+    assert_ne!(tx_check[12] & 1, 0);
+    assert!(nic.take_rx_refilled(), "enabling bus mastering with posted RX ring flags RX refill");
+    assert!(nic.can_receive_frame());
+    assert!(nic.receive_frame(&rx_frame, &mut mem));
+    assert_eq!(nic.read32(0x2810), 1);
+
+    // Redundant `set_bus_master(true)` must NOT duplicate TX completion or RX refill.
+    nic.set_bus_master(true, &mut mem, |f| sent.push(f.to_vec()));
+    assert_eq!(sent.len(), 1);
+    assert!(!nic.take_rx_refilled());
+}
+
+#[test]
+fn guest_net_recovery_bounds_retries_and_raises_lsc_on_link_return() {
+    let mut nic = VirtualE1000::new(false);
+    let mut mem = FlatMem::new(64 * 1024);
+    nic.write32(0x00D0, ICR_LSC, &mut mem, |_| {});
+    assert!(!nic.link_up());
+    assert_eq!(nic.read32(0x0008) & (1 << 1), 0);
+
+    // 1. Offline initial boot: backs off for the full 1 s interval before probing again.
+    let mut rec = GuestNetRecovery::new(DEFAULT_NET_RECOVERY_INTERVAL_NS);
+    let t0 = 10_000_000_000u64;
+    rec.note_initial(t0, false);
+    assert_eq!(rec.recoveries(), 0);
+    assert!(!rec.should_retry(t0 + 500_000_000, false));
+    assert!(rec.should_retry(t0 + DEFAULT_NET_RECOVERY_INTERVAL_NS, false));
+    // Immediately after a probe attempt, wait another interval before probing again.
+    assert!(!rec.should_retry(t0 + DEFAULT_NET_RECOVERY_INTERVAL_NS + 1, false));
+
+    // Late host network startup succeeds -> recovers lease and raises ICR_LSC!
+    rec.note_recovered();
+    nic.set_link_up(true);
+    assert_eq!(rec.recoveries(), 1);
+    assert!(nic.link_up());
+    assert_ne!(nic.read32(0x0008) & (1 << 1), 0);
+    assert!(nic.irq_asserted());
+    assert_eq!(nic.read32(0x00C0), ICR_INT_ASSERTED | ICR_LSC);
+    assert!(!rec.should_retry(t0 + 10 * DEFAULT_NET_RECOVERY_INTERVAL_NS, true));
+
+    // 2. Mid-session cable unplug / lease loss -> link down + ICR_LSC, bounded backoff, recovery #2.
+    let t1 = t0 + 5 * DEFAULT_NET_RECOVERY_INTERVAL_NS;
+    rec.note_lost(t1);
+    nic.set_link_up(false);
+    assert_eq!(nic.read32(0x00C0), ICR_INT_ASSERTED | ICR_LSC);
+    assert!(!rec.should_retry(t1 + 999_999_999, false));
+    assert!(rec.should_retry(t1 + DEFAULT_NET_RECOVERY_INTERVAL_NS, false));
+    rec.note_recovered();
+    nic.set_link_up(true);
+    assert_eq!(rec.recoveries(), 2);
+    assert_eq!(nic.read32(0x00C0), ICR_INT_ASSERTED | ICR_LSC);
 }

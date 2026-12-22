@@ -26,7 +26,9 @@ use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_acpi::{
     ACPI_ECAM_BASE, ACPI_ECAM_SIZE, ACPI_RESET_PORT, GuestAcpiConfig,
 };
-use cranos_runtime::guest_eth::{GUEST_MAC, GuestEthBridge};
+use cranos_runtime::guest_eth::{
+    DEFAULT_NET_RECOVERY_INTERVAL_NS, GUEST_MAC, GuestEthBridge, GuestNetRecovery,
+};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, MAX_GUEST_RAM_MIB};
 use cranos_runtime::guest_net::MTU as GUEST_NET_MTU;
@@ -211,6 +213,7 @@ struct UefiStatus {
     e1000_dhcp_acks: u64,
     e1000_arp_replies: u64,
     net_lease_active: bool,
+    net_lease_recoveries: u64,
     nvme_reads: u64,
     nvme_writes: u64,
     nvme_read_us: u64,
@@ -283,6 +286,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     e1000_dhcp_acks: 0,
     e1000_arp_replies: 0,
     net_lease_active: false,
+    net_lease_recoveries: 0,
     nvme_reads: 0,
     nvme_writes: 0,
     nvme_read_us: 0,
@@ -481,6 +485,10 @@ pub fn status_json() -> String {
         obj.insert(
             String::from("net_lease_active"),
             serde_json::json!(st.net_lease_active),
+        );
+        obj.insert(
+            String::from("net_lease_recoveries"),
+            serde_json::json!(st.net_lease_recoveries),
         );
         obj.insert(
             String::from("nvme_pci"),
@@ -1647,6 +1655,7 @@ struct UefiScalarSnap {
     last_exit_code: u64,
     last_rip: u64,
     net_lease_active: bool,
+    net_lease_recoveries: u64,
 }
 
 struct UefiDebugView<'a> {
@@ -1689,6 +1698,7 @@ impl UefiDebugView<'_> {
         st.e1000_dhcp_acks = eth_stats.dhcp_acks;
         st.e1000_arp_replies = eth_stats.arp_replies;
         st.net_lease_active = snap.net_lease_active;
+        st.net_lease_recoveries = snap.net_lease_recoveries;
         st.nvme_reads = nr;
         st.nvme_writes = nw;
         st.nvme_read_us = nr_us;
@@ -1964,6 +1974,8 @@ pub async fn boot_uefi_vm_http(
     });
     let mut net_lease =
         crate::net::guest::Lease::open_with_grants(net_binding, true, None, None).ok();
+    let mut net_recovery = GuestNetRecovery::new(DEFAULT_NET_RECOVERY_INTERVAL_NS);
+    net_recovery.note_initial(start_ns, net_lease.is_some());
     let mut rx_ip_scratch = [0u8; GUEST_NET_MTU];
     let mut fb_publish_buf = Vec::<u8>::new();
     let mut serial_out = Vec::<u8>::new();
@@ -2014,6 +2026,8 @@ pub async fn boot_uefi_vm_http(
         frame: &[u8],
         eth_bridge: &mut GuestEthBridge,
         net_lease: &mut Option<crate::net::guest::Lease>,
+        net_recovery: &mut GuestNetRecovery,
+        now_ns: u64,
     ) -> bool {
         let mut lease_lost = false;
         eth_bridge.handle_tx_frame(frame, |ip_pkt| {
@@ -2030,8 +2044,43 @@ pub async fn boot_uefi_vm_http(
         });
         if lease_lost {
             let _ = net_lease.take();
+            net_recovery.note_lost(now_ns);
         }
         lease_lost
+    }
+    fn is_cfc_e1000_write(pci: &VirtualPciBus, port: u16) -> bool {
+        if !(0x0CFC..=0x0CFF).contains(&port) {
+            return false;
+        }
+        let cf8 = pci.read_cf8();
+        (cf8 & 0x8000_0000) != 0
+            && ((cf8 >> 16) & 0xFF) == 0
+            && ((cf8 >> 11) & 0x1F) == 5
+            && ((cf8 >> 8) & 0x07) == 0
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn sync_e1000_pci_write<M: NvmeGuestMem>(
+        pci: &mut VirtualPciBus,
+        e1000: &mut VirtualE1000,
+        eth_bridge: &mut GuestEthBridge,
+        net_lease: &mut Option<crate::net::guest::Lease>,
+        net_recovery: &mut GuestNetRecovery,
+        now_ns: u64,
+        mem: &mut M,
+        ioapic: &mut VirtualIoapic,
+        lapic_irr: &mut [u64; 4],
+    ) {
+        let bm = pci.e1000_bus_master();
+        let mut lease_lost = false;
+        e1000.set_bus_master(bm, mem, |frame| {
+            if forward_e1000_tx_frame(frame, eth_bridge, net_lease, net_recovery, now_ns) {
+                lease_lost = true;
+            }
+        });
+        if lease_lost {
+            e1000.set_link_up(false);
+        }
+        apply_e1000_irq(pci, e1000, ioapic, lapic_irr);
     }
     #[allow(clippy::too_many_arguments)]
     fn pump_e1000_rx<M: NvmeGuestMem>(
@@ -2039,6 +2088,8 @@ pub async fn boot_uefi_vm_http(
         e1000: &mut VirtualE1000,
         eth_bridge: &mut GuestEthBridge,
         net_lease: &mut Option<crate::net::guest::Lease>,
+        net_recovery: &mut GuestNetRecovery,
+        now_ns: u64,
         rx_ip_scratch: &mut [u8; GUEST_NET_MTU],
         poll_host_net: bool,
         mem: &mut M,
@@ -2084,6 +2135,7 @@ pub async fn boot_uefi_vm_http(
                     }
                     None => {
                         let _ = net_lease.take();
+                        net_recovery.note_lost(now_ns);
                         e1000.set_link_up(false);
                         break;
                     }
@@ -2096,7 +2148,6 @@ pub async fn boot_uefi_vm_http(
         pci: &'a mut VirtualPciBus,
         nvme: &'a mut VirtualNvme,
         xhci: &'a mut VirtualXhci,
-        e1000: &'a VirtualE1000,
         ioapic: &'a mut VirtualIoapic,
         lapic: &'a VirtualLapic,
         apic_base_msr: u64,
@@ -2214,9 +2265,6 @@ pub async fn boot_uefi_vm_http(
             let upd = self.pci.recompute_xhci_irq(self.xhci.irq_asserted(), false);
             self.apply_xhci_update(upd);
         }
-        fn after_e1000_pci_write(&mut self) {
-            apply_e1000_irq(self.pci, self.e1000, self.ioapic, self.lapic_irr);
-        }
         fn after_cfc_write(&mut self, port: u16, width: u8, val: u32) {
             if !(0x0CFC..=0x0CFF).contains(&port) {
                 return;
@@ -2231,8 +2279,6 @@ pub async fn boot_uefi_vm_http(
                 self.after_pci_write("cfc_nvme", reg, width, u64::from(val));
             } else if dev == 4 {
                 self.after_xhci_pci_write();
-            } else if dev == 5 {
-                self.after_e1000_pci_write();
             }
         }
     }
@@ -2410,6 +2456,7 @@ pub async fn boot_uefi_vm_http(
                     e1000_io_bar: exec.pci.e1000_io_bar(),
                     e1000_link_up: exec.e1000.link_up(),
                     net_lease_active: net_lease.is_some(),
+                    net_lease_recoveries: net_recovery.recoveries(),
                     cow_cap_pages: disk.cow_cap_pages(),
                     ..UefiStatus::default()
                 };
@@ -2439,6 +2486,7 @@ pub async fn boot_uefi_vm_http(
             st.e1000_dhcp_acks = 0;
             st.e1000_arp_replies = 0;
             st.net_lease_active = net_lease.is_some();
+            st.net_lease_recoveries = net_recovery.recoveries();
             st.tablet_active = false;
             st.tablet_reports = 0;
             st.xhci_cmds = 0;
@@ -2606,7 +2654,6 @@ pub async fn boot_uefi_vm_http(
                     pci: &mut exec.pci,
                     nvme: &mut exec.nvme,
                     xhci: &mut exec.xhci,
-                    e1000: &exec.e1000,
                     ioapic: &mut exec.ioapic,
                     lapic: &exec.lapic,
                     apic_base_msr,
@@ -2640,6 +2687,25 @@ pub async fn boot_uefi_vm_http(
             }
         }
 
+        // Bounded recovery of the session network lease after a cable change, airgap exit,
+        // or late host network startup: re-acquires the same binding and raises `ICR_LSC`.
+        if net_lease.is_none()
+            && net_recovery.should_retry(now_ns, false)
+            && crate::net::guest::can_open(true, None)
+            && let Ok(lease) =
+                crate::net::guest::Lease::open_with_grants(net_binding, true, None, None)
+        {
+            net_lease = Some(lease);
+            net_recovery.note_recovered();
+            exec.e1000.set_link_up(true);
+            apply_e1000_irq(&mut exec.pci, &exec.e1000, &mut exec.ioapic, &mut lapic_irr);
+            kprintln!(
+                "[uefi] Virtual e1000 network lease recovered (#{} on binding {:?})",
+                net_recovery.recoveries(),
+                net_binding
+            );
+        }
+
         // Pump Intel 82540EM RX (local ARP/DHCP/ICMP + host `net::guest` lease) independently
         // of window/pointer activity so inbound traffic always wakes a halted vCPU via GSI 16.
         let e1000_rx_refilled = exec.e1000.take_rx_refilled();
@@ -2662,6 +2728,8 @@ pub async fn boot_uefi_vm_http(
                 &mut exec.e1000,
                 &mut exec.eth_bridge,
                 &mut net_lease,
+                &mut net_recovery,
+                now_ns,
                 &mut rx_ip_scratch,
                 poll_host_net,
                 &mut e1000_mem,
@@ -2713,6 +2781,7 @@ pub async fn boot_uefi_vm_http(
                     last_exit_code,
                     last_rip,
                     net_lease_active: net_lease.is_some(),
+                    net_lease_recoveries: net_recovery.recoveries(),
                 };
                 let dbg_view = UefiDebugView {
                     vmcb,
@@ -3243,6 +3312,8 @@ pub async fn boot_uefi_vm_http(
                                             frame,
                                             &mut exec.eth_bridge,
                                             &mut net_lease,
+                                            &mut net_recovery,
+                                            io_now,
                                         ) {
                                             lease_lost = true;
                                         }
@@ -3279,19 +3350,37 @@ pub async fn boot_uefi_vm_http(
                                 ) {
                                     fb_remapped = true;
                                 }
-                                NvmeIrqCtx {
-                                    pci: &mut exec.pci,
-                                    nvme: &mut exec.nvme,
-                                    xhci: &mut exec.xhci,
-                                    e1000: &exec.e1000,
-                                    ioapic: &mut exec.ioapic,
-                                    lapic: &exec.lapic,
-                                    apic_base_msr,
-                                    lapic_irr: &mut lapic_irr,
-                                    nvme_trace: &mut nvme_trace,
-                                    exits,
+                                if is_cfc_e1000_write(&exec.pci, port) {
+                                    let mut e1000_mem = SharedNvmeMem {
+                                        npt: &mut npt,
+                                        mem: &guest_mem,
+                                        vm_id,
+                                    };
+                                    sync_e1000_pci_write(
+                                        &mut exec.pci,
+                                        &mut exec.e1000,
+                                        &mut exec.eth_bridge,
+                                        &mut net_lease,
+                                        &mut net_recovery,
+                                        io_now,
+                                        &mut e1000_mem,
+                                        &mut exec.ioapic,
+                                        &mut lapic_irr,
+                                    );
+                                } else {
+                                    NvmeIrqCtx {
+                                        pci: &mut exec.pci,
+                                        nvme: &mut exec.nvme,
+                                        xhci: &mut exec.xhci,
+                                        ioapic: &mut exec.ioapic,
+                                        lapic: &exec.lapic,
+                                        apic_base_msr,
+                                        lapic_irr: &mut lapic_irr,
+                                        nvme_trace: &mut nvme_trace,
+                                        exits,
+                                    }
+                                    .after_cfc_write(port, width, val);
                                 }
-                                .after_cfc_write(port, width, val);
                             }
                             let next_idx = if dir_neg {
                                 idx.wrapping_sub(step)
@@ -3380,6 +3469,8 @@ pub async fn boot_uefi_vm_http(
                                     frame,
                                     &mut exec.eth_bridge,
                                     &mut net_lease,
+                                    &mut net_recovery,
+                                    io_now,
                                 ) {
                                     lease_lost = true;
                                 }
@@ -3415,19 +3506,37 @@ pub async fn boot_uefi_vm_http(
                             &mut bochs_fb_gpa,
                             &fb_frames,
                         );
-                        NvmeIrqCtx {
-                            pci: &mut exec.pci,
-                            nvme: &mut exec.nvme,
-                            xhci: &mut exec.xhci,
-                            e1000: &exec.e1000,
-                            ioapic: &mut exec.ioapic,
-                            lapic: &exec.lapic,
-                            apic_base_msr,
-                            lapic_irr: &mut lapic_irr,
-                            nvme_trace: &mut nvme_trace,
-                            exits,
+                        if is_cfc_e1000_write(&exec.pci, port) {
+                            let mut e1000_mem = SharedNvmeMem {
+                                npt: &mut npt,
+                                mem: &guest_mem,
+                                vm_id,
+                            };
+                            sync_e1000_pci_write(
+                                &mut exec.pci,
+                                &mut exec.e1000,
+                                &mut exec.eth_bridge,
+                                &mut net_lease,
+                                &mut net_recovery,
+                                io_now,
+                                &mut e1000_mem,
+                                &mut exec.ioapic,
+                                &mut lapic_irr,
+                            );
+                        } else {
+                            NvmeIrqCtx {
+                                pci: &mut exec.pci,
+                                nvme: &mut exec.nvme,
+                                xhci: &mut exec.xhci,
+                                ioapic: &mut exec.ioapic,
+                                lapic: &exec.lapic,
+                                apic_base_msr,
+                                lapic_irr: &mut lapic_irr,
+                                nvme_trace: &mut nvme_trace,
+                                exits,
+                            }
+                            .after_cfc_write(port, width, val);
                         }
-                        .after_cfc_write(port, width, val);
                         remapped
                     };
                     unsafe {
@@ -3639,7 +3748,6 @@ pub async fn boot_uefi_vm_http(
                                         pci: &mut exec.pci,
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
-                                        e1000: &exec.e1000,
                                         ioapic: &mut exec.ioapic,
                                         lapic: &exec.lapic,
                                         apic_base_msr,
@@ -3663,7 +3771,6 @@ pub async fn boot_uefi_vm_http(
                                         pci: &mut exec.pci,
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
-                                        e1000: &exec.e1000,
                                         ioapic: &mut exec.ioapic,
                                         lapic: &exec.lapic,
                                         apic_base_msr,
@@ -3689,6 +3796,8 @@ pub async fn boot_uefi_vm_http(
                                             frame,
                                             &mut exec.eth_bridge,
                                             &mut net_lease,
+                                            &mut net_recovery,
+                                            mmio_now,
                                         ) {
                                             lease_lost = true;
                                         }
@@ -3718,12 +3827,28 @@ pub async fn boot_uefi_vm_http(
                                     let bus = (eoff >> 20) & 0xFF;
                                     let dev = (eoff >> 15) & 0x1F;
                                     let func = (eoff >> 12) & 0x07;
-                                    if bus == 0 && func == 0 && (dev == 3 || dev == 4 || dev == 5) {
+                                    if bus == 0 && func == 0 && dev == 5 {
+                                        let mut e1000_mem = SharedNvmeMem {
+                                            npt,
+                                            mem: &guest_mem,
+                                            vm_id,
+                                        };
+                                        sync_e1000_pci_write(
+                                            &mut exec.pci,
+                                            &mut exec.e1000,
+                                            &mut exec.eth_bridge,
+                                            &mut net_lease,
+                                            &mut net_recovery,
+                                            mmio_now,
+                                            &mut e1000_mem,
+                                            &mut exec.ioapic,
+                                            &mut lapic_irr,
+                                        );
+                                    } else if bus == 0 && func == 0 && (dev == 3 || dev == 4) {
                                         let mut ctx = NvmeIrqCtx {
                                             pci: &mut exec.pci,
                                             nvme: &mut exec.nvme,
                                             xhci: &mut exec.xhci,
-                                            e1000: &exec.e1000,
                                             ioapic: &mut exec.ioapic,
                                             lapic: &exec.lapic,
                                             apic_base_msr,
@@ -3738,10 +3863,8 @@ pub async fn boot_uefi_vm_http(
                                                 8,
                                                 val64,
                                             );
-                                        } else if dev == 4 {
-                                            ctx.after_xhci_pci_write();
                                         } else {
-                                            ctx.after_e1000_pci_write();
+                                            ctx.after_xhci_pci_write();
                                         }
                                     }
                                     Some(0)
@@ -3838,12 +3961,28 @@ pub async fn boot_uefi_vm_http(
                                     let bus = (eoff >> 20) & 0xFF;
                                     let dev = (eoff >> 15) & 0x1F;
                                     let func = (eoff >> 12) & 0x07;
-                                    if bus == 0 && func == 0 && (dev == 3 || dev == 4 || dev == 5) {
+                                    if bus == 0 && func == 0 && dev == 5 {
+                                        let mut e1000_mem = SharedNvmeMem {
+                                            npt,
+                                            mem: &guest_mem,
+                                            vm_id,
+                                        };
+                                        sync_e1000_pci_write(
+                                            &mut exec.pci,
+                                            &mut exec.e1000,
+                                            &mut exec.eth_bridge,
+                                            &mut net_lease,
+                                            &mut net_recovery,
+                                            mmio_now,
+                                            &mut e1000_mem,
+                                            &mut exec.ioapic,
+                                            &mut lapic_irr,
+                                        );
+                                    } else if bus == 0 && func == 0 && (dev == 3 || dev == 4) {
                                         let mut ctx = NvmeIrqCtx {
                                             pci: &mut exec.pci,
                                             nvme: &mut exec.nvme,
                                             xhci: &mut exec.xhci,
-                                            e1000: &exec.e1000,
                                             ioapic: &mut exec.ioapic,
                                             lapic: &exec.lapic,
                                             apic_base_msr,
@@ -3858,10 +3997,8 @@ pub async fn boot_uefi_vm_http(
                                                 w_bytes,
                                                 u64::from(val),
                                             );
-                                        } else if dev == 4 {
-                                            ctx.after_xhci_pci_write();
                                         } else {
-                                            ctx.after_e1000_pci_write();
+                                            ctx.after_xhci_pci_write();
                                         }
                                     }
                                     Some(0)
@@ -3879,7 +4016,6 @@ pub async fn boot_uefi_vm_http(
                                         pci: &mut exec.pci,
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
-                                        e1000: &exec.e1000,
                                         ioapic: &mut exec.ioapic,
                                         lapic: &exec.lapic,
                                         apic_base_msr,
@@ -3903,7 +4039,6 @@ pub async fn boot_uefi_vm_http(
                                         pci: &mut exec.pci,
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
-                                        e1000: &exec.e1000,
                                         ioapic: &mut exec.ioapic,
                                         lapic: &exec.lapic,
                                         apic_base_msr,
@@ -3956,6 +4091,8 @@ pub async fn boot_uefi_vm_http(
                                             frame,
                                             &mut exec.eth_bridge,
                                             &mut net_lease,
+                                            &mut net_recovery,
+                                            mmio_now,
                                         ) {
                                             lease_lost = true;
                                         }
@@ -4155,6 +4292,7 @@ pub async fn boot_uefi_vm_http(
                 last_exit_code,
                 last_rip,
                 net_lease_active: net_lease.is_some(),
+                net_lease_recoveries: net_recovery.recoveries(),
             };
             let dbg_view = UefiDebugView {
                 vmcb,
@@ -4310,6 +4448,7 @@ pub async fn boot_uefi_vm_http(
                 last_exit_code,
                 last_rip,
                 net_lease_active: net_lease.is_some(),
+                net_lease_recoveries: net_recovery.recoveries(),
             };
             let dbg_view = UefiDebugView {
                 vmcb,
@@ -4450,6 +4589,10 @@ pub async fn boot_uefi_vm_http(
             obj.insert(
                 String::from("net_lease_active"),
                 serde_json::json!(net_lease.is_some()),
+            );
+            obj.insert(
+                String::from("net_lease_recoveries"),
+                serde_json::json!(net_recovery.recoveries()),
             );
             obj.insert(String::from("debug_tail"), serde_json::json!(debug_tail));
             obj.insert(String::from("serial_tail"), serde_json::json!(serial_tail));

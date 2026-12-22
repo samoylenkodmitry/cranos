@@ -18,8 +18,8 @@ use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, DiskSnapshotHeader, MAX_SNAPSHOT_STORE_SLOTS, SNAPSHOT_STORE_INDEX_BYTES,
-    SnapshotStoreIndex, SnapshotStoreSlot, decode_disk_header, decode_store_index,
-    encode_disk_header, encode_store_index, sha256_chunk,
+    SnapshotManifest, SnapshotStoreIndex, SnapshotStoreSlot, cache_name, decode_disk_header,
+    decode_store_index, encode_disk_header, encode_store_index, sha256_chunk,
 };
 
 use crate::ext4;
@@ -265,7 +265,11 @@ fn verify_chunks_sha256(
     !failed.load(Ordering::Acquire)
 }
 
-fn begin_slot_load(store: &StoreBacking, slot: &SnapshotStoreSlot) -> Option<PrefetchState> {
+fn begin_slot_load(
+    store: &StoreBacking,
+    slot: &SnapshotStoreSlot,
+    accept: impl FnOnce(&SnapshotManifest) -> bool,
+) -> Option<PrefetchState> {
     let mut prefix = [0u8; 64];
     if store.read_bytes(slot.offset, &mut prefix).is_err() {
         return None;
@@ -282,6 +286,9 @@ fn begin_slot_load(store: &StoreBacking, slot: &SnapshotStoreSlot) -> Option<Pre
         return None;
     }
     let hdr = decode_disk_header(&hdr_buf).ok()?;
+    if !accept(&hdr.manifest) {
+        return None;
+    }
     let guest_ram_bytes = (hdr.manifest.mem_mib as usize) * 1024 * 1024;
     let sparse_vm_id = mem::next_sparse_vm_id();
     let mut chunk_frames = Vec::with_capacity(hdr.manifest.chunks.len());
@@ -331,23 +338,25 @@ pub fn step_prefetch() -> Option<String> {
                 .slots
                 .iter()
                 .filter(|s| {
-                    let key = format!("app:{}", s.app_key);
+                    let key = cache_name(&s.app_key);
                     crate::vm_snapshot_host::get_snapshot(&key).is_none()
                         && used_mib.saturating_add(s.byte_len >> 20) <= MAX_PREFETCH_RAM_MIB
                 })
                 .cloned()
                 .collect();
             candidates.sort_by(|a, b| b.generation.cmp(&a.generation));
-            let Some(slot) = candidates.into_iter().next() else {
+            // Skip legacy slots before allocating guest frames. The launch path
+            // checks the current image even if prefetch finishes first.
+            *pf_guard = candidates.into_iter().find_map(|slot| {
+                begin_slot_load(store, &slot, |manifest| {
+                    manifest.platform.as_ref().is_some_and(|p| {
+                        p.app_key == slot.app_key && p.image.has_identity()
+                    })
+                })
+            });
+            if pf_guard.is_none() {
                 PREFETCH_DONE.store(true, Ordering::Release);
                 return None;
-            };
-            match begin_slot_load(store, &slot) {
-                Some(state) => *pf_guard = Some(state),
-                None => {
-                    PREFETCH_DONE.store(true, Ordering::Release);
-                    return None;
-                }
             }
         }
         if let Some(state) = pf_guard.as_mut() {
@@ -393,7 +402,7 @@ pub fn step_prefetch() -> Option<String> {
         let chunks = state.chunk_frames.len();
         let vcpus = hdr.manifest.vcpus.len();
         let app_key = state.app_key.clone();
-        let snap_name = format!("app:{app_key}");
+        let snap_name = cache_name(&app_key);
         state.committed = true;
         let chunk_frames = core::mem::take(&mut state.chunk_frames);
         let guest_ram_bytes = state.guest_ram_bytes;
@@ -586,6 +595,7 @@ pub fn load_snapshot(
     expected_home_write_seq: u64,
     expected_mem_mib: usize,
     expected_vcpus: u8,
+    accept: impl FnOnce(&SnapshotManifest) -> bool,
 ) -> Option<Arc<LiveVmSnapshot>> {
     let t0 = crate::cpu::now_nanos();
     // Adopt an in-progress background prefetch for `app_key` instead of re-reading already loaded chunks.
@@ -601,6 +611,9 @@ pub fn load_snapshot(
     let store = ensure_store_open(&mut guard)?;
     let mut state = match adopted {
         Some(s) => {
+            if !accept(&s.hdr.as_ref()?.manifest) {
+                return None;
+            }
             if expected_image_size != 0 && s.slot.image_size != expected_image_size {
                 return None;
             }
@@ -658,7 +671,7 @@ pub fn load_snapshot(
                 );
                 return None;
             }
-            begin_slot_load(store, &slot)?
+            begin_slot_load(store, &slot, accept)?
         }
     };
 
@@ -702,7 +715,7 @@ pub fn load_snapshot(
     state.committed = true;
     let chunk_frames = core::mem::take(&mut state.chunk_frames);
     Some(Arc::new(LiveVmSnapshot::from_loaded_parts(
-        format!("app:{app_key}"),
+        cache_name(app_key),
         state.guest_ram_bytes,
         hdr.manifest,
         hdr.header_bytes,

@@ -9,6 +9,7 @@ pub const SNAPSHOT_MAGIC: &[u8; 8] = b"CRANSNP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 pub const SNAPSHOT_VERSION_V2: u32 = 2;
 pub const SNAPSHOT_VERSION_V3: u32 = 3;
+pub const SNAPSHOT_VERSION_V4: u32 = 4;
 pub const DISK_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK2";
 pub const SNAPSHOT_STORE_INDEX_MAGIC: &[u8; 8] = b"CRANIDX1";
 pub const SNAPSHOT_STORE_INDEX_BYTES: usize = 4096;
@@ -261,7 +262,45 @@ impl Default for SmpVcpuSnapshot {
     }
 }
 
-/// Extended v2/v3 platform state required to resume a live 64-bit Linux kernel cleanly.
+/// Base slots already carry their prefix. Application slots use the container key.
+pub fn cache_name(slot: &str) -> String {
+    if slot.starts_with("base:") {
+        String::from(slot)
+    } else {
+        alloc::format!("app:{slot}")
+    }
+}
+
+/// Identity of an immutable guest image. Each ext4 build creates a new filesystem
+/// UUID. Reading its superblock also detects changes to the filesystem metadata
+/// without scanning the entire image on every launch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotImage {
+    pub size: u64,
+    pub superblock_sha256: [u8; 32],
+}
+
+impl SnapshotImage {
+    pub fn has_identity(self) -> bool {
+        self.size != 0 && self.superblock_sha256 != [0; 32]
+    }
+
+    pub fn from_ext4(size: u64, superblock: &[u8]) -> Option<Self> {
+        if size < 2048
+            || superblock.len() != 1024
+            || superblock[0x38..0x3a] != 0xef53u16.to_le_bytes()
+            || superblock[0x68..0x78] == [0; 16]
+        {
+            return None;
+        }
+        Some(Self {
+            size,
+            superblock_sha256: sha256_chunk(superblock),
+        })
+    }
+}
+
+/// Extended platform state required to resume a live 64-bit Linux kernel cleanly.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlatformSnapshot {
     pub pic_icw_step: u8,
@@ -278,7 +317,7 @@ pub struct PlatformSnapshot {
     pub virtio_devs: Vec<VirtioDevSnapshot>,
     pub smp_vcpus: Vec<SmpVcpuSnapshot>,
     pub app_key: String,
-    pub image_size: u64,
+    pub image: SnapshotImage,
     pub home_write_seq: u64,
 }
 
@@ -413,7 +452,7 @@ pub struct SnapshotChunkDesc {
     pub sha256: [u8; 32],
 }
 
-/// Portable, integrity-checked `CRANSNP1` (v1 / v2) VM snapshot manifest.
+/// Portable, integrity-checked `CRANSNP1` VM snapshot manifest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotManifest {
     pub name: String,
@@ -423,6 +462,29 @@ pub struct SnapshotManifest {
     pub device: DeviceSnapshot,
     pub chunks: Vec<SnapshotChunkDesc>,
     pub platform: Option<PlatformSnapshot>,
+}
+
+impl SnapshotManifest {
+    /// Apply the same checks to RAM, persistent slots and legacy per-program files.
+    /// Old manifests lack an image fingerprint. They can decode but cannot resume
+    /// an installed guest without proof that it still uses the captured image.
+    pub fn matches_guest(
+        &self,
+        key: &str,
+        image: SnapshotImage,
+        home_write_seq: u64,
+        mem_mib: usize,
+        vcpus: u8,
+    ) -> bool {
+        self.platform.as_ref().is_some_and(|p| {
+            p.app_key == key
+                && image.has_identity()
+                && p.image == image
+                && p.home_write_seq == home_write_seq
+                && self.mem_mib as usize == mem_mib
+                && self.vcpus.len() == vcpus as usize
+        })
+    }
 }
 
 fn push_u16(out: &mut Vec<u8>, v: u16) {
@@ -492,13 +554,16 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
     {
         return Err("too many snapshot virtio devices");
     }
-    let is_v3 = m.platform.as_ref().is_some_and(|p| {
+    let has_image_id = m.platform.as_ref().is_some_and(|p| p.image.has_identity());
+    let has_smp_state = m.platform.as_ref().is_some_and(|p| {
         !p.smp_vcpus.is_empty()
             || !p.app_key.is_empty()
-            || p.image_size != 0
+            || p.image.size != 0
             || p.home_write_seq != 0
     });
-    let version = if is_v3 {
+    let version = if has_image_id {
+        SNAPSHOT_VERSION_V4
+    } else if has_smp_state {
         SNAPSHOT_VERSION_V3
     } else if m.platform.is_some() {
         SNAPSHOT_VERSION_V2
@@ -621,7 +686,7 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
                 push_u16(&mut out, q.used_idx);
             }
         }
-        if is_v3 {
+        if version >= SNAPSHOT_VERSION_V3 {
             if p.smp_vcpus.len() > MAX_SNAPSHOT_VCPUS {
                 return Err("too many smp vcpu snapshots");
             }
@@ -630,7 +695,10 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
             }
             push_u16(&mut out, p.app_key.len() as u16);
             out.extend_from_slice(p.app_key.as_bytes());
-            push_u64(&mut out, p.image_size);
+            push_u64(&mut out, p.image.size);
+            if has_image_id {
+                out.extend_from_slice(&p.image.superblock_sha256);
+            }
             push_u64(&mut out, p.home_write_seq);
             push_u16(&mut out, p.smp_vcpus.len() as u16);
             for sv in &p.smp_vcpus {
@@ -683,7 +751,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
     }
     let mut pos = 8usize;
     let ver = rd_u32(body, &mut pos)?;
-    if ver != SNAPSHOT_VERSION && ver != SNAPSHOT_VERSION_V2 && ver != SNAPSHOT_VERSION_V3 {
+    if !(SNAPSHOT_VERSION..=SNAPSHOT_VERSION_V4).contains(&ver) {
         return Err("unsupported snapshot version");
     }
     let mem_mib = rd_u32(body, &mut pos)?;
@@ -833,7 +901,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
             sha256,
         });
     }
-    let platform = if ver == SNAPSHOT_VERSION_V2 || ver == SNAPSHOT_VERSION_V3 {
+    let platform = if ver >= SNAPSHOT_VERSION_V2 {
         if pos + 6 > body.len() {
             return Err("truncated v2 platform header");
         }
@@ -918,7 +986,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
                 queues,
             });
         }
-        let (app_key, image_size, home_write_seq, smp_vcpus) = if ver == SNAPSHOT_VERSION_V3 {
+        let (app_key, image, home_write_seq, smp_vcpus) = if ver >= SNAPSHOT_VERSION_V3 {
             let klen = rd_u16(body, &mut pos)? as usize;
             if klen > 128 || pos + klen > body.len() {
                 return Err("invalid snapshot app_key");
@@ -928,7 +996,15 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
                     .map_err(|_| "non-utf8 snapshot app_key")?,
             );
             pos += klen;
-            let image_size = rd_u64(body, &mut pos)?;
+            let mut image = SnapshotImage {
+                size: rd_u64(body, &mut pos)?,
+                ..SnapshotImage::default()
+            };
+            if ver >= SNAPSHOT_VERSION_V4 {
+                let digest = body.get(pos..pos + 32).ok_or("truncated snapshot image ID")?;
+                image.superblock_sha256.copy_from_slice(digest);
+                pos += 32;
+            }
             let home_write_seq = rd_u64(body, &mut pos)?;
             let sv_count = rd_u16(body, &mut pos)? as usize;
             if sv_count > MAX_SNAPSHOT_VCPUS {
@@ -988,9 +1064,9 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
                     capturing: (flags & (1 << 3)) != 0,
                 });
             }
-            (app_key, image_size, home_write_seq, smp_vcpus)
+            (app_key, image, home_write_seq, smp_vcpus)
         } else {
-            (String::new(), 0, 0, Vec::new())
+            (String::new(), SnapshotImage::default(), 0, Vec::new())
         };
         Some(PlatformSnapshot {
             pic_icw_step,
@@ -1018,7 +1094,7 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
             virtio_devs,
             smp_vcpus,
             app_key,
-            image_size,
+            image,
             home_write_seq,
         })
     } else {

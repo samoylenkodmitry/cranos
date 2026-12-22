@@ -31,8 +31,9 @@ use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::SLOTS;
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, DeviceSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
-    SnapshotChunkDesc, SnapshotCookie, SnapshotManifest, VcpuSnapshot, decode_disk_header,
-    decode_manifest, encode_disk_header, encode_manifest, sha256_chunk, verify_disk_chunk,
+    SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot,
+    cache_name, decode_disk_header, decode_manifest, encode_disk_header, encode_manifest,
+    sha256_chunk, verify_disk_chunk,
 };
 
 /// Immutable live VM snapshot holding dedicated 2 MiB physical frames mapped read-only into
@@ -309,8 +310,10 @@ impl LiveVmSnapshot {
     /// Streams a persistent `CRANDSK2` snapshot file from ext4/NVMe straight into dedicated
     /// 2 MiB `FramePool` frames (zero intermediate heap copy of chunk payloads), verifying
     /// the container header and every chunk's SHA-256 in place.
-    #[allow(dead_code)]
-    pub fn from_disk_file(path: &str) -> Result<Arc<Self>, String> {
+    fn from_disk_file(
+        path: &str,
+        accept: impl FnOnce(&SnapshotManifest) -> bool,
+    ) -> Result<Arc<Self>, String> {
         let mut file =
             crate::ext4::OpenFile::open(path).map_err(|e| format!("open snapshot '{path}': {e}"))?;
         let mut probe = [0u8; 24];
@@ -335,6 +338,9 @@ impl LiveVmSnapshot {
             }
         }
         let hdr = decode_disk_header(&hdr_buf).map_err(|e| format!("decode CRANDSK2 header: {e}"))?;
+        if !accept(&hdr.manifest) {
+            return Err(String::from("snapshot does not match the current guest"));
+        }
         let guest_ram_bytes = (hdr.manifest.mem_mib as usize) * 1024 * 1024;
         let sparse_vm_id = mem::next_sparse_vm_id();
         let mut chunk_frames = Vec::with_capacity(hdr.manifest.chunks.len());
@@ -422,154 +428,64 @@ impl LiveVmSnapshot {
     }
 }
 
-/// Returns a cached live RAM snapshot for `program` (`app:<program>`), or lazily streams
-/// and SHA-256-verifies a persisted `CRANDSK2` image from `vol0:/cranos/snapshots/<program>.cransnp2`
-/// into `FramePool` on cold boot and caches it for subsequent sub-ms restores.
-#[allow(dead_code)]
-pub fn load_or_get_app_snapshot(program: &str) -> Option<Arc<LiveVmSnapshot>> {
-    load_or_get_app_snapshot_checked(program, program, 0, 0, 0, 0)
-}
-
-fn snapshot_matches_expected(
-    snap: &LiveVmSnapshot,
-    expected_image_size: u64,
-    expected_home_write_seq: u64,
-    expected_mem_mib: usize,
-    expected_vcpus: u8,
-) -> bool {
-    let Some(ref plat) = snap.manifest.platform else {
-        return false;
-    };
-    if expected_image_size != 0 && plat.image_size != 0 && plat.image_size != expected_image_size {
-        return false;
-    }
-    if expected_home_write_seq != 0
-        && plat.home_write_seq != 0
-        && plat.home_write_seq != expected_home_write_seq
-    {
-        return false;
-    }
-    if expected_mem_mib != 0 && snap.manifest.mem_mib as usize != expected_mem_mib {
-        return false;
-    }
-    if expected_vcpus != 0 && snap.manifest.vcpus.len() != expected_vcpus as usize {
-        return false;
-    }
-    true
-}
-
 /// Returns true if an immutable base container template (`base:<image>`) is cached in RAM or on disk.
 pub fn has_base_snapshot(image: &str) -> bool {
     let key = format!("base:{image}");
     get_snapshot(&key).is_some() || crate::vm_snapshot_store::has_slot(&key)
 }
 
-/// Returns a validated immutable app-agnostic base container snapshot (`base:<image>`)
-/// captured before any app or home volume was mounted, suitable for <150 ms CoW launch
-/// of ANY app inside `image` with a fresh Venus GPU bind.
+/// A base template predates the app and its home volume.
 pub fn load_or_get_base_snapshot_checked(
     image: &str,
-    expected_image_size: u64,
-    expected_mem_mib: usize,
-    expected_vcpus: u8,
+    expected_image: SnapshotImage,
+    mem_mib: usize,
+    vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    let key = format!("base:{image}");
-    if let Some(snap) = get_snapshot(&key) {
-        if snapshot_matches_expected(&snap, expected_image_size, 0, expected_mem_mib, expected_vcpus)
-        {
-            return Some(snap);
-        }
-        let _ = delete_snapshot(&key);
-    }
-    if let Some(snap) = crate::vm_snapshot_store::load_snapshot(
-        &key,
-        expected_image_size,
-        0,
-        expected_mem_mib,
-        expected_vcpus,
-    ) {
-        let named = if snap.name == key {
-            snap
-        } else {
-            let mut s = snap;
-            if let Some(inner) = Arc::get_mut(&mut s) {
-                inner.name = key.clone();
-            }
-            s
-        };
-        insert_snapshot(Arc::clone(&named));
-        return Some(named);
-    }
-    None
+    load_checked(&format!("base:{image}"), None, expected_image, 0, mem_mib, vcpus)
 }
 
-/// Returns a validated live snapshot for `(app_key, program)` from RAM cache, persistent
-/// `vol0:/cranos/snapshots.img`, or legacy `vol0:/cranos/snapshots/<program>.cransnp2`.
 pub fn load_or_get_app_snapshot_checked(
     app_key: &str,
     program: &str,
-    expected_image_size: u64,
-    expected_home_write_seq: u64,
-    expected_mem_mib: usize,
-    expected_vcpus: u8,
+    image: SnapshotImage,
+    home_write_seq: u64,
+    mem_mib: usize,
+    vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    let key = format!("app:{app_key}");
+    load_checked(app_key, Some(program), image, home_write_seq, mem_mib, vcpus)
+}
+
+/// Check the manifest even when the slot index or the RAM cache has the right name.
+fn load_checked(
+    slot: &str,
+    program: Option<&str>,
+    image: SnapshotImage,
+    home_write_seq: u64,
+    mem_mib: usize,
+    vcpus: u8,
+) -> Option<Arc<LiveVmSnapshot>> {
+    let key = cache_name(slot);
+    let accept = |manifest: &SnapshotManifest| {
+        manifest.matches_guest(slot, image, home_write_seq, mem_mib, vcpus)
+    };
     if let Some(snap) = get_snapshot(&key) {
-        if snapshot_matches_expected(
-            &snap,
-            expected_image_size,
-            expected_home_write_seq,
-            expected_mem_mib,
-            expected_vcpus,
-        ) {
+        if accept(&snap.manifest) {
             return Some(snap);
         }
         let _ = delete_snapshot(&key);
     }
-    if let Some(snap) = crate::vm_snapshot_store::load_snapshot(
-        app_key,
-        expected_image_size,
-        expected_home_write_seq,
-        expected_mem_mib,
-        expected_vcpus,
-    ) {
-        let named = if snap.name == key {
-            snap
-        } else {
-            let mut s = snap;
-            if let Some(inner) = Arc::get_mut(&mut s) {
-                inner.name = key.clone();
-            }
-            s
-        };
-        insert_snapshot(Arc::clone(&named));
-        return Some(named);
+    let mut snap = crate::vm_snapshot_store::load_snapshot(
+        slot, image.size, home_write_seq, mem_mib, vcpus, accept,
+    )
+    .or_else(|| {
+        let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program?);
+        LiveVmSnapshot::from_disk_file(&path, accept).ok()
+    })?;
+    if let Some(inner) = Arc::get_mut(&mut snap) {
+        inner.name = key;
     }
-    let disk_path = format!("vol0:/cranos/snapshots/{program}.cransnp2");
-    if let Ok(mut snap) = LiveVmSnapshot::from_disk_file(&disk_path) {
-        if !snapshot_matches_expected(
-            &snap,
-            expected_image_size,
-            expected_home_write_seq,
-            expected_mem_mib,
-            expected_vcpus,
-        ) {
-            return None;
-        }
-        if let Some(inner) = Arc::get_mut(&mut snap) {
-            inner.name = key;
-        }
-        crate::kprintln!(
-            "[vm-snapshot] cold-loaded '{}' from {} ({} chunks = {} MiB)",
-            snap.name,
-            disk_path,
-            snap.chunk_frames.len(),
-            snap.chunk_frames.len() * 2,
-        );
-        insert_snapshot(Arc::clone(&snap));
-        return Some(snap);
-    }
-    None
+    insert_snapshot(Arc::clone(&snap));
+    Some(snap)
 }
 
 static SNAPSHOTS: SpinMutex<Vec<Arc<LiveVmSnapshot>>> = SpinMutex::new(Vec::new());

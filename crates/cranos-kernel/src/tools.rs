@@ -3108,16 +3108,15 @@ pub fn start_custom_guest_entry_for_profile(
 /// in the background so closing & relaunching ANY app in `image` starts in <150 ms with a fresh GPU.
 pub fn warm_base_container(image: &str) -> Result<String, String> {
     let disk = format!("vol0:/cranos/{image}.img");
-    let Ok(f) = crate::ext4::OpenFile::open(&disk) else {
-        return Err(format!("container image '{disk}' not found"));
-    };
-    let image_size = f.size();
+    let snapshot_image = crate::svm_mmio::GuestDiskFile::open(&disk)?
+        .snapshot_image()
+        .ok_or_else(|| format!("no snapshot identity for '{disk}'"))?;
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
     let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, 0);
     if crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
         image,
-        image_size,
+        snapshot_image,
         sized.virtual_ram_mib,
         sized.vcpus,
     )

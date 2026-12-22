@@ -3250,10 +3250,8 @@ impl VmExecState<'_> {
                                 .snapshot_app_cfg
                                 .as_ref()
                                 .map_or_else(String::new, |c| c.app_key.clone());
-                            let image_size = self
-                                .snapshot_app_cfg
-                                .as_ref()
-                                .map_or(0, |c| c.image_size);
+                            let image = self.snapshot_app_cfg.as_ref()
+                                .map(|c| c.image).unwrap_or_default();
                             let mut virtio_devs = self.mmio_bus.snapshot_virtio();
                             // Live Venus/virtio-gpu is unbound before snapshot and re-probed against a fresh grant on restore.
                             virtio_devs.retain(|d| d.base_gpa != crate::svm_mmio::RENDER_BASE);
@@ -3271,7 +3269,7 @@ impl VmExecState<'_> {
                                 cookie_gva,
                                 virtio_devs,
                                 app_key: app_key.clone(),
-                                image_size,
+                                image,
                                 home_write_seq,
                                 ..Default::default()
                             };
@@ -3305,7 +3303,7 @@ impl VmExecState<'_> {
                                 if let Err(err) = crate::vm_snapshot_store::save_snapshot(
                                     &snap,
                                     &cfg.app_key,
-                                    cfg.image_size,
+                                    cfg.image.size,
                                     home_write_seq,
                                 ) {
                                     crate::kprintln!(
@@ -4527,7 +4525,7 @@ async unsafe fn run_guest_sliced_ex(
         let single_snap_name = snapshot_capture.or_else(|| {
             smp_snapshot_capture
                 .as_ref()
-                .map(|c| format!("app:{}", c.app_key))
+                .map(|c| cranos_runtime::vm_snapshot::cache_name(&c.app_key))
         });
         let mut state = Box::new(VmExecState {
             display_inner_guard,
@@ -5592,14 +5590,12 @@ pub async fn run_installed_with_handoff(
         8
     };
     let app_key = cranos_runtime::system_config::container_key(target);
-    let image_size = {
-        let p = target.disk();
-        if p.is_empty() {
-            0
-        } else {
-            crate::svm_mmio::GuestDiskFile::open(&p).map_or(0, |f| f.size())
-        }
+    let mut opened_blk_ro = if direct_gpu_hw.is_none() {
+        crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok()
+    } else {
+        None
     };
+    let snapshot_image = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
     let expected_home_seq = if let Some(home_id) = target.home {
         crate::guest_volume::Volume::open(home_id)
             .ok()
@@ -5616,21 +5612,23 @@ pub async fn run_installed_with_handoff(
     };
     let has_copied_file = matches!(handoff, Some(OpenHandoff::CopiedFile(..)));
     let base_snap_candidate =
-        if direct_gpu_hw.is_none() && !target.vrbus && !has_copied_file && target.mounts.is_empty() {
+        if let Some(image) = snapshot_image
+            && !target.vrbus && !has_copied_file && target.mounts.is_empty()
+        {
             crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
                 target.image(),
-                image_size,
+                image,
                 guest_mem_mib,
                 requested_vcpus,
             )
         } else {
             None
         };
-    let app_snap_candidate = if direct_gpu_hw.is_none() {
+    let app_snap_candidate = if let Some(image) = snapshot_image {
         crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
             &app_key,
             target.program(),
-            image_size,
+            image,
             expected_home_seq,
             guest_mem_mib,
             requested_vcpus,
@@ -5644,17 +5642,13 @@ pub async fn run_installed_with_handoff(
             (_, Some(s)) if s.manifest.platform.is_some() => Some((s, true)),
             _ => None,
         };
-    if let Some((snap, is_base_template)) = restore_pick {
+    if let (Some((snap, is_base_template)), Some(image)) = (restore_pick, snapshot_image) {
         let snap_key = snap.name.clone();
         let snap_vcpus = snap.manifest.vcpus.len();
         if !is_base_template && target.has_persistent_home() {
             let _ = crate::vm_snapshot_host::delete_snapshot(&snap_key);
             let _ = crate::vm_snapshot_store::delete_slot(&app_key);
         }
-        let opened_blk_ro = match target.disk() {
-            p if !p.is_empty() => crate::svm_mmio::GuestDiskFile::open(&p).ok(),
-            _ => None,
-        };
         let (blk_ro, smp_vcpus) = if snap_vcpus >= 2
             && let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot()
         {
@@ -5746,7 +5740,7 @@ pub async fn run_installed_with_handoff(
                         snapshot_capture: None,
                         smp_snapshot_capture: Some(crate::svm_smp::SmpSnapshotCaptureCfg {
                             app_key: app_key.clone(),
-                            image_size,
+                            image,
                             persist_to_store: true,
                         }),
                         snapshot_restore: Some((snap, cookie)),
@@ -5834,8 +5828,13 @@ pub async fn run_installed_with_handoff(
         } else {
             format!("export CRANOS_CTL_APPS='{ctl_list}'\n")
         };
+        let live_export = if snapshot_image.is_some() {
+            "export CRANOS_LIVE_SNAP=1\n"
+        } else {
+            ""
+        };
         Some(format!(
-            "export CRANOS_KEEP_ALIVE=1\n{ctl_export}export CRANOS_LIVE_SNAP=1\n{script}"
+            "export CRANOS_KEEP_ALIVE=1\n{ctl_export}{live_export}{script}"
         ))
     } else {
         None
@@ -5843,16 +5842,13 @@ pub async fn run_installed_with_handoff(
     if let Some(ref s) = live_snap_script {
         ws_files[0] = (".cmd.sh", s.as_bytes());
     }
-    let smp_snap_cfg =
-        if direct_gpu_hw.is_none() && !target.vrbus && target.program() != "pkgbuilder" {
-        Some(crate::svm_smp::SmpSnapshotCaptureCfg {
+    let smp_snap_cfg = snapshot_image
+        .filter(|_| !target.vrbus && target.program() != "pkgbuilder")
+        .map(|image| crate::svm_smp::SmpSnapshotCaptureCfg {
             app_key,
-            image_size,
+            image,
             persist_to_store: true,
-        })
-    } else {
-        None
-    };
+        });
     let res = workspace_job_ex(
         guest_kernel,
         "/EFI/cranos/CRANOSBL.CPO",
@@ -6262,6 +6258,13 @@ async fn workspace_job_ex(
         Some(p) if !p.is_empty() => Some(crate::svm_mmio::GuestDiskFile::open(p)?),
         _ => None,
     };
+    // Boot assets load asynchronously. Never save a snapshot under the identity
+    // of an image that was replaced while those assets were loading.
+    if let Some(cfg) = &smp_snapshot_capture
+        && opened_blk_ro.as_mut().and_then(|file| file.snapshot_image()) != Some(cfg.image)
+    {
+        return Err(String::from("guest image changed before snapshot capture"));
+    }
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage"));
     }
@@ -7737,9 +7740,9 @@ pub async fn run_storage_service_vm() -> Result<(), String> {
 /// in <150 ms with a pristine Venus GPU even after closing and relaunching (`#2`, `#8`).
 pub async fn capture_base_container_template(image: &str) -> Result<(), String> {
     let disk = format!("vol0:/cranos/{image}.img");
-    let image_size = crate::ext4::OpenFile::open(&disk)
-        .map_err(|e| format!("open base image '{disk}': {e}"))?
-        .size();
+    let snapshot_image = crate::svm_mmio::GuestDiskFile::open(&disk)?
+        .snapshot_image()
+        .ok_or_else(|| format!("no snapshot identity for '{disk}'"))?;
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::svm_smp::shared_pool_capacity_aps();
     let sized = cranos_runtime::frame_pool::auto_guest_resources(arena_cap, avail_aps, true, 0, 0);
@@ -7752,7 +7755,7 @@ pub async fn capture_base_container_template(image: &str) -> Result<(), String> 
     let ws_files = [(".cmd.sh", script.as_bytes())];
     let smp_snap_cfg = Some(crate::svm_smp::SmpSnapshotCaptureCfg {
         app_key: format!("base:{image}"),
-        image_size,
+        image: snapshot_image,
         persist_to_store: true,
     });
     let _ = workspace_job_ex(

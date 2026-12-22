@@ -1,8 +1,9 @@
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, ResolvedLinuxPlacement,
     LinuxIds, apply_saved_app_overrides, can_dispatch_to_warm_zygote, matches_linux_install,
-    resolve_linux_placement, resolve_wine_placement, sanitize_id, synthesize_from_linux_entries,
-    synthesize_linux_catalog, valid_id,
+    resolve_linux_placement, resolve_windows_placement, resolve_wine_app_launch,
+    resolve_wine_placement, sanitize_id, synthesize_from_linux_entries, synthesize_linux_catalog,
+    valid_id,
 };
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::linux_app::Entry;
@@ -410,6 +411,83 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
 }
 
 #[test]
+fn windows_placement_never_reinterprets_a_host_install_as_a_guest_program() {
+    let profiles = [make_profile("win", "win11.img", true, None, None)];
+    let mut app = AppRecord {
+        id: String::from("viewer"),
+        label: String::from("Viewer"),
+        source: AppSource::Windows,
+        command: String::from("/ntfs2/Program Files/Viewer/Viewer.exe"),
+        backend: AppBackend::Windows11Vm,
+        container_target: ContainerTarget::AnyShared,
+        steam_app_id: None,
+        library_root: Some(String::from("/ntfs2/Program Files/Viewer")),
+    };
+    for target in [
+        ContainerTarget::AnyShared,
+        ContainerTarget::Assigned(String::from("win")),
+        ContainerTarget::Dedicated,
+    ] {
+        app.container_target = target;
+        let error = resolve_windows_placement(&app, &profiles).unwrap_err();
+        assert!(error.contains("Linux + Wine"), "{error}");
+    }
+    app.backend = AppBackend::LinuxWine;
+    let wine = resolve_wine_app_launch(&app).unwrap();
+    assert_eq!(wine.mount.unwrap().host_path, "/ntfs2/Program Files/Viewer");
+    assert_eq!(wine.spec.exe, "/host/winapp/Viewer.exe");
+}
+
+#[test]
+fn windows_placement_preserves_guest_commands_for_shared_and_dedicated_apps() {
+    let profiles = [make_profile("win", "win11.img", true, None, None)];
+    let mut app = AppRecord {
+        id: String::from("notepad"),
+        label: String::from("Notepad"),
+        source: AppSource::Windows,
+        command: String::from("  notepad.exe  "),
+        backend: AppBackend::Windows11Vm,
+        container_target: ContainerTarget::Assigned(String::from("win")),
+        steam_app_id: None,
+        library_root: None,
+    };
+    let editor = resolve_windows_placement(&app, &profiles).unwrap();
+    assert_eq!(editor.exe_path, "notepad.exe");
+    app.id = String::from("charmap");
+    app.label = String::from("Character Map");
+    app.command = String::from("charmap.exe");
+    app.container_target = ContainerTarget::AnyShared;
+    let map = resolve_windows_placement(&app, &profiles).unwrap();
+    assert_eq!(map.profile_id, editor.profile_id);
+    assert_eq!(map.overlay_id, editor.overlay_id);
+    assert_eq!(map.exe_path, "charmap.exe");
+
+    app.container_target = ContainerTarget::Dedicated;
+    for path in [
+        r"C:\Program Files\Editor\編集.exe",
+        r#""D:\Other Apps\Map.exe""#,
+    ] {
+        app.command = String::from(path);
+        let dedicated = resolve_windows_placement(&app, &profiles).unwrap();
+        assert!(!dedicated.shared);
+        assert_ne!(dedicated.profile_id, map.profile_id);
+        assert_eq!(dedicated.exe_path, path);
+    }
+    for path in [
+        " ",
+        "\"\"",
+        "vol0:/Apps/Map.exe",
+        " \"/ntfs0/Apps/Map.exe\" ",
+    ] {
+        app.command = String::from(path);
+        assert!(
+            resolve_windows_placement(&app, &profiles).is_err(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn saved_app_overrides_preserve_fresh_discovery_while_applying_valid_user_choices() {
 
     let mut discovered = vec![
@@ -524,6 +602,7 @@ fn saved_app_overrides_preserve_fresh_discovery_while_applying_valid_user_choice
     );
     assert_eq!(win_ff.backend, AppBackend::Windows11Vm);
     assert_eq!(win_ff.container_target, ContainerTarget::Dedicated);
+    assert!(resolve_windows_placement(win_ff, &[]).is_err());
     assert_eq!(win_ff.steam_app_id, None);
     assert_eq!(
         win_ff.library_root.as_deref(),

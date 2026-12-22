@@ -88,7 +88,7 @@ def main():
             return ""
         with tempfile.TemporaryDirectory(prefix="cranos-storage-") as directory:
             tmp = Path(directory)
-            subprocess.run([BUILD, tmp / "storage.cpio", flag], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["bash", BUILD, tmp / "storage.cpio", flag], check=True, stdout=subprocess.DEVNULL)
             (tmp / "files.img").write_bytes(b"\0" * (1 << 20))
             build_gpt_ext4_disk(str(tmp / "files.img"), str(tmp / "data.img"), str(tmp / "root"),
                                 kernel=str(args.kernel))

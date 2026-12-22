@@ -1,18 +1,51 @@
 #!/usr/bin/env python3
 """Build the shipped renderer in a disposable image tree on Linux."""
 import argparse
+from io import BytesIO
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
-from build import HERE, VIRGL_SOURCE, ServiceImage, prepare_virgl
+from build import HERE, VIRGL_MIRROR, VIRGL_SOURCE, VIRGL_URL, ServiceImage, download_virgl, prepare_virgl
 from test_gpu_service import check_encoder_isolation
 from test_host_slots import check_host_slots
 
 
+def check_download():
+    class Stalled(BytesIO):
+        def read(self, size):
+            raise TimeoutError("stalled read")
+
+    with patch("build.urlopen", side_effect=[Stalled(), BytesIO(b"mirror")]) as fetch:
+        assert download_virgl() == b"mirror"
+        assert [call.args[0] for call in fetch.call_args_list] == [VIRGL_URL, VIRGL_MIRROR]
+
+    with patch("build.urlopen", side_effect=TimeoutError("offline")) as fetch:
+        try:
+            download_virgl()
+        except TimeoutError:
+            assert fetch.call_count == 2
+        else:
+            raise AssertionError("ignored a failed mirror")
+
+    for failures in ([], [TimeoutError("offline")]):
+        replies = failures + [BytesIO(b"wrong source")]
+        with tempfile.TemporaryDirectory() as tmp, patch("build.urlopen", side_effect=replies) as fetch:
+            try:
+                prepare_virgl(Path(tmp), None)
+            except ValueError as exc:
+                assert "SHA-256" in str(exc)
+                assert fetch.call_count == len(replies)
+            else:
+                raise AssertionError("accepted the wrong renderer download")
+
+
 def check(archive: Path | None):
+    with patch("build.print"):
+        check_download()
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         tree = work / "tree"

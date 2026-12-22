@@ -61,9 +61,7 @@ jobs:
           persist-credentials: false
       - name: Build and exercise the pinned Venus renderer and server
         run: |
-          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
-          sudo apt-get "${ubuntu[@]}" update -qq
-          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends meson ninja-build patch pkg-config libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers
+          bash .github/scripts/install-ubuntu.sh meson ninja-build patch pkg-config libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers
           python3 scripts/gpu_service/test_virgl_image.py
 
   kernel:
@@ -150,10 +148,7 @@ jobs:
       - run: python3 scripts/test_sync_bounds.py
       - name: Check Linux guest helpers and GPU service integration
         run: |
-          # This job needs only Ubuntu packages. Ignore unrelated runner feeds.
-          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
-          sudo apt-get "${ubuntu[@]}" update -qq
-          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends e2fsprogs xvfb xauth libasound2-dev libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
+          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth libasound2-dev libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
           read -r -a drm_cflags <<< "$(pkg-config --cflags libdrm)"
           read -r -a drm_flags <<< "$(pkg-config --cflags --libs libdrm)"
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"
@@ -272,9 +267,7 @@ jobs:
           path: dist
       - name: Install QEMU and firmware
         run: |
-          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
-          sudo apt-get "${ubuntu[@]}" update -qq
-          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs
+          bash .github/scripts/install-ubuntu.sh qemu-system-x86 ovmf e2fsprogs
       - name: Verify task windows, inference and process recovery
         if: matrix.suite == 'desktop'
         run: |

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Verify NVENC HVC device discovery and network fail-closed checks in scripts/linux_app/launch.sh."""
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import io
 import json
@@ -469,9 +470,15 @@ time.sleep(10)
                     text=True, capture_output=True, timeout=6)
                 self.assertEqual(result.stdout.strip(), exchange)
 
-    def test_keep_alive_session_reports_the_display_process_that_ended(self):
+    WAYLAND = {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1"}
+
+    def keep_alive(self, env, bridge, seconds, clients):
+        """Run a keep-alive session with a display that ends with status 4 after `seconds`."""
         session = (HERE / "session.sh").read_text(encoding="utf-8").replace('test "$UID" = 1000', ":")
         session = session.replace("/dev/dri/renderD128", "/dev/null").replace("/usr/bin/bash", "/bin/bash")
+        if sys.platform == "darwin":
+            # Bash 3.2 has no fractions in a timeout.
+            session = session.replace("read -r -t 0.25", "read -r -t 1")
         server = f"#!{sys.executable}\n" + """
 import os, socket, sys, time
 s = socket.socket(socket.AF_UNIX)
@@ -479,33 +486,64 @@ s.bind(os.environ.get("WAYLAND_DISPLAY") or sys.argv[0] + ".socket")
 time.sleep(float(os.environ["SERVER_SECONDS"]))
 sys.exit(4)
 """
-        wayland = {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1"}
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            root = Path(td)
+            for name, text in (("wl_headless" if "CRANOS_WAYLAND" in env else "Xvfb", server), ("x11", f"#!/bin/bash\n{bridge}\n")):
+                (root / name).write_text(text)
+                (root / name).chmod(0o755)
+            (root / "apps").mkdir()
+            for name, text in clients.items():
+                (root / f"apps/{name}.sh").write_text(text.replace("/tmp/", td + "/") + "\n")
+            script = (session.replace("/tmp/", td + "/").replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
+                      .replace("/mnt/", td + "/"))
+            result = subprocess.run(
+                ["bash", "-c", script, "session", f"{td}/apps/{next(iter(clients))}.sh"],
+                env={"HOME": td, "XDG_RUNTIME_DIR": td, "PATH": f"{td}:/usr/bin:/bin",
+                     "CRANOS_KEEP_ALIVE": "1", "CRANOS_WL_OBSERVER": f"{td}/x11",
+                     "SERVER_SECONDS": seconds, **env},
+                text=True, capture_output=True, timeout=30)
+        return result.returncode, result.stdout.splitlines(), result.stderr
+
+    def test_keep_alive_session_reports_the_display_process_that_ended(self):
+        wayland = self.WAYLAND
         for env, bridge, seconds, reason in (
-            ({}, "sleep .3; exit 7", "5", "X11 bridge ended with status 7"),
+            ({}, "sleep .3; exit 7", "20", "X11 bridge ended with status 7"),
             ({}, "exec sleep 5", ".3", "X server ended with status 4"),
-            (wayland, "sleep .3; exit 7", "5", "observer ended with status 7"),
+            (wayland, "sleep .3; exit 7", "20", "observer ended with status 7"),
             (wayland, "exec sleep 5", ".3", "wl_headless ended with status 4"),
             # The Venus test observer passes with status 0.
-            (wayland, "sleep .3; exit 0", "5", None),
+            (wayland, "sleep .3; exit 0", "20", None),
         ):
-            with self.subTest(reason=reason), tempfile.TemporaryDirectory(dir="/tmp") as td:
-                root = Path(td)
-                for name, text in (("wl_headless" if env else "Xvfb", server), ("x11", f"#!/bin/bash\n{bridge}\n")):
-                    (root / name).write_text(text)
-                    (root / name).chmod(0o755)
-                client = root / "client.sh"
-                client.write_text("echo client output\n")
-                script = (session.replace("/tmp/", td + "/").replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
-                          .replace("/mnt/", td + "/"))
-                result = subprocess.run(
-                    ["bash", "-c", script, "session", str(client)],
-                    env={"HOME": td, "XDG_RUNTIME_DIR": td, "PATH": f"{td}:/usr/bin:/bin",
-                         "CRANOS_KEEP_ALIVE": "1", "CRANOS_WL_OBSERVER": f"{td}/x11",
-                         "SERVER_SECONDS": seconds, **env},
-                    text=True, capture_output=True, timeout=10)
-                self.assertEqual((result.returncode, result.stdout.splitlines()),
-                                 (13, ["client output", reason]) if reason else (0, ["client output"]),
-                                 result.stderr)
+            with self.subTest(reason=reason):
+                *result, errors = self.keep_alive(env, bridge, seconds, {"client": "echo client output"})
+                self.assertEqual(result, [13, ["client output", reason]] if reason else [0, ["client output"]],
+                                 errors)
+
+    def test_keep_alive_session_reports_a_client_that_failed_before_a_frame(self):
+        failed = [14, ["no library", "client ended with status 137 before a frame"]]
+        until_control = "until [[ -p /tmp/cranos-ctl.fifo ]]; do sleep .01; done; echo 1 >/tmp/cranos-ctl.fifo; sleep .6; "
+        cases = []
+        for env, display in (({}, "X server"), (self.WAYLAND, "wl_headless")):
+            # The session stays until the display ends.
+            stays = [13, ["no library", f"{display} ended with status 4"]]
+            for name, expected, clients in (
+                ("error", failed, {"client": "echo no library; exit 137"}),
+                ("clean end", stays, {"client": "echo no library"}),
+                ("error after a frame", stays,
+                 {"client": "echo no library; touch /tmp/cranos-first-present; exit 137"}),
+                ("second client starts", stays,
+                 {"client": f"echo no library; {until_control} exit 137", "second": "sleep 5"}),
+                ("both clients end", failed,
+                 {"first": f"{until_control} exit 1", "client": "sleep 1; echo no library; exit 137"}),
+            ):
+                cases.append((f"{name}, {display}", expected, {**env, "CRANOS_CTL_APPS": [*clients][-1]}, clients))
+        with ThreadPoolExecutor(len(cases)) as pool:
+            # A reported failure ends the session long before its display.
+            results = pool.map(lambda case: self.keep_alive(
+                case[2], "exec sleep 25", "20" if case[1] is failed else "3", case[3]), cases)
+            for (name, expected, *_), (*result, errors) in zip(cases, results):
+                with self.subTest(name):
+                    self.assertEqual(result, expected, errors)
 
     def test_display_needs_a_live_process_and_socket(self):
         session = (HERE / "session.sh").read_text(encoding="utf-8")

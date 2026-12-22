@@ -112,20 +112,237 @@ pub trait NvmeGuestMem {
 }
 
 /// Non-destructive 4 KiB page Copy-on-Write overlay for a single virtual NVMe namespace.
+/// Page size of one CoW overlay entry (4 KiB).
+pub const COW_PAGE_BYTES: usize = 4096;
+/// Maximum dirty 4 KiB pages packed into one contiguous CoW slab (1 MiB).
+pub const COW_SLAB_MAX_PAGES: usize = 256;
+/// Conservative per-page `BTreeMap` index and metadata overhead counted against host heap budgets.
+pub const COW_INDEX_BYTES_PER_PAGE: usize = 64;
+/// Total accounted allocator bytes per dirty 4 KiB page (slab payload + index overhead).
+pub const COW_BYTES_PER_PAGE: usize = COW_PAGE_BYTES + COW_INDEX_BYTES_PER_PAGE;
+/// Default upper bound on one VM's shared CoW overlay RAM budget (4 GiB).
+pub const COW_MAX_BUDGET_BYTES: usize = 4usize << 30;
+/// Host heap floor preserved on machines with >= 2 GiB free heap (512 MiB).
+pub const COW_HOST_RESERVE_BYTES: usize = 512usize << 20;
+const COW_MAX_CHUNK_COUNT: usize = (u32::MAX as usize) >> 8;
+
+/// Reason a non-destructive CoW write was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CowRejectReason {
+    /// Shared VM dirty-page cap was reached.
+    BudgetExceeded,
+    /// Live host heap free bytes would dip below the preserved host reserve.
+    HostMemoryLow,
+    /// Fallible slab or chunk-vector allocation failed (`BTreeMap` node insertions rely on
+    /// `host_reserve_bytes` headroom).
+    AllocFailed,
+    /// Reading a clean partial edge page from the underlying disk failed.
+    BackingReadFailed,
+    /// Write byte range overflowed `u64`.
+    InvalidRange,
+}
+
+impl CowRejectReason {
+    /// Returns a stable machine-readable tag for logs and `/vm/uefi/status`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BudgetExceeded => "budget_exceeded",
+            Self::HostMemoryLow => "host_memory_low",
+            Self::AllocFailed => "alloc_failed",
+            Self::BackingReadFailed => "backing_read_failed",
+            Self::InvalidRange => "invalid_range",
+        }
+    }
+
+    /// Returns `true` when the CoW overlay itself is out of capacity or host RAM.
+    pub const fn is_capacity_exhaustion(self) -> bool {
+        matches!(self, Self::BudgetExceeded | Self::HostMemoryLow | Self::AllocFailed)
+    }
+}
+
+/// First rejected CoW write recorded for diagnostics and clean VM termination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CowReject {
+    pub nsid: u32,
+    pub lba: u64,
+    pub sectors: u64,
+    pub reason: CowRejectReason,
+}
+
+/// Shared VM-wide CoW overlay capacity budget across all virtual NVMe namespaces.
+///
+/// Accounts for both slab payload bytes and `BTreeMap` index overhead, and enforces a live host
+/// heap floor before allocating any new slab so CoW writes cannot starve the host kernel.
+#[derive(Clone, Debug)]
+pub struct CowBudget {
+    max_pages: usize,
+    used_pages: usize,
+    slab_bytes: usize,
+    host_reserve_bytes: usize,
+    overflows: u64,
+    first_reject: Option<CowReject>,
+    fatal_reject: Option<CowReject>,
+}
+
+impl CowBudget {
+    /// Creates an explicit shared budget of `max_pages` dirty 4 KiB pages with a live
+    /// `host_reserve_bytes` free-heap floor.
+    pub const fn new(max_pages: usize, host_reserve_bytes: usize) -> Self {
+        Self {
+            max_pages,
+            used_pages: 0,
+            slab_bytes: 0,
+            host_reserve_bytes,
+            overflows: 0,
+            first_reject: None,
+            fatal_reject: None,
+        }
+    }
+
+    /// Derives a safe shared CoW budget from available host heap bytes after guest RAM setup.
+    ///
+    /// Keeps a 512 MiB host heap floor on hosts with >= 2 GiB free heap (or 1/3 of free heap,
+    /// minimum 64 MiB, on smaller hosts), and grants at most half of the remaining headroom up to
+    /// 4 GiB, dividing by `COW_BYTES_PER_PAGE` to account for both slab and index memory.
+    /// `max_pages` caps committed dirty 4 KiB pages across all namespaces; each namespace may
+    /// additionally hold up to `COW_SLAB_MAX_PAGES - 1` unused tail slots in its active slab,
+    /// bounded at allocation time by the live `host_reserve_bytes` check.
+    pub fn for_host_heap(free_heap_bytes: usize) -> Self {
+        let host_reserve_bytes = if free_heap_bytes >= (2usize << 30) {
+            COW_HOST_RESERVE_BYTES
+        } else {
+            (free_heap_bytes / 3)
+                .max(64usize << 20)
+                .min(free_heap_bytes)
+        };
+        let headroom = free_heap_bytes.saturating_sub(host_reserve_bytes);
+        let budget_bytes = (headroom / 2).min(COW_MAX_BUDGET_BYTES);
+        let max_pages = budget_bytes / COW_BYTES_PER_PAGE;
+        Self::new(max_pages, host_reserve_bytes)
+    }
+
+    /// Shared dirty-page cap across all namespaces attached to this VM.
+    pub const fn max_pages(&self) -> usize {
+        self.max_pages
+    }
+
+    /// Total dirty 4 KiB pages currently committed across all namespaces.
+    pub const fn used_pages(&self) -> usize {
+        self.used_pages
+    }
+
+    /// Total contiguous slab payload bytes currently allocated across all namespaces.
+    pub const fn slab_bytes(&self) -> usize {
+        self.slab_bytes
+    }
+
+    /// Total accounted memory (slab payload + conservative per-page index overhead).
+    pub const fn accounted_bytes(&self) -> usize {
+        self.slab_bytes
+            .saturating_add(self.used_pages.saturating_mul(COW_INDEX_BYTES_PER_PAGE))
+    }
+
+    /// Minimum free host heap bytes preserved before allocating any new slab.
+    pub const fn host_reserve_bytes(&self) -> usize {
+        self.host_reserve_bytes
+    }
+
+    /// Count of rejected writes due to capacity exhaustion or allocation failure.
+    pub const fn overflows(&self) -> u64 {
+        self.overflows
+    }
+
+    /// First rejected write recorded on this VM, if any.
+    pub const fn first_reject(&self) -> Option<CowReject> {
+        self.first_reject
+    }
+
+    /// First capacity-exhaustion reject that should terminate the VM cleanly instead of stalling.
+    pub const fn fatal_reject(&self) -> Option<CowReject> {
+        self.fatal_reject
+    }
+
+    /// Records a rejected write. Returns `true` when this is the first recorded rejection or the
+    /// first capacity-exhaustion rejection.
+    pub fn record_reject(
+        &mut self,
+        nsid: u32,
+        lba: u64,
+        sectors: u64,
+        reason: CowRejectReason,
+    ) -> bool {
+        let entry = CowReject {
+            nsid,
+            lba,
+            sectors,
+            reason,
+        };
+        let mut is_new = false;
+        if self.first_reject.is_none() {
+            self.first_reject = Some(entry);
+            is_new = true;
+        }
+        if reason.is_capacity_exhaustion() {
+            self.overflows = self.overflows.saturating_add(1);
+            if self.fatal_reject.is_none() {
+                self.fatal_reject = Some(entry);
+                is_new = true;
+            }
+        }
+        is_new
+    }
+}
+
+fn try_alloc_zeroed(len: usize) -> Option<Box<[u8]>> {
+    let mut buf = Vec::<u8>::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    Some(buf.into_boxed_slice())
+}
+
+/// Sparse 4 KiB copy-on-write page overlay backed by contiguous variable-size slabs (up to 1 MiB)
+/// so multi-hundred-MiB guest writes avoid per-page heap fragmentation and coalesce cleanly on
+/// drop.
 ///
 /// Dirty 4 KiB pages are served from RAM while maximal contiguous clean runs are coalesced
 /// into single backing reads so multi-sector guest requests avoid per-page I/O overhead.
 #[derive(Clone, Debug)]
 pub struct CowOverlay {
-    pages: BTreeMap<u64, Box<[u8; 4096]>>,
+    pages: BTreeMap<u64, u32>,
+    chunks: Vec<Box<[u8]>>,
+    cursor: (usize, usize),
+    slab_bytes: usize,
+    slab_max_pages: usize,
     max_pages: usize,
 }
 
 impl CowOverlay {
-    /// Creates an empty overlay capped at `max_pages` dirty 4 KiB pages.
+    /// Creates an empty overlay capped at `max_pages` dirty 4 KiB pages (when used standalone)
+    /// using contiguous slabs up to 1 MiB (`COW_SLAB_MAX_PAGES`).
     pub const fn new(max_pages: usize) -> Self {
         Self {
             pages: BTreeMap::new(),
+            chunks: Vec::new(),
+            cursor: (0, 0),
+            slab_bytes: 0,
+            slab_max_pages: COW_SLAB_MAX_PAGES,
+            max_pages,
+        }
+    }
+
+    /// Creates an empty overlay governed by an external shared [`CowBudget`].
+    pub const fn new_shared() -> Self {
+        Self::new(usize::MAX)
+    }
+
+    /// Creates an empty overlay with an explicit per-slab page ceiling (`1..=256`).
+    pub fn with_slab_pages(max_pages: usize, slab_max_pages: usize) -> Self {
+        Self {
+            pages: BTreeMap::new(),
+            chunks: Vec::new(),
+            cursor: (0, 0),
+            slab_bytes: 0,
+            slab_max_pages: slab_max_pages.clamp(1, COW_SLAB_MAX_PAGES),
             max_pages,
         }
     }
@@ -133,6 +350,51 @@ impl CowOverlay {
     /// Number of dirty 4 KiB pages currently held in RAM.
     pub fn page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    /// Number of contiguous slab allocations currently owned by this overlay.
+    pub fn slab_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Total slab payload bytes currently allocated by this overlay.
+    pub const fn slab_bytes(&self) -> usize {
+        self.slab_bytes
+    }
+
+    fn slot_slice(&self, slot: u32) -> &[u8] {
+        let chunk = (slot >> 8) as usize;
+        let page = (slot & 0xFF) as usize;
+        let start = page * COW_PAGE_BYTES;
+        &self.chunks[chunk][start..start + COW_PAGE_BYTES]
+    }
+
+    fn slot_slice_mut(&mut self, slot: u32) -> &mut [u8] {
+        let chunk = (slot >> 8) as usize;
+        let page = (slot & 0xFF) as usize;
+        let start = page * COW_PAGE_BYTES;
+        &mut self.chunks[chunk][start..start + COW_PAGE_BYTES]
+    }
+
+    fn tail_free_slots(&self) -> usize {
+        let (chunk_idx, next_page) = self.cursor;
+        if chunk_idx >= self.chunks.len() {
+            return 0;
+        }
+        (self.chunks[chunk_idx].len() / COW_PAGE_BYTES).saturating_sub(next_page)
+    }
+
+    fn take_preallocated_slot(&mut self) -> u32 {
+        let (mut chunk_idx, mut next_page) = self.cursor;
+        while chunk_idx < self.chunks.len()
+            && next_page >= self.chunks[chunk_idx].len() / COW_PAGE_BYTES
+        {
+            chunk_idx += 1;
+            next_page = 0;
+        }
+        let slot = ((chunk_idx as u32) << 8) | (next_page as u32);
+        self.cursor = (chunk_idx, next_page + 1);
+        slot
     }
 
     /// Reads `dst.len()` bytes starting at `byte_off`, serving dirty 4 KiB pages from
@@ -146,8 +408,9 @@ impl CowOverlay {
         while pos < dst.len() {
             let page_idx = off >> 12;
             let page_off = (off & 4095) as usize;
-            let take = (dst.len() - pos).min(4096 - page_off);
-            if let Some(page) = self.pages.get(&page_idx) {
+            let take = (dst.len() - pos).min(COW_PAGE_BYTES - page_off);
+            if let Some(&slot) = self.pages.get(&page_idx) {
+                let page = self.slot_slice(slot);
                 dst[pos..pos + take].copy_from_slice(&page[page_off..page_off + take]);
                 off = off.saturating_add(take as u64);
                 pos += take;
@@ -163,7 +426,7 @@ impl CowOverlay {
                     break;
                 }
                 let next_off = (off & 4095) as usize;
-                let step = (dst.len() - pos).min(4096 - next_off);
+                let step = (dst.len() - pos).min(COW_PAGE_BYTES - next_off);
                 off = off.saturating_add(step as u64);
                 pos += step;
             }
@@ -174,33 +437,64 @@ impl CowOverlay {
         true
     }
 
-    /// Atomically writes `src` into the overlay starting at `byte_off`.
+    /// Atomically writes `src` into this standalone overlay starting at `byte_off`.
     ///
     /// Checks `max_pages` capacity and stages any clean partial edge pages (first/last) via
-    /// `read_backing` before mutating existing pages or installing new ones, so a capacity or
-    /// backing-read failure leaves the overlay completely unchanged. Aligned full 4 KiB pages
-    /// still skip backing reads.
-    pub fn write_range<F>(&mut self, byte_off: u64, src: &[u8], mut read_backing: F) -> bool
+    /// `read_backing` before mutating existing pages or installing new ones, so a capacity,
+    /// allocation, or backing-read failure leaves the overlay completely unchanged.
+    pub fn write_range<F>(&mut self, byte_off: u64, src: &[u8], read_backing: F) -> bool
     where
         F: FnMut(u64, &mut [u8]) -> bool,
     {
+        let mut local = CowBudget::new(self.max_pages, 0);
+        local.used_pages = self.pages.len();
+        local.slab_bytes = self.slab_bytes;
+        self.write_range_budgeted(byte_off, src, &mut local, || usize::MAX, read_backing)
+            .is_ok()
+    }
+
+    /// Atomically writes `src` into the overlay against a shared VM [`CowBudget`] and a live
+    /// `host_free_bytes` probe.
+    ///
+    /// Guarantees full atomicity across multi-slab writes and partial edge reads:
+    /// - Overwrites of already-dirty pages succeed even at the budget cap or host RAM floor.
+    /// - Clean partial edge pages are read before allocating any new slab.
+    /// - All required slabs and chunk-vector slots are fallibly pre-allocated (`try_reserve_exact` /
+    ///   `try_reserve`) and checked against `host_reserve_bytes` before any existing page or overlay
+    ///   state is mutated; if any slab fails, newly allocated slabs are dropped and existing data
+    ///   reads back unchanged. Subsequent `BTreeMap` node insertions rely on the preserved
+    ///   `host_reserve_bytes` headroom.
+    pub fn write_range_budgeted<H, F>(
+        &mut self,
+        byte_off: u64,
+        src: &[u8],
+        budget: &mut CowBudget,
+        mut host_free_bytes: H,
+        mut read_backing: F,
+    ) -> Result<(), CowRejectReason>
+    where
+        H: FnMut() -> usize,
+        F: FnMut(u64, &mut [u8]) -> bool,
+    {
         if src.is_empty() {
-            return true;
+            return Ok(());
         }
-        let Some(end_off) = byte_off.checked_add(src.len() as u64) else {
-            return false;
-        };
+        let end_off = byte_off
+            .checked_add(src.len() as u64)
+            .ok_or(CowRejectReason::InvalidRange)?;
         let first_page = byte_off >> 12;
         let last_page = (end_off - 1) >> 12;
 
-        // 1. Validate overlay page capacity up front so partial writes never commit.
+        // 1. Count genuinely new pages and validate against both local and shared caps up front.
         let mut new_pages = 0usize;
         let mut p = first_page;
         while p <= last_page {
             if !self.pages.contains_key(&p) {
                 new_pages = new_pages.saturating_add(1);
-                if self.pages.len().saturating_add(new_pages) > self.max_pages {
-                    return false;
+                if self.pages.len().saturating_add(new_pages) > self.max_pages
+                    || budget.used_pages.saturating_add(new_pages) > budget.max_pages
+                {
+                    return Err(CowRejectReason::BudgetExceeded);
                 }
             }
             if p == u64::MAX {
@@ -209,57 +503,123 @@ impl CowOverlay {
             p += 1;
         }
 
-        // 2. Stage clean partial first/last pages before mutating any existing overlay state.
+        // 2. Stage clean partial edge pages before allocating slabs or mutating existing pages.
         let first_off = (byte_off & 4095) as usize;
-        let first_take = src.len().min(4096 - first_off);
-        let mut staged_first =
-            if !self.pages.contains_key(&first_page) && (first_off != 0 || first_take != 4096) {
-                let mut page = Box::new([0u8; 4096]);
-                if !read_backing(first_page.saturating_mul(4096), &mut *page) {
-                    return false;
-                }
-                Some(page)
-            } else {
-                None
-            };
+        let first_take = src.len().min(COW_PAGE_BYTES - first_off);
+        let mut staged_first = if !self.pages.contains_key(&first_page)
+            && (first_off != 0 || first_take != COW_PAGE_BYTES)
+        {
+            let mut page = try_alloc_zeroed(COW_PAGE_BYTES).ok_or(CowRejectReason::AllocFailed)?;
+            if !read_backing(first_page.saturating_mul(COW_PAGE_BYTES as u64), &mut page) {
+                return Err(CowRejectReason::BackingReadFailed);
+            }
+            Some(page)
+        } else {
+            None
+        };
 
         let last_len = ((end_off - 1) & 4095) as usize + 1;
-        let mut staged_last =
-            if last_page != first_page && !self.pages.contains_key(&last_page) && last_len < 4096 {
-                let mut page = Box::new([0u8; 4096]);
-                if !read_backing(last_page.saturating_mul(4096), &mut *page) {
-                    return false;
-                }
-                Some(page)
-            } else {
-                None
-            };
+        let mut staged_last = if last_page != first_page
+            && !self.pages.contains_key(&last_page)
+            && last_len < COW_PAGE_BYTES
+        {
+            let mut page = try_alloc_zeroed(COW_PAGE_BYTES).ok_or(CowRejectReason::AllocFailed)?;
+            if !read_backing(last_page.saturating_mul(COW_PAGE_BYTES as u64), &mut page) {
+                return Err(CowRejectReason::BackingReadFailed);
+            }
+            Some(page)
+        } else {
+            None
+        };
 
-        // 3. Commit all pages infallibly now that capacity and edge reads succeeded.
+        // 3. Fallibly pre-allocate all slabs required for `new_pages` into a local staging vector
+        //    while enforcing the live host heap reserve before every allocation.
+        let mut new_slabs: Vec<Box<[u8]>> = Vec::new();
+        let mut added_slab_bytes = 0usize;
+        if new_pages > 0 {
+            let tail_free = self.tail_free_slots();
+            let mut deficit = new_pages.saturating_sub(tail_free);
+            let shared_rem = budget.max_pages.saturating_sub(budget.used_pages);
+            let local_rem = self.max_pages.saturating_sub(self.pages.len());
+            let mut rem_budget = shared_rem.min(local_rem).saturating_sub(tail_free);
+            let index_bytes = new_pages.saturating_mul(COW_INDEX_BYTES_PER_PAGE);
+
+            if deficit == 0 {
+                let need = budget.host_reserve_bytes.saturating_add(index_bytes);
+                if host_free_bytes() < need {
+                    return Err(CowRejectReason::HostMemoryLow);
+                }
+            } else {
+                while deficit > 0 {
+                    let next_chunk_idx = self.chunks.len().saturating_add(new_slabs.len());
+                    if next_chunk_idx >= COW_MAX_CHUNK_COUNT {
+                        return Err(CowRejectReason::BudgetExceeded);
+                    }
+                    let ramp = (16usize << next_chunk_idx.min(4)).min(self.slab_max_pages);
+                    let slab_pages = ramp.min(rem_budget).max(1);
+                    let slab_bytes = slab_pages
+                        .checked_mul(COW_PAGE_BYTES)
+                        .ok_or(CowRejectReason::AllocFailed)?;
+                    let need = budget
+                        .host_reserve_bytes
+                        .saturating_add(slab_bytes)
+                        .saturating_add(index_bytes);
+                    if host_free_bytes() < need {
+                        return Err(CowRejectReason::HostMemoryLow);
+                    }
+                    new_slabs
+                        .try_reserve(1)
+                        .map_err(|_| CowRejectReason::AllocFailed)?;
+                    let slab = try_alloc_zeroed(slab_bytes).ok_or(CowRejectReason::AllocFailed)?;
+                    new_slabs.push(slab);
+                    added_slab_bytes = added_slab_bytes.saturating_add(slab_bytes);
+                    deficit = deficit.saturating_sub(slab_pages);
+                    rem_budget = rem_budget.saturating_sub(slab_pages);
+                }
+                self.chunks
+                    .try_reserve(new_slabs.len())
+                    .map_err(|_| CowRejectReason::AllocFailed)?;
+            }
+        }
+
+        // 4. Commit slabs and page bytes infallibly now that capacity, backing reads, and slabs
+        //    are all secured.
+        if !new_slabs.is_empty() {
+            self.chunks.extend(new_slabs);
+            self.slab_bytes = self.slab_bytes.saturating_add(added_slab_bytes);
+            budget.slab_bytes = budget.slab_bytes.saturating_add(added_slab_bytes);
+        }
+
         let mut off = byte_off;
         let mut pos = 0usize;
         while pos < src.len() {
             let page_idx = off >> 12;
             let page_off = (off & 4095) as usize;
-            let take = (src.len() - pos).min(4096 - page_off);
-            let page = self.pages.entry(page_idx).or_insert_with(|| {
+            let take = (src.len() - pos).min(COW_PAGE_BYTES - page_off);
+            let slot = if let Some(&existing) = self.pages.get(&page_idx) {
+                existing
+            } else {
+                let slot = self.take_preallocated_slot();
+                let dst_page = self.slot_slice_mut(slot);
                 if page_idx == first_page
                     && let Some(p) = staged_first.take()
                 {
-                    p
+                    dst_page.copy_from_slice(&p);
                 } else if page_idx == last_page
                     && let Some(p) = staged_last.take()
                 {
-                    p
-                } else {
-                    Box::new([0u8; 4096])
+                    dst_page.copy_from_slice(&p);
                 }
-            });
-            page[page_off..page_off + take].copy_from_slice(&src[pos..pos + take]);
+                self.pages.insert(page_idx, slot);
+                budget.used_pages = budget.used_pages.saturating_add(1);
+                slot
+            };
+            let dst_page = self.slot_slice_mut(slot);
+            dst_page[page_off..page_off + take].copy_from_slice(&src[pos..pos + take]);
             off = off.saturating_add(take as u64);
             pos += take;
         }
-        true
+        Ok(())
     }
 }
 

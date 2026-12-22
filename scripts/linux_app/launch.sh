@@ -38,7 +38,7 @@ if [[ ${CRANOS_ROOT_MOVED:-0} != 1 ]]; then
     ln -s usr/lib lib
     ln -s usr/lib lib64
     mount -n --move . /
-    CRANOS_ROOT_MOVED=1 exec chroot . /usr/bin/bash /mnt/launch.sh "$@"
+    CRANOS_ROOT_MOVED=1 exec chroot . /usr/bin/bash "$0" "$@"
 fi
 mkdir -p /etc
 for f in /mnt/etc/* /mnt/etc/.[!.]*; do

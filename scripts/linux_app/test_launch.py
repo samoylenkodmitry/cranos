@@ -1247,7 +1247,7 @@ class TestGuestRoot(unittest.TestCase):
         chroot.chmod(0o755)
         return subprocess.run(
             ["bash", "-c", f"set -euo pipefail\n{env}\nPATH={tools}:$PATH\n"
-             f'mount() {{ echo "mount $*"; }}\n{block}\necho continued', "launch.sh", "firefox"],
+             f'mount() {{ echo "mount $*"; }}\n{block}\necho continued', "/mnt/queues/launch.sh", "firefox"],
             text=True, capture_output=True, timeout=5,
         )
 
@@ -1271,7 +1271,7 @@ class TestGuestRoot(unittest.TestCase):
             self.assertEqual(lines[6:], [
                 "mount -n --rbind /mnt/usr usr",
                 "mount -n --move . /",
-                "chroot . /usr/bin/bash /mnt/launch.sh firefox moved=1",
+                "chroot . /usr/bin/bash /mnt/queues/launch.sh firefox moved=1",
             ])
             self.assertTrue((new / "usr").is_dir() and not (new / "usr").is_symlink())
             links = {p.name: str(p.readlink()) for p in new.iterdir() if p.is_symlink()}

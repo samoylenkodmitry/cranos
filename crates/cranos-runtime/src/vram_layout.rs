@@ -475,6 +475,9 @@ impl UiVramPool {
 
     /// Reclaims every retired allocation whose GPU fence has completed and whose optional
     /// capture slot has zero active readers, coalescing adjacent free spans.
+    ///
+    /// Fail-closed: if `pinned_slot` is out of bounds for `slot_capture_pins`, the span
+    /// remains retired rather than treating a missing slot entry as unpinned.
     pub fn reclaim(&mut self, gpu_completed_fence: u64, slot_capture_pins: &[u32]) -> usize {
         let mut reclaimed = 0usize;
         let mut i = 0;
@@ -482,7 +485,7 @@ impl UiVramPool {
             let r = self.retired[i];
             let fence_done = gpu_completed_fence >= r.retire_after_gpu_fence;
             let unpinned = match r.pinned_slot {
-                Some(slot) => slot_capture_pins.get(slot).copied().unwrap_or(0) == 0,
+                Some(slot) => slot_capture_pins.get(slot).is_some_and(|&pins| pins == 0),
                 None => true,
             };
             if fence_done && unpinned {
@@ -494,6 +497,16 @@ impl UiVramPool {
             }
         }
         reclaimed
+    }
+
+    /// Clamps any retired spans waiting on an aborted (never-queued) GPU fence down to
+    /// `fallback_fence` so cancelled frames never wedge VRAM reclamation.
+    pub fn clamp_aborted_fence(&mut self, aborted_fence: u64, fallback_fence: u64) {
+        for r in &mut self.retired {
+            if r.retire_after_gpu_fence == aborted_fence {
+                r.retire_after_gpu_fence = fallback_fence;
+            }
+        }
     }
 
     fn free_immediate(&mut self, alloc_id: u64) {

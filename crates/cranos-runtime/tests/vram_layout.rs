@@ -204,6 +204,23 @@ fn pool_defers_retirement_until_gpu_fence_and_capture_unpin_and_coalesces_over_5
     assert_eq!(pool.free_bytes(), cap);
     assert_eq!(pool.free_fragment_count(), 1);
 
+    // Fail-closed pin-slice check: a span pinned to slot 2 MUST NOT reclaim when the caller
+    // passes a short slice `&[0, 0]` that omits slot 2!
+    let b = pool.alloc(4 << 20, 4096, 2).unwrap();
+    assert!(pool.retire(b.id, 15, Some(2)));
+    assert_eq!(pool.reclaim(20, &[0, 0]), 0);
+    assert_eq!(pool.pending_retire_count(), 1);
+    // Clamping an aborted fence down to a completed fence also respects explicit slot pins.
+    let c = pool.alloc(2 << 20, 4096, 3).unwrap();
+    assert!(pool.retire(c.id, 99, Some(2)));
+    pool.clamp_aborted_fence(99, 20);
+    assert_eq!(pool.reclaim(20, &[0, 0]), 0);
+    assert_eq!(pool.reclaim(20, &[0, 0, 1]), 0);
+    assert_eq!(pool.reclaim(20, &[0, 0, 0]), 2);
+    assert_eq!(pool.pending_retire_count(), 0);
+    assert_eq!(pool.free_bytes(), cap);
+    assert_eq!(pool.free_fragment_count(), 1);
+
     // 500 repeated open/resize/close cycles across 4 windows: steady-state VRAM must stay flat.
     let mut fence = 100u64;
     for cycle in 0..500u64 {

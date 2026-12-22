@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 
 use cranos_runtime::compositor::{
-    CompositorScene, PixelRect, SWAPCHAIN_SLOTS, WindowProvider, composite_layer_rgba,
+    CompositorScene, FrameSubmission, PixelRect, SWAPCHAIN_SLOTS, WindowMapSpec, WindowProvider,
     rebuild_damaged_rect, solid_rgba,
 };
-use cranos_runtime::focus_contract::{HostWindowId, MenuOwnerId, RunId};
+use cranos_runtime::focus_contract::{
+    AppCapabilities, HostWindowId, KeyDownDecision, KeyDownInput, KeyRecipient,
+    KeyRecipientTracker, KeyUpDecision, MenuClickToken, MenuOwnerId, ModalScope, RunId,
+    ShellFocusState, WindowKind,
+};
 
 struct TestSurface {
     width: u32,
@@ -56,38 +60,160 @@ impl SimHarness {
         );
     }
 
-    /// Runs an independent full-frame redraw from scratch (the ground-truth oracle).
+    fn set_bg_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) {
+        let off = ((y as usize) * (self.w as usize) + (x as usize)) * 4;
+        self.bg[off..off + 4].copy_from_slice(&rgba);
+    }
+
+    /// Completely independent full-frame redraw oracle (does NOT share `rebuild_damaged_rect`,
+    /// `frost_backdrop_rgba`, or `composite_layer_rgba`!).
     fn independent_full_redraw(&self) -> Vec<u8> {
+        let w = self.w as usize;
+        let h = self.h as usize;
         let mut out = self.bg.clone();
-        let full = PixelRect::new(0, 0, self.w, self.h);
+
         for win in self.scene.windows() {
-            if !win.visible {
+            if !win.visible || win.opacity == 0 {
                 continue;
             }
-            if let Some(src) = self.sources.get(&(win.id, win.backing_gen)) {
-                composite_layer_rgba(
-                    &mut out,
-                    self.w,
-                    self.h,
-                    full,
-                    &src.pixels,
-                    src.width,
-                    src.height,
-                    win.src_crop,
-                    win.dst_x,
-                    win.dst_y,
-                    win.opacity,
-                    win.translucent,
-                );
+            let Some(src) = self.sources.get(&(win.id, win.backing_gen)) else {
+                continue;
+            };
+            let op = u32::from(win.opacity);
+
+            // Independent full-screen separable box frost pass when backdrop_blur_radius > 0.
+            if win.backdrop_blur_radius > 0 {
+                let r = usize::from(win.backdrop_blur_radius);
+                let mut hpass = vec![0u8; w * h * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        let x0 = x.saturating_sub(r);
+                        let x1 = (x + r + 1).min(w);
+                        let cnt = (x1 - x0) as u32;
+                        let mut acc = [0u32; 4];
+                        for sx in x0..x1 {
+                            let p = (y * w + sx) * 4;
+                            for c in 0..4 {
+                                acc[c] += u32::from(out[p + c]);
+                            }
+                        }
+                        let dst_p = (y * w + x) * 4;
+                        for c in 0..4 {
+                            hpass[dst_p + c] = ((acc[c] + cnt / 2) / cnt) as u8;
+                        }
+                    }
+                }
+                let mut blurred = out.clone();
+                for y in 0..h {
+                    let sy_i = y as i32 - win.dst_y;
+                    if sy_i < 0 || sy_i >= win.src_crop.height as i32 {
+                        continue;
+                    }
+                    let sy = win.src_crop.y + sy_i as u32;
+                    if sy >= src.height {
+                        continue;
+                    }
+                    let y0 = y.saturating_sub(r);
+                    let y1 = (y + r + 1).min(h);
+                    let cnt = (y1 - y0) as u32;
+                    for x in 0..w {
+                        let sx_i = x as i32 - win.dst_x;
+                        if sx_i < 0 || sx_i >= win.src_crop.width as i32 {
+                            continue;
+                        }
+                        let sx = win.src_crop.x + sx_i as u32;
+                        if sx >= src.width {
+                            continue;
+                        }
+                        let sp = ((sy as usize) * (src.width as usize) + sx as usize) * 4;
+                        let raw_a = u32::from(src.pixels[sp + 3]);
+                        let eff_a = if op == 255 {
+                            raw_a
+                        } else {
+                            (raw_a * op + 127) / 255
+                        };
+                        if eff_a == 0 || eff_a == 255 {
+                            continue;
+                        }
+                        let mut acc = [0u32; 4];
+                        for by in y0..y1 {
+                            let p = (by * w + x) * 4;
+                            for c in 0..4 {
+                                acc[c] += u32::from(hpass[p + c]);
+                            }
+                        }
+                        let dst_p = (y * w + x) * 4;
+                        for c in 0..4 {
+                            blurred[dst_p + c] = ((acc[c] + cnt / 2) / cnt) as u8;
+                        }
+                    }
+                }
+                out = blurred;
+            }
+
+            // Independent full-screen premultiplied SrcOver pass.
+            let blend = win.translucent || win.opacity < 255;
+            for y in 0..h {
+                let sy_i = y as i32 - win.dst_y;
+                if sy_i < 0 || sy_i >= win.src_crop.height as i32 {
+                    continue;
+                }
+                let sy = win.src_crop.y + sy_i as u32;
+                if sy >= src.height {
+                    continue;
+                }
+                for x in 0..w {
+                    let sx_i = x as i32 - win.dst_x;
+                    if sx_i < 0 || sx_i >= win.src_crop.width as i32 {
+                        continue;
+                    }
+                    let sx = win.src_crop.x + sx_i as u32;
+                    if sx >= src.width {
+                        continue;
+                    }
+                    let sp = ((sy as usize) * (src.width as usize) + sx as usize) * 4;
+                    let dp = (y * w + x) * 4;
+                    if !blend {
+                        out[dp..dp + 4].copy_from_slice(&src.pixels[sp..sp + 4]);
+                    } else {
+                        let s: [u32; 4] = if op == 255 {
+                            [
+                                u32::from(src.pixels[sp]),
+                                u32::from(src.pixels[sp + 1]),
+                                u32::from(src.pixels[sp + 2]),
+                                u32::from(src.pixels[sp + 3]),
+                            ]
+                        } else {
+                            [
+                                (u32::from(src.pixels[sp]) * op + 127) / 255,
+                                (u32::from(src.pixels[sp + 1]) * op + 127) / 255,
+                                (u32::from(src.pixels[sp + 2]) * op + 127) / 255,
+                                (u32::from(src.pixels[sp + 3]) * op + 127) / 255,
+                            ]
+                        };
+                        let sa = s[3];
+                        if sa == 255 {
+                            out[dp] = s[0] as u8;
+                            out[dp + 1] = s[1] as u8;
+                            out[dp + 2] = s[2] as u8;
+                            out[dp + 3] = 255;
+                        } else if sa > 0 {
+                            let inv = 255 - sa;
+                            for c in 0..4 {
+                                out[dp + c] =
+                                    (s[c] + (u32::from(out[dp + c]) * inv + 127) / 255).min(255)
+                                        as u8;
+                            }
+                        }
+                    }
+                }
             }
         }
         out
     }
 
-    /// Executes one incremental damaged-rect GPU composite + present cycle.
-    fn step_frame(&mut self, present_ok: bool) -> Option<cranos_runtime::compositor::FrameSubmission> {
-        let (sub, layers) = self.scene.begin_frame()?;
-        for layer in &layers {
+    fn upload_planned(&mut self, layers: &[cranos_runtime::compositor::PlannedLayer]) {
+        for layer in layers {
             if layer.needs_upload {
                 let src = self
                     .sources
@@ -109,6 +235,13 @@ impl SimHarness {
                 ));
             }
         }
+    }
+
+    fn render_submission(
+        &mut self,
+        sub: FrameSubmission,
+        layers: &[cranos_runtime::compositor::PlannedLayer],
+    ) {
         let back = &mut self.slots[sub.back_slot];
         let gpu_textures = &self.gpu_textures;
         rebuild_damaged_rect(
@@ -116,19 +249,29 @@ impl SimHarness {
             self.w,
             self.h,
             sub.damage,
+            sub.read_bounds,
             &self.bg,
-            &layers,
+            layers,
             |wid, bgen| {
                 gpu_textures
                     .get(&(wid, bgen))
                     .map(|t| (t.pixels.as_slice(), t.width, t.height))
             },
         );
+    }
+
+    /// Executes one incremental damaged-rect GPU composite + queue + fence completion + present.
+    fn step_frame(&mut self, present_ok: bool) -> Option<FrameSubmission> {
+        let (sub, layers) = self.scene.begin_frame()?;
+        self.upload_planned(&layers);
+        self.render_submission(sub, &layers);
+        assert!(self.scene.mark_queued(sub));
         let freed = self.scene.on_gpu_fence_complete(sub.gpu_fence);
         for r in freed {
             self.gpu_textures.remove(&(r.window_id, r.backing_gen));
         }
-        self.scene.commit_present(sub, present_ok);
+        let committed = self.scene.commit_present(sub, present_ok);
+        assert_eq!(committed, present_ok);
         Some(sub)
     }
 
@@ -141,92 +284,121 @@ impl SimHarness {
 fn four_window_acceptance_scene_matches_independent_full_redraw_across_flips_and_lifecycle() {
     let mut h = SimHarness::new(160, 120);
 
-    // 1. Native editor ("Untitled.txt", menu 101)
-    let w_editor = h.scene.map_window(
-        RunId(1),
-        Some(MenuOwnerId(101)),
-        WindowProvider::Native { node_id: 10 },
-        "Untitled.txt",
-        8,
-        8,
-        48,
-        40,
-        false,
-        255,
-    );
+    // Authoritative IDs come from the shell/guest router (e.g. native 10..99, guest v2 1000..).
+    let w_editor = HostWindowId(10);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_editor,
+        run_id: RunId(1),
+        menu_owner: Some(MenuOwnerId(101)),
+        provider: WindowProvider::Native { node_id: 10 },
+        title: "Untitled.txt".into(),
+        dst_x: 8,
+        dst_y: 8,
+        width: 48,
+        height: 40,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
     let g_editor = h.scene.window(w_editor).unwrap().backing_gen;
     h.set_source(w_editor, g_editor, 48, 40, [40, 120, 200, 255]);
 
-    // 2. Two apps in ONE shared VM (vm_binding_id = 7), one sharing the exact same title
-    //    "Untitled.txt" and guest_window_id = 1000, plus sibling 1001.
-    let w_vm_a = h.scene.map_window(
-        RunId(2),
-        Some(MenuOwnerId(201)),
-        WindowProvider::GuestV2 {
+    // Two apps in ONE shared VM (vm_binding_id = 7), carrying authoritative live_window IDs >= 1000.
+    let w_vm_a = HostWindowId(1000);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_vm_a,
+        run_id: RunId(2),
+        menu_owner: Some(MenuOwnerId(201)),
+        provider: WindowProvider::GuestV2 {
             vm_binding_id: 7,
             guest_window_id: 1000,
         },
-        "Untitled.txt",
-        30,
-        20,
-        52,
-        42,
-        false,
-        255,
-    );
+        title: "Untitled.txt".into(),
+        dst_x: 30,
+        dst_y: 20,
+        width: 52,
+        height: 42,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
     let g_vm_a = h.scene.window(w_vm_a).unwrap().backing_gen;
     h.set_source(w_vm_a, g_vm_a, 52, 42, [200, 60, 50, 255]);
 
-    let w_vm_b = h.scene.map_window(
-        RunId(3),
-        Some(MenuOwnerId(202)),
-        WindowProvider::GuestV2 {
+    let w_vm_b = HostWindowId(1001);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_vm_b,
+        run_id: RunId(3),
+        menu_owner: Some(MenuOwnerId(202)),
+        provider: WindowProvider::GuestV2 {
             vm_binding_id: 7,
             guest_window_id: 1001,
         },
-        "KeePassXC",
-        70,
-        32,
-        44,
-        38,
-        false,
-        255,
-    );
+        title: "KeePassXC".into(),
+        dst_x: 70,
+        dst_y: 32,
+        width: 44,
+        height: 38,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
     let g_vm_b = h.scene.window(w_vm_b).unwrap().backing_gen;
     h.set_source(w_vm_b, g_vm_b, 44, 38, [50, 180, 90, 255]);
 
-    // 3. Dedicated VM app (translucent premultiplied glass overlay)
-    let w_ded = h.scene.map_window(
-        RunId(4),
-        Some(MenuOwnerId(301)),
-        WindowProvider::GuestDedicated { vm_binding_id: 9 },
-        "Dedicated",
-        24,
-        16,
-        60,
-        48,
-        true,
-        220,
-    );
+    // Dedicated VM app (translucent premultiplied frosted glass overlay)
+    let w_ded = HostWindowId(2000);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_ded,
+        run_id: RunId(4),
+        menu_owner: Some(MenuOwnerId(301)),
+        provider: WindowProvider::GuestDedicated { vm_binding_id: 9 },
+        title: "Dedicated".into(),
+        dst_x: 24,
+        dst_y: 16,
+        width: 60,
+        height: 48,
+        translucent: true,
+        opacity: 220,
+        backdrop_blur_radius: 4,
+    }));
     let g_ded = h.scene.window(w_ded).unwrap().backing_gen;
-    // Premultiplied RGBA: alpha=160, color channels <= 160.
     h.set_source(w_ded, g_ded, 60, 48, [100, 140, 150, 160]);
 
-    // 4. Native spoof-title window literally titled "__v2_win_1000" right beside guest 1000!
-    let w_spoof = h.scene.map_window(
-        RunId(5),
-        Some(MenuOwnerId(401)),
-        WindowProvider::Native { node_id: 99 },
-        "__v2_win_1000",
-        105,
-        64,
-        40,
-        36,
-        false,
-        255,
-    );
+    // Native spoof-title window literally titled "__v2_win_1000" right beside guest 1000!
+    let w_spoof = HostWindowId(99);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_spoof,
+        run_id: RunId(5),
+        menu_owner: Some(MenuOwnerId(401)),
+        provider: WindowProvider::Native { node_id: 99 },
+        title: "__v2_win_1000".into(),
+        dst_x: 105,
+        dst_y: 64,
+        width: 40,
+        height: 36,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
     let g_spoof = h.scene.window(w_spoof).unwrap().backing_gen;
     h.set_source(w_spoof, g_spoof, 40, 36, [220, 190, 40, 255]);
+
+    // Duplicate authoritative ID must be rejected cleanly.
+    assert!(!h.scene.map_window(WindowMapSpec {
+        id: w_vm_a,
+        run_id: RunId(6),
+        menu_owner: None,
+        provider: WindowProvider::Native { node_id: 100 },
+        title: "Dup".into(),
+        dst_x: 0,
+        dst_y: 0,
+        width: 10,
+        height: 10,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
 
     // Typed provider lookup must NEVER confuse native "__v2_win_1000" with guest 1000.
     assert_eq!(
@@ -246,14 +418,13 @@ fn four_window_acceptance_scene_matches_independent_full_redraw_across_flips_and
             .id,
         w_spoof
     );
-    assert_ne!(w_spoof, w_vm_a);
 
     // Initial full present.
     assert!(h.step_frame(true).is_some());
     assert_eq!(h.front_pixels(), h.independent_full_redraw().as_slice());
     let uploads_after_init = h.upload_counts.clone();
 
-    // Move overlapping translucent window across 3 consecutive flips -> ZERO re-uploads!
+    // Move overlapping translucent frosted window across 3 consecutive flips -> ZERO re-uploads!
     for (nx, ny) in [(36, 22), (48, 28), (20, 34)] {
         assert!(h.scene.move_window(w_ded, nx, ny));
         assert!(h.step_frame(true).is_some());
@@ -264,14 +435,12 @@ fn four_window_acceptance_scene_matches_independent_full_redraw_across_flips_and
         "pure moves must reuse retained textures with 0 uploads"
     );
 
-    // Click ownership & menu identity on the two identically titled "Untitled.txt" windows:
-    // Click exposed corner of w_editor (10, 10) -> focuses w_editor (menu 101), not w_vm_a!
+    // Click ownership & menu identity on the two identically titled "Untitled.txt" windows.
     assert_eq!(h.scene.pointer_down(10, 10, 1), Some(w_editor));
     assert_eq!(h.scene.focused_window(), Some(w_editor));
     assert_eq!(h.scene.focused_menu_owner(), Some(MenuOwnerId(101)));
 
-    // Resize w_editor mid-drag -> backing_gen advances, stale gen rejected, but pointer capture,
-    // focus, menu owner, and button-up STILL stay bound to w_editor!
+    // Resize w_editor mid-drag -> backing_gen advances, stale gen rejected, pointer capture stays!
     let old_editor_gen = h.scene.window(w_editor).unwrap().backing_gen;
     let new_editor_gen = h.scene.resize_window(w_editor, 56, 44).unwrap();
     assert_ne!(new_editor_gen, old_editor_gen);
@@ -285,10 +454,7 @@ fn four_window_acceptance_scene_matches_independent_full_redraw_across_flips_and
     assert!(h.step_frame(true).is_some());
     assert_eq!(h.front_pixels(), h.independent_full_redraw().as_slice());
 
-    // Click exposed area of translucent overlay (25, 65 is below w_editor's y=52 bottom edge)
-    // to raise it back on top, start a drag on it, then unmap with work pending:
-    // unmap must cancel pointer grab, retire HostWindowId, damage exposed area, and a remap
-    // must receive a brand-new HostWindowId.
+    // Start a drag on w_ded, unmap it -> cancels pointer grab, retires ID, damages exposed area.
     assert_eq!(h.scene.pointer_down(25, 65, 1), Some(w_ded));
     assert_eq!(h.scene.focused_menu_owner(), Some(MenuOwnerId(301)));
     assert!(h.scene.unmap_window(w_ded));
@@ -298,164 +464,480 @@ fn four_window_acceptance_scene_matches_independent_full_redraw_across_flips_and
     assert_eq!(h.front_pixels(), h.independent_full_redraw().as_slice());
     assert!(h.scene.retired_backings().is_empty());
 
-    let w_ded_remapped = h.scene.map_window(
-        RunId(4),
-        Some(MenuOwnerId(301)),
-        WindowProvider::GuestDedicated { vm_binding_id: 9 },
-        "Dedicated",
-        24,
-        16,
-        60,
-        48,
-        true,
-        220,
-    );
-    assert_ne!(w_ded_remapped, w_ded, "remapped window must get a fresh HostWindowId");
+    // Re-submitting the retired HostWindowId MUST be rejected; fresh ID succeeds.
+    assert!(!h.scene.map_window(WindowMapSpec {
+        id: w_ded,
+        run_id: RunId(4),
+        menu_owner: Some(MenuOwnerId(301)),
+        provider: WindowProvider::GuestDedicated { vm_binding_id: 9 },
+        title: "Dedicated".into(),
+        dst_x: 24,
+        dst_y: 16,
+        width: 60,
+        height: 48,
+        translucent: true,
+        opacity: 220,
+        backdrop_blur_radius: 4,
+    }));
+    let w_ded_remapped = HostWindowId(2001);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_ded_remapped,
+        run_id: RunId(4),
+        menu_owner: Some(MenuOwnerId(301)),
+        provider: WindowProvider::GuestDedicated { vm_binding_id: 9 },
+        title: "Dedicated".into(),
+        dst_x: 24,
+        dst_y: 16,
+        width: 60,
+        height: 48,
+        translucent: true,
+        opacity: 220,
+        backdrop_blur_radius: 4,
+    }));
 }
 
 #[test]
-fn late_busy_present_preserves_old_front_and_retains_mid_submit_damage() {
+fn gpu_fence_gating_dropped_queued_frame_and_aborted_plan_retirement_safety() {
     let mut h = SimHarness::new(128, 96);
-    let w1 = h.scene.map_window(
-        RunId(1),
-        None,
-        WindowProvider::Native { node_id: 1 },
-        "A",
-        10,
-        10,
-        32,
-        24,
-        false,
-        255,
-    );
+    let w1 = HostWindowId(1);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w1,
+        run_id: RunId(1),
+        menu_owner: None,
+        provider: WindowProvider::Native { node_id: 1 },
+        title: "A".into(),
+        dst_x: 10,
+        dst_y: 10,
+        width: 32,
+        height: 24,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
     let g1 = h.scene.window(w1).unwrap().backing_gen;
     h.set_source(w1, g1, 32, 24, [100, 100, 100, 255]);
-    let w2 = h.scene.map_window(
-        RunId(2),
-        None,
-        WindowProvider::Native { node_id: 2 },
-        "B",
-        70,
-        40,
-        32,
-        24,
-        false,
-        255,
+
+    // Probe 1a: `begin_frame()` + `commit_present(sub, true)` WITHOUT `mark_queued` OR
+    // `on_gpu_fence_complete` MUST NOT publish!
+    let (sub0, layers0) = h.scene.begin_frame().unwrap();
+    assert!(!h.scene.commit_present(sub0, true));
+    assert_eq!(h.scene.visible_seq(), 0);
+    assert_eq!(h.scene.front_slot(), 0);
+
+    // Even after `mark_queued`, `commit_present(sub, true)` while `gpu_completed_fence == 0`
+    // MUST STILL reject publication until `on_gpu_fence_complete(sub0.gpu_fence)` signals!
+    h.upload_planned(&layers0);
+    h.render_submission(sub0, &layers0);
+    assert!(h.scene.mark_queued(sub0));
+    assert!(!h.scene.commit_present(sub0, true));
+    assert_eq!(h.scene.visible_seq(), 0);
+    // An already-queued frame cannot be aborted with `abort_frame`.
+    assert!(h.scene.abort_frame(sub0).is_none());
+
+    // Now GPU finishes fence 1 -> publication succeeds!
+    let _ = h.scene.on_gpu_fence_complete(sub0.gpu_fence);
+    assert!(h.scene.commit_present(sub0, true));
+    assert_eq!(h.scene.visible_seq(), 1);
+    let stable_front_slot = h.scene.front_slot();
+    let stable_front_bytes = h.front_pixels().to_vec();
+
+    // Probe 1b: Drop a QUEUED frame BEFORE GPU fence completion!
+    // Slot MUST NOT be reused by the next `begin_frame()` while its fence is incomplete.
+    assert!(h.scene.move_window(w1, 24, 18));
+    let (sub_drop, layers_drop) = h.scene.begin_frame().unwrap();
+    let busy_slot = sub_drop.back_slot;
+    assert_ne!(busy_slot, stable_front_slot);
+    h.render_submission(sub_drop, &layers_drop);
+    assert!(h.scene.mark_queued(sub_drop));
+    // Mid-submit second move arrives before present drops.
+    assert!(h.scene.move_window(w1, 44, 30));
+    // Present is dropped BEFORE `on_gpu_fence_complete(sub_drop.gpu_fence)`!
+    assert!(!h.scene.commit_present(sub_drop, false));
+    assert_eq!(h.scene.visible_seq(), 1);
+    assert_eq!(h.scene.front_slot(), stable_front_slot);
+    assert_eq!(h.front_pixels(), stable_front_bytes.as_slice());
+
+    // Next `begin_frame()` while `sub_drop.gpu_fence` is STILL pending MUST pick the OTHER
+    // free slot (never `busy_slot`!) and when that third slot is also pinned by capture,
+    // `begin_frame()` MUST return `None` rather than reusing `busy_slot`!
+    let (sub_retry, layers_retry) = h.scene.begin_frame().unwrap();
+    assert_ne!(
+        sub_retry.back_slot, busy_slot,
+        "queued slot with incomplete GPU fence must never be reused"
     );
-    let g2 = h.scene.window(w2).unwrap().backing_gen;
-    h.set_source(w2, g2, 32, 24, [40, 200, 80, 255]);
+    assert_ne!(sub_retry.back_slot, stable_front_slot);
 
-    assert!(h.step_frame(true).is_some());
-    let stable_front_snapshot = h.front_pixels().to_vec();
-    let stable_seq = h.scene.visible_seq();
-    let stable_slot = h.scene.front_slot();
-    assert_eq!(stable_front_snapshot, h.independent_full_redraw());
+    // Probe 1c: Abort `sub_retry` BEFORE queue submission while a window resizes!
+    // Must preserve damage, NOT advance `last_queued_fence`, and clamp retirement back to
+    // `sub_drop.gpu_fence` (not the cancelled `sub_retry.gpu_fence` which will never signal!).
+    let old_gen = h.scene.window(w1).unwrap().backing_gen;
+    let new_gen = h.scene.resize_window(w1, 40, 28).unwrap();
+    h.set_source(w1, new_gen, 40, 28, [50, 220, 120, 255]);
+    assert_eq!(h.scene.retired_backings().len(), 1);
+    assert_eq!(
+        h.scene.retired_backings()[0].retire_after_gpu_fence,
+        sub_retry.gpu_fence
+    );
 
-    // Change #1: move w1 -> begin_frame (submission in flight).
-    assert!(h.scene.move_window(w1, 18, 14));
-    let (sub1, layers1) = h.scene.begin_frame().unwrap();
-    let back = &mut h.slots[sub1.back_slot];
-    let gpu_textures = &h.gpu_textures;
-    rebuild_damaged_rect(back, h.w, h.h, sub1.damage, &h.bg, &layers1, |wid, bgen| {
-        gpu_textures
-            .get(&(wid, bgen))
-            .map(|t| (t.pixels.as_slice(), t.width, t.height))
-    });
+    let aborted = h.scene.abort_frame(sub_retry).expect("unqueued plan must abort");
+    assert_eq!(aborted.aborted_fence, sub_retry.gpu_fence);
+    assert_eq!(aborted.fallback_fence, sub_drop.gpu_fence);
+    // Still pending because `sub_drop.gpu_fence` hasn't finished on the GPU yet!
+    assert!(aborted.freed_backings.is_empty());
+    assert_eq!(h.scene.retired_backings().len(), 1);
+    assert_eq!(
+        h.scene.retired_backings()[0].retire_after_gpu_fence,
+        sub_drop.gpu_fence
+    );
+    assert_eq!(h.scene.last_queued_fence(), sub_drop.gpu_fence);
+    let _ = layers_retry;
 
-    // Change #2 arrives WHILE submission #1 is waiting to present!
-    assert!(h.scene.move_window(w2, 82, 52));
+    // Now the earlier dropped frame's GPU fence completes -> BOTH `old_gen` retirement is
+    // reclaimed (proving cancellation didn't leak!) AND `busy_slot` becomes eligible again!
+    let freed = h.scene.on_gpu_fence_complete(sub_drop.gpu_fence);
+    assert_eq!(freed.len(), 1);
+    assert_eq!(freed[0].backing_gen, old_gen);
+    assert!(h.scene.retired_backings().is_empty());
 
-    // GPU finishes fence #1 (releasing GPU holds), THEN display reports late `skipped_busy`!
-    let _ = h.scene.on_gpu_fence_complete(sub1.gpu_fence);
-    assert_eq!(h.scene.gpu_completed_fence(), sub1.gpu_fence);
-    assert!(!h.scene.commit_present(sub1, false));
-
-    // Old front slot, visible_seq, and pixel bytes MUST remain completely untouched & readable!
-    assert_eq!(h.scene.visible_seq(), stable_seq);
-    assert_eq!(h.scene.front_slot(), stable_slot);
-    assert_eq!(h.front_pixels(), stable_front_snapshot.as_slice());
-    assert_eq!(h.scene.skipped_presents(), 1);
-
-    // Next successful frame MUST show BOTH change #1 AND change #2!
-    assert!(h.step_frame(true).is_some());
-    assert_eq!(h.scene.visible_seq(), stable_seq + 1);
+    // Final retry succeeds and matches independent full redraw with both moves + resize!
+    let final_sub = h.step_frame(true).unwrap();
+    assert_eq!(h.scene.visible_seq(), 2);
     assert_eq!(h.front_pixels(), h.independent_full_redraw().as_slice());
+    let _ = final_sub;
+
+    // Also verify cancelling the very last frame when `gpu_completed_fence == last_queued_fence`:
+    // retiring a window during a cancelled plan frees it immediately on `abort_frame`!
+    assert!(h.scene.move_window(w1, 50, 36));
+    let (sub_cancel, _) = h.scene.begin_frame().unwrap();
+    assert!(h.scene.unmap_window(w1));
+    let aborted_last = h.scene.abort_frame(sub_cancel).unwrap();
+    assert_eq!(aborted_last.freed_backings.len(), 1);
+    assert!(h.scene.retired_backings().is_empty());
 }
 
 #[test]
-fn capture_pin_preserves_front_bytes_across_two_subsequent_flips() {
+fn opaque_capture_leases_enforce_unique_readers_slot_generation_and_two_flips() {
     let mut h = SimHarness::new(96, 64);
-    let w1 = h.scene.map_window(
-        RunId(1),
-        None,
-        WindowProvider::Native { node_id: 1 },
-        "Canvas",
-        8,
-        8,
-        24,
-        20,
-        false,
-        255,
-    );
+    let w1 = HostWindowId(1);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w1,
+        run_id: RunId(1),
+        menu_owner: None,
+        provider: WindowProvider::Native { node_id: 1 },
+        title: "Canvas".into(),
+        dst_x: 8,
+        dst_y: 8,
+        width: 24,
+        height: 20,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
     let g1 = h.scene.window(w1).unwrap().backing_gen;
     h.set_source(w1, g1, 24, 20, [240, 80, 30, 255]);
 
     assert!(h.step_frame(true).is_some());
-    let pin = h.scene.acquire_capture_pin();
-    let captured_bytes = h.slots[pin.slot].clone();
-    assert_eq!(captured_bytes, h.independent_full_redraw());
 
-    // Flip #1 while capture pin is held.
+    // Two concurrent capture readers on the same visible front frame get distinct reader IDs.
+    let lease_a = h.scene.acquire_capture_lease();
+    let lease_b = h.scene.acquire_capture_lease();
+    assert_eq!(lease_a.slot(), lease_b.slot());
+    assert_ne!(lease_a.reader_id(), lease_b.reader_id());
+    let pinned_slot = lease_a.slot();
+    let captured_bytes = h.slots[pinned_slot].clone();
+    assert_eq!(captured_bytes, h.independent_full_redraw());
+    assert_eq!(h.scene.slot_capture_pins()[pinned_slot], 2);
+
+    // Releasing lease_a consumes it (single-use at compile time!) and leaves lease_b pinning
+    // the slot across 2 subsequent flips!
+    assert!(h.scene.release_capture_lease(lease_a));
+    assert_eq!(h.scene.slot_capture_pins()[pinned_slot], 1);
+
+    // Flip #1 while lease_b is still held.
     assert!(h.scene.move_window(w1, 32, 16));
     let sub1 = h.step_frame(true).unwrap();
-    assert_ne!(sub1.back_slot, pin.slot, "pinned front slot must never be reused");
-    assert_eq!(h.slots[pin.slot], captured_bytes);
+    assert_ne!(sub1.back_slot, pinned_slot);
+    assert_eq!(h.slots[pinned_slot], captured_bytes);
     assert_eq!(h.front_pixels(), h.independent_full_redraw().as_slice());
 
-    // Flip #2 while capture pin is STILL held.
+    // Flip #2 while lease_b is still held.
     assert!(h.scene.move_window(w1, 56, 28));
     let sub2 = h.step_frame(true).unwrap();
-    assert_ne!(sub2.back_slot, pin.slot, "pinned front slot must stay immutable across 2 flips");
-    assert_eq!(h.slots[pin.slot], captured_bytes);
+    assert_ne!(sub2.back_slot, pinned_slot);
+    assert_eq!(h.slots[pinned_slot], captured_bytes);
     assert_eq!(h.front_pixels(), h.independent_full_redraw().as_slice());
 
-    assert!(h.scene.release_capture_pin(pin));
+    // A lease acquired from a different scene MUST fail without touching this scene's pins!
+    let mut other_scene = CompositorScene::new(96, 64);
+    let foreign_lease = other_scene.acquire_capture_lease();
+    assert!(!h.scene.release_capture_lease(foreign_lease));
+    assert_eq!(h.scene.slot_capture_pins()[pinned_slot], 1);
+
+    // Release lease_b -> slot_capture_pins returns cleanly to [0, 0, 0].
+    assert!(h.scene.release_capture_lease(lease_b));
     assert_eq!(h.scene.slot_capture_pins(), [0, 0, 0]);
+    assert_eq!(h.scene.active_capture_lease_count(), 0);
+
+    // Verify slot_gen advances when `pinned_slot` is reused & promoted again for a later frame.
+    let old_gen = h.scene.acquire_capture_lease();
+    let prev_slot = old_gen.slot();
+    let prev_slot_gen = old_gen.slot_gen();
+    assert!(h.scene.release_capture_lease(old_gen));
+    // Flip 3 times so `prev_slot` cycles back to front_slot with a new slot_gen.
+    let mut cycled_gen = None;
+    for step in 0..6 {
+        assert!(h.scene.move_window(w1, 10 + step * 6, 10 + step * 4));
+        assert!(h.step_frame(true).is_some());
+        if h.scene.front_slot() == prev_slot {
+            let fresh = h.scene.acquire_capture_lease();
+            cycled_gen = Some(fresh.slot_gen());
+            assert!(h.scene.release_capture_lease(fresh));
+            break;
+        }
+    }
+    assert!(
+        cycled_gen.is_some_and(|g| g > prev_slot_gen),
+        "re-presenting a cycled slot must strictly advance slot_gen"
+    );
+}
+
+#[test]
+fn multi_button_pointer_capture_keyboard_release_and_menu_target_across_apps() {
+    let mut shell = ShellFocusState::new();
+    let mut keys = KeyRecipientTracker::new();
+    let mut h = SimHarness::new(160, 120);
+
+    let run_native = shell.start_run("editor", "Editor", 1, false, AppCapabilities::default());
+    let run_guest = shell.start_run("firefox", "Firefox", 1, false, AppCapabilities::default());
+
+    let w_native = shell
+        .map_window(
+            run_native,
+            0,
+            WindowKind::Normal,
+            ModalScope::None,
+            false,
+            false,
+            Some(MenuOwnerId(501)),
+        )
+        .unwrap();
+    let w_guest = shell
+        .map_window(
+            run_guest,
+            0,
+            WindowKind::Normal,
+            ModalScope::None,
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+
+    // Map into CompositorScene with the exact authoritative IDs from ShellFocusState.
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_native,
+        run_id: run_native,
+        menu_owner: Some(MenuOwnerId(501)),
+        provider: WindowProvider::Native { node_id: 1 },
+        title: "Editor".into(),
+        dst_x: 10,
+        dst_y: 10,
+        width: 50,
+        height: 50,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_guest,
+        run_id: run_guest,
+        menu_owner: None,
+        provider: WindowProvider::GuestV2 {
+            vm_binding_id: 4,
+            guest_window_id: 1000,
+        },
+        title: "Firefox".into(),
+        dst_x: 80,
+        dst_y: 10,
+        width: 60,
+        height: 50,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
+
+    // Focus native A via ShellFocusState and sync z-order into scene.
+    assert_eq!(shell.focus_window(w_native), Some(w_native));
+    h.scene.sync_z_order(&[w_guest, w_native], Some(w_native));
+    let snap_a = shell.snapshot(1);
+    assert_eq!(snap_a.effective_target, Some(w_native));
+    assert_eq!(snap_a.menu_owner, Some(MenuOwnerId(501)));
+    let menu_token_a = MenuClickToken {
+        owner: MenuOwnerId(501),
+        focus_gen: snap_a.focus_gen,
+        menu_rev: 1,
+    };
+
+    // Press key 'K' while native A is focused.
+    let kd = keys.on_key_down(
+        KeyDownInput {
+            key_code: 37,
+            is_repeat: false,
+            matches_host_global: false,
+            one_shot_global: false,
+            intercept_in_guest: false,
+            matches_focused_menu_shortcut: false,
+        },
+        &snap_a,
+    );
+    assert_eq!(kd, KeyDownDecision::DeliverToNative(w_native));
+
+    // Astra's Probe 6: press button 1 on native A, drag over guest B, press button 2 over guest B,
+    // then release button 1 BEFORE releasing button 2!
+    assert_eq!(h.scene.pointer_down(20, 20, 1), Some(w_native));
+    assert_eq!(h.scene.pointer_down(100, 25, 2), Some(w_native));
+    assert_eq!(h.scene.focused_window(), Some(w_native));
+    assert_eq!(h.scene.focused_menu_owner(), Some(MenuOwnerId(501)));
+    assert!(shell.validate_menu_click(menu_token_a, 1));
+
+    // Releasing button 1 MUST deliver to w_native and KEEP capture alive until button 2 releases!
+    assert_eq!(h.scene.pointer_up(1), Some(w_native));
+    assert_eq!(
+        h.scene.pointer_capture().map(|c| (c.window_id, c.pressed_buttons)),
+        Some((w_native, 1 << 2))
+    );
+    // Releasing button 2 delivers to w_native and ends capture.
+    assert_eq!(h.scene.pointer_up(2), Some(w_native));
+    assert_eq!(h.scene.pointer_capture(), None);
+
+    // Key 'K' release STILL delivers to original native A recipient even after dragging across B!
+    assert_eq!(keys.on_key_up(37), KeyUpDecision::DeliverToNative(w_native));
+
+    // Hold another key on A, then click guest B to focus B: blur releases held key cleanly to A,
+    // menu target switches away from A (None for guest), and A's stale MenuClickToken is rejected!
+    assert_eq!(
+        keys.on_key_down(
+            KeyDownInput {
+                key_code: 38,
+                is_repeat: false,
+                matches_host_global: false,
+                one_shot_global: false,
+                intercept_in_guest: false,
+                matches_focused_menu_shortcut: false,
+            },
+            &snap_a,
+        ),
+        KeyDownDecision::DeliverToNative(w_native)
+    );
+    assert_eq!(h.scene.pointer_down(100, 25, 1), Some(w_guest));
+    assert_eq!(shell.focus_window(w_guest), Some(w_guest));
+    let blur_released = keys.release_for_blur(w_native);
+    assert_eq!(blur_released, vec![(38, KeyRecipient::NativeWindow(w_native))]);
+    assert_eq!(keys.on_key_up(38), KeyUpDecision::Swallow);
+    let snap_b = shell.snapshot(1);
+    assert_eq!(snap_b.effective_target, Some(w_guest));
+    assert_eq!(snap_b.menu_owner, None);
+    assert!(!shell.validate_menu_click(menu_token_a, 1));
+    assert_eq!(h.scene.pointer_up(1), Some(w_guest));
+}
+
+#[test]
+fn one_pixel_change_outside_frosted_glass_edge_updates_inside_glass_to_match_full_redraw() {
+    let mut h = SimHarness::new(96, 64);
+
+    // Translucent frosted glass window covering x=[32..72), y=[16..48) with blur radius 4.
+    let w_glass = HostWindowId(50);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_glass,
+        run_id: RunId(1),
+        menu_owner: None,
+        provider: WindowProvider::Native { node_id: 50 },
+        title: "GlassPanel".into(),
+        dst_x: 32,
+        dst_y: 16,
+        width: 40,
+        height: 32,
+        translucent: true,
+        opacity: 255,
+        backdrop_blur_radius: 4,
+    }));
+    let g_glass = h.scene.window(w_glass).unwrap().backing_gen;
+    // Translucent premultiplied frost tint (alpha = 120 -> 0 < alpha < 255).
+    h.set_source(w_glass, g_glass, 40, 32, [40, 50, 60, 120]);
+
+    // Initial full present.
+    assert!(h.step_frame(true).is_some());
+    let before = h.front_pixels().to_vec();
+    assert_eq!(before, h.independent_full_redraw());
+
+    // Mutate ONE SINGLE BACKGROUND PIXEL strictly OUTSIDE the glass edge at (31, 30) —
+    // 1 pixel to the left of glass.x == 32!
+    h.set_bg_pixel(31, 30, [255, 240, 20, 255]);
+    h.scene.mark_background_dirty(PixelRect::new(31, 30, 1, 1));
+
+    let sub = h.step_frame(true).unwrap();
+    // Damage MUST expand across the glass edge into x >= 32 (inside the glass)!
+    assert!(
+        sub.damage.right() > 32,
+        "damage {:?} failed to expand into frosted glass interior",
+        sub.damage
+    );
+
+    // Pixels strictly INSIDE the glass near the left edge (32, 30) MUST have changed from `before`
+    // due to the 1-px change at (31, 30), AND the ENTIRE framebuffer must match the independent
+    // full-screen redraw byte-for-byte!
+    let inside_off = (30usize * 96 + 32) * 4;
+    assert_ne!(
+        &h.front_pixels()[inside_off..inside_off + 4],
+        &before[inside_off..inside_off + 4],
+        "frosted pixel inside glass must reflect 1-px background change just outside edge"
+    );
+    assert_eq!(
+        h.front_pixels(),
+        h.independent_full_redraw().as_slice(),
+        "incremental frosted glass rebuild must match independent full redraw byte-for-byte"
+    );
 }
 
 #[test]
 fn animated_window_120_commits_causes_zero_uploads_of_static_sibling() {
     let mut h = SimHarness::new(128, 96);
-    let w_static = h.scene.map_window(
-        RunId(1),
-        None,
-        WindowProvider::Native { node_id: 1 },
-        "StaticDoc",
-        6,
-        6,
-        44,
-        44,
-        false,
-        255,
-    );
+    let w_static = HostWindowId(1);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_static,
+        run_id: RunId(1),
+        menu_owner: None,
+        provider: WindowProvider::Native { node_id: 1 },
+        title: "StaticDoc".into(),
+        dst_x: 6,
+        dst_y: 6,
+        width: 44,
+        height: 44,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
     let g_static = h.scene.window(w_static).unwrap().backing_gen;
     h.set_source(w_static, g_static, 44, 44, [30, 90, 180, 255]);
 
-    let w_anim = h.scene.map_window(
-        RunId(2),
-        None,
-        WindowProvider::GuestV2 {
+    let w_anim = HostWindowId(1002);
+    assert!(h.scene.map_window(WindowMapSpec {
+        id: w_anim,
+        run_id: RunId(2),
+        menu_owner: None,
+        provider: WindowProvider::GuestV2 {
             vm_binding_id: 3,
             guest_window_id: 2001,
         },
-        "Animated",
-        60,
-        20,
-        48,
-        48,
-        false,
-        255,
-    );
+        title: "Animated".into(),
+        dst_x: 60,
+        dst_y: 20,
+        width: 48,
+        height: 48,
+        translucent: false,
+        opacity: 255,
+        backdrop_blur_radius: 0,
+    }));
     let g_anim = h.scene.window(w_anim).unwrap().backing_gen;
     h.set_source(w_anim, g_anim, 48, 48, [10, 20, 30, 255]);
 

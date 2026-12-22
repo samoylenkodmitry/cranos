@@ -12,7 +12,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cranos_runtime::app_model::{ContainerProfile, ContainerTarget, install_target, sanitize_id};
+use cranos_runtime::app_model::{
+    ContainerProfile, ContainerTarget, install_target, matches_linux_install,
+};
 use cranos_runtime::linux_app::{InstalledEntry, package_image, plan_install};
 
 use crate::svm_mmio::{GuestDiskFile, ImageReplacement};
@@ -768,11 +770,9 @@ pub fn poll_install_completion() -> Option<String> {
 /// Assigns the application to a shared container. The catalog names a container after its image and
 /// group, so a container with a name from the user needs a saved choice.
 fn join_container(target: &ContainerProfile, program: &str) -> Result<(), String> {
-    let id = sanitize_id(&format!("linux_{}_{program}", target.image));
     let assigned = ContainerTarget::Assigned(target.id.clone());
-    // Two long names can give the same ID, so compare the program too.
     let Some(mut app) =
-        crate::app_registry::snapshot().1.into_iter().find(|a| a.id == id && a.command == program)
+        crate::app_registry::snapshot().1.into_iter().find(|a| matches_linux_install(a, &target.image, program))
     else {
         return Err(format!("the launcher has no entry for {program}"));
     };

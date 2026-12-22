@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from cranos_ctl import CranosClient
-from make_data_volume import create
+from make_data_volume import PAGE, create
 from make_usb_image import build_image
 from test_rust_app import Desktop
 from test_task_boot import probe
@@ -19,6 +19,11 @@ NEW = b"\xff\x00\x00"
 RESTORED = b"\x00\xff\x00"
 DENIED = b"\x00\x00\xff"
 MISSING_DISK = b"\x00\xff\xff"
+IO_ERROR = b"\xff\x00\xff"
+BANK = 17 * PAGE
+# Each fixture fills a 256 x 128 surface with one color. Check 20 solid
+# samples across its interior with a sixteenth of the bitmap payload.
+SCALE = 4
 
 
 def check(port, capture, phase, expected):
@@ -29,7 +34,7 @@ def check(port, capture, phase, expected):
         if item:
             args.update({key: item[key] for key in ("handle", "run", "surface")})
         result = d.post("/tool", {"name": "application", "args": args})["result"]
-        assert not result.startswith("error:"), result
+        assert not result.startswith("error:"), (phase, args, result)
         return json.loads(result)
 
     assert not d.get("/health")["model"]
@@ -40,14 +45,23 @@ def check(port, capture, phase, expected):
         assert run["surface"]
         end = time.monotonic() + 30
         while True:
-            bmp = d.screen(f"{phase}-{i}")
+            # A stopped run cannot present a frame. Query its run ID before
+            # transferring a desktop bitmap, including on a repaint retry.
+            metrics = app("metrics", run)
+            if not metrics["presented"]:
+                assert time.monotonic() < end, (phase, i, metrics)
+                time.sleep(0.015)
+                continue
+            bmp = d.screen(f"{phase}-{i}", scale=SCALE, settle=0)
             off, _, width, height = struct.unpack_from("<IIii", bmp, 10)
             pitch = (width * 3 + 3) & ~3
-            x, y = 205 + i * 50, 208 + i * 50
+            x, y = (205 + i * 50) // SCALE, (208 + i * 50) // SCALE
             pos = off + (height - 1 - y if height > 0 else y) * pitch + x * 3
             if bmp[pos:pos + 60] == color * 20:
                 break
+            assert bmp[pos:pos + 60] != IO_ERROR * 20, (phase, i, "private file I/O error", metrics)
             assert time.monotonic() < end, (phase, i, bmp[pos:pos + 3], color)
+            time.sleep(0.015)
         assert not app("stop", run)["run"]
     print("PASS", phase, [c.hex() for c in expected], flush=True)
 
@@ -57,6 +71,11 @@ def run(args):
         tmp = Path(directory)
         data = tmp / "private.img"
         uid = create(data)
+        # Slot 3 has one corrupt bank and one blank bank. A read must
+        # report an I/O error without treating the slot as a new directory.
+        with data.open("r+b") as disk:
+            disk.seek(PAGE + 3 * 2 * BANK)
+            disk.write(b"X")
         before = data.read_bytes()
         try:
             create(data)
@@ -64,18 +83,20 @@ def run(args):
             assert data.read_bytes() == before
         else:
             raise AssertionError("provisioner replaced an existing volume")
-        names = ("ONE.ELF", "TWO.ELF", "THREE.ELF")
+        names = ("ONE.ELF", "TWO.ELF", "THREE.ELF", "FOUR.ELF")
         manifest = tmp / "APPS.TXT"
-        manifest.write_text("".join(f"{name} Example\n" for name in names))
         cfg = tmp / "DATA.CFG"
         digest = hashlib.sha256(args.app.read_bytes()).hexdigest()
-        files = [("APPS.TXT", str(manifest)), ("DATA.CFG", str(cfg))]
-        files += [(name, str(args.app)) for name in names]
         bad = "0" * 64
 
         def boot(label, disk, colors, revoke=False):
-            cfg.write_text(f"{uid}\n0 ONE.ELF {bad if revoke else digest}\n"
-                           f"1 TWO.ELF {digest}\n2 THREE.ELF {bad}\n")
+            apps = names[:len(colors)]
+            grants = (bad if revoke else digest, digest, bad, digest)
+            manifest.write_text("".join(f"{name} Example\n" for name in apps))
+            files = [("APPS.TXT", str(manifest)), ("DATA.CFG", str(cfg))]
+            files += [(name, str(args.app)) for name in apps]
+            cfg.write_text(uid + "\n" + "".join(
+                f"{i} {name} {grants[i]}\n" for i, name in enumerate(apps)))
             image = tmp / (label + ".img")
             build_image(str(args.efi), str(image), None, extra_esp_files=files,
                         net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
@@ -85,14 +106,14 @@ def run(args):
         boot("new", data, [NEW, NEW, DENIED])
         written = data.read_bytes()
         assert written.count("Новый файл".encode()) == 2
-        assert written[:4096] == before[:4096]
-        assert written[4096 + 4 * 17 * 4096:] == before[4096 + 4 * 17 * 4096:]
+        assert written[:PAGE] == before[:PAGE]
+        assert written[PAGE + 4 * BANK:] == before[PAGE + 4 * BANK:]
         boot("restore", data, [RESTORED, RESTORED, DENIED])
         assert data.read_bytes() == written
         boot("detached", None, [MISSING_DISK, MISSING_DISK, DENIED])
-        boot("reattach", data, [DENIED, RESTORED, DENIED], revoke=True)
+        boot("reattach", data, [DENIED, RESTORED, DENIED, IO_ERROR], revoke=True)
         assert data.read_bytes() == written
-        print("PASS private slots, fresh boot media, detached disk and revoked grant")
+        print("PASS private slots, fresh boot media, detached disk, revoked grant and corrupt bank")
 
 
 if __name__ == "__main__":

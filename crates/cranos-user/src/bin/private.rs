@@ -44,6 +44,7 @@ unsafe extern "C" fn _start(
         OK => 0xffff0000,          // blue, new
         DENIED => 0xff0000ff,      // red
         UNAVAILABLE => 0xff00ffff, // yellow
+        IO => 0xffff00ff,          // magenta, failed read or commit
         e if e == OK | VALUE.len() as u64 && &buf[KEY..KEY + VALUE.len()] == VALUE => 0xff00ff00, // green, restored
         _ => COLOR.load(Ordering::Relaxed),
     };

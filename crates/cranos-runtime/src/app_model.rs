@@ -1017,6 +1017,9 @@ pub fn resolve_wine_placement(
 pub fn apply_saved_app_overrides(discovered: &mut Vec<AppRecord>, saved_apps: Vec<AppRecord>) {
     for saved in saved_apps {
         if let Some(existing) = discovered.iter_mut().find(|a| a.id == saved.id) {
+            if saved.source != existing.source {
+                continue;
+            }
             match existing.source {
                 AppSource::Native => {}
                 AppSource::Linux => {

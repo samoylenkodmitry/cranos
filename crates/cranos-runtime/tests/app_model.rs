@@ -517,4 +517,32 @@ fn saved_app_overrides_preserve_fresh_discovery_while_applying_valid_user_choice
 
     assert!(discovered.iter().any(|a| a.id == "win_steam_620980"));
     assert!(!discovered.iter().any(|a| a.id == "native_removed_demo"));
+
+    // Cross-source ID collision: a saved Linux record with the same ID as a discovered Windows
+    // app must neither overwrite the discovered entry nor append a duplicate.
+    let mut cross = vec![AppRecord {
+        id: String::from("win_app_browser"),
+        label: String::from("Browser"),
+        source: AppSource::Windows,
+        command: String::from("/ntfs0/Program Files/Browser/browser.exe"),
+        backend: AppBackend::Windows11Vm,
+        container_target: ContainerTarget::Dedicated,
+        steam_app_id: None,
+        library_root: Some(String::from("/ntfs0/Program Files/Browser")),
+    }];
+    let conflicting_saved = vec![AppRecord {
+        id: String::from("win_app_browser"),
+        label: String::from("Linux Browser"),
+        source: AppSource::Linux,
+        command: String::from("browser"),
+        backend: AppBackend::LinuxWine,
+        container_target: ContainerTarget::Assigned(String::from("games")),
+        steam_app_id: None,
+        library_root: None,
+    }];
+    apply_saved_app_overrides(&mut cross, conflicting_saved);
+    assert_eq!(cross.len(), 1);
+    assert_eq!(cross[0].source, AppSource::Windows);
+    assert_eq!(cross[0].backend, AppBackend::Windows11Vm);
+    assert_eq!(cross[0].container_target, ContainerTarget::Dedicated);
 }

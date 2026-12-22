@@ -6,6 +6,7 @@
 //! - Hyper-V CPUID (`0x4000_0000..0x4000_0006`) + Synthetic MSRs (`TIME_REF_COUNT`, `VP_INDEX`, ...)
 //! - Bochs VBE DISPI (`0x01CE`/`0x01CF`) linear framebuffer mode registers.
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -992,6 +993,485 @@ impl FixedGuestFit {
             w: target_w,
             h: target_h,
         })
+    }
+}
+
+// ============================================================================
+// i8042 PS/2 Keyboard & Auxiliary IntelliMouse Controller (Ports 0x60 / 0x64)
+// ============================================================================
+
+/// Translates a Linux evdev key code (emitted by CranOS `live_window`) into an XT Set 1
+/// `(needs_e0_prefix, make_scancode)` pair for the i8042 PS/2 keyboard port.
+pub fn evdev_to_xt_set1(evdev_code: u32) -> Option<(bool, u8)> {
+    match evdev_code {
+        1..=88 => Some((false, evdev_code as u8)),
+        96 => Some((true, 0x1C)),  // KEY_KPENTER
+        97 => Some((true, 0x1D)),  // KEY_RIGHTCTRL
+        98 => Some((true, 0x35)),  // KEY_KPSLASH
+        99 => Some((true, 0x37)),  // KEY_SYSRQ / PrintScreen
+        100 => Some((true, 0x38)), // KEY_RIGHTALT
+        102 => Some((true, 0x47)), // KEY_HOME
+        103 => Some((true, 0x48)), // KEY_UP
+        104 => Some((true, 0x49)), // KEY_PAGEUP
+        105 => Some((true, 0x4B)), // KEY_LEFT
+        106 => Some((true, 0x4D)), // KEY_RIGHT
+        107 => Some((true, 0x4F)), // KEY_END
+        108 => Some((true, 0x50)), // KEY_DOWN
+        109 => Some((true, 0x51)), // KEY_PAGEDOWN
+        110 => Some((true, 0x52)), // KEY_INSERT
+        111 => Some((true, 0x53)), // KEY_DELETE
+        125 => Some((true, 0x5B)), // KEY_LEFTMETA (Windows key)
+        126 => Some((true, 0x5C)), // KEY_RIGHTMETA
+        127 => Some((true, 0x5D)), // KEY_COMPOSE / Menu
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ps2ByteKind {
+    Keyboard,
+    Aux,
+}
+
+const PS2_HOST_INPUT_CAP: usize = 96;
+const PS2_MAX_FIFO: usize = 128;
+
+/// Hardware-accurate i8042 PS/2 keyboard & auxiliary IntelliMouse controller (`0x60`/`0x64`)
+/// supporting Windows `i8042prt.sys` probe/reset commands, multi-byte IRQ 1 / IRQ 12 chaining,
+/// extended `0xE0` XT Set 1 scancodes, and 4-byte IntelliMouse scroll-wheel packets.
+#[derive(Clone, Debug)]
+pub struct Ps2Controller {
+    fifo: VecDeque<(u8, Ps2ByteKind)>,
+    ctrl_reply: Option<u8>,
+    last_data: u8,
+    pending_ctrl_cmd: u8,
+    cfg: u8,
+    kbd_pending_cmd: Option<u8>,
+    kbd_scanning: bool,
+    scancode_set: u8,
+    mouse_pending_cmd: Option<u8>,
+    mouse_reporting: bool,
+    mouse_scaling_2_1: bool,
+    mouse_resolution: u8,
+    mouse_sample_rate: u8,
+    mouse_rate_hist: [u8; 3],
+    mouse_id: u8,
+    mouse_buttons: u8,
+    last_mouse_xy: Option<(i32, i32)>,
+    pending_irq: Option<u8>,
+}
+
+impl Ps2Controller {
+    /// Creates an initialized i8042 controller with IRQ 1, IRQ 12, translation, and active reporting.
+    pub fn new() -> Self {
+        Self {
+            fifo: VecDeque::new(),
+            ctrl_reply: None,
+            last_data: 0,
+            pending_ctrl_cmd: 0,
+            cfg: 0x47, // IRQ1 + IRQ12 + system flag + Set 2->1 translation
+            kbd_pending_cmd: None,
+            kbd_scanning: true,
+            scancode_set: 2,
+            mouse_pending_cmd: None,
+            mouse_reporting: true,
+            mouse_scaling_2_1: false,
+            mouse_resolution: 2,
+            mouse_sample_rate: 100,
+            mouse_rate_hist: [0; 3],
+            mouse_id: 0,
+            mouse_buttons: 0,
+            last_mouse_xy: None,
+            pending_irq: None,
+        }
+    }
+
+    /// Returns the active PS/2 mouse device ID (`0x00` standard 3-byte, `0x03` IntelliMouse wheel).
+    pub const fn mouse_id(&self) -> u8 {
+        self.mouse_id
+    }
+
+    /// Consumes the pending edge-triggered ISA IRQ (`1` = keyboard, `12` = aux mouse) if any.
+    pub fn take_pending_irq(&mut self) -> Option<u8> {
+        self.pending_irq.take()
+    }
+
+    fn front_irq(&self) -> Option<u8> {
+        if self.ctrl_reply.is_some() {
+            return None;
+        }
+        match self.fifo.front() {
+            Some((_, Ps2ByteKind::Keyboard)) if (self.cfg & 0x01) != 0 => Some(1),
+            Some((_, Ps2ByteKind::Aux)) if (self.cfg & 0x02) != 0 => Some(12),
+            _ => None,
+        }
+    }
+
+    fn latch_front_irq(&mut self) {
+        if let Some(irq) = self.front_irq() {
+            self.pending_irq = Some(irq);
+        }
+    }
+
+    fn enqueue_device_bytes(&mut self, bytes: &[u8], kind: Ps2ByteKind, is_host_input: bool) {
+        let cap = if is_host_input {
+            PS2_HOST_INPUT_CAP
+        } else {
+            PS2_MAX_FIFO
+        };
+        if self.fifo.len().saturating_add(bytes.len()) > cap {
+            return;
+        }
+        let was_empty = self.fifo.is_empty();
+        for &b in bytes {
+            self.fifo.push_back((b, kind));
+        }
+        if was_empty && self.ctrl_reply.is_none() {
+            self.latch_front_irq();
+        }
+    }
+
+    /// Reads i8042 status port `0x64`.
+    pub fn read_status(&self) -> u8 {
+        let mut st = 0x14u8; // system flag + keyboard unlocked
+        if self.ctrl_reply.is_some() {
+            st |= 0x01; // controller output buffer full (AUXB=0)
+        } else if let Some(&(_, kind)) = self.fifo.front() {
+            st |= 0x01;
+            if kind == Ps2ByteKind::Aux {
+                st |= 0x20;
+            }
+        }
+        st
+    }
+
+    /// Reads i8042 data port `0x60` and arms the next IRQ if another device byte remains queued.
+    pub fn read_data(&mut self) -> u8 {
+        let byte = if let Some(b) = self.ctrl_reply.take() {
+            self.last_data = b;
+            b
+        } else if let Some((b, _)) = self.fifo.pop_front() {
+            self.last_data = b;
+            b
+        } else {
+            self.last_data
+        };
+        self.pending_irq = self.front_irq();
+        byte
+    }
+
+    /// Writes i8042 command port `0x64`.
+    pub fn write_cmd(&mut self, val: u8) {
+        self.pending_ctrl_cmd = 0;
+        match val {
+            0x20 => {
+                self.ctrl_reply = Some(self.cfg);
+                self.pending_irq = None;
+            }
+            0x60 | 0xD2 | 0xD3 | 0xD4 => self.pending_ctrl_cmd = val,
+            0xA7 => self.cfg |= 0x20, // disable aux clock
+            0xA8 => self.cfg &= !0x20, // enable aux clock
+            0xA9 => {
+                self.ctrl_reply = Some(0x00); // aux port test OK
+                self.pending_irq = None;
+            }
+            0xAA => {
+                self.ctrl_reply = Some(0x55); // controller self-test OK
+                self.pending_irq = None;
+            }
+            0xAB => {
+                self.ctrl_reply = Some(0x00); // keyboard port test OK
+                self.pending_irq = None;
+            }
+            0xAD => self.cfg |= 0x10, // disable keyboard clock
+            0xAE => self.cfg &= !0x10, // enable keyboard clock
+            _ => {}
+        }
+    }
+
+    /// Writes i8042 data port `0x60`.
+    pub fn write_data(&mut self, val: u8) {
+        match self.pending_ctrl_cmd {
+            0x60 => {
+                self.pending_ctrl_cmd = 0;
+                let old = self.cfg;
+                self.cfg = val;
+                if (val & 0x01) == 0 && self.pending_irq == Some(1) {
+                    self.pending_irq = None;
+                }
+                if (val & 0x02) == 0 && self.pending_irq == Some(12) {
+                    self.pending_irq = None;
+                }
+                let kbd_newly_enabled = (old & 0x01) == 0 && (val & 0x01) != 0;
+                let aux_newly_enabled = (old & 0x02) == 0 && (val & 0x02) != 0;
+                if self.ctrl_reply.is_none() {
+                    match self.fifo.front() {
+                        Some((_, Ps2ByteKind::Keyboard)) if kbd_newly_enabled => {
+                            self.latch_front_irq();
+                        }
+                        Some((_, Ps2ByteKind::Aux)) if aux_newly_enabled => {
+                            self.latch_front_irq();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            0xD2 => {
+                self.pending_ctrl_cmd = 0;
+                self.enqueue_device_bytes(&[val], Ps2ByteKind::Keyboard, false);
+            }
+            0xD3 => {
+                self.pending_ctrl_cmd = 0;
+                self.enqueue_device_bytes(&[val], Ps2ByteKind::Aux, false);
+            }
+            0xD4 => {
+                self.pending_ctrl_cmd = 0;
+                self.cfg &= !0x20; // sending an aux command enables the aux port clock
+                self.handle_mouse_cmd(val);
+            }
+            _ => {
+                self.pending_ctrl_cmd = 0;
+                self.cfg &= !0x10; // sending a keyboard command enables the keyboard port clock
+                self.handle_kbd_cmd(val);
+            }
+        }
+    }
+
+    fn handle_kbd_cmd(&mut self, val: u8) {
+        if let Some(cmd) = self.kbd_pending_cmd.take() {
+            if cmd == 0xF0 {
+                if val == 0x00 {
+                    let reported = if (self.cfg & 0x40) != 0 && self.scancode_set == 2 {
+                        0x41
+                    } else {
+                        self.scancode_set
+                    };
+                    self.enqueue_device_bytes(&[0xFA, reported], Ps2ByteKind::Keyboard, false);
+                } else {
+                    if (1..=3).contains(&val) {
+                        self.scancode_set = val;
+                    }
+                    self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+                }
+            } else {
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+            }
+            return;
+        }
+        match val {
+            0xED | 0xF0 | 0xF3 => {
+                self.kbd_pending_cmd = Some(val);
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+            }
+            0xEE => {
+                self.enqueue_device_bytes(&[0xEE], Ps2ByteKind::Keyboard, false);
+            }
+            0xF2 => {
+                self.enqueue_device_bytes(&[0xFA, 0xAB, 0x83], Ps2ByteKind::Keyboard, false);
+            }
+            0xF4 => {
+                self.kbd_scanning = true;
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+            }
+            0xF5 => {
+                self.kbd_scanning = false;
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+            }
+            0xF6 => {
+                self.kbd_scanning = true;
+                self.scancode_set = 2;
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+            }
+            0xFF => {
+                self.kbd_scanning = true;
+                self.scancode_set = 2;
+                let prev_front = self.fifo.front().map(|(_, k)| *k);
+                self.fifo.retain(|(_, k)| *k != Ps2ByteKind::Keyboard);
+                self.enqueue_device_bytes(&[0xFA, 0xAA], Ps2ByteKind::Keyboard, false);
+                if self.ctrl_reply.is_none()
+                    && prev_front != self.fifo.front().map(|(_, k)| *k)
+                {
+                    self.latch_front_irq();
+                }
+            }
+            _ => {
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+            }
+        }
+    }
+
+    fn handle_mouse_cmd(&mut self, val: u8) {
+        if let Some(cmd) = self.mouse_pending_cmd.take() {
+            match cmd {
+                0xF3 => {
+                    self.mouse_sample_rate = val;
+                    self.mouse_rate_hist = [self.mouse_rate_hist[1], self.mouse_rate_hist[2], val];
+                    if self.mouse_rate_hist == [200, 100, 80] {
+                        self.mouse_id = 3; // IntelliMouse 3-button + scroll wheel
+                    }
+                }
+                0xE8 => {
+                    self.mouse_resolution = val & 0x03;
+                }
+                _ => {}
+            }
+            self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+            return;
+        }
+        match val {
+            0xE6 => {
+                self.mouse_scaling_2_1 = false;
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+            }
+            0xE7 => {
+                self.mouse_scaling_2_1 = true;
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+            }
+            0xE8 | 0xF3 => {
+                self.mouse_pending_cmd = Some(val);
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+            }
+            0xE9 => {
+                let status = (self.mouse_buttons & 0x07)
+                    | if self.mouse_scaling_2_1 { 0x10 } else { 0 }
+                    | if self.mouse_reporting { 0x20 } else { 0 };
+                self.enqueue_device_bytes(
+                    &[0xFA, status, self.mouse_resolution, self.mouse_sample_rate],
+                    Ps2ByteKind::Aux,
+                    false,
+                );
+            }
+            0xF2 => {
+                self.enqueue_device_bytes(&[0xFA, self.mouse_id], Ps2ByteKind::Aux, false);
+            }
+            0xF4 => {
+                self.mouse_reporting = true;
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+            }
+            0xF5 => {
+                self.mouse_reporting = false;
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+            }
+            0xF6 => {
+                self.mouse_reporting = false;
+                self.mouse_scaling_2_1 = false;
+                self.mouse_resolution = 2;
+                self.mouse_sample_rate = 100;
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+            }
+            0xFF => {
+                self.mouse_reporting = false;
+                self.mouse_scaling_2_1 = false;
+                self.mouse_resolution = 2;
+                self.mouse_sample_rate = 100;
+                self.mouse_rate_hist = [0; 3];
+                self.mouse_id = 0;
+                let prev_front = self.fifo.front().map(|(_, k)| *k);
+                self.fifo.retain(|(_, k)| *k != Ps2ByteKind::Aux);
+                self.enqueue_device_bytes(&[0xFA, 0xAA, 0x00], Ps2ByteKind::Aux, false);
+                if self.ctrl_reply.is_none()
+                    && prev_front != self.fifo.front().map(|(_, k)| *k)
+                {
+                    self.latch_front_irq();
+                }
+            }
+            _ => {
+                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+            }
+        }
+    }
+
+    /// Injects a Linux evdev key event translated to XT Set 1 (including `0xE0` extended keys).
+    pub fn push_evdev_key(&mut self, evdev_code: u32, pressed: bool) {
+        if !self.kbd_scanning || (self.cfg & 0x10) != 0 {
+            return;
+        }
+        let Some((extended, make)) = evdev_to_xt_set1(evdev_code) else {
+            return;
+        };
+        let code = if pressed { make } else { make | 0x80 };
+        if extended {
+            self.enqueue_device_bytes(&[0xE0, code], Ps2ByteKind::Keyboard, true);
+        } else {
+            self.enqueue_device_bytes(&[code], Ps2ByteKind::Keyboard, true);
+        }
+    }
+
+    fn push_mouse_packet(&mut self, dx: i32, dy: i32, dz: i8) {
+        if !self.mouse_reporting || (self.cfg & 0x20) != 0 {
+            return;
+        }
+        // PS/2 Y axis is inverted relative to screen coordinates (positive = up).
+        let dx = dx.clamp(-127, 127);
+        let dy = (-dy).clamp(-127, 127);
+        let mut b0 = 0x08u8 | (self.mouse_buttons & 0x07);
+        if dx < 0 {
+            b0 |= 0x10;
+        }
+        if dy < 0 {
+            b0 |= 0x20;
+        }
+        if self.mouse_id == 3 {
+            let dz = dz.clamp(-8, 7) as u8;
+            self.enqueue_device_bytes(&[b0, dx as i8 as u8, dy as i8 as u8, dz], Ps2ByteKind::Aux, true);
+        } else {
+            self.enqueue_device_bytes(&[b0, dx as i8 as u8, dy as i8 as u8], Ps2ByteKind::Aux, true);
+        }
+    }
+
+    /// Injects absolute guest-window pointer coordinates as one or more relative PS/2 packets.
+    pub fn push_mouse_motion(&mut self, x: i32, y: i32) {
+        let prev = self.last_mouse_xy.replace((x, y));
+        let Some((px, py)) = prev else {
+            return;
+        };
+        let mut rem_x = x.saturating_sub(px);
+        let mut rem_y = y.saturating_sub(py);
+        let mut steps = 0usize;
+        while (rem_x != 0 || rem_y != 0) && steps < 8 {
+            let dx = rem_x.clamp(-127, 127);
+            let dy = rem_y.clamp(-127, 127);
+            self.push_mouse_packet(dx, dy, 0);
+            rem_x -= dx;
+            rem_y -= dy;
+            steps += 1;
+        }
+    }
+
+    /// Injects a Linux evdev mouse button (`272`=Left, `273`=Right, `274`=Middle) transition.
+    pub fn push_mouse_button(&mut self, linux_code: u32, pressed: bool) {
+        let bit = match linux_code {
+            272 => 1u8 << 0,
+            273 => 1u8 << 1,
+            274 => 1u8 << 2,
+            _ => return,
+        };
+        if pressed {
+            self.mouse_buttons |= bit;
+        } else {
+            self.mouse_buttons &= !bit;
+        }
+        self.push_mouse_packet(0, 0, 0);
+    }
+
+    /// Injects an X11 discrete vertical wheel event (`4`=up, `5`=down) when IntelliMouse is active.
+    pub fn push_mouse_wheel(&mut self, x11_code: u32, count: u32) {
+        if self.mouse_id != 3 {
+            return;
+        }
+        let mag = count.clamp(1, 7) as i8;
+        let dz = match x11_code {
+            4 => -mag, // PS/2 IntelliMouse negative Z = scroll up
+            5 => mag,  // PS/2 IntelliMouse positive Z = scroll down
+            _ => return,
+        };
+        self.push_mouse_packet(0, 0, dz);
+    }
+}
+
+impl Default for Ps2Controller {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

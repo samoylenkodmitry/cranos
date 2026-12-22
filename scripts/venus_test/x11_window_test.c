@@ -1,5 +1,6 @@
 // Run on a private Xvfb. A client destroys its window while the real bridge
-// reads the window list. The bridge must keep the session alive.
+// reads the window list. The bridge must keep the session alive. Then the host
+// asks for the next window.
 #include <X11/Xlib.h>
 #include <assert.h>
 #include <stdint.h>
@@ -19,6 +20,8 @@ static Display *client;
 static Window stable, victim;
 static unsigned scans, lost_before_attributes, lost_before_property;
 static uint64_t reported_windows, reported_flags;
+static Window covered, cover;
+static unsigned switches;
 
 static Window window(int x) {
     Window w = XCreateSimpleWindow(client, DefaultRootWindow(client), x, 0, 100, 100, 0, 0, 0x1122cc);
@@ -61,6 +64,15 @@ static Status window_attributes(Display *d, Window w, XWindowAttributes *attr) {
     return ok;
 }
 
+static Window top_window(void) {
+    Window root, parent, *children, top;
+    unsigned n;
+    assert(XQueryTree(client, DefaultRootWindow(client), &root, &parent, &children, &n) && n);
+    top = children[n - 1];
+    XFree(children);
+    return top;
+}
+
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     (void)stride;
     if (op == HC_SURFACE_META) {
@@ -70,7 +82,24 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     if (scans == 6) {
         assert(lost_before_attributes == 1 && lost_before_property == 1);
         puts("PASS window count and decorations after destruction during either lookup");
-        exit(0);
+        XDestroyWindow(client, stable);
+        XDestroyWindow(client, victim);
+        covered = window(0);
+        cover = window(0);
+        assert(top_window() == cover);
+        ++scans;
+    }
+    // Every event poll sends one "Next Window" until both windows were on top.
+    if (scans > 6 && op == 0xc4a00002ULL) {
+        XSync(client, False);
+        if (switches)
+            assert(top_window() == (switches & 1 ? covered : cover));
+        if (switches == 2) {
+            puts("PASS the next window comes to the top");
+            exit(0);
+        }
+        ++switches;
+        return 8ULL << 48 | 1;
     }
     return 0;
 }

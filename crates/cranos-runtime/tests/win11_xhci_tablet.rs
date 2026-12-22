@@ -36,11 +36,13 @@ const TRB_LINK: u32 = 6;
 const TRB_EVENT_DATA: u32 = 7;
 const TRB_NOOP: u32 = 8;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_EVALUATE_CONTEXT: u32 = 13;
 const TRB_RESET_ENDPOINT: u32 = 14;
 const TRB_SET_TR_DEQUEUE: u32 = 16;
+const TRB_RESET_DEVICE: u32 = 17;
 const TRB_NOOP_CMD: u32 = 23;
 const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_COMMAND_COMPLETION: u32 = 33;
@@ -794,6 +796,119 @@ fn xhci_ep1_abs_reports_corners_center_buttons_wheel_ring_wrap_and_idle_latch() 
     assert_eq!(rig.ack_events_64(), None);
 }
 
+#[test]
+fn xhci_ep1_button_edges_preserve_origin_coordinates_across_batched_drags_and_delayed_clicks() {
+    // Case A (batched drag before EP1 arms): move(0,0) -> down(272) -> move(1279,799) -> up(272)
+    // Report 1 MUST start the drag at (0,0) and Report 2 MUST release at (1279,799)!
+    let mut rig = TestRig::new_with_base(0, false);
+    rig.bring_up_tablet();
+
+    rig.xhci.push_abs_motion(0, 0, 1280, 800);
+    rig.xhci.push_button(272, true);
+    rig.xhci.push_abs_motion(1279, 799, 1280, 800);
+    rig.xhci.push_button(272, false);
+
+    let b1 = 0x9000;
+    let b2 = 0x9010;
+    let b3 = 0x9020;
+    rig.mem.write_gpa(b3, &[0xCC; 6]);
+    let _ = rig.enqueue_ep1_normal(b1, 6, true);
+    let _ = rig.enqueue_ep1_normal(b2, 6, true);
+    let _ = rig.enqueue_ep1_normal(b3, 6, true);
+    let _ = rig
+        .pci
+        .xhci_mmio_write32(&mut rig.xhci, REG_DB1, 3, &mut rig.mem);
+
+    let mut r1 = [0u8; 6];
+    let mut r2 = [0u8; 6];
+    let mut r3 = [0u8; 6];
+    assert!(rig.mem.read_gpa(b1, &mut r1));
+    assert!(rig.mem.read_gpa(b2, &mut r2));
+    assert!(rig.mem.read_gpa(b3, &mut r3));
+    assert_eq!(r1, [1, 0, 0, 0, 0, 0], "drag press must land at (0,0)");
+    assert_eq!(r2, [0, 255, 127, 255, 127, 0], "drag release must land at (1279,799)");
+    assert_eq!(r3, [0xCC; 6], "no redundant third report when cursor ended at release point");
+    let _ = rig.pop_event().expect("drag press event");
+    let _ = rig.pop_event().expect("drag release event");
+    assert!(rig.pop_event().is_none());
+    assert_eq!(rig.ack_events_64(), None);
+
+    // Case B (delayed click + trailing motion before EP1 drains):
+    // move(0,0) -> down(272) -> up(272) -> move(1279,799)
+    // Reports MUST be: [down@(0,0)], [up@(0,0)], AND trailing [move@(1279,799)]!
+    let mut rig2 = TestRig::new_with_base(0, false);
+    rig2.bring_up_tablet();
+
+    rig2.xhci.push_abs_motion(0, 0, 1280, 800);
+    rig2.xhci.push_button(272, true);
+    rig2.xhci.push_button(272, false);
+    rig2.xhci.push_abs_motion(1279, 799, 1280, 800);
+
+    let c1 = 0x9100;
+    let c2 = 0x9110;
+    let c3 = 0x9120;
+    let c4 = 0x9130;
+    rig2.mem.write_gpa(c4, &[0xDD; 6]);
+    let _ = rig2.enqueue_ep1_normal(c1, 6, true);
+    let _ = rig2.enqueue_ep1_normal(c2, 6, true);
+    let _ = rig2.enqueue_ep1_normal(c3, 6, true);
+    let _ = rig2.enqueue_ep1_normal(c4, 6, true);
+    let _ = rig2
+        .pci
+        .xhci_mmio_write32(&mut rig2.xhci, REG_DB1, 3, &mut rig2.mem);
+
+    let mut d1 = [0u8; 6];
+    let mut d2 = [0u8; 6];
+    let mut d3 = [0u8; 6];
+    let mut d4 = [0u8; 6];
+    assert!(rig2.mem.read_gpa(c1, &mut d1));
+    assert!(rig2.mem.read_gpa(c2, &mut d2));
+    assert!(rig2.mem.read_gpa(c3, &mut d3));
+    assert!(rig2.mem.read_gpa(c4, &mut d4));
+    assert_eq!(d1, [1, 0, 0, 0, 0, 0], "delayed click press must land at (0,0)");
+    assert_eq!(d2, [0, 0, 0, 0, 0, 0], "delayed click release must land at (0,0)");
+    assert_eq!(d3, [0, 255, 127, 255, 127, 0], "trailing motion to (1279,799) must still deliver");
+    assert_eq!(d4, [0xDD; 6], "idle after trailing motion");
+    let _ = rig2.pop_event().expect("click press event");
+    let _ = rig2.pop_event().expect("click release event");
+    let _ = rig2.pop_event().expect("trailing move event");
+    assert!(rig2.pop_event().is_none());
+    assert_eq!(rig2.ack_events_64(), None);
+
+    // Case C (drag + return to origin before EP1 drains):
+    // move(0,0) -> down(272) -> move(1279,799) -> up(272) -> move(0,0)
+    // Final return motion to (0,0) must STILL deliver after release at (1279,799)!
+    rig2.xhci.push_abs_motion(0, 0, 1280, 800);
+    let _ = rig2.pci.xhci_flush_reports(&mut rig2.xhci, &mut rig2.mem);
+    let _ = rig2.pop_event().expect("reset to (0,0)");
+    let _ = rig2.ack_events_64();
+
+    rig2.xhci.push_button(272, true);
+    rig2.xhci.push_abs_motion(1279, 799, 1280, 800);
+    rig2.xhci.push_button(272, false);
+    rig2.xhci.push_abs_motion(0, 0, 1280, 800);
+
+    let e1 = 0x9200;
+    let e2 = 0x9210;
+    let e3 = 0x9220;
+    let _ = rig2.enqueue_ep1_normal(e1, 6, true);
+    let _ = rig2.enqueue_ep1_normal(e2, 6, true);
+    let _ = rig2.enqueue_ep1_normal(e3, 6, true);
+    let _ = rig2
+        .pci
+        .xhci_mmio_write32(&mut rig2.xhci, REG_DB1, 3, &mut rig2.mem);
+
+    let mut f1 = [0u8; 6];
+    let mut f2 = [0u8; 6];
+    let mut f3 = [0u8; 6];
+    assert!(rig2.mem.read_gpa(e1, &mut f1));
+    assert!(rig2.mem.read_gpa(e2, &mut f2));
+    assert!(rig2.mem.read_gpa(e3, &mut f3));
+    assert_eq!(f1, [1, 0, 0, 0, 0, 0]);
+    assert_eq!(f2, [0, 255, 127, 255, 127, 0]);
+    assert_eq!(f3, [0, 0, 0, 0, 0, 0], "return motion to (0,0) after drag must deliver");
+}
+
 fn drain_ps2(ps2: &mut Ps2Controller) -> (Vec<u8>, Vec<u8>) {
     let mut kbd = Vec::new();
     let mut aux = Vec::new();
@@ -925,17 +1040,109 @@ fn xhci_hcrst_and_deconfigure_discard_stale_buffers_and_fallback_to_ps2() {
     // Router cleanly falls back to PS/2 when tablet drops!
     assert!(!router.sync_route(&mut ps2, &mut rig.xhci));
 
-    // Also test CONFIGURE_ENDPOINT(DC=1) deconfigure on a freshly re-initialized controller.
+    // Also test CONFIGURE_ENDPOINT(DC=1), RESET_DEVICE, and DISABLE_SLOT discard all unsent
+    // reports (motion, buttons, wheel) so reconfiguring EP1 never replays pre-teardown input!
     let mut rig2 = TestRig::new_with_base(0, false);
     rig2.bring_up_tablet();
+    rig2.xhci.push_abs_motion(100, 120, 1280, 800);
     rig2.xhci.push_button(272, true);
+    rig2.xhci.push_wheel(4, 3);
     assert!(rig2.xhci.tablet_active());
+
+    // 1. Deconfigure (DC=1) then immediately re-add EP1 IN using cfg_ctx 0x4400.
     rig2.enqueue_cmd(0, 0, TRB_CONFIGURE_ENDPOINT, (1 << 24) | (1 << 9)); // DC=1
     let _ = rig2.ring_cmd_db();
     let (_, st, _) = rig2.pop_event().expect("deconfigure event");
     assert_eq!(st >> 24, CC_SUCCESS);
+    assert_eq!(rig2.ack_events_64(), None);
     assert!(!rig2.xhci.tablet_active());
     assert_eq!(rig2.xhci.current_pointer_state().2, 0);
+
+    // Re-add EP1 IN with fresh ring dequeue at ep1_ring + ep1_idx*16 and ring EP1 with fresh buffer.
+    let cfg_ctx = rig2.base + 0x4400;
+    let fresh_deq = rig2.ep1_ring + rig2.ep1_idx * 16;
+    rig2.mem
+        .write_u64(cfg_ctx + 128 + 8, fresh_deq | u64::from(rig2.ep1_pcs));
+    rig2.enqueue_cmd(cfg_ctx, 0, TRB_CONFIGURE_ENDPOINT, 1 << 24);
+    let _ = rig2.ring_cmd_db();
+    assert_eq!(rig2.pop_event().expect("reconfigure event").1 >> 24, CC_SUCCESS);
+    assert_eq!(rig2.ack_events_64(), None);
+    assert!(rig2.xhci.tablet_active());
+
+    let fresh_buf = 0x9500;
+    rig2.mem.write_gpa(fresh_buf, &[0xEE; 6]);
+    let _ = rig2.enqueue_ep1_normal(fresh_buf, 6, true);
+    let _ = rig2
+        .pci
+        .xhci_mmio_write32(&mut rig2.xhci, REG_DB1, 3, &mut rig2.mem);
+    assert!(
+        rig2.pop_event().is_none(),
+        "reconfigured EP1 must not replay pre-deconfigure motion, buttons, or wheel"
+    );
+    let mut untouched = [0u8; 6];
+    assert!(rig2.mem.read_gpa(fresh_buf, &mut untouched));
+    assert_eq!(untouched, [0xEE; 6]);
+
+    // 2. RESET_DEVICE discards unsent motion, buttons, and wheel before re-address + re-configure.
+    rig2.xhci.push_abs_motion(200, 220, 1280, 800);
+    rig2.xhci.push_button(273, true);
+    rig2.xhci.push_wheel(5, 4);
+    rig2.enqueue_cmd(0, 0, TRB_RESET_DEVICE, 1 << 24);
+    let _ = rig2.ring_cmd_db();
+    assert_eq!(rig2.pop_event().expect("RESET_DEVICE event").1 >> 24, CC_SUCCESS);
+    assert_eq!(rig2.ack_events_64(), None);
+    assert!(!rig2.xhci.tablet_active());
+    assert_eq!(rig2.xhci.current_pointer_state().2, 0);
+
+    // Re-add EP1 IN after RESET_DEVICE -> fresh buffer MUST stay untouched.
+    let fresh_deq2 = rig2.ep1_ring + rig2.ep1_idx * 16;
+    rig2.mem
+        .write_u64(cfg_ctx + 128 + 8, fresh_deq2 | u64::from(rig2.ep1_pcs));
+    rig2.enqueue_cmd(cfg_ctx, 0, TRB_CONFIGURE_ENDPOINT, 1 << 24);
+    let _ = rig2.ring_cmd_db();
+    assert_eq!(rig2.pop_event().expect("reconfigure after RESET_DEVICE").1 >> 24, CC_SUCCESS);
+    assert_eq!(rig2.ack_events_64(), None);
+    let fresh_buf2 = 0x9520;
+    rig2.mem.write_gpa(fresh_buf2, &[0xEF; 6]);
+    let _ = rig2.enqueue_ep1_normal(fresh_buf2, 6, true);
+    let _ = rig2
+        .pci
+        .xhci_mmio_write32(&mut rig2.xhci, REG_DB1, 3, &mut rig2.mem);
+    assert!(rig2.pop_event().is_none(), "RESET_DEVICE must discard unsent reports");
+    assert!(rig2.mem.read_gpa(fresh_buf2, &mut untouched));
+    assert_eq!(untouched, [0xEF; 6]);
+
+    // 3. DISABLE_SLOT discards unsent motion, buttons, and wheel before re-enable + re-configure.
+    rig2.xhci.push_abs_motion(300, 320, 1280, 800);
+    rig2.xhci.push_button(274, true);
+    rig2.xhci.push_wheel(4, 2);
+    rig2.enqueue_cmd(0, 0, TRB_DISABLE_SLOT, 1 << 24);
+    let _ = rig2.ring_cmd_db();
+    assert_eq!(rig2.pop_event().expect("DISABLE_SLOT event").1 >> 24, CC_SUCCESS);
+    assert_eq!(rig2.ack_events_64(), None);
+    assert!(!rig2.xhci.tablet_active());
+    assert_eq!(rig2.xhci.current_pointer_state().2, 0);
+
+    // Re-enable slot 1 + configure EP1 IN -> fresh buffer MUST stay untouched.
+    rig2.enqueue_cmd(0, 0, TRB_ENABLE_SLOT, 0);
+    let _ = rig2.ring_cmd_db();
+    assert_eq!(rig2.pop_event().expect("re-ENABLE_SLOT").1 >> 24, CC_SUCCESS);
+    let fresh_deq3 = rig2.ep1_ring + rig2.ep1_idx * 16;
+    rig2.mem
+        .write_u64(cfg_ctx + 128 + 8, fresh_deq3 | u64::from(rig2.ep1_pcs));
+    rig2.enqueue_cmd(cfg_ctx, 0, TRB_CONFIGURE_ENDPOINT, 1 << 24);
+    let _ = rig2.ring_cmd_db();
+    assert_eq!(rig2.pop_event().expect("re-CONFIGURE after DISABLE_SLOT").1 >> 24, CC_SUCCESS);
+    assert_eq!(rig2.ack_events_64(), None);
+    let fresh_buf3 = 0x9540;
+    rig2.mem.write_gpa(fresh_buf3, &[0xF0; 6]);
+    let _ = rig2.enqueue_ep1_normal(fresh_buf3, 6, true);
+    let _ = rig2
+        .pci
+        .xhci_mmio_write32(&mut rig2.xhci, REG_DB1, 3, &mut rig2.mem);
+    assert!(rig2.pop_event().is_none(), "DISABLE_SLOT must discard unsent reports");
+    assert!(rig2.mem.read_gpa(fresh_buf3, &mut untouched));
+    assert_eq!(untouched, [0xF0; 6]);
 }
 
 #[test]

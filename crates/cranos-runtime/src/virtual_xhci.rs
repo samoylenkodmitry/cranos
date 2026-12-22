@@ -354,9 +354,11 @@ pub struct VirtualXhci {
     // Absolute HID tablet input state (0..=32767 X/Y, 3 buttons, relative vertical wheel)
     abs_x: u16,
     abs_y: u16,
+    wire_x: u16,
+    wire_y: u16,
     buttons: u8,
     wire_buttons: u8,
-    pending_buttons: VecDeque<u8>,
+    pending_buttons: VecDeque<(u8, u16, u16)>,
     pending_wheel: i32,
     motion_dirty: bool,
     position_sent: bool,
@@ -393,6 +395,8 @@ impl VirtualXhci {
             slot1: SlotState::default(),
             abs_x: 16384,
             abs_y: 16384,
+            wire_x: 16384,
+            wire_y: 16384,
             buttons: 0,
             wire_buttons: 0,
             pending_buttons: VecDeque::new(),
@@ -431,6 +435,10 @@ impl VirtualXhci {
         self.er_idx = 0;
         self.er_pcs = true;
         self.slot1 = SlotState::default();
+        self.clear_pending_reports();
+    }
+
+    fn clear_pending_reports(&mut self) {
         self.buttons = 0;
         self.wire_buttons = 0;
         self.pending_buttons.clear();
@@ -492,15 +500,16 @@ impl VirtualXhci {
     /// `frame_w x frame_h`. Coalesces repeated motion events until EP1 IN drains them.
     pub fn push_abs_motion(&mut self, x: u32, y: u32, frame_w: u32, frame_h: u32) {
         let (hx, hy) = map_guest_to_hid_abs(x, y, frame_w, frame_h);
-        if !self.position_sent || hx != self.abs_x || hy != self.abs_y {
-            self.abs_x = hx;
-            self.abs_y = hy;
+        self.abs_x = hx;
+        self.abs_y = hy;
+        if !self.position_sent || hx != self.wire_x || hy != self.wire_y {
             self.motion_dirty = true;
         }
     }
 
     /// Records a Linux evdev mouse button event (`272`=left, `273`=right, `274`=middle).
-    /// Discrete button edges are queued so rapid clicks never coalesce away before EP1 IN drains.
+    /// Discrete button edges capture the current `(abs_x, abs_y)` snapshot so batched drags and
+    /// delayed clicks always land on their original target before later motion is delivered.
     pub fn push_button(&mut self, evdev_code: u32, pressed: bool) {
         let bit = match evdev_code {
             272 => 1u8 << 0,
@@ -517,12 +526,13 @@ impl VirtualXhci {
             return;
         }
         self.buttons = next;
+        let edge = (next, self.abs_x, self.abs_y);
         if self.pending_buttons.len() >= MAX_PENDING_TABLET_BUTTONS {
             if let Some(last) = self.pending_buttons.back_mut() {
-                *last = next;
+                *last = edge;
             }
         } else {
-            self.pending_buttons.push_back(next);
+            self.pending_buttons.push_back(edge);
         }
     }
 
@@ -554,17 +564,22 @@ impl VirtualXhci {
             return;
         }
         self.buttons = 0;
-        let last_nonzero = self.pending_buttons.back().copied().is_some_and(|b| b != 0);
+        let edge = (0u8, self.abs_x, self.abs_y);
+        let last_nonzero = self
+            .pending_buttons
+            .back()
+            .copied()
+            .is_some_and(|(b, _, _)| b != 0);
         if last_nonzero {
             if self.pending_buttons.len() >= MAX_PENDING_TABLET_BUTTONS {
                 if let Some(last) = self.pending_buttons.back_mut() {
-                    *last = 0;
+                    *last = edge;
                 }
             } else {
-                self.pending_buttons.push_back(0);
+                self.pending_buttons.push_back(edge);
             }
         } else if self.pending_buttons.is_empty() && self.wire_buttons != 0 {
-            self.pending_buttons.push_back(0);
+            self.pending_buttons.push_back(edge);
         }
     }
 
@@ -573,15 +588,20 @@ impl VirtualXhci {
     }
 
     fn next_hid_report(&mut self) -> [u8; 6] {
-        if let Some(b) = self.pending_buttons.pop_front() {
+        let (rx, ry) = if let Some((b, bx, by)) = self.pending_buttons.pop_front() {
             self.wire_buttons = b;
-        }
+            (bx, by)
+        } else {
+            (self.abs_x, self.abs_y)
+        };
+        self.wire_x = rx;
+        self.wire_y = ry;
+        self.position_sent = true;
+        self.motion_dirty = self.abs_x != self.wire_x || self.abs_y != self.wire_y;
         let wheel = self.pending_wheel.clamp(-127, 127) as i8;
         self.pending_wheel -= i32::from(wheel);
-        self.motion_dirty = false;
-        self.position_sent = true;
-        let xb = self.abs_x.to_le_bytes();
-        let yb = self.abs_y.to_le_bytes();
+        let xb = rx.to_le_bytes();
+        let yb = ry.to_le_bytes();
         [self.wire_buttons & 0x07, xb[0], xb[1], yb[0], yb[1], wheel as u8]
     }
 
@@ -1046,7 +1066,7 @@ impl VirtualXhci {
                 TRB_DISABLE_SLOT => {
                     if slot_id == 1 && self.slot1.enabled {
                         self.slot1 = SlotState::default();
-                        self.release_all_buttons();
+                        self.clear_pending_reports();
                         self.post_cmd_completion(cmd_gpa, CC_SUCCESS, 1, mem);
                     } else {
                         self.post_cmd_completion(cmd_gpa, CC_SLOT_NOT_ENABLED, slot_id, mem);
@@ -1106,7 +1126,7 @@ impl VirtualXhci {
                         self.slot1.ep1_in_configured = false;
                         self.slot1.ep1_in_running = false;
                         self.slot1.usb_config_val = 0;
-                        self.release_all_buttons();
+                        self.clear_pending_reports();
                         if let Some(dc) = self.read_dc_base(1, mem) {
                             let mut slot_ctx = [0u8; 32];
                             if mem.read_gpa(dc, &mut slot_ctx) {
@@ -1233,7 +1253,7 @@ impl VirtualXhci {
             self.slot1.configured = false;
             self.slot1.ep1_in_configured = false;
             self.slot1.ep1_in_running = false;
-            self.release_all_buttons();
+            self.clear_pending_reports();
             let mut out_slot = [0u8; 32];
             if mem.read_gpa(dc, &mut out_slot) {
                 let mut dw3 = u32::from_le_bytes(out_slot[12..16].try_into().unwrap());
@@ -1267,6 +1287,7 @@ impl VirtualXhci {
         if (drop_flags & (1 << 3)) != 0 && (add_flags & (1 << 3)) == 0 {
             self.slot1.ep1_in_configured = false;
             self.slot1.ep1_in_running = false;
+            self.clear_pending_reports();
             self.set_output_ep_state(1, 3, 0, None, mem);
         }
         if (add_flags & (1 << 3)) != 0 {
@@ -1279,7 +1300,7 @@ impl VirtualXhci {
                 };
                 self.slot1.ep1_in_configured = true;
                 self.slot1.ep1_in_running = true;
-                self.position_sent = false;
+                self.clear_pending_reports();
                 let dw0 = (u32::from_le_bytes(in_ep1[0..4].try_into().unwrap()) & !0x7) | 1;
                 in_ep1[0..4].copy_from_slice(&dw0.to_le_bytes());
                 let _ = mem.write_gpa(dc.wrapping_add(96), &in_ep1);

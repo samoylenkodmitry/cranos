@@ -40,6 +40,31 @@ The builder needs `update-mime-database` from the shared-mime-info package when 
 
 The [launcher](../scripts/linux_app/launch.sh) replaces the initramfs root with a tmpfs root before it starts the application. The new root mounts `/usr` from the image. `/bin` and `/lib64` are relative links into `/usr`. The bwrap sandbox needs this layout. GTK starts bwrap for each image.
 
+### Installing a package inside CranOS
+
+The App Installer runs [pkgbuilder.sh](../scripts/linux_app/pkgbuilder.sh) in a disposable guest. The guest downloads the package with pacman and writes the new image to the CranOS volume. Build its image on an x86-64 Arch Linux machine. The builder also needs fakeroot and the archlinux-keyring package.
+
+```sh
+python3 scripts/linux_app/build_pkgbuilder.py --out dist/linux/pkgbuilder --krel 6.18.65-1-lts
+```
+
+pacman requires a valid Arch signature on every downloaded package. Arch does not sign its package databases. The builder makes a new GnuPG home from the public Arch keyring and copies only its public files into the image. It does not read `/etc/pacman.d/gnupg`. The installer rejects a package after any signature failure. It then writes no image. The receipt and the App Installer show the error from pacman.
+
+The image is the only source of keys. A package from a new Arch packager fails with `required key missing from keyring` until you rebuild `pkgbuilder.img` with a current archlinux-keyring package.
+
+The [host test](../scripts/linux_app/test_pkgbuilder.py) runs the installer script against a local mirror with altered and unsigned packages. The [boot test](../scripts/test_app_installer.py) needs KVM with nested AMD SVM. It offers an altered Arch package to the installer inside CranOS and then installs a package from the public mirrors. It also needs the [CranOS guest kernel](guest-kernel.md). The storage service cannot use the stock Arch kernel because that kernel builds `virtio_mmio` as a module.
+
+```sh
+bash scripts/linux_app/render_initrd.sh 6.18.65-1-lts dist/linux/CRANOSBL.CPO
+bash scripts/storage_service/build_storage_initrd.sh dist/linux/STORAGE.CPO
+python3 scripts/test_app_installer.py --efi dist/cranos.efi --kernel dist/linux-app-6.18.65/bzImage \
+  --initrd dist/linux/CRANOSBL.CPO --storage-initrd dist/linux/STORAGE.CPO \
+  --builder dist/linux/pkgbuilder/pkgbuilder.img --capture dist/linux/installer-test \
+  --altered /var/cache/pacman/pkg/adwaita-cursors-51.0-1-any.pkg.tar.zst
+```
+
+### Guest sessions
+
 The guest mounts the image read-only and receives an empty workspace. The default session starts Xvfb and the selected application as UID 1000. Chrome uses its normal sandbox flags. The launcher offers a [saved home](linux-homes.md) when the catalog binds a private volume. The [bridge](../scripts/linux_app/x11.c) sends changed frames to CranOS and forwards keyboard input and primary clicks through XTest. The pointer handler forwards wheel events from a mouse or [touchpad](touchpad.md) in both directions. The keyboard bridge preserves US punctuation and modifier chords. The image uses a fixed 1120 by 700 software display and a default allocation of 1344 MiB of guest RAM. Two application sessions can run alongside a workspace job if physical memory permits. Each guest needs one contiguous allocation. Installed applications keep separate state from compiler jobs. Opening an application preserves the last build result. The compiler cannot cancel the application through a build ID. This default configuration uses software rendering.
 
 The host timer interrupts the guest between desktop updates. Each installed client needs to deliver its first valid frame within the startup budget. An empty event poll after that frame yields the guest to the desktop and renews the allowance. A guest that stops polling can exhaust its remaining time or VM exits. A compiler job keeps its original finite allowance even when it has a window. Closing the active surface drops the session between slices.

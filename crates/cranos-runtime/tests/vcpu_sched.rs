@@ -217,3 +217,20 @@ fn a_busy_worker_learns_about_a_due_timer() {
     sched.pick_next(ap, 5000);
     assert_eq!((sched.runnable_count(), sched.next_deadline()), (1, None));
 }
+
+#[test]
+fn a_resumed_guest_keeps_its_timers() {
+    let mut sched = PoolScheduler::new(1024);
+    let ap = sched.add_worker(10).unwrap();
+    sched.register_vm(0, 1).unwrap();
+    sched.pick_next(ap, 0);
+    let halted = YieldOutcome::Halted { deadline_tsc: Some(5000), poll_1ms: false };
+    sched.yield_vcpu(ap, VcpuKey::new(0, 0), halted);
+    sched.set_vm_frozen(0, true);
+    // The only worker takes another guest while the first one is frozen.
+    sched.register_vm(1, 1).unwrap();
+    sched.pick_next(ap, 100);
+    assert_eq!(sched.next_deadline(), None);
+    sched.set_vm_frozen(0, false);
+    assert_eq!(sched.next_deadline(), Some(5000));
+}

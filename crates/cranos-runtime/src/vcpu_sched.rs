@@ -284,6 +284,13 @@ impl PoolScheduler {
         self.next_deadline
     }
 
+    fn note_deadline(&mut self, deadline: Option<u64>) {
+        self.next_deadline = match (self.next_deadline, deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
     /// Returns `true` if worker `ap_idx` has been requested to drain.
     #[inline]
     pub fn is_worker_draining(&self, ap_idx: usize) -> bool {
@@ -385,11 +392,16 @@ impl PoolScheduler {
                     self.runq.push_back(key);
                     runnable_added += 1;
                 }
-            } else if matches!(vc.state, VcpuRunState::Halted { .. }) && vc.wake_pending {
-                vc.state = VcpuRunState::Runnable;
-                vc.wake_pending = false;
-                self.runq.push_back(VcpuKey::new(slot, v));
-                runnable_added += 1;
+            } else if let VcpuRunState::Halted { deadline_tsc, .. } = vc.state {
+                if vc.wake_pending {
+                    vc.state = VcpuRunState::Runnable;
+                    vc.wake_pending = false;
+                    self.runq.push_back(VcpuKey::new(slot, v));
+                    runnable_added += 1;
+                } else {
+                    // `pick_next` skips a frozen VM, so its deadlines are missing here.
+                    self.note_deadline(deadline_tsc);
+                }
             }
         }
         let mut wakes = Vec::new();
@@ -737,10 +749,7 @@ impl PoolScheduler {
                         deadline_tsc,
                         poll_1ms,
                     };
-                    self.next_deadline = match (self.next_deadline, deadline_tsc) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
+                    self.note_deadline(deadline_tsc);
                     None
                 }
             }

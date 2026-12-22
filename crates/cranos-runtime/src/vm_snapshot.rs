@@ -285,6 +285,22 @@ impl SnapshotImage {
         self.size != 0 && self.superblock_sha256 != [0; 32]
     }
 
+    /// The disk is reopened after loading the boot assets. A normal app can
+    /// still start without snapshot support. A template job exists only to capture.
+    pub fn capture_after_open(
+        self,
+        current: Option<Self>,
+        base_template: bool,
+    ) -> Result<bool, &'static str> {
+        if self.has_identity() && current == Some(self) {
+            Ok(true)
+        } else if base_template {
+            Err("guest image changed before template capture")
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn from_ext4(size: u64, superblock: &[u8]) -> Option<Self> {
         if size < 2048
             || superblock.len() != 1024
@@ -1276,6 +1292,34 @@ pub struct SnapshotStoreSlot {
 pub struct SnapshotStoreIndex {
     pub seq: u64,
     pub slots: Vec<SnapshotStoreSlot>,
+}
+
+/// One pass over the slots present at mount. A failed launch or cache eviction
+/// cannot put a rejected snapshot back into the background queue.
+#[derive(Default)]
+pub struct SnapshotPrefetch {
+    remaining: Vec<SnapshotStoreSlot>,
+}
+
+impl SnapshotPrefetch {
+    pub fn new(index: &SnapshotStoreIndex) -> Self {
+        let mut remaining = index.slots.clone();
+        remaining.sort_by_key(|s| s.generation);
+        Self { remaining }
+    }
+
+    pub fn skip(&mut self, key: &str) {
+        self.remaining.retain(|s| s.app_key != key);
+    }
+
+    pub fn next_slot(&mut self, current: &SnapshotStoreIndex) -> Option<SnapshotStoreSlot> {
+        while let Some(slot) = self.remaining.pop() {
+            if current.slots.contains(&slot) {
+                return Some(slot);
+            }
+        }
+        None
+    }
 }
 
 impl SnapshotStoreIndex {

@@ -395,3 +395,46 @@ fn snapshot_image_requires_a_complete_ext4_superblock_with_a_uuid() {
     sb[0x68..0x78].fill(0);
     assert!(SnapshotImage::from_ext4(4096, &sb).is_none());
 }
+
+#[test]
+fn image_replacement_during_boot_only_stops_template_capture() {
+    let sb = guest_superblock();
+    let image = SnapshotImage::from_ext4(4096, &sb).unwrap();
+    let mut updated = sb;
+    updated[0x68] ^= 1;
+    for template in [true, false] {
+        assert_eq!(image.capture_after_open(Some(image), template), Ok(true));
+    }
+    for current in [None, SnapshotImage::from_ext4(4096, &updated)] {
+        assert!(image.capture_after_open(current, true).is_err());
+        assert_eq!(image.capture_after_open(current, false), Ok(false));
+    }
+}
+
+#[test]
+fn prefetch_does_not_retry_rejected_slots_or_use_replaced_extents() {
+    use cranos_runtime::vm_snapshot::{SnapshotPrefetch, SnapshotStoreIndex, SnapshotStoreSlot};
+    let slot = |key: &str, generation| SnapshotStoreSlot {
+        app_key: key.into(),
+        generation,
+        ..Default::default()
+    };
+    let mut index = SnapshotStoreIndex {
+        slots: vec![
+            slot("old", 1),
+            slot("rejected", 4),
+            slot("foreground", 3),
+            slot("replaced", 2),
+        ],
+        ..Default::default()
+    };
+    let mut queue = SnapshotPrefetch::new(&index);
+    assert_eq!(queue.next_slot(&index).unwrap().app_key, "rejected");
+    // The foreground rejected the first snapshot and evicted it from RAM.
+    // Its slot remains intact. The background worker must move on.
+    queue.skip("foreground");
+    index.slots[3].offset += SnapshotStoreIndex::SLOT_ALIGN;
+    assert_eq!(queue.next_slot(&index).unwrap().app_key, "old");
+    assert_eq!(queue.next_slot(&index), None);
+    assert_eq!(index.slots.len(), 4);
+}

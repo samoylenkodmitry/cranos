@@ -18,8 +18,8 @@ use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, DiskSnapshotHeader, MAX_SNAPSHOT_STORE_SLOTS, SNAPSHOT_STORE_INDEX_BYTES,
-    SnapshotManifest, SnapshotStoreIndex, SnapshotStoreSlot, cache_name, decode_disk_header,
-    decode_store_index, encode_disk_header, encode_store_index, sha256_chunk,
+    SnapshotManifest, SnapshotPrefetch, SnapshotStoreIndex, SnapshotStoreSlot, cache_name,
+    decode_disk_header, decode_store_index, encode_disk_header, encode_store_index, sha256_chunk,
 };
 
 use crate::ext4;
@@ -60,6 +60,7 @@ struct StoreBacking {
     capacity: u64,
     extents: Vec<PhysicalExtent>,
     index: SnapshotStoreIndex,
+    prefetch: SnapshotPrefetch,
     legacy_claim: Option<(usize, u64, u64)>,
 }
 
@@ -179,6 +180,7 @@ fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut 
                         capacity: cap,
                         extents,
                         index: SnapshotStoreIndex::default(),
+                        prefetch: SnapshotPrefetch::default(),
                         legacy_claim,
                     };
                     let mut bank_a = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
@@ -203,6 +205,7 @@ fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut 
                         (None, Some(b)) => b,
                         (None, None) => SnapshotStoreIndex::default(),
                     };
+                    backing.prefetch = SnapshotPrefetch::new(&backing.index);
                     crate::kprintln!(
                         "[vm-snapshot-store] mounted {} ({} MiB, {} slot(s), seq={})",
                         STORE_FILE_PATH,
@@ -333,27 +336,23 @@ pub fn step_prefetch() -> Option<String> {
                 return None;
             };
             let used_mib = PREFETCH_BYTES_USED.load(Ordering::Relaxed) >> 20;
-            let mut candidates: Vec<SnapshotStoreSlot> = store
-                .index
-                .slots
-                .iter()
-                .filter(|s| {
-                    let key = cache_name(&s.app_key);
-                    crate::vm_snapshot_host::get_snapshot(&key).is_none()
-                        && used_mib.saturating_add(s.byte_len >> 20) <= MAX_PREFETCH_RAM_MIB
-                })
-                .cloned()
-                .collect();
-            candidates.sort_by(|a, b| b.generation.cmp(&a.generation));
-            // Skip legacy slots before allocating guest frames. The launch path
-            // checks the current image even if prefetch finishes first.
-            *pf_guard = candidates.into_iter().find_map(|slot| {
-                begin_slot_load(store, &slot, |manifest| {
+            // Consume each candidate once, even if a subsequent launch rejects it.
+            while let Some(slot) = store.prefetch.next_slot(&store.index) {
+                if used_mib.saturating_add(slot.byte_len >> 20) > MAX_PREFETCH_RAM_MIB
+                    || crate::vm_snapshot_host::get_snapshot(&cache_name(&slot.app_key)).is_some()
+                {
+                    continue;
+                }
+                // Skip old manifests before allocating frames. Launch checks the current image.
+                if let Some(state) = begin_slot_load(store, &slot, |manifest| {
                     manifest.platform.as_ref().is_some_and(|p| {
                         p.app_key == slot.app_key && p.image.has_identity()
                     })
-                })
-            });
+                }) {
+                    *pf_guard = Some(state);
+                    break;
+                }
+            }
             if pf_guard.is_none() {
                 PREFETCH_DONE.store(true, Ordering::Release);
                 return None;
@@ -609,6 +608,7 @@ pub fn load_snapshot(
     };
     let mut guard = STORE.lock();
     let store = ensure_store_open(&mut guard)?;
+    store.prefetch.skip(app_key);
     let mut state = match adopted {
         Some(s) => {
             if !accept(&s.hdr.as_ref()?.manifest) {

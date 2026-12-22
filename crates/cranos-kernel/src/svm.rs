@@ -5828,20 +5828,15 @@ pub async fn run_installed_with_handoff(
         } else {
             format!("export CRANOS_CTL_APPS='{ctl_list}'\n")
         };
-        let live_export = if snapshot_image.is_some() {
-            "export CRANOS_LIVE_SNAP=1\n"
-        } else {
-            ""
-        };
-        Some(format!(
-            "export CRANOS_KEEP_ALIVE=1\n{ctl_export}{live_export}{script}"
-        ))
+        Some(format!("export CRANOS_KEEP_ALIVE=1\n{ctl_export}{script}"))
     } else {
         None
     };
     if let Some(ref s) = live_snap_script {
         ws_files[0] = (".cmd.sh", s.as_bytes());
     }
+    let capture_command = live_snap_script.as_ref()
+        .map(|cmd| format!("export CRANOS_LIVE_SNAP=1\n{cmd}"));
     let smp_snap_cfg = snapshot_image
         .filter(|_| !target.vrbus && target.program() != "pkgbuilder")
         .map(|image| crate::svm_smp::SmpSnapshotCaptureCfg {
@@ -5862,6 +5857,7 @@ pub async fn run_installed_with_handoff(
         direct_gpu_hw,
         requested_vcpus,
         smp_snap_cfg,
+        capture_command.as_deref(),
     ).await;
     drop(direct_gpu_lease);
     res.and_then(|result| {
@@ -6223,6 +6219,7 @@ pub async fn workspace_job(
         None,
         1,
         None,
+        None,
     )
     .await
 }
@@ -6240,7 +6237,8 @@ async fn workspace_job_ex(
     venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
     direct_gpu_hw: Option<(crate::iommu::IommuInfo, Vec<crate::iommu::PciFuncInfo>)>,
     requested_vcpus: u8,
-    smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
+    mut smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
+    capture_command: Option<&str>,
 ) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
     let assets_start_ns = crate::cpu::now_nanos();
@@ -6258,12 +6256,11 @@ async fn workspace_job_ex(
         Some(p) if !p.is_empty() => Some(crate::svm_mmio::GuestDiskFile::open(p)?),
         _ => None,
     };
-    // Boot assets load asynchronously. Never save a snapshot under the identity
-    // of an image that was replaced while those assets were loading.
-    if let Some(cfg) = &smp_snapshot_capture
-        && opened_blk_ro.as_mut().and_then(|file| file.snapshot_image()) != Some(cfg.image)
-    {
-        return Err(String::from("guest image changed before snapshot capture"));
+    if let Some(cfg) = &smp_snapshot_capture {
+        let current = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
+        if !cfg.image.capture_after_open(current, cfg.app_key.starts_with("base:"))? {
+            smp_snapshot_capture = None;
+        }
     }
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage"));
@@ -6280,7 +6277,16 @@ async fn workspace_job_ex(
     let max_exits = max_exits.clamp(10_000, 20_000_000);
     let disk_bytes = disk_mib.clamp(2, 72) << 20;
     let mut ws_disk = alloc::vec![0u8; disk_bytes];
-    pack_crws_disk(files, &mut ws_disk)?;
+    // Only start the guest snapshot supervisor if the host can capture this image.
+    if smp_snapshot_capture.is_some() && let Some(cmd) = capture_command {
+        let mut inputs = files.to_vec();
+        let (_, body) = inputs.iter_mut().find(|(path, _)| *path == ".cmd.sh")
+            .ok_or("missing command for live snapshot")?;
+        *body = cmd.as_bytes();
+        pack_crws_disk(&inputs, &mut ws_disk)?;
+    } else {
+        pack_crws_disk(files, &mut ws_disk)?;
+    }
     cranos_runtime::checkpoint().await;
 
     // Non-IOMMU multi-vCPU containers run on the shared preemptive AP vCPU pool across all
@@ -7771,6 +7777,7 @@ pub async fn capture_base_container_template(image: &str) -> Result<(), String> 
         None,
         sized.vcpus,
         smp_snap_cfg,
+        None,
     )
     .await?;
     crate::kprintln!("[warm-pool] base:{image} warm template ready ({} vcpus)", sized.vcpus);

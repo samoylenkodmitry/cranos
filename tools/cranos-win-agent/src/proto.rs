@@ -7,6 +7,10 @@ pub const WM_V2_VERSION: u32 = 2;
 pub const FRAME_HDR_BYTES: usize = 8;
 pub const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PIXEL_PAYLOAD: usize = 16 * 1024 * 1024;
+/// Fixed header bytes inside a `MSG_WIN_FRAME` payload before pixel bytes.
+pub const WIN_FRAME_PREFIX_BYTES: usize = 32;
+/// Maximum pixel payload bytes that still keep `32 + data.len() <= MAX_PIXEL_PAYLOAD`.
+pub const MAX_WIN_FRAME_DATA_BYTES: usize = MAX_PIXEL_PAYLOAD - WIN_FRAME_PREFIX_BYTES;
 
 pub const CAP_TRUSTED_GUEST_SESSION: u32 = 1 << 0;
 pub const CAP_MULTIWINDOW_V2: u32 = 1 << 1;
@@ -44,16 +48,40 @@ pub const WIN_KIND_DIALOG: u32 = 1;
 pub const MODAL_SCOPE_NONE: u32 = 0;
 pub const MODAL_SCOPE_WINDOW: u32 = 1;
 
+pub const META_FLAG_CSD: u32 = 1 << 0;
 pub const META_FLAG_RESIZABLE: u32 = 1 << 1;
 
-// Wire ABI v2 event kinds matching `cranos_runtime::surface` + `window_protocol_v2`
+// Wire ABI v2 event kinds matching `cranos_runtime::surface` + `window_protocol_v2` EXACTLY:
+// MOTION=1, BUTTON=2, KEY=3, WHEEL=4, RESIZE=5, FOCUS=6, CLOSE_REQUEST=9, POINTER_LEAVE=10
 pub const EV_MOTION: u16 = 1;
 pub const EV_BUTTON: u16 = 2;
-pub const EV_WHEEL: u16 = 3;
-pub const EV_KEY: u16 = 4;
-pub const EV_FOCUS: u16 = 5;
-pub const EV_RESIZE: u16 = 6;
+pub const EV_KEY: u16 = 3;
+pub const EV_WHEEL: u16 = 4;
+pub const EV_RESIZE: u16 = 5;
+pub const EV_FOCUS: u16 = 6;
 pub const EV_CLOSE_REQUEST: u16 = 9;
+pub const EV_POINTER_LEAVE: u16 = 10;
+
+pub const WIN32_MOUSEEVENTF_WHEEL: u32 = 0x0800;
+pub const WIN32_MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+
+/// Translates CranOS `WHEEL` event `(a, b)` into Win32 `(MOUSEEVENTF_WHEEL|HWHEEL, delta)`.
+///
+/// Matches `live_window::pointer_v2_targeted_wheel` & `wl_headless.c`:
+/// - `a = 4`: vertical scroll up (`+120 * count`)
+/// - `a = 5`: vertical scroll down (`-120 * count`)
+/// - `a = 6`: horizontal scroll left (`-120 * count`)
+/// - `a = 7`: horizontal scroll right (`+120 * count`)
+pub fn translate_wheel_event(a: u32, b: u32) -> Option<(u32, i32)> {
+    let count = b.clamp(1, 32) as i32;
+    match a {
+        4 => Some((WIN32_MOUSEEVENTF_WHEEL, count * 120)),
+        5 => Some((WIN32_MOUSEEVENTF_WHEEL, -count * 120)),
+        6 => Some((WIN32_MOUSEEVENTF_HWHEEL, -count * 120)),
+        7 => Some((WIN32_MOUSEEVENTF_HWHEEL, count * 120)),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -271,6 +299,53 @@ pub fn encode_rle_bgra(bgra: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Selects a bounded wire frame encoding guaranteed to satisfy
+/// `WIN_FRAME_PREFIX_BYTES + data.len() <= MAX_PIXEL_PAYLOAD`, so even an incompressible
+/// 3000×1600 alternating-pixel window never triggers `PayloadTooLarge` or disconnects siblings.
+/// When both RLE and Raw exceed the 16 MiB frame cap, box-downsamples 2×2 until it fits.
+pub fn select_wire_frame(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> Option<(u32, u32, FrameEncoding, Vec<u8>)> {
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || bgra.len() != expected {
+        return None;
+    }
+    let mut cur_w = width;
+    let mut cur_h = height;
+    let mut cur_buf: Option<Vec<u8>> = None;
+    for _ in 0..4 {
+        let src: &[u8] = cur_buf.as_deref().unwrap_or(bgra);
+        // Only run RLE when raw is reasonably sized or when checking if RLE fits under the cap.
+        let rle = encode_rle_bgra(src);
+        if !rle.is_empty() && rle.len() < src.len() && rle.len() <= MAX_WIN_FRAME_DATA_BYTES {
+            return Some((cur_w, cur_h, FrameEncoding::RleBgra, rle));
+        }
+        if src.len() <= MAX_WIN_FRAME_DATA_BYTES {
+            let owned = cur_buf.unwrap_or_else(|| bgra.to_vec());
+            return Some((cur_w, cur_h, FrameEncoding::RawBgra, owned));
+        }
+        // Downsample 2×2 (nearest/stride-2) so the next attempt fits well inside 16 MiB - 32.
+        let nw = (cur_w / 2).max(1);
+        let nh = (cur_h / 2).max(1);
+        let mut next = Vec::with_capacity((nw as usize) * (nh as usize) * 4);
+        let stride = (cur_w as usize) * 4;
+        for y in 0..nh as usize {
+            let sy = (y * 2).min(cur_h as usize - 1);
+            let row = &src[sy * stride..(sy + 1) * stride];
+            for x in 0..nw as usize {
+                let sx = (x * 2).min(cur_w as usize - 1) * 4;
+                next.extend_from_slice(&row[sx..sx + 4]);
+            }
+        }
+        cur_w = nw;
+        cur_h = nh;
+        cur_buf = Some(next);
+    }
+    None
+}
+
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &b in bytes {
@@ -290,6 +365,7 @@ pub enum HostFrame {
         local_win_id: u32,
         host_id: u64,
         host_token: u64,
+        min_commit_seq: u64,
     },
     WinEvent {
         kind: u16,
@@ -410,6 +486,7 @@ impl HostFrameDecoder {
                 let _pad = c.u32().ok_or("bad win_mapped")?;
                 let host_id = c.u64().ok_or("bad win_mapped")?;
                 let host_token = c.u64().ok_or("bad win_mapped")?;
+                let min_commit_seq = c.u64().ok_or("bad win_mapped")?;
                 if !c.is_eof() {
                     return Err("trailing win_mapped bytes");
                 }
@@ -417,6 +494,7 @@ impl HostFrameDecoder {
                     local_win_id,
                     host_id,
                     host_token,
+                    min_commit_seq,
                 }
             }
             MSG_WIN_EVENT => {

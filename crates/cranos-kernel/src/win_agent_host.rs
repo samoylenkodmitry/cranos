@@ -92,16 +92,27 @@ struct MappedWinLink {
 }
 
 /// Queues a per-application launch into the active Windows 11 VM's multi-window agent.
-/// Launches queued before unlocked `DesktopReady` are held cleanly by [`WindowsEnvController`]
-/// and dispatched once the user session unlocks.
+/// Rejects empty commands and refuses enqueueing into a desktop-only VM (`agent_mode == false`)
+/// unless `allow_before_boot` is set by the atomic cold-start launcher.
 pub fn enqueue_app_launch(
     label: String,
     exe_path: String,
     args: Vec<String>,
     working_dir: String,
+    allow_before_boot: bool,
 ) -> Result<u64, String> {
     if exe_path.trim().is_empty() {
         return Err(String::from("exe_path must not be empty"));
+    }
+    if !allow_before_boot {
+        if !crate::svm_uefi::is_running() {
+            return Err(String::from("No Windows 11 VM is currently running."));
+        }
+        if !crate::svm_uefi::is_agent_mode_enabled() {
+            return Err(String::from(
+                "Active Windows 11 VM is desktop-only (multi-window agent mode is disabled).",
+            ));
+        }
     }
     let mut q = QUEUE.lock();
     let run_id = q.next_run_id.max(1);
@@ -246,8 +257,13 @@ impl WinAgentHost {
         self.enabled.then_some(&mut self.tcp)
     }
 
-    pub fn has_outbound_tcp(&self) -> bool {
-        self.enabled && self.tcp.has_out_ipv4()
+    /// Returns `true` when outbound TCP segments, unread TCP bytes, or buffered coalesced wire
+    /// frames remain queued for immediate follow-up polling.
+    pub fn has_pending_work(&self) -> bool {
+        self.enabled
+            && (self.tcp.has_out_ipv4()
+                || self.tcp.has_rx_bytes()
+                || self.decoder.buffered_bytes() > 0)
     }
 
     /// Returns `true` when multi-window agent currently owns keyboard/pointer input (so direct
@@ -355,51 +371,62 @@ impl WinAgentHost {
             self.handle_disconnect(binding);
         }
 
-        // 3. Feed inbound TCP bytes through the byte-0-validating stream decoder.
+        // 3. Feed inbound TCP bytes into the byte-0-validating stream decoder, and ALWAYS drain
+        //    complete buffered frames on subsequent polls even when no new TCP bytes arrived
+        //    (preventing >32-frame coalesced bursts from stalling in the decoder buffer).
         if self.tcp.has_rx_bytes() {
             let chunk = self.tcp.take_rx_bytes(256 * 1024);
             if let Err(err) = self.decoder.push_bytes(&chunk) {
                 kprintln!("[win-agent] stream error on push ({err:?}) — resetting TCP");
                 self.tcp.force_reset();
                 self.handle_disconnect(binding);
-            } else {
-                for _ in 0..32 {
-                    match self.decoder.pop_frame() {
-                        Ok(Some(frame)) => {
-                            self.handle_frame(frame, binding, now_ns);
-                            if !self.tcp.is_connected() {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(err) => {
-                            kprintln!("[win-agent] stream error on decode ({err:?}) — resetting TCP");
-                            self.tcp.force_reset();
-                            self.handle_disconnect(binding);
+            }
+        }
+        if self.tcp.is_connected() && self.decoder.buffered_bytes() > 0 {
+            for _ in 0..32 {
+                match self.decoder.pop_frame() {
+                    Ok(Some(frame)) => {
+                        self.handle_frame(frame, binding, now_ns);
+                        if !self.tcp.is_connected() {
                             break;
                         }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        kprintln!("[win-agent] stream error on decode ({err:?}) — resetting TCP");
+                        self.tcp.force_reset();
+                        self.handle_disconnect(binding);
+                        break;
                     }
                 }
             }
         }
 
-        // 4. When unlocked & Ready, flush queued app launches and forward targeted v2 events.
+        // 4. When unlocked & Ready, flush queued app launches (preserving unsent launches under
+        //    TX backpressure!) and forward targeted v2 events without dropping on full queue.
         if self.tcp.is_connected() && matches!(self.ctrl.phase(), EnvPhase::Ready { .. }) {
-            for launch in self.ctrl.drain_ready_launches() {
-                let frame = AgentFrame::LaunchApp {
+            while let Some(launch) = self.ctrl.peek_ready_launch() {
+                let encoded = AgentFrame::LaunchApp {
                     req_id: launch.req_id.0,
                     run_id: launch.run_id.0,
-                    exe_path: launch.exe_path,
-                    args: launch.args,
-                    working_dir: launch.working_dir,
-                };
-                if self.tcp.send_normal(&frame.encode(), now_ns) {
+                    exe_path: launch.exe_path.clone(),
+                    args: launch.args.clone(),
+                    working_dir: launch.working_dir.clone(),
+                }
+                .encode();
+                if self.tcp.send_normal(&encoded, now_ns) {
+                    let _ = self.ctrl.pop_ready_launch();
                     self.launches_sent = self.launches_sent.saturating_add(1);
+                } else {
+                    break;
                 }
             }
 
             if let Some(b) = binding {
                 for _ in 0..32 {
+                    if !self.tcp.can_send_urgent() {
+                        break;
+                    }
                     let Some(ev) = live_window::poll_event_v2(b) else {
                         break;
                     };
@@ -577,10 +604,13 @@ impl WinAgentHost {
                         if let Some(link) =
                             self.local_to_host.iter().find(|l| l.host_id == *survived)
                         {
+                            let min_commit_seq = binding
+                                .map_or(0, |b| live_window::v2_newest_commit_seq(b, link.host_id));
                             let mapped = AgentFrame::WinMapped {
                                 local_win_id: link.local_win_id,
                                 host_id: link.host_id.0,
                                 host_token: link.host_token,
+                                min_commit_seq,
                             };
                             let _ = self.tcp.send_urgent(&mapped.encode(), now_ns);
                         }
@@ -668,6 +698,7 @@ impl WinAgentHost {
                             local_win_id: meta.local_win_id,
                             host_id: host_id.0,
                             host_token,
+                            min_commit_seq: 0,
                         };
                         let _ = self.tcp.send_urgent(&reply.encode(), now_ns);
                         kprintln!(

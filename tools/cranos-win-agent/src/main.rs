@@ -22,11 +22,11 @@ fn main() {
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
     use cranos_win_agent::proto::{
-        AGENT_STREAM_MAGIC, FrameEncoding, GuestSessionState, HostFrame, HostFrameDecoder,
+        AGENT_STREAM_MAGIC, GuestSessionState, HostFrame, HostFrameDecoder, META_FLAG_CSD,
         META_FLAG_RESIZABLE, META_OP_MAP, META_OP_UNMAP, META_OP_UPDATE, WindowContinuityProof,
         WindowMetaV2, copy_c_utf8, encode_heartbeat_ack, encode_hello, encode_launch_failed,
-        encode_launch_started, encode_rle_bgra, encode_run_exited, encode_session_state,
-        encode_win_frame, encode_win_meta,
+        encode_launch_started, encode_run_exited, encode_session_state, encode_win_frame,
+        encode_win_meta, select_wire_frame,
     };
 
     use win32::{
@@ -35,12 +35,15 @@ fn main() {
     };
 
     let mut addr = String::from("10.77.0.1:47701");
+    let mut include_unmanaged = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--addr"
             && let Some(v) = args.next()
         {
             addr = v;
+        } else if arg == "--include-unmanaged" {
+            include_unmanaged = true;
         }
     }
 
@@ -69,11 +72,12 @@ fn main() {
     let mut boot_nonce: u64 = 0xA6E1_0001;
     let mut backoff_ms: u64 = 250;
 
-    // Seed any surviving windows stamped with `CRANOS_WIN_TOKEN` before initial `Hello` so even
-    // a freshly restarted agent process reconciles surviving HostWindowIds cleanly!
+    // Seed any surviving managed windows stamped with `CRANOS_RUN_ID` + `CRANOS_WIN_TOKEN`
+    // before initial `Hello` so a freshly restarted helper process reconciles surviving
+    // HostWindowIds AND preserves their app run_id without pulling in unrelated desktop windows!
     {
         let pid_map = runs.pid_to_run_map();
-        let mut initial = enumerate_visible_windows(&pid_map);
+        let mut initial = enumerate_visible_windows(&pid_map, include_unmanaged);
         initial.sort_by_key(|d| u8::from(d.owner_hwnd != 0));
         for d in initial {
             let local_id = (d.proof.win_token_prop & 0xFFFF_FFFF) as u32;
@@ -179,6 +183,7 @@ fn main() {
                     HostFrame::WinMapped {
                         local_win_id,
                         host_token,
+                        min_commit_seq,
                         ..
                     } => {
                         if let Some(&hwnd) = hwnd_by_local.get(&local_win_id)
@@ -186,6 +191,9 @@ fn main() {
                         {
                             tw.host_token = host_token;
                             tw.map_sent = true;
+                            // Resume commit_seq strictly past the host's last accepted seq so the
+                            // first fresh paint after a helper restart is accepted immediately!
+                            tw.commit_seq = tw.commit_seq.max(min_commit_seq);
                             tw.last_frame_hash = 0;
                         }
                     }
@@ -248,7 +256,8 @@ fn main() {
                     }
 
                     let pid_map = runs.pid_to_run_map();
-                    let mut discovered: Vec<DiscoveredWin> = enumerate_visible_windows(&pid_map);
+                    let mut discovered: Vec<DiscoveredWin> =
+                        enumerate_visible_windows(&pid_map, include_unmanaged);
                     // Ensure owners are mapped before owned modal dialogs so parent_local_id resolves.
                     discovered.sort_by_key(|d| u8::from(d.owner_hwnd != 0));
                     let seen: HashSet<u64> = discovered.iter().map(|d| d.hwnd).collect();
@@ -289,7 +298,9 @@ fn main() {
                         } else {
                             0
                         };
-                        let flags = if d.resizable { META_FLAG_RESIZABLE } else { 0 };
+                        // `PrintWindow` captures the full Win32 decorated window frame, so mark
+                        // `META_FLAG_CSD` to avoid double titlebars and cursor-coordinate offset.
+                        let flags = META_FLAG_CSD | if d.resizable { META_FLAG_RESIZABLE } else { 0 };
                         if let Some(tw) = windows_by_hwnd.get_mut(&d.hwnd) {
                             if tw.host_token == 0 {
                                 if !tw.map_sent {
@@ -400,23 +411,21 @@ fn main() {
                     if tw.host_token == 0 || cap.hash == tw.last_frame_hash {
                         continue;
                     }
+                    let Some((fw, fh, enc, data)) =
+                        select_wire_frame(cap.width, cap.height, &cap.bgra)
+                    else {
+                        continue;
+                    };
                     tw.last_frame_hash = cap.hash;
                     tw.commit_seq = tw.commit_seq.saturating_add(1);
-                    let rle = encode_rle_bgra(&cap.bgra);
-                    let (enc, data): (FrameEncoding, &[u8]) =
-                        if !rle.is_empty() && rle.len() < cap.bgra.len() {
-                            (FrameEncoding::RleBgra, &rle)
-                        } else {
-                            (FrameEncoding::RawBgra, &cap.bgra)
-                        };
                     tx_queue.extend_from_slice(&encode_win_frame(
                         tw.local_win_id,
                         tw.host_token,
                         tw.commit_seq,
-                        cap.width,
-                        cap.height,
+                        fw,
+                        fh,
                         enc,
-                        data,
+                        &data,
                     ));
                 }
             }

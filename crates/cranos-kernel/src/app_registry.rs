@@ -16,10 +16,8 @@ use cranos_runtime::app_model::{
     apply_saved_app_overrides, resolve_linux_placement, resolve_wine_placement, sanitize_id,
     LinuxIds, synthesize_linux_catalog,
 };
-use cranos_runtime::system_config::BuiltinBootApp;
-use cranos_runtime::win_lifecycle::{
-    ActiveWindowsBacking, WindowsReuseDecision, check_running_windows_reuse,
-};
+use cranos_runtime::system_config::{BuiltinBootApp, LaunchPersistence};
+use cranos_runtime::win_lifecycle::{WindowsReuseDecision, check_running_windows_reuse};
 
 use crate::desktop::AppId;
 use crate::sync::SpinMutex;
@@ -529,36 +527,70 @@ pub fn launch_app(
             Ok(format!("Opened {}", app.label))
         }
         AppBackend::Windows11Vm => {
-            let (profile_id, is_shared) = match &app.container_target {
-                ContainerTarget::Dedicated => (format!("win11_ded_{}", app.id), false),
-                ContainerTarget::Assigned(p) => (p.clone(), true),
-                ContainerTarget::AnyShared => (String::from("win11_shared"), true),
-            };
-            let requested_backing = if is_shared {
-                ActiveWindowsBacking::managed_shared(
-                    profile_id,
-                    "vol0:/cranos/win11.img",
-                    "default",
-                    "unpinned",
-                )
-            } else {
-                ActiveWindowsBacking::managed_dedicated(
-                    profile_id,
-                    "vol0:/cranos/win11.img",
-                    "default",
-                    "unpinned",
-                )
-            };
             let win_exe = host_path_to_windows_exe(&app.command);
+            if win_exe.trim().is_empty() {
+                return Err(format!(
+                    "Application '{}' has no Windows executable command configured.",
+                    app.label
+                ));
+            }
+            let (profile_id, is_shared, overlay_id, image_path) = match &app.container_target {
+                ContainerTarget::Dedicated => {
+                    let pid = format!("win11_ded_{}", app.id);
+                    let ov = format!("{pid}.overlay");
+                    (pid, false, ov, String::from("vol0:/cranos/win11.img"))
+                }
+                ContainerTarget::Assigned(p) => {
+                    let prof = profiles.iter().find(|pr| pr.id == *p);
+                    let temporary = prof
+                        .is_some_and(|pr| pr.persistence == LaunchPersistence::Temporary);
+                    let img = prof
+                        .map(|pr| pr.image.trim())
+                        .filter(|s| s.ends_with(".img") && !s.is_empty())
+                        .unwrap_or("vol0:/cranos/win11.img");
+                    let ov = if temporary {
+                        format!("ephemeral:{p}")
+                    } else {
+                        format!("{p}.overlay")
+                    };
+                    (p.clone(), true, ov, String::from(img))
+                }
+                ContainerTarget::AnyShared => {
+                    let prof = profiles.iter().find(|pr| {
+                        pr.shared && pr.image.to_ascii_lowercase().contains("win")
+                    });
+                    let pid = prof.map_or_else(|| String::from("win11_shared"), |pr| pr.id.clone());
+                    let temporary = prof
+                        .is_some_and(|pr| pr.persistence == LaunchPersistence::Temporary);
+                    let img = prof
+                        .map(|pr| pr.image.trim())
+                        .filter(|s| s.ends_with(".img") && !s.is_empty())
+                        .unwrap_or("vol0:/cranos/win11.img");
+                    let ov = if temporary {
+                        format!("ephemeral:{pid}")
+                    } else {
+                        format!("{pid}.overlay")
+                    };
+                    (pid, true, ov, String::from(img))
+                }
+            };
+            let requested_backing = crate::svm_uefi::resolve_managed_image_backing(
+                &profile_id,
+                &image_path,
+                &overlay_id,
+                is_shared,
+                true,
+            )?;
             let active_backing = crate::svm_uefi::active_backing_mode();
             match check_running_windows_reuse(active_backing.as_ref(), &requested_backing) {
                 Ok(WindowsReuseDecision::ReuseActive) => {
-                    let _ = crate::win_agent_host::enqueue_app_launch(
+                    crate::win_agent_host::enqueue_app_launch(
                         app.label.clone(),
                         win_exe,
                         Vec::new(),
                         String::new(),
-                    );
+                        false,
+                    )?;
                     let mut s = shared.borrow_mut();
                     s.desktop.open_or_focus(AppId::Guest);
                     s.notify();
@@ -572,16 +604,9 @@ pub fn launch_app(
                     "OVMF.fd not found in /cranos/OVMF.fd — stage UEFI firmware to launch Windows 11 VM",
                 ));
             }
-            // Never silently fall back to `disk:auto` (which exposes every physical NVMe drive)
-            // when launching an individual Windows app: require an explicit provisioned image.
-            if ext4::OpenFile::open("vol0:/cranos/win11.img").is_err() {
-                return Err(String::from(
-                    "Windows 11 managed image (/cranos/win11.img) is not provisioned. Import Windows into /cranos/win11.img or open the explicit temporary Physical Windows Desktop instead.",
-                ));
-            }
             crate::svm_uefi::spawn_background(crate::svm_uefi::UefiVmLaunchConfig {
                 firmware_path: None,
-                disk_spec: Some(String::from("vol0:/cranos/win11.img")),
+                disk_spec: Some(image_path),
                 mem_mib: 4096,
                 max_ms: 0,
                 open_window: true,
@@ -589,12 +614,13 @@ pub fn launch_app(
                 agent_mode: true,
                 backing_override: Some(requested_backing),
             })?;
-            let _ = crate::win_agent_host::enqueue_app_launch(
+            crate::win_agent_host::enqueue_app_launch(
                 app.label.clone(),
                 win_exe,
                 Vec::new(),
                 String::new(),
-            );
+                true,
+            )?;
             let mut s = shared.borrow_mut();
             s.desktop.open_or_focus(AppId::Guest);
             s.notify();

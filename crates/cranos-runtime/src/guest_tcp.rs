@@ -205,6 +205,11 @@ impl LocalTcpServer {
         self.out_ipv4.clear();
     }
 
+    /// Returns `true` when the urgent outbound queue can accept another control/input frame.
+    pub fn can_send_urgent(&self) -> bool {
+        self.is_connected() && self.urgent_queue.len() < 256
+    }
+
     /// Enqueues an urgent control/input/close frame ahead of any unsent bulk data and flushes
     /// immediately into outbound TCP segments.
     pub fn send_urgent(&mut self, data: &[u8], now_ns: u64) -> bool {

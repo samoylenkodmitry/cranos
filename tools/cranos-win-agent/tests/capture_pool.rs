@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
 use cranos_win_agent::proto::{
-    FrameEncoding, HostFrame, HostFrameDecoder, encode_rle_bgra, fnv1a_64,
+    FrameEncoding, HostFrame, HostFrameDecoder, MAX_PIXEL_PAYLOAD, WIN_FRAME_PREFIX_BYTES,
+    WIN32_MOUSEEVENTF_HWHEEL, WIN32_MOUSEEVENTF_WHEEL, encode_rle_bgra, fnv1a_64,
+    select_wire_frame, translate_wheel_event,
 };
 
 #[test]
@@ -130,5 +132,67 @@ fn agent_rle_and_host_frame_decoder_handle_splits() {
             agent_gen: 7,
             caps: 0x3F
         })
+    );
+
+    // Feed a WinMapped carrying `min_commit_seq = 42` for surviving-surface resumption.
+    let mut wm = Vec::new();
+    wm.extend_from_slice(&5u16.to_le_bytes()); // MSG_WIN_MAPPED
+    wm.extend_from_slice(&0u16.to_le_bytes());
+    wm.extend_from_slice(&32u32.to_le_bytes());
+    wm.extend_from_slice(&3u32.to_le_bytes());
+    wm.extend_from_slice(&0u32.to_le_bytes());
+    wm.extend_from_slice(&100u64.to_le_bytes());
+    wm.extend_from_slice(&0xDEAD_BEEFu64.to_le_bytes());
+    wm.extend_from_slice(&42u64.to_le_bytes());
+    dec.push(&wm);
+    assert_eq!(
+        dec.pop().unwrap(),
+        Some(HostFrame::WinMapped {
+            local_win_id: 3,
+            host_id: 100,
+            host_token: 0xDEAD_BEEF,
+            min_commit_seq: 42
+        })
+    );
+}
+
+#[test]
+fn wheel_translation_covers_all_four_directions_and_counts() {
+    // 4 = vertical up (+120/notch), 5 = vertical down (-120/notch)
+    assert_eq!(translate_wheel_event(4, 1), Some((WIN32_MOUSEEVENTF_WHEEL, 120)));
+    assert_eq!(translate_wheel_event(4, 3), Some((WIN32_MOUSEEVENTF_WHEEL, 360)));
+    assert_eq!(translate_wheel_event(5, 1), Some((WIN32_MOUSEEVENTF_WHEEL, -120)));
+    assert_eq!(translate_wheel_event(5, 2), Some((WIN32_MOUSEEVENTF_WHEEL, -240)));
+    // 6 = horizontal left (-120/notch), 7 = horizontal right (+120/notch)
+    assert_eq!(translate_wheel_event(6, 1), Some((WIN32_MOUSEEVENTF_HWHEEL, -120)));
+    assert_eq!(translate_wheel_event(6, 4), Some((WIN32_MOUSEEVENTF_HWHEEL, -480)));
+    assert_eq!(translate_wheel_event(7, 1), Some((WIN32_MOUSEEVENTF_HWHEEL, 120)));
+    assert_eq!(translate_wheel_event(7, 5), Some((WIN32_MOUSEEVENTF_HWHEEL, 600)));
+    // Count clamping (0 -> 1, >32 -> 32) and unknown direction rejection.
+    assert_eq!(translate_wheel_event(4, 0), Some((WIN32_MOUSEEVENTF_WHEEL, 120)));
+    assert_eq!(translate_wheel_event(5, 99), Some((WIN32_MOUSEEVENTF_WHEEL, -3840)));
+    assert_eq!(translate_wheel_event(0, 1), None);
+    assert_eq!(translate_wheel_event(8, 1), None);
+}
+
+#[test]
+fn large_incompressible_3000x1600_frame_stays_within_16_mib_wire_cap() {
+    // Alternating pixels prevent RLE compression (3000 * 1600 * 4 = 19,200,000 bytes > 16 MiB).
+    let w = 3000u32;
+    let h = 1600u32;
+    let mut bgra = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for i in 0..(w as usize) * (h as usize) {
+        if i % 2 == 0 {
+            bgra.extend_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+        } else {
+            bgra.extend_from_slice(&[0xE0, 0xD0, 0xC0, 0xFF]);
+        }
+    }
+    let (fw, fh, _enc, data) = select_wire_frame(w, h, &bgra).expect("bounded wire frame");
+    assert!(fw > 0 && fh > 0 && fw <= w && fh <= h);
+    assert!(
+        WIN_FRAME_PREFIX_BYTES + data.len() <= MAX_PIXEL_PAYLOAD,
+        "wire payload {} exceeds 16 MiB cap",
+        WIN_FRAME_PREFIX_BYTES + data.len()
     );
 }

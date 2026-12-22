@@ -152,6 +152,9 @@ pub enum AgentFrame {
         local_win_id: u32,
         host_id: u64,
         host_token: u64,
+        /// Highest `commit_seq` already accepted by the host for this surviving surface (`0` on
+        /// fresh map). Reconnecting/restarted agents resume strictly at `min_commit_seq + 1`.
+        min_commit_seq: u64,
     },
     WinFrame {
         local_win_id: u32,
@@ -356,11 +359,13 @@ impl AgentFrame {
                 local_win_id,
                 host_id,
                 host_token,
+                min_commit_seq,
             } => {
                 payload.extend_from_slice(&local_win_id.to_le_bytes());
                 payload.extend_from_slice(&0u32.to_le_bytes());
                 payload.extend_from_slice(&host_id.to_le_bytes());
                 payload.extend_from_slice(&host_token.to_le_bytes());
+                payload.extend_from_slice(&min_commit_seq.to_le_bytes());
                 MSG_WIN_MAPPED
             }
             Self::WinFrame {
@@ -549,6 +554,7 @@ impl AgentFrame {
                 let _pad = c.u32().ok_or(StreamError::MalformedPayload)?;
                 let host_id = c.u64().ok_or(StreamError::MalformedPayload)?;
                 let host_token = c.u64().ok_or(StreamError::MalformedPayload)?;
+                let min_commit_seq = c.u64().ok_or(StreamError::MalformedPayload)?;
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
@@ -556,6 +562,7 @@ impl AgentFrame {
                     local_win_id,
                     host_id,
                     host_token,
+                    min_commit_seq,
                 })
             }
             MSG_WIN_FRAME => {

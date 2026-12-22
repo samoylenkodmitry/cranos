@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_win_agent::proto::{
     EV_BUTTON, EV_CLOSE_REQUEST, EV_FOCUS, EV_KEY, EV_MOTION, EV_RESIZE, EV_WHEEL,
     GuestSessionState, MODAL_SCOPE_NONE, MODAL_SCOPE_WINDOW, WIN_KIND_DIALOG, WIN_KIND_NORMAL,
-    WindowContinuityProof, fnv1a_64,
+    WindowContinuityProof, fnv1a_64, translate_wheel_event,
 };
 
 pub type BOOL = i32;
@@ -796,13 +796,43 @@ fn get_or_stamp_win_token(hwnd: HWND) -> u64 {
     }
 }
 
+fn get_win_run_id_prop(hwnd: HWND) -> u64 {
+    let prop_name = to_wide_nul("CRANOS_RUN_ID");
+    unsafe { GetPropW(hwnd, prop_name.as_ptr()) as usize as u64 }
+}
+
+fn stamp_win_run_id_prop(hwnd: HWND, run_id: u64) {
+    if run_id == 0 {
+        return;
+    }
+    let prop_name = to_wide_nul("CRANOS_RUN_ID");
+    unsafe {
+        if (GetPropW(hwnd, prop_name.as_ptr()) as usize as u64) != run_id {
+            let _ = SetPropW(hwnd, prop_name.as_ptr(), run_id as usize as HANDLE);
+        }
+    }
+}
+
 unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let out = unsafe { &mut *(lparam as *mut Vec<HWND>) };
     out.push(hwnd);
     TRUE
 }
 
-pub fn enumerate_visible_windows(pid_to_run: &HashMap<u32, u64>) -> Vec<DiscoveredWin> {
+/// Enumerates visible top-level and dialog windows belonging to CranOS-managed runs.
+///
+/// Attribution order:
+/// 1. Live per-`run_id` Job Object PID map (`pid_to_run`).
+/// 2. Persisted `CRANOS_RUN_ID` HWND property (survives a fresh helper process restart when
+///    `pid_to_run` starts empty!).
+/// 3. Owner HWND's live/persisted `run_id` (for owned modal/helper dialogs).
+///
+/// Unrelated desktop windows (`run_id == 0`) are excluded unless `include_unmanaged` is explicitly
+/// requested for diagnostics.
+pub fn enumerate_visible_windows(
+    pid_to_run: &HashMap<u32, u64>,
+    include_unmanaged: bool,
+) -> Vec<DiscoveredWin> {
     let mut hwnds: Vec<HWND> = Vec::new();
     unsafe {
         let _ = EnumWindows(enum_windows_cb, (&mut hwnds as *mut Vec<HWND>) as LPARAM);
@@ -811,9 +841,13 @@ pub fn enumerate_visible_windows(pid_to_run: &HashMap<u32, u64>) -> Vec<Discover
     let mut out = Vec::new();
     for hwnd in hwnds {
         unsafe {
-            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            // Keep minimized (`IsIconic`) managed windows enumerated so their Dock task entry
+            // stays alive and clicking it can invoke `ShowWindow(SW_RESTORE)` via `EV_FOCUS`;
+            // pixel capture skips iconic windows while preserving the last presented frame.
+            if IsWindowVisible(hwnd) == 0 {
                 continue;
             }
+            let iconic = IsIconic(hwnd) != 0;
             let style = GetWindowLongW(hwnd, GWL_STYLE) as DWORD;
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as DWORD;
             if (style & WS_VISIBLE) == 0 || (style & WS_CHILD) != 0 {
@@ -851,14 +885,34 @@ pub fn enumerate_visible_windows(pid_to_run: &HashMap<u32, u64>) -> Vec<Discover
             if (ex_style & WS_EX_TOOLWINDOW) != 0 && owner.is_null() {
                 continue;
             }
-            let mut rect = RECT::default();
-            if GetWindowRect(hwnd, &mut rect) == 0 {
+            let mut run_id = pid_to_run
+                .get(&pid)
+                .copied()
+                .unwrap_or_else(|| get_win_run_id_prop(hwnd));
+            if run_id == 0 && !owner.is_null() {
+                let mut owner_pid: DWORD = 0;
+                let _ = GetWindowThreadProcessId(owner, &mut owner_pid);
+                run_id = pid_to_run
+                    .get(&owner_pid)
+                    .copied()
+                    .unwrap_or_else(|| get_win_run_id_prop(owner));
+            }
+            if run_id == 0 && !include_unmanaged {
                 continue;
             }
-            let w = rect.right - rect.left;
-            let h = rect.bottom - rect.top;
-            if w < 16 || h < 16 {
-                continue;
+            if run_id != 0 {
+                stamp_win_run_id_prop(hwnd, run_id);
+            }
+            let mut rect = RECT::default();
+            if !iconic {
+                if GetWindowRect(hwnd, &mut rect) == 0 {
+                    continue;
+                }
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                if w < 16 || h < 16 {
+                    continue;
+                }
             }
             let mut title_buf = [0u16; 128];
             let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
@@ -890,7 +944,6 @@ pub fn enumerate_visible_windows(pid_to_run: &HashMap<u32, u64>) -> Vec<Discover
 
             let (create_100ns, exe_name) = process_create_time_and_name(pid);
             let win_token_prop = get_or_stamp_win_token(hwnd);
-            let run_id = pid_to_run.get(&pid).copied().unwrap_or(0);
             out.push(DiscoveredWin {
                 hwnd: hwnd as usize as u64,
                 owner_hwnd,
@@ -1130,7 +1183,9 @@ pub fn dispatch_win_event(hwnd_raw: u64, kind: u16, a: u32, b: u32) {
             }
         }
         EV_WHEEL => {
-            let delta = (b as i16 as i32) * 120;
+            let Some((dw_flags, delta)) = translate_wheel_event(a, b) else {
+                return;
+            };
             let inp = INPUT {
                 kind: INPUT_MOUSE,
                 u: INPUT_UNION {
@@ -1138,7 +1193,7 @@ pub fn dispatch_win_event(hwnd_raw: u64, kind: u16, a: u32, b: u32) {
                         dx: 0,
                         dy: 0,
                         mouseData: delta as DWORD,
-                        dwFlags: MOUSEEVENTF_WHEEL,
+                        dwFlags: dw_flags,
                         time: 0,
                         dwExtraInfo: 0,
                     },

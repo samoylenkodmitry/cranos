@@ -103,10 +103,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - run: rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-pc-windows-gnu
       - run: python3 scripts/audit_sass.py
       - run: cargo +nightly test --locked --manifest-path tools/native-rustc/assembler/Cargo.toml
       - run: cargo +nightly test --locked --manifest-path tools/cranos-win-agent/Cargo.toml
+      - run: cargo +nightly check --locked --target x86_64-pc-windows-gnu --all-targets --manifest-path tools/cranos-win-agent/Cargo.toml
       - run: cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-boot-info
       - run: python3 scripts/test_source_store.py
       - name: Link generated button code at the sandbox address

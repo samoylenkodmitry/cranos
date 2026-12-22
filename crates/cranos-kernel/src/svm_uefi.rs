@@ -50,7 +50,9 @@ use cranos_runtime::vlapic::{
     APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, VcpuEntryAction, VcpuHltController, VirtualLapic,
     X2APIC_MSR_BASE, X2APIC_MSR_END, pci_msi_ipi_dest,
 };
-use cranos_runtime::win_lifecycle::{ActiveWindowsBacking, classify_uefi_disk_spec};
+use cranos_runtime::win_lifecycle::{
+    ActiveWindowsBacking, classify_uefi_disk_spec_with_mode,
+};
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
     FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
@@ -98,6 +100,7 @@ const DEBUG_SNAPSHOT_INTERVAL_NS: u64 = 250_000_000; // Throttle heavy guest-mem
 const DEFAULT_FIRMWARE_PATH: &str = "vol0:/cranos/OVMF.fd";
 
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
+static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_ACTIVE_BACKING: SpinMutex<Option<ActiveWindowsBacking>> = SpinMutex::new(None);
@@ -120,6 +123,52 @@ pub fn last_error() -> String {
 /// Returns `true` while a UEFI / Windows 11 guest VM is actively executing.
 pub fn is_running() -> bool {
     UEFI_RUNNING.load(Ordering::Acquire) || UEFI_BG_TASK.lock().is_some()
+}
+
+/// Returns `true` while the running (or spawning) UEFI / Windows 11 VM has the VM-private
+/// multi-window agent endpoint enabled.
+pub fn is_agent_mode_enabled() -> bool {
+    is_running() && UEFI_AGENT_MODE.load(Ordering::Acquire)
+}
+
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn managed_image_rev_tag(file: &mut crate::ext4::OpenFile) -> String {
+    let mut hdr = [0u8; 4096];
+    let _ = read_ext4_range(file, 0, &mut hdr);
+    format!("len={}:hdr={:016x}", file.size(), fnv1a_64_bytes(&hdr))
+}
+
+/// Resolves the live [`ActiveWindowsBacking`] for a managed Windows disk image by probing its
+/// actual size and MBR/GPT header fingerprint on storage.
+pub fn resolve_managed_image_backing(
+    profile_id: &str,
+    image_path: &str,
+    overlay_id: &str,
+    shared: bool,
+    agent_enabled: bool,
+) -> Result<ActiveWindowsBacking, String> {
+    let mut file = crate::ext4::OpenFile::open(image_path).map_err(|_| {
+        format!(
+            "Windows 11 managed image ({image_path}) is not provisioned. Import Windows into {image_path} or open the explicit temporary Physical Windows Desktop instead."
+        )
+    })?;
+    let rev_tag = managed_image_rev_tag(&mut file);
+    Ok(ActiveWindowsBacking::ManagedImage {
+        profile_id: String::from(profile_id),
+        image_path: String::from(image_path),
+        overlay_id: String::from(overlay_id),
+        base_rev_tag: rev_tag,
+        shared,
+        agent_enabled,
+    })
 }
 
 /// Returns the active backing classification (`ManagedImage(path)` vs `PhysicalOrMixed`) if a
@@ -162,11 +211,13 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let backing = cfg
         .backing_override
         .clone()
-        .unwrap_or_else(|| classify_uefi_disk_spec(cfg.disk_spec.as_deref()));
+        .unwrap_or_else(|| classify_uefi_disk_spec_with_mode(cfg.disk_spec.as_deref(), cfg.agent_mode));
     *UEFI_ACTIVE_BACKING.lock() = Some(backing);
+    UEFI_AGENT_MODE.store(cfg.agent_mode, Ordering::Release);
     let fut = Box::pin(async move {
         if let Err(err) = boot_uefi_vm_http(cfg).await {
             *UEFI_ACTIVE_BACKING.lock() = None;
+            UEFI_AGENT_MODE.store(false, Ordering::Release);
             let mut st = UEFI_STATUS.lock();
             st.running = false;
             st.last_error = err.clone();
@@ -566,6 +617,7 @@ struct RunningFlagGuard;
 impl Drop for RunningFlagGuard {
     fn drop(&mut self) {
         UEFI_RUNNING.store(false, Ordering::Release);
+        UEFI_AGENT_MODE.store(false, Ordering::Release);
         UEFI_STOP_REQ.store(false, Ordering::Release);
         *UEFI_ACTIVE_BACKING.lock() = None;
         crate::win_agent_host::clear_global_state();
@@ -759,12 +811,21 @@ impl UefiDiskSet {
         self.budget.fatal_reject()
     }
 
-    /// Derives the exact reuse classification from the parsed and opened NVMe namespace set.
-    fn active_backing(&self, raw_spec: Option<&str>) -> ActiveWindowsBacking {
+    /// Derives the exact reuse classification from the parsed and opened NVMe namespace set,
+    /// including live image size + header revision fingerprint and agent capability.
+    fn active_backing(&mut self, raw_spec: Option<&str>, agent_enabled: bool) -> ActiveWindowsBacking {
         if self.namespaces.len() == 1
-            && let UefiDiskBacking::FileCow { path, .. } = &self.namespaces[0]
+            && let UefiDiskBacking::FileCow { path, file, .. } = &mut self.namespaces[0]
         {
-            ActiveWindowsBacking::managed_shared("win11_shared", path.clone(), "default", "unpinned")
+            let rev_tag = managed_image_rev_tag(file);
+            ActiveWindowsBacking::ManagedImage {
+                profile_id: String::from("win11_shared"),
+                image_path: path.clone(),
+                overlay_id: String::from("win11_shared.overlay"),
+                base_rev_tag: rev_tag,
+                shared: true,
+                agent_enabled,
+            }
         } else {
             ActiveWindowsBacking::LegacyWholeDisk {
                 disk_spec: String::from(raw_spec.unwrap_or("").trim()),
@@ -1960,10 +2021,11 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         return Err(String::from("A UEFI / Windows VM is already running (POST /vm/uefi/stop first)."));
     }
     let _running_guard = RunningFlagGuard;
+    UEFI_AGENT_MODE.store(agent_mode, Ordering::Release);
     *UEFI_ACTIVE_BACKING.lock() = Some(
         cfg.backing_override
             .clone()
-            .unwrap_or_else(|| classify_uefi_disk_spec(disk_spec)),
+            .unwrap_or_else(|| classify_uefi_disk_spec_with_mode(disk_spec, agent_mode)),
     );
     UEFI_STOP_REQ.store(false, Ordering::Release);
     UEFI_GRACEFUL_SHUTDOWN_REQ.store(false, Ordering::Release);
@@ -1983,7 +2045,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
     *UEFI_ACTIVE_BACKING.lock() = Some(
         cfg.backing_override
             .clone()
-            .unwrap_or_else(|| disk.active_backing(disk_spec)),
+            .unwrap_or_else(|| disk.active_backing(disk_spec, agent_mode)),
     );
     let mem_mib = mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
     let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
@@ -2825,7 +2887,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         }
         if poll_host_net
             || exec.eth_bridge.has_local_rx()
-            || agent_host.has_outbound_tcp()
+            || agent_host.has_pending_work()
             || e1000_rx_refilled
         {
             if let Some(tcp) = agent_host.tcp_opt_mut() {

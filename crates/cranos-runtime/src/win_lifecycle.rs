@@ -648,6 +648,24 @@ impl WindowsEnvController {
         req_id
     }
 
+    /// Peeks the next queued app launch ONLY when the session is unlocked and [`EnvPhase::Ready`].
+    /// Callers must call [`Self::pop_ready_launch`] only after the wire send succeeds so TX
+    /// backpressure never silently drops a pending launch.
+    pub fn peek_ready_launch(&self) -> Option<&PendingAppLaunch> {
+        if !matches!(self.phase, EnvPhase::Ready { .. }) {
+            return None;
+        }
+        self.queued_launches.first()
+    }
+
+    /// Removes the front queued app launch once it has been accepted by the transport.
+    pub fn pop_ready_launch(&mut self) -> Option<PendingAppLaunch> {
+        if !matches!(self.phase, EnvPhase::Ready { .. }) || self.queued_launches.is_empty() {
+            return None;
+        }
+        Some(self.queued_launches.remove(0))
+    }
+
     /// Drains queued app launches ONLY when the session is unlocked and [`EnvPhase::Ready`].
     pub fn drain_ready_launches(&mut self) -> Vec<PendingAppLaunch> {
         if !matches!(self.phase, EnvPhase::Ready { .. }) {
@@ -1073,28 +1091,32 @@ impl WindowsEnvController {
 /// Parsed backing and profile identity of an actively running UEFI/Windows VM instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveWindowsBacking {
-    /// CranOS-managed Windows image bound to an exact profile, overlay, base revision, and sharing mode.
+    /// CranOS-managed Windows image bound to an exact profile, overlay, base revision, sharing
+    /// mode, and whether the VM-private multi-window agent endpoint is active.
     ManagedImage {
         profile_id: String,
         image_path: String,
         overlay_id: String,
         base_rev_tag: String,
         shared: bool,
+        agent_enabled: bool,
     },
-    /// Temporary physical partition backing bound to an exact profile, partition, overlay, and sharing mode.
+    /// Temporary physical partition backing bound to an exact profile, partition, overlay,
+    /// sharing mode, and agent capability.
     PhysicalPartitionEphemeral {
         profile_id: String,
         disk_id: u32,
         partition_guid: [u8; 16],
         overlay_id: String,
         shared: bool,
+        agent_enabled: bool,
     },
     /// Explicitly selected whole-disk/mixed desktop VM (never silently reused by individual app launches).
     LegacyWholeDisk { disk_spec: String },
 }
 
 impl ActiveWindowsBacking {
-    /// Convenience constructor for a shared managed image with default profile/overlay metadata.
+    /// Convenience constructor for an agent-enabled shared managed image.
     pub fn managed_shared(
         profile_id: impl Into<String>,
         image_path: impl Into<String>,
@@ -1107,10 +1129,28 @@ impl ActiveWindowsBacking {
             overlay_id: overlay_id.into(),
             base_rev_tag: base_rev_tag.into(),
             shared: true,
+            agent_enabled: true,
         }
     }
 
-    /// Convenience constructor for a dedicated managed image (never shared with another launch).
+    /// Convenience constructor for a desktop-only (no agent) managed image VM.
+    pub fn managed_desktop_only(
+        profile_id: impl Into<String>,
+        image_path: impl Into<String>,
+        overlay_id: impl Into<String>,
+        base_rev_tag: impl Into<String>,
+    ) -> Self {
+        Self::ManagedImage {
+            profile_id: profile_id.into(),
+            image_path: image_path.into(),
+            overlay_id: overlay_id.into(),
+            base_rev_tag: base_rev_tag.into(),
+            shared: true,
+            agent_enabled: false,
+        }
+    }
+
+    /// Convenience constructor for an agent-enabled dedicated managed image (never shared).
     pub fn managed_dedicated(
         profile_id: impl Into<String>,
         image_path: impl Into<String>,
@@ -1123,6 +1163,7 @@ impl ActiveWindowsBacking {
             overlay_id: overlay_id.into(),
             base_rev_tag: base_rev_tag.into(),
             shared: false,
+            agent_enabled: true,
         }
     }
 }
@@ -1146,6 +1187,14 @@ fn is_physical_disk_token(tok: &str) -> bool {
 /// `auto` (any case), `disk:*`, `nvme*`, empty, and multi-disk/mixed comma lists classify as
 /// [`ActiveWindowsBacking::LegacyWholeDisk`].
 pub fn classify_uefi_disk_spec(disk_spec: Option<&str>) -> ActiveWindowsBacking {
+    classify_uefi_disk_spec_with_mode(disk_spec, false)
+}
+
+/// Classifies a raw UEFI VM `disk_spec` together with whether the VM-private agent endpoint is enabled.
+pub fn classify_uefi_disk_spec_with_mode(
+    disk_spec: Option<&str>,
+    agent_enabled: bool,
+) -> ActiveWindowsBacking {
     let Some(raw) = disk_spec.map(str::trim).filter(|s| !s.is_empty()) else {
         return ActiveWindowsBacking::LegacyWholeDisk {
             disk_spec: String::new(),
@@ -1169,9 +1218,10 @@ pub fn classify_uefi_disk_spec(disk_spec: Option<&str>) -> ActiveWindowsBacking 
     ActiveWindowsBacking::ManagedImage {
         profile_id: String::from("win11_shared"),
         image_path: String::from(parts[0]),
-        overlay_id: String::from("default"),
+        overlay_id: String::from("win11_shared.overlay"),
         base_rev_tag: String::from("unpinned"),
         shared: true,
+        agent_enabled,
     }
 }
 
@@ -1199,6 +1249,7 @@ pub fn check_running_windows_reuse(
                 overlay_id: ao,
                 base_rev_tag: ab,
                 shared: ash,
+                agent_enabled: a_ag,
             },
             ActiveWindowsBacking::ManagedImage {
                 profile_id: rp,
@@ -1206,8 +1257,19 @@ pub fn check_running_windows_reuse(
                 overlay_id: ro,
                 base_rev_tag: rb,
                 shared: rsh,
+                agent_enabled: r_ag,
             },
         ) => {
+            if *r_ag && !*a_ag {
+                return Err(
+                    "Busy: a desktop-only Windows 11 VM (without multi-window agent) is running; stop it before launching an individual Windows app.",
+                );
+            }
+            if *a_ag != *r_ag {
+                return Err(
+                    "Busy: a Windows 11 multi-window app VM is running; stop it before opening a desktop-only VM.",
+                );
+            }
             if !ash || !rsh {
                 return Err(
                     "Busy: a Windows 11 VM is already running; stop it before launching a dedicated Windows app.",
@@ -1228,6 +1290,7 @@ pub fn check_running_windows_reuse(
                 partition_guid: ag,
                 overlay_id: ao,
                 shared: ash,
+                agent_enabled: a_ag,
             },
             ActiveWindowsBacking::PhysicalPartitionEphemeral {
                 profile_id: rp,
@@ -1235,8 +1298,19 @@ pub fn check_running_windows_reuse(
                 partition_guid: rg,
                 overlay_id: ro,
                 shared: rsh,
+                agent_enabled: r_ag,
             },
         ) => {
+            if *r_ag && !*a_ag {
+                return Err(
+                    "Busy: a desktop-only temporary physical Windows VM (without multi-window agent) is running; stop it first.",
+                );
+            }
+            if *a_ag != *r_ag {
+                return Err(
+                    "Busy: a temporary physical Windows VM with a different agent mode is running; stop it first.",
+                );
+            }
             if !ash || !rsh {
                 return Err(
                     "Busy: a Windows 11 VM is already running; stop it before launching a dedicated Windows app.",

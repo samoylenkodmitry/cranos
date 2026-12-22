@@ -527,6 +527,14 @@ pub fn handle_meta_v2(id: Binding, raw: &[u8]) -> u64 {
     }
 }
 
+/// Returns the highest `commit_seq` accepted so far for `(id, host_id)` (`0` if none yet).
+pub fn v2_newest_commit_seq(id: Binding, host_id: HostWindowId) -> u64 {
+    let mut slot = windows();
+    slot.find(id)
+        .and_then(|w| w.v2.by_host_id(host_id))
+        .map_or(0, |s| s.newest_accepted_seq)
+}
+
 /// Pops the next targeted `HC_WINDOW_POLL_V2 (0xC4A0_0023)` event for session `id`.
 /// Returns `None` if the session has been retired so the guest exits cleanly.
 pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {

@@ -4460,6 +4460,7 @@ impl NetStack {
                     String::from(exe),
                     args,
                     String::from(cwd),
+                    false,
                 ) {
                     Ok(run_id) => format!("{{\"ok\":true,\"run_id\":{run_id}}}\n"),
                     Err(err) => format!("{{\"ok\":false,\"error\":{:?}}}\n", err),

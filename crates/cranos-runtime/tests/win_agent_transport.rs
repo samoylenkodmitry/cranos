@@ -1,16 +1,27 @@
+#[path = "../../../tools/cranos-win-agent/src/proto.rs"]
+#[allow(dead_code)]
+mod guest_proto;
+
+use cranos_runtime::focus_contract::{HostWindowId, WindowKind};
 use cranos_runtime::guest_eth::{
     ETHER_HDR_LEN, GATEWAY_IP_ADDR, GATEWAY_MAC, GUEST_IP, GUEST_MAC, GuestEthBridge,
     ipv4_checksum, ipv4_transport_checksum,
 };
 use cranos_runtime::guest_tcp::{LocalTcpServer, LocalTcpState, TcpEvent, WIN_AGENT_TCP_PORT};
+use cranos_runtime::surface::{BUTTON, FOCUS, KEY, MOTION, RESIZE, WHEEL};
 use cranos_runtime::win_agent_proto::{
     AGENT_PROTO_VERSION, AGENT_STREAM_MAGIC, AgentFrame, AgentStreamDecoder,
     CAP_HOST_FILE_GRANTS, FIRST_PROOF_HOST_CAPS, FrameEncoding, GuestSessionState, LaunchOutcome,
     MAX_CONTROL_PAYLOAD, MSG_HELLO, StreamError, decode_frame_to_rgba8, encode_rle_bgra,
 };
-use cranos_runtime::win_lifecycle::WindowContinuityProof;
-use cranos_runtime::focus_contract::WindowKind;
-use cranos_runtime::window_protocol_v2::{MetaOpV2, WM_V2_VERSION, WindowMetaV2};
+use cranos_runtime::win_lifecycle::{
+    AgentGen, EnvId, RunId, SessionGen, WindowContinuityProof, WindowsEnvController,
+};
+use cranos_runtime::window_protocol_v2::{
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, MetaOpV2, MetaResultV2, POINTER_LEAVE,
+    PRESENT_FLAG_OPAQUE, PixelFormatV2, PresentResultV2, PresentV2, WM_V2_VERSION, WindowMetaV2,
+    WindowSurfaceTableV2,
+};
 
 const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
@@ -491,4 +502,500 @@ fn frame_decoder_rejects_oversized_control_and_malformed_rle_bounds() {
         cdec.push_bytes(&frame.encode()).unwrap();
         assert_eq!(cdec.pop_frame().unwrap(), Some(frame));
     }
+}
+
+#[test]
+fn cross_module_host_and_guest_wire_and_event_constants_parity() {
+    // 1. Verify exact constant equality between host `surface`/`window_protocol_v2` and guest `proto.rs`.
+    assert_eq!(guest_proto::AGENT_STREAM_MAGIC, AGENT_STREAM_MAGIC);
+    assert_eq!(guest_proto::EV_MOTION, MOTION);
+    assert_eq!(guest_proto::EV_BUTTON, BUTTON);
+    assert_eq!(guest_proto::EV_KEY, KEY);
+    assert_eq!(guest_proto::EV_WHEEL, WHEEL);
+    assert_eq!(guest_proto::EV_RESIZE, RESIZE);
+    assert_eq!(guest_proto::EV_FOCUS, FOCUS);
+    assert_eq!(guest_proto::EV_CLOSE_REQUEST, CLOSE_REQUEST);
+    assert_eq!(guest_proto::EV_POINTER_LEAVE, POINTER_LEAVE);
+
+    // 2. Host encodes every Host->Guest frame; actual guest `HostFrameDecoder` decodes them!
+    let mut gdec = guest_proto::HostFrameDecoder::new();
+    let host_frames = [
+        AgentFrame::HelloAck {
+            agent_gen: 9,
+            caps: FIRST_PROOF_HOST_CAPS,
+        },
+        AgentFrame::WinMapped {
+            local_win_id: 3,
+            host_id: 42,
+            host_token: 0xDEAD_1234,
+            min_commit_seq: 17,
+        },
+        AgentFrame::WinEvent {
+            kind: KEY,
+            a: 30,
+            b: 1,
+            local_win_id: 3,
+            host_token: 0xDEAD_1234,
+            scale_milli: 1000,
+            state_flags: 1,
+        },
+        AgentFrame::WinEvent {
+            kind: WHEEL,
+            a: 5,
+            b: 2,
+            local_win_id: 3,
+            host_token: 0xDEAD_1234,
+            scale_milli: 1000,
+            state_flags: 0,
+        },
+        AgentFrame::WinEvent {
+            kind: RESIZE,
+            a: 1024,
+            b: 768,
+            local_win_id: 3,
+            host_token: 0xDEAD_1234,
+            scale_milli: 1000,
+            state_flags: 1,
+        },
+        AgentFrame::WinEvent {
+            kind: FOCUS,
+            a: 1,
+            b: 0,
+            local_win_id: 3,
+            host_token: 0xDEAD_1234,
+            scale_milli: 1000,
+            state_flags: 1,
+        },
+        AgentFrame::WinEvent {
+            kind: CLOSE_REQUEST,
+            a: 0,
+            b: 0,
+            local_win_id: 3,
+            host_token: 0xDEAD_1234,
+            scale_milli: 0,
+            state_flags: 0,
+        },
+        AgentFrame::LaunchApp {
+            req_id: 5,
+            run_id: 77,
+            exe_path: String::from("C:\\Program Files\\Test\\привет.exe"),
+            args: vec![String::from("doc—αβγ.txt")],
+            working_dir: String::from("C:\\Users\\s"),
+        },
+        AgentFrame::Heartbeat { millis: 12345 },
+    ];
+    let mut wire_h2g = Vec::new();
+    for f in &host_frames {
+        wire_h2g.extend_from_slice(&f.encode());
+    }
+    // Feed in 3-byte chunks matching Codex's adversarial chunk-split harness.
+    for chunk in wire_h2g.chunks(3) {
+        gdec.push(chunk);
+    }
+    assert_eq!(
+        gdec.pop().unwrap(),
+        Some(guest_proto::HostFrame::HelloAck {
+            agent_gen: 9,
+            caps: FIRST_PROOF_HOST_CAPS
+        })
+    );
+    assert_eq!(
+        gdec.pop().unwrap(),
+        Some(guest_proto::HostFrame::WinMapped {
+            local_win_id: 3,
+            host_id: 42,
+            host_token: 0xDEAD_1234,
+            min_commit_seq: 17
+        })
+    );
+    // Verify KEY decoded as EV_KEY (not EV_WHEEL!), WHEEL as EV_WHEEL, RESIZE as EV_RESIZE, FOCUS as EV_FOCUS!
+    for (exp_kind, exp_a, exp_b) in [
+        (guest_proto::EV_KEY, 30, 1),
+        (guest_proto::EV_WHEEL, 5, 2),
+        (guest_proto::EV_RESIZE, 1024, 768),
+        (guest_proto::EV_FOCUS, 1, 0),
+        (guest_proto::EV_CLOSE_REQUEST, 0, 0),
+    ] {
+        match gdec.pop().unwrap() {
+            Some(guest_proto::HostFrame::WinEvent { kind, a, b, .. }) => {
+                assert_eq!((kind, a, b), (exp_kind, exp_a, exp_b));
+            }
+            other => panic!("unexpected guest frame: {other:?}"),
+        }
+    }
+    assert_eq!(
+        gdec.pop().unwrap(),
+        Some(guest_proto::HostFrame::LaunchApp {
+            req_id: 5,
+            run_id: 77,
+            exe_path: String::from("C:\\Program Files\\Test\\привет.exe"),
+            args: vec![String::from("doc—αβγ.txt")],
+            working_dir: String::from("C:\\Users\\s"),
+        })
+    );
+    assert_eq!(
+        gdec.pop().unwrap(),
+        Some(guest_proto::HostFrame::Heartbeat { millis: 12345 })
+    );
+    assert_eq!(gdec.pop().unwrap(), None);
+
+    // 3. Actual guest `proto.rs` encodes Guest->Host frames; host `AgentStreamDecoder` decodes them in 7-byte chunks!
+    let mut wire_g2h = Vec::new();
+    wire_g2h.extend_from_slice(&guest_proto::AGENT_STREAM_MAGIC);
+    let gp = guest_proto::WindowContinuityProof {
+        hwnd: 0x7001,
+        pid: 4444,
+        process_create_time_100ns: 987654321,
+        win_token_prop: 0xC4A0_0000_0000_0003,
+    };
+    let gmeta = guest_proto::WindowMetaV2 {
+        op: guest_proto::META_OP_MAP,
+        local_win_id: 3,
+        parent_local_id: 0,
+        launch_id: 77,
+        kind: guest_proto::WIN_KIND_NORMAL,
+        modal_scope: guest_proto::MODAL_SCOPE_NONE,
+        flags: guest_proto::META_FLAG_RESIZABLE,
+        host_token: 0,
+        title: guest_proto::copy_c_utf8("Notepad"),
+        app_id: guest_proto::copy_c_utf8("notepad.exe"),
+    };
+    wire_g2h.extend_from_slice(&guest_proto::encode_hello(1, 0xCAFE, 99, &[(77, gp)], &[]));
+    wire_g2h.extend_from_slice(&guest_proto::encode_session_state(
+        guest_proto::GuestSessionState::DesktopReadyUnlocked,
+        1,
+        0xCAFE,
+    ));
+    wire_g2h.extend_from_slice(&guest_proto::encode_win_meta(&gmeta, gp));
+    let bgra = [0x11u8, 0x22, 0x33, 0xFF].repeat(257);
+    let rle = guest_proto::encode_rle_bgra(&bgra);
+    wire_g2h.extend_from_slice(&guest_proto::encode_win_frame(
+        3,
+        0xDEAD_1234,
+        6,
+        257,
+        1,
+        guest_proto::FrameEncoding::RleBgra,
+        &rle,
+    ));
+    wire_g2h.extend_from_slice(&guest_proto::encode_launch_started(5, 77, 4444));
+    wire_g2h.extend_from_slice(&guest_proto::encode_run_exited(77, 0));
+    wire_g2h.extend_from_slice(&guest_proto::encode_heartbeat_ack(12345));
+
+    let mut hdec = AgentStreamDecoder::new_host();
+    for chunk in wire_g2h.chunks(7) {
+        hdec.push_bytes(chunk).unwrap();
+    }
+    assert!(matches!(hdec.pop_frame().unwrap(), Some(AgentFrame::Hello { .. })));
+    assert!(matches!(
+        hdec.pop_frame().unwrap(),
+        Some(AgentFrame::SessionState {
+            state: GuestSessionState::DesktopReadyUnlocked,
+            ..
+        })
+    ));
+    assert!(matches!(
+        hdec.pop_frame().unwrap(),
+        Some(AgentFrame::WinMeta { .. })
+    ));
+    assert!(matches!(
+        hdec.pop_frame().unwrap(),
+        Some(AgentFrame::WinFrame {
+            commit_seq: 6,
+            width: 257,
+            height: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        hdec.pop_frame().unwrap(),
+        Some(AgentFrame::LaunchResult {
+            outcome: LaunchOutcome::Started { pid: 4444 },
+            ..
+        })
+    ));
+    assert!(matches!(
+        hdec.pop_frame().unwrap(),
+        Some(AgentFrame::RunExited { run_id: 77, exit_code: 0 })
+    ));
+    assert!(matches!(
+        hdec.pop_frame().unwrap(),
+        Some(AgentFrame::HeartbeatAck { millis: 12345 })
+    ));
+    assert_eq!(hdec.pop_frame().unwrap(), None);
+
+    // 4. Incompressible 3000x1600 alternating-pixel window stays within 16 MiB wire cap via
+    //    `select_wire_frame` and decodes cleanly on host `AgentStreamDecoder` without `PayloadTooLarge`.
+    let w = 3000u32;
+    let h = 1600u32;
+    let mut noisy = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for i in 0..(w as usize) * (h as usize) {
+        if i % 2 == 0 {
+            noisy.extend_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+        } else {
+            noisy.extend_from_slice(&[0xE0, 0xD0, 0xC0, 0xFF]);
+        }
+    }
+    let (fw, fh, fenc, fdata) = guest_proto::select_wire_frame(w, h, &noisy).expect("bounded");
+    let frame_wire = guest_proto::encode_win_frame(3, 0xDEAD_1234, 7, fw, fh, fenc, &fdata);
+    hdec.push_bytes(&frame_wire).expect("within 16 MiB wire cap");
+    match hdec.pop_frame().expect("decodes without PayloadTooLarge") {
+        Some(AgentFrame::WinFrame {
+            width,
+            height,
+            encoding,
+            data,
+            ..
+        }) => {
+            assert_eq!((width, height), (fw, fh));
+            let rgba = decode_frame_to_rgba8(width, height, encoding, &data)
+                .expect("host decodes downsampled frame cleanly");
+            assert_eq!(rgba.len(), (width as usize) * (height as usize) * 4);
+        }
+        other => panic!("expected WinFrame, got {other:?}"),
+    }
+}
+
+#[test]
+fn fresh_helper_restart_reconciles_surviving_app_and_resumes_commit_seq_for_first_fresh_paint() {
+    let mut ctrl = WindowsEnvController::new(EnvId(1));
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let s1 = SessionGen(1);
+    let a1 = AgentGen(1);
+    let a2 = AgentGen(2);
+    let run_id = RunId(77);
+
+    // 1. Helper 1 connects, unlocks desktop, maps Notepad (run_id=77, local_win_id=3), paints seq 1..=5.
+    ctrl.on_agent_connected(s1, a1);
+    assert!(ctrl.on_desktop_ready(s1, a1, true));
+
+    let proof = WindowContinuityProof {
+        hwnd: 0xABCD,
+        pid: 8001,
+        process_create_time_100ns: 555_555,
+        win_token_prop: 0xC4A0_0000_0000_0003,
+    };
+    let gmeta = guest_proto::WindowMetaV2 {
+        op: guest_proto::META_OP_MAP,
+        local_win_id: 3,
+        parent_local_id: 0,
+        launch_id: 77,
+        kind: guest_proto::WIN_KIND_NORMAL,
+        modal_scope: guest_proto::MODAL_SCOPE_NONE,
+        flags: guest_proto::META_FLAG_RESIZABLE,
+        host_token: 0,
+        title: guest_proto::copy_c_utf8("Untitled - Notepad"),
+        app_id: guest_proto::copy_c_utf8("notepad.exe"),
+    };
+    let meta = WindowMetaV2::from_bytes(&gmeta.encode_200()).unwrap();
+    let (host_id, host_token) = match table.handle_meta(&meta, || HostWindowId(100)) {
+        MetaResultV2::Mapped {
+            host_id,
+            host_token,
+        } => (host_id, host_token),
+        other => panic!("expected Mapped, got {other:?}"),
+    };
+    ctrl.register_mapped_window(host_id, run_id, s1, proof);
+
+    for seq in 1..=5u64 {
+        let desc = PresentV2 {
+            version: WM_V2_VERSION,
+            local_win_id: 3,
+            host_token,
+            commit_seq: seq,
+            pixels_gva: 1,
+            pixel_format: PixelFormatV2::Xrgb8888 as u32,
+            stride_bytes: 8,
+            raster_w: 2,
+            raster_h: 2,
+            logical_buffer_w: 2,
+            logical_buffer_h: 2,
+            geom_x: 0,
+            geom_y: 0,
+            geom_w: 2,
+            geom_h: 2,
+            opaque_flags: PRESENT_FLAG_OPAQUE,
+            reserved: 0,
+        };
+        assert_eq!(
+            table.present(&desc, vec![seq as u8; 16]),
+            PresentResultV2::Accepted {
+                host_id,
+                commit_seq: seq
+            }
+        );
+    }
+    assert_eq!(table.by_host_id(host_id).unwrap().newest_accepted_seq, 5);
+
+    // 2. Helper 1 dies and a brand-new Helper 2 starts fresh with commit_seq = 0 and empty Job map,
+    //    recovering `(run_id = 77, proof)` from `CRANOS_RUN_ID` + `CRANOS_WIN_TOKEN` HWND props!
+    ctrl.on_agent_disconnected();
+    let summary = ctrl.on_agent_reconnected(s1, a2, &[(run_id, proof)], &[]);
+    assert_eq!(summary.survived_host_ids, vec![host_id]);
+    assert!(summary.retired_host_ids.is_empty());
+    assert!(ctrl.on_desktop_ready(s1, a2, true));
+
+    // Host sends `WinMapped { min_commit_seq: 5 }` to Helper 2; Helper 2 decodes it via guest_proto!
+    let min_seq = table.by_host_id(host_id).unwrap().newest_accepted_seq;
+    assert_eq!(min_seq, 5);
+    let win_mapped = AgentFrame::WinMapped {
+        local_win_id: 3,
+        host_id: host_id.0,
+        host_token,
+        min_commit_seq: min_seq,
+    };
+    let mut gdec = guest_proto::HostFrameDecoder::new();
+    gdec.push(&win_mapped.encode());
+    let mut helper2_commit_seq = 0u64;
+    match gdec.pop().unwrap() {
+        Some(guest_proto::HostFrame::WinMapped {
+            local_win_id,
+            host_token: tok,
+            min_commit_seq,
+            ..
+        }) => {
+            assert_eq!(local_win_id, 3);
+            assert_eq!(tok, host_token);
+            assert_eq!(min_commit_seq, 5);
+            helper2_commit_seq = helper2_commit_seq.max(min_commit_seq);
+        }
+        other => panic!("expected WinMapped, got {other:?}"),
+    }
+
+    // Confirm an unresumed `commit_seq = 1` WOULD have been dropped, while resumed `min_seq + 1 = 6`
+    // is accepted immediately and latches as the new front frame!
+    let stale_desc = PresentV2 {
+        version: WM_V2_VERSION,
+        local_win_id: 3,
+        host_token,
+        commit_seq: 1,
+        pixels_gva: 1,
+        pixel_format: PixelFormatV2::Xrgb8888 as u32,
+        stride_bytes: 8,
+        raster_w: 2,
+        raster_h: 2,
+        logical_buffer_w: 2,
+        logical_buffer_h: 2,
+        geom_x: 0,
+        geom_y: 0,
+        geom_w: 2,
+        geom_h: 2,
+        opaque_flags: PRESENT_FLAG_OPAQUE,
+        reserved: 0,
+    };
+    assert_eq!(
+        table.present(&stale_desc, vec![0x11; 16]),
+        PresentResultV2::DroppedOutOfOrder
+    );
+
+    helper2_commit_seq += 1;
+    let fresh_desc = PresentV2 {
+        commit_seq: helper2_commit_seq,
+        ..stale_desc
+    };
+    assert_eq!(
+        table.present(&fresh_desc, vec![0x99; 16]),
+        PresentResultV2::Accepted {
+            host_id,
+            commit_seq: 6
+        }
+    );
+    let latched = table.latch_front(host_id).expect("latched fresh frame");
+    assert_eq!(latched.commit_seq, 6);
+    assert_eq!(latched.pixels[0], 0x99);
+}
+
+#[test]
+fn coalesced_35_frames_drain_across_polls_without_new_tcp_bytes_and_backpressure_preserves_launch() {
+    let mut bridge = GuestEthBridge::new(GUEST_MAC);
+    let mut srv = LocalTcpServer::new(WIN_AGENT_TCP_PORT);
+    let mut dec = AgentStreamDecoder::new_host();
+    let (mut cseq, mut sseq) = handshake_guest(&mut bridge, &mut srv, 52000, 4000, 1_000);
+
+    // 1. Send 35 complete Heartbeat frames coalesced into ONE TCP segment.
+    let mut burst = Vec::new();
+    burst.extend_from_slice(&AGENT_STREAM_MAGIC);
+    for i in 1..=35u64 {
+        burst.extend_from_slice(&AgentFrame::Heartbeat { millis: i }.encode());
+    }
+    let seg = build_guest_tcp_eth(
+        52000,
+        WIN_AGENT_TCP_PORT,
+        cseq,
+        sseq,
+        TCP_ACK | TCP_PSH,
+        65535,
+        &[],
+        &burst,
+    );
+    cseq = cseq.wrapping_add(burst.len() as u32);
+    bridge.handle_tx_frame_with_tcp(&seg, Some(&mut srv), 2_000, |_| false);
+    while bridge.pop_local_rx().is_some() {}
+
+    // Poll #1 reads TCP bytes and caps frame drain at 32 frames; TCP now has 0 unread bytes!
+    let chunk = srv.take_rx_bytes(256 * 1024);
+    assert!(!srv.has_rx_bytes());
+    dec.push_bytes(&chunk).unwrap();
+    let mut drained = Vec::new();
+    for _ in 0..32 {
+        if let Some(f) = dec.pop_frame().unwrap() {
+            drained.push(f);
+        }
+    }
+    assert_eq!(drained.len(), 32);
+    assert!(dec.buffered_bytes() > 0);
+    // Poll #2 drains remaining 3 buffered frames even though `srv.has_rx_bytes() == false`!
+    assert!(!srv.has_rx_bytes());
+    while let Some(f) = dec.pop_frame().unwrap() {
+        drained.push(f);
+    }
+    assert_eq!(drained.len(), 35);
+    assert_eq!(drained[34], AgentFrame::Heartbeat { millis: 35 });
+
+    // 2. Fill `LocalTcpServer` normal TX buffer (512 KiB) under a 0-window peer so `send_normal`
+    //    returns `false`, proving `peek_ready_launch` / `pop_ready_launch` never drops a launch!
+    let zero_win = build_guest_tcp_eth(52000, WIN_AGENT_TCP_PORT, cseq, sseq, TCP_ACK, 0, &[], &[]);
+    bridge.handle_tx_frame_with_tcp(&zero_win, Some(&mut srv), 3_000, |_| false);
+    let filler = vec![0x41u8; 64 * 1024];
+    while srv.send_normal(&filler, 3_000) {}
+
+    let mut ctrl = WindowsEnvController::new(EnvId(9));
+    ctrl.on_agent_connected(SessionGen(1), AgentGen(1));
+    assert!(ctrl.on_desktop_ready(SessionGen(1), AgentGen(1), true));
+    let req_id = ctrl.enqueue_app_launch(RunId(88), "calc.exe", vec![], "");
+    let encoded = {
+        let l = ctrl.peek_ready_launch().expect("launch pending");
+        AgentFrame::LaunchApp {
+            req_id: l.req_id.0,
+            run_id: l.run_id.0,
+            exe_path: l.exe_path.clone(),
+            args: l.args.clone(),
+            working_dir: l.working_dir.clone(),
+        }
+        .encode()
+    };
+    // TX buffer full -> returns false, launch MUST remain pending in `ctrl`!
+    assert!(!srv.send_normal(&encoded, 3_000));
+    assert_eq!(ctrl.peek_ready_launch().map(|l| l.req_id), Some(req_id));
+
+    // Reopen peer window & ACK drained filler bytes so TX buffer clears, then pending launch sends!
+    let mut now = 4_000u64;
+    for _ in 0..64 {
+        let ack = build_guest_tcp_eth(52000, WIN_AGENT_TCP_PORT, cseq, sseq, TCP_ACK, 4096, &[], &[]);
+        bridge.handle_tx_frame_with_tcp(&ack, Some(&mut srv), now, |_| false);
+        bridge.drain_local_tcp(&mut srv);
+        while let Some(eth) = bridge.pop_local_rx() {
+            let (_, _, seg_seq, _, _, _, payload) = parse_eth_tcp(&eth);
+            if !payload.is_empty() && seg_seq == sseq {
+                sseq = sseq.wrapping_add(payload.len() as u32);
+            }
+        }
+        now += 1_000;
+        if srv.send_normal(&encoded, now) {
+            let popped = ctrl.pop_ready_launch().expect("pop after send_normal ok");
+            assert_eq!(popped.req_id, req_id);
+            break;
+        }
+    }
+    assert!(ctrl.peek_ready_launch().is_none());
 }

@@ -552,6 +552,58 @@ pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
     Ok(out)
 }
 
+/// Guest support that the in-guest package builder can put into an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageSupport {
+    pub web: bool,
+    pub audio: bool,
+    pub venus: bool,
+}
+
+/// Returns the image name that `pkgbuilder.sh` gives to `package`.
+pub fn package_image(package: &str) -> String {
+    let id = package.chars().map(|c| {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '_' }
+    });
+    "pkg_".chars().chain(id).collect()
+}
+
+/// Plans the build of `image` before the installer replaces the installed file.
+///
+/// The result is `requested` plus the support used by the existing entries of `image`. An error
+/// means that the new image could not serve an entry, or that the catalog has no room for one.
+pub fn plan_install(
+    entries: &[Entry],
+    image: &str,
+    requested: ImageSupport,
+) -> Result<ImageSupport, String> {
+    let mut support = requested;
+    let mut program = None;
+    for entry in entries.iter().filter(|e| e.image == image) {
+        if program.get_or_insert(&entry.program) != &&entry.program {
+            return Err(format!("{image}.img serves more than one program. Rebuild it on a host."));
+        }
+        if entry.nvenc
+            || entry.vrbus
+            || entry.openvr.is_some()
+            || entry.vr_grant.is_some()
+            || !matches!(entry.render, None | Some(Backend::Venus))
+        {
+            return Err(format!(
+                "'{}' uses guest support that the installer cannot build. Rebuild {image}.img on a host.",
+                entry.label
+            ));
+        }
+        support.web |= entry.web;
+        support.audio |= entry.audio;
+        support.venus |= entry.render == Some(Backend::Venus);
+    }
+    if program.is_none() && entries.len() >= MAX_ENTRIES {
+        return Err(String::from("LINUX.CFG has no room for another container"));
+    }
+    Ok(support)
+}
+
 /// What [`register_install`] did with the catalog. Both variants carry the label in the catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstalledEntry {
@@ -559,41 +611,25 @@ pub enum InstalledEntry {
     Kept(String),
 }
 
-/// Records a package install in the catalog.
+/// Records a finished package install in the catalog.
 ///
-/// A second install rebuilds the image of an existing entry. That entry keeps its label, home,
-/// mounts and grants. It only loses access without support in the rebuilt image, so an install
-/// never adds access to an entry. A new entry gets a numbered label when its label is taken.
+/// A second install of a package changes no entry: [`plan_install`] made the image fit the
+/// existing ones. A new entry gets a numbered label when another entry has its label.
 pub fn register_install(entries: &mut Vec<Entry>, mut installed: Entry) -> InstalledEntry {
-    let mut kept = None;
-    for entry in entries
-        .iter_mut()
-        .filter(|e| e.image == installed.image && e.program == installed.program)
+    if let Some(entry) = entries
+        .iter()
+        .find(|e| e.image == installed.image && e.program == installed.program)
     {
-        entry.audio &= installed.audio;
-        if !installed.web {
-            entry.web = false;
-            entry.extra = None;
-        }
-        if installed.render.is_none() && entry.render == Some(Backend::Venus) {
-            entry.render = None;
-            entry.nvenc = false;
-        }
-        kept.get_or_insert_with(|| entry.label.clone());
-    }
-    if let Some(label) = kept {
-        return InstalledEntry::Kept(label);
+        return InstalledEntry::Kept(entry.label.clone());
     }
     let taken = |label: &str| entries.iter().any(|e| e.label == label);
-    if taken(&installed.label) {
-        let base = installed.label.clone();
-        let mut n = 2;
-        while taken(&installed.label) {
-            let suffix = format!(" {n}");
-            let head: String = base.chars().take(MAX_LABEL_CHARS - suffix.len()).collect();
-            installed.label = format!("{}{suffix}", head.trim_end());
-            n += 1;
-        }
+    let base = installed.label.clone();
+    let mut n = 2;
+    while taken(&installed.label) {
+        let suffix = format!(" {n}");
+        let head: String = base.chars().take(MAX_LABEL_CHARS - suffix.len()).collect();
+        installed.label = format!("{}{suffix}", head.trim_end());
+        n += 1;
     }
     let label = installed.label.clone();
     entries.push(installed);
@@ -866,34 +902,62 @@ mod tests {
         assert!(parse(b"disk a+audio+audio A").is_err());
     }
 
-    #[test]
-    fn a_second_install_keeps_the_entry_of_the_user() {
-        let mut entries = parse(
-            b"desktop calc Calculator\n\
-              pkg_firefox firefox+web+vfs=ro+grants=off+mount=docs=/vol0/docs:ro+ram=4096+render=venus+home=dir:/vol0/cranos/homes/pkg_firefox My browser\n",
-        )
-        .unwrap();
-        let before = entries.clone();
-        let again = || parse(b"pkg_firefox firefox+web+audio+render=venus+clip=auto Firefox").unwrap().remove(0);
-        assert_eq!(register_install(&mut entries, again()), InstalledEntry::Kept("My browser".into()));
-        assert_eq!(entries, before, "an install must not add audio, clipboard or grants");
-        assert!(format_catalog(&entries).is_ok());
+    const BARE: ImageSupport = ImageSupport { web: false, audio: false, venus: false };
 
-        let bare = parse(b"pkg_firefox firefox Firefox").unwrap().remove(0);
-        assert_eq!(register_install(&mut entries, bare), InstalledEntry::Kept("My browser".into()));
-        assert_eq!(entries[0], before[0]);
-        assert!(!entries[1].web && entries[1].render.is_none());
-        assert_eq!(entries[1].mounts, before[1].mounts);
-        assert_eq!(entries[1].home_dir, before[1].home_dir);
-        assert!(format_catalog(&entries).is_ok());
+    #[test]
+    fn a_second_install_changes_no_entry_and_builds_the_support_in_use() {
+        let full = ImageSupport { web: true, audio: true, venus: true };
+        for (catalog, support) in [
+            ("pkg_shop shop Mine", BARE),
+            ("pkg_shop shop+web+grants=off+mount=docs=/vol0/docs:ro+ports=27015-27050+ram=4096 Mine",
+             ImageSupport { web: true, ..BARE }),
+            ("pkg_shop shop+audio+vfs=ro+home=dir:/vol0/cranos/homes/pkg_shop Mine",
+             ImageSupport { audio: true, ..BARE }),
+            ("pkg_shop shop+home=00112233445566778899aabbccddeeff Mine", BARE),
+            ("pkg_shop shop CPU\npkg_shop shop+render=venus GPU", ImageSupport { venus: true, ..BARE }),
+            // The needs of another image do not count.
+            ("pkg_shop shop Mine\nvr game+web+audio+render=venus+nvenc+vrbus Game", BARE),
+        ] {
+            let mut entries = parse(catalog.as_bytes()).unwrap();
+            let before = entries.clone();
+            assert_eq!(plan_install(&entries, "pkg_shop", BARE), Ok(support), "{catalog}");
+            assert_eq!(plan_install(&entries, "pkg_shop", full), Ok(full), "{catalog}");
+            let new = parse(b"pkg_shop shop+web+audio+render=venus+clip=auto Shop").unwrap().remove(0);
+            assert_eq!(
+                register_install(&mut entries, new),
+                InstalledEntry::Kept(before[0].label.clone())
+            );
+            assert_eq!(entries, before, "an install must not add access: {catalog}");
+            assert!(format_catalog(&entries).is_ok());
+        }
     }
 
     #[test]
-    fn access_without_support_in_the_rebuilt_image_leaves_a_valid_entry() {
-        let mut entries =
-            parse(b"pkg_shop shop+web+audio+ports=27015-27050+render=venus+nvenc Store").unwrap();
-        register_install(&mut entries, parse(b"pkg_shop shop Store").unwrap().remove(0));
-        assert_eq!(format_catalog(&entries).unwrap(), "pkg_shop shop Store\n");
+    fn an_install_that_would_break_an_entry_stops_before_the_build() {
+        for catalog in [
+            "pkg_shop shop+render=venus+nvenc A",
+            "pkg_shop shop+render=venus+nvenc+vrbus+openvr=steamvr A",
+            "pkg_shop shop+render=venus+nvenc+vrbus+openvr=steamvr A\n\
+             pkg_shop shop+render=venus+nvenc+vrbus+openvr=opencomposite B",
+            "pkg_shop shop+web+render=venus+nvenc+vr=192.168.1.42:9950 A",
+            "pkg_shop shop+web+render=direct+vr=192.168.1.42:9950 A",
+            "pkg_shop shop+render=cpu A",
+            "pkg_shop shop A\npkg_shop editor B",
+        ] {
+            let entries = parse(catalog.as_bytes()).unwrap();
+            assert!(plan_install(&entries, "pkg_shop", BARE).is_err(), "{catalog}");
+            assert!(plan_install(&entries, "pkg_other", BARE).is_ok(), "{catalog}");
+        }
+        let full: String = (0..MAX_ENTRIES).map(|n| format!("pkg_{n} app App {n}\n")).collect();
+        let entries = parse(full.as_bytes()).unwrap();
+        assert!(plan_install(&entries, "pkg_new", BARE).is_err());
+        assert!(plan_install(&entries, "pkg_0", BARE).is_ok());
+    }
+
+    #[test]
+    fn the_image_name_matches_the_package_builder() {
+        assert_eq!(package_image("firefox"), "pkg_firefox");
+        assert_eq!(package_image("gtk+3.0@x-y_z"), "pkg_gtk_3_0_x-y_z");
     }
 
     #[test]

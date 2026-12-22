@@ -343,11 +343,13 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
     Ok(())
 }
 
-/// Records a package install in `/esp/EFI/cranos/LINUX.CFG` and reloads the live catalog.
+/// Records a package install. A new entry goes to `/esp/EFI/cranos/LINUX.CFG` and the live catalog.
 pub fn register_installed_entry(entry: Entry) -> Result<InstalledEntry, String> {
     let mut next: Vec<Entry> = live_window::catalog().to_vec();
     let result = register_install(&mut next, entry);
-    live_window::save_catalog_edit(next, None)?;
+    if matches!(result, InstalledEntry::Added(_)) {
+        live_window::save_catalog_edit(next, None)?;
+    }
     Ok(result)
 }
 

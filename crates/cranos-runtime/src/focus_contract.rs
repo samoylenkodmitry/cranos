@@ -861,6 +861,10 @@ pub fn capture_focused_owner_chain(
 /// Resolves the topmost active modal dialog blocking `target`, handling both window-scoped
 /// (`ModalScope::Window`) and session-isolated run-scoped (`ModalScope::Run`) modals while
 /// walking nested modal chains back-to-front in `windows` z-order with cycle protection.
+///
+/// Guarantees idempotence (`resolve_blocking_modal(w, resolve_blocking_modal(w, x)) ==
+/// resolve_blocking_modal(w, x)`): a run-scoped modal never redirects its own modal descendant
+/// back to itself, while a strictly higher stacked run-scoped modal still supersedes lower ones.
 pub fn resolve_blocking_modal(
     windows: &[V2WindowEntry],
     target: HostWindowId,
@@ -869,13 +873,10 @@ pub fn resolve_blocking_modal(
     let mut visited = Vec::with_capacity(windows.len().min(8) + 1);
     visited.push(cur);
     for _ in 0..windows.len() {
-        let Some((cur_idx, cur_win)) = windows
-            .iter()
-            .enumerate()
-            .find(|(_, w)| w.host_id == cur)
-        else {
+        let Some(cur_win) = windows.iter().find(|w| w.host_id == cur) else {
             break;
         };
+        let cur_chain = capture_focused_owner_chain(windows, Some(cur));
         let next = windows
             .iter()
             .enumerate()
@@ -891,12 +892,27 @@ pub fn resolve_blocking_modal(
                         if cand.session_id != cur_win.session_id || run != cur_win.run_id {
                             return false;
                         }
-                        // If `cur` is itself a run-scoped modal in the same `(session_id, run)`,
-                        // only a strictly higher run-scoped modal supersedes it (preventing cycles).
-                        if cur_win.modal_scope == ModalScope::Run(run) {
-                            cand_idx > cur_idx
-                        } else {
-                            true
+                        // A run modal never redirects its own modal descendant back to itself.
+                        if cur_chain.contains(&cand.host_id) {
+                            return false;
+                        }
+                        // If `cur` itself or any ancestor on its owner chain is already a run
+                        // modal for `(session_id, run)`, only a strictly higher stacked run modal
+                        // supersedes it.
+                        let active_run_modal_idx = core::iter::once(cur)
+                            .chain(cur_chain.iter().copied())
+                            .filter_map(|id| {
+                                windows.iter().enumerate().find_map(|(idx, w)| {
+                                    (w.host_id == id
+                                        && w.session_id == cand.session_id
+                                        && w.modal_scope == ModalScope::Run(run))
+                                    .then_some(idx)
+                                })
+                            })
+                            .max();
+                        match active_run_modal_idx {
+                            Some(run_idx) => cand_idx > run_idx,
+                            None => true,
                         }
                     }
                 }

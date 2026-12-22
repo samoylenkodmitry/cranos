@@ -701,6 +701,62 @@ fn run_scoped_modal_isolates_guests_and_handles_stacked_run_modals() {
 }
 
 #[test]
+fn nested_window_modal_on_run_modal_is_idempotent_and_preserves_higher_stacked_run_modal() {
+    let w1 = HostWindowId(1);
+    let run_m2 = HostWindowId(2);
+    let child_m3 = HostWindowId(3);
+    let higher_run_m4 = HostWindowId(4);
+
+    // Window 1 owns run modal 2, which owns window modal 3 (all in session 10, run 5).
+    let nested = [
+        v2_win_scoped(1, 10, 5, None, WindowKind::Normal, ModalScope::None, "Editor", "Doc"),
+        v2_win_scoped(2, 10, 5, Some(1), WindowKind::Dialog, ModalScope::Run(RunId(5)), "Editor", "Prefs"),
+        v2_win_scoped(3, 10, 5, Some(2), WindowKind::Dialog, ModalScope::Window(run_m2), "Editor", "Confirm"),
+    ];
+    let eff = resolve_blocking_modal(&nested, w1);
+    assert_eq!(eff, child_m3);
+    // Repeated resolution MUST remain stable on child_m3 (never alternate 3 <-> 2!).
+    assert_eq!(resolve_blocking_modal(&nested, eff), child_m3);
+    assert_eq!(resolve_blocking_modal(&nested, run_m2), child_m3);
+
+    // Closing child_m3 restores focus to run_m2.
+    let chain = capture_focused_owner_chain(&nested, Some(child_m3));
+    assert_eq!(chain, vec![run_m2, w1]);
+    assert_eq!(
+        resolve_v2_focus_after_sync(&nested[..2], Some(child_m3), &chain, &[]),
+        Some(run_m2)
+    );
+
+    // A strictly higher stacked run modal 4 still supersedes 1, 2, and 3 idempotently.
+    let with_higher = [
+        nested[0].clone(),
+        nested[1].clone(),
+        nested[2].clone(),
+        v2_win_scoped(4, 10, 5, Some(1), WindowKind::Dialog, ModalScope::Run(RunId(5)), "Editor", "Alert"),
+    ];
+    for id in [w1, run_m2, child_m3, higher_run_m4] {
+        let resolved = resolve_blocking_modal(&with_higher, id);
+        assert_eq!(resolved, higher_run_m4);
+        assert_eq!(resolve_blocking_modal(&with_higher, resolved), higher_run_m4);
+    }
+
+    // Even if a lower run modal sits below a higher run modal that has a window-modal child,
+    // resolution stays idempotently on that child!
+    let higher_with_child = [
+        nested[0].clone(),
+        nested[1].clone(),
+        v2_win_scoped(4, 10, 5, Some(1), WindowKind::Dialog, ModalScope::Run(RunId(5)), "Editor", "Alert"),
+        v2_win_scoped(5, 10, 5, Some(4), WindowKind::Dialog, ModalScope::Window(higher_run_m4), "Editor", "Details"),
+    ];
+    let child_m5 = HostWindowId(5);
+    for id in [w1, run_m2, higher_run_m4, child_m5] {
+        let resolved = resolve_blocking_modal(&higher_with_child, id);
+        assert_eq!(resolved, child_m5);
+        assert_eq!(resolve_blocking_modal(&higher_with_child, resolved), child_m5);
+    }
+}
+
+#[test]
 fn colliding_dock_labels_fit_max_chars_even_for_large_host_ids() {
     let windows = [
         v2_win(1_000_000, None, WindowKind::Normal, ModalScope::None, "Editor", "Document"),

@@ -3026,23 +3026,33 @@ pub fn start_guest_with_file_and_mounts(
     start_guest_inner(entry, temporary, open_file, None, extra_mounts, None)
 }
 
-/// Launches a synthesized [`cranos_runtime::linux_app::Entry`] produced from a separated
-/// `ContainerProfile` + `AppRecord` without requiring a hardcoded `LINUX.CFG` row.
-pub fn start_custom_guest_entry(
+/// Starts the package builder with its job. The image that it builds stays reserved until the guest
+/// ends.
+pub fn start_builder_guest(
     target: cranos_runtime::linux_app::Entry,
-    temporary: bool,
-    open_file: Option<(String, Vec<u8>)>,
+    job: (String, Vec<u8>),
+    replaces: crate::svm_mmio::ImageReplacement,
 ) -> String {
-    start_custom_guest_entry_for_profile(target, temporary, open_file, None)
+    start_entry(target, true, Some(job), None, Some(replaces))
 }
 
 /// Launches a synthesized [`cranos_runtime::linux_app::Entry`] tagged with its resolved
 /// `profile_id`, routing into a ready warm shared Zygote host when `share_group` matches.
 pub fn start_custom_guest_entry_for_profile(
+    target: cranos_runtime::linux_app::Entry,
+    temporary: bool,
+    open_file: Option<(String, Vec<u8>)>,
+    profile_id: Option<String>,
+) -> String {
+    start_entry(target, temporary, open_file, profile_id, None)
+}
+
+fn start_entry(
     mut target: cranos_runtime::linux_app::Entry,
     temporary: bool,
     open_file: Option<(String, Vec<u8>)>,
     profile_id: Option<String>,
+    replaces: Option<crate::svm_mmio::ImageReplacement>,
 ) -> String {
     if temporary {
         target.home = None;
@@ -3089,6 +3099,7 @@ pub fn start_custom_guest_entry_for_profile(
     let surface = lease.0.surface;
     let result = slot.start(|| {
         (id, async move {
+            let _replaces = replaces;
             let handoff = open_file
                 .as_ref()
                 .map(|(rel, bytes)| crate::svm::OpenHandoff::CopiedFile(rel.as_str(), bytes.as_slice()));

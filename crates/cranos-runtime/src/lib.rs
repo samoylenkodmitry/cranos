@@ -43,6 +43,7 @@ pub mod guest_net;
 pub mod guest_user;
 pub mod hid_mouse;
 pub mod hotkeys;
+pub mod image_lease;
 pub mod intent;
 pub mod interactive;
 pub mod ioapic;

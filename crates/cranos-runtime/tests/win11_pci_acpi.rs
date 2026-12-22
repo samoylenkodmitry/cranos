@@ -3,7 +3,9 @@ use cranos_runtime::guest_acpi::{
 };
 use cranos_runtime::guest_memory::GuestRamLayout;
 use cranos_runtime::ioapic::VirtualIoapic;
-use cranos_runtime::virtual_nvme::{VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE};
+use cranos_runtime::virtual_nvme::{
+    NvmeBackend, NvmeGuestMem, VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
+};
 use cranos_runtime::virtual_pci::{
     MsiDelivery, NVME_MSI_CAP_OFF, PCI_CAP_ID_MSI, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_ENABLE,
     PCI_STATUS_CAP_LIST, VirtualPciBus,
@@ -334,4 +336,200 @@ fn nvme_irq_routing_handles_level_eoi_retrigger_msi_mask_latch_and_mode_switches
     // 8. Non-Fixed / non-LowestPriority MSI delivery mode (e.g. NMI = 0b100) is ignored.
     pci.write_ecam(ecam_off(3, 0x4C), 2, (4 << 8) | 0x62);
     assert!(pci.recompute_nvme_irq(true, true).msi.is_none());
+}
+
+struct CombinedMem {
+    ram: Vec<u8>,
+    deny_read: core::ops::Range<u64>,
+}
+impl NvmeGuestMem for CombinedMem {
+    fn read_gpa(&self, gpa: u64, dst: &mut [u8]) -> bool {
+        if self.deny_read.contains(&gpa) {
+            return false;
+        }
+        let s = gpa as usize;
+        if s + dst.len() > self.ram.len() {
+            return false;
+        }
+        dst.copy_from_slice(&self.ram[s..s + dst.len()]);
+        true
+    }
+    fn write_gpa(&mut self, gpa: u64, src: &[u8]) -> bool {
+        let s = gpa as usize;
+        if s + src.len() > self.ram.len() {
+            return false;
+        }
+        self.ram[s..s + src.len()].copy_from_slice(src);
+        true
+    }
+}
+
+struct CombinedDisk {
+    data: Vec<u8>,
+    writes: Vec<u64>,
+}
+impl NvmeBackend for CombinedDisk {
+    fn total_sectors(&self) -> u64 {
+        (self.data.len() / 512) as u64
+    }
+    fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
+        let off = (lba as usize) * 512;
+        dst.copy_from_slice(&self.data[off..off + dst.len()]);
+        true
+    }
+    fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
+        self.writes.push(lba);
+        let off = (lba as usize) * 512;
+        self.data[off..off + src.len()].copy_from_slice(src);
+        true
+    }
+}
+
+fn make_sqe(opcode: u8, cid: u16, nsid: u32, prp1: u64, cdw10: u32, cdw11: u32) -> [u8; 64] {
+    let mut e = [0u8; 64];
+    e[0] = opcode;
+    e[2..4].copy_from_slice(&cid.to_le_bytes());
+    e[4..8].copy_from_slice(&nsid.to_le_bytes());
+    e[24..32].copy_from_slice(&prp1.to_le_bytes());
+    e[40..44].copy_from_slice(&cdw10.to_le_bytes());
+    e[44..48].copy_from_slice(&cdw11.to_le_bytes());
+    e
+}
+
+fn read_cqe_status_cid(mem: &CombinedMem, cq_gpa: u64, slot: u64) -> (u16, u16) {
+    let mut cqe = [0u8; 16];
+    assert!(mem.read_gpa(cq_gpa + slot * 16, &mut cqe));
+    let cid = u16::from_le_bytes([cqe[12], cqe[13]]);
+    let status = u16::from_le_bytes([cqe[14], cqe[15]]) >> 1;
+    (cid, status)
+}
+
+#[test]
+fn combined_nvme_and_pci_handles_two_entry_cq_msi_resume_polled_cq_reset_and_sqe_fault() {
+    const ASQ: u64 = 0x1000;
+    const ACQ: u64 = 0x2000;
+    const CQ3: u64 = 0x5000; // interrupting 2-entry CQ (QID 3)
+    const CQ2: u64 = 0x6000; // polled 4-entry CQ (QID 2, IEN=0)
+    const SQ1: u64 = 0x7000;
+    const SQ2: u64 = 0x8000;
+    const SQ3: u64 = 0x9000;
+
+    let mut mem = CombinedMem {
+        ram: vec![0u8; 256 << 10],
+        deny_read: 0..0,
+    };
+    let mut disk = CombinedDisk {
+        data: vec![0u8; 64 << 10],
+        writes: Vec::new(),
+    };
+    let mut nvme = VirtualNvme::new(disk.total_sectors());
+    let mut pci = VirtualPciBus::new();
+
+    // Program single-vector MSI on 00:03.0: APIC 0, vector 0x53, unmasked, enabled.
+    pci.write_ecam(ecam_off(3, 0x44), 4, 0xFEE0_0000);
+    pci.write_ecam(ecam_off(3, 0x48), 4, 0x0000_0000);
+    pci.write_ecam(ecam_off(3, 0x4C), 2, 0x0053);
+    pci.write_ecam(ecam_off(3, 0x50), 4, 0x0000_0000);
+    pci.write_ecam(ecam_off(3, 0x42), 2, 0x0001);
+
+    // Enable controller with 16-entry Admin SQ/CQ.
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x24, (15 << 16) | 15, &mut mem, &mut disk).msi.is_none());
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x28, ASQ as u32, &mut mem, &mut disk).msi.is_none());
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x30, ACQ as u32, &mut mem, &mut disk).msi.is_none());
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 1, &mut mem, &mut disk).msi.is_none());
+
+    // Admin setup:
+    //  slot 0: Create CQ4 with PC=0 -> MUST fail with Invalid Field (0x0002).
+    //  slot 1: Create CQ3 (2 entries, PC=1, IEN=1) -> interrupting shared CQ.
+    //  slot 2: Create SQ1 (16 entries, CQ3, PC=1).
+    //  slot 3: Create SQ2 (16 entries, CQ3, PC=1).
+    //  slot 4: Create CQ2 (4 entries, PC=1, IEN=0) -> polled CQ.
+    //  slot 5: Create SQ3 (16 entries, CQ2, PC=1).
+    mem.write_gpa(ASQ, &make_sqe(0x05, 1, 0, 0x4000, (3 << 16) | 4, 0));
+    mem.write_gpa(ASQ + 64, &make_sqe(0x05, 2, 0, CQ3, (1 << 16) | 3, 3));
+    mem.write_gpa(ASQ + 128, &make_sqe(0x01, 3, 0, SQ1, (15 << 16) | 1, (3 << 16) | 1));
+    mem.write_gpa(ASQ + 192, &make_sqe(0x01, 4, 0, SQ2, (15 << 16) | 2, (3 << 16) | 1));
+    mem.write_gpa(ASQ + 256, &make_sqe(0x05, 5, 0, CQ2, (3 << 16) | 2, 1));
+    mem.write_gpa(ASQ + 320, &make_sqe(0x01, 6, 0, SQ3, (15 << 16) | 3, (2 << 16) | 1));
+
+    let u_admin = pci.nvme_mmio_write32(&mut nvme, 0x1000, 6, &mut mem, &mut disk);
+    assert_eq!(u_admin.msi.map(|m| m.vector), Some(0x53));
+    assert_eq!(read_cqe_status_cid(&mem, ACQ, 0), (1, 0x0002));
+    for slot in 1..6u64 {
+        assert_eq!(read_cqe_status_cid(&mem, ACQ, slot).1, 0);
+    }
+    // Acknowledge Admin CQ -> irq drops cleanly.
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x1004, 6, &mut mem, &mut disk).msi.is_none());
+    assert!(!nvme.irq_asserted());
+
+    // 1. Shared 2-entry CQ3 backpressure with MSI 0x53:
+    //    SQ1 writes LBA 10 and LBA 11; SQ2 writes LBA 20.
+    mem.write_gpa(SQ1, &make_sqe(0x01, 10, 1, 0x10000, 10, 0));
+    mem.write_gpa(SQ1 + 64, &make_sqe(0x01, 11, 1, 0x10000, 11, 0));
+    mem.write_gpa(SQ2, &make_sqe(0x01, 20, 1, 0x10000, 20, 0));
+
+    // SQ1 doorbell posts LBA 10 -> CQ3 is now full; MSI 0x53 fires once.
+    let u_sq1 = pci.nvme_mmio_write32(&mut nvme, 0x1008, 2, &mut mem, &mut disk);
+    assert_eq!(u_sq1.msi.map(|m| m.vector), Some(0x53));
+    assert_eq!(disk.writes, [10]);
+
+    // SQ2 doorbell while CQ3 is full -> blocked; NO backend write and NO duplicate MSI!
+    let u_sq2 = pci.nvme_mmio_write32(&mut nvme, 0x1010, 1, &mut mem, &mut disk);
+    assert!(u_sq2.msi.is_none(), "blocked SQ doorbell must not emit a duplicate MSI");
+    assert_eq!(disk.writes, [10]);
+
+    // CQ3 head doorbell (0x101C = 1) frees 1 slot -> immediately drains SQ2 (LBA 20) and MUST
+    // emit MSI 0x53 even though the logical level stayed high and no SQ doorbell fired!
+    let u_cq3_head = pci.nvme_mmio_write32(&mut nvme, 0x101C, 1, &mut mem, &mut disk);
+    assert_eq!(disk.writes, [10, 20]);
+    assert_eq!(
+        u_cq3_head.msi.map(|m| m.vector),
+        Some(0x53),
+        "head doorbell posting a waiting completion must emit MSI"
+    );
+
+    // Paired 64-bit write at 0x1018 (low=SQ3 tail no-op, high=CQ3 head=0) drains SQ1's LBA 11
+    // and emits MSI 0x53 on the second dword update.
+    let [u64_lo, u64_hi] = pci.nvme_mmio_write64(&mut nvme, 0x1018, 0, &mut mem, &mut disk);
+    assert!(u64_lo.msi.is_none());
+    assert_eq!(disk.writes, [10, 20, 11]);
+    assert_eq!(u64_hi.msi.map(|m| m.vector), Some(0x53));
+
+    // Ack final CQ3 entry -> empty.
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x101C, 1, &mut mem, &mut disk).msi.is_none());
+    assert!(!nvme.irq_asserted());
+
+    // 2. Polled CQ2 (IEN = 0): SQ3 writes LBA 30 -> completes cleanly with ZERO MSI/INTx!
+    let posts_before = nvme.interrupting_cqe_posts();
+    mem.write_gpa(SQ3, &make_sqe(0x01, 30, 1, 0x10000, 30, 0));
+    let u_poll = pci.nvme_mmio_write32(&mut nvme, 0x1018, 1, &mut mem, &mut disk);
+    assert_eq!(disk.writes, [10, 20, 11, 30]);
+    assert_eq!(read_cqe_status_cid(&mem, CQ2, 0), (30, 0));
+    assert_eq!(nvme.interrupting_cqe_posts(), posts_before);
+    assert!(!nvme.irq_asserted());
+    assert!(u_poll.msi.is_none() && !u_poll.ioapic_level);
+
+    // 3. CC.EN off then on while an interrupting CQ has an unread entry MUST NOT emit a stale
+    //    MSI 0x53 before any new command is submitted!
+    mem.write_gpa(SQ1 + 128, &make_sqe(0x01, 12, 1, 0x10000, 12, 0));
+    assert_eq!(
+        pci.nvme_mmio_write32(&mut nvme, 0x1008, 3, &mut mem, &mut disk)
+            .msi
+            .map(|m| m.vector),
+        Some(0x53)
+    );
+    assert!(nvme.irq_asserted());
+    // Reset controller (CC.EN = 0) and re-enable (CC.EN = 1) without acknowledging CQ3:
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 0, &mut mem, &mut disk).msi.is_none());
+    assert!(!nvme.irq_asserted() && !nvme.irq_pending);
+    let u_reen = pci.nvme_mmio_write32(&mut nvme, 0x14, 1, &mut mem, &mut disk);
+    assert_eq!(nvme.read32(0x1C), 1);
+    assert!(!nvme.irq_asserted());
+    assert!(u_reen.msi.is_none(), "CC.EN re-enable must not emit a stale MSI");
+
+    // 4. Failed SQE read sets CSTS.CFS (`0x02`) instead of silently stalling.
+    mem.deny_read = ASQ..ASQ + 64;
+    let u_fault = pci.nvme_mmio_write32(&mut nvme, 0x1000, 1, &mut mem, &mut disk);
+    assert_eq!(nvme.read32(0x1C) & 0x02, 0x02, "failed SQE read must set CSTS.CFS");
+    assert!(u_fault.msi.is_none());
 }

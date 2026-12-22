@@ -47,6 +47,7 @@ struct QueueState {
     tail: u16,
     cq_idx: u16, // target CQ index (0-based into io_cq)
     phase: bool,
+    ien: bool,
     enabled: bool,
 }
 
@@ -54,7 +55,11 @@ impl QueueState {
     /// Returns true when a CQ can take one more entry. One slot always stays empty, because a
     /// ring with `head == tail` is an empty ring.
     fn has_room(&self) -> bool {
-        self.enabled && (self.tail + 1) % self.size != self.head
+        self.enabled && self.size >= 2 && (self.tail + 1) % self.size != self.head
+    }
+
+    fn has_unread(&self) -> bool {
+        self.enabled && self.head != self.tail
     }
 }
 
@@ -80,6 +85,7 @@ pub struct VirtualNvme {
     io_sq: [QueueState; MAX_IO_QUEUES],
     io_cq: [QueueState; MAX_IO_QUEUES],
     next_sq: [usize; MAX_IO_QUEUES], // per CQ: the SQ index that takes the next free slot
+    interrupting_cqe_posts: u64,
     pub irq_pending: bool,
 }
 
@@ -111,6 +117,7 @@ impl VirtualNvme {
             io_sq: [QueueState::default(); MAX_IO_QUEUES],
             io_cq: [cq_init; MAX_IO_QUEUES],
             next_sq: [0; MAX_IO_QUEUES],
+            interrupting_cqe_posts: 0,
             irq_pending: false,
         }
     }
@@ -136,9 +143,23 @@ impl VirtualNvme {
         }
     }
 
-    fn all_cqs_empty(&self) -> bool {
-        self.admin_cq.head == self.admin_cq.tail
-            && self.io_cq.iter().all(|q| !q.enabled || q.head == q.tail)
+    fn has_unread_interrupting_cq(&self) -> bool {
+        (self.csts & 1) != 0
+            && (self.admin_cq.has_unread()
+                || self.io_cq.iter().any(|q| q.ien && q.has_unread()))
+    }
+
+    /// Monotonic count of completions successfully written to an interrupting CQ (`Admin CQ` or
+    /// an I/O CQ created with `CDW11.IEN = 1`). Used by PCI/MSI routing to detect genuine new
+    /// completion events across both SQ and CQ head doorbells.
+    pub const fn interrupting_cqe_posts(&self) -> u64 {
+        self.interrupting_cqe_posts
+    }
+
+    /// Returns `true` when the controller is ready (`CSTS.RDY = 1`), vector 0 is unmasked
+    /// (`INTMS` bit 0 clear), and at least one interrupting CQ has unread completions.
+    pub fn irq_asserted(&self) -> bool {
+        (self.intms & 1) == 0 && self.has_unread_interrupting_cq()
     }
 
     pub fn write32<M: NvmeGuestMem, B: NvmeBackend>(
@@ -160,6 +181,7 @@ impl VirtualNvme {
                 if now_en && !was_en && (asqs < 2 || acqs < 2) {
                     // A one-entry ring can never carry a command or a completion.
                     self.csts = CSTS_CFS;
+                    self.irq_pending = false;
                 } else if now_en && !was_en {
                     self.admin_sq = QueueState {
                         base_gpa: self.asq & !0xFFF,
@@ -168,6 +190,7 @@ impl VirtualNvme {
                         tail: 0,
                         cq_idx: 0,
                         phase: true,
+                        ien: false,
                         enabled: true,
                     };
                     self.admin_cq = QueueState {
@@ -177,19 +200,26 @@ impl VirtualNvme {
                         tail: 0,
                         cq_idx: 0,
                         phase: true,
+                        ien: true,
                         enabled: true,
                     };
+                    self.next_sq = [0; MAX_IO_QUEUES];
+                    self.irq_pending = false;
                     self.csts = 1; // RDY=1
                 } else if !now_en {
                     self.csts = 0;
-                    self.admin_sq.enabled = false;
-                    self.admin_cq.enabled = false;
-                    for q in &mut self.io_sq {
-                        q.enabled = false;
-                    }
-                    for q in &mut self.io_cq {
-                        q.enabled = false;
-                    }
+                    self.irq_pending = false;
+                    self.admin_sq = QueueState::default();
+                    self.admin_cq = QueueState {
+                        phase: true,
+                        ..QueueState::default()
+                    };
+                    self.io_sq = [QueueState::default(); MAX_IO_QUEUES];
+                    self.io_cq = [QueueState {
+                        phase: true,
+                        ..QueueState::default()
+                    }; MAX_IO_QUEUES];
+                    self.next_sq = [0; MAX_IO_QUEUES];
                 }
                 if ((val >> 14) & 3) != 0 {
                     // SHN requested -> immediately report shutdown complete (SHST=2).
@@ -212,7 +242,7 @@ impl VirtualNvme {
                 if self.admin_cq.enabled && self.admin_cq.size > 0 {
                     self.admin_cq.head = (val as u16) % self.admin_cq.size;
                     self.process_admin(mem);
-                    if self.all_cqs_empty() {
+                    if !self.has_unread_interrupting_cq() {
                         self.irq_pending = false;
                     }
                 }
@@ -226,7 +256,7 @@ impl VirtualNvme {
                         if self.io_cq[idx].enabled && self.io_cq[idx].size > 0 {
                             self.io_cq[idx].head = (val as u16) % self.io_cq[idx].size;
                             self.process_io(idx, mem, backend);
-                            if self.all_cqs_empty() {
+                            if !self.has_unread_interrupting_cq() {
                                 self.irq_pending = false;
                             }
                         }
@@ -251,6 +281,7 @@ impl VirtualNvme {
         status: u16,
         mem: &mut M,
         irq_pending: &mut bool,
+        interrupting_cqe_posts: &mut u64,
     ) -> bool {
         let mut cqe = [0u8; 16];
         cqe[0..4].copy_from_slice(&dw0.to_le_bytes());
@@ -267,7 +298,10 @@ impl VirtualNvme {
         if cq.tail == 0 {
             cq.phase = !cq.phase;
         }
-        *irq_pending = true;
+        if cq.ien {
+            *irq_pending = true;
+            *interrupting_cqe_posts = interrupting_cqe_posts.wrapping_add(1);
+        }
         true
     }
 
@@ -279,6 +313,7 @@ impl VirtualNvme {
             let gpa = self.admin_sq.base_gpa + u64::from(self.admin_sq.head) * 64;
             let mut sqe = [0u8; 64];
             if !mem.read_gpa(gpa, &mut sqe) {
+                self.csts |= CSTS_CFS;
                 break;
             }
             self.admin_sq.head = (self.admin_sq.head + 1) % self.admin_sq.size;
@@ -343,10 +378,14 @@ impl VirtualNvme {
                 // CREATE I/O CQ or SQ with a 0-based size outside the advertised range
                 0x05 | 0x01 if !(1..=MQES).contains(&(cdw10 >> 16)) => (0, INVALID_QUEUE_SIZE),
                 0x05 => {
-                    // CREATE I/O CQ (QID 1..=MAX_IO_QUEUES)
+                    // CREATE I/O CQ (QID 1..=MAX_IO_QUEUES): CAP.CQR=1 requires PC (bit 0) = 1.
                     let qid = (cdw10 & 0xFFFF) as u16;
                     let qsize = (cdw10 >> 16) as u16 + 1;
-                    if qid >= 1 && usize::from(qid) <= MAX_IO_QUEUES {
+                    let pc = (cdw11 & 1) != 0;
+                    let ien = (cdw11 & 2) != 0;
+                    if !pc {
+                        (0, 0x0002) // Invalid Field in Command
+                    } else if qid >= 1 && usize::from(qid) <= MAX_IO_QUEUES {
                         self.io_cq[usize::from(qid - 1)] = QueueState {
                             base_gpa: prp1 & !0xFFF,
                             size: qsize,
@@ -354,6 +393,7 @@ impl VirtualNvme {
                             tail: 0,
                             cq_idx: 0,
                             phase: true,
+                            ien,
                             enabled: true,
                         };
                         (0, 0)
@@ -362,11 +402,14 @@ impl VirtualNvme {
                     }
                 }
                 0x01 => {
-                    // CREATE I/O SQ (QID 1..=MAX_IO_QUEUES, bound to matching CQID)
+                    // CREATE I/O SQ (QID 1..=MAX_IO_QUEUES, bound to matching CQID): PC = 1 required.
                     let qid = (cdw10 & 0xFFFF) as u16;
                     let qsize = (cdw10 >> 16) as u16 + 1;
+                    let pc = (cdw11 & 1) != 0;
                     let cqid = (cdw11 >> 16) as u16;
-                    if qid >= 1
+                    if !pc {
+                        (0, 0x0002)
+                    } else if qid >= 1
                         && usize::from(qid) <= MAX_IO_QUEUES
                         && cqid >= 1
                         && usize::from(cqid) <= MAX_IO_QUEUES
@@ -379,6 +422,7 @@ impl VirtualNvme {
                             tail: 0,
                             cq_idx: cqid - 1,
                             phase: true,
+                            ien: false,
                             enabled: true,
                         };
                         (0, 0)
@@ -439,6 +483,7 @@ impl VirtualNvme {
                 status,
                 mem,
                 &mut self.irq_pending,
+                &mut self.interrupting_cqe_posts,
             ) {
                 self.csts |= CSTS_CFS;
             }
@@ -526,7 +571,8 @@ impl VirtualNvme {
             let gpa = sq.base_gpa + u64::from(sq.head) * 64;
             let mut sqe = [0u8; 64];
             if !mem.read_gpa(gpa, &mut sqe) {
-                continue;
+                self.csts |= CSTS_CFS;
+                break;
             }
             idle = 0;
             let sq_head = (sq.head + 1) % sq.size;
@@ -597,6 +643,7 @@ impl VirtualNvme {
                 status,
                 mem,
                 &mut self.irq_pending,
+                &mut self.interrupting_cqe_posts,
             ) {
                 self.csts |= CSTS_CFS;
             }
@@ -667,20 +714,21 @@ mod tests {
         sqe[24..32].copy_from_slice(&0x4000u64.to_le_bytes());
         sqe[40..44].copy_from_slice(&1u32.to_le_bytes());
         mem.write_gpa(0x1000, &sqe);
-        // Admin SQE 1: CREATE I/O CQ 1 @ 0x6000 (16 entries)
+        // Admin SQE 1: CREATE I/O CQ 1 @ 0x6000 (16 entries, PC=1, IEN=1)
         let mut cq_cmd = [0u8; 64];
         cq_cmd[0] = 0x05;
         cq_cmd[2..4].copy_from_slice(&2u16.to_le_bytes());
         cq_cmd[24..32].copy_from_slice(&0x6000u64.to_le_bytes());
         cq_cmd[40..44].copy_from_slice(&((15u32 << 16) | 1).to_le_bytes());
+        cq_cmd[44..48].copy_from_slice(&3u32.to_le_bytes());
         mem.write_gpa(0x1040, &cq_cmd);
-        // Admin SQE 2: CREATE I/O SQ 1 @ 0x7000 (16 entries, CQ 1)
+        // Admin SQE 2: CREATE I/O SQ 1 @ 0x7000 (16 entries, CQ 1, PC=1)
         let mut sq_cmd = [0u8; 64];
         sq_cmd[0] = 0x01;
         sq_cmd[2..4].copy_from_slice(&3u16.to_le_bytes());
         sq_cmd[24..32].copy_from_slice(&0x7000u64.to_le_bytes());
         sq_cmd[40..44].copy_from_slice(&((15u32 << 16) | 1).to_le_bytes());
-        sq_cmd[44..48].copy_from_slice(&(1u32 << 16).to_le_bytes());
+        sq_cmd[44..48].copy_from_slice(&((1u32 << 16) | 1).to_le_bytes());
         mem.write_gpa(0x1080, &sq_cmd);
 
         nvme.write32(0x1000, 3, &mut mem, &mut disk);
@@ -783,19 +831,20 @@ mod tests {
         sqe2[24..32].copy_from_slice(&0x6000u64.to_le_bytes());
         mem.write_gpa(0x1080, &sqe2);
 
-        // SQE 3 & 4: Create I/O CQ 1 @ 0x7000 and SQ 1 @ 0x8000
+        // SQE 3 & 4: Create I/O CQ 1 @ 0x7000 (PC=1, IEN=1) and SQ 1 @ 0x8000 (PC=1)
         let mut cq_cmd = [0u8; 64];
         cq_cmd[0] = 0x05;
         cq_cmd[2..4].copy_from_slice(&4u16.to_le_bytes());
         cq_cmd[24..32].copy_from_slice(&0x7000u64.to_le_bytes());
         cq_cmd[40..44].copy_from_slice(&((15u32 << 16) | 1).to_le_bytes());
+        cq_cmd[44..48].copy_from_slice(&3u32.to_le_bytes());
         mem.write_gpa(0x10C0, &cq_cmd);
         let mut sq_cmd = [0u8; 64];
         sq_cmd[0] = 0x01;
         sq_cmd[2..4].copy_from_slice(&5u16.to_le_bytes());
         sq_cmd[24..32].copy_from_slice(&0x8000u64.to_le_bytes());
         sq_cmd[40..44].copy_from_slice(&((15u32 << 16) | 1).to_le_bytes());
-        sq_cmd[44..48].copy_from_slice(&(1u32 << 16).to_le_bytes());
+        sq_cmd[44..48].copy_from_slice(&((1u32 << 16) | 1).to_le_bytes());
         mem.write_gpa(0x1100, &sq_cmd);
 
         nvme.write32(0x1000, 5, &mut mem, &mut disks);
@@ -904,10 +953,10 @@ mod tests {
         (h(12), h(10), h(8), h(14) >> 1, h(14) & 1)
     }
 
-    /// Creates I/O CQ 1 with two entries and binds I/O SQ 1 and SQ 2 (16 entries) to it.
+    /// Creates I/O CQ 1 with two entries (`PC=1, IEN=1`) and binds I/O SQ 1 and SQ 2 (16 entries) to it.
     fn shared_two_entry_cq(nvme: &mut VirtualNvme, m: &mut Rig, d: &mut CountingDisk) {
         enable(nvme, m, d, 15, 15);
-        m.write_gpa(ASQ, &sqe(0x05, 1, 0, IO_CQ, (1 << 16) | 1, 1));
+        m.write_gpa(ASQ, &sqe(0x05, 1, 0, IO_CQ, (1 << 16) | 1, 3));
         m.write_gpa(
             ASQ + 64,
             &sqe(0x01, 2, 0, IO_SQ[0], (15 << 16) | 1, (1 << 16) | 1),

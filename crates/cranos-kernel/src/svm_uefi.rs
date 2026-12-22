@@ -1841,7 +1841,7 @@ pub async fn boot_uefi_vm_http(
     fn nvme_pci_summary_str(pci: &VirtualPciBus, nvme: &VirtualNvme) -> String {
         let s = pci.nvme_pci_state();
         format!(
-            "cmd={:#06x} bar0={:#x}(en={}) msi(en={} mask={} pend={} addr={:#x} data={:#06x}) intx_dis={} csts={:#x} intms={:#x} irq_pend={}",
+            "cmd={:#06x} bar0={:#x}(en={}) msi(en={} mask={} pend={} addr={:#x} data={:#06x}) intx_dis={} csts={:#x} intms={:#x} irq_assert={} posts={}",
             s.command,
             s.bar0,
             u8::from(s.bar0_enabled),
@@ -1853,7 +1853,8 @@ pub async fn boot_uefi_vm_http(
             u8::from(s.intx_disabled),
             nvme.read32(0x1C),
             nvme.read32(0x0C),
-            u8::from(nvme.irq_pending),
+            u8::from(nvme.irq_asserted()),
+            nvme.interrupting_cqe_posts(),
         )
     }
     struct NvmeIrqCtx<'a> {
@@ -1867,17 +1868,7 @@ pub async fn boot_uefi_vm_http(
         exits: u64,
     }
     impl NvmeIrqCtx<'_> {
-        fn sync(&mut self, new_completion: bool) {
-            // When `CSTS.RDY` is clear (`CC.EN = 0` controller reset), clear any stale
-            // `irq_pending` source latch too so re-enabling `CC.EN = 1` cannot resurrect it.
-            let ready = (self.nvme.read32(0x1C) & 1) != 0;
-            if !ready {
-                self.nvme.irq_pending = false;
-            }
-            let logical_asserted = ready && self.nvme.irq_pending && (self.nvme.read32(0x0C) & 1) == 0;
-            let upd = self
-                .pci
-                .recompute_nvme_irq(logical_asserted, ready && new_completion);
+        fn apply_update(&mut self, upd: cranos_runtime::virtual_pci::NvmeIrqUpdate) {
             if let Some(deliv) = self.ioapic.set_irq(11, upd.ioapic_level) {
                 set_irr_bit(self.lapic_irr, deliv.vector);
                 push_nvme_trace(
@@ -1916,20 +1907,36 @@ pub async fn boot_uefi_vm_http(
             nvme_mem: &mut M,
             disk: &mut B,
         ) {
-            // Note: Part B replaces `is_sq_db && irq_pending` with a per-controller
-            // interrupting-CQE post counter once #291 lands in `virtual_nvme.rs`.
-            self.nvme.write32(off, val, nvme_mem, disk);
+            let upd = self.pci.nvme_mmio_write32(self.nvme, off, val, nvme_mem, disk);
             trace_nvme_mmio_write(self.nvme_trace, self.exits, off, val, self.nvme);
-            let is_sq_db = off >= 0x1000 && ((off - 0x1000) & 4) == 0;
-            let new_compl = is_sq_db && self.nvme.irq_pending;
-            self.sync(new_compl);
+            self.apply_update(upd);
+        }
+        fn write_nvme_qword<M: cranos_runtime::virtual_nvme::NvmeGuestMem, B: cranos_runtime::virtual_nvme::NvmeBackend>(
+            &mut self,
+            off: u64,
+            val: u64,
+            nvme_mem: &mut M,
+            disk: &mut B,
+        ) {
+            let [u0, u1] = self.pci.nvme_mmio_write64(self.nvme, off, val, nvme_mem, disk);
+            trace_nvme_mmio_write(self.nvme_trace, self.exits, off, val as u32, self.nvme);
+            self.apply_update(u0);
+            trace_nvme_mmio_write(
+                self.nvme_trace,
+                self.exits,
+                off + 4,
+                (val >> 32) as u32,
+                self.nvme,
+            );
+            self.apply_update(u1);
         }
         fn after_pci_write(&mut self, tag: &str, reg: u16, width: u8, val: u64) {
             push_nvme_trace(
                 self.nvme_trace,
                 format!("e={} {tag} reg={reg:#x} w={width} val={val:#x}", self.exits),
             );
-            self.sync(false);
+            let upd = self.pci.recompute_nvme_irq(self.nvme.irq_asserted(), false);
+            self.apply_update(upd);
         }
         fn after_cfc_write(&mut self, port: u16, width: u8, val: u32) {
             if !(0x0CFC..=0x0CFF).contains(&port) {
@@ -2852,7 +2859,7 @@ pub async fn boot_uefi_vm_http(
                                         mem: &guest_mem,
                                         vm_id,
                                     };
-                                    let mut irq_ctx = NvmeIrqCtx {
+                                    NvmeIrqCtx {
                                         pci: &mut exec.pci,
                                         nvme: &mut exec.nvme,
                                         ioapic: &mut exec.ioapic,
@@ -2861,19 +2868,8 @@ pub async fn boot_uefi_vm_http(
                                         lapic_irr: &mut lapic_irr,
                                         nvme_trace: &mut nvme_trace,
                                         exits,
-                                    };
-                                    irq_ctx.write_nvme_dword(
-                                        off,
-                                        val64 as u32,
-                                        &mut nvme_mem,
-                                        &mut disk,
-                                    );
-                                    irq_ctx.write_nvme_dword(
-                                        off + 4,
-                                        (val64 >> 32) as u32,
-                                        &mut nvme_mem,
-                                        &mut disk,
-                                    );
+                                    }
+                                    .write_nvme_qword(off, val64, &mut nvme_mem, &mut disk);
                                     Some(0)
                                 } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
                                     let eoff = addr - ecam_base;

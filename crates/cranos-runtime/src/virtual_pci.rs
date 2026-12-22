@@ -7,7 +7,9 @@
 //! - `00:1F.0`: ICH9 LPC Bridge (`8086:2918`, `PMBASE = 0x0601`, `ACPI_CNTL = 0x80`).
 
 use crate::guest_acpi::{ACPI_ECAM_BASE, ACPI_PM1A_EVT_PORT};
-use crate::virtual_nvme::{VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE};
+use crate::virtual_nvme::{
+    NvmeBackend, NvmeGuestMem, VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
+};
 use crate::win_platform::{BOCHS_FB_GPA, BOCHS_FB_SIZE};
 
 pub const BOCHS_MMIO_GPA: u64 = 0xC100_0000;
@@ -634,6 +636,38 @@ impl VirtualPciBus {
         self.nvme_last_msi_enabled = msi_en;
         self.nvme_last_logical_asserted = logical_asserted;
         update
+    }
+
+    /// Executes one 32-bit NVMe BAR0 MMIO write and recomputes PCI interrupt routing (level INTx
+    /// or single-vector PVM MSI) from the controller's true interrupting-CQE post delta.
+    pub fn nvme_mmio_write32<M: NvmeGuestMem, B: NvmeBackend>(
+        &mut self,
+        nvme: &mut VirtualNvme,
+        off: u64,
+        val: u32,
+        mem: &mut M,
+        backend: &mut B,
+    ) -> NvmeIrqUpdate {
+        let before_posts = nvme.interrupting_cqe_posts();
+        nvme.write32(off, val, mem, backend);
+        let new_completion = nvme.interrupting_cqe_posts() != before_posts;
+        self.recompute_nvme_irq(nvme.irq_asserted(), new_completion)
+    }
+
+    /// Executes a 64-bit NVMe BAR0 MMIO write as two consecutive 32-bit writes (`off`, then
+    /// `off + 4`), returning both interrupt updates in order so paired SQ/CQ doorbells never lose
+    /// or duplicate an interrupt.
+    pub fn nvme_mmio_write64<M: NvmeGuestMem, B: NvmeBackend>(
+        &mut self,
+        nvme: &mut VirtualNvme,
+        off: u64,
+        val: u64,
+        mem: &mut M,
+        backend: &mut B,
+    ) -> [NvmeIrqUpdate; 2] {
+        let u0 = self.nvme_mmio_write32(nvme, off, val as u32, mem, backend);
+        let u1 = self.nvme_mmio_write32(nvme, off + 4, (val >> 32) as u32, mem, backend);
+        [u0, u1]
     }
 }
 

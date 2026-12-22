@@ -133,7 +133,8 @@ pub enum CowRejectReason {
     BudgetExceeded,
     /// Live host heap free bytes would dip below the preserved host reserve.
     HostMemoryLow,
-    /// Fallible slab or metadata allocation failed.
+    /// Fallible slab or chunk-vector allocation failed (`BTreeMap` node insertions rely on
+    /// `host_reserve_bytes` headroom).
     AllocFailed,
     /// Reading a clean partial edge page from the underlying disk failed.
     BackingReadFailed,
@@ -203,6 +204,9 @@ impl CowBudget {
     /// Keeps a 512 MiB host heap floor on hosts with >= 2 GiB free heap (or 1/3 of free heap,
     /// minimum 64 MiB, on smaller hosts), and grants at most half of the remaining headroom up to
     /// 4 GiB, dividing by `COW_BYTES_PER_PAGE` to account for both slab and index memory.
+    /// `max_pages` caps committed dirty 4 KiB pages across all namespaces; each namespace may
+    /// additionally hold up to `COW_SLAB_MAX_PAGES - 1` unused tail slots in its active slab,
+    /// bounded at allocation time by the live `host_reserve_bytes` check.
     pub fn for_host_heap(free_heap_bytes: usize) -> Self {
         let host_reserve_bytes = if free_heap_bytes >= (2usize << 30) {
             COW_HOST_RESERVE_BYTES
@@ -455,9 +459,11 @@ impl CowOverlay {
     /// Guarantees full atomicity across multi-slab writes and partial edge reads:
     /// - Overwrites of already-dirty pages succeed even at the budget cap or host RAM floor.
     /// - Clean partial edge pages are read before allocating any new slab.
-    /// - All required slabs are fallibly pre-allocated and checked against `host_reserve_bytes`
-    ///   before any existing page or overlay metadata is mutated; if any slab fails, newly
-    ///   allocated slabs are dropped and existing data reads back unchanged.
+    /// - All required slabs and chunk-vector slots are fallibly pre-allocated (`try_reserve_exact` /
+    ///   `try_reserve`) and checked against `host_reserve_bytes` before any existing page or overlay
+    ///   state is mutated; if any slab fails, newly allocated slabs are dropped and existing data
+    ///   reads back unchanged. Subsequent `BTreeMap` node insertions rely on the preserved
+    ///   `host_reserve_bytes` headroom.
     pub fn write_range_budgeted<H, F>(
         &mut self,
         byte_off: u64,

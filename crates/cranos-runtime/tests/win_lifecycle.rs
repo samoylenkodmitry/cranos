@@ -655,9 +655,15 @@ fn on_vm_stopped_clears_transient_state_and_recovery_desktop_roundtrip_restores_
         InputRouteResult::DeliveredToAgent(ag, wid)
     );
 
-    // Explicit RecoveryDesktop open takes input ownership, records held desktop keys, and
-    // returning to MultiWindowAgent yields exact key releases before resuming agent delivery.
-    ctrl.open_recovery_desktop();
+    // Explicit RecoveryDesktop open takes input ownership, releases any held agent Shift/keys
+    // back to the agent before desktop input starts, records held desktop keys, and returning
+    // to MultiWindowAgent yields exact desktop key releases before resuming agent delivery.
+    assert_eq!(
+        ctrl.route_key(42, true, Some(wid)),
+        InputRouteResult::DeliveredToAgent(ag, wid)
+    );
+    let agent_releases = ctrl.open_recovery_desktop();
+    assert_eq!(agent_releases, vec![(wid, 30), (wid, 42)]);
     assert_eq!(ctrl.input_owner(), InputOwner::RecoveryDesktop);
     assert_eq!(
         ctrl.route_key(42, true, None),
@@ -672,6 +678,44 @@ fn on_vm_stopped_clears_transient_state_and_recovery_desktop_roundtrip_restores_
         ctrl.route_key(30, true, Some(wid)),
         InputRouteResult::DeliveredToAgent(ag, wid)
     );
+
+    // Case A: Start Ready -> open RecoveryDesktop -> session locks -> user explicitly requests
+    // close BEFORE unlock (`leave_recovery_desktop`): desktop keys release, owner drops to None,
+    // and the subsequent unlocked `on_desktop_ready(..., true)` restores MultiWindowAgent input!
+    assert_eq!(ctrl.open_recovery_desktop(), vec![(wid, 30)]);
+    assert_eq!(
+        ctrl.route_key(29, true, None),
+        InputRouteResult::DeliveredToRecoveryDesktop
+    );
+    ctrl.on_session_locked();
+    assert_eq!(ctrl.phase(), EnvPhase::Locked { session_gen: sg });
+    assert_eq!(ctrl.input_owner(), InputOwner::RecoveryDesktop);
+    assert_eq!(ctrl.focus_reconciled_agent(), None);
+    assert_eq!(ctrl.leave_recovery_desktop(), vec![29]);
+    assert_eq!(ctrl.input_owner(), InputOwner::None);
+    assert!(ctrl.on_desktop_ready(sg, ag, true));
+    assert_eq!(ctrl.input_owner(), InputOwner::MultiWindowAgent(ag));
+    assert_eq!(
+        ctrl.route_key(31, true, Some(wid)),
+        InputRouteResult::DeliveredToAgent(ag, wid)
+    );
+
+    // Case B: Start Ready -> open RecoveryDesktop -> session locks -> user KEEPS RecoveryDesktop
+    // open -> unlock (`on_desktop_ready(..., true)`) MUST keep InputOwner::RecoveryDesktop!
+    assert_eq!(ctrl.open_recovery_desktop(), vec![(wid, 31)]);
+    ctrl.on_session_locked();
+    assert_eq!(ctrl.phase(), EnvPhase::Locked { session_gen: sg });
+    assert!(ctrl.on_desktop_ready(sg, ag, true));
+    assert_eq!(
+        ctrl.phase(),
+        EnvPhase::Ready {
+            session_gen: sg,
+            agent_gen: ag,
+        }
+    );
+    assert_eq!(ctrl.input_owner(), InputOwner::RecoveryDesktop);
+    assert_eq!(ctrl.leave_recovery_desktop(), Vec::<u32>::new());
+    assert_eq!(ctrl.input_owner(), InputOwner::MultiWindowAgent(ag));
 
     // Queue a pending launch and close, then simulate VM exit (`cow_overlay_full`, stop, timeout):
     // `on_vm_stopped` clears every transient window, launch, close, and input owner cleanly.

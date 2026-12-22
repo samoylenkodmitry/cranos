@@ -1466,6 +1466,7 @@ fn reconcile_recovery_desktop_transition(s: &mut UiShared) -> bool {
         {
             let mut slot = windows();
             if let Some(pos) = slot.items.iter().position(|w| w.channel.id == rb) {
+                slot.items[pos].v2_modifiers = [false; 3];
                 let last = slot.items.len().saturating_sub(1);
                 if pos != last {
                     slot.blur();

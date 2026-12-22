@@ -28,9 +28,7 @@ static int mirror_sleep(useconds_t usec) {
 #define probe_clock() ((tick + elapsed) * 10000000ULL)
 #define XGetImage(...) (++reads, XGetImage(__VA_ARGS__))
 #define XPending(d) (XSync(d, False), XPending(d))
-#define main run_x11
 #include "../linux_app/x11.c"
-#undef main
 #undef usleep
 
 static Display *writer;
@@ -180,5 +178,5 @@ int main(void) {
     root = DefaultRootWindow(writer);
     XSelectInput(writer, root, ButtonPressMask | ButtonReleaseMask);
     paint(1);
-    return run_x11();
+    return run_x11(NULL);
 }

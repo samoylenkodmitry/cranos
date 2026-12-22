@@ -299,7 +299,7 @@ static void x11_sync_surface_meta(Display *d, Window root, Atom a_motif,
         if (attr.map_state != IsViewable || attr.override_redirect ||
             attr.width < 64 || attr.height < 64)
             continue;
-        ++active_wins;
+        int csd = 0;
         if (a_motif != None) {
             Atom actual_type = None;
             int actual_fmt = 0;
@@ -307,18 +307,21 @@ static void x11_sync_surface_meta(Display *d, Window root, Atom a_motif,
             unsigned char *prop = NULL;
             if (XGetWindowProperty(d, children[i], a_motif, 0, 5, False,
                                    AnyPropertyType, &actual_type, &actual_fmt,
-                                   &nitems, &bytes_after, &prop) == Success && prop) {
+                                   &nitems, &bytes_after, &prop) != Success)
+                continue; // The child can disappear after XGetWindowAttributes.
+            if (prop) {
                 if (actual_fmt == 32 && nitems >= 3) {
                     const unsigned long *hints = (const unsigned long *)prop;
-                    /* MWM_HINTS_DECORATIONS (1<<1) with decorations == 0 means client-side decorated */
-                    if ((hints[0] & 2UL) != 0 && hints[2] == 0UL)
-                        top_csd = 1;
-                    else
-                        top_csd = 0;
+                    // MWM_HINTS_DECORATIONS with zero decorations requests a client title.
+                    csd = (hints[0] & 2UL) != 0 && hints[2] == 0UL;
                 }
                 XFree(prop);
             }
         }
+        // XQueryTree lists children from bottom to top. A window without
+        // hints must not inherit the decoration policy of a lower window.
+        ++active_wins;
+        top_csd = csd;
     }
     if (children)
         XFree(children);
@@ -343,9 +346,7 @@ static int x11_error(Display *d, XErrorEvent *error) {
     return 0;
 }
 
-int main(void) {
-    unlink("/tmp/cranos-ctl.fifo");
-    (void)mkfifo("/tmp/cranos-ctl.fifo", 0600);
+static int run_x11(const char *ctl_fifo) {
     struct desktop_mirror mirror = mirror_watch();
     Display *d = NULL;
     for (int i = 0; !d && i < 200; ++i) {
@@ -503,8 +504,8 @@ int main(void) {
                 }
                 break;
             case 8:
-                if (b == 0) {
-                    int cfd = open("/tmp/cranos-ctl.fifo", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+                if (b == 0 && ctl_fifo) {
+                    int cfd = open(ctl_fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
                     if (cfd >= 0) {
                         char msg[32];
                         int n = snprintf(msg, sizeof(msg), "%u\n", a);
@@ -522,3 +523,12 @@ int main(void) {
         }
     }
 }
+
+#if !defined(CRANOS_X11_TEST) && !defined(CRANOS_X11_CALL_TEST)
+int main(void) {
+    const char *ctl_fifo = "/tmp/cranos-ctl.fifo";
+    unlink(ctl_fifo);
+    (void)mkfifo(ctl_fifo, 0600);
+    return run_x11(ctl_fifo);
+}
+#endif

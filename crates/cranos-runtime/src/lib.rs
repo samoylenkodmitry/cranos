@@ -32,6 +32,7 @@ pub mod video_meter;
 pub mod virtio_balloon;
 pub mod virtual_nvme;
 pub mod virtual_pci;
+pub mod virtual_xhci;
 pub mod vram_layout;
 pub mod vr_bus;
 pub mod vr_presentation;

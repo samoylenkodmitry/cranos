@@ -4,12 +4,15 @@
 //! - `00:02.0`: Bochs VBE / GOP Display (`1234:1111`, BAR0 = 16 MiB FB, BAR2 = 4 KiB VBE MMIO)
 //! - `00:03.0`: CranOS Virtual NVMe Controller (`1B36:0010`, class `01:08:02`, 64-bit BAR0 = 16 KiB
 //!   MMIO, 64-bit single-vector MSI capability with Per-Vector Masking, legacy INTA -> GSI 11)
+//! - `00:04.0`: CranOS Virtual xHCI USB Controller (`1B36:000D`, class `0C:03:30`, 64-bit BAR0 =
+//!   16 KiB MMIO, 64-bit single-vector MSI capability with Per-Vector Masking, legacy INTA -> GSI 10)
 //! - `00:1F.0`: ICH9 LPC Bridge (`8086:2918`, `PMBASE = 0x0601`, `ACPI_CNTL = 0x80`).
 
 use crate::guest_acpi::{ACPI_ECAM_BASE, ACPI_PM1A_EVT_PORT};
 use crate::virtual_nvme::{
     NvmeBackend, NvmeGuestMem, VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
 };
+use crate::virtual_xhci::{VIRTUAL_XHCI_BAR0_GPA, VIRTUAL_XHCI_BAR0_SIZE, VirtualXhci};
 use crate::win_platform::{BOCHS_FB_GPA, BOCHS_FB_SIZE};
 
 pub const BOCHS_MMIO_GPA: u64 = 0xC100_0000;
@@ -185,11 +188,19 @@ impl BarKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PciIrqLatch {
+    msi_pending: bool,
+    last_msi_enabled: bool,
+    last_logical_asserted: bool,
+}
+
 #[derive(Clone, Debug)]
 struct PciDevice {
     dev: u8,
     func: u8,
     has_msi: bool,
+    has_sbrn: bool,
     cfg: [u8; 256],
     bars: [BarKind; 6],
 }
@@ -207,6 +218,7 @@ impl PciDevice {
             dev,
             func,
             has_msi: false,
+            has_sbrn: false,
             cfg,
             bars: [BarKind::empty(); 6],
         }
@@ -277,6 +289,8 @@ impl PciDevice {
                     _ => {}
                 }
             }
+            // xHCI Serial Bus Release Number (SBRN at 0x60): read-only per xHCI §5.2.3.
+            0x60 if self.has_sbrn => {}
             _ => {
                 self.cfg[off] = val;
             }
@@ -318,13 +332,26 @@ impl PciDevice {
 #[derive(Clone, Debug)]
 pub struct VirtualPciBus {
     cf8: u32,
-    devices: [PciDevice; 4],
-    nvme_msi_pending: bool,
-    nvme_last_msi_enabled: bool,
-    nvme_last_logical_asserted: bool,
+    devices: [PciDevice; 5],
+    nvme_irq: PciIrqLatch,
+    xhci_irq: PciIrqLatch,
 }
 
 impl VirtualPciBus {
+    fn configure_msi_cap(dev: &mut PciDevice, irq_line: u8) {
+        dev.has_msi = true;
+        dev.cfg[0x06..0x08].copy_from_slice(&PCI_STATUS_CAP_LIST.to_le_bytes());
+        dev.cfg[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
+        dev.cfg[0x2E..0x30].copy_from_slice(&0x1100u16.to_le_bytes());
+        dev.cfg[0x34] = NVME_MSI_CAP_OFF as u8;
+        dev.cfg[0x3C] = irq_line; // Interrupt Line
+        dev.cfg[0x3D] = 1; // Interrupt Pin A
+        dev.cfg[NVME_MSI_CAP_OFF] = PCI_CAP_ID_MSI;
+        dev.cfg[NVME_MSI_CAP_OFF + 1] = 0x00; // End of capability list
+        dev.cfg[NVME_MSI_CAP_OFF + 2..NVME_MSI_CAP_OFF + 4]
+            .copy_from_slice(&MSI_CTRL_RO_BITS.to_le_bytes());
+    }
+
     pub fn new() -> Self {
         // 00:00.0 Q35 Host Bridge
         let mut mch = PciDevice::new(0, 0, 0x8086, 0x29C0, 0x06, 0x00, 0x00);
@@ -340,24 +367,28 @@ impl VirtualPciBus {
 
         // 00:03.0 CranOS Virtual NVMe Controller (NvmExpressDxe + Windows stornvme.sys):
         // - 64-bit BAR0/BAR1 (16 KiB non-prefetchable MMIO)
-        // - Status Capabilities List bit + CapPtr = 0x40
         // - Single-vector 64-bit MSI capability with Per-Vector Masking at 0x40..0x58
         // - Legacy INTA (Interrupt Pin = 1, Interrupt Line = 11) routed via ACPI `_PRT` -> GSI 11.
         let mut nvme = PciDevice::new(3, 0, 0x1B36, 0x0010, 0x01, 0x08, 0x02);
-        nvme.has_msi = true;
-        nvme.cfg[0x06..0x08].copy_from_slice(&PCI_STATUS_CAP_LIST.to_le_bytes());
-        nvme.cfg[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
-        nvme.cfg[0x2E..0x30].copy_from_slice(&0x1100u16.to_le_bytes());
-        nvme.cfg[0x34] = NVME_MSI_CAP_OFF as u8;
-        nvme.cfg[0x3C] = 11; // Interrupt Line
-        nvme.cfg[0x3D] = 1; // Interrupt Pin A
-        nvme.cfg[NVME_MSI_CAP_OFF] = PCI_CAP_ID_MSI;
-        nvme.cfg[NVME_MSI_CAP_OFF + 1] = 0x00; // End of capability list
-        nvme.cfg[NVME_MSI_CAP_OFF + 2..NVME_MSI_CAP_OFF + 4]
-            .copy_from_slice(&MSI_CTRL_RO_BITS.to_le_bytes());
+        Self::configure_msi_cap(&mut nvme, 11);
         let (b0, b1) = BarKind::mem64_pair(VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE, false);
         nvme.bars[0] = b0;
         nvme.bars[1] = b1;
+
+        // 00:04.0 CranOS Virtual xHCI USB 3.0 Controller (Windows inbox `usbxhci.sys`):
+        // - 64-bit BAR0/BAR1 (16 KiB non-prefetchable MMIO)
+        // - SBRN = 0x30 (USB 3.0) at 0x60, FLADJ = 0x20 at 0x61
+        // - Single-vector 64-bit MSI capability with Per-Vector Masking at 0x40..0x58
+        // - Legacy INTA (Interrupt Pin = 1, Interrupt Line = 10) routed via ACPI `_PRT` -> GSI 10.
+        let mut xhci = PciDevice::new(4, 0, 0x1B36, 0x000D, 0x0C, 0x03, 0x30);
+        xhci.has_sbrn = true;
+        xhci.cfg[0x08] = 0x01; // Revision ID 1
+        xhci.cfg[0x60] = 0x30; // SBRN = USB 3.0
+        xhci.cfg[0x61] = 0x20; // FLADJ default
+        Self::configure_msi_cap(&mut xhci, 10);
+        let (xb0, xb1) = BarKind::mem64_pair(VIRTUAL_XHCI_BAR0_GPA, VIRTUAL_XHCI_BAR0_SIZE, false);
+        xhci.bars[0] = xb0;
+        xhci.bars[1] = xb1;
 
         // 00:1F.0 ICH9 LPC Bridge
         let mut lpc = PciDevice::new(0x1F, 0, 0x8086, 0x2918, 0x06, 0x01, 0x00);
@@ -367,10 +398,9 @@ impl VirtualPciBus {
 
         Self {
             cf8: 0,
-            devices: [mch, vga, nvme, lpc],
-            nvme_msi_pending: false,
-            nvme_last_msi_enabled: false,
-            nvme_last_logical_asserted: false,
+            devices: [mch, vga, nvme, xhci, lpc],
+            nvme_irq: PciIrqLatch::default(),
+            xhci_irq: PciIrqLatch::default(),
         }
     }
 
@@ -478,7 +508,7 @@ impl VirtualPciBus {
 
     /// Current guest-programmed ICH9 `PMBASE` I/O base port from `00:1F.0` offset `0x40`.
     pub fn pmbase(&self) -> u16 {
-        let raw = (self.devices[3].read32(0x40) & 0xFF80) as u16;
+        let raw = (self.devices[4].read32(0x40) & 0xFF80) as u16;
         if raw != 0 { raw } else { ACPI_PM1A_EVT_PORT }
     }
 
@@ -500,27 +530,23 @@ impl VirtualPciBus {
         u64::from(dev.bars[2].raw_addr32())
     }
 
-    /// Raw programmed 64-bit Virtual NVMe BAR0 address (even while MEM decode is disabled).
-    pub fn nvme_bar_raw(&self) -> u64 {
-        let dev = &self.devices[2];
+    fn dev_bar64_raw(&self, idx: usize) -> u64 {
+        let dev = &self.devices[idx];
         let lo = u64::from(dev.bars[0].raw_addr32());
         let hi = u64::from(dev.bars[1].raw_addr32());
         (hi << 32) | lo
     }
 
-    /// Active 64-bit Virtual NVMe BAR0 MMIO address (`0` while `PCI_COMMAND.MEM_ENABLE == 0`
-    /// or while either 32-bit half is in BAR sizing mode).
-    pub fn nvme_bar(&self) -> u64 {
-        let dev = &self.devices[2];
+    fn dev_bar64_active(&self, idx: usize) -> u64 {
+        let dev = &self.devices[idx];
         if !dev.mem_enabled() || dev.bars[0].is_sizing() || dev.bars[1].is_sizing() {
             return 0;
         }
-        self.nvme_bar_raw()
+        self.dev_bar64_raw(idx)
     }
 
-    /// Diagnostic snapshot of `00:03.0` NVMe BAR0, PCI Command, and MSI registers.
-    pub fn nvme_pci_state(&self) -> NvmePciState {
-        let dev = &self.devices[2];
+    fn dev_pci_state(&self, idx: usize, latch: PciIrqLatch) -> NvmePciState {
+        let dev = &self.devices[idx];
         let cmd = dev.command();
         let ctrl = u16::from_le_bytes([
             dev.cfg[NVME_MSI_CAP_OFF + 2],
@@ -543,19 +569,18 @@ impl VirtualPciBus {
         let mask = dev.cfg[NVME_MSI_CAP_OFF + 16] & 1;
         NvmePciState {
             command: cmd,
-            bar0: self.nvme_bar_raw(),
-            bar0_enabled: self.nvme_bar() != 0,
+            bar0: self.dev_bar64_raw(idx),
+            bar0_enabled: self.dev_bar64_active(idx) != 0,
             msi_enabled: (ctrl & 1) != 0,
             msi_masked: mask != 0,
-            msi_pending: self.nvme_msi_pending,
+            msi_pending: latch.msi_pending,
             msi_addr: (u64::from(addr_hi) << 32) | u64::from(addr_lo),
             msi_data: data,
             intx_disabled: (cmd & PCI_CMD_INTX_DISABLE) != 0,
         }
     }
 
-    fn decode_nvme_msi(&self) -> Option<MsiDelivery> {
-        let st = self.nvme_pci_state();
+    fn decode_msi(st: &NvmePciState) -> Option<MsiDelivery> {
         if !st.msi_enabled {
             return None;
         }
@@ -579,63 +604,160 @@ impl VirtualPciBus {
         })
     }
 
-    /// Recomputes `00:03.0` NVMe interrupt delivery across single-vector MSI (with Per-Vector
-    /// Masking & pending latch) and level-triggered legacy INTx (GSI 11).
-    ///
-    /// Call after every NVMe MMIO write (enable/reset/mask/doorbell) AND every PCI config write
-    /// through either ECAM or `0xCF8`/`0xCFC`.
-    /// - `logical_asserted`: true when at least one interrupting NVMe CQ has unacknowledged
-    ///   completions and `INTMS` bit 0 is clear.
-    /// - `new_completion_event`: true when a new completion was posted on this transition (so an
-    ///   already-asserted masked MSI latches pending, or an unmasked MSI edges cleanly).
-    pub fn recompute_nvme_irq(
-        &mut self,
+    fn recompute_dev_irq(
+        dev: &mut PciDevice,
+        latch: &mut PciIrqLatch,
+        st: NvmePciState,
         logical_asserted: bool,
-        new_completion_event: bool,
+        new_event: bool,
     ) -> NvmeIrqUpdate {
-        let st = self.nvme_pci_state();
         let msi_en = st.msi_enabled;
         let msi_masked = st.msi_masked;
-        let switched_to_msi = msi_en && !self.nvme_last_msi_enabled;
-        let rising_edge = logical_asserted && !self.nvme_last_logical_asserted;
+        let switched_to_msi = msi_en && !latch.last_msi_enabled;
+        let rising_edge = logical_asserted && !latch.last_logical_asserted;
 
         let update = if msi_en {
             let mut msi = None;
             if !logical_asserted {
-                self.nvme_msi_pending = false;
+                latch.msi_pending = false;
             } else {
-                let trigger = rising_edge || switched_to_msi || new_completion_event;
+                let trigger = rising_edge || switched_to_msi || new_event;
                 if msi_masked {
                     if trigger {
-                        self.nvme_msi_pending = true;
+                        latch.msi_pending = true;
                     }
-                } else if trigger || self.nvme_msi_pending {
-                    self.nvme_msi_pending = false;
-                    msi = self.decode_nvme_msi();
+                } else if trigger || latch.msi_pending {
+                    latch.msi_pending = false;
+                    msi = Self::decode_msi(&st);
                 }
             }
-            self.devices[2].cfg[NVME_MSI_CAP_OFF + 20] = u8::from(self.nvme_msi_pending);
+            dev.cfg[NVME_MSI_CAP_OFF + 20] = u8::from(latch.msi_pending);
             // PCI 3.0 §6.2.3: Status bit 3 (Interrupt Status) is clear while MSI is active.
-            self.devices[2].cfg[0x06] &= !0x08;
+            dev.cfg[0x06] &= !0x08;
             NvmeIrqUpdate {
                 ioapic_level: false,
                 msi,
             }
         } else {
-            self.nvme_msi_pending = false;
-            self.devices[2].cfg[NVME_MSI_CAP_OFF + 20] = 0;
+            latch.msi_pending = false;
+            dev.cfg[NVME_MSI_CAP_OFF + 20] = 0;
             // PCI 3.0 §6.2.3: Status bit 3 reflects internal INTx# state prior to INTX_DISABLE.
-            self.devices[2].cfg[0x06] =
-                (self.devices[2].cfg[0x06] & !0x08) | if logical_asserted { 0x08 } else { 0 };
+            dev.cfg[0x06] = (dev.cfg[0x06] & !0x08) | if logical_asserted { 0x08 } else { 0 };
             NvmeIrqUpdate {
                 ioapic_level: logical_asserted && !st.intx_disabled,
                 msi: None,
             }
         };
 
-        self.nvme_last_msi_enabled = msi_en;
-        self.nvme_last_logical_asserted = logical_asserted;
+        latch.last_msi_enabled = msi_en;
+        latch.last_logical_asserted = logical_asserted;
         update
+    }
+
+    /// Raw programmed 64-bit Virtual NVMe BAR0 address (even while MEM decode is disabled).
+    pub fn nvme_bar_raw(&self) -> u64 {
+        self.dev_bar64_raw(2)
+    }
+
+    /// Active 64-bit Virtual NVMe BAR0 MMIO address (`0` while `PCI_COMMAND.MEM_ENABLE == 0`
+    /// or while either 32-bit half is in BAR sizing mode).
+    pub fn nvme_bar(&self) -> u64 {
+        self.dev_bar64_active(2)
+    }
+
+    /// Diagnostic snapshot of `00:03.0` NVMe BAR0, PCI Command, and MSI registers.
+    pub fn nvme_pci_state(&self) -> NvmePciState {
+        self.dev_pci_state(2, self.nvme_irq)
+    }
+
+    /// Raw programmed 64-bit Virtual xHCI BAR0 address (even while MEM decode is disabled).
+    pub fn xhci_bar_raw(&self) -> u64 {
+        self.dev_bar64_raw(3)
+    }
+
+    /// Active 64-bit Virtual xHCI BAR0 MMIO address (`0` while `PCI_COMMAND.MEM_ENABLE == 0`
+    /// or while either 32-bit half is in BAR sizing mode).
+    pub fn xhci_bar(&self) -> u64 {
+        self.dev_bar64_active(3)
+    }
+
+    /// Diagnostic snapshot of `00:04.0` xHCI BAR0, PCI Command, and MSI registers.
+    pub fn xhci_pci_state(&self) -> NvmePciState {
+        self.dev_pci_state(3, self.xhci_irq)
+    }
+
+    /// Recomputes `00:03.0` NVMe interrupt delivery across single-vector MSI (with Per-Vector
+    /// Masking & pending latch) and level-triggered legacy INTx (GSI 11).
+    pub fn recompute_nvme_irq(
+        &mut self,
+        logical_asserted: bool,
+        new_completion_event: bool,
+    ) -> NvmeIrqUpdate {
+        let st = self.nvme_pci_state();
+        Self::recompute_dev_irq(
+            &mut self.devices[2],
+            &mut self.nvme_irq,
+            st,
+            logical_asserted,
+            new_completion_event,
+        )
+    }
+
+    /// Recomputes `00:04.0` xHCI interrupt delivery across single-vector MSI (with Per-Vector
+    /// Masking & pending latch) and level-triggered legacy INTx (GSI 10).
+    pub fn recompute_xhci_irq(
+        &mut self,
+        logical_asserted: bool,
+        new_event: bool,
+    ) -> NvmeIrqUpdate {
+        let st = self.xhci_pci_state();
+        Self::recompute_dev_irq(
+            &mut self.devices[3],
+            &mut self.xhci_irq,
+            st,
+            logical_asserted,
+            new_event,
+        )
+    }
+
+    /// Executes one 32-bit xHCI BAR0 MMIO write and recomputes PCI interrupt routing (GSI 10 / MSI).
+    pub fn xhci_mmio_write32<M: NvmeGuestMem>(
+        &mut self,
+        xhci: &mut VirtualXhci,
+        off: u64,
+        val: u32,
+        mem: &mut M,
+    ) -> NvmeIrqUpdate {
+        let before = xhci.interrupting_event_posts();
+        xhci.write32(off, val, mem);
+        let new_event = xhci.interrupting_event_posts() != before;
+        self.recompute_xhci_irq(xhci.irq_asserted(), new_event)
+    }
+
+    /// Executes one atomic 64-bit xHCI BAR0 MMIO write and recomputes PCI interrupt routing.
+    pub fn xhci_mmio_write64<M: NvmeGuestMem>(
+        &mut self,
+        xhci: &mut VirtualXhci,
+        off: u64,
+        val: u64,
+        mem: &mut M,
+    ) -> NvmeIrqUpdate {
+        let before = xhci.interrupting_event_posts();
+        xhci.write64(off, val, mem);
+        let new_event = xhci.interrupting_event_posts() != before;
+        self.recompute_xhci_irq(xhci.irq_asserted(), new_event)
+    }
+
+    /// Flushes any pending USB HID tablet reports to waiting EP1 IN TRBs and recomputes xHCI IRQ.
+    pub fn xhci_flush_reports<M: NvmeGuestMem>(
+        &mut self,
+        xhci: &mut VirtualXhci,
+        mem: &mut M,
+    ) -> NvmeIrqUpdate {
+        let before = xhci.interrupting_event_posts();
+        xhci.flush_pending_reports(mem);
+        let new_event = xhci.interrupting_event_posts() != before;
+        self.recompute_xhci_irq(xhci.irq_asserted(), new_event)
     }
 
     /// Executes one 32-bit NVMe BAR0 MMIO write and recomputes PCI interrupt routing (level INTx

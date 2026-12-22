@@ -244,8 +244,9 @@ fn build_dsdt(cfg: &GuestAcpiConfig) -> Vec<u8> {
     pci0_body.push(0x08); // Name(_CRS, Buffer(...) { ... })
     pci0_body.extend_from_slice(b"_CRS");
     pci0_body.extend_from_slice(&aml_buffer(&crs));
-    // ACPI 6.6 §6.2.14 PCI Routing Table (`_PRT`): direct GSI route for `00:03.0` NVMe INTA
-    // (`Address = 0x0003FFFF`, `Pin = 0 (INTA)`, `Source = 0 (GSI)`, `SourceIndex = 11`).
+    // ACPI 6.6 §6.2.14 PCI Routing Table (`_PRT`): direct GSI routes for:
+    // - `00:03.0` NVMe INTA (`Address = 0x0003FFFF`, `Pin = 0`, `Source = 0`, `GSI = 11`)
+    // - `00:04.0` xHCI INTA (`Address = 0x0004FFFF`, `Pin = 0`, `Source = 0`, `GSI = 10`)
     // Bochs VGA (`00:02.0`) advertises Interrupt Pin = 0 and needs no `_PRT` entry.
     let prt_nvme = aml_package(&[
         aml_dword(0x0003_FFFF),
@@ -253,9 +254,15 @@ fn build_dsdt(cfg: &GuestAcpiConfig) -> Vec<u8> {
         aml_byte(0),
         aml_byte(11),
     ]);
-    pci0_body.push(0x08); // Name(_PRT, Package(1) { ... })
+    let prt_xhci = aml_package(&[
+        aml_dword(0x0004_FFFF),
+        aml_byte(0),
+        aml_byte(0),
+        aml_byte(10),
+    ]);
+    pci0_body.push(0x08); // Name(_PRT, Package(2) { ... })
     pci0_body.extend_from_slice(b"_PRT");
-    pci0_body.extend_from_slice(&aml_package(&[prt_nvme]));
+    pci0_body.extend_from_slice(&aml_package(&[prt_nvme, prt_xhci]));
 
     // ICH9 LPC / ISA bridge (`00:1F.0`) with standard PS/2 keyboard (`PNP0303`) and
     // auxiliary mouse (`PNP0F13`) so Windows 11 UEFI enumerates and loads `i8042prt.sys`.

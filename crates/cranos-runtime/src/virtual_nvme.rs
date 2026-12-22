@@ -4,6 +4,7 @@
 //! DMA lets both EDK2 OVMF and Windows 11 boot straight from a CranOS disk image using inbox drivers
 //! with zero slipstreamed storage drivers.
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -24,8 +25,8 @@ pub struct NvmeNamespaceSpec {
 }
 
 impl NvmeNamespaceSpec {
-    /// Derives deterministic, reorder-invariant 16-byte NGUID and RFC-4122 UUID from a stable
-    /// backing identity (e.g., GPT Disk GUID, canonical image path, or physical disk serial).
+    /// Derives deterministic, reorder-invariant 16-byte NGUID and RFC 9562 §5.5 version-8 UUID
+    /// from a stable backing identity.
     pub fn from_identity(sectors: u64, identity: &[u8]) -> Self {
         let mut h_nguid = Sha256::new();
         h_nguid.update(b"cranos-nvme-nguid-v1\0");
@@ -43,13 +44,36 @@ impl NvmeNamespaceSpec {
         let d_uuid = h_uuid.finalize();
         let mut uuid = [0u8; 16];
         uuid.copy_from_slice(&d_uuid[..16]);
-        uuid[6] = (uuid[6] & 0x0F) | 0x50; // RFC-4122 version 5
-        uuid[8] = (uuid[8] & 0x3F) | 0x80; // RFC-4122 variant
+        uuid[6] = (uuid[6] & 0x0F) | 0x80; // RFC 9562 §5.5 version 8 (SHA-256 derived)
+        uuid[8] = (uuid[8] & 0x3F) | 0x80; // RFC 9562 variant
         Self {
             sectors,
             nguid,
             uuid,
         }
+    }
+
+    /// Derives a stable namespace identity from a distinct virtual disk instance ID combined with
+    /// an optional LBA 1 GPT header (`"EFI PART"`). Including `backing_id` distinguishes two
+    /// clones that share an identical GPT Disk GUID while staying invariant across namespace
+    /// reordering and physical disk index changes.
+    pub fn from_backing_and_gpt(
+        sectors: u64,
+        backing_id: &[u8],
+        gpt_lba1: Option<&[u8]>,
+    ) -> Self {
+        let mut key = Vec::with_capacity(backing_id.len() + 32);
+        key.extend_from_slice(b"inst:");
+        key.extend_from_slice(backing_id);
+        if let Some(sec) = gpt_lba1
+            && sec.len() >= 72
+            && &sec[0..8] == b"EFI PART"
+            && sec[56..72] != [0u8; 16]
+        {
+            key.extend_from_slice(b"\0gpt:");
+            key.extend_from_slice(&sec[56..72]);
+        }
+        Self::from_identity(sectors, &key)
     }
 }
 
@@ -73,7 +97,8 @@ pub trait NvmeBackend {
     fn write_ns_sectors(&mut self, nsid: u32, lba: u64, src: &[u8]) -> bool {
         nsid == 1 && self.write_sectors(lba, src)
     }
-    /// Optional Dataset Management (Deallocate / TRIM) hook for namespace `nsid`.
+    /// Optional advisory Dataset Management (Deallocate / TRIM) hint for namespace `nsid`.
+    /// Default is a no-op returning `true` (e.g., CoW overlays do not reclaim overlay pages).
     fn deallocate_ns_sectors(&mut self, _nsid: u32, _lba: u64, _sector_count: u32) -> bool {
         true
     }
@@ -124,6 +149,8 @@ const INVALID_FIELD: u16 = 0x0002;
 const DATA_TRANSFER_ERROR: u16 = 0x0004;
 /// Generic status "Internal Error".
 const INTERNAL_ERROR: u16 = 0x0006;
+/// Generic status "Command Abort Requested" (NVMe 1.4c §5.1).
+const COMMAND_ABORT_REQUESTED: u16 = 0x0007;
 /// Generic status "Invalid Namespace or Format".
 const INVALID_NAMESPACE: u16 = 0x000B;
 /// Generic status "Command Sequence Error".
@@ -183,6 +210,7 @@ pub struct VirtualNvme {
     num_queues_granted: Option<(u16, u16)>, // (nsqa_0based, ncqa_0based)
     io_queues_created: bool,
     pending_aers: Vec<u16>,
+    pending_admin_cqes: VecDeque<(u16, u16, u32, u16)>, // (sq_head, cid, dw0, status)
     features: FeatureRegs,
     interrupting_cqe_posts: u64,
     pub irq_pending: bool,
@@ -236,6 +264,7 @@ impl VirtualNvme {
             num_queues_granted: None,
             io_queues_created: false,
             pending_aers: Vec::new(),
+            pending_admin_cqes: VecDeque::new(),
             features: FeatureRegs::default(),
             interrupting_cqe_posts: 0,
             irq_pending: false,
@@ -332,6 +361,7 @@ impl VirtualNvme {
                     self.num_queues_granted = None;
                     self.io_queues_created = false;
                     self.pending_aers.clear();
+                    self.pending_admin_cqes.clear();
                     self.features = FeatureRegs::default();
                     self.irq_pending = false;
                     self.csts = 1; // RDY=1
@@ -355,6 +385,7 @@ impl VirtualNvme {
                     self.num_queues_granted = None;
                     self.io_queues_created = false;
                     self.pending_aers.clear();
+                    self.pending_admin_cqes.clear();
                     self.features = FeatureRegs::default();
                 }
                 if ((val >> 14) & 3) != 0 {
@@ -442,10 +473,26 @@ impl VirtualNvme {
     }
 
     fn process_admin<M: NvmeGuestMem>(&mut self, mem: &mut M) {
-        while self.csts & CSTS_CFS == 0
-            && self.admin_cq.has_room()
-            && self.admin_sq.head != self.admin_sq.tail
-        {
+        while self.csts & CSTS_CFS == 0 && self.admin_cq.has_room() {
+            if let Some((sq_head, cid, dw0, status)) = self.pending_admin_cqes.pop_front() {
+                if !Self::post_cqe(
+                    &mut self.admin_cq,
+                    0,
+                    sq_head,
+                    cid,
+                    dw0,
+                    status,
+                    mem,
+                    &mut self.irq_pending,
+                    &mut self.interrupting_cqe_posts,
+                ) {
+                    self.csts |= CSTS_CFS;
+                }
+                continue;
+            }
+            if self.admin_sq.head == self.admin_sq.tail {
+                break;
+            }
             let gpa = self.admin_sq.base_gpa + u64::from(self.admin_sq.head) * 64;
             let mut sqe = [0u8; 64];
             if !mem.read_gpa(gpa, &mut sqe) {
@@ -488,6 +535,48 @@ impl VirtualNvme {
                 continue;
             }
 
+            if opcode == 0x08 {
+                // ADMIN ABORT (NVMe 1.4c §5.1): if target is a pending AER on SQ 0, complete the
+                // target FIRST with Command Abort Requested (0x0007), then queue the Abort CQE
+                // with DW0 bit 0 = 0 (aborted) so even a 2-entry Admin CQ delivers them in order.
+                let sqid = (cdw10 & 0xFFFF) as u16;
+                let target_cid = (cdw10 >> 16) as u16;
+                let sq_head = self.admin_sq.head;
+                if sqid == 0
+                    && let Some(pos) = self.pending_aers.iter().position(|&c| c == target_cid)
+                {
+                    self.pending_aers.remove(pos);
+                    if !Self::post_cqe(
+                        &mut self.admin_cq,
+                        0,
+                        sq_head,
+                        target_cid,
+                        0,
+                        COMMAND_ABORT_REQUESTED,
+                        mem,
+                        &mut self.irq_pending,
+                        &mut self.interrupting_cqe_posts,
+                    ) {
+                        self.csts |= CSTS_CFS;
+                    } else {
+                        self.pending_admin_cqes.push_back((sq_head, cid, 0, 0));
+                    }
+                } else if !Self::post_cqe(
+                    &mut self.admin_cq,
+                    0,
+                    sq_head,
+                    cid,
+                    1, // DW0 bit 0 = 1: command was not aborted
+                    0,
+                    mem,
+                    &mut self.irq_pending,
+                    &mut self.interrupting_cqe_posts,
+                ) {
+                    self.csts |= CSTS_CFS;
+                }
+                continue;
+            }
+
             let max_granted_sq = self
                 .num_queues_granted
                 .map_or(MAX_IO_QUEUES, |(nsqa, _)| usize::from(nsqa) + 1);
@@ -516,9 +605,9 @@ impl VirtualNvme {
                             }
                         }
                         0x01 => {
-                            // Identify Controller
+                            // Identify Controller (NVMe 1.4c Figure 251)
                             buf[0..2].copy_from_slice(&0x1B36u16.to_le_bytes()); // VID
-                            buf[2..4].copy_from_slice(&0x1B36u16.to_le_bytes()); // SSVID
+                            buf[2..4].copy_from_slice(&0x1AF4u16.to_le_bytes()); // SSVID (matches PCI 0x2C)
                             buf[4..24].copy_from_slice(b"CRANOS-NVME-00000001"); // SN
                             buf[24..64].copy_from_slice(b"CranOS Virtual NVMe Disk                ");
                             buf[64..72].copy_from_slice(b"1.0.0   "); // FR
@@ -527,8 +616,8 @@ impl VirtualNvme {
                             buf[80..84].copy_from_slice(&0x0001_0400u32.to_le_bytes()); // VER 1.4
                             buf[258] = 3; // ACL: 4 concurrent Abort commands
                             buf[259] = (MAX_PENDING_AERS - 1) as u8; // AERL = 3 (4 concurrent AERs)
-                            buf[260] = 0x02; // FRMW: 1 read-only firmware slot
-                            buf[261] = 0x04; // LPA: Extended Data for Get Log Page (NUMDU + LPOL/LPOU)
+                            buf[260] = 0x03; // FRMW: bit 0 = slot 1 RO, bits [3:1] = 1 slot
+                            buf[261] = 0x06; // LPA: bit 1 = LID 05 CSE + bit 2 = Extended Log Page
                             buf[262] = 63; // ELPE: 64 error log entries
                             buf[512] = 0x66; // SQES (min 64B, max 64B)
                             buf[513] = 0x44; // CQES (min 16B, max 16B)
@@ -833,7 +922,7 @@ impl VirtualNvme {
             0x05 => {
                 // Commands Supported and Effects (256 Admin + 256 I/O 4-byte descriptors)
                 let mut buf = vec![0u8; 4096];
-                for op in [0x00usize, 0x01, 0x02, 0x04, 0x05, 0x06, 0x09, 0x0A, 0x0C] {
+                for op in [0x00usize, 0x01, 0x02, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0A, 0x0C] {
                     buf[op * 4] = 0x01; // CSUPP
                 }
                 for op in [0x00usize, 0x01, 0x02, 0x09] {

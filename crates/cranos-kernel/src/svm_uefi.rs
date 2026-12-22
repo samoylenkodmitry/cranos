@@ -411,6 +411,7 @@ enum UefiDiskBacking {
     },
     RawDiskCow {
         disk_idx: usize,
+        hw_identity: String,
         total_sectors: u64,
         cow: BTreeMap<u64, Box<[u8; 4096]>>,
         reads: u64,
@@ -557,8 +558,16 @@ impl UefiDiskBacking {
             let info = crate::nvme::disk_info(disk_idx)
                 .ok_or_else(|| format!("NVMe disk:{disk_idx} not found"))?;
             let total_sectors = (info.total_sectors * (info.sector_size as u64)) / NVME_SECTOR_BYTES;
+            let hw_identity = format!(
+                "nvme:{}:{}:ns{}:{}",
+                info.serial.trim(),
+                info.model.trim(),
+                info.nsid,
+                total_sectors
+            );
             return Ok(Self::RawDiskCow {
                 disk_idx,
+                hw_identity,
                 total_sectors,
                 cow: BTreeMap::new(),
                 reads: 0,
@@ -580,28 +589,15 @@ impl UefiDiskBacking {
 
     fn namespace_spec(&mut self) -> NvmeNamespaceSpec {
         let sectors = self.total_sectors();
-        if sectors >= 2 {
-            let mut page0 = [0u8; 4096];
-            if self.read_backing_page(0, &mut page0)
-                && &page0[512..520] == b"EFI PART"
-                && page0[568..584] != [0u8; 16]
-            {
-                let mut id = Vec::with_capacity(25);
-                id.extend_from_slice(b"gpt-guid:");
-                id.extend_from_slice(&page0[568..584]);
-                return NvmeNamespaceSpec::from_identity(sectors, &id);
-            }
-        }
-        let fallback = match self {
+        let backing_id = match self {
             Self::Empty => String::from("cranos:uefi:empty"),
             Self::FileCow { path, .. } => format!("cranos:uefi:file:{path}"),
-            Self::RawDiskCow {
-                disk_idx,
-                total_sectors,
-                ..
-            } => format!("cranos:uefi:raw:disk{disk_idx}:{total_sectors}"),
+            Self::RawDiskCow { hw_identity, .. } => format!("cranos:uefi:{hw_identity}"),
         };
-        NvmeNamespaceSpec::from_identity(sectors, fallback.as_bytes())
+        let mut page0 = [0u8; 4096];
+        let gpt_lba1 = (sectors >= 2 && self.read_backing_page(0, &mut page0))
+            .then_some(&page0[512..1024]);
+        NvmeNamespaceSpec::from_backing_and_gpt(sectors, backing_id.as_bytes(), gpt_lba1)
     }
 
     fn stats(&self) -> (u64, u64) {

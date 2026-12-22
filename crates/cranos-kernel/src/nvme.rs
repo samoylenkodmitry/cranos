@@ -21,6 +21,7 @@ use queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
 pub struct NvmeDiskInfo {
     pub disk_idx: usize,
     pub model: String,
+    pub serial: String,
     pub nsid: u32,
     pub sector_size: usize,
     pub total_sectors: u64,
@@ -381,6 +382,7 @@ pub fn disk_info(disk_idx: usize) -> Option<NvmeDiskInfo> {
         Some(NvmeDiskInfo {
             disk_idx,
             model: c.model.clone(),
+            serial: c.serial.clone(),
             nsid: d.nsid,
             sector_size: d.sector_size,
             total_sectors: d.total_sectors,

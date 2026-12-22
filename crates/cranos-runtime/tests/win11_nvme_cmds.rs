@@ -1,6 +1,7 @@
 use cranos_runtime::virtual_nvme::{
     NVME_MAX_TRANSFER_BYTES, NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VirtualNvme,
 };
+use cranos_runtime::virtual_pci::VirtualPciBus;
 
 struct TestMem {
     ram: Vec<u8>,
@@ -141,10 +142,30 @@ fn read_cqe(mem: &TestMem, cq_gpa: u64, slot: u64) -> (u16, u32, u16) {
 
 #[test]
 fn identify_uses_prp1_prp2_propagates_dma_errors_and_keeps_stable_cns03_across_reorder() {
-    let spec_a = NvmeNamespaceSpec::from_identity(64, b"gpt-guid:disk-alpha");
-    let spec_b = NvmeNamespaceSpec::from_identity(128, b"gpt-guid:disk-beta");
-    assert_ne!(spec_a.nguid, spec_b.nguid);
+    // Two distinct backing instances sharing an IDENTICAL LBA 1 GPT header (e.g. cloned GPT disks)
+    // MUST receive distinct NGUIDs & RFC 9562 v8 UUIDs and preserve them across namespace reorder!
+    let mut shared_gpt_lba1 = [0u8; 512];
+    shared_gpt_lba1[0..8].copy_from_slice(b"EFI PART");
+    shared_gpt_lba1[56..72].copy_from_slice(&[
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x01,
+    ]);
+    let spec_a = NvmeNamespaceSpec::from_backing_and_gpt(
+        64,
+        b"cranos:uefi:file:vol0:/clone_a.img",
+        Some(&shared_gpt_lba1),
+    );
+    let spec_b = NvmeNamespaceSpec::from_backing_and_gpt(
+        128,
+        b"cranos:uefi:file:vol0:/clone_b.img",
+        Some(&shared_gpt_lba1),
+    );
+    assert_ne!(spec_a.nguid, spec_b.nguid, "two clones with the same GPT GUID must stay distinct");
     assert_ne!(spec_a.uuid, spec_b.uuid);
+    assert_eq!(spec_a.uuid[6] >> 4, 8, "RFC 9562 §5.5 SHA-256 derived UUID must be version 8");
+    assert_eq!(spec_a.uuid[8] >> 6, 2, "RFC 9562 variant bits must be 10b");
+    assert_eq!(spec_b.uuid[6] >> 4, 8);
+    assert_eq!(spec_b.uuid[8] >> 6, 2);
 
     let mut mem = TestMem::new(256 << 10);
     let mut disk = TestDisk::new(&[64 * 512, 128 * 512]);
@@ -189,10 +210,15 @@ fn identify_uses_prp1_prp2_propagates_dma_errors_and_keeps_stable_cns03_across_r
     assert_eq!(read_cqe(&mem, ACQ, 0), (1, 0, 0));
     // Verify bytes 0..2048 landed at 0x4800..0x5000, guard page 0x5000..0x6000 stayed 0xCC,
     // and bytes 2048..4096 landed at 0x8000..0x8800.
+    let vid = u16::from_le_bytes([mem.ram[0x4800], mem.ram[0x4801]]);
+    let ssvid = u16::from_le_bytes([mem.ram[0x4802], mem.ram[0x4803]]);
+    assert_eq!(vid, 0x1B36);
+    assert_eq!(ssvid, 0x1AF4, "Identify SSVID must match PCI 00:03.0 SSVID (0x1AF4)");
     assert_eq!(&mem.ram[0x4804..0x4818], b"CRANOS-NVME-00000001");
     assert_eq!(mem.ram[0x4800 + 77], 5, "MDTS = 128 KiB");
     assert_eq!(mem.ram[0x4800 + 259], 3, "AERL = 3 (4 concurrent AERs)");
-    assert_eq!(mem.ram[0x4800 + 261], 0x04, "LPA bit 2 Extended Log Page");
+    assert_eq!(mem.ram[0x4800 + 260], 0x03, "FRMW = 0x03 (1 read-only firmware slot)");
+    assert_eq!(mem.ram[0x4800 + 261], 0x06, "LPA = 0x06 (LID 05 CSE + Extended Log Page)");
     let oncs = u16::from_le_bytes([mem.ram[0x4800 + 520], mem.ram[0x4800 + 521]]);
     assert_eq!(oncs, 0x0004, "ONCS must advertise Dataset Management only (Write Zeroes clear)");
     assert!(mem.ram[0x4800 + 768..0x4800 + 832].starts_with(b"nqn.2026-12.org.cranos:nvme-00000001\0"));
@@ -312,6 +338,7 @@ fn get_log_page_respects_bounds_guard_bytes_offsets_and_multi_page_prp() {
 
     assert_eq!(read_cqe(&mem, ACQ, 1), (2, 0, 0));
     assert_eq!(mem.ram[0x6000 + 0x06 * 4], 1, "Identify Admin opcode CSUPP");
+    assert_eq!(mem.ram[0x6000 + 0x08 * 4], 1, "Abort Admin opcode CSUPP");
     assert_eq!(mem.ram[0x6000 + 1024 + 0x09 * 4], 1, "DSM I/O opcode CSUPP");
     assert_eq!(mem.ram[0x6000 + 1024 + 0x08 * 4], 0, "Write Zeroes must not claim CSUPP");
     assert!(mem.ram[0x7000..0x8000].iter().all(|&b| b == 0x5A), "skipped page untouched");
@@ -361,6 +388,55 @@ fn aer_stays_pending_without_blocking_admin_and_clears_on_reset() {
     // CC.EN = 0 reset drops all pending AERs cleanly.
     nvme.write32(0x14, 0, &mut mem, &mut disk);
     assert_eq!(nvme.pending_aer_count(), 0);
+}
+
+#[test]
+fn admin_abort_cancels_pending_aer_target_first_even_on_two_entry_admin_cq() {
+    let mut mem = TestMem::new(256 << 10);
+    let mut disk = TestDisk::new(&[64 * 512]);
+    let mut nvme = VirtualNvme::new(64);
+    let mut pci = VirtualPciBus::new();
+
+    // Enable single-vector MSI 0x53 on 00:03.0.
+    let ecam = |reg: u16| (3u64 << 15) | u64::from(reg);
+    pci.write_ecam(ecam(0x44), 4, 0xFEE0_0000);
+    pci.write_ecam(ecam(0x48), 4, 0);
+    pci.write_ecam(ecam(0x4C), 2, 0x0053);
+    pci.write_ecam(ecam(0x50), 4, 0);
+    pci.write_ecam(ecam(0x42), 2, 0x0001);
+
+    // Enable controller with a TWO-ENTRY Admin CQ (`acqs = 1` => 1 usable slot at a time!).
+    nvme.write32(0x24, (1 << 16) | 15, &mut mem, &mut disk);
+    nvme.write32(0x28, ASQ as u32, &mut mem, &mut disk);
+    nvme.write32(0x30, ACQ as u32, &mut mem, &mut disk);
+    nvme.write32(0x14, 1, &mut mem, &mut disk);
+    assert_eq!(nvme.read32(0x1C), 1);
+
+    // Submit AER (CID 50) + Abort(SQID=0, CID=50) as CID 60 + Abort(missing CID=99) as CID 61.
+    mem.write_gpa(ASQ, &build_sqe(0x0C, 50, 0, 0, 0, 0, 0, 0, 0));
+    mem.write_gpa(ASQ + 64, &build_sqe(0x08, 60, 0, 0, 0, 50 << 16, 0, 0, 0));
+    mem.write_gpa(ASQ + 128, &build_sqe(0x08, 61, 0, 0, 0, 99 << 16, 0, 0, 0));
+
+    // Ring SQ0 tail = 3: 2-entry CQ holds ONLY CQE #1 (aborted AER CID 50, status 0x0007) first!
+    let u1 = pci.nvme_mmio_write32(&mut nvme, 0x1000, 3, &mut mem, &mut disk);
+    assert_eq!(nvme.pending_aer_count(), 0);
+    assert_eq!(read_cqe(&mem, ACQ, 0), (50, 0, 0x0007));
+    assert_eq!(read_cqe(&mem, ACQ, 1), (0, 0, 0), "slot 1 must remain empty on 2-entry CQ");
+    assert_eq!(u1.msi.map(|m| m.vector), Some(0x53));
+
+    // Advance Admin CQ head = 1 -> frees 1 slot -> delivers CQE #2 (Abort CID 60, DW0 bit 0 = 0)!
+    let u2 = pci.nvme_mmio_write32(&mut nvme, 0x1004, 1, &mut mem, &mut disk);
+    assert_eq!(read_cqe(&mem, ACQ, 1), (60, 0, 0));
+    assert_eq!(u2.msi.map(|m| m.vector), Some(0x53));
+
+    // Advance Admin CQ head = 0 -> frees 1 slot -> runs CID 61 (missing target -> DW0 bit 0 = 1)!
+    let u3 = pci.nvme_mmio_write32(&mut nvme, 0x1004, 0, &mut mem, &mut disk);
+    assert_eq!(read_cqe(&mem, ACQ, 0), (61, 1, 0));
+    assert_eq!(u3.msi.map(|m| m.vector), Some(0x53));
+
+    // Ack final entry -> empty.
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x1004, 1, &mut mem, &mut disk).msi.is_none());
+    assert!(!nvme.irq_asserted());
 }
 
 #[test]

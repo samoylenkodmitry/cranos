@@ -714,6 +714,97 @@ impl Default for BochsVbe {
     }
 }
 
+/// Incremental RGBA scanout buffer for [`BochsVbe`] that converts BGRX rows in place
+/// and skips redundant host presents when neither pixels nor mode geometry changed.
+#[derive(Clone, Debug, Default)]
+pub struct BochsFbBuffer {
+    rgba: Vec<u8>,
+    row_buf: Vec<u8>,
+    last_dims: (u32, u32),
+    last_stride_px: usize,
+    last_offsets: (u16, u16),
+    has_frame: bool,
+}
+
+impl BochsFbBuffer {
+    /// Creates an empty scanout buffer.
+    pub const fn new() -> Self {
+        Self {
+            rgba: Vec::new(),
+            row_buf: Vec::new(),
+            last_dims: (0, 0),
+            last_stride_px: 0,
+            last_offsets: (0, 0),
+            has_frame: false,
+        }
+    }
+
+    /// Returns the most recently converted RGBA framebuffer bytes.
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    /// Marks the last frame unpublished so the next [`Self::update`] forces a present
+    /// (for example after host-window backpressure rejects a frame).
+    pub fn invalidate(&mut self) {
+        self.has_frame = false;
+    }
+
+    /// Reads the active 32bpp [`BochsVbe`] scanout via `read_vram(byte_offset, dst_row)`,
+    /// converts BGRX pixels to opaque RGBA, and returns `Some((width, height, changed))`.
+    ///
+    /// Returns `changed = true` on the first frame, any resolution/stride/pan change
+    /// (even when guest VRAM bytes are identical), or any single changed pixel.
+    pub fn update<F>(&mut self, vbe: &BochsVbe, mut read_vram: F) -> Option<(u32, u32, bool)>
+    where
+        F: FnMut(usize, &mut [u8]),
+    {
+        if (vbe.enable & 1) == 0 || vbe.bpp != 32 {
+            return None;
+        }
+        let w = u32::from(vbe.xres).clamp(320, 1920);
+        let h = u32::from(vbe.yres).clamp(200, 1080);
+        let stride_px = u32::from(vbe.virt_width.max(vbe.xres)) as usize;
+        let row_bytes = (w as usize) * 4;
+        let total_bytes = row_bytes.checked_mul(h as usize)?;
+        if total_bytes == 0 || total_bytes > BOCHS_FB_SIZE as usize {
+            return None;
+        }
+        let stride_bytes = stride_px * 4;
+        let base_off = (usize::from(vbe.y_offset) * stride_bytes) + usize::from(vbe.x_offset) * 4;
+        let mode_changed = !self.has_frame
+            || self.last_dims != (w, h)
+            || self.last_stride_px != stride_px
+            || self.last_offsets != (vbe.x_offset, vbe.y_offset)
+            || self.rgba.len() != total_bytes;
+        if mode_changed {
+            self.rgba.resize(total_bytes, 0);
+        }
+        self.row_buf.resize(row_bytes, 0);
+
+        let mut changed = mode_changed;
+        for y in 0..(h as usize) {
+            let src_off = base_off + y * stride_bytes;
+            if src_off + row_bytes > BOCHS_FB_SIZE as usize {
+                break;
+            }
+            let row = &mut self.row_buf[..row_bytes];
+            read_vram(src_off, row);
+            crate::surface::convert_xrgb(row);
+            let dst_row = &mut self.rgba[y * row_bytes..(y + 1) * row_bytes];
+            if mode_changed || dst_row != row {
+                dst_row.copy_from_slice(row);
+                changed = true;
+            }
+        }
+        self.last_dims = (w, h);
+        self.last_stride_px = stride_px;
+        self.last_offsets = (vbe.x_offset, vbe.y_offset);
+        self.has_frame = true;
+        Some((w, h, changed))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,386 @@
+use cranos_runtime::virtual_nvme::CowOverlay;
+use cranos_runtime::vlapic::{VcpuEntryAction, VcpuHltController, VirtualLapic};
+use cranos_runtime::win_platform::{BochsFbBuffer, BochsVbe};
+
+const RFLAGS_IF: u64 = 1 << 9;
+const TSC_HZ: u64 = 3_000_000_000;
+
+fn set_irr(irr: &mut [u64; 4], vec: u8) {
+    irr[(vec >> 6) as usize] |= 1u64 << (vec & 63);
+}
+
+fn has_irr(irr: &[u64; 4], vec: u8) -> bool {
+    (irr[(vec >> 6) as usize] & (1u64 << (vec & 63))) != 0
+}
+
+fn new_enabled_lapic() -> VirtualLapic {
+    let mut lapic = VirtualLapic::new(0, TSC_HZ);
+    let _ = lapic.write32(0x0F0, 0x1FF, 0); // SVR enable + spurious 0xFF
+    lapic
+}
+
+#[test]
+fn pending_msi_wakes_hlt_immediately_without_yield() {
+    let mut lapic = new_enabled_lapic();
+    let mut irr = [0u64; 4];
+    let mut hlt = VcpuHltController::new();
+
+    // NVMe MSI vector 0xA0 already queued when guest executes HLT with IF=1.
+    set_irr(&mut irr, 0xA0);
+    hlt.on_vmexit_hlt();
+    assert!(hlt.is_halted());
+    assert_eq!(hlt.hlt_count(), 1);
+    assert_eq!(hlt.hlt_immediate_wakes(), 0);
+
+    let act = hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 0, false);
+    assert_eq!(
+        act,
+        VcpuEntryAction::Run {
+            inject_vector: Some(0xA0),
+            arm_vintr: None,
+        }
+    );
+    assert!(!hlt.is_halted());
+    assert_eq!(hlt.hlt_count(), 1);
+    assert_eq!(hlt.hlt_immediate_wakes(), 1);
+    assert!(!has_irr(&irr, 0xA0));
+    assert_eq!(lapic.highest_isr(), Some(0xA0));
+}
+
+#[test]
+fn timer_expiring_during_hlt_wakes_guest_after_yield() {
+    let mut lapic = new_enabled_lapic();
+    let mut irr = [0u64; 4];
+    let mut hlt = VcpuHltController::new();
+
+    // Arm one-shot LAPIC timer on vector 0xD1 with DCR=/1 and initial count 100_000 (1 ms at 100 MHz bus).
+    let _ = lapic.write32(0x3E0, 0xB, 0);
+    let _ = lapic.write32(0x320, 0xD1, 0);
+    let _ = lapic.write32(0x380, 100_000, 1_000_000);
+
+    let mut guest_rip = 0xFFFF_F800_1A82_9688u64;
+    let mut vmruns = 0u64;
+
+    hlt.on_vmexit_hlt();
+    // Before timer deadline, multiple cooperative checkpoints must keep vCPU halted with zero RIP progress.
+    for now_tsc in [1_500_000u64, 2_500_000, 3_500_000] {
+        if let Some(vec) = lapic.poll_timer(now_tsc) {
+            set_irr(&mut irr, vec);
+        }
+        let act = hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 0, false);
+        assert_eq!(act, VcpuEntryAction::StayHalted);
+        assert!(hlt.is_halted());
+        hlt.on_yield();
+    }
+    assert_eq!(vmruns, 0);
+    assert_eq!(guest_rip, 0xFFFF_F800_1A82_9688);
+
+    // Timer expires (1_000_000 + 3_000_000 = 4_000_000 TSC cycles at 3 GHz).
+    let fired = lapic.poll_timer(4_000_000);
+    assert_eq!(fired, Some(0xD1));
+    set_irr(&mut irr, 0xD1);
+
+    let act = hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 0, false);
+    assert_eq!(
+        act,
+        VcpuEntryAction::Run {
+            inject_vector: Some(0xD1),
+            arm_vintr: None,
+        }
+    );
+    vmruns += 1;
+    guest_rip += 4;
+    assert!(!hlt.is_halted());
+    assert_eq!(hlt.hlt_count(), 1);
+    assert_eq!(hlt.hlt_immediate_wakes(), 0);
+    assert_eq!(vmruns, 1);
+    assert_eq!(guest_rip, 0xFFFF_F800_1A82_968C);
+    assert_eq!(lapic.highest_isr(), Some(0xD1));
+}
+
+#[test]
+fn masked_vectors_do_not_wake_hlt_and_preserve_guest_rip() {
+    let mut lapic = new_enabled_lapic();
+    let mut irr = [0u64; 4];
+    let mut hlt = VcpuHltController::new();
+    let guest_rip = 0xFFFF_F800_0001_0000u64;
+
+    set_irr(&mut irr, 0x60);
+    hlt.on_vmexit_hlt();
+
+    // 1. IF=0 (CLI; HLT): queued IRR bit must NOT wake the guest.
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, 0x2, 0, false),
+        VcpuEntryAction::StayHalted
+    );
+    assert!(hlt.is_halted());
+    assert!(has_irr(&irr, 0x60));
+    assert_eq!(lapic.highest_isr(), None);
+
+    // 2. Interrupt shadow bit 0 set with IF=1: still must NOT wake.
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 1, false),
+        VcpuEntryAction::StayHalted
+    );
+    assert!(hlt.is_halted());
+    assert!(has_irr(&irr, 0x60));
+
+    // 3. Guest TPR (CR8) masks priority 0x6: must NOT wake.
+    let _ = lapic.write32(0x080, 0x60, 0);
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 0, false),
+        VcpuEntryAction::StayHalted
+    );
+    assert!(hlt.is_halted());
+    assert!(has_irr(&irr, 0x60));
+
+    // 4. Lower TPR to 0, but put a higher-priority vector (0x80) in ISR: 0x60 must NOT wake.
+    let _ = lapic.write32(0x080, 0x00, 0);
+    lapic.mark_in_service(0x80);
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 0, false),
+        VcpuEntryAction::StayHalted
+    );
+    assert!(hlt.is_halted());
+    assert!(has_irr(&irr, 0x60));
+    assert_eq!(guest_rip, 0xFFFF_F800_0001_0000);
+
+    // Once EOI retires 0x80 and IF=1/shadow=0/TPR=0, 0x60 finally wakes the guest.
+    lapic.eoi();
+    hlt.on_yield();
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 0, false),
+        VcpuEntryAction::Run {
+            inject_vector: Some(0x60),
+            arm_vintr: None,
+        }
+    );
+    assert!(!hlt.is_halted());
+    assert_eq!(hlt.hlt_immediate_wakes(), 0);
+    assert!(!has_irr(&irr, 0x60));
+    assert_eq!(lapic.highest_isr(), Some(0x60));
+}
+
+#[test]
+fn truly_idle_guest_stays_halted_across_checkpoints_with_no_rip_progress() {
+    let mut lapic = new_enabled_lapic();
+    let mut irr = [0u64; 4];
+    let mut hlt = VcpuHltController::new();
+    let mut rip = 0x1000u64;
+    let mut vmruns = 0u64;
+
+    hlt.on_vmexit_hlt();
+    for tick in 0..16u64 {
+        assert_eq!(lapic.poll_timer(tick * 1_000_000), None);
+        match hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 0, false) {
+            VcpuEntryAction::StayHalted => hlt.on_yield(),
+            VcpuEntryAction::Run { .. } => {
+                vmruns += 1;
+                rip += 1;
+            }
+        }
+    }
+    assert!(hlt.is_halted());
+    assert_eq!(vmruns, 0);
+    assert_eq!(rip, 0x1000);
+    assert_eq!(hlt.hlt_count(), 1);
+    assert_eq!(hlt.hlt_immediate_wakes(), 0);
+}
+
+#[test]
+fn pending_eventinj_replay_runs_without_overwriting_or_consuming_irr() {
+    let mut lapic = new_enabled_lapic();
+    let mut irr = [0u64; 4];
+    let mut hlt = VcpuHltController::new();
+
+    // Pending IRR vector 0xA0 PLUS an interrupted VMCB_EVENTINJ replay already armed.
+    set_irr(&mut irr, 0xA0);
+
+    // While running: EVENTINJ replay takes precedence and preserves IRR for the next entry.
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 0, true),
+        VcpuEntryAction::Run {
+            inject_vector: None,
+            arm_vintr: None,
+        }
+    );
+    assert!(has_irr(&irr, 0xA0));
+    assert_eq!(lapic.highest_isr(), None);
+
+    // While halted: EVENTINJ replay also wakes without consuming IRR.
+    hlt.on_vmexit_hlt();
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, 0, 1, true),
+        VcpuEntryAction::Run {
+            inject_vector: None,
+            arm_vintr: None,
+        }
+    );
+    assert!(!hlt.is_halted());
+    assert_eq!(hlt.hlt_immediate_wakes(), 1);
+    assert!(has_irr(&irr, 0xA0));
+    assert_eq!(lapic.highest_isr(), None);
+
+    // On the following entry (after hardware consumes EVENTINJ), 0xA0 is delivered cleanly.
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 0, false),
+        VcpuEntryAction::Run {
+            inject_vector: Some(0xA0),
+            arm_vintr: None,
+        }
+    );
+    assert!(!has_irr(&irr, 0xA0));
+    assert_eq!(lapic.highest_isr(), Some(0xA0));
+}
+
+#[test]
+fn non_halted_vintr_arming_preserves_if_shadow_and_tpr_rules() {
+    let mut lapic = new_enabled_lapic();
+    let mut irr = [0u64; 4];
+    let mut hlt = VcpuHltController::new();
+
+    set_irr(&mut irr, 0xA0);
+    // Running guest with IF=0 -> arm V_IRQ with ignore_tpr=true.
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, 0x2, 0, false),
+        VcpuEntryAction::Run {
+            inject_vector: None,
+            arm_vintr: Some((0xA0, true)),
+        }
+    );
+    // Running guest with IF=1 and interrupt shadow -> arm V_IRQ with ignore_tpr=true.
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 1, false),
+        VcpuEntryAction::Run {
+            inject_vector: None,
+            arm_vintr: Some((0xA0, true)),
+        }
+    );
+    // Running guest with CR8/TPR masking 0xA0 -> arm V_IRQ with ignore_tpr=false.
+    let _ = lapic.write32(0x080, 0xA0, 0);
+    assert_eq!(
+        hlt.prepare_entry(&mut lapic, &mut irr, RFLAGS_IF, 0, false),
+        VcpuEntryAction::Run {
+            inject_vector: None,
+            arm_vintr: Some((0xA0, false)),
+        }
+    );
+    assert!(has_irr(&irr, 0xA0));
+    assert_eq!(lapic.highest_isr(), None);
+}
+
+#[test]
+fn cow_overlay_coalesces_unaligned_clean_dirty_clean_and_isolates_namespaces() {
+    // 6 pages (24 KiB) per namespace with distinct deterministic backing patterns.
+    let mut ns1_backing = vec![0u8; 6 * 4096];
+    let mut ns2_backing = vec![0u8; 6 * 4096];
+    for (i, b) in ns1_backing.iter_mut().enumerate() {
+        *b = ((i * 13 + 7) & 0xFF) as u8;
+    }
+    for (i, b) in ns2_backing.iter_mut().enumerate() {
+        *b = ((i * 29 + 0xA1) & 0xFF) as u8;
+    }
+
+    let mut ns1_cow = CowOverlay::new(16);
+    let ns2_cow = CowOverlay::new(16);
+
+    // Dirty page 2 (bytes 8192..12288) in namespace 1 with a full 4 KiB write (should skip RMW read).
+    let dirty_page2 = vec![0x5Au8; 4096];
+    let mut rmw_reads = 0usize;
+    assert!(ns1_cow.write_range(8192, &dirty_page2, |_, _| {
+        rmw_reads += 1;
+        true
+    }));
+    assert_eq!(rmw_reads, 0, "full 4 KiB aligned CoW write should skip backing RMW");
+    assert_eq!(ns1_cow.page_count(), 1);
+
+    // Unaligned request spanning clean prefix (512..8192 across pages 0 & 1),
+    // dirty page 2 (8192..12288), and clean tail (12288..17920 across pages 3 & 4).
+    let req_off = 512u64;
+    let req_len = 17_408usize; // 34 sectors, unaligned start & end
+    let mut got = vec![0u8; req_len];
+    let mut spans = Vec::new();
+    assert!(ns1_cow.read_range(req_off, &mut got, |off, dst| {
+        spans.push((off, dst.len()));
+        dst.copy_from_slice(&ns1_backing[off as usize..off as usize + dst.len()]);
+        true
+    }));
+
+    // Must coalesce into exactly two backing reads: clean prefix [512..8192] and clean tail [12288..17920].
+    assert_eq!(spans, vec![(512, 7680), (12_288, 5632)]);
+    assert_eq!(&got[..7680], &ns1_backing[512..8192]);
+    assert_eq!(&got[7680..7680 + 4096], &dirty_page2[..]);
+    assert_eq!(&got[7680 + 4096..], &ns1_backing[12_288..17_920]);
+
+    // Second namespace at the exact same LBA retains its own clean bytes in one coalesced read.
+    let mut got_ns2 = vec![0u8; req_len];
+    let mut spans_ns2 = Vec::new();
+    assert!(ns2_cow.read_range(req_off, &mut got_ns2, |off, dst| {
+        spans_ns2.push((off, dst.len()));
+        dst.copy_from_slice(&ns2_backing[off as usize..off as usize + dst.len()]);
+        true
+    }));
+    assert_eq!(spans_ns2, vec![(512, req_len)]);
+    assert_eq!(got_ns2, ns2_backing[512..512 + req_len]);
+    assert_ne!(got_ns2[7680..7680 + 4096], dirty_page2[..]);
+}
+
+#[test]
+fn bochs_fb_skips_identical_frames_but_catches_far_pixel_and_mode_change() {
+    let mut vbe = BochsVbe::new();
+    vbe.xres = 640;
+    vbe.yres = 480;
+    vbe.virt_width = 640;
+    vbe.bpp = 32;
+    vbe.enable = 1;
+
+    let mut vram = vec![0x11u8; 640 * 480 * 4];
+    let mut fb = BochsFbBuffer::new();
+
+    // First frame always publishes.
+    let (w, h, changed) = fb
+        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .unwrap();
+    assert_eq!((w, h, changed), (640, 480, true));
+
+    // Identical guest bytes on second frame must skip publish.
+    let (w, h, changed) = fb
+        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .unwrap();
+    assert_eq!((w, h, changed), (640, 480, false));
+
+    // A single changed pixel in the far bottom-right corner (639, 479) must trigger publish.
+    let far_off = (479 * 640 + 639) * 4;
+    vram[far_off] = 0xAA; // B
+    vram[far_off + 1] = 0xBB; // G
+    vram[far_off + 2] = 0xCC; // R
+    vram[far_off + 3] = 0x00; // X
+    let (w, h, changed) = fb
+        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .unwrap();
+    assert_eq!((w, h, changed), (640, 480, true));
+    assert_eq!(&fb.rgba()[far_off..far_off + 4], &[0xCC, 0xBB, 0xAA, 0xFF]);
+
+    // Mode change (640x480 -> 480x640, identical total byte length and identical VRAM bytes!)
+    // must still report changed=true so stale geometry is never retained.
+    vbe.xres = 480;
+    vbe.yres = 640;
+    vbe.virt_width = 480;
+    let (w, h, changed) = fb
+        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .unwrap();
+    assert_eq!((w, h, changed), (480, 640, true));
+
+    // Following identical frame in the new mode skips again.
+    let (w, h, changed) = fb
+        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .unwrap();
+    assert_eq!((w, h, changed), (480, 640, false));
+
+    // If the host window rejects a publish, invalidate() guarantees the next tick retries it.
+    fb.invalidate();
+    let (w, h, changed) = fb
+        .update(&vbe, |off, dst| dst.copy_from_slice(&vram[off..off + dst.len()]))
+        .unwrap();
+    assert_eq!((w, h, changed), (480, 640, true));
+}

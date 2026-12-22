@@ -11,7 +11,7 @@
 //! - Live CranOS desktop window output via `live_window::publish_cpu_xrgb`
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -32,21 +32,21 @@ use cranos_runtime::guest_memory::{GuestRamLayout, MAX_GUEST_RAM_MIB};
 use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
 use cranos_runtime::pci_passthrough::AccessWidth;
-use cranos_runtime::surface::{BUTTON, KEY, MOTION, WHEEL, convert_xrgb};
+use cranos_runtime::surface::{BUTTON, KEY, MOTION, WHEEL};
 use cranos_runtime::virtual_nvme::{
-    NVME_SECTOR_BYTES, NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec, VIRTUAL_NVME_BAR0_SIZE,
-    VirtualNvme,
+    CowOverlay, NVME_SECTOR_BYTES, NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec,
+    VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
 };
 use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
 use cranos_runtime::vlapic::{
-    APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, VirtualLapic, X2APIC_MSR_BASE, X2APIC_MSR_END,
-    pci_msi_ipi_dest,
+    APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, VcpuEntryAction, VcpuHltController, VirtualLapic,
+    X2APIC_MSR_BASE, X2APIC_MSR_END, pci_msi_ipi_dest,
 };
 use cranos_runtime::win_lifecycle::{ActiveWindowsBacking, classify_uefi_disk_spec};
 use cranos_runtime::win_platform::{
-    AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsVbe, FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT,
-    FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg, HPET_MMIO_BASE, HPET_MMIO_SIZE,
-    HV_X64_MSR_EOI, HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR, HV_X64_MSR_TPR,
+    AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, FW_CFG_DATA_PORT,
+    FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg, HPET_MMIO_BASE,
+    HPET_MMIO_SIZE, HV_X64_MSR_EOI, HV_X64_MSR_HYPERCALL, HV_X64_MSR_ICR, HV_X64_MSR_TPR,
     HV_X64_MSR_VP_ASSIST_PAGE, HyperVState, RtcUtc, VBE_DISPI_DATA_PORT, VBE_DISPI_INDEX_PORT,
     VirtualCmos, VirtualHpet,
 };
@@ -82,6 +82,7 @@ const BASE_MISC1_INTERCEPTS: u32 =
 const SLICE_BUDGET_NS: u64 = 4_000_000; // 4 ms cooperative slice so desktop stays 60+ fps
 const SLICE_MAX_EXITS: u32 = 2048; // Hard exit cap per cooperative slice (never starve Core 0)
 const FB_PRESENT_INTERVAL_NS: u64 = 16_666_667; // 60 Hz desktop window refresh
+const DEBUG_SNAPSHOT_INTERVAL_NS: u64 = 250_000_000; // Throttle heavy guest-memory status snapshots
 const DEFAULT_FIRMWARE_PATH: &str = "vol0:/cranos/OVMF.fd";
 
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -189,7 +190,17 @@ struct UefiStatus {
     nvme_bar_gpa: u64,
     nvme_reads: u64,
     nvme_writes: u64,
+    nvme_read_us: u64,
+    nvme_write_us: u64,
+    cow_pages: usize,
     frames_presented: u64,
+    fb_blits_skipped: u64,
+    halted: bool,
+    hlt_count: u64,
+    hlt_immediate_wakes: u64,
+    yield_count: u64,
+    yield_wait_us: u64,
+    max_yield_gap_us: u64,
     shutdown_reason: String,
     last_error: String,
     last_exit_code: u64,
@@ -231,7 +242,17 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     nvme_bar_gpa: 0,
     nvme_reads: 0,
     nvme_writes: 0,
+    nvme_read_us: 0,
+    nvme_write_us: 0,
+    cow_pages: 0,
     frames_presented: 0,
+    fb_blits_skipped: 0,
+    halted: false,
+    hlt_count: 0,
+    hlt_immediate_wakes: 0,
+    yield_count: 0,
+    yield_wait_us: 0,
+    max_yield_gap_us: 0,
     shutdown_reason: String::new(),
     last_error: String::new(),
     last_exit_code: 0,
@@ -299,7 +320,17 @@ pub fn status_json() -> String {
         "nvme_bar_gpa": format!("{:#x}", st.nvme_bar_gpa),
         "nvme_reads": st.nvme_reads,
         "nvme_writes": st.nvme_writes,
+        "nvme_read_us": st.nvme_read_us,
+        "nvme_write_us": st.nvme_write_us,
+        "cow_pages": st.cow_pages,
         "frames_presented": st.frames_presented,
+        "fb_blits_skipped": st.fb_blits_skipped,
+        "halted": st.halted,
+        "hlt_count": st.hlt_count,
+        "hlt_immediate_wakes": st.hlt_immediate_wakes,
+        "yield_count": st.yield_count,
+        "yield_wait_us": st.yield_wait_us,
+        "max_yield_gap_us": st.max_yield_gap_us,
         "shutdown_reason": st.shutdown_reason,
         "last_error": st.last_error,
         "last_exit_code": format!("{:#x}", st.last_exit_code),
@@ -405,17 +436,21 @@ enum UefiDiskBacking {
         path: String,
         file: crate::ext4::OpenFile,
         total_sectors: u64,
-        cow: BTreeMap<u64, Box<[u8; 4096]>>,
+        cow: CowOverlay,
         reads: u64,
         writes: u64,
+        read_ns: u64,
+        write_ns: u64,
     },
     RawDiskCow {
         disk_idx: usize,
         hw_identity: String,
         total_sectors: u64,
-        cow: BTreeMap<u64, Box<[u8; 4096]>>,
+        cow: CowOverlay,
         reads: u64,
         writes: u64,
+        read_ns: u64,
+        write_ns: u64,
     },
 }
 
@@ -484,6 +519,18 @@ impl UefiDiskSet {
             let (nr, nw) = ns.stats();
             (r.saturating_add(nr), w.saturating_add(nw))
         })
+    }
+
+    fn io_timing_us(&self) -> (u64, u64) {
+        let (r_ns, w_ns) = self.namespaces.iter().fold((0u64, 0u64), |(r, w), ns| {
+            let (nr, nw) = ns.io_timing_ns();
+            (r.saturating_add(nr), w.saturating_add(nw))
+        });
+        (r_ns / 1000, w_ns / 1000)
+    }
+
+    fn cow_pages(&self) -> usize {
+        self.namespaces.iter().map(UefiDiskBacking::cow_pages).sum()
     }
 
     /// Derives the exact reuse classification from the parsed and opened NVMe namespace set.
@@ -569,9 +616,11 @@ impl UefiDiskBacking {
                 disk_idx,
                 hw_identity,
                 total_sectors,
-                cow: BTreeMap::new(),
+                cow: CowOverlay::new(MAX_COW_PAGES),
                 reads: 0,
                 writes: 0,
+                read_ns: 0,
+                write_ns: 0,
             });
         }
         let file = crate::ext4::OpenFile::open(raw)
@@ -581,9 +630,11 @@ impl UefiDiskBacking {
             path: String::from(raw),
             file,
             total_sectors,
-            cow: BTreeMap::new(),
+            cow: CowOverlay::new(MAX_COW_PAGES),
             reads: 0,
             writes: 0,
+            read_ns: 0,
+            write_ns: 0,
         })
     }
 
@@ -609,6 +660,21 @@ impl UefiDiskBacking {
         }
     }
 
+    fn io_timing_ns(&self) -> (u64, u64) {
+        match self {
+            Self::Empty => (0, 0),
+            Self::FileCow { read_ns, write_ns, .. }
+            | Self::RawDiskCow { read_ns, write_ns, .. } => (*read_ns, *write_ns),
+        }
+    }
+
+    fn cow_pages(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::FileCow { cow, .. } | Self::RawDiskCow { cow, .. } => cow.page_count(),
+        }
+    }
+
     fn read_backing_page(&mut self, page_idx: u64, dst: &mut [u8; 4096]) -> bool {
         let byte_off = page_idx.saturating_mul(4096);
         match self {
@@ -616,23 +682,25 @@ impl UefiDiskBacking {
                 dst.fill(0);
                 false
             }
-            Self::FileCow { file, .. } => {
-                dst.fill(0);
-                let mut got = 0usize;
-                while got < 4096 {
-                    match file.read_at(byte_off + got as u64, &mut dst[got..]) {
-                        Ok(0) => break,
-                        Ok(n) => got += n,
-                        Err(_) => return false,
-                    }
-                }
-                true
-            }
+            Self::FileCow { file, .. } => read_ext4_range(file, byte_off, dst),
             Self::RawDiskCow { disk_idx, .. } => {
                 crate::nvme::read_bytes(*disk_idx, byte_off, dst).is_ok()
             }
         }
     }
+}
+
+fn read_ext4_range(file: &mut crate::ext4::OpenFile, byte_off: u64, dst: &mut [u8]) -> bool {
+    dst.fill(0);
+    let mut got = 0usize;
+    while got < dst.len() {
+        match file.read_at(byte_off + got as u64, &mut dst[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 impl NvmeBackend for UefiDiskBacking {
@@ -651,35 +719,31 @@ impl NvmeBackend for UefiDiskBacking {
         if total == 0 || lba.saturating_add(sectors) > total {
             return false;
         }
-        let mut off = lba * NVME_SECTOR_BYTES;
-        let mut pos = 0usize;
-        let mut page_buf = [0u8; 4096];
-        while pos < dst.len() {
-            let page_idx = off >> 12;
-            let page_off = (off & 4095) as usize;
-            let take = (dst.len() - pos).min(4096 - page_off);
-            let cow_hit = match self {
-                Self::Empty => None,
-                Self::FileCow { cow, .. } | Self::RawDiskCow { cow, .. } => cow.get(&page_idx),
-            };
-            if let Some(page) = cow_hit {
-                dst[pos..pos + take].copy_from_slice(&page[page_off..page_off + take]);
-            } else {
-                if !self.read_backing_page(page_idx, &mut page_buf) {
-                    return false;
+        let byte_off = lba * NVME_SECTOR_BYTES;
+        let t0 = cpu::now_nanos();
+        let ok = match self {
+            Self::Empty => false,
+            Self::FileCow { file, cow, reads, read_ns, .. } => {
+                let ok = cow.read_range(byte_off, dst, |off, buf| read_ext4_range(file, off, buf));
+                *read_ns = read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+                if ok {
+                    *reads = reads.saturating_add(1);
                 }
-                dst[pos..pos + take].copy_from_slice(&page_buf[page_off..page_off + take]);
+                ok
             }
-            off += take as u64;
-            pos += take;
-        }
-        match self {
-            Self::FileCow { reads, .. } | Self::RawDiskCow { reads, .. } => {
-                *reads = reads.saturating_add(1);
+            Self::RawDiskCow { disk_idx, cow, reads, read_ns, .. } => {
+                let idx = *disk_idx;
+                let ok = cow.read_range(byte_off, dst, |off, buf| {
+                    crate::nvme::read_bytes(idx, off, buf).is_ok()
+                });
+                *read_ns = read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+                if ok {
+                    *reads = reads.saturating_add(1);
+                }
+                ok
             }
-            Self::Empty => {}
-        }
-        true
+        };
+        ok
     }
 
     fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
@@ -688,49 +752,31 @@ impl NvmeBackend for UefiDiskBacking {
         if total == 0 || lba.saturating_add(sectors) > total {
             return false;
         }
-        let mut off = lba * NVME_SECTOR_BYTES;
-        let mut pos = 0usize;
-        while pos < src.len() {
-            let page_idx = off >> 12;
-            let page_off = (off & 4095) as usize;
-            let take = (src.len() - pos).min(4096 - page_off);
-            let already = match self {
-                Self::Empty => return false,
-                Self::FileCow { cow, .. } | Self::RawDiskCow { cow, .. } => {
-                    cow.contains_key(&page_idx)
+        let byte_off = lba * NVME_SECTOR_BYTES;
+        let t0 = cpu::now_nanos();
+        let ok = match self {
+            Self::Empty => false,
+            Self::FileCow { file, cow, writes, write_ns, .. } => {
+                let ok = cow.write_range(byte_off, src, |off, buf| read_ext4_range(file, off, buf));
+                *write_ns = write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+                if ok {
+                    *writes = writes.saturating_add(1);
                 }
-            };
-            if !already {
-                let mut page = Box::new([0u8; 4096]);
-                if !self.read_backing_page(page_idx, &mut page) {
-                    return false;
+                ok
+            }
+            Self::RawDiskCow { disk_idx, cow, writes, write_ns, .. } => {
+                let idx = *disk_idx;
+                let ok = cow.write_range(byte_off, src, |off, buf| {
+                    crate::nvme::read_bytes(idx, off, buf).is_ok()
+                });
+                *write_ns = write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+                if ok {
+                    *writes = writes.saturating_add(1);
                 }
-                let cow = match self {
-                    Self::FileCow { cow, .. } | Self::RawDiskCow { cow, .. } => cow,
-                    Self::Empty => return false,
-                };
-                if cow.len() >= MAX_COW_PAGES {
-                    return false;
-                }
-                cow.insert(page_idx, page);
+                ok
             }
-            let cow = match self {
-                Self::FileCow { cow, .. } | Self::RawDiskCow { cow, .. } => cow,
-                Self::Empty => return false,
-            };
-            if let Some(page) = cow.get_mut(&page_idx) {
-                page[page_off..page_off + take].copy_from_slice(&src[pos..pos + take]);
-            }
-            off += take as u64;
-            pos += take;
-        }
-        match self {
-            Self::FileCow { writes, .. } | Self::RawDiskCow { writes, .. } => {
-                *writes = writes.saturating_add(1);
-            }
-            Self::Empty => {}
-        }
-        true
+        };
+        ok
     }
 }
 
@@ -785,26 +831,6 @@ impl NvmeGuestMem for SharedNvmeMem<'_> {
 #[inline]
 fn set_irr_bit(irr: &mut [u64; 4], vec: u8) {
     irr[(vec >> 6) as usize] |= 1u64 << (vec & 63);
-}
-
-#[inline]
-fn clear_irr_bit(irr: &mut [u64; 4], vec: u8) {
-    irr[(vec >> 6) as usize] &= !(1u64 << (vec & 63));
-}
-
-#[inline]
-fn highest_irr_vector(irr: &[u64; 4]) -> Option<u8> {
-    for word in (0..4).rev() {
-        let bits = irr[word];
-        if bits != 0 {
-            let bit = 63 - bits.leading_zeros() as usize;
-            let vec = (word * 64 + bit) as u8;
-            if vec >= 0x10 {
-                return Some(vec);
-            }
-        }
-    }
-    None
 }
 
 #[inline]
@@ -1653,50 +1679,292 @@ fn remap_bochs_fb(
     npt.apply_diff(&diff, || {})
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FbBlitOutcome {
+    Disabled,
+    Unchanged,
+    Rejected,
+    Presented,
+}
+
 /// Copies the guest's active 32bpp Bochs VBE framebuffer out of sparse 2 MiB frames into
-/// `scratch` (converting BGRX -> RGBA opaque for `live_window::publish_cpu_xrgb`).
+/// `fb_buf` (converting BGRX -> RGBA opaque) and publishes to `live_window` only when pixels
+/// or mode geometry changed (or `force_publish` is set).
 fn blit_bochs_fb_to_window(
     id: cranos_runtime::surface::Binding,
     vbe: &BochsVbe,
     fb_frames: &[u64; BOCHS_FB_FRAMES],
-    scratch: &mut Vec<u8>,
+    fb_buf: &mut BochsFbBuffer,
+    publish_buf: &mut Vec<u8>,
     now_ns: u64,
-) -> bool {
-    if (vbe.enable & 1) == 0 || vbe.bpp != 32 {
-        return false;
-    }
-    let w = u32::from(vbe.xres).clamp(320, 1920);
-    let h = u32::from(vbe.yres).clamp(200, 1080);
-    let stride_px = u32::from(vbe.virt_width.max(vbe.xres)) as usize;
-    let total_bytes = (w as usize) * (h as usize) * 4;
-    if total_bytes == 0 || total_bytes > BOCHS_FB_SIZE as usize {
-        return false;
-    }
-    scratch.resize(total_bytes, 0);
-    let row_bytes = (w as usize) * 4;
-    let stride_bytes = stride_px * 4;
-    let base_off = (usize::from(vbe.y_offset) * stride_bytes) + usize::from(vbe.x_offset) * 4;
-    for y in 0..(h as usize) {
-        let src_off = base_off + y * stride_bytes;
-        if src_off + row_bytes > BOCHS_FB_SIZE as usize {
-            break;
-        }
-        let dst_row = &mut scratch[y * row_bytes..(y + 1) * row_bytes];
+    force_publish: bool,
+) -> FbBlitOutcome {
+    let Some((w, h, changed)) = fb_buf.update(vbe, |src_off, dst_row| {
         let mut copied = 0usize;
-        while copied < row_bytes {
+        while copied < dst_row.len() {
             let cur = src_off + copied;
             let frame_idx = cur >> 21;
             let frame_off = cur & ((PAGE_2M as usize) - 1);
-            let take = (row_bytes - copied).min((PAGE_2M as usize) - frame_off);
+            let take = (dst_row.len() - copied).min((PAGE_2M as usize) - frame_off);
             let src_ptr = (fb_frames[frame_idx] + frame_off as u64) as *const u8;
             unsafe {
                 core::ptr::copy_nonoverlapping(src_ptr, dst_row[copied..].as_mut_ptr(), take);
             }
             copied += take;
         }
-        convert_xrgb(dst_row);
+    }) else {
+        return FbBlitOutcome::Disabled;
+    };
+    if !changed && !force_publish {
+        return FbBlitOutcome::Unchanged;
     }
-    live_window::publish_cpu_xrgb(id, w, h, scratch, now_ns)
+    // `publish_cpu_xrgb` swaps `publish_buf` with live_window's recycled slot buffer, so keep
+    // `fb_buf`'s exact diff baseline untouched and copy only when a frame actually publishes.
+    publish_buf.clear();
+    publish_buf.extend_from_slice(fb_buf.rgba());
+    if live_window::publish_cpu_xrgb(id, w, h, publish_buf, now_ns) {
+        FbBlitOutcome::Presented
+    } else {
+        fb_buf.invalidate();
+        FbBlitOutcome::Rejected
+    }
+}
+
+fn nvme_pci_summary_str(pci: &VirtualPciBus, nvme: &VirtualNvme) -> String {
+    let s = pci.nvme_pci_state();
+    format!(
+        "cmd={:#06x} bar0={:#x}(en={}) msi(en={} mask={} pend={} addr={:#x} data={:#06x}) intx_dis={} csts={:#x} intms={:#x} irq_assert={} posts={}",
+        s.command,
+        s.bar0,
+        u8::from(s.bar0_enabled),
+        u8::from(s.msi_enabled),
+        u8::from(s.msi_masked),
+        u8::from(s.msi_pending),
+        s.msi_addr,
+        s.msi_data,
+        u8::from(s.intx_disabled),
+        nvme.read32(0x1C),
+        nvme.read32(0x0C),
+        u8::from(nvme.irq_asserted()),
+        nvme.interrupting_cqe_posts(),
+    )
+}
+
+struct UefiScalarSnap {
+    exits: u64,
+    elapsed_ms: u64,
+    bochs_fb_gpa: u64,
+    frames_presented: u64,
+    fb_blits_skipped: u64,
+    hlt_ctrl: VcpuHltController,
+    yield_count: u64,
+    yield_wait_us: u64,
+    max_yield_gap_us: u64,
+    last_exit_code: u64,
+    last_rip: u64,
+}
+
+struct UefiDebugView<'a> {
+    vmcb: u64,
+    exec: &'a UefiExecBox,
+    disk: &'a UefiDiskSet,
+    guest_mem: &'a GuestMemTable,
+    flash_gpa: u64,
+    flash_frames: &'a [u64],
+    nvme_trace: &'a [String],
+    trace_log: &'a [String],
+    debug_out: &'a [u8],
+    serial_out: &'a [u8],
+}
+
+impl UefiDebugView<'_> {
+    fn apply_scalars(&self, st: &mut UefiStatus, snap: &UefiScalarSnap) {
+        let (nr, nw) = self.disk.stats();
+        let (nr_us, nw_us) = self.disk.io_timing_us();
+        st.exits = snap.exits;
+        st.elapsed_ms = snap.elapsed_ms;
+        st.vbe_enabled = (self.exec.vbe.enable & 1) != 0;
+        st.vbe_width = self.exec.vbe.xres;
+        st.vbe_height = self.exec.vbe.yres;
+        st.vbe_bpp = self.exec.vbe.bpp;
+        st.bochs_fb_gpa = snap.bochs_fb_gpa;
+        st.nvme_bar_gpa = self.exec.pci.nvme_bar();
+        st.nvme_reads = nr;
+        st.nvme_writes = nw;
+        st.nvme_read_us = nr_us;
+        st.nvme_write_us = nw_us;
+        st.cow_pages = self.disk.cow_pages();
+        st.frames_presented = snap.frames_presented;
+        st.fb_blits_skipped = snap.fb_blits_skipped;
+        st.halted = snap.hlt_ctrl.is_halted();
+        st.hlt_count = snap.hlt_ctrl.hlt_count();
+        st.hlt_immediate_wakes = snap.hlt_ctrl.hlt_immediate_wakes();
+        st.yield_count = snap.yield_count;
+        st.yield_wait_us = snap.yield_wait_us;
+        st.max_yield_gap_us = snap.max_yield_gap_us;
+        st.last_exit_code = snap.last_exit_code;
+        st.last_rip = snap.last_rip;
+    }
+
+    fn apply_debug(&self, st: &mut UefiStatus, last_rip: u64) {
+        let snap_rax = unsafe { rd_u64(self.vmcb, SAVE_RAX) };
+        let snap_rsp = unsafe { rd_u64(self.vmcb, SAVE_RSP) };
+        let snap_rflags = unsafe { rd_u64(self.vmcb, SAVE_RFLAGS) };
+        let snap_cr0 = unsafe { rd_u64(self.vmcb, SAVE_CR0) };
+        let snap_cr2 = unsafe { rd_u64(self.vmcb, crate::svm::SAVE_CR2) };
+        let snap_cr3 = unsafe { rd_u64(self.vmcb, SAVE_CR3) };
+        let snap_cr4 = unsafe { rd_u64(self.vmcb, SAVE_CR4) };
+        let snap_efer = unsafe { rd_u64(self.vmcb, SAVE_EFER) };
+        st.last_rax = snap_rax;
+        st.last_rcx = self.exec.regs.rcx;
+        st.last_rdx = self.exec.regs.rdx;
+        st.last_rsp = snap_rsp;
+        st.last_r8 = self.exec.regs.r8;
+        st.last_r9 = self.exec.regs.r9;
+        st.last_rflags = snap_rflags;
+        st.last_cr0 = snap_cr0;
+        st.last_cr2 = snap_cr2;
+        st.last_cr3 = snap_cr3;
+        st.last_cr4 = snap_cr4;
+        let mut pre_hex = String::new();
+        for bi in (1u64..=16).rev() {
+            if let Some(gpa) = unsafe {
+                translate_any_mode(
+                    self.guest_mem,
+                    snap_cr0,
+                    snap_cr3,
+                    snap_cr4,
+                    snap_efer,
+                    last_rip.wrapping_sub(bi),
+                )
+            } && let Some(byte) =
+                unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) }
+            {
+                let _ = core::fmt::Write::write_fmt(&mut pre_hex, format_args!("{byte:02x}"));
+            } else {
+                break;
+            }
+        }
+        st.last_pre_code_hex = pre_hex;
+        let mut code_hex = String::new();
+        for bi in 0u64..16 {
+            if let Some(gpa) = unsafe {
+                translate_any_mode(
+                    self.guest_mem,
+                    snap_cr0,
+                    snap_cr3,
+                    snap_cr4,
+                    snap_efer,
+                    last_rip.wrapping_add(bi),
+                )
+            } && let Some(byte) =
+                unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) }
+            {
+                let _ = core::fmt::Write::write_fmt(&mut code_hex, format_args!("{byte:02x}"));
+            } else {
+                break;
+            }
+        }
+        st.last_code_hex = code_hex;
+        let mut stack_top = Vec::new();
+        for si in 0u64..8 {
+            let mut q = [0u8; 8];
+            let mut ok = true;
+            for b in 0u64..8 {
+                if let Some(gpa) = unsafe {
+                    translate_any_mode(
+                        self.guest_mem,
+                        snap_cr0,
+                        snap_cr3,
+                        snap_cr4,
+                        snap_efer,
+                        snap_rsp.wrapping_add(si * 8 + b),
+                    )
+                } && let Some(byte) =
+                    unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) }
+                {
+                    q[b as usize] = byte;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                stack_top.push(u64::from_le_bytes(q));
+            } else {
+                break;
+            }
+        }
+        st.stack_top = stack_top;
+        let mut bc_data = Vec::new();
+        if last_rip >= 0xFFFF_8000_0000_0000 {
+            let mut ntos_base = None;
+            let start_cand = last_rip & !0x1F_FFFF;
+            for step in 0u64..16 {
+                let cand = start_cand.wrapping_sub(step * 0x20_0000);
+                let b0 = unsafe {
+                    translate_any_mode(self.guest_mem, snap_cr0, snap_cr3, snap_cr4, snap_efer, cand)
+                        .and_then(|g| read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, g))
+                };
+                let b1 = unsafe {
+                    translate_any_mode(
+                        self.guest_mem,
+                        snap_cr0,
+                        snap_cr3,
+                        snap_cr4,
+                        snap_efer,
+                        cand + 1,
+                    )
+                    .and_then(|g| read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, g))
+                };
+                if b0 == Some(b'M') && b1 == Some(b'Z') {
+                    ntos_base = Some(cand);
+                    break;
+                }
+            }
+            if let Some(base) = ntos_base {
+                let bc_va = base.wrapping_add(0x00F4_6BE0);
+                let mut tmp = Vec::with_capacity(5);
+                for qi in 0u64..5 {
+                    let mut q = [0u8; 8];
+                    let mut ok = true;
+                    for b in 0u64..8 {
+                        if let Some(gpa) = unsafe {
+                            translate_any_mode(
+                                self.guest_mem,
+                                snap_cr0,
+                                snap_cr3,
+                                snap_cr4,
+                                snap_efer,
+                                bc_va.wrapping_add(qi * 8 + b),
+                            )
+                        } && let Some(byte) = unsafe {
+                            read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa)
+                        } {
+                            q[b as usize] = byte;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        tmp.push(u64::from_le_bytes(q));
+                    } else {
+                        break;
+                    }
+                }
+                if tmp.first().copied().unwrap_or(0) != 0 {
+                    bc_data = tmp;
+                }
+            }
+        }
+        st.bugcheck_data = bc_data;
+        st.nvme_pci_summary = nvme_pci_summary_str(&self.exec.pci, &self.exec.nvme);
+        st.nvme_trace_tail = self.nvme_trace.to_vec();
+        st.trace_tail = self.trace_log.join("\n");
+        st.debug_tail = tail_string(self.debug_out, 2048);
+        st.serial_tail = tail_string(self.serial_out, 1024);
+    }
 }
 
 /// Boots an x86-64 UEFI (`OVMF.fd`) / Windows 11 guest VM under bare-metal AMD SVM.
@@ -1864,25 +2132,6 @@ pub async fn boot_uefi_vm_http(
         }
         log.push(line);
     }
-    fn nvme_pci_summary_str(pci: &VirtualPciBus, nvme: &VirtualNvme) -> String {
-        let s = pci.nvme_pci_state();
-        format!(
-            "cmd={:#06x} bar0={:#x}(en={}) msi(en={} mask={} pend={} addr={:#x} data={:#06x}) intx_dis={} csts={:#x} intms={:#x} irq_assert={} posts={}",
-            s.command,
-            s.bar0,
-            u8::from(s.bar0_enabled),
-            u8::from(s.msi_enabled),
-            u8::from(s.msi_masked),
-            u8::from(s.msi_pending),
-            s.msi_addr,
-            s.msi_data,
-            u8::from(s.intx_disabled),
-            nvme.read32(0x1C),
-            nvme.read32(0x0C),
-            u8::from(nvme.irq_asserted()),
-            nvme.interrupting_cqe_posts(),
-        )
-    }
     struct NvmeIrqCtx<'a> {
         pci: &'a mut VirtualPciBus,
         nvme: &'a mut VirtualNvme,
@@ -2023,9 +2272,11 @@ pub async fn boot_uefi_vm_http(
     } else {
         None
     };
-    let mut fb_scratch = Vec::<u8>::new();
+    let mut fb_buf = BochsFbBuffer::new();
+    let mut fb_publish_buf = Vec::<u8>::new();
     let mut last_fb_present_ns = 0u64;
     let mut frames_presented = 0u64;
+    let mut fb_blits_skipped = 0u64;
     let mut logged_vbe = false;
     let mut logged_nvme = false;
 
@@ -2106,6 +2357,7 @@ pub async fn boot_uefi_vm_http(
     let _efer_guard = unsafe { SvmEferGuard::enable(hsave) };
     let mut guest_xcr0 = 1u64;
     let mut guest_tsc_aux = 0u64;
+    let mut guest_spec_ctrl = 0u64;
     let host_ucode_rev = unsafe { rdmsr(0x8B) };
 
     let deadline_ns = if max_ms > 0 {
@@ -2116,6 +2368,11 @@ pub async fn boot_uefi_vm_http(
 
     let mut exits = 0u64;
     let mut slice_exits = 0u32;
+    let mut hlt_ctrl = VcpuHltController::new();
+    let mut yield_count = 0u64;
+    let mut yield_wait_ns = 0u64;
+    let mut max_yield_gap_ns = 0u64;
+    let mut last_debug_snap_ns = start_ns;
     let shutdown_reason;
     let mut last_error = String::new();
     let mut last_exit_code = 0u64;
@@ -2176,8 +2433,22 @@ pub async fn boot_uefi_vm_http(
             if (exec.vbe.enable & 1) != 0
                 && now_ns.saturating_sub(last_fb_present_ns) >= FB_PRESENT_INTERVAL_NS
             {
-                if blit_bochs_fb_to_window(sess.0, &exec.vbe, &fb_frames, &mut fb_scratch, now_ns) {
-                    frames_presented = frames_presented.saturating_add(1);
+                match blit_bochs_fb_to_window(
+                    sess.0,
+                    &exec.vbe,
+                    &fb_frames,
+                    &mut fb_buf,
+                    &mut fb_publish_buf,
+                    now_ns,
+                    false,
+                ) {
+                    FbBlitOutcome::Presented => {
+                        frames_presented = frames_presented.saturating_add(1);
+                    }
+                    FbBlitOutcome::Unchanged => {
+                        fb_blits_skipped = fb_blits_skipped.saturating_add(1);
+                    }
+                    FbBlitOutcome::Disabled | FbBlitOutcome::Rejected => {}
                 }
                 last_fb_present_ns = now_ns;
             }
@@ -2195,33 +2466,88 @@ pub async fn boot_uefi_vm_http(
                 set_irr_bit(&mut lapic_irr, deliv.vector);
             }
         }
-        if let Some(vec) = exec.lapic.select_deliverable(&lapic_irr) {
-            let rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
-            let shadow = unsafe { rd_u64(vmcb, VMCB_INT_SHADOW) };
-            if (rflags & (1 << 9)) != 0 && (shadow & 1) == 0 {
-                clear_irr_bit(&mut lapic_irr, vec);
-                exec.lapic.mark_in_service(vec);
-                unsafe {
-                    wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | u64::from(vec));
-                    wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-                    wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl | v_tpr);
+        let rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
+        let shadow = unsafe { rd_u64(vmcb, VMCB_INT_SHADOW) };
+        let eventinj_valid = (unsafe { rd_u64(vmcb, VMCB_EVENTINJ) } & (1 << 31)) != 0;
+        match hlt_ctrl.prepare_entry(
+            &mut exec.lapic,
+            &mut lapic_irr,
+            rflags,
+            shadow,
+            eventinj_valid,
+        ) {
+            VcpuEntryAction::StayHalted => {
+                let capture_debug =
+                    now_ns.saturating_sub(last_debug_snap_ns) >= DEBUG_SNAPSHOT_INTERVAL_NS;
+                let snap = UefiScalarSnap {
+                    exits,
+                    elapsed_ms: now_ns.saturating_sub(start_ns) / 1_000_000,
+                    bochs_fb_gpa,
+                    frames_presented,
+                    fb_blits_skipped,
+                    hlt_ctrl,
+                    yield_count,
+                    yield_wait_us: yield_wait_ns / 1000,
+                    max_yield_gap_us: max_yield_gap_ns / 1000,
+                    last_exit_code,
+                    last_rip,
+                };
+                let dbg_view = UefiDebugView {
+                    vmcb,
+                    exec: &exec,
+                    disk: &disk,
+                    guest_mem: &guest_mem,
+                    flash_gpa,
+                    flash_frames: &flash_frames,
+                    nvme_trace: &nvme_trace,
+                    trace_log: &trace_log,
+                    debug_out: &debug_out,
+                    serial_out: &serial_out,
+                };
+                {
+                    let mut st = UEFI_STATUS.lock();
+                    dbg_view.apply_scalars(&mut st, &snap);
+                    if capture_debug {
+                        dbg_view.apply_debug(&mut st, last_rip);
+                        last_debug_snap_ns = now_ns;
+                    }
                 }
-            } else {
-                let arm = base_int_ctl | (1 << 8) | (u32::from(vec >> 4) << 16) | (1 << 20) | v_tpr;
-                unsafe {
-                    wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR);
-                    wr_u32(vmcb, VMCB_INT_CTL, arm);
-                }
+                hlt_ctrl.on_yield();
+                let yield_t0 = cpu::now_nanos();
+                cranos_runtime::checkpoint().await;
+                let resume_ns = cpu::now_nanos();
+                let gap_ns = resume_ns.saturating_sub(yield_t0);
+                yield_count = yield_count.saturating_add(1);
+                yield_wait_ns = yield_wait_ns.saturating_add(gap_ns);
+                max_yield_gap_ns = max_yield_gap_ns.max(gap_ns);
+                slice_start_ns = resume_ns;
+                slice_exits = 0;
+                continue;
             }
-        } else if let Some(pending_vec) = highest_irr_vector(&lapic_irr)
-            && (pending_vec >> 4) > (exec.lapic.highest_isr().unwrap_or(0) >> 4)
-        {
-            // Blocked only by guest CR8 (V_TPR): arm V_IRQ with V_IGN_TPR=0 so hardware exits
-            // as soon as Windows lowers CR8 below this vector's priority.
-            let arm = base_int_ctl | (1 << 8) | (u32::from(pending_vec >> 4) << 16) | v_tpr;
-            unsafe {
-                wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR);
-                wr_u32(vmcb, VMCB_INT_CTL, arm);
+            VcpuEntryAction::Run {
+                inject_vector,
+                arm_vintr,
+            } => {
+                if let Some(vec) = inject_vector {
+                    unsafe {
+                        wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | u64::from(vec));
+                        wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+                        wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl | v_tpr);
+                    }
+                } else if let Some((vec, ignore_tpr)) = arm_vintr {
+                    let ign = if ignore_tpr { 1 << 20 } else { 0 };
+                    let arm =
+                        base_int_ctl | (1 << 8) | (u32::from(vec >> 4) << 16) | ign | v_tpr;
+                    unsafe {
+                        wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR);
+                        wr_u32(vmcb, VMCB_INT_CTL, arm);
+                    }
+                } else {
+                    unsafe {
+                        wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+                        wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl | v_tpr);
+                    }
+                }
             }
         }
 
@@ -2286,9 +2612,11 @@ pub async fn boot_uefi_vm_http(
                     } else {
                         rip.wrapping_add(1)
                     };
+                    // Retiring HLT ends any preceding STI/MOV-SS interrupt shadow (AMD APM §15.21.1).
+                    wr_u64(vmcb, VMCB_INT_SHADOW, rd_u64(vmcb, VMCB_INT_SHADOW) & !1);
                     wr_u64(vmcb, SAVE_RIP, adv);
                 }
-                slice_start_ns = 0;
+                hlt_ctrl.on_vmexit_hlt();
             }
             0x48 | VMEXIT_SHUTDOWN => {
                 // 0x48 = #DF intercept (vector 8), 0x7F = SHUTDOWN
@@ -2491,6 +2819,8 @@ pub async fn boot_uefi_vm_http(
                                 }
                             }
                         }
+                        0x0048 => guest_spec_ctrl = val & 0x7,
+                        0x0049 => {}
                         0xC000_0080 => unsafe {
                             let cur_cr0 = rd_u64(vmcb, SAVE_CR0);
                             let lma = if (cur_cr0 & 0x8000_0000) != 0 && (val & (1 << 8)) != 0 {
@@ -2534,6 +2864,8 @@ pub async fn boot_uefi_vm_http(
                             let hi = u64::from(exec.lapic.read32(0x310, now_tsc, &lapic_irr));
                             lo | (hi << 32)
                         }
+                        0x0048 => guest_spec_ctrl,
+                        0x0049 => 0,
                         0xC000_0080 => unsafe { rd_u64(vmcb, SAVE_EFER) & !EFER_SVME },
                         0x008B => host_ucode_rev,
                         0xC001_0114 => 0x0000_0010,
@@ -3165,183 +3497,53 @@ pub async fn boot_uefi_vm_http(
         // Cooperative yield every 4 ms OR 2,048 exits so CranOS UI, networking, audio, and CranVR
         // stay responsive even under tight guest spin/MMIO loops.
         let post_ns = cpu::now_nanos();
-        if slice_start_ns == 0
-            || slice_exits >= SLICE_MAX_EXITS
+        if slice_exits >= SLICE_MAX_EXITS
             || post_ns.saturating_sub(slice_start_ns) >= SLICE_BUDGET_NS
         {
-            let (nr, nw) = disk.stats();
+            let capture_debug =
+                post_ns.saturating_sub(last_debug_snap_ns) >= DEBUG_SNAPSHOT_INTERVAL_NS;
+            let snap = UefiScalarSnap {
+                exits,
+                elapsed_ms: post_ns.saturating_sub(start_ns) / 1_000_000,
+                bochs_fb_gpa,
+                frames_presented,
+                fb_blits_skipped,
+                hlt_ctrl,
+                yield_count,
+                yield_wait_us: yield_wait_ns / 1000,
+                max_yield_gap_us: max_yield_gap_ns / 1000,
+                last_exit_code,
+                last_rip,
+            };
+            let dbg_view = UefiDebugView {
+                vmcb,
+                exec: &exec,
+                disk: &disk,
+                guest_mem: &guest_mem,
+                flash_gpa,
+                flash_frames: &flash_frames,
+                nvme_trace: &nvme_trace,
+                trace_log: &trace_log,
+                debug_out: &debug_out,
+                serial_out: &serial_out,
+            };
             {
                 let mut st = UEFI_STATUS.lock();
-                st.exits = exits;
-                st.elapsed_ms = post_ns.saturating_sub(start_ns) / 1_000_000;
-                st.vbe_enabled = (exec.vbe.enable & 1) != 0;
-                st.vbe_width = exec.vbe.xres;
-                st.vbe_height = exec.vbe.yres;
-                st.vbe_bpp = exec.vbe.bpp;
-                st.bochs_fb_gpa = bochs_fb_gpa;
-                st.nvme_bar_gpa = exec.pci.nvme_bar();
-                st.nvme_reads = nr;
-                st.nvme_writes = nw;
-                st.frames_presented = frames_presented;
-                st.last_exit_code = last_exit_code;
-                st.last_rip = last_rip;
-                let snap_rax = unsafe { rd_u64(vmcb, SAVE_RAX) };
-                let snap_rsp = unsafe { rd_u64(vmcb, SAVE_RSP) };
-                let snap_rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
-                let snap_cr0 = unsafe { rd_u64(vmcb, SAVE_CR0) };
-                let snap_cr2 = unsafe { rd_u64(vmcb, crate::svm::SAVE_CR2) };
-                let snap_cr3 = unsafe { rd_u64(vmcb, SAVE_CR3) };
-                let snap_cr4 = unsafe { rd_u64(vmcb, SAVE_CR4) };
-                let snap_efer = unsafe { rd_u64(vmcb, SAVE_EFER) };
-                st.last_rax = snap_rax;
-                st.last_rcx = exec.regs.rcx;
-                st.last_rdx = exec.regs.rdx;
-                st.last_rsp = snap_rsp;
-                st.last_r8 = exec.regs.r8;
-                st.last_r9 = exec.regs.r9;
-                st.last_rflags = snap_rflags;
-                st.last_cr0 = snap_cr0;
-                st.last_cr2 = snap_cr2;
-                st.last_cr3 = snap_cr3;
-                st.last_cr4 = snap_cr4;
-                let mut pre_hex = String::new();
-                for bi in (1u64..=16).rev() {
-                    if let Some(gpa) = unsafe {
-                        translate_any_mode(
-                            &guest_mem,
-                            snap_cr0,
-                            snap_cr3,
-                            snap_cr4,
-                            snap_efer,
-                            last_rip.wrapping_sub(bi),
-                        )
-                    } && let Some(byte) =
-                        unsafe { read_phys_u8(&guest_mem, flash_gpa, &flash_frames, gpa) }
-                    {
-                        let _ = core::fmt::Write::write_fmt(&mut pre_hex, format_args!("{byte:02x}"));
-                    } else {
-                        break;
-                    }
+                dbg_view.apply_scalars(&mut st, &snap);
+                if capture_debug {
+                    dbg_view.apply_debug(&mut st, last_rip);
+                    last_debug_snap_ns = post_ns;
                 }
-                st.last_pre_code_hex = pre_hex;
-                let mut code_hex = String::new();
-                for bi in 0u64..16 {
-                    if let Some(gpa) = unsafe {
-                        translate_any_mode(
-                            &guest_mem,
-                            snap_cr0,
-                            snap_cr3,
-                            snap_cr4,
-                            snap_efer,
-                            last_rip.wrapping_add(bi),
-                        )
-                    } && let Some(byte) =
-                        unsafe { read_phys_u8(&guest_mem, flash_gpa, &flash_frames, gpa) }
-                    {
-                        let _ = core::fmt::Write::write_fmt(
-                            &mut code_hex,
-                            format_args!("{byte:02x}"),
-                        );
-                    } else {
-                        break;
-                    }
-                }
-                st.last_code_hex = code_hex;
-                let mut stack_top = Vec::new();
-                for si in 0u64..8 {
-                    let mut q = [0u8; 8];
-                    let mut ok = true;
-                    for b in 0u64..8 {
-                        if let Some(gpa) = unsafe {
-                            translate_any_mode(
-                                &guest_mem,
-                                snap_cr0,
-                                snap_cr3,
-                                snap_cr4,
-                                snap_efer,
-                                snap_rsp.wrapping_add(si * 8 + b),
-                            )
-                        } && let Some(byte) =
-                            unsafe { read_phys_u8(&guest_mem, flash_gpa, &flash_frames, gpa) }
-                        {
-                            q[b as usize] = byte;
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        stack_top.push(u64::from_le_bytes(q));
-                    } else {
-                        break;
-                    }
-                }
-                st.stack_top = stack_top;
-                let mut bc_data = Vec::new();
-                if last_rip >= 0xFFFF_8000_0000_0000 {
-                    // Locate ntoskrnl MZ header on a 2 MiB boundary to read KiBugCheckData if non-zero.
-                    let mut ntos_base = None;
-                    let start_cand = last_rip & !0x1F_FFFF;
-                    for step in 0u64..16 {
-                        let cand = start_cand.wrapping_sub(step * 0x20_0000);
-                        let b0 = unsafe {
-                            translate_any_mode(&guest_mem, snap_cr0, snap_cr3, snap_cr4, snap_efer, cand)
-                                .and_then(|g| read_phys_u8(&guest_mem, flash_gpa, &flash_frames, g))
-                        };
-                        let b1 = unsafe {
-                            translate_any_mode(&guest_mem, snap_cr0, snap_cr3, snap_cr4, snap_efer, cand + 1)
-                                .and_then(|g| read_phys_u8(&guest_mem, flash_gpa, &flash_frames, g))
-                        };
-                        if b0 == Some(b'M') && b1 == Some(b'Z') {
-                            ntos_base = Some(cand);
-                            break;
-                        }
-                    }
-                    if let Some(base) = ntos_base {
-                        let bc_va = base.wrapping_add(0x00F4_6BE0);
-                        let mut tmp = Vec::with_capacity(5);
-                        for qi in 0u64..5 {
-                            let mut q = [0u8; 8];
-                            let mut ok = true;
-                            for b in 0u64..8 {
-                                if let Some(gpa) = unsafe {
-                                    translate_any_mode(
-                                        &guest_mem,
-                                        snap_cr0,
-                                        snap_cr3,
-                                        snap_cr4,
-                                        snap_efer,
-                                        bc_va.wrapping_add(qi * 8 + b),
-                                    )
-                                } && let Some(byte) =
-                                    unsafe { read_phys_u8(&guest_mem, flash_gpa, &flash_frames, gpa) }
-                                {
-                                    q[b as usize] = byte;
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok {
-                                tmp.push(u64::from_le_bytes(q));
-                            } else {
-                                break;
-                            }
-                        }
-                        if tmp.first().copied().unwrap_or(0) != 0 {
-                            bc_data = tmp;
-                        }
-                    }
-                }
-                st.bugcheck_data = bc_data;
-                st.nvme_pci_summary = nvme_pci_summary_str(&exec.pci, &exec.nvme);
-                st.nvme_trace_tail = nvme_trace.clone();
-                st.trace_tail = trace_log.join("\n");
-                st.debug_tail = tail_string(&debug_out, 2048);
-                st.serial_tail = tail_string(&serial_out, 1024);
             }
+            hlt_ctrl.on_yield();
+            let yield_t0 = cpu::now_nanos();
             cranos_runtime::checkpoint().await;
-            slice_start_ns = cpu::now_nanos();
+            let resume_ns = cpu::now_nanos();
+            let gap_ns = resume_ns.saturating_sub(yield_t0);
+            yield_count = yield_count.saturating_add(1);
+            yield_wait_ns = yield_wait_ns.saturating_add(gap_ns);
+            max_yield_gap_ns = max_yield_gap_ns.max(gap_ns);
+            slice_start_ns = resume_ns;
             slice_exits = 0;
         }
     }
@@ -3350,50 +3552,77 @@ pub async fn boot_uefi_vm_http(
     let end_ns = cpu::now_nanos();
     if let Some(ref sess) = window_sess
         && (exec.vbe.enable & 1) != 0
-        && blit_bochs_fb_to_window(sess.0, &exec.vbe, &fb_frames, &mut fb_scratch, end_ns)
+        && blit_bochs_fb_to_window(
+            sess.0,
+            &exec.vbe,
+            &fb_frames,
+            &mut fb_buf,
+            &mut fb_publish_buf,
+            end_ns,
+            true,
+        ) == FbBlitOutcome::Presented
     {
         frames_presented = frames_presented.saturating_add(1);
     }
     let _ = window_sess.take();
 
     let (nr, nw) = disk.stats();
+    let (nr_us, nw_us) = disk.io_timing_us();
     let elapsed_ms = end_ns.saturating_sub(start_ns) / 1_000_000;
     let debug_tail = tail_string(&debug_out, 4096);
     let serial_tail = tail_string(&serial_out, 2048);
     {
+        let snap = UefiScalarSnap {
+            exits,
+            elapsed_ms,
+            bochs_fb_gpa,
+            frames_presented,
+            fb_blits_skipped,
+            hlt_ctrl,
+            yield_count,
+            yield_wait_us: yield_wait_ns / 1000,
+            max_yield_gap_us: max_yield_gap_ns / 1000,
+            last_exit_code,
+            last_rip,
+        };
+        let dbg_view = UefiDebugView {
+            vmcb,
+            exec: &exec,
+            disk: &disk,
+            guest_mem: &guest_mem,
+            flash_gpa,
+            flash_frames: &flash_frames,
+            nvme_trace: &nvme_trace,
+            trace_log: &trace_log,
+            debug_out: &debug_out,
+            serial_out: &serial_out,
+        };
         let mut st = UEFI_STATUS.lock();
         st.running = false;
-        st.exits = exits;
-        st.elapsed_ms = elapsed_ms;
-        st.vbe_enabled = (exec.vbe.enable & 1) != 0;
-        st.vbe_width = exec.vbe.xres;
-        st.vbe_height = exec.vbe.yres;
-        st.vbe_bpp = exec.vbe.bpp;
-        st.bochs_fb_gpa = bochs_fb_gpa;
-        st.nvme_bar_gpa = exec.pci.nvme_bar();
-        st.nvme_reads = nr;
-        st.nvme_writes = nw;
-        st.frames_presented = frames_presented;
+        dbg_view.apply_scalars(&mut st, &snap);
+        dbg_view.apply_debug(&mut st, last_rip);
         st.shutdown_reason = shutdown_reason.clone();
         st.last_error = last_error.clone();
-        st.last_exit_code = last_exit_code;
-        st.last_rip = last_rip;
-        st.nvme_pci_summary = nvme_pci_summary_str(&exec.pci, &exec.nvme);
-        st.nvme_trace_tail = nvme_trace.clone();
         st.debug_tail = debug_tail.clone();
         st.serial_tail = serial_tail.clone();
     }
 
     kprintln!(
-        "[uefi] exited after {} ms ({} exits, vbe={}x{}x{} en={}, nvme r={} w={}, reason='{}')",
+        "[uefi] exited after {} ms ({} exits, hlt={}/imm={}, yields={}/{}ms, vbe={}x{}x{} en={}, nvme r={}/{}ms w={}/{}ms, reason='{}')",
         elapsed_ms,
         exits,
+        hlt_ctrl.hlt_count(),
+        hlt_ctrl.hlt_immediate_wakes(),
+        yield_count,
+        yield_wait_ns / 1_000_000,
         exec.vbe.xres,
         exec.vbe.yres,
         exec.vbe.bpp,
         (exec.vbe.enable & 1) != 0,
         nr,
+        nr_us / 1000,
         nw,
+        nw_us / 1000,
         shutdown_reason
     );
 
@@ -3414,7 +3643,17 @@ pub async fn boot_uefi_vm_http(
         "nvme_bar_gpa": format!("{:#x}", exec.pci.nvme_bar()),
         "nvme_reads": nr,
         "nvme_writes": nw,
+        "nvme_read_us": nr_us,
+        "nvme_write_us": nw_us,
+        "cow_pages": disk.cow_pages(),
         "frames_presented": frames_presented,
+        "fb_blits_skipped": fb_blits_skipped,
+        "halted": hlt_ctrl.is_halted(),
+        "hlt_count": hlt_ctrl.hlt_count(),
+        "hlt_immediate_wakes": hlt_ctrl.hlt_immediate_wakes(),
+        "yield_count": yield_count,
+        "yield_wait_us": yield_wait_ns / 1000,
+        "max_yield_gap_us": max_yield_gap_ns / 1000,
         "shutdown_reason": shutdown_reason,
         "last_error": last_error,
         "last_exit_code": format!("{:#x}", last_exit_code),

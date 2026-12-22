@@ -1,28 +1,34 @@
 //! Bare-metal VRAM arbitration and `0xC5C0` decode-batch scheduling between CranOS UI
-//! targets (`nvgpu_ui` glass blur, `wgpu::custom` textures/buffers) and the LLM arena.
+//! targets (`nvgpu_ui` glass blur, persistent compositor surfaces, `wgpu::custom` textures)
+//! and the GDDR6 compute/LLM arena.
 //!
-//! - **LLM-loaded mode** (`llm_loaded == true`): UI allocations stay inside the free upper
-//!   slice of `GOP_VRAM_RESERVE` (`~8.09 MiB` on `1920x1080`, **`0 MiB` LLM slot loss**),
-//!   plus an optional user-configured `ui_pool_mib` cap (`0..=64 MiB`) when explicitly set.
-//! - **Desktop-only mode** (`llm_loaded == false`): UI and 3D applications can allocate
-//!   freely from the `7,952 MiB` GDDR6 arena.
-//! - **Decode scheduling**: `try_enter_ui_gpu()` yields immediately whenever an LLM decode
-//!   batch holds `LLM_COMPUTE_BUSY` or the copy engine (`0xC5B5`) is active, preventing
-//!   deadlocks and frame-loop stalls during token streaming.
+//! Layout guarantees (computed once via [`cranos_runtime::vram_layout::VramLayout`]):
+//! - `[0 .. gop_end)`                UEFI GOP scanout (1080p / 1440p / 4K / non-zero offset)
+//! - `[gop_scratch_base .. end)`     Transient per-frame scratch (reset by `reset_gop_scratch()`)
+//! - `[ui_pool_base .. end)`         Persistent coalescing free-list [`UiVramPool`] for swapchain
+//!                                   targets & retained window textures (NEVER cleared by
+//!                                   `reset_gop_scratch()`, fence + capture-pin deferred release)
+//! - `[pt_vram_base .. end)`         GPU MMU page tables (32 MiB)
+//! - `[vram_alloc_base .. limit)`    Main GDDR6 compute / LLM arena
+//! - **Decode scheduling**: `can_submit_ui_gpu()` yields immediately whenever an LLM decode
+//!   batch holds `LLM_COMPUTE_BUSY` or the copy engine (`0xC5B5`) is active.
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::nvgpu_exec;
 use crate::nvgpu_ui;
+use crate::sync::SpinMutex;
+use cranos_runtime::vram_layout::{UiVramPool, VramAllocation};
 
 const MAX_OPT_IN_UI_POOL_MIB: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VramPoolMode {
-    /// LLM active in `[48 MiB .. 8,000 MiB)`: UI fits in the free `GOP_VRAM_RESERVE` slice
-    /// (`0 MiB` LLM cost) unless `opt_in_ui_pool_mib > 0`.
+    /// LLM active in `[vram_alloc_base .. vram_alloc_limit)`: UI fits inside its dedicated
+    /// fixed `gop_scratch` + `ui_pool` reservation (`0 MiB` LLM cost) unless `opt_in_ui_pool_mib > 0`.
     LlmLoaded,
     /// No LLM loaded: full GDDR6 arena available for offscreen/atlas/3D surfaces.
     DesktopOnly,
@@ -43,14 +49,42 @@ pub struct UiVramSlice {
     pub gpu_va: u64,
     pub size: u64,
     pub from_gop_reserve: bool,
+    /// Non-zero allocation ID when owned by the persistent free-list [`UiVramPool`].
+    pub pool_alloc_id: u64,
 }
 
+struct PersistentPoolState {
+    base_phys: u64,
+    base_va: u64,
+    pool: UiVramPool,
+}
+
+static PERSISTENT_POOL: SpinMutex<Option<PersistentPoolState>> = SpinMutex::new(None);
 static LLM_MODEL_LOADED: AtomicBool = AtomicBool::new(false);
 static LLM_COMPUTE_BUSY: AtomicBool = AtomicBool::new(false);
 static OPT_IN_UI_POOL_MIB: AtomicU32 = AtomicU32::new(0);
 static GOP_BUMP_OFF: AtomicU64 = AtomicU64::new(0);
 static ARENA_UI_USED_BYTES: AtomicU64 = AtomicU64::new(0);
 static YIELDS_DURING_LLM: AtomicU64 = AtomicU64::new(0);
+
+/// Initializes the persistent coalescing free-list [`UiVramPool`] over `[base_phys .. base_phys + capacity)`.
+pub fn init_persistent_ui_pool(base_phys: u64, base_va: u64, capacity: u64) {
+    let mut g = PERSISTENT_POOL.lock();
+    if base_va != 0 && capacity > 0 {
+        *g = Some(PersistentPoolState {
+            base_phys,
+            base_va,
+            pool: UiVramPool::new(base_phys, capacity),
+        });
+    } else {
+        *g = None;
+    }
+}
+
+/// Tears down the persistent UI surface pool on GPU detach.
+pub fn reset_persistent_ui_pool() {
+    *PERSISTENT_POOL.lock() = None;
+}
 
 pub fn set_llm_loaded(loaded: bool) {
     LLM_MODEL_LOADED.store(loaded, Ordering::Release);
@@ -73,7 +107,7 @@ pub fn set_llm_compute_busy(busy: bool) {
 }
 
 /// Configures optional extra UI pool (`0..=64 MiB`) subtracted from the LLM arena when a
-/// model is loaded. Default is `0` (`0 MiB` LLM slot loss; uses `GOP_VRAM_RESERVE` only).
+/// model is loaded. Default is `0` (`0 MiB` LLM slot loss; uses fixed UI layout regions only).
 pub fn set_opt_in_ui_pool_mib(mib: u32) -> u32 {
     let clamped = mib.min(MAX_OPT_IN_UI_POOL_MIB);
     OPT_IN_UI_POOL_MIB.store(clamped, Ordering::Release);
@@ -92,7 +126,8 @@ pub fn mode() -> VramPoolMode {
     }
 }
 
-/// Resets the GOP reserve scratch bump allocator (safe when no transient UI pass is active).
+/// Resets ONLY the transient GOP scratch bump allocator (`[gop_scratch_base .. gop_scratch_end)`).
+/// Persistent window textures & swapchain buffers in [`PERSISTENT_POOL`] are never touched.
 #[allow(dead_code)]
 pub fn reset_gop_scratch() {
     GOP_BUMP_OFF.store(0, Ordering::Release);
@@ -115,9 +150,152 @@ pub fn can_submit_ui_gpu() -> bool {
     idle
 }
 
+fn map_persistent_alloc(
+    base_phys: u64,
+    base_va: u64,
+    alloc: VramAllocation,
+    kind: u8,
+    zero: bool,
+) -> Result<UiVramSlice, String> {
+    let gpu_va = if kind == 0 {
+        base_va + (alloc.phys_offset - base_phys)
+    } else {
+        nvgpu_exec::with_compute(|st| {
+            let va = st.map_vram_fixed_kind(alloc.phys_offset, alloc.size, kind)?;
+            st.flush_tlb();
+            Ok(va)
+        })?
+    };
+    if zero && nvgpu_exec::is_compute_ready() {
+        let _ = nvgpu_exec::with_compute(|st| {
+            if st.is_copy_idle() {
+                st.zero_vram_range(gpu_va, alloc.size as usize)?;
+            }
+            Ok(())
+        });
+    }
+    Ok(UiVramSlice {
+        gpu_va,
+        size: alloc.size,
+        from_gop_reserve: true,
+        pool_alloc_id: alloc.id,
+    })
+}
+
+/// Allocates a persistent free-list slice inside `layout.ui_pool` (strictly disjoint from
+/// transient `gop_scratch`, never cleared by `reset_gop_scratch()`).
+/// Atomic on failure: leaves all live allocations intact.
+pub fn alloc_persistent_ui(
+    size: u64,
+    align: u64,
+    kind: u8,
+    zero: bool,
+    backing_gen: u64,
+) -> Result<UiVramSlice, String> {
+    let (base_phys, base_va, alloc) = {
+        let mut g = PERSISTENT_POOL.lock();
+        let st = g
+            .as_mut()
+            .ok_or_else(|| String::from("persistent UI VRAM pool not initialized"))?;
+        let alloc = st
+            .pool
+            .alloc(size, align, backing_gen)
+            .map_err(|e| format!("persistent UI pool alloc ({size} B) failed: {e:?}"))?;
+        (st.base_phys, st.base_va, alloc)
+    };
+    match map_persistent_alloc(base_phys, base_va, alloc, kind, zero) {
+        Ok(slice) => Ok(slice),
+        Err(e) => {
+            // Roll back on mapping failure so zero pool space leaks.
+            let mut g = PERSISTENT_POOL.lock();
+            if let Some(st) = g.as_mut() {
+                let _ = st.pool.retire(alloc.id, 0, None);
+                let _ = st.pool.reclaim(u64::MAX, &[]);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Atomically allocates a multi-slice persistent bundle (e.g. 3-slot swapchain for a new display
+/// mode). If any slice fails, every earlier slice rolls back leaving the active mode untouched.
+#[allow(dead_code)]
+pub fn alloc_persistent_ui_bundle(
+    requests: &[(u64, u64)],
+    zero: bool,
+    backing_gen: u64,
+) -> Result<Vec<UiVramSlice>, String> {
+    let (base_phys, base_va, allocs) = {
+        let mut g = PERSISTENT_POOL.lock();
+        let st = g
+            .as_mut()
+            .ok_or_else(|| String::from("persistent UI VRAM pool not initialized"))?;
+        let allocs = st
+            .pool
+            .alloc_bundle(requests, backing_gen)
+            .map_err(|e| format!("persistent UI bundle alloc failed: {e:?}"))?;
+        (st.base_phys, st.base_va, allocs)
+    };
+    let mut slices = Vec::with_capacity(allocs.len());
+    for alloc in allocs {
+        slices.push(map_persistent_alloc(base_phys, base_va, alloc, 0, zero)?);
+    }
+    Ok(slices)
+}
+
+/// Defers retirement of a persistent UI VRAM slice until BOTH `gpu_completed_fence >=
+/// retire_after_gpu_fence` AND any pinned capture slot has an explicit `0` pin count.
+pub fn retire_persistent_ui(
+    alloc_id: u64,
+    retire_after_gpu_fence: u64,
+    pinned_slot: Option<usize>,
+) -> bool {
+    if alloc_id == 0 {
+        return false;
+    }
+    let mut g = PERSISTENT_POOL.lock();
+    g.as_mut()
+        .is_some_and(|st| st.pool.retire(alloc_id, retire_after_gpu_fence, pinned_slot))
+}
+
+/// Reclaims all retired persistent UI VRAM slices whose GPU fence completed and whose capture
+/// slot is unpinned, coalescing adjacent free spans.
+pub fn reclaim_persistent_ui(gpu_completed_fence: u64, slot_capture_pins: &[u32]) -> usize {
+    let mut g = PERSISTENT_POOL.lock();
+    g.as_mut()
+        .map_or(0, |st| st.pool.reclaim(gpu_completed_fence, slot_capture_pins))
+}
+
+/// Clamps retired persistent spans waiting on an aborted (never-queued) GPU fence down to
+/// `fallback_fence`.
+#[allow(dead_code)]
+pub fn clamp_aborted_ui_fence(aborted_fence: u64, fallback_fence: u64) {
+    let mut g = PERSISTENT_POOL.lock();
+    if let Some(st) = g.as_mut() {
+        st.pool.clamp_aborted_fence(aborted_fence, fallback_fence);
+    }
+}
+
+/// Returns `(capacity_bytes, live_bytes, pending_retire_bytes, free_bytes, fragments)` for the
+/// persistent UI VRAM pool.
+pub fn persistent_pool_stats() -> (u64, u64, u64, u64, usize) {
+    let g = PERSISTENT_POOL.lock();
+    g.as_ref().map_or((0, 0, 0, 0, 0), |st| {
+        (
+            st.pool.capacity(),
+            st.pool.live_bytes(),
+            st.pool.pending_retire_bytes(),
+            st.pool.free_bytes(),
+            st.pool.free_fragment_count(),
+        )
+    })
+}
+
 /// Allocates aligned UI GPU VRAM honoring `VramPoolMode`:
-/// 1. Prefers the free upper slice of `GOP_VRAM_RESERVE` (`0 MiB` LLM cost).
-/// 2. Falls back to the main GDDR6 arena only in `DesktopOnly` mode or inside `opt_in_ui_pool_mib`.
+/// 1. Prefers the persistent free-list `ui_pool` when available (`0 MiB` LLM cost, survives
+///    `reset_gop_scratch()`).
+/// 2. Falls back to transient `gop_scratch` (`0 MiB` LLM cost).
+/// 3. Falls back to the main GDDR6 arena only in `DesktopOnly` mode or inside `opt_in_ui_pool_mib`.
 #[allow(dead_code)]
 pub fn alloc_ui_vram(size: u64, align: u64) -> Result<UiVramSlice, String> {
     alloc_ui_vram_inner(size, align, 0, true)
@@ -130,8 +308,7 @@ pub fn alloc_ui_vram_unzeroed(size: u64, align: u64) -> Result<UiVramSlice, Stri
 }
 
 /// Allocates aligned UI GPU VRAM mapped with Turing `NV_MMU_VER2_PTE_KIND` (`0` = pitch,
-/// `0x06` = `GENERIC_MEMORY` for `ZF32` block-linear targets), staying inside `GOP_VRAM_RESERVE`
-/// first (`0 MiB` LLM cost).
+/// `0x06` = `GENERIC_MEMORY` for `ZF32` block-linear targets).
 #[allow(dead_code)]
 pub fn alloc_ui_vram_kind(size: u64, align: u64, kind: u8) -> Result<UiVramSlice, String> {
     alloc_ui_vram_inner(size, align, kind, true)
@@ -142,6 +319,12 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
     let align = align.max(min_align).next_power_of_two();
     let sz = (size.max(min_align) + align - 1) & !(align - 1);
 
+    // 1. Prefer the persistent free-list UI surface pool (disjoint from transient `gop_scratch`).
+    if let Ok(slice) = alloc_persistent_ui(sz, align, kind, zero, 0) {
+        return Ok(slice);
+    }
+
+    // 2. Fall back to transient GOP scratch region.
     if let Some((base_phys, base_va, total_bytes)) = nvgpu_ui::gop_scratch_phys_region() {
         let cur = GOP_BUMP_OFF.load(Ordering::Acquire);
         let aligned = (cur + align - 1) & !(align - 1);
@@ -160,6 +343,7 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
                 gpu_va,
                 size: sz,
                 from_gop_reserve: true,
+                pool_alloc_id: 0,
             });
         }
     }
@@ -169,7 +353,7 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
         let used = ARENA_UI_USED_BYTES.load(Ordering::Acquire);
         if used.saturating_add(sz) > cap {
             return Err(format!(
-                "UI VRAM request {} KiB exceeds GOP reserve and opt-in pool ({} MiB) while LLM is loaded",
+                "UI VRAM request {} KiB exceeds UI pool, GOP scratch, and opt-in pool ({} MiB) while LLM is loaded",
                 sz >> 10,
                 cap >> 20
             ));
@@ -200,12 +384,15 @@ fn alloc_ui_vram_inner(size: u64, align: u64, kind: u8, zero: bool) -> Result<Ui
         gpu_va,
         size: sz,
         from_gop_reserve: false,
+        pool_alloc_id: 0,
     })
 }
 
 pub fn status_json(inference: Option<crate::llm_session::InferenceInfo>) -> String {
     let (gop_va, gop_bytes) = nvgpu_ui::gop_scratch_region().unwrap_or((0, 0));
     let gop_used = GOP_BUMP_OFF.load(Ordering::Acquire);
+    let (ui_cap, ui_live, ui_retire, ui_free, ui_frags) = persistent_pool_stats();
+    let layout = nvgpu_ui::active_vram_layout();
     let arena_used = ARENA_UI_USED_BYTES.load(Ordering::Acquire);
     let arena_free_mib = if nvgpu_exec::is_compute_ready() {
         nvgpu_exec::with_compute(|st| Ok(st.vram_free_mib())).unwrap_or(0)
@@ -214,15 +401,23 @@ pub fn status_json(inference: Option<crate::llm_session::InferenceInfo>) -> Stri
     };
     let (backend, gpu_attached) = live_backend(inference);
     format!(
-        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"gpu_attached\":{},\"backend\":\"{}\",\"llm_compute_busy\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
+        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"gpu_attached\":{},\"backend\":\"{}\",\"llm_compute_busy\":{},\"gop_end_kib\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{},\"pt_vram_base_kib\":{},\"arena_base_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
         mode().as_str(),
         LLM_MODEL_LOADED.load(Ordering::Acquire),
         gpu_attached,
         backend,
         LLM_COMPUTE_BUSY.load(Ordering::Acquire),
+        layout.map_or(0, |l| l.gop_end >> 10),
         gop_va,
         gop_bytes >> 10,
         gop_used >> 10,
+        ui_cap >> 10,
+        ui_live >> 10,
+        ui_retire >> 10,
+        ui_free >> 10,
+        ui_frags,
+        layout.map_or(0, |l| l.pt_vram_base >> 10),
+        layout.map_or(0, |l| l.vram_alloc_base >> 10),
         opt_in_ui_pool_mib(),
         arena_used >> 10,
         arena_free_mib,

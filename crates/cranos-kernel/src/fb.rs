@@ -756,7 +756,9 @@ pub fn ui_present_stats() -> UiPresentStats {
     let cpu = UI_CPU_BLITS.load(Ordering::Relaxed);
     let total_blits = gpu.saturating_add(cpu);
     let total_us = UI_TOTAL_US.load(Ordering::Relaxed);
-    let mode = if crate::nvgpu_ui::is_ready() {
+    let mode = if crate::gpu_compositor::is_gpu_active() {
+        "RTX 2070 GPU Compositor"
+    } else if crate::nvgpu_ui::is_ready() {
         "RTX 2070 DMA"
     } else if has_avx2() {
         "AVX2 WC"
@@ -792,6 +794,7 @@ pub(crate) fn live_fb_info() -> Option<LiveFbInfo> {
 
 /// Zero-copy read-only borrow of the live desktop RAM shadow buffer (`width * height * 4` bytes).
 pub(crate) fn with_shadow_bytes<R>(f: impl FnOnce(u32, u32, usize, &[u8]) -> R) -> Option<R> {
+    crate::gpu_compositor::sync_front_to_shadow_if_needed();
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return None;
@@ -844,6 +847,7 @@ pub(crate) fn for_each_cursor_pixel(mut f: impl FnMut(u32, u32, u32)) {
 
 /// Copies the live desktop RAM shadow buffer into a packed byte buffer for PNG capture.
 pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFormat, Vec<u8>)> {
+    crate::gpu_compositor::sync_front_to_shadow_if_needed();
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return None;
@@ -867,6 +871,11 @@ pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFo
 }
 
 pub(crate) fn write_shadow_pixels(src: &[u32]) {
+    write_shadow_pixels_no_seq(src);
+    mark_live_content_completed();
+}
+
+pub(crate) fn write_shadow_pixels_no_seq(src: &[u32]) {
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return;
@@ -874,7 +883,22 @@ pub(crate) fn write_shadow_pixels(src: &[u32]) {
     let fb = unsafe { &mut *ptr };
     let n = fb.shadow.len().min(src.len());
     fb.shadow[..n].copy_from_slice(&src[..n]);
-    fb.mark_content_completed();
+}
+
+pub(crate) fn mark_live_content_completed() {
+    let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let fb = unsafe { &mut *ptr };
+    fb.frame_seq = fb.frame_seq.wrapping_add(1);
+    let seq = DESKTOP_CONTENT_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if SNAPSHOT_PUBLISH_ENABLED.load(Ordering::Acquire) {
+        crate::gpu_compositor::sync_front_to_shadow_if_needed();
+        fb.publish_shadow_snapshot(seq);
+    } else if !fb.publish_staging.is_empty() {
+        fb.publish_staging = Vec::new();
+    }
 }
 
 #[cfg(feature = "avx2")]
@@ -2077,7 +2101,6 @@ impl Framebuffer {
         self.cursor_drawn = false;
     }
 
-    #[cfg(feature = "wgpu-custom")]
     pub fn draw_cursor_direct(&mut self, x: u32, y: u32, after_flip: bool) {
         if after_flip {
             self.cursor_drawn = false;
@@ -2719,6 +2742,7 @@ pub fn encode_topdown_bmp(width: u32, height: u32, pixels: &[u8], is_bgra: bool)
 /// Encodes the current RAM shadow framebuffer (with cursor composited) into a standard
 /// bottom-up 24-bit BGR BMP image at `scale` (1 = full native, 2 = half-res, 4 = quarter-res).
 pub fn encode_screen_bmp(scale: u32) -> Option<Vec<u8>> {
+    crate::gpu_compositor::sync_front_to_shadow_if_needed();
     let ptr = LIVE_FB_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
         return None;

@@ -22,18 +22,46 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_V2_HOST_WINDOW_ID: AtomicU64 = AtomicU64::new(1000);
-pub const V2_WINDOW_TITLE_PREFIX: &str = "__v2_win_";
+static DEDICATED_GUEST_WINDOW_STATE: SpinMutex<Option<cranpose::WindowState>> = SpinMutex::new(None);
 
-pub fn v2_window_title(host_id: HostWindowId) -> String {
-    format!("{V2_WINDOW_TITLE_PREFIX}{}", host_id.0)
+/// Binds the Cranpose [`cranpose::WindowState`] of the legacy dedicated Guest window so focus,
+/// move drags, and fast blits key strictly on typed identity instead of window titles.
+pub fn bind_dedicated_guest_window_state(state: cranpose::WindowState) {
+    *DEDICATED_GUEST_WINDOW_STATE.lock() = Some(state);
 }
 
-pub fn parse_v2_window_title(title: &str) -> Option<HostWindowId> {
-    title
-        .strip_prefix(V2_WINDOW_TITLE_PREFIX)?
-        .parse::<u64>()
-        .ok()
-        .map(HostWindowId)
+pub fn dedicated_guest_window_state() -> Option<cranpose::WindowState> {
+    *DEDICATED_GUEST_WINDOW_STATE.lock()
+}
+
+pub fn is_dedicated_guest_window(state: cranpose::WindowState) -> bool {
+    *DEDICATED_GUEST_WINDOW_STATE.lock() == Some(state)
+}
+
+/// Binds a Cranpose [`cranpose::WindowState`] directly to its authoritative v2 [`HostWindowId`].
+pub fn bind_v2_window_state(host_id: HostWindowId, state: cranpose::WindowState) {
+    let mut st = V2_HOST_WINDOWS.lock();
+    if let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == host_id) {
+        hw.window_state = Some(state);
+    }
+}
+
+/// Resolves the authoritative v2 [`HostWindowId`] for a mapped Cranpose [`cranpose::WindowState`].
+pub fn v2_host_id_for_state(state: cranpose::WindowState) -> Option<HostWindowId> {
+    let st = V2_HOST_WINDOWS.lock();
+    st.windows
+        .iter()
+        .find(|w| w.window_state == Some(state))
+        .map(|w| w.host_id)
+}
+
+/// Resolves the bound Cranpose [`cranpose::WindowState`] for a mapped v2 [`HostWindowId`].
+pub fn v2_window_state(host_id: HostWindowId) -> Option<cranpose::WindowState> {
+    let st = V2_HOST_WINDOWS.lock();
+    st.windows
+        .iter()
+        .find(|w| w.host_id == host_id)
+        .and_then(|w| w.window_state)
 }
 
 /// Height of the compact active-windows switcher shown ONLY when 2+ guest windows/sessions are active.
@@ -359,6 +387,7 @@ struct V2HostWindow {
     frame_geom_w: u32,
     frame_geom_h: u32,
     last_sent_resize: (u32, u32),
+    window_state: Option<cranpose::WindowState>,
 }
 
 struct V2HostWindowsState {
@@ -1269,6 +1298,7 @@ fn sync_v2_windows(
                     frame_geom_w: fw as u32,
                     frame_geom_h: fh as u32,
                     last_sent_resize: (0, 0),
+                    window_state: None,
                 });
                 st.layout_rev = st.layout_rev.wrapping_add(1);
                 if !is_overlay {
@@ -1316,12 +1346,12 @@ fn sync_v2_windows(
     }
 
     for (hid, seq, gw, gh, pixels, csd, can_fb) in frames_to_build {
-        let title_key = v2_window_title(hid);
         let top_chrome_px = if csd { 0 } else { (TITLE_BAR_H + 1.0) as u32 };
         let corner_r = if csd { 10 } else { 14 };
         if can_fb
-            && ui.fast_blit_window_body(
-                &title_key,
+            && let Some(ws) = v2_window_state(hid)
+            && ui.fast_blit_window_body_by_state(
+                ws,
                 top_chrome_px,
                 if csd { 1 } else { 2 },
                 corner_r,
@@ -1401,8 +1431,15 @@ fn V2GuestWindowFrame(
     } else {
         14.0
     };
-    let title_key = v2_window_title(hid);
+    let display_title = if !win.title.is_empty() {
+        win.title.clone()
+    } else if !win.app_id.is_empty() {
+        win.app_id.clone()
+    } else {
+        format!("Window #{}", win.local_win_id)
+    };
     let win_state = rememberWindowStateAt(win.rect.x, TOP_BAR_H + win.rect.y, win.rect.w, win.rect.h);
+    bind_v2_window_state(hid, win_state);
     let applied_rev = cranpose::rememberMutableStateOf(|| layout_rev);
     if applied_rev.get_non_reactive() != layout_rev {
         applied_rev.set(layout_rev);
@@ -1415,7 +1452,7 @@ fn V2GuestWindowFrame(
 
     let can_resize = !is_overlay && win.resizable && !win.maximized;
     let sh_res = Rc::clone(&shared);
-    let mut win_cfg = WindowConfig::borderless_for_state(&title_key, win_state)
+    let mut win_cfg = WindowConfig::borderless_for_state(&display_title, win_state)
         .with_transparent(true)
         .with_shadow(!is_overlay && !win.maximized)
         .with_resizable(can_resize)
@@ -1456,13 +1493,6 @@ fn V2GuestWindowFrame(
         Color::from_rgb_u8(0, 0, 0).with_alpha(0.0)
     } else {
         Color::from_rgb_u8(12, 18, 30).with_alpha(0.92)
-    };
-    let display_title = if !win.title.is_empty() {
-        win.title.clone()
-    } else if !win.app_id.is_empty() {
-        win.app_id.clone()
-    } else {
-        format!("Window #{}", win.local_win_id)
     };
     let bitmap = win.bitmap.clone();
     let maximized = win.maximized;
@@ -2597,8 +2627,9 @@ pub fn sync(
     if let Some(frame) = pending_frame {
         if can_fast_blit
             && prev_size == (frame.width, frame.height)
-            && ui.fast_blit_window_body(
-                AppId::Guest.title(),
+            && let Some(ws) = dedicated_guest_window_state()
+            && ui.fast_blit_window_body_by_state(
+                ws,
                 top_chrome_px,
                 if corner_r == 10 { 1 } else { 2 },
                 corner_r,

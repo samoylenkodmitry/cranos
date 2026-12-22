@@ -3673,6 +3673,30 @@ impl NetStack {
         } else if method == "GET" && path_base == "/gpu/vsync" {
             let body = crate::nvgpu_ui::vsync_status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/gpu/compositor" {
+            let body = crate::gpu_compositor::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/compositor" {
+            if let Some(b) = query_param(path, "backend") {
+                if b.eq_ignore_ascii_case("cpu_reference") || b.eq_ignore_ascii_case("cpu") {
+                    crate::gpu_compositor::set_preferred_backend(
+                        cranos_runtime::compositor::CompositorBackendKind::CpuReference,
+                    );
+                } else if b.eq_ignore_ascii_case("gpu_textured_quad")
+                    || b.eq_ignore_ascii_case("gpu")
+                {
+                    crate::gpu_compositor::set_preferred_backend(
+                        cranos_runtime::compositor::CompositorBackendKind::GpuTexturedQuad,
+                    );
+                }
+            }
+            if query_param(path, "inject_alloc_fail")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            {
+                crate::gpu_compositor::inject_next_alloc_failure();
+            }
+            let body = crate::gpu_compositor::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/gpu/vram_arbiter" {
             let body = crate::vram_arbiter::status_json(self.inference);
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

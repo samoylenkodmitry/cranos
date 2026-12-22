@@ -19,24 +19,32 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use crate::cpu;
 use crate::fb;
 use crate::kprintln;
-use crate::nvgpu::{self, GOP_VRAM_RESERVE};
+use crate::nvgpu;
 use crate::nvgpu_exec::{self, ComputeState};
 use crate::nvgpu_ui_kernels;
+use cranos_runtime::vram_layout::VramLayout;
 
 /// Dirty rectangles below 32 KiB stay on CPU AVX2 WC to avoid doorbell + fence overhead.
 pub const GPU_DMA_MIN_BYTES: usize = 32 * 1024;
 
 struct UiGpuState {
+    layout: VramLayout,
     gop_va: u64,
     scratch_phys: u64,
     scratch_va: u64,
     scratch_bytes: u64,
+    ui_pool_phys: u64,
+    ui_pool_va: u64,
+    ui_pool_bytes: u64,
     shadow_va: u64,
     width: u32,
     height: u32,
     stride_px: u32,
     is_bgrx: bool,
     aurora_prog: u64,
+    composite_rect_prog: u64,
+    frost_box_h_prog: u64,
+    frost_box_v_masked_prog: u64,
     glass_blur_h_prog: u64,
     glass_blur_v_prog: u64,
     vram_off: u64,
@@ -226,29 +234,30 @@ pub fn attach() -> String {
         );
         return String::from("off-bar1(avx2)");
     };
-    if vram_off.saturating_add(fb_bytes) > GOP_VRAM_RESERVE {
-        kprintln!(
-            "[nvgpu-ui] GOP off {:#x}+{}B exceeds {}MiB reserve; keeping AVX2 WC",
-            vram_off,
-            fb_bytes,
-            GOP_VRAM_RESERVE >> 20
-        );
-        return String::from("over-reserve(avx2)");
-    }
-
     let res = nvgpu_exec::with_compute(|st| {
+        let layout = st.vram_layout();
+        if !layout.covers_fixed_ui_range(vram_off, fb_bytes) {
+            return Err(format!(
+                "GOP off {:#x}+{}B exceeds fixed UI layout ceiling {:#x}",
+                vram_off, fb_bytes, layout.pt_vram_base
+            ));
+        }
         let gop_va = st.map_vram_fixed(vram_off, fb_bytes, true)?;
-        // Map the free upper slice of `GOP_VRAM_RESERVE` (~8.09 MiB on 1920x1080) as cached
-        // scratch VRAM for compute glass blur & `wgpu::custom` UI targets (0 MiB LLM cost).
-        let scr_off = (vram_off.saturating_add(fb_bytes) + 0xFFF) & !0xFFFu64;
-        let (scratch_va, scratch_bytes) = if scr_off + 0x1000 <= GOP_VRAM_RESERVE {
-            let sz = (GOP_VRAM_RESERVE - scr_off) & !0xFFFu64;
-            match st.map_vram_fixed(scr_off, sz, false) {
-                Ok(va) => (va, sz),
-                Err(_) => (0, 0),
-            }
+        // Map the transient per-frame scratch `[gop_scratch_base .. gop_scratch_end)` strictly
+        // disjoint from persistent UI textures in `[ui_pool_base .. ui_pool_end)`.
+        let scratch_phys = layout.gop_scratch_base;
+        let scratch_bytes = layout.gop_scratch_bytes();
+        let scratch_va = if scratch_bytes > 0 {
+            st.map_vram_fixed(scratch_phys, scratch_bytes, false)?
         } else {
-            (0, 0)
+            0
+        };
+        let ui_pool_phys = layout.ui_pool_base;
+        let ui_pool_bytes = layout.ui_pool_bytes();
+        let ui_pool_va = if ui_pool_bytes > 0 {
+            st.map_vram_fixed(ui_pool_phys, ui_pool_bytes, false)?
+        } else {
+            0
         };
         let sh_page = info.shadow_ptr & !0xFFFu64;
         let sh_off = info.shadow_ptr & 0xFFFu64;
@@ -299,16 +308,23 @@ pub fn attach() -> String {
 
         let active_head = probe_active_head(st.bar0());
         Ok(UiGpuState {
+            layout,
             gop_va,
-            scratch_phys: scr_off,
+            scratch_phys,
             scratch_va,
             scratch_bytes,
+            ui_pool_phys,
+            ui_pool_va,
+            ui_pool_bytes,
             shadow_va,
             width: info.width,
             height: info.height,
             stride_px: info.stride,
             is_bgrx: info.is_bgrx,
             aurora_prog: st.kernels.ui_aurora_1080p,
+            composite_rect_prog: st.kernels.ui_composite_rect,
+            frost_box_h_prog: st.kernels.ui_frost_box_h,
+            frost_box_v_masked_prog: st.kernels.ui_frost_box_v_masked,
             glass_blur_h_prog: st.kernels.ui_glass_blur_h,
             glass_blur_v_prog: st.kernels.ui_glass_blur_v_tint,
             vram_off,
@@ -319,17 +335,20 @@ pub fn attach() -> String {
     match res {
         Ok(ui) => {
             let msg = format!(
-                "RTX 2070 DMA {}x{} @vram+{:#x} scratch={}KiB (verified)",
+                "RTX 2070 DMA {}x{} @vram+{:#x} scratch={}MiB ui_pool={}MiB (verified)",
                 ui.width,
                 ui.height,
                 ui.vram_off,
-                ui.scratch_bytes >> 10
+                ui.scratch_bytes >> 20,
+                ui.ui_pool_bytes >> 20,
             );
             kprintln!("[nvgpu-ui] attached: {} (0 MiB model VRAM)", msg);
+            let pool_info = (ui.ui_pool_phys, ui.ui_pool_va, ui.ui_pool_bytes);
             unsafe {
                 UI_GPU = Some(ui);
             }
             UI_GPU_READY.store(true, Ordering::Release);
+            crate::vram_arbiter::init_persistent_ui_pool(pool_info.0, pool_info.1, pool_info.2);
             msg
         }
         Err(e) => {
@@ -342,6 +361,8 @@ pub fn attach() -> String {
 /// Detaches GPU UI DMA presenter cleanly (must run before `nvgpu_exec::teardown()`).
 pub fn detach() {
     UI_GPU_READY.store(false, Ordering::Release);
+    crate::gpu_compositor::on_gpu_detach();
+    crate::vram_arbiter::reset_persistent_ui_pool();
     crate::vulkan_host::reset_slab();
     unsafe {
         UI_GPU = None;
@@ -527,6 +548,185 @@ pub fn present_vram_rect(
     })
 }
 
+/// Zero-copy VRAM-to-PDISP direct scanout present of a sub-rectangle `(src_x, src_y, width, height)`
+/// from a full-screen `DEVICE_LOCAL` swapchain slot at `src_va` straight into UEFI GOP scanout.
+#[allow(clippy::too_many_arguments)]
+pub fn present_vram_subrect(
+    src_va: u64,
+    src_stride_bytes: u32,
+    src_x: u32,
+    src_y: u32,
+    dst_x: u32,
+    dst_y: u32,
+    width: u32,
+    height: u32,
+    pace_vsync: bool,
+) -> Result<PresentStats, String> {
+    let sub_src_va = src_va
+        .saturating_add((src_y as u64).saturating_mul(src_stride_bytes as u64))
+        .saturating_add((src_x as u64).saturating_mul(4));
+    present_vram_rect(sub_src_va, src_stride_bytes, dst_x, dst_y, width, height, pace_vsync)
+}
+
+/// Bit-exact GPU premultiplied SrcOver / opaque rect composite directly in GDDR6 VRAM
+/// (`sm_75` `ui_composite_rect`, zero PCIe readback, ~53 us full 1080p).
+#[allow(clippy::too_many_arguments)]
+pub fn composite_vram_rect(
+    dst_va: u64,
+    dst_pitch_px: u32,
+    src_va: u64,
+    src_pitch_px: u32,
+    dst_x: u32,
+    dst_y: u32,
+    src_x: u32,
+    src_y: u32,
+    w: u32,
+    h: u32,
+    blend: bool,
+    swap_rb: bool,
+    opacity: u8,
+) -> Result<(), String> {
+    if w == 0 || h == 0 || opacity == 0 {
+        return Ok(());
+    }
+    if !is_ready() {
+        return Err(String::from("nvgpu_ui not attached"));
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
+        .ok_or_else(|| String::from("UI GPU state missing"))?;
+    let flags = (u32::from(blend)) | (u32::from(swap_rb) << 1) | (u32::from(opacity) << 8);
+    // Exact CUDA sm_75 ABI parameter layout (56 bytes, p_src 8-byte aligned at offset 16).
+    let mut p = [0u8; 56];
+    p[0..8].copy_from_slice(&dst_va.to_le_bytes());
+    p[8..12].copy_from_slice(&dst_pitch_px.to_le_bytes());
+    p[16..24].copy_from_slice(&src_va.to_le_bytes());
+    p[24..28].copy_from_slice(&src_pitch_px.to_le_bytes());
+    p[28..32].copy_from_slice(&dst_x.to_le_bytes());
+    p[32..36].copy_from_slice(&dst_y.to_le_bytes());
+    p[36..40].copy_from_slice(&src_x.to_le_bytes());
+    p[40..44].copy_from_slice(&src_y.to_le_bytes());
+    p[44..48].copy_from_slice(&w.to_le_bytes());
+    p[48..52].copy_from_slice(&h.to_le_bytes());
+    p[52..56].copy_from_slice(&flags.to_le_bytes());
+    let grid_x = w.saturating_mul(h).div_ceil(256);
+    nvgpu_exec::with_compute(|st| {
+        st.launch_single_sync(
+            &nvgpu_ui_kernels::K_UI_COMPOSITE_RECT,
+            ui.composite_rect_prog,
+            grid_x,
+            256,
+            &p,
+        )?;
+        st.fb_flush();
+        Ok(())
+    })
+}
+
+/// Bit-exact GPU separable box frost (`ui_frost_box_h` + `ui_frost_box_v_masked`) applied to
+/// `dst_va` strictly behind translucent pixels (`0 < eff_alpha < 255`) of `mask_va`, using
+/// transient `gop_scratch` for the intermediate horizontal pass (zero `ui_pool` allocation).
+#[allow(clippy::too_many_arguments)]
+pub fn frost_vram_rect(
+    dst_va: u64,
+    dst_pitch_px: u32,
+    mask_va: u64,
+    mask_pitch_px: u32,
+    dst_x: u32,
+    dst_y: u32,
+    mask_x: u32,
+    mask_y: u32,
+    vw: u32,
+    vh: u32,
+    bound_x0: u32,
+    bound_y0: u32,
+    bound_x1: u32,
+    bound_y1: u32,
+    radius: u8,
+    opacity: u8,
+) -> Result<(), String> {
+    if vw == 0 || vh == 0 || radius == 0 || opacity == 0 {
+        return Ok(());
+    }
+    if !is_ready() {
+        return Err(String::from("nvgpu_ui not attached"));
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
+        .ok_or_else(|| String::from("UI GPU state missing"))?;
+    if ui.scratch_va == 0 || ui.scratch_bytes == 0 {
+        return Err(String::from("GOP scratch unavailable for frost pass"));
+    }
+    let r = u32::from(radius);
+    let hy0 = dst_y.saturating_sub(r).max(bound_y0);
+    let hy1 = dst_y.saturating_add(vh).saturating_add(r).min(bound_y1);
+    let hh = hy1.saturating_sub(hy0);
+    if hh == 0 {
+        return Ok(());
+    }
+    let scratch_need = (vw as u64).saturating_mul(hh as u64).saturating_mul(4);
+    if scratch_need > ui.scratch_bytes {
+        return Err(format!(
+            "frost H-pass scratch {} KiB exceeds gop_scratch {} KiB",
+            scratch_need >> 10,
+            ui.scratch_bytes >> 10
+        ));
+    }
+
+    // Horizontal pass (56 bytes, p_dst at offset 16).
+    let mut ph = [0u8; 56];
+    ph[0..8].copy_from_slice(&dst_va.to_le_bytes());
+    ph[8..12].copy_from_slice(&dst_pitch_px.to_le_bytes());
+    ph[16..24].copy_from_slice(&ui.scratch_va.to_le_bytes());
+    ph[24..28].copy_from_slice(&vw.to_le_bytes());
+    ph[28..32].copy_from_slice(&dst_x.to_le_bytes());
+    ph[32..36].copy_from_slice(&hy0.to_le_bytes());
+    ph[36..40].copy_from_slice(&vw.to_le_bytes());
+    ph[40..44].copy_from_slice(&hh.to_le_bytes());
+    ph[44..48].copy_from_slice(&bound_x0.to_le_bytes());
+    ph[48..52].copy_from_slice(&bound_x1.to_le_bytes());
+    ph[52..56].copy_from_slice(&r.to_le_bytes());
+
+    // Vertical masked pass (88 bytes, p_mask at 16, p_dst at 32).
+    let mut pv = [0u8; 88];
+    pv[0..8].copy_from_slice(&ui.scratch_va.to_le_bytes());
+    pv[8..12].copy_from_slice(&vw.to_le_bytes());
+    pv[16..24].copy_from_slice(&mask_va.to_le_bytes());
+    pv[24..28].copy_from_slice(&mask_pitch_px.to_le_bytes());
+    pv[32..40].copy_from_slice(&dst_va.to_le_bytes());
+    pv[40..44].copy_from_slice(&dst_pitch_px.to_le_bytes());
+    pv[44..48].copy_from_slice(&dst_x.to_le_bytes());
+    pv[48..52].copy_from_slice(&dst_y.to_le_bytes());
+    pv[52..56].copy_from_slice(&mask_x.to_le_bytes());
+    pv[56..60].copy_from_slice(&mask_y.to_le_bytes());
+    pv[60..64].copy_from_slice(&vw.to_le_bytes());
+    pv[64..68].copy_from_slice(&vh.to_le_bytes());
+    pv[68..72].copy_from_slice(&hy0.to_le_bytes());
+    pv[72..76].copy_from_slice(&bound_y0.to_le_bytes());
+    pv[76..80].copy_from_slice(&bound_y1.to_le_bytes());
+    pv[80..84].copy_from_slice(&r.to_le_bytes());
+    pv[84..88].copy_from_slice(&u32::from(opacity).to_le_bytes());
+
+    let grid_h = vw.saturating_mul(hh).div_ceil(256);
+    let grid_v = vw.saturating_mul(vh).div_ceil(256);
+    nvgpu_exec::with_compute(|st| {
+        st.launch_single_sync(
+            &nvgpu_ui_kernels::K_UI_FROST_BOX_H,
+            ui.frost_box_h_prog,
+            grid_h,
+            256,
+            &ph,
+        )?;
+        st.launch_single_sync(
+            &nvgpu_ui_kernels::K_UI_FROST_BOX_V_MASKED,
+            ui.frost_box_v_masked_prog,
+            grid_v,
+            256,
+            &pv,
+        )?;
+        st.fb_flush();
+        Ok(())
+    })
+}
+
 fn launch_aurora(st: &mut ComputeState, ui: &UiGpuState, frame_idx: u32) -> Result<(), String> {
     let mut p = [0u8; 28];
     p[0..8].copy_from_slice(&ui.gop_va.to_le_bytes());
@@ -558,7 +758,7 @@ pub fn gop_scratch_region() -> Option<(u64, u64)> {
     (ui.scratch_va != 0 && ui.scratch_bytes > 0).then_some((ui.scratch_va, ui.scratch_bytes))
 }
 
-/// Returns `(phys_off, gpu_va, size_bytes)` for the free upper `GOP_VRAM_RESERVE` scratch slice.
+/// Returns `(phys_off, gpu_va, size_bytes)` for the transient per-frame GOP scratch region.
 #[allow(dead_code)]
 pub fn gop_scratch_phys_region() -> Option<(u64, u64, u64)> {
     if !is_ready() {
@@ -567,6 +767,27 @@ pub fn gop_scratch_phys_region() -> Option<(u64, u64, u64)> {
     let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }?;
     (ui.scratch_va != 0 && ui.scratch_bytes > 0)
         .then_some((ui.scratch_phys, ui.scratch_va, ui.scratch_bytes))
+}
+
+/// Returns `(phys_off, gpu_va, size_bytes)` for the persistent UI surface & swapchain pool
+/// (strictly disjoint from `gop_scratch` and unaffected by `reset_gop_scratch()`).
+#[allow(dead_code)]
+pub fn ui_pool_phys_region() -> Option<(u64, u64, u64)> {
+    if !is_ready() {
+        return None;
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }?;
+    (ui.ui_pool_va != 0 && ui.ui_pool_bytes > 0)
+        .then_some((ui.ui_pool_phys, ui.ui_pool_va, ui.ui_pool_bytes))
+}
+
+/// Returns the active non-overlapping [`VramLayout`] computed at GPU attach.
+pub fn active_vram_layout() -> Option<VramLayout> {
+    if !is_ready() {
+        return None;
+    }
+    let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }?;
+    Some(ui.layout)
 }
 
 /// Runs the two-pass separable `sm_75` compute backdrop glass blur + tint + 1 px rim highlight

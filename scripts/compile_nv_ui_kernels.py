@@ -413,6 +413,367 @@ END_V:
 DONE_V:
     ret;
 }
+
+// 4. ui_composite_rect(dst, dst_pitch_px, src, src_pitch_px, dst_x, dst_y, src_x, src_y, w, h, flags)
+// Bit-exact GPU implementation of `cranos_runtime::compositor::composite_layer_rgba`.
+// flags: bit 0 = translucent SrcOver blend, bit 1 = swap R/B channels (RGBA<->BGRA),
+//        bits 8..15 = opacity_u8 (0..=255).
+// Launch: grid=div_ceil(w * h, 256), block=256.
+.visible .entry ui_composite_rect(
+    .param .u64 p_dst,
+    .param .u32 p_dst_pitch,
+    .param .u64 p_src,
+    .param .u32 p_src_pitch,
+    .param .u32 p_dst_x,
+    .param .u32 p_dst_y,
+    .param .u32 p_src_x,
+    .param .u32 p_src_y,
+    .param .u32 p_w,
+    .param .u32 p_h,
+    .param .u32 p_flags
+)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<6>;
+
+    ld.param.u32 %r1, [p_w];
+    ld.param.u32 %r2, [p_h];
+    mov.u32 %r3, %ctaid.x;
+    shl.b32 %r3, %r3, 8;
+    mov.u32 %r4, %tid.x;
+    add.u32 %r3, %r3, %r4;
+    mul.lo.u32 %r5, %r1, %r2;
+    setp.ge.u32 %p1, %r3, %r5;
+    @%p1 bra DONE_COMP;
+
+    ld.param.u32 %r6, [p_flags];
+    bfe.u32 %r7, %r6, 8, 8;         // opacity_u8
+    setp.eq.u32 %p1, %r7, 0;
+    @%p1 bra DONE_COMP;
+
+    div.u32 %r8, %r3, %r1;          // ly
+    rem.u32 %r9, %r3, %r1;          // lx
+
+    ld.param.u32 %r10, [p_src_x];
+    ld.param.u32 %r11, [p_src_y];
+    ld.param.u32 %r12, [p_src_pitch];
+    add.u32 %r10, %r10, %r9;        // sx
+    add.u32 %r11, %r11, %r8;        // sy
+    mad.lo.u32 %r13, %r11, %r12, %r10;
+    ld.param.u64 %rd1, [p_src];
+    mul.wide.u32 %rd2, %r13, 4;
+    add.u64 %rd1, %rd1, %rd2;
+    ld.global.nc.u32 %r14, [%rd1];
+
+    and.b32 %r15, %r14, 0xff;       // c0
+    bfe.u32 %r16, %r14, 8, 8;       // c1
+    bfe.u32 %r17, %r14, 16, 8;      // c2
+    bfe.u32 %r18, %r14, 24, 8;      // c3 (alpha)
+
+    // Optional R/B channel swap (bit 1)
+    and.b32 %r19, %r6, 2;
+    setp.ne.u32 %p2, %r19, 0;
+    selp.u32 %r20, %r17, %r15, %p2; // new c0
+    selp.u32 %r21, %r15, %r17, %p2; // new c2
+    mov.u32 %r15, %r20;
+    mov.u32 %r17, %r21;
+
+    // blend = ((flags & 1) != 0) || (opacity < 255)
+    and.b32 %r19, %r6, 1;
+    setp.ne.u32 %p2, %r19, 0;
+    setp.lt.u32 %p3, %r7, 255;
+    or.pred %p4, %p2, %p3;          // blend
+
+    // Compute dst pointer once
+    ld.param.u32 %r22, [p_dst_x];
+    ld.param.u32 %r23, [p_dst_y];
+    ld.param.u32 %r24, [p_dst_pitch];
+    add.u32 %r22, %r22, %r9;        // dx
+    add.u32 %r23, %r23, %r8;        // dy
+    mad.lo.u32 %r25, %r23, %r24, %r22;
+    ld.param.u64 %rd3, [p_dst];
+    mul.wide.u32 %rd4, %r25, 4;
+    add.u64 %rd3, %rd3, %rd4;
+
+    @!%p4 bra STORE_DIRECT;
+
+    // Scale premultiplied channels by opacity when op < 255
+    @!%p3 bra CHECK_ALPHA;
+    mad.lo.u32 %r15, %r15, %r7, 127; div.u32 %r15, %r15, 255;
+    mad.lo.u32 %r16, %r16, %r7, 127; div.u32 %r16, %r16, 255;
+    mad.lo.u32 %r17, %r17, %r7, 127; div.u32 %r17, %r17, 255;
+    mad.lo.u32 %r18, %r18, %r7, 127; div.u32 %r18, %r18, 255;
+
+CHECK_ALPHA:
+    setp.eq.u32 %p5, %r18, 0;
+    @%p5 bra DONE_COMP;
+    setp.eq.u32 %p5, %r18, 255;
+    @%p5 bra STORE_DIRECT;
+
+    // Premultiplied SrcOver: min(255, sc + (dc * (255 - sa) + 127) / 255)
+    ld.global.u32 %r26, [%rd3];
+    sub.u32 %r27, 255, %r18;        // inv
+
+    and.b32 %r28, %r26, 0xff;
+    mad.lo.u32 %r28, %r28, %r27, 127; div.u32 %r28, %r28, 255;
+    add.u32 %r15, %r15, %r28; min.u32 %r15, %r15, 255;
+
+    bfe.u32 %r28, %r26, 8, 8;
+    mad.lo.u32 %r28, %r28, %r27, 127; div.u32 %r28, %r28, 255;
+    add.u32 %r16, %r16, %r28; min.u32 %r16, %r16, 255;
+
+    bfe.u32 %r28, %r26, 16, 8;
+    mad.lo.u32 %r28, %r28, %r27, 127; div.u32 %r28, %r28, 255;
+    add.u32 %r17, %r17, %r28; min.u32 %r17, %r17, 255;
+
+    bfe.u32 %r28, %r26, 24, 8;
+    mad.lo.u32 %r28, %r28, %r27, 127; div.u32 %r28, %r28, 255;
+    add.u32 %r18, %r18, %r28; min.u32 %r18, %r18, 255;
+
+STORE_DIRECT:
+    shl.b32 %r16, %r16, 8;
+    shl.b32 %r17, %r17, 16;
+    shl.b32 %r18, %r18, 24;
+    or.b32 %r15, %r15, %r16;
+    or.b32 %r15, %r15, %r17;
+    or.b32 %r15, %r15, %r18;
+    st.global.u32 [%rd3], %r15;
+DONE_COMP:
+    ret;
+}
+
+// 5. ui_frost_box_h(src, src_pitch, dst, dst_pitch, rx, ry, vw, hh, bound_x0, bound_x1, radius)
+// Bit-exact horizontal box average matching `cranos_runtime::compositor::frost_backdrop_rgba`.
+// Launch: grid=div_ceil(vw * hh, 256), block=256.
+.visible .entry ui_frost_box_h(
+    .param .u64 p_src,
+    .param .u32 p_src_pitch,
+    .param .u64 p_dst,
+    .param .u32 p_dst_pitch,
+    .param .u32 p_rx,
+    .param .u32 p_ry,
+    .param .u32 p_vw,
+    .param .u32 p_hh,
+    .param .u32 p_bx0,
+    .param .u32 p_bx1,
+    .param .u32 p_radius
+)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<28>;
+    .reg .s32 %s<8>;
+    .reg .b64 %rd<6>;
+
+    ld.param.u32 %r1, [p_vw];
+    ld.param.u32 %r2, [p_hh];
+    mov.u32 %r3, %ctaid.x;
+    shl.b32 %r3, %r3, 8;
+    mov.u32 %r4, %tid.x;
+    add.u32 %r3, %r3, %r4;
+    mul.lo.u32 %r5, %r1, %r2;
+    setp.ge.u32 %p1, %r3, %r5;
+    @%p1 bra DONE_FH;
+
+    div.u32 %r6, %r3, %r1;          // hrow
+    rem.u32 %r7, %r3, %r1;          // col
+
+    ld.param.u32 %r8, [p_rx];
+    ld.param.u32 %r9, [p_ry];
+    ld.param.u32 %r10, [p_src_pitch];
+    ld.param.u32 %r11, [p_bx0];
+    ld.param.u32 %r12, [p_bx1];
+    ld.param.u32 %r13, [p_radius];
+
+    add.u32 %r14, %r8, %r7;         // gx = rx + col
+    add.u32 %r15, %r9, %r6;         // gy = ry + hrow
+
+    sub.s32 %s1, %r14, %r13;        // x0 = max(bx0, gx - r)
+    max.s32 %s1, %s1, %r11;
+    add.s32 %s2, %r14, %r13;
+    add.s32 %s2, %s2, 1;
+    min.s32 %s2, %s2, %r12;         // x1 = min(bx1, gx + r + 1)
+    sub.u32 %r16, %s2, %s1;         // cnt
+
+    ld.param.u64 %rd1, [p_src];
+    mul.lo.u32 %r17, %r15, %r10;
+    mul.wide.u32 %rd2, %r17, 4;
+    add.u64 %rd1, %rd1, %rd2;       // row base
+
+    mov.u32 %r18, 0;                // acc0
+    mov.u32 %r19, 0;                // acc1
+    mov.u32 %r20, 0;                // acc2
+    mov.u32 %r21, 0;                // acc3
+
+LOOP_FH:
+    setp.ge.s32 %p2, %s1, %s2;
+    @%p2 bra END_FH;
+    mul.wide.u32 %rd3, %s1, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.nc.u32 %r22, [%rd4];
+    and.b32 %r23, %r22, 0xff; add.u32 %r18, %r18, %r23;
+    bfe.u32 %r23, %r22, 8, 8; add.u32 %r19, %r19, %r23;
+    bfe.u32 %r23, %r22, 16, 8; add.u32 %r20, %r20, %r23;
+    bfe.u32 %r23, %r22, 24, 8; add.u32 %r21, %r21, %r23;
+    add.s32 %s1, %s1, 1;
+    bra LOOP_FH;
+
+END_FH:
+    shr.u32 %r24, %r16, 1;          // half
+    add.u32 %r18, %r18, %r24; div.u32 %r18, %r18, %r16;
+    add.u32 %r19, %r19, %r24; div.u32 %r19, %r19, %r16;
+    add.u32 %r20, %r20, %r24; div.u32 %r20, %r20, %r16;
+    add.u32 %r21, %r21, %r24; div.u32 %r21, %r21, %r16;
+
+    shl.b32 %r19, %r19, 8;
+    shl.b32 %r20, %r20, 16;
+    shl.b32 %r21, %r21, 24;
+    or.b32 %r18, %r18, %r19;
+    or.b32 %r18, %r18, %r20;
+    or.b32 %r18, %r18, %r21;
+
+    ld.param.u32 %r25, [p_dst_pitch];
+    mad.lo.u32 %r26, %r6, %r25, %r7;
+    ld.param.u64 %rd5, [p_dst];
+    mul.wide.u32 %rd3, %r26, 4;
+    add.u64 %rd5, %rd5, %rd3;
+    st.global.u32 [%rd5], %r18;
+DONE_FH:
+    ret;
+}
+
+// 6. ui_frost_box_v_masked(hsrc, hsrc_pitch, mask, mask_pitch, dst, dst_pitch,
+//                          dst_x, dst_y, mask_x, mask_y, vw, vh, hy0, by0, by1, radius, opacity)
+// Bit-exact vertical box average written ONLY where mask effective alpha is in 1..=254.
+// Launch: grid=div_ceil(vw * vh, 256), block=256.
+.visible .entry ui_frost_box_v_masked(
+    .param .u64 p_hsrc,
+    .param .u32 p_hsrc_pitch,
+    .param .u64 p_mask,
+    .param .u32 p_mask_pitch,
+    .param .u64 p_dst,
+    .param .u32 p_dst_pitch,
+    .param .u32 p_dst_x,
+    .param .u32 p_dst_y,
+    .param .u32 p_mask_x,
+    .param .u32 p_mask_y,
+    .param .u32 p_vw,
+    .param .u32 p_vh,
+    .param .u32 p_hy0,
+    .param .u32 p_by0,
+    .param .u32 p_by1,
+    .param .u32 p_radius,
+    .param .u32 p_opacity
+)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p<5>;
+    .reg .b32 %r<32>;
+    .reg .s32 %s<8>;
+    .reg .b64 %rd<6>;
+
+    ld.param.u32 %r1, [p_vw];
+    ld.param.u32 %r2, [p_vh];
+    mov.u32 %r3, %ctaid.x;
+    shl.b32 %r3, %r3, 8;
+    mov.u32 %r4, %tid.x;
+    add.u32 %r3, %r3, %r4;
+    mul.lo.u32 %r5, %r1, %r2;
+    setp.ge.u32 %p1, %r3, %r5;
+    @%p1 bra DONE_FV;
+
+    div.u32 %r6, %r3, %r1;          // row
+    rem.u32 %r7, %r3, %r1;          // col
+
+    // Check translucent alpha mask first: skip opaque (255) & transparent (0) pixels!
+    ld.param.u32 %r8, [p_mask_x];
+    ld.param.u32 %r9, [p_mask_y];
+    ld.param.u32 %r10, [p_mask_pitch];
+    add.u32 %r8, %r8, %r7;
+    add.u32 %r9, %r9, %r6;
+    mad.lo.u32 %r11, %r9, %r10, %r8;
+    ld.param.u64 %rd1, [p_mask];
+    mul.wide.u32 %rd2, %r11, 4;
+    add.u64 %rd1, %rd1, %rd2;
+    ld.global.nc.u32 %r12, [%rd1];
+    bfe.u32 %r12, %r12, 24, 8;      // raw_a
+
+    ld.param.u32 %r13, [p_opacity];
+    setp.lt.u32 %p2, %r13, 255;
+    @!%p2 bra CHECK_EFF_A;
+    mad.lo.u32 %r12, %r12, %r13, 127;
+    div.u32 %r12, %r12, 255;
+
+CHECK_EFF_A:
+    setp.eq.u32 %p3, %r12, 0;
+    setp.eq.u32 %p4, %r12, 255;
+    or.pred %p3, %p3, %p4;
+    @%p3 bra DONE_FV;
+
+    ld.param.u32 %r14, [p_dst_y];
+    add.u32 %r14, %r14, %r6;        // gy = dst_y + row
+    ld.param.u32 %r15, [p_radius];
+    ld.param.u32 %r16, [p_by0];
+    ld.param.u32 %r17, [p_by1];
+    ld.param.u32 %r27, [p_hy0];
+
+    sub.s32 %s1, %r14, %r15;
+    max.s32 %s1, %s1, %r16;
+    add.s32 %s2, %r14, %r15;
+    add.s32 %s2, %s2, 1;
+    min.s32 %s2, %s2, %r17;
+    sub.s32 %s1, %s1, %r27;         // vy0 = y0 - hy0
+    sub.s32 %s2, %s2, %r27;         // vy1 = y1 - hy0
+    sub.u32 %r18, %s2, %s1;         // cnt
+
+    ld.param.u64 %rd3, [p_hsrc];
+    ld.param.u32 %r19, [p_hsrc_pitch];
+    mov.u32 %r20, 0;                // acc0
+    mov.u32 %r21, 0;                // acc1
+    mov.u32 %r22, 0;                // acc2
+    mov.u32 %r23, 0;                // acc3
+
+LOOP_FV:
+    setp.ge.s32 %p2, %s1, %s2;
+    @%p2 bra END_FV;
+    mad.lo.u32 %r24, %s1, %r19, %r7;
+    mul.wide.u32 %rd4, %r24, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    ld.global.nc.u32 %r25, [%rd5];
+    and.b32 %r26, %r25, 0xff; add.u32 %r20, %r20, %r26;
+    bfe.u32 %r26, %r25, 8, 8; add.u32 %r21, %r21, %r26;
+    bfe.u32 %r26, %r25, 16, 8; add.u32 %r22, %r22, %r26;
+    bfe.u32 %r26, %r25, 24, 8; add.u32 %r23, %r23, %r26;
+    add.s32 %s1, %s1, 1;
+    bra LOOP_FV;
+
+END_FV:
+    shr.u32 %r26, %r18, 1;          // half
+    add.u32 %r20, %r20, %r26; div.u32 %r20, %r20, %r18;
+    add.u32 %r21, %r21, %r26; div.u32 %r21, %r21, %r18;
+    add.u32 %r22, %r22, %r26; div.u32 %r22, %r22, %r18;
+    add.u32 %r23, %r23, %r26; div.u32 %r23, %r23, %r18;
+
+    shl.b32 %r21, %r21, 8;
+    shl.b32 %r22, %r22, 16;
+    shl.b32 %r23, %r23, 24;
+    or.b32 %r20, %r20, %r21;
+    or.b32 %r20, %r20, %r22;
+    or.b32 %r20, %r20, %r23;
+
+    ld.param.u32 %r28, [p_dst_x];
+    ld.param.u32 %r29, [p_dst_pitch];
+    add.u32 %r28, %r28, %r7;        // gx = dst_x + col
+    mad.lo.u32 %r30, %r14, %r29, %r28;
+    ld.param.u64 %rd1, [p_dst];
+    mul.wide.u32 %rd2, %r30, 4;
+    add.u64 %rd1, %rd1, %rd2;
+    st.global.u32 [%rd1], %r20;
+DONE_FV:
+    ret;
+}
 """
 
 
@@ -497,6 +858,86 @@ def verify_and_bench(elf: bytes, names: list[str]) -> None:
     assert top == 0x00606060, f"expected top specular 0x00606060, got {top:#010x}"
     print(f"[OK] ui_glass_blur exact math check: interior={mid:#010x} top_rim={top:#010x}")
 
+    # Verify ui_composite_rect exact premultiplied SrcOver + R/B swizzle + opacity math
+    fc = gfn("ui_composite_rect")
+    d_csrc = alloc(16 * 16 * 4)
+    d_cdst = alloc(16 * 16 * 4)
+    # dst = [20, 40, 60, 255] (0xff3c2814), src RGBA = [100, 140, 150, 160] (0xa0968c64)
+    # flags = blend(1) | swap_rb(2) | (op=220 << 8):
+    # swapped src = [150, 140, 100, 160]; scaled by 220/255 ->
+    #   s0 = (150*220+127)//255 = 129, s1 = (140*220+127)//255 = 121,
+    #   s2 = (100*220+127)//255 = 86,  sa = (160*220+127)//255 = 138, inv = 117
+    # out:
+    #   o0 = 129 + (20*117+127)//255 = 138
+    #   o1 = 121 + (40*117+127)//255 = 139
+    #   o2 = 86  + (60*117+127)//255 = 114
+    #   o3 = 138 + (255*117+127)//255 = 255
+    cdst_in = (ctypes.c_uint32 * (16 * 16))(*([0xFF3C2814] * (16 * 16)))
+    csrc_in = (ctypes.c_uint32 * (16 * 16))(*([0xA0968C64] * (16 * 16)))
+    chk(cu.cuMemcpyHtoD_v2(d_cdst, cdst_in, 16 * 16 * 4), "h2d_cdst")
+    chk(cu.cuMemcpyHtoD_v2(d_csrc, csrc_in, 16 * 16 * 4), "h2d_csrc")
+    flags = 1 | 2 | (220 << 8)
+    launch(
+        fc, 1, 256,
+        d_cdst, ctypes.c_uint32(16), d_csrc, ctypes.c_uint32(16),
+        ctypes.c_uint32(2), ctypes.c_uint32(3), ctypes.c_uint32(0), ctypes.c_uint32(0),
+        ctypes.c_uint32(8), ctypes.c_uint32(8), ctypes.c_uint32(flags),
+    )
+    chk(cu.cuCtxSynchronize(), "comp_sync")
+    cdst_out = (ctypes.c_uint32 * (16 * 16))()
+    chk(cu.cuMemcpyDtoH_v2(cdst_out, d_cdst, 16 * 16 * 4), "d2h_cdst")
+    exp_px = 138 | (139 << 8) | (114 << 16) | (255 << 24)
+    assert cdst_out[3 * 16 + 2] == exp_px, f"expected {exp_px:#010x}, got {cdst_out[3*16+2]:#010x}"
+    assert cdst_out[0] == 0xFF3C2814, "outside clipped rect must remain untouched"
+    print(f"[OK] ui_composite_rect bit-exact SrcOver+swap_rb+opacity verified: {cdst_out[3*16+2]:#010x}")
+
+    # Verify ui_frost_box_h + ui_frost_box_v_masked on 1-pixel impulse outside glass edge
+    ffh = gfn("ui_frost_box_h")
+    ffv = gfn("ui_frost_box_v_masked")
+    f_in = (ctypes.c_uint32 * (16 * 16))(*([0xFF000000] * (16 * 16)))
+    f_in[8 * 16 + 7] = 0xFF0000FF  # impulse at (7, 8) just outside glass edge x=8!
+    f_mask = (ctypes.c_uint32 * (16 * 16))(*([0x80202020] * (16 * 16)))  # translucent alpha=128
+    chk(cu.cuMemcpyHtoD_v2(d_cdst, f_in, 16 * 16 * 4), "h2d_frost_in")
+    chk(cu.cuMemcpyHtoD_v2(d_csrc, f_mask, 16 * 16 * 4), "h2d_frost_mask")
+    launch(
+        ffh, 1, 256,
+        d_cdst, ctypes.c_uint32(16), d_scr, ctypes.c_uint32(8),
+        ctypes.c_uint32(8), ctypes.c_uint32(4), ctypes.c_uint32(8), ctypes.c_uint32(9),
+        ctypes.c_uint32(0), ctypes.c_uint32(16), ctypes.c_uint32(2),
+    )
+    launch(
+        ffv, 1, 256,
+        d_scr, ctypes.c_uint32(8), d_csrc, ctypes.c_uint32(16), d_cdst, ctypes.c_uint32(16),
+        ctypes.c_uint32(8), ctypes.c_uint32(6), ctypes.c_uint32(0), ctypes.c_uint32(0),
+        ctypes.c_uint32(8), ctypes.c_uint32(5), ctypes.c_uint32(4),
+        ctypes.c_uint32(0), ctypes.c_uint32(16), ctypes.c_uint32(2), ctypes.c_uint32(255),
+    )
+    chk(cu.cuCtxSynchronize(), "frost_sync")
+    f_out = (ctypes.c_uint32 * (16 * 16))()
+    chk(cu.cuMemcpyDtoH_v2(f_out, d_cdst, 16 * 16 * 4), "d2h_frost")
+    # At (8, 8): H avg of [6,7,8,9,10] = (255 + 2) // 5 = 51; V avg of 5 rows with 1 non-zero = (51 + 2) // 5 = 10
+    assert (f_out[8 * 16 + 8] & 0xFF) == 10, f"expected frost channel=10 at (8,8), got {f_out[8*16+8]:#010x}"
+    print(f"[OK] ui_frost_box_h + ui_frost_box_v_masked bit-exact edge impulse verified: {f_out[8*16+8]:#010x}")
+
+    # Bench 1920x1080 full-screen ui_composite_rect
+    d_fs_src = alloc(fb_b)
+    for _ in range(5):
+        launch(fc, gx, 256, d_dst, ctypes.c_uint32(w), d_fs_src, ctypes.c_uint32(w),
+               ctypes.c_uint32(0), ctypes.c_uint32(0), ctypes.c_uint32(0), ctypes.c_uint32(0),
+               ctypes.c_uint32(w), ctypes.c_uint32(h), ctypes.c_uint32(1 | (255 << 8)))
+    chk(cu.cuCtxSynchronize(), "cw")
+    tc = time.perf_counter()
+    for _ in range(100):
+        launch(fc, gx, 256, d_dst, ctypes.c_uint32(w), d_fs_src, ctypes.c_uint32(w),
+               ctypes.c_uint32(0), ctypes.c_uint32(0), ctypes.c_uint32(0), ctypes.c_uint32(0),
+               ctypes.c_uint32(w), ctypes.c_uint32(h), ctypes.c_uint32(1 | (255 << 8)))
+    chk(cu.cuCtxSynchronize(), "cb")
+    cus = (time.perf_counter() - tc) * 1e6 / 100.0
+    print(f"[BENCH] ui_composite_rect 1920x1080 SrcOver: {cus:.1f} us ({1e6/cus:.0f} FPS)")
+
+    cu.cuMemFree_v2(d_fs_src)
+    cu.cuMemFree_v2(d_csrc)
+    cu.cuMemFree_v2(d_cdst)
     cu.cuMemFree_v2(d_scr)
     cu.cuMemFree_v2(d_dst)
 

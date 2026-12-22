@@ -613,6 +613,39 @@ fn gpu_fence_gating_dropped_queued_frame_and_aborted_plan_retirement_safety() {
     let aborted_last = h.scene.abort_frame(sub_cancel).unwrap();
     assert_eq!(aborted_last.freed_backings.len(), 1);
     assert!(h.scene.retired_backings().is_empty());
+
+    // Astra Turn 60 Probe (1): stale aborted plan handle MUST NOT queue/abort/present a retry
+    // plan that starts with identical slot, fence, and damage epoch!
+    let (plan_stale, _) = h.scene.begin_frame().unwrap();
+    assert!(h.scene.abort_frame(plan_stale).is_some());
+    let (plan_fresh, layers_fresh) = h.scene.begin_frame().unwrap();
+    assert_eq!(plan_stale.back_slot, plan_fresh.back_slot);
+    assert_eq!(plan_stale.gpu_fence, plan_fresh.gpu_fence);
+    assert_eq!(plan_stale.submitted_damage_epoch, plan_fresh.submitted_damage_epoch);
+    assert_ne!(plan_stale.plan_serial(), plan_fresh.plan_serial());
+    assert!(!h.scene.mark_queued(plan_stale));
+    assert!(h.scene.abort_frame(plan_stale).is_none());
+    assert!(!h.scene.commit_present(plan_stale, true));
+    h.render_submission(plan_fresh, &layers_fresh);
+    assert!(h.scene.mark_queued(plan_fresh));
+    let _ = h.scene.on_gpu_fence_complete(plan_fresh.gpu_fence);
+    assert!(!h.scene.commit_present(plan_stale, true));
+    assert!(h.scene.commit_present(plan_fresh, true));
+
+    // Astra Turn 60 Probe (2): identical freshly constructed scenes at the same geometry MUST NOT
+    // accept each other's `FrameSubmission` handles (protects across mode rebuilds!).
+    let mut scene_a = CompositorScene::new(96, 64);
+    let mut scene_b = CompositorScene::new(96, 64);
+    let (sub_a, _) = scene_a.begin_frame().unwrap();
+    let (sub_b, _) = scene_b.begin_frame().unwrap();
+    assert!(!scene_a.mark_queued(sub_b));
+    assert!(scene_a.abort_frame(sub_b).is_none());
+    assert!(!scene_b.mark_queued(sub_a));
+    assert!(scene_a.mark_queued(sub_a));
+    let _ = scene_a.on_gpu_fence_complete(sub_a.gpu_fence);
+    assert!(!scene_a.commit_present(sub_b, true));
+    assert!(scene_a.commit_present(sub_a, true));
+    assert!(scene_b.abort_frame(sub_b).is_some());
 }
 
 #[test]
@@ -650,7 +683,7 @@ fn opaque_capture_leases_enforce_unique_readers_slot_generation_and_two_flips() 
 
     // Releasing lease_a consumes it (single-use at compile time!) and leaves lease_b pinning
     // the slot across 2 subsequent flips!
-    assert!(h.scene.release_capture_lease(lease_a));
+    assert!(h.scene.release_capture_lease(lease_a).is_ok());
     assert_eq!(h.scene.slot_capture_pins()[pinned_slot], 1);
 
     // Flip #1 while lease_b is still held.
@@ -667,14 +700,22 @@ fn opaque_capture_leases_enforce_unique_readers_slot_generation_and_two_flips() 
     assert_eq!(h.slots[pinned_slot], captured_bytes);
     assert_eq!(h.front_pixels(), h.independent_full_redraw().as_slice());
 
-    // A lease acquired from a different scene MUST fail without touching this scene's pins!
+    // A lease acquired from a different scene MUST fail AND return the lease intact so the
+    // owning scene can still release it and drain cleanly to zero live leases!
     let mut other_scene = CompositorScene::new(96, 64);
     let foreign_lease = other_scene.acquire_capture_lease();
-    assert!(!h.scene.release_capture_lease(foreign_lease));
+    assert_eq!(other_scene.active_capture_lease_count(), 1);
+    let returned_foreign = h
+        .scene
+        .release_capture_lease(foreign_lease)
+        .expect_err("foreign-scene lease must be rejected and returned intact");
     assert_eq!(h.scene.slot_capture_pins()[pinned_slot], 1);
+    assert!(other_scene.release_capture_lease(returned_foreign).is_ok());
+    assert_eq!(other_scene.active_capture_lease_count(), 0);
+    assert_eq!(other_scene.slot_capture_pins(), [0, 0, 0]);
 
     // Release lease_b -> slot_capture_pins returns cleanly to [0, 0, 0].
-    assert!(h.scene.release_capture_lease(lease_b));
+    assert!(h.scene.release_capture_lease(lease_b).is_ok());
     assert_eq!(h.scene.slot_capture_pins(), [0, 0, 0]);
     assert_eq!(h.scene.active_capture_lease_count(), 0);
 
@@ -682,7 +723,7 @@ fn opaque_capture_leases_enforce_unique_readers_slot_generation_and_two_flips() 
     let old_gen = h.scene.acquire_capture_lease();
     let prev_slot = old_gen.slot();
     let prev_slot_gen = old_gen.slot_gen();
-    assert!(h.scene.release_capture_lease(old_gen));
+    assert!(h.scene.release_capture_lease(old_gen).is_ok());
     // Flip 3 times so `prev_slot` cycles back to front_slot with a new slot_gen.
     let mut cycled_gen = None;
     for step in 0..6 {
@@ -691,7 +732,7 @@ fn opaque_capture_leases_enforce_unique_readers_slot_generation_and_two_flips() 
         if h.scene.front_slot() == prev_slot {
             let fresh = h.scene.acquire_capture_lease();
             cycled_gen = Some(fresh.slot_gen());
-            assert!(h.scene.release_capture_lease(fresh));
+            assert!(h.scene.release_capture_lease(fresh).is_ok());
             break;
         }
     }
@@ -865,8 +906,15 @@ fn one_pixel_change_outside_frosted_glass_edge_updates_inside_glass_to_match_ful
     // Translucent premultiplied frost tint (alpha = 120 -> 0 < alpha < 255).
     h.set_source(w_glass, g_glass, 40, 32, [40, 50, 60, 120]);
 
-    // Initial full present.
-    assert!(h.step_frame(true).is_some());
+    // Warm ALL 3 swapchain slots (each starts with initial full-screen damage) so every slot
+    // reaches `pending_damage == None` before testing the 1-px edge mutation!
+    for _ in 0..SWAPCHAIN_SLOTS {
+        assert!(h.step_frame(true).is_some());
+    }
+    assert!(
+        h.step_frame(true).is_none(),
+        "all 3 slots must be completely clean after warmup"
+    );
     let before = h.front_pixels().to_vec();
     assert_eq!(before, h.independent_full_redraw());
 
@@ -876,11 +924,17 @@ fn one_pixel_change_outside_frosted_glass_edge_updates_inside_glass_to_match_ful
     h.scene.mark_background_dirty(PixelRect::new(31, 30, 1, 1));
 
     let sub = h.step_frame(true).unwrap();
-    // Damage MUST expand across the glass edge into x >= 32 (inside the glass)!
-    assert!(
-        sub.damage.right() > 32,
-        "damage {:?} failed to expand into frosted glass interior",
-        sub.damage
+    // With all 3 slots warmed, damage MUST be the exact halo-expanded minimal rect (31,26,5,9)
+    // and read_bounds MUST be (27,22,13,17) — NEVER full-screen and NEVER unexpanded (31,30,1,1)!
+    assert_eq!(
+        sub.damage,
+        PixelRect::new(31, 26, 5, 9),
+        "expected exact halo-expanded damage into frosted glass interior"
+    );
+    assert_eq!(
+        sub.read_bounds,
+        PixelRect::new(27, 22, 13, 17),
+        "expected exact pre-frost clean backdrop read bounds"
     );
 
     // Pixels strictly INSIDE the glass near the left edge (32, 30) MUST have changed from `before`

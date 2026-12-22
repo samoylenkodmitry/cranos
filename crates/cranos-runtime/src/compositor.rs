@@ -283,8 +283,12 @@ pub struct PointerCapture {
 }
 
 /// Explicit swapchain submission handle separating GPU completion fence from visible present.
+/// Carries private `scene_id` and per-plan `plan_serial` so stale plans from aborted retries
+/// or prior scenes (e.g. across a mode switch) can never queue, abort, or present on a live scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameSubmission {
+    scene_id: u64,
+    plan_serial: u64,
     pub back_slot: usize,
     pub gpu_fence: u64,
     /// Exact screen pixels that must be written into `back_slot`.
@@ -293,6 +297,13 @@ pub struct FrameSubmission {
     /// (equals `damage` when no frosted glass window intersects).
     pub read_bounds: PixelRect,
     pub submitted_damage_epoch: u64,
+}
+
+impl FrameSubmission {
+    #[inline]
+    pub const fn plan_serial(&self) -> u64 {
+        self.plan_serial
+    }
 }
 
 /// Opaque single-use capture lease pinning a completed front buffer slot against both
@@ -395,6 +406,7 @@ pub struct CompositorScene {
     slots: [SlotDamageState; SWAPCHAIN_SLOTS],
     front_slot: usize,
     in_flight: Option<InFlightFrame>,
+    next_plan_serial: u64,
     last_queued_fence: u64,
     gpu_completed_fence: u64,
     visible_seq: u64,
@@ -428,6 +440,7 @@ impl CompositorScene {
             slots,
             front_slot: 0,
             in_flight: None,
+            next_plan_serial: 1,
             last_queued_fence: 0,
             gpu_completed_fence: 0,
             visible_seq: 0,
@@ -965,7 +978,11 @@ impl CompositorScene {
             }
         }
 
+        let plan_serial = self.next_plan_serial;
+        self.next_plan_serial = self.next_plan_serial.wrapping_add(1).max(1);
         let submission = FrameSubmission {
+            scene_id: self.scene_id,
+            plan_serial,
             back_slot,
             gpu_fence: tentative_gpu_fence,
             damage,
@@ -982,6 +999,9 @@ impl CompositorScene {
     /// Marks `submission` as actually submitted to the GPU queue, locking `submission.back_slot`
     /// against reuse until `on_gpu_fence_complete(submission.gpu_fence)` signals.
     pub fn mark_queued(&mut self, submission: FrameSubmission) -> bool {
+        if submission.scene_id != self.scene_id {
+            return false;
+        }
         let Some(ref mut inf) = self.in_flight else {
             return false;
         };
@@ -1002,9 +1022,13 @@ impl CompositorScene {
     /// tentative fence down to `last_queued_fence` (immediately returning any already-completed
     /// retired backings so cancellation never wedges reclamation).
     ///
-    /// Returns `None` if `submission` was already queued (use `commit_present(sub, false)` for
-    /// queued frames that miss presentation so the GPU slot remains protected until completion).
+    /// Returns `None` if `submission` belongs to another scene, is a stale retry handle, or was
+    /// already queued (use `commit_present(sub, false)` for queued frames that miss presentation
+    /// so the GPU slot remains protected until completion).
     pub fn abort_frame(&mut self, submission: FrameSubmission) -> Option<AbortedFrame> {
+        if submission.scene_id != self.scene_id {
+            return None;
+        }
         let inf = self.in_flight?;
         if inf.submission != submission || inf.queued {
             return None;
@@ -1086,6 +1110,9 @@ impl CompositorScene {
     ///   post_submit_damage`, AND leaves `slot.last_gpu_fence == submission.gpu_fence` so
     ///   `begin_frame()` will NOT reuse `submission.back_slot` until GPU fence completion.
     pub fn commit_present(&mut self, submission: FrameSubmission, present_ok: bool) -> bool {
+        if submission.scene_id != self.scene_id {
+            return false;
+        }
         let Some(inf) = self.in_flight else {
             return false;
         };
@@ -1140,21 +1167,25 @@ impl CompositorScene {
 
     /// Consumes and releases a previously acquired [`CaptureLease`], validating scene identity,
     /// live reader registration, and slot generation.
-    pub fn release_capture_lease(&mut self, lease: CaptureLease) -> bool {
+    ///
+    /// Returns `Err(lease)` on rejection (e.g. foreign scene across a mode rebuild) so the caller
+    /// retains ownership of the token and can still release it back to its owning scene without
+    /// leaking a pin.
+    pub fn release_capture_lease(&mut self, lease: CaptureLease) -> Result<(), CaptureLease> {
         if lease.scene_id != self.scene_id || lease.slot >= SWAPCHAIN_SLOTS {
-            return false;
+            return Err(lease);
         }
         if self.slots[lease.slot].slot_gen != lease.slot_gen {
-            return false;
+            return Err(lease);
         }
         let Some(pos) = self.active_capture_leases.iter().position(|a| {
             a.reader_id == lease.reader_id && a.slot == lease.slot && a.slot_gen == lease.slot_gen
         }) else {
-            return false;
+            return Err(lease);
         };
         self.active_capture_leases.swap_remove(pos);
         self.slots[lease.slot].capture_pins = self.slots[lease.slot].capture_pins.saturating_sub(1);
-        true
+        Ok(())
     }
 }
 

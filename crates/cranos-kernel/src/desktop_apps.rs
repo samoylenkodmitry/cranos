@@ -18,11 +18,30 @@ use cranpose_foundation::PointerButton;
 use cranpose_ui::{Point, Rect, Size};
 
 use crate::desktop::{
-    AppId, EDITOR_TEMPLATES, EditorUiState, FilesUiState, InputTarget, KiwixUiState, MIN_WIN_H,
-    MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, TerminalUiState, WebUiState, WinRect,
+    APP_COUNT, AppId, EDITOR_TEMPLATES, EditorUiState, FilesUiState, InputTarget, KiwixUiState,
+    MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, TerminalUiState, WebUiState, WinRect,
 };
 use crate::desktop_md::{MarkdownView, code_line_color};
+use crate::sync::SpinMutex;
 use crate::ui::{UiAction, UiShared};
+
+static BUILTIN_WINDOW_STATES: SpinMutex<[Option<cranpose::WindowState>; APP_COUNT]> =
+    SpinMutex::new([None; APP_COUNT]);
+
+pub fn bind_builtin_window_state(id: AppId, state: cranpose::WindowState) {
+    BUILTIN_WINDOW_STATES.lock()[id.index()] = Some(state);
+    if id == AppId::Guest {
+        crate::live_window::bind_dedicated_guest_window_state(state);
+    }
+}
+
+pub fn builtin_window_state(id: AppId) -> Option<cranpose::WindowState> {
+    BUILTIN_WINDOW_STATES.lock()[id.index()]
+}
+
+pub fn is_builtin_window_state(id: AppId, state: cranpose::WindowState) -> bool {
+    BUILTIN_WINDOW_STATES.lock()[id.index()] == Some(state)
+}
 
 pub fn de_txt(color: Color, size: f32) -> TextStyle {
     TextStyle {
@@ -311,6 +330,7 @@ pub fn WindowFrame(
     };
 
     let win_state = rememberWindowStateAt(rect.x, TOP_BAR_H + rect.y, rect.w, rect.h);
+    bind_builtin_window_state(id, win_state);
     let layout_rev = shared.borrow().desktop.layout_rev;
     let applied_rev = cranpose::rememberMutableStateOf(|| layout_rev);
     if applied_rev.get_non_reactive() != layout_rev {

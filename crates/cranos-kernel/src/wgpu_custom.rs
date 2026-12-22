@@ -433,16 +433,24 @@ pub fn create_gpu_context() -> Result<(wgpu::Instance, wgpu::Adapter, Arc<wgpu::
     Ok((instance, adapter, Arc::new(device), Arc::new(queue)))
 }
 
-/// Double-buffered offscreen `wgpu::Texture` pair presented to UEFI GOP scanout without
-/// drawing directly into visible framebuffer memory.
+/// 3-slot offscreen `wgpu::Texture` swapchain presented to UEFI GOP scanout without drawing
+/// directly into visible framebuffer memory.
+///
+/// Guarantees:
+/// - `front_idx`, `back_idx`, and `flips` advance ONLY AFTER `present_vram_to_gop_paced`
+///   succeeds with `!skipped_busy`. On busy/error, the previous front stays intact and the
+///   same rendered back buffer retries cleanly.
+/// - 3 slots allow capture readers to pin `front_idx` across subsequent flips.
 #[cfg_attr(not(feature = "desktop-demo"), allow(dead_code))]
 pub struct DoubleBufferedTarget {
-    textures: [wgpu::Texture; 2],
-    views: [wgpu::TextureView; 2],
+    textures: [wgpu::Texture; 3],
+    views: [wgpu::TextureView; 3],
+    front_idx: usize,
     back_idx: usize,
     width: u32,
     height: u32,
     flips: u64,
+    skipped_presents: u64,
 }
 
 #[cfg_attr(not(feature = "desktop-demo"), allow(dead_code))]
@@ -472,13 +480,16 @@ impl DoubleBufferedTarget {
         };
         let (t0, v0) = make("cranos_swap_0");
         let (t1, v1) = make("cranos_swap_1");
+        let (t2, v2) = make("cranos_swap_2");
         Self {
-            textures: [t0, t1],
-            views: [v0, v1],
-            back_idx: 0,
+            textures: [t0, t1, t2],
+            views: [v0, v1, v2],
+            front_idx: 0,
+            back_idx: 1,
             width,
             height,
             flips: 0,
+            skipped_presents: 0,
         }
     }
 
@@ -490,29 +501,33 @@ impl DoubleBufferedTarget {
         self.flips
     }
 
+    fn advance_front(&mut self, presented_slot: usize) {
+        self.front_idx = presented_slot;
+        self.back_idx = (presented_slot + 1) % self.textures.len();
+        self.flips += 1;
+    }
+
     pub fn flip(&mut self, present_gop: bool) -> Result<Option<crate::nvgpu_ui::PresentStats>, String> {
         self.flip_paced(present_gop, false)
     }
 
     pub fn flip_paced(&mut self, present_gop: bool, pace_vsync: bool) -> Result<Option<crate::nvgpu_ui::PresentStats>, String> {
         let completed = self.back_idx;
-        if present_gop && pace_vsync && crate::nvgpu_ui::is_ready() && !crate::nvgpu_ui::is_safe_to_flip_now() {
-            return crate::nvgpu_ui::present_vram_to_gop_paced(0, 0, 0, 0, false, true).map(Some);
-        }
-        self.back_idx ^= 1;
-        self.flips += 1;
         if !present_gop {
+            self.advance_front(completed);
             return Ok(None);
         }
         if !crate::nvgpu_ui::is_ready() {
-            let px = self.readback_front_pixels();
+            let px = read_texture_bgra(&self.textures[completed]);
             if let Ok(elapsed_us) = crate::virtio_gpu::present_2d(self.width, self.height, &px, true) {
+                self.advance_front(completed);
                 return Ok(Some(crate::nvgpu_ui::PresentStats {
                     elapsed_us,
                     skipped_busy: false,
                     present_seq: self.flips,
                 }));
             }
+            self.advance_front(completed);
             return Ok(None);
         }
         let Some(ct) = self.textures[completed].as_custom::<CranosTexture>() else {
@@ -531,12 +546,17 @@ impl DoubleBufferedTarget {
             (v.gpu_va, ct.inner.pitch_bytes)
         };
         let stats = crate::nvgpu_ui::present_vram_to_gop_paced(src_va, stride, self.width, self.height, is_bl, pace_vsync)?;
+        // Commit front_idx and flips ONLY AFTER presentation actually succeeded!
+        if stats.skipped_busy {
+            self.skipped_presents += 1;
+        } else {
+            self.advance_front(completed);
+        }
         Ok(Some(stats))
     }
 
     pub fn readback_front_pixels(&self) -> Vec<u8> {
-        let front = self.back_idx ^ 1;
-        read_texture_bgra(&self.textures[front])
+        read_texture_bgra(&self.textures[self.front_idx])
     }
 }
 
@@ -621,6 +641,10 @@ pub struct BenchLegStats {
 }
 
 /// Composites a secondary `CranposeWgpuHost` BGRA8 premultiplied window texture onto `dst`.
+///
+/// Fast path (GPU attached): executes directly in GDDR6 VRAM via `sm_75` `ui_composite_rect`
+/// with **zero PCIe readbacks** and **zero CPU pixel loops**. Falls back to the CPU shadow
+/// reference formula only when running without an attached Turing GPU (e.g. QEMU).
 pub fn composite_texture_over(
     dst: &wgpu::Texture,
     src: &wgpu::Texture,
@@ -643,63 +667,88 @@ pub fn composite_texture_over(
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let src_px = read_texture_bgra(src);
-    let mut dst_px = read_texture_bgra(dst);
-    let d_stride = dw as usize * 4;
-    let s_stride = sw as usize * 4;
-    for y in y0..y1 {
-        let sy = (y - dst_y) as usize;
-        for x in x0..x1 {
-            let sx = (x - dst_x) as usize;
-            let so = sy * s_stride + sx * 4;
-            let doff = y as usize * d_stride + x as usize * 4;
-            if so + 4 > src_px.len() || doff + 4 > dst_px.len() {
-                continue;
-            }
-            let sp = &src_px[so..so + 4];
-            let dp = &mut dst_px[doff..doff + 4];
-            if !transparent || sp[3] == 255 {
-                dp.copy_from_slice(sp);
-            } else if sp[3] > 0 {
-                let inv = 255 - sp[3] as u32;
-                dp[0] = (sp[0] as u32 + (dp[0] as u32 * inv + 127) / 255).min(255) as u8;
-                dp[1] = (sp[1] as u32 + (dp[1] as u32 * inv + 127) / 255).min(255) as u8;
-                dp[2] = (sp[2] as u32 + (dp[2] as u32 * inv + 127) / 255).min(255) as u8;
-                dp[3] = (sp[3] as u32 + (dp[3] as u32 * inv + 127) / 255).min(255) as u8;
-            }
-        }
-    }
-    if let Ok(mut sh_buf) = dct.inner.shadow.lock() {
-        let n = sh_buf.len().min(dst_px.len());
-        sh_buf[..n].copy_from_slice(&dst_px[..n]);
-    }
-    if nvgpu_exec::is_compute_ready()
+    let vis_w = (x1 - x0) as u32;
+    let vis_h = (y1 - y0) as u32;
+    let src_x = (x0 - dst_x) as u32;
+    let src_y = (y0 - dst_y) as u32;
+
+    // Zero-readback GPU in-VRAM composite path!
+    if crate::nvgpu_ui::is_ready()
         && vram_arbiter::can_submit_ui_gpu()
-        && let Some(pitch_slice) = dct.inner.vram
+        && let (Some(dst_vram), Some(src_vram)) = (dct.inner.vram, sct.inner.vram)
     {
-        let pitch = dct.inner.pitch_bytes as usize;
-        let mut raw = vec![0u8; pitch * dh as usize];
-        for y in 0..dh as usize {
-            let s = y * d_stride;
-            let d = y * pitch;
-            raw[d..d + d_stride].copy_from_slice(&dst_px[s..s + d_stride]);
-        }
+        // Ensure pitch-linear copies are up to date if either texture last rendered as block-linear.
         let _ = nvgpu_exec::with_compute(|st| {
-            st.upload_bytes_to_vram(pitch_slice.gpu_va, &raw)?;
+            if sct.inner.active_bl.load(Ordering::Acquire)
+                && let Some(bl) = sct.inner.bl_vram.lock().ok().and_then(|g| *g)
+            {
+                st.dma_copy_bl_to_pitch_sync(
+                    src_vram.gpu_va,
+                    bl.gpu_va,
+                    sct.inner.bl_row_stride,
+                    sct.inner.pitch_bytes,
+                    sct.inner.width * sct.inner.bpp,
+                    sct.inner.height,
+                )?;
+            }
             if dct.inner.active_bl.load(Ordering::Acquire)
                 && let Some(bl) = dct.inner.bl_vram.lock().ok().and_then(|g| *g)
             {
-                st.dma_copy_pitch_to_bl_sync(
+                st.dma_copy_bl_to_pitch_sync(
+                    dst_vram.gpu_va,
                     bl.gpu_va,
-                    pitch_slice.gpu_va,
                     dct.inner.bl_row_stride,
                     dct.inner.pitch_bytes,
-                    d_stride as u32,
+                    dct.inner.width * dct.inner.bpp,
                     dct.inner.height,
                 )?;
+                dct.inner.active_bl.store(false, Ordering::Release);
             }
-            Ok::<(), String>(())
+            Ok(())
         });
+        if crate::nvgpu_ui::composite_vram_rect(
+            dst_vram.gpu_va,
+            dct.inner.pitch_bytes / 4,
+            src_vram.gpu_va,
+            sct.inner.pitch_bytes / 4,
+            x0 as u32,
+            y0 as u32,
+            src_x,
+            src_y,
+            vis_w,
+            vis_h,
+            transparent,
+            false,
+            255,
+        )
+        .is_ok()
+        {
+            return;
+        }
+    }
+
+    // CPU shadow reference fallback (QEMU / no RTX attached).
+    let src_px = sct
+        .inner
+        .shadow
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if let Ok(mut dst_px) = dct.inner.shadow.lock() {
+        cranos_runtime::compositor::composite_layer_rgba(
+            &mut dst_px,
+            dct.inner.width,
+            dct.inner.height,
+            cranos_runtime::compositor::PixelRect::new(x0 as u32, y0 as u32, vis_w, vis_h),
+            &src_px,
+            sct.inner.width,
+            sct.inner.height,
+            cranos_runtime::compositor::PixelRect::new(0, 0, sct.inner.width, sct.inner.height),
+            dst_x,
+            dst_y,
+            255,
+            transparent,
+        );
     }
 }
 
@@ -1163,6 +1212,17 @@ struct BufferInner {
     shadow: Mutex<Vec<u8>>,
 }
 
+impl Drop for BufferInner {
+    fn drop(&mut self) {
+        if let Some(v) = self.vram
+            && v.pool_alloc_id != 0
+        {
+            vram_arbiter::retire_persistent_ui(v.pool_alloc_id, 0, None);
+            vram_arbiter::reclaim_persistent_ui(u64::MAX, &[0, 0, 0]);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CranosBuffer(Arc<BufferInner>);
 
@@ -1288,6 +1348,23 @@ impl TextureInner {
             *guard = vram_arbiter::alloc_ui_vram_kind(bytes, 4096, 0x06).ok();
         }
         *guard
+    }
+}
+
+impl Drop for TextureInner {
+    fn drop(&mut self) {
+        if let Some(v) = self.vram
+            && v.pool_alloc_id != 0
+        {
+            vram_arbiter::retire_persistent_ui(v.pool_alloc_id, 0, None);
+        }
+        if let Ok(guard) = self.bl_vram.lock()
+            && let Some(bl) = *guard
+            && bl.pool_alloc_id != 0
+        {
+            vram_arbiter::retire_persistent_ui(bl.pool_alloc_id, 0, None);
+        }
+        vram_arbiter::reclaim_persistent_ui(u64::MAX, &[0, 0, 0]);
     }
 }
 

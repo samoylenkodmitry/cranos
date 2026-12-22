@@ -341,6 +341,12 @@ impl NetStack {
         }
 
         let Some(idx) = slot else {
+            // The ACK of our FIN frees the slot, and the FIN of the peer can come in a later
+            // segment. Without an answer the peer stays in LAST_ACK and repeats its FIN.
+            if flags & (TCP_FIN | TCP_ACK | TCP_RST) == TCP_FIN | TCP_ACK {
+                let end = seq.wrapping_add(payload.len() as u32).wrapping_add(1);
+                self.send_tcp_on(tuple, ack_num, end, TCP_ACK, &[]);
+            }
             return;
         };
         if (flags & TCP_RST) != 0 {

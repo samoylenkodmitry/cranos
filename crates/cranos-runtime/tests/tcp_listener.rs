@@ -325,3 +325,43 @@ fn listener_ignores_incoming_connections_until_enabled() {
     n.packet(TCP_ACK, 401, ack, POST);
     assert_eq!(n.requests, [POST]);
 }
+
+#[test]
+fn fin_after_the_last_ack_still_gets_an_answer() {
+    for (client_seq, data) in [(700, &b""[..]), (u32::MAX - 1, &b"xy"[..])] {
+        let mut n = NetStack::new(API_PORT);
+        let seq = n.open(client_seq);
+        let first = client_seq.wrapping_add(1);
+        n.packet(TCP_ACK, first, seq, &[]);
+        // The server sent its FIN. The client confirms it and closes its own side later.
+        n.api_conns[0].state = ApiConnState::FinWait;
+        n.api_conns[0].our_una = seq.wrapping_add(1);
+        n.packet(TCP_ACK, first, seq.wrapping_add(1), &[]);
+        assert!(n.api_conns[0].state == ApiConnState::Free);
+        n.replies.clear();
+        // The second FIN is a repeat, as if the first answer was lost.
+        for _ in 0..2 {
+            n.packet(TCP_ACK | TCP_FIN, first, seq.wrapping_add(1), data);
+            let reply = n.replies.pop().expect("the client waits for this ACK");
+            assert_eq!((reply.flags, reply.seq), (TCP_ACK, seq.wrapping_add(1)));
+            assert_eq!(reply.ack, first.wrapping_add(data.len() as u32 + 1));
+        }
+        assert!(n.requests.is_empty() && n.replies.is_empty());
+        assert!(n.api_conns.iter().all(|c| c.state == ApiConnState::Free));
+    }
+}
+
+#[test]
+fn packets_without_a_connection_get_no_other_answer() {
+    let mut n = NetStack::new(API_PORT);
+    for flags in [
+        TCP_ACK,
+        TCP_RST,
+        TCP_RST | TCP_ACK,
+        TCP_FIN,
+        TCP_FIN | TCP_ACK | TCP_RST,
+    ] {
+        n.packet(flags, 700, 900, &[]);
+        assert!(n.replies.is_empty(), "flags {flags}");
+    }
+}

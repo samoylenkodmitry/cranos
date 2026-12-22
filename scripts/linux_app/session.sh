@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 test "$UID" = 1000
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/share:/usr/local/share}"
 cd "$HOME"
 wl_pid=
 xwl_pid=

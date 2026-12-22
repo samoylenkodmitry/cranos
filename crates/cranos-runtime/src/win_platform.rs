@@ -270,7 +270,8 @@ impl AcpiPm {
             0x00 => self.pm1_sts &= !(val as u16),
             0x02 => self.pm1_en = val as u16,
             0x04 => {
-                self.pm1_cnt = val as u16;
+                // SMI_CMD == 0 in our FADT (always in ACPI mode), so SCI_EN stays set.
+                self.pm1_cnt = (val as u16) | 1;
                 let slp_en = (val & (1 << 13)) != 0;
                 let slp_typ = (val >> 10) & 7;
                 if slp_en && slp_typ == 5 {

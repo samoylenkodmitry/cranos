@@ -357,14 +357,17 @@ static void setup_cgroup2(void) {
     }
 }
 
-static void ensure_xwayland_started(void) {
-    if (g_xwayland_pid > 0 && kill(g_xwayland_pid, 0) == 0) {
-        return;
+static int ensure_xwayland_started(void) {
+    if (g_xwayland_pid > 0 && kill(g_xwayland_pid, 0) == 0 && access("/tmp/.X11-unix/X0", F_OK) == 0) {
+        return 0;
     }
     if ((g_caps & CAP_WAYLAND) == 0 || access("/usr/bin/Xwayland", X_OK) != 0) {
-        return;
+        return -1;
     }
     pid_t xp = fork();
+    if (xp < 0) {
+        return -1;
+    }
     if (xp == 0) {
         if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
         char *argv[] = {
@@ -377,24 +380,30 @@ static void ensure_xwayland_started(void) {
         _exit(127);
     }
     g_xwayland_pid = xp;
-    if (wait_for_socket(g_xwayland_pid, "/tmp/.X11-unix/X0", 3000) == 0) {
-        g_caps |= CAP_X11;
-        if (g_wm_pid <= 0 && access("/usr/bin/xfwm4", X_OK) == 0) {
-            pid_t wp = fork();
-            if (wp == 0) {
-                if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
-                setenv("DISPLAY", ":0", 1);
-                setenv("GDK_BACKEND", "x11", 1);
-                unsetenv("WAYLAND_DISPLAY");
-                char *argv[] = {
-                    "/usr/bin/xfwm4", "--compositor=off", "--sm-client-disable", NULL
-                };
-                execv(argv[0], argv);
-                _exit(127);
-            }
-            g_wm_pid = wp;
+    if (wait_for_socket(g_xwayland_pid, "/tmp/.X11-unix/X0", 3000) != 0) {
+        if (g_xwayland_pid > 0) {
+            kill(g_xwayland_pid, SIGTERM);
+            g_xwayland_pid = -1;
         }
+        return -1;
     }
+    g_caps |= CAP_X11;
+    if (g_wm_pid <= 0 && access("/usr/bin/xfwm4", X_OK) == 0) {
+        pid_t wp = fork();
+        if (wp == 0) {
+            if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
+            setenv("DISPLAY", ":0", 1);
+            setenv("GDK_BACKEND", "x11", 1);
+            unsetenv("WAYLAND_DISPLAY");
+            char *argv[] = {
+                "/usr/bin/xfwm4", "--compositor=off", "--sm-client-disable", NULL
+            };
+            execv(argv[0], argv);
+            _exit(127);
+        }
+        g_wm_pid = wp;
+    }
+    return 0;
 }
 
 static void start_warm_display_stack(void) {
@@ -566,8 +575,9 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
     snprintf(x11_marker, sizeof(x11_marker), "/mnt/apps/%s.x11", req->program);
     int force_x11 = ((req->flags & SPAWN_FLAG_X11) != 0) || (access(x11_marker, F_OK) == 0);
     int use_wayland = (!force_x11 && (g_caps & CAP_WAYLAND) != 0);
-    if (!use_wayland) {
-        ensure_xwayland_started();
+    if (!use_wayland && ensure_xwayland_started() != 0) {
+        send_event(EVT_ERROR, req->app_id, (uint64_t)(-ENOENT), 0, "Xwayland failed to start");
+        return;
     }
     char wl_display_name[64];
     snprintf(wl_display_name, sizeof(wl_display_name), "cranos-zygote-0");

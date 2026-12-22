@@ -11,6 +11,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::clipboard::ClipboardPolicy;
+use crate::linux_app::{Entry, OpenVrRuntime};
+use crate::render::Backend;
+
 pub const ZYGOTE_MAGIC: u32 = 0x5A59_4731; // "ZYG1"
 pub const ZYGOTE_HEADER_BYTES: usize = 24;
 pub const MAX_ZYGOTE_MSG_BYTES: usize = 4096;
@@ -305,12 +309,67 @@ pub struct ZygoteAppRecord {
     pub state: ZygoteAppState,
 }
 
+/// Exact VM-level capabilities and policy active on a running warm shared Zygote host VM.
+///
+/// A launch entry may reuse a warm host ONLY when every VM-level capability matches the
+/// running host exactly, because per-process env flags inside the guest cannot revoke
+/// VM-level devices, network access, clipboard policy, or VFS grant permissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZygoteHostCaps {
+    pub web: bool,
+    pub audio: bool,
+    pub vfs_ro: bool,
+    pub allow_grants: bool,
+    pub clipboard_policy: ClipboardPolicy,
+    pub render: Option<Backend>,
+    pub nvenc: bool,
+    pub vrbus: bool,
+    pub openvr: Option<OpenVrRuntime>,
+}
+
+impl Default for ZygoteHostCaps {
+    fn default() -> Self {
+        Self {
+            web: false,
+            audio: false,
+            vfs_ro: false,
+            allow_grants: true,
+            clipboard_policy: ClipboardPolicy::Manual,
+            render: None,
+            nvenc: false,
+            vrbus: false,
+            openvr: None,
+        }
+    }
+}
+
+impl ZygoteHostCaps {
+    pub fn from_entry(entry: &Entry) -> Self {
+        Self {
+            web: entry.web,
+            audio: entry.audio,
+            vfs_ro: entry.vfs_ro,
+            allow_grants: entry.allow_grants,
+            clipboard_policy: entry.clipboard_policy,
+            render: entry.render,
+            nvenc: entry.nvenc,
+            vrbus: entry.vrbus,
+            openvr: entry.openvr,
+        }
+    }
+
+    pub fn matches_entry(&self, entry: &Entry) -> bool {
+        *self == Self::from_entry(entry)
+    }
+}
+
 /// Per-share-group host state machine managing command queueing and active app slots.
 #[derive(Clone, Debug)]
 pub struct ZygoteGroupTable {
     pub group: String,
     pub image: String,
     pub generation: u64,
+    pub host_caps: ZygoteHostCaps,
     pub ready: bool,
     pub capabilities: u32,
     pub total_spawns: u64,
@@ -322,10 +381,20 @@ pub struct ZygoteGroupTable {
 
 impl ZygoteGroupTable {
     pub fn new(group: String, image: String, generation: u64) -> Self {
+        Self::new_with_caps(group, image, generation, ZygoteHostCaps::default())
+    }
+
+    pub fn new_with_caps(
+        group: String,
+        image: String,
+        generation: u64,
+        host_caps: ZygoteHostCaps,
+    ) -> Self {
         Self {
             group,
             image,
             generation,
+            host_caps,
             ready: false,
             capabilities: 0,
             total_spawns: 0,

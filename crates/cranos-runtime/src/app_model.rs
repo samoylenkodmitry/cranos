@@ -783,14 +783,21 @@ fn entry_matches_profile_boundary(catalog_entry: &Entry, expected: &Entry) -> bo
         && catalog_entry.wine_launch == expected.wine_launch
 }
 
-/// Returns `true` ONLY when a warm shared Zygote host VM can faithfully honor the full launch
-/// entry and file handoff without dropping profile mounts, persistent home, or copied file bytes.
-pub fn can_dispatch_to_warm_zygote(entry: &Entry, has_copied_open_file: bool) -> bool {
+/// Returns `true` ONLY when a warm shared Zygote host VM with `host_caps` can faithfully honor
+/// every VM-level capability, storage boundary, and file handoff of `entry` without widening
+/// permissions (`web`, `audio`, `vfs_ro`, `allow_grants`, `clipboard_policy`, `render`, `nvenc`,
+/// `vrbus`, `openvr`) or dropping profile mounts, persistent home, or copied file bytes.
+pub fn can_dispatch_to_warm_zygote(
+    entry: &Entry,
+    has_copied_open_file: bool,
+    host_caps: &crate::zygote::ZygoteHostCaps,
+) -> bool {
     entry.share_group.is_some()
         && !has_copied_open_file
         && entry.mounts.is_empty()
         && entry.home.is_none()
         && entry.home_dir.is_none()
+        && host_caps.matches_entry(entry)
 }
 
 /// Resolves container placement for a [`AppBackend::LinuxContainer`] app BEFORE any direct

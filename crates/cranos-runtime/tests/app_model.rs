@@ -338,10 +338,48 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
         .expect_err("full mount table missing winapp root must fail closed");
     assert!(full_err.contains("full"), "unexpected error: {full_err}");
 
-    // Warm Zygote dispatch guard refuses entries needing profile mounts, persistent homes, or copied files.
-    assert!(!can_dispatch_to_warm_zygote(&ed_entry, false));
-    assert!(!can_dispatch_to_warm_zygote(&ed_entry, true));
-    let plain_shared = make_catalog_chrome(Some("desktop"), None);
-    assert!(can_dispatch_to_warm_zygote(&plain_shared, false));
-    assert!(!can_dispatch_to_warm_zygote(&plain_shared, true));
+    // Warm Zygote dispatch guard refuses entries needing profile mounts, persistent homes,
+    // copied files, OR ANY VM-level capability mismatch against the running host VM.
+    let host_caps = cranos_runtime::zygote::ZygoteHostCaps {
+        web: true,
+        audio: false,
+        vfs_ro: false,
+        allow_grants: true,
+        clipboard_policy: ClipboardPolicy::Manual,
+        render: Some(Backend::Venus),
+        nvenc: false,
+        vrbus: false,
+        openvr: None,
+    };
+    assert!(!can_dispatch_to_warm_zygote(&ed_entry, false, &host_caps));
+    assert!(!can_dispatch_to_warm_zygote(&ed_entry, true, &host_caps));
+    let mut plain_shared = make_catalog_chrome(Some("desktop"), None);
+    plain_shared.audio = false;
+    assert!(can_dispatch_to_warm_zygote(&plain_shared, false, &host_caps));
+    assert!(!can_dispatch_to_warm_zygote(&plain_shared, true, &host_caps));
+
+    // VM-level policy mismatches MUST reject warm reuse (cannot revoke VM rights via guest env).
+    let mut no_grants = plain_shared.clone();
+    no_grants.allow_grants = false;
+    assert!(!can_dispatch_to_warm_zygote(&no_grants, false, &host_caps));
+
+    let mut offline = plain_shared.clone();
+    offline.web = false;
+    assert!(!can_dispatch_to_warm_zygote(&offline, false, &host_caps));
+
+    let mut needs_audio = plain_shared.clone();
+    needs_audio.audio = true;
+    assert!(!can_dispatch_to_warm_zygote(&needs_audio, false, &host_caps));
+
+    let mut clip_auto = plain_shared.clone();
+    clip_auto.clipboard_policy = ClipboardPolicy::Auto;
+    assert!(!can_dispatch_to_warm_zygote(&clip_auto, false, &host_caps));
+
+    let mut no_venus = plain_shared.clone();
+    no_venus.render = None;
+    assert!(!can_dispatch_to_warm_zygote(&no_venus, false, &host_caps));
+
+    let mut vfs_ro = plain_shared.clone();
+    vfs_ro.vfs_ro = true;
+    assert!(!can_dispatch_to_warm_zygote(&vfs_ro, false, &host_caps));
 }

@@ -453,6 +453,33 @@ def test_keepassxc_native_messaging_manifest():
             assert "chrome-extension://oboonakemofpalcgghocfoadofidjkkk/" in data["allowed_origins"]
 
 
+def test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sysroot = root / "sysroot"
+        tree = root / "tree"
+        (sysroot / "usr/share/glib-2.0/schemas").mkdir(parents=True)
+        (sysroot / "usr/share/glib-2.0/schemas/gschemas.compiled").write_bytes(b"GVDB-TEST")
+        (sysroot / "usr/lib/gdk-pixbuf-2.0/2.10.0").mkdir(parents=True)
+        (sysroot / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache").write_text("# cache\n", encoding="utf-8")
+
+        (tree / "usr/share/glib-2.0/schemas").mkdir(parents=True)
+        (tree / "usr/share/glib-2.0/schemas/org.example.gschema.xml").write_text(
+            "<schemalist/>", encoding="utf-8"
+        )
+        (tree / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders").mkdir(parents=True)
+
+        orig_which = arch_pkg.shutil.which
+        arch_pkg.shutil.which = lambda _name: None
+        try:
+            arch_pkg.finalize_runtime_caches(tree, sysroot=sysroot)
+        finally:
+            arch_pkg.shutil.which = orig_which
+
+        assert (tree / "usr/share/glib-2.0/schemas/gschemas.compiled").read_bytes() == b"GVDB-TEST"
+        assert (tree / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache").read_text(encoding="utf-8") == "# cache\n"
+
+
 def main():
     test_desktop_discovery_and_exec_parsing()
     test_path_and_symlink_isolation()
@@ -462,6 +489,7 @@ def main():
     test_audio_shared_group_and_terminal_wrapper()
     test_builtin_kernel_module_is_skipped_cleanly()
     test_keepassxc_native_messaging_manifest()
+    test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache()
     print("PASS test_arch_pkg")
 
 

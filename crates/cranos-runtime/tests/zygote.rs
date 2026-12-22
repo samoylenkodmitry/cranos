@@ -163,3 +163,49 @@ fn zygote_group_table_enforces_readiness_limits_and_independent_lifecycle() {
         )
         .is_ok());
 }
+
+#[test]
+fn zygote_host_caps_captures_vm_policy_and_rejects_mismatched_entries() {
+    use cranos_runtime::clipboard::ClipboardPolicy;
+    use cranos_runtime::linux_app::Entry;
+    use cranos_runtime::render::Backend;
+    use cranos_runtime::zygote::ZygoteHostCaps;
+
+    let host_entry = Entry::new(
+        String::from("shared_chrome_keepassxc"),
+        String::from("zygote"),
+        String::from("Shared: desktop"),
+        true,
+        false,
+        false,
+        None,
+        Some(Backend::Venus),
+        false,
+        false,
+        None,
+        None,
+        None,
+        0,
+        0,
+    )
+    .unwrap()
+    .with_policy(true, Vec::new(), Some(String::from("desktop")))
+    .unwrap();
+
+    let caps = ZygoteHostCaps::from_entry(&host_entry);
+    let grp = ZygoteGroupTable::new_with_caps(
+        String::from("desktop"),
+        String::from("shared_chrome_keepassxc"),
+        1,
+        caps,
+    );
+    assert!(grp.host_caps.matches_entry(&host_entry));
+
+    let mut no_grants = host_entry.clone();
+    no_grants.allow_grants = false;
+    assert!(!grp.host_caps.matches_entry(&no_grants));
+
+    let mut auto_clip = host_entry.clone();
+    auto_clip.clipboard_policy = ClipboardPolicy::Auto;
+    assert!(!grp.host_caps.matches_entry(&auto_clip));
+}

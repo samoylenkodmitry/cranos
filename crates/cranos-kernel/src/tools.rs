@@ -3048,11 +3048,19 @@ pub fn start_custom_guest_entry_for_profile(
         target.home = None;
         target.home_dir = None;
     }
-    if cranos_runtime::app_model::can_dispatch_to_warm_zygote(&target, open_file.is_some())
-        && let Some(ref group) = target.share_group
-        && crate::zygote_bridge::find_ready_group(group, target.image()).is_some()
-        && let Ok((binding, app_id)) =
-            crate::zygote_bridge::enqueue_spawn_entry(group, None, &target, None)
+    if let Some(ref group) = target.share_group
+        && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(
+            group,
+            target.image(),
+            &target,
+            open_file.is_some(),
+        )
+        && let Ok((binding, app_id)) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
+            host_binding,
+            None,
+            &target,
+            None,
+        )
     {
         let _ = crate::live_window::focus_surface(binding.surface);
         return format!(
@@ -3201,26 +3209,43 @@ fn start_guest_inner(
             target.mounts.push(mount);
         }
     }
-    if cranos_runtime::app_model::can_dispatch_to_warm_zygote(&target, open_file.is_some())
-        && let Some(ref group) = target.share_group
-        && let Some(host_binding) = crate::zygote_bridge::find_ready_group(group, target.image())
-    {
-        let grant_path = if let Some((ref host_path, is_dir)) = live_grant {
-            crate::vfs_ro::add_live_grant(host_binding, host_path, is_dir).ok()
-        } else {
-            None
-        };
-        if let Ok((binding, app_id)) = crate::zygote_bridge::enqueue_spawn_entry(
+    if let Some(ref group) = target.share_group
+        && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(
             group,
-            Some(index),
+            target.image(),
             &target,
-            grant_path.as_deref(),
-        ) {
-            let _ = crate::live_window::focus_surface(binding.surface);
-            return format!(
-                "zygote_group={group} app_id={app_id} surface_id={}",
-                binding.surface
-            );
+            open_file.is_some(),
+        )
+    {
+        let grant_result = match live_grant {
+            Some((ref host_path, is_dir)) => {
+                crate::vfs_ro::add_live_grant(host_binding, host_path, is_dir).map(Some)
+            }
+            None => Ok(None),
+        };
+        match grant_result {
+            Ok(grant_path) => {
+                if let Ok((binding, app_id)) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
+                    host_binding,
+                    Some(index),
+                    &target,
+                    grant_path.as_deref(),
+                ) {
+                    let _ = crate::live_window::focus_surface(binding.surface);
+                    return format!(
+                        "zygote_group={group} app_id={app_id} surface_id={}",
+                        binding.surface
+                    );
+                }
+            }
+            Err(reason) => {
+                // Fail closed on policy/path denial (never enqueue an empty spawn without the
+                // requested document); only fall back to cold launch when the warm host exited
+                // mid-flight and no longer holds a VFS lease.
+                if !reason.contains("no active VFS lease") {
+                    return format!("error: {reason}");
+                }
+            }
         }
     }
     let mut jobs = guests();

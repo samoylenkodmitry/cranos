@@ -242,6 +242,15 @@ fn build_dsdt(cfg: &GuestAcpiConfig) -> Vec<u8> {
     dsdt
 }
 
+fn build_facs() -> Vec<u8> {
+    // 64-byte Firmware ACPI Control Structure (ACPI 6.x Table 5.15, 64-byte aligned).
+    let mut facs = vec![0u8; 64];
+    facs[0..4].copy_from_slice(b"FACS");
+    facs[4..8].copy_from_slice(&64u32.to_le_bytes()); // Length
+    facs[32] = 2; // Version = 2 (ACPI 2.0+)
+    facs
+}
+
 fn build_fadt() -> Vec<u8> {
     let mut fadt = sdt_header(b"FACP", 6);
     fadt.resize(276, 0);
@@ -382,6 +391,7 @@ fn align16(v: &mut Vec<u8>) {
 
 /// Generates the full ACPI 2.0+ table blob, RSDP, and QEMU `etc/table-loader` script for OVMF.
 pub fn build_guest_acpi(cfg: &GuestAcpiConfig) -> GuestAcpiBundle {
+    let facs = build_facs();
     let dsdt = build_dsdt(cfg);
     let mut fadt = build_fadt();
     let madt = build_madt(cfg.vcpu_count);
@@ -389,12 +399,19 @@ pub fn build_guest_acpi(cfg: &GuestAcpiConfig) -> GuestAcpiBundle {
     let hpet = build_hpet();
 
     let mut tables = Vec::new();
+    // Place FACS at offset 0 so `loader_allocate("etc/acpi/tables", 64, 1)` guarantees 64-byte alignment.
+    let facs_off = tables.len() as u32;
+    tables.extend_from_slice(&facs);
+    align16(&mut tables);
+
     let dsdt_off = tables.len() as u32;
     tables.extend_from_slice(&dsdt);
     align16(&mut tables);
 
-    // Patch relative DSDT offset into FADT (X_DSDT @ 140 and DSDT @ 40); loader adds base address.
+    // Patch relative FACS and DSDT offsets into FADT; loader adds base address.
+    fadt[36..40].copy_from_slice(&facs_off.to_le_bytes());
     fadt[40..44].copy_from_slice(&dsdt_off.to_le_bytes());
+    fadt[132..140].copy_from_slice(&(facs_off as u64).to_le_bytes());
     fadt[140..148].copy_from_slice(&(dsdt_off as u64).to_le_bytes());
     fadt[9] = 0; // Checksum recomputed by table-loader after pointer relocation.
     let fadt_off = tables.len() as u32;
@@ -414,7 +431,19 @@ pub fn build_guest_acpi(cfg: &GuestAcpiConfig) -> GuestAcpiBundle {
     tables.extend_from_slice(&hpet);
     align16(&mut tables);
 
-    // XSDT pointing to FADT, MADT, MCFG, HPET (relative offsets patched by table-loader).
+    // 32-bit RSDT pointing to FADT, MADT, MCFG, HPET (required by Windows ACPI.SYS alongside XSDT).
+    let mut rsdt = sdt_header(b"RSDT", 1);
+    for off in [fadt_off, madt_off, mcfg_off, hpet_off] {
+        rsdt.extend_from_slice(&off.to_le_bytes());
+    }
+    let rsdt_len = rsdt.len() as u32;
+    rsdt[4..8].copy_from_slice(&rsdt_len.to_le_bytes());
+    rsdt[9] = 0;
+    let rsdt_off = tables.len() as u32;
+    tables.extend_from_slice(&rsdt);
+    align16(&mut tables);
+
+    // 64-bit XSDT pointing to FADT, MADT, MCFG, HPET (relative offsets patched by table-loader).
     let mut xsdt = sdt_header(b"XSDT", 1);
     for off in [fadt_off, madt_off, mcfg_off, hpet_off] {
         xsdt.extend_from_slice(&(off as u64).to_le_bytes());
@@ -425,11 +454,12 @@ pub fn build_guest_acpi(cfg: &GuestAcpiConfig) -> GuestAcpiBundle {
     let xsdt_off = tables.len() as u32;
     tables.extend_from_slice(&xsdt);
 
-    // RSDP v2 (36 bytes): XSDT offset patched by table-loader.
+    // RSDP v2 (36 bytes): both RSDT (offset 16) and XSDT (offset 24) patched by table-loader.
     let mut rsdp = vec![0u8; 36];
     rsdp[0..8].copy_from_slice(b"RSD PTR ");
     rsdp[9..15].copy_from_slice(b"CRANOS");
     rsdp[15] = 2; // ACPI 2.0+
+    rsdp[16..20].copy_from_slice(&rsdt_off.to_le_bytes());
     rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
     rsdp[24..32].copy_from_slice(&(xsdt_off as u64).to_le_bytes());
 
@@ -437,10 +467,20 @@ pub fn build_guest_acpi(cfg: &GuestAcpiConfig) -> GuestAcpiBundle {
     let push_cmd = |dst: &mut Vec<u8>, cmd: [u8; 128]| dst.extend_from_slice(&cmd);
     push_cmd(&mut loader, loader_allocate("etc/acpi/tables", 64, 1));
     push_cmd(&mut loader, loader_allocate("etc/acpi/rsdp", 16, 2));
-    // Relocate DSDT pointers in FADT and recompute FADT checksum.
+    // Relocate FACS & DSDT pointers in FADT and recompute FADT checksum.
+    push_cmd(&mut loader, loader_add_pointer("etc/acpi/tables", "etc/acpi/tables", fadt_off + 36, 4));
     push_cmd(&mut loader, loader_add_pointer("etc/acpi/tables", "etc/acpi/tables", fadt_off + 40, 4));
+    push_cmd(&mut loader, loader_add_pointer("etc/acpi/tables", "etc/acpi/tables", fadt_off + 132, 8));
     push_cmd(&mut loader, loader_add_pointer("etc/acpi/tables", "etc/acpi/tables", fadt_off + 140, 8));
     push_cmd(&mut loader, loader_add_checksum("etc/acpi/tables", fadt_off + 9, fadt_off, fadt_len));
+    // Relocate RSDT entries and recompute RSDT checksum.
+    for i in 0..4u32 {
+        push_cmd(
+            &mut loader,
+            loader_add_pointer("etc/acpi/tables", "etc/acpi/tables", rsdt_off + 36 + i * 4, 4),
+        );
+    }
+    push_cmd(&mut loader, loader_add_checksum("etc/acpi/tables", rsdt_off + 9, rsdt_off, rsdt_len));
     // Relocate XSDT entries and recompute XSDT checksum.
     for i in 0..4u32 {
         push_cmd(
@@ -449,7 +489,8 @@ pub fn build_guest_acpi(cfg: &GuestAcpiConfig) -> GuestAcpiBundle {
         );
     }
     push_cmd(&mut loader, loader_add_checksum("etc/acpi/tables", xsdt_off + 9, xsdt_off, xsdt_len));
-    // Relocate RSDP -> XSDT pointer and compute both RSDP v1 (20 B) and v2 (36 B) checksums.
+    // Relocate RSDP -> RSDT & XSDT pointers and compute both RSDP v1 (20 B) and v2 (36 B) checksums.
+    push_cmd(&mut loader, loader_add_pointer("etc/acpi/rsdp", "etc/acpi/tables", 16, 4));
     push_cmd(&mut loader, loader_add_pointer("etc/acpi/rsdp", "etc/acpi/tables", 24, 8));
     push_cmd(&mut loader, loader_add_checksum("etc/acpi/rsdp", 8, 0, 20));
     push_cmd(&mut loader, loader_add_checksum("etc/acpi/rsdp", 32, 0, 36));
@@ -491,14 +532,18 @@ mod tests {
         let bundle = build_guest_acpi(&cfg);
         assert_eq!(bundle.rsdp.len(), 36);
         assert_eq!(&bundle.rsdp[0..8], b"RSD PTR ");
+        assert_ne!(u32::from_le_bytes(bundle.rsdp[16..20].try_into().unwrap()), 0);
+        assert_ne!(u64::from_le_bytes(bundle.rsdp[24..32].try_into().unwrap()), 0);
+        assert_eq!(&bundle.tables[0..4], b"FACS");
         assert!(bundle.tables.windows(4).any(|w| w == b"DSDT"));
         assert!(bundle.tables.windows(4).any(|w| w == b"FACP"));
         assert!(bundle.tables.windows(4).any(|w| w == b"APIC"));
         assert!(bundle.tables.windows(4).any(|w| w == b"MCFG"));
         assert!(bundle.tables.windows(4).any(|w| w == b"HPET"));
+        assert!(bundle.tables.windows(4).any(|w| w == b"RSDT"));
         assert!(bundle.tables.windows(4).any(|w| w == b"XSDT"));
         assert_eq!(bundle.table_loader.len() % 128, 0);
-        assert!(bundle.table_loader.len() >= 12 * 128);
+        assert!(bundle.table_loader.len() >= 19 * 128);
 
         let e820 = build_fw_cfg_e820(ram);
         assert_eq!(e820.len(), 40);

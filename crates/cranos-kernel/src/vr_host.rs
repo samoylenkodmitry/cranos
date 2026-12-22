@@ -1540,9 +1540,6 @@ impl VrHostState {
                 {
                     if lifted.is_host_window {
                         if let Some([lu, lv]) = mouse.hit {
-                            if mouse.buttons != 0 {
-                                let _ = desktop_bridge::focus_window(grant, lifted.window_id);
-                            }
                             let _ = desktop_bridge::inject_window_pointer(
                                 grant,
                                 lifted.window_id,
@@ -1552,6 +1549,8 @@ impl VrHostState {
                                 mouse.buttons,
                                 mouse.scroll[1],
                             );
+                        } else {
+                            let _ = desktop_bridge::release_window_pointer(grant, lifted.window_id);
                         }
                     } else {
                         let (hit, u, v) = match mouse.hit {
@@ -1565,7 +1564,7 @@ impl VrHostState {
                             }
                             None => (false, 0.0, 0.0),
                         };
-                        if hit && mouse.buttons != 0 {
+                        if hit && mouse.buttons != 0 && !crate::live_window::has_grabbing_v2_popup() {
                             let _ = desktop_bridge::focus_window(grant, lifted.window_id);
                         }
                         let _ = desktop_bridge::inject_mouse(

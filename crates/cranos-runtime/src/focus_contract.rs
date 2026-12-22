@@ -678,6 +678,54 @@ impl GrabDismissGate {
     }
 }
 
+/// Unified button-edge dispatch decision for targeted pointer delivery (`HostWindowId`)
+/// combining [`GrabDismissGate`] with explicit modal redirection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetedButtonAction {
+    /// Dismiss active grabbing popups and consume the press (no focus, no button event).
+    DismissGrabbingPopups,
+    /// Consume the matching release of a press previously consumed for grab dismissal.
+    ConsumeRelease,
+    /// Redirect focus to the active blocking modal window instead of delivering to the target.
+    FocusModal(HostWindowId),
+    /// Focus the target (on press) and deliver the Linux evdev button edge.
+    DeliverButton {
+        host_id: HostWindowId,
+        linux_code: u32,
+        pressed: bool,
+        focus_target: bool,
+    },
+}
+
+/// Evaluates a single targeted window button edge against active grabbing popups and
+/// modal-blocking state so CranVR targeted panel clicks follow the exact same grab-dismissal
+/// rules as physical and desktop pointer input.
+pub fn decide_targeted_window_button(
+    gate: &mut GrabDismissGate,
+    host_id: HostWindowId,
+    button_bit: u8,
+    pressed: bool,
+    has_grabbing_popup: bool,
+    target_is_grabbing_popup: bool,
+    blocking_modal: Option<HostWindowId>,
+) -> TargetedButtonAction {
+    match gate.on_button(button_bit, pressed, has_grabbing_popup, target_is_grabbing_popup) {
+        GrabDismissOutcome::DismissAndConsumePress => TargetedButtonAction::DismissGrabbingPopups,
+        GrabDismissOutcome::ConsumeRelease => TargetedButtonAction::ConsumeRelease,
+        GrabDismissOutcome::Dispatch => {
+            if pressed && let Some(modal) = blocking_modal {
+                return TargetedButtonAction::FocusModal(modal);
+            }
+            TargetedButtonAction::DeliverButton {
+                host_id,
+                linux_code: PointerButtonCode::from_host_index(button_bit).linux_code(),
+                pressed,
+                focus_target: pressed,
+            }
+        }
+    }
+}
+
 /// Resolves the Global System Menu Bar application label from installed launch/session identity,
 /// never preferring a window's document title (which belongs in window chrome and switchers).
 pub fn resolve_global_bar_app_label(

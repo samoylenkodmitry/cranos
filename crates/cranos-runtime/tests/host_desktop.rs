@@ -435,20 +435,64 @@ fn cranvr_host_window_id_overlapping_siblings_move_and_stale_click_after_remap()
     assert_eq!(policy.windows()[0].window_id, id_chrome);
     assert_eq!(policy.windows()[1].window_id, id_kp);
 
-    // Targeted click inside KeePassXC succeeds with matching layout_gen.
+    // Targeted click inside KeePassXC succeeds with matching layout_gen and emits motion + press edge.
     let click = policy
         .inject_window_pointer(grant, id_kp, gen1, 0.5, 0.5, BTN_LEFT, 0.0)
         .expect("targeted window pointer");
     assert_eq!(
         click,
-        HostInputAction::WindowPointer {
+        vec![
+            HostInputAction::WindowPointerMotion {
+                window_id: id_kp,
+                identity: WindowIdentity::HostWindow(h_keepass),
+                local_x: 320,
+                local_y: 240,
+            },
+            HostInputAction::WindowPointerButton {
+                window_id: id_kp,
+                identity: WindowIdentity::HostWindow(h_keepass),
+                local_x: 320,
+                local_y: 240,
+                button: 0,
+                pressed: true,
+            },
+        ]
+    );
+    // Repeated held mask emits motion only (ZERO duplicate button press edges).
+    let held = policy
+        .inject_window_pointer(grant, id_kp, gen1, 0.5, 0.5, BTN_LEFT, 0.0)
+        .expect("held targeted pointer");
+    assert_eq!(
+        held,
+        vec![HostInputAction::WindowPointerMotion {
             window_id: id_kp,
             identity: WindowIdentity::HostWindow(h_keepass),
             local_x: 320,
             local_y: 240,
-            buttons: BTN_LEFT,
-            scroll_delta: 0,
-        }
+        }]
+    );
+    // Release emits single release edge.
+    let rel = policy
+        .inject_window_pointer(grant, id_kp, gen1, 0.5, 0.5, 0, 0.0)
+        .expect("release targeted pointer");
+    assert_eq!(
+        rel,
+        vec![
+            HostInputAction::WindowPointerMotion {
+                window_id: id_kp,
+                identity: WindowIdentity::HostWindow(h_keepass),
+                local_x: 320,
+                local_y: 240,
+            },
+            HostInputAction::WindowPointerButton {
+                window_id: id_kp,
+                identity: WindowIdentity::HostWindow(h_keepass),
+                local_x: 320,
+                local_y: 240,
+                button: 0,
+                pressed: false,
+            },
+        ]
     );
 
     // Move KeePassXC -> bumps layout_gen; stale click with gen1 MUST fail!
@@ -486,4 +530,124 @@ fn cranvr_host_window_id_overlapping_siblings_move_and_stale_click_after_remap()
         policy.inject_window_pointer(grant, id_chrome, gen3, 0.5, 0.5, BTN_LEFT, 0.0),
         Err(BridgeStatus::StaleWindow)
     );
+}
+
+#[test]
+fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent() {
+    use cranos_runtime::focus_contract::{
+        GrabDismissGate, HostWindowId, TargetedButtonAction, decide_targeted_window_button,
+    };
+
+    let mut policy = HostDesktopPolicy::new();
+    let (grant, _) = policy.grant();
+    let h_parent = HostWindowId(2001);
+    policy.sync_windows(&[WindowDescriptor {
+        identity: WindowIdentity::HostWindow(h_parent),
+        title: "Parent Browser".into(),
+        owner: "Linux".into(),
+        bounds: DisplayRectPx {
+            x: 100,
+            y: 80,
+            width: 800,
+            height: 600,
+        },
+        isolated_surface: true,
+    }]);
+    let wid = policy.windows()[0].window_id;
+    let layout_gen = policy.layout_gen();
+
+    struct Sim {
+        policy: HostDesktopPolicy,
+        gate: GrabDismissGate,
+        popup_grabbing: bool,
+        parent_edges: Vec<(u32, bool)>,
+        parent_focus_count: u32,
+        popup_dismissals: u32,
+    }
+    impl Sim {
+        fn send_mask(&mut self, grant: u64, wid: u32, layout_gen: u64, mask: u8) {
+            let actions = self
+                .policy
+                .inject_window_pointer(grant, wid, layout_gen, 0.5, 0.5, mask, 0.0)
+                .expect("targeted packet");
+            for action in actions {
+                if let HostInputAction::WindowPointerButton {
+                    identity: WindowIdentity::HostWindow(hid),
+                    button,
+                    pressed,
+                    ..
+                } = action
+                {
+                    match decide_targeted_window_button(
+                        &mut self.gate,
+                        hid,
+                        button,
+                        pressed,
+                        self.popup_grabbing,
+                        false,
+                        None,
+                    ) {
+                        TargetedButtonAction::DismissGrabbingPopups => {
+                            self.popup_grabbing = false;
+                            self.popup_dismissals += 1;
+                        }
+                        TargetedButtonAction::ConsumeRelease
+                        | TargetedButtonAction::FocusModal(_) => {}
+                        TargetedButtonAction::DeliverButton {
+                            linux_code,
+                            pressed,
+                            focus_target,
+                            ..
+                        } => {
+                            if focus_target {
+                                self.parent_focus_count += 1;
+                            }
+                            self.parent_edges.push((linux_code, pressed));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sim = Sim {
+        policy,
+        gate: GrabDismissGate::new(),
+        popup_grabbing: true,
+        parent_edges: Vec::new(),
+        parent_focus_count: 0,
+        popup_dismissals: 0,
+    };
+
+    // First click sequence (0, 1, 1, 0) while grabbed popup is open:
+    // dismisses popup once and delivers ZERO button edges and ZERO focus to the lifted parent!
+    for mask in [0u8, 1, 1, 0] {
+        sim.send_mask(grant, wid, layout_gen, mask);
+    }
+    assert!(!sim.popup_grabbing);
+    assert_eq!(sim.popup_dismissals, 1);
+    assert_eq!(sim.parent_focus_count, 0);
+    assert!(sim.parent_edges.is_empty());
+    assert!(!sim.gate.has_suppressed_buttons());
+
+    // Next click sequence (1, 1, 0) now delivers EXACTLY one press (with focus) + one release!
+    for mask in [1u8, 1, 0] {
+        sim.send_mask(grant, wid, layout_gen, mask);
+    }
+    assert_eq!(sim.parent_focus_count, 1);
+    assert_eq!(sim.parent_edges, vec![(272, true), (272, false)]);
+
+    // Revoking grant while trigger is held releases button cleanly and prevents sticky state.
+    sim.send_mask(grant, wid, layout_gen, 1);
+    assert_eq!(sim.parent_edges.len(), 3);
+    let revoke_actions = sim.policy.revoke();
+    assert!(revoke_actions.iter().any(|a| matches!(
+        a,
+        HostInputAction::WindowPointerButton {
+            window_id,
+            button: 0,
+            pressed: false,
+            ..
+        } if *window_id == wid
+    )));
 }

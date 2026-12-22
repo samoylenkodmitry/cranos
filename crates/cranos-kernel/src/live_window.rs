@@ -6,8 +6,8 @@ use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
-    GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode, WindowKind,
-    resolve_global_bar_app_label,
+    GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
+    TargetedButtonAction, WindowKind, decide_targeted_window_button, resolve_global_bar_app_label,
 };
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
@@ -374,6 +374,8 @@ static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWin
 });
 
 static GRAB_DISMISS_GATE: SpinMutex<GrabDismissGate> = SpinMutex::new(GrabDismissGate::new());
+static GRAB_DISMISS_GATE_VR_TARGETED: SpinMutex<GrabDismissGate> =
+    SpinMutex::new(GrabDismissGate::new());
 
 /// Bit flags carried by `HC_SURFACE_META` (`0xC4A0_0021`).
 pub const SURFACE_META_CSD: u64 = 1 << 0;
@@ -819,6 +821,114 @@ pub fn intercept_grabbing_popup_mouse_button(button: u8, pressed: bool, lx: f32,
         }
         GrabDismissOutcome::ConsumeRelease => true,
     }
+}
+
+/// Returns `true` when any v2 popup currently holds an active pointer grab.
+pub fn has_grabbing_v2_popup() -> bool {
+    V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .any(|w| matches!(w.kind, WindowKind::Popup) && w.grab_input)
+}
+
+fn map_v2_targeted_coords(host_id: HostWindowId, local_x: i32, local_y: i32) -> Option<(u32, u32)> {
+    let st = V2_HOST_WINDOWS.lock();
+    let w = st.windows.iter().find(|w| w.host_id == host_id)?;
+    let chrome = if w.csd || !matches!(w.kind, WindowKind::Normal | WindowKind::Dialog) {
+        0.0
+    } else {
+        TITLE_BAR_H + 1.0
+    };
+    let vw = w.rect.w.max(1.0);
+    let vh = (w.rect.h - chrome).max(1.0);
+    let fw = w.frame_geom_w.max(1);
+    let fh = w.frame_geom_h.max(1);
+    let body_y = (local_y as f32 - chrome).max(0.0);
+    let x = ((local_x.max(0) as f32 * fw as f32 / vw) as u32).min(fw.saturating_sub(1));
+    let y = ((body_y * fh as f32 / vh) as u32).min(fh.saturating_sub(1));
+    Some((x, y))
+}
+
+/// Delivers targeted motion coordinates to v2 window `host_id` (used by CranVR lifted panels).
+pub fn pointer_v2_targeted_motion(host_id: HostWindowId, local_x: i32, local_y: i32) {
+    if let Some((x, y)) = map_v2_targeted_coords(host_id, local_x, local_y) {
+        let _ = push_v2_event_by_host_id(host_id, MOTION, x, y, 0);
+    }
+}
+
+/// Delivers a targeted pointer button edge to v2 window `host_id`, enforcing the exact same
+/// grabbing-popup dismissal and modal-redirection contract as host-level `pointer_v2`.
+/// Returns `true` when the button edge was delivered to `host_id`.
+pub fn pointer_v2_targeted_button(
+    host_id: HostWindowId,
+    button: u8,
+    pressed: bool,
+) -> bool {
+    let (has_grab, target_is_grab, blocking_modal) = {
+        let st = V2_HOST_WINDOWS.lock();
+        let any = st
+            .windows
+            .iter()
+            .any(|w| matches!(w.kind, WindowKind::Popup) && w.grab_input);
+        let inside = st.windows.iter().any(|w| {
+            w.host_id == host_id && matches!(w.kind, WindowKind::Popup) && w.grab_input
+        });
+        let modal = st
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.modal_scope == ModalScope::Window(host_id))
+            .map(|w| w.host_id);
+        (any, inside, modal)
+    };
+    match decide_targeted_window_button(
+        &mut *GRAB_DISMISS_GATE_VR_TARGETED.lock(),
+        host_id,
+        button.min(15),
+        pressed,
+        has_grab,
+        target_is_grab,
+        blocking_modal,
+    ) {
+        TargetedButtonAction::DismissGrabbingPopups => {
+            let _ = dismiss_grabbing_v2_popups(Some(host_id));
+            false
+        }
+        TargetedButtonAction::ConsumeRelease => false,
+        TargetedButtonAction::FocusModal(modal_child) => {
+            set_v2_focus(Some(modal_child));
+            false
+        }
+        TargetedButtonAction::DeliverButton {
+            host_id,
+            linux_code,
+            pressed,
+            focus_target,
+        } => {
+            if focus_target {
+                set_v2_focus(Some(host_id));
+            }
+            let _ = push_v2_event_by_host_id(
+                host_id,
+                BUTTON,
+                linux_code,
+                u32::from(pressed),
+                0,
+            );
+            true
+        }
+    }
+}
+
+/// Delivers targeted vertical scroll wheel notches to v2 window `host_id`.
+pub fn pointer_v2_targeted_wheel(host_id: HostWindowId, scroll_delta: i8) {
+    if scroll_delta == 0 {
+        return;
+    }
+    let code = if scroll_delta > 0 { 4 } else { 5 };
+    let count = u32::from(scroll_delta.unsigned_abs()).clamp(1, 32);
+    let _ = push_v2_event_by_host_id(host_id, WHEEL, code, count, 0);
 }
 
 /// Updates v2 shell focus to `next` (or blurs previous v2 focus when `next` is `None`).

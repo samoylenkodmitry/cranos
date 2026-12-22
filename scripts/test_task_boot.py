@@ -158,7 +158,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
           audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
           console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
           before_start=None, extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False,
-          allow_reboot=False):
+          allow_reboot=False, fast_forward_idle=True):
     code, template = ovmf_paths()
     variables = tmp / "vars.fd"
     shutil.copyfile(template, variables)
@@ -182,7 +182,10 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         # per guest second before a DHCP retry. Let QEMU advance to the
         # next timer when the guest halts. Regular TCG and KVM keep SMP.
         cpus = 1
-        accel.extend(["-icount", "shift=0,sleep=off"])
+        # A short watchdog can expire between a guest halt and the first
+        # host request. Those tests need idle time to follow the host clock.
+        sleep = "off" if fast_forward_idle else "on"
+        accel.extend(["-icount", f"shift=0,sleep={sleep}"])
     esp_limit = f",throttling.bps-read={int(esp_read_bps)}" if esp_read_bps else ""
     esp_ro = ",readonly=on" if esp_readonly else ""
     cmd = [

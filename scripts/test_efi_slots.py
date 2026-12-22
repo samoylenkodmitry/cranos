@@ -106,14 +106,16 @@ def post(client, route, expected=200, **body):
     return json.loads(result)
 
 
-def boot(tmp, image, check_boot, readonly=False, volumes=(), extra_devices=(), allow_reboot=False):
+def boot(tmp, image, check_boot, readonly=False, volumes=(), extra_devices=(), allow_reboot=False,
+         fast_forward_idle=True):
     def exercise(port):
         client = CranosClient("127.0.0.1", port)
         info = json.loads(client.get("/boot/slots")[0])
         check_boot(client, info)
 
     probe(tmp, image, virtual_clock=True, esp_readonly=readonly, exercise=exercise,
-          volumes=volumes, extra_devices=extra_devices, allow_reboot=allow_reboot)
+          volumes=volumes, extra_devices=extra_devices, allow_reboot=allow_reboot,
+          fast_forward_idle=fast_forward_idle)
 
 
 def expect(info, slot, generation, digest, tries=0, trial=False):
@@ -402,7 +404,10 @@ def watchdog_explicit_policy(efi, kernel):
             assert after["hw_watchdog_armed"] is True, after
             assert after["hw_watchdog_timeout_secs"] == 20, after
 
-        boot(tmp, image, verify_promote_keeps_explicit, extra_devices=WDT_DEVICES)
+        # The host must reach /boot/slots before the guest idle timeout.
+        # Keep both short watchdogs active while the host schedules its requests.
+        boot(tmp, image, verify_promote_keeps_explicit, extra_devices=WDT_DEVICES,
+             fast_forward_idle=False)
         # Next boot into Stable Gen 1 still honors explicit 20s watchdog (and ignores TRIALWDT).
         def verify_stable_explicit(client, info):
             expect(info, "Stable", 1, digest, tries=0, trial=False)
@@ -412,7 +417,8 @@ def watchdog_explicit_policy(efi, kernel):
             assert info["hw_watchdog_armed"] is True, info
             assert info["hw_watchdog_timeout_secs"] == 20, info
 
-        boot(tmp, image, verify_stable_explicit, extra_devices=WDT_DEVICES)
+        boot(tmp, image, verify_stable_explicit, extra_devices=WDT_DEVICES,
+             fast_forward_idle=False)
         print("PASS explicit ESP watchdog preserved 20s clamp and stayed armed across Slot B promotion", flush=True)
 
 

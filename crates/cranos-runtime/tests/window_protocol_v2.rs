@@ -338,6 +338,84 @@ fn popup_clamp_modal_scope_budget_cap_and_targeted_poll_v2() {
 }
 
 #[test]
+fn meta_update_toggles_modal_scope_rejects_cycles_and_cancelled_close_keeps_window_live() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let mut next_host = 500u64;
+    let mut alloc = || {
+        let id = HostWindowId(next_host);
+        next_host += 1;
+        id
+    };
+
+    let owner_m = zero_meta(MetaOpV2::Map, 1);
+    let MetaResultV2::Mapped {
+        host_id: h_owner,
+        host_token: t_owner,
+    } = table.handle_meta(&owner_m, &mut alloc)
+    else {
+        panic!("map owner");
+    };
+
+    let sibling_m = zero_meta(MetaOpV2::Map, 2);
+    let MetaResultV2::Mapped {
+        host_id: h_sib,
+        host_token: t_sib,
+    } = table.handle_meta(&sibling_m, &mut alloc)
+    else {
+        panic!("map sibling");
+    };
+
+    // Map dialog initially non-modal, then promote to Window(owner) via OP_UPDATE.
+    let mut dlg_m = zero_meta(MetaOpV2::Map, 3);
+    dlg_m.parent_local_id = 1;
+    dlg_m.kind = 1;
+    dlg_m.modal_scope = 0;
+    let MetaResultV2::Mapped {
+        host_id: h_dlg,
+        host_token: t_dlg,
+    } = table.handle_meta(&dlg_m, &mut alloc)
+    else {
+        panic!("map dialog");
+    };
+    assert_eq!(table.by_host_id(h_dlg).unwrap().modal_scope, ModalScope::None);
+
+    let mut dlg_upd = zero_meta(MetaOpV2::Update, 3);
+    dlg_upd.host_token = t_dlg;
+    dlg_upd.parent_local_id = 1;
+    dlg_upd.kind = 1;
+    dlg_upd.modal_scope = 1;
+    assert_eq!(table.handle_meta(&dlg_upd, &mut alloc), MetaResultV2::Updated(h_dlg));
+    assert_eq!(table.by_host_id(h_dlg).unwrap().modal_scope, ModalScope::Window(h_owner));
+
+    // Reject parent cycle (owner -> dialog while dialog -> owner) and reject modal without parent.
+    let mut cycle_upd = zero_meta(MetaOpV2::Update, 1);
+    cycle_upd.host_token = t_owner;
+    cycle_upd.parent_local_id = 3;
+    assert_eq!(table.handle_meta(&cycle_upd, &mut alloc), MetaResultV2::Rejected);
+
+    let mut orphan_modal = zero_meta(MetaOpV2::Update, 3);
+    orphan_modal.host_token = t_dlg;
+    orphan_modal.parent_local_id = 0;
+    orphan_modal.modal_scope = 1;
+    assert_eq!(table.handle_meta(&orphan_modal, &mut alloc), MetaResultV2::Rejected);
+    assert_eq!(table.by_host_id(h_dlg).unwrap().modal_scope, ModalScope::Window(h_owner));
+
+    // Cancelled individual close on sibling: CLOSE_REQUEST is queued and delivered, yet sibling
+    // stays mapped until an explicit OP_UNMAP arrives.
+    assert!(table.push_event(h_sib, CLOSE_REQUEST, 0, 0, SCALE_1X_MILLI, 0));
+    let ev = table.poll_event();
+    assert_eq!((ev.kind(), ev.local_win_id(), ev.r8), (CLOSE_REQUEST, 2, t_sib));
+    assert!(table.by_host_id(h_sib).is_some(), "cancelled close must leave window mapped");
+
+    // Unmapping dialog leaves owner and sibling mapped cleanly.
+    let mut dlg_unmap = zero_meta(MetaOpV2::Unmap, 3);
+    dlg_unmap.host_token = t_dlg;
+    assert_eq!(table.handle_meta(&dlg_unmap, &mut alloc), MetaResultV2::Unmapped(h_dlg));
+    assert!(table.by_host_id(h_owner).is_some());
+    assert!(table.by_host_id(h_sib).is_some());
+}
+
+#[test]
 fn independent_frame_pacing_leaves_static_sibling_untouched_across_120_animated_commits() {
     let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
     let mut next_host = 200u64;

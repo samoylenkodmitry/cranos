@@ -691,13 +691,47 @@ impl WindowSurfaceTableV2 {
                 MetaResultV2::Mapped { host_id, host_token }
             }
             MetaOpV2::Update => {
-                let Some(win) = self
+                let Some(target_idx) = self
                     .windows
-                    .iter_mut()
-                    .find(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                    .iter()
+                    .position(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
                 else {
                     return MetaResultV2::Rejected;
                 };
+                let target_host_id = self.windows[target_idx].host_id;
+                let new_parent_host_id = if meta.parent_local_id != 0 {
+                    let Some(parent) = self.by_local_id(meta.parent_local_id) else {
+                        return MetaResultV2::Rejected;
+                    };
+                    if parent.host_id == target_host_id {
+                        return MetaResultV2::Rejected;
+                    }
+                    // Reject parent updates that would introduce an ancestor cycle.
+                    let mut cur = parent.parent_host_id;
+                    let mut steps = 0usize;
+                    while let Some(anc) = cur {
+                        if anc == target_host_id || steps > self.windows.len() {
+                            return MetaResultV2::Rejected;
+                        }
+                        cur = self.by_host_id(anc).and_then(|w| w.parent_host_id);
+                        steps += 1;
+                    }
+                    Some(parent.host_id)
+                } else {
+                    None
+                };
+                let new_modal_scope = match meta.modal_scope {
+                    1 => match new_parent_host_id {
+                        Some(pid) => ModalScope::Window(pid),
+                        None => return MetaResultV2::Rejected,
+                    },
+                    2 => ModalScope::Run(crate::focus_contract::RunId(u64::from(meta.launch_id))),
+                    _ => ModalScope::None,
+                };
+                let win = &mut self.windows[target_idx];
+                win.parent_host_id = new_parent_host_id;
+                win.kind = meta.decoded_kind();
+                win.modal_scope = new_modal_scope;
                 let new_title = meta.title_str();
                 if !new_title.is_empty() {
                     win.title = new_title;
@@ -728,6 +762,14 @@ impl WindowSurfaceTableV2 {
                     return MetaResultV2::Rejected;
                 };
                 let removed = self.windows.remove(pos);
+                for child in &mut self.windows {
+                    if child.parent_host_id == Some(removed.host_id) {
+                        child.parent_host_id = None;
+                    }
+                    if child.modal_scope == ModalScope::Window(removed.host_id) {
+                        child.modal_scope = ModalScope::None;
+                    }
+                }
                 self.release_window_bytes(&removed);
                 self.poll_queue
                     .retain(|ev| !(ev.local_win_id() == removed.local_win_id && ev.r8 == removed.host_token));

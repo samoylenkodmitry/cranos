@@ -222,6 +222,8 @@ struct surface_state {
     struct wl_resource *xdg_surface;
     struct wl_resource *xdg_toplevel;
     struct wl_resource *xdg_decoration;
+    struct wl_resource *xdg_dialog;
+    int is_modal;
     int csd_mode;
     struct wl_resource *xdg_popup;
     struct surface_state *popup_parent;
@@ -380,7 +382,11 @@ static uint32_t now_msec(void) {
     return (uint32_t)((uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL);
 }
 
-#if defined(__x86_64__)
+#if defined(CRANOS_TEST_VMMCALL)
+static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride);
+static uint64_t cranos_vmmcall_poll_v2(uint64_t *out_rdx, uint64_t *out_r8,
+                                       uint64_t *out_r9, uint64_t *out_r10);
+#elif defined(__x86_64__)
 static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     __asm__ volatile("vmmcall" : "+a"(op) : "b"(ptr), "c"(dims), "d"(stride) : "memory");
     return op;
@@ -1544,7 +1550,10 @@ static void wm_v2_fill_meta(struct surface_state *s, uint32_t op, uint64_t seria
     } else {
         meta->kind = CRANOS_WIN_KIND_NORMAL;
     }
-    meta->modal_scope = CRANOS_MODAL_NONE;
+    meta->modal_scope =
+        (s->is_modal && !s->xdg_popup && s->toplevel_parent && s->toplevel_parent->v2_mapped)
+            ? CRANOS_MODAL_PARENT_WINDOW
+            : CRANOS_MODAL_NONE;
     uint32_t flags = 0;
     if (s->csd_mode || s->xdg_popup)
         flags |= CRANOS_META_FLAG_CSD;
@@ -2944,6 +2953,11 @@ static void surface_destroy_handler(struct wl_resource *res) {
                       ((s->mapped && (s->xdg_toplevel != NULL || s->xdg_popup != NULL || s->parent != NULL)) ||
                        (s->xdg_toplevel != NULL && !wl_list_empty(&s->children)));
 
+    if (s->xdg_dialog) {
+        wl_resource_set_user_data(s->xdg_dialog, NULL);
+        s->xdg_dialog = NULL;
+    }
+    s->is_modal = 0;
     if (s->xdg_toplevel) {
         wl_resource_set_user_data(s->xdg_toplevel, NULL);
         s->xdg_toplevel = NULL;
@@ -2979,8 +2993,10 @@ static void surface_destroy_handler(struct wl_resource *res) {
     wl_list_for_each(other, &srv->surfaces, all_link) {
         if (other->popup_parent == s)
             other->popup_parent = NULL;
-        if (other->toplevel_parent == s)
+        if (other->toplevel_parent == s) {
             other->toplevel_parent = NULL;
+            other->is_modal = 0;
+        }
     }
     wm_v2_unmap_surface(s);
 
@@ -3068,6 +3084,11 @@ static void surface_set_input_region(struct wl_client *c, struct wl_resource *r,
 static void send_xdg_configure(struct surface_state *s) {
     if (!s->xdg_surface)
         return;
+    if (s->xdg_dialog) {
+        wl_resource_set_user_data(s->xdg_dialog, NULL);
+        s->xdg_dialog = NULL;
+    }
+    s->is_modal = 0;
     if (s->xdg_toplevel) {
         struct wl_array states;
         wl_array_init(&states);
@@ -4484,7 +4505,10 @@ static void toplevel_set_parent(struct wl_client *c, struct wl_resource *r, stru
     struct surface_state *s = wl_resource_get_user_data(r);
     if (!s)
         return;
-    s->toplevel_parent = p ? wl_resource_get_user_data(p) : NULL;
+    struct surface_state *parent = p ? wl_resource_get_user_data(p) : NULL;
+    if (parent == s)
+        return;
+    s->toplevel_parent = parent;
     if (s->v2_mapped)
         (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
 }
@@ -4587,6 +4611,11 @@ static void xdg_toplevel_destroy_handler(struct wl_resource *res) {
         int was_visible = window_ready(s);
         struct server_state *srv = s->server;
         wm_v2_unmap_surface(s);
+        if (s->xdg_dialog) {
+            wl_resource_set_user_data(s->xdg_dialog, NULL);
+            s->xdg_dialog = NULL;
+        }
+        s->is_modal = 0;
         s->xdg_toplevel = NULL;
         s->mapped = 0;
         if (!srv->wm_v2 && srv->switch_windows && !srv->shutting_down && srv->focused_surface == s)
@@ -4701,6 +4730,119 @@ static void bind_xdg_deco_mgr(struct wl_client *client, void *data, uint32_t ver
         return;
     }
     wl_resource_set_implementation(res, &xdg_deco_mgr_impl, data, NULL);
+}
+
+/* ---- xdg_wm_dialog_v1 / xdg_dialog_v1 (Wayland staging modal dialog protocol) ---- */
+
+struct cranos_xdg_dialog_v1_interface {
+    void (*destroy)(struct wl_client *client, struct wl_resource *resource);
+    void (*set_modal)(struct wl_client *client, struct wl_resource *resource);
+    void (*unset_modal)(struct wl_client *client, struct wl_resource *resource);
+};
+
+struct cranos_xdg_wm_dialog_v1_interface {
+    void (*destroy)(struct wl_client *client, struct wl_resource *resource);
+    void (*get_xdg_dialog)(struct wl_client *client, struct wl_resource *resource,
+                           uint32_t id, struct wl_resource *toplevel);
+};
+
+static const struct wl_interface *cranos_xdg_dialog_empty_types[] = { NULL };
+
+static const struct wl_message cranos_xdg_dialog_v1_requests[] = {
+    { "destroy", "", cranos_xdg_dialog_empty_types },
+    { "set_modal", "", cranos_xdg_dialog_empty_types },
+    { "unset_modal", "", cranos_xdg_dialog_empty_types },
+};
+
+static const struct wl_interface cranos_xdg_dialog_v1_interface_def = {
+    "xdg_dialog_v1", 1,
+    3, cranos_xdg_dialog_v1_requests,
+    0, NULL,
+};
+
+static const struct wl_interface *cranos_xdg_wm_dialog_get_types[] = {
+    &cranos_xdg_dialog_v1_interface_def,
+    &xdg_toplevel_interface,
+};
+
+static const struct wl_message cranos_xdg_wm_dialog_v1_requests[] = {
+    { "destroy", "", cranos_xdg_dialog_empty_types },
+    { "get_xdg_dialog", "no", cranos_xdg_wm_dialog_get_types },
+};
+
+static const struct wl_interface cranos_xdg_wm_dialog_v1_interface_def = {
+    "xdg_wm_dialog_v1", 1,
+    2, cranos_xdg_wm_dialog_v1_requests,
+    0, NULL,
+};
+
+static void xdg_dialog_destroy_handler(struct wl_resource *res) {
+    struct surface_state *s = wl_resource_get_user_data(res);
+    if (s && s->xdg_dialog == res) {
+        int was_modal = s->is_modal;
+        s->xdg_dialog = NULL;
+        s->is_modal = 0;
+        if (was_modal && s->v2_mapped)
+            (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
+    }
+}
+
+static void xdg_dialog_set_modal(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    struct surface_state *s = wl_resource_get_user_data(res);
+    if (!s)
+        return;
+    s->is_modal = 1;
+    if (s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
+}
+
+static void xdg_dialog_unset_modal(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    struct surface_state *s = wl_resource_get_user_data(res);
+    if (!s)
+        return;
+    s->is_modal = 0;
+    if (s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0);
+}
+
+static const struct cranos_xdg_dialog_v1_interface xdg_dialog_v1_impl = {
+    .destroy = destroy_resource_cb,
+    .set_modal = xdg_dialog_set_modal,
+    .unset_modal = xdg_dialog_unset_modal,
+};
+
+static void xdg_wm_dialog_get_xdg_dialog(struct wl_client *client, struct wl_resource *res,
+                                         uint32_t id, struct wl_resource *toplevel) {
+    struct surface_state *s = wl_resource_get_user_data(toplevel);
+    if (s && s->xdg_dialog) {
+        wl_resource_post_error(res, 0, "xdg_toplevel already has an xdg_dialog_v1 object");
+        return;
+    }
+    struct wl_resource *dr = wl_resource_create(client, &cranos_xdg_dialog_v1_interface_def, 1, id);
+    if (!dr) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    if (s)
+        s->xdg_dialog = dr;
+    wl_resource_set_implementation(dr, &xdg_dialog_v1_impl, s, xdg_dialog_destroy_handler);
+}
+
+static const struct cranos_xdg_wm_dialog_v1_interface xdg_wm_dialog_v1_impl = {
+    .destroy = destroy_resource_cb,
+    .get_xdg_dialog = xdg_wm_dialog_get_xdg_dialog,
+};
+
+static void bind_xdg_wm_dialog_v1(struct wl_client *client, void *data, uint32_t ver, uint32_t id) {
+    (void)ver;
+    struct wl_resource *res = wl_resource_create(client, &cranos_xdg_wm_dialog_v1_interface_def, 1, id);
+    if (!res) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(res, &xdg_wm_dialog_v1_impl, data, NULL);
 }
 
 // Anchor and gravity use the same nine xdg-shell directions.
@@ -5751,6 +5893,7 @@ int main(int argc, char **argv) {
     srv.last_meta_wins = -1;
     wl_global_create(srv.display, &xdg_wm_base_interface, 2, &srv, bind_wm_base);
     wl_global_create(srv.display, &zxdg_decoration_manager_v1_interface, 1, &srv, bind_xdg_deco_mgr);
+    wl_global_create(srv.display, &cranos_xdg_wm_dialog_v1_interface_def, 1, &srv, bind_xdg_wm_dialog_v1);
     wl_global_create(srv.display, &wp_viewporter_interface, 1, &srv, bind_viewporter);
     wl_global_create(srv.display, &zwp_linux_dmabuf_v1_interface, 4, &srv, bind_dmabuf);
 

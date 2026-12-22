@@ -1,8 +1,10 @@
 use cranos_runtime::focus_contract::{
-    ActivationTarget, AppCapabilities, GrabDismissGate, GrabDismissOutcome, KeyDownDecision,
-    KeyDownInput, KeyRecipient, KeyRecipientTracker, KeyUpDecision, MenuClickToken, MenuOwnerId,
-    ModalScope, NotificationClickResult, NotificationId, PointerButtonCode, ShellFocusState,
-    WindowKind, release_chord, resolve_global_bar_app_label,
+    ActivationTarget, AppCapabilities, GrabDismissGate, GrabDismissOutcome, HostWindowId,
+    KeyDownDecision, KeyDownInput, KeyRecipient, KeyRecipientTracker, KeyUpDecision,
+    MenuClickToken, MenuOwnerId, ModalScope, NotificationClickResult, NotificationId,
+    PointerButtonCode, ShellFocusState, V2WindowEntry, WindowKind, build_v2_dock_tasks,
+    capture_focused_owner_chain, compute_dock_layout, release_chord, resolve_blocking_modal,
+    resolve_global_bar_app_label, resolve_v2_focus_after_sync,
 };
 
 #[test]
@@ -417,4 +419,176 @@ fn a_guest_key_release_also_releases_the_held_modifiers_once() {
 
     let mut held = [true; 3];
     assert!(release_chord(20, &mut held).eq([20, 42, 29, 56]));
+}
+
+fn v2_win(
+    id: u64,
+    parent: Option<u64>,
+    kind: WindowKind,
+    modal_scope: ModalScope,
+    app: &str,
+    title: &str,
+) -> V2WindowEntry {
+    V2WindowEntry {
+        host_id: HostWindowId(id),
+        parent_host_id: parent.map(HostWindowId),
+        kind,
+        modal_scope,
+        app_label: String::from(app),
+        title: String::from(title),
+    }
+}
+
+#[test]
+fn v2_modal_close_restores_owner_over_later_sibling_and_dock_raises_active_modal() {
+    let owner = HostWindowId(1000);
+    let sibling = HostWindowId(1001);
+    let modal = HostWindowId(1002);
+
+    // Owner A mapped, later sibling B mapped above A, then modal M on A is focused.
+    let before = vec![
+        v2_win(1000, None, WindowKind::Normal, ModalScope::None, "Editor", "Note 1"),
+        v2_win(1001, None, WindowKind::Normal, ModalScope::None, "Editor", "Note 2"),
+        v2_win(1002, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Save Changes?"),
+    ];
+
+    // Dock entries cover only ordinary top-level windows (A and B, never modal M).
+    let tasks = build_v2_dock_tasks(&before, Some(modal), 9);
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0].host_id, owner);
+    assert_eq!(tasks[0].effective_target_id, modal);
+    assert!(tasks[0].blocked_by_modal);
+    assert!(tasks[0].focused, "owner Dock task highlights while its modal holds focus");
+    assert_eq!(tasks[0].dock_label, "Note 1");
+    assert_eq!(tasks[1].host_id, sibling);
+    assert_eq!(tasks[1].effective_target_id, sibling);
+    assert!(!tasks[1].blocked_by_modal);
+    assert!(!tasks[1].focused);
+    assert_eq!(tasks[1].dock_label, "Note 2");
+
+    // Selecting blocked owner A resolves directly to active modal M.
+    assert_eq!(resolve_blocking_modal(&before, owner), modal);
+
+    // Capture focused owner chain BEFORE removal, then remove modal M.
+    let chain = capture_focused_owner_chain(&before, Some(modal));
+    assert_eq!(chain, vec![owner]);
+    let after_modal_close = vec![before[0].clone(), before[1].clone()];
+    // Even though sibling B sits above owner A in z-order, closing modal M restores focus to owner A!
+    assert_eq!(
+        resolve_v2_focus_after_sync(&after_modal_close, Some(modal), &chain, &[]),
+        Some(owner)
+    );
+    let tasks_after = build_v2_dock_tasks(&after_modal_close, Some(owner), 9);
+    assert_eq!(tasks_after.len(), 2);
+    assert!(!tasks_after[0].blocked_by_modal);
+    assert_eq!(tasks_after[0].effective_target_id, owner);
+    assert!(tasks_after[0].focused);
+}
+
+#[test]
+fn v2_nested_and_stacked_modals_respect_remaining_modal_and_avoid_background_focus_theft() {
+    let owner = HostWindowId(1000);
+    let sibling = HostWindowId(1001);
+    let modal1 = HostWindowId(1002);
+    let modal2 = HostWindowId(1003);
+
+    // Case 1: Two modals stacked on owner A (M1 blocks A, M2 blocks A). Closing M2 must focus M1.
+    let stacked = vec![
+        v2_win(1000, None, WindowKind::Normal, ModalScope::None, "Editor", "Draft"),
+        v2_win(1001, None, WindowKind::Normal, ModalScope::None, "Calc", "Calculator"),
+        v2_win(1002, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Find"),
+        v2_win(1003, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Confirm"),
+    ];
+    let chain_m2 = capture_focused_owner_chain(&stacked, Some(modal2));
+    assert_eq!(chain_m2, vec![owner]);
+    let after_m2 = vec![stacked[0].clone(), stacked[1].clone(), stacked[2].clone()];
+    assert_eq!(
+        resolve_v2_focus_after_sync(&after_m2, Some(modal2), &chain_m2, &[]),
+        Some(modal1),
+        "remaining modal on owner must take focus instead of blocked owner"
+    );
+
+    // Case 2: Nested modal M2 -> M1 -> A; both M2 and M1 unmap in one tick -> restores nearest surviving owner A.
+    let nested = vec![
+        v2_win(1000, None, WindowKind::Normal, ModalScope::None, "Editor", "Draft"),
+        v2_win(1001, None, WindowKind::Normal, ModalScope::None, "Calc", "Calculator"),
+        v2_win(1002, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Prefs"),
+        v2_win(1003, Some(1002), WindowKind::Dialog, ModalScope::Window(modal1), "Editor", "Confirm"),
+    ];
+    assert_eq!(resolve_blocking_modal(&nested, owner), modal2);
+    let chain_nested = capture_focused_owner_chain(&nested, Some(modal2));
+    assert_eq!(chain_nested, vec![modal1, owner]);
+    let after_both = vec![nested[0].clone(), nested[1].clone()];
+    assert_eq!(
+        resolve_v2_focus_after_sync(&after_both, Some(modal2), &chain_nested, &[]),
+        Some(owner)
+    );
+
+    // Case 3: Background modal M1 closes while sibling B is focused -> ZERO focus theft!
+    let bg_before = vec![
+        v2_win(1000, None, WindowKind::Normal, ModalScope::None, "Editor", "Draft"),
+        v2_win(1002, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Prefs"),
+        v2_win(1001, None, WindowKind::Normal, ModalScope::None, "Calc", "Calculator"),
+    ];
+    let chain_sib = capture_focused_owner_chain(&bg_before, Some(sibling));
+    let bg_after = vec![bg_before[0].clone(), bg_before[2].clone()];
+    assert_eq!(
+        resolve_v2_focus_after_sync(&bg_after, Some(sibling), &chain_sib, &[]),
+        Some(sibling),
+        "closing a background modal must never steal focus from the active sibling"
+    );
+
+    // Case 4: Closing sibling B while only blocked owner A + modal M1 remain redirects to M1.
+    let only_owner_and_modal = vec![
+        v2_win(1002, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Prefs"),
+        v2_win(1000, None, WindowKind::Normal, ModalScope::None, "Editor", "Draft"),
+    ];
+    assert_eq!(
+        resolve_v2_focus_after_sync(&only_owner_and_modal, Some(sibling), &[], &[]),
+        Some(modal1)
+    );
+
+    // Case 5: Native window has focus (`prev_focused == None`); background modal M1 closes -> stays None (no focus theft!).
+    assert_eq!(
+        resolve_v2_focus_after_sync(&bg_after, None, &[], &[]),
+        None,
+        "closing a background guest modal must never steal focus from a native window"
+    );
+
+    // Case 6: Background modal M1 maps for unfocused owner A while sibling B or native is focused -> no focus theft!
+    assert_eq!(
+        resolve_v2_focus_after_sync(&bg_before, Some(sibling), &[], &[modal1]),
+        Some(sibling),
+        "opening a modal on an unfocused background owner must not steal focus from active sibling"
+    );
+    assert_eq!(
+        resolve_v2_focus_after_sync(&bg_before, None, &[], &[modal1]),
+        None,
+        "opening a modal on an unfocused background owner must not steal focus from a native window"
+    );
+}
+
+#[test]
+fn v2_dock_layout_preserves_legacy_geometry_and_handles_v2_overflow() {
+    // With 0 v2 tasks on 1024px (4 anchors + 7 dyn + 2 native), layout matches legacy exactly.
+    let legacy = compute_dock_layout(1024.0, 4, 7, 2, 0);
+    assert_eq!(legacy.vis_dynamic_apps, 7);
+    assert_eq!(legacy.vis_running_native, 0);
+    assert_eq!(legacy.vis_v2_tasks, 0);
+
+    // Wide 1920px desktop fits all 4 anchors + 2 v2 tasks without overflow.
+    let wide = compute_dock_layout(1920.0, 4, 0, 0, 2);
+    assert_eq!(wide.vis_v2_tasks, 2);
+    assert_eq!(wide.btn_w, 76.0);
+    assert_eq!(wide.gap, 8.0);
+
+    // Narrow 800px desktop overflows excess v2 tasks cleanly without exceeding screen width.
+    let narrow = compute_dock_layout(800.0, 4, 4, 2, 3);
+    let shown = 4 + narrow.vis_dynamic_apps + narrow.vis_running_native + narrow.vis_v2_tasks + 1;
+    let total_w = shown as f32 * narrow.btn_w
+        + (shown.saturating_sub(1)) as f32 * narrow.gap
+        + (1.0 + narrow.gap)
+        + 24.0;
+    assert!(total_w <= 800.0, "dock width {total_w} exceeded 800px");
+    assert!(narrow.vis_v2_tasks < 3);
 }

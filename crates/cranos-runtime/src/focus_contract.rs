@@ -765,3 +765,371 @@ pub fn resolve_global_bar_app_label(
     }
     String::from("Application")
 }
+
+/// Lightweight snapshot of one mapped Wire ABI v2 window ordered back-to-front in z-order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V2WindowEntry {
+    pub host_id: HostWindowId,
+    pub parent_host_id: Option<HostWindowId>,
+    pub kind: WindowKind,
+    pub modal_scope: ModalScope,
+    pub app_label: String,
+    pub title: String,
+}
+
+/// One ordinary top-level v2 guest window task rendered in the CranOS bottom Dock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V2DockTask {
+    pub host_id: HostWindowId,
+    /// Active blocking modal if `host_id` is modal-blocked, otherwise `host_id`.
+    pub effective_target_id: HostWindowId,
+    pub app_label: String,
+    pub title: String,
+    pub dock_badge: String,
+    pub dock_label: String,
+    pub collides: bool,
+    pub focused: bool,
+    pub blocked_by_modal: bool,
+}
+
+/// Pure width/overflow plan for the CranOS bottom Dock across built-ins, native processes,
+/// and v2 guest windows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DockLayoutPlan {
+    pub btn_w: f32,
+    pub gap: f32,
+    pub vis_dynamic_apps: usize,
+    pub vis_running_native: usize,
+    pub vis_v2_tasks: usize,
+    pub max_chars: usize,
+}
+
+/// Returns `true` when `kind` can own keyboard focus (top-level windows and dialogs).
+pub const fn is_v2_focus_eligible(kind: WindowKind) -> bool {
+    matches!(kind, WindowKind::Normal | WindowKind::Dialog)
+}
+
+/// Returns `true` when `win` is an ordinary top-level window that should appear as a Dock task.
+/// Owned dialogs (modal or transient), popups, and tooltips do not get separate Dock tasks.
+pub const fn is_v2_dock_eligible(win: &V2WindowEntry) -> bool {
+    matches!(win.kind, WindowKind::Normal)
+        || (matches!(win.kind, WindowKind::Dialog)
+            && win.parent_host_id.is_none()
+            && matches!(win.modal_scope, ModalScope::None))
+}
+
+fn direct_owner_of(win: &V2WindowEntry) -> Option<HostWindowId> {
+    match win.modal_scope {
+        ModalScope::Window(owner) if owner != win.host_id => Some(owner),
+        _ => win.parent_host_id.filter(|&p| p != win.host_id),
+    }
+}
+
+/// Captures the ordered owner chain of `focused` (nearest owner first) BEFORE removals are
+/// applied, with cycle protection so a malformed parent link never loops.
+pub fn capture_focused_owner_chain(
+    windows: &[V2WindowEntry],
+    focused: Option<HostWindowId>,
+) -> Vec<HostWindowId> {
+    let Some(mut cur) = focused else {
+        return Vec::new();
+    };
+    let mut visited = Vec::with_capacity(windows.len().min(8) + 1);
+    let mut chain = Vec::new();
+    visited.push(cur);
+    for _ in 0..windows.len() {
+        let Some(win) = windows.iter().find(|w| w.host_id == cur) else {
+            break;
+        };
+        let Some(owner) = direct_owner_of(win) else {
+            break;
+        };
+        if visited.contains(&owner) {
+            break;
+        }
+        visited.push(owner);
+        chain.push(owner);
+        cur = owner;
+    }
+    chain
+}
+
+/// Resolves the topmost active modal dialog blocking `target`, walking nested modal chains
+/// back-to-front in `windows` z-order with cycle protection.
+pub fn resolve_blocking_modal(
+    windows: &[V2WindowEntry],
+    target: HostWindowId,
+) -> HostWindowId {
+    let mut cur = target;
+    let mut visited = Vec::with_capacity(windows.len().min(8) + 1);
+    visited.push(cur);
+    for _ in 0..windows.len() {
+        let next = windows
+            .iter()
+            .rev()
+            .find(|cand| {
+                cand.host_id != cur
+                    && cand.modal_scope == ModalScope::Window(cur)
+                    && !visited.contains(&cand.host_id)
+            })
+            .map(|cand| cand.host_id);
+        let Some(modal_id) = next else {
+            break;
+        };
+        visited.push(modal_id);
+        cur = modal_id;
+    }
+    cur
+}
+
+/// Resolves the next focused v2 [`HostWindowId`] after a batch sync of removals, metadata updates,
+/// and newly mapped windows:
+/// 1. A newly mapped top-level `Normal` window takes focus; a newly mapped `Dialog` takes focus
+///    only when it is unowned, no v2 window was focused, its owner held focus, or the prior focused
+///    window closed (so a background dialog on an unfocused owner does not steal focus).
+/// 2. If `prev_focused` is `None` (e.g. a native window holds focus), return `None` so background
+///    guest closes never steal focus from native windows.
+/// 3. If `prev_focused` still survives, keep focus on it (redirected if newly blocked) so closing
+///    a background modal or background sibling never steals focus.
+/// 4. If `prev_focused` closed, restore focus to the nearest surviving eligible window in
+///    `prev_owner_chain`, respecting any other active modal still blocking that owner.
+/// 5. Otherwise fall back to the topmost surviving eligible window in z-order (respecting modals).
+pub fn resolve_v2_focus_after_sync(
+    windows: &[V2WindowEntry],
+    prev_focused: Option<HostWindowId>,
+    prev_owner_chain: &[HostWindowId],
+    newly_mapped: &[HostWindowId],
+) -> Option<HostWindowId> {
+    let prev_survives = prev_focused.is_some_and(|prev| {
+        windows
+            .iter()
+            .any(|w| w.host_id == prev && is_v2_focus_eligible(w.kind))
+    });
+
+    if let Some(&new_id) = newly_mapped.iter().rev().find(|&&id| {
+        let Some(w) = windows.iter().find(|w| w.host_id == id) else {
+            return false;
+        };
+        match w.kind {
+            WindowKind::Normal => true,
+            WindowKind::Dialog => match direct_owner_of(w) {
+                None => true,
+                Some(owner) => match prev_focused {
+                    None => false,
+                    Some(_) if !prev_survives => true,
+                    Some(pf) => pf == owner || prev_owner_chain.contains(&owner),
+                },
+            },
+            WindowKind::Popup | WindowKind::Tooltip => false,
+        }
+    }) {
+        return Some(resolve_blocking_modal(windows, new_id));
+    }
+
+    let prev = prev_focused?;
+    if prev_survives {
+        return Some(resolve_blocking_modal(windows, prev));
+    }
+
+    for &owner in prev_owner_chain {
+        if windows
+            .iter()
+            .any(|w| w.host_id == owner && is_v2_focus_eligible(w.kind))
+        {
+            return Some(resolve_blocking_modal(windows, owner));
+        }
+    }
+
+    windows
+        .iter()
+        .rev()
+        .find(|w| is_v2_focus_eligible(w.kind))
+        .map(|w| resolve_blocking_modal(windows, w.host_id))
+}
+
+fn truncate_dock_label(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        return String::from(name);
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = name.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn dock_badge_from_label(label: &str) -> String {
+    let mut out = String::new();
+    for word in label.split_whitespace() {
+        if let Some(ch) = word.chars().find(|c| c.is_ascii_alphanumeric()) {
+            out.push(ch.to_ascii_uppercase());
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if out.len() < 2 {
+        out.clear();
+        for ch in label.chars().filter(|c| c.is_ascii_alphanumeric()) {
+            out.push(ch.to_ascii_uppercase());
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        String::from("APP")
+    } else {
+        out
+    }
+}
+
+/// Builds stable-ordered Dock task entries for ordinary top-level v2 windows, resolving each
+/// entry's active blocking modal (if any) and highlighting an owner's task while its modal dialog
+/// holds focus.
+pub fn build_v2_dock_tasks(
+    windows: &[V2WindowEntry],
+    focused: Option<HostWindowId>,
+    max_chars: usize,
+) -> Vec<V2DockTask> {
+    let mut eligible: Vec<&V2WindowEntry> = windows
+        .iter()
+        .filter(|w| is_v2_dock_eligible(w))
+        .collect();
+    eligible.sort_by_key(|w| w.host_id.0);
+
+    let mut focused_ancestors = Vec::new();
+    if let Some(fid) = focused {
+        focused_ancestors.push(fid);
+        focused_ancestors.extend(capture_focused_owner_chain(windows, Some(fid)));
+    }
+
+    let raw_labels: Vec<String> = eligible
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let app_trimmed = w.app_label.trim();
+            let title_trimmed = w.title.trim();
+            let same_app_count = eligible
+                .iter()
+                .enumerate()
+                .filter(|(j, other)| {
+                    *j != i
+                        && !app_trimmed.is_empty()
+                        && other.app_label.trim().eq_ignore_ascii_case(app_trimmed)
+                })
+                .count();
+            if same_app_count > 0 && !title_trimmed.is_empty() {
+                String::from(title_trimmed)
+            } else if !app_trimmed.is_empty() {
+                String::from(app_trimmed)
+            } else if !title_trimmed.is_empty() {
+                String::from(title_trimmed)
+            } else {
+                String::from("App")
+            }
+        })
+        .collect();
+
+    let truncated: Vec<String> = raw_labels
+        .iter()
+        .map(|raw| truncate_dock_label(raw, max_chars))
+        .collect();
+
+    eligible
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let effective_target_id = resolve_blocking_modal(windows, w.host_id);
+            let blocked_by_modal = effective_target_id != w.host_id;
+            let is_focused = focused_ancestors.contains(&w.host_id);
+            let collides = eligible.iter().enumerate().any(|(j, _)| {
+                i != j && (raw_labels[j] == raw_labels[i] || truncated[j] == truncated[i])
+            });
+            let (dock_badge, dock_label) = if collides {
+                let suffix = alloc::format!("#{}", w.host_id.0);
+                let keep = max_chars.saturating_sub(suffix.len()).max(2);
+                let prefix: String = raw_labels[i].chars().take(keep).collect();
+                (suffix.clone(), alloc::format!("{prefix}{suffix}"))
+            } else {
+                let badge_src = if !w.app_label.trim().is_empty() {
+                    w.app_label.as_str()
+                } else {
+                    raw_labels[i].as_str()
+                };
+                (dock_badge_from_label(badge_src), truncated[i].clone())
+            };
+            V2DockTask {
+                host_id: w.host_id,
+                effective_target_id,
+                app_label: w.app_label.clone(),
+                title: w.title.clone(),
+                dock_badge,
+                dock_label,
+                collides,
+                focused: is_focused,
+                blocked_by_modal,
+            }
+        })
+        .collect()
+}
+
+/// Computes the exact bottom Dock sizing and overflow split across pinned anchors, dynamic
+/// built-in apps, running isolated native processes, and v2 guest window tasks.
+/// Preserves identical geometry when `run_v2 == 0`.
+pub fn compute_dock_layout(
+    screen_w: f32,
+    anchors: usize,
+    dyn_apps: usize,
+    run_native: usize,
+    run_v2: usize,
+) -> DockLayoutPlan {
+    let total_dyn = dyn_apps + run_native + run_v2;
+    let total_btns = anchors + total_dyn;
+    let inner_w = (screen_w - 24.0).max(320.0) - 24.0;
+    let need = |n: usize, bw: f32, gap: f32, div: bool| -> f32 {
+        n as f32 * bw
+            + (n.saturating_sub(1)) as f32 * gap
+            + if div { 1.0 + gap } else { 0.0 }
+    };
+    if need(total_btns, 76.0, 8.0, total_dyn > 0) <= inner_w {
+        return DockLayoutPlan {
+            btn_w: 76.0,
+            gap: 8.0,
+            vis_dynamic_apps: dyn_apps,
+            vis_running_native: run_native,
+            vis_v2_tasks: run_v2,
+            max_chars: 9,
+        };
+    }
+    let gap = 6.0;
+    let min_bw = 70.0;
+    let avail = (inner_w - if total_dyn > 0 { 1.0 + gap } else { 0.0 }).max(280.0);
+    let max_btns = (((avail + gap) / (min_bw + gap)) as usize).max(anchors + 1);
+    if total_btns <= max_btns {
+        let bw = ((avail - (total_btns.saturating_sub(1)) as f32 * gap) / total_btns as f32)
+            .clamp(min_bw, 76.0);
+        return DockLayoutPlan {
+            btn_w: bw,
+            gap,
+            vis_dynamic_apps: dyn_apps,
+            vis_running_native: run_native,
+            vis_v2_tasks: run_v2,
+            max_chars: if bw < 72.0 { 8 } else { 9 },
+        };
+    }
+    let vis_slots = max_btns.saturating_sub(anchors + 1);
+    let vis_dynamic_apps = dyn_apps.min(vis_slots);
+    let rem_after_dyn = vis_slots.saturating_sub(vis_dynamic_apps);
+    let vis_running_native = run_native.min(rem_after_dyn);
+    let vis_v2_tasks = run_v2.min(rem_after_dyn.saturating_sub(vis_running_native));
+    let shown = anchors + vis_dynamic_apps + vis_running_native + vis_v2_tasks + 1;
+    let bw = ((avail - (shown.saturating_sub(1)) as f32 * gap) / shown as f32).clamp(min_bw, 76.0);
+    DockLayoutPlan {
+        btn_w: bw,
+        gap,
+        vis_dynamic_apps,
+        vis_running_native,
+        vis_v2_tasks,
+        max_chars: if bw < 72.0 { 8 } else { 9 },
+    }
+}

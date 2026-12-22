@@ -39,6 +39,7 @@ use cranos_runtime::virtual_nvme::{
 use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
 use cranos_runtime::vlapic::{
     APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, VirtualLapic, X2APIC_MSR_BASE, X2APIC_MSR_END,
+    pci_msi_ipi_dest,
 };
 use cranos_runtime::win_lifecycle::{ActiveWindowsBacking, classify_uefi_disk_spec};
 use cranos_runtime::win_platform::{
@@ -207,6 +208,8 @@ struct UefiStatus {
     last_code_hex: String,
     stack_top: Vec<u64>,
     bugcheck_data: Vec<u64>,
+    nvme_pci_summary: String,
+    nvme_trace_tail: Vec<String>,
     trace_tail: String,
     debug_tail: String,
     serial_tail: String,
@@ -247,6 +250,8 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     last_code_hex: String::new(),
     stack_top: Vec::new(),
     bugcheck_data: Vec::new(),
+    nvme_pci_summary: String::new(),
+    nvme_trace_tail: Vec::new(),
     trace_tail: String::new(),
     debug_tail: String::new(),
     serial_tail: String::new(),
@@ -315,6 +320,8 @@ pub fn status_json() -> String {
         "last_code_hex": st.last_code_hex,
         "stack_top": st.stack_top.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>(),
         "bugcheck_data": st.bugcheck_data.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>(),
+        "nvme_pci": st.nvme_pci_summary,
+        "nvme_trace_tail": st.nvme_trace_tail,
         "trace_tail": st.trace_tail,
         "debug_tail": st.debug_tail,
         "serial_tail": st.serial_tail,
@@ -1818,11 +1825,157 @@ pub async fn boot_uefi_vm_http(
     let mut serial_out = Vec::<u8>::new();
     let mut debug_out = Vec::<u8>::new();
     let mut trace_log = Vec::<String>::new();
+    let mut nvme_trace = Vec::<String>::new();
     fn push_trace(log: &mut Vec<String>, line: String) {
         if log.len() >= 32 {
             log.remove(0);
         }
         log.push(line);
+    }
+    fn push_nvme_trace(log: &mut Vec<String>, line: String) {
+        if log.len() >= 64 {
+            log.remove(0);
+        }
+        log.push(line);
+    }
+    fn nvme_pci_summary_str(pci: &VirtualPciBus, nvme: &VirtualNvme) -> String {
+        let s = pci.nvme_pci_state();
+        format!(
+            "cmd={:#06x} bar0={:#x}(en={}) msi(en={} mask={} pend={} addr={:#x} data={:#06x}) intx_dis={} csts={:#x} intms={:#x} irq_pend={}",
+            s.command,
+            s.bar0,
+            u8::from(s.bar0_enabled),
+            u8::from(s.msi_enabled),
+            u8::from(s.msi_masked),
+            u8::from(s.msi_pending),
+            s.msi_addr,
+            s.msi_data,
+            u8::from(s.intx_disabled),
+            nvme.read32(0x1C),
+            nvme.read32(0x0C),
+            u8::from(nvme.irq_pending),
+        )
+    }
+    struct NvmeIrqCtx<'a> {
+        pci: &'a mut VirtualPciBus,
+        nvme: &'a mut VirtualNvme,
+        ioapic: &'a mut VirtualIoapic,
+        lapic: &'a VirtualLapic,
+        apic_base_msr: u64,
+        lapic_irr: &'a mut [u64; 4],
+        nvme_trace: &'a mut Vec<String>,
+        exits: u64,
+    }
+    impl NvmeIrqCtx<'_> {
+        fn sync(&mut self, new_completion: bool) {
+            // When `CSTS.RDY` is clear (`CC.EN = 0` controller reset), clear any stale
+            // `irq_pending` source latch too so re-enabling `CC.EN = 1` cannot resurrect it.
+            let ready = (self.nvme.read32(0x1C) & 1) != 0;
+            if !ready {
+                self.nvme.irq_pending = false;
+            }
+            let logical_asserted = ready && self.nvme.irq_pending && (self.nvme.read32(0x0C) & 1) == 0;
+            let upd = self
+                .pci
+                .recompute_nvme_irq(logical_asserted, ready && new_completion);
+            if let Some(deliv) = self.ioapic.set_irq(11, upd.ioapic_level) {
+                set_irr_bit(self.lapic_irr, deliv.vector);
+                push_nvme_trace(
+                    self.nvme_trace,
+                    format!(
+                        "e={} irq_intx gsi=11 vec={:#x} lvl=1",
+                        self.exits, deliv.vector
+                    ),
+                );
+            }
+            if let Some(msi) = upd.msi {
+                let dest = pci_msi_ipi_dest(
+                    msi.dest_apic_id,
+                    msi.dest_logical,
+                    (self.apic_base_msr & APIC_BASE_EXTD) != 0,
+                );
+                if self.lapic.matches_dest(dest, 0) {
+                    set_irr_bit(self.lapic_irr, msi.vector);
+                    push_nvme_trace(
+                        self.nvme_trace,
+                        format!(
+                            "e={} irq_msi vec={:#x} dest={} log={}",
+                            self.exits,
+                            msi.vector,
+                            msi.dest_apic_id,
+                            u8::from(msi.dest_logical)
+                        ),
+                    );
+                }
+            }
+        }
+        fn write_nvme_dword<M: cranos_runtime::virtual_nvme::NvmeGuestMem, B: cranos_runtime::virtual_nvme::NvmeBackend>(
+            &mut self,
+            off: u64,
+            val: u32,
+            nvme_mem: &mut M,
+            disk: &mut B,
+        ) {
+            // Note: Part B replaces `is_sq_db && irq_pending` with a per-controller
+            // interrupting-CQE post counter once #291 lands in `virtual_nvme.rs`.
+            self.nvme.write32(off, val, nvme_mem, disk);
+            trace_nvme_mmio_write(self.nvme_trace, self.exits, off, val, self.nvme);
+            let is_sq_db = off >= 0x1000 && ((off - 0x1000) & 4) == 0;
+            let new_compl = is_sq_db && self.nvme.irq_pending;
+            self.sync(new_compl);
+        }
+        fn after_pci_write(&mut self, tag: &str, reg: u16, width: u8, val: u64) {
+            push_nvme_trace(
+                self.nvme_trace,
+                format!("e={} {tag} reg={reg:#x} w={width} val={val:#x}", self.exits),
+            );
+            self.sync(false);
+        }
+        fn after_cfc_write(&mut self, port: u16, width: u8, val: u32) {
+            if !(0x0CFC..=0x0CFF).contains(&port) {
+                return;
+            }
+            let cf8 = self.pci.read_cf8();
+            if (cf8 & 0x8000_0000) != 0
+                && ((cf8 >> 16) & 0xFF) == 0
+                && ((cf8 >> 11) & 0x1F) == 3
+                && ((cf8 >> 8) & 0x07) == 0
+            {
+                let reg = ((cf8 & 0xFC) as u16) + (port - 0x0CFC);
+                self.after_pci_write("cfc_nvme", reg, width, u64::from(val));
+            }
+        }
+    }
+    fn trace_nvme_mmio_write(
+        nvme_trace: &mut Vec<String>,
+        exits: u64,
+        off: u64,
+        val: u32,
+        nvme: &VirtualNvme,
+    ) {
+        let tag = match off {
+            0x0C => Some("intms"),
+            0x10 => Some("intmc"),
+            0x14 => Some("cc"),
+            0x24 => Some("aqa"),
+            0x1000..=0x1027 => Some(if ((off - 0x1000) & 4) == 0 {
+                "sq_db"
+            } else {
+                "cq_db"
+            }),
+            _ => None,
+        };
+        if let Some(kind) = tag {
+            push_nvme_trace(
+                nvme_trace,
+                format!(
+                    "e={exits} {kind} off={off:#x} val={val:#x} csts={:#x} intms={:#x} irqp={}",
+                    nvme.read32(0x1C),
+                    nvme.read32(0x0C),
+                    u8::from(nvme.irq_pending)
+                ),
+            );
+        }
     }
 
     // Optional live CranOS desktop window for Bochs VBE GOP display + keyboard input.
@@ -2231,6 +2384,10 @@ pub async fn boot_uefi_vm_http(
                                 && let Some(deliv) = exec.ioapic.eoi(vec)
                             {
                                 set_irr_bit(&mut lapic_irr, deliv.vector);
+                                push_nvme_trace(
+                                    &mut nvme_trace,
+                                    format!("e={exits} eoi_retrigger(x2) vec={:#x}", deliv.vector),
+                                );
                             }
                             if let Some(act) = exec.lapic.x2apic_write_msr(msr, val, now_tsc) {
                                 deliver_self_ipi(&exec.lapic, &mut lapic_irr, act);
@@ -2247,6 +2404,10 @@ pub async fn boot_uefi_vm_http(
                                 && let Some(deliv) = exec.ioapic.eoi(vec)
                             {
                                 set_irr_bit(&mut lapic_irr, deliv.vector);
+                                push_nvme_trace(
+                                    &mut nvme_trace,
+                                    format!("e={exits} eoi_retrigger(hv) vec={:#x}", deliv.vector),
+                                );
                             }
                             let _ = exec.lapic.write32(0xB0, 0, now_tsc);
                         }
@@ -2478,6 +2639,17 @@ pub async fn boot_uefi_vm_http(
                             ) {
                                 fb_remapped = true;
                             }
+                            NvmeIrqCtx {
+                                pci: &mut exec.pci,
+                                nvme: &mut exec.nvme,
+                                ioapic: &mut exec.ioapic,
+                                lapic: &exec.lapic,
+                                apic_base_msr,
+                                lapic_irr: &mut lapic_irr,
+                                nvme_trace: &mut nvme_trace,
+                                exits,
+                            }
+                            .after_cfc_write(port, width, val);
                             let next_idx = if dir_neg {
                                 idx.wrapping_sub(step)
                             } else {
@@ -2548,6 +2720,17 @@ pub async fn boot_uefi_vm_http(
                         &mut bochs_fb_gpa,
                         &fb_frames,
                     );
+                    NvmeIrqCtx {
+                        pci: &mut exec.pci,
+                        nvme: &mut exec.nvme,
+                        ioapic: &mut exec.ioapic,
+                        lapic: &exec.lapic,
+                        apic_base_msr,
+                        lapic_irr: &mut lapic_irr,
+                        nvme_trace: &mut nvme_trace,
+                        exits,
+                    }
+                    .after_cfc_write(port, width, val);
                     unsafe {
                         if fb_remapped {
                             wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
@@ -2669,21 +2852,55 @@ pub async fn boot_uefi_vm_http(
                                         mem: &guest_mem,
                                         vm_id,
                                     };
-                                    exec.nvme.write32(off, val64 as u32, &mut nvme_mem, &mut disk);
-                                    exec.nvme
-                                        .write32(off + 4, (val64 >> 32) as u32, &mut nvme_mem, &mut disk);
-                                    if exec.nvme.irq_pending {
-                                        exec.nvme.irq_pending = false;
-                                        if let Some(deliv) = exec.ioapic.pulse_irq(11) {
-                                            set_irr_bit(&mut lapic_irr, deliv.vector);
-                                        }
-                                    }
+                                    let mut irq_ctx = NvmeIrqCtx {
+                                        pci: &mut exec.pci,
+                                        nvme: &mut exec.nvme,
+                                        ioapic: &mut exec.ioapic,
+                                        lapic: &exec.lapic,
+                                        apic_base_msr,
+                                        lapic_irr: &mut lapic_irr,
+                                        nvme_trace: &mut nvme_trace,
+                                        exits,
+                                    };
+                                    irq_ctx.write_nvme_dword(
+                                        off,
+                                        val64 as u32,
+                                        &mut nvme_mem,
+                                        &mut disk,
+                                    );
+                                    irq_ctx.write_nvme_dword(
+                                        off + 4,
+                                        (val64 >> 32) as u32,
+                                        &mut nvme_mem,
+                                        &mut disk,
+                                    );
                                     Some(0)
                                 } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
-                                    exec.pci.write_ecam(addr - ecam_base, 4, val64 as u32);
-                                    exec.pci
-                                        .write_ecam(addr + 4 - ecam_base, 4, (val64 >> 32) as u32);
+                                    let eoff = addr - ecam_base;
+                                    exec.pci.write_ecam(eoff, 4, val64 as u32);
+                                    exec.pci.write_ecam(eoff + 4, 4, (val64 >> 32) as u32);
                                     pci_bar_changed = true;
+                                    if ((eoff >> 20) & 0xFF) == 0
+                                        && ((eoff >> 15) & 0x1F) == 3
+                                        && ((eoff >> 12) & 0x07) == 0
+                                    {
+                                        NvmeIrqCtx {
+                                            pci: &mut exec.pci,
+                                            nvme: &mut exec.nvme,
+                                            ioapic: &mut exec.ioapic,
+                                            lapic: &exec.lapic,
+                                            apic_base_msr,
+                                            lapic_irr: &mut lapic_irr,
+                                            nvme_trace: &mut nvme_trace,
+                                            exits,
+                                        }
+                                        .after_pci_write(
+                                            "ecam64_nvme",
+                                            (eoff & 0xFFF) as u16,
+                                            8,
+                                            val64,
+                                        );
+                                    }
                                     Some(0)
                                 } else {
                                     Some(0)
@@ -2751,8 +2968,30 @@ pub async fn boot_uefi_vm_http(
                                     AccessWidth::Dword => 4,
                                 };
                                 if (ecam_base..ecam_base + ecam_size).contains(&addr) {
-                                    exec.pci.write_ecam(addr - ecam_base, w_bytes, val);
+                                    let eoff = addr - ecam_base;
+                                    exec.pci.write_ecam(eoff, w_bytes, val);
                                     pci_bar_changed = true;
+                                    if ((eoff >> 20) & 0xFF) == 0
+                                        && ((eoff >> 15) & 0x1F) == 3
+                                        && ((eoff >> 12) & 0x07) == 0
+                                    {
+                                        NvmeIrqCtx {
+                                            pci: &mut exec.pci,
+                                            nvme: &mut exec.nvme,
+                                            ioapic: &mut exec.ioapic,
+                                            lapic: &exec.lapic,
+                                            apic_base_msr,
+                                            lapic_irr: &mut lapic_irr,
+                                            nvme_trace: &mut nvme_trace,
+                                            exits,
+                                        }
+                                        .after_pci_write(
+                                            "ecam_nvme",
+                                            (eoff & 0xFFF) as u16,
+                                            w_bytes,
+                                            u64::from(val),
+                                        );
+                                    }
                                     Some(0)
                                 } else if nvme_bar != 0
                                     && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
@@ -2764,13 +3003,17 @@ pub async fn boot_uefi_vm_http(
                                         mem: &guest_mem,
                                         vm_id,
                                     };
-                                    exec.nvme.write32(off, val, &mut nvme_mem, &mut disk);
-                                    if exec.nvme.irq_pending {
-                                        exec.nvme.irq_pending = false;
-                                        if let Some(deliv) = exec.ioapic.pulse_irq(11) {
-                                            set_irr_bit(&mut lapic_irr, deliv.vector);
-                                        }
+                                    NvmeIrqCtx {
+                                        pci: &mut exec.pci,
+                                        nvme: &mut exec.nvme,
+                                        ioapic: &mut exec.ioapic,
+                                        lapic: &exec.lapic,
+                                        apic_base_msr,
+                                        lapic_irr: &mut lapic_irr,
+                                        nvme_trace: &mut nvme_trace,
+                                        exits,
                                     }
+                                    .write_nvme_dword(off, val, &mut nvme_mem, &mut disk);
                                     Some(0)
                                 } else if bochs_mmio_bar != 0
                                     && (bochs_mmio_bar..bochs_mmio_bar + BOCHS_MMIO_SIZE)
@@ -2805,6 +3048,10 @@ pub async fn boot_uefi_vm_http(
                                         && let Some(deliv) = exec.ioapic.eoi(vec)
                                     {
                                         set_irr_bit(&mut lapic_irr, deliv.vector);
+                                        push_nvme_trace(
+                                            &mut nvme_trace,
+                                            format!("e={exits} eoi_retrigger(mmio) vec={:#x}", deliv.vector),
+                                        );
                                     }
                                     let act = exec.lapic.write32(off, val, mmio_tsc);
                                     deliver_self_ipi(&exec.lapic, &mut lapic_irr, act);
@@ -3065,6 +3312,8 @@ pub async fn boot_uefi_vm_http(
                     }
                 }
                 st.bugcheck_data = bc_data;
+                st.nvme_pci_summary = nvme_pci_summary_str(&exec.pci, &exec.nvme);
+                st.nvme_trace_tail = nvme_trace.clone();
                 st.trace_tail = trace_log.join("\n");
                 st.debug_tail = tail_string(&debug_out, 2048);
                 st.serial_tail = tail_string(&serial_out, 1024);
@@ -3107,6 +3356,8 @@ pub async fn boot_uefi_vm_http(
         st.last_error = last_error.clone();
         st.last_exit_code = last_exit_code;
         st.last_rip = last_rip;
+        st.nvme_pci_summary = nvme_pci_summary_str(&exec.pci, &exec.nvme);
+        st.nvme_trace_tail = nvme_trace.clone();
         st.debug_tail = debug_tail.clone();
         st.serial_tail = serial_tail.clone();
     }

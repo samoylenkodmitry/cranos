@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::ring0;
 pub(crate) use cranos_runtime::guest::Window;
-use cranos_runtime::guest::Budget;
+use cranos_runtime::guest::{Budget, Exhausted};
 use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
@@ -828,6 +828,7 @@ impl Drop for GuestRamBacking {
 /// Summary returned when a 64-bit direct-boot micro-VM guest yields or halts.
 pub struct GuestRunResult {
     shutdown: Option<u64>,
+    exhausted: Option<Exhausted>,
     pub exit_code: u64,
     pub exit_info1: u64,
     pub exit_info2: u64,
@@ -2131,6 +2132,7 @@ struct VmExecState<'a> {
     intr_exits: u32,
     mmio_exits: u32,
     shutdown: Option<u64>,
+    exhausted: Option<Exhausted>,
     window_presents: u32,
     last_nvenc_frames: u64,
     window_rejected: u32,
@@ -2284,6 +2286,7 @@ impl VmExecState<'_> {
         let now = unsafe { core::arch::x86_64::_rdtsc() };
         let elapsed = now.wrapping_sub(self.slice_start);
         if !self.budget.can_enter(elapsed) {
+            self.exhausted = self.budget.exhausted(elapsed);
             return StepOutcome::Exit;
         }
         if dedicated_ap {
@@ -4367,6 +4370,7 @@ async unsafe fn run_guest_sliced_ex(
         mut dynamic_npt,
         mmio_bus,
         shutdown,
+        exhausted,
         exit_code,
         exit_info1,
         exit_info2,
@@ -4460,6 +4464,8 @@ async unsafe fn run_guest_sliced_ex(
             npt_out,
             dev.mmio_bus,
             dev.shutdown,
+            // The AP pool preempts its guests. They have no budget.
+            None,
             dev.exit_code,
             dev.exit_info1,
             dev.exit_info2,
@@ -4559,6 +4565,7 @@ async unsafe fn run_guest_sliced_ex(
             intr_exits: 0,
             mmio_exits: 0,
             shutdown: None,
+            exhausted: None,
             window_presents: 0,
             last_nvenc_frames: 0,
             window_rejected: 0,
@@ -4754,6 +4761,7 @@ async unsafe fn run_guest_sliced_ex(
             st.dynamic_npt,
             st.mmio_bus,
             st.shutdown,
+            st.exhausted,
             st.exit_code,
             st.exit_info1,
             st.exit_info2,
@@ -4881,6 +4889,7 @@ async unsafe fn run_guest_sliced_ex(
 
     Ok(GuestRunResult {
         shutdown,
+        exhausted,
         exit_code,
         exit_info1,
         exit_info2,
@@ -5764,7 +5773,15 @@ pub async fn run_installed_with_handoff(
             }
             if !retry_clean_from_cold {
                 drop(direct_gpu_lease);
-                return res.map(|_| ());
+                let res = res?;
+                let out_files = workspace_files(&ws_disk, &res, Some(&target.label))?;
+                return application_result(
+                    target,
+                    &out_files,
+                    res.exit_code,
+                    res.total_exits,
+                    &res.serial_out,
+                );
             }
             crate::kprintln!(
                 "[guest-app-snap] retrying '{}' cleanly from fresh guest to guarantee Venus GPU",
@@ -5834,62 +5851,53 @@ pub async fn run_installed_with_handoff(
         requested_vcpus,
         smp_snap_cfg,
         capture_command.as_deref(),
+        Some(&target.label),
     ).await;
     drop(direct_gpu_lease);
-    res.and_then(|result| {
-        let status = result.out_files.iter().find(|(path, _)| path == ".vm_status.txt");
-        let ok_status = status.is_some_and(|(_, bytes)| bytes.trim_ascii() == b"0");
-        if !ok_status {
-            let status_txt = status
-                .map(|(_, b)| alloc::string::String::from_utf8_lossy(b.trim_ascii()).into_owned())
-                .unwrap_or_else(|| alloc::string::String::from("missing"));
-            let vm_log = result
-                .out_files
-                .iter()
-                .find(|(path, _)| path == ".vm_log.txt")
-                .map(|(_, b)| {
-                    let s = b.len().saturating_sub(512);
-                    alloc::string::String::from_utf8_lossy(&b[s..]).into_owned()
-                })
-                .unwrap_or_default();
-            let serial_s = result.serial_out.len().saturating_sub(512);
-            let serial_tail = alloc::string::String::from_utf8_lossy(&result.serial_out[serial_s..]);
-            crate::kprintln!(
-                "[guest-app] label='{}' status={} exits={} exit={:#x} vm_log='{}' serial_tail='{}'",
-                target.label,
-                status_txt,
-                result.total_exits,
-                result.exit_code,
-                vm_log.trim_end(),
-                serial_tail.trim_end(),
-            );
-            // Report explicit non-zero guest exit codes (e.g. exit 78 missing marker or launcher error)
-            // for both temporary and persistent containers; ignore user-initiated close (missing/130/143).
-            if status.is_some() && status_txt != "130" && status_txt != "143" {
-                let last_line = vm_log
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .map(str::trim)
-                    .unwrap_or("");
-                return if last_line.is_empty() {
-                    Err(format!(
-                        "Linux container '{}' exited with status {}",
-                        target.label, status_txt
-                    ))
-                } else {
-                    Err(format!(
-                        "Linux container '{}' exited with status {}: {}",
-                        target.label, status_txt, last_line
-                    ))
-                };
-            }
-            if target.has_persistent_home() {
-                return Err("Linux session stopped. Check the home volume and guest image.".into());
-            }
+    let result = res?;
+    application_result(
+        target,
+        &result.out_files,
+        result.exit_code,
+        result.total_exits,
+        &result.serial_out,
+    )
+}
+
+/// Reports an application guest that ended with an error.
+fn application_result(
+    target: &cranos_runtime::linux_app::Entry,
+    out_files: &[(String, Vec<u8>)],
+    exit_code: u64,
+    total_exits: u32,
+    serial_out: &[u8],
+) -> Result<(), String> {
+    let status = out_files.iter().find(|(path, _)| path == ".vm_status.txt");
+    let ok_status = status.is_some_and(|(_, bytes)| bytes.trim_ascii() == b"0");
+    if !ok_status {
+        let status_txt = status
+            .map(|(_, b)| alloc::string::String::from_utf8_lossy(b.trim_ascii()).into_owned())
+            .unwrap_or_else(|| alloc::string::String::from("missing"));
+        let vm_log = cranos_runtime::builder::log_tail(out_files).unwrap_or_default();
+        let serial_s = serial_out.len().saturating_sub(512);
+        let serial_tail = alloc::string::String::from_utf8_lossy(&serial_out[serial_s..]);
+        crate::kprintln!(
+            "[guest-app] label='{}' status={} exits={} exit={:#x} vm_log='{}' serial_tail='{}'",
+            target.label,
+            status_txt,
+            total_exits,
+            exit_code,
+            vm_log.trim_end(),
+            serial_tail.trim_end(),
+        );
+        if let Some(reason) = cranos_runtime::builder::application_failure(&target.label, out_files) {
+            return Err(reason);
         }
-        Ok(())
-    })
+        if target.has_persistent_home() {
+            return Err("Linux session stopped. Check the home volume and guest image.".into());
+        }
+    }
+    Ok(())
 }
 
 const STOCK_GUEST_KERNEL_PATH: &str = "vol0:/boot/vmlinuz-linux-lts";
@@ -6196,8 +6204,50 @@ pub async fn workspace_job(
         1,
         None,
         None,
+        None,
     )
     .await
+}
+
+/// Reads the files returned by a guest on its workspace disk. The label names an
+/// installed application.
+fn workspace_files(
+    ws_disk: &[u8],
+    res: &GuestRunResult,
+    label: Option<&str>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if res.captured_snapshot_us > 0 && res.shutdown == Some(0) {
+        return Ok(alloc::vec![(String::from(".vm_status.txt"), b"0\n".to_vec())]);
+    }
+    match res.exhausted {
+        Some(stop) => Err(stop.reason(label, crate::cpu::tsc_hz())),
+        None if label.is_some() => cranos_runtime::builder::decode_application(ws_disk, res.shutdown),
+        None => cranos_runtime::builder::decode_output(ws_disk, res.shutdown),
+    }
+    .map_err(|e| {
+        let serial_s = res.serial_out.len().saturating_sub(512);
+        let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);
+        let trimmed_serial = serial_tail.trim();
+        crate::kprintln!(
+            "[guest-vm] decode_output err='{e}' exit={:#x} info1={:#x} info2={:#x} rip={:#x} exits={} serial_tail='{}'",
+            res.exit_code,
+            res.exit_info1,
+            res.exit_info2,
+            res.guest_rip,
+            res.total_exits,
+            serial_tail.trim_end(),
+        );
+        // The desktop shows the first line to the user of an application.
+        if label.is_some() {
+            return e;
+        }
+        let arena_after = mem::vm_arena_used_bytes();
+        if e.contains('\n') || trimmed_serial.is_empty() {
+            format!("{e} arena_bytes_after={arena_after}")
+        } else {
+            format!("{e} arena_bytes_after={arena_after}\nserial_tail:\n{trimmed_serial}")
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6215,6 +6265,7 @@ async fn workspace_job_ex(
     requested_vcpus: u8,
     mut smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     capture_command: Option<&str>,
+    label: Option<&str>,
 ) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
     let assets_start_ns = crate::cpu::now_nanos();
@@ -6471,30 +6522,7 @@ async fn workspace_job_ex(
             },
         ).await?
     };
-    let out_files = if res.captured_snapshot_us > 0 && res.shutdown == Some(0) {
-        alloc::vec![(alloc::string::String::from(".vm_status.txt"), b"0\n".to_vec())]
-    } else {
-        cranos_runtime::builder::decode_output(&ws_disk, res.shutdown).map_err(|e| {
-            let serial_s = res.serial_out.len().saturating_sub(512);
-            let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);
-            let trimmed_serial = serial_tail.trim();
-            crate::kprintln!(
-                "[guest-vm] decode_output err='{e}' exit={:#x} info1={:#x} info2={:#x} rip={:#x} exits={} serial_tail='{}'",
-                res.exit_code,
-                res.exit_info1,
-                res.exit_info2,
-                res.guest_rip,
-                res.total_exits,
-                serial_tail.trim_end(),
-            );
-            let arena_after = mem::vm_arena_used_bytes();
-            if e.contains('\n') || trimmed_serial.is_empty() {
-                format!("{e} arena_bytes_after={arena_after}")
-            } else {
-                format!("{e} arena_bytes_after={arena_after}\nserial_tail:\n{trimmed_serial}")
-            }
-        })?
-    };
+    let out_files = workspace_files(&ws_disk, &res, label)?;
     let arena_bytes_after = mem::vm_arena_used_bytes();
     Ok(VmExecOutput {
         exit_code: res.exit_code,
@@ -7753,6 +7781,7 @@ pub async fn capture_base_container_template(image: &str) -> Result<(), String> 
         None,
         sized.vcpus,
         smp_snap_cfg,
+        None,
         None,
     )
     .await?;

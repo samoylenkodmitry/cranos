@@ -2,7 +2,7 @@ use cranos_runtime::{
     builder::{
         BackendStatus, BuildBackend, Builds, MAX_PINNED_BUILDS, MAX_PINNED_BYTES, NativeBuildSpec,
         NativeLayout, NativeToolRole, OutputKind, RAM_MAX_FILE_BYTES, RAM_MAX_FILES,
-        classify_output, decode_output, format_backends_report, preflight_ram_writes,
+        application_failure, classify_output, decode_application, decode_output, format_backends_report, preflight_ram_writes,
         prepare_build_outputs, select_named_output, select_workspace_inputs,
     },
     continuation_fits, dense_kv_range,
@@ -65,6 +65,30 @@ fn failed_build_clears_candidate_and_keeps_diagnostics() {
             .publish(id, decode_output(&good, Some(0)).unwrap(), None)
             .is_err()
     );
+}
+#[test]
+fn a_failed_application_names_its_status_and_last_line() {
+    let log: &[u8] = b"no such library\nchrome ended with status 137 before a frame\n\n";
+    let result = |status: &[u8], log: &[u8], code| {
+        let bytes = disk(&[(".vm_status.txt", status), (".vm_log.txt", log)]);
+        let files = decode_application(&bytes, Some(code))?;
+        Ok::<_, String>(application_failure("Chrome", &files))
+    };
+    assert_eq!(
+        result(b"14\n", log, 2).unwrap().unwrap(),
+        "Linux container 'Chrome' exited with status 14: chrome ended with status 137 before a frame"
+    );
+    assert_eq!(
+        result(b"78", b"", 2).unwrap().unwrap(),
+        "Linux container 'Chrome' exited with status 78"
+    );
+    for (status, code) in [(&b"0"[..], 0), (b"130", 2), (b"143", 2)] {
+        assert_eq!(result(status, log, code), Ok(None));
+    }
+    // The guest could not write its output.
+    assert!(result(b"0", log, 3).is_err());
+    assert!(result(b"14", log, 3).is_err());
+    assert!(decode_application(&disk(&[(".vm_status.txt", b"0")]), None).is_err());
 }
 #[test]
 fn incomplete_transfers_never_publish_partial_output() {
@@ -228,7 +252,7 @@ fn timeout_and_missing_status_preserve_diagnostics_and_reject_outputs() {
         ("app.elf", b"\x7fELF"),
     ]);
     let err = decode_output(&missing_status, Some(0)).unwrap_err();
-    assert!(err.contains("missing or invalid builder status"), "{err}");
+    assert!(err.contains("missing or invalid guest status"), "{err}");
     assert!(err.contains("crashed before status write"), "{err}");
 }
 

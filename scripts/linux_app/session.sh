@@ -44,6 +44,41 @@ finish_display() {
     exit "$rc"
 }
 
+# The clients that started before the first frame of this session.
+starting=()
+failed=
+start_client() {
+    local name=${1##*/}
+    client=$!
+    printf '%s\n' "$client" >/tmp/cranos-app.pid
+    starting+=("$client ${name%.sh}")
+}
+
+# The window stays black until the display process draws a frame and creates the
+# marker file. End the session if a client failed by then and no other client can
+# still draw. After a frame or a clean end the session waits for the container bar.
+check_start() {
+    local entry status waiting=()
+    for entry in ${starting[@]+"${starting[@]}"}; do
+        if kill -0 "${entry%% *}" 2>/dev/null; then
+            waiting+=("$entry")
+            continue
+        fi
+        status=0
+        wait "${entry%% *}" || status=$?
+        (( status == 0 )) || failed="${entry#* } ended with status $status before a frame"
+    done
+    starting=(${waiting[@]+"${waiting[@]}"})
+    if [[ -e /tmp/cranos-first-present ]]; then
+        starting=()
+        failed=
+    elif [[ -n $failed && ${#starting[@]} == 0 ]]; then
+        tail -n 32 /tmp/output
+        printf '%s\n' "$failed"
+        exit 14
+    fi
+}
+
 if [[ -n ${WINEPREFIX:-} && -f /mnt/etc/cran-wine-patches ]]; then
     _cran_patches=$(< /mnt/etc/cran-wine-patches)
     if [[ -n $_cran_patches ]]; then
@@ -136,8 +171,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
             bridge=$!
         fi
         /usr/bin/bash "$1" > /tmp/output 2>&1 &
-        client=$!
-        printf '%s\n' "$client" >/tmp/cranos-app.pid
+        start_client "$1"
         rc=0
         if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 ]]; then
             # In-container keep-alive loop (#14): when an app exits, keep wl_headless alive
@@ -171,6 +205,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                 if [[ -n ${bridge:-} ]] && ! kill -0 "$bridge" 2>/dev/null; then
                     break
                 fi
+                check_start
                 if IFS= read -r -t 0.25 idx <&3; then
                     target=""
                     if [[ $idx == 0 ]]; then
@@ -189,8 +224,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                         else
                             /usr/bin/bash "$target" >> /tmp/output 2>&1 &
                         fi
-                        client=$!
-                        printf '%s\n' "$client" >/tmp/cranos-app.pid
+                        start_client "$target"
                     fi
                 fi
             done
@@ -234,8 +268,7 @@ wait_for_display "$server" /tmp/.X11-unix/X0 || exit 10
 bridge=$!
 printf '%s\n' "$bridge" >/tmp/cranos-x11.pid
 /usr/bin/bash "$1" > /tmp/output 2>&1 &
-client=$!
-printf '%s\n' "$client" >/tmp/cranos-app.pid
+start_client "$1"
 rc=0
 if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 ]]; then
     ctl=/tmp/cranos-ctl.fifo
@@ -267,6 +300,7 @@ if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
         if [[ -n ${wl_pid:-} ]] && ! kill -0 "$wl_pid" 2>/dev/null; then
             break
         fi
+        check_start
         if IFS= read -r -t 0.25 idx <&3; then
             target=""
             if [[ $idx == 0 ]]; then
@@ -276,8 +310,7 @@ if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
             fi
             if [[ -n $target && -f $target ]]; then
                 /usr/bin/bash "$target" >> /tmp/output 2>&1 &
-                client=$!
-                printf '%s\n' "$client" >/tmp/cranos-app.pid
+                start_client "$target"
             fi
         fi
     done

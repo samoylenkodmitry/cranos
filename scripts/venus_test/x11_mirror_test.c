@@ -40,6 +40,7 @@ static int listener = -1, client;
 static struct sockaddr_un endpoint = {.sun_family = AF_UNIX};
 static unsigned pixel;
 static int paced;
+static char first_frame[] = "/tmp/cranos-first-frame-XXXXXX";
 
 static void start_stream(void) {
     if (listener < 0) {
@@ -71,6 +72,7 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     if (op == 0xc4a00008) {
         assert(ptr && dims && stride);
         pixel = *(uint32_t *)ptr & 0xffffff;
+        assert(access(first_frame, F_OK));
         ++frames;
         return 0;
     }
@@ -83,6 +85,8 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     switch (tick) {
     case 0:
         assert(reads == 1 && frames == 1);
+        // The bridge creates the file after the first frame only.
+        assert(!unlink(first_frame));
         break;
     case 2:
         // A listening host alone must not slow down the desktop.
@@ -178,5 +182,7 @@ int main(void) {
     root = DefaultRootWindow(writer);
     XSelectInput(writer, root, ButtonPressMask | ButtonReleaseMask);
     paint(1);
-    return run_x11(NULL);
+    int fd = mkstemp(first_frame);
+    assert(fd >= 0 && !close(fd) && !unlink(first_frame));
+    return run_x11(NULL, first_frame);
 }

@@ -1,6 +1,7 @@
 //! Execution limits for the shared guest arena. Only an installed application
 //! can renew its budget. A compiler with a window remains a finite job.
 use crate::surface::Binding;
+use alloc::{format, string::String};
 
 #[derive(Clone, Copy)]
 pub enum Window {
@@ -20,8 +21,42 @@ impl Window {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Cycles(u64),
+    Exits(u32),
+}
+
+/// The allowance that ended a guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exhausted {
+    pub limit: Limit,
+    pub had_output: bool,
+}
+
+impl Exhausted {
+    /// The desktop shows the first 115 characters of this line after it closes
+    /// the window. The longest label still leaves room for the limit.
+    pub fn reason(self, label: Option<&str>, cycles_per_second: u64) -> String {
+        let limit = match self.limit {
+            Limit::Cycles(n) => format!("{} s", n / cycles_per_second.max(1)),
+            Limit::Exits(n) => format!("{n} exits"),
+        };
+        match label {
+            None => format!("builder used its budget of {limit}"),
+            Some(name) if self.had_output => {
+                format!("Linux container '{name}' used its budget of {limit} without an idle poll")
+            }
+            Some(name) => {
+                format!("Linux container '{name}' used its startup budget of {limit} without a frame")
+            }
+        }
+    }
+}
+
 pub struct Budget {
     window: Option<Window>,
+    had_output: bool,
     cycles: u64,
     exits: u32,
     remaining_cycles: u64,
@@ -32,6 +67,7 @@ impl Budget {
     pub fn new(window: Option<Window>, cycles: u64, exits: u32) -> Self {
         Self {
             window,
+            had_output: false,
             cycles,
             exits,
             remaining_cycles: cycles,
@@ -45,6 +81,21 @@ impl Budget {
         self.remaining_exits > 0 && elapsed < self.remaining_cycles
     }
 
+    /// Names the limit after `can_enter` refused the guest.
+    pub fn exhausted(&self, elapsed: u64) -> Option<Exhausted> {
+        let limit = if self.remaining_exits == 0 {
+            Limit::Exits(self.exits)
+        } else if elapsed >= self.remaining_cycles {
+            Limit::Cycles(self.cycles)
+        } else {
+            return None;
+        };
+        Some(Exhausted {
+            limit,
+            had_output: self.had_output,
+        })
+    }
+
     #[inline]
     pub fn exited(&mut self) {
         self.remaining_exits = self.remaining_exits.saturating_sub(1);
@@ -55,6 +106,7 @@ impl Budget {
     /// or VR application once it has produced output starts a new allowance.
     /// A hung guest cannot accumulate unused cycles.
     pub fn suspend(&mut self, elapsed: u64, idle: bool, has_output: bool) {
+        self.had_output |= has_output;
         if matches!(self.window, Some(Window::Application(..)))
             && idle
             && has_output
@@ -244,6 +296,34 @@ mod tests {
         b.exited();
         b.suspend(1, true, true);
         assert!(!b.can_enter(0));
+    }
+
+    #[test]
+    fn an_exhausted_budget_names_the_application_and_its_limit() {
+        const HZ: u64 = 3_500_000_000;
+        let app = Some(Window::Application(ID, None, None));
+        let mut b = Budget::new(app, 120_000_000_000, 6_000_000);
+        assert_eq!(b.exhausted(0), None);
+        b.suspend(119_000_000_000, false, false);
+        let stop = b.exhausted(1_000_000_000).unwrap();
+        assert_eq!(
+            stop.reason(Some("Chrome"), HZ),
+            "Linux container 'Chrome' used its startup budget of 34 s without a frame"
+        );
+        assert_eq!(stop.reason(None, HZ), "builder used its budget of 34 s");
+        b.suspend(0, false, true);
+        assert_eq!(
+            b.exhausted(1_000_000_000).unwrap().reason(Some("Chrome"), HZ),
+            "Linux container 'Chrome' used its budget of 34 s without an idle poll"
+        );
+
+        let label = "W".repeat(crate::linux_app::MAX_LABEL_CHARS);
+        for limit in [Limit::Cycles(120_000_000_000), Limit::Exits(20_000_000)] {
+            for had_output in [false, true] {
+                let text = Exhausted { limit, had_output }.reason(Some(&label), HZ);
+                assert!(text.len() <= 115, "{} {text}", text.len());
+            }
+        }
     }
 
     #[test]

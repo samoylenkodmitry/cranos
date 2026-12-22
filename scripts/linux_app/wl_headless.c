@@ -1910,7 +1910,7 @@ static void present_canvas(struct server_state *srv) {
         } else {
             ok = 0;
         }
-        if (ok && !srv->first_present_written) {
+        if (ok && srv->hypercall && !srv->first_present_written) {
             srv->first_present_written = 1;
             int mfd = open("/tmp/cranos-first-present", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             if (mfd >= 0)

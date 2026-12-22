@@ -1661,10 +1661,6 @@ impl Ps2Controller {
             return;
         }
         self.mouse_buttons = next;
-        if !self.mouse_reporting {
-            self.wire_mouse_buttons = next;
-            return;
-        }
         if self.pending_aux.len() >= PS2_MAX_PENDING_AUX {
             if let Some(PendingAux::Buttons(last)) = self.pending_aux.back_mut() {
                 *last = next;

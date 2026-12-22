@@ -446,4 +446,24 @@ fn clock_stopped_focus_loss_delivers_releases_on_reenable_and_overflow_pairs_sta
     }
     assert!(makes > 0 && makes <= 180, "makes must be bounded, got {makes}");
     assert_eq!(makes, breaks, "every delivered make must match exactly one break");
+
+    // 4. Explicit left-button release while mouse reporting is paused with `D4 F5` must be delivered
+    //    when reporting resumes with `D4 F4`, while new presses during `F5` remain rejected.
+    let mut paused = Ps2Controller::new();
+    paused.push_mouse_button(272, true);
+    assert_eq!([paused.read_data(), paused.read_data(), paused.read_data()], [0x09, 0x00, 0x00]);
+    paused.write_cmd(0xD4);
+    paused.write_data(0xF5);
+    assert_eq!(paused.read_data(), 0xFA);
+
+    paused.push_mouse_button(273, true); // new right-press while paused must be ignored
+    paused.push_mouse_button(272, false); // release of held left button queues for resume
+    assert_eq!(paused.read_status() & 0x01, 0);
+
+    paused.write_cmd(0xD4);
+    paused.write_data(0xF4);
+    assert_eq!(paused.read_data(), 0xFA);
+    assert_eq!(paused.take_pending_irq(), Some(12));
+    assert_eq!([paused.read_data(), paused.read_data(), paused.read_data()], [0x08, 0x00, 0x00]);
+    assert_eq!(paused.take_pending_irq(), None);
 }

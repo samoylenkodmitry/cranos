@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the shipped renderer in a disposable image tree on Linux."""
 import argparse
+import hashlib
 from io import BytesIO
 import os
 from pathlib import Path
@@ -19,9 +20,35 @@ def check_download():
         def read(self, size):
             raise TimeoutError("stalled read")
 
-    with patch("build.urlopen", side_effect=[Stalled(), BytesIO(b"mirror")]) as fetch:
-        assert download_virgl() == b"mirror"
-        assert [call.args[0] for call in fetch.call_args_list] == [VIRGL_URL, VIRGL_MIRROR]
+    primary = b"primary"
+    mirror = b"mirror"
+    with (
+        patch("build.VIRGL_SHA256", hashlib.sha256(primary).hexdigest()),
+        patch("build.VIRGL_MIRROR_SHA256", hashlib.sha256(mirror).hexdigest()),
+    ):
+        with patch("build.urlopen", return_value=BytesIO(primary)) as fetch:
+            assert download_virgl() == primary
+            assert [call.args[0] for call in fetch.call_args_list] == [VIRGL_URL]
+
+        # A successful HTTP response can still contain an error page or a truncated archive.
+        for first in (Stalled(), BytesIO(b"<html>unavailable</html>"), BytesIO(primary[:-1])):
+            with patch("build.urlopen", side_effect=[first, BytesIO(mirror)]) as fetch:
+                assert download_virgl() == mirror
+                assert [call.args[0] for call in fetch.call_args_list] == [VIRGL_URL, VIRGL_MIRROR]
+
+        for replies in (
+            [TimeoutError("offline"), BytesIO(b"wrong mirror")],
+            [BytesIO(b"wrong source"), BytesIO(b"wrong mirror")],
+            [BytesIO(mirror), BytesIO(primary)],
+        ):
+            with patch("build.urlopen", side_effect=replies) as fetch:
+                try:
+                    download_virgl()
+                except ValueError as exc:
+                    assert "SHA-256" in str(exc)
+                    assert fetch.call_count == 2
+                else:
+                    raise AssertionError("accepted the wrong renderer download")
 
     with patch("build.urlopen", side_effect=TimeoutError("offline")) as fetch:
         try:
@@ -30,17 +57,6 @@ def check_download():
             assert fetch.call_count == 2
         else:
             raise AssertionError("ignored a failed mirror")
-
-    for failures in ([], [TimeoutError("offline")]):
-        replies = failures + [BytesIO(b"wrong source")]
-        with tempfile.TemporaryDirectory() as tmp, patch("build.urlopen", side_effect=replies) as fetch:
-            try:
-                prepare_virgl(Path(tmp), None)
-            except ValueError as exc:
-                assert "SHA-256" in str(exc)
-                assert fetch.call_count == len(replies)
-            else:
-                raise AssertionError("accepted the wrong renderer download")
 
 
 def check(archive: Path | None):
@@ -51,12 +67,14 @@ def check(archive: Path | None):
         tree = work / "tree"
         bad = work / "bad.tar.gz"
         bad.write_bytes(b"wrong source")
-        try:
-            prepare_virgl(work, bad)
-        except ValueError as exc:
-            assert "SHA-256" in str(exc)
-        else:
-            raise AssertionError("accepted the wrong renderer source")
+        with patch("build.urlopen") as fetch:
+            try:
+                prepare_virgl(work, bad)
+            except ValueError as exc:
+                assert "SHA-256" in str(exc)
+            else:
+                raise AssertionError("accepted the wrong renderer source")
+            fetch.assert_not_called()
         assert not (work / VIRGL_SOURCE).exists()
 
         ServiceImage(tree).install_renderer(work, archive=archive)

@@ -135,6 +135,7 @@ The `--parallel --shared` test keeps the dedicated XCalc open while Chrome and a
 One home folder is open in one guest at a time. Two guests cannot see the file locks of each other.
 
 - The first launch starts one guest for the group. Each other application of the group starts in this guest. The guest ends after its last application.
+- An image without a Wayland compositor shows all windows on one X11 screen. The control `Next Window` brings the lowest covered window to the top.
 - The close control of the window asks all applications to end. After 10 seconds it stops the guest.
 - A launch fails with a message when the guest has other settings, takes no more applications or closes at this moment. It never starts a second guest with the same home.
 - A guest gets a live grant for a file from Files. It cannot open a copy of a file.

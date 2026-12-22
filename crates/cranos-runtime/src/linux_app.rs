@@ -9,6 +9,7 @@ use alloc::{format, string::String, vec::Vec};
 
 pub const MAX_BYTES: usize = 8192;
 pub const MAX_ENTRIES: usize = 32;
+pub const MAX_LABEL_CHARS: usize = 36;
 
 const DEVPTS_SETUP: &str = "mkdir -p /dev/pts\nif ! grep -q ' /dev/pts ' /proc/mounts 2>/dev/null; then mount -n -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts 2>/dev/null || mount -n -t devpts devpts /dev/pts 2>/dev/null || true; fi\n[ -c /dev/pts/ptmx ] && ln -sfn /dev/pts/ptmx /dev/ptmx 2>/dev/null || true\nchmod 666 /dev/ptmx /dev/pts/ptmx 2>/dev/null || true\n";
 
@@ -393,7 +394,7 @@ pub fn validate_entry(entry: &Entry) -> Result<(), &'static str> {
     if !identifier(&entry.image)
         || !identifier(&entry.program)
         || entry.label.is_empty()
-        || entry.label.chars().count() > 36
+        || entry.label.chars().count() > MAX_LABEL_CHARS
         || entry.label.chars().any(char::is_control)
     {
         return Err("invalid Linux entry");
@@ -549,6 +550,54 @@ pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
         return Err("Linux catalog round-trip mismatch");
     }
     Ok(out)
+}
+
+/// What [`register_install`] did with the catalog. Both variants carry the label in the catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstalledEntry {
+    Added(String),
+    Kept(String),
+}
+
+/// Records a package install in the catalog.
+///
+/// A second install rebuilds the image of an existing entry. That entry keeps its label, home,
+/// mounts and grants. It only loses access without support in the rebuilt image, so an install
+/// never adds access to an entry. A new entry gets a numbered label when its label is taken.
+pub fn register_install(entries: &mut Vec<Entry>, mut installed: Entry) -> InstalledEntry {
+    let mut kept = None;
+    for entry in entries
+        .iter_mut()
+        .filter(|e| e.image == installed.image && e.program == installed.program)
+    {
+        entry.audio &= installed.audio;
+        if !installed.web {
+            entry.web = false;
+            entry.extra = None;
+        }
+        if installed.render.is_none() && entry.render == Some(Backend::Venus) {
+            entry.render = None;
+            entry.nvenc = false;
+        }
+        kept.get_or_insert_with(|| entry.label.clone());
+    }
+    if let Some(label) = kept {
+        return InstalledEntry::Kept(label);
+    }
+    let taken = |label: &str| entries.iter().any(|e| e.label == label);
+    if taken(&installed.label) {
+        let base = installed.label.clone();
+        let mut n = 2;
+        while taken(&installed.label) {
+            let suffix = format!(" {n}");
+            let head: String = base.chars().take(MAX_LABEL_CHARS - suffix.len()).collect();
+            installed.label = format!("{}{suffix}", head.trim_end());
+            n += 1;
+        }
+    }
+    let label = installed.label.clone();
+    entries.push(installed);
+    InstalledEntry::Added(label)
 }
 
 pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
@@ -745,7 +794,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         if !identifier(image)
             || !identifier(program)
             || label.is_empty()
-            || label.chars().count() > 36
+            || label.chars().count() > MAX_LABEL_CHARS
             || label.chars().any(char::is_control)
         {
             return Err("invalid Linux entry");
@@ -815,6 +864,53 @@ mod tests {
         assert!(!entries[1].script().contains("CRANOS_AUDIO"));
         assert!(entries[2].audio && entries[2].vrbus);
         assert!(parse(b"disk a+audio+audio A").is_err());
+    }
+
+    #[test]
+    fn a_second_install_keeps_the_entry_of_the_user() {
+        let mut entries = parse(
+            b"desktop calc Calculator\n\
+              pkg_firefox firefox+web+vfs=ro+grants=off+mount=docs=/vol0/docs:ro+ram=4096+render=venus+home=dir:/vol0/cranos/homes/pkg_firefox My browser\n",
+        )
+        .unwrap();
+        let before = entries.clone();
+        let again = || parse(b"pkg_firefox firefox+web+audio+render=venus+clip=auto Firefox").unwrap().remove(0);
+        assert_eq!(register_install(&mut entries, again()), InstalledEntry::Kept("My browser".into()));
+        assert_eq!(entries, before, "an install must not add audio, clipboard or grants");
+        assert!(format_catalog(&entries).is_ok());
+
+        let bare = parse(b"pkg_firefox firefox Firefox").unwrap().remove(0);
+        assert_eq!(register_install(&mut entries, bare), InstalledEntry::Kept("My browser".into()));
+        assert_eq!(entries[0], before[0]);
+        assert!(!entries[1].web && entries[1].render.is_none());
+        assert_eq!(entries[1].mounts, before[1].mounts);
+        assert_eq!(entries[1].home_dir, before[1].home_dir);
+        assert!(format_catalog(&entries).is_ok());
+    }
+
+    #[test]
+    fn access_without_support_in_the_rebuilt_image_leaves_a_valid_entry() {
+        let mut entries =
+            parse(b"pkg_shop shop+web+audio+ports=27015-27050+render=venus+nvenc Store").unwrap();
+        register_install(&mut entries, parse(b"pkg_shop shop Store").unwrap().remove(0));
+        assert_eq!(format_catalog(&entries).unwrap(), "pkg_shop shop Store\n");
+    }
+
+    #[test]
+    fn a_new_package_gets_a_free_label() {
+        let mut entries = parse(b"shared firefox+web Firefox\nother b Firefox 2").unwrap();
+        let new = parse(b"pkg_firefox firefox+web Firefox").unwrap().remove(0);
+        assert_eq!(register_install(&mut entries, new), InstalledEntry::Added("Firefox 3".into()));
+        assert_eq!(entries.len(), 3);
+        assert!(format_catalog(&entries).is_ok());
+
+        let long = "\u{e9}".repeat(MAX_LABEL_CHARS);
+        let row = |image: &str| parse(format!("{image} app {long}").as_bytes()).unwrap().remove(0);
+        let mut entries = alloc::vec![row("pkg_a")];
+        register_install(&mut entries, row("pkg_b"));
+        assert_eq!(entries[1].label.chars().count(), MAX_LABEL_CHARS);
+        assert!(entries[1].label.ends_with(" 2"));
+        assert!(format_catalog(&entries).is_ok());
     }
 
     #[test]

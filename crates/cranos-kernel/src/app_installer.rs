@@ -12,9 +12,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cranos_runtime::clipboard::ClipboardPolicy;
-use cranos_runtime::linux_app::Entry;
-use cranos_runtime::render::Backend;
+use cranos_runtime::linux_app::InstalledEntry;
 
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, live_window, system_config, web};
@@ -672,26 +670,27 @@ pub fn poll_install_completion() -> Option<String> {
     row.push(' ');
     row.push_str(label);
 
-    let result_msg = match cranos_runtime::linux_app::parse(row.as_bytes()) {
-        Ok(mut parsed) if !parsed.is_empty() => {
-            let entry: Entry = parsed.remove(0);
-            let _ = entry.render == Some(Backend::Venus);
-            let _ = entry.clipboard_policy == ClipboardPolicy::Auto;
-            match system_config::upsert_container_entry(None, entry) {
-                Ok(_) => {
-                    live_window::restore_catalog();
-                    format!("Installed '{label}' — ready to launch in Apps")
-                }
-                Err(e) => format!("Built '{image}.img' but LINUX.CFG update failed: {e}"),
-            }
+    let registered = cranos_runtime::linux_app::parse(row.as_bytes())
+        .map_err(String::from)
+        .and_then(|mut parsed| parsed.pop().ok_or_else(|| String::from("empty catalog row")))
+        .and_then(system_config::register_installed_entry);
+    let (result_msg, error) = match registered {
+        Ok(InstalledEntry::Added(label)) => {
+            (format!("Installed '{label}' — ready to launch in Apps"), None)
         }
-        _ => format!("Built '{image}.img' (invalid catalog row)"),
+        Ok(InstalledEntry::Kept(label)) => {
+            (format!("Reinstalled '{label}' with its existing container settings"), None)
+        }
+        Err(e) => {
+            let msg = format!("Built '{image}.img' but LINUX.CFG update failed: {e}");
+            (msg.clone(), Some(msg))
+        }
     };
 
     let mut st = STATE.lock();
     st.installing = None;
     st.status = result_msg.clone();
-    st.error = None;
+    st.error = error;
     Some(result_msg)
 }
 

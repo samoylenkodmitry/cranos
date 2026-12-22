@@ -564,8 +564,14 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
     // Link modal to owner via xdg_toplevel.set_parent + xdg_dialog_v1.set_modal before map.
     toplevel_set_parent(client, modal->xdg_toplevel, owner->xdg_toplevel);
     xdg_wm_dialog_get_xdg_dialog(client, wm_dialog, 0, modal->xdg_toplevel);
-    assert(modal->xdg_dialog != NULL);
-    xdg_dialog_set_modal(client, modal->xdg_dialog);
+    struct wl_resource *dlg_res = modal->xdg_dialog;
+    assert(dlg_res != NULL);
+    xdg_dialog_set_modal(client, dlg_res);
+    // Initial configure must never detach xdg_dialog or clear is_modal.
+    send_xdg_configure(modal);
+    assert(modal->xdg_dialog == dlg_res);
+    assert(wl_resource_get_user_data(dlg_res) == modal);
+    assert(modal->is_modal == 1);
     assert(wm_v2_ensure_mapped(modal));
 
     assert(recorded_meta_count == 3);
@@ -578,9 +584,23 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
            recorded_metas[2].parent_local_id == owner->local_win_id &&
            recorded_metas[2].modal_scope == CRANOS_MODAL_PARENT_WINDOW);
 
-    // Dynamic unset_modal -> set_modal emits OP_UPDATE toggling CRANOS_MODAL_PARENT_WINDOW.
-    xdg_dialog_unset_modal(client, modal->xdg_dialog);
-    xdg_dialog_set_modal(client, modal->xdg_dialog);
+    // Focus activation and resize configures must preserve xdg_dialog and is_modal.
+    uint64_t focus_ev = (6ULL << 48) | (1ULL << 24);
+    wm_v2_dispatch_event(&srv, focus_ev, modal->local_win_id, modal->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED);
+    assert(modal->xdg_dialog == dlg_res);
+    assert(wl_resource_get_user_data(dlg_res) == modal);
+    assert(modal->is_modal == 1);
+    uint64_t resize_ev = (5ULL << 48) | (480ULL << 24) | 320ULL;
+    wm_v2_dispatch_event(&srv, resize_ev, modal->local_win_id, modal->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED);
+    assert(modal->xdg_dialog == dlg_res);
+    assert(wl_resource_get_user_data(dlg_res) == modal);
+    assert(modal->is_modal == 1);
+
+    // Dynamic unset_modal -> set_modal on the original xdg_dialog handle emits OP_UPDATE.
+    xdg_dialog_unset_modal(client, dlg_res);
+    xdg_dialog_set_modal(client, dlg_res);
     assert(recorded_meta_count == 5);
     assert(recorded_metas[3].op == CRANOS_META_OP_UPDATE &&
            recorded_metas[3].modal_scope == CRANOS_MODAL_NONE);

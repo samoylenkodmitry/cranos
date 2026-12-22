@@ -3084,11 +3084,6 @@ static void surface_set_input_region(struct wl_client *c, struct wl_resource *r,
 static void send_xdg_configure(struct surface_state *s) {
     if (!s->xdg_surface)
         return;
-    if (s->xdg_dialog) {
-        wl_resource_set_user_data(s->xdg_dialog, NULL);
-        s->xdg_dialog = NULL;
-    }
-    s->is_modal = 0;
     if (s->xdg_toplevel) {
         struct wl_array states;
         wl_array_init(&states);

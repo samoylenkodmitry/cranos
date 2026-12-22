@@ -429,6 +429,8 @@ fn v2_window_entries_locked(st: &V2HostWindowsState) -> Vec<V2WindowEntry> {
         .iter()
         .map(|w| V2WindowEntry {
             host_id: w.host_id,
+            session_id: w.binding.surface,
+            run_id: cranos_runtime::focus_contract::RunId(u64::from(w.launch_id)),
             parent_host_id: w.parent_host_id,
             kind: w.kind,
             modal_scope: w.modal_scope,

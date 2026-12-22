@@ -2,7 +2,7 @@ use cranos_runtime::focus_contract::{
     ActivationTarget, AppCapabilities, GrabDismissGate, GrabDismissOutcome, HostWindowId,
     KeyDownDecision, KeyDownInput, KeyRecipient, KeyRecipientTracker, KeyUpDecision,
     MenuClickToken, MenuOwnerId, ModalScope, NotificationClickResult, NotificationId,
-    PointerButtonCode, ShellFocusState, V2WindowEntry, WindowKind, build_v2_dock_tasks,
+    PointerButtonCode, RunId, ShellFocusState, V2WindowEntry, WindowKind, build_v2_dock_tasks,
     capture_focused_owner_chain, compute_dock_layout, release_chord, resolve_blocking_modal,
     resolve_global_bar_app_label, resolve_v2_focus_after_sync,
 };
@@ -421,8 +421,10 @@ fn a_guest_key_release_also_releases_the_held_modifiers_once() {
     assert!(release_chord(20, &mut held).eq([20, 42, 29, 56]));
 }
 
-fn v2_win(
+fn v2_win_scoped(
     id: u64,
+    session_id: u64,
+    run_id: u64,
     parent: Option<u64>,
     kind: WindowKind,
     modal_scope: ModalScope,
@@ -431,12 +433,25 @@ fn v2_win(
 ) -> V2WindowEntry {
     V2WindowEntry {
         host_id: HostWindowId(id),
+        session_id,
+        run_id: RunId(run_id),
         parent_host_id: parent.map(HostWindowId),
         kind,
         modal_scope,
         app_label: String::from(app),
         title: String::from(title),
     }
+}
+
+fn v2_win(
+    id: u64,
+    parent: Option<u64>,
+    kind: WindowKind,
+    modal_scope: ModalScope,
+    app: &str,
+    title: &str,
+) -> V2WindowEntry {
+    v2_win_scoped(id, 1, 1, parent, kind, modal_scope, app, title)
 }
 
 #[test]
@@ -591,4 +606,114 @@ fn v2_dock_layout_preserves_legacy_geometry_and_handles_v2_overflow() {
         + 24.0;
     assert!(total_w <= 800.0, "dock width {total_w} exceeded 800px");
     assert!(narrow.vis_v2_tasks < 3);
+}
+
+#[test]
+fn foreground_modal_close_with_concurrent_background_or_owner_modal_map() {
+    let a = HostWindowId(1);
+    let b = HostWindowId(2);
+    let m3 = HostWindowId(3);
+    let m4 = HostWindowId(4);
+
+    let before = [
+        v2_win(1, None, WindowKind::Normal, ModalScope::None, "Editor", "Doc A"),
+        v2_win(2, None, WindowKind::Normal, ModalScope::None, "Editor", "Doc B"),
+        v2_win(3, Some(1), WindowKind::Dialog, ModalScope::Window(a), "Editor", "Dialog 3"),
+    ];
+    let chain = capture_focused_owner_chain(&before, Some(m3));
+    assert_eq!(chain, vec![a]);
+
+    // Modal 3 closes while unrelated background owner B maps modal 4 in the same sync tick:
+    // owner A must regain focus instead of background modal 4 stealing it!
+    let after_bg_modal = [
+        before[0].clone(),
+        before[1].clone(),
+        v2_win(4, Some(2), WindowKind::Dialog, ModalScope::Window(b), "Editor", "Dialog 4"),
+    ];
+    assert_eq!(
+        resolve_v2_focus_after_sync(&after_bg_modal, Some(m3), &chain, &[m4]),
+        Some(a)
+    );
+
+    // Control: modal 3 closes while its OWN owner A maps replacement modal 4 in the same sync tick:
+    // modal 4 must take focus!
+    let after_owner_modal = [
+        before[0].clone(),
+        before[1].clone(),
+        v2_win(4, Some(1), WindowKind::Dialog, ModalScope::Window(a), "Editor", "Dialog 4"),
+    ];
+    assert_eq!(
+        resolve_v2_focus_after_sync(&after_owner_modal, Some(m3), &chain, &[m4]),
+        Some(m4)
+    );
+}
+
+#[test]
+fn run_scoped_modal_isolates_guests_and_handles_stacked_run_modals() {
+    let a1 = HostWindowId(1000);
+    let a2 = HostWindowId(1001);
+    let other_run = HostWindowId(1002);
+    let other_guest = HostWindowId(1003);
+    let m_run1 = HostWindowId(1004);
+    let m_run2 = HostWindowId(1005);
+
+    // Guest 10 has run 1 (windows A1, A2, run-modals M1 & M2) and run 2 (`other_run`).
+    // Guest 20 also has run 1 (`other_guest`) — same launch_id=1 in a different guest session!
+    let windows = [
+        v2_win_scoped(1000, 10, 1, None, WindowKind::Normal, ModalScope::None, "Editor", "Doc 1"),
+        v2_win_scoped(1001, 10, 1, None, WindowKind::Normal, ModalScope::None, "Editor", "Doc 2"),
+        v2_win_scoped(1002, 10, 2, None, WindowKind::Normal, ModalScope::None, "Calc", "Calc"),
+        v2_win_scoped(1003, 20, 1, None, WindowKind::Normal, ModalScope::None, "Browser", "Tab"),
+        v2_win_scoped(1004, 10, 1, Some(1000), WindowKind::Dialog, ModalScope::Run(RunId(1)), "Editor", "Prefs"),
+        v2_win_scoped(1005, 10, 1, Some(1004), WindowKind::Dialog, ModalScope::Run(RunId(1)), "Editor", "Confirm"),
+    ];
+
+    // Both windows of (guest=10, run=1) resolve to the topmost run modal M2.
+    assert_eq!(resolve_blocking_modal(&windows, a1), m_run2);
+    assert_eq!(resolve_blocking_modal(&windows, a2), m_run2);
+    assert_eq!(resolve_blocking_modal(&windows, m_run1), m_run2);
+    assert_eq!(resolve_blocking_modal(&windows, m_run2), m_run2);
+
+    // Different run in the SAME guest and same launch_id=1 in a DIFFERENT guest remain unblocked!
+    assert_eq!(resolve_blocking_modal(&windows, other_run), other_run);
+    assert_eq!(resolve_blocking_modal(&windows, other_guest), other_guest);
+
+    // Dock includes only ordinary top-level windows (A1, A2, other_run, other_guest), never M1/M2.
+    let tasks = build_v2_dock_tasks(&windows, Some(m_run2), 9);
+    assert_eq!(tasks.len(), 4);
+    assert!(tasks[0].blocked_by_modal && tasks[0].effective_target_id == m_run2);
+    assert!(tasks[1].blocked_by_modal && tasks[1].effective_target_id == m_run2);
+    assert!(!tasks[2].blocked_by_modal && tasks[2].effective_target_id == other_run);
+    assert!(!tasks[3].blocked_by_modal && tasks[3].effective_target_id == other_guest);
+
+    // Closing M2 restores focus to M1 (respecting remaining run modal); background run modal in
+    // guest 10 never steals focus while guest 20 is active.
+    let chain = capture_focused_owner_chain(&windows, Some(m_run2));
+    let after_m2 = &windows[..5];
+    assert_eq!(
+        resolve_v2_focus_after_sync(after_m2, Some(m_run2), &chain, &[]),
+        Some(m_run1)
+    );
+    assert_eq!(
+        resolve_v2_focus_after_sync(&windows, Some(other_guest), &[], &[m_run2]),
+        Some(other_guest)
+    );
+}
+
+#[test]
+fn colliding_dock_labels_fit_max_chars_even_for_large_host_ids() {
+    let windows = [
+        v2_win(1_000_000, None, WindowKind::Normal, ModalScope::None, "Editor", "Document"),
+        v2_win(1_000_001, None, WindowKind::Normal, ModalScope::None, "Editor", "Document"),
+    ];
+    let tasks = build_v2_dock_tasks(&windows, None, 8);
+    assert_eq!(tasks.len(), 2);
+    assert_ne!(tasks[0].dock_label, tasks[1].dock_label);
+    for t in &tasks {
+        assert!(
+            t.dock_label.chars().count() <= 8,
+            "dock label '{}' exceeded 8 chars",
+            t.dock_label
+        );
+    }
 }

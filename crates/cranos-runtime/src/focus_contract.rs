@@ -770,6 +770,10 @@ pub fn resolve_global_bar_app_label(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct V2WindowEntry {
     pub host_id: HostWindowId,
+    /// Guest session identity (e.g. `Binding.surface`) so run-scoped modals never leak across guests.
+    pub session_id: u64,
+    /// Per-session application launch/run identity (`launch_id`) for `ModalScope::Run`.
+    pub run_id: RunId,
     pub parent_host_id: Option<HostWindowId>,
     pub kind: WindowKind,
     pub modal_scope: ModalScope,
@@ -854,8 +858,9 @@ pub fn capture_focused_owner_chain(
     chain
 }
 
-/// Resolves the topmost active modal dialog blocking `target`, walking nested modal chains
-/// back-to-front in `windows` z-order with cycle protection.
+/// Resolves the topmost active modal dialog blocking `target`, handling both window-scoped
+/// (`ModalScope::Window`) and session-isolated run-scoped (`ModalScope::Run`) modals while
+/// walking nested modal chains back-to-front in `windows` z-order with cycle protection.
 pub fn resolve_blocking_modal(
     windows: &[V2WindowEntry],
     target: HostWindowId,
@@ -864,15 +869,39 @@ pub fn resolve_blocking_modal(
     let mut visited = Vec::with_capacity(windows.len().min(8) + 1);
     visited.push(cur);
     for _ in 0..windows.len() {
+        let Some((cur_idx, cur_win)) = windows
+            .iter()
+            .enumerate()
+            .find(|(_, w)| w.host_id == cur)
+        else {
+            break;
+        };
         let next = windows
             .iter()
+            .enumerate()
             .rev()
-            .find(|cand| {
-                cand.host_id != cur
-                    && cand.modal_scope == ModalScope::Window(cur)
-                    && !visited.contains(&cand.host_id)
+            .find(|&(cand_idx, cand)| {
+                if cand.host_id == cur || visited.contains(&cand.host_id) {
+                    return false;
+                }
+                match cand.modal_scope {
+                    ModalScope::None => false,
+                    ModalScope::Window(owner) => owner == cur,
+                    ModalScope::Run(run) => {
+                        if cand.session_id != cur_win.session_id || run != cur_win.run_id {
+                            return false;
+                        }
+                        // If `cur` is itself a run-scoped modal in the same `(session_id, run)`,
+                        // only a strictly higher run-scoped modal supersedes it (preventing cycles).
+                        if cur_win.modal_scope == ModalScope::Run(run) {
+                            cand_idx > cur_idx
+                        } else {
+                            true
+                        }
+                    }
+                }
             })
-            .map(|cand| cand.host_id);
+            .map(|(_, cand)| cand.host_id);
         let Some(modal_id) = next else {
             break;
         };
@@ -885,8 +914,10 @@ pub fn resolve_blocking_modal(
 /// Resolves the next focused v2 [`HostWindowId`] after a batch sync of removals, metadata updates,
 /// and newly mapped windows:
 /// 1. A newly mapped top-level `Normal` window takes focus; a newly mapped `Dialog` takes focus
-///    only when it is unowned, no v2 window was focused, its owner held focus, or the prior focused
-///    window closed (so a background dialog on an unfocused owner does not steal focus).
+///    only when unowned, when its direct owner held focus or lies on `prev_owner_chain`, or
+///    when a run-scoped modal belongs to the same `(session_id, run_id)` as the active focus/chain
+///    (so an unrelated background modal never steals focus — even in the same sync tick that a
+///    foreground modal closes!).
 /// 2. If `prev_focused` is `None` (e.g. a native window holds focus), return `None` so background
 ///    guest closes never steal focus from native windows.
 /// 3. If `prev_focused` still survives, keep focus on it (redirected if newly blocked) so closing
@@ -912,12 +943,31 @@ pub fn resolve_v2_focus_after_sync(
         };
         match w.kind {
             WindowKind::Normal => true,
-            WindowKind::Dialog => match direct_owner_of(w) {
-                None => true,
-                Some(owner) => match prev_focused {
-                    None => false,
-                    Some(_) if !prev_survives => true,
-                    Some(pf) => pf == owner || prev_owner_chain.contains(&owner),
+            WindowKind::Dialog => match w.modal_scope {
+                ModalScope::Window(owner) if owner != w.host_id => {
+                    prev_focused == Some(owner) || prev_owner_chain.contains(&owner)
+                }
+                ModalScope::Run(run) => {
+                    let owner_matches = w.parent_host_id.is_some_and(|owner| {
+                        prev_focused == Some(owner) || prev_owner_chain.contains(&owner)
+                    });
+                    let run_matches = prev_focused
+                        .into_iter()
+                        .chain(prev_owner_chain.iter().copied())
+                        .any(|anc| {
+                            windows.iter().any(|aw| {
+                                aw.host_id == anc
+                                    && aw.session_id == w.session_id
+                                    && aw.run_id == run
+                            })
+                        });
+                    owner_matches || run_matches
+                }
+                _ => match w.parent_host_id.filter(|&p| p != w.host_id) {
+                    None => true,
+                    Some(owner) => {
+                        prev_focused == Some(owner) || prev_owner_chain.contains(&owner)
+                    }
                 },
             },
             WindowKind::Popup | WindowKind::Tooltip => false,
@@ -1041,15 +1091,31 @@ pub fn build_v2_dock_tasks(
         .map(|(i, w)| {
             let effective_target_id = resolve_blocking_modal(windows, w.host_id);
             let blocked_by_modal = effective_target_id != w.host_id;
-            let is_focused = focused_ancestors.contains(&w.host_id);
+            let is_focused = focused_ancestors.contains(&w.host_id)
+                || (blocked_by_modal && focused == Some(effective_target_id));
             let collides = eligible.iter().enumerate().any(|(j, _)| {
                 i != j && (raw_labels[j] == raw_labels[i] || truncated[j] == truncated[i])
             });
             let (dock_badge, dock_label) = if collides {
-                let suffix = alloc::format!("#{}", w.host_id.0);
-                let keep = max_chars.saturating_sub(suffix.len()).max(2);
-                let prefix: String = raw_labels[i].chars().take(keep).collect();
-                (suffix.clone(), alloc::format!("{prefix}{suffix}"))
+                // Assign a deterministic 1-based ordinal among colliding tasks (sorted by host_id)
+                // so labels remain distinct and strictly fit within `max_chars` even for large IDs.
+                let rank = eligible[..=i]
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| {
+                        raw_labels[*j] == raw_labels[i] || truncated[*j] == truncated[i]
+                    })
+                    .count();
+                let suffix = alloc::format!("#{rank}");
+                let suffix_chars = suffix.chars().count();
+                let dock_label = if suffix_chars >= max_chars {
+                    suffix.chars().take(max_chars).collect()
+                } else {
+                    let keep = max_chars - suffix_chars;
+                    let prefix: String = raw_labels[i].chars().take(keep).collect();
+                    alloc::format!("{prefix}{suffix}")
+                };
+                (suffix, dock_label)
             } else {
                 let badge_src = if !w.app_label.trim().is_empty() {
                     w.app_label.as_str()

@@ -364,6 +364,15 @@ impl GuestDiskFile {
         }
     }
 
+    /// Read from the same file that backs this guest, including storage-service images.
+    pub fn snapshot_image(&mut self) -> Option<cranos_runtime::vm_snapshot::SnapshotImage> {
+        let mut sb = [0u8; 1024];
+        if self.read_at(1024, &mut sb).ok()? != sb.len() {
+            return None;
+        }
+        cranos_runtime::vm_snapshot::SnapshotImage::from_ext4(self.size(), &sb)
+    }
+
     pub fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
         match self {
             Self::Ext4(f) => f.read_at(offset, dst),

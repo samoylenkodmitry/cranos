@@ -1,6 +1,6 @@
 use cranos_runtime::vm_snapshot::{
     DeviceSnapshot, LapicSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_BYTES, SegmentSnapshot,
-    SnapshotChunkDesc, SnapshotCookie, SnapshotManifest, VcpuSnapshot, VirtioDevSnapshot,
+    SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, VirtioDevSnapshot,
     VirtioQueueSnapshot, decode_disk_header, decode_manifest, encode_disk_snapshot,
     encode_manifest, sha256_chunk, verify_disk_chunk,
 };
@@ -163,7 +163,7 @@ fn cransnp2_platform_cookie_and_disk_container_round_trip() {
             }],
             smp_vcpus: Vec::new(),
             app_key: String::new(),
-            image_size: 0,
+            image: SnapshotImage::default(),
             home_write_seq: 0,
         }),
     };
@@ -243,7 +243,10 @@ fn v3_smp_manifest_and_store_index_roundtrip() {
             cookie_gpa: 0x01FF_0000,
             cookie_gva: 0x0040_9000,
             app_key: String::from("venus/chrome+venus"),
-            image_size: 943_718_400,
+            image: SnapshotImage {
+                size: 943_718_400,
+                ..Default::default()
+            },
             home_write_seq: 42,
             smp_vcpus: vec![
                 SmpVcpuSnapshot {
@@ -310,4 +313,128 @@ fn v3_smp_manifest_and_store_index_roundtrip() {
     let mut bad = page;
     bad[20] ^= 0x80;
     assert!(decode_store_index(&bad).is_err());
+}
+
+#[test]
+fn guest_prefetch_uses_the_same_names_as_capture_and_restore() {
+    use cranos_runtime::vm_snapshot::cache_name;
+    assert_eq!(cache_name("base:desktop"), "base:desktop");
+    assert_eq!(cache_name("desktop/editor"), "app:desktop/editor");
+}
+
+fn guest_superblock() -> [u8; 1024] {
+    let mut sb = [0; 1024];
+    sb[0x38..0x3a].copy_from_slice(&0xef53u16.to_le_bytes());
+    sb[0x68..0x78].fill(1);
+    sb
+}
+
+#[test]
+fn guest_restore_rejects_rebuilt_images_and_old_manifests() {
+    let size = 702_545_920;
+    let sb = guest_superblock();
+    let original = SnapshotImage::from_ext4(size, &sb).unwrap();
+    let mut rebuilt = sb;
+    rebuilt[0x68] ^= 1; // new filesystem UUID, identical capacity
+    let mut edited = sb;
+    edited[0x30] ^= 1; // changed write time, identical UUID
+    for (key, home) in [("base:desktop", 0), ("desktop/editor", 7)] {
+        let mut manifest = SnapshotManifest {
+            name: key.into(),
+            mem_mib: 2048,
+            tsc_hz: 1_000_000_000,
+            vcpus: vec![VcpuSnapshot::default()],
+            device: DeviceSnapshot::default(),
+            chunks: vec![],
+            platform: Some(PlatformSnapshot {
+                app_key: key.into(),
+                image: original,
+                home_write_seq: home,
+                ..Default::default()
+            }),
+        };
+        let bytes = encode_manifest(&manifest).unwrap();
+        assert_eq!(&bytes[8..12], &4u32.to_le_bytes());
+        let disk = encode_disk_snapshot(&manifest, &[]).unwrap();
+        let decoded = decode_disk_header(&disk).unwrap().manifest;
+        assert_eq!(decoded, manifest);
+        for candidate in [&manifest, &decoded] {
+            assert!(candidate.matches_guest(key, original, home, 2048, 1));
+            for stale in [
+                SnapshotImage::from_ext4(size, &rebuilt).unwrap(),
+                SnapshotImage::from_ext4(size, &edited).unwrap(),
+                SnapshotImage::from_ext4(size + 4096, &sb).unwrap(),
+                SnapshotImage::default(),
+            ] {
+                assert!(!candidate.matches_guest(key, stale, home, 2048, 1));
+            }
+            assert!(!candidate.matches_guest("other/editor", original, home, 2048, 1));
+            assert!(!candidate.matches_guest(key, original, home + 1, 2048, 1));
+            assert!(!candidate.matches_guest(key, original, home, 1024, 1));
+            assert!(!candidate.matches_guest(key, original, home, 2048, 2));
+        }
+
+        manifest.platform.as_mut().unwrap().image.superblock_sha256 = [0; 32];
+        let old = encode_manifest(&manifest).unwrap();
+        assert_eq!(&old[8..12], &3u32.to_le_bytes());
+        let legacy = decode_manifest(&old).unwrap();
+        assert_eq!(legacy, manifest);
+        assert!(!legacy.matches_guest(key, original, home, 2048, 1));
+        assert!(!legacy.matches_guest(key, manifest.platform.unwrap().image, home, 2048, 1));
+    }
+}
+
+#[test]
+fn snapshot_image_requires_a_complete_ext4_superblock_with_a_uuid() {
+    let mut sb = guest_superblock();
+    assert!(SnapshotImage::from_ext4(2047, &sb).is_none());
+    assert!(SnapshotImage::from_ext4(4096, &sb[..1023]).is_none());
+    sb[0x38] ^= 1;
+    assert!(SnapshotImage::from_ext4(4096, &sb).is_none());
+    sb[0x38] ^= 1;
+    sb[0x68..0x78].fill(0);
+    assert!(SnapshotImage::from_ext4(4096, &sb).is_none());
+}
+
+#[test]
+fn image_replacement_during_boot_only_stops_template_capture() {
+    let sb = guest_superblock();
+    let image = SnapshotImage::from_ext4(4096, &sb).unwrap();
+    let mut updated = sb;
+    updated[0x68] ^= 1;
+    for template in [true, false] {
+        assert_eq!(image.capture_after_open(Some(image), template), Ok(true));
+    }
+    for current in [None, SnapshotImage::from_ext4(4096, &updated)] {
+        assert!(image.capture_after_open(current, true).is_err());
+        assert_eq!(image.capture_after_open(current, false), Ok(false));
+    }
+}
+
+#[test]
+fn prefetch_does_not_retry_rejected_slots_or_use_replaced_extents() {
+    use cranos_runtime::vm_snapshot::{SnapshotPrefetch, SnapshotStoreIndex, SnapshotStoreSlot};
+    let slot = |key: &str, generation| SnapshotStoreSlot {
+        app_key: key.into(),
+        generation,
+        ..Default::default()
+    };
+    let mut index = SnapshotStoreIndex {
+        slots: vec![
+            slot("old", 1),
+            slot("rejected", 4),
+            slot("foreground", 3),
+            slot("replaced", 2),
+        ],
+        ..Default::default()
+    };
+    let mut queue = SnapshotPrefetch::new(&index);
+    assert_eq!(queue.next_slot(&index).unwrap().app_key, "rejected");
+    // The foreground rejected the first snapshot and evicted it from RAM.
+    // Its slot remains intact. The background worker must move on.
+    queue.skip("foreground");
+    index.slots[3].offset += SnapshotStoreIndex::SLOT_ALIGN;
+    assert_eq!(queue.next_slot(&index).unwrap().app_key, "old");
+    assert_eq!(queue.next_slot(&index), None);
+    assert_eq!(index.slots.len(), 4);
 }

@@ -35,9 +35,15 @@ REQUIRED_ATOMIC_PATTERNS = (
 )
 
 REQUIRED_PAL_SYMBOLS = ("sys_futex_wait", "sys_futex_wake", "sys_abort")
+RING3_WINDOW_SYMBOLS = (
+    "__cranos_ring3_enter_user_fs_start",
+    "__cranos_ring3_enter_user_fs_end",
+    "__cranos_ring3_exit_user_fs_start",
+    "__cranos_ring3_exit_user_fs_end",
+)
 
 FN_RE = re.compile(r"^[0-9a-f]+ <(.+)>:$")
-INSN_RE = re.compile(r"^\s*[0-9a-f]+:\s+([0-9a-f]{2}(?:\s+[0-9a-f]{2})*)\s+(.+)$")
+INSN_RE = re.compile(r"^\s*([0-9a-f]+):\s+([0-9a-f]{2}(?:\s+[0-9a-f]{2})*)\s+(.+)$")
 ATOMIC_MNEM_RE = re.compile(r"\b(cmpxchg\w*|xadd\w*)\b")
 
 
@@ -182,8 +188,8 @@ def analyze_disassembly(dis: str, pt_tls: tuple[int, int, int, int], required_pa
         if not m_in:
             carried_lock_prefix = False
             continue
-        raw_hex = m_in.group(1).lower().split()
-        asm_text = m_in.group(2).strip()
+        raw_hex = m_in.group(2).lower().split()
+        asm_text = m_in.group(3).strip()
 
         prefix_only, carries_lock = is_prefix_only_line(raw_hex, asm_text)
         if prefix_only:
@@ -246,6 +252,185 @@ def verify_disassembly(dis: str, pt_tls: tuple[int, int, int, int], required_pat
     return res
 
 
+def _sim_ring3_dispatch(
+    insns: dict[int, tuple[bytes, int]],
+    start_ip: int,
+    *,
+    cs: int,
+    rip: int,
+    r13: int,
+    user_fs_ips: set[int],
+    kernel_ips: set[int],
+) -> str:
+    ip = start_ip
+    rax = 0
+    rcx = 0
+    zf = False
+    cf = False
+    for _ in range(64):
+        if ip in user_fs_ips:
+            return "user_fs"
+        if ip in kernel_ips:
+            return "kernel"
+        if ip not in insns:
+            raise AssertionError(f"ring3 dispatch jumped outside decoded stub: {ip:#x}")
+        raw, next_ip = insns[ip]
+        if raw == b"\x45\x31\xed":  # xorl %r13d, %r13d
+            r13 = 0
+            zf = True
+            ip = next_ip
+        elif raw == b"\x4d\x85\xed":  # testq %r13, %r13
+            zf = r13 == 0
+            ip = next_ip
+        elif len(raw) == 11 and raw[:3] == b"\x48\xf7\x83" and raw[7:] == b"\x03\x00\x00\x00":
+            # testq $0x3, disp32(%rbx)
+            zf = (cs & 3) == 0
+            ip = next_ip
+        elif len(raw) == 7 and raw[:3] == b"\x48\x8b\x83":  # movq disp32(%rbx), %rax
+            rax = rip
+            ip = next_ip
+        elif len(raw) == 7 and raw[:3] == b"\x48\x8d\x0d":  # leaq disp32(%rip), %rcx
+            disp = struct.unpack_from("<i", raw, 3)[0]
+            rcx = (next_ip + disp) & 0xFFFF_FFFF_FFFF_FFFF
+            ip = next_ip
+        elif raw == b"\x48\x39\xc8":  # cmpq %rcx, %rax
+            cf = rax < rcx
+            zf = rax == rcx
+            ip = next_ip
+        elif len(raw) == 2 and raw[0] in (0x72, 0x73, 0x74, 0x75):
+            rel = struct.unpack_from("<b", raw, 1)[0]
+            cond = {0x72: cf, 0x73: not cf, 0x74: zf, 0x75: not zf}[raw[0]]
+            ip = (next_ip + rel) & 0xFFFF_FFFF_FFFF_FFFF if cond else next_ip
+        elif len(raw) == 6 and raw[0] == 0x0F and raw[1] in (0x82, 0x83, 0x84, 0x85):
+            rel = struct.unpack_from("<i", raw, 2)[0]
+            cond = {0x82: cf, 0x83: not cf, 0x84: zf, 0x85: not zf}[raw[1]]
+            ip = (next_ip + rel) & 0xFFFF_FFFF_FFFF_FFFF if cond else next_ip
+        else:
+            raise AssertionError(f"unexpected instruction in ring3 FS dispatch at {ip:#x}: {raw.hex()}")
+    raise AssertionError(f"ring3 dispatch did not terminate from {start_ip:#x}")
+
+
+def verify_ring3_fs_windows(dis: str, syms: dict[str, tuple[int, int]]) -> dict[str, int]:
+    """Symbolically execute the emitted entry and exit RIP-window branch code in
+    `common_exception_stub` at every endpoint and interior point of both ranges."""
+    for name in RING3_WINDOW_SYMBOLS:
+        if name not in syms:
+            raise AssertionError(f"missing Ring-3 user-FS window symbol: {name}")
+    es = syms["__cranos_ring3_enter_user_fs_start"][0]
+    ee = syms["__cranos_ring3_enter_user_fs_end"][0]
+    xs = syms["__cranos_ring3_exit_user_fs_start"][0]
+    xe = syms["__cranos_ring3_exit_user_fs_end"][0]
+    if not (es < ee and xs < xe):
+        raise AssertionError(f"invalid Ring-3 user-FS windows: enter=[{es:#x},{ee:#x}) exit=[{xs:#x},{xe:#x})")
+    if not (ee <= xs or xe <= es):
+        raise AssertionError(f"overlapping Ring-3 user-FS windows: enter=[{es:#x},{ee:#x}) exit=[{xs:#x},{xe:#x})")
+
+    stub_insns: dict[int, tuple[bytes, int]] = {}
+    in_stub = False
+    ordered: list[tuple[int, bytes, int]] = []
+    cont_re = re.compile(r"^\s*([0-9a-f]+):\s+([0-9a-f]{2}(?:\s+[0-9a-f]{2})*)\s*$")
+    for line in dis.splitlines():
+        m_fn = FN_RE.match(line)
+        if m_fn:
+            in_stub = "common_exception_stub" in m_fn.group(1)
+            continue
+        if not in_stub:
+            continue
+        m_cont = cont_re.match(line)
+        if m_cont and ordered:
+            extra = bytes(int(b, 16) for b in m_cont.group(2).split())
+            prev_addr, prev_raw, _ = ordered[-1]
+            merged = prev_raw + extra
+            nxt = prev_addr + len(merged)
+            ordered[-1] = (prev_addr, merged, nxt)
+            stub_insns[prev_addr] = (merged, nxt)
+            continue
+        m_in = INSN_RE.match(line)
+        if not m_in:
+            continue
+        addr = int(m_in.group(1), 16)
+        raw = bytes(int(b, 16) for b in m_in.group(2).split())
+        nxt = addr + len(raw)
+        stub_insns[addr] = (raw, nxt)
+        ordered.append((addr, raw, nxt))
+
+    if not ordered:
+        raise AssertionError("common_exception_stub not found in disassembly")
+
+    # Entry dispatcher starts at `xorl %r13d, %r13d` (`45 31 ed`), terminates at
+    # `mov $0xc0000100, %ecx` (`b9 00 01 00 c0`, user-FS save/restore) or `cld` (`fc`, kernel skip).
+    entry_start = next((a for a, r, _ in ordered if r == b"\x45\x31\xed"), None)
+    entry_user_fs = next((a for a, r, _ in ordered if entry_start and a > entry_start and r == b"\xb9\x00\x01\x00\xc0"), None)
+    entry_kernel = next((a for a, r, _ in ordered if entry_start and a > entry_start and r == b"\xfc"), None)
+    if None in (entry_start, entry_user_fs, entry_kernel):
+        raise AssertionError(f"could not locate entry FS dispatch anchors: {(entry_start, entry_user_fs, entry_kernel)}")
+
+    # Exit dispatcher starts at `testq %r13, %r13` (`4d 85 ed`), terminates at
+    # `mov %r12, %rax` (`4c 89 e0`, user-FS epilogue) or `pop %r15` (`41 5f`, kernel epilogue).
+    exit_start = next((a for a, r, _ in ordered if r == b"\x4d\x85\xed"), None)
+    exit_kernel = next((a for a, r, _ in ordered if exit_start and a > exit_start and r == b"\x41\x5f"), None)
+    exit_user_fs = next((a for a, r, _ in ordered if exit_start and a > exit_start and r == b"\x4c\x89\xe0"), None)
+    if None in (exit_start, exit_kernel, exit_user_fs):
+        raise AssertionError(f"could not locate exit FS dispatch anchors: {(exit_start, exit_kernel, exit_user_fs)}")
+
+    # The ordinary kernel/AP epilogue (`12:`) must lie strictly outside `[xs, xe)`.
+    if xs <= exit_kernel < xe:
+        raise AssertionError(f"kernel epilogue {exit_kernel:#x} overlaps user-FS exit window [{xs:#x}, {xe:#x})")
+
+    test_rips = [
+        (es - 1, "kernel", "enter_start-1"),
+        (es, "user_fs", "enter_start"),
+        (es + 1 if es + 1 < ee else es, "user_fs", "enter_interior"),
+        (ee - 1, "user_fs", "enter_end-1"),
+        (ee, "kernel", "enter_end"),
+        (xs - 1, "kernel", "exit_start-1"),
+        (xs, "user_fs", "exit_start"),
+        (xs + 1 if xs + 1 < xe else xs, "user_fs", "exit_interior"),
+        (xe - 1, "user_fs", "exit_end-1"),
+        (xe, "kernel", "exit_end"),
+    ]
+
+    # Entry checks: Ring 3 always switches; Ring 0 switches iff inside either window.
+    got = _sim_ring3_dispatch(
+        stub_insns, entry_start, cs=0x23, rip=es - 0x100, r13=0,
+        user_fs_ips={entry_user_fs}, kernel_ips={entry_kernel},
+    )
+    if got != "user_fs":
+        raise AssertionError(f"entry Ring-3 CS failed: got {got}")
+    for rip, want, label in test_rips:
+        got = _sim_ring3_dispatch(
+            stub_insns, entry_start, cs=0x08, rip=rip, r13=0,
+            user_fs_ips={entry_user_fs}, kernel_ips={entry_kernel},
+        )
+        if got != want:
+            raise AssertionError(f"entry dispatch mismatch at {label} ({rip:#x}): got {got}, want {want}")
+
+    # Exit checks: r13=0 always stays kernel; r13=1 + Ring 3 restores user FS;
+    # r13=1 + Ring 0 restores user FS iff inside either window.
+    for rip in (es, xs, es - 0x100):
+        got = _sim_ring3_dispatch(
+            stub_insns, exit_start, cs=0x08, rip=rip, r13=0,
+            user_fs_ips={exit_user_fs}, kernel_ips={exit_kernel},
+        )
+        if got != "kernel":
+            raise AssertionError(f"exit dispatch with r13=0 mismatch at {rip:#x}: got {got}")
+    got = _sim_ring3_dispatch(
+        stub_insns, exit_start, cs=0x23, rip=es - 0x100, r13=1,
+        user_fs_ips={exit_user_fs}, kernel_ips={exit_kernel},
+    )
+    if got != "user_fs":
+        raise AssertionError(f"exit Ring-3 CS with r13=1 failed: got {got}")
+    for rip, want, label in test_rips:
+        got = _sim_ring3_dispatch(
+            stub_insns, exit_start, cs=0x08, rip=rip, r13=1,
+            user_fs_ips={exit_user_fs}, kernel_ips={exit_kernel},
+        )
+        if got != want:
+            raise AssertionError(f"exit dispatch mismatch at {label} ({rip:#x}): got {got}, want {want}")
+
+    return {"enter_len": ee - es, "exit_len": xe - xs, "cases": len(test_rips) * 2}
+
+
 def run_self_test() -> int:
     dummy_tls = (0xFFFF_FFFF_8100_0000, 64, 128, 64)
 
@@ -295,7 +480,64 @@ ffffffff80002009: f0 0f b1 01                  lock cmpxchgl %eax, (%rcx)
     else:
         raise AssertionError("dealloc-only fixture falsely satisfied ALLOCATOR::alloc")
 
-    print("PASS check_kernel_atomics.py --self-test (displacement, multi-line 66 f0 lock, GNU single-line, alloc/dealloc separation)")
+    # 4. Negative Ring-3 exit-window fixture reproducing `73 00` (`jae 12f` falling through to `12:`)
+    #    MUST fail at `exit_start`, whereas fixing `73 00` -> `72 1d` (`jb 14f`) MUST pass every endpoint.
+    buggy_stub = """
+ffffffff800165ec <cranos_kernel::idt::common_exception_stub>:
+ffffffff80016606: 45 31 ed                      xorl %r13d, %r13d
+ffffffff80016609: 48 f7 83 90 00 00 00 03 00 00 00 testq $0x3, 0x90(%rbx)
+ffffffff80016614: 75 37                         jne 0xffffffff8001664d
+ffffffff80016616: 48 8b 83 88 00 00 00          movq 0x88(%rbx), %rax
+ffffffff8001661d: 48 8d 0d 28 02 00 00          leaq 0x228(%rip), %rcx
+ffffffff80016624: 48 39 c8                      cmpq %rcx, %rax
+ffffffff80016627: 72 0c                         jb 0xffffffff80016635
+ffffffff80016629: 48 8d 0d 59 02 00 00          leaq 0x259(%rip), %rcx
+ffffffff80016630: 48 39 c8                      cmpq %rcx, %rax
+ffffffff80016633: 72 18                         jb 0xffffffff8001664d
+ffffffff80016635: 48 8d 0d 1b 01 00 00          leaq 0x11b(%rip), %rcx
+ffffffff8001663c: 48 39 c8                      cmpq %rcx, %rax
+ffffffff8001663f: 72 38                         jb 0xffffffff80016679
+ffffffff80016641: 48 8d 0d 2c 01 00 00          leaq 0x12c(%rip), %rcx
+ffffffff80016648: 48 39 c8                      cmpq %rcx, %rax
+ffffffff8001664b: 73 2c                         jae 0xffffffff80016679
+ffffffff8001664d: b9 00 01 00 c0                movl $0xc0000100, %ecx
+ffffffff80016679: fc                            cld
+ffffffff800166e0: 4d 85 ed                      testq %r13, %r13
+ffffffff800166e3: 74 44                         je 0xffffffff80016729
+ffffffff800166e5: 48 f7 83 90 00 00 00 03 00 00 00 testq $0x3, 0x90(%rbx)
+ffffffff800166f0: 75 54                         jne 0xffffffff80016746
+ffffffff800166f2: 48 8b 83 88 00 00 00          movq 0x88(%rbx), %rax
+ffffffff800166f9: 48 8d 0d 4c 01 00 00          leaq 0x14c(%rip), %rcx
+ffffffff80016700: 48 39 c8                      cmpq %rcx, %rax
+ffffffff80016703: 72 0c                         jb 0xffffffff80016711
+ffffffff80016705: 48 8d 0d 7d 01 00 00          leaq 0x17d(%rip), %rcx
+ffffffff8001670c: 48 39 c8                      cmpq %rcx, %rax
+ffffffff8001670f: 72 35                         jb 0xffffffff80016746
+ffffffff80016711: 48 8d 0d 3f 00 00 00          leaq 0x3f(%rip), %rcx
+ffffffff80016718: 48 39 c8                      cmpq %rcx, %rax
+ffffffff8001671b: 72 0c                         jb 0xffffffff80016729
+ffffffff8001671d: 48 8d 0d 50 00 00 00          leaq 0x50(%rip), %rcx
+ffffffff80016724: 48 39 c8                      cmpq %rcx, %rax
+ffffffff80016727: 73 00                         jae 0xffffffff80016729
+ffffffff80016729: 41 5f                         popq %r15
+ffffffff80016746: 4c 89 e0                      movq %r12, %rax
+"""
+    stub_syms = {
+        "__cranos_ring3_enter_user_fs_start": (0xFFFFFFFF8001684C, 0),
+        "__cranos_ring3_enter_user_fs_end": (0xFFFFFFFF80016889, 0),
+        "__cranos_ring3_exit_user_fs_start": (0xFFFFFFFF80016757, 0),
+        "__cranos_ring3_exit_user_fs_end": (0xFFFFFFFF80016774, 0),
+    }
+    try:
+        verify_ring3_fs_windows(buggy_stub, stub_syms)
+    except AssertionError as exc:
+        assert "exit_start" in str(exc), exc
+    else:
+        raise AssertionError("buggy `73 00` exit-window fallthrough was falsely accepted")
+    fixed_stub = buggy_stub.replace("73 00                         jae 0xffffffff80016729", "72 1d                         jb 0xffffffff80016746")
+    verify_ring3_fs_windows(fixed_stub, stub_syms)
+
+    print("PASS check_kernel_atomics.py --self-test (displacement, multi-line 66 f0 lock, GNU single-line, alloc/dealloc separation, ring3 FS-window dispatch)")
     return 0
 
 
@@ -306,15 +548,17 @@ def main() -> int:
     args = parser.parse_args()
     if args.self_test:
         return run_self_test()
-    pt_tls, _syms = parse_elf(args.elf)
+    pt_tls, syms = parse_elf(args.elf)
     dis = run_objdump(args.elf)
     res = verify_disassembly(dis, pt_tls)
+    win = verify_ring3_fs_windows(dis, syms)
     print(
         f"PASS ELF atomics & TLS check: "
         f"PT_TLS(filesz={pt_tls[1]}, memsz={pt_tls[2]}, align={pt_tls[3]}, tcb_offset={res['tcb_offset']:#x}), "
         f"fs_loads={res['fs_self_loads']} (max_neg={res['max_tls_neg_off']:#x}), "
         f"lapic_eoi_fs=0, "
-        f"cmpxchg/xadd locked={res['total_locked']} unlocked={res['total_unlocked']}"
+        f"cmpxchg/xadd locked={res['total_locked']} unlocked={res['total_unlocked']}, "
+        f"ring3_fs_windows(enter={win['enter_len']}B, exit={win['exit_len']}B, checked={win['cases']} cases)"
     )
     for label, (locked_cnt, unlocked_cnt) in res["matched_atomic_fns"].items():
         print(f"  {label:20s}: locked={locked_cnt} unlocked={unlocked_cnt}")

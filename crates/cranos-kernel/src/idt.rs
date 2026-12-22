@@ -151,6 +151,7 @@ static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
 // Core-0-only Ring-0 fault recovery trampoline state (accessed by naked asm via RIP-relative symbols).
 #[unsafe(no_mangle)]
 static FAULT_RECOVERY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FAULT_RECOVERY_OWNER_FS: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 static mut FAULT_RESUME_RIP: u64 = 0;
 #[unsafe(no_mangle)]
@@ -182,6 +183,11 @@ pub unsafe fn try_call_u64(
     a2: u64,
     a3: u64,
 ) -> Result<u64, FaultInfo> {
+    assert!(
+        crate::core_tls::is_bsp(),
+        "Ring-0 fault recovery trampoline is strictly BSP-only"
+    );
+    FAULT_RECOVERY_OWNER_FS.store(crate::core_tls::current_fs_base(), Ordering::Release);
     let mut out_val = 0u64;
     let faulted = unsafe {
         try_call_trampoline(
@@ -193,6 +199,8 @@ pub unsafe fn try_call_u64(
             &mut out_val as *mut u64,
         )
     };
+    FAULT_RECOVERY_ACTIVE.store(false, Ordering::Release);
+    FAULT_RECOVERY_OWNER_FS.store(0, Ordering::Release);
     if faulted == 0 {
         Ok(out_val)
     } else {
@@ -261,6 +269,7 @@ unsafe extern "sysv64" fn try_call_trampoline(
 // `KERNEL_RING3_FS_BASE` is strictly BSP-owned because AP cores never enter Ring 3.
 #[unsafe(no_mangle)]
 static RING3_SANDBOX_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RING3_OWNER_FS: AtomicU64 = AtomicU64::new(0);
 static RING3_DEADLINE_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 #[unsafe(no_mangle)]
 static mut RING3_RESUME_RIP: u64 = 0;
@@ -432,11 +441,14 @@ unsafe fn enter(
     if slice {
         ACTIVE_SLICE.store(ptr, Ordering::Release);
     }
+    RING3_OWNER_FS.store(crate::core_tls::current_fs_base(), Ordering::Release);
     unsafe {
         *(&raw mut RING3_RET_RAX) = 0;
         *(&raw mut RING3_FAULTED) = false;
         try_call_ring3_trampoline(ptr);
     }
+    RING3_SANDBOX_ACTIVE.store(false, Ordering::Release);
+    RING3_OWNER_FS.store(0, Ordering::Release);
     ACTIVE_SLICE.store(core::ptr::null_mut(), Ordering::Release);
     SYSCALL_ENABLED.store(false, Ordering::Release);
     RING3_DEADLINE_NS.store(u64::MAX, Ordering::Release);
@@ -622,12 +634,154 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const UserContext) {
     );
 }
 
+#[inline]
+fn ring3_user_fs_windows() -> ((u64, u64), (u64, u64)) {
+    let enter_start = core::ptr::addr_of!(__cranos_ring3_enter_user_fs_start) as u64;
+    let enter_end = core::ptr::addr_of!(__cranos_ring3_enter_user_fs_end) as u64;
+    let exit_start = core::ptr::addr_of!(__cranos_ring3_exit_user_fs_start) as u64;
+    let exit_end = core::ptr::addr_of!(__cranos_ring3_exit_user_fs_end) as u64;
+    ((enter_start, enter_end), (exit_start, exit_end))
+}
+
+#[inline]
+fn in_ring3_user_fs_window(rip: u64) -> bool {
+    let ((es, ee), (xs, xe)) = ring3_user_fs_windows();
+    (rip >= es && rip < ee) || (rip >= xs && rip < xe)
+}
+
+/// Checks Ring-3 recovery ownership and execution context BEFORE touching `RING3_SANDBOX_ACTIVE`.
+/// Non-owner CPUs and ordinary Ring-0 faults never modify the owner's recovery flag.
+#[inline]
+fn try_claim_ring3_recovery(
+    vector: u64,
+    cs: u64,
+    rip: u64,
+    current_fs: u64,
+    require_cpl3_only: bool,
+) -> bool {
+    if vector == 8 || current_fs == 0 {
+        return false;
+    }
+    if RING3_OWNER_FS.load(Ordering::Acquire) != current_fs {
+        return false;
+    }
+    let valid_context = if require_cpl3_only {
+        (cs & 3) == 3
+    } else {
+        (cs & 3) == 3 || in_ring3_user_fs_window(rip)
+    };
+    if !valid_context {
+        return false;
+    }
+    RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel)
+}
+
+/// Checks Ring-0 `try_call_u64` recovery ownership and context BEFORE touching `FAULT_RECOVERY_ACTIVE`.
+/// Keeps ordinary Ring-0 faults strictly distinct from Ring-3 / transition-window faults and
+/// prevents non-owner CPUs from consuming BSP recovery state.
+#[inline]
+fn try_claim_ring0_recovery(vector: u64, cs: u64, rip: u64, current_fs: u64) -> bool {
+    if vector == 8 || current_fs == 0 || (cs & 3) != 0 || in_ring3_user_fs_window(rip) {
+        return false;
+    }
+    if FAULT_RECOVERY_OWNER_FS.load(Ordering::Acquire) != current_fs {
+        return false;
+    }
+    FAULT_RECOVERY_ACTIVE.swap(false, Ordering::AcqRel)
+}
+
+/// Arms both recovery flags under BSP ownership for live cross-core ownership testing.
+pub(crate) fn arm_recovery_ownership_probe() {
+    assert!(crate::core_tls::is_bsp());
+    let bsp_fs = crate::core_tls::current_fs_base();
+    RING3_OWNER_FS.store(bsp_fs, Ordering::Release);
+    RING3_SANDBOX_ACTIVE.store(true, Ordering::Release);
+    FAULT_RECOVERY_OWNER_FS.store(bsp_fs, Ordering::Release);
+    FAULT_RECOVERY_ACTIVE.store(true, Ordering::Release);
+}
+
+/// Executes on a non-owner AP core while BSP owns both recovery slots; verifies every
+/// claim attempt is rejected without clearing BSP's recovery state.
+pub(crate) fn probe_non_owner_recovery_on_current_core() -> bool {
+    let ap_fs = crate::core_tls::current_fs_base();
+    let ((es, ee), (xs, xe)) = ring3_user_fs_windows();
+    let ordinary_rip = exception_dispatch as *const () as usize as u64;
+    ap_fs != 0
+        && !crate::core_tls::is_bsp()
+        && !try_claim_ring3_recovery(14, USER_CS as u64, 0x1000, ap_fs, false)
+        && !try_claim_ring3_recovery(13, KERNEL_CS as u64, es, ap_fs, false)
+        && !try_claim_ring3_recovery(13, KERNEL_CS as u64, ee.saturating_sub(1), ap_fs, false)
+        && !try_claim_ring3_recovery(13, KERNEL_CS as u64, xs, ap_fs, false)
+        && !try_claim_ring3_recovery(13, KERNEL_CS as u64, xe.saturating_sub(1), ap_fs, false)
+        && !try_claim_ring3_recovery(0x80, USER_CS as u64, 0x1000, ap_fs, true)
+        && !try_claim_ring0_recovery(6, KERNEL_CS as u64, ordinary_rip, ap_fs)
+}
+
+/// Completes the live recovery-ownership test on BSP: confirms the non-owner AP left both
+/// owner flags intact, checks Ring-0 vs transition-window separation and exact window bounds,
+/// and cleans up both slots.
+pub(crate) fn finish_recovery_ownership_probe() -> bool {
+    assert!(crate::core_tls::is_bsp());
+    let bsp_fs = crate::core_tls::current_fs_base();
+    let ((es, ee), (xs, xe)) = ring3_user_fs_windows();
+    let ordinary_rip = exception_dispatch as *const () as usize as u64;
+
+    let windows_ok = es < ee
+        && xs < xe
+        && !in_ring3_user_fs_window(es.saturating_sub(1))
+        && in_ring3_user_fs_window(es)
+        && in_ring3_user_fs_window(ee.saturating_sub(1))
+        && !in_ring3_user_fs_window(ee)
+        && !in_ring3_user_fs_window(xs.saturating_sub(1))
+        && in_ring3_user_fs_window(xs)
+        && in_ring3_user_fs_window(xe.saturating_sub(1))
+        && !in_ring3_user_fs_window(xe)
+        && !in_ring3_user_fs_window(ordinary_rip);
+
+    // 1. Both flags must still be armed after AP non-owner probes.
+    let intact_after_ap = RING3_SANDBOX_ACTIVE.load(Ordering::Acquire)
+        && FAULT_RECOVERY_ACTIVE.load(Ordering::Acquire);
+
+    // 2. Ordinary Ring-0 fault on BSP must NOT consume RING3_SANDBOX_ACTIVE.
+    let r0_no_steal_r3 = !try_claim_ring3_recovery(6, KERNEL_CS as u64, ordinary_rip, bsp_fs, false)
+        && RING3_SANDBOX_ACTIVE.load(Ordering::Acquire);
+
+    // 3. Transition-window faults on BSP must NOT consume FAULT_RECOVERY_ACTIVE.
+    let win_no_steal_r0 = !try_claim_ring0_recovery(13, KERNEL_CS as u64, es, bsp_fs)
+        && !try_claim_ring0_recovery(13, KERNEL_CS as u64, xs, bsp_fs)
+        && !try_claim_ring0_recovery(14, USER_CS as u64, 0x1000, bsp_fs)
+        && FAULT_RECOVERY_ACTIVE.load(Ordering::Acquire);
+
+    // 4. Valid owner claims consume only their own slot.
+    let owner_r3_claim = try_claim_ring3_recovery(13, KERNEL_CS as u64, xs, bsp_fs, false)
+        && !RING3_SANDBOX_ACTIVE.load(Ordering::Acquire)
+        && FAULT_RECOVERY_ACTIVE.load(Ordering::Acquire);
+    let owner_r0_claim = try_claim_ring0_recovery(6, KERNEL_CS as u64, ordinary_rip, bsp_fs)
+        && !FAULT_RECOVERY_ACTIVE.load(Ordering::Acquire);
+
+    RING3_SANDBOX_ACTIVE.store(false, Ordering::Release);
+    RING3_OWNER_FS.store(0, Ordering::Release);
+    FAULT_RECOVERY_ACTIVE.store(false, Ordering::Release);
+    FAULT_RECOVERY_OWNER_FS.store(0, Ordering::Release);
+
+    windows_ok
+        && intact_after_ap
+        && r0_no_steal_r3
+        && win_no_steal_r0
+        && owner_r3_claim
+        && owner_r0_claim
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) -> u64 {
+    let current_fs = crate::core_tls::current_fs_base();
+
     // Periodic LAPIC timer tick (vector 0x40): acknowledge EOI and preempt runaway Ring-3 code.
     if frame.vector == 0x40 {
         crate::smp::lapic_eoi();
-        if frame.cs & 3 == 3
+        if current_fs != 0
+            && RING3_OWNER_FS.load(Ordering::Acquire) == current_fs
+            && (frame.cs & 3) == 3
             && RING3_SANDBOX_ACTIVE.load(Ordering::Acquire)
             && crate::cpu::now_nanos() >= RING3_DEADLINE_NS.load(Ordering::Acquire)
             && RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel)
@@ -672,7 +826,7 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
 
     // Clean Ring-3 sandbox exit gate (INT 0x80, DPL=3): capture RAX and return to Ring 0.
     if frame.vector == 0x80 {
-        if RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel) {
+        if try_claim_ring3_recovery(frame.vector, frame.cs, frame.rip, current_fs, true) {
             unsafe {
                 *(&raw mut RING3_RET_RAX) = frame.rax;
                 *(&raw mut RING3_FAULTED) = false;
@@ -690,7 +844,7 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
 
     // Headless Ring-3 worker syscall gate (INT 0x81, DPL=3): preserve complete UserContext.
     if frame.vector == 0x81 {
-        if frame.cs & 3 == 3 && RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel) {
+        if try_claim_ring3_recovery(frame.vector, frame.cs, frame.rip, current_fs, true) {
             unsafe {
                 let target = ACTIVE_SLICE.load(Ordering::Acquire);
                 if !target.is_null() && SYSCALL_ENABLED.load(Ordering::Acquire) {
@@ -733,8 +887,9 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
     let cr2: u64;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
 
-    // Recoverable Ring-3 hardware sandbox fault (#PF/#GP/#UD/#DE/#SS/#BP/#XM): capture state & return to Ring 0!
-    if frame.vector != 8 && RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel) {
+    // Recoverable Ring-3 hardware sandbox fault (#PF/#GP/#UD/#DE/#SS/#BP/#XM), including
+    // `#GP` on `iretq` inside the BSP user-FS transition window: check owner + context first!
+    if try_claim_ring3_recovery(frame.vector, frame.cs, frame.rip, current_fs, false) {
         unsafe {
             *(&raw mut LAST_FAULT) = FaultInfo {
                 vector: frame.vector,
@@ -760,8 +915,9 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
         return 1;
     }
 
-    // Recoverable Ring-0 sandbox fault: capture diagnostics and redirect iretq to recovery pad!
-    if frame.vector != 8 && FAULT_RECOVERY_ACTIVE.swap(false, Ordering::AcqRel) {
+    // Recoverable Ring-0 sandbox fault (distinct from Ring-3 / transition-window faults):
+    // check owner + Ring-0 context before modifying `FAULT_RECOVERY_ACTIVE`.
+    if try_claim_ring0_recovery(frame.vector, frame.cs, frame.rip, current_fs) {
         unsafe {
             *(&raw mut LAST_FAULT) = FaultInfo {
                 vector: frame.vector,
@@ -921,7 +1077,7 @@ extern "C" fn common_exception_stub() {
         "jb 12f",
         "lea rcx, [rip + {exit_fs_end}]",
         "cmp rax, rcx",
-        "jae 12f",
+        "jb 14f",
         "12:",
         "pop r15",
         "pop r14",

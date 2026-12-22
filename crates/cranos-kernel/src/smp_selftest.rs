@@ -117,6 +117,10 @@ pub fn run_selftest_json() -> String {
     let futex_word = AtomicU32::new(7);
     let futex_unchanged_ok = AtomicBool::new(false);
     let futex_wake_ret = AtomicU32::new(0);
+    let own_armed = AtomicBool::new(false);
+    let own_ap_done = AtomicBool::new(false);
+    let own_ap_ok = AtomicBool::new(false);
+    let recovery_ownership_ok = AtomicBool::new(false);
 
     const ITERS: u64 = 400;
     const RW_ITERS: u64 = 100;
@@ -241,6 +245,26 @@ pub fn run_selftest_json() -> String {
                     ret == 0 && futex_word.load(Ordering::Acquire) == 7,
                     Ordering::Release,
                 );
+
+                // Phase E: Cross-core recovery ownership isolation probe.
+                // BSP arms both recovery slots; Core 1 tries non-owner claims and must
+                // leave both BSP flags intact; BSP then checks Ring-0 vs transition-window
+                // separation and claims its own slots cleanly.
+                idt::arm_recovery_ownership_probe();
+                own_armed.store(true, Ordering::Release);
+                let own_deadline = crate::cpu::now_nanos() + 2_000_000_000;
+                while !own_ap_done.load(Ordering::Acquire)
+                    && crate::cpu::now_nanos() < own_deadline
+                {
+                    core::hint::spin_loop();
+                }
+                let bsp_own_ok = idt::finish_recovery_ownership_probe();
+                recovery_ownership_ok.store(
+                    own_ap_done.load(Ordering::Acquire)
+                        && own_ap_ok.load(Ordering::Acquire)
+                        && bsp_own_ok,
+                    Ordering::Release,
+                );
             } else if worker_id == 1 {
                 let cancel_deadline = crate::cpu::now_nanos() + 2_000_000_000;
                 while !cancel_ready.load(Ordering::Acquire)
@@ -280,6 +304,18 @@ pub fn run_selftest_json() -> String {
                 }
                 let woken = pal::sys_futex_wake(futex_word.as_ptr(), 1);
                 futex_wake_ret.store(woken.max(0) as u32, Ordering::Release);
+
+                let own_deadline = crate::cpu::now_nanos() + 2_000_000_000;
+                while !own_armed.load(Ordering::Acquire)
+                    && crate::cpu::now_nanos() < own_deadline
+                {
+                    core::hint::spin_loop();
+                }
+                if own_armed.load(Ordering::Acquire) {
+                    let ok = idt::probe_non_owner_recovery_on_current_core();
+                    own_ap_ok.store(ok, Ordering::Release);
+                    own_ap_done.store(true, Ordering::Release);
+                }
             }
         }
 
@@ -352,6 +388,7 @@ pub fn run_selftest_json() -> String {
             && cond_publish_ok.load(Ordering::Acquire)
             && futex_unchanged_ok.load(Ordering::Acquire)
             && futex_wake_ret.load(Ordering::Acquire) == 1
+            && recovery_ownership_ok.load(Ordering::Acquire)
     } else {
         true
     };
@@ -373,7 +410,7 @@ pub fn run_selftest_json() -> String {
         && active_waiters == 0;
 
     format!(
-        "{{\"ok\":{},\"physical_cores\":{},\"ran_cores\":{},\"distinct_fs\":{},\"distinct_tls\":{},\"tls_errors\":{},\"std_mutex_sum\":{},\"spin_mutex_sum\":{},\"expected_mutex\":{},\"rw_sum\":{},\"expected_rw\":{},\"once_inits\":{},\"arc_sum\":{},\"arc_strong\":{},\"cond_timeout_ok\":{},\"cond_cancel_ok\":{},\"cond_publish_ok\":{},\"futex_unchanged_ok\":{},\"futex_wake_ret\":{},\"fault_tls_ok\":{},\"svm_tested\":{},\"svm_tls_ok\":{},\"svm_note\":\"{}\",\"active_futex_waiters\":{}}}\n",
+        "{{\"ok\":{},\"physical_cores\":{},\"ran_cores\":{},\"distinct_fs\":{},\"distinct_tls\":{},\"tls_errors\":{},\"std_mutex_sum\":{},\"spin_mutex_sum\":{},\"expected_mutex\":{},\"rw_sum\":{},\"expected_rw\":{},\"once_inits\":{},\"arc_sum\":{},\"arc_strong\":{},\"cond_timeout_ok\":{},\"cond_cancel_ok\":{},\"cond_publish_ok\":{},\"futex_unchanged_ok\":{},\"futex_wake_ret\":{},\"recovery_ownership_ok\":{},\"fault_tls_ok\":{},\"svm_tested\":{},\"svm_tls_ok\":{},\"svm_note\":\"{}\",\"active_futex_waiters\":{}}}\n",
         ok,
         smp::physical_cores(),
         ran_cores,
@@ -393,6 +430,7 @@ pub fn run_selftest_json() -> String {
         cond_publish_ok.load(Ordering::Acquire),
         futex_unchanged_ok.load(Ordering::Acquire),
         futex_wake_ret.load(Ordering::Acquire),
+        recovery_ownership_ok.load(Ordering::Acquire),
         fault_tls_ok,
         svm_tested,
         svm_tls_ok,

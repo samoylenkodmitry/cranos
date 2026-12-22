@@ -37,9 +37,10 @@ class Desktop:
             return result
         return json.loads(result)
 
-    def screen(self, label):
-        time.sleep(0.25)
-        bmp = self.client.get("/screen.bmp?scale=1", timeout=45)[0]
+    def screen(self, label, *, scale=1, settle=0.25):
+        if settle:
+            time.sleep(settle)
+        bmp = self.client.get(f"/screen.bmp?scale={scale}", timeout=45)[0]
         if self.capture:
             (self.capture / f"{label}.bmp").write_bytes(bmp)
         assert bmp[:2] == b"BM" and bmp[28:30] == b"\x18\x00"

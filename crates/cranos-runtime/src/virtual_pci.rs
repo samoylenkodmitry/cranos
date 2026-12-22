@@ -120,38 +120,15 @@ impl BarKind {
         match *self {
             Self::Empty => 0,
             Self::Mem32 {
-                addr,
-                size,
-                flags,
-                sizing,
-            } => {
-                if sizing {
-                    (!(size - 1)) | flags
-                } else {
-                    (addr & !(size - 1)) | flags
-                }
-            }
+                addr, size, flags, ..
+            } => (addr & !(size - 1)) | flags,
             Self::Mem64Lo {
                 addr_lo,
                 size,
                 flags,
-                sizing,
-            } => {
-                let lo_mask = (!(size - 1)) as u32;
-                if sizing {
-                    lo_mask | flags
-                } else {
-                    (addr_lo & lo_mask) | flags
-                }
-            }
-            Self::Mem64Hi {
-                addr_hi,
-                size,
-                sizing,
-            } => {
-                let hi_mask = ((!(size - 1)) >> 32) as u32;
-                if sizing { hi_mask } else { addr_hi & hi_mask }
-            }
+                ..
+            } => (addr_lo & (!(size - 1)) as u32) | flags,
+            Self::Mem64Hi { addr_hi, size, .. } => addr_hi & ((!(size - 1)) >> 32) as u32,
         }
     }
 
@@ -162,12 +139,8 @@ impl BarKind {
                 addr, size, sizing, ..
             } => {
                 let mask = !(*size - 1);
-                if val == 0xFFFF_FFFF || (val & mask) == mask {
-                    *sizing = true;
-                } else {
-                    *sizing = false;
-                    *addr = val & mask;
-                }
+                *addr = val & mask;
+                *sizing = val == 0xFFFF_FFFF;
             }
             Self::Mem64Lo {
                 addr_lo,
@@ -176,12 +149,8 @@ impl BarKind {
                 ..
             } => {
                 let mask = (!(*size - 1)) as u32;
-                if val == 0xFFFF_FFFF || (val & mask) == mask {
-                    *sizing = true;
-                } else {
-                    *sizing = false;
-                    *addr_lo = val & mask;
-                }
+                *addr_lo = val & mask;
+                *sizing = val == 0xFFFF_FFFF;
             }
             Self::Mem64Hi {
                 addr_hi,
@@ -189,12 +158,8 @@ impl BarKind {
                 sizing,
             } => {
                 let hi_mask = ((!(*size - 1)) >> 32) as u32;
-                if val == 0xFFFF_FFFF {
-                    *sizing = true;
-                } else {
-                    *sizing = false;
-                    *addr_hi = val & hi_mask;
-                }
+                *addr_hi = val & hi_mask;
+                *sizing = val == 0xFFFF_FFFF;
             }
         }
     }

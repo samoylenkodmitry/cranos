@@ -126,6 +126,36 @@ fn nvme_64bit_bar0_sizing_high_aperture_relocation_and_mem_enable_gating_both_pa
     assert_eq!(pci.nvme_bar(), 0);
     pci.write_cfc(0, 4, (high_gpa >> 32) as u32);
     assert_eq!(pci.nvme_bar(), high_gpa);
+
+    // 4. Final 16 KiB of the advertised 64-bit high aperture (`0x7_FFFF_C000`):
+    //    low dword `0xFFFF_C000` equals the 16 KiB size mask, so it MUST NOT be mistaken
+    //    for a `0xFFFF_FFFF` BAR sizing probe!
+    let top_gpa = (cfg.pci_mmio64_end + 1) - VIRTUAL_NVME_BAR0_SIZE; // 0x7_FFFF_C000
+    assert_eq!(top_gpa, 0x7_FFFF_C000);
+    pci.write_ecam(ecam_off(3, 0x04), 2, u32::from(cmd & !PCI_CMD_MEM_ENABLE));
+    pci.write_ecam(ecam_off(3, 0x10), 4, 0xFFFF_FFFF);
+    pci.write_ecam(ecam_off(3, 0x14), 4, 0xFFFF_FFFF);
+    assert_eq!(
+        pci.read_ecam(ecam_off(3, 0x10), 4),
+        (!(VIRTUAL_NVME_BAR0_SIZE as u32 - 1)) | 0x04
+    );
+    assert_eq!(pci.read_ecam(ecam_off(3, 0x14), 4), 0xFFFF_FFFF);
+    assert_eq!(pci.nvme_bar(), 0);
+    pci.write_ecam(ecam_off(3, 0x10), 4, top_gpa as u32);
+    pci.write_ecam(ecam_off(3, 0x14), 4, (top_gpa >> 32) as u32);
+    pci.write_ecam(ecam_off(3, 0x04), 2, u32::from(cmd | PCI_CMD_MEM_ENABLE));
+    assert_eq!(pci.nvme_bar_raw(), top_gpa);
+    assert_eq!(pci.nvme_bar(), top_gpa);
+    assert_eq!(pci.read_ecam(ecam_off(3, 0x10), 4), (top_gpa as u32) | 0x04);
+    assert_eq!(pci.read_ecam(ecam_off(3, 0x14), 4), (top_gpa >> 32) as u32);
+
+    // Full 0xFFFF_FFFF sizing probe even while MEM_ENABLE is set still disables active decode
+    // without clobbering the high-aperture placement once restored.
+    pci.write_ecam(ecam_off(3, 0x10), 4, 0xFFFF_FFFF);
+    assert_eq!(pci.nvme_bar(), 0);
+    assert_eq!(pci.read_ecam(ecam_off(3, 0x10), 4), 0xFFFF_C004);
+    pci.write_ecam(ecam_off(3, 0x10), 4, top_gpa as u32);
+    assert_eq!(pci.nvme_bar(), top_gpa);
 }
 
 #[test]

@@ -6,9 +6,16 @@
 //!   MMIO, 64-bit single-vector MSI capability with Per-Vector Masking, legacy INTA -> GSI 11)
 //! - `00:04.0`: CranOS Virtual xHCI USB Controller (`1B36:000D`, class `0C:03:30`, 64-bit BAR0 =
 //!   16 KiB MMIO, 64-bit single-vector MSI capability with Per-Vector Masking, legacy INTA -> GSI 10)
+//! - `00:05.0`: Intel 82540EM Gigabit Ethernet (`8086:100E`, Rev `03`, Subsys `8086:001E`,
+//!   32-bit BAR0 = 128 KiB MMIO, BAR1 = Flash/empty, BAR2 = 8-byte I/O, legacy INTA -> GSI 16)
 //! - `00:1F.0`: ICH9 LPC Bridge (`8086:2918`, `PMBASE = 0x0601`, `ACPI_CNTL = 0x80`).
 
 use crate::guest_acpi::{ACPI_ECAM_BASE, ACPI_PM1A_EVT_PORT};
+use crate::virtual_e1000::{
+    E1000_DEVICE_ID, E1000_REVISION_ID, E1000_SUBSYS_DEVICE_ID, E1000_SUBSYS_VENDOR_ID,
+    E1000_VENDOR_ID, VIRTUAL_E1000_BAR0_GPA, VIRTUAL_E1000_BAR0_SIZE, VIRTUAL_E1000_GSI,
+    VIRTUAL_E1000_IO_BAR, VIRTUAL_E1000_IO_SIZE,
+};
 use crate::virtual_nvme::{
     NvmeBackend, NvmeGuestMem, VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
 };
@@ -18,6 +25,8 @@ use crate::win_platform::{BOCHS_FB_GPA, BOCHS_FB_SIZE};
 pub const BOCHS_MMIO_GPA: u64 = 0xC100_0000;
 pub const BOCHS_MMIO_SIZE: u64 = 0x1000;
 
+/// PCI Command register bit 0 (I/O Space Enable).
+pub const PCI_CMD_IO_ENABLE: u16 = 0x0001;
 /// PCI Command register bit 1 (Memory Space Enable).
 pub const PCI_CMD_MEM_ENABLE: u16 = 0x0002;
 /// PCI Command register bit 10 (Legacy INTx Disable).
@@ -69,6 +78,11 @@ pub struct NvmePciState {
 #[derive(Clone, Copy, Debug)]
 enum BarKind {
     Empty,
+    Io {
+        addr: u32,
+        size: u32,
+        sizing: bool,
+    },
     Mem32 {
         addr: u32,
         size: u32,
@@ -91,6 +105,14 @@ enum BarKind {
 impl BarKind {
     const fn empty() -> Self {
         Self::Empty
+    }
+
+    const fn io(addr: u32, size: u32) -> Self {
+        Self::Io {
+            addr: addr & !(size - 1),
+            size,
+            sizing: false,
+        }
     }
 
     const fn mem32(addr: u32, size: u32, prefetch: bool) -> Self {
@@ -124,6 +146,7 @@ impl BarKind {
     fn read(&self) -> u32 {
         match *self {
             Self::Empty => 0,
+            Self::Io { addr, size, .. } => (addr & !(size - 1)) | 0x01,
             Self::Mem32 {
                 addr, size, flags, ..
             } => (addr & !(size - 1)) | flags,
@@ -140,6 +163,11 @@ impl BarKind {
     fn write(&mut self, val: u32) {
         match self {
             Self::Empty => {}
+            Self::Io { addr, size, sizing } => {
+                let mask = !(*size - 1);
+                *addr = val & mask;
+                *sizing = val == 0xFFFF_FFFF;
+            }
             Self::Mem32 {
                 addr, size, sizing, ..
             } => {
@@ -172,7 +200,8 @@ impl BarKind {
     const fn is_sizing(&self) -> bool {
         matches!(
             *self,
-            Self::Mem32 { sizing: true, .. }
+            Self::Io { sizing: true, .. }
+                | Self::Mem32 { sizing: true, .. }
                 | Self::Mem64Lo { sizing: true, .. }
                 | Self::Mem64Hi { sizing: true, .. }
         )
@@ -180,6 +209,7 @@ impl BarKind {
 
     const fn raw_addr32(&self) -> u32 {
         match *self {
+            Self::Io { addr, .. } => addr,
             Self::Mem32 { addr, .. } => addr,
             Self::Mem64Lo { addr_lo, .. } => addr_lo,
             Self::Mem64Hi { addr_hi, .. } => addr_hi,
@@ -226,6 +256,10 @@ impl PciDevice {
 
     fn command(&self) -> u16 {
         u16::from_le_bytes([self.cfg[4], self.cfg[5]])
+    }
+
+    fn io_enabled(&self) -> bool {
+        (self.command() & PCI_CMD_IO_ENABLE) != 0
     }
 
     fn mem_enabled(&self) -> bool {
@@ -329,10 +363,17 @@ impl PciDevice {
     }
 }
 
+const IDX_MCH: usize = 0;
+const IDX_VGA: usize = 1;
+const IDX_NVME: usize = 2;
+const IDX_XHCI: usize = 3;
+const IDX_E1000: usize = 4;
+const IDX_LPC: usize = 5;
+
 #[derive(Clone, Debug)]
 pub struct VirtualPciBus {
     cf8: u32,
-    devices: [PciDevice; 5],
+    devices: [PciDevice; 6],
     nvme_irq: PciIrqLatch,
     xhci_irq: PciIrqLatch,
 }
@@ -390,6 +431,27 @@ impl VirtualPciBus {
         xhci.bars[0] = xb0;
         xhci.bars[1] = xb1;
 
+        // 00:05.0 Intel 82540EM Gigabit Ethernet (Windows inbox `E1G6032E.sys`):
+        // - Intel 8254x SDM Table 4-2 32-bit BAR layout (`BAR32=1` in EEPROM):
+        //   BAR0 = 128 KiB 32-bit MMIO, BAR1 = Flash (empty), BAR2 = 8-byte I/O (`0xFFFF_FFF9`)
+        // - Legacy INTA (Interrupt Pin = 1, Interrupt Line = 16) routed via ACPI `_PRT` -> GSI 16.
+        let mut e1000 = PciDevice::new(5, 0, E1000_VENDOR_ID, E1000_DEVICE_ID, 0x02, 0x00, 0x00);
+        e1000.cfg[0x08] = E1000_REVISION_ID;
+        e1000.cfg[0x2C..0x2E].copy_from_slice(&E1000_SUBSYS_VENDOR_ID.to_le_bytes());
+        e1000.cfg[0x2E..0x30].copy_from_slice(&E1000_SUBSYS_DEVICE_ID.to_le_bytes());
+        e1000.cfg[0x3C] = VIRTUAL_E1000_GSI;
+        e1000.cfg[0x3D] = 1; // Interrupt Pin A
+        e1000.bars[0] = BarKind::mem32(
+            VIRTUAL_E1000_BAR0_GPA as u32,
+            VIRTUAL_E1000_BAR0_SIZE as u32,
+            false,
+        );
+        e1000.bars[1] = BarKind::empty();
+        e1000.bars[2] = BarKind::io(
+            u32::from(VIRTUAL_E1000_IO_BAR),
+            u32::from(VIRTUAL_E1000_IO_SIZE),
+        );
+
         // 00:1F.0 ICH9 LPC Bridge
         let mut lpc = PciDevice::new(0x1F, 0, 0x8086, 0x2918, 0x06, 0x01, 0x00);
         lpc.cfg[0x0E] = 0x80; // Multi-function
@@ -398,7 +460,7 @@ impl VirtualPciBus {
 
         Self {
             cf8: 0,
-            devices: [mch, vga, nvme, xhci, lpc],
+            devices: [mch, vga, nvme, xhci, e1000, lpc],
             nvme_irq: PciIrqLatch::default(),
             xhci_irq: PciIrqLatch::default(),
         }
@@ -490,8 +552,8 @@ impl VirtualPciBus {
     /// Current guest-programmed Q35 `PCIEXBAR` ECAM window `(base_gpa, size_bytes)` from `00:00.0`
     /// offset `0x60..0x68` (returns `None` if ECAM decode bit 0 is clear).
     pub fn pciexbar(&self) -> Option<(u64, u64)> {
-        let lo = self.devices[0].read32(0x60);
-        let hi = self.devices[0].read32(0x64);
+        let lo = self.devices[IDX_MCH].read32(0x60);
+        let hi = self.devices[IDX_MCH].read32(0x64);
         if (lo & 1) == 0 {
             return None;
         }
@@ -508,13 +570,13 @@ impl VirtualPciBus {
 
     /// Current guest-programmed ICH9 `PMBASE` I/O base port from `00:1F.0` offset `0x40`.
     pub fn pmbase(&self) -> u16 {
-        let raw = (self.devices[4].read32(0x40) & 0xFF80) as u16;
+        let raw = (self.devices[IDX_LPC].read32(0x40) & 0xFF80) as u16;
         if raw != 0 { raw } else { ACPI_PM1A_EVT_PORT }
     }
 
     /// Active Bochs linear framebuffer BAR0 address (`0` while MEM decode is disabled or sizing).
     pub fn bochs_fb_bar(&self) -> u64 {
-        let dev = &self.devices[1];
+        let dev = &self.devices[IDX_VGA];
         if !dev.mem_enabled() || dev.bars[0].is_sizing() {
             return 0;
         }
@@ -523,7 +585,7 @@ impl VirtualPciBus {
 
     /// Active Bochs MMIO DISPI BAR2 address (`0` while MEM decode is disabled or sizing).
     pub fn bochs_mmio_bar(&self) -> u64 {
-        let dev = &self.devices[1];
+        let dev = &self.devices[IDX_VGA];
         if !dev.mem_enabled() || dev.bars[2].is_sizing() {
             return 0;
         }
@@ -656,34 +718,77 @@ impl VirtualPciBus {
 
     /// Raw programmed 64-bit Virtual NVMe BAR0 address (even while MEM decode is disabled).
     pub fn nvme_bar_raw(&self) -> u64 {
-        self.dev_bar64_raw(2)
+        self.dev_bar64_raw(IDX_NVME)
     }
 
     /// Active 64-bit Virtual NVMe BAR0 MMIO address (`0` while `PCI_COMMAND.MEM_ENABLE == 0`
     /// or while either 32-bit half is in BAR sizing mode).
     pub fn nvme_bar(&self) -> u64 {
-        self.dev_bar64_active(2)
+        self.dev_bar64_active(IDX_NVME)
     }
 
     /// Diagnostic snapshot of `00:03.0` NVMe BAR0, PCI Command, and MSI registers.
     pub fn nvme_pci_state(&self) -> NvmePciState {
-        self.dev_pci_state(2, self.nvme_irq)
+        self.dev_pci_state(IDX_NVME, self.nvme_irq)
     }
 
     /// Raw programmed 64-bit Virtual xHCI BAR0 address (even while MEM decode is disabled).
     pub fn xhci_bar_raw(&self) -> u64 {
-        self.dev_bar64_raw(3)
+        self.dev_bar64_raw(IDX_XHCI)
     }
 
     /// Active 64-bit Virtual xHCI BAR0 MMIO address (`0` while `PCI_COMMAND.MEM_ENABLE == 0`
     /// or while either 32-bit half is in BAR sizing mode).
     pub fn xhci_bar(&self) -> u64 {
-        self.dev_bar64_active(3)
+        self.dev_bar64_active(IDX_XHCI)
     }
 
     /// Diagnostic snapshot of `00:04.0` xHCI BAR0, PCI Command, and MSI registers.
     pub fn xhci_pci_state(&self) -> NvmePciState {
-        self.dev_pci_state(3, self.xhci_irq)
+        self.dev_pci_state(IDX_XHCI, self.xhci_irq)
+    }
+
+    /// Raw programmed 32-bit `00:05.0` Intel 82540EM MMIO BAR0 address.
+    pub fn e1000_bar_raw(&self) -> u64 {
+        u64::from(self.devices[IDX_E1000].bars[0].raw_addr32())
+    }
+
+    /// Active 32-bit `00:05.0` Intel 82540EM MMIO BAR0 address (`0` while `MEM_ENABLE == 0`
+    /// or while BAR0 is in sizing mode).
+    pub fn e1000_bar(&self) -> u64 {
+        let dev = &self.devices[IDX_E1000];
+        if !dev.mem_enabled() || dev.bars[0].is_sizing() {
+            return 0;
+        }
+        u64::from(dev.bars[0].raw_addr32())
+    }
+
+    /// Raw programmed `00:05.0` Intel 82540EM BAR2 I/O base address.
+    pub fn e1000_io_bar_raw(&self) -> u32 {
+        self.devices[IDX_E1000].bars[2].raw_addr32()
+    }
+
+    /// Active `00:05.0` Intel 82540EM BAR2 I/O port base (`0` while `IO_ENABLE == 0`, sizing,
+    /// or above the 16-bit x86 I/O port range).
+    pub fn e1000_io_bar(&self) -> u16 {
+        let dev = &self.devices[IDX_E1000];
+        if !dev.io_enabled() || dev.bars[2].is_sizing() {
+            return 0;
+        }
+        let raw = dev.bars[2].raw_addr32();
+        if raw == 0 || raw > u32::from(u16::MAX) {
+            0
+        } else {
+            raw as u16
+        }
+    }
+
+    /// Recomputes `00:05.0` Intel 82540EM legacy PCI INTA# level (GSI 16), updating PCI Status
+    /// bit 3 (Interrupt Status) and honoring `PCI_CMD_INTX_DISABLE`.
+    pub fn recompute_e1000_irq(&mut self, logical_asserted: bool) -> bool {
+        let dev = &mut self.devices[IDX_E1000];
+        dev.cfg[0x06] = (dev.cfg[0x06] & !0x08) | if logical_asserted { 0x08 } else { 0 };
+        logical_asserted && (dev.command() & PCI_CMD_INTX_DISABLE) == 0
     }
 
     /// Recomputes `00:03.0` NVMe interrupt delivery across single-vector MSI (with Per-Vector
@@ -695,7 +800,7 @@ impl VirtualPciBus {
     ) -> NvmeIrqUpdate {
         let st = self.nvme_pci_state();
         Self::recompute_dev_irq(
-            &mut self.devices[2],
+            &mut self.devices[IDX_NVME],
             &mut self.nvme_irq,
             st,
             logical_asserted,
@@ -712,7 +817,7 @@ impl VirtualPciBus {
     ) -> NvmeIrqUpdate {
         let st = self.xhci_pci_state();
         Self::recompute_dev_irq(
-            &mut self.devices[3],
+            &mut self.devices[IDX_XHCI],
             &mut self.xhci_irq,
             st,
             logical_asserted,

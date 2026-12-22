@@ -5,6 +5,8 @@ use alloc::{collections::VecDeque, vec::Vec};
 type Ip = [u8; 4];
 const CLIENT: Ip = [10, 77, 0, 2];
 const RESOLVER: Ip = [10, 77, 0, 1];
+pub const CLIENT_IP: [u8; 4] = CLIENT;
+pub const GATEWAY_IP: [u8; 4] = RESOLVER;
 const TCP: u8 = 6;
 const UDP: u8 = 17;
 pub const MTU: usize = 1500;
@@ -524,6 +526,14 @@ impl Router {
 
     pub fn pop(&mut self) -> Option<Vec<u8>> {
         self.pending.pop_front()
+    }
+
+    /// Clears active NAT flows and queued inbound packets while keeping the lease slot and port
+    /// slice reserved (used across in-place guest warm resets so pre-reset replies never leak).
+    pub fn reset_session(&mut self) {
+        self.flows.clear();
+        self.vr_flows.clear();
+        self.pending.clear();
     }
 }
 

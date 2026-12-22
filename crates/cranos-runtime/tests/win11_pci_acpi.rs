@@ -3,12 +3,17 @@ use cranos_runtime::guest_acpi::{
 };
 use cranos_runtime::guest_memory::GuestRamLayout;
 use cranos_runtime::ioapic::VirtualIoapic;
+use cranos_runtime::virtual_e1000::{
+    E1000_DEVICE_ID, E1000_EEPROM_CHECKSUM, E1000_REVISION_ID, E1000_SUBSYS_DEVICE_ID,
+    E1000_SUBSYS_VENDOR_ID, E1000_VENDOR_ID, VIRTUAL_E1000_BAR0_GPA, VIRTUAL_E1000_BAR0_SIZE,
+    VIRTUAL_E1000_GSI, VIRTUAL_E1000_IO_BAR, VIRTUAL_E1000_IO_SIZE, VirtualE1000,
+};
 use cranos_runtime::virtual_nvme::{
     NvmeBackend, NvmeGuestMem, VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
 };
 use cranos_runtime::virtual_pci::{
-    MsiDelivery, NVME_MSI_CAP_OFF, PCI_CAP_ID_MSI, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_ENABLE,
-    PCI_STATUS_CAP_LIST, VirtualPciBus,
+    MsiDelivery, NVME_MSI_CAP_OFF, PCI_CAP_ID_MSI, PCI_CMD_INTX_DISABLE, PCI_CMD_IO_ENABLE,
+    PCI_CMD_MEM_ENABLE, PCI_STATUS_CAP_LIST, VirtualPciBus,
 };
 use cranos_runtime::virtual_xhci::{VIRTUAL_XHCI_BAR0_GPA, VIRTUAL_XHCI_BAR0_SIZE};
 
@@ -49,6 +54,22 @@ fn dsdt_contains_valid_pci0_prt_for_nvme_inta_gsi_11_and_clean_windows() {
             || VIRTUAL_XHCI_BAR0_GPA >= VIRTUAL_NVME_BAR0_GPA + VIRTUAL_NVME_BAR0_SIZE,
         "default xHCI BAR0 must not overlap NVMe BAR0"
     );
+    assert!(
+        VIRTUAL_E1000_BAR0_GPA >= u64::from(cfg.pci_mmio32_start)
+            && VIRTUAL_E1000_BAR0_GPA + VIRTUAL_E1000_BAR0_SIZE - 1
+                <= u64::from(cfg.pci_mmio32_end),
+        "default e1000 BAR0 must lie strictly inside PCI0 32-bit _CRS window"
+    );
+    assert!(
+        VIRTUAL_E1000_BAR0_GPA + VIRTUAL_E1000_BAR0_SIZE <= ACPI_ECAM_BASE
+            || VIRTUAL_E1000_BAR0_GPA >= ACPI_ECAM_BASE + ACPI_ECAM_SIZE,
+        "default e1000 BAR0 must not overlap ECAM"
+    );
+    assert!(
+        VIRTUAL_E1000_BAR0_GPA + VIRTUAL_E1000_BAR0_SIZE <= VIRTUAL_XHCI_BAR0_GPA
+            || VIRTUAL_E1000_BAR0_GPA >= VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE,
+        "default e1000 BAR0 must not overlap xHCI BAR0"
+    );
 
     let bundle = build_guest_acpi(&cfg);
     // Locate DSDT inside `etc/acpi/tables` and verify its 8-bit ACPI checksum.
@@ -66,10 +87,10 @@ fn dsdt_contains_valid_pci0_prt_for_nvme_inta_gsi_11_and_clean_windows() {
         "DSDT checksum must be 0"
     );
 
-    // Locate `Name(_PRT, Package(2) { {0x0003FFFF, 0, 0, 11}, {0x0004FFFF, 0, 0, 10} })` inside PCI0.
-    let expected_prt: [u8; 32] = [
+    // Locate `Name(_PRT, Package(3) { {0x0003FFFF, 0, 0, 11}, {0x0004FFFF, 0, 0, 10}, {0x0005FFFF, 0, 0, 16} })` inside PCI0.
+    let expected_prt: [u8; 44] = [
         0x08, b'_', b'P', b'R', b'T', // NameOp "_PRT"
-        0x12, 0x1A, 0x02, // PackageOp, PkgLen=26, NumElements=2
+        0x12, 0x26, 0x03, // PackageOp, PkgLen=38, NumElements=3
         0x12, 0x0B, 0x04, // Inner PackageOp, PkgLen=11, NumElements=4
         0x0C, 0xFF, 0xFF, 0x03, 0x00, // DWord 0x0003FFFF (device 3 NVMe, all funcs)
         0x00, // Pin 0 (INTA)
@@ -80,20 +101,131 @@ fn dsdt_contains_valid_pci0_prt_for_nvme_inta_gsi_11_and_clean_windows() {
         0x00, // Pin 0 (INTA)
         0x00, // Source 0 (direct GSI)
         0x0A, 0x0A, // Byte 10 (GSI 10)
+        0x12, 0x0B, 0x04, // Inner PackageOp, PkgLen=11, NumElements=4
+        0x0C, 0xFF, 0xFF, 0x05, 0x00, // DWord 0x0005FFFF (device 5 e1000, all funcs)
+        0x00, // Pin 0 (INTA)
+        0x00, // Source 0 (direct GSI)
+        0x0A, 0x10, // Byte 16 (GSI 16)
     ];
     assert!(
         dsdt.windows(expected_prt.len()).any(|w| w == expected_prt),
-        "DSDT PCI0 must encode ACPI 6.6 §6.2.14 _PRT entries for NVMe (GSI 11) and xHCI (GSI 10)"
+        "DSDT PCI0 must encode ACPI 6.6 §6.2.14 _PRT entries for NVMe (GSI 11), xHCI (GSI 10), and e1000 (GSI 16)"
     );
 
     // Bochs VGA (`00:02.0`) advertises Interrupt Pin = 0; NVMe (`00:03.0`) INTA -> GSI 11;
-    // xHCI (`00:04.0`) INTA -> GSI 10.
+    // xHCI (`00:04.0`) INTA -> GSI 10; Intel 82540EM (`00:05.0`) INTA -> GSI 16.
     let pci = VirtualPciBus::new();
     assert_eq!(pci.read_cfg(0, 2, 0, 0x3D, 1), 0);
     assert_eq!(pci.read_cfg(0, 3, 0, 0x3D, 1), 1);
     assert_eq!(pci.read_cfg(0, 3, 0, 0x3C, 1), 11);
     assert_eq!(pci.read_cfg(0, 4, 0, 0x3D, 1), 1);
     assert_eq!(pci.read_cfg(0, 4, 0, 0x3C, 1), 10);
+    assert_eq!(pci.read_cfg(0, 5, 0, 0x3D, 1), 1);
+    assert_eq!(pci.read_cfg(0, 5, 0, 0x3C, 1), u32::from(VIRTUAL_E1000_GSI));
+}
+
+#[test]
+fn e1000_pci_32bit_bar0_bar2_io_relocation_eeprom_bar32_and_gsi16_routing() {
+    let mut pci = VirtualPciBus::new();
+    let mut ioapic = VirtualIoapic::new(0);
+    let e1000 = VirtualE1000::new(true);
+
+    // 1. Vendor/Device (`8086:100E`), Rev 03, Class `02:00:00`, Subsys `8086:001E`.
+    assert_eq!(
+        pci.read_ecam(ecam_off(5, 0x00), 4),
+        (u32::from(E1000_DEVICE_ID) << 16) | u32::from(E1000_VENDOR_ID)
+    );
+    assert_eq!(
+        pci.read_ecam(ecam_off(5, 0x08), 4),
+        0x0200_0000 | u32::from(E1000_REVISION_ID)
+    );
+    assert_eq!(
+        pci.read_ecam(ecam_off(5, 0x2C), 4),
+        (u32::from(E1000_SUBSYS_DEVICE_ID) << 16) | u32::from(E1000_SUBSYS_VENDOR_ID)
+    );
+    // EEPROM word 0x0A has BAR32 (bit 14) + IOSup (bit 13) consistent with 32-bit BAR layout.
+    let eeprom = e1000.eeprom();
+    assert_ne!(eeprom[0x0A] & (1 << 14), 0, "EEPROM ICW1 must advertise BAR32=1");
+    assert_ne!(eeprom[0x0A] & (1 << 13), 0, "EEPROM ICW1 must advertise IOSup=1");
+    assert_eq!(
+        eeprom.iter().fold(0u16, |acc, &w| acc.wrapping_add(w)),
+        E1000_EEPROM_CHECKSUM
+    );
+
+    // 2. Intel 8254x Table 4-2 layout: BAR0 = 128 KiB 32-bit MMIO, BAR1 = Flash (0),
+    //    BAR2 @ 0x18 = 8-byte I/O space (size probe 0xFFFF_FFF9).
+    assert_eq!(pci.read_ecam(ecam_off(5, 0x10), 4), VIRTUAL_E1000_BAR0_GPA as u32);
+    assert_eq!(pci.read_ecam(ecam_off(5, 0x14), 4), 0);
+    assert_eq!(
+        pci.read_ecam(ecam_off(5, 0x18), 4),
+        u32::from(VIRTUAL_E1000_IO_BAR) | 0x01
+    );
+    assert_eq!(pci.e1000_bar(), VIRTUAL_E1000_BAR0_GPA);
+    assert_eq!(pci.e1000_io_bar(), VIRTUAL_E1000_IO_BAR);
+
+    // Sizing BAR0 (128 KiB -> 0xFFFE_0000) and BAR2 (8 B I/O -> 0xFFFF_FFF9) gates active decode.
+    pci.write_ecam(ecam_off(5, 0x10), 4, 0xFFFF_FFFF);
+    assert_eq!(
+        pci.read_ecam(ecam_off(5, 0x10), 4),
+        !(VIRTUAL_E1000_BAR0_SIZE as u32 - 1)
+    );
+    assert_eq!(pci.e1000_bar(), 0);
+    pci.write_ecam(ecam_off(5, 0x10), 4, 0xC600_0000);
+    assert_eq!(pci.e1000_bar(), 0xC600_0000);
+
+    pci.write_cf8(cf8_addr(5, 0x18));
+    pci.write_cfc(0, 4, 0xFFFF_FFFF);
+    assert_eq!(
+        pci.read_cfc(0, 4),
+        (!(u32::from(VIRTUAL_E1000_IO_SIZE) - 1)) | 0x01
+    );
+    assert_eq!(pci.read_cfc(0, 4), 0xFFFF_FFF9);
+    assert_eq!(pci.e1000_io_bar(), 0);
+    // Relocate BAR2 to 0xD120 and verify IO_ENABLE / MEM_ENABLE gating.
+    pci.write_cfc(0, 4, 0x0000_D120);
+    assert_eq!(pci.e1000_io_bar(), 0xD120);
+    let cmd = pci.read_ecam(ecam_off(5, 0x04), 2) as u16;
+    pci.write_ecam(ecam_off(5, 0x04), 2, u32::from(cmd & !PCI_CMD_IO_ENABLE));
+    assert_eq!(pci.e1000_io_bar(), 0);
+    assert_eq!(pci.e1000_bar(), 0xC600_0000);
+    pci.write_ecam(ecam_off(5, 0x04), 2, u32::from(cmd & !PCI_CMD_MEM_ENABLE));
+    assert_eq!(pci.e1000_bar(), 0);
+    assert_eq!(pci.e1000_io_bar(), 0xD120);
+    pci.write_ecam(
+        ecam_off(5, 0x04),
+        2,
+        u32::from(cmd | PCI_CMD_MEM_ENABLE | PCI_CMD_IO_ENABLE),
+    );
+    assert_eq!(pci.e1000_bar(), 0xC600_0000);
+    assert_eq!(pci.e1000_io_bar(), 0xD120);
+
+    // 3. Level-triggered GSI 16 routing, PCI Status bit 3, and INTX_DISABLE masking.
+    let reg_lo = 0x10u32 + u32::from(VIRTUAL_E1000_GSI) * 2;
+    ioapic.write32(0x00, reg_lo + 1);
+    ioapic.write32(0x10, 0);
+    ioapic.write32(0x00, reg_lo);
+    let _ = ioapic.write32(0x10, (1 << 15) | 0x52);
+
+    let lvl = pci.recompute_e1000_irq(true);
+    assert!(lvl);
+    assert_eq!(pci.read_ecam(ecam_off(5, 0x06), 2) & 0x0008, 0x0008);
+    assert_eq!(
+        ioapic.set_irq(VIRTUAL_E1000_GSI, lvl).map(|d| d.vector),
+        Some(0x52)
+    );
+    assert_eq!(ioapic.eoi(0x52).map(|d| d.vector), Some(0x52));
+
+    // INTX_DISABLE clears the IOAPIC line while keeping PCI Status bit 3 set.
+    pci.write_ecam(
+        ecam_off(5, 0x04),
+        2,
+        u32::from(cmd | PCI_CMD_INTX_DISABLE),
+    );
+    let lvl_dis = pci.recompute_e1000_irq(true);
+    assert!(!lvl_dis);
+    assert_eq!(pci.read_ecam(ecam_off(5, 0x06), 2) & 0x0008, 0x0008);
+    assert!(ioapic.set_irq(VIRTUAL_E1000_GSI, false).is_none());
+    assert!(ioapic.eoi(0x52).is_none());
 }
 
 #[test]

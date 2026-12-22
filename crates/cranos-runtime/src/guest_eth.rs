@@ -1,0 +1,544 @@
+//! Layer-2 Ethernet II boundary bridging virtual guest NICs (e.g. Windows 11 Intel 82540EM) to
+//! CranOS's L3 IPv4 `guest_net::Router` / `net::guest::transfer` lease boundary.
+//!
+//! Responsibilities:
+//! - Local ARP resolution for gateway `10.77.0.1` (`52:54:00:00:77:01`), ignoring DAD probes so
+//!   Windows duplicate-address detection completes immediately.
+//! - Local RFC 2131 DHCPv4 server (`DISCOVER -> OFFER`, `REQUEST -> ACK/NAK`, `INFORM -> ACK`)
+//!   handing out `10.77.0.2/24`, gateway & DNS `10.77.0.1`, and `MTU = 1500`.
+//! - Local ICMP Echo Reply for gateway `10.77.0.1` reachability checks.
+//! - Exact stripping of trailing Ethernet padding on TX (using the IPv4 `Total Length` field)
+//!   before handing complete IPv4 datagrams to `guest_net::Router`.
+//! - Restoration of the 14-byte Ethernet II header (and >= 60-byte minimum frame padding) on RX.
+
+use alloc::collections::VecDeque;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::guest_net::{CLIENT_IP, GATEWAY_IP, MTU};
+
+/// Default unicast MAC address assigned to a CranOS UEFI / Windows 11 guest NIC.
+pub const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+/// Virtual CranOS gateway MAC address (`10.77.0.1`).
+pub const GATEWAY_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x77, 0x01];
+/// Guest IPv4 address on the virtual point-to-point subnet (`10.77.0.2`).
+pub const GUEST_IP: [u8; 4] = CLIENT_IP;
+/// Virtual gateway and DNS resolver IPv4 address (`10.77.0.1`).
+pub const GATEWAY_IP_ADDR: [u8; 4] = GATEWAY_IP;
+/// Virtual guest subnet mask (`255.255.255.0`).
+pub const SUBNET_MASK: [u8; 4] = [255, 255, 255, 0];
+
+pub const ETHER_HDR_LEN: usize = 14;
+pub const MIN_ETH_FRAME_LEN: usize = 60;
+pub const MAX_ETH_FRAME_LEN: usize = ETHER_HDR_LEN + MTU;
+
+const ETH_TYPE_IPV4: u16 = 0x0800;
+const ETH_TYPE_ARP: u16 = 0x0806;
+const IP_PROTO_ICMP: u8 = 1;
+const IP_PROTO_UDP: u8 = 17;
+const DHCP_SERVER_PORT: u16 = 67;
+const DHCP_CLIENT_PORT: u16 = 68;
+const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
+const DHCP_MSG_DISCOVER: u8 = 1;
+const DHCP_MSG_OFFER: u8 = 2;
+const DHCP_MSG_REQUEST: u8 = 3;
+const DHCP_MSG_ACK: u8 = 5;
+const DHCP_MSG_NAK: u8 = 6;
+const DHCP_MSG_INFORM: u8 = 8;
+const DHCP_LEASE_SECS: u32 = 86_400;
+const MAX_LOCAL_RX: usize = 64;
+
+/// Telemetry counters for the guest L2 Ethernet bridge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestEthStats {
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+    pub arp_replies: u64,
+    pub dhcp_offers: u64,
+    pub dhcp_acks: u64,
+    pub icmp_replies: u64,
+    pub l3_forwarded: u64,
+    pub l3_dropped: u64,
+}
+
+/// Stateful Ethernet II <-> IPv4 bridge for one virtual guest NIC.
+#[derive(Clone, Debug)]
+pub struct GuestEthBridge {
+    guest_mac: [u8; 6],
+    local_rx: VecDeque<Vec<u8>>,
+    stats: GuestEthStats,
+    ip_ident: u16,
+}
+
+impl GuestEthBridge {
+    /// Creates a new Ethernet bridge bound to `guest_mac`.
+    pub fn new(guest_mac: [u8; 6]) -> Self {
+        Self {
+            guest_mac,
+            local_rx: VecDeque::new(),
+            stats: GuestEthStats::default(),
+            ip_ident: 1,
+        }
+    }
+
+    /// Resets transient queues and protocol counters (called on NIC reset or guest warm reset).
+    pub fn reset(&mut self) {
+        self.local_rx.clear();
+        self.stats = GuestEthStats::default();
+        self.ip_ident = 1;
+    }
+
+    /// Returns the guest MAC address configured on this bridge.
+    pub const fn guest_mac(&self) -> [u8; 6] {
+        self.guest_mac
+    }
+
+    /// Returns cumulative bridge statistics.
+    pub const fn stats(&self) -> GuestEthStats {
+        self.stats
+    }
+
+    /// Returns `true` when at least one locally synthesized L2 reply (ARP/DHCP/ICMP) awaits RX.
+    pub fn has_local_rx(&self) -> bool {
+        !self.local_rx.is_empty()
+    }
+
+    /// Pops the next locally synthesized L2 Ethernet frame (without 4-byte FCS), if any.
+    pub fn pop_local_rx(&mut self) -> Option<Vec<u8>> {
+        self.local_rx.pop_front()
+    }
+
+    /// Peeks the next locally synthesized L2 Ethernet frame without removing it.
+    pub fn peek_local_rx(&self) -> Option<&[u8]> {
+        self.local_rx.front().map(Vec::as_slice)
+    }
+
+    /// Re-queues an Ethernet frame at the front of the local RX queue (used if a multi-descriptor
+    /// guest RX ring temporarily has fewer free descriptors than the frame needs).
+    pub fn requeue_rx(&mut self, frame: Vec<u8>) {
+        if self.local_rx.len() >= MAX_LOCAL_RX {
+            self.local_rx.pop_back();
+        }
+        self.local_rx.push_front(frame);
+    }
+
+    fn enqueue_local_rx(&mut self, mut frame: Vec<u8>) {
+        if self.local_rx.len() >= MAX_LOCAL_RX {
+            self.local_rx.pop_front();
+        }
+        if frame.len() < MIN_ETH_FRAME_LEN {
+            frame.resize(MIN_ETH_FRAME_LEN, 0);
+        }
+        self.local_rx.push_back(frame);
+        self.stats.rx_frames = self.stats.rx_frames.saturating_add(1);
+    }
+
+    fn next_ip_ident(&mut self) -> u16 {
+        let id = self.ip_ident;
+        self.ip_ident = self.ip_ident.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Processes one guest-transmitted Ethernet II frame (without FCS).
+    ///
+    /// Local ARP, DHCPv4, and gateway ICMP Echo requests are answered directly into `local_rx`.
+    /// Routable IPv4 packets have trailing Ethernet padding stripped to the IPv4 `Total Length`
+    /// and are passed to `forward_ipv4`.
+    pub fn handle_tx_frame<F>(&mut self, frame: &[u8], mut forward_ipv4: F)
+    where
+        F: FnMut(&mut [u8]) -> bool,
+    {
+        if frame.len() < ETHER_HDR_LEN {
+            return;
+        }
+        self.stats.tx_frames = self.stats.tx_frames.saturating_add(1);
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        match ethertype {
+            ETH_TYPE_ARP => self.handle_arp(frame),
+            ETH_TYPE_IPV4 => self.handle_ipv4_tx(frame, &mut forward_ipv4),
+            _ => {}
+        }
+    }
+
+    /// Wraps one inbound L3 IPv4 packet from `guest_net::Router` in a 14-byte Ethernet II header
+    /// (padded to at least 60 bytes, without FCS).
+    pub fn wrap_ipv4_rx(&mut self, ipv4: &[u8]) -> Option<Vec<u8>> {
+        if ipv4.len() < 20 || ipv4.len() > MTU || (ipv4[0] >> 4) != 4 {
+            return None;
+        }
+        let ip_len = u16::from_be_bytes([ipv4[2], ipv4[3]]) as usize;
+        if ip_len < 20 || ip_len > ipv4.len() {
+            return None;
+        }
+        let frame_len = (ETHER_HDR_LEN + ip_len).max(MIN_ETH_FRAME_LEN);
+        let mut frame = vec![0u8; frame_len];
+        frame[0..6].copy_from_slice(&self.guest_mac);
+        frame[6..12].copy_from_slice(&GATEWAY_MAC);
+        frame[12..14].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        frame[ETHER_HDR_LEN..ETHER_HDR_LEN + ip_len].copy_from_slice(&ipv4[..ip_len]);
+        self.stats.rx_frames = self.stats.rx_frames.saturating_add(1);
+        Some(frame)
+    }
+
+    fn handle_arp(&mut self, frame: &[u8]) {
+        if frame.len() < ETHER_HDR_LEN + 28 {
+            return;
+        }
+        let arp = &frame[ETHER_HDR_LEN..ETHER_HDR_LEN + 28];
+        let htype = u16::from_be_bytes([arp[0], arp[1]]);
+        let ptype = u16::from_be_bytes([arp[2], arp[3]]);
+        let hlen = arp[4];
+        let plen = arp[5];
+        let oper = u16::from_be_bytes([arp[6], arp[7]]);
+        if htype != 1 || ptype != ETH_TYPE_IPV4 || hlen != 6 || plen != 4 || oper != 1 {
+            return;
+        }
+        let mut sha = [0u8; 6];
+        sha.copy_from_slice(&arp[8..14]);
+        let spa: [u8; 4] = [arp[14], arp[15], arp[16], arp[17]];
+        let tpa: [u8; 4] = [arp[24], arp[25], arp[26], arp[27]];
+        if tpa != GATEWAY_IP_ADDR {
+            return;
+        }
+        let mut reply = vec![0u8; MIN_ETH_FRAME_LEN];
+        reply[0..6].copy_from_slice(&sha);
+        reply[6..12].copy_from_slice(&GATEWAY_MAC);
+        reply[12..14].copy_from_slice(&ETH_TYPE_ARP.to_be_bytes());
+        let r = &mut reply[ETHER_HDR_LEN..ETHER_HDR_LEN + 28];
+        r[0..2].copy_from_slice(&1u16.to_be_bytes());
+        r[2..4].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        r[4] = 6;
+        r[5] = 4;
+        r[6..8].copy_from_slice(&2u16.to_be_bytes()); // ARP Reply
+        r[8..14].copy_from_slice(&GATEWAY_MAC);
+        r[14..18].copy_from_slice(&GATEWAY_IP_ADDR);
+        r[18..24].copy_from_slice(&sha);
+        r[24..28].copy_from_slice(&spa);
+        self.stats.arp_replies = self.stats.arp_replies.saturating_add(1);
+        self.enqueue_local_rx(reply);
+    }
+
+    fn handle_ipv4_tx<F>(&mut self, frame: &[u8], forward_ipv4: &mut F)
+    where
+        F: FnMut(&mut [u8]) -> bool,
+    {
+        if frame.len() < ETHER_HDR_LEN + 20 {
+            return;
+        }
+        let ip = &frame[ETHER_HDR_LEN..];
+        if (ip[0] >> 4) != 4 {
+            return;
+        }
+        let ihl = usize::from(ip[0] & 0x0F) * 4;
+        let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+        if ihl < 20 || total_len < ihl || total_len > MTU || total_len > ip.len() {
+            return;
+        }
+        // Strip trailing Ethernet padding cleanly to the IPv4 Total Length!
+        let ip_pkt = &ip[..total_len];
+        let proto = ip_pkt[9];
+        let src_ip: [u8; 4] = [ip_pkt[12], ip_pkt[13], ip_pkt[14], ip_pkt[15]];
+        let dst_ip: [u8; 4] = [ip_pkt[16], ip_pkt[17], ip_pkt[18], ip_pkt[19]];
+
+        // 1. Local DHCPv4 (`UDP 68 -> 67`).
+        if proto == IP_PROTO_UDP && ihl == 20 && total_len >= 28 {
+            let src_port = u16::from_be_bytes([ip_pkt[20], ip_pkt[21]]);
+            let dst_port = u16::from_be_bytes([ip_pkt[22], ip_pkt[23]]);
+            if src_port == DHCP_CLIENT_PORT && dst_port == DHCP_SERVER_PORT {
+                let udp_len = usize::from(u16::from_be_bytes([ip_pkt[24], ip_pkt[25]]));
+                if udp_len >= 8 && 20 + udp_len <= total_len {
+                    let mut src_mac = [0u8; 6];
+                    src_mac.copy_from_slice(&frame[6..12]);
+                    self.handle_dhcp(src_mac, src_ip, &ip_pkt[28..20 + udp_len]);
+                }
+                return;
+            }
+        }
+
+        // 2. Local ICMP Echo Request to gateway `10.77.0.1`.
+        if proto == IP_PROTO_ICMP
+            && ihl == 20
+            && dst_ip == GATEWAY_IP_ADDR
+            && total_len >= 28
+            && ip_pkt[20] == 8
+            && ip_pkt[21] == 0
+        {
+            let mut src_mac = [0u8; 6];
+            src_mac.copy_from_slice(&frame[6..12]);
+            self.handle_icmp_echo(src_mac, src_ip, &ip_pkt[20..]);
+            return;
+        }
+
+        // 3. Filter local broadcast / multicast / non-client noise before touching `guest_net`.
+        if src_ip != GUEST_IP
+            || dst_ip == [255, 255, 255, 255]
+            || (dst_ip[0] == 10 && dst_ip[1] == 77 && dst_ip[2] == 0 && dst_ip[3] == 255)
+            || (dst_ip[0] >= 224)
+            || dst_ip[0] == 127
+            || (dst_ip[0] == 169 && dst_ip[1] == 254)
+            || dst_ip == GUEST_IP
+        {
+            return;
+        }
+
+        let mut buf = [0u8; MTU];
+        buf[..total_len].copy_from_slice(ip_pkt);
+        if forward_ipv4(&mut buf[..total_len]) {
+            self.stats.l3_forwarded = self.stats.l3_forwarded.saturating_add(1);
+        } else {
+            self.stats.l3_dropped = self.stats.l3_dropped.saturating_add(1);
+        }
+    }
+
+    fn handle_icmp_echo(&mut self, dst_mac: [u8; 6], dst_ip: [u8; 4], icmp: &[u8]) {
+        if icmp.len() < 8 || 20 + icmp.len() > MTU {
+            return;
+        }
+        if ipv4_checksum(icmp) != 0 {
+            return;
+        }
+        let ip_len = 20 + icmp.len();
+        let frame_len = (ETHER_HDR_LEN + ip_len).max(MIN_ETH_FRAME_LEN);
+        let mut frame = vec![0u8; frame_len];
+        frame[0..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&GATEWAY_MAC);
+        frame[12..14].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        let ident = self.next_ip_ident();
+        {
+            let ip = &mut frame[ETHER_HDR_LEN..ETHER_HDR_LEN + ip_len];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+            ip[4..6].copy_from_slice(&ident.to_be_bytes());
+            ip[8] = 64;
+            ip[9] = IP_PROTO_ICMP;
+            ip[12..16].copy_from_slice(&GATEWAY_IP_ADDR);
+            ip[16..20].copy_from_slice(&dst_ip);
+            let hdr_ck = ipv4_checksum(&ip[..20]);
+            ip[10..12].copy_from_slice(&hdr_ck.to_be_bytes());
+
+            let rep = &mut ip[20..];
+            rep.copy_from_slice(icmp);
+            rep[0] = 0; // Echo Reply
+            rep[1] = 0;
+            rep[2] = 0;
+            rep[3] = 0;
+            let icmp_ck = ipv4_checksum(rep);
+            rep[2..4].copy_from_slice(&icmp_ck.to_be_bytes());
+        }
+        self.stats.icmp_replies = self.stats.icmp_replies.saturating_add(1);
+        self.enqueue_local_rx(frame);
+    }
+
+    fn handle_dhcp(&mut self, src_mac: [u8; 6], src_ip: [u8; 4], bootp: &[u8]) {
+        // BOOTP fixed header is 236 bytes + 4-byte DHCP magic cookie = 240 bytes.
+        if bootp.len() < 240 || bootp[0] != 1 || bootp[1] != 1 || bootp[2] != 6 {
+            return;
+        }
+        if bootp[236..240] != DHCP_MAGIC_COOKIE {
+            return;
+        }
+        let xid = &bootp[4..8];
+        let flags = u16::from_be_bytes([bootp[10], bootp[11]]);
+        let ciaddr: [u8; 4] = [bootp[12], bootp[13], bootp[14], bootp[15]];
+        let mut chaddr = [0u8; 6];
+        chaddr.copy_from_slice(&bootp[28..34]);
+
+        let mut msg_type: Option<u8> = None;
+        let mut requested_ip: Option<[u8; 4]> = None;
+        let mut server_id: Option<[u8; 4]> = None;
+        let mut i = 240usize;
+        while i < bootp.len() {
+            let opt = bootp[i];
+            if opt == 0 {
+                i += 1;
+                continue;
+            }
+            if opt == 255 {
+                break;
+            }
+            if i + 1 >= bootp.len() {
+                break;
+            }
+            let len = usize::from(bootp[i + 1]);
+            if i + 2 + len > bootp.len() {
+                break;
+            }
+            let val = &bootp[i + 2..i + 2 + len];
+            match opt {
+                53 if len == 1 => msg_type = Some(val[0]),
+                50 if len == 4 => requested_ip = Some([val[0], val[1], val[2], val[3]]),
+                54 if len == 4 => server_id = Some([val[0], val[1], val[2], val[3]]),
+                _ => {}
+            }
+            i += 2 + len;
+        }
+
+        let Some(kind) = msg_type else {
+            return;
+        };
+        if let Some(sid) = server_id
+            && sid != GATEWAY_IP_ADDR
+        {
+            return;
+        }
+
+        let (reply_type, include_lease, assign_yiaddr) = match kind {
+            DHCP_MSG_DISCOVER => (DHCP_MSG_OFFER, true, true),
+            DHCP_MSG_REQUEST => {
+                let target = requested_ip.unwrap_or(ciaddr);
+                if target != [0, 0, 0, 0] && target != GUEST_IP {
+                    (DHCP_MSG_NAK, false, false)
+                } else {
+                    (DHCP_MSG_ACK, true, true)
+                }
+            }
+            DHCP_MSG_INFORM => (DHCP_MSG_ACK, false, false),
+            _ => return,
+        };
+
+        let mut dhcp = vec![0u8; 240];
+        dhcp[0] = 2; // BOOTREPLY
+        dhcp[1] = 1; // Ethernet
+        dhcp[2] = 6; // MAC length
+        dhcp[4..8].copy_from_slice(xid);
+        dhcp[10..12].copy_from_slice(&flags.to_be_bytes());
+        if kind == DHCP_MSG_INFORM {
+            dhcp[12..16].copy_from_slice(&ciaddr);
+        }
+        if assign_yiaddr {
+            dhcp[16..20].copy_from_slice(&GUEST_IP);
+        }
+        dhcp[20..24].copy_from_slice(&GATEWAY_IP_ADDR); // siaddr
+        dhcp[28..34].copy_from_slice(&chaddr);
+        dhcp[236..240].copy_from_slice(&DHCP_MAGIC_COOKIE);
+
+        // Option 53: DHCP Message Type
+        dhcp.extend_from_slice(&[53, 1, reply_type]);
+        // Option 54: Server Identifier
+        dhcp.extend_from_slice(&[54, 4]);
+        dhcp.extend_from_slice(&GATEWAY_IP_ADDR);
+
+        if reply_type != DHCP_MSG_NAK {
+            if include_lease {
+                // Option 51: IP Address Lease Time
+                dhcp.extend_from_slice(&[51, 4]);
+                dhcp.extend_from_slice(&DHCP_LEASE_SECS.to_be_bytes());
+                // Option 58: Renewal (T1)
+                dhcp.extend_from_slice(&[58, 4]);
+                dhcp.extend_from_slice(&(DHCP_LEASE_SECS / 2).to_be_bytes());
+                // Option 59: Rebinding (T2)
+                dhcp.extend_from_slice(&[59, 4]);
+                dhcp.extend_from_slice(&((DHCP_LEASE_SECS * 7) / 8).to_be_bytes());
+            }
+            // Option 1: Subnet Mask
+            dhcp.extend_from_slice(&[1, 4]);
+            dhcp.extend_from_slice(&SUBNET_MASK);
+            // Option 3: Router / Default Gateway
+            dhcp.extend_from_slice(&[3, 4]);
+            dhcp.extend_from_slice(&GATEWAY_IP_ADDR);
+            // Option 6: DNS Server
+            dhcp.extend_from_slice(&[6, 4]);
+            dhcp.extend_from_slice(&GATEWAY_IP_ADDR);
+            // Option 26: Interface MTU (1500)
+            dhcp.extend_from_slice(&[26, 2]);
+            dhcp.extend_from_slice(&(MTU as u16).to_be_bytes());
+            // Option 28: Broadcast Address (10.77.0.255)
+            dhcp.extend_from_slice(&[28, 4, 10, 77, 0, 255]);
+        }
+        dhcp.push(255); // End option
+        if dhcp.len() < 300 {
+            dhcp.resize(300, 0);
+        }
+
+        // RFC 2131 §4.1: broadcast when client requests broadcast flag or NAK; otherwise unicast.
+        let broadcast = (flags & 0x8000) != 0 || reply_type == DHCP_MSG_NAK;
+        let dst_mac = if broadcast {
+            [0xFF; 6]
+        } else if chaddr != [0; 6] {
+            chaddr
+        } else {
+            src_mac
+        };
+        let dst_ip = if broadcast {
+            [255, 255, 255, 255]
+        } else if kind == DHCP_MSG_INFORM && ciaddr != [0; 4] {
+            ciaddr
+        } else if kind == DHCP_MSG_INFORM && src_ip != [0; 4] {
+            src_ip
+        } else {
+            GUEST_IP
+        };
+
+        let udp_len = 8 + dhcp.len();
+        let ip_len = 20 + udp_len;
+        let frame_len = (ETHER_HDR_LEN + ip_len).max(MIN_ETH_FRAME_LEN);
+        let mut frame = vec![0u8; frame_len];
+        frame[0..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&GATEWAY_MAC);
+        frame[12..14].copy_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        let ident = self.next_ip_ident();
+        {
+            let ip = &mut frame[ETHER_HDR_LEN..ETHER_HDR_LEN + ip_len];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+            ip[4..6].copy_from_slice(&ident.to_be_bytes());
+            ip[8] = 64;
+            ip[9] = IP_PROTO_UDP;
+            ip[12..16].copy_from_slice(&GATEWAY_IP_ADDR);
+            ip[16..20].copy_from_slice(&dst_ip);
+            let hdr_ck = ipv4_checksum(&ip[..20]);
+            ip[10..12].copy_from_slice(&hdr_ck.to_be_bytes());
+
+            let udp = &mut ip[20..];
+            udp[0..2].copy_from_slice(&DHCP_SERVER_PORT.to_be_bytes());
+            udp[2..4].copy_from_slice(&DHCP_CLIENT_PORT.to_be_bytes());
+            udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+            udp[8..].copy_from_slice(&dhcp);
+            let mut udp_ck = ipv4_transport_checksum(GATEWAY_IP_ADDR, dst_ip, IP_PROTO_UDP, udp);
+            if udp_ck == 0 {
+                udp_ck = 0xFFFF;
+            }
+            udp[6..8].copy_from_slice(&udp_ck.to_be_bytes());
+        }
+
+        match reply_type {
+            DHCP_MSG_OFFER => self.stats.dhcp_offers = self.stats.dhcp_offers.saturating_add(1),
+            DHCP_MSG_ACK => self.stats.dhcp_acks = self.stats.dhcp_acks.saturating_add(1),
+            _ => {}
+        }
+        self.enqueue_local_rx(frame);
+    }
+}
+
+/// Computes an RFC 1071 one's-complement checksum over `data`.
+pub fn ipv4_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for chunk in data.chunks(2) {
+        let word = u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]);
+        sum += u32::from(word);
+    }
+    fold_ones_complement(sum)
+}
+
+/// Computes an IPv4 pseudo-header + transport payload checksum (TCP or UDP).
+pub fn ipv4_transport_checksum(src: [u8; 4], dst: [u8; 4], proto: u8, payload: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    sum += u32::from(u16::from_be_bytes([src[0], src[1]]));
+    sum += u32::from(u16::from_be_bytes([src[2], src[3]]));
+    sum += u32::from(u16::from_be_bytes([dst[0], dst[1]]));
+    sum += u32::from(u16::from_be_bytes([dst[2], dst[3]]));
+    sum += u32::from(proto);
+    sum += payload.len() as u32;
+    for chunk in payload.chunks(2) {
+        let word = u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]);
+        sum += u32::from(word);
+    }
+    fold_ones_complement(sum)
+}
+
+fn fold_ones_complement(mut sum: u32) -> u16 {
+    while sum > 0xFFFF {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}

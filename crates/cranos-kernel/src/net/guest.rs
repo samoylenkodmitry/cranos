@@ -219,6 +219,17 @@ impl Lease {
         }
         Err("Missing network configuration".into())
     }
+
+    /// Returns the guest binding owned by this lease.
+    pub const fn binding(&self) -> Binding {
+        self.0
+    }
+
+    /// Clears active NAT flows and queued RX replies on this lease without releasing the slot
+    /// or disturbing sibling guests (used across in-place guest warm resets).
+    pub fn reset_session(&self) {
+        reset_session(self.0);
+    }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -228,6 +239,17 @@ impl Drop for Lease {
         {
             *slot = None;
         }
+    }
+}
+
+/// Clears active NAT flows and queued RX replies for `id` while keeping its slot reserved.
+pub fn reset_session(id: Binding) {
+    let mut routers = active();
+    if let Some(Some(GuestNetSlot::Bound { router, .. })) = routers
+        .iter_mut()
+        .find(|s| s.as_ref().is_some_and(|slot| slot.id() == id))
+    {
+        router.reset_session();
     }
 }
 

@@ -511,7 +511,10 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                 }
                 break;
             case 8:
-                if (b == 0 && ctl_fifo) {
+                // "Next Window": show the lowest window that another one covers.
+                if (b)
+                    XCirculateSubwindowsUp(d, root);
+                else if (ctl_fifo) {
                     int cfd = open(ctl_fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
                     if (cfd >= 0) {
                         char msg[32];

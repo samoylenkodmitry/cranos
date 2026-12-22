@@ -2010,12 +2010,12 @@ impl Lease {
         })
     }
 
-    pub fn shared_group(instance: u64, title: String) -> Result<Self, &'static str> {
+    pub fn shared_group(instance: u64, title: String, saved: bool) -> Result<Self, &'static str> {
         Self::open(OpenSpec {
             instance,
             origin: None,
             app: None,
-            saved: false,
+            saved,
             shared_title: Some(title),
             profile_id: None,
             profile_program: None,
@@ -2043,12 +2043,13 @@ impl Lease {
         title: String,
         profile_id: String,
         program: String,
+        saved: bool,
     ) -> Result<Self, &'static str> {
         Self::open(OpenSpec {
             instance,
             origin: None,
             app: None,
-            saved: false,
+            saved,
             shared_title: Some(title),
             profile_id: Some(profile_id),
             profile_program: Some(program),
@@ -2168,7 +2169,6 @@ impl Lease {
         let mut slots = windows();
         if let Some(w) = slots.items.iter_mut().find(|w| w.channel.id == self.0) {
             w.app = index;
-            w.saved = index.is_some();
             w.shared_title = index.is_none().then(|| entry.label.clone());
             w.profile_program = index.is_none().then(|| String::from(entry.program()));
             w.profile_id = profile_id;

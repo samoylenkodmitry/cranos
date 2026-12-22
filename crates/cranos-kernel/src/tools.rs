@@ -3099,7 +3099,7 @@ fn start_with_shared_home(
         .find(|s| !s.busy())
         .ok_or("all Linux application slots are in use")?;
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = crate::live_window::Lease::shared_group(id, host.label.clone())?;
+    let mut lease = crate::live_window::Lease::shared_group(id, host.label.clone(), true)?;
     let binding = lease.0;
     crate::clipboard::register_container(binding, host.label.clone(), host.clipboard_policy);
     let group = crate::zygote_bridge::register_group_vm(
@@ -3192,8 +3192,9 @@ fn start_entry(
             target.label.clone(),
             pid,
             String::from(target.program()),
+            target.has_persistent_home(),
         ),
-        None => crate::live_window::Lease::shared_group(id, target.label.clone()),
+        None => crate::live_window::Lease::shared_group(id, target.label.clone(), target.has_persistent_home()),
     };
     let mut lease = match lease {
         Ok(lease) => lease,
@@ -3273,7 +3274,7 @@ pub fn start_zygote_group_vm(
         return Err(String::from("all Linux application slots are in use"));
     };
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = crate::live_window::Lease::shared_group(id, format!("Shared: {group}"))
+    let mut lease = crate::live_window::Lease::shared_group(id, format!("Shared: {group}"), false)
         .map_err(String::from)?;
     let surface = lease.0.surface;
     let group_s = String::from(group);

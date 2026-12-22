@@ -49,11 +49,16 @@ impl ZygoteHostGuard {
     /// Ends the group before its guest starts. `first` gets the guest for itself. The user reads
     /// that the other applications did not start.
     pub(crate) fn give_to(self, first: u32, label: &str) {
-        let guard = GROUPS.lock();
-        let waiting: Vec<&str> = guard
+        let mut guard = GROUPS.lock();
+        let Some(slot) = guard.iter_mut().find(|g| g.binding == self.binding) else {
+            return;
+        };
+        // No application can join between this message and the end of the group.
+        slot.table.begin_shutdown();
+        let waiting: Vec<&str> = slot
+            .table
+            .apps()
             .iter()
-            .filter(|g| g.binding == self.binding)
-            .flat_map(|g| g.table.apps())
             .filter(|a| a.app_id != first)
             .map(|a| a.label.as_str())
             .collect();

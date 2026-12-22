@@ -31,7 +31,7 @@ use cranos_runtime::guest_memory::{GuestRamLayout, MAX_GUEST_RAM_MIB};
 use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
 use cranos_runtime::pci_passthrough::AccessWidth;
-use cranos_runtime::surface::{BUTTON, KEY, MOTION, WHEEL};
+use cranos_runtime::surface::{BUTTON, FOCUS, KEY, MOTION, WHEEL};
 use cranos_runtime::virtual_nvme::{
     CowOverlay, NVME_SECTOR_BYTES, NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec,
     VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
@@ -2308,6 +2308,7 @@ pub async fn boot_uefi_vm_http(
                     MOTION => exec.legacy.ps2.push_mouse_motion(a as i32, b as i32),
                     BUTTON => exec.legacy.ps2.push_mouse_button(a, b != 0),
                     WHEEL => exec.legacy.ps2.push_mouse_wheel(a, b),
+                    FOCUS => exec.legacy.ps2.on_focus_change(a != 0),
                     _ => {}
                 }
                 if let Some(gsi) = exec.legacy.ps2.take_pending_irq()

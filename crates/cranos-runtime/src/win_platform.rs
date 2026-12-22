@@ -1033,15 +1033,67 @@ enum Ps2ByteKind {
     Aux,
 }
 
-const PS2_HOST_INPUT_CAP: usize = 96;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingAux {
+    Delta { dx: i32, dy: i32, dz: i32 },
+    Buttons(u8),
+}
+
+/// Maps XT Set 1 make codes `0..=88` to PS/2 Scancode Set 2 make codes when i8042 translation is off.
+const SET1_TO_SET2: [u8; 89] = [
+    0x00, 0x76, 0x16, 0x1E, 0x26, 0x25, 0x2E, 0x36, 0x3D, 0x3E, 0x46, 0x45, 0x4E, 0x55, 0x66, 0x0D,
+    0x15, 0x1D, 0x24, 0x2D, 0x2C, 0x35, 0x3C, 0x43, 0x44, 0x4D, 0x54, 0x5B, 0x5A, 0x14, 0x1C, 0x1B,
+    0x23, 0x2B, 0x34, 0x33, 0x3B, 0x42, 0x4B, 0x4C, 0x52, 0x0E, 0x12, 0x5D, 0x1A, 0x22, 0x21, 0x2A,
+    0x32, 0x31, 0x3A, 0x41, 0x49, 0x4A, 0x59, 0x7C, 0x11, 0x29, 0x58, 0x05, 0x06, 0x04, 0x0C, 0x03,
+    0x0B, 0x83, 0x0A, 0x01, 0x09, 0x77, 0x7E, 0x6C, 0x75, 0x7D, 0x7B, 0x6B, 0x73, 0x74, 0x79, 0x69,
+    0x72, 0x7A, 0x70, 0x71, 0x00, 0x00, 0x61, 0x78, 0x07,
+];
+
+fn set1_to_set2(extended: bool, make: u8) -> u8 {
+    if extended {
+        match make {
+            0x1C => 0x5A, // KPEnter
+            0x1D => 0x14, // RCtrl
+            0x35 => 0x4A, // KPSlash
+            0x37 => 0x7C, // PrintScreen
+            0x38 => 0x11, // RAlt
+            0x47 => 0x6C, // Home
+            0x48 => 0x75, // Up
+            0x49 => 0x7D, // PageUp
+            0x4B => 0x6B, // Left
+            0x4D => 0x74, // Right
+            0x4F => 0x69, // End
+            0x50 => 0x72, // Down
+            0x51 => 0x7A, // PageDown
+            0x52 => 0x70, // Insert
+            0x53 => 0x71, // Delete
+            0x5B => 0x1F, // LeftMeta
+            0x5C => 0x27, // RightMeta
+            0x5D => 0x2F, // Menu
+            _ => 0,
+        }
+    } else {
+        SET1_TO_SET2.get(usize::from(make)).copied().unwrap_or(0)
+    }
+}
+
+/// Wire FIFO budget reserved for coalescible mouse motion/wheel packets (leaves 48 B for keys & buttons).
+const PS2_MOTION_FIFO_CAP: usize = 64;
+/// Wire FIFO budget for keyboard & button events (leaves 16 B headroom for command replies).
+const PS2_EVENT_FIFO_CAP: usize = 112;
 const PS2_MAX_FIFO: usize = 128;
+const PS2_MAX_PENDING_KBD_PRESSES: usize = 128;
+const PS2_MAX_PENDING_AUX: usize = 256;
 
 /// Hardware-accurate i8042 PS/2 keyboard & auxiliary IntelliMouse controller (`0x60`/`0x64`)
 /// supporting Windows `i8042prt.sys` probe/reset commands, multi-byte IRQ 1 / IRQ 12 chaining,
-/// extended `0xE0` XT Set 1 scancodes, and 4-byte IntelliMouse scroll-wheel packets.
+/// Set 1 and raw Set 2 scancodes, lossless motion/wheel splitting, focus-loss release, and
+/// pressure-safe deferred key/button delivery.
 #[derive(Clone, Debug)]
 pub struct Ps2Controller {
     fifo: VecDeque<(u8, Ps2ByteKind)>,
+    pending_kbd: VecDeque<(bool, u8, bool)>,
+    pending_aux: VecDeque<PendingAux>,
     ctrl_reply: Option<u8>,
     last_data: u8,
     pending_ctrl_cmd: u8,
@@ -1049,6 +1101,8 @@ pub struct Ps2Controller {
     kbd_pending_cmd: Option<u8>,
     kbd_scanning: bool,
     scancode_set: u8,
+    /// Bitsets of currently pressed XT Set 1 make codes (`[0]` = plain, `[1]` = `0xE0`-extended).
+    held_keys: [u128; 2],
     mouse_pending_cmd: Option<u8>,
     mouse_reporting: bool,
     mouse_scaling_2_1: bool,
@@ -1057,6 +1111,7 @@ pub struct Ps2Controller {
     mouse_rate_hist: [u8; 3],
     mouse_id: u8,
     mouse_buttons: u8,
+    wire_mouse_buttons: u8,
     last_mouse_xy: Option<(i32, i32)>,
     pending_irq: Option<u8>,
 }
@@ -1066,6 +1121,8 @@ impl Ps2Controller {
     pub fn new() -> Self {
         Self {
             fifo: VecDeque::new(),
+            pending_kbd: VecDeque::new(),
+            pending_aux: VecDeque::new(),
             ctrl_reply: None,
             last_data: 0,
             pending_ctrl_cmd: 0,
@@ -1073,6 +1130,7 @@ impl Ps2Controller {
             kbd_pending_cmd: None,
             kbd_scanning: true,
             scancode_set: 2,
+            held_keys: [0; 2],
             mouse_pending_cmd: None,
             mouse_reporting: true,
             mouse_scaling_2_1: false,
@@ -1081,6 +1139,7 @@ impl Ps2Controller {
             mouse_rate_hist: [0; 3],
             mouse_id: 0,
             mouse_buttons: 0,
+            wire_mouse_buttons: 0,
             last_mouse_xy: None,
             pending_irq: None,
         }
@@ -1113,14 +1172,9 @@ impl Ps2Controller {
         }
     }
 
-    fn enqueue_device_bytes(&mut self, bytes: &[u8], kind: Ps2ByteKind, is_host_input: bool) {
-        let cap = if is_host_input {
-            PS2_HOST_INPUT_CAP
-        } else {
-            PS2_MAX_FIFO
-        };
+    fn enqueue_wire_bytes(&mut self, bytes: &[u8], kind: Ps2ByteKind, cap: usize) -> bool {
         if self.fifo.len().saturating_add(bytes.len()) > cap {
-            return;
+            return false;
         }
         let was_empty = self.fifo.is_empty();
         for &b in bytes {
@@ -1128,6 +1182,122 @@ impl Ps2Controller {
         }
         if was_empty && self.ctrl_reply.is_none() {
             self.latch_front_irq();
+        }
+        true
+    }
+
+    fn emit_raw_set2(&self) -> bool {
+        (self.cfg & 0x40) == 0 && self.scancode_set == 2
+    }
+
+    fn encode_key_bytes(&self, extended: bool, make: u8, pressed: bool) -> ([u8; 3], usize) {
+        if self.emit_raw_set2() {
+            let s2 = set1_to_set2(extended, make);
+            if s2 == 0 {
+                return ([0; 3], 0);
+            }
+            match (extended, pressed) {
+                (false, true) => ([s2, 0, 0], 1),
+                (false, false) => ([0xF0, s2, 0], 2),
+                (true, true) => ([0xE0, s2, 0], 2),
+                (true, false) => ([0xE0, 0xF0, s2], 3),
+            }
+        } else {
+            let code = if pressed { make } else { make | 0x80 };
+            if extended {
+                ([0xE0, code, 0], 2)
+            } else {
+                ([code, 0, 0], 1)
+            }
+        }
+    }
+
+    fn emit_aux_wire_packet(&mut self, buttons: u8, dx: i32, dy: i32, dz: i8, cap: usize) -> bool {
+        // PS/2 Y axis is inverted relative to screen coordinates (positive = up).
+        let dx = dx.clamp(-127, 127);
+        let dy = dy.saturating_neg().clamp(-127, 127);
+        let mut b0 = 0x08u8 | (buttons & 0x07);
+        if dx < 0 {
+            b0 |= 0x10;
+        }
+        if dy < 0 {
+            b0 |= 0x20;
+        }
+        if self.mouse_id == 3 {
+            let dz = dz.clamp(-8, 7) as u8;
+            self.enqueue_wire_bytes(
+                &[b0, dx as i8 as u8, dy as i8 as u8, dz],
+                Ps2ByteKind::Aux,
+                cap,
+            )
+        } else {
+            self.enqueue_wire_bytes(&[b0, dx as i8 as u8, dy as i8 as u8], Ps2ByteKind::Aux, cap)
+        }
+    }
+
+    /// Moves deferred keyboard events and coalesced mouse motion/wheel/button events into the
+    /// hardware FIFO while preserving chronological order and reserving release/reply headroom.
+    fn pump_pending(&mut self) {
+        if self.kbd_scanning && (self.cfg & 0x10) == 0 {
+            while let Some(&(extended, make, pressed)) = self.pending_kbd.front() {
+                let (buf, len) = self.encode_key_bytes(extended, make, pressed);
+                if len == 0 {
+                    self.pending_kbd.pop_front();
+                    continue;
+                }
+                if !self.enqueue_wire_bytes(&buf[..len], Ps2ByteKind::Keyboard, PS2_EVENT_FIFO_CAP)
+                {
+                    break;
+                }
+                self.pending_kbd.pop_front();
+            }
+        }
+        if self.mouse_reporting && (self.cfg & 0x20) == 0 {
+            while let Some(front) = self.pending_aux.front().copied() {
+                match front {
+                    PendingAux::Buttons(buttons) => {
+                        if !self.emit_aux_wire_packet(buttons, 0, 0, 0, PS2_EVENT_FIFO_CAP) {
+                            break;
+                        }
+                        self.wire_mouse_buttons = buttons;
+                        self.pending_aux.pop_front();
+                    }
+                    PendingAux::Delta { dx, dy, dz } => {
+                        let effective_dz = if self.mouse_id == 3 { dz } else { 0 };
+                        if dx == 0 && dy == 0 && effective_dz == 0 {
+                            self.pending_aux.pop_front();
+                            continue;
+                        }
+                        let step_x = dx.clamp(-127, 127);
+                        let step_y = dy.clamp(-127, 127);
+                        let step_z = effective_dz.clamp(-7, 7) as i8;
+                        if !self.emit_aux_wire_packet(
+                            self.wire_mouse_buttons,
+                            step_x,
+                            step_y,
+                            step_z,
+                            PS2_MOTION_FIFO_CAP,
+                        ) {
+                            break;
+                        }
+                        let next_dx = dx - step_x;
+                        let next_dy = dy - step_y;
+                        let next_dz = effective_dz - i32::from(step_z);
+                        if next_dx == 0 && next_dy == 0 && next_dz == 0 {
+                            self.pending_aux.pop_front();
+                        } else if let Some(PendingAux::Delta {
+                            dx: rdx,
+                            dy: rdy,
+                            dz: rdz,
+                        }) = self.pending_aux.front_mut()
+                        {
+                            *rdx = next_dx;
+                            *rdy = next_dy;
+                            *rdz = next_dz;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1145,7 +1315,7 @@ impl Ps2Controller {
         st
     }
 
-    /// Reads i8042 data port `0x60` and arms the next IRQ if another device byte remains queued.
+    /// Reads i8042 data port `0x60`, pumps deferred events, and arms the next IRQ if queued.
     pub fn read_data(&mut self) -> u8 {
         let byte = if let Some(b) = self.ctrl_reply.take() {
             self.last_data = b;
@@ -1156,6 +1326,7 @@ impl Ps2Controller {
         } else {
             self.last_data
         };
+        self.pump_pending();
         self.pending_irq = self.front_irq();
         byte
     }
@@ -1170,7 +1341,10 @@ impl Ps2Controller {
             }
             0x60 | 0xD2 | 0xD3 | 0xD4 => self.pending_ctrl_cmd = val,
             0xA7 => self.cfg |= 0x20, // disable aux clock
-            0xA8 => self.cfg &= !0x20, // enable aux clock
+            0xA8 => {
+                self.cfg &= !0x20; // enable aux clock
+                self.pump_pending();
+            }
             0xA9 => {
                 self.ctrl_reply = Some(0x00); // aux port test OK
                 self.pending_irq = None;
@@ -1184,7 +1358,10 @@ impl Ps2Controller {
                 self.pending_irq = None;
             }
             0xAD => self.cfg |= 0x10, // disable keyboard clock
-            0xAE => self.cfg &= !0x10, // enable keyboard clock
+            0xAE => {
+                self.cfg &= !0x10; // enable keyboard clock
+                self.pump_pending();
+            }
             _ => {}
         }
     }
@@ -1202,6 +1379,7 @@ impl Ps2Controller {
                 if (val & 0x02) == 0 && self.pending_irq == Some(12) {
                     self.pending_irq = None;
                 }
+                self.pump_pending();
                 let kbd_newly_enabled = (old & 0x01) == 0 && (val & 0x01) != 0;
                 let aux_newly_enabled = (old & 0x02) == 0 && (val & 0x02) != 0;
                 if self.ctrl_reply.is_none() {
@@ -1218,11 +1396,11 @@ impl Ps2Controller {
             }
             0xD2 => {
                 self.pending_ctrl_cmd = 0;
-                self.enqueue_device_bytes(&[val], Ps2ByteKind::Keyboard, false);
+                let _ = self.enqueue_wire_bytes(&[val], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
             }
             0xD3 => {
                 self.pending_ctrl_cmd = 0;
-                self.enqueue_device_bytes(&[val], Ps2ByteKind::Aux, false);
+                let _ = self.enqueue_wire_bytes(&[val], Ps2ByteKind::Aux, PS2_MAX_FIFO);
             }
             0xD4 => {
                 self.pending_ctrl_cmd = 0;
@@ -1241,53 +1419,69 @@ impl Ps2Controller {
         if let Some(cmd) = self.kbd_pending_cmd.take() {
             if cmd == 0xF0 {
                 if val == 0x00 {
-                    let reported = if (self.cfg & 0x40) != 0 && self.scancode_set == 2 {
-                        0x41
+                    let reported = if (self.cfg & 0x40) != 0 {
+                        match self.scancode_set {
+                            1 => 0x43,
+                            _ => 0x41,
+                        }
                     } else {
                         self.scancode_set
                     };
-                    self.enqueue_device_bytes(&[0xFA, reported], Ps2ByteKind::Keyboard, false);
+                    let _ = self.enqueue_wire_bytes(
+                        &[0xFA, reported],
+                        Ps2ByteKind::Keyboard,
+                        PS2_MAX_FIFO,
+                    );
                 } else {
-                    if (1..=3).contains(&val) {
+                    if matches!(val, 1 | 2) {
                         self.scancode_set = val;
                     }
-                    self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+                    let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
                 }
             } else {
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
             }
             return;
         }
         match val {
             0xED | 0xF0 | 0xF3 => {
                 self.kbd_pending_cmd = Some(val);
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
             }
             0xEE => {
-                self.enqueue_device_bytes(&[0xEE], Ps2ByteKind::Keyboard, false);
+                let _ = self.enqueue_wire_bytes(&[0xEE], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
             }
             0xF2 => {
-                self.enqueue_device_bytes(&[0xFA, 0xAB, 0x83], Ps2ByteKind::Keyboard, false);
+                let _ = self.enqueue_wire_bytes(
+                    &[0xFA, 0xAB, 0x83],
+                    Ps2ByteKind::Keyboard,
+                    PS2_MAX_FIFO,
+                );
             }
             0xF4 => {
                 self.kbd_scanning = true;
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
+                self.pump_pending();
             }
             0xF5 => {
                 self.kbd_scanning = false;
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
             }
             0xF6 => {
                 self.kbd_scanning = true;
                 self.scancode_set = 2;
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
+                self.pump_pending();
             }
             0xFF => {
                 self.kbd_scanning = true;
                 self.scancode_set = 2;
+                self.held_keys = [0; 2];
+                self.pending_kbd.clear();
                 let prev_front = self.fifo.front().map(|(_, k)| *k);
                 self.fifo.retain(|(_, k)| *k != Ps2ByteKind::Keyboard);
-                self.enqueue_device_bytes(&[0xFA, 0xAA], Ps2ByteKind::Keyboard, false);
+                let _ =
+                    self.enqueue_wire_bytes(&[0xFA, 0xAA], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
                 if self.ctrl_reply.is_none()
                     && prev_front != self.fifo.front().map(|(_, k)| *k)
                 {
@@ -1295,7 +1489,7 @@ impl Ps2Controller {
                 }
             }
             _ => {
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Keyboard, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Keyboard, PS2_MAX_FIFO);
             }
         }
     }
@@ -1315,49 +1509,50 @@ impl Ps2Controller {
                 }
                 _ => {}
             }
-            self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+            let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Aux, PS2_MAX_FIFO);
             return;
         }
         match val {
             0xE6 => {
                 self.mouse_scaling_2_1 = false;
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Aux, PS2_MAX_FIFO);
             }
             0xE7 => {
                 self.mouse_scaling_2_1 = true;
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Aux, PS2_MAX_FIFO);
             }
             0xE8 | 0xF3 => {
                 self.mouse_pending_cmd = Some(val);
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Aux, PS2_MAX_FIFO);
             }
             0xE9 => {
                 let status = (self.mouse_buttons & 0x07)
                     | if self.mouse_scaling_2_1 { 0x10 } else { 0 }
                     | if self.mouse_reporting { 0x20 } else { 0 };
-                self.enqueue_device_bytes(
+                let _ = self.enqueue_wire_bytes(
                     &[0xFA, status, self.mouse_resolution, self.mouse_sample_rate],
                     Ps2ByteKind::Aux,
-                    false,
+                    PS2_MAX_FIFO,
                 );
             }
             0xF2 => {
-                self.enqueue_device_bytes(&[0xFA, self.mouse_id], Ps2ByteKind::Aux, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA, self.mouse_id], Ps2ByteKind::Aux, PS2_MAX_FIFO);
             }
             0xF4 => {
                 self.mouse_reporting = true;
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Aux, PS2_MAX_FIFO);
+                self.pump_pending();
             }
             0xF5 => {
                 self.mouse_reporting = false;
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Aux, PS2_MAX_FIFO);
             }
             0xF6 => {
                 self.mouse_reporting = false;
                 self.mouse_scaling_2_1 = false;
                 self.mouse_resolution = 2;
                 self.mouse_sample_rate = 100;
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Aux, PS2_MAX_FIFO);
             }
             0xFF => {
                 self.mouse_reporting = false;
@@ -1366,9 +1561,13 @@ impl Ps2Controller {
                 self.mouse_sample_rate = 100;
                 self.mouse_rate_hist = [0; 3];
                 self.mouse_id = 0;
+                self.mouse_buttons = 0;
+                self.wire_mouse_buttons = 0;
+                self.last_mouse_xy = None;
+                self.pending_aux.clear();
                 let prev_front = self.fifo.front().map(|(_, k)| *k);
                 self.fifo.retain(|(_, k)| *k != Ps2ByteKind::Aux);
-                self.enqueue_device_bytes(&[0xFA, 0xAA, 0x00], Ps2ByteKind::Aux, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA, 0xAA, 0x00], Ps2ByteKind::Aux, PS2_MAX_FIFO);
                 if self.ctrl_reply.is_none()
                     && prev_front != self.fifo.front().map(|(_, k)| *k)
                 {
@@ -1376,12 +1575,14 @@ impl Ps2Controller {
                 }
             }
             _ => {
-                self.enqueue_device_bytes(&[0xFA], Ps2ByteKind::Aux, false);
+                let _ = self.enqueue_wire_bytes(&[0xFA], Ps2ByteKind::Aux, PS2_MAX_FIFO);
             }
         }
     }
 
-    /// Injects a Linux evdev key event translated to XT Set 1 (including `0xE0` extended keys).
+    /// Injects a Linux evdev key event translated to Set 1 or raw Set 2 (matching `cfg` and `F0`).
+    ///
+    /// Releases are always retained under queue pressure so modifiers cannot stick in the guest.
     pub fn push_evdev_key(&mut self, evdev_code: u32, pressed: bool) {
         if !self.kbd_scanning || (self.cfg & 0x10) != 0 {
             return;
@@ -1389,53 +1590,49 @@ impl Ps2Controller {
         let Some((extended, make)) = evdev_to_xt_set1(evdev_code) else {
             return;
         };
-        let code = if pressed { make } else { make | 0x80 };
-        if extended {
-            self.enqueue_device_bytes(&[0xE0, code], Ps2ByteKind::Keyboard, true);
-        } else {
-            self.enqueue_device_bytes(&[code], Ps2ByteKind::Keyboard, true);
+        if pressed && self.pending_kbd.len() >= PS2_MAX_PENDING_KBD_PRESSES {
+            return;
         }
+        let bank = usize::from(extended);
+        let bit = 1u128 << (make & 0x7F);
+        if pressed {
+            self.held_keys[bank] |= bit;
+        } else {
+            self.held_keys[bank] &= !bit;
+        }
+        self.pending_kbd.push_back((extended, make, pressed));
+        self.pump_pending();
     }
 
-    fn push_mouse_packet(&mut self, dx: i32, dy: i32, dz: i8) {
+    fn push_aux_delta(&mut self, dx: i32, dy: i32, dz: i32) {
         if !self.mouse_reporting || (self.cfg & 0x20) != 0 {
             return;
         }
-        // PS/2 Y axis is inverted relative to screen coordinates (positive = up).
-        let dx = dx.clamp(-127, 127);
-        let dy = (-dy).clamp(-127, 127);
-        let mut b0 = 0x08u8 | (self.mouse_buttons & 0x07);
-        if dx < 0 {
-            b0 |= 0x10;
+        if dx == 0 && dy == 0 && dz == 0 {
+            return;
         }
-        if dy < 0 {
-            b0 |= 0x20;
+        if let Some(PendingAux::Delta {
+            dx: rdx,
+            dy: rdy,
+            dz: rdz,
+        }) = self.pending_aux.back_mut()
+        {
+            *rdx = rdx.saturating_add(dx);
+            *rdy = rdy.saturating_add(dy);
+            *rdz = rdz.saturating_add(dz);
+        } else if self.pending_aux.len() < PS2_MAX_PENDING_AUX {
+            self.pending_aux.push_back(PendingAux::Delta { dx, dy, dz });
         }
-        if self.mouse_id == 3 {
-            let dz = dz.clamp(-8, 7) as u8;
-            self.enqueue_device_bytes(&[b0, dx as i8 as u8, dy as i8 as u8, dz], Ps2ByteKind::Aux, true);
-        } else {
-            self.enqueue_device_bytes(&[b0, dx as i8 as u8, dy as i8 as u8], Ps2ByteKind::Aux, true);
-        }
+        self.pump_pending();
     }
 
-    /// Injects absolute guest-window pointer coordinates as one or more relative PS/2 packets.
+    /// Injects absolute guest-window pointer coordinates as lossless split PS/2 relative packets.
     pub fn push_mouse_motion(&mut self, x: i32, y: i32) {
         let prev = self.last_mouse_xy.replace((x, y));
         let Some((px, py)) = prev else {
             return;
         };
-        let mut rem_x = x.saturating_sub(px);
-        let mut rem_y = y.saturating_sub(py);
-        let mut steps = 0usize;
-        while (rem_x != 0 || rem_y != 0) && steps < 8 {
-            let dx = rem_x.clamp(-127, 127);
-            let dy = rem_y.clamp(-127, 127);
-            self.push_mouse_packet(dx, dy, 0);
-            rem_x -= dx;
-            rem_y -= dy;
-            steps += 1;
-        }
+        self.push_aux_delta(x.saturating_sub(px), y.saturating_sub(py), 0);
     }
 
     /// Injects a Linux evdev mouse button (`272`=Left, `273`=Right, `274`=Middle) transition.
@@ -1446,26 +1643,79 @@ impl Ps2Controller {
             274 => 1u8 << 2,
             _ => return,
         };
-        if pressed {
-            self.mouse_buttons |= bit;
+        let next = if pressed {
+            self.mouse_buttons | bit
         } else {
-            self.mouse_buttons &= !bit;
-        }
-        self.push_mouse_packet(0, 0, 0);
-    }
-
-    /// Injects an X11 discrete vertical wheel event (`4`=up, `5`=down) when IntelliMouse is active.
-    pub fn push_mouse_wheel(&mut self, x11_code: u32, count: u32) {
-        if self.mouse_id != 3 {
+            self.mouse_buttons & !bit
+        };
+        if next == self.mouse_buttons {
             return;
         }
-        let mag = count.clamp(1, 7) as i8;
+        self.mouse_buttons = next;
+        if !self.mouse_reporting || (self.cfg & 0x20) != 0 {
+            self.wire_mouse_buttons = next;
+            return;
+        }
+        if self.pending_aux.len() >= PS2_MAX_PENDING_AUX {
+            // Never drop a button state update under extreme burst pressure: coalesce with trailing Buttons.
+            if let Some(PendingAux::Buttons(last)) = self.pending_aux.back_mut() {
+                *last = next;
+            } else {
+                self.pending_aux.push_back(PendingAux::Buttons(next));
+            }
+        } else {
+            self.pending_aux.push_back(PendingAux::Buttons(next));
+        }
+        self.pump_pending();
+    }
+
+    /// Injects an X11 discrete vertical wheel event (`4`=up, `5`=down), splitting large counts
+    /// across multiple IntelliMouse packets when `mouse_id == 3`.
+    pub fn push_mouse_wheel(&mut self, x11_code: u32, count: u32) {
+        if self.mouse_id != 3 || count == 0 {
+            return;
+        }
+        let mag = count.min(i32::MAX as u32) as i32;
         let dz = match x11_code {
             4 => -mag, // PS/2 IntelliMouse negative Z = scroll up
             5 => mag,  // PS/2 IntelliMouse positive Z = scroll down
             _ => return,
         };
-        self.push_mouse_packet(0, 0, dz);
+        self.push_aux_delta(0, 0, dz);
+    }
+
+    /// Handles host window focus transitions (`FOCUS(0)` / `FOCUS(1)`).
+    ///
+    /// Always resets the pointer delta anchor so re-entering the window cannot jump from a stale
+    /// coordinate, and on focus loss (`focused == false`) synthesizes paired break scancodes and a
+    /// button-release packet for every key and button currently held by the guest.
+    pub fn on_focus_change(&mut self, focused: bool) {
+        self.last_mouse_xy = None;
+        if focused {
+            return;
+        }
+        let kbd_active = self.kbd_scanning && (self.cfg & 0x10) == 0;
+        for bank in 0..2usize {
+            let mut mask = self.held_keys[bank];
+            self.held_keys[bank] = 0;
+            if !kbd_active {
+                continue;
+            }
+            while mask != 0 {
+                let make = mask.trailing_zeros() as u8;
+                mask &= mask - 1;
+                self.pending_kbd.push_back((bank == 1, make, false));
+            }
+        }
+        if self.mouse_buttons != 0 {
+            self.mouse_buttons = 0;
+            if self.mouse_reporting && (self.cfg & 0x20) == 0 {
+                self.pending_aux.push_back(PendingAux::Buttons(0));
+            } else {
+                self.wire_mouse_buttons = 0;
+            }
+        }
+        self.pump_pending();
     }
 }
 

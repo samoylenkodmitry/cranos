@@ -207,3 +207,185 @@ fn ps2_extended_keys_large_mouse_deltas_and_controller_reply_priority() {
     ps2.write_data(0x47); // re-enable IRQ12 with byte already waiting
     assert_eq!(ps2.take_pending_irq(), Some(12));
 }
+
+#[test]
+fn focus_loss_releases_held_ctrl_extended_key_and_button_and_resets_pointer_anchor() {
+    let mut ps2 = Ps2Controller::new();
+
+    // Hold Left Ctrl (evdev 29 -> 0x1D), Right Arrow (evdev 106 -> 0xE0 0x4D), Left button (272),
+    // and anchor pointer at (900, 600).
+    ps2.push_evdev_key(29, true);
+    ps2.push_evdev_key(106, true);
+    ps2.push_mouse_motion(900, 600);
+    ps2.push_mouse_button(272, true);
+
+    // Drain the press events completely.
+    assert_eq!(ps2.take_pending_irq(), Some(1));
+    assert_eq!(ps2.read_data(), 0x1D);
+    assert_eq!(ps2.read_data(), 0xE0);
+    assert_eq!(ps2.read_data(), 0x4D);
+    assert_eq!(ps2.take_pending_irq(), Some(12));
+    assert_eq!(ps2.read_data(), 0x09); // bit 3 always-1 | bit 0 left button
+    assert_eq!(ps2.read_data(), 0x00);
+    assert_eq!(ps2.read_data(), 0x00);
+    assert_eq!(ps2.take_pending_irq(), None);
+
+    // Task switch triggers FOCUS(0): must synthesize Ctrl break (0x9D), Right Arrow break (0xE0 0xCD),
+    // and mouse button-release packet (b0 = 0x08, dx = 0, dy = 0) with chained IRQs.
+    ps2.on_focus_change(false);
+    assert_eq!(ps2.take_pending_irq(), Some(1));
+    assert_eq!(ps2.read_data(), 0x9D); // Ctrl break
+    assert_eq!(ps2.take_pending_irq(), Some(1));
+    assert_eq!(ps2.read_data(), 0xE0);
+    assert_eq!(ps2.take_pending_irq(), Some(1));
+    assert_eq!(ps2.read_data(), 0xCD); // Right Arrow break
+    assert_eq!(ps2.take_pending_irq(), Some(12));
+    assert_eq!(ps2.read_status() & 0x21, 0x21);
+    assert_eq!(ps2.read_data(), 0x08); // left button released
+    assert_eq!(ps2.take_pending_irq(), Some(12));
+    assert_eq!(ps2.read_data(), 0x00);
+    assert_eq!(ps2.take_pending_irq(), Some(12));
+    assert_eq!(ps2.read_data(), 0x00);
+    assert_eq!(ps2.take_pending_irq(), None);
+
+    // A second FOCUS(0) must be a no-op (nothing still held).
+    ps2.on_focus_change(false);
+    assert_eq!(ps2.take_pending_irq(), None);
+    assert_eq!(ps2.read_status() & 0x01, 0x00);
+
+    // Re-entering the window at (100, 100) after focus return must re-anchor without a huge (-800, +500) jump.
+    ps2.on_focus_change(true);
+    ps2.push_mouse_motion(100, 100);
+    assert_eq!(ps2.take_pending_irq(), None);
+    assert_eq!(ps2.read_status() & 0x01, 0x00);
+
+    // Next motion from (100, 100) to (1379, 100) (+1279 px across a 1280px window) emits exact +1279 total dx.
+    ps2.push_mouse_motion(1379, 100);
+    let mut sum_dx = 0i32;
+    let mut pkts = 0usize;
+    while (ps2.read_status() & 0x01) != 0 {
+        let _b0 = ps2.read_data();
+        sum_dx += ps2.read_data() as i8 as i32;
+        let _dy = ps2.read_data();
+        pkts += 1;
+    }
+    assert_eq!(sum_dx, 1279);
+    assert_eq!(pkts, 11);
+    assert_eq!(ps2.take_pending_irq(), None);
+}
+
+#[test]
+fn large_jumps_wheel_32_burst_releases_and_raw_set2_stay_lossless() {
+    let mut ps2 = Ps2Controller::new();
+
+    // Negotiate IntelliMouse wheel (ID 0x03) and enable reporting.
+    for rate in [200u8, 100, 80] {
+        ps2.write_cmd(0xD4);
+        ps2.write_data(0xF3);
+        assert_eq!(ps2.read_data(), 0xFA);
+        ps2.write_cmd(0xD4);
+        ps2.write_data(rate);
+        assert_eq!(ps2.read_data(), 0xFA);
+    }
+    ps2.write_cmd(0xD4);
+    ps2.write_data(0xF2);
+    assert_eq!(ps2.read_data(), 0xFA);
+    assert_eq!(ps2.read_data(), 0x03);
+    ps2.write_cmd(0xD4);
+    ps2.write_data(0xF4);
+    assert_eq!(ps2.read_data(), 0xFA);
+
+    // 1. Full 1280x800 diagonal jump (0,0) -> (1279,799) and back -> exact (1279, -799) and (-1279, 799) in PS/2 Y.
+    ps2.push_mouse_motion(0, 0);
+    ps2.push_mouse_motion(1279, 799);
+    let mut sum_dx = 0i32;
+    let mut sum_dy = 0i32;
+    while (ps2.read_status() & 0x01) != 0 {
+        let _b0 = ps2.read_data();
+        sum_dx += ps2.read_data() as i8 as i32;
+        sum_dy += ps2.read_data() as i8 as i32;
+        let _dz = ps2.read_data();
+    }
+    assert_eq!((sum_dx, sum_dy), (1279, -799));
+
+    ps2.push_mouse_motion(0, 0);
+    let mut ret_dx = 0i32;
+    let mut ret_dy = 0i32;
+    while (ps2.read_status() & 0x01) != 0 {
+        let _b0 = ps2.read_data();
+        ret_dx += ps2.read_data() as i8 as i32;
+        ret_dy += ps2.read_data() as i8 as i32;
+        let _dz = ps2.read_data();
+    }
+    assert_eq!((ret_dx, ret_dy), (-1279, 799));
+
+    // 2. Large wheel count (32 notches down) splits cleanly across 5 packets summing to +32.
+    ps2.push_mouse_wheel(5, 32);
+    let mut sum_dz = 0i32;
+    while (ps2.read_status() & 0x01) != 0 {
+        let _b0 = ps2.read_data();
+        let _dx = ps2.read_data();
+        let _dy = ps2.read_data();
+        sum_dz += ps2.read_data() as i8 as i32;
+    }
+    assert_eq!(sum_dz, 32);
+
+    // 3. Motion + wheel burst with left button held, then released: final aux packet MUST have bit 0 clear.
+    ps2.push_mouse_button(272, true);
+    for x in [1016, 0, 1016, 0] {
+        ps2.push_mouse_motion(x, 0);
+        ps2.push_mouse_wheel(4, 1);
+    }
+    ps2.push_mouse_button(272, false);
+    let mut last_b0 = 0xFFu8;
+    let mut burst_dz = 0i32;
+    while (ps2.read_status() & 0x01) != 0 {
+        last_b0 = ps2.read_data();
+        let _dx = ps2.read_data();
+        let _dy = ps2.read_data();
+        burst_dz += ps2.read_data() as i8 as i32;
+    }
+    assert_eq!(last_b0 & 0x01, 0, "left button release must survive motion/wheel burst");
+    assert_eq!(burst_dz, -4);
+
+    // 4. Same burst while Ctrl (29), Shift (42), Alt (56) are held, then released: ALL 3 break codes survive.
+    for k in [29u32, 42, 56] {
+        ps2.push_evdev_key(k, true);
+    }
+    for x in [1016, 0, 1016, 0] {
+        ps2.push_mouse_motion(x, 0);
+        ps2.push_mouse_wheel(5, 1);
+    }
+    for k in [29u32, 42, 56] {
+        ps2.push_evdev_key(k, false);
+    }
+    let mut kbd_bytes = Vec::new();
+    while (ps2.read_status() & 0x01) != 0 {
+        let is_aux = (ps2.read_status() & 0x20) != 0;
+        let b = ps2.read_data();
+        if !is_aux {
+            kbd_bytes.push(b);
+        }
+    }
+    assert_eq!(kbd_bytes, vec![0x1D, 0x2A, 0x38, 0x9D, 0xAA, 0xB8]);
+
+    // 5. Clearing translation (`cfg = 0x07`): `F0 00` reports Set 2 (`0x02`) and evdev 30 ('A')
+    //    emits raw Set 2 make `0x1C` and break `0xF0 0x1C` (plus `0xE0 0x75` / `0xE0 0xF0 0x75` for Up).
+    ps2.write_cmd(0x60);
+    ps2.write_data(0x07);
+    ps2.write_data(0xF0);
+    assert_eq!(ps2.read_data(), 0xFA);
+    ps2.write_data(0x00);
+    assert_eq!(ps2.read_data(), 0xFA);
+    assert_eq!(ps2.read_data(), 0x02);
+
+    ps2.push_evdev_key(30, true);
+    ps2.push_evdev_key(30, false);
+    ps2.push_evdev_key(103, true);
+    ps2.push_evdev_key(103, false);
+    let mut raw_set2 = Vec::new();
+    while (ps2.read_status() & 0x01) != 0 {
+        raw_set2.push(ps2.read_data());
+    }
+    assert_eq!(raw_set2, vec![0x1C, 0xF0, 0x1C, 0xE0, 0x75, 0xE0, 0xF0, 0x75]);
+}

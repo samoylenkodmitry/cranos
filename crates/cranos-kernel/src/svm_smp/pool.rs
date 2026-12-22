@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_runtime::vcpu_sched::{
     InitialVcpuState, MAX_POOL_APS, MAX_POOL_SLOTS, PickDecision, PoolScheduler, YieldOutcome,
@@ -54,6 +54,12 @@ impl PoolInner {
         }
     }
 
+    /// Publishes what [`needs_worker`] reads. Call it after each change of `sched`.
+    fn publish_demand(&self) {
+        POOL_RUNNABLE.store(self.sched.runnable_count(), Ordering::Release);
+        POOL_NEXT_DEADLINE.store(self.sched.next_deadline().unwrap_or(u64::MAX), Ordering::Release);
+    }
+
     fn total_registered_vcpus(&self) -> usize {
         self.vms
             .iter()
@@ -64,6 +70,7 @@ impl PoolInner {
 
 static POOL: SpinMutex<Option<PoolInner>> = SpinMutex::new(None);
 static POOL_RUNNABLE: AtomicUsize = AtomicUsize::new(0);
+static POOL_NEXT_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 static POOL_ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static POOL_WORKER_DRAINING: [AtomicBool; MAX_POOL_APS] =
     [const { AtomicBool::new(false) }; MAX_POOL_APS];
@@ -83,9 +90,11 @@ fn with_pool<R>(f: impl FnOnce(&mut PoolInner) -> R) -> R {
     f(inner)
 }
 
+/// Returns `true` when another vCPU waits for a worker, either in the queue or with a timer that is
+/// due at `now`.
 #[inline]
-pub(super) fn has_runnable_fast() -> bool {
-    POOL_RUNNABLE.load(Ordering::Relaxed) > 0
+pub(super) fn needs_worker(now: u64) -> bool {
+    POOL_RUNNABLE.load(Ordering::Relaxed) > 0 || now >= POOL_NEXT_DEADLINE.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -306,7 +315,7 @@ pub(super) fn attach_pooled_vm_with_states(
             inner.vms[slot_idx] = None;
             return Err(String::from("failed to register VM in vCPU pool scheduler"));
         };
-        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+        inner.publish_demand();
         Ok(wakes)
     })?;
 
@@ -334,7 +343,7 @@ pub(super) fn freeze_pooled_vm(slot_idx: usize, mut pump_bsp: impl FnMut()) {
     }
     let running_apics = with_pool(|inner| {
         let apics = inner.sched.set_vm_frozen(slot_idx, true);
-        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+        inner.publish_demand();
         apics
     });
     for apic_id in running_apics {
@@ -364,7 +373,7 @@ pub(super) fn unfreeze_pooled_vm(slot_idx: usize) {
     }
     let wake_apics = with_pool(|inner| {
         let wakes = inner.sched.set_vm_frozen(slot_idx, false);
-        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+        inner.publish_demand();
         wakes
     });
     for apic_id in wake_apics {
@@ -380,7 +389,7 @@ pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
     }
     let running_apics = with_pool(|inner| {
         let apics = inner.sched.stop_vm(slot_idx);
-        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+        inner.publish_demand();
         apics
     });
     for apic_id in &running_apics {
@@ -404,7 +413,7 @@ pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
     let drain_excess = with_pool(|inner| {
         let _ = inner.sched.unregister_vm(slot_idx);
         inner.vms[slot_idx] = None;
-        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+        inner.publish_demand();
         let desired = inner.total_registered_vcpus().min(MAX_POOL_APS);
         inner.sched.active_worker_count().saturating_sub(desired)
     });
@@ -416,7 +425,7 @@ pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
 pub(super) fn deliver_vm_sipi(slot_idx: usize, vcpu_id: usize) {
     let wake = with_pool(|inner| {
         let w = inner.sched.deliver_sipi(slot_idx, vcpu_id);
-        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+        inner.publish_demand();
         w
     });
     if let Some(apic_id) = wake {
@@ -432,7 +441,7 @@ pub(super) fn wake_vm_vcpu(slot_idx: usize, vcpu_id: usize) -> bool {
             return (false, None);
         }
         let w = inner.sched.wake_vcpu(slot_idx, vcpu_id);
-        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+        inner.publish_demand();
         (true, w)
     });
     if let Some(apic_id) = wake {
@@ -506,7 +515,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                 Option<u32>,
             ) = with_pool(|inner| {
                 let dec = inner.sched.pick_next(ap_idx, now);
-                POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+                inner.publish_demand();
                 let ptrs = match dec {
                     PickDecision::Run { key, .. } => {
                         inner.vms[key.slot as usize].as_ref().and_then(|vm| {
@@ -591,7 +600,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     };
                     let (wake_other, wake_bsp_quiesced) = with_pool(|inner| {
                         let w = inner.sched.yield_vcpu(ap_idx, key, outcome);
-                        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+                        inner.publish_demand();
                         let q = shared.is_snapshot_frozen()
                             && inner.sched.is_vm_quiesced(key.slot as usize);
                         (w, q)
@@ -606,7 +615,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                 (PickDecision::Run { key, .. }, None) => {
                     with_pool(|inner| {
                         let _ = inner.sched.yield_vcpu(ap_idx, key, YieldOutcome::Exited);
-                        POOL_RUNNABLE.store(inner.sched.runnable_count(), Ordering::Release);
+                        inner.publish_demand();
                     });
                 }
             }

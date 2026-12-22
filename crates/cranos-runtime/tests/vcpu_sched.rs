@@ -173,3 +173,47 @@ fn dynamic_worker_drain_and_vm_stop_quiesce_cleanly() {
     assert!(sched.unregister_vm(2));
     assert_eq!(sched.active_vm_count(), 0);
 }
+
+#[test]
+fn a_warm_cache_passes_over_the_queue_head_once() {
+    let mut sched = PoolScheduler::new(1024);
+    let ap = sched.add_worker(10).unwrap();
+    sched.register_vm(0, 1).unwrap();
+    let busy = VcpuKey::new(0, 0);
+    assert!(matches!(sched.pick_next(ap, 0), PickDecision::Run { key, .. } if key == busy));
+    sched.register_vm(1, 1).unwrap();
+
+    let mut turns = Vec::new();
+    for now in 1..=6 {
+        let current = turns.last().copied().unwrap_or(busy);
+        sched.yield_vcpu(ap, current, YieldOutcome::Preempted);
+        let PickDecision::Run { key, .. } = sched.pick_next(ap, now) else {
+            panic!("a vCPU is runnable");
+        };
+        turns.push(key);
+    }
+    let other = VcpuKey::new(1, 0);
+    assert_eq!(turns, [busy, other, busy, other, busy, other]);
+}
+
+/// The storage guest slept with an overdue timer while other guests held each worker.
+#[test]
+fn a_busy_worker_learns_about_a_due_timer() {
+    let mut sched = PoolScheduler::new(1024);
+    let ap = sched.add_worker(10).unwrap();
+    sched.register_vm(0, 1).unwrap();
+    sched.register_vm(1, 1).unwrap();
+    let (sleeper, busy) = (VcpuKey::new(0, 0), VcpuKey::new(1, 0));
+    assert!(matches!(sched.pick_next(ap, 0), PickDecision::Run { key, .. } if key == sleeper));
+    assert_eq!(sched.next_deadline(), None);
+    let halted = YieldOutcome::Halted { deadline_tsc: Some(5000), poll_1ms: false };
+    sched.yield_vcpu(ap, sleeper, halted);
+    assert_eq!(sched.next_deadline(), Some(5000));
+    assert!(matches!(sched.pick_next(ap, 100), PickDecision::Run { key, .. } if key == busy));
+    assert_eq!((sched.runnable_count(), sched.next_deadline()), (0, Some(5000)));
+
+    // The worker returns at the deadline, and the queue takes the sleeper.
+    sched.yield_vcpu(ap, busy, YieldOutcome::Preempted);
+    sched.pick_next(ap, 5000);
+    assert_eq!((sched.runnable_count(), sched.next_deadline()), (1, None));
+}

@@ -151,6 +151,10 @@ pub struct PoolScheduler {
     vm_frozen: [bool; MAX_POOL_SLOTS],
     vm_vcpu_counts: [u8; MAX_POOL_SLOTS],
     runq: VecDeque<VcpuKey>,
+    /// The queue head that already waited for a vCPU with a warm cache.
+    passed_over: Option<VcpuKey>,
+    /// No halted vCPU has an earlier deadline. A wakeup can leave the value too early.
+    next_deadline: Option<u64>,
     max_asid: u32,
     next_asid: u32,
     asid_epoch: u64,
@@ -173,6 +177,8 @@ impl PoolScheduler {
             vm_frozen: [false; MAX_POOL_SLOTS],
             vm_vcpu_counts: [0; MAX_POOL_SLOTS],
             runq: VecDeque::with_capacity(MAX_POOL_SLOTS * MAX_VM_VCPUS),
+            passed_over: None,
+            next_deadline: None,
             max_asid,
             next_asid: if max_asid >= 2 { 2 } else { 1 },
             asid_epoch: 1,
@@ -269,6 +275,13 @@ impl PoolScheduler {
     #[inline]
     pub fn runnable_count(&self) -> usize {
         self.runq.len()
+    }
+
+    /// The time at which a busy worker must return for a halted vCPU. Only [`Self::pick_next`] looks
+    /// at the timers, so without a sleeping worker nobody else would see them.
+    #[inline]
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.next_deadline
     }
 
     /// Returns `true` if worker `ap_idx` has been requested to drain.
@@ -616,17 +629,23 @@ impl PoolScheduler {
             }
         }
 
+        self.next_deadline = earliest_deadline;
+
         // Mild cache affinity: if the 2nd item in `runq` last ran on `ap_idx`, prefer it
         // without starving the head item beyond 1 turn.
-        let picked = if self.runq.len() >= 2
-            && self.vcpus[self.runq[0].slot as usize][self.runq[0].vcpu_id as usize].last_ap_idx
-                != ap_idx as u8
-            && self.vcpus[self.runq[1].slot as usize][self.runq[1].vcpu_id as usize].last_ap_idx
-                == ap_idx as u8
-        {
-            self.runq.remove(1)
-        } else {
-            self.runq.pop_front()
+        let last_ran_here =
+            |k: VcpuKey| self.vcpus[k.slot as usize][k.vcpu_id as usize].last_ap_idx == ap_idx as u8;
+        let picked = match (self.runq.front(), self.runq.get(1)) {
+            (Some(&head), Some(&second))
+                if self.passed_over != Some(head) && !last_ran_here(head) && last_ran_here(second) =>
+            {
+                self.passed_over = Some(head);
+                self.runq.remove(1)
+            }
+            _ => {
+                self.passed_over = None;
+                self.runq.pop_front()
+            }
         };
 
         if let Some(key) = picked {
@@ -717,6 +736,10 @@ impl PoolScheduler {
                     vc.state = VcpuRunState::Halted {
                         deadline_tsc,
                         poll_1ms,
+                    };
+                    self.next_deadline = match (self.next_deadline, deadline_tsc) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
                     };
                     None
                 }

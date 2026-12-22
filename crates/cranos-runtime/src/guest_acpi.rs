@@ -257,6 +257,38 @@ fn build_dsdt(cfg: &GuestAcpiConfig) -> Vec<u8> {
     pci0_body.extend_from_slice(b"_PRT");
     pci0_body.extend_from_slice(&aml_package(&[prt_nvme]));
 
+    // ICH9 LPC / ISA bridge (`00:1F.0`) with standard PS/2 keyboard (`PNP0303`) and
+    // auxiliary mouse (`PNP0F13`) so Windows 11 UEFI enumerates and loads `i8042prt.sys`.
+    let kbd_crs: [u8; 21] = [
+        0x47, 0x01, 0x60, 0x00, 0x60, 0x00, 0x01, 0x01, // IO(Decode16, 0x60, 0x60, 1, 1)
+        0x47, 0x01, 0x64, 0x00, 0x64, 0x00, 0x01, 0x01, // IO(Decode16, 0x64, 0x64, 1, 1)
+        0x22, 0x02, 0x00, // IRQNoFlags() { 1 }
+        0x79, 0x00, // EndTag
+    ];
+    let mut kbd_body = Vec::new();
+    kbd_body.extend_from_slice(&aml_name_dword(b"_HID", aml_eisa_id("PNP0303")));
+    kbd_body.extend_from_slice(&aml_name_byte(b"_STA", 0x0F));
+    kbd_body.push(0x08);
+    kbd_body.extend_from_slice(b"_CRS");
+    kbd_body.extend_from_slice(&aml_buffer(&kbd_crs));
+
+    let mou_crs: [u8; 5] = [
+        0x22, 0x00, 0x10, // IRQNoFlags() { 12 }
+        0x79, 0x00, // EndTag
+    ];
+    let mut mou_body = Vec::new();
+    mou_body.extend_from_slice(&aml_name_dword(b"_HID", aml_eisa_id("PNP0F13")));
+    mou_body.extend_from_slice(&aml_name_byte(b"_STA", 0x0F));
+    mou_body.push(0x08);
+    mou_body.extend_from_slice(b"_CRS");
+    mou_body.extend_from_slice(&aml_buffer(&mou_crs));
+
+    let mut isa_body = Vec::new();
+    isa_body.extend_from_slice(&aml_name_dword(b"_ADR", 0x001F_0000));
+    isa_body.extend_from_slice(&aml_device(b"KBD_", &kbd_body));
+    isa_body.extend_from_slice(&aml_device(b"MOU_", &mou_body));
+    pci0_body.extend_from_slice(&aml_device(b"ISA_", &isa_body));
+
     // Name(_S5_, Package(4) { 5, 0, 0, 0 }) for clean ACPI shutdown via PM1a_CNT SLP_TYP=5.
     let s5_pkg: [u8; 13] = [
         0x08, b'_', b'S', b'5', b'_', // NameOp "_S5_"
@@ -296,6 +328,8 @@ fn build_fadt() -> Vec<u8> {
     fadt[88] = 4; // PM1_EVT_LEN
     fadt[89] = 2; // PM1_CNT_LEN
     fadt[91] = 4; // PM_TMR_LEN
+    // IAPC_BOOT_ARCH (offset 109..111): LEGACY_DEVICES (bit 0) | 8042 (bit 1)
+    fadt[109..111].copy_from_slice(&0x0003u16.to_le_bytes());
     // Flags (offset 112): WBINVD (bit 0) | PWR_BUTTON (bit 4) | SLP_BUTTON (bit 5) | RESET_REG_SUP (bit 10)
     let flags: u32 = (1 << 0) | (1 << 4) | (1 << 5) | (1 << 10);
     fadt[112..116].copy_from_slice(&flags.to_le_bytes());

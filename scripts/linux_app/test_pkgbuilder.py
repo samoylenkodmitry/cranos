@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Run pkgbuilder.sh with the real pacman against a hostile local mirror.
+
+The test makes its own master keys, packager keys, packages and repository. It needs
+pacman, pacman-key, gpg and fakeroot. It changes no file outside its temporary directory.
+"""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import build as linux_build
+import build_pkgbuilder
+
+TOOLS = ("pacman", "pacman-key", "gpg", "gpgconf", "fakeroot")
+MISSING = [tool for tool in TOOLS if shutil.which(tool) is None]
+PACKAGE = "hello-1.0-1-any.pkg.tar.xz"
+# The packager stub copies this file from the sysroot into the image.
+STUB = """
+import sys
+from pathlib import Path
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+out = Path(args["--out"])
+out.mkdir()
+installed = Path(args["--sysroot"]) / "usr/bin/hello"
+(out / (args["--image"] + ".img")).write_bytes(installed.read_bytes())
+(out / "LINUX.CFG").write_text(args["--image"] + " hello+web Hello\\n")
+"""
+
+
+def archive(path, files):
+    with tarfile.open(path, "w:xz") as tar:
+        for name, data in files:
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o755
+            tar.addfile(info, io.BytesIO(data))
+
+
+def package(path, payload):
+    info = (b"pkgname = hello\npkgver = 1.0-1\npkgdesc = Signature test\narch = any\n"
+            b"builddate = 1700000000\nsize = 6\n")
+    archive(path, [(".PKGINFO", info), ("usr/bin/hello", payload)])
+
+
+def write_database(path, packages):
+    """Write a pacman database that matches the published files, as any mirror can."""
+    entries = []
+    for file, name, version, arch in packages:
+        data = file.read_bytes()
+        fields = {"FILENAME": file.name, "NAME": name, "VERSION": version, "ARCH": arch,
+                  "PACKAGER": "Test <packager@example.org>", "CSIZE": len(data), "ISIZE": 6,
+                  "SHA256SUM": hashlib.sha256(data).hexdigest()}
+        desc = "".join(f"%{key}%\n{value}\n\n" for key, value in fields.items())
+        entries.append((f"{name}-{version}/desc", desc.encode()))
+    archive(path, entries)
+
+
+@unittest.skipIf(MISSING and not os.environ.get("CI"), f"needs {', '.join(MISSING)}")
+class SignatureTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # A short path keeps the gpg-agent socket below its length limit.
+        cls.directory = tempfile.TemporaryDirectory(prefix="cranos-sig-")
+        cls.addClassCleanup(cls.directory.cleanup)
+        cls.base = Path(cls.directory.name)
+        cls.home = cls.base / "keys"
+        cls.home.mkdir(mode=0o700)
+        cls.addClassCleanup(subprocess.run, ["gpgconf", "--homedir", cls.home, "--kill", "all"])
+        masters = [cls.key(f"master{i}") for i in range(3)]
+        # Arch accepts a packager key with signatures from three master keys.
+        cls.packager = cls.key("packager", masters)
+        cls.untrusted = cls.key("untrusted", masters[:2])
+        cls.unknown = cls.key("unknown", masters)
+        keyrings = cls.base / "keyrings"
+        keyrings.mkdir()
+        cls.gpg("--output", keyrings / "test.gpg", "--export", *masters, cls.packager, cls.untrusted)
+        (keyrings / "test-trusted").write_text("".join(f"{key}:4:\n" for key in masters))
+        (keyrings / "test-revoked").write_text("")
+        cls.tree = cls.base / "tree"
+        build_pkgbuilder.pacman_keyring(linux_build.Image(cls.tree), keyrings, "test")
+
+    @classmethod
+    def gpg(cls, *args):
+        return subprocess.run(["gpg", "--homedir", cls.home, "--batch", "--yes", "--quiet",
+                               "--pinentry-mode", "loopback", "--passphrase", "", *args],
+                              check=True, text=True, stdout=subprocess.PIPE).stdout
+
+    @classmethod
+    def key(cls, name, signers=()):
+        cls.gpg("--quick-gen-key", f"{name} <{name}@example.org>", "ed25519", "sign", "never")
+        listing = cls.gpg("--with-colons", "--list-keys", f"{name}@example.org")
+        fingerprint = re.search(r"^fpr:+([0-9A-F]+):", listing, re.M)[1]
+        for signer in signers:
+            cls.gpg("--local-user", signer, "--quick-sign-key", fingerprint)
+        return fingerprint
+
+    def install(self, *, signer=None, altered=False, config=lambda text: text):
+        """Publish one package, run the installer on it, and return (receipt, image, log)."""
+        root = Path(tempfile.mkdtemp(dir=self.base))
+        for name in ("tmp", "etc", "dev", "host", "out", "mirror/core", "mirror/extra"):
+            (root / name).mkdir(parents=True)
+        shutil.copytree(self.tree, root / "mnt")
+        (root / "mnt/arch_pkg.py").write_text(STUB)
+        (root / "mnt/etc/pacman.d/mirrorlist").write_text(f"Server = file://{root}/mirror/$repo\n")
+
+        published = root / "mirror/extra" / PACKAGE
+        package(published, b"hello\n")
+        if signer:
+            self.gpg("--local-user", signer, "--detach-sign", published)
+        if altered:
+            # The mirror changes one byte of the program and leaves a well-formed package.
+            package(published, b"jello\n")
+        write_database(root / "mirror/extra/extra.db", [(published, "hello", "1.0-1", "any")])
+        write_database(root / "mirror/core/core.db", [(published, "other", "1.0-1", "any")])
+
+        job = root / "job.json"
+        job.write_text(json.dumps({"package": "hello", "job_id": 7}))
+        # Move the guest paths of the script below the temporary root.
+        text = (HERE / "pkgbuilder.sh").read_text(encoding="utf-8")
+        text = re.sub(r"(?<![\w/}])/(mnt|tmp|etc|host|dev/ttyS0)(?![\w-])", rf"{root}/\1", text)
+        script = root / "pkgbuilder.sh"
+        script.write_text(config(text))
+        subprocess.run(["fakeroot", "--", "bash", script], timeout=60, stderr=subprocess.DEVNULL, env={
+            "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "CRANOS_INSTALL_JOB": str(job),
+            "CRANOS_IMAGES_OUT": str(root / "out")})
+        raw = (root / "out/CRANINST.OK").read_bytes()
+        # The kernel reads no more than 4096 bytes.
+        self.assertLess(len(raw), 4096)
+        receipt = json.loads(raw)
+        self.assertEqual((receipt["package"], receipt["job_id"]), ("hello", 7))
+        images = {path.name: path.read_bytes() for path in (root / "out").glob("*.img*")}
+        return receipt, images, (root / "tmp/cranos-pkgbuilder.log").read_text()
+
+    def rejected(self, reason, **mirror):
+        receipt, images, log = self.install(**mirror)
+        self.assertFalse(receipt["ok"], log)
+        self.assertRegex(receipt["error"], reason, log)
+        self.assertEqual(images, {}, log)
+
+    def test_signed_package_installs(self):
+        receipt, images, log = self.install(signer=self.packager)
+        self.assertTrue(receipt["ok"], log)
+        self.assertEqual(images, {"pkg_hello.img": b"hello\n"})
+
+    def test_altered_package_is_rejected(self):
+        self.rejected(r'^pacman: hello: signature from "packager .*" is invalid; .*PGP signature',
+                      signer=self.packager, altered=True)
+
+    def test_unsigned_package_is_rejected(self):
+        self.rejected(r"^pacman: .*hello.*(\.sig|signature)", signer=None)
+
+    def test_key_without_three_master_signatures_is_rejected(self):
+        self.rejected(r'signature from "untrusted .*" is (unknown|marginal) trust', signer=self.untrusted)
+
+    def test_key_outside_the_keyring_is_rejected(self):
+        self.rejected(r"^pacman: .*required key missing from keyring", signer=self.unknown)
+
+    def test_only_the_signature_stops_the_altered_package(self):
+        # Without this control a broken archive or checksum could pass for a signature check.
+        def unsigned(text):
+            changed = re.sub(r"^SigLevel = .*$", "SigLevel = Never", text, flags=re.M)
+            self.assertNotEqual(changed, text)
+            return changed
+
+        receipt, images, log = self.install(signer=self.packager, altered=True, config=unsigned)
+        self.assertTrue(receipt["ok"], log)
+        self.assertEqual(images, {"pkg_hello.img": b"jello\n"})
+
+    def test_missing_keyring_stops_the_install(self):
+        self.rejected("no usable Arch keyring", signer=self.packager,
+                      config=lambda text: text.replace("/gnupg/{pubring.gpg", "/gnupg/{absent.gpg"))
+
+    def test_image_receives_public_key_files_only(self):
+        found = sorted(str(path.relative_to(self.tree)) for path in self.tree.rglob("*") if path.is_file())
+        self.assertEqual(found, [f"etc/pacman.d/gnupg/{name}"
+                                 for name in ("gpg.conf", "pubring.gpg", "trustdb.gpg")])
+        packets = subprocess.run(["gpg", "--homedir", self.home, "--list-packets",
+                                  self.tree / "etc/pacman.d/gnupg/pubring.gpg"],
+                                 check=True, text=True, capture_output=True).stdout
+        self.assertIn(":public key packet:", packets)
+        self.assertNotIn("secret key packet", packets)
+
+
+if __name__ == "__main__":
+    unittest.main()

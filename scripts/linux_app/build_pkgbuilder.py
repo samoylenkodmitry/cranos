@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Build the disposable in-CranOS Arch/AUR package builder image (`pkgbuilder.img`).
 
-Packages pacman, curl, tar, python3, mkfs.ext4, Arch mirrorlist, CA certificates,
-precompiled CranOS guest helpers (`x11`, `cranos_snap_wait`, `wl_headless`,
-`venus_gbm.so`, `vr_audio`, `vfs_ro`, `net`, kernel `.ko` modules), optional Mesa
+Packages pacman, gpg, the public Arch keyring, curl, tar, python3, mkfs.ext4,
+Arch mirrorlist, CA certificates, precompiled CranOS guest helpers (`x11`,
+`cranos_snap_wait`, `wl_headless`, `venus_gbm.so`, `vr_audio`, `vfs_ro`, `net`,
+kernel `.ko` modules), optional Mesa
 Venus ICD directory, and `arch_pkg.py` + `build.py` + `pkgbuilder.sh` into a
 standalone read-only ext4 image that CranOS's App Installer runs on demand.
 """
@@ -21,6 +22,30 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import build as linux_build
+
+
+def pacman_keyring(img, keyrings=Path("/usr/share/pacman/keyrings"), name="archlinux"):
+    """Add a public GnuPG home for pacman, built from an installed keyring package.
+
+    pacman trusts a packager key through the Arch master keys. pacman-key signs those master
+    keys with a new local key. The temporary directory holds the secret half of that key and
+    disappears after the build. The keyring of the build host in /etc/pacman.d/gnupg stays unread.
+    """
+    with tempfile.TemporaryDirectory(prefix="cranos-gpg-") as temporary:
+        home = Path(temporary) / "gnupg"
+        # pacman-key insists on root. It only writes below its --gpgdir here.
+        subprocess.run([
+            "fakeroot", "--", "sh", "-ec",
+            'pacman-key --gpgdir "$1" --init\n'
+            'pacman-key --gpgdir "$1" --populate-from "$2" --populate "$3"\n'
+            'gpgconf --homedir "$1" --kill all\n',
+            "sh", home, keyrings, name,
+        ], check=True)
+        for public in ("pubring.gpg", "trustdb.gpg"):
+            img.put(home / public, f"etc/pacman.d/gnupg/{public}")
+        # pacman asks key servers for an unknown key. The image is the only source of keys.
+        options = (home / "gpg.conf").read_text(encoding="utf-8")
+        img.write("etc/pacman.d/gnupg/gpg.conf", options + "disable-dirmngr\n")
 
 
 def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> Path:
@@ -131,6 +156,11 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
                         img.put(p)
                 except Exception:
                     img.put(p)
+
+        # pacman verifies every package with gpg. gpgme finds gpg through gpgconf.
+        for prog in ("gpg", "gpgconf"):
+            img.binary("/usr/bin/" + prog)
+        pacman_keyring(img)
 
         # Include Python standard library for arch_pkg.py / build.py.
         py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"

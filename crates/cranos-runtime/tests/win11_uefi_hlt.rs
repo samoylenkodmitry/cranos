@@ -1360,8 +1360,18 @@ fn warm_reset_budget_enforces_precedence_and_bounds_reset_loops() {
 
 #[test]
 fn ovmf_varstore_len_parses_valid_fvh_prefix_and_rejects_malformed_headers() {
-    fn stamp_fvh_header(buf: &mut [u8], fv_len: u64, header_len: u16) {
+    const NV_DATA_GUID: [u8; 16] = [
+        0x8d, 0x2b, 0xf1, 0xff, 0x96, 0x76, 0x8b, 0x4c, 0xa9, 0x85, 0x27, 0x47, 0x07, 0x5b, 0x4f,
+        0x50,
+    ];
+    const FFS2_CODE_GUID: [u8; 16] = [
+        0x78, 0xe5, 0x8c, 0x8c, 0x3d, 0x8a, 0x1c, 0x4f, 0x99, 0x35, 0x89, 0x61, 0x85, 0xc3, 0x2d,
+        0xd3,
+    ];
+
+    fn stamp_fvh_header(buf: &mut [u8], fs_guid: &[u8; 16], fv_len: u64, header_len: u16) {
         buf[..0x48].fill(0);
+        buf[0x10..0x20].copy_from_slice(fs_guid);
         buf[0x20..0x28].copy_from_slice(&fv_len.to_le_bytes());
         buf[0x28..0x2C].copy_from_slice(b"_FVH");
         buf[0x30..0x32].copy_from_slice(&header_len.to_le_bytes());
@@ -1376,25 +1386,31 @@ fn ovmf_varstore_len_parses_valid_fvh_prefix_and_rejects_malformed_headers() {
     // No _FVH signature -> 0
     assert_eq!(ovmf_varstore_len(&fw), 0);
 
-    // Valid unified OVMF.fd leading _FVH with FvLength = 0x84000 (528 KiB) and valid checksum.
-    stamp_fvh_header(&mut fw, 0x84000, 0x48);
+    // Valid unified OVMF.fd leading NV_DATA _FVH with FvLength = 0x84000 (528 KiB) and valid checksum.
+    stamp_fvh_header(&mut fw, &NV_DATA_GUID, 0x84000, 0x48);
     assert_eq!(ovmf_varstore_header_len(&fw[..0x48]), Some(0x84000));
     assert_eq!(ovmf_varstore_len(&fw), 0x84000);
 
+    // Valid checksum + identical short FvLength but FFS2 code volume GUID -> must NOT be treated as NVRAM!
+    stamp_fvh_header(&mut fw, &FFS2_CODE_GUID, 0x84000, 0x48);
+    assert_eq!(ovmf_varstore_header_len(&fw[..0x48]), None);
+    assert_eq!(ovmf_varstore_len(&fw), 0);
+
     // Corrupted byte 0 (e.g., CFI flash probe left behind) invalidates checksum -> rejected.
+    stamp_fvh_header(&mut fw, &NV_DATA_GUID, 0x84000, 0x48);
     fw[0] = 0x70;
     assert_eq!(ovmf_varstore_header_len(&fw[..0x48]), None);
     assert_eq!(ovmf_varstore_len(&fw), 0);
 
     // Unaligned FvLength -> 0
-    stamp_fvh_header(&mut fw, 0x84001, 0x48);
+    stamp_fvh_header(&mut fw, &NV_DATA_GUID, 0x84001, 0x48);
     assert_eq!(ovmf_varstore_len(&fw), 0);
 
     // FvLength larger than half the firmware image -> 0 (protect OVMF_CODE)
-    stamp_fvh_header(&mut fw, (2 << 20) + 4096, 0x48);
+    stamp_fvh_header(&mut fw, &NV_DATA_GUID, (2 << 20) + 4096, 0x48);
     assert_eq!(ovmf_varstore_len(&fw), 0);
 
     // Truncated firmware -> 0
-    stamp_fvh_header(&mut fw, 0x84000, 0x48);
+    stamp_fvh_header(&mut fw, &NV_DATA_GUID, 0x84000, 0x48);
     assert_eq!(ovmf_varstore_len(&fw[..0x40]), 0);
 }

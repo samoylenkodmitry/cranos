@@ -1840,10 +1840,19 @@ impl WarmResetBudget {
     }
 }
 
-/// Validates an `EFI_FIRMWARE_VOLUME_HEADER` (`_FVH`) 16-bit header checksum and returns its
-/// declared `FvLength` in bytes when well-formed.
+/// `EFI_SYSTEM_NV_DATA_FV_GUID` (`fff12b8d-7696-4c8b-a985-2747075b4f50`) in UEFI mixed-endian bytes.
+const EFI_SYSTEM_NV_DATA_FV_GUID: [u8; 16] = [
+    0x8d, 0x2b, 0xf1, 0xff, 0x96, 0x76, 0x8b, 0x4c, 0xa9, 0x85, 0x27, 0x47, 0x07, 0x5b, 0x4f, 0x50,
+];
+
+/// Validates an `EFI_FIRMWARE_VOLUME_HEADER` (`_FVH`) for an OVMF NVRAM variable store
+/// (`EFI_SYSTEM_NV_DATA_FV_GUID` + 16-bit header checksum) and returns its declared `FvLength` in
+/// bytes when well-formed.
 pub fn ovmf_varstore_header_len(buf: &[u8]) -> Option<usize> {
-    if buf.len() < 0x48 || &buf[0x28..0x2C] != b"_FVH" {
+    if buf.len() < 0x48
+        || &buf[0x10..0x20] != &EFI_SYSTEM_NV_DATA_FV_GUID
+        || &buf[0x28..0x2C] != b"_FVH"
+    {
         return None;
     }
     let header_len = usize::from(u16::from_le_bytes([buf[0x30], buf[0x31]]));

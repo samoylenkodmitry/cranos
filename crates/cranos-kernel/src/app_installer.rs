@@ -739,7 +739,8 @@ pub fn poll_install_completion() -> Option<String> {
             .and_then(|mut parsed| parsed.pop().ok_or_else(|| String::from("empty catalog row"))),
     };
     let registered = entry.and_then(system_config::register_installed_entry).and_then(|done| {
-        if let Some(target) = target.filter(|t| t.shared) {
+        // An existing entry keeps the choice of the user.
+        if let Some(target) = target.filter(|t| t.shared && matches!(done, InstalledEntry::Added(_))) {
             join_container(&target, program)?;
         }
         Ok(done)

@@ -208,6 +208,9 @@ impl VirtualNvme {
                     self.csts = 1; // RDY=1
                 } else if !now_en {
                     self.csts = 0;
+                    if was_en {
+                        self.intms = 0;
+                    }
                     self.irq_pending = false;
                     self.admin_sq = QueueState::default();
                     self.admin_cq = QueueState {

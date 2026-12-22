@@ -527,9 +527,44 @@ fn combined_nvme_and_pci_handles_two_entry_cq_msi_resume_polled_cq_reset_and_sqe
     assert!(!nvme.irq_asserted());
     assert!(u_reen.msi.is_none(), "CC.EN re-enable must not emit a stale MSI");
 
+    // 3b. Controller reset (`CC.EN: 1 -> 0`, NVMe 1.4c §7.3) clears `INTMS` to 0 while retaining
+    //     `AQA`/`ASQ`/`ACQ` AND retaining PCI MSI Per-Vector Masking state; first post-reset
+    //     Identify Controller (CID 101) must immediately fire MSI 0x53 when PCI MSI is unmasked.
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x0C, 1, &mut mem, &mut disk).msi.is_none());
+    assert_eq!(nvme.read32(0x0C), 1);
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 0, &mut mem, &mut disk).msi.is_none());
+    assert_eq!(nvme.read32(0x0C), 0, "controller reset must clear INTMS");
+    assert_eq!(nvme.read32(0x24), (15 << 16) | 15, "AQA must survive reset");
+    assert_eq!(nvme.read32(0x28), ASQ as u32, "ASQ must survive reset");
+    assert_eq!(nvme.read32(0x30), ACQ as u32, "ACQ must survive reset");
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 0x0046_0001, &mut mem, &mut disk).msi.is_none());
+    mem.write_gpa(ASQ, &make_sqe(0x06, 101, 0, 0x4000, 1, 0));
+    let u_post_reset = pci.nvme_mmio_write32(&mut nvme, 0x1000, 1, &mut mem, &mut disk);
+    assert_eq!(read_cqe_status_cid(&mem, ACQ, 0), (101, 0));
+    assert_eq!(
+        u_post_reset.msi.map(|m| m.vector),
+        Some(0x53),
+        "first post-reset Identify must deliver MSI 0x53 because INTMS reset to 0"
+    );
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x1004, 1, &mut mem, &mut disk).msi.is_none());
+
+    // PCI MSI mask belongs to PCI config state and MUST survive an NVMe controller reset.
+    pci.write_ecam(ecam_off(3, 0x50), 4, 1); // mask PCI MSI vector 0
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 0, &mut mem, &mut disk).msi.is_none());
+    assert_eq!(pci.read_ecam(ecam_off(3, 0x50), 4), 1, "PCI MSI mask must survive CC.EN reset");
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 0x0046_0001, &mut mem, &mut disk).msi.is_none());
+    mem.write_gpa(ASQ, &make_sqe(0x06, 102, 0, 0x4000, 1, 0));
+    let u_masked = pci.nvme_mmio_write32(&mut nvme, 0x1000, 1, &mut mem, &mut disk);
+    assert!(u_masked.msi.is_none());
+    assert_eq!(pci.read_ecam(ecam_off(3, 0x54), 4), 1, "masked MSI must latch pending");
+    pci.write_ecam(ecam_off(3, 0x50), 4, 0); // unmask PCI MSI
+    let u_unmasked = pci.recompute_nvme_irq(nvme.irq_asserted(), false);
+    assert_eq!(u_unmasked.msi.map(|m| m.vector), Some(0x53));
+    assert!(pci.nvme_mmio_write32(&mut nvme, 0x1004, 1, &mut mem, &mut disk).msi.is_none());
+
     // 4. Failed SQE read sets CSTS.CFS (`0x02`) instead of silently stalling.
-    mem.deny_read = ASQ..ASQ + 64;
-    let u_fault = pci.nvme_mmio_write32(&mut nvme, 0x1000, 1, &mut mem, &mut disk);
+    mem.deny_read = ASQ..ASQ + 128;
+    let u_fault = pci.nvme_mmio_write32(&mut nvme, 0x1000, 2, &mut mem, &mut disk);
     assert_eq!(nvme.read32(0x1C) & 0x02, 0x02, "failed SQE read must set CSTS.CFS");
     assert!(u_fault.msi.is_none());
 }

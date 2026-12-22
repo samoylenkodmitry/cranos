@@ -13,6 +13,7 @@ import time
 import zlib
 
 from cranos_ctl import CranosClient
+from linux_guest import arena_bytes, live_bytes, new_surface, start_entry, surfaces, wait_released
 from make_guest_volume import HEADER, MIB, create, create_gpt
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
@@ -71,40 +72,41 @@ printf -v now '%(%s)T' -1
 (( now >= 1704067200 ))
 test ! -e "$HOME/calculator"
 /mnt/origin &
-exec /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \\
-    --no-default-browser-check --disable-background-networking --disable-sync \\
-    --ozone-platform=x11 --window-position=0,0 --window-size=1120,700 http://127.0.0.1:8123/
+export CRANOS_OPEN_URL=http://127.0.0.1:8123/
+exec /usr/bin/bash /mnt/chrome.sh
 """)
+    # Start the launcher of the image. A stopped guest leaves the profile lock
+    # of Chrome in the home. The launcher removes it. Otherwise Chrome waits
+    # 20 s for a process with the same number and then ends without a window.
+    launcher = tmp / "launcher"
+    subprocess.run(["debugfs", "-R", f"dump /apps/chrome.sh {launcher}", image], check=True)
+    assert "SingletonLock" in launcher.read_text()
     (tmp / "calculator").write_text("""set -eu
 test ! -e "$HOME/profile"
 echo test > "$HOME/calculator"
 exec /usr/bin/xcalc -geometry 540x580+285+60
 """)
     (tmp / "origin").chmod(0o755)
-    for name in ("storage.html", "browser", "calculator"):
+    for name in ("storage.html", "browser", "calculator", "launcher"):
         (tmp / name).chmod(0o644)
-    commands = ("write origin /origin\nwrite storage.html /storage.html\nrm /apps/chrome.sh\nwrite browser /apps/chrome.sh\n"
+    commands = ("write origin /origin\nwrite storage.html /storage.html\n"
+                "write launcher /chrome.sh\nrm /apps/chrome.sh\nwrite browser /apps/chrome.sh\n"
                 "rm /apps/calc.sh\nwrite calculator /apps/calc.sh\n")
     subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, input=commands, text=True, check=True)
     return image
 
 
-def check(client, capture, phase, volume, delay):
+def check(client, capture, phase, volume, delay, log):
     d = Desktop(client, capture)
     d.post("/desktop", dict(action="workspace", id=2))
 
     def state():
         return d.get("/vm/window")
 
-    def start(index, temporary=False, reject=False):
-        alongside_browser = state()["active"]
-        if alongside_browser:
-            menu = picker(d, state)
-        else:
-            d.post("/desktop", dict(action="open", app="guest", surface_id=0,
-                                    x=264, y=72, w=1120, h=735))
-            menu = d.screen(phase + "-launcher")
-        color = bytes((98, 78, 67) if temporary else (149, 88, 33))
+    def failures():
+        return log.read_text(errors="replace").count("[guest-app] 'Chrome' failed: ")
+
+    def buttons(menu, color):
         # Find the button rectangles, excluding glyphs in the middle of a row.
         tops = []
         prev = -10
@@ -116,25 +118,52 @@ def check(client, capture, phase, volume, delay):
             if y - prev > 32:
                 tops.append((285 + loc // 3 + 10, y + 10))
                 prev = y
+        return tops
+
+    def click_entry(temporary=False):
+        """Click a button of the first catalog entry. The launcher has no row for XCalc."""
+        alongside_browser = state()["active"]
+        if alongside_browser:
+            menu = picker(d, state)
+        else:
+            d.post("/desktop", dict(action="open", app="guest", surface_id=0,
+                                    x=264, y=72, w=1120, h=735))
+            menu = d.screen(phase + "-launcher")
+        saved, fresh = (buttons(menu, bytes(color)) for color in ((149, 88, 33), (98, 78, 67)))
         # A running saved browser offers only Resume and Temporary.
-        hidden = int(alongside_browser and not temporary)
-        count = 1 if phase.startswith("wine") else 2
-        assert len(tops) == count - hidden and index >= hidden, tops
-        d.click(tops[index - hidden])
+        assert len(saved) == (not alongside_browser) and len(fresh) == 1, (saved, fresh)
+        d.click((fresh if temporary else saved)[0])
+
+    def start(index, temporary=False):
+        if index:
+            session = start_entry(d, index, saved=not temporary)
+        else:
+            known = surfaces(state())
+            click_entry(temporary)
+            session = new_surface(d, known)
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             info = state()
-            if not info["active"]:
-                if reject:
-                    assert d.get("/vm/status")["vm_arena_used_bytes"] == 0
-                    return
+            if session not in surfaces(info):
                 d.screen(phase + "-failure")
                 raise AssertionError(("application exited", index, info))
+            assert info["surface_id"] == session, info
             if info["presented"]:
-                assert not reject and info["saved"] == (not temporary), info
-                return info["surface_id"]
+                assert info["saved"] == (not temporary), info
+                return session
             time.sleep(.15)
         raise AssertionError(("application timeout", index, state()))
+
+    def reject():
+        # An idle window alone cannot show that the kernel read the click.
+        before = failures()
+        click_entry()
+        deadline = time.monotonic() + 90
+        while failures() == before or state()["active"]:
+            assert not state().get("presented"), state()
+            assert time.monotonic() < deadline, state()
+            time.sleep(.15)
+        assert arena_bytes(d) == 0 and not d.get("/vm/snapshots")["snapshots"]
 
     def wait(label, predicate):
         deadline = time.monotonic() + 35
@@ -149,12 +178,18 @@ def check(client, capture, phase, volume, delay):
         assert info["surface_id"] == session
         if survivor is not None:
             assert [s["surface_id"] for s in info["sessions"]] == [survivor, session]
+        both = live_bytes(d)
         d.post("/desktop", dict(action="close", app="guest", surface_id=session))
         if survivor is None:
-            assert not state()["active"] and d.get("/vm/status")["vm_arena_used_bytes"] == 0
+            # Drop the snapshot too. The next browser must read its disk.
+            wait_released(d)
         else:
+            deadline = time.monotonic() + 15
+            while surfaces(state()) != {survivor} or live_bytes(d) >= both:
+                assert time.monotonic() < deadline, (state(), live_bytes(d), both)
+                time.sleep(.05)
             info = state()
-            assert info["surface_id"] == survivor and info["saved"] and len(info["sessions"]) == 1
+            assert info["surface_id"] == survivor and info["saved"], info
             wait("survivor", lambda b: region(b, 380, 390, 800, 300).count(bytes.fromhex("507516")) > 200000)
 
     def browser(warm, temporary=False):
@@ -191,7 +226,7 @@ def check(client, capture, phase, volume, delay):
         # Leave Chrome open. The enclosing QEMU instance stops abruptly.
         return
     if phase in ("missing", "duplicate", "failed-write", "corrupt-backup"):
-        start(0, reject=True)
+        reject()
         print("PASS", phase, "rejected the saved launch and released the guest", flush=True)
         return
     saved = browser(True)
@@ -269,7 +304,8 @@ def main():
 
         def run(phase, disks, delay=0):
             probe(tmp, boot, model_disk=disk, memory_mib=8192, volumes=disks, console_token=token, no_vnc=True,
-                  exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture, phase, primary, delay))
+                  exercise=lambda port: check(CranosClient("127.0.0.1", port, token=token), args.capture, phase, primary, delay,
+                                              tmp / "serial.log"))
 
         if args.wine:
             run("wine-first", [primary])

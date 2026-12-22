@@ -161,6 +161,8 @@ jobs:
           CRANOS_VR_PORT=9950 CRANOS_NVENC_SOCKET="$RUNNER_TEMP/encoder socket" "${mirror[@]}"
           CRANOS_VR_PORT=9950 CRANOS_NVENC_SOCKET="$RUNNER_TEMP/encoder socket" CRANOS_VR_MIRROR_FPS=0 "${mirror[@]}"
           CRANOS_VR_PORT=9950 xvfb-run -a -s "-screen 0 320x200x24 -extension DAMAGE" "$RUNNER_TEMP/mirror"
+          cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_window_test.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-window"
+          xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/x11-window"
           cc -Wall -Wextra -Werror "${drm_cflags[@]}" scripts/linux_app/rendercheck.c -o "$RUNNER_TEMP/cranos-rendercheck"
           cc -Wall -Wextra -Werror scripts/linux_app/net.c -o "$RUNNER_TEMP/cranos-net"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/net_retry_test.c -o "$RUNNER_TEMP/net-retry-test"
@@ -181,7 +183,7 @@ jobs:
           "$RUNNER_TEMP/wl-late-test"
           bash -n scripts/venus_test/queue_launch.sh
           cc -Wall -Wextra -Werror scripts/venus_test/wl_observer.c -o "$RUNNER_TEMP/cranos-wl-observer"
-          python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_app_installer.py scripts/test_linux_homes.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py scripts/build_native_rustc.py scripts/test_build_native_rustc.py scripts/test_native_linker_boot.py scripts/test_native_compiler_boot.py scripts/test_native_offline_boot.py scripts/test_driver_boot.py scripts/test_driver_service_boot.py scripts/test_igb_nic_boot.py scripts/test_virtio_blk_boot.py scripts/test_virtio_gpu_boot.py scripts/test_iommu_boot.py scripts/test_native_driver_boot.py scripts/test_dev_loop_boot.py scripts/test_autonomous_drivers_boot.py
+          python3 -m py_compile scripts/linux_app/*.py scripts/test_linux_app.py scripts/test_app_installer.py scripts/test_linux_homes.py scripts/linux_guest.py scripts/test_venus_guest.py scripts/venus_test/stage_scroll.py scripts/build_native_rustc.py scripts/test_build_native_rustc.py scripts/test_native_linker_boot.py scripts/test_native_compiler_boot.py scripts/test_native_offline_boot.py scripts/test_driver_boot.py scripts/test_driver_service_boot.py scripts/test_igb_nic_boot.py scripts/test_virtio_blk_boot.py scripts/test_virtio_gpu_boot.py scripts/test_iommu_boot.py scripts/test_native_driver_boot.py scripts/test_dev_loop_boot.py scripts/test_autonomous_drivers_boot.py
           python3 scripts/test_autonomous_drivers_boot.py --self-test
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/mem/large.rs -o "$RUNNER_TEMP/heap-pages"
           "$RUNNER_TEMP/heap-pages"

@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from cranos_ctl import CranosClient
+from linux_guest import live_bytes, start_entry, surfaces, wait_released
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
 from test_rust_app import Desktop
@@ -54,14 +55,8 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
     def state():
         return desktop.get("/vm/window")
 
-    def memory():
-        return desktop.get("/vm/status")["vm_arena_used_bytes"]
-
     def live():
-        # A closed application leaves a warm snapshot for its next start.
-        # Count only the memory of running guests.
-        saved = desktop.get("/vm/snapshots")["snapshots"]
-        return memory() - sum(s["footprint_mib"] << 20 for s in saved)
+        return live_bytes(desktop)
 
     def view_row(y):
         # A second session or window adds a tab strip above the guest view.
@@ -84,15 +79,7 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         return tuple(min(pixels[3*x::3*56]) < 128 for x in range(56))
 
     def released():
-        # The close waits up to two seconds for the snapshot. All other guest
-        # memory must return. The rest must return with the snapshot.
-        deadline = time.monotonic() + 15
-        while state()["active"] or live():
-            assert time.monotonic() < deadline, (state(), memory(), desktop.get("/vm/snapshots"))
-            time.sleep(.05)
-        assert not state()["frame_bytes"]
-        client.delete("/vm/snapshots")
-        assert memory() == 0, desktop.get("/vm/snapshots")
+        wait_released(desktop)
 
     def menu_rows(bmp, color):
         x = 264 + 31
@@ -106,30 +93,12 @@ def check(client, capture, browse_seconds=0, web=False, wine=False, d3d11=False,
         return [(x + 20, 160 + sum(band) // 2) for band in bands]
 
     def start(index):
-        known = {s["surface_id"] for s in state().get("sessions", [])}
-        if not known:
+        if not surfaces(state()):
             layout = desktop.post("/desktop", dict(action="open", app="guest", surface_id=0,
                                                   x=264, y=72, w=1120, h=735))
             win = next(w for w in layout["windows"] if w["app"] == "guest")
             assert (win["x"], win["w"], win["h"]) == (264, 1120, 735)
-        # The launcher has no row for XCalc or for a group. The CranVR menu
-        # accepts any catalog row and queues the same launch as a row click.
-        # The desktop reads that queue only while a headset grant is active.
-        desktop.post("/vr/desktop/grant", {})
-        try:
-            reply = desktop.post("/vr/menu/request",
-                                 dict(action="run", id="cranos.open_temp", subject=f"linux:{index}"))
-            assert reply["notice"] == f"Starting {catalog[index]['label']} (Temporary)", reply
-            deadline = time.monotonic() + 10
-            while True:
-                info = state()
-                if info["active"] and info["surface_id"] not in known:
-                    break
-                assert time.monotonic() < deadline, ("no session for", catalog[index], info)
-                time.sleep(.05)
-        finally:
-            desktop.post("/vr/desktop/revoke", {})
-        return first_frame(index, info["surface_id"])
+        return first_frame(index, start_entry(desktop, index))
 
     def first_frame(index, surface):
         launched = time.monotonic()

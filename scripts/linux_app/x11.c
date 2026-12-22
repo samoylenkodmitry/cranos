@@ -24,10 +24,12 @@ static void on_x11_sighup(int sig) {
     (void)sig;
     g_force_present = 1;
 }
+#ifndef CRANOS_X11_CALL_TEST
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     __asm__ volatile("vmmcall" : "+a"(op) : "b"(ptr), "c"(dims), "d"(stride) : "memory");
     return op;
 }
+#endif
 
 struct x11_clip_state {
     Window win;
@@ -330,6 +332,17 @@ static void x11_sync_surface_meta(Display *d, Window root, Atom a_motif,
 }
 #endif
 
+// An application can destroy a window between the window list and a request
+// for that window. The default handler of Xlib then ends this process and with
+// it the whole session. The failed request returns an error to its caller.
+static int x11_error(Display *d, XErrorEvent *error) {
+    (void)d;
+    if (error->error_code != BadWindow && error->error_code != BadDrawable)
+        fprintf(stderr, "X11 error %u, request %u.%u, resource %#lx\n", error->error_code,
+                error->request_code, error->minor_code, error->resourceid);
+    return 0;
+}
+
 int main(void) {
     unlink("/tmp/cranos-ctl.fifo");
     (void)mkfifo("/tmp/cranos-ctl.fifo", 0600);
@@ -344,6 +357,7 @@ int main(void) {
         fputs("No X display\n", stderr);
         return 2;
     }
+    XSetErrorHandler(x11_error);
     unsigned w = DisplayWidth(d, 0), h = DisplayHeight(d, 0);
     if (!w || !h || w > 1920 || h > 1080)
         return 3;

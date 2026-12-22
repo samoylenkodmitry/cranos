@@ -234,3 +234,22 @@ fn a_resumed_guest_keeps_its_timers() {
     sched.set_vm_frozen(0, false);
     assert_eq!(sched.next_deadline(), Some(5000));
 }
+
+#[test]
+fn an_idle_worker_serves_the_timers_alone() {
+    let mut sched = PoolScheduler::new(1024);
+    let (first, second) = (sched.add_worker(10).unwrap(), sched.add_worker(11).unwrap());
+    sched.register_vm(0, 1).unwrap();
+    sched.register_vm(1, 1).unwrap();
+    sched.pick_next(first, 0);
+    sched.pick_next(second, 0);
+    let halted = YieldOutcome::Halted { deadline_tsc: Some(5000), poll_1ms: false };
+    sched.yield_vcpu(second, VcpuKey::new(1, 0), halted);
+    // The second worker sleeps until the deadline, so the first one keeps its guest.
+    let alarm = PickDecision::Sleep { earliest_deadline: Some(5000), need_1ms_poll: false };
+    assert_eq!(sched.pick_next(second, 100), alarm);
+    assert_eq!(sched.next_deadline(), None);
+    // The second worker leaves the pool. Now the first one must return for the timer.
+    assert_eq!(sched.request_drain_workers(1), [(second, 11)]);
+    assert_eq!(sched.next_deadline(), Some(5000));
+}

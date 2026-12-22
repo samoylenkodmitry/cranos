@@ -278,10 +278,9 @@ impl PoolScheduler {
     }
 
     /// The time at which a busy worker must return for a halted vCPU. Only [`Self::pick_next`] looks
-    /// at the timers, so without a sleeping worker nobody else would see them.
-    #[inline]
+    /// at the timers. An idle worker sets its own alarm for them, so the busy ones can go on.
     pub fn next_deadline(&self) -> Option<u64> {
-        self.next_deadline
+        if self.find_sleeping_worker(u8::MAX).is_some() { None } else { self.next_deadline }
     }
 
     fn note_deadline(&mut self, deadline: Option<u64>) {

@@ -54,7 +54,7 @@ impl PoolInner {
         }
     }
 
-    /// Publishes what [`needs_worker`] reads. Call it after each change of `sched`.
+    /// Publishes what [`needs_worker`] reads. Call it after each change of the vCPUs or the workers.
     fn publish_demand(&self) {
         POOL_RUNNABLE.store(self.sched.runnable_count(), Ordering::Release);
         POOL_NEXT_DEADLINE.store(self.sched.next_deadline().unwrap_or(u64::MAX), Ordering::Release);
@@ -192,6 +192,7 @@ fn ensure_pool_workers_for_demand() -> Result<usize, String> {
             dispatch.push((*handle, pool_ap_entry, ap_idx as *mut ()));
         }
         POOL_ACTIVE_WORKERS.store(inner.sched.active_worker_count(), Ordering::Release);
+        inner.publish_demand();
         Ok(())
     });
 
@@ -212,6 +213,7 @@ fn ensure_pool_workers_for_demand() -> Result<usize, String> {
                     crate::smp::cancel_unstarted_ap(*h);
                 }
                 POOL_ACTIVE_WORKERS.store(inner.sched.active_worker_count(), Ordering::Release);
+                inner.publish_demand();
             });
         }
         return Err(err);
@@ -239,6 +241,7 @@ fn drain_workers(count: usize) {
             }
         }
         POOL_ACTIVE_WORKERS.store(inner.sched.active_worker_count(), Ordering::Release);
+        inner.publish_demand();
         out
     });
     if draining.is_empty() {
@@ -268,6 +271,7 @@ fn drain_workers(count: usize) {
             inner.sched.remove_worker(ap_idx);
         }
         POOL_ACTIVE_WORKERS.store(inner.sched.active_worker_count(), Ordering::Release);
+        inner.publish_demand();
     });
 }
 

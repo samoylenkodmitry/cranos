@@ -365,7 +365,9 @@ pub struct ImageReplacement(u64);
 
 impl ImageReplacement {
     pub fn new(svc_path: &str) -> Result<Self, alloc::string::String> {
-        IMAGES.lock().replace(svc_path).map(Self)
+        let id = getrandom::u64().map_err(|_| "no random number for the install")?;
+        IMAGES.lock().replace(svc_path, id)?;
+        Ok(Self(id))
     }
 
     pub fn id(&self) -> u64 {

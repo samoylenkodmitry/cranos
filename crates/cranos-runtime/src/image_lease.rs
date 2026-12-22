@@ -10,12 +10,11 @@ use alloc::string::String;
 pub struct ImageLeases {
     open: BTreeMap<String, usize>,
     replacing: Option<(u64, String)>,
-    last_id: u64,
 }
 
 impl ImageLeases {
     pub const fn new() -> Self {
-        Self { open: BTreeMap::new(), replacing: None, last_id: 0 }
+        Self { open: BTreeMap::new(), replacing: None }
     }
 
     /// Counts one more guest that reads `path`. Each success needs a [`Self::close`].
@@ -36,17 +35,17 @@ impl ImageLeases {
         }
     }
 
-    /// Reserves `path` for one install. No guest can open the image until [`Self::end_replace`].
-    pub fn replace(&mut self, path: &str) -> Result<u64, String> {
+    /// Reserves `path` for the install `id`. No guest can open the image until
+    /// [`Self::end_replace`].
+    pub fn replace(&mut self, path: &str, id: u64) -> Result<(), String> {
         if self.replacing.is_some() {
             return Err("another install is still running".into());
         }
         if self.open.contains_key(path) {
             return Err(format!("a running app uses {}. Close the app first.", name(path)));
         }
-        self.last_id += 1;
-        self.replacing = Some((self.last_id, path.into()));
-        Ok(self.last_id)
+        self.replacing = Some((id, path.into()));
+        Ok(())
     }
 
     /// Ends the install `id`. It changes nothing when that install has ended already.

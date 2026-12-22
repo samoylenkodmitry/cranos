@@ -460,6 +460,8 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     let out_vol = preferred_native_home_vol();
     let replaces = ImageReplacement::new(&format!("/{out_vol}/cranos/images/{image}.img"))
         .map_err(|e| format!("Cannot install '{}': {e}", opts.package))?;
+    // The builder repeats this number in its result. It is random, because a result file can
+    // survive a reboot.
     let job_id = replaces.id();
     let target_profile = opts.target_container.as_deref().and_then(|pid| {
         crate::app_registry::snapshot()
@@ -508,12 +510,6 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     // of another package, or build an image without the program of the existing entry.
     if needs_names && !ext4::container_image_has_root_file(&builder_entry.disk(), BUILDER_NAMES_MARKER) {
         return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
-    }
-    // Older builders write no job number, so a receipt from before must not stay.
-    let receipt = receipt_path(&out_vol);
-    let _ = crate::storage_bridge::host_vfs_op("unlink", &receipt, None, &[]);
-    if matches!(crate::storage_bridge::try_read_text_live(&receipt, 1), Some(Ok(_))) {
-        return Err(format!("Cannot remove the old install result {receipt}"));
     }
     // The builder falls back to this file, so a refused job must not reach it.
     let _ = fat32::write_file_safe(INSTALL_JOB_ESP_PATH, payload.as_bytes());
@@ -613,8 +609,9 @@ fn read_receipt(out_vol: &str, package: &str, job_id: u64) -> Result<serde_json:
         .map_err(|e| format!("the builder ended without a result ({e})"))?;
     let val: serde_json::Value =
         serde_json::from_str(&raw).map_err(|_| String::from("the builder left a broken result"))?;
-    let same_job = val.get("job_id").and_then(|v| v.as_u64()).is_none_or(|id| id == job_id);
-    if val.get("package").and_then(|v| v.as_str()) != Some(package) || !same_job {
+    if val.get("package").and_then(|v| v.as_str()) != Some(package)
+        || val.get("job_id").and_then(|v| v.as_u64()) != Some(job_id)
+    {
         return Err(String::from("the builder left the result of another install"));
     }
     Ok(val)
@@ -641,6 +638,7 @@ pub fn poll_install_completion() -> Option<String> {
         let error = val.get("error").and_then(|v| v.as_str()).unwrap_or("package build failed");
         Err(String::from(error))
     });
+    let _ = crate::storage_bridge::host_vfs_op("unlink", &receipt_path(&active_out_vol), None, &[]);
     let val = match result {
         Ok(val) => val,
         Err(err) => {

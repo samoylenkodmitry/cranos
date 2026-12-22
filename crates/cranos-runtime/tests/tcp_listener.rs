@@ -360,6 +360,7 @@ fn packets_without_a_connection_get_no_other_answer() {
         TCP_RST | TCP_ACK,
         TCP_FIN,
         TCP_FIN | TCP_ACK | TCP_RST,
+        TCP_SYN | TCP_FIN | TCP_ACK,
     ] {
         n.packet(flags, 700, 900, &[]);
         assert!(n.replies.is_empty(), "flags {flags}");

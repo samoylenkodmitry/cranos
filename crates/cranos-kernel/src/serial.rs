@@ -29,19 +29,21 @@ fn push_log_byte(b: u8) {
 /// Returns up to `max_bytes` of recent kernel console logs captured from `kprint!`/`kprintln!`.
 /// Works even on laptops without a physical COM1 UART port.
 pub fn recent_logs(max_bytes: usize) -> String {
+    // Reserve the snapshot buffer before acquiring `SERIAL_LOCK` and perform UTF-8
+    // conversion after releasing it so `SERIAL_LOCK` never wraps heap allocation.
+    let mut bytes = alloc::vec::Vec::with_capacity(max_bytes.min(LOG_RING_CAP));
     while SERIAL_LOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         core::hint::spin_loop();
     }
-    let out = unsafe {
+    unsafe {
         let pos = *(&raw const LOG_WRITE_POS);
         let wrapped = *(&raw const LOG_WRAPPED);
         let ring = &*(&raw const LOG_RING);
         let total = if wrapped { LOG_RING_CAP } else { pos };
-        let take = total.min(max_bytes);
-        let mut bytes = alloc::vec::Vec::with_capacity(take);
+        let take = total.min(bytes.capacity());
         if wrapped {
             let start = (pos + LOG_RING_CAP - take) % LOG_RING_CAP;
             if start < pos {
@@ -53,10 +55,9 @@ pub fn recent_logs(max_bytes: usize) -> String {
         } else {
             bytes.extend_from_slice(&ring[pos - take..pos]);
         }
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
+    }
     SERIAL_LOCK.store(false, Ordering::Release);
-    out
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[inline]
@@ -140,6 +141,26 @@ impl Write for SerialWriter {
         }
         Ok(())
     }
+}
+
+pub fn write_bytes(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    while SERIAL_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    for &b in bytes {
+        push_log_byte(b);
+        if b == b'\n' {
+            write_byte_raw(b'\r');
+        }
+        write_byte_raw(b);
+    }
+    SERIAL_LOCK.store(false, Ordering::Release);
 }
 
 pub fn print_fmt(args: fmt::Arguments<'_>) {

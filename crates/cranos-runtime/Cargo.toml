@@ -12,3 +12,6 @@ math-shims = []
 cranos-boot-info = { path = "../cranos-boot-info" }
 libm = "0.2"
 sha2 = { version = "0.10", default-features = false }
+
+[lints]
+workspace = true

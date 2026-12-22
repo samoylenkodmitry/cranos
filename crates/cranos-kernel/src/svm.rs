@@ -1910,6 +1910,7 @@ pub fn run_vmrun_probe() -> Result<String, String> {
         write_seg(v, SAVE_CS, 0, 0x009B, 0xFFFF, 0);
         write_seg(v, SAVE_SS, 0, 0x0093, 0xFFFF, 0);
         write_seg(v, SAVE_DS, 0, 0x0093, 0xFFFF, 0);
+        write_seg(v, SAVE_FS, 0x1230, 0x0093, 0xFFFF, 0x12300);
         write_seg(v, SAVE_GDTR, 0, 0, 0xFFFF, 0);
         write_seg(v, SAVE_IDTR, 0, 0, 0xFFFF, 0);
         wr_u8(v, SAVE_CPL, 0);
@@ -1929,11 +1930,21 @@ pub fn run_vmrun_probe() -> Result<String, String> {
         let mut host_fx = XsaveState::reset_default();
         let mut guest_fx = XsaveState::reset_default();
         let orig_efer = rdmsr(MSR_EFER);
+        let host_fs_before = crate::core_tls::current_fs_base();
+        let tls_sentinel = crate::smp_selftest::set_bsp_tls_sentinel(0x564D_5255_4E5F_544C);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
         execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
         wrmsr(MSR_VM_HSAVE_PA, 0);
         wrmsr(MSR_EFER, orig_efer);
+        let host_fs_after = crate::core_tls::current_fs_base();
+        let tls_after = crate::smp_selftest::read_bsp_tls_sentinel();
+        if host_fs_after != host_fs_before || tls_after != tls_sentinel {
+            return Err(format!(
+                "SVM VMSAVE/VMLOAD corrupted host TLS: fs {:#x}->{:#x}, sentinel {:#x}->{:#x}",
+                host_fs_before, host_fs_after, tls_sentinel, tls_after
+            ));
+        }
     }
 
     let exit_code = unsafe { rd_u64(pages.vmcb_pa, VMCB_EXITCODE) };

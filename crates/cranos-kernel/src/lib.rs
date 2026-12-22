@@ -17,6 +17,7 @@ mod build_service;
 mod clipboard;
 mod live_window;
 mod compose_rt;
+mod core_tls;
 mod cpu;
 mod cranpose_host;
 pub mod cranpose_services_host;
@@ -86,6 +87,7 @@ mod sandbox;
 mod search_index;
 mod serial;
 mod smp;
+mod smp_selftest;
 mod storage_bridge;
 mod vm_snapshot_host;
 mod vm_snapshot_store;
@@ -1881,13 +1883,14 @@ fn kernel_main(
     has_update: bool,
     roots: Option<[u8; 8]>,
 ) -> ! {
+    gdt::init();
+    core_tls::init_bsp();
+    idt::init();
+
     serial::init();
     kprintln!("\n======================================================");
     kprintln!("  CranOS v0.22 — Bare-Metal Desktop, RTX 2070 LLM+UI & Kiwix");
     kprintln!("======================================================");
-
-    gdt::init();
-    idt::init();
 
     let boot_info = unsafe { &*(boot_info_ptr as *const BootInfo) };
     if boot_info.magic != BOOT_INFO_MAGIC {

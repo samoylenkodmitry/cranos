@@ -3137,6 +3137,12 @@ impl NetStack {
         } else if method == "GET" && path_base == "/vm/status" {
             let body = crate::svm::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "GET" && path_base == "/smp/tls_check" {
+            let body = crate::smp_selftest::tls_check_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/smp/selftest" {
+            let body = crate::smp_selftest::run_selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/worker/stats" {
             let body = crate::worker::stats_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

@@ -1,11 +1,11 @@
-//! Real atomic spinlocks for cross-core synchronization between BSP and AP cores.
+//! Real atomic spinlocks for low-level cross-core synchronization between BSP and AP cores.
 //!
-//! `x86_64-cranos.json` builds `std` with `"singlethread": true`, so `std::sync::Mutex`
-//! provides no mutual exclusion across physical cores. Shared state touched by an AP
-//! core (such as `gpu_bridge` and legacy `0xCF8`/`0xCFC` PCI config ports) MUST use
-//! [`SpinMutex`].
+//! Used for short, non-blocking critical sections (such as legacy `0xCF8`/`0xCFC` PCI
+//! config ports and AP-accessible bridges) where spinning directly without futex parking
+//! is required.
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,7 +19,14 @@ unsafe impl<T: Send> Send for SpinMutex<T> {}
 
 pub struct SpinMutexGuard<'a, T> {
     mutex: &'a SpinMutex<T>,
+    // Keep the guard `!Send` so it always unlocks on its acquiring core, while
+    // allowing `&SpinMutexGuard<'_, T>` across cores only when `T: Sync`.
+    _not_send: PhantomData<*const ()>,
 }
+
+// SAFETY: Sharing `&SpinMutexGuard<'_, T>` only exposes `&T` via `Deref`, which is
+// sound whenever `T: Sync` (matching `std::sync::MutexGuard`).
+unsafe impl<T: Sync> Sync for SpinMutexGuard<'_, T> {}
 
 impl<T> SpinMutex<T> {
     pub const fn new(data: T) -> Self {
@@ -40,7 +47,10 @@ impl<T> SpinMutex<T> {
                 core::hint::spin_loop();
             }
         }
-        SpinMutexGuard { mutex: self }
+        SpinMutexGuard {
+            mutex: self,
+            _not_send: PhantomData,
+        }
     }
 
     #[inline]
@@ -48,7 +58,10 @@ impl<T> SpinMutex<T> {
         self.locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok()
-            .map(|_| SpinMutexGuard { mutex: self })
+            .map(|_| SpinMutexGuard {
+                mutex: self,
+                _not_send: PhantomData,
+            })
     }
 
     pub fn into_inner(self) -> T {

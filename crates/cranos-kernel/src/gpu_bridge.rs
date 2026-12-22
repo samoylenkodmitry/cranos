@@ -881,30 +881,34 @@ pub async fn acquire_venus_client(
     // reserve a client refcount under the SAME write lock so no concurrent `release_client_ref()`
     // can transition the service to `stopping` + `TeardownSuspended` in between.
     let need_spawn = loop {
-        let mut guard = lock_state();
-        if DIRECT_GPU_OWNER.lock().is_some() {
-            return Err(String::from(
-                "physical GPU is owned exclusively by a direct-GPU app; close it first",
-            ));
-        }
-        match &mut *guard {
-            ServiceState::Active(svc) if svc.stopping && svc.service_vm_alive => {
-                drop(guard);
-                cranos_runtime::checkpoint().await;
+        let decision = {
+            let mut guard = lock_state();
+            if DIRECT_GPU_OWNER.lock().is_some() {
+                return Err(String::from(
+                    "physical GPU is owned exclusively by a direct-GPU app; close it first",
+                ));
             }
-            ServiceState::Idle => {
-                *guard = ServiceState::Active(Box::new(ActiveService::new()));
-                break true;
-            }
-            ServiceState::Active(svc) => {
-                if !svc.service_vm_alive {
+            match &mut *guard {
+                ServiceState::Active(svc) if svc.stopping && svc.service_vm_alive => None,
+                ServiceState::Idle => {
                     *guard = ServiceState::Active(Box::new(ActiveService::new()));
-                    break true;
+                    Some(true)
                 }
-                svc.refcount += 1;
-                break false;
+                ServiceState::Active(svc) => {
+                    if !svc.service_vm_alive {
+                        *guard = ServiceState::Active(Box::new(ActiveService::new()));
+                        Some(true)
+                    } else {
+                        svc.refcount += 1;
+                        Some(false)
+                    }
+                }
             }
+        };
+        if let Some(spawn) = decision {
+            break spawn;
         }
+        cranos_runtime::checkpoint().await;
     };
 
     let mut rollback = AcquireGuard {
@@ -1048,41 +1052,47 @@ pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
     // the SAME write lock so CranVR can never re-attach to a stopping service whose BAR1 is
     // already `TeardownSuspended`.
     let need_spawn = loop {
-        let mut guard = lock_state();
-        if DIRECT_GPU_OWNER.lock().is_some() {
-            return Err(String::from(
-                "physical GPU is owned exclusively by a direct-GPU app; close it first",
-            ));
-        }
-        match &mut *guard {
-            ServiceState::Active(svc)
-                if (svc.stopping && svc.service_vm_alive)
-                    || (svc.host_nvenc.is_draining() && svc.host_nvenc.has_any_live_state()) =>
-            {
-                drop(guard);
-                cranos_runtime::checkpoint().await;
+        let decision = {
+            let mut guard = lock_state();
+            if DIRECT_GPU_OWNER.lock().is_some() {
+                return Err(String::from(
+                    "physical GPU is owned exclusively by a direct-GPU app; close it first",
+                ));
             }
-            ServiceState::Idle => {
-                let mut svc = ActiveService::new();
-                svc.host_vr_refs = 1;
-                *guard = ServiceState::Active(Box::new(svc));
-                break true;
-            }
-            ServiceState::Active(svc) => {
-                if !svc.service_vm_alive {
-                    let mut fresh = ActiveService::new();
-                    fresh.host_vr_refs = 1;
-                    *guard = ServiceState::Active(Box::new(fresh));
-                    break true;
+            match &mut *guard {
+                ServiceState::Active(svc)
+                    if (svc.stopping && svc.service_vm_alive)
+                        || (svc.host_nvenc.is_draining() && svc.host_nvenc.has_any_live_state()) =>
+                {
+                    None
                 }
-                if svc.host_nvenc.is_draining() {
-                    svc.host_nvenc.resume_after_idle_teardown()?;
+                ServiceState::Idle => {
+                    let mut svc = ActiveService::new();
+                    svc.host_vr_refs = 1;
+                    *guard = ServiceState::Active(Box::new(svc));
+                    Some(true)
                 }
-                svc.refcount += 1;
-                svc.host_vr_refs += 1;
-                break false;
+                ServiceState::Active(svc) => {
+                    if !svc.service_vm_alive {
+                        let mut fresh = ActiveService::new();
+                        fresh.host_vr_refs = 1;
+                        *guard = ServiceState::Active(Box::new(fresh));
+                        Some(true)
+                    } else {
+                        if svc.host_nvenc.is_draining() {
+                            svc.host_nvenc.resume_after_idle_teardown()?;
+                        }
+                        svc.refcount += 1;
+                        svc.host_vr_refs += 1;
+                        Some(false)
+                    }
+                }
             }
+        };
+        if let Some(spawn) = decision {
+            break spawn;
         }
+        cranos_runtime::checkpoint().await;
     };
 
     struct HostAcquireRollback {

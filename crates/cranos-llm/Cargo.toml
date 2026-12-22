@@ -10,3 +10,6 @@ avx2 = []
 std = []
 
 [dependencies]
+
+[lints]
+workspace = true

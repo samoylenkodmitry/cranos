@@ -19,6 +19,7 @@ pub mod files;
 pub mod focus_contract;
 pub mod window_protocol_v2;
 pub mod frame_pool;
+pub mod futex;
 pub mod gpu_protocol;
 pub mod gpu_service;
 pub mod host_desktop;
@@ -46,7 +47,13 @@ pub mod iommu_domain;
 pub mod kernel_guest;
 pub mod lifecycle;
 pub mod linux_app;
-#[cfg(all(target_os = "zkvm", feature = "math-shims"))]
+#[cfg(all(
+    any(
+        target_os = "zkvm",
+        all(target_os = "hermit", target_vendor = "cranos")
+    ),
+    feature = "math-shims"
+))]
 mod math;
 pub mod mp_table;
 pub mod net_iface;

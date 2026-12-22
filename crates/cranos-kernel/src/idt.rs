@@ -257,7 +257,8 @@ unsafe extern "sysv64" fn try_call_trampoline(
     );
 }
 
-// Core-0-only Ring-3 hardware sandbox trampoline state.
+// Core-0 (BSP)-only Ring-3 hardware sandbox trampoline state.
+// `KERNEL_RING3_FS_BASE` is strictly BSP-owned because AP cores never enter Ring 3.
 #[unsafe(no_mangle)]
 static RING3_SANDBOX_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RING3_DEADLINE_NS: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -267,6 +268,8 @@ static mut RING3_RESUME_RIP: u64 = 0;
 static mut RING3_RESUME_RSP: u64 = 0;
 #[unsafe(no_mangle)]
 static mut RING3_RESUME_RBP: u64 = 0;
+#[unsafe(no_mangle)]
+static mut KERNEL_RING3_FS_BASE: u64 = 0;
 static mut RING3_RET_RAX: u64 = 0;
 static mut RING3_FAULTED: bool = false;
 
@@ -281,33 +284,11 @@ static USE_XSAVE: AtomicBool = AtomicBool::new(false);
 
 const MSR_FS_BASE: u32 = 0xC000_0100;
 
-unsafe fn read_fs_base() -> u64 {
-    let lo: u32;
-    let hi: u32;
-    unsafe {
-        asm!(
-            "rdmsr",
-            in("ecx") MSR_FS_BASE,
-            out("eax") lo,
-            out("edx") hi,
-            options(nostack, preserves_flags),
-        );
-    }
-    ((hi as u64) << 32) | (lo as u64)
-}
-
-unsafe fn write_fs_base(val: u64) {
-    let lo = val as u32;
-    let hi = (val >> 32) as u32;
-    unsafe {
-        asm!(
-            "wrmsr",
-            in("ecx") MSR_FS_BASE,
-            in("eax") lo,
-            in("edx") hi,
-            options(nostack, preserves_flags),
-        );
-    }
+unsafe extern "C" {
+    static __cranos_ring3_enter_user_fs_start: u8;
+    static __cranos_ring3_enter_user_fs_end: u8;
+    static __cranos_ring3_exit_user_fs_start: u8;
+    static __cranos_ring3_exit_user_fs_end: u8;
 }
 
 /// Outcome of one preemptible Ring-3 worker execution slice.
@@ -433,6 +414,10 @@ unsafe fn enter(
     slice: bool,
     allow_syscall: bool,
 ) -> Result<SliceStop, FaultInfo> {
+    assert!(
+        crate::core_tls::is_bsp(),
+        "Ring-3 trampoline and KERNEL_RING3_FS_BASE are strictly BSP-only"
+    );
     let deadline = if crate::smp::lapic_timer_ready() && timeout_ms > 0 {
         crate::cpu::now_nanos().saturating_add(timeout_ms.saturating_mul(1_000_000))
     } else {
@@ -447,20 +432,10 @@ unsafe fn enter(
     if slice {
         ACTIVE_SLICE.store(ptr, Ordering::Release);
     }
-    let saved_fs = if ctx.fs_base != 0 {
-        let prev = unsafe { read_fs_base() };
-        unsafe { write_fs_base(ctx.fs_base) };
-        Some(prev)
-    } else {
-        None
-    };
     unsafe {
         *(&raw mut RING3_RET_RAX) = 0;
         *(&raw mut RING3_FAULTED) = false;
         try_call_ring3_trampoline(ptr);
-    }
-    if let Some(prev) = saved_fs {
-        unsafe { write_fs_base(prev) };
     }
     ACTIVE_SLICE.store(core::ptr::null_mut(), Ordering::Release);
     SYSCALL_ENABLED.store(false, Ordering::Release);
@@ -528,6 +503,13 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const UserContext) {
         "push r15",
         "mov rbp,rsp",
         "mov r11,rdi",
+        // Save BSP kernel IA32_FS_BASE before touching user state so zero Rust
+        // instructions ever run with user FS_BASE active.
+        "mov ecx, {msr_fs_base}",
+        "rdmsr",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "mov [rip + {kern_fs}], rax",
         save_fx!(),
         "lea rax, [rip + 2f]",
         "mov [rip + {resume_rip}], rax",
@@ -553,6 +535,23 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const UserContext) {
         "push {user_cs}",
         "push qword ptr [r11 + {user_rip}]",
         "mov byte ptr [rip + {active}], 1",
+        // Keep IF=0 across the short, non-faulting register-load window between
+        // writing user `IA32_FS_BASE` and `iretq`, so no maskable IRQ can arrive
+        // with kernel CS and user FS_BASE (only non-faulting GPR loads follow).
+        "cli",
+        // Always load `ctx.fs_base` into IA32_FS_BASE (even when 0) right before
+        // loading user GPRs and executing `iretq`. Any fault (e.g. #GP on iretq)
+        // or NMI in `[__cranos_ring3_enter_user_fs_start, __cranos_ring3_enter_user_fs_end)`
+        // is detected by `common_exception_stub`, which restores BSP kernel FS_BASE
+        // before entering Rust.
+        "mov rax, [r11 + {fs_base_offset}]",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, {msr_fs_base}",
+        "wrmsr",
+        ".globl __cranos_ring3_enter_user_fs_start",
+        ".hidden __cranos_ring3_enter_user_fs_start",
+        "__cranos_ring3_enter_user_fs_start:",
         "mov r15, [r11 + {r15_offset}]",
         "mov r14, [r11 + {r14_offset}]",
         "mov r13, [r11 + {r13_offset}]",
@@ -569,7 +568,15 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const UserContext) {
         "mov rax, [r11 + {rax_offset}]",
         "mov r11, [r11 + {r11_offset}]",
         "iretq",
+        ".globl __cranos_ring3_enter_user_fs_end",
+        ".hidden __cranos_ring3_enter_user_fs_end",
+        "__cranos_ring3_enter_user_fs_end:",
         "2:",
+        "mov rax, [rip + {kern_fs}]",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, {msr_fs_base}",
+        "wrmsr",
         restore_fx!(),
         "mov rsp, rbp",
         "mov ax, {kern_ds}",
@@ -609,6 +616,9 @@ unsafe extern "sysv64" fn try_call_ring3_trampoline(ctx: *const UserContext) {
         user_ds = const USER_DS as u64,
         user_cs = const USER_CS as u64,
         kern_ds = const KERNEL_DS as u64,
+        fs_base_offset = const core::mem::offset_of!(UserContext, fs_base),
+        msr_fs_base = const MSR_FS_BASE,
+        kern_fs = sym KERNEL_RING3_FS_BASE,
     );
 }
 
@@ -844,6 +854,44 @@ extern "C" fn common_exception_stub() {
         "push r14",
         "push r15",
         "mov rbx, rsp",
+        // Switch back to BSP kernel IA32_FS_BASE BEFORE entering Rust
+        // (`exception_dispatch`) whenever either:
+        //   1. The trap entered from Ring 3 (`(entry CS & 3) != 0`), or
+        //   2. A Ring-0 fault (e.g. `#GP` on `iretq`) or NMI hit one of the two
+        //      BSP-only transition windows where user `IA32_FS_BASE` is live
+        //      between `wrmsr` and `iretq`.
+        // Ordinary Ring-0 traps and all AP exceptions take the fast skip path
+        // (`r13 = 0`) and leave the active core's kernel `IA32_FS_BASE` untouched.
+        "xor r13d, r13d",
+        "test qword ptr [rbx + {cs_off}], 3",
+        "jnz 10f",
+        "mov rax, [rbx + {rip_off}]",
+        "lea rcx, [rip + {enter_fs_start}]",
+        "cmp rax, rcx",
+        "jb 9f",
+        "lea rcx, [rip + {enter_fs_end}]",
+        "cmp rax, rcx",
+        "jb 10f",
+        "9:",
+        "lea rcx, [rip + {exit_fs_start}]",
+        "cmp rax, rcx",
+        "jb 11f",
+        "lea rcx, [rip + {exit_fs_end}]",
+        "cmp rax, rcx",
+        "jae 11f",
+        "10:",
+        "mov ecx, {msr_fs_base}",
+        "rdmsr",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "mov r12, rax",
+        "mov r13d, 1",
+        "mov rax, [rip + {kern_fs}]",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, {msr_fs_base}",
+        "wrmsr",
+        "11:",
         save_fx!(),
         "fxrstor64 [rip + {clean}]",
         "mov rsi, rsp",
@@ -851,6 +899,30 @@ extern "C" fn common_exception_stub() {
         "call {handler}",
         restore_fx!(),
         "mov rsp, rbx",
+        // Restore user IA32_FS_BASE ONLY if `r13 != 0` AND we are returning either
+        // to Ring 3 (`(exit CS & 3) != 0`) or back into a BSP user-FS transition
+        // window (e.g. non-redirected NMI). If `exception_dispatch` redirected
+        // `frame.rip = RING3_RESUME_RIP` (`__cranos_ring3_enter_user_fs_end`) and
+        // `frame.cs = KERNEL_CS`, keep BSP kernel `IA32_FS_BASE`.
+        "test r13, r13",
+        "jz 12f",
+        "test qword ptr [rbx + {cs_off}], 3",
+        "jnz 14f",
+        "mov rax, [rbx + {rip_off}]",
+        "lea rcx, [rip + {enter_fs_start}]",
+        "cmp rax, rcx",
+        "jb 13f",
+        "lea rcx, [rip + {enter_fs_end}]",
+        "cmp rax, rcx",
+        "jb 14f",
+        "13:",
+        "lea rcx, [rip + {exit_fs_start}]",
+        "cmp rax, rcx",
+        "jb 12f",
+        "lea rcx, [rip + {exit_fs_end}]",
+        "cmp rax, rcx",
+        "jae 12f",
+        "12:",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -868,9 +940,48 @@ extern "C" fn common_exception_stub() {
         "pop rax",
         "add rsp, 16",
         "iretq",
+        // Dedicated BSP-only user-FS return epilogue so APs and ordinary Ring-0
+        // returns at `12:` never share an instruction range with user `FS_BASE`.
+        "14:",
+        "mov rax, r12",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, {msr_fs_base}",
+        "wrmsr",
+        ".globl __cranos_ring3_exit_user_fs_start",
+        ".hidden __cranos_ring3_exit_user_fs_start",
+        "__cranos_ring3_exit_user_fs_start:",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rbp",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rbx",
+        "pop rax",
+        "add rsp, 16",
+        "iretq",
+        ".globl __cranos_ring3_exit_user_fs_end",
+        ".hidden __cranos_ring3_exit_user_fs_end",
+        "__cranos_ring3_exit_user_fs_end:",
         handler = sym exception_dispatch,
         clean = sym KERNEL_FX,
         xsave = sym USE_XSAVE,
+        cs_off = const core::mem::offset_of!(ExceptionFrame, cs),
+        rip_off = const core::mem::offset_of!(ExceptionFrame, rip),
+        msr_fs_base = const MSR_FS_BASE,
+        kern_fs = sym KERNEL_RING3_FS_BASE,
+        enter_fs_start = sym __cranos_ring3_enter_user_fs_start,
+        enter_fs_end = sym __cranos_ring3_enter_user_fs_end,
+        exit_fs_start = sym __cranos_ring3_exit_user_fs_start,
+        exit_fs_end = sym __cranos_ring3_exit_user_fs_end,
     );
 }
 

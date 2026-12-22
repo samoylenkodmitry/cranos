@@ -239,6 +239,7 @@ struct ApMailbox {
     stack_top: u64,        // +16
     worker_id: u32,        // +24
     reply: bringup::Reply, // +28
+    tls_base: u64,         // +32
 }
 
 type WorkFn = fn(worker_id: usize, total_workers: usize, ctx: *const ());
@@ -300,6 +301,11 @@ fn is_smt_secondary_thread() -> bool {
 
 extern "C" fn ap_entry(worker_id: u32) -> ! {
     gdt::load_ap();
+    // gdt::load_ap() zeroes FS, which clears IA32_FS_BASE. Load this AP's unique
+    // bootstrap TLS block immediately before any Rust code can touch `%fs:` TLS
+    // and before `reply.report` hands the mailbox back to BSP.
+    let tls_base = unsafe { (*(MAILBOX_PHYS as *const ApMailbox)).tls_base };
+    unsafe { crate::core_tls::load_fs_base(tls_base) };
     idt::load();
     cpu::enable_simd_on_current_core();
     cpu::enable_nxe_on_current_core();
@@ -701,6 +707,12 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
         cpu::busy_wait_us,
         |id, stack_top| {
             let slot = physical_cores();
+            // Allocate a distinct TLS block per AP startup entry (including SMT
+            // siblings and late APs) so parked siblings never alias a primary core's
+            // `%fs:` TCB even though `slot` stays unchanged for siblings.
+            let Some(tls_base) = crate::core_tls::alloc_ap_tcb() else {
+                return false;
+            };
             let mailbox = MAILBOX_PHYS as *mut ApMailbox;
             // Only one processor receives a startup vector at a time.
             // The previous reply ends that processor's access to the mailbox.
@@ -711,6 +723,7 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
                     stack_top,
                     worker_id: slot as u32,
                     reply: bringup::Reply::new(),
+                    tls_base,
                 });
             }
             core::sync::atomic::fence(Ordering::SeqCst);

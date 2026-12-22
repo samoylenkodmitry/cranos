@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 cranos-boot-info = { path = "../cranos-boot-info" }
+
+[lints]
+workspace = true

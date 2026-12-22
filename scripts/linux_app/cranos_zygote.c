@@ -27,6 +27,7 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #endif
@@ -40,6 +41,7 @@
 #define ZYGOTE_HEADER_BYTES 24U
 #define MAX_ZYGOTE_MSG      4096U
 #define MAX_APPS            16
+#define APP_STOP_US         4000000ULL /* from SIGTERM to SIGKILL */
 
 #define CAP_WAYLAND (1U << 0)
 #define CAP_X11     (1U << 1)
@@ -47,6 +49,9 @@
 #define CAP_VFS     (1U << 3)
 #define CAP_NET     (1U << 4)
 #define CAP_CGROUP2 (1U << 5)
+
+/* The image builder writes this name into the image when it finds it in this program. */
+__attribute__((used)) static const char GROUP_HOME[] = "cran-group-home-v1";
 
 #define CMD_SPAWN     1U
 #define CMD_KILL      2U
@@ -193,6 +198,9 @@ struct child_slot {
     pid_t pid;
     char home_dir[128];
     char cgroup_dir[128];
+    int exited;
+    int code;
+    uint64_t kill_at_us; /* 0: nobody asked it to end */
 };
 
 static struct child_slot g_children[MAX_APPS];
@@ -566,10 +574,20 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         return;
     }
 
+    /* launch.sh mounts the saved home of the group. A temporary folder in its place loses files. */
+    int saved_home = (req->flags & SPAWN_FLAG_DIR_HOME) != 0;
     char home_dir[128];
     snprintf(home_dir, sizeof(home_dir), "/tmp/zygote/app-%u/home", req->app_id);
-    mkdir_p_simple(home_dir, 0700);
-    chown(home_dir, 1000, 1000);
+    if (saved_home) {
+        struct stat home, tmp;
+        if (stat("/tmp/home", &home) != 0 || stat("/tmp", &tmp) != 0 || home.st_dev == tmp.st_dev) {
+            send_event(EVT_ERROR, req->app_id, (uint64_t)(-ENODEV), 0, "the saved home is missing");
+            return;
+        }
+    } else {
+        mkdir_p_simple(home_dir, 0700);
+        chown(home_dir, 1000, 1000);
+    }
 
     char x11_marker[140];
     snprintf(x11_marker, sizeof(x11_marker), "/mnt/apps/%s.x11", req->program);
@@ -612,16 +630,9 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         apply_child_cgroup(req->app_id, req->mem_limit_mib, cg, sizeof(cg));
 
         /* Private per-app mount namespace so each container sees only its home & mounts. */
-        if (unshare(CLONE_NEWNS) == 0) {
-            (void)mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
-            if ((req->flags & SPAWN_FLAG_DIR_HOME) != 0 && access("/run/cranos-vfs/home", R_OK) == 0) {
-                (void)mount("/run/cranos-vfs/home", "/tmp/home", NULL, MS_BIND, NULL);
-            } else {
-                (void)mount(home_dir, "/tmp/home", NULL, MS_BIND, NULL);
-            }
-        }
-
-        if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
+        if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
+            (!saved_home && mount(home_dir, "/tmp/home", NULL, MS_BIND, NULL) != 0) ||
+            setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) {
             int e = errno ? errno : EPERM;
             ssize_t wr = write(err_pipe[1], &e, sizeof(e));
             (void)wr;
@@ -725,6 +736,7 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
     }
 
     uint32_t spawn_us = (uint32_t)(monotonic_us() - t0);
+    memset(&g_children[slot], 0, sizeof(g_children[slot]));
     g_children[slot].active = 1;
     g_children[slot].app_id = req->app_id;
     g_children[slot].pid = pid;
@@ -733,58 +745,61 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
     send_event(EVT_SPAWNED, req->app_id, (uint64_t)pid, spawn_us, NULL);
 }
 
-static void reap_children(void) {
+/* Asks an application to end. reap_children() kills what is left after the time. */
+static void stop_child(struct child_slot *c) {
+    kill(-c->pid, SIGTERM);
+    c->kill_at_us = monotonic_us() + APP_STOP_US;
+}
+
+static void finish_child(struct child_slot *c) {
+    c->active = 0;
+    if (c->cgroup_dir[0] != '\0') {
+        rmdir(c->cgroup_dir);
+    }
+    wl_ctl_del_launch(c->app_id);
+    char ctx_path[128];
+    snprintf(ctx_path, sizeof(ctx_path), "/run/cranos-zygote/run-%u.env", c->app_id);
+    unlink(ctx_path);
+    send_event(EVT_EXITED, c->app_id, (uint64_t)(int64_t)c->code, 0, NULL);
+}
+
+/* An application ends with its first process. The rest of its process group gets time to write its
+ * files. The host may stop the guest after the last exit event. */
+static int reap_children(void) {
     int status = 0;
     pid_t pid;
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
         for (int i = 0; i < MAX_APPS; i++) {
-            if (g_children[i].active && g_children[i].pid == pid) {
-                int code = WIFEXITED(status) ? WEXITSTATUS(status) : (128 + WTERMSIG(status));
-                uint32_t aid = g_children[i].app_id;
-                g_children[i].active = 0;
-                if (g_children[i].cgroup_dir[0] != '\0') {
-                    rmdir(g_children[i].cgroup_dir);
-                }
-                wl_ctl_del_launch(aid);
-                char ctx_path[128];
-                snprintf(ctx_path, sizeof(ctx_path), "/run/cranos-zygote/run-%u.env", aid);
-                unlink(ctx_path);
-                send_event(EVT_EXITED, aid, (uint64_t)(int64_t)code, 0, NULL);
+            struct child_slot *c = &g_children[i];
+            if (c->active && c->pid == pid) {
+                c->code = WIFEXITED(status) ? WEXITSTATUS(status) : (128 + WTERMSIG(status));
+                c->exited = 1;
+                if (c->kill_at_us == 0) stop_child(c);
                 break;
             }
         }
     }
+    int active = 0;
+    for (int i = 0; i < MAX_APPS; i++) {
+        struct child_slot *c = &g_children[i];
+        if (!c->active) continue;
+        if (c->exited && kill(-c->pid, 0) != 0) {
+            finish_child(c);
+            continue;
+        }
+        active++;
+        if (c->kill_at_us != 0 && monotonic_us() >= c->kill_at_us) {
+            kill(-c->pid, SIGKILL);
+            c->kill_at_us = UINT64_MAX;
+        }
+    }
+    return active;
 }
 
 static void handle_kill(uint32_t app_id) {
     for (int i = 0; i < MAX_APPS; i++) {
         if (g_children[i].active && g_children[i].app_id == app_id) {
-            pid_t target = g_children[i].pid;
-            kill(-target, SIGTERM);
-            int status = 0;
-            int reaped = 0;
-            for (int w = 0; w < 10; w++) {
-                if (waitpid(target, &status, WNOHANG) == target) {
-                    reaped = 1;
-                    break;
-                }
-                struct timespec ts = {0, 10000000}; /* 10 ms */
-                nanosleep(&ts, NULL);
-            }
-            if (!reaped) {
-                kill(-target, SIGKILL);
-                (void)waitpid(target, &status, 0);
-            }
-            int code = WIFEXITED(status) ? WEXITSTATUS(status) : (128 + WTERMSIG(status));
-            g_children[i].active = 0;
-            if (g_children[i].cgroup_dir[0] != '\0') {
-                rmdir(g_children[i].cgroup_dir);
-            }
-            wl_ctl_del_launch(app_id);
-            char ctx_path[128];
-            snprintf(ctx_path, sizeof(ctx_path), "/run/cranos-zygote/run-%u.env", app_id);
-            unlink(ctx_path);
-            send_event(EVT_EXITED, app_id, (uint64_t)(int64_t)code, 0, NULL);
+            stop_child(&g_children[i]);
             return;
         }
     }
@@ -792,10 +807,14 @@ static void handle_kill(uint32_t app_id) {
 
 static void shutdown_all(void) {
     for (int i = 0; i < MAX_APPS; i++) {
-        if (g_children[i].active) {
-            kill(-g_children[i].pid, SIGTERM);
-        }
+        if (g_children[i].active) stop_child(&g_children[i]);
     }
+    uint64_t end = monotonic_us() + APP_STOP_US + 1000000ULL;
+    while (reap_children() > 0 && monotonic_us() < end) {
+        struct timespec ts = {0, 5000000}; /* 5 ms */
+        nanosleep(&ts, NULL);
+    }
+    sync();
     if (g_wm_pid > 0) kill(g_wm_pid, SIGTERM);
     if (g_xwayland_pid > 0) kill(g_xwayland_pid, SIGTERM);
     if (g_wl_pid > 0) kill(g_wl_pid, SIGTERM);
@@ -807,6 +826,8 @@ static void shutdown_all(void) {
 
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    /* Collect the processes that outlive the first process of an application. */
+    (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     mkdir_p_simple("/tmp/zygote", 0755);
     mkdir_p_simple("/tmp/home", 0700);
     chown("/tmp/home", 1000, 1000);

@@ -293,6 +293,8 @@ pub fn target_note(target: &ContainerProfile, profiles: &[ContainerProfile]) -> 
     }
     if !target.shared {
         note.push_str(" The application gets its own session and its own home.");
+    } else if target.home_dir.is_some() {
+        note.push_str(" The applications of this container use one home.");
     }
     note
 }

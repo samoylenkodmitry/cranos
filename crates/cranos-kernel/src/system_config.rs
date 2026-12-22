@@ -329,21 +329,23 @@ pub fn discover_storage_snapshot() -> StorageSnapshot {
 /// Inserts a new container (`index = None`) or updates an existing container (`index = Some(i)`)
 /// in `/esp/EFI/cranos/LINUX.CFG` and reloads the live catalog immediately.
 pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), String> {
-    let mut next: Vec<Entry> = live_window::catalog().to_vec();
+    let catalog = live_window::catalog();
+    let mut next: Vec<Entry> = catalog.to_vec();
     match index {
+        Some(idx) if idx >= next.len() => return Err("container index out of range".into()),
         Some(idx) => {
-            let current = next.get_mut(idx).ok_or("container index out of range")?;
-            // Focus and file delivery find the running guest by this index.
-            // Only its display label can change while it owns the slot.
-            if live_window::is_app_running(idx) {
-                current.label.clone_from(&entry.label);
-                if *current != entry {
+            cranos_runtime::linux_app::replace_entry(&mut next, idx, entry);
+            // Focus and file delivery find the running guest by its index. Only the display label
+            // can change while a guest uses the row. A new home also changes the other rows of the
+            // group.
+            for (i, (old, new)) in catalog.iter().zip(&next).enumerate() {
+                let mut old = old.clone();
+                old.label.clone_from(&new.label);
+                if old != *new && live_window::is_in_use(i) {
                     return Err(String::from(
                         "Stop the running container before changing its program or settings",
                     ));
                 }
-            } else {
-                *current = entry;
             }
         }
         None => next.push(entry),

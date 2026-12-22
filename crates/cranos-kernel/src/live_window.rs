@@ -103,7 +103,7 @@ pub fn save_catalog_edit(
     removed_index: Option<usize>,
 ) -> Result<Arc<[linux_app::Entry]>, String> {
     if let Some(rm) = removed_index
-        && is_app_running(rm)
+        && is_in_use(rm)
     {
         return Err(String::from(
             "Stop the running container before removing it from LINUX.CFG",
@@ -132,6 +132,15 @@ pub fn save_catalog_edit(
 
 pub fn is_app_running(index: usize) -> bool {
     windows().items.iter().any(|w| w.app == Some(index))
+}
+
+/// Returns `true` when a guest uses catalog entry `index`, alone or for all applications of its home.
+pub fn is_in_use(index: usize) -> bool {
+    is_app_running(index)
+        || catalog().get(index).is_some_and(|entry| {
+            crate::zygote_bridge::find_home_host(entry).is_some()
+                || crate::zygote_bridge::is_member_running(entry)
+        })
 }
 
 /// Returns the foreground-most active [`Binding`] for catalog entry `index`, if running.
@@ -2006,12 +2015,12 @@ impl Lease {
         })
     }
 
-    pub fn shared_group(instance: u64, title: String) -> Result<Self, &'static str> {
+    pub fn shared_group(instance: u64, title: String, saved: bool) -> Result<Self, &'static str> {
         Self::open(OpenSpec {
             instance,
             origin: None,
             app: None,
-            saved: false,
+            saved,
             shared_title: Some(title),
             profile_id: None,
             profile_program: None,
@@ -2039,12 +2048,13 @@ impl Lease {
         title: String,
         profile_id: String,
         program: String,
+        saved: bool,
     ) -> Result<Self, &'static str> {
         Self::open(OpenSpec {
             instance,
             origin: None,
             app: None,
-            saved: false,
+            saved,
             shared_title: Some(title),
             profile_id: Some(profile_id),
             profile_program: Some(program),
@@ -2155,6 +2165,22 @@ impl Lease {
         Ok(Self(id, None))
     }
 
+    /// Gives the window of a group host to one application.
+    pub fn set_application(
+        &self,
+        index: Option<usize>,
+        entry: &linux_app::Entry,
+        profile_id: Option<String>,
+    ) {
+        let mut slots = windows();
+        if let Some(w) = slots.items.iter_mut().find(|w| w.channel.id == self.0) {
+            w.app = index;
+            w.shared_title = index.is_none().then(|| entry.label.clone());
+            w.profile_program = index.is_none().then(|| String::from(entry.program()));
+            w.profile_id = profile_id;
+        }
+    }
+
     pub fn failed(&mut self, result: &str) {
         self.1 = Some(
             result
@@ -2192,15 +2218,26 @@ pub fn active_binding() -> Option<Binding> {
     windows().items.last().map(|w| w.channel.id)
 }
 
-static PENDING_HIBERNATE_CLOSES: crate::sync::SpinMutex<Vec<(u64, u64, bool, u64)>> =
+static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(u64, u64, bool, u64)>> =
     crate::sync::SpinMutex::new(Vec::new());
 
-/// Force-closes any guest app whose graceful hibernate-on-close snapshot did not complete
-/// within its deadline (e.g. legacy images without `cranos_snap_wait`).
+/// The supervisor of a group gives its applications 5 seconds to end.
+const GROUP_CLOSE_NS: u64 = 10_000_000_000;
+
+fn close_after(id: Binding, app: bool, wait_ns: u64) {
+    let deadline = crate::cpu::now_nanos().saturating_add(wait_ns);
+    let mut q = PENDING_CLOSES.lock();
+    if !q.iter().any(|e| e.0 == id.surface) {
+        q.push((id.surface, id.instance, app, deadline));
+    }
+}
+
+/// Force-closes any guest that did not end by its deadline: an app without its
+/// hibernate-on-close snapshot (e.g. legacy images without `cranos_snap_wait`) or a group host.
 pub fn poll_pending_closes(now_ns: u64) {
     let mut expired = Vec::new();
     {
-        let mut q = PENDING_HIBERNATE_CLOSES.lock();
+        let mut q = PENDING_CLOSES.lock();
         let mut i = 0;
         while i < q.len() {
             let (surface, instance, app, deadline) = q[i];
@@ -2229,17 +2266,15 @@ pub fn close(surface: u64) {
     if let Some((id, app, frames)) = target {
         if id.instance == 0 {
             crate::remote_window::close_active(true);
+        } else if crate::zygote_bridge::request_shutdown(id) {
+            close_after(id, app, GROUP_CLOSE_NS);
         } else if app
             && frames > 0
             && !crate::zygote_bridge::is_zygote_host(id)
             && (crate::svm_smp::request_app_snapshot_by_surface(surface, true)
                 || crate::svm::request_single_vcpu_snapshot_by_surface(surface, true))
         {
-            let deadline = crate::cpu::now_nanos().saturating_add(2_000_000_000);
-            let mut q = PENDING_HIBERNATE_CLOSES.lock();
-            if !q.iter().any(|e| e.0 == surface) {
-                q.push((surface, id.instance, app, deadline));
-            }
+            close_after(id, app, 2_000_000_000);
         } else {
             crate::tools::close_guest(id.instance, app);
         }
@@ -2258,6 +2293,8 @@ pub fn close_binding(binding: Binding) -> bool {
     };
     if binding.instance == 0 {
         crate::remote_window::close_active(true);
+    } else if crate::zygote_bridge::request_shutdown(binding) {
+        close_after(binding, app, GROUP_CLOSE_NS);
     } else {
         crate::tools::close_guest(binding.instance, app);
     }

@@ -7822,7 +7822,7 @@ pub async fn run_zygote_group_vm(
     .and_then(|e| e.with_policy(true, Vec::new(), Some(String::from(group))))
     .map_err(String::from)?;
     let host_caps = cranos_runtime::zygote::ZygoteHostCaps::from_entry(&entry);
-    let _guard = crate::zygote_bridge::register_group_vm(group, image, id, host_caps)?;
+    let _guard = crate::zygote_bridge::register_group_vm(group, image, id, host_caps, false)?;
     run_installed_with_handoff(&entry, id, None).await
 }
 

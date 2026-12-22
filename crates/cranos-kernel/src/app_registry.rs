@@ -454,6 +454,12 @@ pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     refresh()
 }
 
+/// Returns `true` when `entry` must run in one guest with the other applications of its container.
+pub fn shares_home(entry: &cranos_runtime::linux_app::Entry) -> bool {
+    let (profiles, apps, _) = snapshot();
+    cranos_runtime::app_model::shares_home(entry, &profiles, &apps)
+}
+
 /// Lists sorted real app program names installed inside container image `image` (excluding demos/combos),
 /// used by the in-container app icon bar (`#14`) so users can relaunch closed apps or launch sibling apps.
 pub fn programs_for_image(image: &str) -> Vec<(String, String)> {

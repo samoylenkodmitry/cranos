@@ -13,7 +13,9 @@ use alloc::vec::Vec;
 
 use crate::clipboard::ClipboardPolicy;
 use crate::linux_app::{Entry, OpenVrRuntime};
+use crate::guest_net::{Ports, VrPeerGrant};
 use crate::render::Backend;
+use crate::vfs_bridge::ContainerMount;
 
 pub const ZYGOTE_MAGIC: u32 = 0x5A59_4731; // "ZYG1"
 pub const ZYGOTE_HEADER_BYTES: usize = 24;
@@ -309,12 +311,18 @@ pub struct ZygoteAppRecord {
     pub state: ZygoteAppState,
 }
 
+impl ZygoteAppRecord {
+    fn is_active(&self) -> bool {
+        matches!(self.state, ZygoteAppState::Spawning | ZygoteAppState::Running)
+    }
+}
+
 /// Exact VM-level capabilities and policy active on a running warm shared Zygote host VM.
 ///
 /// A launch entry may reuse a warm host ONLY when every VM-level capability matches the
 /// running host exactly, because per-process env flags inside the guest cannot revoke
 /// VM-level devices, network access, clipboard policy, or VFS grant permissions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZygoteHostCaps {
     pub web: bool,
     pub audio: bool,
@@ -325,6 +333,10 @@ pub struct ZygoteHostCaps {
     pub nvenc: bool,
     pub vrbus: bool,
     pub openvr: Option<OpenVrRuntime>,
+    pub extra: Option<Ports>,
+    pub vr_grant: Option<VrPeerGrant>,
+    pub home_dir: Option<String>,
+    pub mounts: Vec<ContainerMount>,
 }
 
 impl Default for ZygoteHostCaps {
@@ -339,6 +351,10 @@ impl Default for ZygoteHostCaps {
             nvenc: false,
             vrbus: false,
             openvr: None,
+            extra: None,
+            vr_grant: None,
+            home_dir: None,
+            mounts: Vec::new(),
         }
     }
 }
@@ -355,6 +371,10 @@ impl ZygoteHostCaps {
             nvenc: entry.nvenc,
             vrbus: entry.vrbus,
             openvr: entry.openvr,
+            extra: entry.extra,
+            vr_grant: entry.vr_grant,
+            home_dir: entry.home_dir.clone(),
+            mounts: entry.mounts.clone(),
         }
     }
 
@@ -374,6 +394,10 @@ pub struct ZygoteGroupTable {
     pub capabilities: u32,
     pub total_spawns: u64,
     pub last_spawn_us: u32,
+    /// The host starts for an application and ends with the last one. Its queue is open before the
+    /// guest is ready.
+    pub on_demand: bool,
+    closing: bool,
     next_app_id: u32,
     queue: Vec<ZygoteCommand>,
     apps: Vec<ZygoteAppRecord>,
@@ -399,6 +423,8 @@ impl ZygoteGroupTable {
             capabilities: 0,
             total_spawns: 0,
             last_spawn_us: 0,
+            on_demand: false,
+            closing: false,
             next_app_id: 1,
             queue: Vec::new(),
             apps: Vec::new(),
@@ -410,11 +436,25 @@ impl ZygoteGroupTable {
         self.capabilities = capabilities;
     }
 
+    /// Stops the guest. It takes no more applications.
+    pub fn begin_shutdown(&mut self) {
+        if !self.closing {
+            self.closing = true;
+            self.queue.clear();
+            self.enqueue_shutdown();
+        }
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    pub fn is_running(&self, program: &str) -> bool {
+        self.apps.iter().any(|a| a.program == program && a.is_active())
+    }
+
     pub fn active_app_count(&self) -> usize {
-        self.apps
-            .iter()
-            .filter(|a| matches!(a.state, ZygoteAppState::Spawning | ZygoteAppState::Running))
-            .count()
+        self.apps.iter().filter(|a| a.is_active()).count()
     }
 
     pub fn apps(&self) -> &[ZygoteAppRecord] {
@@ -489,7 +529,10 @@ impl ZygoteGroupTable {
         wine_workdir: String,
         wine_args: String,
     ) -> Result<u32, &'static str> {
-        if !self.ready {
+        if self.closing {
+            return Err("The container closes now. Try again in a few seconds.");
+        }
+        if !self.ready && !self.on_demand {
             return Err("zygote group host is not ready");
         }
         if self.active_app_count() >= MAX_ZYGOTE_APPS_PER_GROUP {
@@ -559,6 +602,14 @@ impl ZygoteGroupTable {
 
     /// Applies a lifecycle event reported by `cranos_zygote` via `HC_ZYGOTE_EVENT`.
     pub fn apply_event(&mut self, event: &ZygoteEvent) -> bool {
+        let known = self.record_event(event);
+        if self.on_demand && self.active_app_count() == 0 {
+            self.begin_shutdown();
+        }
+        known
+    }
+
+    fn record_event(&mut self, event: &ZygoteEvent) -> bool {
         match event {
             ZygoteEvent::Spawned {
                 app_id,

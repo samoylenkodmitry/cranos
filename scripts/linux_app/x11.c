@@ -15,6 +15,11 @@
 #include "frame_probe.h"
 #include "desktop_mirror.h"
 
+static int is_app_window(const XWindowAttributes *attr) {
+    return attr->map_state == IsViewable && !attr->override_redirect &&
+           attr->width >= 64 && attr->height >= 64;
+}
+
 #ifndef CRANOS_X11_TEST
 #include "clipboard_wire.h"
 #define HC_SURFACE_META 0xc4a00021ULL
@@ -296,8 +301,7 @@ static void x11_sync_surface_meta(Display *d, Window root, Atom a_motif,
         XWindowAttributes attr;
         if (!XGetWindowAttributes(d, children[i], &attr))
             continue;
-        if (attr.map_state != IsViewable || attr.override_redirect ||
-            attr.width < 64 || attr.height < 64)
+        if (!is_app_window(&attr))
             continue;
         int csd = 0;
         if (a_motif != None) {
@@ -344,6 +348,42 @@ static int x11_error(Display *d, XErrorEvent *error) {
         fprintf(stderr, "X11 error %u, request %u.%u, resource %#lx\n", error->error_code,
                 error->request_code, error->minor_code, error->resourceid);
     return 0;
+}
+
+// Shows the lowest window. A window manager must do this itself, because it
+// decides the order and the keyboard focus of its windows.
+static void next_window(Display *d, Window root) {
+    Atom type = None;
+    int format = 0;
+    unsigned long count = 0, rest = 0;
+    unsigned char *list = NULL;
+    XGetWindowProperty(d, root, XInternAtom(d, "_NET_CLIENT_LIST_STACKING", False), 0, 1, False,
+                       XA_WINDOW, &type, &format, &count, &rest, &list);
+    if (type == XA_WINDOW && format == 32 && count) {
+        XEvent ev = {.xclient = {.type = ClientMessage, .window = *(Window *)list, .format = 32}};
+        ev.xclient.message_type = XInternAtom(d, "_NET_ACTIVE_WINDOW", False);
+        ev.xclient.data.l[0] = 2; // The user asks, not an application.
+        XSendEvent(d, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+        XFree(list);
+        return;
+    }
+    if (list)
+        XFree(list);
+    Window r, p, *children = NULL;
+    unsigned n = 0;
+    if (!XQueryTree(d, root, &r, &p, &children, &n))
+        return;
+    for (unsigned i = 0; i < n; ++i) {
+        XWindowAttributes attr;
+        if (!XGetWindowAttributes(d, children[i], &attr) || !is_app_window(&attr))
+            continue;
+        XRaiseWindow(d, children[i]);
+        // Without a window manager the keys go to the window below the pointer.
+        XWarpPointer(d, None, children[i], 0, 0, 0, 0, attr.width / 2, attr.height / 2);
+        break;
+    }
+    if (children)
+        XFree(children);
 }
 
 static int run_x11(const char *ctl_fifo, const char *first_frame) {
@@ -511,7 +551,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                 }
                 break;
             case 8:
-                if (b == 0 && ctl_fifo) {
+                if (b)
+                    next_window(d, root);
+                else if (ctl_fifo) {
                     int cfd = open(ctl_fifo, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
                     if (cfd >= 0) {
                         char msg[32];

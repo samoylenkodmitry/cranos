@@ -1,6 +1,8 @@
 // Run on a private Xvfb. A client destroys its window while the real bridge
-// reads the window list. The bridge must keep the session alive.
+// reads the window list. The bridge must keep the session alive. Then the host
+// asks for the next window.
 #include <X11/Xlib.h>
+#include <X11/keysym.h>
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +21,9 @@ static Display *client;
 static Window stable, victim;
 static unsigned scans, lost_before_attributes, lost_before_property;
 static uint64_t reported_windows, reported_flags;
+static Window covered, cover;
+static unsigned keycode;
+static unsigned switches;
 
 static Window window(int x) {
     Window w = XCreateSimpleWindow(client, DefaultRootWindow(client), x, 0, 100, 100, 0, 0, 0x1122cc);
@@ -61,6 +66,15 @@ static Status window_attributes(Display *d, Window w, XWindowAttributes *attr) {
     return ok;
 }
 
+static Window top_window(void) {
+    Window root, parent, *children, top;
+    unsigned n;
+    assert(XQueryTree(client, DefaultRootWindow(client), &root, &parent, &children, &n) && n);
+    top = children[n - 1];
+    XFree(children);
+    return top;
+}
+
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     (void)stride;
     if (op == HC_SURFACE_META) {
@@ -70,7 +84,52 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     if (scans == 6) {
         assert(lost_before_attributes == 1 && lost_before_property == 1);
         puts("PASS window count and decorations after destruction during either lookup");
-        exit(0);
+        XDestroyWindow(client, stable);
+        XDestroyWindow(client, victim);
+        covered = window(0);
+        cover = window(0);
+        // The last pointer position is outside the lower window.
+        XMoveWindow(client, cover, 50, 0);
+        XSelectInput(client, covered, KeyPressMask);
+        XSelectInput(client, cover, KeyPressMask);
+        XWarpPointer(client, None, cover, 0, 0, 0, 0, 90, 50);
+        keycode = XKeysymToKeycode(client, XK_a);
+        XSync(client, False);
+        assert(top_window() == cover);
+        ++scans;
+    }
+    // Every event poll sends one "Next Window".
+    if (scans > 6 && op == 0xc4a00002ULL) {
+        XSync(client, False);
+        if (switches && switches < 3) {
+            Window top = switches & 1 ? covered : cover;
+            XEvent key;
+            assert(top_window() == top);
+            XTestFakeKeyEvent(client, keycode, True, 0);
+            XTestFakeKeyEvent(client, keycode, False, 0);
+            XSync(client, False);
+            assert(XCheckTypedEvent(client, KeyPress, &key) && key.xkey.window == top);
+        }
+        if (switches == 2) {
+            puts("PASS the next window comes to the top and gets the keys");
+            // A window manager lists its windows. It gets a request instead.
+            Window list[2] = {covered, cover};
+            XSelectInput(client, DefaultRootWindow(client), SubstructureNotifyMask);
+            XChangeProperty(client, DefaultRootWindow(client),
+                            XInternAtom(client, "_NET_CLIENT_LIST_STACKING", False), XA_WINDOW, 32,
+                            PropModeReplace, (const unsigned char *)list, 2);
+            XSync(client, False);
+        }
+        XEvent ev;
+        if (switches == 3) {
+            assert(XCheckTypedEvent(client, ClientMessage, &ev));
+            assert(ev.xclient.window == covered && ev.xclient.data.l[0] == 2);
+            assert(ev.xclient.message_type == XInternAtom(client, "_NET_ACTIVE_WINDOW", False));
+            puts("PASS the window manager gets the request for the lowest window");
+            exit(0);
+        }
+        ++switches;
+        return 8ULL << 48 | 1;
     }
     return 0;
 }

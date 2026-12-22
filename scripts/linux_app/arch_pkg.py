@@ -438,6 +438,10 @@ def _append_home_to_row(row: str, home: str) -> str:
     return f"{image} {spec}+home={home} {label}"
 
 
+# CranOS gives the row after this line the saved home of its share group.
+GROUP_HOME_LINE = "#group-home\n"
+
+
 def merge_catalog(
     existing_text: str,
     new_row: str,
@@ -452,11 +456,15 @@ def merge_catalog(
         raise ValueError("clear_home cannot be combined with an explicit home binding")
 
     parsed_existing: list[tuple[str, tuple[str, str, str | None, bool, str | None, str, str | None]]] = []
+    mark = ""
     for raw in existing_text.splitlines():
         line = raw.strip()
+        if line == GROUP_HOME_LINE.strip():
+            mark = GROUP_HOME_LINE
         if not line or line.startswith("#"):
             continue
-        parsed_existing.append((line, _entry_identity(line)))
+        parsed_existing.append((mark + line, _entry_identity(line)))
+        mark = ""
 
     effective_row = " ".join(_split_catalog_row(new_row))
     effective_home = n_home

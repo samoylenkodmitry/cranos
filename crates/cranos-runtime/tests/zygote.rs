@@ -1,7 +1,7 @@
 use cranos_runtime::zygote::{
     CAP_CGROUP2, CAP_VENUS, CAP_VFS, CAP_WAYLAND, CAP_X11, EVT_EXITED, EVT_SPAWNED,
     MAX_ZYGOTE_APPS_PER_GROUP, SPAWN_FLAG_DIR_HOME, SPAWN_FLAG_WAYLAND, ZYGOTE_MAGIC,
-    ZygoteAppState, ZygoteCommand, ZygoteEvent, ZygoteGroupTable, decode_command, decode_event,
+    ZygoteAppState, ZygoteCommand, ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_command, decode_event,
     encode_command,
 };
 
@@ -169,7 +169,6 @@ fn zygote_host_caps_captures_vm_policy_and_rejects_mismatched_entries() {
     use cranos_runtime::clipboard::ClipboardPolicy;
     use cranos_runtime::linux_app::Entry;
     use cranos_runtime::render::Backend;
-    use cranos_runtime::zygote::ZygoteHostCaps;
 
     let host_entry = Entry::new(
         String::from("shared_chrome_keepassxc"),
@@ -208,4 +207,62 @@ fn zygote_host_caps_captures_vm_policy_and_rejects_mismatched_entries() {
     let mut auto_clip = host_entry.clone();
     auto_clip.clipboard_policy = ClipboardPolicy::Auto;
     assert!(!grp.host_caps.matches_entry(&auto_clip));
+}
+
+#[test]
+fn a_host_on_demand_queues_early_and_ends_with_its_last_application() {
+    let host = |on_demand| {
+        let mut table = ZygoteGroupTable::new(String::from("work"), String::from("pkg_a"), 1);
+        table.on_demand = on_demand;
+        table
+    };
+    let spawn = |table: &mut ZygoteGroupTable, program: &str| {
+        table.enqueue_spawn(7, None, program.into(), program.into(), SPAWN_FLAG_DIR_HOME, 0,
+            String::from("/vol0/homes/a"), String::new(), String::new())
+    };
+    let exited = |app_id| ZygoteEvent::Exited { app_id, exit_code: 0 };
+    let spawned = |app_id| ZygoteEvent::Spawned { app_id, guest_pid: 1, spawn_us: 1 };
+
+    // Two launches arrive before the guest is ready.
+    let mut table = host(true);
+    let one = spawn(&mut table, "one").unwrap();
+    let two = spawn(&mut table, "two").unwrap();
+    assert!(table.is_running("two") && !table.is_running("three"));
+    table.mark_ready(CAP_X11);
+    for id in [one, two] {
+        assert!(matches!(table.pop_command(), Some(ZygoteCommand::Spawn { app_id, .. }) if app_id == id));
+        table.apply_event(&spawned(id));
+    }
+    // The end of one application leaves the other one alone.
+    table.apply_event(&exited(one));
+    assert!(!table.is_closing() && table.pop_command().is_none() && table.is_running("two"));
+    table.apply_event(&exited(two));
+    assert_eq!(table.pop_command(), Some(ZygoteCommand::Shutdown));
+    assert!(table.is_closing() && spawn(&mut table, "one").is_err());
+    assert_eq!(table.pop_command(), None);
+
+    // A close during the start drops the waiting launches.
+    let mut table = host(true);
+    spawn(&mut table, "one").unwrap();
+    table.begin_shutdown();
+    table.begin_shutdown();
+    assert_eq!(table.pop_command(), Some(ZygoteCommand::Shutdown));
+    assert_eq!(table.pop_command(), None);
+
+    // The guest also ends when no application started.
+    let mut table = host(true);
+    let id = spawn(&mut table, "one").unwrap();
+    table.pop_command();
+    table.apply_event(&ZygoteEvent::Error { app_id: id, errno: -2, message: "missing app script".into() });
+    assert_eq!(table.pop_command(), Some(ZygoteCommand::Shutdown));
+
+    // A host from the API stays open without an application.
+    let mut table = host(false);
+    assert!(spawn(&mut table, "one").is_err());
+    table.mark_ready(CAP_X11);
+    let id = spawn(&mut table, "one").unwrap();
+    table.pop_command();
+    table.apply_event(&spawned(id));
+    table.apply_event(&exited(id));
+    assert!(!table.is_closing() && table.pop_command().is_none());
 }

@@ -1392,7 +1392,7 @@ fn valid_ident(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
-fn nested_parse_super(file: &mut OpenFile) -> Option<Ext4Super> {
+fn nested_parse_super(file: &mut crate::svm_mmio::GuestDiskFile) -> Option<Ext4Super> {
     let mut sb = [0u8; 1024];
     if file.read_at(1024, &mut sb).ok()? != 1024 {
         return None;
@@ -1428,7 +1428,7 @@ fn nested_parse_super(file: &mut OpenFile) -> Option<Ext4Super> {
     })
 }
 
-fn nested_read_inode(file: &mut OpenFile, sb: &Ext4Super, ino: u32) -> Option<Inode> {
+fn nested_read_inode(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, ino: u32) -> Option<Inode> {
     if ino == 0 {
         return None;
     }
@@ -1469,7 +1469,7 @@ fn nested_read_inode(file: &mut OpenFile, sb: &Ext4Super, ino: u32) -> Option<In
     })
 }
 
-fn nested_read_dir_bytes(file: &mut OpenFile, sb: &Ext4Super, inode: &Inode) -> Option<Vec<u8>> {
+fn nested_read_dir_bytes(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, inode: &Inode) -> Option<Vec<u8>> {
     if !inode.is_dir() {
         return None;
     }
@@ -1516,7 +1516,7 @@ fn nested_read_dir_bytes(file: &mut OpenFile, sb: &Ext4Super, inode: &Inode) -> 
     }
 }
 
-fn nested_list_dir(file: &mut OpenFile, sb: &Ext4Super, dir_ino: u32) -> Option<Vec<(String, u32)>> {
+fn nested_list_dir(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, dir_ino: u32) -> Option<Vec<(String, u32)>> {
     let inode = nested_read_inode(file, sb, dir_ino)?;
     let data = nested_read_dir_bytes(file, sb, &inode)?;
     let mut out = Vec::new();
@@ -1552,7 +1552,7 @@ fn inspect_container_image(
     path: String,
     size_bytes: u64,
 ) -> Option<DiscoveredContainerImage> {
-    let mut file = OpenFile::open(&path).ok()?;
+    let mut file = crate::svm_mmio::GuestDiskFile::Ext4(OpenFile::open(&path).ok()?);
     let sb = nested_parse_super(&mut file)?;
     let root = nested_list_dir(&mut file, &sb, ROOT_INO)?;
     let apps_ino = root.iter().find(|(n, _)| n == "apps").map(|(_, i)| *i);
@@ -1618,7 +1618,7 @@ pub fn container_image_has_vfs_ro(disk_path: &str) -> bool {
 
 /// Returns true when the root directory of a container image has an entry called `file_name`.
 pub fn container_image_has_root_file(disk_path: &str, file_name: &str) -> bool {
-    let Ok(mut file) = OpenFile::open(disk_path) else {
+    let Ok(mut file) = crate::svm_mmio::GuestDiskFile::open(disk_path) else {
         return false;
     };
     let Some(sb) = nested_parse_super(&mut file) else {

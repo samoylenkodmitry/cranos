@@ -3596,8 +3596,8 @@ impl VmExecState<'_> {
                         let dyn_npt = &mut self.dynamic_npt;
                         let vmcb_clean = &mut self.vmcb_clean;
                         let mut ensure_ram = |gpa: u64, len: usize| {
-                            if let Some(npt) = dyn_npt.as_mut() {
-                                let _ = npt.ensure_ram_range_writable_with(
+                            dyn_npt.as_mut().is_none_or(|npt| {
+                                npt.ensure_ram_range_writable_with(
                                     gpa,
                                     len,
                                     || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
@@ -3605,8 +3605,8 @@ impl VmExecState<'_> {
                                         unsafe { wr_u8(v, VMCB_TLB_CONTROL, 1) };
                                         *vmcb_clean &= !VMCB_CLEAN_NP;
                                     },
-                                );
-                            }
+                                ).is_ok()
+                            })
                         };
                         unsafe {
                             crate::svm_mmio::emulate_npf_with_ram(

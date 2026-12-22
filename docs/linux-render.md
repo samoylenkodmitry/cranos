@@ -36,6 +36,8 @@ The `render` field of `GET /vm/window` reports the selected backend and command 
 
 ## Ownership
 
-The [host queue](../crates/cranos-kernel/src/svm_mmio/render_queue.rs) implements device 16 at `0xd0003000` on IRQ 7. It uses the [virtio GPU control protocol](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html). The VM stops during a request. The host copies command bytes before any write to guest RAM. The [decoder](../crates/cranos-runtime/src/render.rs) bounds each VM to eight contexts and eight textures. Each texture holds at most 256 KiB. The decoder accepts only a full level-zero clear on a texture attached to the caller. It validates the guest pages before readback.
+The [host queue](../crates/cranos-kernel/src/svm_mmio/render_queue.rs) implements device 16 at `0xd0003000` on IRQ 7. It uses the [virtio GPU control protocol](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html). The host copies command bytes before it writes a reply or pixels. The [decoder](../crates/cranos-runtime/src/render.rs) bounds each VM to eight contexts and eight textures. Each texture holds at most 256 KiB. The decoder accepts only a full level-zero clear on a texture attached to the caller.
+
+The queue uses guest physical addresses for both contiguous and sparse guest RAM. The host makes the used ring and the reply buffer private before it runs the command. A readback resolves every texture page against the current mappings before it writes the first pixel. A failed page allocation returns an error with the original fence if the reply buffer is writable.
 
 The driver owns a 256 KiB VRAM allocation. The guest supplies no GPU addresses or native command buffers. The driver waits for the graphics semaphore and downloads the result. A failed comparison stops further submissions and readback on that device. Closing the guest drops its resource table. The desktop keeps the physical display.

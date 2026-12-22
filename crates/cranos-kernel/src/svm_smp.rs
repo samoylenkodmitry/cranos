@@ -806,33 +806,35 @@ impl<'a> SmpShared<'a> {
         self.sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
     }
 
-    fn ensure_ram_mapped(&self, gpa: u64, len: usize) {
+    fn ensure_ram_mapped(&self, gpa: u64, len: usize) -> bool {
         if self.cow_active.load(Ordering::Acquire) {
             let mut upgraded = false;
-            {
+            let writable = {
                 let mut guard = self.npt.lock();
-                if let Some(npt) = guard.as_mut() {
-                    let _ = npt.ensure_ram_range_writable_with(
+                guard.as_mut().is_some_and(|npt| {
+                    npt.ensure_ram_range_writable_with(
                         gpa,
                         len,
                         || self.alloc_sparse_frame(),
                         || {
                             upgraded = true;
                         },
-                    );
-                }
-            }
+                    ).is_ok()
+                })
+            };
             if upgraded {
                 let _ = self.bump_npt_gen(u8::MAX);
             }
-            return;
+            return writable;
         }
         if let Some(ref bm) = self.demand_bitmap
             && !bm.is_range_mapped(gpa, len)
-            && let Some(npt) = self.npt.lock().as_mut()
         {
-            let _ = npt.ensure_ram_range_mapped_with(gpa, len, || self.alloc_sparse_frame());
+            return self.npt.lock().as_mut().is_some_and(|npt| {
+                npt.ensure_ram_range_mapped_with(gpa, len, || self.alloc_sparse_frame()).is_ok()
+            });
         }
+        true
     }
 
     /// Privatizes any read-only CoW snapshot 2 MiB chunks backing guest virtual range `gva..gva+len`
@@ -2503,9 +2505,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             wr_u64(v, SAVE_RAX, rax);
                             wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
                         } else if let Some(ilen) = {
-                            let mut ensure_ram = |gpa: u64, len: usize| {
-                                shared.ensure_ram_mapped(gpa, len);
-                            };
+                            let mut ensure_ram = |gpa: u64, len: usize| shared.ensure_ram_mapped(gpa, len);
                             crate::svm_mmio::emulate_npf_with_ram(
                                 &mut dev.mmio_bus,
                                 &shared.mem,

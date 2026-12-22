@@ -1103,8 +1103,11 @@ impl<'a> MmioBus<'a> {
         gpa: u64,
         val: u32,
         mem: &GuestMemTable,
-        ensure_ram: &mut impl FnMut(u64, usize),
+        prepare_write: &mut impl FnMut(u64, usize) -> bool,
     ) {
+        let ensure_ram = &mut |addr, len| {
+            prepare_write(addr, len);
+        };
         if (STORAGE_PART_MMIO_BASE..STORAGE_PARTS_END).contains(&gpa) {
             let rel = gpa - STORAGE_PART_MMIO_BASE;
             let idx = (rel / STORAGE_PART_MMIO_STRIDE) as usize;
@@ -1225,7 +1228,7 @@ impl<'a> MmioBus<'a> {
                 return;
             }
             if let Some(gpu) = &mut self.render {
-                unsafe { gpu.write((gpa - RENDER_BASE) as u32, val, mem) };
+                unsafe { gpu.write((gpa - RENDER_BASE) as u32, val, mem, prepare_write) };
             }
             return;
         }
@@ -2090,6 +2093,7 @@ pub unsafe fn emulate_npf_access(
 
 /// Emulates a trapped 64-bit guest MMIO instruction, invoking `ensure_ram(gpa, len)` before
 /// host DMA reads/writes into demand-paged guest RAM so lazy NPF zeroing never clobbers DMA.
+/// The callback reports whether the range is private and writable.
 #[expect(clippy::too_many_arguments)]
 pub unsafe fn emulate_npf_with_ram(
     bus: &mut MmioBus<'_>,
@@ -2099,7 +2103,7 @@ pub unsafe fn emulate_npf_with_ram(
     gpa: u64,
     rax: &mut u64,
     regs: &mut GuestRegs,
-    ensure_ram: &mut impl FnMut(u64, usize),
+    ensure_ram: &mut impl FnMut(u64, usize) -> bool,
 ) -> Option<u64> {
     if !MmioBus::handles(gpa) {
         return None;

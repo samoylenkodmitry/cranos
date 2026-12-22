@@ -23,6 +23,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import build as linux_build
+import image_packages
 
 IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 HOME_ID_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
@@ -647,7 +648,10 @@ def collect_package_files(
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pkg", action="append", required=True, metavar="ARCH_OR_AUR_PKG",
+    parser.add_argument("--packages", type=Path, metavar="FILE",
+                        help="list from image_packages.py: every package becomes a part of one image "
+                             "and starts its own application. The catalog row describes the last one")
+    parser.add_argument("--pkg", action="append", metavar="ARCH_OR_AUR_PKG",
                         help="installed Arch or AUR package to containerize (repeatable for add-on packages)")
     parser.add_argument("--out", required=True, type=Path,
                         help="output directory for <image>.img and LINUX.CFG")
@@ -706,6 +710,13 @@ def parse_args(argv=None):
         parser.error("--clear-home requires --replace")
     if args.merge_catalog is not None and not args.merge_catalog.is_file():
         parser.error(f"--merge-catalog file not found: {args.merge_catalog}")
+    if bool(args.packages) == bool(args.pkg):
+        parser.error("pass either --pkg or --packages")
+    if args.packages:
+        if args.member or args.exec_cmd or args.program or args.no_deps:
+            parser.error("--packages cannot be combined with --member, --exec, --program or --no-deps")
+        args.packages = image_packages.parse(args.packages.read_text(encoding="utf-8"))
+        args.pkg = list(args.packages)
     if args.member:
         if len(args.member) < 2:
             parser.error("--member requires at least two apps to form a shared container")
@@ -774,6 +785,31 @@ def finalize_runtime_caches(tree: Path, sysroot: Path = Path("/")) -> None:
             shutil.copy2(src_im, immodules_cache)
 
 
+def package_members(listed, *, sysroot: Path, terminal_argv, x11: bool):
+    """Return (members, packages, label of the last application) for a list of image_packages.py."""
+    members: list[tuple[str, list[str], bool]] = []
+    packages: dict[str, tuple[str, str]] = {}
+    label = ""
+    for package, (source, program) in listed.items():
+        files, _ = collect_package_files([package], include_deps=False, sysroot=sysroot)
+        found = discover_desktop_app(files, root=sysroot, terminal_argv=terminal_argv)
+        if found is None and (program or len(listed) == 1):
+            raise SystemExit(f"The package {package} has no desktop application")
+        label = ""
+        if found:
+            label, argv = found
+            argv = resolve_executable(argv, root=sysroot)
+            if not (sysroot / argv[0].lstrip("/")).exists():
+                raise SystemExit(f"Resolved executable does not exist: {argv[0]}")
+            # A package update can rename its executable. The entry of the user keeps its program name.
+            program = program or sanitize_ident(Path(argv[0]).name, fallback="app")
+            if any(program == other for other, _, _ in members):
+                raise SystemExit(f"Two packages have a program with the name {program}")
+            members.append((program, argv, x11))
+        packages[package] = (source, program)
+    return members, packages, label
+
+
 def build_container(args) -> tuple[Path, str]:
     sysroot = getattr(args, "sysroot", Path("/")) or Path("/")
     prebuilt_dir = getattr(args, "prebuilt_dir", None)
@@ -782,7 +818,12 @@ def build_container(args) -> tuple[Path, str]:
     )
     terminal_argv = parse_desktop_exec(args.terminal_emu) if args.terminal_emu else None
     members: list[tuple[str, list[str], bool]] = []
-    if args.member:
+    packages = getattr(args, "packages", None)
+    if packages:
+        members, packages, default_label = package_members(
+            packages, sysroot=sysroot, terminal_argv=terminal_argv, x11=bool(args.x11))
+        program_name = list(packages.values())[-1][1]
+    elif args.member:
         for spec in args.member:
             prog, raw_argv, member_x11 = parse_shared_member(spec)
             resolved = resolve_executable(raw_argv, root=sysroot)
@@ -817,7 +858,7 @@ def build_container(args) -> tuple[Path, str]:
     label = sanitize_label(args.label or default_label)
     render_mode = "venus" if args.venus else None
 
-    row = format_catalog_entry(
+    row = "" if not program_name else format_catalog_entry(
         image=image_name,
         program=program_name,
         label=label,
@@ -889,7 +930,9 @@ def build_container(args) -> tuple[Path, str]:
             if proxy_src.is_file() and is_elf_file(proxy_src):
                 img.binary(str(proxy_src))
             install_keepassxc_native_messaging(tree)
-        if len(members) >= 2:
+        if packages:
+            img.write(image_packages.NAME, image_packages.render(packages))
+        elif len(members) >= 2:
             img.shared_session([m[0] for m in members])
         finalize_runtime_caches(tree, sysroot=sysroot)
 

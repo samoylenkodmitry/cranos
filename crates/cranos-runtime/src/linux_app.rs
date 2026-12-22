@@ -555,7 +555,7 @@ pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
 /// The parts of a package image used by its existing entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageUse {
-    pub program: Option<String>,
+    pub programs: Vec<String>,
     pub web: bool,
     pub audio: bool,
     pub venus: bool,
@@ -583,18 +583,26 @@ pub fn package_image(package: &str) -> String {
     image
 }
 
+/// Returns true for the image names of the package installer.
+pub fn is_package_image(image: &str) -> bool {
+    image.starts_with("pkg_") || image.starts_with("pkg2_")
+}
+
 /// Returns what a new build of `image` must keep for the existing entries. The installer calls it
-/// before a build replaces the installed file. An error means that the new image could not serve an
-/// entry, or that the catalog cannot take a new one.
-pub fn plan_install(entries: &[Entry], image: &str) -> Result<ImageUse, String> {
+/// before a build replaces the installed file. `added` is the entry of an application that joins an
+/// existing container. An error means that the new image could not serve an entry, or that the
+/// catalog cannot take a new one.
+pub fn plan_install(entries: &[Entry], image: &str, added: Option<&Entry>) -> Result<ImageUse, String> {
     if !identifier(image) {
         return Err(format!("The image name '{image}' is too long"));
     }
     let mut used = ImageUse::default();
     for entry in entries.iter().filter(|e| e.image == image) {
-        if used.program.get_or_insert_with(|| entry.program.clone()) != &entry.program {
-            return Err(format!("{image}.img serves more than one program. Rebuild it on a host."));
+        if !used.programs.contains(&entry.program) {
+            used.programs.push(entry.program.clone());
         }
+    }
+    for entry in entries.iter().filter(|e| e.image == image).chain(added) {
         if entry.nvenc
             || entry.vrbus
             || entry.openvr.is_some()
@@ -610,7 +618,7 @@ pub fn plan_install(entries: &[Entry], image: &str) -> Result<ImageUse, String> 
         used.audio |= entry.audio;
         used.venus |= entry.render == Some(Backend::Venus);
     }
-    if used.program.is_none() && entries.len() >= MAX_ENTRIES {
+    if (used.programs.is_empty() || added.is_some()) && entries.len() >= MAX_ENTRIES {
         return Err(String::from("LINUX.CFG has no room for another container"));
     }
     Ok(used)
@@ -932,8 +940,8 @@ mod tests {
         ] {
             let mut entries = parse(catalog.as_bytes()).unwrap();
             let before = entries.clone();
-            let used = ImageUse { program: Some("shop".into()), web, audio, venus };
-            assert_eq!(plan_install(&entries, "pkg_shop"), Ok(used), "{catalog}");
+            let used = ImageUse { programs: alloc::vec!["shop".into()], web, audio, venus };
+            assert_eq!(plan_install(&entries, "pkg_shop", None), Ok(used), "{catalog}");
             let new = parse(b"pkg_shop shop+web+audio+render=venus+clip=auto Shop").unwrap().remove(0);
             assert_eq!(
                 register_install(&mut entries, new),
@@ -954,16 +962,33 @@ mod tests {
             "pkg_shop shop+web+render=venus+nvenc+vr=192.168.1.42:9950 A",
             "pkg_shop shop+web+render=direct+vr=192.168.1.42:9950 A",
             "pkg_shop shop+render=cpu A",
-            "pkg_shop shop A\npkg_shop editor B",
         ] {
             let entries = parse(catalog.as_bytes()).unwrap();
-            assert!(plan_install(&entries, "pkg_shop").is_err(), "{catalog}");
-            assert!(plan_install(&entries, "pkg_other").is_ok(), "{catalog}");
+            assert!(plan_install(&entries, "pkg_shop", None).is_err(), "{catalog}");
+            assert!(plan_install(&entries, "pkg_other", None).is_ok(), "{catalog}");
+            // An application that joins a container brings the settings of the container.
+            assert!(plan_install(&[], "pkg_shop", Some(&entries[0])).is_err(), "{catalog}");
         }
         let full: String = (0..MAX_ENTRIES).map(|n| format!("pkg_{n} app App {n}\n")).collect();
         let entries = parse(full.as_bytes()).unwrap();
-        assert!(plan_install(&entries, "pkg_new").is_err());
-        assert!(plan_install(&entries, "pkg_0").is_ok());
+        assert!(plan_install(&entries, "pkg_new", None).is_err());
+        assert!(plan_install(&entries, "pkg_0", None).is_ok());
+        assert!(plan_install(&entries, "pkg_0", Some(&entries[0])).is_err());
+    }
+
+    #[test]
+    fn an_image_keeps_every_program_and_the_support_that_each_one_needs() {
+        let entries = parse(b"pkg_shop shop A\npkg_shop editor+audio B\npkg_shop shop+render=venus C\nvr game D").unwrap();
+        let mut used = ImageUse {
+            programs: alloc::vec!["shop".into(), "editor".into()],
+            web: false,
+            audio: true,
+            venus: true,
+        };
+        assert_eq!(plan_install(&entries, "pkg_shop", None), Ok(used.clone()));
+        let added = parse(b"pkg_shop app+web New").unwrap().remove(0);
+        used.web = true;
+        assert_eq!(plan_install(&entries, "pkg_shop", Some(&added)), Ok(used));
     }
 
     #[test]
@@ -975,11 +1000,12 @@ mod tests {
         assert_eq!(package_image("pkg+lib"), "pkg2_pkg_plib");
         let packages = ["a_b", "a.b", "a+b", "a@b", "a-b", "ab", "a_.b", "a._b", "a_db", "a__b", "a_pb"];
         for (n, package) in packages.iter().enumerate() {
-            assert!(plan_install(&[], &package_image(package)).is_ok());
+            assert!(plan_install(&[], &package_image(package), None).is_ok());
             assert!(packages[..n].iter().all(|p| package_image(p) != package_image(package)));
+            assert!(is_package_image(&package_image(package)));
         }
-        assert!(plan_install(&[], &package_image(&"x".repeat(44))).is_ok());
-        assert!(plan_install(&[], &package_image(&"x".repeat(45))).is_err());
+        assert!(plan_install(&[], &package_image(&"x".repeat(44)), None).is_ok());
+        assert!(plan_install(&[], &package_image(&"x".repeat(45)), None).is_err());
     }
 
     #[test]

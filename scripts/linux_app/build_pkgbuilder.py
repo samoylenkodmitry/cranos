@@ -138,7 +138,7 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
 
         # Package pacman, python3, mkfs.ext4, curl, tar, coreutils, and Arch mirrorlist.
         for prog in (
-            "pacman", "curl", "tar", "gzip", "xz", "zstd", "bsdtar", "mkfs.ext4",
+            "pacman", "curl", "tar", "gzip", "xz", "zstd", "bsdtar", "mkfs.ext4", "debugfs",
             "python3", "ldd", "find", "grep", "sed", "gawk", "awk", "tr", "cut",
             "sort", "uniq", "mktemp", "mv", "tee", "head", "tail", "wc", "stat",
             "sync", "env", "uname", "realpath", "readlink", "install", "dirname",
@@ -197,13 +197,15 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         lib64_link = tree / "usr/lib64"
         if not lib64_link.exists() and not lib64_link.is_symlink():
             lib64_link.symlink_to("lib")
-        for script in ("arch_pkg.py", "build.py", "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh"):
+        for script in ("arch_pkg.py", "image_packages.py", "build.py", "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh"):
             src = HERE / script
             if src.is_file():
                 img.put(src, script)
         img.put(HERE / "pkgbuilder.sh", "apps/pkgbuilder.sh")
         # The kernel looks for this file before it sends an image name and a program name.
         img.write("cran-install-names-v1", "1\n")
+        # The kernel looks for this file before it adds a package to an existing container.
+        img.write("cran-install-packages-v1", "1\n")
         (tree / "apps/pkgbuilder.sh").chmod(0o755)
         img.write("apps/pkgbuilder.x11", "")
 

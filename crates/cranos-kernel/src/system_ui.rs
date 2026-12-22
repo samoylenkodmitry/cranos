@@ -2620,7 +2620,9 @@ pub fn SystemWindowView(
                                 let s_opt = Rc::clone(&sh_i);
                                 let sel_name = sel.clone();
                                 let target_cid = inst.target_container.clone();
-                                let profiles_inst = crate::app_registry::snapshot().0;
+                                // The installer can only add to an image that it built.
+                                let mut profiles_inst = crate::app_registry::snapshot().0;
+                                profiles_inst.retain(|p| cranos_runtime::linux_app::is_package_image(&p.image));
                                 let opt_web = inst.web;
                                 let opt_gpu = inst.gpu;
                                 let opt_aud = inst.audio;
@@ -2690,52 +2692,64 @@ pub fn SystemWindowView(
                                                 }
                                             },
                                         );
-                                        let s1 = Rc::clone(&s_opt);
-                                        Row(
-                                            Modifier::empty().fill_max_width(),
-                                            RowSpec::default().horizontal_arrangement(
-                                                LinearArrangement::spaced_by(8.0),
-                                            ),
-                                            move || {
-                                                let sb = Rc::clone(&s1);
-                                                DeCheckbox(
-                                                    String::from("Network"),
-                                                    opt_web,
-                                                    accent_cyan,
-                                                    move || {
-                                                        sb.borrow_mut().actions.push(
-                                                            UiAction::InstallerToggleOption("web"),
-                                                        );
-                                                    },
-                                                );
-                                                let sc = Rc::clone(&s1);
-                                                DeCheckbox(
-                                                    String::from("GPU"),
-                                                    opt_gpu,
-                                                    accent_green,
-                                                    move || {
-                                                        sc.borrow_mut().actions.push(
-                                                            UiAction::InstallerToggleOption("gpu"),
-                                                        );
-                                                    },
-                                                );
-                                                let sd = Rc::clone(&s1);
-                                                DeCheckbox(
-                                                    String::from("Audio"),
-                                                    opt_aud,
-                                                    accent_cyan,
-                                                    move || {
-                                                        sd.borrow_mut().actions.push(
-                                                            UiAction::InstallerToggleOption(
-                                                                "audio",
-                                                            ),
-                                                        );
-                                                    },
-                                                );
-                                            },
-                                        );
+                                        let joined = target_cid
+                                            .as_ref()
+                                            .and_then(|id| profiles_inst.iter().find(|p| p.id == *id));
+                                        if let Some(target) = joined {
+                                            Text(
+                                                crate::app_installer::target_note(target, &profiles_inst),
+                                                Modifier::empty(),
+                                                de_txt(text_muted, 11.0),
+                                            );
+                                        } else {
+                                            let s1 = Rc::clone(&s_opt);
+                                            Row(
+                                                Modifier::empty().fill_max_width(),
+                                                RowSpec::default().horizontal_arrangement(
+                                                    LinearArrangement::spaced_by(8.0),
+                                                ),
+                                                move || {
+                                                    let sb = Rc::clone(&s1);
+                                                    DeCheckbox(
+                                                        String::from("Network"),
+                                                        opt_web,
+                                                        accent_cyan,
+                                                        move || {
+                                                            sb.borrow_mut().actions.push(
+                                                                UiAction::InstallerToggleOption("web"),
+                                                            );
+                                                        },
+                                                    );
+                                                    let sc = Rc::clone(&s1);
+                                                    DeCheckbox(
+                                                        String::from("GPU"),
+                                                        opt_gpu,
+                                                        accent_green,
+                                                        move || {
+                                                            sc.borrow_mut().actions.push(
+                                                                UiAction::InstallerToggleOption("gpu"),
+                                                            );
+                                                        },
+                                                    );
+                                                    let sd = Rc::clone(&s1);
+                                                    DeCheckbox(
+                                                        String::from("Audio"),
+                                                        opt_aud,
+                                                        accent_cyan,
+                                                        move || {
+                                                            sd.borrow_mut().actions.push(
+                                                                UiAction::InstallerToggleOption(
+                                                                    "audio",
+                                                                ),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        }
                                         let s2 = Rc::clone(&s_opt);
                                         let t_lbl = target_cid.clone();
+                                        let joins = t_lbl.is_some();
                                         Row(
                                             Modifier::empty().fill_max_width(),
                                             RowSpec::default()
@@ -2753,6 +2767,9 @@ pub fn SystemWindowView(
                                                         LinearArrangement::spaced_by(8.0),
                                                     ),
                                                     move || {
+                                                        if joins {
+                                                            return;
+                                                        }
                                                         let sh1 = Rc::clone(&sl);
                                                         DeCheckbox(
                                                             String::from("Persistent Home"),

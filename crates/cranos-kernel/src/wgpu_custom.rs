@@ -738,6 +738,7 @@ pub fn composite_texture_over(
             vis_h,
             transparent,
             false,
+            false,
             255,
         )?;
         return Ok(());

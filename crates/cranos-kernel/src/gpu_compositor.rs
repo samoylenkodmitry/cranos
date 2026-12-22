@@ -862,6 +862,7 @@ pub fn compose_and_present(
         rb.height,
         false,
         is_bgrx,
+        false,
         255,
     )
     .is_err()
@@ -918,6 +919,9 @@ pub fn compose_and_present(
         {
             return abort_to_cpu_fallback(st, sub);
         }
+        // Cranpose `PixelsRenderer` outputs straight (unpremultiplied) RGBA matching
+        // `fb/blend.rs::blend_rgba_px`, so set `straight_alpha = true` for crisp anti-aliased
+        // rounded corners and exact brightness parity with the CPU reference path!
         if nvgpu_ui::composite_vram_rect(
             target_va,
             target_pitch_px,
@@ -931,6 +935,7 @@ pub fn compose_and_present(
             vis.height,
             pl.translucent,
             is_bgrx,
+            true,
             pl.opacity,
         )
         .is_err()
@@ -952,6 +957,7 @@ pub fn compose_and_present(
             dmg.y - rb.y,
             dmg.width,
             dmg.height,
+            false,
             false,
             false,
             255,

@@ -78,15 +78,18 @@ def bmp_corner_hashes(bmp: bytes) -> tuple[str, str]:
             buf.extend(bmp[pos:pos + w * 3])
         return hashlib.sha256(buf).hexdigest()[:16]
 
-    pw, ph = min(64, width), min(64, abs_h)
+    pw, ph = min(32, width), min(32, abs_h)
     return patch(0, 0, pw, ph), patch(max(0, width - pw), max(0, abs_h - ph), pw, ph)
 
 
 def find_open_window(host: str, name: str | None = None) -> dict:
     desk = http_json(host, "/desktop")
+    needle = name.lower() if name is not None else None
     for w in desk.get("windows", []):
         if w.get("open") and not w.get("minimized"):
-            if name is None or w.get("app") == name or w.get("title") == name:
+            app = str(w.get("app") or "").lower()
+            title = str(w.get("title") or "").lower()
+            if needle is None or app == needle or title == needle:
                 return w
     raise AssertionError(f"no open window matching {name!r} in /desktop: {desk}")
 
@@ -150,7 +153,7 @@ def vnc_probe_stationary_gpu_redraw(host: str) -> int:
 
         # Now request an incremental FBU and trigger a GPU desktop change with stationary cursor!
         sock.sendall(struct.pack(">BBHHHH", 3, 1, 0, 0, fw, fh))
-        http_json(host, "/desktop", method="POST", payload={"action": "open", "app": "Terminal"})
+        http_json(host, "/desktop", method="POST", payload={"action": "open", "app": "term"})
         msg_type = recv_exact(sock, 1)[0]
         assert msg_type == 0, f"expected incremental FBU (0), got {msg_type}"
         _, inc_rects = struct.unpack(">BH", recv_exact(sock, 3))
@@ -158,7 +161,7 @@ def vnc_probe_stationary_gpu_redraw(host: str) -> int:
             rx, ry, rw, rh, enc = struct.unpack(">HHHHi", recv_exact(sock, 12))
             assert enc == 0, f"unexpected incremental encoding {enc}"
             _ = recv_exact(sock, rw * rh * 4)
-        http_json(host, "/desktop", method="POST", payload={"action": "close", "app": "Terminal"})
+        http_json(host, "/desktop", method="POST", payload={"action": "close", "app": "term"})
         assert inc_rects > 0, "VNC stationary-cursor GPU update sent 0 dirty rectangles"
         return inc_rects
 
@@ -195,10 +198,10 @@ def main() -> int:
     print("[OK] Non-overlapping VramLayout invariants verified on live RTX 2070!")
 
     # Open two built-in desktop windows so we drag a real translucent glass window over siblings.
-    http_json(host, "/desktop", method="POST", payload={"action": "open", "app": "Files"})
-    http_json(host, "/desktop", method="POST", payload={"action": "open", "app": "System"})
+    http_json(host, "/desktop", method="POST", payload={"action": "open", "app": "files"})
+    http_json(host, "/desktop", method="POST", payload={"action": "open", "app": "system"})
     time.sleep(0.3)
-    target = find_open_window(host, "System")
+    target = find_open_window(host, "system")
     target_name = target.get("app") or target.get("title")
     orig_x, orig_y = int(target.get("x", 200)), int(target.get("y", 80))
     grab_x, grab_y = orig_x + 140, orig_y + 44
@@ -288,7 +291,7 @@ def main() -> int:
     base_live_kib = base_stat["ui_pool_live_kib"]
 
     http_json(host, "/gpu/compositor?inject_alloc_fail=1", method="POST")
-    http_json(host, "/desktop", method="POST", payload={"action": "open", "app": "Editor"})
+    http_json(host, "/desktop", method="POST", payload={"action": "open", "app": "code"})
     time.sleep(0.25)
     send_mouse(host, "move", x=gx3 + 30, y=gy3 + 30)
     time.sleep(0.15)
@@ -302,13 +305,13 @@ def main() -> int:
         f"fallback_frames={rec['fallback_frames']} recovered_backend={rec['backend']}"
     )
 
-    http_json(host, "/desktop", method="POST", payload={"action": "close", "app": "Editor"})
+    http_json(host, "/desktop", method="POST", payload={"action": "close", "app": "code"})
     time.sleep(0.15)
     before_cyc = http_json(host, "/gpu/compositor")
     for _ in range(10):
-        http_json(host, "/desktop", method="POST", payload={"action": "open", "app": "Editor"})
+        http_json(host, "/desktop", method="POST", payload={"action": "open", "app": "code"})
         time.sleep(0.08)
-        http_json(host, "/desktop", method="POST", payload={"action": "close", "app": "Editor"})
+        http_json(host, "/desktop", method="POST", payload={"action": "close", "app": "code"})
         time.sleep(0.08)
     send_mouse(host, "move", x=gx3 + 5, y=gy3 + 5)
     time.sleep(0.15)

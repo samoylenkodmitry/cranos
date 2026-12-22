@@ -568,8 +568,8 @@ pub fn present_vram_subrect(
     present_vram_rect(sub_src_va, src_stride_bytes, dst_x, dst_y, width, height, pace_vsync)
 }
 
-/// Bit-exact GPU premultiplied SrcOver / opaque rect composite directly in GDDR6 VRAM
-/// (`sm_75` `ui_composite_rect`, zero PCIe readback, ~53 us full 1080p).
+/// Bit-exact GPU SrcOver (premultiplied or straight-alpha) / opaque rect composite directly in
+/// GDDR6 VRAM (`sm_75` `ui_composite_rect`, zero PCIe readback, ~53 us full 1080p).
 #[allow(clippy::too_many_arguments)]
 pub fn composite_vram_rect(
     dst_va: u64,
@@ -584,6 +584,7 @@ pub fn composite_vram_rect(
     h: u32,
     blend: bool,
     swap_rb: bool,
+    straight_alpha: bool,
     opacity: u8,
 ) -> Result<(), String> {
     if w == 0 || h == 0 || opacity == 0 {
@@ -594,7 +595,10 @@ pub fn composite_vram_rect(
     }
     let ui = unsafe { (*core::ptr::addr_of!(UI_GPU)).as_ref() }
         .ok_or_else(|| String::from("UI GPU state missing"))?;
-    let flags = (u32::from(blend)) | (u32::from(swap_rb) << 1) | (u32::from(opacity) << 8);
+    let flags = (u32::from(blend))
+        | (u32::from(swap_rb) << 1)
+        | (u32::from(straight_alpha) << 2)
+        | (u32::from(opacity) << 8);
     // Exact CUDA sm_75 ABI parameter layout (56 bytes, p_src 8-byte aligned at offset 16).
     let mut p = [0u8; 56];
     p[0..8].copy_from_slice(&dst_va.to_le_bytes());

@@ -417,6 +417,10 @@ DONE_V:
 // 4. ui_composite_rect(dst, dst_pitch_px, src, src_pitch_px, dst_x, dst_y, src_x, src_y, w, h, flags)
 // Bit-exact GPU implementation of `cranos_runtime::compositor::composite_layer_rgba`.
 // flags: bit 0 = translucent SrcOver blend, bit 1 = swap R/B channels (RGBA<->BGRA),
+// 4. ui_composite_rect(...)
+// Direct in-VRAM SrcOver (premultiplied or straight-alpha) / opaque copy with optional R/B swizzle.
+// flags: bit 0 = translucent (SrcOver), bit 1 = swap_rb (RGBA <-> BGRA),
+//        bit 2 = straight_alpha (0 = premultiplied, 1 = straight unpremultiplied RGBA),
 //        bits 8..15 = opacity_u8 (0..=255).
 // Launch: grid=div_ceil(w * h, 256), block=256.
 .visible .entry ui_composite_rect(
@@ -434,7 +438,7 @@ DONE_V:
 )
 .maxntid 256, 1, 1
 {
-    .reg .pred %p<6>;
+    .reg .pred %p<7>;
     .reg .b32 %r<32>;
     .reg .b64 %rd<6>;
 
@@ -499,14 +503,19 @@ DONE_V:
 
     @!%p4 bra STORE_DIRECT;
 
+    // bit 2 = straight_alpha (unpremultiplied RGBA from PixelsRenderer)
+    and.b32 %r19, %r6, 4;
+    setp.ne.u32 %p6, %r19, 0;
+    @%p6 bra STRAIGHT_ALPHA;
+
     // Scale premultiplied channels by opacity when op < 255
-    @!%p3 bra CHECK_ALPHA;
+    @!%p3 bra CHECK_ALPHA_PREMUL;
     mad.lo.u32 %r15, %r15, %r7, 127; div.u32 %r15, %r15, 255;
     mad.lo.u32 %r16, %r16, %r7, 127; div.u32 %r16, %r16, 255;
     mad.lo.u32 %r17, %r17, %r7, 127; div.u32 %r17, %r17, 255;
     mad.lo.u32 %r18, %r18, %r7, 127; div.u32 %r18, %r18, 255;
 
-CHECK_ALPHA:
+CHECK_ALPHA_PREMUL:
     setp.eq.u32 %p5, %r18, 0;
     @%p5 bra DONE_COMP;
     setp.eq.u32 %p5, %r18, 255;
@@ -527,6 +536,42 @@ CHECK_ALPHA:
     bfe.u32 %r28, %r26, 16, 8;
     mad.lo.u32 %r28, %r28, %r27, 127; div.u32 %r28, %r28, 255;
     add.u32 %r17, %r17, %r28; min.u32 %r17, %r17, 255;
+
+    bfe.u32 %r28, %r26, 24, 8;
+    mad.lo.u32 %r28, %r28, %r27, 127; div.u32 %r28, %r28, 255;
+    add.u32 %r18, %r18, %r28; min.u32 %r18, %r18, 255;
+    bra STORE_DIRECT;
+
+STRAIGHT_ALPHA:
+    // Scale ONLY alpha by opacity when op < 255
+    @!%p3 bra CHECK_ALPHA_STRAIGHT;
+    mad.lo.u32 %r18, %r18, %r7, 127; div.u32 %r18, %r18, 255;
+
+CHECK_ALPHA_STRAIGHT:
+    setp.eq.u32 %p5, %r18, 0;
+    @%p5 bra DONE_COMP;
+    setp.eq.u32 %p5, %r18, 255;
+    @%p5 bra STORE_DIRECT;
+
+    // Straight-alpha SrcOver matching `fb/blend.rs::blend_rgba_px`:
+    // out_c = (src_c * sa + dst_c * (255 - sa) + 127) / 255
+    ld.global.u32 %r26, [%rd3];
+    sub.u32 %r27, 255, %r18;        // inv
+
+    and.b32 %r28, %r26, 0xff;
+    mul.lo.u32 %r15, %r15, %r18;
+    mad.lo.u32 %r15, %r28, %r27, %r15;
+    add.u32 %r15, %r15, 127; div.u32 %r15, %r15, 255;
+
+    bfe.u32 %r28, %r26, 8, 8;
+    mul.lo.u32 %r16, %r16, %r18;
+    mad.lo.u32 %r16, %r28, %r27, %r16;
+    add.u32 %r16, %r16, 127; div.u32 %r16, %r16, 255;
+
+    bfe.u32 %r28, %r26, 16, 8;
+    mul.lo.u32 %r17, %r17, %r18;
+    mad.lo.u32 %r17, %r28, %r27, %r17;
+    add.u32 %r17, %r17, 127; div.u32 %r17, %r17, 255;
 
     bfe.u32 %r28, %r26, 24, 8;
     mad.lo.u32 %r28, %r28, %r27, 127; div.u32 %r28, %r28, 255;
@@ -889,7 +934,31 @@ def verify_and_bench(elf: bytes, names: list[str]) -> None:
     exp_px = 138 | (139 << 8) | (114 << 16) | (255 << 24)
     assert cdst_out[3 * 16 + 2] == exp_px, f"expected {exp_px:#010x}, got {cdst_out[3*16+2]:#010x}"
     assert cdst_out[0] == 0xFF3C2814, "outside clipped rect must remain untouched"
-    print(f"[OK] ui_composite_rect bit-exact SrcOver+swap_rb+opacity verified: {cdst_out[3*16+2]:#010x}")
+    print(f"[OK] ui_composite_rect bit-exact premul SrcOver+swap_rb+opacity verified: {cdst_out[3*16+2]:#010x}")
+
+    # Verify straight-alpha SrcOver (flags bit 2 = 4) matching `fb/blend.rs::blend_rgba_px`,
+    # including low-alpha anti-aliased rounded corner (a=15, src=200 over dst=10 -> 21, never 209!)
+    sa_dst_in = (ctypes.c_uint32 * (16 * 16))(*([0xFF3C2814] * (16 * 16)))
+    sa_src_in = (ctypes.c_uint32 * (16 * 16))(*([0x80968C64] * (16 * 16)))
+    sa_dst_in[4 * 16 + 3] = 0xFF0A0A0A
+    sa_src_in[1 * 16 + 1] = 0x0FC8C8C8  # a=15, RGB=200
+    chk(cu.cuMemcpyHtoD_v2(d_cdst, sa_dst_in, 16 * 16 * 4), "h2d_sadst")
+    chk(cu.cuMemcpyHtoD_v2(d_csrc, sa_src_in, 16 * 16 * 4), "h2d_sasrc")
+    sa_flags = 1 | 2 | 4 | (255 << 8)
+    launch(
+        fc, 1, 256,
+        d_cdst, ctypes.c_uint32(16), d_csrc, ctypes.c_uint32(16),
+        ctypes.c_uint32(2), ctypes.c_uint32(3), ctypes.c_uint32(0), ctypes.c_uint32(0),
+        ctypes.c_uint32(8), ctypes.c_uint32(8), ctypes.c_uint32(sa_flags),
+    )
+    chk(cu.cuCtxSynchronize(), "sa_comp_sync")
+    chk(cu.cuMemcpyDtoH_v2(cdst_out, d_cdst, 16 * 16 * 4), "d2h_sadst")
+    # dst=[20,40,60], swapped src=[150,140,100], a=128, inv=127 -> [85, 90, 80, 255]
+    exp_sa = 85 | (90 << 8) | (80 << 16) | (255 << 24)
+    exp_aa = 21 | (21 << 8) | (21 << 16) | (255 << 24)
+    assert cdst_out[3 * 16 + 2] == exp_sa, f"straight-alpha expected {exp_sa:#010x}, got {cdst_out[3*16+2]:#010x}"
+    assert cdst_out[4 * 16 + 3] == exp_aa, f"AA corner expected {exp_aa:#010x}, got {cdst_out[4*16+3]:#010x}"
+    print(f"[OK] ui_composite_rect bit-exact straight-alpha verified: mid={cdst_out[3*16+2]:#010x} aa={cdst_out[4*16+3]:#010x}")
 
     # Verify ui_frost_box_h + ui_frost_box_v_masked on 1-pixel impulse outside glass edge
     ffh = gfn("ui_frost_box_h")

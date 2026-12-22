@@ -293,7 +293,7 @@ jobs:
       - name: Exercise EFI trials, promotion and rollback
         if: matrix.suite == 'updates'
         run: |
-          python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel
+          python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel --group updates
       - name: Exercise private files with disposable NVMe storage
         if: matrix.suite == 'storage'
         run: |
@@ -303,6 +303,11 @@ jobs:
             --reader dist/selected.elf --capture "$RUNNER_TEMP/shared"
           python3 scripts/test_system_config_boot.py --efi dist/cranos.efi
           python3 scripts/test_intents_boot.py --efi dist/cranos.efi
+      # These five boots use their own temporary disks and the same checked EFI.
+      - name: Check EFI compatibility and rejected updates
+        if: matrix.suite == 'workers'
+        run: |
+          python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel --group compatibility
       - name: Expand procedural macros in isolated CranOS workers
         if: matrix.suite == 'workers'
         run: |

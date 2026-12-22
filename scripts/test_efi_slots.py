@@ -584,7 +584,12 @@ if __name__ == "__main__":
         action="store_true",
         help="run 10 consecutive trial boots/promotions plus ELF, hw-watchdog, and torn-commit rollbacks",
     )
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--group", choices=("all", "updates", "compatibility"), default="all",
+        help="split the default boot cases across CI jobs (default: all)",
+    )
+    selection.add_argument(
         "--ten-gen-only",
         action="store_true",
         help="run ONLY the 10-consecutive-generations + rollback matrix",
@@ -594,12 +599,14 @@ if __name__ == "__main__":
         watchdog_explicit_policy(args.efi, args.kernel)
         ten_consecutive_generations(args.efi, args.kernel)
     else:
-        for truncated in (False, True):
-            run(args.efi, args.kernel, args.app, truncated)
-        watchdog_rollback(args.efi, args.kernel)
-        watchdog_explicit_policy(args.efi, args.kernel)
-        transactions(args.efi, args.kernel)
-        compatibility(args.efi, args.kernel)
+        if args.group in ("all", "updates"):
+            for truncated in (False, True):
+                run(args.efi, args.kernel, args.app, truncated)
+            watchdog_rollback(args.efi, args.kernel)
+            watchdog_explicit_policy(args.efi, args.kernel)
+            transactions(args.efi, args.kernel)
+        if args.group in ("all", "compatibility"):
+            compatibility(args.efi, args.kernel)
         if args.ten_gen:
             ten_consecutive_generations(args.efi, args.kernel)
         if args.boundary:

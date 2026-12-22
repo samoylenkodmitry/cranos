@@ -676,6 +676,14 @@ impl GrabDismissGate {
     pub const fn has_suppressed_buttons(&self) -> bool {
         self.suppressed_buttons != 0
     }
+
+    /// Marks `button_bit` as consumed on press so its matching release is also consumed
+    /// (used when a press is redirected to a blocking modal window).
+    pub fn suppress_button(&mut self, button_bit: u8) {
+        if let Some(mask) = 1u16.checked_shl(u32::from(button_bit)) {
+            self.suppressed_buttons |= mask;
+        }
+    }
 }
 
 /// Unified button-edge dispatch decision for targeted pointer delivery (`HostWindowId`)
@@ -714,6 +722,7 @@ pub fn decide_targeted_window_button(
         GrabDismissOutcome::ConsumeRelease => TargetedButtonAction::ConsumeRelease,
         GrabDismissOutcome::Dispatch => {
             if pressed && let Some(modal) = blocking_modal {
+                gate.suppress_button(button_bit);
                 return TargetedButtonAction::FocusModal(modal);
             }
             TargetedButtonAction::DeliverButton {

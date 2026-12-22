@@ -679,10 +679,15 @@ fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent
         } if *window_id == wid
     )));
 
-    // Revoking grant while trigger is held releases button cleanly and prevents sticky state.
+    // Invalid NaN desktop pointer packet MUST fail without consuming held targeted state,
+    // leaving the release available for revoke().
     sim.send_mask(grant, wid, layout_gen, 1);
-    let revoke_actions = sim.policy.revoke();
-    assert!(revoke_actions.iter().any(|a| matches!(
+    assert_eq!(
+        sim.policy.inject_mouse(grant, true, f32::NAN, 0.1, 0, 0.0),
+        Err(BridgeStatus::Invalid)
+    );
+    let revoke_after_nan = sim.policy.revoke();
+    assert!(revoke_after_nan.iter().any(|a| matches!(
         a,
         HostInputAction::WindowPointerButton {
             window_id,
@@ -691,4 +696,49 @@ fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent
             ..
         } if *window_id == wid
     )));
+
+    // Modal-redirected press consumes its matching release whether modal stays open or closes
+    // before release; a press delivered BEFORE a modal opens still receives its release!
+    let mut modal_gate = GrabDismissGate::new();
+    let h_modal = HostWindowId(2002);
+    assert_eq!(
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, Some(h_modal)),
+        TargetedButtonAction::FocusModal(h_modal)
+    );
+    assert_eq!(
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, Some(h_modal)),
+        TargetedButtonAction::ConsumeRelease
+    );
+    assert!(!modal_gate.has_suppressed_buttons());
+
+    // Modal closes before release -> matching release is STILL consumed.
+    assert_eq!(
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, Some(h_modal)),
+        TargetedButtonAction::FocusModal(h_modal)
+    );
+    assert_eq!(
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, None),
+        TargetedButtonAction::ConsumeRelease
+    );
+    assert!(!modal_gate.has_suppressed_buttons());
+
+    // Press delivered BEFORE modal appears -> matching release STILL delivers cleanly!
+    assert_eq!(
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, true, false, false, None),
+        TargetedButtonAction::DeliverButton {
+            host_id: h_parent,
+            linux_code: 272,
+            pressed: true,
+            focus_target: true,
+        }
+    );
+    assert_eq!(
+        decide_targeted_window_button(&mut modal_gate, h_parent, 0, false, false, false, Some(h_modal)),
+        TargetedButtonAction::DeliverButton {
+            host_id: h_parent,
+            linux_code: 272,
+            pressed: false,
+            focus_target: false,
+        }
+    );
 }

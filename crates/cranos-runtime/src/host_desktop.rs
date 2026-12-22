@@ -619,13 +619,13 @@ impl HostDesktopPolicy {
         if !self.is_grant_valid(grant_id) {
             return Err(BridgeStatus::Denied);
         }
+        if hit && (!u.is_finite() || !v.is_finite()) {
+            return Err(BridgeStatus::Invalid);
+        }
         let mut actions = self.release_held_window_pointer();
         if !hit {
             actions.extend(self.release_mouse_buttons());
             return Ok(actions);
-        }
-        if !u.is_finite() || !v.is_finite() {
-            return Err(BridgeStatus::Invalid);
         }
         let x = (u.clamp(0.0, 1.0) * 32767.0 + 0.5) as u16;
         let y = (v.clamp(0.0, 1.0) * 32767.0 + 0.5) as u16;

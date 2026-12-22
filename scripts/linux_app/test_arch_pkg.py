@@ -480,6 +480,47 @@ def test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache():
         assert (tree / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache").read_text(encoding="utf-8") == "# cache\n"
 
 
+def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
+    import os
+    import shutil
+    import build as linux_build
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tree = root / "tree"
+        prebuilt = root / "prebuilt"
+        build_dir = root / "build"
+        prebuilt.mkdir()
+        build_dir.mkdir()
+        for helper in ("x11", "cranos_snap_wait", "cranos_zygote"):
+            p = prebuilt / helper
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        img = linux_build.Image(tree, prebuilt_dir=prebuilt)
+        recorded: list[tuple[Path, str | None]] = []
+
+        def fake_binary(src, dest=None):
+            src_p = Path(src)
+            recorded.append((src_p, dest))
+            if dest in ("x11", "cranos_snap_wait", "cranos_zygote"):
+                dst = tree / dest
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_p, dst)
+
+        img.binary = fake_binary
+        img.put = lambda *_a, **_kw: None
+        img.directory = lambda *_a, **_kw: None
+        img.write = lambda *_a, **_kw: None
+        img.base(build_dir)
+
+        dests = [dest for _, dest in recorded if dest is not None]
+        for helper in ("x11", "cranos_snap_wait", "cranos_zygote"):
+            assert helper in dests, f"missing {helper} in Image.base destinations: {dests}"
+            out_file = tree / helper
+            assert out_file.is_file() and os.access(out_file, os.X_OK), f"{out_file} must be executable"
+
+
 def main():
     test_desktop_discovery_and_exec_parsing()
     test_path_and_symlink_isolation()
@@ -490,6 +531,7 @@ def main():
     test_builtin_kernel_module_is_skipped_cleanly()
     test_keepassxc_native_messaging_manifest()
     test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache()
+    test_image_base_installs_executable_cranos_zygote_from_prebuilt()
     print("PASS test_arch_pkg")
 
 

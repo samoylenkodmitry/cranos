@@ -637,9 +637,50 @@ fn cranvr_targeted_click_dismisses_grabbed_popup_without_leaking_edges_to_parent
     assert_eq!(sim.parent_focus_count, 1);
     assert_eq!(sim.parent_edges, vec![(272, true), (272, false)]);
 
-    // Revoking grant while trigger is held releases button cleanly and prevents sticky state.
+    // Hit loss (`release_window_pointer`) cancels the held button on the original recipient.
     sim.send_mask(grant, wid, layout_gen, 1);
     assert_eq!(sim.parent_edges.len(), 3);
+    let hit_loss = sim
+        .policy
+        .release_window_pointer(grant, wid)
+        .expect("hit loss release");
+    assert_eq!(
+        hit_loss,
+        vec![HostInputAction::WindowPointerButton {
+            window_id: wid,
+            identity: WindowIdentity::HostWindow(h_parent),
+            local_x: 0,
+            local_y: 0,
+            button: 0,
+            pressed: false,
+        }]
+    );
+    // Stale layout_gen click fails closed and never focuses or delivers edges.
+    assert_eq!(
+        sim.policy
+            .inject_window_pointer(grant, wid, layout_gen + 99, 0.5, 0.5, 1, 0.0),
+        Err(BridgeStatus::StaleWindow)
+    );
+    assert_eq!(sim.parent_focus_count, 2);
+
+    // Switching back to desktop pointer releases any held targeted button cleanly.
+    sim.send_mask(grant, wid, layout_gen, 1);
+    let desk_actions = sim
+        .policy
+        .inject_mouse(grant, true, 0.25, 0.25, 0, 0.0)
+        .expect("desktop mouse");
+    assert!(desk_actions.iter().any(|a| matches!(
+        a,
+        HostInputAction::WindowPointerButton {
+            window_id,
+            button: 0,
+            pressed: false,
+            ..
+        } if *window_id == wid
+    )));
+
+    // Revoking grant while trigger is held releases button cleanly and prevents sticky state.
+    sim.send_mask(grant, wid, layout_gen, 1);
     let revoke_actions = sim.policy.revoke();
     assert!(revoke_actions.iter().any(|a| matches!(
         a,

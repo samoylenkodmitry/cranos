@@ -619,7 +619,7 @@ impl HostDesktopPolicy {
         if !self.is_grant_valid(grant_id) {
             return Err(BridgeStatus::Denied);
         }
-        let mut actions = Vec::new();
+        let mut actions = self.release_held_window_pointer();
         if !hit {
             actions.extend(self.release_mouse_buttons());
             return Ok(actions);

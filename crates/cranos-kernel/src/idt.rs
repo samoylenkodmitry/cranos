@@ -298,6 +298,41 @@ unsafe extern "C" {
     static __cranos_ring3_enter_user_fs_end: u8;
     static __cranos_ring3_exit_user_fs_start: u8;
     static __cranos_ring3_exit_user_fs_end: u8;
+    static __cranos_safe_rdmsr_fault_ip: u8;
+    static __cranos_safe_rdmsr_fixup_ip: u8;
+}
+
+/// Lock-free, per-core recoverable `rdmsr` using a fixed-RIP exception fixup.
+/// Safe concurrently on any AP or BSP without touching `FAULT_RECOVERY_ACTIVE`
+/// or `RING3_SANDBOX_ACTIVE`.
+#[unsafe(naked)]
+extern "sysv64" fn safe_rdmsr_local_raw(msr: u32, out_val: *mut u64) -> u64 {
+    naked_asm!(
+        "mov ecx, edi",
+        ".globl __cranos_safe_rdmsr_fault_ip",
+        ".hidden __cranos_safe_rdmsr_fault_ip",
+        "__cranos_safe_rdmsr_fault_ip:",
+        "rdmsr",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "mov [rsi], rax",
+        "mov eax, 1",
+        "ret",
+        ".globl __cranos_safe_rdmsr_fixup_ip",
+        ".hidden __cranos_safe_rdmsr_fixup_ip",
+        "__cranos_safe_rdmsr_fixup_ip:",
+        "xor eax, eax",
+        "ret",
+    );
+}
+
+/// Reads an architectural MSR on the calling core, returning `None` if `rdmsr`
+/// raises an exception (e.g. `#GP` on an unsupported MSR). Never touches the
+/// BSP-owned `FAULT_RECOVERY_ACTIVE` or `RING3_SANDBOX_ACTIVE` slots.
+pub fn safe_rdmsr_local(msr: u32) -> Option<u64> {
+    let mut value = 0u64;
+    let ok = safe_rdmsr_local_raw(msr, &mut value as *mut u64);
+    if ok != 0 { Some(value) } else { None }
 }
 
 /// Outcome of one preemptible Ring-3 worker execution slice.
@@ -701,12 +736,13 @@ pub(crate) fn arm_recovery_ownership_probe() {
 }
 
 /// Executes on a non-owner AP core while BSP owns both recovery slots; verifies every
-/// claim attempt is rejected without clearing BSP's recovery state.
-pub(crate) fn probe_non_owner_recovery_on_current_core() -> bool {
+/// claim attempt is rejected and both a valid and a `#GP`-rejected `safe_rdmsr_local`
+/// complete cleanly without clearing BSP's recovery state or corrupting AP TLS.
+pub(crate) fn probe_non_owner_recovery_on_current_core() -> (bool, bool) {
     let ap_fs = crate::core_tls::current_fs_base();
     let ((es, ee), (xs, xe)) = ring3_user_fs_windows();
     let ordinary_rip = exception_dispatch as *const () as usize as u64;
-    ap_fs != 0
+    let claims_rejected = ap_fs != 0
         && !crate::core_tls::is_bsp()
         && !try_claim_ring3_recovery(14, USER_CS as u64, 0x1000, ap_fs, false)
         && !try_claim_ring3_recovery(13, KERNEL_CS as u64, es, ap_fs, false)
@@ -714,7 +750,15 @@ pub(crate) fn probe_non_owner_recovery_on_current_core() -> bool {
         && !try_claim_ring3_recovery(13, KERNEL_CS as u64, xs, ap_fs, false)
         && !try_claim_ring3_recovery(13, KERNEL_CS as u64, xe.saturating_sub(1), ap_fs, false)
         && !try_claim_ring3_recovery(0x80, USER_CS as u64, 0x1000, ap_fs, true)
-        && !try_claim_ring0_recovery(6, KERNEL_CS as u64, ordinary_rip, ap_fs)
+        && !try_claim_ring0_recovery(6, KERNEL_CS as u64, ordinary_rip, ap_fs);
+    // Exercise both a valid MSR read (IA32_EFER + IA32_FS_BASE) and a `#GP`-rejected MSR read
+    // while BSP owns `FAULT_RECOVERY_ACTIVE` + `RING3_SANDBOX_ACTIVE`.
+    let efer_ok = safe_rdmsr_local(0xC000_0080).is_some_and(|v| (v & 0x500) == 0x500);
+    let fs_msr_ok = safe_rdmsr_local(MSR_FS_BASE) == Some(ap_fs);
+    let invalid_rejected = safe_rdmsr_local(0x1234_5678).is_none();
+    let fs_preserved = crate::core_tls::current_fs_base() == ap_fs;
+    let msr_ok = efer_ok && fs_msr_ok && invalid_rejected && fs_preserved;
+    (claims_rejected, msr_ok)
 }
 
 /// Completes the live recovery-ownership test on BSP: confirms the non-owner AP left both
@@ -886,6 +930,16 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
 
     let cr2: u64;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
+
+    // Lock-free per-core MSR read exception fixup (safe concurrently on all APs and BSP
+    // without touching global recovery slots or LAST_FAULT).
+    if frame.vector != 8
+        && (frame.cs & 3) == 0
+        && frame.rip == core::ptr::addr_of!(__cranos_safe_rdmsr_fault_ip) as u64
+    {
+        frame.rip = core::ptr::addr_of!(__cranos_safe_rdmsr_fixup_ip) as u64;
+        return 1;
+    }
 
     // Recoverable Ring-3 hardware sandbox fault (#PF/#GP/#UD/#DE/#SS/#BP/#XM), including
     // `#GP` on `iretq` inside the BSP user-FS transition window: check owner + context first!

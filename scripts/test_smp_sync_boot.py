@@ -64,7 +64,7 @@ def exercise(port: int, min_cores: int, require_svm: bool, has_worker: bool, has
     if res["ran_cores"] >= 2:
         assert res["cond_timeout_ok"] and res["cond_cancel_ok"] and res["cond_publish_ok"], res
         assert res["futex_unchanged_ok"] and res["futex_wake_ret"] == 1, res
-        assert res["recovery_ownership_ok"], res
+        assert res["recovery_ownership_ok"] and res["ap_msr_ok"], res
     if require_svm:
         assert res["svm_tested"] and res["svm_tls_ok"], res
     else:
@@ -74,7 +74,8 @@ def exercise(port: int, min_cores: int, require_svm: bool, has_worker: bool, has
         f"spin_mutex={res['spin_mutex_sum']} cond_timeout={res['cond_timeout_ok']} "
         f"cond_cancel={res['cond_cancel_ok']} cond_pub={res['cond_publish_ok']} "
         f"unchanged_wake={res['futex_unchanged_ok']} own_ok={res['recovery_ownership_ok']} "
-        f"fault_tls={res['fault_tls_ok']} svm_tested={res['svm_tested']} svm_tls={res['svm_tls_ok']}",
+        f"ap_msr_ok={res['ap_msr_ok']} fault_tls={res['fault_tls_ok']} "
+        f"svm_tested={res['svm_tested']} svm_tls={res['svm_tls_ok']}",
         flush=True,
     )
 

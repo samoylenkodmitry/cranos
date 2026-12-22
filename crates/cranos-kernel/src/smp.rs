@@ -72,9 +72,12 @@ const AP_IDLE_SPINS: u32 = 16_000;
 /// quietest idle P-state (`max_p`, boost off) so parked SMT siblings never vote for P0/boost
 /// and every physical core can power-gate into hardware CC6.
 fn sync_amd_idle_msrs_on_ap() {
+    // Exercise the lock-free per-core MSR fixup on every AP before readiness
+    // (never touches BSP's `FAULT_RECOVERY_ACTIVE` slot).
+    let _ = crate::idt::safe_rdmsr_local(0xC000_0080);
     let want_base = AMD_CSTATE_BASE_MSR.load(Ordering::Acquire);
     if want_base != 0
-        && let Ok(cur) = crate::ring0::safe_rdmsr(MSR_AMD_CSTATE_BASE_ADDR)
+        && let Some(cur) = crate::idt::safe_rdmsr_local(MSR_AMD_CSTATE_BASE_ADDR)
         && cur != want_base
     {
         unsafe { cpu::wrmsr(MSR_AMD_CSTATE_BASE_ADDR, want_base) };
@@ -82,14 +85,14 @@ fn sync_amd_idle_msrs_on_ap() {
     }
     let want_cfg = AMD_CSTATE_CFG_MSR.load(Ordering::Acquire);
     if want_cfg != 0
-        && let Ok(cur) = crate::ring0::safe_rdmsr(MSR_AMD_CSTATE_CFG)
+        && let Some(cur) = crate::idt::safe_rdmsr_local(MSR_AMD_CSTATE_CFG)
         && cur != want_cfg
     {
         unsafe { cpu::wrmsr(MSR_AMD_CSTATE_CFG, want_cfg) };
     }
     let max_p = AMD_IDLE_MAX_PSTATE.load(Ordering::Acquire);
     if max_p != u32::MAX {
-        if let Ok(hwcr) = crate::ring0::safe_rdmsr(MSR_AMD_HWCR) {
+        if let Some(hwcr) = crate::idt::safe_rdmsr_local(MSR_AMD_HWCR) {
             let next = hwcr | HWCR_CPB_DIS;
             if next != hwcr {
                 unsafe { cpu::wrmsr(MSR_AMD_HWCR, next) };

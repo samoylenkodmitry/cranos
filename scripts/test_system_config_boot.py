@@ -247,6 +247,37 @@ def exercise_boot1(port, home_id, file_home_id, capture):
     print("PASS Boot 1: GPT CRANVOL1 discovery, validation, live VR sync, and ESP persist", flush=True)
 
 
+def exercise_linux_launcher_ids(port, client):
+    # Both pairs of names used to share the same first 64 bytes.
+    image = "pkg_" + "w" * 44
+    programs = ("calculator_scientific", "calculator_scientist")
+    for program in programs:
+        code, result = post_raw(port, "/config/containers", {
+            "action": "upsert", "image": image, "program": program, "label": program,
+        })
+        assert code == 200, (code, result)
+
+    def registry():
+        state = json.loads(client.get("/apps")[0])
+        apps = {a["command"]: a["id"] for a in state["apps"] if a["command"] in programs}
+        profiles = {p["id"] for p in state["profiles"] if p["image"] == image}
+        return apps, profiles
+
+    apps, profiles = registry()
+    assert len(set(apps.values())) == len(profiles) == 2, (apps, profiles)
+    for index, program in enumerate(programs, start=2):
+        code, result = post_raw(port, "/config/containers", {
+            "action": "upsert", "index": index, "share_group": "long_group_for_work",
+        })
+        assert code == 200 and result["catalog"][index]["program"] == program, (code, result)
+    shared, profiles = registry()
+    assert shared == apps and len(profiles) == 1, (shared, profiles)
+    code, result = post_raw(port, "/config/containers", {"action": "remove", "index": 2})
+    assert code == 200, (code, result)
+    assert registry() == ({programs[1]: apps[programs[1]]}, profiles)
+    print("PASS Long Linux names keep separate launcher IDs across changes to sharing", flush=True)
+
+
 def exercise_boot2_persisted(port):
     client = CranosClient("127.0.0.1", port)
     cfg = json.loads(client.get("/config")[0].decode("utf-8"))
@@ -322,6 +353,7 @@ def exercise_boot2_persisted(port):
         {"boot_app": "builtin:files", "boot_on_start": False},
     )
     assert code == 200 and reset_files["boot_apps"] == [], (code, reset_files)
+    exercise_linux_launcher_ids(port, client)
     print("PASS Boot 2: Persisted VR + container + boot-on-start settings survived reboot, autostarted, and cleared", flush=True)
 
 

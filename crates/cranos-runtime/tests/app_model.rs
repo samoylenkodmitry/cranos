@@ -1,6 +1,8 @@
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, ResolvedLinuxPlacement,
-    can_dispatch_to_warm_zygote, resolve_linux_placement, resolve_wine_placement,
+    LinuxIds, apply_saved_app_overrides, can_dispatch_to_warm_zygote, matches_linux_install,
+    resolve_linux_placement, resolve_wine_placement, sanitize_id, synthesize_from_linux_entries,
+    synthesize_linux_catalog, valid_id,
 };
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::linux_app::Entry;
@@ -386,7 +388,6 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
 
 #[test]
 fn saved_app_overrides_preserve_fresh_discovery_while_applying_valid_user_choices() {
-    use cranos_runtime::app_model::apply_saved_app_overrides;
 
     let mut discovered = vec![
         AppRecord {
@@ -545,4 +546,123 @@ fn saved_app_overrides_preserve_fresh_discovery_while_applying_valid_user_choice
     assert_eq!(cross[0].source, AppSource::Windows);
     assert_eq!(cross[0].backend, AppBackend::Windows11Vm);
     assert_eq!(cross[0].container_target, ContainerTarget::Dedicated);
+}
+
+#[test]
+fn long_linux_names_keep_their_own_launcher_and_home() {
+    let image = format!("pkg_{}", "w".repeat(44));
+    let rows = format!(
+        "{image} calculator_scientific+home=dir:/vol0/homes/first First\n\
+         {image} calculator_scientist+home=dir:/vol0/homes/second Second\n"
+    );
+    let mut entries = cranos_runtime::linux_app::parse(rows.as_bytes()).unwrap();
+    let (profiles, apps) = synthesize_from_linux_entries(&entries);
+    assert_eq!((apps.len(), profiles.len()), (2, 2));
+    assert_ne!(apps[0].id, apps[1].id);
+    assert_ne!(apps[0].container_target, apps[1].container_target);
+    for (index, app) in apps.iter().enumerate() {
+        assert!(valid_id(&app.id));
+        assert!(valid_id(&profiles[index].id));
+        let placement = resolve_linux_placement(app, &profiles, &entries, &[]).unwrap();
+        assert!(matches!(placement, ResolvedLinuxPlacement::CatalogEntry {
+            catalog_index, ..
+        } if catalog_index == index));
+    }
+    entries.reverse();
+    let (reordered, reversed) = synthesize_from_linux_entries(&entries);
+    assert_eq!(reversed[0], apps[1]);
+    assert_eq!(reordered[0], profiles[1]);
+    entries.pop();
+    let (remaining, only) = synthesize_from_linux_entries(&entries);
+    assert_eq!(only, apps[1..]);
+    assert_eq!(remaining, profiles[1..]);
+}
+
+#[test]
+fn long_linux_names_keep_a_shared_group_and_distinct_shortcuts() {
+    let image = format!("pkg_{}", "w".repeat(44));
+    let rows = format!(
+        "{image} calculator1+share=long_group_for_work First\n\
+         {image} calculator2+share=long_group_for_work Second\n"
+    );
+    let entries = cranos_runtime::linux_app::parse(rows.as_bytes()).unwrap();
+    let (profiles, apps) = synthesize_from_linux_entries(&entries);
+    assert_eq!((apps.len(), profiles.len()), (2, 1));
+    assert_eq!(apps[0].container_target, apps[1].container_target);
+    let shortcut = |app: &AppRecord| sanitize_id(&format!("hk_{}", app.id));
+    assert_ne!(shortcut(&apps[0]), shortcut(&apps[1]));
+    assert_eq!(apps[1].command, "calculator2");
+}
+
+#[test]
+fn saved_linux_ids_follow_the_original_program_on_upgrade() {
+    use cranos_runtime::system_config::SystemConfig;
+
+    let image = format!("pkg_{}", "w".repeat(44));
+    let rows = format!(
+        "{image} calculator_scientist+home=dir:/vol0/homes/new New\n\
+         {image} calculator_scientific+home=dir:/vol0/homes/old Old\n"
+    );
+    let entries = cranos_runtime::linux_app::parse(rows.as_bytes()).unwrap();
+    let (profiles, apps) = synthesize_from_linux_entries(&entries[1..]);
+    let mut old = apps[0].clone();
+    let mut profile = profiles[0].clone();
+    old.id = sanitize_id(&format!("linux_{image}_{}", old.command));
+    profile.id = sanitize_id(&format!("{image}_{}", old.command));
+    old.container_target = ContainerTarget::Assigned(profile.id.clone());
+    let mut saved = SystemConfig::default();
+    saved.upsert_app(old.clone()).unwrap();
+    saved.upsert_profile(profile.clone()).unwrap();
+    let saved = SystemConfig::decode(&saved.encode().unwrap()).unwrap();
+
+    let (profiles, mut apps) = synthesize_linux_catalog(&entries, &mut LinuxIds::new(&saved));
+    apply_saved_app_overrides(&mut apps, saved.apps);
+    assert_eq!(apps.len(), 2);
+    assert_eq!(apps[1], old);
+    assert_eq!(profiles[1], profile);
+    assert_ne!(apps[0].container_target, apps[1].container_target);
+    assert!(matches_linux_install(&apps[0], &image, entries[0].program()));
+    assert!(matches_linux_install(&apps[1], &image, entries[1].program()));
+    assert!(!matches_linux_install(&apps[1], &image, entries[0].program()));
+    assert!(!matches_linux_install(&apps[0], "pkg_other", entries[0].program()));
+}
+
+#[test]
+fn saved_shortcuts_and_boot_apps_keep_their_old_linux_target() {
+    use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding};
+    use cranos_runtime::system_config::{BootApp, SystemConfig};
+
+    let image = format!("pkg_{}", "w".repeat(44));
+    let old = sanitize_id(&format!("linux_{image}_calculator1"));
+    for boot in [true, false] {
+        let mut saved = SystemConfig::default();
+        if boot {
+            saved.set_boot_on_start(BootApp::App(old.clone()), true).unwrap();
+        } else {
+            let mut binding = HotkeyBinding::decode_entry("hk_old", "ctrl+f12|system:launcher|on").unwrap();
+            binding.action = HotkeyAction::LaunchApp(old.clone());
+            saved.set_hotkey(binding).unwrap();
+        }
+        let mut ids = LinuxIds::new(&saved);
+        assert_eq!(ids.app_id(&image, "calculator1"), old);
+        let second = ids.app_id(&image, "calculator2");
+        assert_ne!(second, old);
+        assert_eq!(ids.app_id(&image, "calculator2"), second);
+        assert_eq!(ids.app_id(&image, "calculator1"), old);
+        saved.set_boot_on_start(BootApp::App(second.clone()), true).unwrap();
+        let restored = SystemConfig::decode(&saved.encode().unwrap()).unwrap();
+        assert!(restored.boot_on_start(&BootApp::App(second)));
+    }
+}
+
+#[test]
+fn linux_ids_keep_short_names_and_distinguish_long_image_boundaries() {
+    let saved = cranos_runtime::system_config::SystemConfig::default();
+    let mut ids = LinuxIds::new(&saved);
+    assert_eq!(ids.app_id("pkg_Word", "Writer"), "linux_pkg_word_writer");
+    let image = format!("pkg_{}", "w".repeat(40));
+    let program = "calculator_scientific";
+    let first = ids.app_id(&image, &format!("x_{program}"));
+    let second = ids.app_id(&format!("{image}_x"), program);
+    assert_ne!(first, second);
 }

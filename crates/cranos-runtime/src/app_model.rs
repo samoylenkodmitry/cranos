@@ -322,10 +322,119 @@ pub fn is_demo_or_combo_entry(entry: &Entry) -> bool {
         || lower.contains("demo")
 }
 
+/// Assign Linux IDs once per discovery pass. The saved settings can still
+/// refer to a 64-byte prefix from an older installation. Only one full name
+/// can own that prefix. Several programs may name the same shared profile.
+pub struct LinuxIds<'a> {
+    saved: &'a crate::system_config::SystemConfig,
+    app_prefixes: Vec<(String, String)>,
+    profile_prefixes: Vec<(String, String)>,
+}
+
+impl<'a> LinuxIds<'a> {
+    pub fn new(saved: &'a crate::system_config::SystemConfig) -> Self {
+        Self { saved, app_prefixes: Vec::new(), profile_prefixes: Vec::new() }
+    }
+
+    pub fn app_id(&mut self, image: &str, program: &str) -> String {
+        use crate::hotkeys::HotkeyAction;
+        use crate::system_config::BootApp;
+
+        let raw = format!("linux_{image}_{program}");
+        linux_id(&raw, image, &mut self.app_prefixes, |old| {
+            // A saved command identifies the original app even after a reorder.
+            if let Some(app) = self.saved.apps.iter().find(|a| a.id == old) {
+                return app.source == AppSource::Linux && app.command == program;
+            }
+            raw.len() == 64
+                || self.saved.boot_apps.iter().any(|b| matches!(b, BootApp::App(id) if id == old))
+                || self.saved.hotkeys.iter().any(|h| {
+                    matches!(&h.action, HotkeyAction::LaunchApp(id) if id == old)
+                })
+        })
+    }
+
+    fn profile_id(&mut self, entry: &Entry) -> String {
+        let name = entry.share_group.as_deref().unwrap_or_else(|| {
+            if entry.vrbus { "vr" } else { entry.program() }
+        });
+        let raw = format!("{}_{name}", entry.image());
+        linux_id(&raw, entry.image(), &mut self.profile_prefixes, |old| {
+            let assigned = |a: &AppRecord| {
+                matches!(&a.container_target, ContainerTarget::Assigned(id) if id == old)
+            };
+            // A dedicated profile belongs to one program. Keep its home with that
+            // program even when another row now precedes it in the catalog.
+            if entry.share_group.is_none() && !entry.vrbus
+                && let Some(owner) = self.saved.apps.iter().find(|a| {
+                    assigned(a) && a.source == AppSource::Linux
+                        && sanitize_id(&format!("{}_{}", entry.image(), a.command)) == old
+                })
+            {
+                return owner.command == entry.program();
+            }
+            raw.len() == 64
+                || self.saved.profiles.iter().any(|p| p.id == old && p.image == entry.image())
+                || self.saved.apps.iter().any(assigned)
+        })
+    }
+}
+
+fn linux_id(
+    raw: &str,
+    image: &str,
+    prefixes: &mut Vec<(String, String)>,
+    referenced: impl FnOnce(&str) -> bool,
+) -> String {
+    let id = sanitize_id(raw);
+    if raw.len() < 64 {
+        return id;
+    }
+    let compact = compact_linux_id(raw, image);
+    if let Some((_, owner)) = prefixes.iter().find(|(key, _)| *key == id) {
+        if *owner == compact {
+            return id;
+        }
+    } else if referenced(&id) {
+        prefixes.push((id.clone(), compact));
+        return id;
+    }
+
+    compact
+}
+
+fn compact_linux_id(raw: &str, image: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    // Include the image boundary because both components can contain underscores.
+    let digest = Sha256::new().chain_update(image).chain_update([0]).chain_update(raw).finalize();
+    let suffix = u64::from_be_bytes(digest[..8].try_into().unwrap());
+    // Linux names exclude dots. Keep three bytes free for the "hk_" prefix.
+    format!("{:.44}.{suffix:016x}", sanitize_id(raw))
+}
+
+/// The installer can encounter either a retained ID or the new form.
+pub fn matches_linux_install(app: &AppRecord, image: &str, program: &str) -> bool {
+    if app.source != AppSource::Linux || app.command != program {
+        return false;
+    }
+    let raw = format!("linux_{image}_{program}");
+    let old = sanitize_id(&raw);
+    app.id == old || (raw.len() >= 64 && app.id == compact_linux_id(&raw, image))
+}
+
 /// Synthesizes clean separated [`ContainerProfile`] and [`AppRecord`] lists from legacy `LINUX.CFG`
 /// entries, filtering out all dev demos and `"x+y"` combo entries.
 pub fn synthesize_from_linux_entries(
     entries: &[Entry],
+) -> (Vec<ContainerProfile>, Vec<AppRecord>) {
+    let saved = crate::system_config::SystemConfig::default();
+    synthesize_linux_catalog(entries, &mut LinuxIds::new(&saved))
+}
+
+pub fn synthesize_linux_catalog(
+    entries: &[Entry],
+    ids: &mut LinuxIds<'_>,
 ) -> (Vec<ContainerProfile>, Vec<AppRecord>) {
     let mut profiles: Vec<ContainerProfile> = Vec::new();
     let mut apps: Vec<AppRecord> = Vec::new();
@@ -337,13 +446,7 @@ pub fn synthesize_from_linux_entries(
         {
             continue;
         }
-        let prof_id = sanitize_id(&if let Some(ref grp) = entry.share_group {
-            format!("{}_{}", entry.image(), grp)
-        } else if entry.vrbus {
-            format!("{}_vr", entry.image())
-        } else {
-            format!("{}_{}", entry.image(), entry.program())
-        });
+        let prof_id = ids.profile_id(entry);
         if !profiles.iter().any(|p| p.id == prof_id) && profiles.len() < MAX_CONTAINER_PROFILES {
             let prof_label = if entry.vrbus {
                 format!("VR Container ({})", entry.image())
@@ -379,7 +482,7 @@ pub fn synthesize_from_linux_entries(
                 vcpus: entry.vcpus,
             });
         }
-        let app_id = sanitize_id(&format!("linux_{}_{}", entry.image(), entry.program()));
+        let app_id = ids.app_id(entry.image(), entry.program());
         if !apps.iter().any(|a| a.id == app_id) && apps.len() < MAX_APP_RECORDS {
             let backend = if entry.program() == "steam" || entry.program().contains("wine") {
                 AppBackend::LinuxWine

@@ -20,13 +20,15 @@ class Volume(unittest.TestCase):
             private = Path(folder)
             apps = private / "tree/apps"
             apps.mkdir(parents=True, mode=0o755)
-            for name in ("wine.sh", "chrome.sh", "calc.sh"):
+            for name in ("wine.sh", "calc.sh"):
                 (apps / name).touch()
+            # The fixture keeps the Chrome launcher of the image.
+            shutil.copyfile(Path(__file__).with_name("linux_app") / "chrome.sh", apps / "chrome.sh")
             source = private / "source.img"
             subprocess.run(["mkfs.ext4", "-q", "-F", "-d", apps.parent, source, "16M"], check=True)
             for wine, expected in (
                 (True, {"/apps/wine.sh": "0644"}),
-                (False, {"/apps/chrome.sh": "0644", "/apps/calc.sh": "0644",
+                (False, {"/apps/chrome.sh": "0644", "/chrome.sh": "0644", "/apps/calc.sh": "0644",
                          "/storage.html": "0644", "/origin": "0755"}),
             ):
                 with self.subTest(wine=wine), tempfile.TemporaryDirectory(dir=private) as stage:

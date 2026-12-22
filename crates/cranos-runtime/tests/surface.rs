@@ -34,10 +34,10 @@ fn input_is_bounded_and_old_callbacks_cannot_reach_a_new_surface() {
         assert!(!c.publish(stale, 1, 1, &mut vec![0; 4], 80));
     }
     assert_eq!(c.poll(ID, 45), (1 << 48) | (499 << 24) | 7);
-    for i in 0..150 {
-        c.push(ID, KEY, i, 1, 9);
+    for i in 0..INPUT_LIMIT + 22 {
+        c.push(ID, KEY, i as u32, 1, 9);
     }
-    assert_eq!((c.queued(), c.dropped), (128, 22));
+    assert_eq!((c.queued(), c.dropped), (INPUT_LIMIT, 22));
     c.push(ID, FOCUS, 0, 0, 10);
     assert_eq!(c.poll(ID, 45), (FOCUS as u64) << 48);
     assert_eq!(c.poll(ID, 45), 0);

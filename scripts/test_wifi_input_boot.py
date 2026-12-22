@@ -17,6 +17,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -84,6 +85,20 @@ def main() -> None:
             )
             assert after_ssid["focused"] == "System", after_ssid
 
+            # Exercise a full text request on this disposable form without submitting it.
+            burst = "InitialX" + "AbC0" * 60 + "LastNine"
+            assert len(burst) == 256
+            request("/input", {"type": "text", "text": burst})
+            expected = "RouterR1" + burst
+            wait_desktop(request, lambda d: d["wifi_form"]["ssid"] == expected,
+                         desc="all 256 characters in order")
+            try:
+                request("/input", {"type": "text", "text": burst + "X"})
+            except HTTPError as err:
+                assert err.code == 400 and b"text too long" in err.read()
+            else:
+                raise AssertionError("oversized text request succeeded")
+
             # 2. Tab switches cleanly from SSID to Passphrase.
             request("/input", {"type": "key", "code": "Tab"})
             after_tab = wait_desktop(
@@ -92,6 +107,7 @@ def main() -> None:
                 desc="Tab to Wi-Fi passphrase",
             )
             assert after_tab["focused"] == "System", after_tab
+            assert after_tab["wifi_form"]["ssid"] == expected
 
             # 3. Type passphrase including 'R', Backspace once, verify length without leaking plaintext.
             secret = "pR0tect!9"

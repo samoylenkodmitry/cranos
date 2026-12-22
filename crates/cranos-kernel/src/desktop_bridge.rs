@@ -624,18 +624,8 @@ pub fn inject_key_text(grant_id: u64, text: &str) -> Result<(), BridgeStatus> {
             return Err(BridgeStatus::Denied);
         }
     }
-    for ch in text.chars() {
-        if let Some(key) = char_to_keycode(ch) {
-            input::push(InputEvent::KeyDown {
-                key,
-                shift: false,
-                ctrl: false,
-                alt: false,
-            });
-            input::push(InputEvent::KeyUp { key });
-        }
-    }
-    Ok(())
+    input::push_text(text, |ch| char_to_keycode(ch).map(|key| (key, false)))
+        .map_err(|_| BridgeStatus::BufferTooSmall)
 }
 
 /// Injects a physical CranVR `KeyCode` tap (`0..=72`) with modifier bitmask into CranOS.

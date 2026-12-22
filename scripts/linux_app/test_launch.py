@@ -1723,6 +1723,10 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             fake_wineserver = fake_bin / "wineserver"
             fake_wineserver.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
             fake_wineserver.chmod(0o755)
+            # A host with Wine would change the paths of the documents.
+            fake_winepath = fake_bin / "winepath"
+            fake_winepath.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            fake_winepath.chmod(0o755)
 
             base_env = os.environ.copy()
             base_env["PATH"] = f"{fake_bin}:{base_env.get('PATH', '')}"

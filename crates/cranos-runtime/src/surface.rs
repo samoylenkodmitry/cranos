@@ -1,7 +1,11 @@
 //! CPU pixels and input for one live surface. No guest pointer crosses a yield.
 use alloc::{collections::VecDeque, vec::Vec};
 
-const INPUT_LIMIT: usize = 128;
+/// Maximum characters in one desktop text submission.
+pub const MAX_TEXT_CHARS: usize = 256;
+/// One full text request can arrive between guest polls. A shifted character
+/// needs four events. Keep room for focus, pointer and other pending events.
+pub const INPUT_LIMIT: usize = 4 * MAX_TEXT_CHARS + 256;
 pub const MOTION: u16 = 1;
 pub const BUTTON: u16 = 2;
 pub const KEY: u16 = 3;

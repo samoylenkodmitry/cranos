@@ -42,7 +42,7 @@ pub const MAX_WINDOWS_PER_SESSION: usize = 64;
 /// Default hard per-session retained pixel budget (`128 MiB`, covering ~4× 4K double-buffered).
 pub const DEFAULT_SESSION_BYTE_BUDGET: usize = 128 * 1024 * 1024;
 /// Maximum queued `POLL_V2` events per session before coalescing/dropping stale motion.
-pub const MAX_POLL_V2_QUEUE: usize = 256;
+pub const MAX_POLL_V2_QUEUE: usize = crate::surface::INPUT_LIMIT;
 
 /// Allowed `WindowMetaV2::flags` bitmask (`bits 4..31` must be zero).
 pub const META_FLAG_CSD: u32 = 1 << 0;

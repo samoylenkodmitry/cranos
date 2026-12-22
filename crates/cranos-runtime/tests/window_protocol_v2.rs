@@ -1,7 +1,7 @@
 use core::mem::{offset_of, size_of};
 
 use cranos_runtime::focus_contract::{HostWindowId, ModalScope, WindowKind};
-use cranos_runtime::surface::{BUTTON, FOCUS, MOTION, RESIZE};
+use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT, META_FLAG_CSD,
     META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PRESENT_FLAG_OPAQUE,
@@ -33,6 +33,53 @@ fn zero_meta(op: MetaOpV2, local_win_id: u32) -> WindowMetaV2 {
         app_id: [0u8; 48],
         reserved: [0u8; 8],
     }
+}
+
+#[test]
+fn a_full_shifted_text_request_fits_both_guest_queues_before_the_first_poll() {
+    let id = Binding {
+        instance: 1,
+        surface: 2,
+    };
+    let mut channel = Channel::new(id);
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let host = HostWindowId(1001);
+    let meta = zero_meta(MetaOpV2::Map, 7);
+    assert!(matches!(
+        table.handle_meta(&meta, || host),
+        MetaResultV2::Mapped { .. }
+    ));
+
+    // Focus arrives before a request. Every capital has a separate Shift down/up pair.
+    let mut events = vec![(FOCUS, 1, 0)];
+    for i in 0..256 {
+        let letter = 30 + (i % 9);
+        events.extend([
+            (KEY, 42, 1),
+            (KEY, letter, 1),
+            (KEY, letter, 0),
+            (KEY, 42, 0),
+        ]);
+    }
+    for &(kind, a, b) in &events {
+        assert!(channel.push(id, kind, a, b, 0));
+        assert!(table.push_event(host, kind, a, b, SCALE_1X_MILLI, 0));
+    }
+    assert_eq!((channel.dropped, table.dropped_events), (0, 0));
+    for (kind, a, b) in events {
+        let raw = channel.poll(id, 10);
+        assert_eq!(
+            raw,
+            u64::from(kind) << 48 | u64::from(a) << 24 | u64::from(b)
+        );
+        let ev = table.poll_event();
+        assert_eq!(
+            (ev.kind(), ev.a(), ev.b(), ev.local_win_id()),
+            (kind, a, b, 7)
+        );
+    }
+    assert_eq!(channel.poll(id, 10), 0);
+    assert!(!table.has_pending_events());
 }
 
 fn copy_cstr<const N: usize>(s: &str) -> [u8; N] {

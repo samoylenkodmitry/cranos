@@ -1,4 +1,5 @@
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use cranos_runtime::surface::MAX_TEXT_CHARS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyCode {
@@ -107,7 +108,9 @@ pub enum InputEvent {
     },
 }
 
-const QUEUE_CAP: usize = 256;
+// Retain the original 255 usable slots alongside a complete text request.
+// The ring keeps one slot empty so head == tail always means empty.
+const QUEUE_CAP: usize = 256 + 2 * MAX_TEXT_CHARS;
 
 struct RingQueue {
     buf: [Option<InputEvent>; QUEUE_CAP],
@@ -122,6 +125,10 @@ impl RingQueue {
             head: 0,
             tail: 0,
         }
+    }
+
+    fn len(&self) -> usize {
+        (self.tail + QUEUE_CAP - self.head) % QUEUE_CAP
     }
 
     fn push(&mut self, ev: InputEvent) {
@@ -236,11 +243,43 @@ pub fn push(ev: InputEvent) {
         _ => {}
     }
     lock();
-    unsafe {
-        (*(&raw mut QUEUE)).push(ev);
-    }
-    PENDING_EVENTS.fetch_add(1, Ordering::Release);
+    let queue = unsafe { &mut *(&raw mut QUEUE) };
+    queue.push(ev);
+    PENDING_EVENTS.store(queue.len() as u32, Ordering::Release);
     unlock();
+}
+
+/// Queue complete key taps together. A rejected request leaves earlier input
+/// and the live cancellation flag untouched.
+pub fn push_text(
+    text: &str,
+    to_key: fn(char) -> Option<(KeyCode, bool)>,
+) -> Result<(), &'static str> {
+    let mut keys = alloc::vec::Vec::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i >= MAX_TEXT_CHARS {
+            return Err("text too long");
+        }
+        if let Some(tap) = to_key(ch) {
+            keys.push(tap);
+        }
+    }
+    lock();
+    let queue = unsafe { &mut *(&raw mut QUEUE) };
+    if queue.len() + 2 * keys.len() >= QUEUE_CAP {
+        unlock();
+        return Err("input queue full");
+    }
+    for &(key, shift) in &keys {
+        if key == KeyCode::Escape {
+            LIVE_CANCEL_REQUESTED.store(true, Ordering::Release);
+        }
+        queue.push(InputEvent::KeyDown { key, shift, ctrl: false, alt: false });
+        queue.push(InputEvent::KeyUp { key });
+    }
+    PENDING_EVENTS.store(queue.len() as u32, Ordering::Release);
+    unlock();
+    Ok(())
 }
 
 /// Drains accumulated pointer deltas for immediate mid-inference hardware cursor updates

@@ -2268,7 +2268,8 @@ pub async fn boot_uefi_vm_http(
             .unwrap_or("UEFI / Windows 11"),
     );
     let mut window_sess = if open_window {
-        live_window::Lease::shared_group(cranos_runtime::lifecycle::allocate_id(), win_title).ok()
+        live_window::Lease::fixed_mode_group(cranos_runtime::lifecycle::allocate_id(), win_title)
+            .ok()
     } else {
         None
     };
@@ -2697,17 +2698,19 @@ pub async fn boot_uefi_vm_http(
             },
             VMEXIT_VMMCALL => {
                 let call_code = (exec.regs.rcx & 0xFFFF) as u16;
-                push_trace(
-                    &mut trace_log,
-                    format!(
-                        "VMMCALL rip={rip:#x} rcx={:#x} rdx={:#x} r8={:#x}",
-                        exec.regs.rcx, exec.regs.rdx, exec.regs.r8
-                    ),
-                );
                 let hv_status: u64 = match call_code {
                     0x0002 | 0x0003 | 0x0008 | 0x0012 | 0x0013 | 0x0014 | 0x0015 | 0x0016 => 0,
                     _ => 0x0002,
                 };
+                if hv_status != 0 {
+                    push_trace(
+                        &mut trace_log,
+                        format!(
+                            "VMMCALL rip={rip:#x} rcx={:#x} rdx={:#x} r8={:#x}",
+                            exec.regs.rcx, exec.regs.rdx, exec.regs.r8
+                        ),
+                    );
+                }
                 unsafe {
                     wr_u64(vmcb, SAVE_RAX, hv_status);
                     let adv = if next_rip != 0 && next_rip != rip {
@@ -3534,6 +3537,9 @@ pub async fn boot_uefi_vm_http(
                     dbg_view.apply_debug(&mut st, last_rip);
                     last_debug_snap_ns = post_ns;
                 }
+            }
+            if slice_exits > 0 {
+                crate::power::note_guest_activity(false);
             }
             hlt_ctrl.on_yield();
             let yield_t0 = cpu::now_nanos();

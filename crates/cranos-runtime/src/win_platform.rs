@@ -835,6 +835,159 @@ impl BochsFbBuffer {
     }
 }
 
+/// Workspace-local floating window rectangle for fixed-mode guest auto-fit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FixedGuestRect {
+    /// Horizontal offset inside the host workspace in logical pixels.
+    pub x: f32,
+    /// Vertical offset inside the host workspace in logical pixels.
+    pub y: f32,
+    /// Window width in logical pixels.
+    pub w: f32,
+    /// Window height (body plus top chrome) in logical pixels.
+    pub h: f32,
+}
+
+/// Host desktop workspace geometry passed to [`FixedGuestFit::on_frame`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FixedGuestWorkspace {
+    /// Current floating rectangle of the host guest window.
+    pub cur: FixedGuestRect,
+    /// Height of the host title bar plus any active session strip in logical pixels.
+    pub top_chrome: f32,
+    /// Available host workspace width in logical pixels.
+    pub ws_w: f32,
+    /// Available host workspace height in logical pixels.
+    pub ws_h: f32,
+    /// Minimum allowed host window width in logical pixels.
+    pub min_w: f32,
+    /// Minimum allowed host window height in logical pixels.
+    pub min_h: f32,
+    /// `true` only when the host guest window is visible, floating, non-maximized, and not in menu view.
+    pub floating_unmaximized: bool,
+}
+
+/// Tracks host window auto-fit geometry for fixed-mode guests (such as Bochs VBE GOP)
+/// so a floating, unmaximized guest window matches `frame_w x (frame_h + top_chrome)` 1:1
+/// for zero-scale fast-blit without overriding manual user resizes, tiled/maximized layouts,
+/// or clipped windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FixedGuestFit {
+    last_frame: (u32, u32),
+    last_top_chrome_px: u32,
+    observed_size: Option<(f32, f32)>,
+    user_resized: bool,
+}
+
+impl FixedGuestFit {
+    /// Creates an uninitialized auto-fit tracker for a new fixed-mode guest session.
+    pub const fn new() -> Self {
+        Self {
+            last_frame: (0, 0),
+            last_top_chrome_px: 0,
+            observed_size: None,
+            user_resized: false,
+        }
+    }
+
+    /// Evaluates whether the host guest window should resize to match the presented
+    /// fixed-mode frame `(frame_w, frame_h)` plus `ws.top_chrome`.
+    ///
+    /// Returns `Some(rect)` only on the first presented frame or on a real guest mode or
+    /// top-chrome change when the window is floating, unmaximized, unclipped, not manually
+    /// resized, and the exact 1:1 target fits within `[min_w..=ws_w] x [min_h..=ws_h]`.
+    pub fn on_frame(
+        &mut self,
+        frame_w: u32,
+        frame_h: u32,
+        ws: FixedGuestWorkspace,
+    ) -> Option<FixedGuestRect> {
+        if frame_w == 0
+            || frame_h == 0
+            || !ws.top_chrome.is_finite()
+            || ws.top_chrome < 0.0
+            || ws.top_chrome > 4096.0
+            || !ws.ws_w.is_finite()
+            || !ws.ws_h.is_finite()
+            || ws.ws_w <= 0.0
+            || ws.ws_h <= 0.0
+            || ws.ws_w > 65536.0
+            || ws.ws_h > 65536.0
+            || !ws.min_w.is_finite()
+            || !ws.min_h.is_finite()
+            || ws.min_w < 0.0
+            || ws.min_h < 0.0
+        {
+            return None;
+        }
+        let top_chrome_px = ws.top_chrome as u32;
+        if ws.floating_unmaximized && ws.cur.w.is_finite() && ws.cur.h.is_finite() {
+            if let Some((ow, oh)) = self.observed_size {
+                if (ws.cur.w - ow).abs() >= 1.0 || (ws.cur.h - oh).abs() >= 1.0 {
+                    self.user_resized = true;
+                }
+            } else {
+                self.observed_size = Some((ws.cur.w, ws.cur.h));
+            }
+        }
+
+        let is_first_frame = self.last_frame == (0, 0);
+        let trigger_changed = is_first_frame
+            || self.last_frame != (frame_w, frame_h)
+            || self.last_top_chrome_px != top_chrome_px;
+        self.last_frame = (frame_w, frame_h);
+        self.last_top_chrome_px = top_chrome_px;
+
+        if !trigger_changed || self.user_resized || !ws.floating_unmaximized {
+            return None;
+        }
+        if !ws.cur.x.is_finite()
+            || !ws.cur.y.is_finite()
+            || !ws.cur.w.is_finite()
+            || !ws.cur.h.is_finite()
+            || ws.cur.x < 0.0
+            || ws.cur.y < 0.0
+            || ws.cur.x + ws.cur.w > ws.ws_w
+            || ws.cur.y + ws.cur.h > ws.ws_h
+        {
+            return None;
+        }
+        let target_w = frame_w as f32;
+        let target_h = frame_h as f32 + (top_chrome_px as f32);
+        if target_w < ws.min_w
+            || target_h < ws.min_h
+            || target_w > ws.ws_w
+            || target_h > ws.ws_h
+        {
+            return None;
+        }
+        let max_x = ws.ws_w - target_w;
+        let max_y = ws.ws_h - target_h;
+        let (x, y) = if is_first_frame {
+            (((max_x * 0.5) as u32) as f32, ((max_y * 0.5) as u32) as f32)
+        } else {
+            (
+                (ws.cur.x.clamp(0.0, max_x) as u32) as f32,
+                (ws.cur.y.clamp(0.0, max_y) as u32) as f32,
+            )
+        };
+        self.observed_size = Some((target_w, target_h));
+        if (x - ws.cur.x).abs() < 0.5
+            && (y - ws.cur.y).abs() < 0.5
+            && (target_w - ws.cur.w).abs() < 0.5
+            && (target_h - ws.cur.h).abs() < 0.5
+        {
+            return None;
+        }
+        Some(FixedGuestRect {
+            x,
+            y,
+            w: target_w,
+            h: target_h,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

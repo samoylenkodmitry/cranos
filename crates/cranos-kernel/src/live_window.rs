@@ -361,6 +361,8 @@ struct Window {
     shared_title: Option<String>,
     profile_id: Option<String>,
     profile_program: Option<String>,
+    fixed_mode: bool,
+    fixed_fit: cranos_runtime::win_platform::FixedGuestFit,
     open_inbox: VecDeque<OpenInboxItem>,
     v2: WindowSurfaceTableV2,
     pending_v2_move: Option<HostWindowId>,
@@ -1953,10 +1955,30 @@ pub fn capture_live_surface(binding: Binding, after_seq: u64) -> LiveSurfaceCapt
 
 pub struct Lease(pub Binding, Option<String>);
 
+struct OpenSpec {
+    instance: u64,
+    origin: Option<(u32, u32)>,
+    app: Option<usize>,
+    saved: bool,
+    shared_title: Option<String>,
+    profile_id: Option<String>,
+    profile_program: Option<String>,
+    fixed_mode: bool,
+}
+
 impl Lease {
     // Instance zero belongs to the CRNW connection. Build and application IDs are nonzero.
     pub fn attach(instance: u64, origin: Option<(u32, u32)>) -> Result<Self, &'static str> {
-        Self::open(instance, origin, None, false, None, None, None)
+        Self::open(OpenSpec {
+            instance,
+            origin,
+            app: None,
+            saved: false,
+            shared_title: None,
+            profile_id: None,
+            profile_program: None,
+            fixed_mode: false,
+        })
     }
 
     pub fn application_for_profile(
@@ -1965,11 +1987,44 @@ impl Lease {
         saved: bool,
         profile_id: Option<String>,
     ) -> Result<Self, &'static str> {
-        Self::open(instance, None, Some(index), saved, None, profile_id, None)
+        Self::open(OpenSpec {
+            instance,
+            origin: None,
+            app: Some(index),
+            saved,
+            shared_title: None,
+            profile_id,
+            profile_program: None,
+            fixed_mode: false,
+        })
     }
 
     pub fn shared_group(instance: u64, title: String) -> Result<Self, &'static str> {
-        Self::open(instance, None, None, false, Some(title), None, None)
+        Self::open(OpenSpec {
+            instance,
+            origin: None,
+            app: None,
+            saved: false,
+            shared_title: Some(title),
+            profile_id: None,
+            profile_program: None,
+            fixed_mode: false,
+        })
+    }
+
+    /// Opens a shared guest window for a fixed-mode scanout guest (such as UEFI Bochs VBE)
+    /// that cannot resize to match the host viewport and auto-fits `AppId::Guest` 1:1 instead.
+    pub fn fixed_mode_group(instance: u64, title: String) -> Result<Self, &'static str> {
+        Self::open(OpenSpec {
+            instance,
+            origin: None,
+            app: None,
+            saved: false,
+            shared_title: Some(title),
+            profile_id: None,
+            profile_program: None,
+            fixed_mode: true,
+        })
     }
 
     pub fn profile_app(
@@ -1978,26 +2033,29 @@ impl Lease {
         profile_id: String,
         program: String,
     ) -> Result<Self, &'static str> {
-        Self::open(
+        Self::open(OpenSpec {
             instance,
-            None,
-            None,
-            false,
-            Some(title),
-            Some(profile_id),
-            Some(program),
-        )
+            origin: None,
+            app: None,
+            saved: false,
+            shared_title: Some(title),
+            profile_id: Some(profile_id),
+            profile_program: Some(program),
+            fixed_mode: false,
+        })
     }
 
-    fn open(
-        instance: u64,
-        origin: Option<(u32, u32)>,
-        app: Option<usize>,
-        saved: bool,
-        shared_title: Option<String>,
-        profile_id: Option<String>,
-        profile_program: Option<String>,
-    ) -> Result<Self, &'static str> {
+    fn open(spec: OpenSpec) -> Result<Self, &'static str> {
+        let OpenSpec {
+            instance,
+            origin,
+            app,
+            saved,
+            shared_title,
+            profile_id,
+            profile_program,
+            fixed_mode,
+        } = spec;
         let mut slots = windows();
         let is_multi = app.is_some() || shared_title.is_some();
         if slots.items.iter().any(|w| !w.is_app_window() || !is_multi)
@@ -2077,6 +2135,8 @@ impl Lease {
             shared_title,
             profile_id,
             profile_program,
+            fixed_mode,
+            fixed_fit: cranos_runtime::win_platform::FixedGuestFit::new(),
             open_inbox: VecDeque::new(),
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,
@@ -2619,7 +2679,7 @@ pub fn sync(
         );
         if size != w.viewport {
             w.viewport = size;
-            if id.instance != 0 {
+            if id.instance != 0 && !w.fixed_mode {
                 w.channel.push(id, RESIZE, size.0, size.1, now);
             }
         }
@@ -2682,6 +2742,30 @@ pub fn sync(
                         frame.width as f32,
                         frame.height as f32 + top_chrome_meta.0,
                     );
+                } else if w.fixed_mode {
+                    let host = s.desktop.windows[AppId::Guest.index()];
+                    let floating_unmaximized = s.desktop.layout
+                        == crate::desktop::LayoutMode::Floating
+                        && !host.maximized
+                        && !menu
+                        && s.desktop.is_visible(AppId::Guest);
+                    let fit_ws = cranos_runtime::win_platform::FixedGuestWorkspace {
+                        cur: cranos_runtime::win_platform::FixedGuestRect {
+                            x: host.rect.x,
+                            y: host.rect.y,
+                            w: host.rect.w,
+                            h: host.rect.h,
+                        },
+                        top_chrome: top_chrome_meta.0,
+                        ws_w: s.desktop.workspace_w(),
+                        ws_h: s.desktop.workspace_h(),
+                        min_w: MIN_WIN_W,
+                        min_h: MIN_WIN_H,
+                        floating_unmaximized,
+                    };
+                    if let Some(fit) = w.fixed_fit.on_frame(frame.width, frame.height, fit_ws) {
+                        s.desktop.set_rect(AppId::Guest, fit.x, fit.y, fit.w, fit.h);
+                    }
                 }
                 w.size = (frame.width, frame.height);
                 w.raw_rgba = Some(frame.pixels);

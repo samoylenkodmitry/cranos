@@ -368,9 +368,12 @@ GBM, libdrm and Vulkan headers. The image builder uses e2fsprogs.
 python3 scripts/gpu_service/build.py --kernel-release "$release" --out gpu-service.img
 ~~~
 
-The builder checks the archive SHA-256 before extraction and the patched
-queue source SHA-256 before compilation. The `--virgl-archive PATH` option
-accepts a local copy of the [same archive](https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/virglrenderer-1.3.0/virglrenderer-virglrenderer-1.3.0.tar.gz).
+The builder fetches the [GitLab archive](https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/virglrenderer-1.3.0/virglrenderer-virglrenderer-1.3.0.tar.gz).
+A network error triggers one attempt at the [Gentoo mirror](https://distfiles.gentoo.org/distfiles/bb/virglrenderer-virglrenderer-1.3.0.tar.bz2).
+Both archives contain the same tar stream. The builder checks the archive
+SHA-256 before extraction and the patched queue source SHA-256 before
+compilation. A checksum mismatch stops the build. The `--virgl-archive PATH`
+option accepts either pinned archive without a network request.
 The `--system-virgl` option selects the installed distribution pair for
 comparison. The builder leaves the host installation unchanged.
 

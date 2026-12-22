@@ -7,6 +7,7 @@ per-client isolated `cranos_gpu_service` Venus supervisor daemon.
 """
 import argparse
 import hashlib
+from http.client import HTTPException
 import io
 from pathlib import Path
 import platform
@@ -65,18 +66,28 @@ VIRGL_TAG = "virglrenderer-1.3.0"
 VIRGL_SOURCE = f"virglrenderer-{VIRGL_TAG}"
 VIRGL_URL = f"https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/{VIRGL_TAG}/{VIRGL_SOURCE}.tar.gz"
 VIRGL_SHA256 = "56170f8caa1bb642a2624b649e3bcca095ec2834814e5c308efc8a85a709e4ce"
+# Gentoo mirrors the same tar stream. Recompressing it with GNU gzip -n -6
+# reproduces VIRGL_SHA256. The mirror directory depends on the filename.
+VIRGL_MIRROR = f"https://distfiles.gentoo.org/distfiles/bb/{VIRGL_SOURCE}.tar.bz2"
+VIRGL_MIRROR_SHA256 = "a3486ff05c01d6a091176128d569138b01a36f173d56fd3195f1f24e4551be87"
 QUEUE_SHA256 = "287d392c5058e57ff7a0cefbba1a54eb5c4b35e985d10d868dbd9b713d72f1df"
 
 
+def download_virgl() -> bytes:
+    try:
+        with urlopen(VIRGL_URL, timeout=20) as response:
+            return response.read(4 << 20)
+    except (OSError, HTTPException) as exc:
+        print(f"GitLab download failed ({exc}). Trying the Gentoo mirror.", flush=True)
+    with urlopen(VIRGL_MIRROR, timeout=20) as response:
+        return response.read(4 << 20)
+
+
 def prepare_virgl(build_dir: Path, archive: Path | None) -> Path:
-    if archive is None:
-        with urlopen(VIRGL_URL, timeout=60) as response:
-            data = response.read(4 << 20)
-    else:
-        data = archive.read_bytes()
-    if hashlib.sha256(data).hexdigest() != VIRGL_SHA256:
+    data = download_virgl() if archive is None else archive.read_bytes()
+    if hashlib.sha256(data).hexdigest() not in (VIRGL_SHA256, VIRGL_MIRROR_SHA256):
         raise ValueError(f"Unexpected SHA-256 for {VIRGL_TAG}")
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
         tar.extractall(build_dir, filter="data")
     src = build_dir / VIRGL_SOURCE
     subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", HERE / "virgl-queue-fences.patch"],
@@ -301,7 +312,7 @@ def main():
     parser.add_argument("--check-console", action="store_true",
                         help="check the render device's KMS return target at startup without a modeset")
     renderer = parser.add_mutually_exclusive_group()
-    renderer.add_argument("--virgl-archive", type=Path, help=f"local copy of {VIRGL_URL}")
+    renderer.add_argument("--virgl-archive", type=Path, help=f"pinned {VIRGL_TAG} archive (.tar.gz or .tar.bz2)")
     renderer.add_argument("--system-virgl", action="store_true",
                           help="use the host renderer and server without the pinned queue fix")
     args = parser.parse_args()

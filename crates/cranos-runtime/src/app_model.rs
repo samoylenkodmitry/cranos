@@ -1005,6 +1005,42 @@ pub fn resolve_wine_placement(
     })
 }
 
+/// Overlays persisted `CRANCFG.DAT` [`AppRecord`] overrides onto freshly discovered apps.
+///
+/// For any app that was freshly discovered on this boot, only user-configurable launch
+/// overrides (`backend` within the source's valid backends and `container_target`) are
+/// applied, preserving freshly discovered `command`, `label`, `steam_app_id`, and
+/// `library_root` so improved discovery (for example replacing a stale helper `.exe`
+/// with the real application executable) is never clobbered by an older saved snapshot.
+/// Non-native saved apps that were not discovered (such as custom entries or apps on a
+/// temporarily unmounted drive) are appended unchanged.
+pub fn apply_saved_app_overrides(discovered: &mut Vec<AppRecord>, saved_apps: Vec<AppRecord>) {
+    for saved in saved_apps {
+        if let Some(existing) = discovered.iter_mut().find(|a| a.id == saved.id) {
+            if saved.source != existing.source {
+                continue;
+            }
+            match existing.source {
+                AppSource::Native => {}
+                AppSource::Linux => {
+                    if matches!(saved.backend, AppBackend::LinuxContainer | AppBackend::LinuxWine) {
+                        existing.backend = saved.backend;
+                    }
+                    existing.container_target = saved.container_target;
+                }
+                AppSource::Windows => {
+                    if matches!(saved.backend, AppBackend::LinuxWine | AppBackend::Windows11Vm) {
+                        existing.backend = saved.backend;
+                    }
+                    existing.container_target = saved.container_target;
+                }
+            }
+        } else if saved.source != AppSource::Native {
+            discovered.push(saved);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

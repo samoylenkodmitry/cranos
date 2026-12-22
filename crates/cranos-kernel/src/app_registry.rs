@@ -13,7 +13,8 @@ use core::cell::RefCell;
 
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, ResolvedLinuxPlacement,
-    resolve_linux_placement, resolve_wine_placement, sanitize_id, synthesize_from_linux_entries,
+    apply_saved_app_overrides, resolve_linux_placement, resolve_wine_placement, sanitize_id,
+    synthesize_from_linux_entries,
 };
 use cranos_runtime::system_config::BuiltinBootApp;
 use cranos_runtime::win_lifecycle::{
@@ -431,13 +432,7 @@ pub fn refresh() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
             profiles.push(prof);
         }
     }
-    for app in cfg.apps {
-        if let Some(existing) = merged_apps.iter_mut().find(|a| a.id == app.id) {
-            *existing = app;
-        } else {
-            merged_apps.push(app);
-        }
-    }
+    apply_saved_app_overrides(&mut merged_apps, cfg.apps);
 
     let win11_ok = detect_win11_vm_available();
     let mut cache = CACHE.lock();

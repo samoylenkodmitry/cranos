@@ -383,3 +383,166 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
     vfs_ro.vfs_ro = true;
     assert!(!can_dispatch_to_warm_zygote(&vfs_ro, false, &host_caps));
 }
+
+#[test]
+fn saved_app_overrides_preserve_fresh_discovery_while_applying_valid_user_choices() {
+    use cranos_runtime::app_model::apply_saved_app_overrides;
+
+    let mut discovered = vec![
+        AppRecord {
+            id: String::from("native_files"),
+            label: String::from("Files"),
+            source: AppSource::Native,
+            command: String::from("files"),
+            backend: AppBackend::Native,
+            container_target: ContainerTarget::Dedicated,
+            steam_app_id: None,
+            library_root: None,
+        },
+        AppRecord {
+            id: String::from("win_app_mozilla_firefox"),
+            label: String::from("Mozilla Firefox"),
+            source: AppSource::Windows,
+            command: String::from("/ntfs0/Program Files/Mozilla Firefox/firefox.exe"),
+            backend: AppBackend::LinuxWine,
+            container_target: ContainerTarget::AnyShared,
+            steam_app_id: None,
+            library_root: Some(String::from("/ntfs0/Program Files/Mozilla Firefox")),
+        },
+        AppRecord {
+            id: String::from("linux_pkg_firefox_firefox"),
+            label: String::from("Firefox"),
+            source: AppSource::Linux,
+            command: String::from("firefox"),
+            backend: AppBackend::LinuxContainer,
+            container_target: ContainerTarget::Assigned(String::from("pkg_firefox_shared")),
+            steam_app_id: None,
+            library_root: None,
+        },
+    ];
+
+    let saved = vec![
+        // Corrupt native override must be ignored completely.
+        AppRecord {
+            id: String::from("native_files"),
+            label: String::from("Hijacked"),
+            source: AppSource::Native,
+            command: String::from("rm"),
+            backend: AppBackend::LinuxContainer,
+            container_target: ContainerTarget::AnyShared,
+            steam_app_id: None,
+            library_root: None,
+        },
+        // Stale Windows override with old helper exe must keep fresh firefox.exe while keeping Win11Vm + Dedicated.
+        AppRecord {
+            id: String::from("win_app_mozilla_firefox"),
+            label: String::from("Old Firefox"),
+            source: AppSource::Windows,
+            command: String::from("/ntfs0/Program Files/Mozilla Firefox/default-browser-agent.exe"),
+            backend: AppBackend::Windows11Vm,
+            container_target: ContainerTarget::Dedicated,
+            steam_app_id: Some(String::from("999")),
+            library_root: Some(String::from("/stale")),
+        },
+        // Linux override with invalid Windows11Vm backend keeps fresh backend + command but applies target.
+        AppRecord {
+            id: String::from("linux_pkg_firefox_firefox"),
+            label: String::from("Stale Label"),
+            source: AppSource::Linux,
+            command: String::from("stale_cmd"),
+            backend: AppBackend::Windows11Vm,
+            container_target: ContainerTarget::Dedicated,
+            steam_app_id: None,
+            library_root: None,
+        },
+        // Unmounted Windows app is preserved.
+        AppRecord {
+            id: String::from("win_steam_620980"),
+            label: String::from("Beat Saber"),
+            source: AppSource::Windows,
+            command: String::from("/ntfs1/SteamLibrary/steamapps/common/Beat Saber/Beat Saber.exe"),
+            backend: AppBackend::LinuxWine,
+            container_target: ContainerTarget::AnyShared,
+            steam_app_id: Some(String::from("620980")),
+            library_root: Some(String::from("/ntfs1/SteamLibrary")),
+        },
+        // Deleted native app record is dropped.
+        AppRecord {
+            id: String::from("native_removed_demo"),
+            label: String::from("Removed"),
+            source: AppSource::Native,
+            command: String::from("removed"),
+            backend: AppBackend::Native,
+            container_target: ContainerTarget::Dedicated,
+            steam_app_id: None,
+            library_root: None,
+        },
+    ];
+
+    apply_saved_app_overrides(&mut discovered, saved);
+
+    assert_eq!(discovered.len(), 4);
+
+    let native = discovered.iter().find(|a| a.id == "native_files").unwrap();
+    assert_eq!(native.label, "Files");
+    assert_eq!(native.command, "files");
+    assert_eq!(native.backend, AppBackend::Native);
+    assert_eq!(native.container_target, ContainerTarget::Dedicated);
+
+    let win_ff = discovered
+        .iter()
+        .find(|a| a.id == "win_app_mozilla_firefox")
+        .unwrap();
+    assert_eq!(win_ff.label, "Mozilla Firefox");
+    assert_eq!(
+        win_ff.command,
+        "/ntfs0/Program Files/Mozilla Firefox/firefox.exe"
+    );
+    assert_eq!(win_ff.backend, AppBackend::Windows11Vm);
+    assert_eq!(win_ff.container_target, ContainerTarget::Dedicated);
+    assert_eq!(win_ff.steam_app_id, None);
+    assert_eq!(
+        win_ff.library_root.as_deref(),
+        Some("/ntfs0/Program Files/Mozilla Firefox")
+    );
+
+    let lin_ff = discovered
+        .iter()
+        .find(|a| a.id == "linux_pkg_firefox_firefox")
+        .unwrap();
+    assert_eq!(lin_ff.label, "Firefox");
+    assert_eq!(lin_ff.command, "firefox");
+    assert_eq!(lin_ff.backend, AppBackend::LinuxContainer);
+    assert_eq!(lin_ff.container_target, ContainerTarget::Dedicated);
+
+    assert!(discovered.iter().any(|a| a.id == "win_steam_620980"));
+    assert!(!discovered.iter().any(|a| a.id == "native_removed_demo"));
+
+    // Cross-source ID collision: a saved Linux record with the same ID as a discovered Windows
+    // app must neither overwrite the discovered entry nor append a duplicate.
+    let mut cross = vec![AppRecord {
+        id: String::from("win_app_browser"),
+        label: String::from("Browser"),
+        source: AppSource::Windows,
+        command: String::from("/ntfs0/Program Files/Browser/browser.exe"),
+        backend: AppBackend::Windows11Vm,
+        container_target: ContainerTarget::Dedicated,
+        steam_app_id: None,
+        library_root: Some(String::from("/ntfs0/Program Files/Browser")),
+    }];
+    let conflicting_saved = vec![AppRecord {
+        id: String::from("win_app_browser"),
+        label: String::from("Linux Browser"),
+        source: AppSource::Linux,
+        command: String::from("browser"),
+        backend: AppBackend::LinuxWine,
+        container_target: ContainerTarget::Assigned(String::from("games")),
+        steam_app_id: None,
+        library_root: None,
+    }];
+    apply_saved_app_overrides(&mut cross, conflicting_saved);
+    assert_eq!(cross.len(), 1);
+    assert_eq!(cross[0].source, AppSource::Windows);
+    assert_eq!(cross[0].backend, AppBackend::Windows11Vm);
+    assert_eq!(cross[0].container_target, ContainerTarget::Dedicated);
+}

@@ -5,6 +5,11 @@ on:
   pull_request:
 permissions:
   contents: read
+# Replace an obsolete PR run. Each push to main keeps its own verification.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   offline-sources:
     runs-on: ubuntu-latest
@@ -34,10 +39,19 @@ jobs:
               cargo +nightly test --locked -p cranos-runtime --test frozen -- --ignored
           done
           cd "$store/tree/cranos"
-          export CARGO_HOME="$(mktemp -d)" CARGO_NET_OFFLINE=true
+          CARGO_HOME="$(mktemp -d)"
+          export CARGO_HOME CARGO_NET_OFFLINE=true
           cargo +nightly metadata --all-features --frozen --format-version 1 >/dev/null
           bash scripts/build_user.sh
           cmp Cargo.lock "$GITHUB_WORKSPACE/Cargo.lock"
+      # Boot the release apps built from the verified tree with an empty Cargo home.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: user-apps
+          path: ${{ runner.temp }}/source-store/tree/cranos/dist/*.elf
+          if-no-files-found: error
+          retention-days: 1
+
   gpu-service:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -51,14 +65,47 @@ jobs:
           sudo apt-get "${ubuntu[@]}" update -qq
           sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends meson ninja-build patch pkg-config libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev mesa-vulkan-drivers
           python3 scripts/gpu_service/test_virgl_image.py
+
   kernel:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-unknown-uefi
+      - run: python3 scripts/check_kernel_atomics.py --self-test
+      - run: bash scripts/build.sh
+      - run: python3 scripts/check_kernel_atomics.py
+      # Keep the full feature switch on one runner to exercise Cargo's cached default.
+      - run: sha256sum target/x86_64-cranos/release/cranos-kernel > "$RUNNER_TEMP/default.sha256"
+      - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh
+      - name: Verify embedded kernel after switching back to the cached default build
+        run: |
+          bash scripts/build.sh
+          sha256sum -c "$RUNNER_TEMP/default.sha256"
+          python3 - <<'PY'
+          from pathlib import Path
+          kernel = Path("target/x86_64-cranos/release/cranos-kernel").read_bytes()
+          assert kernel and kernel in Path("dist/cranos.efi").read_bytes()
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel
+          path: |
+            dist/cranos.efi
+            target/x86_64-cranos/release/cranos-kernel
+          if-no-files-found: error
+          retention-days: 1
+
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal --component rust-src
       - run: python3 scripts/audit_sass.py
       - run: cargo +nightly test --locked --manifest-path tools/native-rustc/assembler/Cargo.toml
       - run: cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-boot-info
@@ -101,15 +148,14 @@ jobs:
       - run: cargo +nightly test -p cranos-llm --test quant_simd_parity
       - run: clang --target=x86_64-unknown-linux-gnu -ffreestanding -fsyntax-only scripts/cranos_builder_init.c
       - run: python3 scripts/test_sync_bounds.py
-      - run: python3 scripts/check_kernel_atomics.py --self-test
-      - run: bash scripts/build.sh
-      - run: python3 scripts/check_kernel_atomics.py
-      - name: Boot disposable QEMU sessions and verify task windows and inference
+      - name: Check Linux guest helpers and GPU service integration
         run: |
           # This job needs only Ubuntu packages. Ignore unrelated runner feeds.
           ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           sudo apt-get "${ubuntu[@]}" update -qq
-          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs xvfb xauth libasound2-dev libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
+          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends e2fsprogs xvfb xauth libasound2-dev libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev
+          read -r -a drm_cflags <<< "$(pkg-config --cflags libdrm)"
+          read -r -a drm_flags <<< "$(pkg-config --cflags --libs libdrm)"
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_mirror_test.c -lX11 -lXtst -lXdamage -lutil -o "$RUNNER_TEMP/mirror"
           mirror=(xvfb-run -a -s "-screen 0 320x200x24" "$RUNNER_TEMP/mirror")
@@ -120,7 +166,7 @@ jobs:
           CRANOS_VR_PORT=9950 CRANOS_NVENC_SOCKET="$RUNNER_TEMP/encoder socket" "${mirror[@]}"
           CRANOS_VR_PORT=9950 CRANOS_NVENC_SOCKET="$RUNNER_TEMP/encoder socket" CRANOS_VR_MIRROR_FPS=0 "${mirror[@]}"
           CRANOS_VR_PORT=9950 xvfb-run -a -s "-screen 0 320x200x24 -extension DAMAGE" "$RUNNER_TEMP/mirror"
-          cc -Wall -Wextra -Werror $(pkg-config --cflags libdrm) scripts/linux_app/rendercheck.c -o "$RUNNER_TEMP/cranos-rendercheck"
+          cc -Wall -Wextra -Werror "${drm_cflags[@]}" scripts/linux_app/rendercheck.c -o "$RUNNER_TEMP/cranos-rendercheck"
           cc -Wall -Wextra -Werror scripts/linux_app/net.c -o "$RUNNER_TEMP/cranos-net"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/net_retry_test.c -o "$RUNNER_TEMP/net-retry-test"
           "$RUNNER_TEMP/net-retry-test"
@@ -170,11 +216,11 @@ jobs:
           python3 -m py_compile scripts/test_efi_slots.py scripts/test_task_boot.py scripts/make_usb_image.py scripts/test_candidate_guest_boot.py
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/cranos_display_worker.c -lvulkan -o "$RUNNER_TEMP/display-worker"
           cc -Wall -Wextra -Werror -O2 scripts/venus_test/share.c -pthread -lvulkan -o "$RUNNER_TEMP/share"
-          cc -Wall -Wextra -Werror -O2 -DCRANOS_TEST_FLIPS scripts/venus_test/share.c -pthread -lvulkan $(pkg-config --cflags --libs libdrm) -o "$RUNNER_TEMP/share-flips"
+          cc -Wall -Wextra -Werror -O2 -DCRANOS_TEST_FLIPS scripts/venus_test/share.c -pthread -lvulkan "${drm_flags[@]}" -o "$RUNNER_TEMP/share-flips"
           cc -static -Wall -Wextra -Werror -O2 -DAPP='"share"' -DTEST_FLIPS=1 -DWAYLAND=1 -DQUEUE_COUNTS=0 -DSTAGED=0 scripts/venus_test/init.c -o "$RUNNER_TEMP/init-flips"
-          cc -Wall -Wextra -Werror -O2 $(pkg-config --cflags libdrm) scripts/gpu_service/test_display_scanout.c -o "$RUNNER_TEMP/test-display-scanout"
+          cc -Wall -Wextra -Werror -O2 "${drm_cflags[@]}" scripts/gpu_service/test_display_scanout.c -o "$RUNNER_TEMP/test-display-scanout"
           "$RUNNER_TEMP/test-display-scanout"
-          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_console.c $(pkg-config --cflags --libs libdrm) -o "$RUNNER_TEMP/test-display-console"
+          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_console.c "${drm_flags[@]}" -o "$RUNNER_TEMP/test-display-console"
           "$RUNNER_TEMP/test-display-console"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_sysfs.c -o "$RUNNER_TEMP/test-display-sysfs"
           "$RUNNER_TEMP/test-display-sysfs"
@@ -194,7 +240,7 @@ jobs:
           PY
           python3 scripts/gpu_service/test_fenced_submit.py "$RUNNER_TEMP/cranos_gpu_service" --count 32
           python3 scripts/gpu_service/test_display_client.py "$RUNNER_TEMP/cranos_gpu_service"
-          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_kms.c $(pkg-config --cflags --libs libdrm) -o "$RUNNER_TEMP/test-display-kms"
+          cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_display_kms.c "${drm_flags[@]}" -o "$RUNNER_TEMP/test-display-kms"
           cc -Wall -Wextra -Werror -O2 scripts/gpu_service/test_fence_wakeup.c -o "$RUNNER_TEMP/test-fence-wakeup"
           "$RUNNER_TEMP/test-fence-wakeup"
           python3 scripts/gpu_service/test_display_worker.py "$RUNNER_TEMP/display-worker"
@@ -204,21 +250,53 @@ jobs:
           python3 scripts/linux_app/test_launch.py
           python3 scripts/linux_app/test_arch_pkg.py
           for script in scripts/linux_app/*.sh; do bash -n "$script"; done
-          python3 scripts/test_task_boot.py
-      - name: Build the independent application and exercise process recovery
+
+  boot:
+    needs: [kernel, offline-sources]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [desktop, updates, storage, workers]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kernel
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: user-apps
+          path: dist
+      - name: Install QEMU and firmware
         run: |
-          bash scripts/build_user.sh
+          ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${ubuntu[@]}" update -qq
+          sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends qemu-system-x86 ovmf e2fsprogs
+      - name: Verify task windows, inference and process recovery
+        if: matrix.suite == 'desktop'
+        run: |
+          # The SMP probe can run without these payloads, but CI requires both paths.
+          test -s dist/worker.elf
+          test -s dist/stalled.elf
+          python3 scripts/test_smp_sync_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
+            --stalled dist/stalled.elf --cpus 2 --min-cores 2
+          python3 scripts/test_task_boot.py
           python3 scripts/test_boot_timing.py --efi dist/cranos.efi --app dist/cadence.elf
           python3 scripts/test_pci_boot.py --efi dist/cranos.efi
           python3 scripts/test_iommu_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf
-          python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel
           python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
-          python3 scripts/test_smp_sync_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
-            --stalled dist/stalled.elf --cpus 2 --min-cores 2
           python3 scripts/test_shell_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --capture "$RUNNER_TEMP/shell"
+      - name: Exercise EFI trials, promotion and rollback
+        if: matrix.suite == 'updates'
+        run: |
+          python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel
       - name: Exercise private files with disposable NVMe storage
+        if: matrix.suite == 'storage'
         run: |
           python3 scripts/test_storage_boot.py --efi dist/cranos.efi --app dist/private.elf \
             --capture "$RUNNER_TEMP/private"
@@ -227,6 +305,7 @@ jobs:
           python3 scripts/test_system_config_boot.py --efi dist/cranos.efi
           python3 scripts/test_intents_boot.py --efi dist/cranos.efi
       - name: Expand procedural macros in isolated CranOS workers
+        if: matrix.suite == 'workers'
         run: |
           rustup toolchain install nightly-2026-10-03 --profile minimal --component rust-src
           python3 -B scripts/test_macro_worker.py
@@ -234,6 +313,7 @@ jobs:
             --source tools/native-rustc/macro-worker/examples.rs --out "$RUNNER_TEMP/macro-worker/macro.elf"
           python3 -B scripts/test_macro_worker_boot.py --efi dist/cranos.efi --worker "$RUNNER_TEMP/macro-worker/macro.elf"
       - name: Check native input, scheduling, frame delivery and process audio with KVM
+        if: matrix.suite == 'workers'
         run: |
           if test -r /dev/kvm && test -w /dev/kvm; then
             python3 scripts/test_network_boot.py --efi dist/cranos.efi
@@ -255,6 +335,9 @@ jobs:
             python3 scripts/test_virtio_gpu_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf --iommu both
             python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel --ten-gen-only
             python3 scripts/test_dev_loop_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf
+            # check_toolchain runs its Cargo example offline on a fresh runner.
+            rustup toolchain install nightly --profile minimal --component rust-src
+            cargo +nightly fetch --locked
             volume="$RUNNER_TEMP/toolchain.img"
             worker="$RUNNER_TEMP/toolchain.elf"
             pin=$(python3 scripts/pack_toolchain.py "$volume")
@@ -280,12 +363,3 @@ jobs:
               --fault-rounds 10 --skip-timing
             echo "The timing and input boot tests run with KVM" >> "$GITHUB_STEP_SUMMARY"
           fi
-      - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh
-      - name: Verify embedded kernel after switching back to the cached default build
-        run: |
-          bash scripts/build.sh
-          python3 - <<'PY'
-          from pathlib import Path
-          kernel = Path("target/x86_64-cranos/release/cranos-kernel").read_bytes()
-          assert kernel and kernel in Path("dist/cranos.efi").read_bytes()
-          PY

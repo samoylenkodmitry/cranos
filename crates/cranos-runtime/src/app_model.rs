@@ -799,6 +799,8 @@ pub const DEFAULT_WIN11_IMAGE_PATH: &str = "vol0:/cranos/win11.img";
 /// Authoritative resolved placement for a Windows 11 VM application launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedWindowsPlacement {
+    /// Executable in the selected guest. A host install has no implicit guest drive.
+    pub exe_path: String,
     pub profile_id: String,
     pub image_path: String,
     pub overlay_id: String,
@@ -855,6 +857,27 @@ pub fn resolve_windows_placement(
             app.label
         ));
     }
+    // A saved backend override can pair a discovered host path with a Windows VM.
+    // Check the path before selecting an image or reusing a running guest.
+    let command = app.command.trim();
+    let path = command.trim_matches('"').trim();
+    if path.is_empty() {
+        return Err(format!(
+            "Application '{}' has no Windows executable command configured.",
+            app.label
+        ));
+    }
+    let host_volume = path
+        .split_once(':')
+        .is_some_and(|(drive, _)| drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic());
+    if path.starts_with('/') || host_volume {
+        return Err(format!(
+            "'{}' uses a CranOS host path. Choose {} or an app installed in the Windows image.",
+            app.label,
+            AppBackend::LinuxWine.label()
+        ));
+    }
+    let exe_path = String::from(command);
     match &app.container_target {
         ContainerTarget::Assigned(pid) => {
             let Some(prof) = profiles.iter().find(|p| p.id == *pid) else {
@@ -875,6 +898,7 @@ pub fn resolve_windows_placement(
                 format!("{}.overlay", prof.id)
             };
             Ok(ResolvedWindowsPlacement {
+                exe_path,
                 profile_id: prof.id.clone(),
                 image_path: normalize_windows_image_path(&prof.image),
                 overlay_id,
@@ -894,6 +918,7 @@ pub fn resolve_windows_placement(
                     format!("{}.overlay", prof.id)
                 };
                 Ok(ResolvedWindowsPlacement {
+                    exe_path,
                     profile_id: prof.id.clone(),
                     image_path: normalize_windows_image_path(&prof.image),
                     overlay_id,
@@ -902,6 +927,7 @@ pub fn resolve_windows_placement(
                 })
             } else {
                 Ok(ResolvedWindowsPlacement {
+                    exe_path,
                     profile_id: String::from("win11_shared"),
                     image_path: String::from(DEFAULT_WIN11_IMAGE_PATH),
                     overlay_id: String::from("win11_shared.overlay"),
@@ -914,6 +940,7 @@ pub fn resolve_windows_placement(
             let pid = format!("win11_ded_{}", app.id);
             let overlay_id = format!("{pid}.overlay");
             Ok(ResolvedWindowsPlacement {
+                exe_path,
                 profile_id: pid,
                 image_path: String::from(DEFAULT_WIN11_IMAGE_PATH),
                 overlay_id,

@@ -527,13 +527,6 @@ pub fn launch_app(
             Ok(format!("Opened {}", app.label))
         }
         AppBackend::Windows11Vm => {
-            let win_exe = host_path_to_windows_exe(&app.command);
-            if win_exe.trim().is_empty() {
-                return Err(format!(
-                    "Application '{}' has no Windows executable command configured.",
-                    app.label
-                ));
-            }
             let placement = resolve_windows_placement(&app, &profiles)?;
             let requested_backing = crate::svm_uefi::resolve_managed_image_backing(
                 &placement.profile_id,
@@ -547,7 +540,7 @@ pub fn launch_app(
                 Ok(WindowsReuseDecision::ReuseActive) => {
                     crate::win_agent_host::enqueue_app_launch(
                         app.label.clone(),
-                        win_exe,
+                        placement.exe_path,
                         Vec::new(),
                         String::new(),
                         false,
@@ -577,7 +570,7 @@ pub fn launch_app(
             })?;
             crate::win_agent_host::enqueue_app_launch(
                 app.label.clone(),
-                win_exe,
+                placement.exe_path,
                 Vec::new(),
                 String::new(),
                 true,
@@ -715,17 +708,6 @@ pub fn launch_app(
             }
         }
     }
-}
-
-fn host_path_to_windows_exe(cmd: &str) -> String {
-    let trimmed = cmd.trim();
-    if let Some(rest) = trimmed.strip_prefix("/ntfs")
-        && let Some(slash) = rest.find('/')
-    {
-        let rel = &rest[slash + 1..];
-        return format!("C:\\{}", rel.replace('/', "\\"));
-    }
-    String::from(trimmed)
 }
 
 /// Triggers an embedded interactive screenshot app if registered, otherwise captures

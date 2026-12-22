@@ -33,8 +33,8 @@ use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAG
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::surface::{BUTTON, FOCUS, KEY, MOTION, WHEEL};
 use cranos_runtime::virtual_nvme::{
-    CowOverlay, NVME_SECTOR_BYTES, NvmeBackend, NvmeGuestMem, NvmeNamespaceSpec,
-    VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
+    CowBudget, CowOverlay, CowReject, CowRejectReason, NVME_SECTOR_BYTES, NvmeBackend,
+    NvmeGuestMem, NvmeNamespaceSpec, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
 };
 use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
 use cranos_runtime::vlapic::{
@@ -72,7 +72,6 @@ const LAPIC_BASE: u64 = 0xFEE0_0000;
 const LAPIC_END: u64 = LAPIC_BASE + 0x1000;
 const BOCHS_FB_FRAMES: usize = (BOCHS_FB_SIZE / PAGE_2M) as usize;
 const MAX_DEBUG_LOG_BYTES: usize = 32 * 1024;
-const MAX_COW_PAGES: usize = 16_384; // 64 MiB safe in-RAM CoW overlay cap
 const VMEXIT_SHUTDOWN: u64 = 0x7F;
 const VMEXIT_VINTR: u64 = 0x64;
 const INTERCEPT_VINTR: u32 = 1 << 4;
@@ -192,6 +191,10 @@ struct UefiStatus {
     nvme_read_us: u64,
     nvme_write_us: u64,
     cow_pages: usize,
+    cow_cap_pages: usize,
+    cow_allocated_bytes: usize,
+    cow_overflows: u64,
+    cow_first_reject: Option<CowReject>,
     frames_presented: u64,
     fb_blits_skipped: u64,
     halted: bool,
@@ -244,6 +247,10 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     nvme_read_us: 0,
     nvme_write_us: 0,
     cow_pages: 0,
+    cow_cap_pages: 0,
+    cow_allocated_bytes: 0,
+    cow_overflows: 0,
+    cow_first_reject: None,
     frames_presented: 0,
     fb_blits_skipped: 0,
     halted: false,
@@ -299,9 +306,31 @@ pub fn request_graceful_shutdown() -> bool {
     }
 }
 
+fn cow_reject_json(r: CowReject) -> serde_json::Value {
+    serde_json::json!({
+        "nsid": r.nsid,
+        "lba": r.lba,
+        "sectors": r.sectors,
+        "reason": r.reason.as_str(),
+    })
+}
+
 /// Returns live JSON telemetry for `GET /vm/uefi/status`.
 pub fn status_json() -> String {
     let st = UEFI_STATUS.lock();
+    let regs = serde_json::json!({
+        "rax": format!("{:#x}", st.last_rax),
+        "rcx": format!("{:#x}", st.last_rcx),
+        "rdx": format!("{:#x}", st.last_rdx),
+        "rsp": format!("{:#x}", st.last_rsp),
+        "r8": format!("{:#x}", st.last_r8),
+        "r9": format!("{:#x}", st.last_r9),
+        "rflags": format!("{:#x}", st.last_rflags),
+        "cr0": format!("{:#x}", st.last_cr0),
+        "cr2": format!("{:#x}", st.last_cr2),
+        "cr3": format!("{:#x}", st.last_cr3),
+        "cr4": format!("{:#x}", st.last_cr4),
+    });
     serde_json::json!({
         "running": st.running,
         "firmware": st.firmware,
@@ -322,6 +351,10 @@ pub fn status_json() -> String {
         "nvme_read_us": st.nvme_read_us,
         "nvme_write_us": st.nvme_write_us,
         "cow_pages": st.cow_pages,
+        "cow_cap_pages": st.cow_cap_pages,
+        "cow_allocated_bytes": st.cow_allocated_bytes,
+        "cow_overflows": st.cow_overflows,
+        "cow_first_reject": st.cow_first_reject.map(cow_reject_json),
         "frames_presented": st.frames_presented,
         "fb_blits_skipped": st.fb_blits_skipped,
         "halted": st.halted,
@@ -334,19 +367,7 @@ pub fn status_json() -> String {
         "last_error": st.last_error,
         "last_exit_code": format!("{:#x}", st.last_exit_code),
         "last_rip": format!("{:#x}", st.last_rip),
-        "regs": {
-            "rax": format!("{:#x}", st.last_rax),
-            "rcx": format!("{:#x}", st.last_rcx),
-            "rdx": format!("{:#x}", st.last_rdx),
-            "rsp": format!("{:#x}", st.last_rsp),
-            "r8": format!("{:#x}", st.last_r8),
-            "r9": format!("{:#x}", st.last_r9),
-            "rflags": format!("{:#x}", st.last_rflags),
-            "cr0": format!("{:#x}", st.last_cr0),
-            "cr2": format!("{:#x}", st.last_cr2),
-            "cr3": format!("{:#x}", st.last_cr3),
-            "cr4": format!("{:#x}", st.last_cr4),
-        },
+        "regs": regs,
         "last_pre_code_hex": st.last_pre_code_hex,
         "last_code_hex": st.last_code_hex,
         "stack_top": st.stack_top.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>(),
@@ -453,16 +474,20 @@ enum UefiDiskBacking {
     },
 }
 
-/// Multi-namespace wrapper exposing 1..=N read-only CoW disks over one NVMe 1.4 controller.
+/// Multi-namespace wrapper exposing 1..=N read-only CoW disks over one NVMe 1.4 controller
+/// backed by a single shared VM-wide [`CowBudget`].
 struct UefiDiskSet {
     namespaces: Vec<UefiDiskBacking>,
+    budget: CowBudget,
 }
 
 impl UefiDiskSet {
     fn open(spec: Option<&str>) -> Result<Self, String> {
+        let budget = CowBudget::for_host_heap(mem::heap_free_bytes());
         let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(Self {
                 namespaces: alloc::vec![UefiDiskBacking::Empty],
+                budget,
             });
         };
         if raw.eq_ignore_ascii_case("disk:auto") || raw.eq_ignore_ascii_case("auto") {
@@ -488,7 +513,7 @@ impl UefiDiskSet {
             if namespaces.is_empty() {
                 return Err(String::from("no NVMe disks or Windows image found for disk:auto"));
             }
-            return Ok(Self { namespaces });
+            return Ok(Self { namespaces, budget });
         }
         // Accept comma-separated multi-disk specs (e.g. "vol0:/cranos/win_boot_esp.img,disk:0,disk:1").
         if raw.contains(',') {
@@ -499,11 +524,16 @@ impl UefiDiskSet {
             if namespaces.is_empty() {
                 namespaces.push(UefiDiskBacking::Empty);
             }
-            return Ok(Self { namespaces });
+            return Ok(Self { namespaces, budget });
         }
         Ok(Self {
             namespaces: alloc::vec![UefiDiskBacking::open(Some(raw))?],
+            budget,
         })
+    }
+
+    fn configure_budget(&mut self, budget: CowBudget) {
+        self.budget = budget;
     }
 
     fn namespace_specs(&mut self) -> Vec<NvmeNamespaceSpec> {
@@ -529,7 +559,27 @@ impl UefiDiskSet {
     }
 
     fn cow_pages(&self) -> usize {
-        self.namespaces.iter().map(UefiDiskBacking::cow_pages).sum()
+        self.budget.used_pages()
+    }
+
+    fn cow_cap_pages(&self) -> usize {
+        self.budget.max_pages()
+    }
+
+    fn cow_allocated_bytes(&self) -> usize {
+        self.budget.accounted_bytes()
+    }
+
+    fn cow_overflows(&self) -> u64 {
+        self.budget.overflows()
+    }
+
+    fn cow_first_reject(&self) -> Option<CowReject> {
+        self.budget.first_reject()
+    }
+
+    fn fatal_cow_reject(&self) -> Option<CowReject> {
+        self.budget.fatal_reject()
     }
 
     /// Derives the exact reuse classification from the parsed and opened NVMe namespace set.
@@ -546,7 +596,7 @@ impl UefiDiskSet {
 
 impl NvmeBackend for UefiDiskSet {
     fn total_sectors(&self) -> u64 {
-        self.namespaces.first().map_or(0, NvmeBackend::total_sectors)
+        self.namespaces.first().map_or(0, UefiDiskBacking::total_sectors)
     }
 
     fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
@@ -579,7 +629,30 @@ impl NvmeBackend for UefiDiskSet {
 
     fn write_ns_sectors(&mut self, nsid: u32, lba: u64, src: &[u8]) -> bool {
         if nsid >= 1 && (nsid as usize) <= self.namespaces.len() {
-            self.namespaces[(nsid - 1) as usize].write_sectors(lba, src)
+            let sectors = (src.len() as u64) / NVME_SECTOR_BYTES;
+            match self.namespaces[(nsid - 1) as usize].write_sectors_budgeted(
+                lba,
+                src,
+                &mut self.budget,
+            ) {
+                Ok(()) => true,
+                Err(reason) => {
+                    if self.budget.record_reject(nsid, lba, sectors, reason) {
+                        kprintln!(
+                            "[uefi] CoW write rejected (nsid={} lba={} sectors={} reason={} used={}/{} pages, slab={} MiB, heap_free={} MiB)",
+                            nsid,
+                            lba,
+                            sectors,
+                            reason.as_str(),
+                            self.budget.used_pages(),
+                            self.budget.max_pages(),
+                            self.budget.slab_bytes() / (1024 * 1024),
+                            mem::heap_free_bytes() / (1024 * 1024),
+                        );
+                    }
+                    false
+                }
+            }
         } else {
             false
         }
@@ -615,7 +688,7 @@ impl UefiDiskBacking {
                 disk_idx,
                 hw_identity,
                 total_sectors,
-                cow: CowOverlay::new(MAX_COW_PAGES),
+                cow: CowOverlay::new_shared(),
                 reads: 0,
                 writes: 0,
                 read_ns: 0,
@@ -629,7 +702,7 @@ impl UefiDiskBacking {
             path: String::from(raw),
             file,
             total_sectors,
-            cow: CowOverlay::new(MAX_COW_PAGES),
+            cow: CowOverlay::new_shared(),
             reads: 0,
             writes: 0,
             read_ns: 0,
@@ -667,10 +740,52 @@ impl UefiDiskBacking {
         }
     }
 
-    fn cow_pages(&self) -> usize {
+    fn write_sectors_budgeted(
+        &mut self,
+        lba: u64,
+        src: &[u8],
+        budget: &mut CowBudget,
+    ) -> Result<(), CowRejectReason> {
+        let total = self.total_sectors();
+        let sectors = (src.len() as u64) / NVME_SECTOR_BYTES;
+        if total == 0 || lba.saturating_add(sectors) > total {
+            return Err(CowRejectReason::InvalidRange);
+        }
+        let Some(byte_off) = lba.checked_mul(NVME_SECTOR_BYTES) else {
+            return Err(CowRejectReason::InvalidRange);
+        };
+        let t0 = cpu::now_nanos();
         match self {
-            Self::Empty => 0,
-            Self::FileCow { cow, .. } | Self::RawDiskCow { cow, .. } => cow.page_count(),
+            Self::Empty => Err(CowRejectReason::InvalidRange),
+            Self::FileCow { file, cow, writes, write_ns, .. } => {
+                let res = cow.write_range_budgeted(
+                    byte_off,
+                    src,
+                    budget,
+                    mem::heap_free_bytes,
+                    |off, buf| read_ext4_range(file, off, buf),
+                );
+                *write_ns = write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+                if res.is_ok() {
+                    *writes = writes.saturating_add(1);
+                }
+                res
+            }
+            Self::RawDiskCow { disk_idx, cow, writes, write_ns, .. } => {
+                let idx = *disk_idx;
+                let res = cow.write_range_budgeted(
+                    byte_off,
+                    src,
+                    budget,
+                    mem::heap_free_bytes,
+                    |off, buf| crate::nvme::read_bytes(idx, off, buf).is_ok(),
+                );
+                *write_ns = write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
+                if res.is_ok() {
+                    *writes = writes.saturating_add(1);
+                }
+                res
+            }
         }
     }
 
@@ -702,7 +817,7 @@ fn read_ext4_range(file: &mut crate::ext4::OpenFile, byte_off: u64, dst: &mut [u
     true
 }
 
-impl NvmeBackend for UefiDiskBacking {
+impl UefiDiskBacking {
     fn total_sectors(&self) -> u64 {
         match self {
             Self::Empty => 0,
@@ -720,7 +835,7 @@ impl NvmeBackend for UefiDiskBacking {
         }
         let byte_off = lba * NVME_SECTOR_BYTES;
         let t0 = cpu::now_nanos();
-        let ok = match self {
+        match self {
             Self::Empty => false,
             Self::FileCow { file, cow, reads, read_ns, .. } => {
                 let ok = cow.read_range(byte_off, dst, |off, buf| read_ext4_range(file, off, buf));
@@ -741,41 +856,7 @@ impl NvmeBackend for UefiDiskBacking {
                 }
                 ok
             }
-        };
-        ok
-    }
-
-    fn write_sectors(&mut self, lba: u64, src: &[u8]) -> bool {
-        let total = self.total_sectors();
-        let sectors = (src.len() as u64) / NVME_SECTOR_BYTES;
-        if total == 0 || lba.saturating_add(sectors) > total {
-            return false;
         }
-        let byte_off = lba * NVME_SECTOR_BYTES;
-        let t0 = cpu::now_nanos();
-        let ok = match self {
-            Self::Empty => false,
-            Self::FileCow { file, cow, writes, write_ns, .. } => {
-                let ok = cow.write_range(byte_off, src, |off, buf| read_ext4_range(file, off, buf));
-                *write_ns = write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
-                if ok {
-                    *writes = writes.saturating_add(1);
-                }
-                ok
-            }
-            Self::RawDiskCow { disk_idx, cow, writes, write_ns, .. } => {
-                let idx = *disk_idx;
-                let ok = cow.write_range(byte_off, src, |off, buf| {
-                    crate::nvme::read_bytes(idx, off, buf).is_ok()
-                });
-                *write_ns = write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
-                if ok {
-                    *writes = writes.saturating_add(1);
-                }
-                ok
-            }
-        };
-        ok
     }
 }
 
@@ -1679,6 +1760,10 @@ impl UefiDebugView<'_> {
         st.nvme_read_us = nr_us;
         st.nvme_write_us = nw_us;
         st.cow_pages = self.disk.cow_pages();
+        st.cow_cap_pages = self.disk.cow_cap_pages();
+        st.cow_allocated_bytes = self.disk.cow_allocated_bytes();
+        st.cow_overflows = self.disk.cow_overflows();
+        st.cow_first_reject = self.disk.cow_first_reject();
         st.frames_presented = snap.frames_presented;
         st.fb_blits_skipped = snap.fb_blits_skipped;
         st.halted = snap.hlt_ctrl.is_halted();
@@ -1964,6 +2049,10 @@ pub async fn boot_uefi_vm_http(
         npt.apply_diff(&diff, || {})?;
     }
 
+    // Compute the shared VM CoW budget AFTER guest RAM, OVMF flash, and Bochs FB setup so it
+    // accounts for post-allocation host heap free space and preserves a live host reserve.
+    disk.configure_budget(CowBudget::for_host_heap(mem::heap_free_bytes()));
+
     // 4. Construct all virtual UEFI/Windows 11 platform devices & 64-byte-aligned XSAVE buffers on
     //    the heap (never on the kernel stack inside an `async fn` polled via `pin!`).
     let start_ns = cpu::now_nanos();
@@ -2175,6 +2264,7 @@ pub async fn boot_uefi_vm_http(
             mem_mib,
             bochs_fb_gpa,
             nvme_bar_gpa: exec.pci.nvme_bar(),
+            cow_cap_pages: disk.cow_cap_pages(),
             ..UefiStatus::default()
         };
     }
@@ -2266,17 +2356,34 @@ pub async fn boot_uefi_vm_http(
     let mut slice_start_ns = start_ns;
 
     kprintln!(
-        "[uefi] starting AMD SVM UEFI VM (fw='{}' {} KiB, disk='{}' {} sectors, ram={} MiB)",
+        "[uefi] starting AMD SVM UEFI VM (fw='{}' {} KiB, disk='{}' {} sectors, ram={} MiB, cow_cap={} pages / {} MiB)",
         fw_path,
         fw_bytes.len() / 1024,
         disk_spec.unwrap_or("none"),
         disk.total_sectors(),
-        mem_mib
+        mem_mib,
+        disk.cow_cap_pages(),
+        (disk.cow_cap_pages() * 4) / 1024
     );
 
     loop {
         if UEFI_STOP_REQ.load(Ordering::Acquire) {
             shutdown_reason = String::from("stopped by user");
+            break;
+        }
+        if let Some(reject) = disk.fatal_cow_reject() {
+            shutdown_reason = String::from("cow_overlay_full");
+            last_error = format!(
+                "Windows CoW overlay full (nsid={} lba={} sectors={} reason={} used={}/{} pages, {} MiB allocated)",
+                reject.nsid,
+                reject.lba,
+                reject.sectors,
+                reject.reason.as_str(),
+                disk.cow_pages(),
+                disk.cow_cap_pages(),
+                disk.cow_allocated_bytes() / (1024 * 1024),
+            );
+            *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
             break;
         }
         if UEFI_GRACEFUL_SHUTDOWN_REQ.swap(false, Ordering::AcqRel)
@@ -3543,6 +3650,10 @@ pub async fn boot_uefi_vm_http(
         "nvme_read_us": nr_us,
         "nvme_write_us": nw_us,
         "cow_pages": disk.cow_pages(),
+        "cow_cap_pages": disk.cow_cap_pages(),
+        "cow_allocated_bytes": disk.cow_allocated_bytes(),
+        "cow_overflows": disk.cow_overflows(),
+        "cow_first_reject": disk.cow_first_reject().map(cow_reject_json),
         "frames_presented": frames_presented,
         "fb_blits_skipped": fb_blits_skipped,
         "halted": hlt_ctrl.is_halted(),

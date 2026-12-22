@@ -1,4 +1,7 @@
-use cranos_runtime::virtual_nvme::CowOverlay;
+use cranos_runtime::virtual_nvme::{
+    COW_BYTES_PER_PAGE, COW_HOST_RESERVE_BYTES, COW_INDEX_BYTES_PER_PAGE, COW_MAX_BUDGET_BYTES,
+    COW_PAGE_BYTES, CowBudget, CowOverlay, CowReject, CowRejectReason,
+};
 use cranos_runtime::vlapic::{VcpuEntryAction, VcpuHltController, VirtualLapic};
 use cranos_runtime::win_platform::{
     BochsFbBuffer, BochsVbe, FixedGuestFit, FixedGuestRect, FixedGuestWorkspace,
@@ -433,6 +436,238 @@ fn cow_overlay_writes_are_atomic_on_capacity_or_edge_backing_failure() {
     assert_eq!(&verify[..3584], &[0xAAu8; 3584]);
     assert_eq!(&verify[3584..8704], &[0x33u8; 5120]);
     assert_eq!(&verify[8704..], &[0x77u8; 3584]);
+}
+
+#[test]
+fn cow_budget_scales_with_post_vm_host_heap_and_keeps_reserve() {
+    // 64 GiB bare-metal host (~11.5 GiB free kernel heap after VM setup) -> capped at 4 GiB with 512 MiB floor.
+    let big = CowBudget::for_host_heap(11_500usize << 20);
+    assert_eq!(big.host_reserve_bytes(), COW_HOST_RESERVE_BYTES);
+    assert_eq!(big.max_pages(), COW_MAX_BUDGET_BYTES / COW_BYTES_PER_PAGE);
+    assert!(big.max_pages() > 1_000_000, "bare-metal cap must far exceed old 16,384-page wall");
+
+    // 8 GiB QEMU (~3.5 GiB free heap) -> 512 MiB reserve, ~1.5 GiB budget.
+    let med = CowBudget::for_host_heap(3_584usize << 20);
+    assert_eq!(med.host_reserve_bytes(), COW_HOST_RESERVE_BYTES);
+    assert_eq!(
+        med.max_pages(),
+        ((3_584usize << 20) - COW_HOST_RESERVE_BYTES) / 2 / COW_BYTES_PER_PAGE
+    );
+
+    // 4 GiB QEMU (~650 MiB free heap) -> 1/3 reserve, ~216 MiB budget.
+    let small = CowBudget::for_host_heap(650usize << 20);
+    assert!(small.host_reserve_bytes() >= (64usize << 20));
+    assert!(small.max_pages() > 50_000);
+
+    // Tight host at the 64 MiB floor -> 0 CoW pages so host kernel is never starved.
+    let tight = CowBudget::for_host_heap(64usize << 20);
+    assert_eq!(tight.host_reserve_bytes(), 64usize << 20);
+    assert_eq!(tight.max_pages(), 0);
+}
+
+#[test]
+fn cow_overlay_multi_slab_write_is_atomic_on_second_slab_host_memory_low() {
+    let reserve = 1usize << 20;
+    let mut budget = CowBudget::new(12, reserve);
+    let mut ov = CowOverlay::with_slab_pages(usize::MAX, 2);
+
+    // Populate slab 0 (pages 0, 1) and slab 1 (page 4) with distinct initial patterns.
+    assert_eq!(
+        ov.write_range_budgeted(0, &[0xAAu8; 4096], &mut budget, || reserve + (1 << 20), |_, _| true),
+        Ok(())
+    );
+    assert_eq!(
+        ov.write_range_budgeted(
+            4096,
+            &[0xBBu8; 4096],
+            &mut budget,
+            || reserve + (1 << 20),
+            |_, _| true
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ov.write_range_budgeted(
+            4 * 4096,
+            &[0xCCu8; 4096],
+            &mut budget,
+            || reserve + (1 << 20),
+            |_, _| true
+        ),
+        Ok(())
+    );
+    assert_eq!(ov.page_count(), 3);
+    assert_eq!(ov.slab_count(), 2); // slab 0 full (2p), slab 1 has 1 used + 1 tail-free
+    let snap_slab_bytes = ov.slab_bytes();
+    let snap_budget_slab = budget.slab_bytes();
+
+    // Write spanning pages 0..=6: pages 0, 1, 4 are dirty; pages 2, 3, 5, 6 are new (4 new pages).
+    // Tail of slab 1 holds 1 page -> deficit = 3 -> needs 2 new slabs (slab 2 = 2p, slab 3 = 2p).
+    // Let slab 2 pass the host-RAM floor check, then fail on slab 3.
+    let mut probes = 0usize;
+    let payload = [0x55u8; 7 * 4096];
+    let res = ov.write_range_budgeted(
+        0,
+        &payload,
+        &mut budget,
+        || {
+            probes += 1;
+            if probes == 1 {
+                reserve + (1 << 20)
+            } else {
+                reserve // below reserve + slab_bytes + index_bytes on second slab!
+            }
+        },
+        |_, _| true,
+    );
+    assert_eq!(res, Err(CowRejectReason::HostMemoryLow));
+    assert_eq!(probes, 2, "must fail specifically on the second new slab");
+    assert_eq!(ov.page_count(), 3);
+    assert_eq!(ov.slab_count(), 2, "first staged slab must be discarded atomically");
+    assert_eq!(ov.slab_bytes(), snap_slab_bytes);
+    assert_eq!(budget.used_pages(), 3);
+    assert_eq!(budget.slab_bytes(), snap_budget_slab);
+
+    // Verify both previously dirty ranges AND clean backing ranges read back 100% unchanged.
+    let mut verify = [0u8; 7 * 4096];
+    assert!(ov.read_range(0, &mut verify, |off, dst| {
+        for (i, b) in dst.iter_mut().enumerate() {
+            *b = (((off + i as u64) >> 12) as u8).wrapping_add(0x10);
+        }
+        true
+    }));
+    assert_eq!(&verify[0..4096], &[0xAAu8; 4096]);
+    assert_eq!(&verify[4096..8192], &[0xBBu8; 4096]);
+    assert_eq!(&verify[2 * 4096..3 * 4096], &[0x12u8; 4096]);
+    assert_eq!(&verify[3 * 4096..4 * 4096], &[0x13u8; 4096]);
+    assert_eq!(&verify[4 * 4096..5 * 4096], &[0xCCu8; 4096]);
+    assert_eq!(&verify[5 * 4096..6 * 4096], &[0x15u8; 4096]);
+    assert_eq!(&verify[6 * 4096..7 * 4096], &[0x16u8; 4096]);
+}
+
+#[test]
+fn cow_overlay_shared_budget_across_namespaces_and_overwrite_at_cap() {
+    let mut budget = CowBudget::new(5, 4096);
+    let mut ns1 = CowOverlay::with_slab_pages(usize::MAX, 2);
+    let mut ns2 = CowOverlay::with_slab_pages(usize::MAX, 2);
+
+    // NS1 writes 2 pages, NS2 writes 3 pages -> hits shared cap of 5 pages across both namespaces.
+    assert_eq!(
+        ns1.write_range_budgeted(0, &[0x11u8; 2 * 4096], &mut budget, || 1 << 20, |_, _| true),
+        Ok(())
+    );
+    assert_eq!(
+        ns2.write_range_budgeted(0, &[0x22u8; 3 * 4096], &mut budget, || 1 << 20, |_, _| true),
+        Ok(())
+    );
+    assert_eq!(budget.used_pages(), 5);
+    assert_eq!(
+        budget.accounted_bytes(),
+        budget.slab_bytes() + 5 * COW_INDEX_BYTES_PER_PAGE
+    );
+
+    // Any new page on either namespace fails with BudgetExceeded without allocating slabs.
+    let ns1_slabs = ns1.slab_count();
+    assert_eq!(
+        ns1.write_range_budgeted(
+            2 * 4096,
+            &[0x33u8; 4096],
+            &mut budget,
+            || 1 << 20,
+            |_, _| true
+        ),
+        Err(CowRejectReason::BudgetExceeded)
+    );
+    assert_eq!(ns1.slab_count(), ns1_slabs);
+    assert_eq!(budget.used_pages(), 5);
+
+    // Overwriting an existing dirty page at the cap succeeds even with host_free_bytes == 0.
+    assert_eq!(
+        ns1.write_range_budgeted(512, &[0x99u8; 1024], &mut budget, || 0, |_, _| {
+            panic!("dirty overwrite must not read backing")
+        }),
+        Ok(())
+    );
+    assert_eq!(budget.used_pages(), 5);
+    let mut p0 = [0u8; 4096];
+    assert!(ns1.read_range(0, &mut p0, |_, _| panic!("page 0 is dirty")));
+    assert_eq!(&p0[..512], &[0x11u8; 512]);
+    assert_eq!(&p0[512..1536], &[0x99u8; 1024]);
+    assert_eq!(&p0[1536..], &[0x11u8; 2560]);
+
+    // Multi-slab partial backing read failure preserves dirty bytes and allocates zero new slabs.
+    let mut big_budget = CowBudget::new(10, 0);
+    let mut ns3 = CowOverlay::with_slab_pages(usize::MAX, 2);
+    assert_eq!(
+        ns3.write_range_budgeted(0, &[0x44u8; 2 * 4096], &mut big_budget, || 1 << 20, |_, _| true),
+        Ok(())
+    );
+    assert_eq!(ns3.slab_count(), 1);
+    let res = ns3.write_range_budgeted(
+        4096 + 3584,
+        &[0x77u8; 5120], // dirty page 1 tail + full page 2 + partial clean page 3
+        &mut big_budget,
+        || 1 << 20,
+        |off, _| {
+            assert_eq!(off, 3 * COW_PAGE_BYTES as u64);
+            false
+        },
+    );
+    assert_eq!(res, Err(CowRejectReason::BackingReadFailed));
+    assert_eq!(ns3.slab_count(), 1, "failed backing read must not allocate a new slab");
+    assert_eq!(big_budget.used_pages(), 2);
+    let mut p1 = [0u8; 4096];
+    assert!(ns3.read_range(4096, &mut p1, |_, _| panic!("page 1 is dirty")));
+    assert_eq!(p1, [0x44u8; 4096]);
+}
+
+#[test]
+fn cow_budget_records_first_reject_and_distinguishes_fatal_exhaustion() {
+    let mut budget = CowBudget::new(4, 0);
+    assert_eq!(budget.first_reject(), None);
+    assert_eq!(budget.fatal_reject(), None);
+
+    // BackingReadFailed is recorded for telemetry, not treated as capacity exhaustion,
+    // and must not shadow a subsequent BudgetExceeded fatal exhaustion.
+    assert!(budget.record_reject(2, 128, 8, CowRejectReason::BackingReadFailed));
+    assert_eq!(budget.overflows(), 0);
+    assert_eq!(budget.fatal_reject(), None);
+    assert!(budget.record_reject(2, 256, 8, CowRejectReason::BudgetExceeded));
+    assert_eq!(budget.overflows(), 1);
+    assert_eq!(
+        budget.first_reject(),
+        Some(CowReject {
+            nsid: 2,
+            lba: 128,
+            sectors: 8,
+            reason: CowRejectReason::BackingReadFailed,
+        })
+    );
+    assert_eq!(
+        budget.fatal_reject(),
+        Some(CowReject {
+            nsid: 2,
+            lba: 256,
+            sectors: 8,
+            reason: CowRejectReason::BudgetExceeded,
+        })
+    );
+
+    // Fresh budget hitting BudgetExceeded records first reject once and marks fatal exhaustion.
+    let mut full = CowBudget::new(4, 0);
+    assert!(full.record_reject(2, 4096, 16, CowRejectReason::BudgetExceeded));
+    assert!(!full.record_reject(1, 9999, 8, CowRejectReason::HostMemoryLow));
+    assert_eq!(full.overflows(), 2);
+    assert_eq!(
+        full.first_reject(),
+        Some(CowReject {
+            nsid: 2,
+            lba: 4096,
+            sectors: 16,
+            reason: CowRejectReason::BudgetExceeded,
+        })
+    );
+    assert_eq!(full.fatal_reject(), full.first_reject());
 }
 
 #[test]

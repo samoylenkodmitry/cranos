@@ -52,15 +52,15 @@ pacman requires a valid Arch signature on every downloaded package. Arch does no
 
 The image is the only source of keys. A package from a new Arch packager fails with `required key missing from keyring` until you rebuild `pkgbuilder.img` with a current archlinux-keyring package.
 
-The [host test](../scripts/linux_app/test_pkgbuilder.py) runs the installer script against a local mirror with altered and unsigned packages. The [boot test](../scripts/test_app_installer.py) needs KVM with nested AMD SVM. It offers an altered Arch package to the installer inside CranOS and then installs a package from the public mirrors.
+The [host test](../scripts/linux_app/test_pkgbuilder.py) runs the installer script against a local mirror with altered and unsigned packages. The [boot test](../scripts/test_app_installer.py) needs KVM with nested AMD SVM. It offers an altered Arch package to the installer inside CranOS and then installs a package from the public mirrors. It also needs the [CranOS guest kernel](guest-kernel.md). The storage service cannot use the stock Arch kernel because that kernel builds `virtio_mmio` as a module.
 
 ```sh
 bash scripts/linux_app/render_initrd.sh 6.18.65-1-lts dist/linux/CRANOSBL.CPO
 bash scripts/storage_service/build_storage_initrd.sh dist/linux/STORAGE.CPO
-python3 scripts/test_app_installer.py --efi dist/cranos.efi --kernel /boot/vmlinuz-linux-lts \
+python3 scripts/test_app_installer.py --efi dist/cranos.efi --kernel /cranos/vmlinuz-cranos-app \
   --initrd dist/linux/CRANOSBL.CPO --storage-initrd dist/linux/STORAGE.CPO \
   --builder dist/linux/pkgbuilder/pkgbuilder.img --capture dist/linux/installer-test \
-  --altered /var/cache/pacman/pkg/adwaita-cursors-50.0-1-any.pkg.tar.zst
+  --altered /var/cache/pacman/pkg/adwaita-cursors-51.0-1-any.pkg.tar.zst
 ```
 
 ### Guest sessions

@@ -3,6 +3,7 @@
 
 The host needs KVM with nested AMD SVM, internet access and about 20 GiB of free memory.
 Both boots use disposable media and a pkgbuilder.img from linux_app/build_pkgbuilder.py.
+Pass the CranOS guest kernel. The storage service needs its built-in virtio_mmio driver.
 """
 import argparse
 import json

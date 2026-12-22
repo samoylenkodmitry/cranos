@@ -4341,6 +4341,14 @@ fn kernel_main(
                     continue;
                 }
             }
+            if let InputEvent::MouseButton { button, pressed } = ev {
+                let lx = cursor_x / ui_scale;
+                let ly = cursor_y / ui_scale;
+                if live_window::intercept_grabbing_popup_mouse_button(button, pressed, lx, ly) {
+                    input_triggered_render = true;
+                    continue;
+                }
+            }
             match route_host_input(
                 &mut ui,
                 ev,

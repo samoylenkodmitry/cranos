@@ -879,3 +879,53 @@ impl WindowsEnvController {
         Ok(())
     }
 }
+
+/// Coarse backing classification of an actively running UEFI/Windows VM instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveWindowsBacking {
+    /// CranOS-managed Windows image (e.g. `vol0:/cranos/win11.img`).
+    ManagedImage,
+    /// Explicit temporary Physical Windows Desktop (`disk:auto`, `disk:nvme*`, etc.).
+    PhysicalTemporary,
+}
+
+/// Result of validating whether a Windows launch request may reuse the active UEFI VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowsReuseDecision {
+    /// No Windows VM is currently running; proceed with cold boot validation.
+    ColdStart,
+    /// An already-running Windows VM matches the requested backing boundary; safe to focus/reuse.
+    ReuseActive,
+}
+
+/// Classifies a UEFI VM `disk_spec` into managed image vs temporary physical disk mode.
+pub fn classify_uefi_disk_spec(disk_spec: Option<&str>) -> ActiveWindowsBacking {
+    let spec = disk_spec.map(str::trim).unwrap_or("");
+    if spec.is_empty() || spec.starts_with("disk:") || spec.starts_with("nvme") {
+        ActiveWindowsBacking::PhysicalTemporary
+    } else {
+        ActiveWindowsBacking::ManagedImage
+    }
+}
+
+/// Verifies that an active Windows VM matches the requested backing boundary before reusing it.
+/// Prevents a managed Windows app (or file handoff) from silently substituting an active
+/// temporary Physical Windows Desktop.
+pub fn check_running_windows_reuse(
+    active: Option<ActiveWindowsBacking>,
+    requested: ActiveWindowsBacking,
+) -> Result<WindowsReuseDecision, &'static str> {
+    match (active, requested) {
+        (None, _) => Ok(WindowsReuseDecision::ColdStart),
+        (Some(ActiveWindowsBacking::ManagedImage), ActiveWindowsBacking::ManagedImage)
+        | (Some(ActiveWindowsBacking::PhysicalTemporary), ActiveWindowsBacking::PhysicalTemporary) => {
+            Ok(WindowsReuseDecision::ReuseActive)
+        }
+        (Some(ActiveWindowsBacking::PhysicalTemporary), ActiveWindowsBacking::ManagedImage) => {
+            Err("Temporary Physical Windows Desktop is running; stop it before launching a managed Windows app or delivering files to it.")
+        }
+        (Some(ActiveWindowsBacking::ManagedImage), ActiveWindowsBacking::PhysicalTemporary) => {
+            Err("A managed Windows 11 VM is already running; stop it before opening the temporary Physical Windows Desktop.")
+        }
+    }
+}

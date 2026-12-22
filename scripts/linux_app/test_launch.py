@@ -1518,8 +1518,8 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             log = root / "wine.log"
             fake_wine = fake_bin / "wine"
             fake_wine.write_text(
-                f"#!/usr/bin/env bash\nprintf 'DISPLAY=%s WAYLAND=%s ARGS=%s\\n' "
-                f"\"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" \"$*\" > {shlex.quote(str(log))}\n",
+                f"#!/usr/bin/env bash\nprintf 'DISPLAY=%s WAYLAND=%s\\n' \"${{DISPLAY:-}}\" \"${{WAYLAND_DISPLAY:-}}\" > {shlex.quote(str(log))}\n"
+                f"for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\" >> {shlex.quote(str(log))}; done\n",
                 encoding="utf-8",
             )
             fake_wine.chmod(0o755)
@@ -1527,25 +1527,63 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             fake_wineserver.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
             fake_wineserver.chmod(0o755)
 
-            env = os.environ.copy()
-            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-            env["HOME"] = str(root / "home")
-            env["WINEPREFIX"] = str(root / "pfx")
-            env["CRANOS_WAYLAND"] = "1"
-            env["WAYLAND_DISPLAY"] = "wayland-l42"
-            env["CRANOS_WINE_EXE"] = "C:\\Games\\Demo\\app.exe"
-            env["CRANOS_WINE_ARGS"] = "--windowed --fast"
+            base_env = os.environ.copy()
+            base_env["PATH"] = f"{fake_bin}:{base_env.get('PATH', '')}"
+            base_env["HOME"] = str(root / "home")
+            base_env["WINEPREFIX"] = str(root / "pfx")
+            base_env["CRANOS_WAYLAND"] = "1"
+            base_env["WAYLAND_DISPLAY"] = "wayland-l42"
+
+            # 1a. No EXE or document -> winecfg.exe.
+            res = subprocess.run(["bash", str(HERE / "wine.sh")], env=base_env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines()[1:], ["ARG=winecfg.exe"])
+
+            # 1b. Document-only CRANOS_OPEN_FILE NEVER lands in executable position (uses `start /unix`).
+            doc1 = root / "doc1.txt"
+            doc1.write_text("hello", encoding="utf-8")
+            env_doc = dict(base_env, CRANOS_OPEN_FILE=str(doc1))
+            res = subprocess.run(["bash", str(HERE / "wine.sh")], env=env_doc, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines()[1:],
+                ["ARG=start", "ARG=/unix", f"ARG={doc1}"],
+            )
+
+            # 1c. Two distinct EXEs with distinct documents keep executable, args, and document separated.
+            doc2 = root / "doc2.svg"
+            doc2.write_text("<svg/>", encoding="utf-8")
+            env_a = dict(
+                base_env,
+                CRANOS_WINE_EXE="C:\\Program Files\\Demo\\Editor.exe",
+                CRANOS_WINE_ARGS="--windowed --fast",
+                CRANOS_OPEN_FILE=str(doc1),
+            )
+            res = subprocess.run(["bash", str(HERE / "wine.sh")], env=env_a, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            lines_a = log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("WAYLAND=wayland-l42", lines_a[0])
+            self.assertEqual(
+                lines_a[1:],
+                ["ARG=C:\\Program Files\\Demo\\Editor.exe", "ARG=--windowed", "ARG=--fast", f"ARG={doc1}"],
+            )
+
+            env_b = dict(
+                base_env,
+                CRANOS_WINE_EXE="/host/winapp/Viewer.exe",
+                CRANOS_OPEN_FILE=str(doc2),
+            )
             res = subprocess.run(
-                ["bash", str(HERE / "wine.sh")],
-                env=env,
+                ["bash", str(HERE / "wine.sh"), str(doc2)],
+                env=env_b,
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            recorded = log.read_text(encoding="utf-8")
-            self.assertIn("WAYLAND=wayland-l42", recorded)
-            self.assertIn("C:\\Games\\Demo\\app.exe --windowed --fast", recorded)
-            self.assertNotIn("winecfg.exe", recorded)
+            self.assertEqual(
+                log.read_text(encoding="utf-8").splitlines()[1:],
+                ["ARG=/host/winapp/Viewer.exe", f"ARG={doc2}"],
+            )
 
         # 2. chrome.sh fails closed (exit 2) when CRANOS_OPEN_FILE is unreadable.
         with tempfile.TemporaryDirectory() as td:

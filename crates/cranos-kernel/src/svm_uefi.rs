@@ -40,6 +40,7 @@ use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
 use cranos_runtime::vlapic::{
     APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, VirtualLapic, X2APIC_MSR_BASE, X2APIC_MSR_END,
 };
+use cranos_runtime::win_lifecycle::{ActiveWindowsBacking, classify_uefi_disk_spec};
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsVbe, FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT,
     FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg, HPET_MMIO_BASE, HPET_MMIO_SIZE,
@@ -84,6 +85,7 @@ const DEFAULT_FIRMWARE_PATH: &str = "vol0:/cranos/OVMF.fd";
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
+static UEFI_ACTIVE_BACKING: SpinMutex<Option<ActiveWindowsBacking>> = SpinMutex::new(None);
 static UEFI_BG_TASK: SpinMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>> =
     SpinMutex::new(None);
 
@@ -105,6 +107,15 @@ pub fn is_running() -> bool {
     UEFI_RUNNING.load(Ordering::Acquire) || UEFI_BG_TASK.lock().is_some()
 }
 
+/// Returns the active backing classification (`ManagedImage` vs `PhysicalTemporary`) if a
+/// UEFI / Windows 11 guest VM is currently running or queued to boot.
+pub fn active_backing_mode() -> Option<ActiveWindowsBacking> {
+    if !is_running() {
+        return None;
+    }
+    *UEFI_ACTIVE_BACKING.lock()
+}
+
 /// Spawns a UEFI / Windows 11 guest VM into the background desktop loop so the CranOS compositor
 /// presents its Bochs VBE GOP window live at 60 Hz while staying responsive to HTTP and input.
 pub fn spawn_background(
@@ -121,6 +132,7 @@ pub fn spawn_background(
             "A UEFI / Windows VM is already running (POST /vm/uefi/stop first).",
         ));
     }
+    *UEFI_ACTIVE_BACKING.lock() = Some(classify_uefi_disk_spec(disk_spec.as_deref()));
     let fut = Box::pin(async move {
         if let Err(err) = boot_uefi_vm_http(
             firmware_path.as_deref(),
@@ -132,6 +144,7 @@ pub fn spawn_background(
         )
         .await
         {
+            *UEFI_ACTIVE_BACKING.lock() = None;
             let mut st = UEFI_STATUS.lock();
             st.running = false;
             st.last_error = err.clone();
@@ -323,6 +336,7 @@ impl Drop for RunningFlagGuard {
     fn drop(&mut self) {
         UEFI_RUNNING.store(false, Ordering::Release);
         UEFI_STOP_REQ.store(false, Ordering::Release);
+        *UEFI_ACTIVE_BACKING.lock() = None;
         UEFI_STATUS.lock().running = false;
     }
 }
@@ -1218,6 +1232,8 @@ fn write_gpr(idx: u8, width: u8, val: u64, rax: &mut u64, rsp: &mut u64, r: &mut
 enum UefiMmioOp {
     Read(u64, AccessWidth),
     Write(u64, AccessWidth, u32),
+    Read64(u64),
+    Write64(u64, u64),
 }
 
 /// Mode-aware (16-bit Real / 32-bit Protected / 64-bit Long) MMIO trap emulator for OVMF & Windows.
@@ -1231,7 +1247,7 @@ fn emulate_uefi_mmio(
     rsp: &mut u64,
     rflags: u64,
     regs: &mut GuestRegs,
-    mut handler: impl FnMut(UefiMmioOp) -> Option<u32>,
+    mut handler: impl FnMut(UefiMmioOp) -> Option<u64>,
 ) -> Option<u64> {
     let mut pos = 0usize;
     let mut op_override = false;
@@ -1279,24 +1295,23 @@ fn emulate_uefi_mmio(
         0x8A => {
             let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
             let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Byte))?;
-            write_gpr(reg | rex_r, 1, u64::from(v), rax, rsp, regs);
+            write_gpr(reg | rex_r, 1, v, rax, rsp, regs);
             pos + ml
         }
         0x8B => {
             let (reg, ml) = modrm_len_mode(code, pos, addr16)?;
             match op_bytes {
                 8 => {
-                    let lo = u64::from(handler(UefiMmioOp::Read(gpa, AccessWidth::Dword))?);
-                    let hi = u64::from(handler(UefiMmioOp::Read(gpa.checked_add(4)?, AccessWidth::Dword))?);
-                    write_gpr(reg | rex_r, 8, (hi << 32) | lo, rax, rsp, regs);
+                    let v = handler(UefiMmioOp::Read64(gpa))?;
+                    write_gpr(reg | rex_r, 8, v, rax, rsp, regs);
                 }
                 2 => {
                     let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Word))?;
-                    write_gpr(reg | rex_r, 2, u64::from(v), rax, rsp, regs);
+                    write_gpr(reg | rex_r, 2, v, rax, rsp, regs);
                 }
                 _ => {
                     let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Dword))?;
-                    write_gpr(reg | rex_r, 4, u64::from(v), rax, rsp, regs);
+                    write_gpr(reg | rex_r, 4, v, rax, rsp, regs);
                 }
             }
             pos + ml
@@ -1312,12 +1327,7 @@ fn emulate_uefi_mmio(
             let v = read_gpr(reg | rex_r, *rax, *rsp, regs);
             match op_bytes {
                 8 => {
-                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, v as u32))?;
-                    handler(UefiMmioOp::Write(
-                        gpa.checked_add(4)?,
-                        AccessWidth::Dword,
-                        (v >> 32) as u32,
-                    ))?;
+                    handler(UefiMmioOp::Write64(gpa, v))?;
                 }
                 2 => {
                     handler(UefiMmioOp::Write(gpa, AccessWidth::Word, (v & 0xFFFF) as u32))?;
@@ -1337,7 +1347,7 @@ fn emulate_uefi_mmio(
                 4
             };
             let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Byte))?;
-            write_gpr(0, 1, u64::from(v), rax, rsp, regs);
+            write_gpr(0, 1, v, rax, rsp, regs);
             pos + moffs_len
         }
         0xA1 => {
@@ -1350,17 +1360,16 @@ fn emulate_uefi_mmio(
             };
             match op_bytes {
                 8 => {
-                    let lo = u64::from(handler(UefiMmioOp::Read(gpa, AccessWidth::Dword))?);
-                    let hi = u64::from(handler(UefiMmioOp::Read(gpa.checked_add(4)?, AccessWidth::Dword))?);
-                    write_gpr(0, 8, (hi << 32) | lo, rax, rsp, regs);
+                    let v = handler(UefiMmioOp::Read64(gpa))?;
+                    write_gpr(0, 8, v, rax, rsp, regs);
                 }
                 2 => {
                     let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Word))?;
-                    write_gpr(0, 2, u64::from(v), rax, rsp, regs);
+                    write_gpr(0, 2, v, rax, rsp, regs);
                 }
                 _ => {
                     let v = handler(UefiMmioOp::Read(gpa, AccessWidth::Dword))?;
-                    write_gpr(0, 4, u64::from(v), rax, rsp, regs);
+                    write_gpr(0, 4, v, rax, rsp, regs);
                 }
             }
             pos + moffs_len
@@ -1386,12 +1395,7 @@ fn emulate_uefi_mmio(
             };
             match op_bytes {
                 8 => {
-                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, *rax as u32))?;
-                    handler(UefiMmioOp::Write(
-                        gpa.checked_add(4)?,
-                        AccessWidth::Dword,
-                        (*rax >> 32) as u32,
-                    ))?;
+                    handler(UefiMmioOp::Write64(gpa, *rax))?;
                 }
                 2 => {
                     handler(UefiMmioOp::Write(gpa, AccessWidth::Word, (*rax & 0xFFFF) as u32))?;
@@ -1428,12 +1432,7 @@ fn emulate_uefi_mmio(
                         handler(UefiMmioOp::Write(cur_gpa, AccessWidth::Word, (*rax & 0xFFFF) as u32))?;
                     }
                     8 => {
-                        handler(UefiMmioOp::Write(cur_gpa, AccessWidth::Dword, *rax as u32))?;
-                        handler(UefiMmioOp::Write(
-                            cur_gpa.checked_add(4)?,
-                            AccessWidth::Dword,
-                            (*rax >> 32) as u32,
-                        ))?;
+                        handler(UefiMmioOp::Write64(cur_gpa, *rax))?;
                     }
                     _ => {
                         handler(UefiMmioOp::Write(cur_gpa, AccessWidth::Dword, *rax as u32))?;
@@ -1476,12 +1475,7 @@ fn emulate_uefi_mmio(
                 let val = u32::from_le_bytes([imm_slice[0], imm_slice[1], imm_slice[2], imm_slice[3]]);
                 if op_bytes == 8 {
                     let sign_ext = (val as i32 as i64) as u64;
-                    handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, sign_ext as u32))?;
-                    handler(UefiMmioOp::Write(
-                        gpa.checked_add(4)?,
-                        AccessWidth::Dword,
-                        (sign_ext >> 32) as u32,
-                    ))?;
+                    handler(UefiMmioOp::Write64(gpa, sign_ext))?;
                 } else {
                     handler(UefiMmioOp::Write(gpa, AccessWidth::Dword, val))?;
                 }
@@ -1499,7 +1493,7 @@ fn emulate_uefi_mmio(
                 0xBF => (AccessWidth::Word, true),
                 _ => return None,
             };
-            let v = handler(UefiMmioOp::Read(gpa, width))?;
+            let v = handler(UefiMmioOp::Read(gpa, width))? as u32;
             let val = if sign_ext {
                 match width {
                     AccessWidth::Byte => (v as u8 as i8 as i64) as u64,
@@ -1547,7 +1541,7 @@ fn emulate_uefi_mmio(
                 2 => u32::from(u16::from_le_bytes([imm_slice[0], imm_slice[1]])),
                 _ => u32::from_le_bytes([imm_slice[0], imm_slice[1], imm_slice[2], imm_slice[3]]),
             };
-            let cur = handler(UefiMmioOp::Read(gpa, width))?;
+            let cur = handler(UefiMmioOp::Read(gpa, width))? as u32;
             let next = match subop {
                 1 => cur | imm,
                 4 => cur & imm,
@@ -1679,6 +1673,7 @@ pub async fn boot_uefi_vm_http(
         return Err(String::from("A UEFI / Windows VM is already running (POST /vm/uefi/stop first)."));
     }
     let _running_guard = RunningFlagGuard;
+    *UEFI_ACTIVE_BACKING.lock() = Some(classify_uefi_disk_spec(disk_spec));
     UEFI_STOP_REQ.store(false, Ordering::Release);
     UEFI_GRACEFUL_SHUTDOWN_REQ.store(false, Ordering::Release);
 
@@ -2622,21 +2617,79 @@ pub async fn boot_uefi_vm_http(
                         rflags,
                         &mut exec.regs,
                         |op| match op {
+                            UefiMmioOp::Read64(addr) => {
+                                if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
+                                    .contains(&addr)
+                                {
+                                    Some(exec.hpet.read64((addr - HPET_MMIO_BASE) & !7, mmio_now))
+                                } else if nvme_bar != 0
+                                    && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
+                                        .contains(&addr)
+                                {
+                                    let off = (addr - nvme_bar) & !3;
+                                    let lo = u64::from(exec.nvme.read32(off));
+                                    let hi = u64::from(exec.nvme.read32(off + 4));
+                                    Some((hi << 32) | lo)
+                                } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
+                                    let lo = u64::from(exec.pci.read_ecam(addr - ecam_base, 4));
+                                    let hi = u64::from(exec.pci.read_ecam(addr + 4 - ecam_base, 4));
+                                    Some((hi << 32) | lo)
+                                } else {
+                                    Some(0)
+                                }
+                            }
+                            UefiMmioOp::Write64(addr, val64) => {
+                                if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
+                                    .contains(&addr)
+                                {
+                                    exec.hpet
+                                        .write64((addr - HPET_MMIO_BASE) & !7, val64, mmio_now);
+                                    Some(0)
+                                } else if nvme_bar != 0
+                                    && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
+                                        .contains(&addr)
+                                {
+                                    let off = (addr - nvme_bar) & !3;
+                                    let mut nvme_mem = SharedNvmeMem {
+                                        npt: &mut npt,
+                                        mem: &guest_mem,
+                                        vm_id,
+                                    };
+                                    exec.nvme.write32(off, val64 as u32, &mut nvme_mem, &mut disk);
+                                    exec.nvme
+                                        .write32(off + 4, (val64 >> 32) as u32, &mut nvme_mem, &mut disk);
+                                    if exec.nvme.irq_pending {
+                                        exec.nvme.irq_pending = false;
+                                        if let Some(deliv) = exec.ioapic.pulse_irq(11) {
+                                            set_irr_bit(&mut lapic_irr, deliv.vector);
+                                        }
+                                    }
+                                    Some(0)
+                                } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
+                                    exec.pci.write_ecam(addr - ecam_base, 4, val64 as u32);
+                                    exec.pci
+                                        .write_ecam(addr + 4 - ecam_base, 4, (val64 >> 32) as u32);
+                                    pci_bar_changed = true;
+                                    Some(0)
+                                } else {
+                                    Some(0)
+                                }
+                            }
                             UefiMmioOp::Read(addr, width) => {
                                 let w_bytes = match width {
                                     AccessWidth::Byte => 1,
                                     AccessWidth::Word => 2,
                                     AccessWidth::Dword => 4,
                                 };
-                                if (ecam_base..ecam_base + ecam_size).contains(&addr) {
-                                    Some(exec.pci.read_ecam(addr - ecam_base, w_bytes))
+                                let v32 = if (ecam_base..ecam_base + ecam_size).contains(&addr) {
+                                    exec.pci.read_ecam(addr - ecam_base, w_bytes)
                                 } else if nvme_bar != 0
                                     && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE)
                                         .contains(&addr)
                                 {
                                     let off = (addr - nvme_bar) & !3;
                                     let shift = ((addr & 3) * 8) as u32;
-                                    Some(exec.nvme.read32(off) >> shift)
+                                    exec.nvme.read32(off) >> shift
                                 } else if bochs_mmio_bar != 0
                                     && (bochs_mmio_bar..bochs_mmio_bar + BOCHS_MMIO_SIZE)
                                         .contains(&addr)
@@ -2645,23 +2698,23 @@ pub async fn boot_uefi_vm_http(
                                     if (0x0500..0x0520).contains(&off) {
                                         let reg = ((off - 0x0500) / 2) as u16;
                                         exec.vbe.write_index(reg);
-                                        Some(u32::from(exec.vbe.read_data()))
+                                        u32::from(exec.vbe.read_data())
                                     } else {
-                                        Some(0)
+                                        0
                                     }
                                 } else if (IOAPIC_MMIO_BASE..IOAPIC_MMIO_BASE + IOAPIC_MMIO_SIZE)
                                     .contains(&addr)
                                 {
-                                    Some(exec.ioapic.read32(addr - IOAPIC_MMIO_BASE))
+                                    exec.ioapic.read32(addr - IOAPIC_MMIO_BASE)
                                 } else if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
                                     .contains(&addr)
                                 {
                                     let off = addr - HPET_MMIO_BASE;
                                     let val64 = exec.hpet.read64(off & !7, mmio_now);
                                     if (off & 4) != 0 {
-                                        Some((val64 >> 32) as u32)
+                                        (val64 >> 32) as u32
                                     } else {
-                                        Some(val64 as u32)
+                                        val64 as u32
                                     }
                                 } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
                                     let off = (addr - LAPIC_BASE) as u32;
@@ -2669,12 +2722,13 @@ pub async fn boot_uefi_vm_http(
                                         let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
                                         let _ = exec.lapic.write32(0x80, v_tpr << 4, mmio_tsc);
                                     }
-                                    Some(exec.lapic.read32(off, mmio_tsc, &lapic_irr))
+                                    exec.lapic.read32(off, mmio_tsc, &lapic_irr)
                                 } else if (0x000A_0000..0x000C_0000).contains(&addr) {
-                                    Some(0)
+                                    0
                                 } else {
-                                    Some(0xFFFF_FFFF)
-                                }
+                                    0xFFFF_FFFF
+                                };
+                                Some(u64::from(v32))
                             }
                             UefiMmioOp::Write(addr, width, val) => {
                                 let w_bytes = match width {
@@ -2728,13 +2782,7 @@ pub async fn boot_uefi_vm_http(
                                     .contains(&addr)
                                 {
                                     let off = addr - HPET_MMIO_BASE;
-                                    let cur = exec.hpet.read64(off & !7, mmio_now);
-                                    let next = if (off & 4) != 0 {
-                                        (cur & 0xFFFF_FFFF) | (u64::from(val) << 32)
-                                    } else {
-                                        (cur & 0xFFFF_FFFF_0000_0000) | u64::from(val)
-                                    };
-                                    exec.hpet.write64(off & !7, next, mmio_now);
+                                    exec.hpet.write32(off, val, mmio_now);
                                     Some(0)
                                 } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
                                     let off = (addr - LAPIC_BASE) as u32;

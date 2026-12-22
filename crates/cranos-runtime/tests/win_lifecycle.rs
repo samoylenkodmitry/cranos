@@ -1,10 +1,12 @@
 use cranos_runtime::win_lifecycle::{
-    AccessBoundaryLevel, AgentGen, AtomicImportManager, BaseRevision, EnvId, EnvPhase,
-    FileRequestState, ImageOrigin, InputOwner, InputRouteResult, LauncherAction, RunId,
+    AccessBoundaryLevel, ActiveWindowsBacking, AgentGen, AtomicImportManager, BaseRevision, EnvId,
+    EnvPhase, FileRequestState, ImageOrigin, InputOwner, InputRouteResult, LauncherAction, RunId,
     SessionGen, StorageLeaseTable, StorageMountError, WindowContinuityProof, WindowsBackingMode,
-    WindowsEnvController, derive_access_boundary, resolve_launcher_action,
+    WindowsEnvController, WindowsReuseDecision, check_running_windows_reuse,
+    classify_uefi_disk_spec, derive_access_boundary, resolve_launcher_action,
     validate_persistent_overlay,
 };
+use cranos_runtime::win_platform::VirtualHpet;
 
 fn base_rev(seed: u8) -> BaseRevision {
     BaseRevision {
@@ -262,4 +264,65 @@ fn failure_trace_ctrl_held_disconnect_recovery_desktop_dismiss_notice_and_safe_r
     assert_eq!(switched.retired_host_ids.len(), 2);
     assert!(ctrl.requests().is_empty());
     assert!(!ctrl.is_grant_active(r1, g1));
+}
+
+#[test]
+fn active_temporary_physical_windows_desktop_is_never_substituted_for_managed_app() {
+    assert_eq!(
+        classify_uefi_disk_spec(Some("disk:auto")),
+        ActiveWindowsBacking::PhysicalTemporary
+    );
+    assert_eq!(
+        classify_uefi_disk_spec(Some("vol0:/cranos/win11.img")),
+        ActiveWindowsBacking::ManagedImage
+    );
+
+    assert_eq!(
+        check_running_windows_reuse(None, ActiveWindowsBacking::ManagedImage),
+        Ok(WindowsReuseDecision::ColdStart)
+    );
+    assert_eq!(
+        check_running_windows_reuse(
+            Some(ActiveWindowsBacking::ManagedImage),
+            ActiveWindowsBacking::ManagedImage,
+        ),
+        Ok(WindowsReuseDecision::ReuseActive)
+    );
+    assert!(
+        check_running_windows_reuse(
+            Some(ActiveWindowsBacking::PhysicalTemporary),
+            ActiveWindowsBacking::ManagedImage,
+        )
+        .is_err()
+    );
+    assert!(
+        check_running_windows_reuse(
+            Some(ActiveWindowsBacking::ManagedImage),
+            ActiveWindowsBacking::PhysicalTemporary,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn hpet_fires_promptly_on_both_64bit_and_32bit_oneshot_and_periodic_writes() {
+    let mut hpet = VirtualHpet::new(0);
+    hpet.write64(0x010, 0x3, 0);
+    hpet.write64(0x100, 1 << 2, 0);
+    hpet.write32(0x108, 1000, 0);
+    assert_eq!(hpet.poll_irqs(50_000), [None, None, None]);
+    assert_eq!(hpet.poll_irqs(100_000), [Some(2), None, None]);
+    assert_eq!(hpet.poll_irqs(200_000), [None, None, None]);
+
+    hpet.write64(0x100, (1 << 2) | (1 << 3) | (1 << 6), 200_000);
+    hpet.write64(0x108, 2_500, 200_000);
+    hpet.write64(0x108, 500, 200_000);
+    assert_eq!(hpet.poll_irqs(250_000), [Some(2), None, None]);
+    assert_eq!(hpet.poll_irqs(290_000), [None, None, None]);
+    assert_eq!(hpet.poll_irqs(300_000), [Some(2), None, None]);
+
+    hpet.write64(0x120, (1 << 2) | (1 << 8), 300_000);
+    hpet.write32(0x128, 3_500, 300_000);
+    assert_eq!(hpet.poll_irqs(349_999), [None, None, None]);
+    assert_eq!(hpet.poll_irqs(350_000), [Some(2), Some(8), None]);
 }

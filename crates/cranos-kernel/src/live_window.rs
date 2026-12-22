@@ -5,7 +5,10 @@ use crate::desktop_apps::{DeBtn, DeCheckbox, TrafficDot, de_txt};
 use crate::input::{InputEvent, KeyCode};
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
-use cranos_runtime::focus_contract::{HostWindowId, ModalScope, PointerButtonCode, WindowKind};
+use cranos_runtime::focus_contract::{
+    GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode, WindowKind,
+    resolve_global_bar_app_label,
+};
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
@@ -106,6 +109,19 @@ pub fn running_binding_for_app(index: usize) -> Option<Binding> {
         .iter()
         .rev()
         .find(|w| w.app == Some(index))
+        .map(|w| w.channel.id)
+}
+
+/// Returns the foreground-most active [`Binding`] for a synthesized `(profile_id, program)` run.
+pub fn running_binding_for_profile(profile_id: &str, program: &str) -> Option<Binding> {
+    windows()
+        .items
+        .iter()
+        .rev()
+        .find(|w| {
+            w.profile_id.as_deref() == Some(profile_id)
+                && w.profile_program.as_deref() == Some(program)
+        })
         .map(|w| w.channel.id)
 }
 
@@ -300,6 +316,8 @@ struct Window {
     pending_move_drag: bool,
     meta_dirty: bool,
     shared_title: Option<String>,
+    profile_id: Option<String>,
+    profile_program: Option<String>,
     open_inbox: VecDeque<OpenInboxItem>,
     v2: WindowSurfaceTableV2,
     pending_v2_move: Option<HostWindowId>,
@@ -340,6 +358,8 @@ static V2_HOST_WINDOWS: SpinMutex<V2HostWindowsState> = SpinMutex::new(V2HostWin
     focused: None,
     layout_rev: 1,
 });
+
+static GRAB_DISMISS_GATE: SpinMutex<GrabDismissGate> = SpinMutex::new(GrabDismissGate::new());
 
 /// Bit flags carried by `HC_SURFACE_META` (`0xC4A0_0021`).
 pub const SURFACE_META_CSD: u64 = 1 << 0;
@@ -563,19 +583,37 @@ pub fn take_v2_move_drag_request() -> Option<HostWindowId> {
     None
 }
 
-/// Returns `(host_id, label, binding)` for the currently focused v2 guest window for the menu bar.
-pub fn v2_focused_label() -> Option<(HostWindowId, String, Binding)> {
-    let st = V2_HOST_WINDOWS.lock();
-    let hid = st.focused?;
-    let w = st.windows.iter().find(|w| w.host_id == hid)?;
-    let lbl = if !w.title.is_empty() {
-        w.title.clone()
-    } else if !w.app_id.is_empty() {
-        w.app_id.clone()
-    } else {
-        format!("Window #{}", w.local_win_id)
+fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id: &str) -> String {
+    let launch_lbl = crate::zygote_bridge::app_label_for_launch(binding, launch_id);
+    let session_lbl = {
+        let slot = windows();
+        slot.items.iter().find(|w| w.channel.id == binding).and_then(|w| {
+            if let Some(idx) = w.app {
+                catalog().get(idx).map(|e| e.label.clone())
+            } else {
+                w.shared_title.clone()
+            }
+        })
     };
-    Some((hid, lbl, w.binding))
+    resolve_global_bar_app_label(
+        launch_lbl.as_deref(),
+        session_lbl.as_deref(),
+        Some(wayland_app_id),
+    )
+}
+
+/// Returns `(host_id, app_label, binding)` for the currently focused v2 guest window for the
+/// Global System Menu Bar, resolving installed application identity via `(binding, launch_id)`
+/// rather than the window's document title.
+pub fn v2_focused_label() -> Option<(HostWindowId, String, Binding)> {
+    let (hid, binding, launch_id, app_id) = {
+        let st = V2_HOST_WINDOWS.lock();
+        let hid = st.focused?;
+        let w = st.windows.iter().find(|w| w.host_id == hid)?;
+        (hid, w.binding, w.launch_id, w.app_id.clone())
+    };
+    let lbl = resolve_v2_window_app_label(binding, launch_id, &app_id);
+    Some((hid, lbl, binding))
 }
 
 /// Returns live screen-space descriptors of all mapped Normal/Dialog v2 windows for CranVR.
@@ -600,10 +638,11 @@ pub fn v2_host_windows_for_bridge() -> Vec<(HostWindowId, Binding, String, WinRe
 /// Read-only snapshot of mapped Wire ABI v2 windows for `/desktop` (`focused_window_id` +
 /// `managed_windows`), keeping legacy `/desktop` `focused`/`windows` fields unchanged.
 pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>) {
-    let st = V2_HOST_WINDOWS.lock();
-    let focused_id = st.focused.map(|id| id.0);
-    let rows = st
-        .windows
+    let (focused_id, snap) = {
+        let st = V2_HOST_WINDOWS.lock();
+        (st.focused.map(|id| id.0), st.windows.clone())
+    };
+    let rows = snap
         .iter()
         .map(|w| {
             let kind = match w.kind {
@@ -612,16 +651,18 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>) {
                 WindowKind::Popup => "popup",
                 WindowKind::Tooltip => "tooltip",
             };
+            let app_label = resolve_v2_window_app_label(w.binding, w.launch_id, &w.app_id);
             serde_json::json!({
                 "host_id": w.host_id.0,
                 "local_win_id": w.local_win_id,
                 "launch_id": w.launch_id,
                 "session_surface": w.binding.surface,
                 "app_id": w.app_id,
+                "app_label": app_label,
                 "title": w.title,
                 "kind": kind,
                 "csd": w.csd,
-                "focused": st.focused == Some(w.host_id),
+                "focused": focused_id == Some(w.host_id.0),
                 "x": w.rect.x as i32,
                 "y": w.rect.y as i32,
                 "w": w.rect.w as i32,
@@ -708,23 +749,61 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
     let _ = push_v2_event_by_host_id(host_id, RESIZE, resize_req.0, resize_req.1, resize_req.2);
 }
 
-/// Dismisses any grabbing v2 popups (children first) when the user clicks outside them.
-pub fn dismiss_grabbing_v2_popups(except_host_id: Option<HostWindowId>) {
+/// Dismisses any grabbing v2 popups (children first) and immediately clears their grab state
+/// so the subsequent click reaches underlying windows cleanly.
+pub fn dismiss_grabbing_v2_popups(except_host_id: Option<HostWindowId>) -> bool {
     let to_dismiss: Vec<HostWindowId> = {
-        let st = V2_HOST_WINDOWS.lock();
-        st.windows
-            .iter()
-            .rev()
-            .filter(|w| {
-                matches!(w.kind, WindowKind::Popup)
-                    && w.grab_input
-                    && Some(w.host_id) != except_host_id
-            })
-            .map(|w| w.host_id)
-            .collect()
+        let mut st = V2_HOST_WINDOWS.lock();
+        let mut ids = Vec::new();
+        for w in st.windows.iter_mut().rev() {
+            if matches!(w.kind, WindowKind::Popup)
+                && w.grab_input
+                && Some(w.host_id) != except_host_id
+            {
+                w.grab_input = false;
+                ids.push(w.host_id);
+            }
+        }
+        ids
     };
+    let dismissed = !to_dismiss.is_empty();
     for hid in to_dismiss {
         let _ = push_v2_event_by_host_id(hid, CLOSE_REQUEST, 0, 0, 0);
+    }
+    dismissed
+}
+
+/// Host-level pre-dispatch filter for physical/synthetic pointer button events.
+/// When a grabbing v2 popup is active and the user clicks outside it, this dismisses all
+/// grabbing popups and consumes BOTH the press AND its matching release before ANY underlying
+/// native Cranpose window or v2 guest window receives the click.
+pub fn intercept_grabbing_popup_mouse_button(button: u8, pressed: bool, lx: f32, ly: f32) -> bool {
+    let (has_grab, inside_grab) = {
+        let st = V2_HOST_WINDOWS.lock();
+        let mut any = false;
+        let mut inside = false;
+        for w in &st.windows {
+            if matches!(w.kind, WindowKind::Popup) && w.grab_input {
+                any = true;
+                let sx = w.rect.x;
+                let sy = TOP_BAR_H + w.rect.y;
+                if lx >= sx && lx < sx + w.rect.w && ly >= sy && ly < sy + w.rect.h {
+                    inside = true;
+                }
+            }
+        }
+        (any, inside)
+    };
+    let outcome = GRAB_DISMISS_GATE
+        .lock()
+        .on_button(button.min(15), pressed, has_grab, inside_grab);
+    match outcome {
+        GrabDismissOutcome::Dispatch => false,
+        GrabDismissOutcome::DismissAndConsumePress => {
+            let _ = dismiss_grabbing_v2_popups(None);
+            true
+        }
+        GrabDismissOutcome::ConsumeRelease => true,
     }
 }
 
@@ -848,9 +927,57 @@ pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scr
     let Some((vw, vh, fw, fh)) = dims else {
         return;
     };
-    if matches!(kind, PointerEventKind::Down | PointerEventKind::ButtonDown(_)) {
-        dismiss_grabbing_v2_popups(Some(host_id));
-        set_v2_focus(Some(host_id));
+    let btn_bit_pressed = match kind {
+        PointerEventKind::Down => Some((0u8, true)),
+        PointerEventKind::Up => Some((0u8, false)),
+        PointerEventKind::ButtonDown(btn) => Some((
+            match btn {
+                PointerButton::Primary => 0,
+                PointerButton::Secondary => 1,
+                PointerButton::Middle => 2,
+                PointerButton::Back => 3,
+                PointerButton::Forward => 4,
+            },
+            true,
+        )),
+        PointerEventKind::ButtonUp(btn) => Some((
+            match btn {
+                PointerButton::Primary => 0,
+                PointerButton::Secondary => 1,
+                PointerButton::Middle => 2,
+                PointerButton::Back => 3,
+                PointerButton::Forward => 4,
+            },
+            false,
+        )),
+        _ => None,
+    };
+    if let Some((btn_bit, pressed)) = btn_bit_pressed {
+        let (has_grab, inside_grab) = {
+            let st = V2_HOST_WINDOWS.lock();
+            let any = st
+                .windows
+                .iter()
+                .any(|w| matches!(w.kind, WindowKind::Popup) && w.grab_input);
+            let inside = st.windows.iter().any(|w| {
+                w.host_id == host_id && matches!(w.kind, WindowKind::Popup) && w.grab_input
+            });
+            (any, inside)
+        };
+        match GRAB_DISMISS_GATE
+            .lock()
+            .on_button(btn_bit, pressed, has_grab, inside_grab)
+        {
+            GrabDismissOutcome::DismissAndConsumePress => {
+                let _ = dismiss_grabbing_v2_popups(Some(host_id));
+                return;
+            }
+            GrabDismissOutcome::ConsumeRelease => return,
+            GrabDismissOutcome::Dispatch => {}
+        }
+        if pressed {
+            set_v2_focus(Some(host_id));
+        }
     }
     if matches!(kind, PointerEventKind::Cancel) {
         let _ = push_v2_event_by_host_id(host_id, POINTER_LEAVE, 0, 0, 0);
@@ -1662,15 +1789,32 @@ pub struct Lease(pub Binding, Option<String>);
 impl Lease {
     // Instance zero belongs to the CRNW connection. Build and application IDs are nonzero.
     pub fn attach(instance: u64, origin: Option<(u32, u32)>) -> Result<Self, &'static str> {
-        Self::open(instance, origin, None, false, None)
+        Self::open(instance, origin, None, false, None, None, None)
     }
 
     pub fn application(instance: u64, index: usize, saved: bool) -> Result<Self, &'static str> {
-        Self::open(instance, None, Some(index), saved, None)
+        Self::open(instance, None, Some(index), saved, None, None, None)
     }
 
     pub fn shared_group(instance: u64, title: String) -> Result<Self, &'static str> {
-        Self::open(instance, None, None, false, Some(title))
+        Self::open(instance, None, None, false, Some(title), None, None)
+    }
+
+    pub fn profile_app(
+        instance: u64,
+        title: String,
+        profile_id: String,
+        program: String,
+    ) -> Result<Self, &'static str> {
+        Self::open(
+            instance,
+            None,
+            None,
+            false,
+            Some(title),
+            Some(profile_id),
+            Some(program),
+        )
     }
 
     fn open(
@@ -1679,6 +1823,8 @@ impl Lease {
         app: Option<usize>,
         saved: bool,
         shared_title: Option<String>,
+        profile_id: Option<String>,
+        profile_program: Option<String>,
     ) -> Result<Self, &'static str> {
         let mut slots = windows();
         let is_multi = app.is_some() || shared_title.is_some();
@@ -1757,6 +1903,8 @@ impl Lease {
             pending_move_drag: false,
             meta_dirty: false,
             shared_title,
+            profile_id,
+            profile_program,
             open_inbox: VecDeque::new(),
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,

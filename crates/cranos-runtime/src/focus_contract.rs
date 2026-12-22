@@ -618,3 +618,84 @@ impl PointerButtonCode {
         }
     }
 }
+
+/// Decision returned by [`GrabDismissGate`] for a pointer button transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrabDismissOutcome {
+    /// Forward the event normally to the target window (v2 or native).
+    Dispatch,
+    /// Outside click over an active grabbing popup: dismiss all grabbing popups and CONSUME
+    /// this press (do NOT focus or deliver to any underlying v2 or native window).
+    DismissAndConsumePress,
+    /// Matching release of a press previously consumed for grab dismissal: CONSUME it.
+    ConsumeRelease,
+}
+
+/// Tracks pointer button presses consumed to dismiss grabbing popups so neither the press
+/// nor its matching release leaks through to any underlying v2 or native window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GrabDismissGate {
+    suppressed_buttons: u16,
+}
+
+impl GrabDismissGate {
+    pub const fn new() -> Self {
+        Self {
+            suppressed_buttons: 0,
+        }
+    }
+
+    /// Evaluates a pointer press/release against active grabbing popups.
+    ///
+    /// - `button_bit`: `0..16` (e.g. `0`=Primary, `1`=Secondary, `2`=Middle, `3`=Back, `4`=Forward).
+    /// - `pressed`: `true` on button down, `false` on button up.
+    /// - `has_grabbing_popup`: `true` if any grabbing popup is currently mapped.
+    /// - `inside_grabbing_popup`: `true` if the pointer target/coords fall inside a grabbing popup.
+    pub fn on_button(
+        &mut self,
+        button_bit: u8,
+        pressed: bool,
+        has_grabbing_popup: bool,
+        inside_grabbing_popup: bool,
+    ) -> GrabDismissOutcome {
+        let mask = 1u16.checked_shl(u32::from(button_bit)).unwrap_or(0);
+        if pressed {
+            if has_grabbing_popup && !inside_grabbing_popup {
+                self.suppressed_buttons |= mask;
+                return GrabDismissOutcome::DismissAndConsumePress;
+            }
+            GrabDismissOutcome::Dispatch
+        } else if mask != 0 && (self.suppressed_buttons & mask) != 0 {
+            self.suppressed_buttons &= !mask;
+            GrabDismissOutcome::ConsumeRelease
+        } else {
+            GrabDismissOutcome::Dispatch
+        }
+    }
+
+    pub const fn has_suppressed_buttons(&self) -> bool {
+        self.suppressed_buttons != 0
+    }
+}
+
+/// Resolves the Global System Menu Bar application label from installed launch/session identity,
+/// never preferring a window's document title (which belongs in window chrome and switchers).
+pub fn resolve_global_bar_app_label(
+    launch_label: Option<&str>,
+    session_label: Option<&str>,
+    wayland_app_id: Option<&str>,
+) -> String {
+    if let Some(lbl) = launch_label.map(str::trim).filter(|s| !s.is_empty()) {
+        return String::from(lbl);
+    }
+    if let Some(lbl) = session_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("Shared:"))
+    {
+        return String::from(lbl);
+    }
+    if let Some(aid) = wayland_app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return String::from(aid);
+    }
+    String::from("Application")
+}

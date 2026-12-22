@@ -3020,20 +3020,52 @@ pub fn start_guest_with_file_and_mounts(
 /// Launches a synthesized [`cranos_runtime::linux_app::Entry`] produced from a separated
 /// `ContainerProfile` + `AppRecord` without requiring a hardcoded `LINUX.CFG` row.
 pub fn start_custom_guest_entry(
+    target: cranos_runtime::linux_app::Entry,
+    temporary: bool,
+    open_file: Option<(String, Vec<u8>)>,
+) -> String {
+    start_custom_guest_entry_for_profile(target, temporary, open_file, None)
+}
+
+/// Launches a synthesized [`cranos_runtime::linux_app::Entry`] tagged with its resolved
+/// `profile_id`, routing into a ready warm shared Zygote host when `share_group` matches.
+pub fn start_custom_guest_entry_for_profile(
     mut target: cranos_runtime::linux_app::Entry,
     temporary: bool,
     open_file: Option<(String, Vec<u8>)>,
+    profile_id: Option<String>,
 ) -> String {
     if temporary {
         target.home = None;
         target.home_dir = None;
+    }
+    if open_file.is_none()
+        && let Some(ref group) = target.share_group
+        && crate::zygote_bridge::find_ready_group(group, target.image()).is_some()
+        && let Ok((binding, app_id)) =
+            crate::zygote_bridge::enqueue_spawn_entry(group, None, &target, None)
+    {
+        let _ = crate::live_window::focus_surface(binding.surface);
+        return format!(
+            "zygote_group={group} app_id={app_id} surface_id={}",
+            binding.surface
+        );
     }
     let mut jobs = guests();
     let Some(slot) = jobs.apps.iter_mut().find(|s| !s.busy()) else {
         return "error: all Linux application slots are in use".into();
     };
     let id = cranos_runtime::lifecycle::allocate_id();
-    let mut lease = match crate::live_window::Lease::shared_group(id, target.label.clone()) {
+    let lease = match profile_id {
+        Some(pid) => crate::live_window::Lease::profile_app(
+            id,
+            target.label.clone(),
+            pid,
+            String::from(target.program()),
+        ),
+        None => crate::live_window::Lease::shared_group(id, target.label.clone()),
+    };
+    let mut lease = match lease {
         Ok(lease) => lease,
         Err(reason) => return format!("error: {reason}"),
     };

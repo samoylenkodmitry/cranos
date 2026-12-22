@@ -336,3 +336,63 @@ fn popup_clamp_modal_scope_budget_cap_and_targeted_poll_v2() {
     assert_eq!(table.handle_meta(&parent, &mut alloc), MetaResultV2::Unmapped(h_parent));
     assert_eq!(table.poll_event().rax, 0);
 }
+
+#[test]
+fn independent_frame_pacing_leaves_static_sibling_untouched_across_120_animated_commits() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let mut next_host = 200u64;
+    let mut alloc = || {
+        let id = HostWindowId(next_host);
+        next_host += 1;
+        id
+    };
+
+    let m_a = zero_meta(MetaOpV2::Map, 1);
+    let MetaResultV2::Mapped {
+        host_id: h_a,
+        host_token: t_a,
+    } = table.handle_meta(&m_a, &mut alloc)
+    else {
+        panic!("map A");
+    };
+    let m_b = zero_meta(MetaOpV2::Map, 2);
+    let MetaResultV2::Mapped {
+        host_id: h_b,
+        host_token: t_b,
+    } = table.handle_meta(&m_b, &mut alloc)
+    else {
+        panic!("map B");
+    };
+
+    // Initial presentation of both A and B.
+    let p_a0 = make_present(1, t_a, 1, 16, 16, (0, 0, 16, 16), PixelFormatV2::Xrgb8888);
+    let p_b0 = make_present(2, t_b, 1, 16, 16, (0, 0, 16, 16), PixelFormatV2::Xrgb8888);
+    assert!(matches!(
+        table.present(&p_a0, vec![0xAA; 16 * 16 * 4]),
+        PresentResultV2::Accepted { .. }
+    ));
+    assert!(matches!(
+        table.present(&p_b0, vec![0xBB; 16 * 16 * 4]),
+        PresentResultV2::Accepted { .. }
+    ));
+    let b_initial = table.latch_front(h_b).expect("B initial cached frame");
+    let _ = table.latch_front(h_a).expect("A initial frame");
+    let bytes_after_initial = table.retained_bytes();
+
+    // Animate A for 120 consecutive commits while B stays completely static.
+    for seq in 2..=121u64 {
+        let p_a = make_present(1, t_a, seq, 16, 16, (0, 0, 16, 16), PixelFormatV2::Xrgb8888);
+        assert!(matches!(
+            table.present(&p_a, vec![(seq & 0xFF) as u8; 16 * 16 * 4]),
+            PresentResultV2::Accepted { .. }
+        ));
+        let fa = table.latch_front(h_a).expect("A frame");
+        assert_eq!(fa.commit_seq, seq);
+    }
+
+    // B still serves its exact original cached Arc<FrameV2> with commit_seq=1 and zero extra bytes!
+    let b_after = table.latch_front(h_b).expect("B cached frame still intact");
+    assert_eq!(b_after.commit_seq, 1);
+    assert!(std::sync::Arc::ptr_eq(&b_initial, &b_after));
+    assert_eq!(table.retained_bytes(), bytes_after_initial);
+}

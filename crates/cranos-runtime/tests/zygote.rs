@@ -16,9 +16,28 @@ fn zygote_commands_and_events_round_trip_and_reject_malformed_inputs() {
         home_subpath: String::from("chrome"),
         mounts_csv: String::from("steamwin:cow,ntfs2:rw"),
         open_file: String::from("/grants/1/report.pdf"),
+        wine_exe: String::new(),
+        wine_workdir: String::new(),
+        wine_args: String::new(),
     };
     let wire = encode_command(&spawn).unwrap();
     assert_eq!(decode_command(&wire).unwrap(), spawn);
+
+    let wine_spawn = ZygoteCommand::Spawn {
+        app_id: 8,
+        surface_id: 42,
+        flags: SPAWN_FLAG_WAYLAND,
+        mem_limit_mib: 0,
+        program: String::from("wine"),
+        home_subpath: String::new(),
+        mounts_csv: String::from("winapp:cow"),
+        open_file: String::from("/grants/2/notes.txt"),
+        wine_exe: String::from("/host/winapp/Editor.exe"),
+        wine_workdir: String::from("/host/winapp"),
+        wine_args: String::from("--readonly"),
+    };
+    let wine_wire = encode_command(&wine_spawn).unwrap();
+    assert_eq!(decode_command(&wine_wire).unwrap(), wine_spawn);
 
     let bad_prog = ZygoteCommand::Spawn {
         app_id: 1,
@@ -29,6 +48,9 @@ fn zygote_commands_and_events_round_trip_and_reject_malformed_inputs() {
         home_subpath: String::new(),
         mounts_csv: String::new(),
         open_file: String::new(),
+        wine_exe: String::new(),
+        wine_workdir: String::new(),
+        wine_args: String::new(),
     };
     assert!(encode_command(&bad_prog).is_err());
 

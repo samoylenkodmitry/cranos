@@ -57,6 +57,9 @@ pub enum ZygoteCommand {
         home_subpath: String,
         mounts_csv: String,
         open_file: String,
+        wine_exe: String,
+        wine_workdir: String,
+        wine_args: String,
     },
     Kill {
         app_id: u32,
@@ -126,6 +129,9 @@ pub fn encode_command(cmd: &ZygoteCommand) -> Result<Vec<u8>, &'static str> {
             home_subpath,
             mounts_csv,
             open_file,
+            wine_exe,
+            wine_workdir,
+            wine_args,
         } => {
             if program.is_empty()
                 || program.len() > 48
@@ -140,6 +146,11 @@ pub fn encode_command(cmd: &ZygoteCommand) -> Result<Vec<u8>, &'static str> {
             push_len_str(&mut payload, mounts_csv)?;
             push_len_str(&mut payload, open_file)?;
             payload.extend_from_slice(&mem_limit_mib.to_le_bytes());
+            if !wine_exe.is_empty() || !wine_workdir.is_empty() || !wine_args.is_empty() {
+                push_len_str(&mut payload, wine_exe)?;
+                push_len_str(&mut payload, wine_workdir)?;
+                push_len_str(&mut payload, wine_args)?;
+            }
             (CMD_SPAWN, *app_id, *surface_id, *flags)
         }
         ZygoteCommand::Kill { app_id } => (CMD_KILL, *app_id, 0, 0),
@@ -196,6 +207,15 @@ pub fn decode_command(frame: &[u8]) -> Result<ZygoteCommand, &'static str> {
             }
             let mem_limit_mib =
                 u32::from_le_bytes([pay[pos], pay[pos + 1], pay[pos + 2], pay[pos + 3]]);
+            pos += 4;
+            let (wine_exe, wine_workdir, wine_args) = if pos < pay.len() {
+                let exe = String::from(read_len_str(pay, &mut pos)?);
+                let wd = String::from(read_len_str(pay, &mut pos)?);
+                let args = String::from(read_len_str(pay, &mut pos)?);
+                (exe, wd, args)
+            } else {
+                (String::new(), String::new(), String::new())
+            };
             Ok(ZygoteCommand::Spawn {
                 app_id,
                 surface_id: arg0,
@@ -205,6 +225,9 @@ pub fn decode_command(frame: &[u8]) -> Result<ZygoteCommand, &'static str> {
                 home_subpath,
                 mounts_csv,
                 open_file,
+                wine_exe,
+                wine_workdir,
+                wine_args,
             })
         }
         CMD_KILL => Ok(ZygoteCommand::Kill { app_id }),
@@ -329,6 +352,14 @@ impl ZygoteGroupTable {
         &self.apps
     }
 
+    /// Resolves the installed application label for a spawned `app_id` (`launch_id`).
+    pub fn app_label(&self, app_id: u32) -> Option<&str> {
+        self.apps
+            .iter()
+            .find(|a| a.app_id == app_id)
+            .map(|a| a.label.as_str())
+    }
+
     pub fn has_pending_commands(&self) -> bool {
         !self.queue.is_empty()
     }
@@ -355,6 +386,40 @@ impl ZygoteGroupTable {
         mounts_csv: String,
         open_file: String,
     ) -> Result<u32, &'static str> {
+        self.enqueue_spawn_with_wine(
+            surface_id,
+            catalog_index,
+            program,
+            label,
+            flags,
+            mem_limit_mib,
+            home_subpath,
+            mounts_csv,
+            open_file,
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+    }
+
+    /// Allocates an `app_id` and enqueues `CMD_SPAWN` with explicit Wine executable/workdir/args
+    /// kept completely separate from `open_file`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_spawn_with_wine(
+        &mut self,
+        surface_id: u64,
+        catalog_index: Option<usize>,
+        program: String,
+        label: String,
+        flags: u32,
+        mem_limit_mib: u32,
+        home_subpath: String,
+        mounts_csv: String,
+        open_file: String,
+        wine_exe: String,
+        wine_workdir: String,
+        wine_args: String,
+    ) -> Result<u32, &'static str> {
         if !self.ready {
             return Err("zygote group host is not ready");
         }
@@ -372,6 +437,9 @@ impl ZygoteGroupTable {
             home_subpath,
             mounts_csv,
             open_file,
+            wine_exe,
+            wine_workdir,
+            wine_args,
         };
         // Validate wire encoding before mutating state.
         let _ = encode_command(&cmd)?;

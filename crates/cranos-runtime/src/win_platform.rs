@@ -42,7 +42,7 @@ impl VirtualHpet {
             base_ns: now_ns,
             frozen_counter: 0,
             timer_cfg: [0x0000_FFFF_0000_0030; 3], // 64-bit, periodic capable, IRQs 0..15 routable
-            timer_cmp: [u64::MAX; 3],
+            timer_cmp: [0; 3],
             timer_period: [0; 3],
             timer_armed: [false; 3],
         }
@@ -98,21 +98,54 @@ impl VirtualHpet {
             }
             0x108 | 0x128 | 0x148 => {
                 let idx = ((offset - 0x108) / 0x20) as usize;
+                let mode32 = (self.timer_cfg[idx] & (1 << 8)) != 0;
+                let v = if mode32 { val & 0xFFFF_FFFF } else { val };
                 let periodic = (self.timer_cfg[idx] & (1 << 3)) != 0;
                 let val_set = (self.timer_cfg[idx] & (1 << 6)) != 0;
                 if periodic && val_set {
                     // First comparator write sets initial match value; subsequent write sets period.
-                    self.timer_cmp[idx] = val;
+                    self.timer_cmp[idx] = v;
                     self.timer_cfg[idx] &= !(1 << 6);
                 } else if periodic {
-                    self.timer_period[idx] = val.max(1);
+                    self.timer_period[idx] = v.max(1);
                 } else {
-                    self.timer_cmp[idx] = val;
+                    self.timer_cmp[idx] = v;
                 }
                 self.timer_armed[idx] = true;
             }
             _ => {}
         }
+    }
+
+    /// Handles a 32-bit MMIO write to an HPET register half (`offset` aligned to 4 bytes).
+    pub fn write32(&mut self, offset: u64, val: u32, now_ns: u64) {
+        let base = offset & !7;
+        let is_hi = (offset & 4) != 0;
+        if matches!(base, 0x108 | 0x128 | 0x148) {
+            let idx = ((base - 0x108) / 0x20) as usize;
+            let mode32 = (self.timer_cfg[idx] & (1 << 8)) != 0;
+            if mode32 {
+                if !is_hi {
+                    self.write64(base, u64::from(val), now_ns);
+                }
+                return;
+            }
+            let cur = self.timer_cmp[idx];
+            let next = if is_hi {
+                (cur & 0xFFFF_FFFF) | (u64::from(val) << 32)
+            } else {
+                (cur & 0xFFFF_FFFF_0000_0000) | u64::from(val)
+            };
+            self.write64(base, next, now_ns);
+            return;
+        }
+        let cur = self.read64(base, now_ns);
+        let next = if is_hi {
+            (cur & 0xFFFF_FFFF) | (u64::from(val) << 32)
+        } else {
+            (cur & 0xFFFF_FFFF_0000_0000) | u64::from(val)
+        };
+        self.write64(base, next, now_ns);
     }
 
     /// Polls all three HPET comparators at `now_ns`, returning any fired IOAPIC GSIs.
@@ -124,16 +157,33 @@ impl VirtualHpet {
         let now_cnt = self.main_counter(now_ns);
         let legacy_rt = (self.config & 2) != 0;
         for i in 0..3 {
-            if !self.timer_armed[i] || now_cnt < self.timer_cmp[i] {
+            if !self.timer_armed[i] {
                 continue;
             }
             let cfg = self.timer_cfg[i];
+            let mode32 = (cfg & (1 << 8)) != 0;
+            let due = if mode32 {
+                ((now_cnt as u32).wrapping_sub(self.timer_cmp[i] as u32) as i32) >= 0
+            } else {
+                now_cnt >= self.timer_cmp[i]
+            };
+            if !due {
+                continue;
+            }
             let periodic = (cfg & (1 << 3)) != 0;
             if periodic && self.timer_period[i] > 0 {
                 let period = self.timer_period[i];
-                let over = now_cnt.saturating_sub(self.timer_cmp[i]);
-                let steps = (over / period).saturating_add(1);
-                self.timer_cmp[i] = self.timer_cmp[i].saturating_add(steps.saturating_mul(period));
+                if mode32 {
+                    let p32 = (period as u32).max(1);
+                    let over = (now_cnt as u32).wrapping_sub(self.timer_cmp[i] as u32);
+                    let steps = (over / p32).wrapping_add(1);
+                    self.timer_cmp[i] =
+                        u64::from((self.timer_cmp[i] as u32).wrapping_add(steps.wrapping_mul(p32)));
+                } else {
+                    let over = now_cnt.saturating_sub(self.timer_cmp[i]);
+                    let steps = (over / period).saturating_add(1);
+                    self.timer_cmp[i] = self.timer_cmp[i].saturating_add(steps.saturating_mul(period));
+                }
             } else {
                 self.timer_armed[i] = false;
             }

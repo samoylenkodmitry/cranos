@@ -1,64 +1,186 @@
-//! Minimal Q35 PCIe Bus-0 configuration space (`0xCF8`/`0xCFC` + ECAM `0xF800_0000`) for
+//! Minimal Q35 PCIe Bus-0 configuration space (`0xCF8`/`0xCFC` + ECAM `0xE000_0000`) for
 //! OVMF UEFI and Windows 11 AMD SVM guests:
-//! - `00:00.0`: Intel Q35 Host Bridge (`8086:29C0`, `PCIEXBAR = 0xF800_0001`)
+//! - `00:00.0`: Intel Q35 Host Bridge (`8086:29C0`, `PCIEXBAR = 0xE000_0001`)
 //! - `00:02.0`: Bochs VBE / GOP Display (`1234:1111`, BAR0 = 16 MiB FB, BAR2 = 4 KiB VBE MMIO)
-//! - `00:03.0`: CranOS Virtual NVMe Controller (`1B36:0010`, class `01:08:02`, BAR0 = 16 KiB MMIO)
+//! - `00:03.0`: CranOS Virtual NVMe Controller (`1B36:0010`, class `01:08:02`, 64-bit BAR0 = 16 KiB
+//!   MMIO, 64-bit single-vector MSI capability with Per-Vector Masking, legacy INTA -> GSI 11)
 //! - `00:1F.0`: ICH9 LPC Bridge (`8086:2918`, `PMBASE = 0x0601`, `ACPI_CNTL = 0x80`).
 
 use crate::guest_acpi::{ACPI_ECAM_BASE, ACPI_PM1A_EVT_PORT};
-use crate::virtual_nvme::{VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE};
+use crate::virtual_nvme::{
+    NvmeBackend, NvmeGuestMem, VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE, VirtualNvme,
+};
 use crate::win_platform::{BOCHS_FB_GPA, BOCHS_FB_SIZE};
 
 pub const BOCHS_MMIO_GPA: u64 = 0xC100_0000;
 pub const BOCHS_MMIO_SIZE: u64 = 0x1000;
 
-#[derive(Clone, Copy, Debug)]
-struct BarEntry {
-    addr: u32,
-    size: u32,
-    flags: u32,
-    sizing: bool,
+/// PCI Command register bit 1 (Memory Space Enable).
+pub const PCI_CMD_MEM_ENABLE: u16 = 0x0002;
+/// PCI Command register bit 10 (Legacy INTx Disable).
+pub const PCI_CMD_INTX_DISABLE: u16 = 0x0400;
+/// PCI Status register bit 4 (Capabilities List present).
+pub const PCI_STATUS_CAP_LIST: u16 = 0x0010;
+
+/// Offset of the 64-bit Per-Vector-Masking MSI capability inside `00:03.0` config space.
+pub const NVME_MSI_CAP_OFF: usize = 0x40;
+/// PCI Capability ID for Message Signaled Interrupts (MSI).
+pub const PCI_CAP_ID_MSI: u8 = 0x05;
+/// MSI Message Control read-only capability bits: 64-bit address (bit 7) + Per-Vector Masking (bit 8).
+const MSI_CTRL_RO_BITS: u16 = (1 << 7) | (1 << 8);
+/// MSI Message Control writable mask: MSI Enable (bit 0). MMC=0 (1 vector), so MME stays 0.
+const MSI_CTRL_RW_MASK: u16 = 0x0001;
+
+/// Edge-triggered x86 LAPIC MSI message decoded from `00:03.0`'s MSI capability registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsiDelivery {
+    pub vector: u8,
+    pub dest_apic_id: u8,
+    pub dest_logical: bool,
+    pub delivery_mode: u8,
 }
 
-impl BarEntry {
+/// Result of recomputing `00:03.0` NVMe interrupt routing across MSI and legacy INTx.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvmeIrqUpdate {
+    /// Target logical line level for IOAPIC GSI 11 (`VirtualIoapic::set_irq(11, ioapic_level)`).
+    pub ioapic_level: bool,
+    /// Optional single MSI message to inject into LAPIC on this transition.
+    pub msi: Option<MsiDelivery>,
+}
+
+/// Snapshot of `00:03.0` NVMe PCI interrupt & BAR decode configuration for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvmePciState {
+    pub command: u16,
+    pub bar0: u64,
+    pub bar0_enabled: bool,
+    pub msi_enabled: bool,
+    pub msi_masked: bool,
+    pub msi_pending: bool,
+    pub msi_addr: u64,
+    pub msi_data: u16,
+    pub intx_disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BarKind {
+    Empty,
+    Mem32 {
+        addr: u32,
+        size: u32,
+        flags: u32,
+        sizing: bool,
+    },
+    Mem64Lo {
+        addr_lo: u32,
+        size: u64,
+        flags: u32,
+        sizing: bool,
+    },
+    Mem64Hi {
+        addr_hi: u32,
+        size: u64,
+        sizing: bool,
+    },
+}
+
+impl BarKind {
     const fn empty() -> Self {
-        Self {
-            addr: 0,
-            size: 0,
-            flags: 0,
-            sizing: false,
-        }
+        Self::Empty
     }
 
     const fn mem32(addr: u32, size: u32, prefetch: bool) -> Self {
-        Self {
-            addr,
+        Self::Mem32 {
+            addr: addr & !(size - 1),
             size,
             flags: if prefetch { 0x08 } else { 0x00 },
             sizing: false,
         }
     }
 
+    const fn mem64_pair(addr: u64, size: u64, prefetch: bool) -> (Self, Self) {
+        let mask = !(size - 1);
+        let aligned = addr & mask;
+        let flags = 0x04 | if prefetch { 0x08 } else { 0x00 };
+        (
+            Self::Mem64Lo {
+                addr_lo: aligned as u32,
+                size,
+                flags,
+                sizing: false,
+            },
+            Self::Mem64Hi {
+                addr_hi: (aligned >> 32) as u32,
+                size,
+                sizing: false,
+            },
+        )
+    }
+
     fn read(&self) -> u32 {
-        if self.size == 0 {
-            return 0;
-        }
-        if self.sizing {
-            (!(self.size - 1)) | self.flags
-        } else {
-            (self.addr & !(self.size - 1)) | self.flags
+        match *self {
+            Self::Empty => 0,
+            Self::Mem32 {
+                addr, size, flags, ..
+            } => (addr & !(size - 1)) | flags,
+            Self::Mem64Lo {
+                addr_lo,
+                size,
+                flags,
+                ..
+            } => (addr_lo & (!(size - 1)) as u32) | flags,
+            Self::Mem64Hi { addr_hi, size, .. } => addr_hi & ((!(size - 1)) >> 32) as u32,
         }
     }
 
     fn write(&mut self, val: u32) {
-        if self.size == 0 {
-            return;
+        match self {
+            Self::Empty => {}
+            Self::Mem32 {
+                addr, size, sizing, ..
+            } => {
+                let mask = !(*size - 1);
+                *addr = val & mask;
+                *sizing = val == 0xFFFF_FFFF;
+            }
+            Self::Mem64Lo {
+                addr_lo,
+                size,
+                sizing,
+                ..
+            } => {
+                let mask = (!(*size - 1)) as u32;
+                *addr_lo = val & mask;
+                *sizing = val == 0xFFFF_FFFF;
+            }
+            Self::Mem64Hi {
+                addr_hi,
+                size,
+                sizing,
+            } => {
+                let hi_mask = ((!(*size - 1)) >> 32) as u32;
+                *addr_hi = val & hi_mask;
+                *sizing = val == 0xFFFF_FFFF;
+            }
         }
-        if val == 0xFFFF_FFFF || (val & !(self.size - 1)) == !(self.size - 1) {
-            self.sizing = true;
-        } else {
-            self.sizing = false;
-            self.addr = val & !(self.size - 1);
+    }
+
+    const fn is_sizing(&self) -> bool {
+        matches!(
+            *self,
+            Self::Mem32 { sizing: true, .. }
+                | Self::Mem64Lo { sizing: true, .. }
+                | Self::Mem64Hi { sizing: true, .. }
+        )
+    }
+
+    const fn raw_addr32(&self) -> u32 {
+        match *self {
+            Self::Mem32 { addr, .. } => addr,
+            Self::Mem64Lo { addr_lo, .. } => addr_lo,
+            Self::Mem64Hi { addr_hi, .. } => addr_hi,
+            Self::Empty => 0,
         }
     }
 }
@@ -67,8 +189,9 @@ impl BarEntry {
 struct PciDevice {
     dev: u8,
     func: u8,
+    has_msi: bool,
     cfg: [u8; 256],
-    bars: [BarEntry; 6],
+    bars: [BarKind; 6],
 }
 
 impl PciDevice {
@@ -83,9 +206,18 @@ impl PciDevice {
         Self {
             dev,
             func,
+            has_msi: false,
             cfg,
-            bars: [BarEntry::empty(); 6],
+            bars: [BarKind::empty(); 6],
         }
+    }
+
+    fn command(&self) -> u16 {
+        u16::from_le_bytes([self.cfg[4], self.cfg[5]])
+    }
+
+    fn mem_enabled(&self) -> bool {
+        (self.command() & PCI_CMD_MEM_ENABLE) != 0
     }
 
     fn read32(&self, off: u16) -> u32 {
@@ -104,21 +236,82 @@ impl PciDevice {
         ])
     }
 
-    fn write32(&mut self, off: u16, val: u32) {
-        let off = (off & !3) as usize;
-        if off >= 256 || off == 0 {
+    fn write_byte(&mut self, off: usize, val: u8) {
+        if off >= 256 {
             return;
         }
-        if (0x10..0x28).contains(&off) {
-            self.bars[(off - 0x10) / 4].write(val);
+        match off {
+            // Read-only standard header fields: VID/DID, Status, Class/Rev, HeaderType,
+            // Subsystem VID/DID, CapPtr, Interrupt Pin.
+            0x00..=0x03 | 0x06..=0x0B | 0x0E | 0x2C..=0x37 | 0x3D..=0x3F => {}
+            // PCI Command register: IO (bit 0), MEM (bit 1), BusMaster (bit 2), INTx Disable (bit 10).
+            0x04 => self.cfg[0x04] = val & 0x07,
+            0x05 => self.cfg[0x05] = val & 0x04,
+            // 64-bit Per-Vector-Masking MSI capability on `00:03.0` (`0x40..0x58`).
+            0x40..=0x57 if self.has_msi => {
+                let rel = off - NVME_MSI_CAP_OFF;
+                match rel {
+                    // Cap ID (`0x05`) & Next Ptr (`0x00`): strictly read-only!
+                    0x00 | 0x01 => {}
+                    // Message Control low byte: bit 0 (MSI Enable) R/W; bit 7 (64-bit) RO; MME=0 RO.
+                    0x02 => {
+                        let ro = (MSI_CTRL_RO_BITS & 0xFF) as u8;
+                        let rw = (MSI_CTRL_RW_MASK & 0xFF) as u8;
+                        self.cfg[off] = ro | (val & rw);
+                    }
+                    // Message Control high byte: bit 0 (PVM capable) strictly read-only!
+                    0x03 => {
+                        self.cfg[off] = (MSI_CTRL_RO_BITS >> 8) as u8;
+                    }
+                    // Message Address Low byte 0: bits [1:0] hardwired 0 per PCI spec.
+                    0x04 => self.cfg[off] = val & !0x03,
+                    // Message Address Low bytes 1..3 + High bytes 0..3 + Message Data (2 bytes).
+                    0x05..=0x0D => self.cfg[off] = val,
+                    // Reserved upper 16 bits of Message Data dword: read-only 0.
+                    0x0E | 0x0F => {}
+                    // Mask Bits (32-bit): bit 0 (vector 0 mask) R/W; bits 31:1 RO 0.
+                    0x10 => self.cfg[off] = val & 0x01,
+                    0x11..=0x13 => {}
+                    // Pending Bits (32-bit): strictly read-only hardware state.
+                    0x14..=0x17 => {}
+                    _ => {}
+                }
+            }
+            _ => {
+                self.cfg[off] = val;
+            }
+        }
+    }
+
+    fn write_masked(&mut self, reg: u16, width: u8, val: u32) {
+        let aligned = (reg & !3) as usize;
+        if aligned >= 256 {
             return;
         }
-        // Keep class/rev (0x08) and header type (0x0C..0x0F) read-only.
-        if off == 0x08 {
+        if (0x10..0x28).contains(&aligned) {
+            let bar_idx = (aligned - 0x10) / 4;
+            if width == 4 && (reg & 3) == 0 {
+                self.bars[bar_idx].write(val);
+            } else {
+                let cur = self.bars[bar_idx].read();
+                let shift = ((reg & 3) as u32) * 8;
+                let mask = match width {
+                    1 => 0xFFu32 << shift,
+                    2 => 0xFFFFu32 << shift,
+                    _ => 0xFFFF_FFFF,
+                };
+                self.bars[bar_idx].write((cur & !mask) | ((val << shift) & mask));
+            }
             return;
         }
-        let bytes = val.to_le_bytes();
-        self.cfg[off..off + 4].copy_from_slice(&bytes);
+        let n = usize::from(width.clamp(1, 4));
+        let start = reg as usize;
+        for i in 0..n {
+            if start + i < 256 {
+                let b = ((val >> (i * 8)) & 0xFF) as u8;
+                self.write_byte(start + i, b);
+            }
+        }
     }
 }
 
@@ -126,29 +319,45 @@ impl PciDevice {
 pub struct VirtualPciBus {
     cf8: u32,
     devices: [PciDevice; 4],
+    nvme_msi_pending: bool,
+    nvme_last_msi_enabled: bool,
+    nvme_last_logical_asserted: bool,
 }
 
 impl VirtualPciBus {
     pub fn new() -> Self {
         // 00:00.0 Q35 Host Bridge
         let mut mch = PciDevice::new(0, 0, 0x8086, 0x29C0, 0x06, 0x00, 0x00);
-        // PCIEXBAR @ 0x60 = 0xF800_0001 (Enable=1, 64 MiB/256 MiB ECAM)
+        // PCIEXBAR @ 0x60 = 0xE000_0001 (Enable=1, 256 MiB ECAM)
         mch.cfg[0x60..0x64].copy_from_slice(&((ACPI_ECAM_BASE as u32) | 1).to_le_bytes());
 
-        // 00:02.0 Bochs VBE Display (QemuVideoDxe + Windows BasicDisplay)
+        // 00:02.0 Bochs VBE Display (QemuVideoDxe + Windows BasicDisplay); Interrupt Pin = 0.
         let mut vga = PciDevice::new(2, 0, 0x1234, 0x1111, 0x03, 0x00, 0x00);
         vga.cfg[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
         vga.cfg[0x2E..0x30].copy_from_slice(&0x1100u16.to_le_bytes());
-        vga.bars[0] = BarEntry::mem32(BOCHS_FB_GPA as u32, BOCHS_FB_SIZE as u32, true);
-        vga.bars[2] = BarEntry::mem32(BOCHS_MMIO_GPA as u32, BOCHS_MMIO_SIZE as u32, false);
+        vga.bars[0] = BarKind::mem32(BOCHS_FB_GPA as u32, BOCHS_FB_SIZE as u32, true);
+        vga.bars[2] = BarKind::mem32(BOCHS_MMIO_GPA as u32, BOCHS_MMIO_SIZE as u32, false);
 
-        // 00:03.0 CranOS Virtual NVMe Controller (NvmExpressDxe + Windows stornvme.sys)
+        // 00:03.0 CranOS Virtual NVMe Controller (NvmExpressDxe + Windows stornvme.sys):
+        // - 64-bit BAR0/BAR1 (16 KiB non-prefetchable MMIO)
+        // - Status Capabilities List bit + CapPtr = 0x40
+        // - Single-vector 64-bit MSI capability with Per-Vector Masking at 0x40..0x58
+        // - Legacy INTA (Interrupt Pin = 1, Interrupt Line = 11) routed via ACPI `_PRT` -> GSI 11.
         let mut nvme = PciDevice::new(3, 0, 0x1B36, 0x0010, 0x01, 0x08, 0x02);
+        nvme.has_msi = true;
+        nvme.cfg[0x06..0x08].copy_from_slice(&PCI_STATUS_CAP_LIST.to_le_bytes());
         nvme.cfg[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
         nvme.cfg[0x2E..0x30].copy_from_slice(&0x1100u16.to_le_bytes());
+        nvme.cfg[0x34] = NVME_MSI_CAP_OFF as u8;
         nvme.cfg[0x3C] = 11; // Interrupt Line
         nvme.cfg[0x3D] = 1; // Interrupt Pin A
-        nvme.bars[0] = BarEntry::mem32(VIRTUAL_NVME_BAR0_GPA as u32, VIRTUAL_NVME_BAR0_SIZE as u32, false);
+        nvme.cfg[NVME_MSI_CAP_OFF] = PCI_CAP_ID_MSI;
+        nvme.cfg[NVME_MSI_CAP_OFF + 1] = 0x00; // End of capability list
+        nvme.cfg[NVME_MSI_CAP_OFF + 2..NVME_MSI_CAP_OFF + 4]
+            .copy_from_slice(&MSI_CTRL_RO_BITS.to_le_bytes());
+        let (b0, b1) = BarKind::mem64_pair(VIRTUAL_NVME_BAR0_GPA, VIRTUAL_NVME_BAR0_SIZE, false);
+        nvme.bars[0] = b0;
+        nvme.bars[1] = b1;
 
         // 00:1F.0 ICH9 LPC Bridge
         let mut lpc = PciDevice::new(0x1F, 0, 0x8086, 0x2918, 0x06, 0x01, 0x00);
@@ -159,6 +368,9 @@ impl VirtualPciBus {
         Self {
             cf8: 0,
             devices: [mch, vga, nvme, lpc],
+            nvme_msi_pending: false,
+            nvme_last_msi_enabled: false,
+            nvme_last_logical_asserted: false,
         }
     }
 
@@ -182,7 +394,7 @@ impl VirtualPciBus {
     }
 
     pub fn read_cfg(&self, bus: u8, dev: u8, func: u8, reg: u16, width: u8) -> u32 {
-        if bus != 0 {
+        if bus != 0 || reg >= 256 {
             return match width {
                 1 => 0xFF,
                 2 => 0xFFFF,
@@ -206,25 +418,13 @@ impl VirtualPciBus {
     }
 
     pub fn write_cfg(&mut self, bus: u8, dev: u8, func: u8, reg: u16, width: u8, val: u32) {
-        if bus != 0 {
+        if bus != 0 || reg >= 256 {
             return;
         }
         let Some(d) = self.devices.iter_mut().find(|d| d.dev == dev && d.func == func) else {
             return;
         };
-        if width == 4 && (reg & 3) == 0 {
-            d.write32(reg, val);
-            return;
-        }
-        let cur = d.read32(reg & !3);
-        let shift = ((reg & 3) as u32) * 8;
-        let mask = match width {
-            1 => 0xFFu32 << shift,
-            2 => 0xFFFFu32 << shift,
-            _ => 0xFFFF_FFFF,
-        };
-        let merged = (cur & !mask) | ((val << shift) & mask);
-        d.write32(reg & !3, merged);
+        d.write_masked(reg, width, val);
     }
 
     pub fn read_cfc(&self, port_off: u16, width: u8) -> u32 {
@@ -282,19 +482,192 @@ impl VirtualPciBus {
         if raw != 0 { raw } else { ACPI_PM1A_EVT_PORT }
     }
 
-    /// Current guest-programmed Bochs linear framebuffer BAR0 address.
+    /// Active Bochs linear framebuffer BAR0 address (`0` while MEM decode is disabled or sizing).
     pub fn bochs_fb_bar(&self) -> u64 {
-        u64::from(self.devices[1].bars[0].addr)
+        let dev = &self.devices[1];
+        if !dev.mem_enabled() || dev.bars[0].is_sizing() {
+            return 0;
+        }
+        u64::from(dev.bars[0].raw_addr32())
     }
 
-    /// Current guest-programmed Bochs MMIO DISPI BAR2 address.
+    /// Active Bochs MMIO DISPI BAR2 address (`0` while MEM decode is disabled or sizing).
     pub fn bochs_mmio_bar(&self) -> u64 {
-        u64::from(self.devices[1].bars[2].addr)
+        let dev = &self.devices[1];
+        if !dev.mem_enabled() || dev.bars[2].is_sizing() {
+            return 0;
+        }
+        u64::from(dev.bars[2].raw_addr32())
     }
 
-    /// Current guest-programmed Virtual NVMe BAR0 address.
+    /// Raw programmed 64-bit Virtual NVMe BAR0 address (even while MEM decode is disabled).
+    pub fn nvme_bar_raw(&self) -> u64 {
+        let dev = &self.devices[2];
+        let lo = u64::from(dev.bars[0].raw_addr32());
+        let hi = u64::from(dev.bars[1].raw_addr32());
+        (hi << 32) | lo
+    }
+
+    /// Active 64-bit Virtual NVMe BAR0 MMIO address (`0` while `PCI_COMMAND.MEM_ENABLE == 0`
+    /// or while either 32-bit half is in BAR sizing mode).
     pub fn nvme_bar(&self) -> u64 {
-        u64::from(self.devices[2].bars[0].addr)
+        let dev = &self.devices[2];
+        if !dev.mem_enabled() || dev.bars[0].is_sizing() || dev.bars[1].is_sizing() {
+            return 0;
+        }
+        self.nvme_bar_raw()
+    }
+
+    /// Diagnostic snapshot of `00:03.0` NVMe BAR0, PCI Command, and MSI registers.
+    pub fn nvme_pci_state(&self) -> NvmePciState {
+        let dev = &self.devices[2];
+        let cmd = dev.command();
+        let ctrl = u16::from_le_bytes([
+            dev.cfg[NVME_MSI_CAP_OFF + 2],
+            dev.cfg[NVME_MSI_CAP_OFF + 3],
+        ]);
+        let addr_lo = u32::from_le_bytes(
+            dev.cfg[NVME_MSI_CAP_OFF + 4..NVME_MSI_CAP_OFF + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let addr_hi = u32::from_le_bytes(
+            dev.cfg[NVME_MSI_CAP_OFF + 8..NVME_MSI_CAP_OFF + 12]
+                .try_into()
+                .unwrap(),
+        );
+        let data = u16::from_le_bytes([
+            dev.cfg[NVME_MSI_CAP_OFF + 12],
+            dev.cfg[NVME_MSI_CAP_OFF + 13],
+        ]);
+        let mask = dev.cfg[NVME_MSI_CAP_OFF + 16] & 1;
+        NvmePciState {
+            command: cmd,
+            bar0: self.nvme_bar_raw(),
+            bar0_enabled: self.nvme_bar() != 0,
+            msi_enabled: (ctrl & 1) != 0,
+            msi_masked: mask != 0,
+            msi_pending: self.nvme_msi_pending,
+            msi_addr: (u64::from(addr_hi) << 32) | u64::from(addr_lo),
+            msi_data: data,
+            intx_disabled: (cmd & PCI_CMD_INTX_DISABLE) != 0,
+        }
+    }
+
+    fn decode_nvme_msi(&self) -> Option<MsiDelivery> {
+        let st = self.nvme_pci_state();
+        if !st.msi_enabled {
+            return None;
+        }
+        let addr_hi = (st.msi_addr >> 32) as u32;
+        let addr_lo = st.msi_addr as u32;
+        // Standard x86 LAPIC MSI destination aperture: `0xFEE0_0000..0xFEF0_0000`.
+        if addr_hi != 0 || (addr_lo & 0xFFF0_0000) != 0xFEE0_0000 {
+            return None;
+        }
+        let vector = (st.msi_data & 0xFF) as u8;
+        let delivery_mode = ((st.msi_data >> 8) & 0x07) as u8;
+        // Only Fixed (0b000) and Lowest Priority (0b001) deliver a normal LAPIC IRR vector.
+        if vector < 0x10 || delivery_mode > 1 {
+            return None;
+        }
+        Some(MsiDelivery {
+            vector,
+            dest_apic_id: ((addr_lo >> 12) & 0xFF) as u8,
+            dest_logical: (addr_lo & (1 << 2)) != 0,
+            delivery_mode,
+        })
+    }
+
+    /// Recomputes `00:03.0` NVMe interrupt delivery across single-vector MSI (with Per-Vector
+    /// Masking & pending latch) and level-triggered legacy INTx (GSI 11).
+    ///
+    /// Call after every NVMe MMIO write (enable/reset/mask/doorbell) AND every PCI config write
+    /// through either ECAM or `0xCF8`/`0xCFC`.
+    /// - `logical_asserted`: true when at least one interrupting NVMe CQ has unacknowledged
+    ///   completions and `INTMS` bit 0 is clear.
+    /// - `new_completion_event`: true when a new completion was posted on this transition (so an
+    ///   already-asserted masked MSI latches pending, or an unmasked MSI edges cleanly).
+    pub fn recompute_nvme_irq(
+        &mut self,
+        logical_asserted: bool,
+        new_completion_event: bool,
+    ) -> NvmeIrqUpdate {
+        let st = self.nvme_pci_state();
+        let msi_en = st.msi_enabled;
+        let msi_masked = st.msi_masked;
+        let switched_to_msi = msi_en && !self.nvme_last_msi_enabled;
+        let rising_edge = logical_asserted && !self.nvme_last_logical_asserted;
+
+        let update = if msi_en {
+            let mut msi = None;
+            if !logical_asserted {
+                self.nvme_msi_pending = false;
+            } else {
+                let trigger = rising_edge || switched_to_msi || new_completion_event;
+                if msi_masked {
+                    if trigger {
+                        self.nvme_msi_pending = true;
+                    }
+                } else if trigger || self.nvme_msi_pending {
+                    self.nvme_msi_pending = false;
+                    msi = self.decode_nvme_msi();
+                }
+            }
+            self.devices[2].cfg[NVME_MSI_CAP_OFF + 20] = u8::from(self.nvme_msi_pending);
+            // PCI 3.0 §6.2.3: Status bit 3 (Interrupt Status) is clear while MSI is active.
+            self.devices[2].cfg[0x06] &= !0x08;
+            NvmeIrqUpdate {
+                ioapic_level: false,
+                msi,
+            }
+        } else {
+            self.nvme_msi_pending = false;
+            self.devices[2].cfg[NVME_MSI_CAP_OFF + 20] = 0;
+            // PCI 3.0 §6.2.3: Status bit 3 reflects internal INTx# state prior to INTX_DISABLE.
+            self.devices[2].cfg[0x06] =
+                (self.devices[2].cfg[0x06] & !0x08) | if logical_asserted { 0x08 } else { 0 };
+            NvmeIrqUpdate {
+                ioapic_level: logical_asserted && !st.intx_disabled,
+                msi: None,
+            }
+        };
+
+        self.nvme_last_msi_enabled = msi_en;
+        self.nvme_last_logical_asserted = logical_asserted;
+        update
+    }
+
+    /// Executes one 32-bit NVMe BAR0 MMIO write and recomputes PCI interrupt routing (level INTx
+    /// or single-vector PVM MSI) from the controller's true interrupting-CQE post delta.
+    pub fn nvme_mmio_write32<M: NvmeGuestMem, B: NvmeBackend>(
+        &mut self,
+        nvme: &mut VirtualNvme,
+        off: u64,
+        val: u32,
+        mem: &mut M,
+        backend: &mut B,
+    ) -> NvmeIrqUpdate {
+        let before_posts = nvme.interrupting_cqe_posts();
+        nvme.write32(off, val, mem, backend);
+        let new_completion = nvme.interrupting_cqe_posts() != before_posts;
+        self.recompute_nvme_irq(nvme.irq_asserted(), new_completion)
+    }
+
+    /// Executes a 64-bit NVMe BAR0 MMIO write as two consecutive 32-bit writes (`off`, then
+    /// `off + 4`), returning both interrupt updates in order so paired SQ/CQ doorbells never lose
+    /// or duplicate an interrupt.
+    pub fn nvme_mmio_write64<M: NvmeGuestMem, B: NvmeBackend>(
+        &mut self,
+        nvme: &mut VirtualNvme,
+        off: u64,
+        val: u64,
+        mem: &mut M,
+        backend: &mut B,
+    ) -> [NvmeIrqUpdate; 2] {
+        let u0 = self.nvme_mmio_write32(nvme, off, val as u32, mem, backend);
+        let u1 = self.nvme_mmio_write32(nvme, off + 4, (val >> 32) as u32, mem, backend);
+        [u0, u1]
     }
 }
 
@@ -309,17 +682,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pci_bus_enumerates_q35_bochs_and_nvme_and_sizes_bars() {
-        let mut bus = VirtualPciBus::new();
-        assert_eq!(bus.read_cfg(0, 0, 0, 0, 4), 0x29C0_8086);
-        assert_eq!(bus.read_cfg(0, 2, 0, 0, 4), 0x1111_1234);
-        assert_eq!(bus.read_cfg(0, 3, 0, 0, 4), 0x0010_1B36);
-        assert_eq!(bus.read_cfg(0, 3, 0, 8, 4) >> 8, 0x010802);
-
-        // Probe NVMe BAR0 size (16 KiB = 0x4000 -> mask 0xFFFF_C000).
-        bus.write_cfg(0, 3, 0, 0x10, 4, 0xFFFF_FFFF);
-        assert_eq!(bus.read_cfg(0, 3, 0, 0x10, 4), 0xFFFF_C000);
-        bus.write_cfg(0, 3, 0, 0x10, 4, 0xE200_0000);
-        assert_eq!(bus.nvme_bar(), 0xE200_0000);
+    fn pci_bus_enumerates_q35_bochs_and_nvme_bars() {
+        let mut pci = VirtualPciBus::new();
+        // Q35 Host Bridge VID/DID = 8086:29C0
+        assert_eq!(pci.read_ecam(0, 4), 0x29C0_8086);
+        // Bochs VGA @ 00:02.0 VID/DID = 1234:1111, BAR0 = 0xC000_0008 (prefetchable)
+        assert_eq!(pci.read_cfg(0, 2, 0, 0x00, 4), 0x1111_1234);
+        assert_eq!(pci.read_cfg(0, 2, 0, 0x10, 4), (BOCHS_FB_GPA as u32) | 0x08);
+        // NVMe @ 00:03.0 class = 01:08:02, 64-bit BAR0 = 0xC200_0004 (flags=0x04)
+        assert_eq!(pci.read_cfg(0, 3, 0, 0x08, 4) >> 8, 0x010802);
+        assert_eq!(
+            pci.read_cfg(0, 3, 0, 0x10, 4),
+            (VIRTUAL_NVME_BAR0_GPA as u32) | 0x04
+        );
+        assert_eq!(pci.read_cfg(0, 3, 0, 0x14, 4), 0);
+        // BAR0 sizing via 0xCF8/0xCFC returns 16 KiB 64-bit mask then restores
+        pci.write_cf8(0x8000_0000 | (3 << 11) | 0x10);
+        pci.write_cfc(0, 4, 0xFFFF_FFFF);
+        assert_eq!(pci.read_cfc(0, 4), (!(VIRTUAL_NVME_BAR0_SIZE as u32 - 1)) | 0x04);
+        // While sizing, active BAR decoding is gated off!
+        assert_eq!(pci.nvme_bar(), 0);
+        // Relocate inside `PCI0._CRS` 32-bit window (`0xC400_0000`, disjoint from ECAM `0xE000_0000`).
+        pci.write_cfc(0, 4, 0xC400_0000);
+        assert_eq!(pci.nvme_bar(), 0xC400_0000);
     }
 }

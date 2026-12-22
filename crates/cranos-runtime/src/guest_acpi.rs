@@ -118,17 +118,38 @@ fn aml_name_dword(name: &[u8; 4], val: u32) -> Vec<u8> {
     out
 }
 
+fn aml_byte(val: u8) -> Vec<u8> {
+    if val == 0 {
+        vec![0x00]
+    } else if val == 1 {
+        vec![0x01]
+    } else {
+        vec![0x0A, val]
+    }
+}
+
+fn aml_dword(val: u32) -> Vec<u8> {
+    let mut out = vec![0x0C];
+    out.extend_from_slice(&val.to_le_bytes());
+    out
+}
+
+fn aml_package(elements: &[Vec<u8>]) -> Vec<u8> {
+    let mut inner = Vec::new();
+    inner.push(elements.len() as u8);
+    for elem in elements {
+        inner.extend_from_slice(elem);
+    }
+    let mut out = vec![0x12]; // PackageOp
+    out.extend_from_slice(&aml_pkg_len(inner.len()));
+    out.extend_from_slice(&inner);
+    out
+}
+
 fn aml_name_byte(name: &[u8; 4], val: u8) -> Vec<u8> {
     let mut out = vec![0x08];
     out.extend_from_slice(name);
-    if val == 0 {
-        out.push(0x00); // ZeroOp
-    } else if val == 1 {
-        out.push(0x01); // OneOp
-    } else {
-        out.push(0x0A); // BytePrefix
-        out.push(val);
-    }
+    out.extend_from_slice(&aml_byte(val));
     out
 }
 
@@ -223,6 +244,18 @@ fn build_dsdt(cfg: &GuestAcpiConfig) -> Vec<u8> {
     pci0_body.push(0x08); // Name(_CRS, Buffer(...) { ... })
     pci0_body.extend_from_slice(b"_CRS");
     pci0_body.extend_from_slice(&aml_buffer(&crs));
+    // ACPI 6.6 §6.2.14 PCI Routing Table (`_PRT`): direct GSI route for `00:03.0` NVMe INTA
+    // (`Address = 0x0003FFFF`, `Pin = 0 (INTA)`, `Source = 0 (GSI)`, `SourceIndex = 11`).
+    // Bochs VGA (`00:02.0`) advertises Interrupt Pin = 0 and needs no `_PRT` entry.
+    let prt_nvme = aml_package(&[
+        aml_dword(0x0003_FFFF),
+        aml_byte(0),
+        aml_byte(0),
+        aml_byte(11),
+    ]);
+    pci0_body.push(0x08); // Name(_PRT, Package(1) { ... })
+    pci0_body.extend_from_slice(b"_PRT");
+    pci0_body.extend_from_slice(&aml_package(&[prt_nvme]));
 
     // Name(_S5_, Package(4) { 5, 0, 0, 0 }) for clean ACPI shutdown via PM1a_CNT SLP_TYP=5.
     let s5_pkg: [u8; 13] = [

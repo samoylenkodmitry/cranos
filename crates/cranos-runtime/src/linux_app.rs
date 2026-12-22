@@ -172,6 +172,16 @@ impl Entry {
         self.home_dir.is_some() || self.home.is_some()
     }
 
+    /// Returns the entry of the guest that runs all applications of this share group.
+    pub fn group_host(&self) -> Option<Self> {
+        let group = self.share_group.as_deref()?;
+        let mut host = self.clone();
+        host.program = String::from("zygote");
+        host.label = format!("Shared: {group}");
+        host.wine_launch = None;
+        Some(host)
+    }
+
     pub fn image(&self) -> &str {
         &self.image
     }
@@ -357,6 +367,35 @@ pub fn saved_home_conflict(entries: &[Entry], running: usize, candidate: usize) 
         })
 }
 
+/// The row after this line uses the saved home of its share group. A version of CranOS without shared
+/// homes skips the line. It refuses a file with one home in two rows.
+const GROUP_HOME_LINE: &str = "#group-home";
+
+/// Returns the saved home of the share group of `entry`.
+fn group_home<'a>(rows: &'a [Entry], entry: &Entry) -> Option<&'a String> {
+    entry.share_group.as_ref()?;
+    rows.iter()
+        .filter(|e| e.image == entry.image && e.share_group == entry.share_group)
+        .find_map(|e| e.home_dir.as_ref())
+}
+
+/// Changes one row. The other rows with the saved home of its share group follow it.
+pub fn replace_entry(entries: &mut [Entry], index: usize, entry: Entry) {
+    let old = core::mem::replace(&mut entries[index], entry);
+    let new = entries[index].clone();
+    if old.share_group.is_some()
+        && old.home_dir.is_some()
+        && (&old.image, &old.share_group) == (&new.image, &new.share_group)
+    {
+        for row in entries.iter_mut().filter(|e| {
+            (&e.image, &e.share_group, &e.home_dir) == (&old.image, &old.share_group, &old.home_dir)
+        }) {
+            row.home = new.home;
+            row.home_dir.clone_from(&new.home_dir);
+        }
+    }
+}
+
 /// Validates a native host directory container home path (`+home=dir:<host_path>`).
 pub fn validate_home_dir(path: &str) -> Result<(), &'static str> {
     if path.is_empty()
@@ -537,9 +576,17 @@ pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
         return Err("too many Linux entries");
     }
     let mut out = String::new();
-    for entry in entries {
+    for (i, entry) in entries.iter().enumerate() {
         validate_entry(entry)?;
-        out.push_str(&format_entry(entry));
+        if entry.home_dir.is_some() && group_home(&entries[..i], entry) == entry.home_dir.as_ref() {
+            let mut row = entry.clone();
+            row.home_dir = None;
+            out.push_str(GROUP_HOME_LINE);
+            out.push('\n');
+            out.push_str(&format_entry(&row));
+        } else {
+            out.push_str(&format_entry(entry));
+        }
         out.push('\n');
     }
     if out.len() > MAX_BYTES {
@@ -661,11 +708,15 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         return Err("Linux catalog too large");
     }
     let mut entries: Vec<Entry> = Vec::new();
+    let mut uses_group_home = false;
     for line in core::str::from_utf8(data)
         .map_err(|_| "invalid Linux catalog encoding")?
         .lines()
     {
         let line = line.trim();
+        if line == GROUP_HOME_LINE {
+            uses_group_home = true;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -749,12 +800,6 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
                 Some(("home", value)) if home.is_none() && home_dir.is_none() => {
                     if let Some(dir) = value.strip_prefix("dir:") {
                         validate_home_dir(dir)?;
-                        if entries.iter().any(|entry| {
-                            entry.home_dir.as_deref() == Some(dir)
-                                && (entry.image != image || entry.program != program)
-                        }) {
-                            return Err("home already belongs to another installation");
-                        }
                         home_dir = Some(String::from(dir));
                     } else {
                         let id =
@@ -868,7 +913,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         }) {
             return Err("duplicate Linux entry");
         }
-        entries.push(Entry {
+        let mut entry = Entry {
             image: image.into(),
             program: program.into(),
             label: label.into(),
@@ -890,7 +935,25 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
             memory_mib: memory.unwrap_or(0),
             vcpus: vcpus.unwrap_or(0),
             wine_launch: None,
-        });
+        };
+        if core::mem::take(&mut uses_group_home) {
+            if entry.has_persistent_home() {
+                return Err("a row after #group-home cannot have its own home");
+            }
+            let home = group_home(&entries, &entry).ok_or("no home before #group-home")?;
+            entry.home_dir = Some(home.clone());
+        }
+        // The applications of a share group use one home. Each other home has one application.
+        if entries.iter().any(|e| {
+            entry.home_dir.is_some()
+                && e.home_dir == entry.home_dir
+                && (e.image != entry.image
+                    || (e.program != entry.program
+                        && (e.share_group.is_none() || e.share_group != entry.share_group)))
+        }) {
+            return Err("home already belongs to another installation");
+        }
+        entries.push(entry);
     }
     Ok(entries)
 }
@@ -1402,6 +1465,57 @@ mod tests {
         let mut conflict = parsed.clone();
         conflict[3].home = Some(home_a);
         assert!(format_catalog(&conflict).is_err());
+    }
+
+    #[test]
+    fn a_share_group_writes_its_home_in_one_row() {
+        let rows = "a one+share=work+home=dir:/vol0/homes/a A\n#group-home\na two+share=work B\nb two+share=work C\na three D\n";
+        let mut entries = parse(rows.as_bytes()).unwrap();
+        let homes = |entries: &[Entry]| entries.iter().map(|e| e.home_dir.clone()).collect::<Vec<_>>();
+        let a = Some(String::from("/vol0/homes/a"));
+        assert_eq!(homes(&entries), [a.clone(), a.clone(), None, None]);
+        assert_eq!(format_catalog(&entries).unwrap(), rows);
+        // A row without the line keeps its temporary home, as in the file of an older version.
+        let old = rows.replace("#group-home\n", "");
+        let entries_of_old = parse(old.as_bytes()).unwrap();
+        assert_eq!(homes(&entries_of_old), [a.clone(), None, None, None]);
+        assert_eq!(format_catalog(&entries_of_old).unwrap(), old);
+
+        // Each row can change the home of its group.
+        for (index, home) in [(1, Some("/vol0/homes/new")), (0, None), (0, Some("/vol0/homes/a"))] {
+            let changed = entries[index].clone().with_home_dir(home.map(String::from)).unwrap();
+            replace_entry(&mut entries, index, changed);
+            let home = home.map(String::from);
+            // The group has no common home after the second change.
+            let other = if index == 0 && home.is_some() { None } else { home.clone() };
+            assert_eq!(homes(&entries), [home, other, None, None]);
+            assert_eq!(parse(format_catalog(&entries).unwrap().as_bytes()).unwrap(), entries);
+        }
+        let mut entries = parse(rows.as_bytes()).unwrap();
+        // The other rows keep the home when the first row goes away.
+        let mut rest = entries.clone();
+        rest.remove(0);
+        assert_eq!(homes(&parse(format_catalog(&rest).unwrap().as_bytes()).unwrap()), [a, None, None]);
+        // An application that leaves the group cannot take the home with it.
+        let alone = entries[1].clone().with_policy(true, Vec::new(), None).unwrap();
+        replace_entry(&mut entries, 1, alone);
+        assert!(format_catalog(&entries).is_err());
+
+        for conflict in [
+            "#group-home\na two+share=work B\n",
+            "a one+share=work+home=dir:/h/a A\n#group-home\na two+share=play B\n",
+            "a one+share=work+home=dir:/h/a A\n#group-home\na two+share=work+home=dir:/h/b B\n",
+            "a one+home=dir:/h/a A\na two+home=dir:/h/a B\n",
+            "a one+share=work+home=dir:/h/a A\na two+share=play+home=dir:/h/a B\n",
+            "a one+share=work+home=dir:/h/a A\nb one+share=work+home=dir:/h/a B\n",
+            "a one+home=dir:/h/a A\na two+share=work+home=dir:/h/a B\n",
+        ] {
+            assert!(parse(conflict.as_bytes()).is_err(), "{conflict}");
+        }
+        // A row with another home keeps it.
+        let own = parse(b"a one+share=work+home=dir:/vol0/homes/a A\na two+share=work+home=dir:/vol0/homes/b B\n").unwrap();
+        assert_eq!(own[1].home_dir.as_deref(), Some("/vol0/homes/b"));
+        assert_eq!(parse(format_catalog(&own).unwrap().as_bytes()).unwrap(), own);
     }
 
     #[test]

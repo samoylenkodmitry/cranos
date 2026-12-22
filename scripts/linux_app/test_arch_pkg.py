@@ -239,6 +239,10 @@ def test_catalog_merge_and_runtime_roundtrip():
     )
     assert_raises(ValueError, arch_pkg.merge_catalog, replaced, dup_home)
 
+    # The line before a row is a part of it. Without the line the application loses its saved home.
+    group = "pkg_a one+share=work+home=dir:/vol0/homes/a One\n#group-home\npkg_a two+share=work Two\n"
+    assert arch_pkg.merge_catalog("# a comment\n" + group, row_gimp) == group + row_gimp
+
     # Fill up to MAX_CATALOG_ENTRIES (32) and verify 33rd fails + cranos-runtime parses all 32.
     cat = replaced
     for idx in range(4, 33):

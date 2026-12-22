@@ -32,11 +32,38 @@ struct GroupSlot {
 
 static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 static GROUPS: SpinMutex<Vec<GroupSlot>> = SpinMutex::new(Vec::new());
+static NOTICE: SpinMutex<Option<String>> = SpinMutex::new(None);
+
+/// Returns and clears the message about an application that did not start in its group.
+pub fn take_notice() -> Option<String> {
+    NOTICE.lock().take()
+}
 
 /// RAII guard unregistering a shared Zygote host VM when its VM exits.
 pub(crate) struct ZygoteHostGuard {
     binding: Binding,
     generation: u64,
+}
+
+impl ZygoteHostGuard {
+    /// Ends the group before its guest starts. `first` gets the guest for itself. The user reads
+    /// that the other applications did not start.
+    pub(crate) fn give_to(self, first: u32, label: &str) {
+        let guard = GROUPS.lock();
+        let waiting: Vec<&str> = guard
+            .iter()
+            .filter(|g| g.binding == self.binding)
+            .flat_map(|g| g.table.apps())
+            .filter(|a| a.app_id != first)
+            .map(|a| a.label.as_str())
+            .collect();
+        if !waiting.is_empty() {
+            *NOTICE.lock() = Some(format!(
+                "{} did not start. The container image is too old for two applications. Close {label} first.",
+                waiting.join(", ")
+            ));
+        }
+    }
 }
 
 impl Drop for ZygoteHostGuard {
@@ -46,32 +73,51 @@ impl Drop for ZygoteHostGuard {
     }
 }
 
-/// Registers a newly launching shared Zygote host VM for `(group, image)` with its exact
-/// VM-level capabilities (`host_caps`).
+impl GroupSlot {
+    /// Two images can use one group name. Two homes in one group need two guests.
+    fn is_host(&self, group: &str, image: &str, home_dir: Option<&str>) -> bool {
+        self.table.group == group
+            && self.table.image == image
+            && self.table.host_caps.home_dir.as_deref() == home_dir
+    }
+}
+
+/// Finds the group of an API call that names no image.
+fn by_name<'a>(slots: &'a mut [GroupSlot], group: &str) -> Result<&'a mut GroupSlot, String> {
+    let mut found = slots.iter_mut().filter(|g| g.table.group == group);
+    let slot = found.next().ok_or_else(|| format!("unknown zygote group '{group}'"))?;
+    if found.next().is_some() {
+        return Err(format!("more than one zygote group has the name '{group}'"));
+    }
+    Ok(slot)
+}
+
+/// Registers a newly launching shared Zygote host VM for `(group, image, home)` with its exact
+/// VM-level capabilities (`host_caps`). A host `on_demand` takes applications at once and ends
+/// after the last one.
 pub(crate) fn register_group_vm(
     group: &str,
     image: &str,
     binding: Binding,
     host_caps: ZygoteHostCaps,
+    on_demand: bool,
 ) -> Result<ZygoteHostGuard, String> {
     let mut guard = GROUPS.lock();
-    if guard.iter().any(|g| g.table.group == group) {
+    if guard.iter().any(|g| g.is_host(group, image, host_caps.home_dir.as_deref())) {
         return Err(format!("zygote group '{group}' is already active"));
     }
     if guard.len() >= MAX_ZYGOTE_GROUPS {
         return Err(String::from("maximum active zygote groups reached"));
     }
     let generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
-    guard.push(GroupSlot {
-        binding,
-        pooled_slot: None,
-        table: ZygoteGroupTable::new_with_caps(
-            String::from(group),
-            String::from(image),
-            generation,
-            host_caps,
-        ),
-    });
+    let mut table = ZygoteGroupTable::new_with_caps(
+        String::from(group),
+        String::from(image),
+        generation,
+        host_caps,
+    );
+    table.on_demand = on_demand;
+    guard.push(GroupSlot { binding, pooled_slot: None, table });
     Ok(ZygoteHostGuard { binding, generation })
 }
 
@@ -127,6 +173,11 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
         return u64::MAX;
     };
     let grp = slot.table.group.clone();
+    if let ZygoteEvent::Error { app_id, message, .. } = &event
+        && let Some(label) = slot.table.app_label(*app_id)
+    {
+        *NOTICE.lock() = Some(format!("{label} did not start: {message}"));
+    }
     let _ = slot.table.apply_event(&event);
     drop(guard);
     match event {
@@ -155,12 +206,24 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     0
 }
 
-/// Returns the [`Binding`] of a ready shared Zygote host matching `(group, image)`.
+/// Returns the host of the saved home of `entry`, also while it starts, and if the program of
+/// `entry` runs in it.
+pub fn find_home_host(entry: &Entry) -> Option<(Binding, bool)> {
+    let group = entry.share_group.as_deref()?;
+    entry.home_dir.as_ref()?;
+    GROUPS
+        .lock()
+        .iter()
+        .find(|g| g.is_host(group, entry.image(), entry.home_dir.as_deref()))
+        .map(|g| (g.binding, g.table.is_running(entry.program())))
+}
+
+/// Returns the [`Binding`] of a ready shared Zygote host for `(group, image)` without a saved home.
 pub fn find_ready_group(group: &str, image: &str) -> Option<Binding> {
     GROUPS
         .lock()
         .iter()
-        .find(|g| g.table.ready && g.table.group == group && g.table.image == image)
+        .find(|g| g.table.ready && g.is_host(group, image, None))
         .map(|g| g.binding)
 }
 
@@ -241,14 +304,14 @@ pub fn enqueue_spawn_entry_on_binding(
     };
 
     let mut guard = GROUPS.lock();
-    let Some(slot) = guard
-        .iter_mut()
-        .find(|g| g.binding == host_binding && g.table.ready)
-    else {
-        return Err(String::from("pinned zygote host binding is no longer ready"));
+    let Some(slot) = guard.iter_mut().find(|g| g.binding == host_binding) else {
+        return Err(String::from("The shared container has stopped. Try again."));
     };
     if !cranos_runtime::app_model::can_dispatch_to_warm_zygote(entry, false, &slot.table.host_caps) {
-        return Err(String::from("pinned zygote host capabilities do not match launch entry"));
+        return Err(format!(
+            "The shared container '{}' runs with other settings. Close it first.",
+            slot.table.group
+        ));
     }
     let binding = slot.binding;
     let pooled = slot.pooled_slot;
@@ -322,12 +385,10 @@ pub fn enqueue_spawn_raw_with_wine(
     wine_args: &str,
 ) -> Result<(Binding, u32), String> {
     let mut guard = GROUPS.lock();
-    let Some(slot) = guard
-        .iter_mut()
-        .find(|g| g.table.group == group && g.table.ready)
-    else {
+    let slot = by_name(&mut guard, group)?;
+    if !slot.table.ready {
         return Err(format!("zygote group '{group}' is not warm"));
-    };
+    }
     let binding = slot.binding;
     let pooled = slot.pooled_slot;
     let app_id = slot
@@ -357,9 +418,7 @@ pub fn enqueue_spawn_raw_with_wine(
 /// Terminates one spawned app inside `group` without stopping sibling apps or the host VM.
 pub fn enqueue_kill(group: &str, app_id: u32) -> Result<(), String> {
     let mut guard = GROUPS.lock();
-    let Some(slot) = guard.iter_mut().find(|g| g.table.group == group) else {
-        return Err(format!("unknown zygote group '{group}'"));
-    };
+    let slot = by_name(&mut guard, group)?;
     let pooled = slot.pooled_slot;
     slot.table.enqueue_kill(app_id).map_err(String::from)?;
     drop(guard);
@@ -372,16 +431,30 @@ pub fn enqueue_kill(group: &str, app_id: u32) -> Result<(), String> {
 /// Gracefully shuts down a shared Zygote host VM.
 pub fn enqueue_shutdown(group: &str) -> Result<(), String> {
     let mut guard = GROUPS.lock();
-    let Some(slot) = guard.iter_mut().find(|g| g.table.group == group) else {
-        return Err(format!("unknown zygote group '{group}'"));
-    };
+    let slot = by_name(&mut guard, group)?;
     let pooled = slot.pooled_slot;
-    slot.table.enqueue_shutdown();
+    slot.table.begin_shutdown();
     drop(guard);
     if let Some(p) = pooled {
         let _ = crate::svm_smp::wake_app_vcpu0(p);
     }
     Ok(())
+}
+
+/// Asks the applications of a group to end and then stops its guest. Returns `false` when no
+/// supervisor can do this, because the guest is another one or still starts.
+pub fn request_shutdown(binding: Binding) -> bool {
+    let mut guard = GROUPS.lock();
+    let Some(slot) = guard.iter_mut().find(|g| g.binding == binding && g.table.ready) else {
+        return false;
+    };
+    let pooled = slot.pooled_slot;
+    slot.table.begin_shutdown();
+    drop(guard);
+    if let Some(p) = pooled {
+        let _ = crate::svm_smp::wake_app_vcpu0(p);
+    }
+    true
 }
 
 /// Formats JSON telemetry for `GET /zygote/status` and `/vm/status`.

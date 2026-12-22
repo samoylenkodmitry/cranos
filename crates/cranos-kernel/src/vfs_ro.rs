@@ -37,6 +37,13 @@ pub struct PendingGrant {
     pub is_dir: bool,
 }
 
+impl PendingGrant {
+    /// The path of this file in the guest that starts with it.
+    pub fn guest_path(&self) -> String {
+        format!("/grants/1/{}", sanitize_grant_display_name(&self.host_path, self.is_dir))
+    }
+}
+
 struct SessionLease {
     id: Binding,
     full_ro: bool,
@@ -74,13 +81,11 @@ impl Lease {
             if matches!(target, HostVfsTarget::VirtualRoot) {
                 return Err(String::from("cannot grant virtual filesystem root"));
             }
-            let display_name = sanitize_grant_display_name(&pending.host_path, pending.is_dir);
-            let gid = next_grant_id;
             next_grant_id += 1;
-            initial_guest_path = Some(format!("/grants/{gid}/{display_name}"));
+            initial_guest_path = Some(pending.guest_path());
             grants.push(DynamicGrant {
-                id: gid,
-                display_name,
+                id: 1,
+                display_name: sanitize_grant_display_name(&pending.host_path, pending.is_dir),
                 target,
                 is_dir: pending.is_dir,
                 writable: false,
@@ -90,6 +95,12 @@ impl Lease {
         let mut guard = GRANTS.lock();
         if guard.iter().any(|s| s.id == id) {
             return Err(String::from("VFS lease already active for session"));
+        }
+        // Applications in two guests see no locks of each other and can damage their files.
+        if dir_home.is_some() && guard.iter().any(|s| s.dir_home == dir_home) {
+            return Err(String::from(
+                "The saved home is open in another container. Close that container first.",
+            ));
         }
         if guard.len() >= MAX_VFS_LEASES {
             return Err(String::from("too many active VFS leases"));

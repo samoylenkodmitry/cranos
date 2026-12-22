@@ -6663,6 +6663,7 @@ fn kernel_main(
         }
         if let Some(msg) = svm_uefi::take_error_toast()
             .or_else(cranpose_services_host::take_toast)
+            .or_else(zygote_bridge::take_notice)
         {
             let mut s = shared.borrow_mut();
             s.desktop.show_toast(msg, cpu::now_nanos());

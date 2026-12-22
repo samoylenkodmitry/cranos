@@ -151,6 +151,8 @@ class Image:
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_zygote.c",
                             "-ldl", "-o", zygote], check=True)
         self.binary(zygote, "cranos_zygote")
+        # The kernel looks for this file before it gives a saved home to a group of applications.
+        self.write("cran-group-home-v1", "1\n")
         for program in ("bash", "cp", "cat", "chmod", "chown", "chroot", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
             self.binary("/usr/bin/" + program)

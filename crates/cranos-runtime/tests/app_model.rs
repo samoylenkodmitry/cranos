@@ -352,6 +352,7 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
         nvenc: false,
         vrbus: false,
         openvr: None,
+        ..Default::default()
     };
     assert!(!can_dispatch_to_warm_zygote(&ed_entry, false, &host_caps));
     assert!(!can_dispatch_to_warm_zygote(&ed_entry, true, &host_caps));
@@ -384,6 +385,28 @@ fn wine_placement_selects_two_exes_on_same_image_separately_from_documents_cold_
     let mut vfs_ro = plain_shared.clone();
     vfs_ro.vfs_ro = true;
     assert!(!can_dispatch_to_warm_zygote(&vfs_ro, false, &host_caps));
+
+    // The host of a saved entry takes an entry with the same home and the same mounts only.
+    let mut saved = plain_shared.clone().with_home_dir(Some(String::from("/vol0/homes/a"))).unwrap();
+    saved.mounts.push(ContainerMount {
+        alias: String::from("docs"),
+        host_path: String::from("/vol0/docs"),
+        mode: MountMode::ReadOnly,
+    });
+    let host = saved.group_host().unwrap();
+    assert_eq!((host.program(), host.label.as_str()), ("zygote", "Shared: desktop"));
+    let host_caps = cranos_runtime::zygote::ZygoteHostCaps::from_entry(&host);
+    assert!(can_dispatch_to_warm_zygote(&saved, false, &host_caps));
+    assert!(!can_dispatch_to_warm_zygote(&plain_shared, false, &host_caps));
+    let mut other_home = saved.clone();
+    other_home.home_dir = Some(String::from("/vol0/homes/b"));
+    assert!(!can_dispatch_to_warm_zygote(&other_home, false, &host_caps));
+    let mut ports = saved.clone();
+    ports.extra = cranos_runtime::guest_net::Ports::new(6000, 6010);
+    assert!(!can_dispatch_to_warm_zygote(&ports, false, &host_caps));
+    let mut writable = saved.clone();
+    writable.mounts[0].mode = MountMode::ReadWrite;
+    assert!(!can_dispatch_to_warm_zygote(&writable, false, &host_caps));
 }
 
 #[test]

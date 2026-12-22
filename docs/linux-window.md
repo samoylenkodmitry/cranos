@@ -55,8 +55,9 @@ The image is the only source of keys. A package from a new Arch packager fails w
 The App Installer can add a package to a container that it built earlier. Each image holds a list of its packages in `/cran-packages-v1`. The installer builds all of them again together with the new one, so every package of the container gets its current version. An image from an older installer has no list. Install its own package again first.
 
 - The new application gets the settings of the container. It starts in a separate guest with its own home folder.
-- In a container with a share group, a running group host starts the application in its guest. Without a host the application starts in a separate guest.
-- A container with a share group takes no other application when it has a saved home or a mount. The group host supports neither.
+- In a container with a share group and a home folder, the applications use one home. See [one home for a group](#one-home-for-a-group).
+- In a container with a share group and no home, a running group host starts the application in its guest. Without a host the application starts in a separate guest.
+- A container with a share group takes no other application when it has a legacy home volume, or a mount without a home folder.
 - The installer refuses an image from a host build, an image in use and an unknown container before it starts the builder.
 - A package without an application, such as a dictionary, adds no entry to the launcher.
 
@@ -128,6 +129,19 @@ python3 scripts/test_linux_app.py --efi dist/cranos.efi \
 The test gives QEMU 8 GiB. It checks input after a focus change and cancellation of a third guest. It closes the oldest guest first and verifies that the surviving program accepts more input. It prints the guest memory after each step.
 
 The `--parallel --shared` test keeps the dedicated XCalc open while Chrome and a second XCalc share one guest. It uses Alt+Tab inside that guest. It closes Chrome and switches between the calculators. Each calculator must keep its own value. Only the shared guest has web access. The dedicated calculator must accept keyboard input after the shared guest closes. The `--shared` option alone tests the group in one guest.
+
+### One home for a group
+
+One home folder is open in one guest at a time. Two guests cannot see the file locks of each other.
+
+- The first launch starts one guest for the group. Each other application of the group starts in this guest. The guest ends after its last application.
+- The close control of the window asks all applications to end. After 10 seconds it stops the guest.
+- A launch fails with a message when the guest has other settings, takes no more applications or closes at this moment. It never starts a second guest with the same home.
+- A guest gets a live grant for a file from Files. It cannot open a copy of a file.
+- A dedicated launch and a temporary launch do not use the home of the group. Wine, Steam and a container with one application keep their own guest.
+- An older image has no file `/cran-group-home-v1`. Its applications run one at a time until the installer builds the image again.
+
+`LINUX.CFG` holds the home in one row. The line `#group-home` before another row of the group gives it the same home. An older CranOS version skips this line. It starts the application from Files and at boot with a temporary home.
 
 ## Public web access
 

@@ -240,18 +240,19 @@ impl ContainerProfile {
         Ok(entry)
     }
 
-    /// Returns the catalog entry of an application that a package adds to this container. A saved
-    /// home belongs to one application, so the new one gets its own folder below `homes`.
+    /// Returns the catalog entry of an application that a package adds to this container. The
+    /// applications of a shared container use one home. In another container the new application
+    /// gets its own folder below `homes`.
     pub fn added_entry(&self, program: &str, app_label: &str, homes: &str) -> Result<Entry, String> {
         let entry = self.app_entry(program, app_label)?;
-        if self.shared && (entry.has_persistent_home() || !entry.mounts.is_empty()) {
-            // The host of a group takes no such application. See `can_dispatch_to_warm_zygote`.
+        if self.shared && entry.home_dir.is_none() && (entry.home.is_some() || !entry.mounts.is_empty()) {
+            // Only a home folder makes the applications start in one guest. See `shares_home`.
             return Err(format!(
-                "'{}' is a shared container with a saved home or a mount. It cannot take another application yet.",
+                "'{}' is a shared container with a home volume or a mount. It cannot take another application yet.",
                 self.label
             ));
         }
-        if !entry.has_persistent_home() {
+        if self.shared || !entry.has_persistent_home() {
             return Ok(entry);
         }
         Ok(entry.with_home_dir(Some(format!("{homes}/{}_{program}", self.image)))?)
@@ -936,10 +937,35 @@ fn entry_matches_profile_boundary(catalog_entry: &Entry, expected: &Entry) -> bo
         && catalog_entry.wine_launch == expected.wine_launch
 }
 
+/// Returns `true` when another application uses the saved home of `entry`. Only one guest can open a
+/// home, so these applications start in the guest of their share group. Some programs need the setup
+/// of their own guest.
+pub fn shares_home(entry: &Entry, profiles: &[ContainerProfile], apps: &[AppRecord]) -> bool {
+    entry.share_group.is_some()
+        && entry.home_dir.is_some()
+        && !entry.vrbus
+        && !matches!(entry.program(), "wine" | "steam" | "beatsaber" | "shared" | "pkgbuilder")
+        && profiles
+            .iter()
+            .filter(|p| {
+                p.image == entry.image()
+                    && p.share_group == entry.share_group
+                    && p.home_dir == entry.home_dir
+            })
+            .any(|p| {
+                apps.iter().any(|a| {
+                    a.backend == AppBackend::LinuxContainer
+                        && a.command != entry.program()
+                        && matches!(&a.container_target, ContainerTarget::Assigned(id) if *id == p.id)
+                })
+            })
+}
+
 /// Returns `true` ONLY when a warm shared Zygote host VM with `host_caps` can faithfully honor
 /// every VM-level capability, storage boundary, and file handoff of `entry` without widening
 /// permissions (`web`, `audio`, `vfs_ro`, `allow_grants`, `clipboard_policy`, `render`, `nvenc`,
-/// `vrbus`, `openvr`) or dropping profile mounts, persistent home, or copied file bytes.
+/// `vrbus`, `openvr`) or dropping profile mounts, persistent home, or copied file bytes. The host
+/// must have the same mounts and the same home folder.
 pub fn can_dispatch_to_warm_zygote(
     entry: &Entry,
     has_copied_open_file: bool,
@@ -947,9 +973,7 @@ pub fn can_dispatch_to_warm_zygote(
 ) -> bool {
     entry.share_group.is_some()
         && !has_copied_open_file
-        && entry.mounts.is_empty()
         && entry.home.is_none()
-        && entry.home_dir.is_none()
         && host_caps.matches_entry(entry)
 }
 
@@ -1220,6 +1244,7 @@ mod tests {
             ("pkg_a one+web+audio+vfs=ro+share=work+render=venus+clip=auto+ram=2048+vcpus=2 A", None, true),
             ("pkg_a one+web+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/pkg_a A", Some("/vol0/homes/pkg_a_two"), false),
             ("pkg_a one+home=00112233445566778899aabbccddeeff A", Some("/vol0/homes/pkg_a_two"), false),
+            ("pkg_a one+share=work+mount=docs=/vol0/docs:ro+home=dir:/vol0/homes/pkg_a A", Some("/vol0/homes/pkg_a"), true),
         ] {
             let mut entries = crate::linux_app::parse(row.as_bytes()).unwrap();
             let before = entries[0].clone();
@@ -1246,16 +1271,60 @@ mod tests {
             };
             assert_eq!(catalog_index, 1);
             assert_eq!(profile_id == profiles[0].id, same_container);
+            for entry in &entries {
+                assert_eq!(shares_home(entry, &after, &apps), same_container && home.is_some());
+            }
         }
 
         let entries = crate::linux_app::parse(b"pkg_a one+share=work+home=dir:/vol0/homes/pkg_a A").unwrap();
         let (mut profiles, _) = synthesize_from_linux_entries(&entries);
-        assert!(profiles[0].added_entry("two", "B", "/vol0/homes").is_err());
         profiles[0].persistence = LaunchPersistence::Temporary;
         assert_eq!(profiles[0].added_entry("two", "B", "/vol0/homes").unwrap().home_dir, None);
-        let entries = crate::linux_app::parse(b"pkg_a one+share=work+mount=docs=/vol0/docs:ro A").unwrap();
-        let (profiles, _) = synthesize_from_linux_entries(&entries);
-        assert!(profiles[0].added_entry("two", "B", "/vol0/homes").is_err());
+        for option in ["mount=docs=/vol0/docs:ro", "home=00112233445566778899aabbccddeeff"] {
+            let entries = crate::linux_app::parse(format!("pkg_a one+share=work+{option} A").as_bytes()).unwrap();
+            let (profiles, _) = synthesize_from_linux_entries(&entries);
+            assert!(profiles[0].added_entry("two", "B", "/vol0/homes").is_err());
+        }
+    }
+
+    #[test]
+    fn only_applications_with_one_home_need_one_guest() {
+        let place = |rows: &str| {
+            let entries = crate::linux_app::parse(rows.as_bytes()).unwrap();
+            let (profiles, apps) = synthesize_from_linux_entries(&entries);
+            // The launcher gives an application the home of its container.
+            apps.iter()
+                .map(|app| match resolve_linux_placement(app, &profiles, &entries, &[]).unwrap() {
+                    ResolvedLinuxPlacement::CatalogEntry { catalog_index, .. } => {
+                        shares_home(&entries[catalog_index], &profiles, &apps)
+                    }
+                    ResolvedLinuxPlacement::Synthesized { entry, .. } => shares_home(&entry, &profiles, &apps),
+                })
+                .collect::<Vec<_>>()
+        };
+        const HOME: &str = "home=dir:/vol0/homes/a";
+        for line in ["", "#group-home\n"] {
+            assert_eq!(place(&format!("a one+share=work+{HOME} A\n{line}a two+share=work B\n")), [true, true]);
+        }
+        // One application, another image, another group or no home.
+        assert_eq!(place(&format!("a one+share=work+{HOME} A\n")), [false]);
+        assert_eq!(place(&format!("a one+share=work+{HOME} A\nb two+share=work B\n")), [false, false]);
+        assert_eq!(place(&format!("a one+share=work+{HOME} A\na two+share=play B\n")), [false, false]);
+        assert_eq!(place("a one+share=work A\na two+share=work B\n"), [false, false]);
+        assert_eq!(place(&format!("a one+{HOME} A\na two+share=work B\n")), [false, false]);
+        // Wine keeps its own guest, so it does not change the other application.
+        assert_eq!(place(&format!("a one+share=work+{HOME} A\na steam+share=work B\n")), [false, false]);
+
+        // A dedicated launch and a temporary launch do not use the home of the group.
+        let rows = format!("a one+share=work+{HOME} A\na two+share=work B\n");
+        let entries = crate::linux_app::parse(rows.as_bytes()).unwrap();
+        let (profiles, mut apps) = synthesize_from_linux_entries(&entries);
+        apps[1].container_target = ContainerTarget::Dedicated;
+        let placed = resolve_linux_placement(&apps[1], &profiles, &entries, &[]).unwrap();
+        let ResolvedLinuxPlacement::Synthesized { entry, .. } = placed else { panic!("{placed:?}") };
+        assert_eq!((entry.home_dir.as_deref(), entry.share_group.as_deref()), (None, None));
+        assert!(!shares_home(&entry, &profiles, &apps));
+        assert!(!shares_home(&entries[0], &profiles, &apps));
     }
 
     #[test]

@@ -1313,6 +1313,9 @@ class TestPackageBuilder(unittest.TestCase):
         self.assertEqual(len(markers), 2)
         for marker in markers:
             self.assertIn(f'img.write("{marker}"', (HERE / "build_pkgbuilder.py").read_text(encoding="utf-8"))
+        kernel = (HERE.parents[1] / "crates/cranos-kernel/src/tools.rs").read_text(encoding="utf-8")
+        marker, = re.findall(r'const GROUP_HOME_MARKER: &str = "([^"]+)"', kernel)
+        self.assertIn(f'self.write("{marker}"', (HERE / "build.py").read_text(encoding="utf-8"))
 
     def test_a_builder_without_venus_keeps_the_image_of_a_gpu_container(self):
         if subprocess.run(["bash", "-c", "type readarray"], capture_output=True).returncode:

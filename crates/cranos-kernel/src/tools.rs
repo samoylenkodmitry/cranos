@@ -3047,6 +3047,105 @@ pub fn start_custom_guest_entry_for_profile(
     start_entry(target, temporary, open_file, profile_id, None)
 }
 
+/// An image with this file has a supervisor that uses the saved home of its container and waits for
+/// its applications at the end.
+const GROUP_HOME_MARKER: &str = "cran-group-home-v1";
+
+/// Starts an application that shares its saved home with others. All of them run in one guest: the
+/// first launch starts it and the last exit ends it. No failure starts a second guest.
+fn start_with_shared_home(
+    target: cranos_runtime::linux_app::Entry,
+    index: Option<usize>,
+    grant: Option<crate::vfs_ro::PendingGrant>,
+    copied_file: bool,
+    profile_id: Option<String>,
+) -> Result<String, String> {
+    if copied_file {
+        return Err(format!(
+            "'{}' shares its container with other applications. It cannot open a copy of a file.",
+            target.label
+        ));
+    }
+    let mut jobs = guests();
+    if let Some((host, running)) = crate::zygote_bridge::find_home_host(&target) {
+        if running && grant.is_none() {
+            let _ = crate::live_window::focus_surface(host.surface);
+            return Ok(format!("focused surface_id={}", host.surface));
+        }
+        let open_file = grant
+            .map(|g| crate::vfs_ro::add_live_grant(host, &g.host_path, g.is_dir))
+            .transpose()
+            .map_err(|reason| {
+                if reason.contains("no active VFS lease") {
+                    String::from("The container still starts. Open the file again in a few seconds.")
+                } else {
+                    reason
+                }
+            })?;
+        let (_, app_id) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
+            host,
+            index,
+            &target,
+            open_file.as_deref(),
+        )?;
+        let _ = crate::live_window::focus_surface(host.surface);
+        return Ok(format!("app_id={app_id} surface_id={}", host.surface));
+    }
+
+    let host = target.group_host().ok_or("The container is not shared.")?;
+    let slot = jobs
+        .apps
+        .iter_mut()
+        .find(|s| !s.busy())
+        .ok_or("all Linux application slots are in use")?;
+    let id = cranos_runtime::lifecycle::allocate_id();
+    let mut lease = crate::live_window::Lease::shared_group(id, host.label.clone())?;
+    let binding = lease.0;
+    crate::clipboard::register_container(binding, host.label.clone(), host.clipboard_policy);
+    let group = crate::zygote_bridge::register_group_vm(
+        target.share_group.as_deref().unwrap_or_default(),
+        target.image(),
+        binding,
+        cranos_runtime::zygote::ZygoteHostCaps::from_entry(&host),
+        true,
+    )?;
+    let open_file = grant.as_ref().map(crate::vfs_ro::PendingGrant::guest_path);
+    let (_, app_id) = crate::zygote_bridge::enqueue_spawn_entry_on_binding(
+        binding,
+        index,
+        &target,
+        open_file.as_deref(),
+    )?;
+    slot.start(|| {
+        (id, async move {
+            let handoff = grant.as_ref().map(|g| crate::svm::OpenHandoff::LiveGrant {
+                host_path: &g.host_path,
+                is_dir: g.is_dir,
+            });
+            let result = async {
+                crate::storage_bridge::ensure_service_ready().await?;
+                if crate::ext4::container_image_has_root_file(&target.disk(), GROUP_HOME_MARKER) {
+                    let result = crate::svm::run_installed_with_handoff(&host, binding, handoff).await;
+                    drop(group);
+                    return result;
+                }
+                // An older image runs one application at a time. The lease of the home refuses the
+                // next one.
+                group.give_to(app_id, &target.label);
+                lease.set_application(index, &target, profile_id);
+                crate::clipboard::register_container(binding, target.label.clone(), target.clipboard_policy);
+                crate::svm::run_installed_with_handoff(&target, binding, handoff).await
+            }
+            .await;
+            if let Err(reason) = result {
+                crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
+                lease.failed(&reason);
+            }
+        })
+    })?;
+    Ok(format!("session={id} queued app_id={app_id} surface_id={}", binding.surface))
+}
+
 fn start_entry(
     mut target: cranos_runtime::linux_app::Entry,
     temporary: bool,
@@ -3057,6 +3156,10 @@ fn start_entry(
     if temporary {
         target.home = None;
         target.home_dir = None;
+    }
+    if crate::app_registry::shares_home(&target) {
+        return start_with_shared_home(target, None, None, open_file.is_some(), profile_id)
+            .unwrap_or_else(|reason| format!("error: {reason}"));
     }
     if let Some(ref group) = target.share_group
         && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(
@@ -3218,6 +3321,12 @@ fn start_guest_inner(
         {
             target.mounts.push(mount);
         }
+    }
+    if crate::app_registry::shares_home(&target) {
+        let grant = live_grant
+            .map(|(host_path, is_dir)| crate::vfs_ro::PendingGrant { host_path, is_dir });
+        return start_with_shared_home(target, Some(index), grant, open_file.is_some(), profile_id)
+            .unwrap_or_else(|reason| format!("error: {reason}"));
     }
     if let Some(ref group) = target.share_group
         && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(

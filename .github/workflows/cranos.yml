@@ -148,7 +148,7 @@ jobs:
       - run: python3 scripts/test_sync_bounds.py
       - name: Check Linux guest helpers and GPU service integration
         run: |
-          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth libasound2-dev libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev fakeroot pacman-package-manager
+          bash .github/scripts/install-ubuntu.sh e2fsprogs xvfb xauth libasound2-dev libxtst-dev libxdamage-dev libdrm-dev libvirglrenderer-dev virgl-server libvulkan-dev mesa-vulkan-drivers pkg-config libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev fakeroot pacman-package-manager makepkg
           read -r -a drm_cflags <<< "$(pkg-config --cflags libdrm)"
           read -r -a drm_flags <<< "$(pkg-config --cflags --libs libdrm)"
           cc -Wall -Wextra -Werror scripts/linux_app/x11.c -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/cranos-x11"

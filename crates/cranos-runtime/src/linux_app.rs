@@ -9,6 +9,7 @@ use alloc::{format, string::String, vec::Vec};
 
 pub const MAX_BYTES: usize = 8192;
 pub const MAX_ENTRIES: usize = 32;
+pub const MAX_LABEL_CHARS: usize = 36;
 
 const DEVPTS_SETUP: &str = "mkdir -p /dev/pts\nif ! grep -q ' /dev/pts ' /proc/mounts 2>/dev/null; then mount -n -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts 2>/dev/null || mount -n -t devpts devpts /dev/pts 2>/dev/null || true; fi\n[ -c /dev/pts/ptmx ] && ln -sfn /dev/pts/ptmx /dev/ptmx 2>/dev/null || true\nchmod 666 /dev/ptmx /dev/pts/ptmx 2>/dev/null || true\n";
 
@@ -393,7 +394,7 @@ pub fn validate_entry(entry: &Entry) -> Result<(), &'static str> {
     if !identifier(&entry.image)
         || !identifier(&entry.program)
         || entry.label.is_empty()
-        || entry.label.chars().count() > 36
+        || entry.label.chars().count() > MAX_LABEL_CHARS
         || entry.label.chars().any(char::is_control)
     {
         return Err("invalid Linux entry");
@@ -549,6 +550,102 @@ pub fn format_catalog(entries: &[Entry]) -> Result<String, &'static str> {
         return Err("Linux catalog round-trip mismatch");
     }
     Ok(out)
+}
+
+/// The parts of a package image used by its existing entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageUse {
+    pub program: Option<String>,
+    pub web: bool,
+    pub audio: bool,
+    pub venus: bool,
+}
+
+/// Returns the image name of an installed package. Two packages never share a name, also on a
+/// volume that ignores case. A name with another character than `[a-z0-9-]` gets the `pkg2_`
+/// prefix and escapes. Older installs replaced these characters by `_` below `pkg_`, so the
+/// package of such an image is unknown.
+pub fn package_image(package: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    if package.chars().all(plain) {
+        return format!("pkg_{package}");
+    }
+    let mut image = String::from("pkg2_");
+    for c in package.chars() {
+        match c {
+            '_' => image.push_str("__"),
+            '.' => image.push_str("_d"),
+            '+' => image.push_str("_p"),
+            '@' => image.push_str("_a"),
+            c => image.push(c),
+        }
+    }
+    image
+}
+
+/// Returns what a new build of `image` must keep for the existing entries. The installer calls it
+/// before a build replaces the installed file. An error means that the new image could not serve an
+/// entry, or that the catalog cannot take a new one.
+pub fn plan_install(entries: &[Entry], image: &str) -> Result<ImageUse, String> {
+    if !identifier(image) {
+        return Err(format!("The image name '{image}' is too long"));
+    }
+    let mut used = ImageUse::default();
+    for entry in entries.iter().filter(|e| e.image == image) {
+        if used.program.get_or_insert_with(|| entry.program.clone()) != &entry.program {
+            return Err(format!("{image}.img serves more than one program. Rebuild it on a host."));
+        }
+        if entry.nvenc
+            || entry.vrbus
+            || entry.openvr.is_some()
+            || entry.vr_grant.is_some()
+            || !matches!(entry.render, None | Some(Backend::Venus))
+        {
+            return Err(format!(
+                "'{}' uses guest support that the installer cannot build. Rebuild {image}.img on a host.",
+                entry.label
+            ));
+        }
+        used.web |= entry.web;
+        used.audio |= entry.audio;
+        used.venus |= entry.render == Some(Backend::Venus);
+    }
+    if used.program.is_none() && entries.len() >= MAX_ENTRIES {
+        return Err(String::from("LINUX.CFG has no room for another container"));
+    }
+    Ok(used)
+}
+
+/// What [`register_install`] did with the catalog. Both variants carry the label in the catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstalledEntry {
+    Added(String),
+    Kept(String),
+}
+
+/// Records a finished package install in the catalog.
+///
+/// A second install of a package changes no entry: [`plan_install`] made the image fit the
+/// existing ones. A new entry gets a numbered label when another entry has its label.
+pub fn register_install(entries: &mut Vec<Entry>, mut installed: Entry) -> InstalledEntry {
+    if let Some(entry) = entries
+        .iter()
+        .find(|e| e.image == installed.image && e.program == installed.program)
+    {
+        return InstalledEntry::Kept(entry.label.clone());
+    }
+    let taken = |label: &str| entries.iter().any(|e| e.label == label);
+    let base = installed.label.clone();
+    let mut n = 2;
+    while taken(&installed.label) {
+        let suffix = format!(" {n}");
+        let head: String = base.chars().take(MAX_LABEL_CHARS - suffix.len()).collect();
+        installed.label = format!("{}{suffix}", head.trim_end());
+        n += 1;
+    }
+    let label = installed.label.clone();
+    entries.push(installed);
+    InstalledEntry::Added(label)
 }
 
 pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
@@ -745,7 +842,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<Entry>, &'static str> {
         if !identifier(image)
             || !identifier(program)
             || label.is_empty()
-            || label.chars().count() > 36
+            || label.chars().count() > MAX_LABEL_CHARS
             || label.chars().any(char::is_control)
         {
             return Err("invalid Linux entry");
@@ -815,6 +912,91 @@ mod tests {
         assert!(!entries[1].script().contains("CRANOS_AUDIO"));
         assert!(entries[2].audio && entries[2].vrbus);
         assert!(parse(b"disk a+audio+audio A").is_err());
+    }
+
+    #[test]
+    fn a_second_install_changes_no_entry_and_builds_the_support_in_use() {
+        for (catalog, web, audio, venus) in [
+            ("pkg_shop shop Mine", false, false, false),
+            (
+                "pkg_shop shop+web+grants=off+mount=docs=/vol0/docs:ro+ports=27015-27050+ram=4096 Mine",
+                true,
+                false,
+                false,
+            ),
+            ("pkg_shop shop+audio+vfs=ro+home=dir:/vol0/cranos/homes/pkg_shop Mine", false, true, false),
+            ("pkg_shop shop+home=00112233445566778899aabbccddeeff Mine", false, false, false),
+            ("pkg_shop shop CPU\npkg_shop shop+render=venus GPU", false, false, true),
+            // The needs of another image do not count.
+            ("pkg_shop shop Mine\nvr game+web+audio+render=venus+nvenc+vrbus Game", false, false, false),
+        ] {
+            let mut entries = parse(catalog.as_bytes()).unwrap();
+            let before = entries.clone();
+            let used = ImageUse { program: Some("shop".into()), web, audio, venus };
+            assert_eq!(plan_install(&entries, "pkg_shop"), Ok(used), "{catalog}");
+            let new = parse(b"pkg_shop shop+web+audio+render=venus+clip=auto Shop").unwrap().remove(0);
+            assert_eq!(
+                register_install(&mut entries, new),
+                InstalledEntry::Kept(before[0].label.clone())
+            );
+            assert_eq!(entries, before, "an install must not add access: {catalog}");
+            assert!(format_catalog(&entries).is_ok());
+        }
+    }
+
+    #[test]
+    fn an_install_that_would_break_an_entry_stops_before_the_build() {
+        for catalog in [
+            "pkg_shop shop+render=venus+nvenc A",
+            "pkg_shop shop+render=venus+nvenc+vrbus+openvr=steamvr A",
+            "pkg_shop shop+render=venus+nvenc+vrbus+openvr=steamvr A\n\
+             pkg_shop shop+render=venus+nvenc+vrbus+openvr=opencomposite B",
+            "pkg_shop shop+web+render=venus+nvenc+vr=192.168.1.42:9950 A",
+            "pkg_shop shop+web+render=direct+vr=192.168.1.42:9950 A",
+            "pkg_shop shop+render=cpu A",
+            "pkg_shop shop A\npkg_shop editor B",
+        ] {
+            let entries = parse(catalog.as_bytes()).unwrap();
+            assert!(plan_install(&entries, "pkg_shop").is_err(), "{catalog}");
+            assert!(plan_install(&entries, "pkg_other").is_ok(), "{catalog}");
+        }
+        let full: String = (0..MAX_ENTRIES).map(|n| format!("pkg_{n} app App {n}\n")).collect();
+        let entries = parse(full.as_bytes()).unwrap();
+        assert!(plan_install(&entries, "pkg_new").is_err());
+        assert!(plan_install(&entries, "pkg_0").is_ok());
+    }
+
+    #[test]
+    fn each_package_has_its_own_valid_image_name() {
+        assert_eq!(package_image("firefox"), "pkg_firefox");
+        assert_eq!(package_image("7zip-gui"), "pkg_7zip-gui");
+        assert_eq!(package_image("gtk+3.0@x_z"), "pkg2_gtk_p3_d0_ax__z");
+        // An older install of "pkg+lib" is pkg_pkg_lib. No package takes that image over.
+        assert_eq!(package_image("pkg+lib"), "pkg2_pkg_plib");
+        let packages = ["a_b", "a.b", "a+b", "a@b", "a-b", "ab", "a_.b", "a._b", "a_db", "a__b", "a_pb"];
+        for (n, package) in packages.iter().enumerate() {
+            assert!(plan_install(&[], &package_image(package)).is_ok());
+            assert!(packages[..n].iter().all(|p| package_image(p) != package_image(package)));
+        }
+        assert!(plan_install(&[], &package_image(&"x".repeat(44))).is_ok());
+        assert!(plan_install(&[], &package_image(&"x".repeat(45))).is_err());
+    }
+
+    #[test]
+    fn a_new_package_gets_a_free_label() {
+        let mut entries = parse(b"shared firefox+web Firefox\nother b Firefox 2").unwrap();
+        let new = parse(b"pkg_firefox firefox+web Firefox").unwrap().remove(0);
+        assert_eq!(register_install(&mut entries, new), InstalledEntry::Added("Firefox 3".into()));
+        assert_eq!(entries.len(), 3);
+        assert!(format_catalog(&entries).is_ok());
+
+        let long = "\u{e9}".repeat(MAX_LABEL_CHARS);
+        let row = |image: &str| parse(format!("{image} app {long}").as_bytes()).unwrap().remove(0);
+        let mut entries = alloc::vec![row("pkg_a")];
+        register_install(&mut entries, row("pkg_b"));
+        assert_eq!(entries[1].label.chars().count(), MAX_LABEL_CHARS);
+        assert!(entries[1].label.ends_with(" 2"));
+        assert!(format_catalog(&entries).is_ok());
     }
 
     #[test]

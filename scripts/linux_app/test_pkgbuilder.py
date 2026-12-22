@@ -36,7 +36,7 @@ out = Path(args["--out"])
 out.mkdir()
 installed = Path(args["--sysroot"]) / "usr/bin/hello"
 (out / (args["--image"] + ".img")).write_bytes(installed.read_bytes())
-(out / "LINUX.CFG").write_text(args["--image"] + " hello+web Hello\\n")
+(out / "LINUX.CFG").write_text(args["--image"] + " " + args.get("--program", "hello") + "+web Hello\\n")
 """
 
 
@@ -106,7 +106,7 @@ class SignatureTests(unittest.TestCase):
             cls.gpg("--local-user", signer, "--quick-sign-key", fingerprint)
         return fingerprint
 
-    def install(self, *, signer=None, altered=False, config=lambda text: text):
+    def install(self, *, signer=None, altered=False, config=lambda text: text, names=None):
         """Publish one package, run the installer on it, and return (receipt, image, log)."""
         root = Path(tempfile.mkdtemp(dir=self.base))
         for name in ("tmp", "etc", "dev", "host", "out", "mirror/core", "mirror/extra"):
@@ -126,7 +126,7 @@ class SignatureTests(unittest.TestCase):
         write_database(root / "mirror/core/core.db", [(published, "other", "1.0-1", "any")])
 
         job = root / "job.json"
-        job.write_text(json.dumps({"package": "hello", "job_id": 7}))
+        job.write_text(json.dumps({"package": "hello", "job_id": 7, **(names or {})}))
         # Move the guest paths of the script below the temporary root.
         text = (HERE / "pkgbuilder.sh").read_text(encoding="utf-8")
         text = re.sub(r"(?<![\w/}])/(mnt|tmp|etc|host|dev/ttyS0)(?![\w-])", rf"{root}/\1", text)
@@ -141,7 +141,8 @@ class SignatureTests(unittest.TestCase):
         receipt = json.loads(raw)
         self.assertEqual((receipt["package"], receipt["job_id"]), ("hello", 7))
         images = {path.name: path.read_bytes() for path in (root / "out").glob("*.img*")}
-        return receipt, images, (root / "tmp/cranos-pkgbuilder.log").read_text()
+        log = root / "tmp/cranos-pkgbuilder.log"
+        return receipt, images, log.read_text() if log.exists() else ""
 
     def rejected(self, reason, **mirror):
         receipt, images, log = self.install(**mirror)
@@ -153,6 +154,32 @@ class SignatureTests(unittest.TestCase):
         receipt, images, log = self.install(signer=self.packager)
         self.assertTrue(receipt["ok"], log)
         self.assertEqual(images, {"pkg_hello.img": b"hello\n"})
+
+    def test_the_job_names_the_image_and_the_program(self):
+        receipt, images, log = self.install(
+            signer=self.packager, names={"image": "pkg2_a_pb", "program": "old-name"})
+        self.assertTrue(receipt["ok"], log)
+        self.assertEqual((receipt["image"], receipt["program"]), ("pkg2_a_pb", "old-name"))
+        self.assertEqual(images, {"pkg2_a_pb.img": b"hello\n"})
+
+    def test_a_name_with_a_path_is_rejected(self):
+        for names in ({"image": "../pkg"}, {"image": "pkg", "program": "a/b"}):
+            receipt, images, _ = self.install(signer=self.packager, names=names)
+            self.assertEqual((receipt["ok"], receipt["error"]), (False, "invalid image or program name"))
+            self.assertEqual(images, {})
+
+    def test_the_image_is_on_the_disk_before_it_replaces_the_old_one(self):
+        # A sync without a file name does not cross the FUSE mount of the output directory.
+        def trace(text):
+            return text.replace("set -euo pipefail\n", """set -euo pipefail
+sync() { echo "TRACE sync ${*##*/}"; command sync "$@"; }
+mv() { echo "TRACE mv ${*: -1}" | sed 's,mv .*/,mv ,'; command mv "$@"; }
+""", 1).replace("write_receipt 1 ", "echo TRACE receipt\nwrite_receipt 1 ")
+
+        receipt, _, log = self.install(signer=self.packager, config=trace)
+        self.assertTrue(receipt["ok"], log)
+        self.assertEqual(re.findall(r"^TRACE (.*)$", log, re.M),
+                         ["sync pkg_hello.img.tmp", "mv pkg_hello.img", "sync out", "receipt"])
 
     def test_altered_package_is_rejected(self):
         self.rejected(r'^pacman: hello: signature from "packager .*" is invalid; .*PGP signature',

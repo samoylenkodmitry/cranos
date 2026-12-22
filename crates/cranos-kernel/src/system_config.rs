@@ -13,7 +13,7 @@ use cranos_runtime::block_volume::Id;
 use cranos_runtime::capture_storage::WritableVolumeInfo;
 use cranos_runtime::hotkeys::HotkeyBinding;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
-use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
+use cranos_runtime::linux_app::{Entry, InstalledEntry, OpenVrRuntime, register_install};
 use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
     BootApp, DisplayOutputPref, LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig,
@@ -341,6 +341,16 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
     }
     live_window::save_catalog_edit(next, None)?;
     Ok(())
+}
+
+/// Records a package install. A new entry goes to `/esp/EFI/cranos/LINUX.CFG` and the live catalog.
+pub fn register_installed_entry(entry: Entry) -> Result<InstalledEntry, String> {
+    let mut next: Vec<Entry> = live_window::catalog().to_vec();
+    let result = register_install(&mut next, entry);
+    if matches!(result, InstalledEntry::Added(_)) {
+        live_window::save_catalog_edit(next, None)?;
+    }
+    Ok(result)
 }
 
 /// Removes an existing container entry from `/esp/EFI/cranos/LINUX.CFG` and reloads live.

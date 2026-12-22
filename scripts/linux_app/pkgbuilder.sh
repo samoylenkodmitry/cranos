@@ -72,6 +72,9 @@ print("1" if j.get("web", True) else "0")
 print("1" if j.get("gpu", True) else "0")
 print("1" if j.get("audio", True) else "0")
 print(int(j.get("job_id", 0)))
+print("1" if j.get("gpu_in_use") else "0")
+print(j.get("image") or "")
+print(j.get("program") or "")
 PY
 )"
 readarray -t JOB <<< "$JOB_OUT"
@@ -83,9 +86,23 @@ USE_WEB="${JOB[3]:-1}"
 USE_GPU="${JOB[4]:-1}"
 USE_AUDIO="${JOB[5]:-1}"
 JOB_ID="${JOB[6]:-0}"
+GPU_IN_USE="${JOB[7]:-0}"
+IMG_NAME="${JOB[8]:-}"
+PROGRAM="${JOB[9]:-}"
 
 if [[ ! $PKG =~ ^[a-z0-9][a-z0-9@._+-]{0,63}$ ]]; then
     write_receipt 0 "${PKG:-unknown}" "" "" "" "invalid package name"
+    exit 1
+fi
+SAFE_ID="${PKG//[^a-zA-Z0-9_-]/_}"
+IMG_NAME="${IMG_NAME:-pkg_$SAFE_ID}"
+if [[ ! $IMG_NAME =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ || ! $PROGRAM =~ ^([a-zA-Z0-9][a-zA-Z0-9_-]*)?$ ]]; then
+    write_receipt 0 "$PKG" "" "" "" "invalid image or program name"
+    exit 1
+fi
+# An installed container needs Venus. Keep its image when this builder has no driver for a new one.
+if [[ $GPU_IN_USE == 1 && ! -d /mnt/venus ]]; then
+    write_receipt 0 "$PKG" "" "" "" "pkgbuilder.img has no Venus driver for the installed container"
     exit 1
 fi
 
@@ -161,8 +178,6 @@ else
 fi
 rm -rf "$PKGCACHE"
 
-SAFE_ID="${PKG//[^a-zA-Z0-9_-]/_}"
-IMG_NAME="pkg_${SAFE_ID}"
 KREL="$(uname -r)"
 STAGE_OUT="$(mktemp -d /tmp/cranos-pkg-out.XXXXXX)"
 rmdir "$STAGE_OUT"
@@ -178,6 +193,8 @@ if [[ $USE_WEB == 1 ]]; then ARGS+=(--web "$KREL"); fi
 if [[ $USE_GPU == 1 && -d /mnt/venus ]]; then ARGS+=(--venus /mnt/venus); fi
 if [[ $USE_AUDIO == 1 ]]; then ARGS+=(--audio "$KREL"); fi
 ARGS+=(--vfs-ro "$KREL")
+# A package update can rename its executable. The entry of the user keeps its program name.
+if [[ -n $PROGRAM ]]; then ARGS+=(--program "$PROGRAM"); fi
 
 serial_log "packaging $IMG_NAME via arch_pkg.py..."
 python3 -B /mnt/arch_pkg.py "${ARGS[@]}"
@@ -200,8 +217,10 @@ read -r PROG LABEL <<< "$PROG_LABEL"
 serial_log "writing $OUT_DIR/${IMG_NAME}.img..."
 mkdir -p "$OUT_DIR"
 cp -f "$STAGE_OUT/${IMG_NAME}.img" "$OUT_DIR/${IMG_NAME}.img.tmp"
+# The volume is a FUSE mount. A plain sync stops in this guest, so name the file and the directory.
+sync "$OUT_DIR/${IMG_NAME}.img.tmp"
 mv -f "$OUT_DIR/${IMG_NAME}.img.tmp" "$OUT_DIR/${IMG_NAME}.img"
-sync
+sync "$OUT_DIR"
 rm -rf "$STAGE_OUT" "$SYSROOT" "$PKGCACHE"
 write_receipt 1 "$PKG" "$IMG_NAME" "$PROG" "$LABEL" ""
 trap - EXIT

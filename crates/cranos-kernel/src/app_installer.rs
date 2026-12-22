@@ -12,13 +12,13 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cranos_runtime::clipboard::ClipboardPolicy;
-use cranos_runtime::linux_app::Entry;
-use cranos_runtime::render::Backend;
+use cranos_runtime::linux_app::{InstalledEntry, package_image, plan_install};
 
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, live_window, system_config, web};
 
+/// `build_pkgbuilder.py` adds this file with a `pkgbuilder.sh` that obeys the names in a job.
+const BUILDER_NAMES_MARKER: &str = "cran-install-names-v1";
 pub const INSTALL_JOB_ESP_PATH: &str = "/esp/CRANINST.JSN";
 pub const INSTALL_DONE_ESP_PATH: &str = "/esp/CRANINST.OK";
 pub const INSTALL_DONE_VOL_PATH: &str = "/vol0/cranos/CRANINST.OK";
@@ -457,6 +457,9 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     if !valid_package_name(&opts.package) {
         return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
     }
+    let image = package_image(&opts.package);
+    let used = plan_install(&live_window::catalog(), &image)?;
+    let needs_names = used.program.is_some() || !image.starts_with("pkg_");
     let job_id = {
         let mut st = STATE.lock();
         st.job_seq = st.job_seq.saturating_add(1);
@@ -474,18 +477,20 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         "job_id": job_id,
         "package": opts.package,
         "source": opts.source.as_str(),
+        "image": image,
+        "program": used.program,
         "target_container": opts.target_container,
         "target_image": target_image,
-        "web": opts.web,
-        "gpu": opts.gpu,
-        "audio": opts.audio,
+        "web": opts.web || used.web,
+        "gpu": opts.gpu || used.venus,
+        "gpu_in_use": used.venus,
+        "audio": opts.audio || used.audio,
         "persistent_home": opts.persistent_home,
         "auto_clipboard": opts.auto_clipboard,
     });
     let payload = job.to_string();
-    let _ = fat32::write_file_safe(INSTALL_JOB_ESP_PATH, payload.as_bytes());
-
     let Some(builder_idx) = find_pkgbuilder_entry() else {
+        let _ = fat32::write_file_safe(INSTALL_JOB_ESP_PATH, payload.as_bytes());
         let mut st = STATE.lock();
         st.status = format!(
             "Job staged for '{}' — stage pkgbuilder.img in /cranos to build inside CranOS",
@@ -504,6 +509,13 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         .get(builder_idx)
         .cloned()
         .ok_or_else(|| String::from("pkgbuilder catalog entry missing"))?;
+    // An older builder ignores the image and program names in the job. It could replace the image
+    // of another package, or build an image without the program of the existing entry.
+    if needs_names && !ext4::container_image_has_root_file(&builder_entry.disk(), BUILDER_NAMES_MARKER) {
+        return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
+    }
+    // The builder falls back to this file, so a refused job must not reach it.
+    let _ = fat32::write_file_safe(INSTALL_JOB_ESP_PATH, payload.as_bytes());
     builder_entry.memory_mib = builder_entry.memory_mib.max(8192);
     builder_entry.vcpus = builder_entry.vcpus.max(4);
     builder_entry
@@ -672,26 +684,27 @@ pub fn poll_install_completion() -> Option<String> {
     row.push(' ');
     row.push_str(label);
 
-    let result_msg = match cranos_runtime::linux_app::parse(row.as_bytes()) {
-        Ok(mut parsed) if !parsed.is_empty() => {
-            let entry: Entry = parsed.remove(0);
-            let _ = entry.render == Some(Backend::Venus);
-            let _ = entry.clipboard_policy == ClipboardPolicy::Auto;
-            match system_config::upsert_container_entry(None, entry) {
-                Ok(_) => {
-                    live_window::restore_catalog();
-                    format!("Installed '{label}' — ready to launch in Apps")
-                }
-                Err(e) => format!("Built '{image}.img' but LINUX.CFG update failed: {e}"),
-            }
+    let registered = cranos_runtime::linux_app::parse(row.as_bytes())
+        .map_err(String::from)
+        .and_then(|mut parsed| parsed.pop().ok_or_else(|| String::from("empty catalog row")))
+        .and_then(system_config::register_installed_entry);
+    let (result_msg, error) = match registered {
+        Ok(InstalledEntry::Added(label)) => {
+            (format!("Installed '{label}' — ready to launch in Apps"), None)
         }
-        _ => format!("Built '{image}.img' (invalid catalog row)"),
+        Ok(InstalledEntry::Kept(label)) => {
+            (format!("Reinstalled '{label}' with its existing container settings"), None)
+        }
+        Err(e) => {
+            let msg = format!("Built '{image}.img' but LINUX.CFG update failed: {e}");
+            (msg.clone(), Some(msg))
+        }
     };
 
     let mut st = STATE.lock();
     st.installing = None;
     st.status = result_msg.clone();
-    st.error = None;
+    st.error = error;
     Some(result_msg)
 }
 

@@ -1613,6 +1613,11 @@ fn inspect_container_image(
 /// Returns `true` when the nested ext4 container image at `disk_path` ships `/vfs_ro`
 /// (capable of mounting `/grants` and `/host/<alias>` via `HC_VFS_RO`).
 pub fn container_image_has_vfs_ro(disk_path: &str) -> bool {
+    container_image_has_root_file(disk_path, "vfs_ro")
+}
+
+/// Returns true when the root directory of a container image has an entry called `file_name`.
+pub fn container_image_has_root_file(disk_path: &str, file_name: &str) -> bool {
     let Ok(mut file) = OpenFile::open(disk_path) else {
         return false;
     };
@@ -1622,7 +1627,7 @@ pub fn container_image_has_vfs_ro(disk_path: &str) -> bool {
     let Some(root) = nested_list_dir(&mut file, &sb, 2) else {
         return false;
     };
-    root.iter().any(|(name, _)| name == "vfs_ro")
+    root.iter().any(|(name, _)| name == file_name)
 }
 
 /// Scans `vol0:/cranos/*.img` for installed CranOS Linux container ext4 images and inspects

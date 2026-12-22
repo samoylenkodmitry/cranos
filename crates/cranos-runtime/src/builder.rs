@@ -635,7 +635,8 @@ fn parse_workspace_entries(disk: &[u8]) -> Result<Vec<File>, &'static str> {
     Ok(files)
 }
 
-fn log_tail(files: &[File]) -> Option<String> {
+/// Returns the last 6000 bytes of the guest log.
+pub fn log_tail(files: &[File]) -> Option<String> {
     let raw = files
         .iter()
         .find(|(p, _)| p == ".vm_log.txt")
@@ -657,15 +658,12 @@ fn with_diag(reason: impl core::fmt::Display, diag: Option<String>) -> String {
     }
 }
 
-/// Validates a completed workspace exchange (`shutdown == Some(0)` + valid `CRWS0001` archive +
-/// explicit `.vm_status.txt == 0`). On any failure (timeout, non-zero exit, missing status, or
-/// truncated workspace), returns an error preserving available `.vm_log.txt` diagnostics while
-/// never publishing partial outputs.
-pub fn decode_output(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, String> {
+/// Reads the files, the command status and the shutdown code of a guest that shut down.
+fn guest_output(disk: &[u8], shutdown: Option<u64>) -> Result<(Vec<File>, u8, u64), String> {
     let parsed = parse_workspace_entries(disk);
     let diag = parsed.as_ref().ok().and_then(|files| log_tail(files));
     let Some(code) = shutdown else {
-        return Err(with_diag("builder interrupted before shutdown", diag));
+        return Err(with_diag("guest interrupted before shutdown", diag));
     };
     let files = match parsed {
         Ok(files) => files,
@@ -676,13 +674,52 @@ pub fn decode_output(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, St
         .find(|(p, _)| p == ".vm_status.txt")
         .and_then(|(_, raw)| core::str::from_utf8(raw).ok())
         .and_then(|s| s.trim().parse::<u8>().ok());
-    let Some(status) = status else {
-        return Err(with_diag("missing or invalid builder status", diag));
-    };
+    match status {
+        Some(status) => Ok((files, status, code)),
+        None => Err(with_diag("missing or invalid guest status", diag)),
+    }
+}
+
+/// Validates a completed workspace exchange (`shutdown == Some(0)` + valid `CRWS0001` archive +
+/// explicit `.vm_status.txt == 0`). On any failure (timeout, non-zero exit, missing status, or
+/// truncated workspace), returns an error preserving available `.vm_log.txt` diagnostics while
+/// never publishing partial outputs.
+pub fn decode_output(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, String> {
+    let (files, status, code) = guest_output(disk, shutdown)?;
     if status != 0 || code != 0 {
+        let diag = log_tail(&files);
         return Err(with_diag(format!("exit_status={status} shutdown={code}"), diag));
     }
     Ok(files)
+}
+
+/// Reads the result of an installed application. The files of a failed application
+/// hold its status and its log. `application_failure` makes the reason from them.
+pub fn decode_application(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, String> {
+    let (files, status, code) = guest_output(disk, shutdown)?;
+    // The guest init shuts down with 2 after a failed command. Any other code is
+    // an error of the guest itself.
+    if code == if status == 0 { 0 } else { 2 } {
+        return Ok(files);
+    }
+    let diag = log_tail(&files);
+    Err(with_diag(format!("exit_status={status} shutdown={code}"), diag))
+}
+
+/// Names the status of a failed application and the last line of its log. The
+/// desktop shows this line. A session that ended by SIGINT or SIGTERM did not fail.
+pub fn application_failure(label: &str, files: &[File]) -> Option<String> {
+    let (_, status) = files.iter().find(|(path, _)| path == ".vm_status.txt")?;
+    let status = String::from_utf8_lossy(status.trim_ascii());
+    if matches!(&*status, "0" | "130" | "143") {
+        return None;
+    }
+    let log = log_tail(files).unwrap_or_default();
+    let reason = format!("Linux container '{label}' exited with status {status}");
+    Some(match log.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+        Some(line) => format!("{reason}: {line}"),
+        None => reason,
+    })
 }
 
 struct PinnedBuild {

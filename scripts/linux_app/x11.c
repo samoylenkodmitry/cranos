@@ -346,7 +346,7 @@ static int x11_error(Display *d, XErrorEvent *error) {
     return 0;
 }
 
-static int run_x11(const char *ctl_fifo) {
+static int run_x11(const char *ctl_fifo, const char *first_frame) {
     struct desktop_mirror mirror = mirror_watch();
     Display *d = NULL;
     for (int i = 0; !d && i < 200; ++i) {
@@ -453,6 +453,13 @@ static int run_x11(const char *ctl_fifo) {
                 if (call(native ? 0xc4a00008 : 0xc4a00004, (uintptr_t)(native ? src : rgba),
                          ((uint64_t)w << 32) | h, w * 4))
                     return 6;
+                // Tell the session that the window shows an application.
+                if (first_frame) {
+                    int fd = open(first_frame, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                    if (fd >= 0)
+                        close(fd);
+                    first_frame = NULL;
+                }
             }
             XDestroyImage(x);
         }
@@ -529,6 +536,6 @@ int main(void) {
     const char *ctl_fifo = "/tmp/cranos-ctl.fifo";
     unlink(ctl_fifo);
     (void)mkfifo(ctl_fifo, 0600);
-    return run_x11(ctl_fifo);
+    return run_x11(ctl_fifo, "/tmp/cranos-first-present");
 }
 #endif

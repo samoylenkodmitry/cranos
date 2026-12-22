@@ -86,5 +86,5 @@ int main(void) {
     XChangeProperty(client, stable, motif, motif, 32, PropModeReplace,
                     (const unsigned char *)hints, 5);
     XSync(client, False);
-    return run_x11(NULL);
+    return run_x11(NULL, NULL);
 }

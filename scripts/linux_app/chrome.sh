@@ -27,7 +27,9 @@ elif [[ ${CRANOS_WEB:-0} == 1 && -s /mnt/url ]]; then
     page=$(< /mnt/url)
 fi
 gpu_flags=()
-size=1280,720
+# Fill the X display. A larger window puts the scrollbar outside the display.
+size=${CRANOS_X11_GEOMETRY:-1120x700}
+size=${size/x/,}
 platform=x11
 if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri/renderD128 ]]; then
     # 1280x720 (5120 B/row = 20 * 256 B) keeps 256-byte alignment for linear Venus buffers

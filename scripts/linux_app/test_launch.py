@@ -1498,6 +1498,17 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             )
             self.assertIn(f"file://{root}/my%20%231%25file%3F.png", res_ch.stdout)
 
+    def test_chrome_fills_the_software_x_display(self):
+        chrome = (HERE / "chrome.sh").read_text(encoding="utf-8")
+        chrome = chrome.replace("/opt/google/chrome/chrome", "echo")
+        session = (HERE / "session.sh").read_text(encoding="utf-8")
+        self.assertIn('Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset "${options[@]}"', session)
+        for env, size in (({}, "1120,700"), ({"CRANOS_X11_GEOMETRY": "1024x640"}, "1024,640")):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as td:
+                res = subprocess.run(["bash", "-c", chrome.replace("/mnt/", td + "/")],
+                                     env={"HOME": td, **env}, text=True, capture_output=True, check=True)
+                self.assertIn(f"--window-size={size}", res.stdout.split())
+
     def test_chrome_fast_path_gpu_flags_and_live_open_handler(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

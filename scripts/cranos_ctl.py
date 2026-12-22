@@ -41,6 +41,11 @@ class CranosClient:
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", errors="replace")
 
+    def delete(self, path: str, timeout: int = 20) -> bytes:
+        req = urllib.request.Request(self.base + path, headers=self._headers(), method="DELETE")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+
     def pull_file(self, remote_path: str, local_out: str, chunk_bytes: int = 1024 * 1024) -> int:
         enc = urllib.parse.quote(remote_path, safe="/:")
         offset = 0

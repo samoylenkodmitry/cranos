@@ -7,7 +7,8 @@ use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
-    TargetedButtonAction, WindowKind, decide_targeted_window_button, resolve_global_bar_app_label,
+    TargetedButtonAction, WindowKind, decide_targeted_window_button, release_chord,
+    resolve_global_bar_app_label,
 };
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
@@ -995,7 +996,19 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
 
 /// Delivers a targeted key-up to a specific v2 [`HostWindowId`] on blur.
 pub fn release_v2_evdev_key(host_id: HostWindowId, code: u32) {
-    let _ = push_v2_event_by_host_id(host_id, KEY, code, 0, 0);
+    let mut slot = windows();
+    let Some(w) = slot
+        .items
+        .iter_mut()
+        .find(|w| w.v2.by_host_id(host_id).is_some())
+    else {
+        return;
+    };
+    for code in release_chord(code, &mut w.v2_modifiers) {
+        let _ = w.v2.push_event(host_id, KEY, code, 0, SCALE_1X_MILLI, 0);
+    }
+    drop(slot);
+    crate::gpu_bridge::wake_smp_client_vcpu();
 }
 
 /// Routes a physical/host keyboard event directly to v2 window `host_id`.
@@ -2476,7 +2489,9 @@ pub fn release_guest_evdev_key(code: u32) {
     }
     let id = w.channel.id;
     let now = cpu::now_nanos();
-    w.channel.push(id, KEY, code, 0, now);
+    for code in release_chord(code, &mut w.modifiers) {
+        w.channel.push(id, KEY, code, 0, now);
+    }
     drop(slot);
     crate::gpu_bridge::wake_smp_client_vcpu();
 }

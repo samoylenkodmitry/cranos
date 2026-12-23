@@ -93,6 +93,8 @@ Measured on bare-metal reference hardware: AMD Ryzen 9 3950X (`16c`, `64 GiB` DD
 
 ## Build, Boot & Remote Control
 
+The local EFI and user app builds default to `nightly`. CI pins both builds to the same dated nightly in [cranos.yml](.github/workflows/cranos.yml). You can reproduce that compiler selection locally by exporting `CRANOS_BUILD_TOOLCHAIN` with the workflow value. The toolchain needs `rust-src` and the `x86_64-unknown-uefi` target.
+
 ```bash
 # Build single-binary UEFI image (dist/cranos.efi)
 bash scripts/build.sh

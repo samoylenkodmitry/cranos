@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TOOLCHAIN="${CRANOS_BUILD_TOOLCHAIN:-nightly}"
 PROFILE="${CRANOS_PROFILE:-release}"
 CARGO_FLAG="--release"
 TARGET_SUBDIR="release"
@@ -18,7 +19,7 @@ fi
 
 echo "==> [1/2] Building cranos-kernel (x86_64-cranos.json, $PROFILE${CRANOS_FEATURES:+, features=$CRANOS_FEATURES})..."
 RUSTFLAGS="-C link-arg=-T$ROOT/crates/cranos-kernel/linker.ld --cfg getrandom_backend=\"custom\"" \
-    cargo +nightly build \
+    cargo "+$TOOLCHAIN" build \
     "${KERNEL_ARGS[@]}" \
     $CARGO_FLAG \
     --target "$ROOT/x86_64-cranos.json" \
@@ -38,7 +39,7 @@ if ! cmp -s "$KERNEL_ELF" "$BOOT_INPUT"; then
     cp "$KERNEL_ELF" "$BOOT_INPUT"
 fi
 CRANOS_KERNEL_ELF="$BOOT_INPUT" \
-    cargo +nightly build \
+    cargo "+$TOOLCHAIN" build \
     -p cranos-boot \
     $CARGO_FLAG \
     --target x86_64-unknown-uefi \

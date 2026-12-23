@@ -41,12 +41,14 @@ ADDRESSES = {
     "8": "mailto:someone@post.example",
 }
 LATE = "5"
-NOTE = "/vol0/home/s/note.txt"
+NOTE = "vol0:/home/s/note.txt"
 WINDOWS = """#!/bin/bash
 set -euo pipefail
 export WAYLAND_DISPLAY=links-0
 if [[ ! -S $XDG_RUNTIME_DIR/links-0 ]]; then
     /mnt/wl_headless --hypercall --no-vulkan --drm /dev/null --width 1280 --height 720 --socket links-0 &
+    # The snapshot helper tells this process that the program came back.
+    echo $! >/tmp/cranos-wl.pid
     for ((i = 0; i < 200; i++)); do
         [[ ! -S $XDG_RUNTIME_DIR/links-0 ]] || break
         sleep .05
@@ -72,7 +74,8 @@ finish
 RECEIVER = WINDOWS + """
 printf 'GOT again=%s link=%s file=%s\\n' "${CRANOS_OPEN_AGAIN:-0}" "${CRANOS_OPEN_URL:-}" "${CRANOS_OPEN_FILE:-}"
 if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then
-    printf 'TEXT %s\\n' "$(tr '\\n' ' ' < "$CRANOS_OPEN_FILE")"
+    text=$(< "$CRANOS_OPEN_FILE")
+    printf 'TEXT %s\\n' "${text//$'\\n'/ }"
 fi
 /mnt/twins own
 [[ -n ${CRANOS_OPEN_AGAIN:-} ]] || finish
@@ -185,27 +188,29 @@ class Links:
     def kept(self, program):
         return any(program in s["name"] for s in self.d.get("/vm/snapshots")["snapshots"])
 
-    def close(self, program, host):
-        """Close the container of a program with its menu."""
-        self.focus(host)
-        self.d.press(tag="bar:container")
-        self.d.press(tag="menu:close-container")
+    def keep(self, program, name, host):
+        """End a program and keep its memory."""
+        surface = self.of(program)[host]["session_surface"]
+        reply = self.d.post("/vm/snapshot/app", {"surface_id": surface, "exit": True})
+        assert reply["ok"], reply
         self.wait(f"the end of {program}", lambda: not self.of(program))
+        self.wait(f"kept memory of {program}", lambda: self.kept(name))
 
-    def leave(self, program, host):
-        """End a program with the key Q. Return the lines that it wrote."""
-        start = len(self.text())
-        self.focus(host)
-        self.key("q")
-        self.wait(f"the end of {program}", lambda: not self.of(program))
-        return start
+    def leave(self, program):
+        """End each window of a program with the key Q."""
+        # The first program of a session ends the other ones.
+        while shown := self.of(program):
+            host = max(shown)
+            self.focus(host)
+            self.key("q")
+            self.wait(f"the end of a window of {program}", lambda: host not in self.of(program))
+            time.sleep(1)
 
 
-def kept_memory(run, letters, old):
+def kept_memory(run, letters):
     """A closed program comes back from its kept memory and has to open a file."""
     d = run.d
-    run.close("Letters", list(letters)[0])
-    run.wait("kept memory of Letters", lambda: run.kept("desktop/letters"))
+    run.keep("Letters", "desktop/letters", list(letters)[0])
     run.open_file("desktop/letters")
     # Its two windows are back. The file has one more.
     letters = run.shows("Letters", 3)
@@ -213,21 +218,21 @@ def kept_memory(run, letters, old):
     print("PASS a program from kept memory opened a file", flush=True)
 
     # The older image has no handler for one more file. The person must read that.
-    run.close("Older reader", list(old)[0])
-    run.wait("kept memory of the older image", lambda: run.kept("older/webview"))
+    run.open_file("older/webview")
+    old = run.shows("Older reader", 1)
+    run.keep("Older reader", "older/webview", list(old)[0])
     run.open_file("older/webview")
     old = run.shows("Older reader", 1)
     shown = run.wait("the message", lambda: d.controls(window="__toast"), 30)
     text = " ".join(c["label"] for c in shown)
     assert "Older reader came back as you left it and cannot open note.txt" in text, shown
     d.screen("kept-older-image")
-    run.close("Older reader", list(old)[0])
-    run.wait("kept memory again", lambda: run.kept("older/webview"))
+    run.keep("Older reader", "older/webview", list(old)[0])
     d.client.delete("/vm/snapshots")
     assert not run.kept("older/webview")
     run.open_file("older/webview")
+    run.shows("Older reader", 1)
     print("PASS an older program told that it cannot open the file, and started fresh with it", flush=True)
-    return letters, run.shows("Older reader", 1)
 
 
 def current(run):
@@ -293,14 +298,17 @@ def current(run):
 
     # The person takes another program for web pages. Its image comes from an older builder.
     d.post("/intents/default", {"media": "x-scheme-handler/https", "verb": "view", "target": "container:older/webview"})
-    # It gets a page with the address as a copied file. It takes no second file while it runs.
-    for key in ("2", "3"):
+    # It gets a page with the address as a copied file. It takes no second file while it runs, and it
+    # has no saved home. So the second link starts it a second time.
+    for number, key in enumerate(("2", "3"), 1):
         run.focus(sender)
         run.key(key)
         d.press(tag="link:open", timeout=30)
-        old = run.shows("Older reader", 1)
-    run.quiet("a second link for the older image")
+        old = run.shows("Older reader", number)
+    assert len({w["session_surface"] for w in old.values()}) == 2, old
     d.screen("older-image")
+    print("PASS an older image got a page for each link", flush=True)
+    run.leave("Older reader")
 
     # A file goes to a program that runs. The program has no network and no question.
     for number in (1, 2):
@@ -308,13 +316,10 @@ def current(run):
         letters = run.shows("Letters", number)
     assert len({w["session_surface"] for w in letters.values()}) == 1, letters
     print("PASS a running program got a second file", flush=True)
-    letters, old = kept_memory(run, letters, old)
+    kept_memory(run, letters)
 
-    for program, found in (("Letters", letters), ("Older reader", old), ("Reader", three), ("Sender", [sender])):
-        for host in list(found):
-            run.focus(host)
-            run.key("q")
-        run.wait(f"the end of {program}", lambda name=program: not run.of(name))
+    for program in ("Letters", "Older reader", "Reader", "Sender"):
+        run.leave(program)
     run.wait("the output of the sender", lambda: "SENT 8 code" in run.text(), 30)
     log = run.text()
     got = re.findall(r"GOT again=(\d) link=(\S*) file=(\S*)", log)
@@ -323,8 +328,8 @@ def current(run):
     files = [(again, Path(name).name) for again, _, name in got if name.endswith("note.txt")]
     # Letters got three of them in one session. The older program got one in its fresh start.
     assert sorted(files) == [("0", "note.txt")] * 2 + [("1", "note.txt")] * 2, got
-    pages = [name for _, _, name in got if name.endswith(".html")]
-    assert len(pages) == 1 and ADDRESSES["2"] in log.split(pages[0])[1], got
+    pages = re.findall(r"file=\S*\.html\r?\n.*?TEXT (.*)", log)
+    assert len(pages) == 2 and all(any(ADDRESSES[key] in page for page in pages) for key in "23"), (got, pages)
     sent = dict(re.findall(r"SENT (\d) code (\d+)", log))
     assert sent == {"1": "0", "2": "0", "3": "0", "4": "0", "5": "4", "6": "4", "7": "4", "8": "0"}, sent
     assert run.clipboard() == before, run.clipboard()
@@ -342,7 +347,7 @@ def old_desktop(run):
     run.key("2")
     run.quiet("a desktop without links", 3)
     assert run.clipboard() == before, run.clipboard()
-    run.leave("Sender", sender)
+    run.leave("Sender")
     run.wait("the output of the sender", lambda: "SENT 2 code 4" in run.text(), 30)
     assert "this desktop cannot open links" in run.text(), run.text()[-3000:]
     print("PASS an old desktop refused the link and kept the guest", flush=True)
@@ -368,9 +373,12 @@ def main():
                             others={"cranos/older.img": old, "cranos/vmlinuz-cranos-app": args.app_kernel,
                                     "home/s/note.txt": note})
         exercise = old_desktop if args.old_desktop else current
-        probe(tmp, esp, model_disk=disk, memory_mib=8192, cpus=4,
-              exercise=lambda port: exercise(Links(CranosClient("127.0.0.1", port), tmp / "serial.log",
-                                                   args.capture)))
+        try:
+            probe(tmp, esp, model_disk=disk, memory_mib=8192, cpus=4,
+                  exercise=lambda port: exercise(Links(CranosClient("127.0.0.1", port), tmp / "serial.log",
+                                                       args.capture)))
+        finally:
+            shutil.copyfile(tmp / "serial.log", args.capture / "serial.log")
 
 
 if __name__ == "__main__":

@@ -735,11 +735,17 @@ def test_image_base_installs_executable_cranos_zygote_from_prebuilt():
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src_p, dst)
 
+            def fake_put(src, dest=None):
+                dst = tree_dir / str(dest or src).lstrip("/")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.touch()
+
             img.binary = fake_binary
-            img.put = lambda *_a, **_kw: None
+            img.put = fake_put
             img.directory = lambda *_a, **_kw: None
             img.write = lambda name, data: written.__setitem__(name, data)
             img.base(build_dir)
+            assert all(os.access(tree_dir / name, os.X_OK) for name in ("session.sh", "open_again.sh"))
             return [dest for _, dest in recorded if dest is not None], written
 
         # 1. Older prebuilt dir without cranos_init succeeds and omits etc/cran-init-v1.

@@ -18,7 +18,10 @@ static uint64_t mock_vfs_call(unsigned char *page, size_t len);
 
 #include "vfs_ro.c"
 
-static unsigned char g_big_file[200000];
+static unsigned char g_big_file[VFS_MAX_READ_REPLY];
+static size_t g_big_len = 200000;
+/* The desktop cannot read the file at this place. */
+static uint64_t g_fault_at = UINT64_MAX;
 static int g_call_count = 0;
 
 static void write_mock_reply_v2(unsigned char *page, uint32_t magic, uint16_t op,
@@ -179,7 +182,7 @@ static uint64_t mock_vfs_call(unsigned char *page, size_t len) {
             strcmp(path, "/esp0") == 0) {
             write_mock_reply(page, op, 0, 0, VFS_FLAG_IS_DIR, NULL, 0);
         } else if (strcmp(path, "/vol0/big.bin") == 0) {
-            write_mock_reply(page, op, 0, sizeof(g_big_file), 0, NULL, 0);
+            write_mock_reply(page, op, 0, g_big_len, 0, NULL, 0);
         } else {
             write_mock_reply(page, op, -ENOENT, 0, 0, NULL, 0);
         }
@@ -206,11 +209,15 @@ static uint64_t mock_vfs_call(unsigned char *page, size_t len) {
 
     if (op == VFS_OP_READ) {
         if (strcmp(path, "/vol0/big.bin") == 0) {
-            if (arg0 >= sizeof(g_big_file)) {
+            if (g_fault_at >= arg0 && g_fault_at < arg0 + arg1) {
+                write_mock_reply(page, op, -EIO, 0, 0, NULL, 0);
+                return 0;
+            }
+            if (arg0 >= g_big_len) {
                 write_mock_reply(page, op, 0, 0, 0, NULL, 0);
                 return 0;
             }
-            size_t avail = sizeof(g_big_file) - (size_t)arg0;
+            size_t avail = g_big_len - (size_t)arg0;
             size_t take = avail < arg1 ? avail : arg1;
             size_t max_pay = len - VFS_HEADER_BYTES;
             if (take > max_pay) {
@@ -313,7 +320,7 @@ int main(void) {
 
     VfsState st;
     assert(vfs_state_init(&st) == 0);
-    static uint8_t resp[262144];
+    static uint8_t resp[VFS_MAX_READ_REPLY + 4096];
 
     /* 1. FUSE_INIT negotiates 7.23 without write capabilities. */
     struct fuse_init_in init_in;
@@ -370,7 +377,7 @@ int main(void) {
     assert(out_hdr.error == 0);
     memcpy(&ent, resp + sizeof(out_hdr), sizeof(ent));
     uint64_t file_ino = ent.nodeid;
-    assert(ent.attr.size == sizeof(g_big_file));
+    assert(ent.attr.size == g_big_len);
 
     /* Reject write open with -EROFS; allow read-only open. */
     struct fuse_open_in open_w;
@@ -397,9 +404,21 @@ int main(void) {
                  sizeof(resp));
     memcpy(&out_hdr, resp, sizeof(out_hdr));
     assert(out_hdr.error == 0);
-    assert(n - sizeof(out_hdr) == sizeof(g_big_file));
+    assert(n - sizeof(out_hdr) == g_big_len);
     assert(g_call_count == calls_before_read + 1);
-    assert(memcmp(resp + sizeof(out_hdr), g_big_file, sizeof(g_big_file)) == 0);
+    assert(memcmp(resp + sizeof(out_hdr), g_big_file, g_big_len) == 0);
+
+    /* The longest read needs two requests. An error of the second one must not look like the end of
+     * the file. */
+    g_big_len = rd.size = sizeof(g_big_file);
+    n = send_msg(&st, FUSE_READ, 8, file_ino, &rd, sizeof(rd), resp, sizeof(resp));
+    assert(n == sizeof(out_hdr) + sizeof(g_big_file));
+    g_fault_at = sizeof(g_big_file) - 1;
+    n = send_msg(&st, FUSE_READ, 8, file_ino, &rd, sizeof(rd), resp, sizeof(resp));
+    memcpy(&out_hdr, resp, sizeof(out_hdr));
+    assert(n == sizeof(out_hdr) && out_hdr.error == -EIO);
+    g_fault_at = UINT64_MAX;
+    g_big_len = 200000;
 
     /* 4. Secret file WIFI.DAT is rejected with -EACCES. */
     n = send_msg(&st, FUSE_LOOKUP, 8, FUSE_ROOT_ID, "esp0", 5, resp,

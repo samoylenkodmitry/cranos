@@ -3,27 +3,64 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 permissions:
   contents: read
 # Keep the EFI and offline app builds on the same compiler across PR and main runs.
 # The host tests still exercise the latest nightly.
 env:
   CRANOS_BUILD_TOOLCHAIN: nightly-2026-12-23
-# Replace an obsolete PR run. Each push to main keeps its own verification.
+# Replace an obsolete PR run. Main finishes its current run, then checks only its newest commit.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A change of guest files, documents or the renderer needs only some of the jobs.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      efi: ${{ steps.plan.outputs.efi }}
+      boot: ${{ steps.plan.outputs.boot }}
+      gpu: ${{ steps.plan.outputs.gpu }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Choose the jobs
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/plan.py
+
   offline-sources:
+    needs: plan
+    if: needs.plan.outputs.efi == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src
+      # Only the kernel and the boot loader stay out of the applications.
+      - id: key
+        run: echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', 'x86_64-unknown-cranos.json', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
+      # Main always builds the applications. A pull request reuses the result of equal sources.
+      - name: Reuse the applications of equal sources
+        id: apps
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.key.outputs.key }}
+          path: dist/*.elf
+      - if: steps.apps.outputs.cache-hit != 'true'
+        run: rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src
       - name: Build user applications from a verified snapshot with an empty Cargo cache
+        if: steps.apps.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           store="$RUNNER_TEMP/source-store"
@@ -49,15 +86,25 @@ jobs:
           cargo "+$CRANOS_BUILD_TOOLCHAIN" metadata --all-features --frozen --format-version 1 >/dev/null
           bash scripts/build_user.sh
           cmp Cargo.lock "$GITHUB_WORKSPACE/Cargo.lock"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp dist/*.elf "$GITHUB_WORKSPACE/dist/"
+      - name: Keep the applications for equal sources
+        if: steps.apps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.key.outputs.key }}
+          path: dist/*.elf
       # Boot the release apps built from the verified tree with an empty Cargo home.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: user-apps
-          path: ${{ runner.temp }}/source-store/tree/cranos/dist/*.elf
+          path: dist/*.elf
           if-no-files-found: error
           retention-days: 1
 
   gpu-service:
+    needs: plan
+    if: needs.plan.outputs.gpu == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -70,6 +117,8 @@ jobs:
           python3 scripts/gpu_service/test_virgl_image.py
 
   kernel:
+    needs: plan
+    if: needs.plan.outputs.efi == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -98,12 +147,16 @@ jobs:
       - run: bash scripts/build.sh
       - run: python3 scripts/check_kernel_atomics.py
       # Keep the full feature switch on one runner to exercise Cargo's cached default.
-      - run: sha256sum target/x86_64-cranos/release/cranos-kernel > "$RUNNER_TEMP/default.sha256"
-      - run: CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh
-      - name: Verify embedded kernel after switching back to the cached default build
+      # It takes longer than the default build. The boot jobs of a pull request do not wait for it.
+      - name: Build with the optional features and switch back to the cached default build
+        if: github.event_name == 'push'
         run: |
+          sha256sum target/x86_64-cranos/release/cranos-kernel > "$RUNNER_TEMP/default.sha256"
+          CRANOS_FEATURES=desktop-demo,wgpu-custom bash scripts/build.sh
           bash scripts/build.sh
           sha256sum -c "$RUNNER_TEMP/default.sha256"
+      - name: Verify the embedded kernel
+        run: |
           python3 - <<'PY'
           from pathlib import Path
           kernel = Path("target/x86_64-cranos/release/cranos-kernel").read_bytes()
@@ -304,7 +357,8 @@ jobs:
           for script in scripts/linux_app/*.sh; do bash -n "$script"; done
 
   boot:
-    needs: [kernel, offline-sources]
+    needs: [plan, kernel, offline-sources]
+    if: needs.plan.outputs.boot == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:

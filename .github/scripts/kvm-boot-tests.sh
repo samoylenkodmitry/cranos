@@ -28,9 +28,11 @@ check() {
   echo "$result, $((SECONDS - start)) s: ${*##*/}" | tee -a "$summary"
 }
 boot() { local name=$1; shift; check python3 "scripts/test_${name}_boot.py" "$@"; }
+# These tests limit times that contain disk flushes. A flush of a runner disk can take 200 ms.
+timed() { TMPDIR=/dev/shm boot "$@"; }
 
 devices() {
-  boot network "${efi[@]}"
+  timed network "${efi[@]}"
   boot io "${efi[@]}" --app dist/cadence.elf --store dist/private.elf --capture "$tmp/delayed"
   boot disk_faults "${efi[@]}" --app dist/private.elf --capture "$tmp/disk-faults"
   boot nvme_namespace "${efi[@]}" --app dist/private.elf
@@ -40,7 +42,7 @@ devices() {
   boot igb_nic "${driver[@]}" --iommu both
   boot virtio_blk "${driver[@]}" --iommu both
   boot virtio_gpu "${driver[@]}" --iommu both
-  boot dev_loop "${driver[@]}"
+  timed dev_loop "${driver[@]}"
 }
 
 toolchain() {

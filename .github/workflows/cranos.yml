@@ -48,7 +48,7 @@ jobs:
           persist-credentials: false
       # Only the kernel and the boot loader stay out of the applications.
       - id: key
-        run: echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', 'x86_64-unknown-cranos.json', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
+        run: echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', 'x86_64-unknown-cranos.json', 'scripts/sandbox.ld', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
       # Main always builds the applications. A pull request reuses the result of equal sources.
       - name: Reuse the applications of equal sources
         id: apps

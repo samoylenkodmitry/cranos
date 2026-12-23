@@ -40,7 +40,9 @@ def plan(files, draft=False):
 
     def guest_only(name):
         test = re.fullmatch(r"scripts/(test_\w+)\.py", name)
-        return name.startswith(GUEST) or name.endswith(".md") or bool(test and test[1] not in used)
+        # A removed script can no longer show which job used it.
+        unused = test and test[1] not in used and (ROOT / name).is_file()
+        return name.startswith(GUEST) or name.endswith(".md") or bool(unused)
 
     efi = not files or not all(map(guest_only, files))
     return {"efi": efi, "boot": efi and not draft, "gpu": not files or any(f.startswith(GPU) for f in files)}
@@ -54,6 +56,7 @@ def self_test():
         ([], every), (["crates/cranos-kernel/src/ui.rs"], kernel), (["scripts/new_folder/x.c"], kernel),
         (["scripts/test_network_boot.py"], kernel), (["scripts/test_task_boot.py"], kernel),
         (["scripts/make_usb_image.py"], kernel), (["scripts/test_freeze_build.py"], kernel), (["scripts/linux_guest.py"], kernel),
+        (["scripts/test_removed_boot.py"], kernel), (["scripts/test_base_template_boot.py", "scripts/test_old_name.py"], kernel),
         (["scripts/linux_app/cranos_init.c", "scripts/test_base_template_boot.py"], host),
         (["scripts/linux_app/launch.sh", "crates/cranos-kernel/src/net.rs"], kernel),
         (["docs/audio.md", "README.md"], host), ([".github/workflows/cranos.yml"], every),

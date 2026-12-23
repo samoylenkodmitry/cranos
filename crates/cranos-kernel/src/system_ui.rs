@@ -393,7 +393,9 @@ fn target_menu(shared: &Shared, app: &AppRecord, profiles: &[ContainerProfile], 
     add("Any shared container".into(), ContainerTarget::AnyShared);
     add("Own container".into(), ContainerTarget::Dedicated);
     for profile in profiles.iter().filter(|p| is_windows_vm_profile(p) == windows) {
-        add(profile.label.clone(), ContainerTarget::Assigned(profile.id.clone()));
+        // The menu has the name "Container", so the name of the profile needs no such ending.
+        let label = profile.label.strip_suffix(" Container").unwrap_or(&profile.label);
+        add(label.into(), ContainerTarget::Assigned(profile.id.clone()));
     }
     PopUp(shared, &format!("app:target:{}", app.id), "Container", choices);
 }
@@ -1091,7 +1093,11 @@ fn network_page(props: &SystemViewProps, shared: &Shared) {
                 "Address {}, router {}, {} Mbit/s, {}, MAC {}",
                 iface.ip, iface.gw, iface.speed_mbps, iface.driver, iface.mac
             );
-            rows.row(format!("{} ({})", iface.kind, iface.name), detail, move || Badge(state.into(), color));
+            let mut name = format!("{} ({})", iface.kind, iface.name);
+            if let Some(first) = name.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            rows.row(name, detail, move || Badge(state.into(), color));
         }
     });
 

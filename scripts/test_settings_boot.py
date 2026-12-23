@@ -22,7 +22,7 @@ PAGES = {
     "displays": "Displays",
     "triage": "Diagnostics",
 }
-WINDOW = "System Settings"
+OWNER = "desktop:system"
 
 
 def wait(check, message, timeout=20):
@@ -41,7 +41,7 @@ def exercise(port, capture):
         return d.get("/config")
 
     def labels():
-        return [c["label"] for c in d.controls() if c["window"].endswith(WINDOW)]
+        return [c["label"] for c in d.controls() if c["owner"] == OWNER]
 
     def page(name):
         d.press(tag=f"settings:{name}")

@@ -34,6 +34,11 @@ impl Picture {
         }
     }
 
+    /// Width of each size, the largest one first.
+    pub fn sides(&self) -> Vec<u32> {
+        self.sizes.iter().map(ImageBitmap::width).collect()
+    }
+
     pub fn is_same(&self, other: &Self) -> bool {
         self.sizes[0].pixels() == other.sizes[0].pixels()
     }

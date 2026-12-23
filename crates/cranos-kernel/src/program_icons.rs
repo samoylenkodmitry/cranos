@@ -32,16 +32,31 @@ struct Shelf {
     wanted: Vec<Key>,
     /// Times of the next looks.
     looks: Vec<u64>,
+    /// The last look could not read an image.
+    failed: bool,
     changed: bool,
 }
 
-static SHELF: SpinMutex<Shelf> =
-    SpinMutex::new(Shelf { pictures: BTreeMap::new(), wanted: Vec::new(), looks: Vec::new(), changed: false });
+static SHELF: SpinMutex<Shelf> = SpinMutex::new(Shelf {
+    pictures: BTreeMap::new(),
+    wanted: Vec::new(),
+    looks: Vec::new(),
+    failed: false,
+    changed: false,
+});
 
 /// Reads the pictures again, because the catalog or an image changed.
 pub fn look_again() {
     let now = crate::cpu::now_nanos();
     SHELF.lock().looks = LOOKS_NS.map(|wait| now + wait).to_vec();
+}
+
+/// Looks once more after a failed look. The launcher calls this when it opens.
+pub fn retry() {
+    let mut shelf = SHELF.lock();
+    if core::mem::take(&mut shelf.failed) && shelf.looks.is_empty() {
+        shelf.looks.push(0);
+    }
 }
 
 /// Reads one picture. Returns `true` at the end of a look that found a change.
@@ -59,13 +74,18 @@ pub fn step() -> bool {
                 shelf.pictures.retain(|key, _| keys.contains(key));
                 shelf.changed |= shelf.pictures.len() != before;
                 shelf.wanted = keys;
+                shelf.failed = false;
             }
             return core::mem::take(&mut shelf.changed);
         };
         key
     };
     let file = crate::ext4::read_container_app_file(&format!("vol0:/cranos/{}.img", key.0), &format!("{}.icon", key.1));
-    let picture = file.map(|file| file.and_then(|file| Picture::from_file(&file)));
+    let picture = match file {
+        Ok(Some(file)) => Picture::from_file(&file).map(Some).ok_or(()),
+        Ok(None) => Ok(None),
+        Err(_) => Err(()),
+    };
     let mut shelf = SHELF.lock();
     match picture {
         Ok(Some(new)) => {
@@ -76,7 +96,7 @@ pub fn step() -> bool {
         }
         Ok(None) => shelf.changed |= shelf.pictures.remove(&key).is_some(),
         // The picture stays until a look succeeds.
-        Err(_) => {}
+        Err(()) => shelf.failed = true,
     }
     false
 }

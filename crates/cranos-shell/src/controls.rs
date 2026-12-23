@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use cranpose::prelude::*;
 
-use crate::icons::{Symbol, SymbolView};
+use crate::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use crate::shell::text_width;
 use crate::theme::{metric, palette, radius, size, space, strong, text};
 
@@ -387,6 +387,17 @@ pub fn Group(content: impl Fn() + 'static) {
 /// Row of a group: name and explanation on the left, controls on the right.
 #[composable]
 pub fn GroupRow(title: String, detail: String, trailing: impl Fn() + 'static) {
+    LeadingRow(None, title, detail, trailing);
+}
+
+/// Row of a group for a program, with its icon on the left.
+#[composable]
+pub fn ProgramRow(icon: AppIcon, title: String, detail: String, trailing: impl Fn() + 'static) {
+    LeadingRow(Some(icon), title, detail, trailing);
+}
+
+#[composable]
+fn LeadingRow(icon: Option<AppIcon>, title: String, detail: String, trailing: impl Fn() + 'static) {
     let p = palette();
     let trailing = Rc::new(trailing);
     Row(
@@ -395,6 +406,9 @@ pub fn GroupRow(title: String, detail: String, trailing: impl Fn() + 'static) {
             .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
+            if let Some(icon) = icon.clone() {
+                AppIconView(icon, 32.0, String::new());
+            }
             let (title, detail) = (title.clone(), detail.clone());
             Column(
                 Modifier::empty().weight(1.0),

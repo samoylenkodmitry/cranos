@@ -614,6 +614,7 @@ impl DesktopState {
 
     pub fn open_launcher(&mut self) {
         self.launcher = Some(crate::launcher::LauncherState::default());
+        crate::program_icons::retry();
     }
 
     pub fn toggle_clipboard(&mut self) {

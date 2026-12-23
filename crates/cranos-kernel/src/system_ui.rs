@@ -527,18 +527,8 @@ pub fn SystemWindowView(
                                                     );
                                                 }
                                                 let ps_tog = ps_w.clone();
-                                                let trimmed_cmd =
-                                                    a_tog.command.trim().trim_matches('"').trim();
-                                                let is_host_volume = trimmed_cmd
-                                                    .split_once(':')
-                                                    .is_some_and(|(drive, _)| {
-                                                        drive.len() != 1
-                                                            || !drive.as_bytes()[0]
-                                                                .is_ascii_alphabetic()
-                                                    });
                                                 let can_use_wine = a_tog.steam_app_id.is_some()
-                                                    || trimmed_cmd.starts_with('/')
-                                                    || is_host_volume
+                                                    || a_tog.uses_host_path()
                                                     || a_tog
                                                         .library_root
                                                         .as_deref()

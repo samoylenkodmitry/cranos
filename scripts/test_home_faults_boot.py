@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Reset the NVMe controller below a Linux guest with a saved home.
+
+own   The home is a volume on its own disk. The guest writes past its page cache and sends no flush.
+      Then the controller reports a fatal status. The fsync of the guest must fail.
+boot  One disk holds the EFI system partition, the guest image and a folder home. The controller
+      reports a fatal status while the guest saves files.
+
+After the reset a new guest must read the old file and each confirmed file. It must save a new file.
+The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels. It
+does not replace a run on hardware.
+"""
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).with_name("linux_app")))
+
+import build as linux_build
+from cranos_ctl import CranosClient
+from make_guest_volume import create
+from make_usb_image import build_image
+from test_disk_faults_boot import Machine, Watch
+from test_pooled_vfs_boot import NET_CFG, build_data_disk, build_initrd, build_storage_initrd
+from test_task_boot import probe
+
+MIB = 1 << 20
+SECTOR = 512
+FOLDER = "/vol0/homes/work"
+HEADER = r"""#!/bin/bash
+report() { echo "REPORT $*" | tr "\n\047" "  " >&2; exit 3; }
+cd "$HOME" || report "no home"
+"""
+# One home belongs to one program. The program finds its step from the files in the home. It writes
+# one line to its error output. The kernel log shows this line after the exit.
+PROGRAM = HEADER + r"""
+if [ ! -e old ]; then
+  yes old | head -c 100000 > old && head -c 1048576 /dev/zero > new && sync old new
+  report "prepared sync=$?"
+elif [ -e tried ]; then
+  yes old | head -c 100000 | cmp -s - old && old=same
+  n=0; while yes "$n" | head -c 100000 | cmp -s - "save$n"; do n=$((n+1)); done
+  echo again > again && sync again; report "checked old=$old found=$n save=$?"
+fi
+echo > tried && sync tried || report "no marker"
+%s
+"""
+FAULTS = {
+    # The file keeps its place on the disk. The direct write reaches the drive without a flush. The
+    # kernel shows no report of a guest with a lost write. The guest ends early only after an error.
+    "own": """dd if=/dev/zero of=new bs=1M count=1 oflag=direct conv=notrunc,fsync status=none; sleep 7
+yes new | dd of=new bs=1M count=1 iflag=fullblock oflag=direct conv=notrunc status=none || report "no write"
+sleep 7; sync new && sleep 100; exit 3""",
+    "boot": """n=0
+while [ $n -lt 200 ] && error=$({ yes "$n" | head -c 100000 > "save$n" && sync "save$n"; } 2>&1); do
+  n=$((n+1)); sleep 0.1; done
+report "saved=$n $error\"""",
+}
+
+
+def build_app_image(out, case):
+    with tempfile.TemporaryDirectory(prefix="cranos-home-", dir=out.parent) as directory:
+        temp = Path(directory)
+        tree = temp / "tree"
+        image = linux_build.Image(tree)
+        image.base(temp)
+        source = Path(__file__).with_name("linux_app") / "vfs_ro.c"
+        subprocess.run(["cc", "-O2", str(source), "-o", temp / "vfs_ro"], check=True)
+        image.binary(temp / "vfs_ro", "vfs_ro")
+        image.write("etc/cran-vfs-ro-v1", "1\n")
+        for command in ("cmp", "dd", "head", "sleep", "sync", "tr", "yes"):
+            image.binary(f"/usr/bin/{command}")
+        image.write("apps/files.sh", PROGRAM % FAULTS[case])
+        (tree / "apps/files.sh").chmod(0o755)
+        files = sum(path.stat().st_size for path in tree.rglob("*") if path.is_file())
+        with out.open("xb") as file:
+            file.truncate((files + max(128 * MIB, files // 4)) // MIB * MIB + MIB)
+        subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, out], check=True)
+
+
+def partition(image):
+    table = json.loads(subprocess.check_output(["sfdisk", "-J", image], text=True))
+    first = table["partitiontable"]["partitions"][0]
+    return first["start"] * SECTOR, first["size"] * SECTOR
+
+
+def join(out, *images):
+    """Puts the first partition of each image on one disk."""
+    kinds = ("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+    at, table = MIB, "label: gpt\n"
+    for image, kind in zip(images, kinds):
+        start, size = partition(image)
+        table += f"start={at // SECTOR}, size={size // SECTOR}, type={kind}\n"
+        subprocess.run(["dd", f"if={image}", f"of={out}", "bs=1M", "conv=sparse,notrunc", "status=none",
+                        "iflag=skip_bytes,count_bytes", "oflag=seek_bytes",
+                        f"skip={start}", f"count={size}", f"seek={at}"], check=True)
+        at += (size + MIB - 1) // MIB * MIB
+    with out.open("r+b") as file:
+        file.truncate(at + MIB)
+    subprocess.run(["sfdisk", "-q", out], input=table, text=True, check=True)
+
+
+def check_system_partition(image, files):
+    start, size = partition(image)
+    with image.open("rb") as file:
+        file.seek(start)
+        data = file.read(size)
+    for path in files:
+        assert path.read_bytes() in data, f"{path.name} changed on the EFI system partition"
+    copy = image.with_suffix(".fat")
+    copy.write_bytes(data)
+    report = subprocess.run(["fsck.vfat", "-n", copy], capture_output=True, text=True).stdout
+    # CranOS does not keep the free cluster count when it creates a file.
+    known = r"fsck.fat |Free cluster summary wrong|  Auto-correcting|Leaving filesystem unchanged|$"
+    faults = [line for line in report.splitlines()[:-1] if not re.match(known, line)]
+    assert " files, " in report and not faults, report
+
+
+class Test:
+    def __init__(self, client, machine, log):
+        self.client, self.machine, self.log = client, machine, log
+
+    def get(self, path):
+        return json.loads(self.client.get(path, timeout=60)[0])
+
+    def post(self, path, body):
+        return json.loads(self.client.post_json(path, body, timeout=60)[1])
+
+    def wait(self, what, seconds, condition):
+        end = time.monotonic() + seconds
+        while not (found := condition()):
+            assert time.monotonic() < end, f"no {what}"
+            time.sleep(0.05)
+        return found
+
+    def reports(self):
+        return re.findall(r"vm_log='REPORT (.*?) files ended with", self.log.read_text(errors="replace"))
+
+    def start(self):
+        self.known = len(self.reports())
+        reply = self.post("/vr/menu/request", dict(action="run", id="cranos.open", subject="linux:0"))
+        assert "Starting" in reply["notice"], reply
+
+    def finish(self):
+        line = self.wait("report of the guest", 60, lambda: self.reports()[self.known:])[0].strip()
+        print("  guest:", line, flush=True)
+        self.wait("end of the guest", 20, lambda: not self.get("/vm/window")["active"])
+        return line
+
+    def run(self):
+        self.start()
+        return self.finish()
+
+    def stats(self):
+        devices = self.machine.call("query-blockstats")
+        found = next(d["stats"] for d in devices if d["qdev"] and "disk" in d["qdev"].split("/"))
+        return found["wr_bytes"], found["flush_operations"]
+
+    def break_controller(self):
+        disk = self.machine.devices()["disk"]
+        with self.machine.paused():
+            command = self.machine.config(disk, 4) & 0xFFFF
+            self.machine.config(disk, 4, command & ~4)
+
+    def recovered(self):
+        self.wait("reset", 20, lambda: "ready after a reset" in self.log.read_text(errors="replace"))
+        print("  driver: ready after a reset", flush=True)
+
+    def storage(self, action):
+        self.client.post_json(f"/storage/service/{action}", {}, timeout=60)
+        state = "ready" if action == "start" else "stopped"
+        self.wait(f"{state} storage service", 60, lambda: self.get("/storage/service")["state"] == state)
+
+
+def own(test):
+    test.start()
+    # The guest writes 1 MiB twice. The journal is quiet before the second write.
+    first = test.stats()[0]
+    test.wait("first write", 30, lambda: test.stats()[0] >= first + MIB)
+    time.sleep(3)
+    written, flushes = test.stats()
+    now = test.wait("second write", 20, lambda: (now := test.stats())[0] >= written + MIB and now)
+    test.break_controller()
+    print(f"  disk: {(now[0] - written) // 1024} KiB written, {now[1] - flushes} flushes", flush=True)
+    assert now[1] == flushes, "the guest sent a flush before the fault"
+    test.recovered()
+    lost = "'Files' failed: Linux home write failed"
+    test.wait("error in the guest", 20, lambda: lost in test.log.read_text(errors="replace"))
+    test.wait("end of the guest", 20, lambda: not test.get("/vm/window")["active"])
+    print("  guest: sync failed", flush=True)
+
+
+def boot(test):
+    test.start()
+    first = test.stats()[0]
+    test.wait("saved files", 30, lambda: test.stats()[0] >= first + MIB)
+    test.break_controller()
+    test.recovered()
+    report = test.finish()
+    saved = int(re.search(r"saved=(\d+)", report)[1])
+    assert 0 < saved < 200 and "rror" in report, report
+    # The storage guest keeps its volume read-only after the error. A restart mounts it again.
+    test.storage("stop")
+    test.storage("start")
+    return saved
+
+
+def run(case, args, tmp):
+    build_initrd(tmp / "CRANOSBL.CPO")
+    build_storage_initrd(tmp / "STORAGE.CPO")
+    build_app_image(tmp / "homes.img", case)
+    build_data_disk(tmp / "homes.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
+    home = create(tmp / "home.img", 128) if case == "own" else f"dir:{FOLDER}"
+    (tmp / "LINUX.CFG").write_text(f"homes files+home={home} Files\n")
+    files = {name: tmp / name for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")}
+    build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG,
+                extra_esp_files=[(name, str(path)) for name, path in files.items()])
+    endpoint = tmp / "monitor"
+    devices = ["-qmp", f"unix:{endpoint},server=on,wait=off"]
+    if case == "own":
+        image, model, device = tmp / "esp.img", tmp / "data.img", "nvme"
+        devices += ["-drive", f"id=home,if=none,format=raw,file={tmp / 'home.img'}",
+                    "-device", "nvme,id=disk,drive=home,serial=HOME"]
+    else:
+        image, model, device = tmp / "all.img", None, "nvme,id=disk"
+        join(image, tmp / "esp.img", tmp / "data.img")
+
+    def exercise(port):
+        client = CranosClient("127.0.0.1", port)
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(60)
+            sock.connect(str(endpoint))
+            with sock.makefile("rb") as stream:
+                test = Test(client, Machine(sock, stream), tmp / "serial.log")
+                test.post("/vr/desktop/grant", {})
+                if case == "boot":
+                    test.storage("start")
+                assert test.run() == "prepared sync=0"
+                watch = Watch(port)
+                saved = own(test) if case == "own" else boot(test)
+                report = test.run()
+                watch.active = False
+                assert "old=same" in report and "save=0" in report, report
+                assert int(re.search(r"found=(\d+)", report)[1]) >= (saved or 0), "a confirmed file is lost"
+                catalog = client.get("/esp/read?path=/EFI/CRANOS/LINUX.CFG", timeout=20)[0]
+                assert (tmp / "LINUX.CFG").read_text() in catalog.decode(), catalog
+                print(f"  the desktop answered within {watch.longest:.2f} s", flush=True)
+                assert watch.error is None and watch.longest < 1, (watch.error, watch.longest)
+
+    try:
+        probe(tmp, image, model_disk=model, extra_devices=devices, esp_device=device, exercise=exercise,
+              memory_mib=8192, cpus=8)
+    finally:
+        shutil.copyfile(tmp / "serial.log", args.capture / f"{case}.log")
+    check_system_partition(image, [args.efi, *files.values()])
+
+
+CASES = {"own": own, "boot": boot}
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for option in ("efi", "app-kernel", "storage-kernel", "capture"):
+        parser.add_argument("--" + option, required=True, type=Path)
+    parser.add_argument("--case", choices=CASES, action="append", help="run only this case")
+    args = parser.parse_args()
+    args.capture.mkdir(parents=True, exist_ok=True)
+    for case in args.case or CASES:
+        print("case", case, flush=True)
+        with tempfile.TemporaryDirectory(prefix="cranos-home-") as directory:
+            run(case, args, Path(directory))
+        print("PASS", case, flush=True)

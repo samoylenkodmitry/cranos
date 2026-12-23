@@ -744,6 +744,7 @@ def parse_args(argv=None):
 
 def finalize_runtime_caches(tree: Path, sysroot: Path = Path("/")) -> None:
     """Compile or copy post-install GLib/GDK/GTK runtime caches missing from `pacman -Ql`."""
+    linux_build.Image(tree).window_buttons()
     schemas_dir = tree / "usr/share/glib-2.0/schemas"
     compiled_schemas = schemas_dir / "gschemas.compiled"
     if schemas_dir.is_dir() and not compiled_schemas.exists() and any(schemas_dir.glob("*.gschema.xml")):

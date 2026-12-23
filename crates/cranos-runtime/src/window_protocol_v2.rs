@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::focus_contract::{HostWindowId, ModalScope, WindowKind, is_v2_focus_eligible};
-use crate::surface::{BUTTON, CTL, FOCUS, KEY, MOTION, RESIZE, TICK, WHEEL};
+use crate::surface::{BUTTON, CTL, FOCUS, KEY, KEYBOARD, MOTION, RESIZE, TICK, WHEEL};
 
 /// Feature probe magic returned by `HC_SURFACE_META(rbx=1<<63, rcx=1)` (`"CWM\x02"`).
 pub const WM_V2_MAGIC: u64 = 0x4357_4D02;
@@ -1141,7 +1141,7 @@ impl WindowSurfaceTableV2 {
     pub const fn is_known_event_kind(kind: u16) -> bool {
         matches!(
             kind,
-            MOTION | BUTTON | KEY | WHEEL | RESIZE | FOCUS | TICK | CTL | CLOSE_REQUEST | POINTER_LEAVE
+            MOTION | BUTTON | KEY | WHEEL | RESIZE | FOCUS | TICK | CTL | CLOSE_REQUEST | POINTER_LEAVE | KEYBOARD
         )
     }
 

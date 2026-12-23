@@ -5305,7 +5305,7 @@ fn kernel_main(
                                 format!("Disabling {name}...")
                             };
                             if let Some(e) = save_err {
-                                format!("{base} (ESP save warning: {e})")
+                                format!("{base}. This choice was not saved: {e}")
                             } else {
                                 base
                             }

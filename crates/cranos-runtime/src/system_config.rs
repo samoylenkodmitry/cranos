@@ -329,6 +329,9 @@ pub struct SystemConfig {
     pub hotkeys_custom: bool,
     pub profiles: Vec<ContainerProfile>,
     pub apps: Vec<AppRecord>,
+    /// Lines of the file whose keys this version does not know. A newer version wrote them.
+    /// They go back into the file unchanged.
+    pub unknown: Vec<String>,
 }
 
 /// Canonical container identity key matching `linux_app::Entry` uniqueness semantics.
@@ -540,6 +543,7 @@ impl SystemConfig {
     pub fn remove_profile(&mut self, id: &str) -> bool {
         let before = self.profiles.len();
         self.profiles.retain(|p| p.id != id);
+        self.forget_unknown_fields("profile.", id);
         self.profiles.len() != before
     }
 
@@ -562,7 +566,17 @@ impl SystemConfig {
     pub fn remove_app(&mut self, id: &str) -> bool {
         let before = self.apps.len();
         self.apps.retain(|a| a.id != id);
+        self.forget_unknown_fields("app.", id);
         self.apps.len() != before
+    }
+
+    /// A field that stays in the file would bring its removed record back.
+    fn forget_unknown_fields(&mut self, table: &str, id: &str) {
+        self.unknown.retain(|line| {
+            let key = line.split('=').next().unwrap_or_default().trim();
+            let record = key.strip_prefix(table).and_then(|rest| rest.rsplit_once('.'));
+            record.is_none_or(|(owner, _)| owner != id)
+        });
     }
 
     pub fn set_boot_on_start(&mut self, app: BootApp, enabled: bool) -> Result<bool, &'static str> {
@@ -657,8 +671,8 @@ impl SystemConfig {
             if self.audio.mic_enabled { "on" } else { "off" },
             self.audio.mic_source.as_str(),
         );
-        // An older system rejects a file with a key that it does not know, so the file names
-        // the look only after a change.
+        // A system from before the look rejects a file with a key that it does not know, so the
+        // file names the look only after a change.
         let usual = DesktopLook::default();
         if self.look.appearance != usual.appearance {
             body.push_str(&format!("desktop.appearance={}\n", self.look.appearance.as_str()));
@@ -747,9 +761,13 @@ impl SystemConfig {
         }
         encode_profiles(&self.profiles, &mut body)?;
         encode_apps(&self.apps, &mut body)?;
+        for line in &self.unknown {
+            body.push_str(line);
+            body.push('\n');
+        }
         let payload = body.as_bytes();
         if 12 + payload.len() > MAX_BYTES {
-            return Err("system config exceeds ESP size limit");
+            return Err("the settings file is full");
         }
         let crc = crc32_ieee(payload);
         let mut out = Vec::with_capacity(12 + payload.len());
@@ -759,6 +777,8 @@ impl SystemConfig {
         Ok(out)
     }
 
+    /// Reads the file. An unknown key keeps its line in [`Self::unknown`]. A known key with a bad
+    /// value is an error.
     pub fn decode(raw: &[u8]) -> Result<Self, &'static str> {
         if raw.len() < 12 || raw.len() > MAX_BYTES {
             return Err("system config size out of bounds");
@@ -864,10 +884,12 @@ impl SystemConfig {
                 }
                 _ if key.starts_with("intent.") => {
                     let rest = &key["intent.".len()..];
-                    let (mime_str, verb_str) =
-                        rest.rsplit_once('.').ok_or("malformed intent config key")?;
-                    let media = MediaType::parse_mime(mime_str).ok_or("unknown intent MIME type")?;
-                    let verb = IntentVerb::parse(verb_str).ok_or("unknown intent verb")?;
+                    let Some((media, verb)) = rest.rsplit_once('.').and_then(|(mime, verb)| {
+                        Some((MediaType::parse_mime(mime)?, IntentVerb::parse(verb)?))
+                    }) else {
+                        cfg.unknown.push(String::from(raw_line));
+                        continue;
+                    };
                     let target = IntentTarget::parse(value)?;
                     if cfg
                         .intents
@@ -886,14 +908,10 @@ impl SystemConfig {
                     });
                 }
                 _ if key.starts_with("boot_app.") => {
-                    if value != "on" {
-                        return Err("invalid boot_app value");
-                    }
                     let rest = &key["boot_app.".len()..];
-                    let app = if let Some(id) = rest.strip_prefix("builtin.") {
-                        BootApp::Builtin(
-                            BuiltinBootApp::parse(id).ok_or("unknown builtin boot app")?,
-                        )
+                    let builtin = rest.strip_prefix("builtin.").and_then(BuiltinBootApp::parse);
+                    let app = if let Some(app) = builtin {
+                        BootApp::Builtin(app)
                     } else if let Some(ckey) = rest.strip_prefix("container.") {
                         if !valid_container_key(ckey) {
                             return Err("invalid boot app container key");
@@ -905,8 +923,12 @@ impl SystemConfig {
                         }
                         BootApp::App(String::from(aid))
                     } else {
-                        return Err("malformed boot_app config key");
+                        cfg.unknown.push(String::from(raw_line));
+                        continue;
                     };
+                    if value != "on" {
+                        return Err("invalid boot_app value");
+                    }
                     if cfg.boot_apps.iter().any(|existing| existing == &app) {
                         return Err("duplicate boot-on-start app");
                     }
@@ -966,12 +988,17 @@ impl SystemConfig {
                     cfg.hotkeys.push(binding);
                 }
                 _ if key.starts_with("profile.") => {
-                    decode_profile_field(&mut cfg.profiles, &key["profile.".len()..], value)?;
+                    let field = &key["profile.".len()..];
+                    if !decode_profile_field(&mut cfg.profiles, field, value)? {
+                        cfg.unknown.push(String::from(raw_line));
+                    }
                 }
                 _ if key.starts_with("app.") => {
-                    decode_app_field(&mut cfg.apps, &key["app.".len()..], value)?;
+                    if !decode_app_field(&mut cfg.apps, &key["app.".len()..], value)? {
+                        cfg.unknown.push(String::from(raw_line));
+                    }
                 }
-                _ => return Err("unknown system config key"),
+                _ => cfg.unknown.push(String::from(raw_line)),
             }
         }
         cfg.vr.validate()?;

@@ -882,7 +882,7 @@ pub fn CranosApp(handle: UiHandle) {
                             AppId::Models => {
                                 format!("{} GGUF | {}", models_ws.len(), gstat_ws)
                             }
-                            AppId::Triage => String::from("Storage, Network, Displays & Hardware"),
+                            AppId::Triage => String::new(),
                             AppId::Terminal => String::from("CranScript & Ring-3 Sandbox"),
                             AppId::Guest => crate::live_window::subtitle(),
                             AppId::ComposeApp => crate::compose_rt::active_app_name(),

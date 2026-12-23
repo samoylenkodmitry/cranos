@@ -5500,6 +5500,9 @@ static void touch_marker(const char *path) {
         close(fd);
 }
 
+/* Image.compositor() writes etc/cran-restored-windows-v1 only when this marker is present in the binary. */
+__attribute__((used)) static const char RESTORED_WINDOWS_MARKER[] = "cran-restored-windows-v1";
+
 // Shows a window again. Its parent comes first, because the desktop refuses a window whose parent
 // it does not know.
 static void show_again(struct surface_state *s, int depth) {

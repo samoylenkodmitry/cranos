@@ -41,6 +41,7 @@ static VkResult fake_status(void) {
 
 static CranosWindowMetaV2 recorded_metas[32];
 static unsigned recorded_meta_count;
+static uint64_t first_known_token;
 static uint64_t next_test_host_token = 700;
 static int old_desktop;
 // The pictures of the windows in their order.
@@ -56,6 +57,8 @@ static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64
             recorded_metas[recorded_meta_count++] = *m;
         if (m->op == CRANOS_META_OP_MAP)
             return next_test_host_token++;
+        if (m->host_token < first_known_token)
+            return UINT64_MAX;
         return old_desktop && m->op > CRANOS_META_OP_ACK_CONFIGURE ? UINT64_MAX : 0;
     }
     if (op == CRANOS_HC_WINDOW_PRESENT_V2 && shown_count < 16)
@@ -994,8 +997,13 @@ static void check_v2_size_answers(void) {
     assert(shown_count == 1 && shown[0].request == 11);
 
     // A restored guest gets a new table of windows. An old number would answer a new request.
+    first_known_token = next_test_host_token;
     present_cached_canvas(&srv);
     assert(shown_count >= 2 && !shown[shown_count - 1].request);
+    // The second signal of a restore finds the window in the table.
+    uint32_t known = s->local_win_id;
+    present_cached_canvas(&srv);
+    assert(s->local_win_id == known);
     assert(!next_answer(s, wide));
     serial = ask_size(s, 10, 128, 64);
     xdg_surface_ack(client, s->xdg_surface, serial);

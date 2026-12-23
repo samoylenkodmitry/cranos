@@ -5568,9 +5568,13 @@ static void present_cached_canvas(struct server_state *srv) {
             if (s->parent || s->is_cursor)
                 continue;
             if ((s->xdg_toplevel && window_ready(s)) || (s->xdg_popup && s->mapped)) {
-                s->v2_mapped = 0;
-                s->host_token = 0;
-                s->commit_seq = 0;
+                /* Two signals follow each other after a restore, and a checkpoint has no new table.
+                 * A window that the desktop knows keeps its number. */
+                if (!s->v2_mapped || wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0) == UINT64_MAX) {
+                    s->v2_mapped = 0;
+                    s->host_token = 0;
+                    s->commit_seq = 0;
+                }
                 wm_v2_present_window(s);
             }
         }

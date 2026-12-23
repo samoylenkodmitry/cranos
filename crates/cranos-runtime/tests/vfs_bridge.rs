@@ -4,7 +4,7 @@ use cranos_runtime::vfs_bridge::{
     STATUS_EACCES, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_EXDEV,
     STATUS_OK, ScopedVfsTarget, ServicePath, VFS_MAGIC, VFS2_MAGIC, Vfs2Request, VfsDirEntry, VfsRequest,
     VfsStatFs, decode_request, decode_request_v2, decode_request_with_max, encode_reply,
-    map_guest_vfs_path, pack_readdir_page, parse_host_path, resolve_scoped_access,
+    join_host_subpath, map_guest_vfs_path, pack_readdir_page, parse_host_path, resolve_scoped_access,
     resolve_scoped_path, resolve_scoped_rename, sanitize_grant_display_name, unpack_readdir_page,
 };
 
@@ -505,4 +505,24 @@ fn a_guest_cannot_replace_its_granted_folder() {
         assert!(rename("/home/x", "/mounts/games/x").is_ok());
     }
     assert!(access("/home/x").entry_path().is_ok());
+}
+
+#[test]
+fn a_shared_boot_volume_keeps_the_http_token() {
+    for host_path in ["/esp", "/esp/EFI", "/esp0/EFI/cranos", "/vfat1", "/vfat1/EFI/cranos", "/data/EFI/cranos"] {
+        let mount = ContainerMount { alias: "boot".into(), host_path: host_path.into(), mode: MountMode::ReadWrite };
+        mount.validate().unwrap();
+        let base = parse_host_path(host_path).unwrap();
+        let rest: Vec<&str> = ["EFI", "cranos"]
+            .into_iter()
+            .skip(host_path.split('/').filter(|part| ["EFI", "cranos"].contains(part)).count())
+            .collect();
+        let open = |name| join_host_subpath(&base, &[rest.as_slice(), &[name]].concat());
+        assert_eq!(open("token"), Err(STATUS_EACCES), "{host_path}");
+        assert_eq!(open("TOKEN.BAK"), Err(STATUS_EACCES), "{host_path}");
+        assert!(open("NET.CFG").is_ok(), "{host_path}");
+    }
+    assert_eq!(map_guest_vfs_path("/esp0/EFI/cranos/token"), Err(STATUS_EACCES));
+    let path = ContainerMount { alias: "t".into(), host_path: "/esp/EFI/cranos/token".into(), mode: MountMode::ReadOnly };
+    assert!(path.validate().is_err());
 }

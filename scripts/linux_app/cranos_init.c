@@ -96,7 +96,6 @@ struct cranos_init_cfg {
     const char *wl_pid_path;
     const char *app_pid_path;
     const char *mode_marker_path;
-    const char *chrome_open_handler_path;
     const char *xvfb_bin;
     const char *x11_bin;
     const char *bash_bin;
@@ -135,7 +134,6 @@ static const struct cranos_init_cfg PROD_CFG = {
     .wl_pid_path = "/tmp/cranos-wl.pid",
     .app_pid_path = "/tmp/cranos-app.pid",
     .mode_marker_path = "/tmp/cranos-init.mode",
-    .chrome_open_handler_path = "/tmp/cranos-chrome-open.sh",
     .xvfb_bin = "/usr/bin/Xvfb",
     .x11_bin = "/mnt/x11",
     .bash_bin = "/usr/bin/bash",
@@ -1395,11 +1393,6 @@ static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const c
     setenv("GDK_BACKEND", "wayland", 1);
     unsetenv("DISPLAY");
 
-    if (strcmp(prog, "chrome") == 0 && !env_nonempty("CRANOS_OPEN_HANDLER") &&
-        cfg->chrome_open_handler_path && cfg->chrome_open_handler_path[0]) {
-        setenv("CRANOS_OPEN_HANDLER", cfg->chrome_open_handler_path, 1);
-    }
-
     const char *xdg_run = getenv("XDG_RUNTIME_DIR");
     if (!xdg_run || !xdg_run[0]) xdg_run = cfg->run_dir;
 
@@ -1526,17 +1519,25 @@ static int run_session_only(const struct cranos_init_cfg *cfg, const char *prog)
     return run_native_x11_session(cfg, prog);
 }
 
+/* The package data decides if a program can take one more file after its start. Matches launch.sh. */
+static void export_open_handler(const struct cranos_init_cfg *cfg, const char *prog) {
+    char takes_files[320], handler[320], app[320];
+    snprintf(takes_files, sizeof(takes_files), "%s/apps/%s.open", cfg->mnt_dir, prog);
+    snprintf(handler, sizeof(handler), "%s/open_again.sh", cfg->mnt_dir);
+    if (!path_is_reg_file(takes_files) || access(handler, X_OK) != 0) return;
+    snprintf(app, sizeof(app), "%s/apps/%s.sh", cfg->mnt_dir, prog);
+    setenv("CRANOS_OPEN_HANDLER", handler, 1);
+    setenv("CRANOS_OPEN_APP", app, 1);
+}
+
 /* Hands off an eligible non-zygote session, optionally via live-snap and/or venus-output. */
 static int launch_native_session_handoff(
     const struct cranos_init_cfg *cfg,
     const char *prog,
     int use_wayland
 ) {
-    if (use_wayland && strcmp(prog, "chrome") == 0 && !env_nonempty("CRANOS_OPEN_HANDLER") &&
-        cfg->chrome_open_handler_path && cfg->chrome_open_handler_path[0]) {
-        /* Export before cranos_snap_wait --live-session so restore open-target dispatch sees it. */
-        setenv("CRANOS_OPEN_HANDLER", cfg->chrome_open_handler_path, 1);
-    }
+    /* cranos_snap_wait and the display process read these two variables. */
+    export_open_handler(cfg, prog);
 
     int use_live_snap = env_eq_one("CRANOS_LIVE_SNAP") &&
                         !env_eq_one("CRANOS_SNAPSHOT_PREPARE") &&

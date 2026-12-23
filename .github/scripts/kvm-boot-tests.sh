@@ -35,6 +35,7 @@ desktop() {
   boot settings "${efi[@]}" --capture "$tmp/settings"
   boot local_time "${efi[@]}" --capture "$tmp/local-time"
   boot keyboard "${efi[@]}" --capture "$tmp/keyboard"
+  boot text_fields "${efi[@]}" --capture "$tmp/text-fields"
   boot installer_readiness "${efi[@]}"
   boot launch_failure_notice "${efi[@]}"
 }

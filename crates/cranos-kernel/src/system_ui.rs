@@ -20,14 +20,16 @@ use cranos_runtime::audio::{AudioConfig, MicSource, OutputSink};
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::gpu_protocol::displays::{Connector, DisplayInventory, Mode};
-use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
 use cranos_runtime::guest_keyboard::GuestLayouts;
+use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
+use cranos_runtime::intent::MediaType;
 use cranos_runtime::keyboard::{Layout, MAX_LAYOUTS};
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
 use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
     BootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, STORE_PATH, SystemConfig, container_key,
 };
+use cranos_runtime::text_edit::TextEdit;
 use cranos_runtime::time_zone::{ClockStyle, Zone};
 use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use cranos_shell::appearance::LookPicker;
@@ -147,8 +149,15 @@ pub struct SystemViewProps {
     pub wifi_saved: Vec<WifiSavedProfileSummary>,
     pub wifi_ui: WifiUiSnapshot,
     pub audio: crate::audio::AudioUiSnapshot,
-    pub active_input: InputTarget,
+    /// Field that gets the keys, and its text cursor.
+    pub input: (InputTarget, TextEdit),
     pub hotkey_recording_id: Option<String>,
+}
+
+impl SystemViewProps {
+    fn cursor_in(&self, field: InputTarget) -> Option<TextEdit> {
+        (self.input.0 == field).then_some(self.input.1)
+    }
 }
 
 /// Callback that changes the container in the editor.
@@ -432,6 +441,33 @@ fn apps_page(props: &SystemViewProps, shared: &Shared) {
         .partition(|a| a.source == AppSource::Linux);
     windows.sort_by_key(|a| u8::from(a.backend != AppBackend::Windows11Vm));
     let profiles = Rc::new(profiles);
+
+    SectionTitle("Default Programs".into());
+    let sh = Rc::clone(shared);
+    Group(move || {
+        let rows = Rows::default();
+        for (name, tag, media) in [
+            ("Web addresses", "default:web", MediaType::WebLink),
+            ("Mail addresses", "default:mail", MediaType::MailLink),
+        ] {
+            let found = crate::links::resolve(media);
+            let detail = if found.candidates.is_empty() { "No program for them is installed." } else { "" };
+            let sh = Rc::clone(&sh);
+            rows.row(name, detail, move || {
+                let choices: Vec<_> = found
+                    .candidates
+                    .iter()
+                    .map(|c| {
+                        let change = ConfigChange::SetIntent { media, verb: found.verb, target: c.target.clone() };
+                        choice(c.label.clone(), c.target == found.default, act(&sh, UiAction::UpdateConfig(change)))
+                    })
+                    .collect();
+                if !choices.is_empty() {
+                    PopUp(&sh, tag, name, choices);
+                }
+            });
+        }
+    });
 
     SectionTitle(format!("Linux Apps ({})", linux.len()));
     let (sh, profs, cfg) = (Rc::clone(shared), Rc::clone(&profiles), props.cfg.clone());
@@ -898,7 +934,7 @@ fn container_page(d: &ContainerEditorDraft, props: &SystemViewProps, shared: &Sh
         button(&sh, "container:save", "Save", ButtonKind::Primary, UiAction::SaveContainerDraft);
     });
     let (dr, sh) = (d.clone(), Rc::clone(shared));
-    let typing = props.active_input == InputTarget::ContainerLabel;
+    let typing = props.cursor_in(InputTarget::ContainerLabel);
     Group(move || {
         let rows = Rows::default();
         let (label, sh2) = (dr.label.clone(), Rc::clone(&sh));
@@ -1245,21 +1281,20 @@ fn wifi_state(props: &SystemViewProps, shared: &Shared) {
 /// Form for a network. The snapshot holds the length of the password only.
 fn wifi_join(props: &SystemViewProps, shared: &Shared) {
     SectionTitle("Join a Network".into());
-    let (form, input, sh) = (props.wifi_ui.clone(), props.active_input, Rc::clone(shared));
+    let (form, sh) = (props.wifi_ui.clone(), Rc::clone(shared));
+    let [name, password] = [InputTarget::WifiSsid, InputTarget::WifiPassphrase].map(|field| props.cursor_in(field));
     Group(move || {
         let rows = Rows::default();
         let (sh2, ssid) = (Rc::clone(&sh), form.ssid_input.clone());
         rows.row("Network name", "", move || {
             let focus = edit(&sh2, |s| s.desktop.active_input = InputTarget::WifiSsid);
-            let focused = input == InputTarget::WifiSsid;
-            TextField("wifi:ssid".into(), None, ssid.clone(), "Name".into(), focused, Modifier::empty().width(260.0), focus);
+            TextField("wifi:ssid".into(), None, ssid.clone(), "Name".into(), name, Modifier::empty().width(260.0), focus);
         });
         if !form.open_network {
             let (sh2, dots) = (Rc::clone(&sh), "•".repeat(form.passphrase_len));
             rows.row("Password", "", move || {
                 let focus = edit(&sh2, |s| s.desktop.active_input = InputTarget::WifiPassphrase);
-                let focused = input == InputTarget::WifiPassphrase;
-                TextField("wifi:password".into(), None, dots.clone(), "Password".into(), focused, Modifier::empty().width(260.0), focus);
+                TextField("wifi:password".into(), None, dots.clone(), "Password".into(), password, Modifier::empty().width(260.0), focus);
             });
         }
         rows.switch("wifi:open", "Network without a password", "", form.open_network, edit(&sh, |s| {
@@ -1331,7 +1366,7 @@ fn wifi_networks(props: &SystemViewProps, shared: &Shared) {
 fn installer_page(props: &SystemViewProps, shared: &Shared) {
     title(SystemTab::Installer, || {});
     let (query, sh) = (props.installer_query.clone(), Rc::clone(shared));
-    let focused = props.active_input == InputTarget::InstallerQuery;
+    let focused = props.cursor_in(InputTarget::InstallerQuery);
     let searching = props.installer.searching;
     Row(
         Modifier::empty().fill_max_width(),

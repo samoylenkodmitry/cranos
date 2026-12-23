@@ -1,8 +1,9 @@
 use cranos_runtime::intent::{
-    IntentTarget, IntentVerb, MediaType, NativeHandler, describe_binary_preview, resolve_intent,
-    sanitize_open_filename,
+    IntentTarget, IntentVerb, KEPT_OPEN_NS, KeptOpen, MediaType, NativeHandler, describe_binary_preview, resolve_intent,
+    resolve_intent_for_kind, resolve_media, sanitize_open_filename,
 };
 use cranos_runtime::linux_app::parse as parse_catalog;
+use cranos_runtime::program_types::{Opens, ProgramTypes};
 use cranos_runtime::system_config::SystemConfig;
 
 #[test]
@@ -195,4 +196,118 @@ fn describes_binary_headers_without_garbled_utf8() {
     assert!(text.contains("image/png (Image)"));
     assert!(text.contains("1920 x 1080 px"));
     assert!(text.contains("Header Hex:"));
+}
+
+fn container(key: &str) -> IntentTarget {
+    IntentTarget::Container { key: String::from(key) }
+}
+
+#[test]
+fn the_package_of_a_program_decides_what_it_opens() {
+    // No name in this catalog tells what the program does. "webcam" looks like a browser.
+    let catalog = parse_catalog(
+        b"one alpha Alpha\n\
+          two beta Beta\n\
+          three webcam Camera\n\
+          four gamma+web Gamma\n\
+          five audacious Old Player\n",
+    )
+    .unwrap();
+    let programs = [
+        ProgramTypes::new("one", "alpha", Some(
+            "application/vnd.oasis.opendocument.text\napplication/msword\ntext/plain\n",
+        )),
+        ProgramTypes::new("two", "beta", Some("audio/x-flac\n  image/png \nBAD\nno-slash\na/b/c\n/x\n")),
+        ProgramTypes::new("three", "webcam", None),
+        ProgramTypes::new("four", "gamma", Some("x-scheme-handler/https\ntext/html\n")),
+    ];
+    assert_eq!(programs[1].opens, Opens::Types(vec!["audio/x-flac".into(), "image/png".into()]));
+    let open = |path: &str| resolve_intent_for_kind(path, false, None, None, &[], &catalog, &programs);
+    let place = |res: &cranos_runtime::intent::IntentResolution, key: &str| {
+        res.candidates.iter().position(|c| c.target == container(key)).unwrap()
+    };
+
+    // An office document opens in the program that lists it. Before it had no program at all.
+    for name in ["letter.odt", "letter.docx", "LETTER.DOC"] {
+        assert_eq!(open(name).default, container("one/alpha"), "{name}");
+    }
+    assert_eq!(open("table.ods").default, IntentTarget::Native(NativeHandler::FilesPreview));
+
+    // The listed type wins against the name of an old image.
+    let flac = open("song.flac");
+    assert_eq!(flac.default, container("two/beta"));
+    assert!(place(&flac, "five/audacious") < place(&flac, "one/alpha"));
+    // An old image without data keeps its guess.
+    assert_eq!(resolve_intent("song.flac", None, None, &[], &catalog).default, container("five/audacious"));
+
+    // A program that takes no file stays at the end of the list.
+    let html = open("page.html");
+    assert_eq!(place(&html, "three/webcam"), html.candidates.len() - 1);
+    assert_eq!(place(&html, "four/gamma"), 3);
+    // Source code is plain text for the package.
+    let code = open("main.rs");
+    assert!(place(&code, "one/alpha") < place(&code, "two/beta"));
+}
+
+#[test]
+fn a_link_goes_only_to_a_program_that_opens_its_scheme() {
+    let catalog = parse_catalog(
+        b"one alpha+web Alpha\n\
+          two beta Beta\n\
+          three gamma+web Gamma\n\
+          old chrome+web Chrome\n\
+          mail post Post\n",
+    )
+    .unwrap();
+    let https = "x-scheme-handler/https\nx-scheme-handler/http\n";
+    let programs = [
+        ProgramTypes::new("one", "alpha", Some("text/html\n")),
+        // This browser has no network permission.
+        ProgramTypes::new("two", "beta", Some(https)),
+        ProgramTypes::new("three", "gamma", Some(https)),
+        ProgramTypes::new("mail", "post", Some("x-scheme-handler/mailto\n")),
+    ];
+    let keys = |media, bindings: &[_]| {
+        let res = resolve_media(media, None, bindings, &catalog, &programs);
+        (res.default.clone(), res.candidates.iter().map(|c| c.target.encode().unwrap()).collect::<Vec<_>>())
+    };
+
+    let (default, all) = keys(MediaType::WebLink, &[]);
+    assert_eq!(default, container("three/gamma"));
+    assert_eq!(all, ["container:three/gamma", "native:web", "container:old/chrome"]);
+    assert_eq!(keys(MediaType::MailLink, &[]), (container("mail/post"), vec!["container:mail/post".into()]));
+
+    // The person chooses the browser. The choice stays after a restart.
+    let mut cfg = SystemConfig::default();
+    cfg.set_intent_binding(MediaType::WebLink, IntentVerb::View, container("old/chrome")).unwrap();
+    let cfg = SystemConfig::decode(&cfg.encode().unwrap()).unwrap();
+    assert_eq!(keys(MediaType::WebLink, &cfg.intents).0, container("old/chrome"));
+
+    // A saved choice does not give the network to a program without permission.
+    let mut cfg = SystemConfig::default();
+    cfg.set_intent_binding(MediaType::WebLink, IntentVerb::View, container("two/beta")).unwrap();
+    let (default, all) = keys(MediaType::WebLink, &cfg.intents);
+    assert_eq!(default, container("three/gamma"));
+    assert!(!all.iter().any(|key| key == "container:two/beta"));
+
+    // Without a browser the desktop shows the text itself. Without a mail program nothing opens.
+    let none = resolve_media(MediaType::WebLink, None, &[], &[], &[]);
+    assert_eq!(none.default, IntentTarget::Native(NativeHandler::WebReader));
+    assert!(resolve_media(MediaType::MailLink, None, &[], &[], &[]).candidates.is_empty());
+}
+
+#[test]
+fn a_program_from_kept_memory_has_five_seconds_after_it_runs_again() {
+    let mut open = KeptOpen::file("note.txt");
+    // A slow restore counts for nothing.
+    assert!(!open.is_awake() && !open.is_lost(u64::MAX));
+    open.wake(1_000);
+    open.wake(9_000);
+    assert!(open.is_awake());
+    assert!(!open.is_lost(1_000 + KEPT_OPEN_NS - 1));
+    assert!(open.is_lost(1_000 + KEPT_OPEN_NS));
+    let text = "Letters came back as you left it and cannot open note.txt. Quit it, then open the file again.";
+    assert_eq!(open.lost_text("Letters"), text);
+    let text = "Reader came back as you left it and cannot open the address. Quit it, then open the address again.";
+    assert_eq!(KeptOpen::address().lost_text("Reader"), text);
 }

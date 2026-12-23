@@ -93,6 +93,7 @@ def types_with_each_layout(d):
     d.state(clipboard_open=True)
     d.tap("ctrl", "shift", "v")
     d.state(clipboard_open=False)
+    d.field(lambda: (d.type("fsd"), d.tap("ctrl", "a"), d.type("b")), "и")
     print("PASS Shortcuts work while a layout without Latin letters is active", flush=True)
 
     d.tap(*SWITCH)
@@ -103,6 +104,8 @@ def types_with_each_layout(d):
     d.tap(*SWITCH)
     d.state(keyboard_layout="fr")
     d.field("qwerty;[u", "azertymû")
+    # The French A is on the key of the US Q.
+    d.field(lambda: (d.type("asd"), d.tap("ctrl", "q"), d.type("e")), "e")
     print("PASS German and French letters, AltGr and dead keys", flush=True)
 
     d.tap("caps_lock")

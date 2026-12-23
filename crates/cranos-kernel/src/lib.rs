@@ -1115,22 +1115,43 @@ fn show_chat(s: &mut UiShared) {
     s.notify();
 }
 
-/// True when the built-in window in front reads `key` for its text field or for the list of Files.
-/// Cranpose would move its own focus with an arrow key. It would press the control of the last
-/// click with Enter or Space.
-/// A control that shows the ring of the keyboard focus still gets its keys.
-fn window_reads_key(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> bool {
+/// Who gets a key that a person pressed.
+#[derive(PartialEq)]
+enum KeyReader {
+    /// The built-in window in front, for its text field or for the list of Files.
+    Window,
+    /// The control or the window that has the focus of Cranpose.
+    Cranpose,
+    Nobody,
+}
+
+/// Finds the reader of `key`.
+///
+/// Cranpose would move its own focus with an arrow key. It would press the control of the last click
+/// with Return or Space. A click can remove a row, and the next row then takes the place of the
+/// control. So these keys press a control only while it shows the ring of the keyboard focus. The
+/// Tab key brings the ring.
+fn key_reader(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> KeyReader {
+    if cranpose_ui::keyboard_focus_visible() {
+        return KeyReader::Cranpose;
+    }
     let input = s.desktop.active_input;
+    let typing = input != desktop::InputTarget::None;
+    let presses = matches!(key, KeyCode::Enter | KeyCode::Char(' '));
+    if s.desktop.has_popover() {
+        return match (presses, typing) {
+            (false, _) => KeyReader::Cranpose,
+            (true, true) => KeyReader::Window,
+            (true, false) => KeyReader::Nobody,
+        };
+    }
     let in_front = |id| ui.active_window_state().is_some_and(|state| desktop_apps::is_builtin_window_state(id, state));
     let reads = match key {
         KeyCode::Tab => input == desktop::InputTarget::EditorBody,
-        KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Char(' ') if s.desktop.is_focused(desktop::AppId::Files) => true,
-        _ => input != desktop::InputTarget::None,
+        KeyCode::Up | KeyCode::Down if s.desktop.is_focused(desktop::AppId::Files) => true,
+        _ => presses || typing,
     };
-    reads
-        && !s.desktop.has_popover()
-        && !cranpose_ui::keyboard_focus_visible()
-        && s.desktop.focused().is_some_and(in_front)
+    if reads && s.desktop.focused().is_some_and(in_front) { KeyReader::Window } else { KeyReader::Cranpose }
 }
 
 fn is_builtin_window(id: desktop::AppId, title: &str, state: Option<cranpose::WindowState>) -> bool {
@@ -4478,10 +4499,16 @@ fn kernel_main(
                     continue;
                 }
             }
+            let reader = match ev {
+                InputEvent::KeyDown { key, .. } => key_reader(&ui, &shared.borrow(), key),
+                _ => KeyReader::Cranpose,
+            };
             let routed = match ev {
-                InputEvent::KeyDown { key, ctrl, alt, .. } if window_reads_key(&ui, &shared.borrow(), key) => {
+                InputEvent::KeyDown { key, shift, ctrl, alt } if reader == KeyReader::Window => {
+                    ui.set_modifiers(Modifiers { shift, ctrl, alt, meta: ui.modifiers().meta });
                     RoutedInput::UnhandledKeyDown { key, ctrl, alt }
                 }
+                InputEvent::KeyDown { .. } if reader == KeyReader::Nobody => RoutedInput::Consumed(false),
                 _ => route_host_input(
                     &mut ui,
                     ev,

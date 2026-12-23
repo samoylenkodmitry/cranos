@@ -37,9 +37,17 @@ The host gives each authorized process its own output handle. The Intel HDA driv
 
 A native process with the same audio grant can submit STREAM with 1 to 2400 frames. The input format matches PLAY. A successful call appends all samples. BUSY leaves the queue unchanged. STOP or process exit releases that source. The older PLAY operation retains its exclusive short clip contract. It returns BUSY during streaming. Legacy system sounds can still interrupt DMA.
 
-The [mixer](../crates/cranos-runtime/src/audio/mixer.rs) accepts up to eight sources. Each queue holds 160 ms. The process handle or the Linux application instance and surface identify the owner. A closed guest cannot write to a new guest in the same slot. The mixer adds each channel in 32 bits and clamps the result to signed 16 bits. A gap contributes silence. The HDA summary counts underruns once per interrupted source until samples resume.
+The [mixer](../crates/cranos-runtime/src/audio/mixer.rs) accepts up to eight sources. Each queue holds 160 ms. The process handle or the Linux application instance and surface identify the owner. A closed guest cannot write to a new guest in the same slot. The mixer adds each channel in 32 bits and clamps the result to signed 16 bits. A gap contributes silence.
 
-The desktop poll reads the HDA link position and clears consumed frames. It queues at most 50 ms of mixed audio ahead of that position. An individual stop can leave that much sound in the shared buffer. The last stop clears the buffer on the next poll. The device parks after 200 ms of silence. A poll stall longer than a full DMA lap (about 2.73 s) can repeat samples before recovery. The next poll restarts the stream in that case. Device removal and physical playback still need hardware tests.
+A new source joins the mix with 20 ms of samples in its queue, or 60 ms after its first sound. The silence before the first sound does not count. A Linux guest delivers up to 16 ms of audio at once, so the reserve covers the pauses between its timer ticks. An interrupted source waits for the same reserve. One interruption therefore makes one gap and one count in `underruns`. The other sources continue.
+
+A source can run late while another one has samples in its queue. The mixer waits for it until the device has less than 20 ms of audio left. Then the late source leaves the mix and the others fill the buffer. The late source comes back with its whole lead after one gap of up to 40 ms. A shorter gap would restore less lead and lead to more gaps.
+
+The [player](../crates/cranos-runtime/src/audio/player.rs) reads the HDA link position and clears consumed frames. It keeps up to 50 ms of mixed audio ahead of that position. The desktop poll moves this clock. Each packet from a Linux guest moves it too, on the core that runs the guest. Playback of a guest continues while a long task blocks the desktop core, such as the memory snapshot of another guest. A native process runs on the desktop core and has no such cover beyond the 50 ms.
+
+A guest that waits for its disk has no such cover either. The desktop core serves the disks of the guests, so a blocked desktop core can stop all CPUs of a guest during a read. The launch of an application then silences another one that still loads its files. An emulator run showed gaps of up to 166 ms.
+
+An individual stop can leave 50 ms of sound in the shared buffer. The last stop clears the buffer on the next poll. The device parks after 200 ms of silence. A stall of both clocks longer than a full DMA lap (about 2.73 s) can repeat samples. The next poll restarts the stream in that case. Device removal and physical playback still need hardware tests.
 
 The [stream test](../scripts/test_audio_boot.py) records two native processes in one boot. The first saves a file while both play. The test checks both tones through a buffer wrap. It then checks the remaining tone after one exit and silence after both exits. A new process reads the saved pitch.
 
@@ -48,11 +56,36 @@ python3 scripts/test_audio_boot.py --efi dist/cranos.efi \
     --app dist/stream.elf --stream --capture dist/stream-test
 ```
 
+## Status
+
+`GET /audio` and the `system` tools report the output. `output` is `none` without a device, `idle` or `playing`. `underruns` counts the interruptions of all sources since the boot. `dropped_frames` counts the frames of guests that met a full queue. Each entry of `active_streams` has its own `underruns` and `dropped_frames`. The settings window shows the same values in the device line.
+
 ## Linux producers
 
 The [Linux installer](linux-window.md#speaker-output) can grant local output. Linux mixes applications within one guest through ALSA dmix and snd-aloop. The unprivileged capture process submits up to 240 frames per call. VMMCALL 0xc4a00011 takes a page-aligned writable user pointer in RBX and a byte length in RCX. RAX returns accepted bytes, zero for a full queue or UINT64_MAX for an invalid request. The writer drops a whole period on backpressure. It makes at most four attempts when page translation fails.
 
-The single-vCPU and SMP handlers derive the binding from the calling VM. The kernel copies samples into its queue. It retains no guest pointer. A guest with a headset route keeps its existing transport. The speaker mixer does not forward streams to the headset. The native recording test covers the common output path. The ALSA capture test uses the null device and replaces VMMCALL. A full Linux guest test requires AMD SVM.
+The single-vCPU and SMP handlers derive the binding from the calling VM. The kernel copies samples into its queue. It retains no guest pointer. The native recording test covers the common output path. The ALSA capture test uses the null device and replaces VMMCALL.
+
+The [guest test](../scripts/test_audio_guests_boot.py) needs AMD SVM, or KVM with nested SVM. It records two Linux guests with different tones on the two channels. Both play through a series of file saves for longer than one DMA lap. The second guest stops. In a second run it resets its virtual machine. The first tone must continue both times. The output must stop after the last exit. The option `--chrome` plays the second tone with Web Audio in Chrome.
+
+```sh
+python3 scripts/linux_app/build.py --out apps.img --calculator --audio KERNEL_VERSION
+python3 scripts/test_audio_guests_boot.py --efi dist/cranos.efi --image apps.img \
+    --kernel /boot/vmlinuz-linux-lts --initrd dist/CRANOSBL.CPO --capture dist/guest-test --chrome
+```
+
+## Output route
+
+| Route | Speakers | Headset |
+| --- | --- | --- |
+| Auto | without a connected headset | with a connected headset |
+| Speakers | yes | no |
+| Headset | no | yes |
+| Both | yes | yes |
+
+The mixer renders each frame once. The headset receives a copy of the frames that enter the speaker buffer. A route without speakers has no device clock. It consumes the queues in real time. A muted output does the same without a render. The [route test](../crates/cranos-runtime/tests/audio_player.rs) sends numbered frames through a model of the device. No output repeats a frame, also after a change of the route. The change drops up to 50 ms from the speaker buffer.
+
+All programs of one guest share one capture process. A guest of a VR game uses it as well. The launcher starts no second reader of the loopback device.
 
 ## Headset playback
 

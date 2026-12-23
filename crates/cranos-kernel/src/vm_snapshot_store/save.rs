@@ -33,6 +33,9 @@ use sha2::{Digest, Sha256};
 
 /// One step hashes this many bytes and gives them to the disk. This takes less than a millisecond.
 const PIECE: usize = 512 * 1024;
+/// A flush of some GiB can take longer than the limit of a flush. A flush after so many blocks of 2 MiB
+/// stays short.
+const FLUSH_CHUNKS: usize = 128;
 /// The store can open late, for example when the storage service must start first.
 const OPEN_LIMIT_NS: u64 = 30_000_000_000;
 /// The expected time for 1 MiB before the first measurement.
@@ -178,7 +181,7 @@ async fn write(copy: Copy) -> Result<(), String> {
         place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
 
     let chunks = manifest.chunks.iter_mut().zip(&snap.chunk_frames).zip(&offsets);
-    for ((chunk, &(_, frame)), &offset) in chunks {
+    for (i, ((chunk, &(_, frame)), &offset)) in chunks.enumerate() {
         // The snapshot keeps the frame until the end of this job, and nobody writes into it.
         let data = unsafe { core::slice::from_raw_parts(frame as *const u8, chunk.byte_len as usize) };
         let mut hash = Sha256::new();
@@ -188,6 +191,9 @@ async fn write(copy: Copy) -> Result<(), String> {
         }
         chunk.sha256 = hash.finalize().into();
         DONE_MIB.fetch_add(data.len() as u64 >> 20, Ordering::Relaxed);
+        if (i + 1).is_multiple_of(FLUSH_CHUNKS) {
+            out.flush().await?;
+        }
     }
     out.write(place, &header(&manifest)?.0).await?;
     out.flush().await?;

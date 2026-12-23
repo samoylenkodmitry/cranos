@@ -481,7 +481,7 @@ pub fn release_kept_guest_frames(chunks: &[(usize, u64)]) {
 /// Memory that a new guest can get.
 pub fn free_guest_ram_bytes() -> usize {
     let used = MODEL_ARENA_USED.load(Ordering::Acquire);
-    guest_ram().as_ref().map_or(0, |pool| pool.free_frames_above(used) * FRAME_2M)
+    guest_ram().as_ref().map_or(0, |pool| pool.free_frames(used) * FRAME_2M)
 }
 
 /// Actual reserved guest RAM bytes across contiguous leases, sparse demand frames, and quarantine.

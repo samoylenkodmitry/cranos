@@ -20,7 +20,10 @@ WIN_RE = re.compile(r'"([^"]+)"@\((-?\d+),(-?\d+),(\d+)x(\d+),d=(\d+),v=(\d+)\)'
 POPOVER_TITLES = {
     "__launcher",
     "__quick_settings",
-    "__clipboard",
+    "__clipboard_manager",
+    "__system_menu",
+    "__app_menu",
+    "__window_menu",
     "__container_menu",
     "__tray_menu",
     "__app_menubar",
@@ -29,6 +32,7 @@ POPOVER_TITLES = {
     "__windows_launches",
     "__windows_temp_disk",
     "__toast",
+    "__dock_label",
 }
 
 
@@ -137,8 +141,9 @@ def exercise_desktop(client, log_path, capture):
     assert app("metrics", one)["published"], one
     print("PASS Shift+F10 and F10 leave the native app running", flush=True)
     c_one, c_two = (d.center(d.control(tag=f"dock:run:{item['handle']}")) for item in (one, two))
-    px_one = crop_bmp(bmp_dups, c_one[0] - 32, c_one[1] - 20, 64, 40)
-    px_two = crop_bmp(bmp_dups, c_two[0] - 32, c_two[1] - 20, 64, 40)
+    # The crop holds the icon alone, so a neighbor cannot make the difference.
+    px_one = crop_bmp(bmp_dups, c_one[0] - 23, c_one[1] - 23, 46, 46)
+    px_two = crop_bmp(bmp_dups, c_two[0] - 23, c_two[1] - 23, 46, 46)
     assert px_one != px_two, "Identically named native processes rendered identical dock buttons"
     print("PASS duplicate native process names render distinct dock badges", flush=True)
 
@@ -233,14 +238,13 @@ def exercise_narrow(client, log_path, capture):
     height = abs(height)
     assert width <= 1024 and height <= 768, (width, height)
 
-    # 1. Stress-test all 7 dynamic built-in windows + 2 running native processes (13 total) on narrow screen.
+    # 1. Open all 7 built-in windows outside the dock and 10 native processes on a narrow screen.
     for name in ("guest", "triage", "terminal", "editor", "kiwix", "web", "apps"):
         d.post("/desktop", {"action": "open", "app": name})
-    first, second = [a for a in app("list") if a["kind"] == "Process"]
-    one = app("open", first)
-    two = app("open", second)
-    presented(one)
-    presented(two)
+    running = [app("open", a) for a in app("list") if a["kind"] == "Process"]
+    for item in running:
+        presented(item)
+    one, two = [item for item in running if item["name"] == "Example"]
     d.post("/desktop", {"action": "open", "app": "files"})
     wait_host(
         log_path,
@@ -251,7 +255,7 @@ def exercise_narrow(client, log_path, capture):
 
     # Each item is in the dock or in the popover of its overflow button, never in both.
     items = {f"dock:{name}" for name in d.get("/desktop")["dock_apps"]}
-    items |= {f"dock:run:{item['handle']}" for item in (one, two)}
+    items |= {f"dock:run:{item['handle']}" for item in running}
     dock = {c["tag"]: c for c in d.controls(window="", clickable=True) if c["tag"].startswith("dock:")}
     assert all(c["x"] >= 0 and c["x"] + c["w"] <= width for c in dock.values()), dock
     hidden = {tag.replace("dock:", "more:", 1) for tag in items - dock.keys()}
@@ -260,43 +264,29 @@ def exercise_narrow(client, log_path, capture):
     _, wins = wait_host(
         log_path,
         lambda _, ws: any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
-        "dock overflow popover open (13 items)",
+        "dock overflow popover open",
     )
     ov = next(w for w in wins if w["title"] == "__dock_overflow" and w["v"] == 1)
     assert 0 <= ov["x"] and ov["x"] + ov["w"] <= width, (ov, width)
     assert 0 <= ov["y"] and ov["y"] + ov["h"] <= height, (ov, height)
-    d.screen("narrow-overflow-13")
-    rows = [c["tag"] for c in d.controls(window="__dock_overflow", clickable=True)]
-    assert set(rows) <= hidden and rows, (rows, hidden)
-
-    # A narrower dock can put both native processes below the visible part of the popover.
-    # Close built-in windows until the row of ONE.ELF is in reach.
+    d.screen("narrow-overflow")
+    rows = [c["tag"] for c in d.controls(window="__dock_overflow", clickable=True, reachable=True)]
+    assert sorted(rows) == sorted(hidden), (rows, hidden)
     row = f"more:run:{one['handle']}"
-    closing = ["kiwix", "web", "apps", "editor", "terminal", "triage", "guest"]
-    while not d.controls(tag=row, reachable=True):
-        d.post("/desktop", {"action": "close", "app": closing.pop(0)})
-        d.post("/desktop", {"action": "open", "app": "files"})
-        wait_host(
-            log_path,
-            lambda _, ws: (top_normal(ws) or {}).get("title") == "Files & Search"
-            and not any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
-            "Files on top after closing a built-in window (narrow)",
-        )
-        d.press(tag="dock:more")
-        d.screen("narrow-overflow-native")
 
     # Click the overflowed native process row inside __dock_overflow -> raises obscured ONE.ELF!
     d.press(tag=row)
     wait_host(
         log_path,
         lambda _, ws: (top_normal(ws) or {}).get("title") == "Example"
-        and top_normal(ws)["x"] == 100
         and not any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
-        "overflow click raised obscured ONE.ELF and closed overflow popover",
+        "overflow click raised a native window and closed overflow popover",
     )
+    front = next(c["owner"] for c in d.controls(clickable=True) if c["window"])
+    assert front == f"app:{one['surface']}", (front, one)
     print(f"PASS {width}x{height} narrow display dock overflow popover reachable and raises obscured native process", flush=True)
-    app("stop", one)
-    app("stop", two)
+    for item in running:
+        app("stop", item)
 
 
 def exercise_two_guests(client, log_path, capture):
@@ -472,6 +462,20 @@ def main():
         )
         narrow_tmp = tmp / "narrow"
         narrow_tmp.mkdir()
+        # Eight more programs stand before ONE and TWO, so both go to the overflow list.
+        crowd = [f"FILL{n}.ELF" for n in range(8)]
+        manifest = narrow_tmp / "APPS.TXT"
+        manifest.write_text("".join(f"{name} Program {n}\n" for n, name in enumerate(crowd))
+                            + "ONE.ELF Example\nTWO.ELF Example\n")
+        image = narrow_tmp / "esp.img"
+        build_image(
+            str(args.efi),
+            str(image),
+            None,
+            extra_esp_files=[("APPS.TXT", str(manifest))] + files[1:]
+            + [(name, str(args.app)) for name in crowd],
+            net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3",
+        )
         probe(
             narrow_tmp,
             image,

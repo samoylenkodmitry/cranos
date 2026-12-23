@@ -1623,7 +1623,7 @@ fn overflow_menu(shared: &Shared, plan: &DockPlan, d: &DesktopState) -> Vec<Menu
 #[composable]
 pub fn Wallpaper(width: f32, height: f32) {
     let look = cranos_shell::theme::appearance();
-    let size = crate::fb::screen_dims();
+    let size = crate::cranpose_services_host::screen_pixels();
     let picture = cranpose::rememberMutableStateOf(|| {
         let pixels = cranos_shell::wallpaper::render(look, size.0, size.1);
         ImageBitmap::from_rgba8(size.0, size.1, pixels).ok()

@@ -318,10 +318,12 @@ fn command(shared: &UiHandle, tag: &str, label: impl Into<String>, change: impl 
     Command::new(label, move || run.run()).tag(tag)
 }
 
-/// Apps that can open the selected file, and the choice of the app that always opens this kind.
-fn open_with(shared: &UiHandle, path: &str, found: &IntentResolution, has_model: bool) -> Vec<MenuItem> {
-    let mut items = vec![MenuItem::Title(String::from("Open With"))];
-    for (index, app) in found.candidates.iter().enumerate() {
+/// Apps that can open the selected file, and the choice of the app that always opens this kind. The
+/// first menu has the apps that fit. One line in it opens the menu with the others.
+fn open_with(shared: &UiHandle, path: &str, found: &IntentResolution, has_model: bool, fits: bool) -> Vec<MenuItem> {
+    let apps = || found.candidates.iter().enumerate().filter(|(_, app)| app.fits == fits);
+    let mut items = vec![MenuItem::Title(String::from(if fits { "Open With" } else { "Open With Another Program" }))];
+    for (index, app) in apps() {
         let action = UiAction::FilesOpenWith { path: String::from(path), target: app.target.clone() };
         let usable = has_model || app.target != IntentTarget::Native(NativeHandler::AiChat);
         items.push(
@@ -330,10 +332,15 @@ fn open_with(shared: &UiHandle, path: &str, found: &IntentResolution, has_model:
                 .into(),
         );
     }
+    if fits && found.candidates.iter().any(|app| !app.fits) {
+        let (path, found) = (String::from(path), found.clone());
+        let others = open_menu(shared, move |shared| open_with(shared, &path, &found, has_model, false));
+        items.push(Command::new("Other Programs...", move || others.run()).tag("files:with:others").into());
+    }
     items.push(MenuItem::Separator);
     items.push(MenuItem::Title(format!("Always Open {} Files With", found.media.category())));
     let (media, verb) = (found.media, found.verb);
-    for (index, app) in found.candidates.iter().enumerate() {
+    for (index, app) in apps() {
         let action = UiAction::FilesSetDefault { media, verb, target: app.target.clone() };
         items.push(
             command(shared, &format!("files:always:{index}"), app.label.clone(), move |s| s.actions.push(action.clone()))
@@ -341,7 +348,7 @@ fn open_with(shared: &UiHandle, path: &str, found: &IntentResolution, has_model:
                 .into(),
         );
     }
-    if found.is_user_override {
+    if fits && found.is_user_override {
         items.push(MenuItem::Separator);
         items.push(
             command(shared, "files:default", "Use the Standard App", move |s| {
@@ -404,7 +411,7 @@ fn preview(state: &FilesUiState, has_model: bool, shared: &UiHandle) -> Option<P
         text: if state.preview_path == path { state.preview_text.clone() } else { String::new() },
         app: found.candidates.iter().find(|c| c.is_default).map_or_else(|| String::from("Choose"), |c| c.label.clone()),
         open: act(shared, open_action(path, is_dir)),
-        other_apps: open_menu(shared, move |shared| open_with(shared, &menu_path, &menu_found, has_model)),
+        other_apps: open_menu(shared, move |shared| open_with(shared, &menu_path, &menu_found, has_model, true)),
     })
 }
 

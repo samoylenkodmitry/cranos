@@ -236,6 +236,39 @@ class Links:
             time.sleep(1)
 
 
+def open_with(run):
+    """The menu of a text file. It shows the programs for text first and the others behind a line."""
+    d = run.d
+
+    def menu(kind="with"):
+        rows = [c for c in d.controls(clickable=True) if c["tag"].startswith(f"files:{kind}:")]
+        return [c["label"] for c in sorted(rows, key=lambda c: c["y"])]
+
+    d.post("/desktop", {"action": "open", "app": "files", "x": 40, "y": 20, "w": 940, "h": 560})
+    d.press(tag="files:place:vol0")
+    x, y = d.center(d.control(tag="files:item:cranos", clickable=True))
+    for _ in range(2):
+        d.post("/input", {"type": "mouse", "action": "click", "x": x, "y": y})
+    d.press(tag="files:item:note.txt")
+    d.press(tag="files:open-with")
+    run.wait("the menu", menu)
+    d.screen("open-with")
+    first = menu()
+    assert first[-1] == "Other Programs..." and {"Letters", "Reader"} < set(first), first
+    assert not {"Sender", "Older reader"} & set(first), first
+    assert set(menu("always")) == set(first[:-1]), menu("always")
+    d.press(tag="files:with:others")
+    run.wait("the second menu", lambda: "Sender" in menu())
+    d.screen("open-with-others")
+    assert sorted(menu()) == sorted(menu("always")) == ["Older reader", "Sender"], menu()
+    run.key("Escape")
+    run.wait("no menu", lambda: not menu())
+    d.press(tag="files:open-with")
+    [letters] = [c for c in d.controls(clickable=True) if c["tag"].startswith("files:with:") and c["label"] == "Letters"]
+    d.click(d.center(letters))
+    print("PASS Open With shows the programs for this type and then the others", flush=True)
+
+
 def kept_memory(run, letters):
     """A closed program comes back from its kept memory and has to open a file."""
     d = run.d
@@ -377,9 +410,11 @@ def current(run):
     run.leave("Older reader")
 
     # A file goes to a program that runs. The program has no network and no question.
-    for number in (1, 2):
-        run.open_file("desktop/letters")
-        letters = run.shows("Letters", number)
+    run.open_file("desktop/letters")
+    run.shows("Letters", 1)
+    open_with(run)
+    letters = run.shows("Letters", 2)
+    d.post("/desktop", {"action": "close", "app": "files"})
     assert len({w["session_surface"] for w in letters.values()}) == 1, letters
     print("PASS a running program got a second file", flush=True)
     kept_memory(run, letters)

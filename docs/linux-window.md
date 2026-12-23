@@ -168,7 +168,7 @@ One home folder is open in one guest at a time. Two guests cannot see the file l
 
 ## Files and links between programs
 
-A program that already runs gets a file or a link in the same session and home. The guest starts the command of the program once more with the new target. The program decides if it opens a tab or one more window. The builder keeps the place of `%f`, `%F`, `%u` or `%U` from the desktop entry of the package. It writes the MIME types of the package into `apps/<program>.open`. The desktop reads them for **Open With** and for links.
+A program that already runs gets a file or a link in the same session and home. The guest starts the command of the program once more with the new target. The program decides if it opens a tab or one more window. The builder keeps the place of `%f`, `%F`, `%u` or `%U` from the desktop entry of the package. It writes the MIME types of the package into `apps/<program>.open`. The desktop reads them for **Open With** and for links. The menu shows the programs that name the type of the file. The line **Other Programs...** opens a second menu with the rest. A program without types stands there too.
 
 A program opens an `http`, `https` or `mailto` address with `xdg-open` or its own system call for links. The [request](../crates/cranos-runtime/src/guest_request.rs) goes from the guest to the desktop. The desktop opens it in the default program for this kind of address. This program can run in another container.
 

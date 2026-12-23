@@ -2,7 +2,7 @@ use core::cell::RefCell;
 
 use cranos_runtime::storage_rpc::{
     FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit,
-    StorageMailboxOps, StorageRpcBroker, VfsMessage,
+    StorageMailboxOps, StorageRpcBroker, VfsMessage, eject_result,
 };
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{PickDecision, PoolScheduler, VcpuKey, YieldOutcome};
@@ -426,4 +426,19 @@ fn pending_dedicated_demand_prevents_pooled_tick_from_stealing_reclaimed_ap_and_
     sched.release_dedicated_demand(1);
     assert_eq!(sched.pending_dedicated_demand(), 0);
     assert_eq!(sched.pool_grow_count(3, 1), 1, "cancelled reclamation must restore AP to pool");
+}
+
+#[test]
+fn an_eject_reports_the_volumes_that_did_not_save() {
+    let reply = |status, names: &str| {
+        Ok(VfsMessage { status, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: names.into() })
+    };
+    assert_eq!(eject_result(reply(STATUS_OK, "")), Ok(()));
+    let error = |answer| eject_result(answer).unwrap_err();
+    assert_eq!(error(reply(STATUS_EIO, "vol0, ntfs1")), "Not every change is saved on: vol0, ntfs1");
+    assert_eq!(error(reply(STATUS_EIO, "")), "A volume did not save every change.");
+    assert!(error(Err(STATUS_EIO)).contains("did not answer"));
+    // The text reaches the screen and a JSON answer.
+    let wild = error(reply(STATUS_EIO, &"\"\n\u{202e}x".repeat(500)));
+    assert!(wild.len() < 200 && !wild.contains(['"', '\n', '\u{202e}']));
 }

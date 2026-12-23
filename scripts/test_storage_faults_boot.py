@@ -4,7 +4,7 @@
 Linux can move a page of the buffer while the storage program is in a hypercall. The first boot does
 that for every page of every frame. The second boot stops the guest while CranOS waits for a reply.
 The third boot uses a disk with a write cache. The disk loses the cache after CranOS reports a clean
-stop. In the fourth boot the disk reports an error for each flush.
+stop. In the fourth boot the disk reports an error for each flush, and the stop must report it.
 
 The host needs KVM with nested AMD SVM and a C compiler with a static libc. Pass the CranOS guest
 kernel. Its virtio_mmio driver is built in.
@@ -89,8 +89,12 @@ def stop_in_a_request(client):
     assert vfs(client, "read", "/vol0/kept")["text"] == "before the stop"
 
 
-def restart(client):
-    client.post_json("/storage/service/stop", {}, timeout=60)
+def restart(client, saved=True):
+    reply = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
+    assert reply["ok"] == saved, reply
+    if not saved:
+        print(f"  the stop reported: {reply['error']}", flush=True)
+        assert "vol0" in reply["error"], reply
     wait_stopped(client)
     start(client)
 
@@ -121,9 +125,20 @@ def fail_flushes(client, disk):
         time.sleep(0.2)
     print(f"  the disk refused a flush, then write {written} failed: {reply['error']}", flush=True)
     disk.fail.clear()
-    restart(client)
+    restart(client, saved=False)
     assert vfs(client, "read", "/vol0/early")["text"] == "before the fault"
     assert vfs(client, "write", "/vol0/later", "after the fault")["ok"]
+    restart(client)
+    # Linux keeps this write in memory, so only the stop can report the fault.
+    disk.fail.add("flush")
+    assert vfs(client, "write", "/vol0/last", "during the fault")["ok"]
+    reply = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
+    print(f"  the stop with a write in memory reported: {reply}", flush=True)
+    assert not reply["ok"] and "vol0" in reply["error"], reply
+    disk.fail.clear()
+    wait_stopped(client)
+    start(client)
+    assert vfs(client, "read", "/vol0/later")["text"] == "after the fault"
 
 
 def main():
@@ -169,7 +184,7 @@ def main():
     if boot("power", lose_power, faults=True):
         print("PASS a file survives a power cut after a clean stop of the storage guest")
     if boot("flush", fail_flushes, faults=True):
-        print("PASS a failed flush ends the writes of the storage guest with an error")
+        print("PASS a failed flush ends the writes of the storage guest, and the stop reports it")
 
 
 if __name__ == "__main__":

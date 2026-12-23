@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, 
 
 use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::guest_user::PageFault;
-use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage};
+use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage, eject_result};
 use cranos_runtime::storage_service::{
     FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, StorageLeaseTable,
 };
@@ -660,16 +660,28 @@ pub fn execute_vfs2_rpc(
 }
 
 /// Flushes all dirty caches and cleanly unmounts every RW filesystem owned by `storage-service`
-/// prior to reboot or shutdown.
-pub fn sync_and_unmount_all() {
+/// prior to reboot or shutdown. The service stops also when a volume did not save every change.
+/// The error is a text for the person.
+pub fn sync_and_unmount_all() -> Result<(), String> {
     let generation = ACTIVE_GEN.load(Ordering::Acquire);
-    if generation == 0 || !SERVICE_READY.load(Ordering::Acquire) {
-        return;
+    if generation == 0 {
+        return Ok(());
+    }
+    if SERVICE_STOPPING.load(Ordering::Acquire) {
+        return Err(String::from("The storage service is stopping already."));
+    }
+    if !SERVICE_READY.load(Ordering::Acquire) {
+        return Err(String::from("The storage service is not ready. Try again in a moment."));
     }
     let _ = LEASES.lock().begin_unmount(generation);
-    let _ = execute_vfs2_rpc("", false, OP_SYNC_UNMOUNT, 0, 0, 0, 0, Vec::new());
+    let reply = execute_vfs2_rpc("", false, OP_SYNC_UNMOUNT, 0, 0, 0, 0, Vec::new());
     SERVICE_STOPPING.store(true, Ordering::Release);
     wake_service_vcpu0();
+    let result = eject_result(reply);
+    if let Err(ref why) = result {
+        crate::kprintln!("[storage] {why}");
+    }
+    result
 }
 
 /// Live snapshot of one physical partition tracked by [`StorageLeaseTable`].

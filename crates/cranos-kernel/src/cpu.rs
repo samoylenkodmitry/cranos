@@ -406,7 +406,8 @@ pub fn calibrate_tsc() -> (u64, &'static str) {
 pub fn reboot() -> ! {
     // Guard against re-entrancy if a fault triggers reboot mid-teardown.
     if !REBOOTING.swap(true, Ordering::AcqRel) {
-        crate::storage_bridge::sync_and_unmount_all();
+        // A volume with an error is in the log. The computer restarts in every case.
+        let _ = crate::storage_bridge::sync_and_unmount_all();
         crate::wifi::shutdown_for_reboot();
         crate::net::shutdown_for_reboot();
         crate::hda::shutdown();

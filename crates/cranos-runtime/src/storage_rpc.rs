@@ -10,10 +10,12 @@
 //!   concurrent sibling vCPU callers without spinning on a lock.
 
 use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::surface::Binding;
-use crate::vfs_bridge::STATUS_EIO;
+use crate::vfs_bridge::{STATUS_EIO, STATUS_OK};
 
 /// Maximum queued storage RPC tickets waiting behind the active in-flight mailbox operation.
 pub const MAX_QUEUED_RPCS: usize = 32;
@@ -33,6 +35,27 @@ pub struct VfsMessage {
     pub aux0: u32,
     pub aux1: u32,
     pub payload: Vec<u8>,
+}
+
+/// Reads the reply of the storage service to `OP_SYNC_UNMOUNT`. The error is a text for the person.
+/// The payload names the volumes with an error. An older service sends no names.
+pub fn eject_result(reply: Result<VfsMessage, i16>) -> Result<(), String> {
+    let Ok(reply) = reply else {
+        return Err(String::from("The storage service did not answer. Some changes may be lost."));
+    };
+    if reply.status == STATUS_OK {
+        return Ok(());
+    }
+    // The service reads file systems that it does not trust, so its text is limited here.
+    let names: String = String::from_utf8_lossy(&reply.payload)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | ' ' | '_' | '-'))
+        .take(120)
+        .collect();
+    if names.is_empty() {
+        return Err(String::from("A volume did not save every change."));
+    }
+    Err(format!("Not every change is saved on: {names}"))
 }
 
 /// Low-level single-slot storage mailbox operations driven exclusively by [`StorageRpcBroker`].

@@ -341,20 +341,43 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
     closedir(d);
 }
 
-static void sync_and_unmount_all(void) {
-    if (g_part_count == 0) {
-        return;
+/* Writes everything to the disk of one volume and unmounts it. Returns 0 or the first error. */
+static int eject(const struct mounted_part *part) {
+    int error = 0;
+    int fd = open(part->mp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    /* sync() reports no error. syncfs() also reports a write that failed earlier. */
+    if (fd < 0 || syncfs(fd) != 0) error = errno;
+    struct statvfs sv;
+    /* Linux makes a file system read-only when its journal cannot reach the disk. */
+    if (error == 0 && part->rw && fstatvfs(fd, &sv) == 0 && (sv.f_flag & ST_RDONLY)) error = EROFS;
+    if (fd >= 0) close(fd);
+    if (umount2(part->mp, 0) != 0) {
+        if (error == 0) error = errno;
+        umount2(part->mp, MNT_DETACH);
+    }
+    return error;
+}
+
+/* Returns 0 or the first error. `failed` gets the names of the volumes with an error. */
+static int sync_and_unmount_all(char *failed, size_t cap) {
+    int first = 0;
+    size_t len = 0;
+    if (cap > 0) failed[0] = '\0';
+    if (g_part_count == 0) return 0;
+    for (int i = 0; i < g_part_count; i++) {
+        int error = eject(&g_parts[i]);
+        if (error == 0) continue;
+        fprintf(stderr, "[storage-svc] %s did not take all its data: %s\n", g_parts[i].vol, strerror(error));
+        if (first == 0) first = error;
+        int wrote = snprintf(failed + len, cap - len, "%s%s", len ? ", " : "", g_parts[i].vol);
+        if (wrote > 0 && (size_t)wrote < cap - len) len += (size_t)wrote;
     }
     sync();
-    for (int i = g_part_count - 1; i >= 0; i--) {
-        if (umount2(g_parts[i].mp, 0) != 0) {
-            umount2(g_parts[i].mp, MNT_DETACH);
-        }
-    }
-    sync();
-    fprintf(stderr, "[storage-svc] cleanly synced and unmounted %d partition(s)\n", g_part_count);
+    fprintf(stderr, "[storage-svc] %s %d partition(s)\n",
+            first ? "unmounted with errors" : "cleanly synced and unmounted", g_part_count);
     fflush(stderr);
     g_part_count = 0;
+    return first;
 }
 
 static int compare_dirent_names(const void *a, const void *b) {
@@ -559,10 +582,12 @@ static int handle_rpc(uint8_t *buf) {
     struct place from, to;
 
     switch (op) {
-    case OP_SYNC_UNMOUNT:
-        sync_and_unmount_all();
-        write_reply_hdr(buf, op, 0, 0, 0, 0, 0, 0);
+    case OP_SYNC_UNMOUNT: {
+        int error = sync_and_unmount_all((char *)pay, 1024);
+        uint32_t names = error ? (uint32_t)strlen((char *)pay) : 0;
+        write_reply_hdr(buf, op, error ? errno_to_status(error) : 0, 0, 0, names, 0, 0);
         return 1; /* request clean exit after sending reply */
+    }
     case OP_RENAME: {
         if (aux0 == 0 || aux0 >= pay_len) {
             write_reply_hdr(buf, op, -EINVAL, 0, 0, 0, 0, 0);
@@ -676,7 +701,8 @@ int main(void) {
         }
     }
 
-    sync_and_unmount_all();
+    char failed[256];
+    (void)sync_and_unmount_all(failed, sizeof(failed));
     vmcall2(HC_SHUTDOWN, 0, 0);
     return 0;
 }

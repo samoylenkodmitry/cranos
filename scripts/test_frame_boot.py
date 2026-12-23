@@ -101,6 +101,8 @@ def exercise(port, capture):
     assert reopened["surface"] != active["surface"] and reopened["run"] == active["run"]
     fresh = wait_for(reopened, 4)
     assert fresh["frames"] - paused["frames"] == fresh["published"]
+    assert 0 < paused["first_turn_ns"] == fresh["first_turn_ns"]
+    assert paused["first_turn_ns"] < paused["last_turn_ns"] < fresh["last_turn_ns"]
     app("stop", reopened)
     assert "retired" in app("metrics", active, fail=True)
     print("PASS moving pixels, timer fault, storage and view retirement", flush=True)

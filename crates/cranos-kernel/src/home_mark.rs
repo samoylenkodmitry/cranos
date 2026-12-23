@@ -1,0 +1,171 @@
+//! Connects the programs with a home folder to the storage service. See
+//! [`cranos_runtime::home_mark`] for the order of the steps.
+
+use alloc::vec::Vec;
+
+use cranos_runtime::home_mark::{
+    Folder, Homes, Kept, Request, STEP_ASK, STEP_FORGET, STEP_WATCH, Save, Start, WATCH_NS, Watch,
+};
+use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
+use cranos_runtime::surface::Binding;
+use cranos_runtime::vfs_bridge::{OP_HOME_MARK, STATUS_ENOSYS};
+
+use crate::storage_bridge;
+use crate::sync::SpinMutex;
+
+static HOMES: SpinMutex<Homes> = SpinMutex::new(Homes::new());
+
+fn submit(request: Request) -> Result<RpcTicket, i16> {
+    if !storage_bridge::marks_homes() {
+        return Err(STATUS_ENOSYS);
+    }
+    let writes = request.step == STEP_WATCH;
+    let message = VfsMessage {
+        status: request.origin as i16,
+        arg0: request.number,
+        arg1: request.step,
+        aux0: 0,
+        aux1: 0,
+        payload: request.folder.path.into_bytes(),
+    };
+    storage_bridge::submit_message(&request.folder.vol, writes, OP_HOME_MARK, message)
+}
+
+/// A lost request is safe. The service keeps a number that no copy has, or it lacks one, and then the
+/// program starts fresh.
+fn send(request: Request) {
+    if let Ok(ticket) = submit(request) {
+        storage_bridge::leave_rpc(ticket);
+    }
+}
+
+/// A running program with a home folder.
+pub struct Lease(Binding);
+
+impl Lease {
+    pub fn open(id: Binding, folder: Folder, label: &str) -> Self {
+        HOMES.lock().open(id, folder, label);
+        Self(id)
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some((request, ticket)) = HOMES.lock().close(self.0) else { return };
+        if let Some(ticket) = ticket {
+            storage_bridge::leave_rpc(ticket);
+        }
+        send(request);
+    }
+}
+
+/// Tells the program to save its memory. A program with a home folder gets the order after the
+/// service watches the folder. Returns false for a program that cannot save.
+pub fn save(surface: u64, exit_after: bool) -> bool {
+    let save = Save { surface, exit_after };
+    let number = getrandom::u64().unwrap_or(0);
+    let step = HOMES.lock().watch(save, number);
+    match step {
+        Watch::Send(request) if number != 0 => {
+            if let Ok(ticket) = submit(request) {
+                HOMES.lock().sent(save, number, ticket, crate::cpu::now_nanos());
+                return true;
+            }
+        }
+        Watch::Wait => return true,
+        _ => {}
+    }
+    order(save)
+}
+
+/// The time that a program can still wait for its order to save.
+pub fn wait_ns() -> u64 {
+    if HOMES.lock().is_waiting() { WATCH_NS } else { 0 }
+}
+
+fn order(save: Save) -> bool {
+    crate::svm_smp::request_app_snapshot_by_surface(save.surface, save.exit_after)
+        || crate::svm::request_single_vcpu_snapshot_by_surface(save.surface, save.exit_after)
+}
+
+/// Gives the waiting orders. Returns the surfaces of programs that should end and cannot save.
+pub fn poll(now_ns: u64) -> Vec<u64> {
+    storage_bridge::pump_left_rpcs();
+    if !HOMES.lock().is_waiting() {
+        return Vec::new();
+    }
+    let orders = HOMES.lock().poll(now_ns, |ticket| {
+        Some(storage_bridge::poll_vfs2_rpc(ticket)?.map_or_else(|status| status, |reply| reply.status))
+    });
+    let mut stuck = Vec::new();
+    for (save, ticket) in orders {
+        if let Some(ticket) = ticket {
+            storage_bridge::leave_rpc(ticket);
+        }
+        if !order(save) && save.exit_after {
+            stuck.push(save.surface);
+        }
+    }
+    stuck
+}
+
+/// The program on this surface stands still and the desktop copies its memory. Returns the number for
+/// the copy, `None` for a program without a home folder and 0 for a worthless copy.
+pub fn keep(surface: u64, exit_after: bool) -> Option<u64> {
+    let kept = HOMES.lock().keep(surface)?;
+    match kept {
+        Kept::Valid(request) => {
+            let number = request.number;
+            send(request);
+            Some(number)
+        }
+        Kept::Worthless(notice) => {
+            crate::kprintln!("[home-mark] surface {surface}: {notice}");
+            if exit_after {
+                crate::zygote_bridge::set_notice(notice);
+            }
+            Some(0)
+        }
+    }
+}
+
+/// Decides before the program starts and before anything touches the folder. `slot` names the copy.
+/// Returns the number that the copy must have. No copy has 0.
+pub async fn start(slot: &str, folder: &Folder, label: &str) -> u64 {
+    let number = crate::vm_snapshot_host::saved_home_seq(slot);
+    let answer = match number {
+        None | Some(0) => None,
+        Some(number) => Some(ask(number, folder).await),
+    };
+    let start = Start::decide(number, answer);
+    if let Some(notice) = start.notice(label) {
+        crate::kprintln!("[home-mark] {notice}");
+        crate::zygote_bridge::set_notice(notice);
+    }
+    match start {
+        Start::Continue(number) => number,
+        _ => 0,
+    }
+}
+
+async fn ask(number: u64, folder: &Folder) -> i16 {
+    let ticket = match submit(request(STEP_ASK, number, folder)) {
+        Ok(ticket) => ticket,
+        Err(status) => return status,
+    };
+    match storage_bridge::wait_for_rpc_async(ticket).await {
+        Ok(reply) => reply.status,
+        Err(status) => status,
+    }
+}
+
+/// The copy with this number is gone.
+pub fn forget(number: u64, folder: &Folder) {
+    if number != 0 {
+        send(request(STEP_FORGET, number, folder));
+    }
+}
+
+fn request(step: u32, number: u64, folder: &Folder) -> Request {
+    Request { step, number, origin: 0, folder: folder.clone() }
+}

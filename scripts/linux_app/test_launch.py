@@ -1969,7 +1969,7 @@ class TestGuestTmpfsScaling(unittest.TestCase):
                 "done\n"
                 "printf '1\\n' > \"$2\"\n"
                 "if (( daemon )); then exit 0; fi\n"
-                "sleep 5\n",
+                "exec sleep 5\n",
                 encoding="utf-8",
             )
             vfs_stub.chmod(0o755)

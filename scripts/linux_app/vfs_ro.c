@@ -1663,7 +1663,7 @@ static int write_ready_file(const char *ready_path) {
         return -1;
     }
     ssize_t wr = write(rfd, "1\n", 2);
-    int saved = errno;
+    int saved = wr < 0 ? errno : EIO;
     close(rfd);
     if (wr != 2) {
         (void)unlink(ready_path);

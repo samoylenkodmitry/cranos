@@ -816,7 +816,7 @@ fn fresh_helper_restart_reconciles_surviving_app_and_resumes_commit_seq_for_firs
             geom_w: 2,
             geom_h: 2,
             opaque_flags: PRESENT_FLAG_OPAQUE,
-            reserved: 0,
+            request: 0,
         };
         assert_eq!(
             table.present(&desc, vec![seq as u8; 16]),
@@ -882,7 +882,7 @@ fn fresh_helper_restart_reconciles_surviving_app_and_resumes_commit_seq_for_firs
         geom_w: 2,
         geom_h: 2,
         opaque_flags: PRESENT_FLAG_OPAQUE,
-        reserved: 0,
+        request: 0,
     };
     assert_eq!(
         table.present(&stale_desc, vec![0x11; 16]),

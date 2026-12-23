@@ -104,7 +104,9 @@ def run(args):
             image = tmp / (label + ".img")
             build_image(str(args.efi), str(image), None, extra_esp_files=files,
                         net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-            probe(tmp, image, model_disk=disk, virtual_clock=True,
+            # A flush waits on host disk I/O. Fast-forwarding an idle TCG
+            # guest can expire its three-second NVMe deadline during that wait.
+            probe(tmp, image, model_disk=disk, virtual_clock=True, fast_forward_idle=False,
                   exercise=lambda port: check(port, args.capture, label, colors))
 
         boot("new", data, [NEW, NEW, DENIED])

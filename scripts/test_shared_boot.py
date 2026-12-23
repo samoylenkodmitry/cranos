@@ -184,8 +184,10 @@ def run(args):
                 if phase == "reopen":
                     return check(port, args.capture, phase, [RESTORED])
                 exercise(port, args.capture, phase)
-            probe(tmp, image, model_disk=volume, volumes=extra, disk_bps=bps if KVM else None, virtual_clock=True,
-                  exercise=test)
+            # Keep the private and backup disk flushes on the same TCG clock
+            # policy as the standalone private storage test.
+            probe(tmp, image, model_disk=volume, volumes=extra, disk_bps=bps if KVM else None,
+                  virtual_clock=True, fast_forward_idle=False, exercise=test)
 
         owner = ("ONE.ELF", args.app)
         boot("backup", live, source_id, [owner], [archive])

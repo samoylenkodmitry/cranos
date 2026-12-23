@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <time.h>
 #include <unistd.h>
 
 enum { PAGE = 4096, WORDS = PAGE / 8, BLOCK = 512 };
@@ -40,8 +41,10 @@ static int report(int checks, int keys, size_t bad) {
     FILE *file = fopen("report.part", "w");
     if (!file)
         return 0;
-    fprintf(file, "run=%016llx checks=%d keys=%d pages=%zu bad=%zu\n", (unsigned long long)run, checks, keys,
-            pages, bad);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    fprintf(file, "run=%016llx checks=%d keys=%d pages=%zu bad=%zu ms=%lld\n", (unsigned long long)run, checks,
+            keys, pages, bad, now.tv_sec * 1000LL + now.tv_nsec / 1000000);
     return !fclose(file) && !rename("report.part", "report");
 }
 

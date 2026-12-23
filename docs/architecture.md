@@ -56,6 +56,8 @@ sequenceDiagram
     K->>BG: Idle incremental prefetch vol0:/cranos/snapshots.img (8 MiB/tick, 0 boot delay)
 ```
 
+- **Clock**: The time since the boot comes from the TSC. The first rate comes from the hypervisor, the table of the processor or a measurement of 2 ms. The nominal rate of a processor can be 0.2 % wrong. The short measurement in a loaded virtual machine was up to 1.6 % wrong. CranOS thus [measures the rate](../crates/cranos-runtime/src/clock_rate.rs) against the ACPI timer until its readings allow an error of 20 ppm. This takes about 0.1 s on hardware and 1 s in QEMU. The quartz of the timer adds up to about 50 ppm. The clock goes on at the same value with the new rate, so it never jumps. CranOS keeps the first rate when the result differs by more than 5 % or when the timer is missing. `GET /health` shows both rates in `clock`.
+  - A guest takes the rate at its start, so the first guest waits for the measurement, at most 2 s after the boot. A program from a saved memory still knows the rate of its own boot. The processor then [scales the TSC](../crates/cranos-kernel/src/guest_clock.rs) of this guest. The [boot test](../scripts/test_clock_rate_boot.py) compares the clocks of CranOS and of such a program with the clock of the host.
 - **Three-generation kernel safety**: Immutable embedded **Recovery** + **Stable** (last-known-good) + **Candidate** (trial with durable debit counter and hardware watchdog). Failed trial automatically rolls back to Stable; failed Stable boots Recovery.
 
 ## 3. Unified Physical Memory (`FramePool`) & Dynamic CPU Pool (`vcpu_pool`)

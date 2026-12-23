@@ -148,7 +148,8 @@ pub struct ShadowBand {
 pub fn shadow_bands(width: u32, height: u32, corner: u32, scale: f32) -> [ShadowBand; 4] {
     let px = |points: f32| libm::ceilf(points * scale) as i32;
     let (w, h) = (width as i32, height as i32);
-    let inside = (corner as i32).min(h / 2);
+    // Each part keeps at least one row beside the window. A compositor has no empty pictures.
+    let inside = (corner as i32).min((h - 1) / 2);
     let (left, right) = (-px(LEFT), w + px(RIGHT));
     let drop = drop_px(scale);
     let (mut across, mut down) = (Vec::new(), Vec::new());
@@ -197,12 +198,22 @@ mod tests {
 
     #[test]
     fn the_bands_hold_each_shadow_pixel_once() {
-        for (w, h, corner, scale) in [(400u32, 300u32, 11u32, 1.0f32), (60, 24, 6, 1.0), (500, 90, 22, 2.0)] {
+        for (w, h, corner, scale) in [
+            (400u32, 300u32, 11u32, 1.0f32),
+            (60, 24, 6, 1.0),
+            (500, 90, 22, 2.0),
+            (300, 23, 11, 1.0),
+            (300, 22, 11, 1.0),
+            (300, 21, 11, 1.0),
+            (40, 1, 11, 1.0),
+        ] {
             let bands = shadow_bands(w, h, corner, scale);
             let (left, top) = ((LEFT * scale) as i32, (TOP * scale) as i32);
             let (across, down) = (w as i32 + 2 * left, h as i32 + ((TOP + BOTTOM) * scale) as i32);
+            let inside = (corner as i32).min((h as i32 - 1) / 2);
             let mut seen = vec![None; (across * down) as usize];
             for band in &bands {
+                assert!(band.width > 0 && band.height > 0, "{w}x{h}");
                 assert_eq!(band.rgba.len(), (band.width * band.height * 4) as usize);
                 for (i, px) in band.rgba.chunks_exact(4).enumerate() {
                     let x = band.x + left + (i as u32 % band.width) as i32;
@@ -218,7 +229,7 @@ mod tests {
             for (i, alpha) in seen.iter().enumerate() {
                 let (x, y) = (i as i32 % across - left, i as i32 / across - top);
                 let below = (0..w as i32).contains(&x)
-                    && (corner as i32..h as i32 - corner as i32).contains(&y);
+                    && (inside..h as i32 - inside).contains(&y);
                 let want = u32::from(columns[i % across as usize])
                     * u32::from(rows[i / across as usize]);
                 assert_eq!(*alpha, (!below).then_some(((want + 127) / 255) as u8), "{x},{y}");

@@ -213,7 +213,7 @@ pub async fn run(storage: &impl Storage, change: &Change) -> Result<Done, String
         Change::Rename { item, name } => disk.rename_item(&survey, item, name).await,
         Change::Trash { items, date } => disk.trash(&survey, items, date).await,
         Change::PutBack { items } => disk.put_back(&survey, items).await,
-        Change::EmptyTrash { vol } => disk.empty_trash(vol).await,
+        Change::EmptyTrash { vol } => disk.empty_trash(&survey, vol).await,
     }
 }
 

@@ -402,7 +402,7 @@ fn controls_json(controls: &[cranpose_host::ScreenControl]) -> String {
             out.push(',');
         }
         out.push_str(&format!(
-            "{{\"window\":\"{}\",\"window_id\":{},\"owner\":\"{}\",\"label\":\"{}\",\"tag\":\"{}\",\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"clickable\":{},\"enabled\":{},\"selected\":{},\"toggled\":{},\"reachable\":{}}}",
+            "{{\"window\":\"{}\",\"window_id\":{},\"owner\":\"{}\",\"label\":\"{}\",\"tag\":\"{}\",\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"clickable\":{},\"enabled\":{},\"selected\":{},\"toggled\":{},\"focused\":{},\"reachable\":{}}}",
             tools::json_escape(&c.window),
             c.window_id,
             c.owner,
@@ -416,6 +416,7 @@ fn controls_json(controls: &[cranpose_host::ScreenControl]) -> String {
             c.enabled,
             flag(c.selected),
             flag(c.toggled),
+            c.focused,
             c.reachable,
         ));
     }
@@ -4562,6 +4563,14 @@ fn kernel_main(
                 InputEvent::KeyDown { key, .. } => key_reader(&ui, &shared.borrow(), key),
                 _ => KeyReader::Cranpose,
             };
+            if let InputEvent::KeyDown { .. } | InputEvent::MouseButton { .. } = ev {
+                // The key can open the menu of this control. The pointer can be far away from it.
+                let presses = matches!(ev, InputEvent::KeyDown { key: KeyCode::Enter | KeyCode::Char(' '), .. })
+                    && reader == KeyReader::Cranpose
+                    && cranpose_ui::keyboard_focus_visible();
+                let ring = if presses { ui.controls().into_iter().find(|control| control.focused) } else { None };
+                shared.borrow_mut().ring_place = ring.map(|control| (control.x, control.y + control.h));
+            }
             let routed = match ev {
                 InputEvent::KeyDown { key, shift, ctrl, alt } if reader == KeyReader::Window => {
                     ui.set_modifiers(Modifiers { shift, ctrl, alt, meta: ui.modifiers().meta });

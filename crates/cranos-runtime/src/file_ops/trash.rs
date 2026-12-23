@@ -14,6 +14,8 @@ use crate::vfs_bridge::*;
 pub const TRASH: &str = ".Trash-0";
 const INFO_END: &str = ".trashinfo";
 const MAX_INFO_BYTES: usize = 4096;
+/// Items whose reason stands in one message.
+const MAX_REASONS: usize = 3;
 
 /// Folder with the items in the Trash of a volume.
 pub fn trash_files(vol: &str) -> Place {
@@ -250,7 +252,7 @@ impl<S: Storage> Disk<'_, S> {
             self.stopped()?;
             // A Linux desktop can move the folders of the programs to the Trash.
             if old.as_ref().is_some_and(rules::keeps_programs) {
-                return Err(Fault::Refused(format!("{} holds programs of CranOS. Put it back.", item.name())));
+                return Err(Fault::Refused("It holds programs of CranOS. Put it back.".into()));
             }
             place.request_path()?;
             if is_dir {
@@ -263,13 +265,16 @@ impl<S: Storage> Disk<'_, S> {
         Ok(())
     }
 
-    pub(super) async fn empty_trash(&self, vol: &str) -> Result<Done, String> {
+    pub(super) async fn empty_trash(&self, survey: &Survey, vol: &str) -> Result<Done, String> {
+        if survey.snapshots() {
+            return Err("A folder on a Btrfs disk can hold a snapshot, so Files does not delete there.".into());
+        }
         let files = trash_files(vol);
         let items = match self.list(&files).await {
             Err(Fault::Status(STATUS_ENOENT)) => Vec::new(),
             items => items.map_err(|fault| fault.text("The Trash"))?,
         };
-        let (mut done, mut deleted, mut kept) = (0, 0, None);
+        let (mut done, mut deleted, mut kept) = (0, 0, Vec::new());
         for item in &items {
             let place = files.child(&item.name);
             let gone = async {
@@ -284,13 +289,18 @@ impl<S: Storage> Disk<'_, S> {
             match gone.await {
                 Ok(()) => deleted += 1,
                 // This item stays complete. The others can go.
-                Err(Fault::Refused(why)) => kept = kept.or(Some(why)),
+                Err(Fault::Refused(why)) => kept.push(format!("{} stays. {why}", item.name)),
                 Err(fault) => return Err(partly(&fault.text(&item.name), deleted, items.len(), "deleted")),
             }
         }
         self.forget_lost_items(vol).await.map_err(|fault| fault.text("The Trash"))?;
-        if let Some(why) = kept {
-            return Err(partly(&why, deleted, items.len(), "deleted"));
+        if !kept.is_empty() {
+            let more = kept.len().saturating_sub(MAX_REASONS);
+            kept.truncate(MAX_REASONS);
+            if more > 0 {
+                kept.push(format!("And {more} more."));
+            }
+            return Err(partly(&kept.join(" "), deleted, items.len(), "deleted"));
         }
         Ok(Done { message: "The Trash is empty".into(), places: Vec::new() })
     }

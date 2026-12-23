@@ -65,7 +65,7 @@ fn volume(name: &str, fs: FsKind) -> Volume {
 
 impl Fake {
     fn new(files: &[&str]) -> Self {
-        let mut tree: Tree = ["/vol0", "/vol1", "/ntfs0", "/ntfs1"].map(|root| (root.into(), Node::Folder)).into();
+        let mut tree: Tree = ["/vol0", "/vol1", "/ntfs0", "/ntfs1", "/btrfs0"].map(|root| (root.into(), Node::Folder)).into();
         for file in files {
             add(&mut tree, file);
         }
@@ -76,6 +76,7 @@ impl Fake {
                 volume("vol1", FsKind::Ext4),
                 volume("ntfs0", FsKind::Ntfs),
                 volume("ntfs1", FsKind::Ntfs),
+                volume("btrfs0", FsKind::Btrfs),
             ],
             claims: Vec::new(),
         }
@@ -456,6 +457,32 @@ fn an_item_with_a_path_that_is_too_long_stays_complete() {
 }
 
 #[test]
+fn an_empty_trash_names_the_items_that_stay() {
+    let files: Vec<String> = (0..5).map(|i| format!("/vol0/.Trash-0/files/used {i}/x")).collect();
+    let mut paths: Vec<&str> = files.iter().map(String::as_str).collect();
+    paths.push("/vol0/.Trash-0/files/free");
+    let mut fake = Fake::new(&paths);
+    for file in &files {
+        fake = fake.claim(file, true);
+    }
+    let error = fake.run(empty_trash("vol0")).unwrap_err();
+    for part in ["used 0 stays. Editor runs", "used 1 stays.", "used 2 stays.", "And 2 more.", "1 of 6 items are deleted"] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert!(!error.contains("used 3"), "{error}");
+    assert_eq!(files.iter().filter(|file| fake.tree().contains_key(*file)).count(), 5);
+}
+
+#[test]
+fn a_disk_with_snapshots_keeps_its_trash() {
+    let fake = Fake::new(&["/btrfs0/a/snapshot/x"]);
+    fake.run(trash(&fake, &["/btrfs0/a"])).unwrap();
+    let before = fake.tree();
+    assert!(fake.run(empty_trash("btrfs0")).unwrap_err().contains("snapshot"));
+    assert_eq!(fake.tree(), before);
+}
+
+#[test]
 fn a_large_folder_leaves_the_trash() {
     let files: Vec<String> = (0..200).map(|i| format!("/vol0/many/{}/file {i}", i % 7)).collect();
     let fake = Fake::new(&files.iter().map(String::as_str).collect::<Vec<_>>());
@@ -799,7 +826,7 @@ fn an_empty_trash_keeps_programs_from_another_desktop() {
             ("/vol0/.Trash-0/info/thing.trashinfo".into(), Node::File(text, true)),
         ]);
         let error = fake.run(empty_trash("vol0")).unwrap_err();
-        assert_eq!(error, "thing holds programs of CranOS. Put it back. (1 of 2 items are deleted)", "{old}/{item}");
+        assert_eq!(error, "thing stays. It holds programs of CranOS. Put it back. (1 of 2 items are deleted)", "{old}/{item}");
         assert!(!fake.tree().contains_key("/vol0/.Trash-0/files/a.txt"));
         fake.run(put_back(&fake, "thing")).unwrap();
         for file in &files {

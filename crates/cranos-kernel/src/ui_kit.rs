@@ -39,10 +39,11 @@ pub fn type_into(shared: &Shared, field: InputTarget) -> impl Fn() + 'static {
     edit(shared, move |s| s.desktop.active_input = field)
 }
 
-/// Opens a menu at the pointer. The desktop draws it, so the menu can leave the window.
+/// Opens a menu at the pointer, or under the control that a key pressed. The desktop draws it, so the
+/// menu can leave the window.
 pub fn open_menu(shared: &Shared, items: Vec<MenuItem>) {
-    let (x, y) = pointer();
     let mut s = shared.borrow_mut();
+    let (x, y) = s.ring_place.unwrap_or_else(pointer);
     s.desktop.close_popovers();
     s.desktop.choices = Some(ChoiceMenu { x, y, items });
     s.notify();

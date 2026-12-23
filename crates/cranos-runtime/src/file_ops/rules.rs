@@ -146,12 +146,19 @@ pub struct Survey {
     /// Installed systems and the folders that are their roots.
     systems: Vec<(System, Place)>,
     windows_names: bool,
+    snapshots: bool,
 }
 
 impl Survey {
     /// Windows reads this volume, so its rules for names apply.
     pub fn windows_names(&self) -> bool {
         self.windows_names
+    }
+
+    /// A folder of this volume can hold a snapshot, which is a file system of its own. The service
+    /// does not say where one begins, so nothing deletes a tree there.
+    pub fn snapshots(&self) -> bool {
+        self.snapshots
     }
 }
 
@@ -242,7 +249,7 @@ pub async fn survey(storage: &impl Storage, vol: &str) -> Result<Survey, Fault> 
     {
         systems.push((System::Windows, root));
     }
-    Ok(Survey { systems, windows_names: windows_reads(volume.fs) })
+    Ok(Survey { systems, windows_names: windows_reads(volume.fs), snapshots: volume.fs == FsKind::Btrfs })
 }
 
 impl<S: Storage> Disk<'_, S> {

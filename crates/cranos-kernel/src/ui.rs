@@ -454,6 +454,8 @@ pub struct UiShared {
     pub usb_hid_count: usize,
     pub perf: PerfMetrics,
     pub caret_visible: bool,
+    /// Lower left corner of the control that the last key pressed, in desktop units. A click clears it.
+    pub ring_place: Option<(f32, f32)>,
     pub desktop: DesktopState,
     pub kiwix: KiwixUiState,
     pub files: crate::files_ui::FilesUiState,
@@ -523,6 +525,7 @@ impl UiShared {
             usb_hid_count,
             perf: PerfMetrics::default(),
             caret_visible: true,
+            ring_place: None,
             desktop: DesktopState::new(screen_w, screen_h, has_model),
             kiwix: KiwixUiState::new(zim_catalog),
             files: crate::files_ui::FilesUiState::default(),

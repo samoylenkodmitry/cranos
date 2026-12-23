@@ -111,7 +111,7 @@ pub fn select_tab(s: &mut UiShared, tab: SystemTab) {
     }
     match tab {
         SystemTab::Storage => s.actions.push(UiAction::RefreshStorage),
-        SystemTab::Apps => s.actions.push(UiAction::RefreshApps),
+        SystemTab::Apps => s.actions.push(UiAction::RefreshApps(false)),
         SystemTab::Displays => s.actions.push(UiAction::RefreshDisplays),
         SystemTab::Triage if s.triage_report.is_empty() => s.actions.push(UiAction::RefreshTriage),
         _ => {}
@@ -373,7 +373,7 @@ fn other_backend(app: &AppRecord, profiles: &[ContainerProfile]) -> AppRecord {
 fn apps_page(props: &SystemViewProps, shared: &Shared) {
     let (profiles, apps, windows_ready) = crate::app_registry::snapshot();
     let sh = Rc::clone(shared);
-    title(SystemTab::Apps, move || button(&sh, "apps:rescan", "Rescan", ButtonKind::Normal, UiAction::RefreshApps));
+    title(SystemTab::Apps, move || button(&sh, "apps:rescan", "Rescan", ButtonKind::Normal, UiAction::RefreshApps(true)));
 
     let (linux, mut windows): (Vec<_>, Vec<_>) = apps
         .iter()

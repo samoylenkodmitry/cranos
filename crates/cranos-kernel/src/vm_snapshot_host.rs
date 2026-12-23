@@ -1116,6 +1116,7 @@ pub fn run_cow_snapshot_hardware_bench(keep_snapshot: bool) -> Result<String, St
     let c1 = run_clone(2, Some(2), 0xCAFE_BABE)?;
     let c2 = run_clone(3, Some(3), 0xDEAD_BEEF)?;
     let c3 = run_clone(4, None, 0)?;
+    let parallel_cow = verify_parallel_cow_races(&snap)?;
 
     let sparse_with_snap = mem::sparse_guest_ram_bytes();
     let expected_snap_bytes = ACTIVE_CHUNKS * (PAGE_2M as usize);
@@ -1134,10 +1135,10 @@ pub fn run_cow_snapshot_hardware_bench(keep_snapshot: bool) -> Result<String, St
     } else {
         sparse_after == sparse_before
     };
-    let all_ok = c1.ok && c2.ok && c3.ok && snap_frames_exact && cleanup_exact;
+    let all_ok = c1.ok && c2.ok && c3.ok && parallel_cow.ok && snap_frames_exact && cleanup_exact;
 
     Ok(format!(
-        "{{\"ok\":{},\"snapshot\":\"bench-cow-32m\",\"ram_mib\":64,\"active_mib\":32,\"chunks\":{},\"manifest_bytes\":{},\"capture_us\":{},\"flush_by_asid\":{},\"sparse_before_bytes\":{},\"sparse_with_snap_bytes\":{},\"sparse_after_bytes\":{},\"snap_frames_exact\":{},\"cleanup_exact\":{},\"clones\":[{{\"id\":1,\"write_chunk\":2,\"fork_us\":{},\"run_us\":{},\"exit_code\":\"{:#x}\",\"guest_eax\":\"{:#010x}\",\"expected_eax\":\"{:#010x}\",\"cow_faults\":{},\"demand_faults\":{},\"mutated_word\":\"{:#010x}\",\"snapshot_intact\":{},\"ok\":{}}},{{\"id\":2,\"write_chunk\":3,\"fork_us\":{},\"run_us\":{},\"exit_code\":\"{:#x}\",\"guest_eax\":\"{:#010x}\",\"expected_eax\":\"{:#010x}\",\"cow_faults\":{},\"demand_faults\":{},\"mutated_word\":\"{:#010x}\",\"snapshot_intact\":{},\"ok\":{}}},{{\"id\":3,\"write_chunk\":null,\"fork_us\":{},\"run_us\":{},\"exit_code\":\"{:#x}\",\"guest_eax\":\"{:#010x}\",\"expected_eax\":\"{:#010x}\",\"cow_faults\":{},\"demand_faults\":{},\"mutated_word\":\"{:#010x}\",\"snapshot_intact\":{},\"ok\":{}}}]}}\n",
+        "{{\"ok\":{},\"snapshot\":\"bench-cow-32m\",\"ram_mib\":64,\"active_mib\":32,\"chunks\":{},\"manifest_bytes\":{},\"capture_us\":{},\"flush_by_asid\":{},\"sparse_before_bytes\":{},\"sparse_with_snap_bytes\":{},\"sparse_after_bytes\":{},\"snap_frames_exact\":{},\"cleanup_exact\":{},\"parallel_cow\":{{\"workers\":{},\"barrier_timeouts\":{},\"diff_ok\":{},\"same_cow_wins\":{},\"same_cow_losses\":{},\"same_cow_exact_frame\":{},\"span_detected\":{},\"span_cleared\":{},\"span_private_kept\":{},\"same_demand_wins\":{},\"same_demand_losses\":{},\"same_demand_exact_frame\":{},\"cleanup_exact\":{},\"ok\":{}}},\"clones\":[{{\"id\":1,\"write_chunk\":2,\"fork_us\":{},\"run_us\":{},\"exit_code\":\"{:#x}\",\"guest_eax\":\"{:#010x}\",\"expected_eax\":\"{:#010x}\",\"cow_faults\":{},\"demand_faults\":{},\"mutated_word\":\"{:#010x}\",\"snapshot_intact\":{},\"ok\":{}}},{{\"id\":2,\"write_chunk\":3,\"fork_us\":{},\"run_us\":{},\"exit_code\":\"{:#x}\",\"guest_eax\":\"{:#010x}\",\"expected_eax\":\"{:#010x}\",\"cow_faults\":{},\"demand_faults\":{},\"mutated_word\":\"{:#010x}\",\"snapshot_intact\":{},\"ok\":{}}},{{\"id\":3,\"write_chunk\":null,\"fork_us\":{},\"run_us\":{},\"exit_code\":\"{:#x}\",\"guest_eax\":\"{:#010x}\",\"expected_eax\":\"{:#010x}\",\"cow_faults\":{},\"demand_faults\":{},\"mutated_word\":\"{:#010x}\",\"snapshot_intact\":{},\"ok\":{}}}]}}\n",
         all_ok,
         chunks,
         manifest_bytes,
@@ -1148,6 +1149,20 @@ pub fn run_cow_snapshot_hardware_bench(keep_snapshot: bool) -> Result<String, St
         sparse_after,
         snap_frames_exact,
         cleanup_exact,
+        parallel_cow.workers,
+        parallel_cow.barrier_timeouts,
+        parallel_cow.diff_ok,
+        parallel_cow.same_cow_wins,
+        parallel_cow.same_cow_losses,
+        parallel_cow.same_cow_exact_frame,
+        parallel_cow.span_detected,
+        parallel_cow.span_cleared,
+        parallel_cow.span_private_kept,
+        parallel_cow.same_demand_wins,
+        parallel_cow.same_demand_losses,
+        parallel_cow.same_demand_exact_frame,
+        parallel_cow.cleanup_exact,
+        parallel_cow.ok,
         c1.fork_us,
         c1.run_us,
         c1.exit_code,
@@ -1179,4 +1194,325 @@ pub fn run_cow_snapshot_hardware_bench(keep_snapshot: bool) -> Result<String, St
         c3.snapshot_word_intact,
         c3.ok,
     ))
+}
+
+struct ParallelCowReport {
+    workers: usize,
+    barrier_timeouts: u64,
+    diff_ok: bool,
+    same_cow_wins: u64,
+    same_cow_losses: u64,
+    same_cow_exact_frame: bool,
+    span_detected: bool,
+    span_cleared: bool,
+    span_private_kept: bool,
+    same_demand_wins: u64,
+    same_demand_losses: u64,
+    same_demand_exact_frame: bool,
+    cleanup_exact: bool,
+    ok: bool,
+}
+
+/// Exercises concurrent unlocked 2 MiB CoW & demand-RAM commits plus lock-free `any_in_range_mapped`
+/// across physical cores: (1) distinct chunks in parallel, (2) simultaneous race on the same CoW
+/// chunk returning losing frames with exactly one extra allocated 2 MiB frame, (3) a write spanning
+/// a private chunk and a still-shared CoW chunk, and (4) simultaneous race on an unmapped demand chunk.
+fn verify_parallel_cow_races(snap: &LiveVmSnapshot) -> Result<ParallelCowReport, String> {
+    struct SparseGuard(SparseVmId);
+    impl Drop for SparseGuard {
+        fn drop(&mut self) {
+            let _ = mem::release_all_sparse_guest_frames(self.0);
+        }
+    }
+
+    let base_bytes = mem::sparse_guest_ram_bytes();
+    let (npt_raw, clone_vm_id) = snap.fork_cow_npt()?;
+    let guard = SparseGuard(clone_vm_id);
+    let mem_table = npt_raw.mem_table();
+    let cow_bm = npt_raw
+        .cow_bitmap()
+        .ok_or_else(|| String::from("CoW fork missing cow_bitmap"))?;
+    let demand_bm = npt_raw
+        .demand_bitmap()
+        .ok_or_else(|| String::from("CoW fork missing demand_bitmap"))?;
+    let npt = SpinMutex::new(npt_raw);
+    let barrier_timeouts = AtomicU64::new(0);
+
+    let wait_barrier = |arrived: &AtomicU64, target: u64| {
+        arrived.fetch_add(1, Ordering::AcqRel);
+        if target <= 1 {
+            return;
+        }
+        let deadline = crate::cpu::now_nanos().saturating_add(500_000_000);
+        while arrived.load(Ordering::Acquire) < target {
+            if crate::cpu::now_nanos() >= deadline {
+                barrier_timeouts.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    };
+
+    // 1. Two writes to distinct CoW chunks (4 and 5) copied outside `npt.lock()`.
+    let diff_wins = AtomicU64::new(0);
+    let diff_errs = AtomicU64::new(0);
+    let diff_bar = AtomicU64::new(0);
+    let diff_workers = AtomicU64::new(0);
+    let copy_and_commit_cow = |chunk_idx: usize, bar: Option<(&AtomicU64, u64)>| -> Result<bool, ()> {
+        let gpa = (chunk_idx as u64) * PAGE_2M;
+        let prep = (|| -> Result<u64, ()> {
+            let src_hpa = npt.lock().cow_source_hpa(gpa).ok_or(())?;
+            let dst_hpa = mem::alloc_sparse_guest_frame(clone_vm_id).ok_or(())?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src_hpa as *const u8,
+                    dst_hpa as *mut u8,
+                    PAGE_2M as usize,
+                );
+            }
+            Ok(dst_hpa)
+        })();
+        if let Some((b, target)) = bar {
+            wait_barrier(b, target);
+        }
+        let dst_hpa = prep?;
+        let res = npt.lock().commit_cow_frame(gpa, dst_hpa, || {});
+        match res {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                let _ = mem::free_sparse_guest_frame(clone_vm_id, dst_hpa);
+                Ok(false)
+            }
+            Err(_) => {
+                let _ = mem::free_sparse_guest_frame(clone_vm_id, dst_hpa);
+                Err(())
+            }
+        }
+    };
+    crate::smp::parallel_run(2, &|wid, total| {
+        diff_workers.store(total as u64, Ordering::Relaxed);
+        if total >= 2 {
+            match copy_and_commit_cow(4 + wid, Some((&diff_bar, total as u64))) {
+                Ok(true) => {
+                    diff_wins.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    diff_errs.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else {
+            for c in [4usize, 5usize] {
+                match copy_and_commit_cow(c, None) {
+                    Ok(true) => {
+                        diff_wins.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        diff_errs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    });
+    let diff_bytes = mem::sparse_guest_ram_bytes();
+    let snap4_hpa = snap.chunk_frames.iter().find(|&&(i, _)| i == 4).map(|&(_, h)| h);
+    let snap5_hpa = snap.chunk_frames.iter().find(|&&(i, _)| i == 5).map(|&(_, h)| h);
+    let diff_ok = diff_wins.load(Ordering::Relaxed) == 2
+        && diff_errs.load(Ordering::Relaxed) == 0
+        && diff_bytes == base_bytes + 2 * (PAGE_2M as usize)
+        && npt.lock().cow_fault_count() == 2
+        && !cow_bm.any_in_range_mapped(4 * PAGE_2M, 2 * (PAGE_2M as usize))
+        && mem_table.chunk_hpa(4) != snap4_hpa
+        && mem_table.chunk_hpa(5) != snap5_hpa;
+
+    // 2. Simultaneous race on the SAME CoW chunk (6): losing copy returns its frame; net +1 frame.
+    let same_cow_wins = AtomicU64::new(0);
+    let same_cow_losses = AtomicU64::new(0);
+    let same_cow_errs = AtomicU64::new(0);
+    let same_cow_bar = AtomicU64::new(0);
+    let same_cow_workers = AtomicU64::new(0);
+    crate::smp::parallel_run(2, &|_, total| {
+        same_cow_workers.store(total as u64, Ordering::Relaxed);
+        if total >= 2 {
+            match copy_and_commit_cow(6, Some((&same_cow_bar, total as u64))) {
+                Ok(true) => {
+                    same_cow_wins.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(false) => {
+                    same_cow_losses.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(()) => {
+                    same_cow_errs.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else {
+            let gpa = 6 * PAGE_2M;
+            let Some(src_hpa) = npt.lock().cow_source_hpa(gpa) else {
+                same_cow_errs.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let Some(d0) = mem::alloc_sparse_guest_frame(clone_vm_id) else {
+                same_cow_errs.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let Some(d1) = mem::alloc_sparse_guest_frame(clone_vm_id) else {
+                let _ = mem::free_sparse_guest_frame(clone_vm_id, d0);
+                same_cow_errs.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping(src_hpa as *const u8, d0 as *mut u8, PAGE_2M as usize);
+                core::ptr::copy_nonoverlapping(src_hpa as *const u8, d1 as *mut u8, PAGE_2M as usize);
+            }
+            for d in [d0, d1] {
+                match npt.lock().commit_cow_frame(gpa, d, || {}) {
+                    Ok(true) => {
+                        same_cow_wins.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(false) => {
+                        let _ = mem::free_sparse_guest_frame(clone_vm_id, d);
+                        same_cow_losses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        let _ = mem::free_sparse_guest_frame(clone_vm_id, d);
+                        same_cow_errs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    });
+    let after_same_cow = mem::sparse_guest_ram_bytes();
+    let same_cow_w = same_cow_wins.load(Ordering::Relaxed);
+    let same_cow_l = same_cow_losses.load(Ordering::Relaxed);
+    let same_cow_exact_frame = same_cow_w == 1
+        && same_cow_l == 1
+        && same_cow_errs.load(Ordering::Relaxed) == 0
+        && after_same_cow == base_bytes + 3 * (PAGE_2M as usize)
+        && npt.lock().cow_fault_count() == 3
+        && !cow_bm.any_in_range_mapped(6 * PAGE_2M, PAGE_2M as usize);
+
+    // 3. Write spanning private chunk 6 and still-shared CoW chunk 7 exercises `any_in_range_mapped`.
+    let span_gpa = 7 * PAGE_2M - 16;
+    let span_len = 32usize;
+    let chunk6_before = mem_table.chunk_hpa(6);
+    let span_detected = !cow_bm.any_in_range_mapped(6 * PAGE_2M, PAGE_2M as usize)
+        && cow_bm.any_in_range_mapped(span_gpa, span_len);
+    let mut span_upgraded = false;
+    npt.lock().ensure_ram_range_writable_with(
+        span_gpa,
+        span_len,
+        || mem::alloc_sparse_guest_frame(clone_vm_id),
+        || {
+            span_upgraded = true;
+        },
+    )?;
+    let after_span = mem::sparse_guest_ram_bytes();
+    let span_cleared = span_upgraded
+        && !cow_bm.any_in_range_mapped(span_gpa, span_len)
+        && npt.lock().cow_fault_count() == 4
+        && after_span == base_bytes + 4 * (PAGE_2M as usize);
+    let span_private_kept = mem_table.chunk_hpa(6) == chunk6_before;
+
+    // 4. Simultaneous race on the SAME unmapped sparse demand chunk (16): net +1 frame.
+    let same_dem_wins = AtomicU64::new(0);
+    let same_dem_losses = AtomicU64::new(0);
+    let same_dem_errs = AtomicU64::new(0);
+    let same_dem_bar = AtomicU64::new(0);
+    let same_dem_workers = AtomicU64::new(0);
+    let dem_gpa = 16 * PAGE_2M;
+    let zero_and_commit_demand = |bar: Option<(&AtomicU64, u64)>| -> Result<bool, ()> {
+        let prep = (|| -> Result<u64, ()> {
+            let dst_hpa = mem::alloc_sparse_guest_frame(clone_vm_id).ok_or(())?;
+            unsafe {
+                crate::npt::zero_page_2m(dst_hpa);
+            }
+            Ok(dst_hpa)
+        })();
+        if let Some((b, target)) = bar {
+            wait_barrier(b, target);
+        }
+        let dst_hpa = prep?;
+        match npt.lock().commit_demand_frame(dem_gpa, dst_hpa) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                let _ = mem::free_sparse_guest_frame(clone_vm_id, dst_hpa);
+                Ok(false)
+            }
+            Err(_) => {
+                let _ = mem::free_sparse_guest_frame(clone_vm_id, dst_hpa);
+                Err(())
+            }
+        }
+    };
+    crate::smp::parallel_run(2, &|_, total| {
+        same_dem_workers.store(total as u64, Ordering::Relaxed);
+        if total >= 2 {
+            match zero_and_commit_demand(Some((&same_dem_bar, total as u64))) {
+                Ok(true) => {
+                    same_dem_wins.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(false) => {
+                    same_dem_losses.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(()) => {
+                    same_dem_errs.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else {
+            for _ in 0..2 {
+                match zero_and_commit_demand(None) {
+                    Ok(true) => {
+                        same_dem_wins.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(false) => {
+                        same_dem_losses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(()) => {
+                        same_dem_errs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    });
+    let after_same_dem = mem::sparse_guest_ram_bytes();
+    let same_dem_w = same_dem_wins.load(Ordering::Relaxed);
+    let same_dem_l = same_dem_losses.load(Ordering::Relaxed);
+    let same_demand_exact_frame = same_dem_w == 1
+        && same_dem_l == 1
+        && same_dem_errs.load(Ordering::Relaxed) == 0
+        && after_same_dem == base_bytes + 5 * (PAGE_2M as usize)
+        && npt.lock().demand_fault_count() == 1
+        && demand_bm.is_range_mapped(dem_gpa, PAGE_2M as usize);
+
+    drop(npt);
+    drop(guard);
+    let cleanup_exact = mem::sparse_guest_ram_bytes() == base_bytes;
+    let workers = diff_workers
+        .load(Ordering::Relaxed)
+        .min(same_cow_workers.load(Ordering::Relaxed))
+        .min(same_dem_workers.load(Ordering::Relaxed)) as usize;
+    let timeouts = barrier_timeouts.load(Ordering::Relaxed);
+    let ok = timeouts == 0
+        && diff_ok
+        && same_cow_exact_frame
+        && span_detected
+        && span_cleared
+        && span_private_kept
+        && same_demand_exact_frame
+        && cleanup_exact;
+    Ok(ParallelCowReport {
+        workers,
+        barrier_timeouts: timeouts,
+        diff_ok,
+        same_cow_wins: same_cow_w,
+        same_cow_losses: same_cow_l,
+        same_cow_exact_frame,
+        span_detected,
+        span_cleared,
+        span_private_kept,
+        same_demand_wins: same_dem_w,
+        same_demand_losses: same_dem_l,
+        same_demand_exact_frame,
+        cleanup_exact,
+        ok,
+    })
 }

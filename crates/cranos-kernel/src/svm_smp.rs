@@ -958,6 +958,7 @@ pub(super) struct SmpShared<'a> {
     pub(crate) devices: SpinMutex<SmpDevices<'a>>,
     pub(crate) npt: SpinMutex<Option<NptTable>>,
     pub(crate) demand_bitmap: Option<Arc<DemandRamBitmap>>,
+    pub(crate) cow_bitmap: Option<Arc<DemandRamBitmap>>,
     pub(crate) npt_gen: AtomicU64,
     has_deferred_frees: AtomicBool,
     deferred_frees: SpinMutex<Vec<(u64, u64)>>,
@@ -996,8 +997,29 @@ impl<'a> SmpShared<'a> {
         self.sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
     }
 
+    #[inline]
+    fn free_sparse_frame(&self, hpa: u64) {
+        if let Some(id) = self.sparse_vm_id {
+            let _ = mem::free_sparse_guest_frame(id, hpa);
+        }
+    }
+
     fn ensure_ram_mapped(&self, gpa: u64, len: usize) -> bool {
         if self.cow_active.load(Ordering::Acquire) {
+            // Check CoW BEFORE demand (matching `reclaim_demand_chunk`'s demand -> fence -> CoW
+            // clear order) so private writable chunks take a lock-free fast path without missing
+            // a concurrent reclaim.
+            let need_cow = self
+                .cow_bitmap
+                .as_ref()
+                .is_some_and(|cbm| cbm.any_in_range_mapped(gpa, len));
+            let need_demand = self
+                .demand_bitmap
+                .as_ref()
+                .is_some_and(|bm| !bm.is_range_mapped(gpa, len));
+            if !need_cow && !need_demand {
+                return true;
+            }
             let mut upgraded = false;
             let writable = {
                 let mut guard = self.npt.lock();
@@ -2560,52 +2582,121 @@ pub(super) unsafe fn run_vcpu_slice(
                     wr_u64(v, SAVE_RIP, exit_info2);
                 }
                 VMEXIT_NPF => {
-                    if shared.demand_bitmap.is_some()
-                        && shared.mem.layout().gpa_to_offset(exit_info2, 1).is_some()
+                    if let Some(ref demand_bm) = shared.demand_bitmap
+                        && let Some(ram_off) = shared.mem.layout().gpa_to_offset(exit_info2, 1)
                     {
                         let mut cow_upgraded = false;
                         let flush_ctrl = if ap.flush_by_asid { 3u8 } else { 1u8 };
-                        let handled = {
-                            let mut npt_guard = shared.npt.lock();
-                            if let Some(npt) = npt_guard.as_mut() {
-                                if (exit_info1 & 0x03) == 0x03 {
-                                    if npt.is_cow_gpa(exit_info2) {
-                                        if matches!(
-                                            npt.fault_cow_write_with(
-                                                exit_info2,
-                                                || shared.alloc_sparse_frame(),
-                                                || {
-                                                    wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
-                                                    vmcb_clean &= !VMCB_CLEAN_NP;
-                                                },
-                                            ),
-                                            Ok(true)
-                                        ) {
-                                            cow_upgraded = true;
-                                            true
-                                        } else {
-                                            false
-                                        }
+                        let handled = if (exit_info1 & 0x03) == 0x03 {
+                            let cow_src = shared
+                                .npt
+                                .lock()
+                                .as_ref()
+                                .and_then(|npt| npt.cow_source_hpa(exit_info2));
+                            if let Some(src_hpa) = cow_src {
+                                if let Some(dst_hpa) = shared.alloc_sparse_frame() {
+                                    if !dst_hpa.is_multiple_of(cranos_runtime::npt_plan::PAGE_2M) {
+                                        shared.free_sparse_frame(dst_hpa);
+                                        false
                                     } else {
-                                        // Another vCPU already upgraded this CoW leaf to RW; flush
-                                        // this vCPU's stale RO NPT TLB entry and retry instruction.
-                                        wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
-                                        vmcb_clean &= !VMCB_CLEAN_NP;
-                                        true
+                                        core::ptr::copy_nonoverlapping(
+                                            src_hpa as *const u8,
+                                            dst_hpa as *mut u8,
+                                            cranos_runtime::npt_plan::PAGE_2M as usize,
+                                        );
+                                        let commit = shared.npt.lock().as_mut().map(|npt| {
+                                            npt.commit_cow_frame(exit_info2, dst_hpa, || {
+                                                wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                                vmcb_clean &= !VMCB_CLEAN_NP;
+                                            })
+                                        });
+                                        match commit {
+                                            Some(Ok(true)) => {
+                                                cow_upgraded = true;
+                                                true
+                                            }
+                                            Some(Ok(false)) => {
+                                                shared.free_sparse_frame(dst_hpa);
+                                                wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                                vmcb_clean &= !VMCB_CLEAN_NP;
+                                                true
+                                            }
+                                            _ => {
+                                                shared.free_sparse_frame(dst_hpa);
+                                                false
+                                            }
+                                        }
                                     }
                                 } else {
-                                    match npt.fault_demand_ram_with(exit_info2, || {
-                                        shared.alloc_sparse_frame()
-                                    }) {
-                                        Ok(true) => true,
-                                        Ok(false) => {
-                                            // Another vCPU already populated this demand chunk.
+                                    let already_done = shared
+                                        .npt
+                                        .lock()
+                                        .as_ref()
+                                        .is_some_and(|npt| !npt.is_cow_gpa(exit_info2));
+                                    if already_done {
+                                        wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                        vmcb_clean &= !VMCB_CLEAN_NP;
+                                    }
+                                    already_done
+                                }
+                            } else {
+                                // Another vCPU already upgraded this CoW leaf to RW; flush
+                                // this vCPU's stale RO NPT TLB entry and retry instruction.
+                                wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                vmcb_clean &= !VMCB_CLEAN_NP;
+                                true
+                            }
+                        } else if shared.sparse_vm_id.is_some() {
+                            let chunk_idx = ram_off >> 21;
+                            if demand_bm.is_chunk_mapped(chunk_idx) {
+                                wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                vmcb_clean &= !VMCB_CLEAN_NP;
+                                true
+                            } else if let Some(dst_hpa) = shared.alloc_sparse_frame() {
+                                if !dst_hpa.is_multiple_of(cranos_runtime::npt_plan::PAGE_2M) {
+                                    shared.free_sparse_frame(dst_hpa);
+                                    false
+                                } else {
+                                    crate::npt::zero_page_2m(dst_hpa);
+                                    let commit = shared
+                                        .npt
+                                        .lock()
+                                        .as_mut()
+                                        .map(|npt| npt.commit_demand_frame(exit_info2, dst_hpa));
+                                    match commit {
+                                        Some(Ok(true)) => true,
+                                        Some(Ok(false)) => {
+                                            shared.free_sparse_frame(dst_hpa);
                                             wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                             vmcb_clean &= !VMCB_CLEAN_NP;
                                             true
                                         }
-                                        Err(_) => false,
+                                        _ => {
+                                            shared.free_sparse_frame(dst_hpa);
+                                            false
+                                        }
                                     }
+                                }
+                            } else if demand_bm.is_chunk_mapped(chunk_idx) {
+                                wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                vmcb_clean &= !VMCB_CLEAN_NP;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            let mut npt_guard = shared.npt.lock();
+                            if let Some(npt) = npt_guard.as_mut() {
+                                match npt.fault_demand_ram_with(exit_info2, || {
+                                    shared.alloc_sparse_frame()
+                                }) {
+                                    Ok(true) => true,
+                                    Ok(false) => {
+                                        wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
+                                        vmcb_clean &= !VMCB_CLEAN_NP;
+                                        true
+                                    }
+                                    Err(_) => false,
                                 }
                             } else {
                                 false
@@ -4036,6 +4127,7 @@ pub(crate) async fn run_smp_guest<'a>(
     }
     let has_gpu_ctrl = args.devices.mmio_bus.has_gpu_ctrl();
     let demand_bitmap = args.npt.as_ref().and_then(NptTable::demand_bitmap);
+    let cow_bitmap = args.npt.as_ref().and_then(NptTable::cow_bitmap);
     let tsc_hz = crate::cpu::tsc_hz();
     let restore_bundle = args.snapshot_restore.take();
     let capture_cfg = args.snapshot_capture.take();
@@ -4104,6 +4196,7 @@ pub(crate) async fn run_smp_guest<'a>(
         venus_grant: args.venus_grant,
         npt: SpinMutex::new(args.npt),
         demand_bitmap,
+        cow_bitmap,
         npt_gen: AtomicU64::new(0),
         has_deferred_frees: AtomicBool::new(false),
         deferred_frees: SpinMutex::new(Vec::new()),

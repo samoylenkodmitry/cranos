@@ -24,6 +24,7 @@ use cranos_runtime::vfs_bridge::{
     unpack_readdir_page,
 };
 
+use crate::block::OpenDisk;
 use crate::sync::SpinMutex;
 
 mod rpc;
@@ -60,6 +61,7 @@ pub struct StoragePartBlkChannel {
     ptr: AtomicPtr<u8>,
     len: AtomicUsize,
     op: AtomicU8,
+    disks: SpinMutex<Vec<OpenDisk>>,
 }
 
 impl StoragePartBlkChannel {
@@ -72,6 +74,7 @@ impl StoragePartBlkChannel {
             ptr: AtomicPtr::new(core::ptr::null_mut()),
             len: AtomicUsize::new(0),
             op: AtomicU8::new(PART_OP_READ),
+            disks: SpinMutex::new(Vec::new()),
         }
     }
 
@@ -145,6 +148,18 @@ impl StoragePartBlkChannel {
         }
     }
 
+    /// The new guest reads each disk from the start. It has no view of an earlier time.
+    fn open(&self, slots: &[LeasedPartitionSlot]) {
+        self.reset();
+        let mut disks: Vec<OpenDisk> = Vec::new();
+        for slot in slots {
+            if disks.iter().all(|disk| disk.index != slot.desc.disk_idx) {
+                disks.push(OpenDisk::new(slot.desc.disk_idx));
+            }
+        }
+        *self.disks.lock() = disks;
+    }
+
     /// Services one pending `storage-service` VirtIO-blk I/O on BSP with strict partition bounds check.
     pub fn service_once(&self) -> bool {
         if !self.mailbox.has_pending() {
@@ -156,6 +171,7 @@ impl StoragePartBlkChannel {
         let ptr = self.ptr.load(Ordering::Relaxed);
         let len = self.len.load(Ordering::Relaxed);
         let op = self.op.load(Ordering::Relaxed);
+        let mut disks = self.disks.lock();
 
         let ok = if op == PART_OP_FLUSH {
             let checked = {
@@ -163,7 +179,7 @@ impl StoragePartBlkChannel {
                 guard.bounds_check_io(generation, slot, 0, 512, true)
             };
             match checked {
-                Ok((disk_idx, _)) => crate::block::flush_disk(disk_idx).is_ok(),
+                Ok((index, _)) => opened(&mut disks, index).is_some_and(|disk| disk.flush().is_ok()),
                 Err(_) => false,
             }
         } else {
@@ -176,10 +192,10 @@ impl StoragePartBlkChannel {
                 Ok((disk_idx, phys_offset)) if !ptr.is_null() => {
                     if is_write {
                         let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-                        crate::block::write_bytes_noflush(disk_idx, phys_offset, src).is_ok()
+                        opened(&mut disks, disk_idx).is_some_and(|disk| disk.write(phys_offset, src).is_ok())
                     } else {
                         let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-                        crate::block::read_bytes(disk_idx, phys_offset, dst).is_ok()
+                        opened(&mut disks, disk_idx).is_some_and(|disk| disk.read(phys_offset, dst).is_ok())
                     }
                 }
                 _ => false,
@@ -188,6 +204,10 @@ impl StoragePartBlkChannel {
         let _ = self.mailbox.complete(ok);
         true
     }
+}
+
+fn opened(disks: &mut [OpenDisk], index: usize) -> Option<&mut OpenDisk> {
+    disks.iter_mut().find(|disk| disk.index == index)
 }
 
 pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChannel::new();
@@ -329,8 +349,8 @@ pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
     refresh_partitions();
     SERVICE_READY.store(false, Ordering::Release);
     SERVICE_STOPPING.store(false, Ordering::Release);
-    STORAGE_PART_BLK_CHANNEL.reset();
     let (generation, slots) = LEASES.lock().claim_partitions_for_service();
+    STORAGE_PART_BLK_CHANNEL.open(&slots);
     RPC.start(generation);
     ACTIVE_GEN.store(generation, Ordering::Release);
     (generation, slots)

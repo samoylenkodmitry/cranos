@@ -94,18 +94,22 @@ def main():
         assert keymap, f"xkb has no layout {layout}"
         state = xkb.xkb_state_new(keymap)
         shift = 1 << xkb.xkb_keymap_mod_get_index(keymap, SHIFT)
+        caps = 1 << xkb.xkb_keymap_mod_get_index(keymap, b"Lock")
         level3 = level3_mask(xkb, keymap)
         alt_gr = xkb.xkb_state_key_get_one_sym(state, RIGHT_ALT + 8) == ALT_GR
         out.append(f"layout {layout} {short} {'altgr' if alt_gr else 'alt'} {title}")
         for usage, code in sorted(KEYS.items()):
             row = []
-            for mods in (0, shift, level3, level3 | shift):
-                xkb.xkb_state_update_mask(state, mods, 0, 0, 0, 0, 0)
+            held = (0, 0), (shift, 0), (level3, 0), (level3 | shift, 0), (level3, caps), (level3 | shift, caps)
+            for mods, locked in held:
+                xkb.xkb_state_update_mask(state, mods, 0, locked, 0, 0, 0)
                 sym = xkb.xkb_state_key_get_one_sym(state, code + 8)
                 row.append(token(sym, xkb.xkb_state_key_get_utf32(state, code + 8)))
                 letters.update(row[-1] if len(row[-1]) == 1 and row[-1].isalpha() else "")
                 marks.update([sym] if sym in DEAD else [])
-            if row[2:] == row[:2]:
+            if row[4:] == row[2:4]:
+                row = row[:4]
+            if row[2:4] == row[:2]:
                 row = row[:2]
             out.append(f"{usage:02x} {' '.join(row)}")
         xkb.xkb_state_update_mask(state, 0, 0, 0, 0, 0, 0)
@@ -124,6 +128,7 @@ def main():
         version = found[1] if found else version
     print(f"# xkeyboard-config {version}. scripts/make_keyboard_layouts.py writes this file.")
     print("# A row has the USB usage of a key and its characters: plain, Shift, AltGr, AltGr with Shift.")
+    print("# Two more follow when Caps Lock changes the characters of AltGr.")
     print("\n".join(dead + out))
 
 

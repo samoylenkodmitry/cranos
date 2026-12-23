@@ -169,6 +169,8 @@ pub enum UiAction {
         path: String,
         target: cranos_runtime::intent::IntentTarget,
     },
+    /// Opens the address of a question. `allow` stops the questions for this session.
+    OpenLink { question: crate::links::Question, allow: bool },
     FilesSetDefault {
         media: cranos_runtime::intent::MediaType,
         verb: cranos_runtime::intent::IntentVerb,
@@ -1205,7 +1207,11 @@ pub fn CranosApp(handle: UiHandle) {
                 },
             );
 
-            shell_ui::DockArea(rev.get(), bar.clone());
+            if !crate::live_window::has_focused_fullscreen_v2_window()
+                || bar.0.borrow().desktop.has_popover()
+            {
+                shell_ui::DockArea(rev.get(), bar.clone());
+            }
                 },
             );
             crate::launcher::LauncherWindow(rev.get(), handle.clone());

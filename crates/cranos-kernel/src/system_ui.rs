@@ -20,8 +20,9 @@ use cranos_runtime::audio::{AudioConfig, MicSource, OutputSink};
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::gpu_protocol::displays::{Connector, DisplayInventory, Mode};
-use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
 use cranos_runtime::guest_keyboard::GuestLayouts;
+use cranos_runtime::hotkeys::{HotkeyAction, HotkeyBinding, KEYBOARD_SWITCH, earlier_binding};
+use cranos_runtime::intent::MediaType;
 use cranos_runtime::keyboard::{Layout, MAX_LAYOUTS};
 use cranos_runtime::linux_app::{Entry, OpenVrRuntime};
 use cranos_runtime::render::Backend;
@@ -431,6 +432,33 @@ fn apps_page(props: &SystemViewProps, shared: &Shared) {
         .partition(|a| a.source == AppSource::Linux);
     windows.sort_by_key(|a| u8::from(a.backend != AppBackend::Windows11Vm));
     let profiles = Rc::new(profiles);
+
+    SectionTitle("Default Programs".into());
+    let sh = Rc::clone(shared);
+    Group(move || {
+        let rows = Rows::default();
+        for (name, tag, media) in [
+            ("Web addresses", "default:web", MediaType::WebLink),
+            ("Mail addresses", "default:mail", MediaType::MailLink),
+        ] {
+            let found = crate::links::resolve(media);
+            let detail = if found.candidates.is_empty() { "No program for them is installed." } else { "" };
+            let sh = Rc::clone(&sh);
+            rows.row(name, detail, move || {
+                let choices: Vec<_> = found
+                    .candidates
+                    .iter()
+                    .map(|c| {
+                        let change = ConfigChange::SetIntent { media, verb: found.verb, target: c.target.clone() };
+                        choice(c.label.clone(), c.target == found.default, act(&sh, UiAction::UpdateConfig(change)))
+                    })
+                    .collect();
+                if !choices.is_empty() {
+                    PopUp(&sh, tag, name, choices);
+                }
+            });
+        }
+    });
 
     SectionTitle(format!("Linux Apps ({})", linux.len()));
     let (sh, profs, cfg) = (Rc::clone(shared), Rc::clone(&profiles), props.cfg.clone());

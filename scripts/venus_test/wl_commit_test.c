@@ -918,6 +918,79 @@ static void check_v2_title_bar_buttons(void) {
     srv.hypercall = prev_hc;
 }
 
+static void check_v2_fullscreen(void) {
+    int prev_v2 = srv.wm_v2;
+    int prev_hc = srv.hypercall;
+    srv.wm_v2 = 1;
+    srv.hypercall = 1;
+    recorded_meta_count = 0;
+    next_test_host_token = 0x5500;
+    drain_wire();
+
+    uint32_t active = 1u << XDG_TOPLEVEL_STATE_ACTIVATED;
+    uint32_t fullscreen = 1u << XDG_TOPLEVEL_STATE_FULLSCREEN;
+    uint64_t resize_fs = (5ULL << 48) | (1920ULL << 24) | 1080ULL;
+    uint64_t resize_win = (5ULL << 48) | (640ULL << 24) | 400ULL;
+    uint64_t focus = 6ULL << 48;
+
+    struct surface_state *s = toplevel_surface("Player", "org.example.video");
+    struct wl_resource *top = s->xdg_toplevel;
+
+    // A program can ask for full screen before its first frame; the meta op fires on map.
+    toplevel_impl.set_fullscreen(client, top, NULL);
+    assert(!recorded_meta_count && s->wants_fullscreen);
+    assert(wm_v2_ensure_mapped(s));
+    assert(recorded_meta_count == 2 && recorded_metas[0].op == CRANOS_META_OP_MAP);
+    assert(recorded_metas[1].op == CRANOS_META_OP_SET_FULLSCREEN &&
+           recorded_metas[1].configure_serial == 1 &&
+           recorded_metas[1].host_token == s->host_token);
+    drain_wire();
+
+    // Desktop accepts full screen with full display dimensions and STATE_FULLSCREEN.
+    wm_v2_dispatch_event(&srv, resize_fs, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED | CRANOS_STATE_FULLSCREEN);
+    assert(configured(top) == (active | fullscreen) &&
+           s->target_w == 1920 && s->target_h == 1080 &&
+           s->is_fullscreen && s->wants_fullscreen);
+    wm_v2_dispatch_event(&srv, focus, s->local_win_id, s->host_token, 1000, 0);
+    assert(configured(top) == fullscreen && !srv.focused_surface);
+    wm_v2_dispatch_event(&srv, focus | (1ULL << 24), s->local_win_id, s->host_token, 1000, 0);
+    assert(configured(top) == (active | fullscreen) && srv.focused_surface == s);
+
+    // Program exits full screen via unset_fullscreen -> CRANOS_META_OP_SET_FULLSCREEN(0).
+    recorded_meta_count = 0;
+    toplevel_impl.unset_fullscreen(client, top);
+    assert(recorded_meta_count == 1 &&
+           recorded_metas[0].op == CRANOS_META_OP_SET_FULLSCREEN &&
+           recorded_metas[0].configure_serial == 0 &&
+           recorded_metas[0].host_token == s->host_token);
+    drain_wire();
+    wm_v2_dispatch_event(&srv, resize_win, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED);
+    assert(configured(top) == active && s->target_w == 640 && s->target_h == 400 &&
+           !s->is_fullscreen && !s->wants_fullscreen);
+
+    // Re-enter full screen, then verify desktop-initiated exit (Escape) clears guest state too.
+    recorded_meta_count = 0;
+    toplevel_impl.set_fullscreen(client, top, NULL);
+    assert(recorded_meta_count == 1 &&
+           recorded_metas[0].op == CRANOS_META_OP_SET_FULLSCREEN &&
+           recorded_metas[0].configure_serial == 1);
+    drain_wire();
+    wm_v2_dispatch_event(&srv, resize_fs, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED | CRANOS_STATE_FULLSCREEN);
+    assert(configured(top) == (active | fullscreen) && s->is_fullscreen);
+    wm_v2_dispatch_event(&srv, resize_win, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED);
+    assert(configured(top) == active && !s->is_fullscreen && !s->wants_fullscreen);
+
+    wl_resource_destroy(top);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+}
+
 static struct wl_resource *sized_buffer(int width, int height) {
     struct wl_resource *buf = buffer(1);
     struct dmabuf_buffer *db = wl_resource_get_user_data(buf);
@@ -1256,6 +1329,7 @@ int main(void) {
     check_vr_windows(second);
     check_v2_modal_sibling_and_cancelled_close();
     check_v2_title_bar_buttons();
+    check_v2_fullscreen();
     check_v2_size_answers();
     check_restored_windows(second);
     check_keyboard_layouts();

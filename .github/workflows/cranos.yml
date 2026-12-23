@@ -76,7 +76,24 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi
+      - name: Install the kernel toolchain
+        id: toolchain
+        run: |
+          rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi
+          sysroot=$(rustc "+$CRANOS_BUILD_TOOLCHAIN" --print sysroot)
+          echo "library=$sysroot/lib/rustlib/src/rust/library" >> "$GITHUB_OUTPUT"
+      # Build scripts check source timestamps. Restoring only compiled crates
+      # makes Cargo rebuild most of the graph after a fresh rust-src install.
+      - name: Reuse external kernel dependencies
+        id: deps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: kernel-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'scripts/build.sh', 'x86_64-cranos.json', 'crates/cranos-kernel/linker.ld') }}
+          path: |
+            ${{ steps.toolchain.outputs.library }}
+            ~/.cargo/registry/src
+            target/release/build
+            target/x86_64-cranos/release/build
       - run: python3 scripts/check_kernel_atomics.py --self-test
       - run: bash scripts/build.sh
       - run: python3 scripts/check_kernel_atomics.py
@@ -100,6 +117,24 @@ jobs:
             target/x86_64-cranos/release/cranos-kernel
           if-no-files-found: error
           retention-days: 1
+      # The cache action saves these directories after the job succeeds.
+      # Cargo.lock also lists local patches outside the workspace, e.g. web-time.
+      - name: Keep local crates out of the dependency cache
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          git diff --exit-code -- Cargo.lock
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          local = {p["name"] for p in packages if "source" not in p}
+          for build in (Path("target/release/build"), Path("target/x86_64-cranos/release/build")):
+              for name in sorted(local):
+                  entry = build / name
+                  if entry.is_dir():
+                      entry.rename(build.parent / ("local-" + name))
+          PY
 
   host:
     runs-on: ubuntu-latest

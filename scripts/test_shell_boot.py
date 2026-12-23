@@ -114,6 +114,41 @@ def exercise_desktop(client, log_path, capture):
     wait_host(log_path, lambda _, ws: any(w["title"] == "__launcher" for w in ws), "launcher open")
     assert d.get("/desktop")["launcher"] is True
 
+    # 2a. Search with the keyboard. The first match opens a settings page. Escape clears, then closes.
+    def key(code, **modifiers):
+        d.post("/input", dict(type="key", code=code, **modifiers))
+
+    def rows():
+        found = [c for c in d.controls(window="__launcher", clickable=True) if c["tag"].startswith("launcher:")]
+        return [c["tag"] for c in sorted(found, key=lambda c: c["y"])]
+
+    grid = rows()
+    assert "launcher:containers" in grid and "launcher:installer" in grid, grid
+    assert not any(tag.startswith("launcher:settings:") for tag in grid), grid
+    d.post("/input", dict(type="text", text="sound"))
+    d.screen("launcher-search")
+    assert d.get("/desktop")["launcher_query"] == "sound"
+    found = rows()
+    assert found[0] == "launcher:settings:sound" and "launcher:web" in found, found
+    key("Escape")
+    state = d.get("/desktop")
+    assert state["launcher"] and not state["launcher_query"], state
+    key("Escape")
+    assert not d.get("/desktop")["launcher"]
+    key("Space", alt=True)
+    assert d.get("/desktop")["launcher"]
+    d.post("/input", dict(type="text", text="no such program"))
+    assert rows() == ["launcher:web", "launcher:files"], rows()
+    key("Backspace", ctrl=True)
+    d.post("/input", dict(type="text", text="kiwix"))
+    assert rows()[0].startswith("launcher:app:"), rows()
+    key("Enter")
+    state = d.get("/desktop")
+    assert not state["launcher"], state
+    assert next(w for w in state["windows"] if w["app"] == "kiwix")["open"], state
+    d.post("/desktop", dict(action="close", app="kiwix"))
+    d.press(tag="dock:launcher")
+
     # 3. Click first pinned native process (ONE.ELF "Example") in launcher.
     first, second = [a for a in app("list") if a["kind"] == "Process"]
     assert first["name"] == second["name"] == "Example"

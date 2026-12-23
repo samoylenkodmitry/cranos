@@ -1,13 +1,16 @@
 use alloc::string::String;
 use core::arch::asm;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use cranos_runtime::serial_fifo::{ConsoleFmtWriter, FifoTx, fifo_burst_from_iir};
 
 const COM1: u16 = 0x3F8;
 const LOG_RING_CAP: usize = 65536;
+const LSR_POLL_LIMIT: u32 = 100_000;
 
 static SERIAL_LOCK: AtomicBool = AtomicBool::new(false);
 static SERIAL_PRESENT: AtomicBool = AtomicBool::new(false);
+static SERIAL_FIFO_BURST: AtomicU8 = AtomicU8::new(1);
 static mut LOG_RING: [u8; LOG_RING_CAP] = [0; LOG_RING_CAP];
 static mut LOG_WRITE_POS: usize = 0;
 static mut LOG_WRAPPED: bool = false;
@@ -93,25 +96,23 @@ pub fn init() {
         outb(COM1 + 2, 0xC7); // Enable FIFO
         outb(COM1 + 4, 0x0B); // IRQs enabled, RTS/DSR set
 
+        // Confirm 16550A FIFO activation via IIR[7:6] == 0b11; stay at 1-byte
+        // writes on legacy 8250/16450 UARTs that lack a 16-byte TX FIFO.
+        SERIAL_FIFO_BURST.store(fifo_burst_from_iir(inb(COM1 + 2)), Ordering::Relaxed);
+
         let lsr = inb(COM1 + 5);
         SERIAL_PRESENT.store(lsr != 0xFF, Ordering::Relaxed);
     }
 }
 
-fn write_byte_raw(b: u8) {
-    if !SERIAL_PRESENT.load(Ordering::Relaxed) {
-        return;
-    }
-    unsafe {
-        for _ in 0..100_000 {
-            let lsr = inb(COM1 + 5);
-            if lsr == 0xFF || (lsr & 0x20) != 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        outb(COM1, b);
-    }
+fn new_com1_tx() -> FifoTx<impl FnMut() -> u8, impl FnMut(u8)> {
+    FifoTx::new(
+        SERIAL_PRESENT.load(Ordering::Relaxed),
+        SERIAL_FIFO_BURST.load(Ordering::Relaxed),
+        LSR_POLL_LIMIT,
+        || unsafe { inb(COM1 + 5) },
+        |b| unsafe { outb(COM1, b) },
+    )
 }
 
 pub fn try_read_byte() -> Option<u8> {
@@ -128,21 +129,6 @@ pub fn try_read_byte() -> Option<u8> {
     }
 }
 
-pub struct SerialWriter;
-
-impl Write for SerialWriter {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for b in s.bytes() {
-            push_log_byte(b);
-            if b == b'\n' {
-                write_byte_raw(b'\r');
-            }
-            write_byte_raw(b);
-        }
-        Ok(())
-    }
-}
-
 pub fn write_bytes(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
@@ -153,13 +139,8 @@ pub fn write_bytes(bytes: &[u8]) {
     {
         core::hint::spin_loop();
     }
-    for &b in bytes {
-        push_log_byte(b);
-        if b == b'\n' {
-            write_byte_raw(b'\r');
-        }
-        write_byte_raw(b);
-    }
+    let mut tx = new_com1_tx();
+    tx.write_console_bytes(bytes, push_log_byte);
     SERIAL_LOCK.store(false, Ordering::Release);
 }
 
@@ -170,7 +151,8 @@ pub fn print_fmt(args: fmt::Arguments<'_>) {
     {
         core::hint::spin_loop();
     }
-    let _ = SerialWriter.write_fmt(args);
+    let mut writer = ConsoleFmtWriter::new(new_com1_tx(), push_log_byte);
+    let _ = writer.write_fmt(args);
     SERIAL_LOCK.store(false, Ordering::Release);
 }
 

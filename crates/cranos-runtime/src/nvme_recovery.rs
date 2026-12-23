@@ -348,3 +348,192 @@ impl Recovery {
         (core::mem::replace(&mut self.reason, reason) != reason).then_some(Event::Failed(reason))
     }
 }
+
+/// Per-controller boot bringup state for overlapped multi-NVMe initialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootPollState {
+    Disabling { deadline: u64 },
+    Enabling { deadline: u64 },
+    Ready,
+    DisableTimeout,
+    ReadyTimeout,
+    Fatal(u32),
+    EnableAllocFailed,
+}
+
+/// Advances all NVMe controllers concurrently from `Disabling` (`CC.EN = 0`) through
+/// `on_disabled` (`CC.EN = 1`) to `Ready` (`CSTS.RDY = 1`) with `10..=250 us` exponential
+/// backoff. A slow or failing controller never delays another controller's `Disabling ->
+/// Enabling -> Ready` transition.
+pub fn poll_boot_controllers<T>(
+    items: &mut [(T, BootPollState)],
+    mut read_csts: impl FnMut(&T) -> u32,
+    mut on_disabled: impl FnMut(&mut T, u64) -> Option<u64>,
+    mut now_ns: impl FnMut() -> u64,
+    mut sleep_us: impl FnMut(u64),
+) {
+    let mut backoff_us = 10u64;
+    loop {
+        let mut remaining = false;
+        let now = now_ns();
+        for (item, state) in items.iter_mut() {
+            match *state {
+                BootPollState::Disabling { deadline } => {
+                    let csts = read_csts(item);
+                    if csts == u32::MAX {
+                        *state = BootPollState::Fatal(csts);
+                    } else if (csts & READY) == 0 {
+                        *state = match on_disabled(item, now) {
+                            Some(enable_deadline) => {
+                                backoff_us = 10;
+                                remaining = true;
+                                BootPollState::Enabling {
+                                    deadline: enable_deadline,
+                                }
+                            }
+                            None => BootPollState::EnableAllocFailed,
+                        };
+                    } else if now >= deadline {
+                        *state = BootPollState::DisableTimeout;
+                    } else {
+                        remaining = true;
+                    }
+                }
+                BootPollState::Enabling { deadline } => {
+                    let csts = read_csts(item);
+                    if (csts & FATAL) != 0 || csts == u32::MAX {
+                        *state = BootPollState::Fatal(csts);
+                    } else if (csts & READY) != 0 {
+                        *state = BootPollState::Ready;
+                    } else if now >= deadline {
+                        *state = BootPollState::ReadyTimeout;
+                    } else {
+                        remaining = true;
+                    }
+                }
+                BootPollState::Ready
+                | BootPollState::DisableTimeout
+                | BootPollState::ReadyTimeout
+                | BootPollState::Fatal(_)
+                | BootPollState::EnableAllocFailed => {}
+            }
+        }
+        if !remaining {
+            break;
+        }
+        sleep_us(backoff_us);
+        backoff_us = (backoff_us * 2).min(250);
+    }
+}
+
+#[cfg(test)]
+mod boot_wait_tests {
+    use super::*;
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+
+    #[test]
+    fn dual_nvme_slow_and_failed_ctrl0_never_blocks_ctrl1_ready() {
+        // Case 1: Controller 0 is stuck in Disabling (times out at 1 ms) while controller 1
+        // disables at 30 us, immediately transitions to Enabling (not blocked by ctrl 0),
+        // and reaches Ready at 70 us.
+        let clock = Cell::new(0u64);
+        let mut sleeps = Vec::new();
+        let ctrl1_enabled_at = Cell::new(None);
+        let mut items = [
+            (0usize, BootPollState::Disabling { deadline: 1_000_000 }),
+            (1usize, BootPollState::Disabling { deadline: 1_000_000 }),
+        ];
+        poll_boot_controllers(
+            &mut items,
+            |&id| {
+                if id == 0 {
+                    READY // stuck enabled -> DisableTimeout
+                } else if let Some(en_t) = ctrl1_enabled_at.get() {
+                    if clock.get() >= en_t + 40_000 { READY } else { 0 }
+                } else if clock.get() >= 30_000 {
+                    0
+                } else {
+                    READY
+                }
+            },
+            |id, now| {
+                assert_eq!(*id, 1);
+                ctrl1_enabled_at.set(Some(now));
+                Some(now + 1_000_000)
+            },
+            || clock.get(),
+            |us| {
+                sleeps.push(us);
+                clock.set(clock.get() + us * 1_000);
+            },
+        );
+        assert_eq!(items[0].1, BootPollState::DisableTimeout);
+        assert_eq!(items[1].1, BootPollState::Ready);
+        assert!(ctrl1_enabled_at.get().unwrap() < 100_000);
+        // Backoff resets to 10 us when ctrl1 transitions Disabling -> Enabling at t=30 us.
+        assert_eq!(&sleeps[..7], &[10, 20, 10, 20, 40, 80, 160]);
+        assert!(sleeps.iter().all(|&s| s <= 250));
+
+        // Case 2: Controller 0 hits FATAL during enable while controller 1 becomes Ready.
+        let clock = Cell::new(0u64);
+        let mut items = [
+            (0usize, BootPollState::Disabling { deadline: 2_000_000 }),
+            (1usize, BootPollState::Disabling { deadline: 2_000_000 }),
+        ];
+        let enabled = [Cell::new(false), Cell::new(false)];
+        poll_boot_controllers(
+            &mut items,
+            |&id| {
+                if !enabled[id].get() {
+                    0
+                } else if id == 0 {
+                    if clock.get() >= 30_000 { FATAL } else { 0 }
+                } else if clock.get() >= 70_000 {
+                    READY
+                } else {
+                    0
+                }
+            },
+            |id, now| {
+                enabled[*id].set(true);
+                Some(now + 2_000_000)
+            },
+            || clock.get(),
+            |us| clock.set(clock.get() + us * 1_000),
+        );
+        assert_eq!(items[0].1, BootPollState::Fatal(FATAL));
+        assert_eq!(items[1].1, BootPollState::Ready);
+
+        // Case 3: Both succeed overlapped (ctrl 0 slow 400 us disable + 400 us enable;
+        // ctrl 1 fast 10 us disable + 10 us enable) -> finishes in ~800 us, not 1600+ us.
+        let clock = Cell::new(0u64);
+        let mut items = [
+            (0usize, BootPollState::Disabling { deadline: 5_000_000 }),
+            (1usize, BootPollState::Disabling { deadline: 5_000_000 }),
+        ];
+        let en_t = [Cell::new(None), Cell::new(None)];
+        poll_boot_controllers(
+            &mut items,
+            |&id| {
+                let d = if id == 0 { 400_000 } else { 10_000 };
+                if let Some(t) = en_t[id].get() {
+                    if clock.get() >= t + d { READY } else { 0 }
+                } else if clock.get() >= d {
+                    0
+                } else {
+                    READY
+                }
+            },
+            |id, now| {
+                en_t[*id].set(Some(now));
+                Some(now + 5_000_000)
+            },
+            || clock.get(),
+            |us| clock.set(clock.get() + us * 1_000),
+        );
+        assert_eq!(items[0].1, BootPollState::Ready);
+        assert_eq!(items[1].1, BootPollState::Ready);
+        assert!(en_t[1].get().unwrap() < en_t[0].get().unwrap());
+    }
+}

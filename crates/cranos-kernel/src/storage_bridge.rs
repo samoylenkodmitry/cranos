@@ -13,19 +13,21 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, 
 
 use cranos_runtime::ap_service::ApBlkMailbox;
 use cranos_runtime::guest_user::PageFault;
+use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage};
 use cranos_runtime::storage_service::{
     FsKind, LeasedPartitionSlot, PartitionDesc, PartitionOwner, StorageLeaseTable,
 };
 use cranos_runtime::vfs_bridge::{
-    FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_MKDIR, OP_READ,
+    FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR, OP_READ,
     OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_TRUNCATE, OP_UNLINK,
     OP_WRITE, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC, parse_host_path,
+    unpack_readdir_page,
 };
 
 use crate::sync::SpinMutex;
 
 mod rpc;
-use rpc::{RpcMailbox, VfsMessage};
+use rpc::RpcMailbox;
 
 /// `storage-service` handshake registering mounted `(vol_name, rw)` partitions.
 pub(crate) const HC_STORAGE_SVC_HELLO: u64 = 0xC4A0_0015;
@@ -37,6 +39,9 @@ pub(crate) const HC_STORAGE_SVC_SEND: u64 = 0xC4A0_0017;
 static LEASES: SpinMutex<StorageLeaseTable> = SpinMutex::new(StorageLeaseTable::new());
 static ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
 static SERVICE_READY: AtomicBool = AtomicBool::new(false);
+/// A service with this feature follows no link that a guest made. See `vfs_bridge::ServicePath`.
+const GUEST_BASE_FEATURE: &str = "guest-base-v1";
+static GUESTS_STAY_IN_FOLDER: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING: AtomicBool = AtomicBool::new(false);
 static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -187,7 +192,7 @@ impl StoragePartBlkChannel {
 
 pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChannel::new();
 
-static RPC_CALLER_LOCK: SpinMutex<()> = SpinMutex::new(());
+static RPC_BROKER: SpinMutex<StorageRpcBroker> = SpinMutex::new(StorageRpcBroker::new());
 static RPC: RpcMailbox = RpcMailbox::new();
 
 fn wake_service_vcpu0() {
@@ -351,7 +356,8 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     LEASES.lock().active_service_vol(vol_name)
 }
 
-/// Handles `HC_STORAGE_SVC_HELLO` (`payload` contains newline-separated `vol_name:rw|ro` records).
+/// Handles `HC_STORAGE_SVC_HELLO` (`payload` contains newline-separated `vol_name:rw|ro` records
+/// and the names of features).
 pub(crate) fn handle_hello(report: &[u8]) -> u64 {
     let generation = ACTIVE_GEN.load(Ordering::Acquire);
     if generation == 0 {
@@ -376,6 +382,11 @@ pub(crate) fn handle_hello(report: &[u8]) -> u64 {
         }
     }
     drop(guard);
+    let confined = text.lines().any(|line| line.trim() == GUEST_BASE_FEATURE);
+    if !confined {
+        crate::kprintln!("[storage] STORAGE.CPO is too old. A guest can leave its granted folder through a link.");
+    }
+    GUESTS_STAY_IN_FOLDER.store(confined, Ordering::Release);
     SERVICE_READY.store(true, Ordering::Release);
     crate::smp::wake_bsp();
     confirmed
@@ -423,8 +434,10 @@ pub(crate) fn note_page_fault(fault: PageFault) {
 /// Ends the open request when the storage guest stops. `tools::poll_guest` then finishes the
 /// session, because it polls each guest that is not ready.
 pub(crate) fn service_stopped() {
+    let generation = ACTIVE_GEN.load(Ordering::Acquire);
     SERVICE_READY.store(false, Ordering::Release);
-    RPC.abort(ACTIVE_GEN.load(Ordering::Acquire));
+    RPC.abort(generation);
+    RPC_BROKER.lock().abort_generation(generation);
 }
 
 /// Handles `HC_STORAGE_SVC_SEND`: records the reply frame and wakes the waiting BSP caller.
@@ -449,9 +462,20 @@ pub(crate) fn handle_send(reply: Option<([u8; HEADER_BYTES], Vec<u8>)>) -> bool 
     accepted
 }
 
-/// Executes one host-validated `VFS2` POSIX RPC on `storage-service`, pumping
-/// [`STORAGE_PART_BLK_CHANNEL`] on BSP while waiting so cache-miss disk I/O never deadlocks.
-pub fn execute_vfs2_rpc(
+const VFS2_RPC_TIMEOUT_NS: u64 = 15_000_000_000;
+
+fn pump_rpc_broker() {
+    while STORAGE_PART_BLK_CHANNEL.service_once() {}
+    let need_wake = RPC_BROKER.lock().advance(crate::cpu::now_nanos(), &RPC);
+    if need_wake {
+        wake_service_vcpu0();
+    }
+}
+
+/// Enqueues one host-validated `VFS2` POSIX RPC on the single-owner storage broker without blocking
+/// BSP or holding any spinlock across yields.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_vfs2_rpc(
     vol_name: &str,
     require_rw: bool,
     op: u16,
@@ -460,8 +484,7 @@ pub fn execute_vfs2_rpc(
     aux0: u32,
     aux1: u32,
     payload: Vec<u8>,
-) -> Result<VfsMessage, i16> {
-    let _serial = RPC_CALLER_LOCK.lock();
+) -> Result<RpcTicket, i16> {
     let generation = if op == OP_SYNC_UNMOUNT {
         if !SERVICE_READY.load(Ordering::Acquire) {
             return Err(STATUS_EIO);
@@ -484,17 +507,96 @@ pub fn execute_vfs2_rpc(
         aux1,
         payload,
     };
-    RPC.submit(generation, op, request)?;
-    wake_service_vcpu0();
+    let now = crate::cpu::now_nanos();
+    let deadline_ns = now.saturating_add(VFS2_RPC_TIMEOUT_NS);
+    let (ticket, need_wake) = {
+        let mut broker = RPC_BROKER.lock();
+        let ticket = broker.enqueue(generation, op, request, deadline_ns)?;
+        let wake = broker.advance(now, &RPC);
+        (ticket, wake)
+    };
+    if need_wake {
+        wake_service_vcpu0();
+    }
+    Ok(ticket)
+}
 
-    let deadline_ns = crate::cpu::now_nanos().saturating_add(15_000_000_000);
-    let mut last_power_ns = crate::cpu::now_nanos();
+/// Pumps `STORAGE_PART_BLK_CHANNEL` and advances the single-owner broker, returning `Some(result)`
+/// once `ticket` resolves.
+pub fn poll_vfs2_rpc(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
+    pump_rpc_broker();
+    RPC_BROKER.lock().take_completed(ticket)
+}
+
+/// Cancels a pending or completed non-blocking storage RPC ticket without corrupting the mailbox.
+pub fn cancel_vfs2_rpc(ticket: RpcTicket) {
+    RPC_BROKER.lock().cancel(ticket);
+}
+
+struct PendingRpcTicket {
+    ticket: RpcTicket,
+    completed: bool,
+}
+
+impl Drop for PendingRpcTicket {
+    fn drop(&mut self) {
+        if !self.completed {
+            cancel_vfs2_rpc(self.ticket);
+        }
+    }
+}
+
+/// Asynchronous version of [`execute_vfs2_rpc`] that yields on BSP between polls so concurrent
+/// pooled guests and desktop ticks continue making progress on small core counts.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_vfs2_rpc_async(
+    vol_name: &str,
+    require_rw: bool,
+    op: u16,
+    arg0: u64,
+    arg1: u32,
+    aux0: u32,
+    aux1: u32,
+    payload: Vec<u8>,
+) -> Result<VfsMessage, i16> {
+    let mut guard = PendingRpcTicket {
+        ticket: submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?,
+        completed: false,
+    };
     loop {
-        while STORAGE_PART_BLK_CHANNEL.service_once() {}
-        let now = crate::cpu::now_nanos();
-        if let Some(result) = RPC.poll(generation, now >= deadline_ns) {
+        if let Some(result) = poll_vfs2_rpc(guard.ticket) {
+            guard.completed = true;
             return result;
         }
+        cranos_runtime::checkpoint().await;
+    }
+}
+
+/// Executes one host-validated `VFS2` POSIX RPC on `storage-service`, pumping
+/// [`STORAGE_PART_BLK_CHANNEL`] and the single-owner broker on BSP while waiting so neither
+/// cache-miss disk I/O nor concurrent non-blocking pooled callers can deadlock.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_vfs2_rpc(
+    vol_name: &str,
+    require_rw: bool,
+    op: u16,
+    arg0: u64,
+    arg1: u32,
+    aux0: u32,
+    aux1: u32,
+    payload: Vec<u8>,
+) -> Result<VfsMessage, i16> {
+    let mut guard = PendingRpcTicket {
+        ticket: submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?,
+        completed: false,
+    };
+    let mut last_power_ns = crate::cpu::now_nanos();
+    loop {
+        if let Some(result) = poll_vfs2_rpc(guard.ticket) {
+            guard.completed = true;
+            return result;
+        }
+        let now = crate::cpu::now_nanos();
         if now.saturating_sub(last_power_ns) >= 250_000_000 {
             let _ = crate::power::tick(true);
             last_power_ns = now;
@@ -609,8 +711,8 @@ pub async fn ensure_service_ready() -> Result<(), String> {
 }
 
 /// Recursively creates every directory component in `service_path` (e.g. `/vol0/cranos/homes/chrome`)
-/// on a writable partition mounted inside `storage-service`.
-pub fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), String> {
+/// on a writable partition mounted inside `storage-service`, yielding on BSP while waiting.
+pub async fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), String> {
     let trimmed = service_path.trim_end_matches('/');
     let mut parts = trimmed.split('/').filter(|s| !s.is_empty());
     let Some(vol_seg) = parts.next() else {
@@ -620,7 +722,7 @@ pub fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), String> 
     for seg in parts {
         cur.push('/');
         cur.push_str(seg);
-        let rep = execute_vfs2_rpc(
+        let rep = execute_vfs2_rpc_async(
             vol_name,
             true,
             OP_MKDIR,
@@ -630,6 +732,7 @@ pub fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), String> 
             0,
             cur.as_bytes().to_vec(),
         )
+        .await
         .map_err(|st| format!("mkdir '{cur}' failed (status {st})"))?;
         if rep.status != STATUS_OK && rep.status != STATUS_EEXIST {
             return Err(format!("mkdir '{cur}' failed (status {})", rep.status));
@@ -949,6 +1052,95 @@ pub fn host_vfs_op(
     }
 }
 
+/// A folder that a guest filled. A name in it can be a link, so no request here follows one.
+pub struct GuestFolder {
+    vol: String,
+    path: String,
+}
+
+impl GuestFolder {
+    /// `path` is a service path, like `/vol0/cranos/images/job-1`.
+    pub fn new(vol: &str, path: String) -> Self {
+        Self { vol: String::from(vol), path }
+    }
+
+    fn call(&self, op: u16, below: &str, arg0: u64, arg1: u32) -> Result<VfsMessage, String> {
+        let writes = !matches!(op, OP_STAT | OP_READDIR | OP_READ);
+        let path = format!("{}{below}", self.path).into_bytes();
+        checked(op, execute_vfs2_rpc(&self.vol, writes, op, arg0, arg1, 0, self.path.len() as u32, path))
+    }
+
+    /// Reads a text file of at most `max` bytes.
+    pub fn read_text(&self, name: &str, max: u32) -> Result<String, String> {
+        let bytes = self.call(OP_READ, &format!("/{name}"), 0, max + 1)?.payload;
+        if bytes.len() > max as usize {
+            return Err(format!("{name} is too long"));
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{name} is not a text"))
+    }
+
+    /// Moves the regular file `name` to the service path `dst` on the same volume. The data is on the
+    /// disk before the move, so a power loss leaves the old or the new file at `dst`.
+    pub fn publish(&self, name: &str, dst: &str) -> Result<(), String> {
+        const TYPE: u32 = 0o170000;
+        const REGULAR: u32 = 0o100000;
+        let below = format!("/{name}");
+        if self.call(OP_STAT, &below, 0, 0)?.aux0 & TYPE != REGULAR {
+            return Err(format!("{name} is not a file"));
+        }
+        self.call(OP_FSYNC, &below, 0, 0)?;
+        let src = format!("{}{below}", self.path);
+        // The base of the first path is in the low half. The host chose the second path.
+        let (len, base) = (src.len() as u32, self.path.len() as u32);
+        let paths = format!("{src}{dst}").into_bytes();
+        checked(OP_RENAME, execute_vfs2_rpc(&self.vol, true, OP_RENAME, 0, 0, len, base, paths))?;
+        let parent = dst.rsplit_once('/').map_or("", |(parent, _)| parent);
+        // The move changes both folders in one step of the ext4 journal.
+        let synced = execute_vfs2_rpc(&self.vol, true, OP_FSYNC, 0, 0, 0, 0, parent.as_bytes().to_vec());
+        checked(OP_FSYNC, synced)
+            .map(|_| ())
+            .map_err(|error| format!("{name} moved, but its folder could not be saved ({error}). Install again."))
+    }
+
+    /// Removes the folder and at most `budget` entries in it.
+    pub fn remove(&self, budget: usize) -> Result<(), String> {
+        let mut left = budget;
+        let mut open = alloc::vec![String::new()];
+        while let Some(folder) = open.last().cloned() {
+            let list = self.call(OP_READDIR, &folder, 0, MAX_VFS_BULK_PAYLOAD_BYTES as u32)?;
+            let entries = unpack_readdir_page(&list.payload)
+                .map_err(|_| String::from("the storage service sent a broken list"))?;
+            let mut child = None;
+            for entry in &entries {
+                let path = format!("{folder}/{}", entry.name);
+                if entry.is_dir {
+                    child = Some(path);
+                    continue;
+                }
+                left = left.checked_sub(1).ok_or("the folder has too many files")?;
+                self.call(OP_UNLINK, &path, 0, 0)?;
+            }
+            if let Some(child) = child {
+                left = left.checked_sub(1).ok_or("the folder has too many files")?;
+                open.push(child);
+            } else if list.arg1 == 0 {
+                self.call(OP_RMDIR, &folder, 0, 0)?;
+                open.pop();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn checked(op: u16, reply: Result<VfsMessage, i16>) -> Result<VfsMessage, String> {
+    match reply {
+        Ok(reply) if reply.status == STATUS_OK => Ok(reply),
+        Ok(VfsMessage { status, .. }) | Err(status) => {
+            Err(format!("storage request {op} failed with status {status}"))
+        }
+    }
+}
+
 /// Formats JSON telemetry for `/vm/status` and `/sys`.
 pub(crate) fn status_json() -> String {
     let snap = snapshot_status();
@@ -963,7 +1155,10 @@ pub(crate) fn status_json() -> String {
         ));
     }
     format!(
-        "{{\"state\":\"{}\",\"generation\":{},\"partitions\":[{}]}}",
-        snap.state, snap.generation, parts_json
+        "{{\"state\":\"{}\",\"generation\":{},\"guest_folders\":{},\"partitions\":[{}]}}",
+        snap.state,
+        snap.generation,
+        GUESTS_STAY_IN_FOLDER.load(Ordering::Acquire),
+        parts_json
     )
 }

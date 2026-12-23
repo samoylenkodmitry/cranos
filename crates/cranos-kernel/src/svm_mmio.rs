@@ -373,10 +373,6 @@ impl ImageReplacement {
     pub fn id(&self) -> u64 {
         self.0
     }
-
-    pub fn is_running(id: u64) -> bool {
-        IMAGES.lock().is_replacing(id)
-    }
 }
 
 impl Drop for ImageReplacement {
@@ -987,7 +983,9 @@ impl<'a> MmioBus<'a> {
     pub fn attach_storage_partitions(&mut self, generation: u64, slots: &[LeasedPartitionSlot]) {
         self.storage_parts.clear();
         for s in slots.iter().take(MAX_STORAGE_PARTITIONS) {
-            let feat = if s.rw { 0 } else { VIRTIO_BLK_F_RO };
+            // Linux sends no flush to a disk without this feature. An fsync would then end before
+            // the data leaves the write cache of the drive.
+            let feat = if s.rw { VIRTIO_BLK_F_FLUSH } else { VIRTIO_BLK_F_RO };
             self.storage_parts.push((
                 VirtioMmioDev::new(VIRTIO_DEV_BLK, feat, 1),
                 BlkBacking::StoragePartProxy {

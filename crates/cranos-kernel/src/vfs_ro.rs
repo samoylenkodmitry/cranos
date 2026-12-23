@@ -21,12 +21,13 @@ use cranos_runtime::vfs_bridge::{
     MAX_VFS_BULK_PAYLOAD_BYTES, OP_CHMOD, OP_CREATE, OP_FALLOCATE, OP_FSYNC, OP_MKDIR, OP_READ,
     OP_READDIR, OP_READLINK, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYMLINK, OP_TRUNCATE,
     OP_UNLINK, OP_UTIMENS, OP_WRITE, STATUS_EACCES, STATUS_EIO, STATUS_EISDIR, STATUS_EINVAL,
-    STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_OK, ScopedVfsTarget, Vfs2Request,
-    VfsDirEntry, VfsStatFs, pack_readdir_page, parse_host_path,
+    STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_OK, ScopedAccess, ScopedVfsTarget,
+    ServicePath, Vfs2Request, VfsDirEntry, VfsStatFs, pack_readdir_page, parse_host_path,
     resolve_scoped_access, resolve_scoped_rename, sanitize_grant_display_name,
 };
 
 use crate::sync::SpinMutex;
+use cranos_runtime::storage_rpc::{RpcTicket, VfsMessage};
 
 const MAX_VFS_LEASES: usize = 32;
 
@@ -176,6 +177,37 @@ struct SessionSnapshot {
     grants: Vec<DynamicGrant>,
 }
 
+impl SessionSnapshot {
+    fn access(&self, guest_path: &str) -> Result<ScopedAccess, i16> {
+        resolve_scoped_access(
+            guest_path,
+            self.full_ro,
+            self.allow_grants,
+            &self.mounts,
+            &self.grants,
+            self.dir_home.as_ref(),
+        )
+    }
+}
+
+/// Returns the path of a target on a volume of `storage-service`.
+fn live_service_path(acc: &ScopedAccess) -> Option<ServicePath> {
+    acc.service_path().filter(|p| crate::storage_bridge::active_service_vol(&p.vol).is_some())
+}
+
+/// Checks a target before the kernel reads it from the disk. That reader follows links, so the file
+/// must still be in the granted folder.
+fn check_direct_read(acc: &ScopedAccess) -> Result<(), i16> {
+    let ScopedVfsTarget::Host(HostVfsTarget::Ext4 { path, .. }) = &acc.target else {
+        return Ok(());
+    };
+    let mut folder = path.trim_end_matches('/');
+    for _ in 0..acc.below {
+        folder = folder.rfind('/').map_or(folder, |end| &folder[..end]);
+    }
+    if acc.below > 0 && crate::ext4::leaves(path, folder) { Err(STATUS_EACCES) } else { Ok(()) }
+}
+
 fn snapshot_session(id: Binding) -> Option<SessionSnapshot> {
     let guard = GRANTS.lock();
     let sess = guard.iter().find(|s| s.id == id)?;
@@ -188,57 +220,217 @@ fn snapshot_session(id: Binding) -> Option<SessionSnapshot> {
     })
 }
 
-/// Executes one decoded `VFS2` (or `VFS1`) request against `id`'s scoped lease, returning
-/// `(op, status, arg0, arg1, aux0, aux1, payload)`.
-pub fn handle_rpc_v2(
-    id: Binding,
-    req: Vfs2Request,
-    max_payload: usize,
-) -> (u16, i16, u64, u32, u32, u32, Vec<u8>) {
+/// Decoded host reply fields for one `VFS1`/`VFS2` hypercall.
+pub struct VfsReply {
+    pub op: u16,
+    pub status: i16,
+    pub arg0: u64,
+    pub arg1: u32,
+    pub aux0: u32,
+    pub aux1: u32,
+    pub payload: Vec<u8>,
+}
+
+impl VfsReply {
+    fn error(op: u16, status: i16) -> Self {
+        Self {
+            op,
+            status,
+            arg0: 0,
+            arg1: 0,
+            aux0: 0,
+            aux1: 0,
+            payload: Vec::new(),
+        }
+    }
+
+    fn from_raw(op: u16, res: Result<VfsMessage, i16>) -> Self {
+        match res {
+            Ok(r) => Self {
+                op,
+                status: r.status,
+                arg0: r.arg0,
+                arg1: r.arg1,
+                aux0: r.aux0,
+                aux1: r.aux1,
+                payload: r.payload,
+            },
+            Err(st) => Self::error(op, st),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StorageReplyKind {
+    Raw,
+    Stat { writable: bool },
+    Read,
+}
+
+/// Post-processing context converting a completed `storage-service` reply into a [`VfsReply`].
+#[derive(Clone, Copy)]
+pub struct PendingStorageReply {
+    op: u16,
+    kind: StorageReplyKind,
+}
+
+impl PendingStorageReply {
+    /// Finalizes a completed `storage-service` RPC result into a guest [`VfsReply`].
+    pub fn finish(self, res: Result<VfsMessage, i16>) -> VfsReply {
+        match self.kind {
+            StorageReplyKind::Raw => VfsReply::from_raw(self.op, res),
+            StorageReplyKind::Stat { writable } => match res {
+                Ok(r) if r.status == STATUS_OK => {
+                    let mut flags = r.arg1 & !FLAG_WRITABLE;
+                    if writable {
+                        flags |= FLAG_WRITABLE;
+                    }
+                    VfsReply {
+                        op: OP_STAT,
+                        status: STATUS_OK,
+                        arg0: r.arg0,
+                        arg1: flags,
+                        aux0: r.aux0,
+                        aux1: r.aux1,
+                        payload: Vec::new(),
+                    }
+                }
+                Ok(r) => VfsReply::error(OP_STAT, r.status),
+                Err(st) => VfsReply::error(OP_STAT, st),
+            },
+            StorageReplyKind::Read => match res {
+                Ok(r) if r.status == STATUS_OK => {
+                    let n = r.payload.len() as u64;
+                    VfsReply {
+                        op: OP_READ,
+                        status: STATUS_OK,
+                        arg0: n,
+                        arg1: 0,
+                        aux0: 0,
+                        aux1: 0,
+                        payload: r.payload,
+                    }
+                }
+                Ok(r) => VfsReply::error(OP_READ, r.status),
+                Err(st) => VfsReply::error(OP_READ, st),
+            },
+        }
+    }
+}
+
+/// Validated `VFS2` request ready to submit to `storage-service` either synchronously or via the
+/// non-blocking pooled broker.
+pub struct StorageVfsForward {
+    vol: String,
+    require_rw: bool,
+    op: u16,
+    arg0: u64,
+    arg1: u32,
+    aux0: u32,
+    aux1: u32,
+    payload: Vec<u8>,
+    kind: StorageReplyKind,
+}
+
+impl StorageVfsForward {
+    /// Submits this request to the single-owner storage RPC broker without blocking BSP.
+    pub fn submit(self) -> Result<(RpcTicket, PendingStorageReply), i16> {
+        let ticket = crate::storage_bridge::submit_vfs2_rpc(
+            &self.vol,
+            self.require_rw,
+            self.op,
+            self.arg0,
+            self.arg1,
+            self.aux0,
+            self.aux1,
+            self.payload,
+        )?;
+        Ok((
+            ticket,
+            PendingStorageReply {
+                op: self.op,
+                kind: self.kind,
+            },
+        ))
+    }
+
+    /// Executes this request synchronously on BSP (used by non-pooled / BSP-sliced guests).
+    pub fn execute_sync(self) -> VfsReply {
+        let pending = PendingStorageReply {
+            op: self.op,
+            kind: self.kind,
+        };
+        let res = crate::storage_bridge::execute_vfs2_rpc(
+            &self.vol,
+            self.require_rw,
+            self.op,
+            self.arg0,
+            self.arg1,
+            self.aux0,
+            self.aux1,
+            self.payload,
+        );
+        pending.finish(res)
+    }
+
+    /// Returns the `VFS2` opcode carried by this forward request.
+    pub const fn opcode(&self) -> u16 {
+        self.op
+    }
+}
+
+/// Dispatch decision for one decoded `VFS2` guest hypercall.
+pub enum VfsRpcDispatch {
+    /// Completed immediately on host without contacting `storage-service`.
+    Immediate(VfsReply),
+    /// Must be forwarded to `storage-service`.
+    StorageService(StorageVfsForward),
+}
+
+/// Validates and prepares one decoded `VFS2` (or `VFS1`) request against `id`'s scoped lease.
+///
+/// Local/virtual/read-only-fallback requests return [`VfsRpcDispatch::Immediate`]; requests backed
+/// by `storage-service` return [`VfsRpcDispatch::StorageService`] so pooled guests can submit and
+/// poll them without blocking BSP or pinning a pooled AP core.
+pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcDispatch {
     let op = req.opcode();
     let Some(snap) = snapshot_session(id) else {
-        return (op, STATUS_EACCES, 0, 0, 0, 0, Vec::new());
+        return VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EACCES));
     };
     let max_pay = max_payload.min(MAX_VFS_BULK_PAYLOAD_BYTES);
 
     match req {
-        Vfs2Request::Stat { path } => match stat_scoped(&snap, &path) {
-            Ok((size, flags, mode, mtime)) => (OP_STAT, STATUS_OK, size, flags, mode, mtime, Vec::new()),
-            Err(status) => (OP_STAT, status, 0, 0, 0, 0, Vec::new()),
-        },
+        Vfs2Request::Stat { path } => prepare_stat_scoped(&snap, &path),
         Vfs2Request::ReadDir { path, cursor } => {
-            if let Ok(acc) = resolve_scoped_access(
-                &path,
-                snap.full_ro,
-                snap.allow_grants,
-                &snap.mounts,
-                &snap.grants,
-                snap.dir_home.as_ref(),
-            ) && let ScopedVfsTarget::Host(ref host) = acc.target
-                && let Some((vol, rel)) = host.service_path()
-                && crate::storage_bridge::active_service_vol(&vol).is_some()
+            if let Ok(acc) = snap.access(&path)
+                && let Some(p) = live_service_path(&acc)
             {
-                let svc_path = format!("/{vol}{rel}");
-                return match crate::storage_bridge::execute_vfs2_rpc(
-                    &vol,
-                    false,
-                    OP_READDIR,
-                    cursor,
-                    max_pay as u32,
-                    0,
-                    0,
-                    svc_path.into_bytes(),
-                ) {
-                    Ok(r) => (OP_READDIR, r.status, r.arg0, r.arg1, r.aux0, r.aux1, r.payload),
-                    Err(st) => (OP_READDIR, st, 0, 0, 0, 0, Vec::new()),
-                };
+                return VfsRpcDispatch::StorageService(StorageVfsForward {
+                    vol: p.vol,
+                    require_rw: false,
+                    op: OP_READDIR,
+                    arg0: cursor,
+                    arg1: max_pay as u32,
+                    aux0: 0,
+                    aux1: p.base,
+                    payload: p.path.into_bytes(),
+                    kind: StorageReplyKind::Raw,
+                });
             }
             match list_scoped(&snap, &path) {
                 Ok(entries) => {
                     let (packed, next_cursor) = pack_readdir_page(&entries, cursor, max_pay);
-                    (OP_READDIR, STATUS_OK, 0, next_cursor, 0, 0, packed)
+                    VfsRpcDispatch::Immediate(VfsReply {
+                        op: OP_READDIR,
+                        status: STATUS_OK,
+                        arg0: 0,
+                        arg1: next_cursor,
+                        aux0: 0,
+                        aux1: 0,
+                        payload: packed,
+                    })
                 }
-                Err(status) => (OP_READDIR, status, 0, 0, 0, 0, Vec::new()),
+                Err(status) => VfsRpcDispatch::Immediate(VfsReply::error(OP_READDIR, status)),
             }
         }
         Vfs2Request::Read {
@@ -247,80 +439,45 @@ pub fn handle_rpc_v2(
             max_len,
         } => {
             let cap = (max_len as usize).min(max_pay);
-            match read_scoped(&snap, &path, offset, cap) {
-                Ok(bytes) => {
-                    let n = bytes.len() as u64;
-                    (OP_READ, STATUS_OK, n, 0, 0, 0, bytes)
-                }
-                Err(status) => (OP_READ, status, 0, 0, 0, 0, Vec::new()),
-            }
+            prepare_read_scoped(&snap, &path, offset, cap)
         }
         Vfs2Request::Readlink { path } => {
-            let acc = match resolve_scoped_access(
-                &path,
-                snap.full_ro,
-                snap.allow_grants,
-                &snap.mounts,
-                &snap.grants,
-                snap.dir_home.as_ref(),
-            ) {
+            let acc = match snap.access(&path) {
                 Ok(a) => a,
-                Err(st) => return (OP_READLINK, st, 0, 0, 0, 0, Vec::new()),
+                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(OP_READLINK, st)),
             };
-            let ScopedVfsTarget::Host(host) = acc.target else {
-                return (OP_READLINK, STATUS_EINVAL, 0, 0, 0, 0, Vec::new());
+            let Some(p) = live_service_path(&acc) else {
+                return VfsRpcDispatch::Immediate(VfsReply::error(OP_READLINK, STATUS_EINVAL));
             };
-            let Some((vol, rel)) = host.service_path() else {
-                return (OP_READLINK, STATUS_EINVAL, 0, 0, 0, 0, Vec::new());
-            };
-            if crate::storage_bridge::active_service_vol(&vol).is_none() {
-                return (OP_READLINK, STATUS_EINVAL, 0, 0, 0, 0, Vec::new());
-            }
-            let svc_path = format!("/{vol}{rel}");
-            match crate::storage_bridge::execute_vfs2_rpc(
-                &vol,
-                false,
-                OP_READLINK,
-                0,
-                max_pay as u32,
-                0,
-                0,
-                svc_path.into_bytes(),
-            ) {
-                Ok(r) => (OP_READLINK, r.status, r.arg0, r.arg1, r.aux0, r.aux1, r.payload),
-                Err(st) => (OP_READLINK, st, 0, 0, 0, 0, Vec::new()),
-            }
+            VfsRpcDispatch::StorageService(StorageVfsForward {
+                vol: p.vol,
+                require_rw: false,
+                op: OP_READLINK,
+                arg0: 0,
+                arg1: max_pay as u32,
+                aux0: 0,
+                aux1: p.base,
+                payload: p.path.into_bytes(),
+                kind: StorageReplyKind::Raw,
+            })
         }
         Vfs2Request::StatFs { path } => {
-            let acc = match resolve_scoped_access(
-                &path,
-                snap.full_ro,
-                snap.allow_grants,
-                &snap.mounts,
-                &snap.grants,
-                snap.dir_home.as_ref(),
-            ) {
+            let acc = match snap.access(&path) {
                 Ok(a) => a,
-                Err(st) => return (OP_STATFS, st, 0, 0, 0, 0, Vec::new()),
+                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(OP_STATFS, st)),
             };
-            if let ScopedVfsTarget::Host(ref host) = acc.target
-                && let Some((vol, rel)) = host.service_path()
-                && crate::storage_bridge::active_service_vol(&vol).is_some()
-            {
-                let svc_path = format!("/{vol}{rel}");
-                return match crate::storage_bridge::execute_vfs2_rpc(
-                    &vol,
-                    false,
-                    OP_STATFS,
-                    0,
-                    0,
-                    0,
-                    0,
-                    svc_path.into_bytes(),
-                ) {
-                    Ok(r) => (OP_STATFS, r.status, r.arg0, r.arg1, r.aux0, r.aux1, r.payload),
-                    Err(st) => (OP_STATFS, st, 0, 0, 0, 0, Vec::new()),
-                };
+            if let Some(p) = live_service_path(&acc) {
+                return VfsRpcDispatch::StorageService(StorageVfsForward {
+                    vol: p.vol,
+                    require_rw: false,
+                    op: OP_STATFS,
+                    arg0: 0,
+                    arg1: 0,
+                    aux0: 0,
+                    aux1: p.base,
+                    payload: p.path.into_bytes(),
+                    kind: StorageReplyKind::Raw,
+                });
             }
             let synth = VfsStatFs {
                 blocks: 1 << 20,
@@ -330,14 +487,22 @@ pub fn handle_rpc_v2(
                 ffree: 0,
                 bsize: 4096,
             };
-            (OP_STATFS, STATUS_OK, 0, 0, 0, 0, synth.to_le_bytes().to_vec())
+            VfsRpcDispatch::Immediate(VfsReply {
+                op: OP_STATFS,
+                status: STATUS_OK,
+                arg0: 0,
+                arg1: 0,
+                aux0: 0,
+                aux1: 0,
+                payload: synth.to_le_bytes().to_vec(),
+            })
         }
         Vfs2Request::Rename {
             old_path,
             new_path,
             flags,
         } => {
-            let (vol, old_rel, new_rel) = match resolve_scoped_rename(
+            let (old, new) = match resolve_scoped_rename(
                 &old_path,
                 &new_path,
                 snap.full_ro,
@@ -347,26 +512,22 @@ pub fn handle_rpc_v2(
                 snap.dir_home.as_ref(),
             ) {
                 Ok(v) => v,
-                Err(st) => return (OP_RENAME, st, 0, 0, 0, 0, Vec::new()),
+                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(OP_RENAME, st)),
             };
-            let old_svc = format!("/{vol}{old_rel}");
-            let new_svc = format!("/{vol}{new_rel}");
-            let mut pay = Vec::with_capacity(old_svc.len() + new_svc.len());
-            pay.extend_from_slice(old_svc.as_bytes());
-            pay.extend_from_slice(new_svc.as_bytes());
-            match crate::storage_bridge::execute_vfs2_rpc(
-                &vol,
-                true,
-                OP_RENAME,
-                0,
-                flags,
-                old_svc.len() as u32,
-                0,
-                pay,
-            ) {
-                Ok(r) => (OP_RENAME, r.status, r.arg0, r.arg1, r.aux0, r.aux1, r.payload),
-                Err(st) => (OP_RENAME, st, 0, 0, 0, 0, Vec::new()),
-            }
+            let mut pay = Vec::with_capacity(old.path.len() + new.path.len());
+            pay.extend_from_slice(old.path.as_bytes());
+            pay.extend_from_slice(new.path.as_bytes());
+            VfsRpcDispatch::StorageService(StorageVfsForward {
+                vol: old.vol,
+                require_rw: true,
+                op: OP_RENAME,
+                arg0: 0,
+                arg1: flags,
+                aux0: old.path.len() as u32,
+                aux1: old.base | new.base << 16,
+                payload: pay,
+                kind: StorageReplyKind::Raw,
+            })
         }
         Vfs2Request::Write {
             path,
@@ -374,70 +535,64 @@ pub fn handle_rpc_v2(
             flags,
             data,
         } => {
-            let (vol, svc_path) = match resolve_writable_service_path(&snap, &path) {
+            let p = match writable_place(&snap, &path, OP_WRITE) {
                 Ok(v) => v,
-                Err(st) => return (OP_WRITE, st, 0, 0, 0, 0, Vec::new()),
+                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(OP_WRITE, st)),
             };
-            let mut pay = Vec::with_capacity(svc_path.len() + data.len());
-            pay.extend_from_slice(svc_path.as_bytes());
+            let mut pay = Vec::with_capacity(p.path.len() + data.len());
+            pay.extend_from_slice(p.path.as_bytes());
             pay.extend_from_slice(&data);
-            match crate::storage_bridge::execute_vfs2_rpc(
-                &vol,
-                true,
-                OP_WRITE,
-                offset,
-                flags,
-                svc_path.len() as u32,
-                0,
-                pay,
-            ) {
-                Ok(r) => (OP_WRITE, r.status, r.arg0, r.arg1, r.aux0, r.aux1, r.payload),
-                Err(st) => (OP_WRITE, st, 0, 0, 0, 0, Vec::new()),
-            }
+            VfsRpcDispatch::StorageService(StorageVfsForward {
+                vol: p.vol,
+                require_rw: true,
+                op: OP_WRITE,
+                arg0: offset,
+                arg1: flags,
+                aux0: p.path.len() as u32,
+                aux1: p.base,
+                payload: pay,
+                kind: StorageReplyKind::Raw,
+            })
         }
         Vfs2Request::Create { path, mode, flags } => {
-            forward_writable_simple(&snap, &path, OP_CREATE, 0, mode, flags, 0)
+            prepare_writable_simple(&snap, &path, OP_CREATE, 0, mode, flags)
         }
         Vfs2Request::Mkdir { path, mode } => {
-            forward_writable_simple(&snap, &path, OP_MKDIR, 0, mode, 0, 0)
+            prepare_writable_simple(&snap, &path, OP_MKDIR, 0, mode, 0)
         }
-        Vfs2Request::Unlink { path } => {
-            forward_writable_simple(&snap, &path, OP_UNLINK, 0, 0, 0, 0)
-        }
-        Vfs2Request::Rmdir { path } => forward_writable_simple(&snap, &path, OP_RMDIR, 0, 0, 0, 0),
+        Vfs2Request::Unlink { path } => prepare_writable_simple(&snap, &path, OP_UNLINK, 0, 0, 0),
+        Vfs2Request::Rmdir { path } => prepare_writable_simple(&snap, &path, OP_RMDIR, 0, 0, 0),
         Vfs2Request::Truncate { path, size } => {
-            forward_writable_simple(&snap, &path, OP_TRUNCATE, size, 0, 0, 0)
+            prepare_writable_simple(&snap, &path, OP_TRUNCATE, size, 0, 0)
         }
         Vfs2Request::Chmod { path, mode } => {
-            forward_writable_simple(&snap, &path, OP_CHMOD, 0, mode, 0, 0)
+            prepare_writable_simple(&snap, &path, OP_CHMOD, 0, mode, 0)
         }
-        Vfs2Request::Fsync { path } => forward_writable_simple(&snap, &path, OP_FSYNC, 0, 0, 0, 0),
+        Vfs2Request::Fsync { path } => prepare_writable_simple(&snap, &path, OP_FSYNC, 0, 0, 0),
         Vfs2Request::Utimens {
             path,
             mtime_sec,
             mtime_nsec,
-        } => forward_writable_simple(&snap, &path, OP_UTIMENS, mtime_sec, mtime_nsec, 0, 0),
+        } => prepare_writable_simple(&snap, &path, OP_UTIMENS, mtime_sec, mtime_nsec, 0),
         Vfs2Request::Symlink { link_path, target } => {
-            let (vol, svc_link) = match resolve_writable_service_path(&snap, &link_path) {
+            let p = match writable_place(&snap, &link_path, OP_SYMLINK) {
                 Ok(v) => v,
-                Err(st) => return (OP_SYMLINK, st, 0, 0, 0, 0, Vec::new()),
+                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(OP_SYMLINK, st)),
             };
-            let mut pay = Vec::with_capacity(svc_link.len() + target.len());
-            pay.extend_from_slice(svc_link.as_bytes());
+            let mut pay = Vec::with_capacity(p.path.len() + target.len());
+            pay.extend_from_slice(p.path.as_bytes());
             pay.extend_from_slice(target.as_bytes());
-            match crate::storage_bridge::execute_vfs2_rpc(
-                &vol,
-                true,
-                OP_SYMLINK,
-                0,
-                0,
-                svc_link.len() as u32,
-                0,
-                pay,
-            ) {
-                Ok(r) => (OP_SYMLINK, r.status, r.arg0, r.arg1, r.aux0, r.aux1, r.payload),
-                Err(st) => (OP_SYMLINK, st, 0, 0, 0, 0, Vec::new()),
-            }
+            VfsRpcDispatch::StorageService(StorageVfsForward {
+                vol: p.vol,
+                require_rw: true,
+                op: OP_SYMLINK,
+                arg0: 0,
+                arg1: 0,
+                aux0: p.path.len() as u32,
+                aux1: p.base,
+                payload: pay,
+                kind: StorageReplyKind::Raw,
+            })
         }
         Vfs2Request::Fallocate {
             path,
@@ -445,84 +600,71 @@ pub fn handle_rpc_v2(
             len,
             mode,
         } => {
-            let (vol, svc_path) = match resolve_writable_service_path(&snap, &path) {
+            let p = match writable_place(&snap, &path, OP_FALLOCATE) {
                 Ok(v) => v,
-                Err(st) => return (OP_FALLOCATE, st, 0, 0, 0, 0, Vec::new()),
+                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(OP_FALLOCATE, st)),
             };
-            let mut pay = Vec::with_capacity(svc_path.len() + 8);
-            pay.extend_from_slice(svc_path.as_bytes());
+            let mut pay = Vec::with_capacity(p.path.len() + 8);
+            pay.extend_from_slice(p.path.as_bytes());
             pay.extend_from_slice(&len.to_le_bytes());
-            match crate::storage_bridge::execute_vfs2_rpc(
-                &vol,
-                true,
-                OP_FALLOCATE,
-                offset,
-                mode,
-                svc_path.len() as u32,
-                0,
-                pay,
-            ) {
-                Ok(r) => (OP_FALLOCATE, r.status, r.arg0, r.arg1, r.aux0, r.aux1, r.payload),
-                Err(st) => (OP_FALLOCATE, st, 0, 0, 0, 0, Vec::new()),
-            }
+            VfsRpcDispatch::StorageService(StorageVfsForward {
+                vol: p.vol,
+                require_rw: true,
+                op: OP_FALLOCATE,
+                arg0: offset,
+                arg1: mode,
+                aux0: p.path.len() as u32,
+                aux1: p.base,
+                payload: pay,
+                kind: StorageReplyKind::Raw,
+            })
         }
     }
 }
 
-fn resolve_writable_service_path(
-    snap: &SessionSnapshot,
-    guest_path: &str,
-) -> Result<(String, String), i16> {
-    let acc = resolve_scoped_access(
-        guest_path,
-        snap.full_ro,
-        snap.allow_grants,
-        &snap.mounts,
-        &snap.grants,
-        snap.dir_home.as_ref(),
-    )?;
-    if !acc.writable {
-        return Err(STATUS_EROFS);
+/// Executes one decoded `VFS2` (or `VFS1`) request synchronously against `id`'s scoped lease.
+pub fn handle_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsReply {
+    match prepare_rpc_v2(id, req, max_payload) {
+        VfsRpcDispatch::Immediate(reply) => reply,
+        VfsRpcDispatch::StorageService(fwd) => fwd.execute_sync(),
     }
-    let ScopedVfsTarget::Host(host) = acc.target else {
-        return Err(STATUS_EROFS);
-    };
-    let (vol, rel) = host.service_path().ok_or(STATUS_EROFS)?;
-    let Some((_, svc_rw)) = crate::storage_bridge::active_service_vol(&vol) else {
-        return Err(STATUS_EROFS);
-    };
-    if !svc_rw {
-        return Err(STATUS_EROFS);
-    }
-    Ok((vol.clone(), format!("/{vol}{rel}")))
 }
 
-fn forward_writable_simple(
+fn writable_place(snap: &SessionSnapshot, guest_path: &str, op: u16) -> Result<ServicePath, i16> {
+    let acc = snap.access(guest_path)?;
+    let place = match op {
+        OP_CREATE | OP_MKDIR | OP_UNLINK | OP_RMDIR | OP_SYMLINK => acc.entry_path()?,
+        _ => acc.writable_path()?,
+    };
+    match crate::storage_bridge::active_service_vol(&place.vol) {
+        Some((_, true)) => Ok(place),
+        _ => Err(STATUS_EROFS),
+    }
+}
+
+fn prepare_writable_simple(
     snap: &SessionSnapshot,
     guest_path: &str,
     op: u16,
     arg0: u64,
     arg1: u32,
     aux0: u32,
-    aux1: u32,
-) -> (u16, i16, u64, u32, u32, u32, Vec<u8>) {
-    let (vol, svc_path) = match resolve_writable_service_path(snap, guest_path) {
+) -> VfsRpcDispatch {
+    let place = match writable_place(snap, guest_path, op) {
         Ok(v) => v,
-        Err(st) => return (op, st, 0, 0, 0, 0, Vec::new()),
+        Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
     };
-    match crate::storage_bridge::execute_vfs2_rpc(
-        &vol,
-        true,
+    VfsRpcDispatch::StorageService(StorageVfsForward {
+        vol: place.vol,
+        require_rw: true,
         op,
         arg0,
         arg1,
         aux0,
-        aux1,
-        svc_path.into_bytes(),
-    ) {
-        Ok(r) => (op, r.status, r.arg0, r.arg1, r.aux0, r.aux1, r.payload),
-        Err(st) => (op, st, 0, 0, 0, 0, Vec::new()),
-    }
+        aux1: place.base,
+        payload: place.path.into_bytes(),
+        kind: StorageReplyKind::Raw,
+    })
 }
 
 fn ambient_root_entries() -> Vec<VfsDirEntry> {
@@ -593,14 +735,7 @@ fn ambient_root_entries() -> Vec<VfsDirEntry> {
 }
 
 fn list_scoped(snap: &SessionSnapshot, guest_path: &str) -> Result<Vec<VfsDirEntry>, i16> {
-    let acc = resolve_scoped_access(
-        guest_path,
-        snap.full_ro,
-        snap.allow_grants,
-        &snap.mounts,
-        &snap.grants,
-        snap.dir_home.as_ref(),
-    )?;
+    let acc = snap.access(guest_path)?;
     match acc.target {
         ScopedVfsTarget::ScopedRoot => {
             let mut out = if snap.full_ro {
@@ -662,96 +797,115 @@ fn list_scoped(snap: &SessionSnapshot, guest_path: &str) -> Result<Vec<VfsDirEnt
                 size: 0,
             })
             .collect()),
-        ScopedVfsTarget::Host(target) => list_host_target(&target),
-    }
-}
-
-fn stat_scoped(snap: &SessionSnapshot, guest_path: &str) -> Result<(u64, u32, u32, u32), i16> {
-    let acc = resolve_scoped_access(
-        guest_path,
-        snap.full_ro,
-        snap.allow_grants,
-        &snap.mounts,
-        &snap.grants,
-        snap.dir_home.as_ref(),
-    )?;
-    match acc.target {
-        ScopedVfsTarget::ScopedRoot
-        | ScopedVfsTarget::GrantsRoot
-        | ScopedVfsTarget::GrantIdDir { .. }
-        | ScopedVfsTarget::MountsRoot => Ok((0, FLAG_IS_DIR, 0o040555, 0)),
-        ScopedVfsTarget::Host(target) => {
-            if let Some((vol, rel)) = target.service_path()
-                && let Some((_, svc_rw)) = crate::storage_bridge::active_service_vol(&vol)
-            {
-                let svc_path = format!("/{vol}{rel}");
-                let r = crate::storage_bridge::execute_vfs2_rpc(
-                    &vol,
-                    false,
-                    OP_STAT,
-                    0,
-                    0,
-                    0,
-                    0,
-                    svc_path.into_bytes(),
-                )?;
-                if r.status != STATUS_OK {
-                    return Err(r.status);
-                }
-                let mut flags = r.arg1 & !FLAG_WRITABLE;
-                if acc.writable && svc_rw {
-                    flags |= FLAG_WRITABLE;
-                }
-                return Ok((r.arg0, flags, r.aux0, r.aux1));
-            }
-            let (is_dir, size) = stat_host_target(&target)?;
-            let flags = if is_dir { FLAG_IS_DIR } else { 0 };
-            let mode = if is_dir { 0o040555 } else { 0o100444 };
-            Ok((size, flags, mode, 0))
+        ScopedVfsTarget::Host(ref target) => {
+            check_direct_read(&acc)?;
+            list_host_target(target)
         }
     }
 }
 
-fn read_scoped(
-    snap: &SessionSnapshot,
-    guest_path: &str,
-    offset: u64,
-    cap: usize,
-) -> Result<Vec<u8>, i16> {
-    let acc = resolve_scoped_access(
-        guest_path,
-        snap.full_ro,
-        snap.allow_grants,
-        &snap.mounts,
-        &snap.grants,
-        snap.dir_home.as_ref(),
-    )?;
+fn prepare_stat_scoped(snap: &SessionSnapshot, guest_path: &str) -> VfsRpcDispatch {
+    let acc = match snap.access(guest_path) {
+        Ok(a) => a,
+        Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(OP_STAT, st)),
+    };
     match acc.target {
         ScopedVfsTarget::ScopedRoot
         | ScopedVfsTarget::GrantsRoot
         | ScopedVfsTarget::GrantIdDir { .. }
-        | ScopedVfsTarget::MountsRoot => Err(STATUS_EISDIR),
-        ScopedVfsTarget::Host(target) => {
-            if let Some((vol, rel)) = target.service_path()
-                && crate::storage_bridge::active_service_vol(&vol).is_some()
+        | ScopedVfsTarget::MountsRoot => VfsRpcDispatch::Immediate(VfsReply {
+            op: OP_STAT,
+            status: STATUS_OK,
+            arg0: 0,
+            arg1: FLAG_IS_DIR,
+            aux0: 0o040555,
+            aux1: 0,
+            payload: Vec::new(),
+        }),
+        ScopedVfsTarget::Host(ref target) => {
+            if let Some(p) = acc.service_path()
+                && let Some((_, svc_rw)) = crate::storage_bridge::active_service_vol(&p.vol)
             {
-                let svc_path = format!("/{vol}{rel}");
-                let r = crate::storage_bridge::execute_vfs2_rpc(
-                    &vol,
-                    false,
-                    OP_READ,
-                    offset,
-                    cap as u32,
-                    0,
-                    0,
-                    svc_path.into_bytes(),
-                )?;
-                if r.status != STATUS_OK {
-                    return Err(r.status);
-                }
-                return Ok(r.payload);
+                return VfsRpcDispatch::StorageService(StorageVfsForward {
+                    vol: p.vol,
+                    require_rw: false,
+                    op: OP_STAT,
+                    arg0: 0,
+                    arg1: 0,
+                    aux0: 0,
+                    aux1: p.base,
+                    payload: p.path.into_bytes(),
+                    kind: StorageReplyKind::Stat {
+                        writable: acc.writable && svc_rw,
+                    },
+                });
             }
-            read_host_target(&target, offset, cap)
+            if let Err(st) = check_direct_read(&acc) {
+                return VfsRpcDispatch::Immediate(VfsReply::error(OP_STAT, st));
+            }
+            match stat_host_target(target) {
+                Ok((is_dir, size)) => VfsRpcDispatch::Immediate(VfsReply {
+                    op: OP_STAT,
+                    status: STATUS_OK,
+                    arg0: size,
+                    arg1: if is_dir { FLAG_IS_DIR } else { 0 },
+                    aux0: if is_dir { 0o040555 } else { 0o100444 },
+                    aux1: 0,
+                    payload: Vec::new(),
+                }),
+                Err(st) => VfsRpcDispatch::Immediate(VfsReply::error(OP_STAT, st)),
+            }
+        }
+    }
+}
+
+fn prepare_read_scoped(
+    snap: &SessionSnapshot,
+    guest_path: &str,
+    offset: u64,
+    cap: usize,
+) -> VfsRpcDispatch {
+    let acc = match snap.access(guest_path) {
+        Ok(a) => a,
+        Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(OP_READ, st)),
+    };
+    match acc.target {
+        ScopedVfsTarget::ScopedRoot
+        | ScopedVfsTarget::GrantsRoot
+        | ScopedVfsTarget::GrantIdDir { .. }
+        | ScopedVfsTarget::MountsRoot => VfsRpcDispatch::Immediate(VfsReply::error(OP_READ, STATUS_EISDIR)),
+        ScopedVfsTarget::Host(ref target) => {
+            if let Some(p) = live_service_path(&acc) {
+                return VfsRpcDispatch::StorageService(StorageVfsForward {
+                    vol: p.vol,
+                    require_rw: false,
+                    op: OP_READ,
+                    arg0: offset,
+                    arg1: cap as u32,
+                    aux0: 0,
+                    aux1: p.base,
+                    payload: p.path.into_bytes(),
+                    kind: StorageReplyKind::Read,
+                });
+            }
+            if let Err(st) = check_direct_read(&acc) {
+                return VfsRpcDispatch::Immediate(VfsReply::error(OP_READ, st));
+            }
+            match read_host_target(target, offset, cap) {
+                Ok(bytes) => {
+                    let n = bytes.len() as u64;
+                    VfsRpcDispatch::Immediate(VfsReply {
+                        op: OP_READ,
+                        status: STATUS_OK,
+                        arg0: n,
+                        arg1: 0,
+                        aux0: 0,
+                        aux1: 0,
+                        payload: bytes,
+                    })
+                }
+                Err(st) => VfsRpcDispatch::Immediate(VfsReply::error(OP_READ, st)),
+            }
         }
     }
 }

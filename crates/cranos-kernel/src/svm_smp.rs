@@ -21,6 +21,9 @@ use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::CopyError;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
+use cranos_runtime::storage_rpc::{
+    FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit, RpcTicket,
+};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{DEFAULT_SLICE_US, InitialVcpuState};
 use cranos_runtime::vlapic::{
@@ -64,10 +67,11 @@ use crate::svm::{
     Window, XsaveState, fill_alpha_opaque_swar, handle_clipboard_get, handle_clipboard_poll,
     handle_clipboard_put, handle_gpu_svc_recv, handle_gpu_svc_send,
     handle_guest_xsetbv, handle_open_inbox_poll, handle_open_inbox_read,
+    DecodedVfsHypercall, decode_vfs_ro_hypercall,
     handle_storage_svc_hello, handle_storage_svc_recv, handle_storage_svc_send,
     handle_vfs_ro_hypercall, handle_zygote_event, handle_zygote_hello, handle_zygote_recv,
     inject_user_page_fault, pending_device_irq, probe_host_xsave_avx, rd_u64, rdmsr,
-    run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, wrmsr,
+    run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, write_vfs_ro_reply, wrmsr,
 };
 use crate::storage_bridge::{
     HC_STORAGE_SVC_HELLO, HC_STORAGE_SVC_RECV, HC_STORAGE_SVC_SEND, STORAGE_PART_BLK_CHANNEL,
@@ -268,6 +272,8 @@ pub static SMP_APP_VOL_CHANNELS: [ApBlkChannel; MAX_SMP_APP_SLOTS] =
     [const { ApBlkChannel::new() }; MAX_SMP_APP_SLOTS];
 static SMP_PROXY_PENDING: [AtomicBool; MAX_SMP_APP_SLOTS] =
     [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
+static SMP_VFS_PENDING: [AtomicBool; MAX_SMP_APP_SLOTS] =
+    [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
 
 /// Returns `true` when any other active SMP app slot (not `self_slot`) has pending BSP I/O.
 #[inline]
@@ -279,6 +285,7 @@ fn any_other_smp_app_pending(self_slot: usize) -> bool {
         if SMP_APP_BLK_CHANNELS[i].has_pending()
             || SMP_APP_VOL_CHANNELS[i].has_pending()
             || SMP_PROXY_PENDING[i].load(Ordering::Acquire)
+            || SMP_VFS_PENDING[i].load(Ordering::Acquire)
         {
             return true;
         }
@@ -297,6 +304,7 @@ pub fn smp_app_pending_instances() -> ([u64; MAX_SMP_APP_SLOTS], usize) {
         if SMP_APP_BLK_CHANNELS[i].has_pending()
             || SMP_APP_VOL_CHANNELS[i].has_pending()
             || SMP_PROXY_PENDING[i].load(Ordering::Acquire)
+            || SMP_VFS_PENDING[i].load(Ordering::Acquire)
         {
             let id = SMP_APP_INSTANCES[i].load(Ordering::Acquire);
             if id != 0 {
@@ -326,6 +334,7 @@ pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
             SMP_APP_SURFACES[i].store(0, Ordering::Release);
             SMP_APP_SNAPSHOT_CMD[i].store(0, Ordering::Release);
             SMP_PROXY_PENDING[i].store(false, Ordering::Release);
+            SMP_VFS_PENDING[i].store(false, Ordering::Release);
             SMP_APP_ACTIVE[i].store(false, Ordering::Release);
         }
         SmpSlot::App(_) => {}
@@ -711,6 +720,185 @@ impl BspVmProxy {
     }
 }
 
+struct BspPendingVfs {
+    vcpu_id: u8,
+    cr3: u64,
+    gva: u64,
+    max_payload: usize,
+    out_magic: u32,
+    ticket: RpcTicket,
+    pending_reply: crate::vfs_ro::PendingStorageReply,
+    completed: bool,
+}
+
+impl Drop for BspPendingVfs {
+    fn drop(&mut self) {
+        if !self.completed {
+            crate::storage_bridge::cancel_vfs2_rpc(self.ticket);
+        }
+    }
+}
+
+fn wake_vcpu_mask(slot_idx: usize, mut mask: u8) {
+    while mask != 0 {
+        let v = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let _ = pool::wake_vm_vcpu(slot_idx, v);
+    }
+}
+
+fn finish_pooled_vfs(slot_idx: usize, shared: &SmpShared<'_>, vcpu_id: u8, ret: u64) {
+    let wake = {
+        let mut ch = shared.pooled_vfs.lock();
+        let wake = ch.complete(vcpu_id, ret);
+        SMP_VFS_PENDING[slot_idx].store(ch.needs_bsp_poll(), Ordering::Release);
+        wake
+    };
+    if wake {
+        let _ = pool::wake_vm_vcpu(slot_idx, vcpu_id as usize);
+    }
+}
+
+/// Bounded non-blocking BSP step for pooled guest `HC_VFS_RO` hypercalls.
+///
+/// Returns `true` only when forward progress occurred (a newly submitted request was decoded or an
+/// in-flight `storage-service` ticket resolved), so BSP never busy-spins while `storage-service`
+/// executes on pooled AP cores.
+fn poll_pooled_vfs(
+    slot_idx: usize,
+    shared: &SmpShared<'_>,
+    pending: &mut Option<BspPendingVfs>,
+) -> bool {
+    let mut progressed = false;
+
+    if pending.is_none() {
+        let submitted = shared.pooled_vfs.lock().take_submitted();
+        if let Some(req) = submitted {
+            progressed = true;
+            let Some(DecodedVfsHypercall {
+                max_payload,
+                reply_magic,
+                decoded,
+            }) = (unsafe {
+                decode_vfs_ro_hypercall(req.binding, &shared.mem, req.cr3, req.gva, req.len)
+            })
+            else {
+                finish_pooled_vfs(slot_idx, shared, req.vcpu_id, u64::MAX);
+                return true;
+            };
+            match decoded {
+                Err(status) => {
+                    let reply = crate::vfs_ro::VfsReply {
+                        op: 0,
+                        status,
+                        arg0: 0,
+                        arg1: 0,
+                        aux0: 0,
+                        aux1: 0,
+                        payload: Vec::new(),
+                    };
+                    let ret = unsafe {
+                        write_vfs_ro_reply(
+                            &shared.mem,
+                            req.cr3,
+                            req.gva,
+                            max_payload,
+                            reply_magic,
+                            &reply,
+                        )
+                    }
+                    .unwrap_or(u64::MAX);
+                    finish_pooled_vfs(slot_idx, shared, req.vcpu_id, ret);
+                    return true;
+                }
+                Ok((out_magic, vfs_req)) => {
+                    match crate::vfs_ro::prepare_rpc_v2(req.binding, vfs_req, max_payload) {
+                        crate::vfs_ro::VfsRpcDispatch::Immediate(reply) => {
+                            let ret = unsafe {
+                                write_vfs_ro_reply(
+                                    &shared.mem,
+                                    req.cr3,
+                                    req.gva,
+                                    max_payload,
+                                    out_magic,
+                                    &reply,
+                                )
+                            }
+                            .unwrap_or(u64::MAX);
+                            finish_pooled_vfs(slot_idx, shared, req.vcpu_id, ret);
+                            return true;
+                        }
+                        crate::vfs_ro::VfsRpcDispatch::StorageService(fwd) => {
+                            let op = fwd.opcode();
+                            match fwd.submit() {
+                                Ok((ticket, pending_reply)) => {
+                                    *pending = Some(BspPendingVfs {
+                                        vcpu_id: req.vcpu_id,
+                                        cr3: req.cr3,
+                                        gva: req.gva,
+                                        max_payload,
+                                        out_magic,
+                                        ticket,
+                                        pending_reply,
+                                        completed: false,
+                                    });
+                                }
+                                Err(status) => {
+                                    let reply = crate::vfs_ro::VfsReply {
+                                        op,
+                                        status,
+                                        arg0: 0,
+                                        arg1: 0,
+                                        aux0: 0,
+                                        aux1: 0,
+                                        payload: Vec::new(),
+                                    };
+                                    let ret = unsafe {
+                                        write_vfs_ro_reply(
+                                            &shared.mem,
+                                            req.cr3,
+                                            req.gva,
+                                            max_payload,
+                                            out_magic,
+                                            &reply,
+                                        )
+                                    }
+                                    .unwrap_or(u64::MAX);
+                                    finish_pooled_vfs(slot_idx, shared, req.vcpu_id, ret);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(cur) = pending.as_mut()
+        && let Some(res) = crate::storage_bridge::poll_vfs2_rpc(cur.ticket)
+    {
+        cur.completed = true;
+        let cur = pending.take().expect("pending checked");
+        let reply = cur.pending_reply.finish(res);
+        let ret = unsafe {
+            write_vfs_ro_reply(
+                &shared.mem,
+                cur.cr3,
+                cur.gva,
+                cur.max_payload,
+                cur.out_magic,
+                &reply,
+            )
+        }
+        .unwrap_or(u64::MAX);
+        finish_pooled_vfs(slot_idx, shared, cur.vcpu_id, ret);
+        progressed = true;
+    }
+
+    progressed
+}
+
 /// Shared device state locked only on I/O, MMIO, or hypercall VMEXITs (never during `VMRUN`).
 pub(crate) struct SmpDevices<'a> {
     pub pci_rt: Option<GpuPassthroughRuntime>,
@@ -786,6 +974,7 @@ pub(super) struct SmpShared<'a> {
     snapshot_req_next_rip: AtomicU64,
     notify: [VcpuNotify; MAX_VM_VCPUS],
     proxy: BspVmProxy,
+    pooled_vfs: SpinMutex<PooledVfsChannel>,
 }
 
 impl<'a> SmpShared<'a> {
@@ -1083,7 +1272,13 @@ impl Drop for PooledVmGuard<'_, '_> {
         self.shared.stop.store(true, Ordering::Release);
         SMP_APP_BLK_CHANNELS[self.slot_idx].abort();
         SMP_APP_VOL_CHANNELS[self.slot_idx].abort();
+        if self.shared.storage_service_ctrl {
+            STORAGE_PART_BLK_CHANNEL.abort();
+        }
         self.shared.proxy.abort();
+        let vfs_wakes = self.shared.pooled_vfs.lock().abort();
+        SMP_VFS_PENDING[self.slot_idx].store(false, Ordering::Release);
+        wake_vcpu_mask(self.slot_idx, vfs_wakes);
         pool::stop_and_detach_pooled_vm(self.slot_idx);
         crate::gpu_bridge::set_smp_client_wake_apic(self.slot_idx, None);
         release_smp_slot_for(self.shared.slot);
@@ -1321,6 +1516,7 @@ pub(super) struct VcpuExecContext {
     local_npt_gen: u64,
     policy_epoch: u64,
     halted: bool,
+    waiting_pooled_vfs: bool,
     vintr_armed: bool,
     vmcb_clean: u32,
     local_exits: LocalExitCounts,
@@ -1373,6 +1569,7 @@ impl VcpuExecContext {
             local_npt_gen: 0,
             policy_epoch: 0,
             halted: false,
+            waiting_pooled_vfs: false,
             vintr_armed: false,
             vmcb_clean: 0,
             local_exits: LocalExitCounts::default(),
@@ -1523,6 +1720,44 @@ pub(super) unsafe fn run_vcpu_slice(
     }
 
     let v = vc.vmcb_pa;
+    if vc.waiting_pooled_vfs {
+        if let Some(slot_idx) = shared.pooled_slot {
+            let resume = shared.pooled_vfs.lock().poll_vcpu_resume(vcpu_id);
+            match resume {
+                PooledVfsResume::Ready {
+                    ret,
+                    next_rip,
+                    wake_waiters_mask,
+                } => {
+                    unsafe {
+                        wr_u64(v, SAVE_RAX, ret);
+                        wr_u64(v, SAVE_RIP, next_rip);
+                    }
+                    vc.waiting_pooled_vfs = false;
+                    wake_vcpu_mask(slot_idx, wake_waiters_mask);
+                }
+                PooledVfsResume::StillWaiting => {
+                    if shared.stop.load(Ordering::Acquire) {
+                        vc.waiting_pooled_vfs = false;
+                        return VcpuSliceResult::Exited;
+                    }
+                    return VcpuSliceResult::Halted {
+                        deadline_tsc: None,
+                        poll_1ms: false,
+                    };
+                }
+                PooledVfsResume::Aborted => {
+                    vc.waiting_pooled_vfs = false;
+                    return VcpuSliceResult::Exited;
+                }
+                PooledVfsResume::NotOwner => {
+                    vc.waiting_pooled_vfs = false;
+                }
+            }
+        } else {
+            vc.waiting_pooled_vfs = false;
+        }
+    }
     let desired_asid = vc.asid.max(1);
     if vc.vmcb_asid != desired_asid {
         unsafe { wr_u32(v, VMCB_GUEST_ASID, desired_asid) };
@@ -1566,6 +1801,7 @@ pub(super) unsafe fn run_vcpu_slice(
     let mut local_npt_gen = vc.local_npt_gen;
     let mut policy_epoch = vc.policy_epoch;
     let mut halted = vc.halted;
+    let mut waiting_pooled_vfs = vc.waiting_pooled_vfs;
     let mut vintr_armed = vc.vintr_armed;
     let mut vmcb_clean = vc.vmcb_clean;
     let host_ticks_per_ms = ap.host_ticks_per_ms;
@@ -2875,27 +3111,75 @@ pub(super) unsafe fn run_vcpu_slice(
                         }
                         HC_VFS_RO => {
                             let cr3 = rd_u64(v, SAVE_CR3);
-                            let val = if let Some(Window::Application(id, ..)) = shared.window {
-                                shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rcx as usize);
-                                shared
-                                    .proxy
-                                    .call(
-                                        ap.host_apic_id,
-                                        ProxyRequest::VfsRpc {
-                                            id,
-                                            mem: (&*shared.mem) as *const GuestMemTable,
+                            if pool_ap_idx.is_some()
+                                && let Some(slot_idx) = shared.pooled_slot
+                            {
+                                if let Some(Window::Application(id, ..)) = shared.window {
+                                    shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rcx as usize);
+                                    let submit = {
+                                        let mut ch = shared.pooled_vfs.lock();
+                                        let sub = ch.submit(PooledVfsReq {
+                                            vcpu_id,
+                                            binding: id,
                                             cr3,
                                             gva: regs.rbx,
                                             len: regs.rcx as usize,
-                                        },
-                                        &shared.stop,
-                                    )
-                                    .unwrap_or(u64::MAX)
+                                            next_rip: next_pc,
+                                        });
+                                        if matches!(sub, PooledVfsSubmit::SubmittedYield) {
+                                            SMP_VFS_PENDING[slot_idx].store(true, Ordering::Release);
+                                        }
+                                        sub
+                                    };
+                                    match submit {
+                                        PooledVfsSubmit::SubmittedYield => {
+                                            waiting_pooled_vfs = true;
+                                            crate::smp::wake_bsp();
+                                            slice_result = VcpuSliceResult::Halted {
+                                                deadline_tsc: None,
+                                                poll_1ms: false,
+                                            };
+                                            break;
+                                        }
+                                        PooledVfsSubmit::BusyYield => {
+                                            slice_result = VcpuSliceResult::Halted {
+                                                deadline_tsc: None,
+                                                poll_1ms: false,
+                                            };
+                                            break;
+                                        }
+                                        PooledVfsSubmit::Aborted => {
+                                            wr_u64(v, SAVE_RAX, u64::MAX);
+                                            wr_u64(v, SAVE_RIP, next_pc);
+                                        }
+                                    }
+                                } else {
+                                    wr_u64(v, SAVE_RAX, u64::MAX);
+                                    wr_u64(v, SAVE_RIP, next_pc);
+                                }
                             } else {
-                                u64::MAX
-                            };
-                            wr_u64(v, SAVE_RAX, val);
-                            wr_u64(v, SAVE_RIP, next_pc);
+                                let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                    shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rcx as usize);
+                                    shared
+                                        .proxy
+                                        .call(
+                                            ap.host_apic_id,
+                                            ProxyRequest::VfsRpc {
+                                                id,
+                                                mem: (&*shared.mem) as *const GuestMemTable,
+                                                cr3,
+                                                gva: regs.rbx,
+                                                len: regs.rcx as usize,
+                                            },
+                                            &shared.stop,
+                                        )
+                                        .unwrap_or(u64::MAX)
+                                } else {
+                                    u64::MAX
+                                };
+                                wr_u64(v, SAVE_RAX, val);
+                                wr_u64(v, SAVE_RIP, next_pc);
+                            }
                         }
                         HC_OPEN_INBOX_POLL => {
                             let cr3 = rd_u64(v, SAVE_CR3);
@@ -3296,6 +3580,7 @@ pub(super) unsafe fn run_vcpu_slice(
     vc.local_npt_gen = local_npt_gen;
     vc.policy_epoch = policy_epoch;
     vc.halted = halted;
+    vc.waiting_pooled_vfs = waiting_pooled_vfs;
     vc.vintr_armed = vintr_armed;
     vc.vmcb_clean = vmcb_clean;
     ap.host_timer = host_timer;
@@ -3410,17 +3695,15 @@ pub(crate) struct SmpRunArgs<'a> {
     pub snapshot_restore: Option<(Arc<crate::vm_snapshot_host::LiveVmSnapshot>, SnapshotCookie)>,
 }
 
-/// Captures an atomic multi-vCPU `CRANSNP2`/`v3` snapshot on BSP while every vCPU of `slot_idx`
-/// is frozen and quiesced in `pool`. Returns `true` when the guest requested exit-after-capture.
-unsafe fn perform_pooled_snapshot_capture(
+/// Freezes pooled VM `slot_idx` and asynchronously drains any in-flight pooled VFS RPC before
+/// snapshot capture so other pooled VMs and desktop ticks continue running on BSP while waiting.
+async fn freeze_and_drain_pooled_vfs(
     slot_idx: usize,
     shared: &SmpShared<'_>,
-    vcpus: &[UnsafeCell<VcpuExecContext>],
     bsp_blk_file: &mut Option<crate::svm_mmio::GuestDiskFile>,
     bsp_vol: &mut Option<crate::guest_volume::Volume>,
-    capture_cfg: Option<&SmpSnapshotCaptureCfg>,
-) -> bool {
-    let t0 = crate::cpu::now_nanos();
+    bsp_vfs: &mut Option<BspPendingVfs>,
+) -> FreezeVfsAction {
     pool::freeze_pooled_vm(slot_idx, || {
         if let Some(file) = bsp_blk_file.as_mut() {
             let _ = SMP_APP_BLK_CHANNELS[slot_idx].service_once(file);
@@ -3428,8 +3711,76 @@ unsafe fn perform_pooled_snapshot_capture(
         if let Some(vol) = bsp_vol.as_mut() {
             let _ = SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(vol);
         }
+        let _ = STORAGE_PART_BLK_CHANNEL.service_once();
         let _ = shared.proxy.service_once();
+        let _ = poll_pooled_vfs(slot_idx, shared, bsp_vfs);
     });
+
+    let drain_deadline = crate::cpu::now_nanos().saturating_add(16_000_000_000);
+    loop {
+        let action = shared.pooled_vfs.lock().finish_for_freeze();
+        match action {
+            FreezeVfsAction::NeedDrain => {
+                if crate::cpu::now_nanos() >= drain_deadline || shared.stop.load(Ordering::Acquire)
+                {
+                    return FreezeVfsAction::DeclineSnapshot;
+                }
+                let _ = STORAGE_PART_BLK_CHANNEL.service_once();
+                let _ = poll_pooled_vfs(slot_idx, shared, bsp_vfs);
+                cranos_runtime::checkpoint().await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Captures an atomic multi-vCPU `CRANSNP2`/`v3` snapshot on BSP after `slot_idx` has been frozen
+/// and any in-flight pooled VFS request has been drained. Returns `true` when the guest requested
+/// exit-after-capture.
+unsafe fn perform_pooled_snapshot_capture(
+    slot_idx: usize,
+    shared: &SmpShared<'_>,
+    vcpus: &[UnsafeCell<VcpuExecContext>],
+    bsp_vol: &mut Option<crate::guest_volume::Volume>,
+    vfs_action: FreezeVfsAction,
+    capture_cfg: Option<&SmpSnapshotCaptureCfg>,
+    t0: u64,
+) -> bool {
+    let mut resolved_vfs_wake_mask = 0u8;
+    let vfs_ready = match vfs_action {
+        FreezeVfsAction::ReadyToSnapshot => true,
+        FreezeVfsAction::ApplyReply {
+            vcpu_id,
+            next_rip,
+            ret,
+            wake_waiters_mask,
+        } => {
+            if let Some(cell) = vcpus.get(vcpu_id as usize) {
+                let vc = unsafe { &mut *cell.get() };
+                unsafe {
+                    wr_u64(vc.vmcb_pa, SAVE_RAX, ret);
+                    wr_u64(vc.vmcb_pa, SAVE_RIP, next_rip);
+                }
+                vc.waiting_pooled_vfs = false;
+            }
+            if vcpu_id < 8 {
+                resolved_vfs_wake_mask |= 1u8 << vcpu_id;
+            }
+            resolved_vfs_wake_mask |= wake_waiters_mask;
+            SMP_VFS_PENDING[slot_idx].store(false, Ordering::Release);
+            true
+        }
+        FreezeVfsAction::NeedDrain | FreezeVfsAction::DeclineSnapshot => false,
+    };
+    if !vfs_ready {
+        crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: pending VFS did not drain");
+        SMP_APP_SNAPSHOT_CMD[slot_idx].store(0, Ordering::Release);
+        shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
+        shared.snapshot_freeze.store(false, Ordering::Release);
+        pool::unfreeze_pooled_vm(slot_idx);
+        wake_vcpu_mask(slot_idx, resolved_vfs_wake_mask);
+        return false;
+    }
 
     let req_vcpu = shared.snapshot_req_vcpu.load(Ordering::Acquire) as usize;
     let cookie_gva = shared.snapshot_req_cookie_gva.load(Ordering::Relaxed);
@@ -3639,6 +3990,7 @@ unsafe fn perform_pooled_snapshot_capture(
         shared.stop.store(true, Ordering::Release);
     } else {
         pool::unfreeze_pooled_vm(slot_idx);
+        wake_vcpu_mask(slot_idx, resolved_vfs_wake_mask);
     }
     exit_after
 }
@@ -3772,6 +4124,7 @@ pub(crate) async fn run_smp_guest<'a>(
         snapshot_req_next_rip: AtomicU64::new(0),
         notify: [const { VcpuNotify::new() }; MAX_VM_VCPUS],
         proxy: BspVmProxy::new(slot),
+        pooled_vfs: SpinMutex::new(PooledVfsChannel::new()),
     });
 
     if let Some(slot_idx) = pooled_slot {
@@ -3904,17 +4257,30 @@ pub(crate) async fn run_smp_guest<'a>(
             slot_idx,
             shared: &shared,
         };
+        // Declared AFTER `pool_guard` so async cancellation cancels any broker ticket first,
+        // before `pool_guard` aborts the channel and quiesces AP workers.
+        let mut bsp_vfs: Option<BspPendingVfs> = None;
 
         while !shared.stop.load(Ordering::Acquire) {
             if shared.snapshot_freeze.load(Ordering::Acquire) {
+                let t0 = crate::cpu::now_nanos();
+                let vfs_action = freeze_and_drain_pooled_vfs(
+                    slot_idx,
+                    &shared,
+                    &mut bsp_blk_file,
+                    &mut bsp_vol,
+                    &mut bsp_vfs,
+                )
+                .await;
                 let exited = unsafe {
                     perform_pooled_snapshot_capture(
                         slot_idx,
                         &shared,
                         &vcpus,
-                        &mut bsp_blk_file,
                         &mut bsp_vol,
+                        vfs_action,
                         capture_cfg.as_ref(),
+                        t0,
                     )
                 };
                 if exited {
@@ -3941,6 +4307,9 @@ pub(crate) async fn run_smp_guest<'a>(
                 if shared.proxy.service_once() {
                     did_work = true;
                 }
+                if poll_pooled_vfs(slot_idx, &shared, &mut bsp_vfs) {
+                    did_work = true;
+                }
                 let now = crate::cpu::now_nanos();
                 if did_work {
                     if now >= batch_deadline {
@@ -3960,9 +4329,11 @@ pub(crate) async fn run_smp_guest<'a>(
                 core::hint::spin_loop();
             }
             crate::gpu_bridge::drain_pending_fb_updates();
+            let _ = pool::reap_drained_workers();
             cranos_runtime::checkpoint().await;
         }
 
+        drop(bsp_vfs);
         drop(pool_guard);
         drop(vcpus);
         shared.drain_deferred_frees();

@@ -344,6 +344,46 @@ pub enum ScopedVfsTarget {
 pub struct ScopedAccess {
     pub target: ScopedVfsTarget,
     pub writable: bool,
+    /// How many segments at the end of the target path the guest chose. The segments before them
+    /// name the granted folder.
+    pub below: usize,
+}
+
+/// A path for `storage-service`. The first `base` bytes name the granted folder. The guest chose
+/// the rest and can create links there, so the service follows no link after `base`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServicePath {
+    pub vol: String,
+    pub path: String,
+    pub base: u32,
+}
+
+impl ScopedAccess {
+    /// Returns `None` for a target that `storage-service` cannot hold.
+    pub fn service_path(&self) -> Option<ServicePath> {
+        let ScopedVfsTarget::Host(host) = &self.target else {
+            return None;
+        };
+        let (vol, rel) = host.service_path()?;
+        let path = format!("/{vol}{rel}");
+        let base = (0..self.below).try_fold(path.len(), |end, _| path[..end].rfind('/'))?;
+        Some(ServicePath { vol, path, base: base as u32 })
+    }
+
+    /// Returns the path for a request that writes.
+    pub fn writable_path(&self) -> Result<ServicePath, i16> {
+        if !self.writable {
+            return Err(STATUS_EROFS);
+        }
+        self.service_path().ok_or(STATUS_EROFS)
+    }
+
+    /// Returns the path for a request that creates, removes or renames an entry. The granted folder
+    /// belongs to the host. A guest that replaces it by a link could leave it.
+    pub fn entry_path(&self) -> Result<ServicePath, i16> {
+        let path = self.writable_path()?;
+        if self.below == 0 { Err(STATUS_EACCES) } else { Ok(path) }
+    }
 }
 
 fn split_clean_segments(raw: &str) -> Result<Vec<&str>, i16> {
@@ -727,6 +767,7 @@ pub fn resolve_scoped_access(
         return Ok(ScopedAccess {
             target: ScopedVfsTarget::ScopedRoot,
             writable: false,
+            below: 0,
         });
     }
 
@@ -737,6 +778,7 @@ pub fn resolve_scoped_access(
             Ok(ScopedAccess {
                 target: ScopedVfsTarget::Host(target),
                 writable: true,
+                below: parts.len() - 1,
             })
         }
         "grants" => {
@@ -747,6 +789,7 @@ pub fn resolve_scoped_access(
                 return Ok(ScopedAccess {
                     target: ScopedVfsTarget::GrantsRoot,
                     writable: false,
+                    below: 0,
                 });
             }
             let id = parts[1].parse::<u64>().map_err(|_| STATUS_ENOENT)?;
@@ -755,6 +798,7 @@ pub fn resolve_scoped_access(
                 return Ok(ScopedAccess {
                     target: ScopedVfsTarget::GrantIdDir { id },
                     writable: false,
+                    below: 0,
                 });
             }
             if parts[2] != grant.display_name {
@@ -768,6 +812,7 @@ pub fn resolve_scoped_access(
             Ok(ScopedAccess {
                 target: ScopedVfsTarget::Host(target),
                 writable: grant.writable,
+                below: sub.len(),
             })
         }
         "mounts" => {
@@ -778,6 +823,7 @@ pub fn resolve_scoped_access(
                 return Ok(ScopedAccess {
                     target: ScopedVfsTarget::MountsRoot,
                     writable: false,
+                    below: 0,
                 });
             }
             let alias = parts[1];
@@ -790,6 +836,7 @@ pub fn resolve_scoped_access(
             Ok(ScopedAccess {
                 target: ScopedVfsTarget::Host(target),
                 writable: m.mode == MountMode::ReadWrite,
+                below: parts.len() - 2,
             })
         }
         _ => {
@@ -799,6 +846,7 @@ pub fn resolve_scoped_access(
             Ok(ScopedAccess {
                 target: ScopedVfsTarget::Host(map_mount_and_tail(parts[0], &parts[1..])?),
                 writable: false,
+                below: parts.len() - 1,
             })
         }
     }
@@ -814,23 +862,13 @@ pub fn resolve_scoped_rename(
     mounts: &[ContainerMount],
     grants: &[DynamicGrant],
     dir_home: Option<&HostVfsTarget>,
-) -> Result<(String, String, String), i16> {
-    let old_acc = resolve_scoped_access(old_raw, full_ro, allow_grants, mounts, grants, dir_home)?;
-    let new_acc = resolve_scoped_access(new_raw, full_ro, allow_grants, mounts, grants, dir_home)?;
-    if !old_acc.writable || !new_acc.writable {
-        return Err(STATUS_EROFS);
-    }
-    let (ScopedVfsTarget::Host(old_host), ScopedVfsTarget::Host(new_host)) =
-        (old_acc.target, new_acc.target)
-    else {
-        return Err(STATUS_EROFS);
-    };
-    let (old_vol, old_rel) = old_host.service_path().ok_or(STATUS_EROFS)?;
-    let (new_vol, new_rel) = new_host.service_path().ok_or(STATUS_EROFS)?;
-    if old_vol != new_vol {
+) -> Result<(ServicePath, ServicePath), i16> {
+    let old = resolve_scoped_access(old_raw, full_ro, allow_grants, mounts, grants, dir_home)?.entry_path()?;
+    let new = resolve_scoped_access(new_raw, full_ro, allow_grants, mounts, grants, dir_home)?.entry_path()?;
+    if old.vol != new.vol {
         return Err(STATUS_EXDEV);
     }
-    Ok((old_vol, old_rel, new_rel))
+    Ok((old, new))
 }
 
 /// Sanitizes a file or directory basename for use as a live `/grants/<id>/<name>` entry.

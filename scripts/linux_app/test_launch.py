@@ -472,8 +472,8 @@ time.sleep(10)
 
     WAYLAND = {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1"}
 
-    def keep_alive(self, env, bridge, seconds, clients):
-        """Run a keep-alive session with a display that ends with status 4 after `seconds`."""
+    def prepare_keep_alive(self, env, bridge, seconds, clients):
+        """Prepare a session whose display exits with status 4 after `seconds`."""
         session = (HERE / "session.sh").read_text(encoding="utf-8").replace('test "$UID" = 1000', ":")
         session = session.replace("/dev/dri/renderD128", "/dev/null").replace("/usr/bin/bash", "/bin/bash")
         if sys.platform == "darwin":
@@ -486,23 +486,30 @@ s.bind(os.environ.get("WAYLAND_DISPLAY") or sys.argv[0] + ".socket")
 time.sleep(float(os.environ["SERVER_SECONDS"]))
 sys.exit(4)
 """
-        with tempfile.TemporaryDirectory(dir="/tmp") as td:
-            root = Path(td)
-            for name, text in (("wl_headless" if "CRANOS_WAYLAND" in env else "Xvfb", server), ("x11", f"#!/bin/bash\n{bridge}\n")):
-                (root / name).write_text(text)
-                (root / name).chmod(0o755)
-            (root / "apps").mkdir()
-            for name, text in clients.items():
-                (root / f"apps/{name}.sh").write_text(text.replace("/tmp/", td + "/") + "\n")
-            script = (session.replace("/tmp/", td + "/").replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
-                      .replace("/mnt/", td + "/"))
+        directory = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        td = directory.name
+        root = Path(td)
+        display = "wl_headless" if "CRANOS_WAYLAND" in env else "Xvfb"
+        for name, text in ((display, server), ("x11", f"#!/bin/bash\n{bridge}\n")):
+            (root / name).write_text(text)
+            (root / name).chmod(0o755)
+        (root / "apps").mkdir()
+        for name, text in clients.items():
+            (root / f"apps/{name}.sh").write_text(text.replace("/tmp/", td + "/") + "\n")
+        script = (session.replace("/tmp/", td + "/").replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
+                  .replace("/mnt/", td + "/"))
+
+        def run():
             result = subprocess.run(
                 ["bash", "-c", script, "session", f"{td}/apps/{next(iter(clients))}.sh"],
                 env={"HOME": td, "XDG_RUNTIME_DIR": td, "PATH": f"{td}:/usr/bin:/bin",
                      "CRANOS_KEEP_ALIVE": "1", "CRANOS_WL_OBSERVER": f"{td}/x11",
                      "SERVER_SECONDS": seconds, **env},
                 text=True, capture_output=True, timeout=30)
-        return result.returncode, result.stdout.splitlines(), result.stderr
+            return result.returncode, result.stdout.splitlines(), result.stderr
+
+        return run
 
     def test_keep_alive_session_reports_the_display_process_that_ended(self):
         wayland = self.WAYLAND
@@ -515,7 +522,8 @@ sys.exit(4)
             (wayland, "sleep .3; exit 0", "20", None),
         ):
             with self.subTest(reason=reason):
-                *result, errors = self.keep_alive(env, bridge, seconds, {"client": "echo client output"})
+                run = self.prepare_keep_alive(env, bridge, seconds, {"client": "echo client output"})
+                *result, errors = run()
                 self.assertEqual(result, [13, ["client output", reason]] if reason else [0, ["client output"]],
                                  errors)
 
@@ -536,13 +544,18 @@ sys.exit(4)
                 ("both clients end", failed,
                  {"first": f"{until_control} exit 1", "client": "sleep 1; echo no library; exit 137"}),
             ):
-                cases.append((f"{name}, {display}", expected, {**env, "CRANOS_CTL_APPS": [*clients][-1]}, clients))
+                # A reported failure ends the session long before its display.
+                run = self.prepare_keep_alive(
+                    {**env, "CRANOS_CTL_APPS": [*clients][-1]}, "exec sleep 25",
+                    "20" if expected is failed else "3", clients)
+                cases.append((f"{name}, {display}", expected, run))
+        # Close every script before any fork. A child can inherit another
+        # thread's writer and make Linux reject that script with ETXTBSY.
         with ThreadPoolExecutor(len(cases)) as pool:
-            # A reported failure ends the session long before its display.
-            results = pool.map(lambda case: self.keep_alive(
-                case[2], "exec sleep 25", "20" if case[1] is failed else "3", case[3]), cases)
-            for (name, expected, *_), (*result, errors) in zip(cases, results):
+            results = [(name, expected, pool.submit(run)) for name, expected, run in cases]
+            for name, expected, future in results:
                 with self.subTest(name):
+                    *result, errors = future.result()
                     self.assertEqual(result, expected, errors)
 
     def test_display_needs_a_live_process_and_socket(self):
@@ -1542,6 +1555,58 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn(f"ROOT={root / 'cranos'}", res.stdout)
+
+    def prepare_home(self, root: Path, alias: str | None) -> set[str]:
+        start = LAUNCH_SH.index("    host_bookmarks=()")
+        block = LAUNCH_SH[start:LAUNCH_SH.index("\nfi\n", start)]
+        text = block.replace("/tmp/home", f"{root}/home").replace("/host/", f"{root}/host/")
+        script = 'set -euo pipefail\nchown() { shift; printf "%s\\n" "$@"; }\n' + text
+        env = {"PATH": "/usr/bin:/bin"}
+        if alias:
+            (root / "host" / alias).mkdir(parents=True, exist_ok=True)
+            env["CRANOS_MOUNTS"] = f"{alias}:ro"
+        done = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=True)
+        return set(done.stdout.splitlines())
+
+    def test_the_application_owns_the_config_folders_of_its_home(self) -> None:
+        for alias in (None, "docs"):
+            with self.subTest(mount=alias), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                owned = self.prepare_home(root, alias)
+                made = {str(p) for p in (root / "home").rglob("*") if not p.is_symlink()}
+                self.assertIn(f"{td}/home/config", made)
+                self.assertEqual(owned, made)
+                self.assertEqual((root / "home/Host/docs").is_symlink(), bool(alias))
+
+    def test_mounted_home_keeps_saved_file_dialog_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            self.prepare_home(root, "docs")
+            saved = {
+                home / ".config/gtk-3.0/bookmarks": b"file:///tmp/home/work Work\n",
+                home / "config/gtk-3.0/bookmarks": b"",
+                home / ".config/QtProject.conf": b"[Other]\nmode=dark\n",
+                home / "config/QtProject.conf": b"[FileDialog]\nshortcuts=file:///tmp/home/work\n",
+            }
+            for path, content in saved.items():
+                self.assertIn(f"file://{home}/Host".encode(), path.read_bytes())
+                self.assertIn(f"file://{root}/host/docs".encode(), path.read_bytes())
+                path.write_bytes(content)
+            for alias in ("docs", "photos"):
+                self.prepare_home(root, alias)
+                self.assertEqual((home / "Host" / alias).resolve(), (root / "host" / alias).resolve())
+                for path, content in saved.items():
+                    self.assertEqual(path.read_bytes(), content, path)
+
+            missing = home / "config/QtProject.conf"
+            missing.unlink()
+            owned = self.prepare_home(root, "photos")
+            self.assertIn(str(missing), owned)
+            self.assertIn(f"file://{root}/host/photos", missing.read_text())
+            for path, content in saved.items():
+                if path != missing:
+                    self.assertEqual(path.read_bytes(), content, path)
 
     def test_open_file_staging_accepts_leading_underscore_and_chrome_encodes_file_url(self) -> None:
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")

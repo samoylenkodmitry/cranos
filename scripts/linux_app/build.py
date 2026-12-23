@@ -55,11 +55,12 @@ def build_output(build):
 
 
 class Image:
-    def __init__(self, root, modules_root=None, prebuilt_dir=None, extra_lib_dirs=()):
+    def __init__(self, root, modules_root=None, prebuilt_dir=None, sysroot=None):
         self.root = root
         self.modules_root = modules_root.resolve() if modules_root else None
         self.prebuilt_dir = Path(prebuilt_dir).resolve() if prebuilt_dir else None
-        self.extra_lib_dirs = tuple(str(Path(d)) for d in extra_lib_dirs)
+        # The root folder of the packages when they are not installed on this machine.
+        self.sysroot = Path(sysroot).resolve() if sysroot and Path(sysroot) != Path("/") else None
 
     def _prebuilt(self, name):
         if self.prebuilt_dir:
@@ -97,11 +98,18 @@ class Image:
         # Use the dynamic loader directly when present so packaging works both on
         # Arch hosts and inside minimal CranOS guests lacking /usr/lib64.
         self.put(src, dst)
-        env = {"PATH": "/usr/bin", "LC_ALL": "C"}
-        lib_dirs = list(self.extra_lib_dirs)
-        src_parent = str(Path(src).resolve().parent)
-        if src_parent not in ("/usr/bin", "/bin", "/mnt", "/mnt/prebuilt") and src_parent not in lib_dirs:
-            lib_dirs.append(src_parent)
+        # Debian keeps chroot in /usr/sbin.
+        env = {"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"}
+        root, command, path = Path("/"), [], Path(src)
+        if self.sysroot and path.resolve().is_relative_to(self.sysroot):
+            # A library can name the full path of a private folder, such as /usr/lib/libproxy.
+            # The loader finds that folder only when the package root is its root.
+            root, command = self.sysroot, ["chroot", self.sysroot]
+            path = Path("/") / path.resolve().relative_to(root)
+        lib_dirs = [str(self.sysroot / "usr/lib")] if self.sysroot and not command else []
+        parent = str(path.parent if command else path.resolve().parent)
+        if parent not in ("/usr/bin", "/bin", "/mnt", "/mnt/prebuilt"):
+            lib_dirs.append(parent)
         if lib_dirs:
             env["LD_LIBRARY_PATH"] = ":".join(lib_dirs)
         rtld = next(
@@ -109,11 +117,11 @@ class Image:
                 "/lib64/ld-linux-x86-64.so.2",
                 "/usr/lib64/ld-linux-x86-64.so.2",
                 "/usr/lib/ld-linux-x86-64.so.2",
-            ) if Path(p).is_file()),
+            ) if (root / p.lstrip("/")).is_file()),
             None,
         )
         if rtld is not None:
-            proc = subprocess.run([rtld, "--list", str(src)], text=True, capture_output=True, env=env)
+            proc = subprocess.run([*command, rtld, "--list", str(path)], text=True, capture_output=True, env=env)
             if proc.returncode == 0:
                 report = proc.stdout
             elif "statically linked" in (proc.stdout + proc.stderr):
@@ -122,12 +130,14 @@ class Image:
                 raise RuntimeError(
                     f"{rtld} --list {src} failed ({proc.returncode}): {proc.stdout}{proc.stderr}"
                 )
+        elif command:
+            raise RuntimeError(f"{root} has no dynamic loader for {path}")
         else:
             report = subprocess.check_output(["ldd", str(src)], text=True, env=env)
         if "not found" in report:
             raise RuntimeError(report)
         for name in re.findall(r"(/[^\s()]+) \(0x", report):
-            self.put(name, "usr/lib/" + Path(name).name)
+            self.put(root / name.lstrip("/"), "usr/lib/" + Path(name).name)
 
     def directory(self, name):
         shutil.copytree(name, self.root / name.lstrip("/"))

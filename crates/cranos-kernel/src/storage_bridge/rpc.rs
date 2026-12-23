@@ -3,8 +3,8 @@
 //! without taking that lock on every spin or every idle guest hypercall.
 
 use crate::sync::SpinMutex;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use cranos_runtime::storage_rpc::{StorageMailboxOps, VfsMessage};
 use cranos_runtime::vfs_bridge::STATUS_EIO;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,17 +15,6 @@ enum RpcState {
     InFlight = 2,
     ReplyReady = 3,
     Aborted = 4,
-}
-
-/// Arguments and payload of a single VFS2 operation.
-#[derive(Debug)]
-pub struct VfsMessage {
-    pub status: i16,
-    pub arg0: u64,
-    pub arg1: u32,
-    pub aux0: u32,
-    pub aux1: u32,
-    pub payload: Vec<u8>,
 }
 
 struct Frame {
@@ -160,5 +149,15 @@ impl RpcMailbox {
         };
         self.state.store(RpcState::Idle as u32, Ordering::Release);
         Some(result)
+    }
+}
+
+impl StorageMailboxOps for RpcMailbox {
+    fn submit(&self, generation: u64, op: u16, data: VfsMessage) -> Result<(), i16> {
+        RpcMailbox::submit(self, generation, op, data)
+    }
+
+    fn poll(&self, generation: u64, expired: bool) -> Option<Result<VfsMessage, i16>> {
+        RpcMailbox::poll(self, generation, expired)
     }
 }

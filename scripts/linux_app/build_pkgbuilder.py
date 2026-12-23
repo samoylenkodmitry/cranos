@@ -206,6 +206,8 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         img.write("cran-install-names-v1", "1\n")
         # The kernel looks for this file before it adds a package to an existing container.
         img.write("cran-install-packages-v1", "1\n")
+        # The kernel looks for this file before it sends the package list of the installed image.
+        img.write("cran-install-list-v1", "1\n")
         (tree / "apps/pkgbuilder.sh").chmod(0o755)
         img.write("apps/pkgbuilder.x11", "")
 
@@ -220,8 +222,7 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
             f.truncate((size + (1 << 20) - 1) // (1 << 20) * (1 << 20))
         subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, disk], check=True)
         cfg = (
-            "pkgbuilder pkgbuilder+web+vfs=ro+mount=esp=/esp:ro"
-            "+ram=8192+vcpus=4 Arch Package Builder\n"
+            "pkgbuilder pkgbuilder+web+ram=8192+vcpus=4 Arch Package Builder\n"
         )
         (out_dir / "LINUX.CFG.pkgbuilder").write_text(cfg, encoding="utf-8")
         return disk

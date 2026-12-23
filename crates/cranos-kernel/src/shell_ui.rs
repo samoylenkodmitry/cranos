@@ -894,6 +894,7 @@ fn shortcut_hint(shortcut: cranpose::menu_host::KeyShortcut) -> String {
 const CONTROL_CENTER_W: f32 = 328.0;
 const CONTROL_CENTER_H: f32 = 382.0;
 const BATTERY_GROUP_H: f32 = 66.0;
+const BRIGHTNESS_GROUP_H: f32 = 66.0;
 
 /// Panel with the switches that the menu bar had in separate buttons before.
 #[composable(no_skip)]
@@ -901,7 +902,10 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
     use crate::gpu_status::GpuStatus;
     let d = &s.desktop;
     let supply = crate::battery::supply();
-    let height = CONTROL_CENTER_H + if supply.is_some() { BATTERY_GROUP_H } else { 0.0 };
+    let brightness = crate::brightness::percent();
+    let height = CONTROL_CENTER_H
+        + if supply.is_some() { BATTERY_GROUP_H } else { 0.0 }
+        + if brightness.is_some() { BRIGHTNESS_GROUP_H } else { 0.0 };
     let place = Rect {
         x: d.screen_w - CONTROL_CENTER_W - GAP,
         y: TOP_BAR_H + GAP,
@@ -1022,6 +1026,17 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                     ControlGroup("Battery".into(), percent.unwrap_or_default(), move || {
                         let style = text(palette().label_secondary, size::SMALL);
                         Label(battery::describe(supply), style, Modifier::empty().test_tag("control:battery"));
+                    });
+                }
+                if let Some(percent) = brightness {
+                    let bright = Rc::clone(&shared);
+                    ControlGroup("Brightness".into(), format!("{percent} %"), move || {
+                        let bright = Rc::clone(&bright);
+                        let value = f32::from(percent) / 100.0;
+                        Slider("control:brightness".into(), "Brightness".into(), value, true, move |value| {
+                            crate::brightness::set(libm::roundf(value * 100.0) as u8);
+                            bright.borrow_mut().notify();
+                        });
                     });
                 }
                 let sound = Rc::clone(&shared);

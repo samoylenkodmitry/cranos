@@ -12,6 +12,7 @@ mod battery;
 mod block;
 mod boot_slots;
 mod boot_trace;
+mod brightness;
 mod startup;
 mod build_job;
 mod build_service;
@@ -6874,6 +6875,10 @@ fn kernel_main(
                 s.notify();
                 force_render = true;
             }
+        }
+        let looks_at_brightness = shared.borrow().desktop.power_menu_open;
+        if brightness::poll(cpu::now_nanos(), looks_at_brightness) {
+            shared.borrow_mut().notify();
         }
         if let Some(change) = battery::poll(cpu::now_nanos()) {
             let mut s = shared.borrow_mut();

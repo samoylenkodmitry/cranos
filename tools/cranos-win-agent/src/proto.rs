@@ -8,14 +8,16 @@ pub const AGENT_STREAM_MAGIC: [u8; 8] = *b"CRNW2\x00\x01\x00";
 pub const AGENT_PROTO_VERSION: u16 = 1;
 pub const WM_V2_VERSION: u32 = 2;
 pub const FRAME_HDR_BYTES: usize = 8;
-pub const WIN_FRAME_HEADER_BYTES: usize = FRAME_HDR_BYTES + 32;
-pub const MAX_QUEUED_TX_FRAME_BYTES: usize = 16 * 1024 * 1024 + WIN_FRAME_HEADER_BYTES;
+pub const WIN_FRAME_PREFIX_BYTES: usize = 32;
+pub const WIN_FRAME_V2_PREFIX_BYTES: usize = 36;
+pub const WIN_FRAME_HEADER_BYTES: usize = FRAME_HDR_BYTES + WIN_FRAME_PREFIX_BYTES;
+pub const WIN_FRAME_V2_HEADER_BYTES: usize = FRAME_HDR_BYTES + WIN_FRAME_V2_PREFIX_BYTES;
+pub const MAX_QUEUED_TX_FRAME_BYTES: usize = 16 * 1024 * 1024 + WIN_FRAME_V2_HEADER_BYTES;
 pub const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PIXEL_PAYLOAD: usize = 16 * 1024 * 1024;
-/// Fixed header bytes inside a `MSG_WIN_FRAME` payload before pixel bytes.
-pub const WIN_FRAME_PREFIX_BYTES: usize = 32;
-/// Maximum pixel payload bytes that still keep `32 + data.len() <= MAX_PIXEL_PAYLOAD`.
-pub const MAX_WIN_FRAME_DATA_BYTES: usize = MAX_PIXEL_PAYLOAD - WIN_FRAME_PREFIX_BYTES;
+/// Maximum pixel payload bytes that keep both `MSG_WIN_FRAME` (`32 + data.len()`) and
+/// `MSG_WIN_FRAME_V2` (`36 + data.len()`) within `MAX_PIXEL_PAYLOAD`.
+pub const MAX_WIN_FRAME_DATA_BYTES: usize = MAX_PIXEL_PAYLOAD - WIN_FRAME_V2_PREFIX_BYTES;
 
 pub const CAP_TRUSTED_GUEST_SESSION: u32 = 1 << 0;
 pub const CAP_MULTIWINDOW_V2: u32 = 1 << 1;
@@ -23,12 +25,14 @@ pub const CAP_LAUNCH_APP: u32 = 1 << 2;
 pub const CAP_MODAL_SCOPE: u32 = 1 << 3;
 pub const CAP_CONTINUITY: u32 = 1 << 4;
 pub const CAP_RLE_BGRA: u32 = 1 << 5;
+pub const CAP_FRAME_REQUEST: u32 = 1 << 7;
 pub const FIRST_PROOF_AGENT_CAPS: u32 = CAP_TRUSTED_GUEST_SESSION
     | CAP_MULTIWINDOW_V2
     | CAP_LAUNCH_APP
     | CAP_MODAL_SCOPE
     | CAP_CONTINUITY
-    | CAP_RLE_BGRA;
+    | CAP_RLE_BGRA
+    | CAP_FRAME_REQUEST;
 
 pub const MSG_HELLO: u16 = 1;
 pub const MSG_HELLO_ACK: u16 = 2;
@@ -42,6 +46,10 @@ pub const MSG_LAUNCH_RESULT: u16 = 9;
 pub const MSG_RUN_EXITED: u16 = 10;
 pub const MSG_HEARTBEAT: u16 = 11;
 pub const MSG_HEARTBEAT_ACK: u16 = 12;
+pub const MSG_WIN_FRAME_V2: u16 = 13;
+
+/// Bit offset of the 32-bit resize request number inside `WinEvent.state_flags` (`r10`).
+pub const REQUEST_SHIFT: u32 = 32;
 
 pub const META_OP_MAP: u32 = 1;
 pub const META_OP_UPDATE: u32 = 2;
@@ -228,6 +236,48 @@ pub fn encode_win_meta(meta: &WindowMetaV2, proof: WindowContinuityProof) -> Vec
     wrap_frame(MSG_WIN_META, &payload)
 }
 
+/// Stack-allocated outbound pixel-frame header supporting both legacy `MSG_WIN_FRAME` (40 bytes)
+/// and request-numbered `MSG_WIN_FRAME_V2` (44 bytes) without per-frame heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WinFrameHeader {
+    bytes: [u8; WIN_FRAME_V2_HEADER_BYTES],
+    len: u8,
+}
+
+impl WinFrameHeader {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl From<[u8; WIN_FRAME_HEADER_BYTES]> for WinFrameHeader {
+    fn from(hdr: [u8; WIN_FRAME_HEADER_BYTES]) -> Self {
+        let mut bytes = [0u8; WIN_FRAME_V2_HEADER_BYTES];
+        bytes[..WIN_FRAME_HEADER_BYTES].copy_from_slice(&hdr);
+        Self {
+            bytes,
+            len: WIN_FRAME_HEADER_BYTES as u8,
+        }
+    }
+}
+
+impl From<[u8; WIN_FRAME_V2_HEADER_BYTES]> for WinFrameHeader {
+    fn from(bytes: [u8; WIN_FRAME_V2_HEADER_BYTES]) -> Self {
+        Self {
+            bytes,
+            len: WIN_FRAME_V2_HEADER_BYTES as u8,
+        }
+    }
+}
+
 pub fn encode_win_frame_header(
     local_win_id: u32,
     host_token: u64,
@@ -238,7 +288,7 @@ pub fn encode_win_frame_header(
     data_len: usize,
 ) -> [u8; WIN_FRAME_HEADER_BYTES] {
     let mut hdr = [0u8; WIN_FRAME_HEADER_BYTES];
-    let payload_len = (32 + data_len) as u32;
+    let payload_len = (WIN_FRAME_PREFIX_BYTES + data_len) as u32;
     hdr[0..2].copy_from_slice(&MSG_WIN_FRAME.to_le_bytes());
     hdr[2..4].copy_from_slice(&0u16.to_le_bytes());
     hdr[4..8].copy_from_slice(&payload_len.to_le_bytes());
@@ -249,6 +299,68 @@ pub fn encode_win_frame_header(
     hdr[32..36].copy_from_slice(&width.to_le_bytes());
     hdr[36..40].copy_from_slice(&height.to_le_bytes());
     hdr
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_win_frame_v2_header(
+    local_win_id: u32,
+    host_token: u64,
+    commit_seq: u64,
+    width: u32,
+    height: u32,
+    encoding: FrameEncoding,
+    request: u32,
+    data_len: usize,
+) -> [u8; WIN_FRAME_V2_HEADER_BYTES] {
+    let mut hdr = [0u8; WIN_FRAME_V2_HEADER_BYTES];
+    let payload_len = (WIN_FRAME_V2_PREFIX_BYTES + data_len) as u32;
+    hdr[0..2].copy_from_slice(&MSG_WIN_FRAME_V2.to_le_bytes());
+    hdr[2..4].copy_from_slice(&0u16.to_le_bytes());
+    hdr[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    hdr[8..12].copy_from_slice(&local_win_id.to_le_bytes());
+    hdr[12] = encoding as u8;
+    hdr[16..24].copy_from_slice(&host_token.to_le_bytes());
+    hdr[24..32].copy_from_slice(&commit_seq.to_le_bytes());
+    hdr[32..36].copy_from_slice(&width.to_le_bytes());
+    hdr[36..40].copy_from_slice(&height.to_le_bytes());
+    hdr[40..44].copy_from_slice(&request.to_le_bytes());
+    hdr
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_win_frame_header_for_caps(
+    local_win_id: u32,
+    host_token: u64,
+    commit_seq: u64,
+    width: u32,
+    height: u32,
+    encoding: FrameEncoding,
+    request: u32,
+    host_caps: u32,
+    data_len: usize,
+) -> WinFrameHeader {
+    if (host_caps & CAP_FRAME_REQUEST) != 0 {
+        WinFrameHeader::from(encode_win_frame_v2_header(
+            local_win_id,
+            host_token,
+            commit_seq,
+            width,
+            height,
+            encoding,
+            request,
+            data_len,
+        ))
+    } else {
+        WinFrameHeader::from(encode_win_frame_header(
+            local_win_id,
+            host_token,
+            commit_seq,
+            width,
+            height,
+            encoding,
+            data_len,
+        ))
+    }
 }
 
 pub fn encode_win_frame(
@@ -270,6 +382,33 @@ pub fn encode_win_frame(
         data.len(),
     );
     let mut out = Vec::with_capacity(WIN_FRAME_HEADER_BYTES + data.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(data);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_win_frame_v2(
+    local_win_id: u32,
+    host_token: u64,
+    commit_seq: u64,
+    width: u32,
+    height: u32,
+    encoding: FrameEncoding,
+    request: u32,
+    data: &[u8],
+) -> Vec<u8> {
+    let hdr = encode_win_frame_v2_header(
+        local_win_id,
+        host_token,
+        commit_seq,
+        width,
+        height,
+        encoding,
+        request,
+        data.len(),
+    );
+    let mut out = Vec::with_capacity(WIN_FRAME_V2_HEADER_BYTES + data.len());
     out.extend_from_slice(&hdr);
     out.extend_from_slice(data);
     out
@@ -885,6 +1024,79 @@ pub struct QueuedWinEvent {
     pub b: u32,
     pub local_win_id: u32,
     pub host_token: u64,
+    pub state_flags: u64,
+}
+
+impl QueuedWinEvent {
+    pub const fn resize_request(&self) -> u32 {
+        (self.state_flags >> REQUEST_SHIFT) as u32
+    }
+}
+
+/// Per-window resize-request acknowledgement tracker for `CAP_FRAME_REQUEST`.
+///
+/// Tracks the newest non-zero resize request already applied via `SetWindowPos` on the active
+/// connection (`applied`) and whether a post-apply capture carrying that exact request number has
+/// been accepted into [`OutboundTxQueue`] (`acked`). Keeping `applied` persistent after enqueue
+/// guarantees that if a later changed frame replaces an unsent forced reply in `OutboundTxQueue`
+/// under TX backpressure, the replacement frame still carries `applied` to the receiver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResizeAckTracker {
+    applied: u32,
+    acked: u32,
+}
+
+impl ResizeAckTracker {
+    pub const fn new() -> Self {
+        Self {
+            applied: 0,
+            acked: 0,
+        }
+    }
+
+    /// Resets state on disconnect, session lock, or surviving-window reconnect (`WinMapped`),
+    /// matching the host retiring open resize requests on those transitions.
+    pub fn reset(&mut self) {
+        self.applied = 0;
+        self.acked = 0;
+    }
+
+    /// Records that an `EV_RESIZE` carrying `state_flags` has just been applied to the Win32
+    /// window. Zero request numbers (focus corrections or old hosts) never erase a newer applied
+    /// request.
+    pub fn record_applied_state_flags(&mut self, state_flags: u64) {
+        let req = (state_flags >> REQUEST_SHIFT) as u32;
+        if req != 0 {
+            self.applied = req;
+            if self.acked == req {
+                self.acked = 0;
+            }
+        }
+    }
+
+    /// Request number to snapshot at capture submission time (strictly AFTER `SetWindowPos`).
+    pub const fn applied_request(&self) -> u32 {
+        self.applied
+    }
+
+    /// Returns `true` while an applied resize still needs a post-apply frame accepted by TX.
+    pub const fn needs_ack(&self) -> bool {
+        self.applied != 0 && self.acked != self.applied
+    }
+
+    /// Returns `true` when a completed capture stamped with `captured_request` MUST NOT be skipped
+    /// as unchanged because it answers the still-unacknowledged applied resize.
+    pub const fn should_force_send(&self, captured_request: u32) -> bool {
+        self.needs_ack() && captured_request == self.applied
+    }
+
+    /// Marks the applied resize acknowledged ONLY when `captured_request` matches `self.applied`
+    /// and [`OutboundTxQueue::enqueue_win_frame`] accepted the frame.
+    pub fn record_enqueued(&mut self, captured_request: u32) {
+        if captured_request != 0 && captured_request == self.applied {
+            self.acked = captured_request;
+        }
+    }
 }
 
 /// Ordered inbound event queue that:
@@ -1058,7 +1270,7 @@ impl WinEventQueue {
         candidates
     }
 
-    pub fn push(&mut self, ev: QueuedWinEvent) {
+    pub fn push(&mut self, mut ev: QueuedWinEvent) {
         // Coalesce adjacent redundant `[Mod UP, same Mod DOWN]` on the same window.
         if ev.kind == EV_KEY
             && ev.b != 0
@@ -1083,14 +1295,27 @@ impl WinEventQueue {
             *back = ev;
             return;
         }
+        // Keep at most one pending resize per `(local_win_id, host_token)` at any queue position.
+        if ev.kind == EV_RESIZE
+            && let Some(pos) = self.queue.iter().position(|e| {
+                e.kind == EV_RESIZE
+                    && e.local_win_id == ev.local_win_id
+                    && e.host_token == ev.host_token
+            })
+            && let Some(old) = self.queue.remove(pos)
+            && ev.resize_request() == 0
+            && old.resize_request() != 0
+        {
+            ev.state_flags = (ev.state_flags & 0xFFFF_FFFF)
+                | (u64::from(old.resize_request()) << REQUEST_SHIFT);
+        }
         if self.queue.len() >= MAX_QUEUED_WIN_EVENTS {
             if let Some(pos) = self.queue.iter().position(|e| e.kind == EV_MOTION) {
                 self.queue.remove(pos);
-            } else if let Some(pos) = self
-                .queue
-                .iter()
-                .position(|e| !(e.kind == EV_KEY && e.b == 0 && is_modifier_evdev_key(e.a)))
-            {
+            } else if let Some(pos) = self.queue.iter().position(|e| {
+                e.kind != EV_RESIZE
+                    && !(e.kind == EV_KEY && e.b == 0 && is_modifier_evdev_key(e.a))
+            }) {
                 self.queue.remove(pos);
             } else {
                 self.queue.pop_front();
@@ -1242,7 +1467,7 @@ pub fn append_bounded_log(existing: &str, line: &str, max_bytes: usize) -> Strin
 enum TxPayload {
     Control(Vec<u8>),
     WinFrame {
-        header: [u8; WIN_FRAME_HEADER_BYTES],
+        header: WinFrameHeader,
         data: Vec<u8>,
     },
 }
@@ -1251,7 +1476,7 @@ impl TxPayload {
     fn len(&self) -> usize {
         match self {
             Self::Control(bytes) => bytes.len(),
-            Self::WinFrame { data, .. } => WIN_FRAME_HEADER_BYTES + data.len(),
+            Self::WinFrame { header, data } => header.len() + data.len(),
         }
     }
 
@@ -1259,10 +1484,11 @@ impl TxPayload {
         match self {
             Self::Control(bytes) => &bytes[offset..],
             Self::WinFrame { header, data } => {
-                if offset < WIN_FRAME_HEADER_BYTES {
-                    &header[offset..]
+                let hdr_len = header.len();
+                if offset < hdr_len {
+                    &header.as_slice()[offset..]
                 } else {
-                    &data[offset - WIN_FRAME_HEADER_BYTES..]
+                    &data[offset - hdr_len..]
                 }
             }
         }
@@ -1273,7 +1499,7 @@ impl TxPayload {
 /// per-window latest-only pixel frame replacement.
 ///
 /// - Eliminates `O(N)` `Vec::drain(..n)` shifts on partial TCP writes (`O(1)` offset advance).
-/// - Streams pixel frames zero-copy from their 40-byte wire header + worker-encoded payload.
+/// - Streams pixel frames zero-copy from their 40- or 44-byte wire header + worker-encoded payload.
 /// - Never splits or drops an already-started `in_flight` TCP frame (preserving wire framing
 ///   across session lock, window unmap, and backpressure).
 /// - Keeps at most one unsent pixel frame per `local_win_id` (updated in place to preserve FIFO
@@ -1281,7 +1507,7 @@ impl TxPayload {
 pub struct OutboundTxQueue {
     in_flight: Option<(TxPayload, usize)>,
     control: VecDeque<Vec<u8>>,
-    frames: VecDeque<(u32, [u8; WIN_FRAME_HEADER_BYTES], Vec<u8>)>,
+    frames: VecDeque<(u32, WinFrameHeader, Vec<u8>)>,
     queued_frame_bytes: usize,
     max_queued_frame_bytes: usize,
 }
@@ -1314,12 +1540,13 @@ impl OutboundTxQueue {
     pub fn enqueue_win_frame(
         &mut self,
         local_win_id: u32,
-        header: [u8; WIN_FRAME_HEADER_BYTES],
+        header: impl Into<WinFrameHeader>,
         data: Vec<u8>,
     ) -> bool {
-        let new_len = WIN_FRAME_HEADER_BYTES + data.len();
+        let header = header.into();
+        let new_len = header.len() + data.len();
         if let Some(slot) = self.frames.iter_mut().find(|(id, _, _)| *id == local_win_id) {
-            let old_len = WIN_FRAME_HEADER_BYTES + slot.2.len();
+            let old_len = slot.1.len() + slot.2.len();
             let projected = self.queued_frame_bytes - old_len + new_len;
             if projected > self.max_queued_frame_bytes {
                 return false;
@@ -1342,9 +1569,9 @@ impl OutboundTxQueue {
     pub fn drop_window_frames(&mut self, local_win_id: u32) -> usize {
         let before = self.frames.len();
         let mut dropped_bytes = 0usize;
-        self.frames.retain(|(id, _, data)| {
+        self.frames.retain(|(id, hdr, data)| {
             if *id == local_win_id {
-                dropped_bytes += WIN_FRAME_HEADER_BYTES + data.len();
+                dropped_bytes += hdr.len() + data.len();
                 false
             } else {
                 true
@@ -1440,10 +1667,11 @@ impl OutboundTxQueue {
             }
 
             if let Some((_, header, _)) = self.frames.front() {
-                match try_write(writer, &header[..header.len().min(budget)])? {
+                let hdr_slice = header.as_slice();
+                match try_write(writer, &hdr_slice[..hdr_slice.len().min(budget)])? {
                     Attempt::Wrote(n) => {
                         let (_id, header, data) = self.frames.pop_front().unwrap();
-                        let total_len = WIN_FRAME_HEADER_BYTES + data.len();
+                        let total_len = header.len() + data.len();
                         self.queued_frame_bytes = self.queued_frame_bytes.saturating_sub(total_len);
                         written += n;
                         if n < total_len {

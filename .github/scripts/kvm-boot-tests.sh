@@ -33,10 +33,14 @@ timed() { TMPDIR=/dev/shm boot "$@"; }
 
 desktop() {
   boot settings "${efi[@]}" --capture "$tmp/settings"
+  boot local_time "${efi[@]}" --capture "$tmp/local-time"
+  boot installer_readiness "${efi[@]}"
+  boot launch_failure_notice "${efi[@]}"
 }
 
 devices() {
   timed network "${efi[@]}"
+  timed nonblocking_fetch "${efi[@]}"
   timed io "${efi[@]}" --app dist/cadence.elf --store dist/private.elf --capture "$tmp/delayed"
   boot worker "${efi[@]}" --worker dist/worker.elf
   boot driver "${driver[@]}"

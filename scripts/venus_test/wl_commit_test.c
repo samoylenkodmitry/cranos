@@ -41,8 +41,38 @@ static VkResult fake_status(void) {
 
 static CranosWindowMetaV2 recorded_metas[32];
 static unsigned recorded_meta_count;
+// Windows that the desktop knows, as in WindowSurfaceTableV2 of cranos-runtime.
+static struct { uint32_t id; uint64_t token; } table[16];
+static unsigned table_len;
+static int strict_table;
 static uint64_t next_test_host_token = 700;
 static int old_desktop;
+// The pictures of the windows in their order.
+static CranosPresentV2 shown[16];
+static unsigned shown_count;
+
+static uint64_t strict_meta(const CranosWindowMetaV2 *m) {
+    unsigned at = 0;
+    while (at < table_len && table[at].id != m->local_win_id)
+        ++at;
+    unsigned parent = 0;
+    while (parent < table_len && table[parent].id != m->parent_local_id)
+        ++parent;
+    if (m->parent_local_id && parent == table_len)
+        return UINT64_MAX;
+    if (m->op == CRANOS_META_OP_MAP) {
+        // The desktop accepts each new number, also for a window that it already shows.
+        if (at < table_len || table_len == 16)
+            return UINT64_MAX;
+        table[table_len].id = m->local_win_id;
+        return table[table_len++].token = next_test_host_token++;
+    }
+    if (at == table_len || table[at].token != m->host_token)
+        return UINT64_MAX;
+    if (m->op == CRANOS_META_OP_UNMAP)
+        table[at] = table[--table_len];
+    return 0;
+}
 
 static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     (void)stride;
@@ -50,10 +80,14 @@ static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64
         const CranosWindowMetaV2 *m = (const CranosWindowMetaV2 *)ptr;
         if (recorded_meta_count < 32)
             recorded_metas[recorded_meta_count++] = *m;
+        if (strict_table)
+            return strict_meta(m);
         if (m->op == CRANOS_META_OP_MAP)
             return next_test_host_token++;
         return old_desktop && m->op > CRANOS_META_OP_ACK_CONFIGURE ? UINT64_MAX : 0;
     }
+    if (op == CRANOS_HC_WINDOW_PRESENT_V2 && shown_count < 16)
+        shown[shown_count++] = *(const CranosPresentV2 *)ptr;
     return 0;
 }
 
@@ -70,7 +104,7 @@ static struct server_state srv;
 static struct wl_event_loop *loop;
 static struct wl_client *client;
 static int wire;
-static uint32_t pixels[4];
+static uint32_t pixels[64 * 128];
 
 static struct surface_state *surface(void) {
     struct surface_state *s = calloc(1, sizeof(*s));
@@ -795,6 +829,220 @@ static void check_v2_title_bar_buttons(void) {
     srv.hypercall = prev_hc;
 }
 
+static struct wl_resource *sized_buffer(int width, int height) {
+    struct wl_resource *buf = buffer(1);
+    struct dmabuf_buffer *db = wl_resource_get_user_data(buf);
+    db->width = width;
+    db->height = height;
+    return buf;
+}
+
+/* Sends a size request of at least 64x64 and returns the serial of its configure. */
+static uint32_t ask_size(struct surface_state *s, uint32_t number, uint32_t w, uint32_t h) {
+    const uint64_t resize = (5ULL << 48) | ((uint64_t)w << 24) | h;
+    wm_v2_dispatch_event(&srv, resize, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED | (uint64_t)number << CRANOS_REQUEST_SHIFT);
+    assert(s->target_w == (int32_t)w && s->target_h == (int32_t)h && s->is_activated);
+    return srv.serial;
+}
+
+/* Shows the picture of one more commit and returns the size request that it answers. */
+static uint32_t next_answer(struct surface_state *s, struct wl_resource *buf) {
+    unsigned before = shown_count;
+    commit(s, buf);
+    advance(VK_SUCCESS);
+    assert(!busy && shown_count == before + 1);
+    return shown[before].request;
+}
+
+static void check_v2_size_answers(void) {
+    int prev_v2 = srv.wm_v2, prev_hc = srv.hypercall;
+    uint64_t prev_interval = srv.mirror.interval;
+    srv.wm_v2 = srv.hypercall = 1;
+    srv.mirror.interval = 0;
+    shown_count = 0;
+    struct surface_state *s = toplevel_surface("Photo", "org.example.viewer");
+    struct wl_resource *start = sized_buffer(64, 64), *wide = sized_buffer(128, 64);
+    struct wl_resource *tall = sized_buffer(64, 128);
+    assert(!next_answer(s, start) && s->v2_mapped);
+
+    // An older desktop sends no number and rejects a picture with one.
+    recorded_meta_count = 0;
+    uint32_t serial = ask_size(s, 0, 960, 640);
+    xdg_surface_ack(client, s->xdg_surface, serial);
+    assert(recorded_meta_count == 1 && recorded_metas[0].op == CRANOS_META_OP_ACK_CONFIGURE &&
+           recorded_metas[0].configure_serial == serial);
+    assert(!next_answer(s, start));
+
+    // Two older pictures still wait for the GPU when the program acknowledges the newest of two
+    // requests. They must not pass as the answer.
+    shown_count = 0;
+    commit(s, wide);
+    commit(s, tall);
+    recorded_meta_count = 0;
+    uint32_t older = ask_size(s, 7, 960, 640);
+    uint32_t newest = ask_size(s, 8, 64, 64);
+    // The first number tells the desktop at once that the pictures have numbers.
+    assert(recorded_meta_count == 1 && recorded_metas[0].op == CRANOS_META_OP_ACK_CONFIGURE &&
+           recorded_metas[0].configure_serial == 7ULL << CRANOS_REQUEST_SHIFT);
+    xdg_surface_ack(client, s->xdg_surface, older);
+    advance(VK_SUCCESS);
+    assert(busy && shown_count == 1 && shown[0].geom_w == 128 && !shown[0].request);
+    xdg_surface_ack(client, s->xdg_surface, newest);
+    commit(s, start);
+    advance(VK_SUCCESS);
+    assert(busy && shown_count == 2 && shown[1].geom_h == 128 && !shown[1].request);
+    advance(VK_SUCCESS);
+    assert(!busy && shown_count == 3 && shown[2].geom_h == 64 && shown[2].request == 8);
+
+    // The GPU drops the picture that answers the next request. The old picture on the screen
+    // does not answer it. The next picture does.
+    serial = ask_size(s, 9, 128, 64);
+    xdg_surface_ack(client, s->xdg_surface, serial);
+    struct wl_resource *lost = sized_buffer(128, 64);
+    ((struct dmabuf_buffer *)wl_resource_get_user_data(lost))->imported = 0;
+    commit(s, lost);
+    assert(!busy && !s->queued);
+    wm_v2_present_window(s);
+    assert(shown_count == 4 && shown[3].request == 8);
+    assert(next_answer(s, wide) == 9);
+
+    // The program acknowledges a change of the focus too. It answers the last request again.
+    const uint64_t focus = 6ULL << 48;
+    wm_v2_dispatch_event(&srv, focus, s->local_win_id, s->host_token, 1000, 0);
+    xdg_surface_ack(client, s->xdg_surface, srv.serial);
+    assert(next_answer(s, wide) == 9);
+
+    // The program acknowledges first and draws later. The old picture is no answer.
+    serial = ask_size(s, 10, 64, 64);
+    xdg_surface_ack(client, s->xdg_surface, serial);
+    shown_count = 0;
+    surface_commit(client, s->resource);
+    assert(!shown_count);
+    assert(next_answer(s, start) == 10);
+
+    // The picture on the screen already has the requested size, and the program draws no other.
+    // The serial of the guest wraps around between this request and its acknowledgement.
+    srv.serial = UINT32_MAX - 1;
+    ask_size(s, 11, 64, 64);
+    wm_v2_dispatch_event(&srv, focus | (1ULL << 24), s->local_win_id, s->host_token, 1000, 0);
+    assert(srv.serial < 64);
+    xdg_surface_ack(client, s->xdg_surface, srv.serial);
+    shown_count = 0;
+    surface_commit(client, s->resource);
+    surface_commit(client, s->resource);
+    assert(shown_count == 1 && shown[0].request == 11);
+
+    // A restored guest gets a new table of windows. An old number would answer a new request.
+    strict_table = 1;
+    present_cached_canvas(&srv);
+    strict_table = table_len = 0;
+    assert(shown_count >= 2 && !shown[shown_count - 1].request);
+    assert(!next_answer(s, wide));
+    serial = ask_size(s, 10, 128, 64);
+    xdg_surface_ack(client, s->xdg_surface, serial);
+    assert(next_answer(s, wide) == 10);
+
+    wl_resource_destroy(s->xdg_toplevel);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+    srv.mirror.interval = prev_interval;
+    puts("PASS a picture names the size request that its commit answers");
+}
+
+static void expect_table(struct surface_state **all, unsigned count) {
+    assert(table_len == count);
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned found = 0;
+        for (unsigned j = 0; j < table_len; ++j)
+            found += table[j].id == all[i]->local_win_id && table[j].token == all[i]->host_token;
+        assert(found == 1 && all[i]->v2_mapped);
+    }
+}
+
+/* The desktop gives a program from saved memory a new table. The program must come back with each of
+ * its windows once, although the guest gets two signals. */
+static void check_restored_windows(struct wl_resource *picture) {
+    int prev_v2 = srv.wm_v2, prev_hc = srv.hypercall;
+    uint64_t prev_interval = srv.mirror.interval;
+    struct wl_list others;
+    wl_list_init(&others);
+    wl_list_insert_list(&others, &srv.surfaces);
+    wl_list_init(&srv.surfaces);
+    srv.mirror.interval = 0;
+    srv.wm_v2 = srv.hypercall = strict_table = 1;
+
+    // The dialog is older than its window, and the pop-up is newer than its window.
+    struct surface_state *dialog = toplevel_surface("Save?", "org.example.editor");
+    struct surface_state *first = toplevel_surface("Note 1", "org.example.editor");
+    struct surface_state *second = toplevel_surface("Note 2", "org.example.editor");
+    struct surface_state *menu = surface(), *all[] = {first, second, dialog, menu};
+    toplevel_set_parent(client, dialog->xdg_toplevel, first->xdg_toplevel);
+    menu->xdg_popup = (void *)1;
+    menu->popup_parent = second;
+    menu->popup_w = menu->popup_h = 2;
+    for (unsigned i = 0; i < 4; ++i) {
+        commit(all[i], picture);
+        advance(VK_SUCCESS);
+        wm_v2_present_window(all[i]);
+    }
+    expect_table(all, 4);
+    uint32_t id = first->local_win_id;
+    // The signals must not look for a real GPU on the computer of the test.
+    struct vk_state gpu = srv.vk;
+    srv.vk.enabled = 0;
+    if (!srv.dmabufs.next)
+        wl_list_init(&srv.dmabufs);
+
+    // A checkpoint does not end the program. The desktop keeps the table.
+    on_instant_present(SIGHUP, &srv);
+    on_venus_reattach(SIGUSR2, &srv);
+    expect_table(all, 4);
+    assert(first->local_win_id == id);
+
+    for (int restore = 0; restore < 2; ++restore) {
+        on_venus_detach(SIGUSR1, &srv);
+        table_len = 0;
+        on_instant_present(SIGHUP, &srv);
+        expect_table(all, 4);
+        assert(first->local_win_id != id);
+        id = first->local_win_id;
+        // Without a GPU the second signal does not come.
+        if (restore)
+            on_venus_reattach(SIGUSR2, &srv);
+        expect_table(all, 4);
+        assert(first->local_win_id == id);
+    }
+    // The second signal alone brings the windows back too.
+    table_len = 0;
+    on_venus_reattach(SIGUSR2, &srv);
+    expect_table(all, 4);
+
+    // Two windows that name each other as the parent must not stop the display server.
+    toplevel_set_parent(client, first->xdg_toplevel, dialog->xdg_toplevel);
+    table_len = 0;
+    on_instant_present(SIGHUP, &srv);
+    toplevel_set_parent(client, first->xdg_toplevel, NULL);
+    srv.vk = gpu;
+
+    menu->xdg_popup = NULL;
+    wm_v2_unmap_surface(menu);
+    wl_resource_destroy(menu->resource);
+    for (unsigned i = 3; i-- > 0;) {
+        wl_resource_destroy(all[i]->xdg_toplevel);
+        wl_resource_destroy(all[i]->resource);
+    }
+    drain_wire();
+    strict_table = table_len = 0;
+    wl_list_insert_list(&srv.surfaces, &others);
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+    srv.mirror.interval = prev_interval;
+    puts("PASS a program from saved memory comes back with each window once");
+}
+
 int main(void) {
     check_output_retirement();
     check_readback();
@@ -915,6 +1163,8 @@ int main(void) {
     check_vr_windows(second);
     check_v2_modal_sibling_and_cancelled_close();
     check_v2_title_bar_buttons();
+    check_v2_size_answers();
+    check_restored_windows(second);
     wl_event_source_remove(srv.fence_timer);
     srv.shutting_down = 1;
     wl_client_destroy(client);

@@ -4,9 +4,10 @@ use cranos_runtime::focus_contract::{HostWindowId, ModalScope, WindowKind};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT, META_FLAG_CSD,
-    META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PRESENT_FLAG_OPAQUE,
-    PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PresentResultV2, PresentV2, SCALE_1X_MILLI,
-    STATE_ACTIVATED, WM_V2_VERSION, WindowMetaV2, WindowSurfaceTableV2,
+    MAX_POLL_V2_QUEUE, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2,
+    PRESENT_FLAG_OPAQUE, PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PollEventV2, PresentResultV2,
+    PresentV2, REQUEST_SHIFT, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED, WM_V2_VERSION, WindowMetaV2,
+    WindowSurfaceTableV2,
 };
 
 fn zero_meta(op: MetaOpV2, local_win_id: u32) -> WindowMetaV2 {
@@ -120,7 +121,7 @@ fn make_present(
         } else {
             PRESENT_FLAG_SHADOW_OUTER
         },
-        reserved: 0,
+        request: 0,
     }
 }
 
@@ -168,15 +169,13 @@ fn wire_abi_v2_sizes_and_offsets_match_shared_c_header() {
     assert_eq!(offset_of!(PresentV2, geom_w), 64);
     assert_eq!(offset_of!(PresentV2, geom_h), 68);
     assert_eq!(offset_of!(PresentV2, opaque_flags), 72);
-    assert_eq!(offset_of!(PresentV2, reserved), 76);
+    assert_eq!(offset_of!(PresentV2, request), 76);
 
-    // Non-zero reserved fields and out-of-bounds geometry MUST fail closed.
+    // Out-of-bounds geometry MUST fail closed.
     let mut bad_p = make_present(1, 1, 1, 16, 16, (2, 2, 12, 12), PixelFormatV2::Argb8888Premul);
+    bad_p.request = 0xffff_fffe;
     let raw = bad_p.to_bytes();
     assert_eq!(PresentV2::from_bytes(&raw), Some(bad_p));
-    bad_p.reserved = 1;
-    assert_eq!(PresentV2::from_bytes(&bad_p.to_bytes()), None);
-    bad_p.reserved = 0;
     bad_p.geom_x = 8;
     bad_p.geom_w = 10; // 8 + 10 > 16
     assert_eq!(PresentV2::from_bytes(&bad_p.to_bytes()), None);
@@ -575,4 +574,437 @@ fn a_program_asks_for_the_dock_and_for_the_whole_desktop() {
     assert_eq!(ask(unknown, 1, window_token, 0), MetaResultV2::Rejected);
     assert_eq!(ask(MetaOpV2::Update as u32, 1, window_token, 0), MetaResultV2::Updated(window));
     assert_eq!(table.windows().len(), 3);
+}
+
+#[test]
+fn equal_limits_fix_the_size_of_a_window() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let mut meta = zero_meta(MetaOpV2::Map, 1);
+    (meta.min_w, meta.min_h, meta.max_w, meta.max_h) = (240, 160, 240, 160);
+    let MetaResultV2::Mapped { host_id, host_token } = table.handle_meta(&meta, || HostWindowId(9)) else {
+        panic!("not mapped");
+    };
+    let window = table.by_host_id(host_id).unwrap();
+    assert!(!window.resizable && window.min_size == (240, 160));
+
+    (meta.op, meta.host_token, meta.max_h) = (MetaOpV2::Update as u32, host_token, 0);
+    assert_eq!(table.handle_meta(&meta, || unreachable!()), MetaResultV2::Updated(host_id));
+    assert!(table.by_host_id(host_id).unwrap().resizable);
+}
+
+/// One guest window. The desktop asks for sizes, and the guest answers with pictures.
+struct Sized {
+    table: WindowSurfaceTableV2,
+    id: HostWindowId,
+    token: u64,
+    seq: u64,
+    /// False for an older Linux image. It ignores the numbers.
+    numbers: bool,
+    /// Newest request that the program acknowledged.
+    answer: u32,
+}
+
+impl Sized {
+    fn new(numbers: bool) -> Self {
+        let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+        let (id, token) = Self::map(&mut table, 1);
+        Self { table, id, token, seq: 0, numbers, answer: 0 }
+    }
+
+    fn map(table: &mut WindowSurfaceTableV2, local: u32) -> (HostWindowId, u64) {
+        match table.handle_meta(&zero_meta(MetaOpV2::Map, local), || HostWindowId(u64::from(local))) {
+            MetaResultV2::Mapped { host_id, host_token } => (host_id, host_token),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn picture(&mut self, (w, h): (u32, u32)) -> PresentV2 {
+        self.seq += 1;
+        let mut picture = make_present(1, self.token, self.seq, w, h, (0, 0, w, h), PixelFormatV2::Xrgb8888);
+        picture.request = if self.numbers { self.answer } else { 0 };
+        picture
+    }
+
+    /// Shows a picture. Returns the size that the program chose.
+    fn show(&mut self, (w, h): (u32, u32)) -> Option<(u32, u32)> {
+        let picture = self.picture((w, h));
+        let result = self.table.present(&picture, vec![0; (w * h * 4) as usize]);
+        assert!(matches!(result, PresentResultV2::Accepted { .. }));
+        self.table.latch_front(self.id);
+        self.chosen()
+    }
+
+    fn chosen(&self) -> Option<(u32, u32)> {
+        self.table.by_host_id(self.id).unwrap().chosen_size()
+    }
+
+    fn push(&mut self, id: HostWindowId, kind: u16, a: u32, b: u32, flags: u64) {
+        assert!(self.table.push_event(id, kind, a, b, SCALE_1X_MILLI, flags));
+    }
+
+    fn poll(&mut self) -> Vec<(u16, u32, u32, u64)> {
+        core::iter::from_fn(|| Some(self.table.poll_event()).filter(|event| *event != PollEventV2::EMPTY))
+            .map(|event| (event.kind(), event.a(), event.b(), event.r10))
+            .collect()
+    }
+
+    /// Sends a size request to the guest and returns its number.
+    fn ask(&mut self, size: (u32, u32), flags: u64) -> u32 {
+        let number = self.ask_window(self.id, size, flags);
+        if self.numbers {
+            let mut meta = zero_meta(MetaOpV2::AckConfigure, 1);
+            meta.host_token = self.token;
+            meta.configure_serial = u64::from(number) << REQUEST_SHIFT;
+            let answer = self.table.handle_meta(&meta, || unreachable!());
+            assert!(matches!(answer, MetaResultV2::AckedConfigure { .. }));
+        }
+        number
+    }
+
+    fn ask_window(&mut self, id: HostWindowId, (w, h): (u32, u32), flags: u64) -> u32 {
+        self.push(id, RESIZE, w, h, flags);
+        match self.poll()[..] {
+            [(RESIZE, a, b, sent)] if (a, b, sent as u32) == (w, h, flags as u32) => (sent >> REQUEST_SHIFT) as u32,
+            ref other => panic!("{other:?}"),
+        }
+    }
+
+    /// Changes the focus and returns the events of the guest. A size in them has no number.
+    fn focus(&mut self, on: u32) -> Vec<(u16, u32, u32)> {
+        self.push(self.id, FOCUS, on, 0, 0);
+        let events = self.poll();
+        assert!(events.iter().all(|event| event.3 >> REQUEST_SHIFT == 0), "{events:?}");
+        events.into_iter().map(|(kind, a, b, _)| (kind, a, b)).collect()
+    }
+}
+
+const SMALL: (u32, u32) = (300, 200);
+const LARGE: (u32, u32) = (640, 480);
+const OWN: (u32, u32) = (320, 260);
+
+#[test]
+fn a_window_takes_the_size_that_its_program_chose() {
+    let mut window = Sized::new(true);
+    assert_eq!(window.show(SMALL), Some(SMALL), "the first picture");
+    assert_eq!(window.focus(1), [(FOCUS, 1, 0)], "the desktop asked for no size");
+
+    let number = window.ask(LARGE, STATE_ACTIVATED);
+    assert_eq!(window.show(SMALL), None);
+    assert_eq!(window.focus(0), [(FOCUS, 0, 0)], "the open request stays");
+    window.answer = number;
+    // The answer itself is no choice, also when the program rounds the size.
+    assert_eq!(window.show((636, 480)), None);
+    assert_eq!(window.show(OWN), Some(OWN));
+    assert_eq!(window.show(OWN), Some(OWN), "the choice stays with the next picture");
+
+    // The guest repeats the last request at a change of the focus. It hears the own size before.
+    assert_eq!(window.focus(0), [(RESIZE, OWN.0, OWN.1), (FOCUS, 0, 0)]);
+    assert_eq!(window.focus(1), [(FOCUS, 1, 0)]);
+
+    // A window over the whole desktop keeps the size of the desktop.
+    let number = window.ask((1024, 700), STATE_MAXIMIZED);
+    window.answer = number;
+    window.show((1024, 700));
+    window.show(OWN);
+    assert_eq!(window.focus(0), [(FOCUS, 0, 0)]);
+}
+
+/// The window goes to another size and back before the program answers. `numbers` is false for an
+/// older Linux image.
+fn there_and_back(away: ((u32, u32), u64), numbers: bool) {
+    let mut window = Sized::new(numbers);
+    window.show(SMALL);
+    window.ask(away.0, away.1);
+    let newest = window.ask(SMALL, STATE_ACTIVATED);
+    // The program still draws its old size, and then the size of the first request.
+    for late in [SMALL, SMALL, away.0, away.0] {
+        assert_eq!(window.show(late), None, "a late picture is no choice");
+        assert_eq!(window.focus(0), [(FOCUS, 0, 0)]);
+    }
+    window.answer = newest;
+    assert_eq!(window.show(SMALL), None);
+    assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn a_late_picture_of_a_drag_there_and_back_is_no_choice() {
+    for numbers in [true, false] {
+        there_and_back((LARGE, STATE_ACTIVATED), numbers);
+    }
+}
+
+#[test]
+fn a_late_picture_of_a_quick_maximize_and_restore_is_no_choice() {
+    for numbers in [true, false] {
+        there_and_back(((1024, 700), STATE_ACTIVATED | STATE_MAXIMIZED), numbers);
+    }
+}
+
+#[test]
+fn one_answer_closes_all_older_requests() {
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    let first = window.ask(LARGE, 0);
+    window.ask((500, 400), 0);
+    let newest = window.ask(SMALL, 0);
+
+    // The answer to the first request leaves the other two open. Its pictures repeat the number.
+    window.answer = first;
+    assert_eq!(window.show(LARGE), None);
+    assert_eq!(window.show(OWN), None);
+    window.answer = newest;
+    assert_eq!(window.show(LARGE), None);
+    assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn a_rejected_picture_answers_nothing() {
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    window.ask(LARGE, 0);
+    let newest = window.ask(SMALL, 0);
+
+    // The picture that answers has too few pixels, and then the token of another window.
+    window.answer = newest;
+    let picture = window.picture(SMALL);
+    assert_eq!(window.table.present(&picture, vec![0; 4]), PresentResultV2::RejectedInvalid);
+    let mut picture = window.picture(SMALL);
+    picture.host_token += 1;
+    let pixels = vec![0; (SMALL.0 * SMALL.1 * 4) as usize];
+    assert_eq!(window.table.present(&picture, pixels), PresentResultV2::RejectedStaleToken);
+
+    // A late picture without this number leaves the request open.
+    window.answer = 0;
+    assert_eq!(window.show(LARGE), None);
+    assert_eq!(window.show(OWN), None);
+    window.answer = newest;
+    assert_eq!(window.show(SMALL), None);
+    assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn a_picture_answers_only_the_requests_of_its_window() {
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    let (other, _) = Sized::map(&mut window.table, 2);
+    let first = window.ask(LARGE, 0);
+    let newest = window.ask(SMALL, 0);
+    window.ask_window(other, LARGE, 0);
+    let foreign = window.ask_window(other, SMALL, 0);
+    for wrong in [first, foreign] {
+        window.answer = wrong;
+        assert_eq!(window.show(LARGE), None);
+        assert_eq!(window.show(OWN), None, "{wrong} is no answer to {newest}");
+    }
+    window.answer = newest;
+    assert_eq!(window.show(SMALL), None);
+    assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn a_request_that_the_guest_never_saw_needs_no_answer() {
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    for (w, h) in [LARGE, (500, 400), SMALL] {
+        window.push(window.id, RESIZE, w, h, 0);
+        window.push(window.id, KEY, 30, 1, 0);
+    }
+    let events = window.poll();
+    assert!(matches!(events[..], [(KEY, ..), (KEY, ..), (RESIZE, 300, 200, _), (KEY, ..)]), "{events:?}");
+    assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn a_full_queue_keeps_the_size_of_each_window() {
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    window.answer = window.ask(LARGE, 0);
+    window.show(LARGE);
+    let (other, _) = Sized::map(&mut window.table, 2);
+
+    // The guest takes no events for a while. The keys of the other window fill the queue.
+    window.push(window.id, RESIZE, SMALL.0, SMALL.1, 0);
+    for _ in 0..2 * MAX_POLL_V2_QUEUE {
+        window.push(other, KEY, 30, 1, 0);
+    }
+    let events = window.poll();
+    assert_eq!(events.len(), MAX_POLL_V2_QUEUE);
+    let (RESIZE, 300, 200, sent) = events[0] else { panic!("{:?}", events[0]) };
+    assert_eq!(window.show(OWN), None);
+    window.answer = (sent >> REQUEST_SHIFT) as u32;
+    assert_eq!(window.show(SMALL), None);
+    assert_eq!(window.show(OWN), Some(OWN));
+
+    // The program changes its size between the changes of the focus. Each of them names the size.
+    let mut last = SMALL;
+    for step in 0..2 * MAX_POLL_V2_QUEUE as u32 {
+        last = (64 + step % 2, 64);
+        window.show(last);
+        window.push(window.id, FOCUS, step % 2, 0, 0);
+    }
+    let events = window.poll();
+    assert_eq!(events.len(), MAX_POLL_V2_QUEUE);
+    let sizes: Vec<_> = events.iter().filter(|event| event.0 == RESIZE).collect();
+    assert!(matches!(sizes[..], [&(RESIZE, w, h, _)] if (w, h) == last), "{sizes:?}");
+}
+
+#[test]
+fn a_long_drag_passes_the_limit_and_the_end_of_the_numbers() {
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    let numbers: Vec<u32> = (0..600).map(|step| window.ask((400 + step, 300), 0)).collect();
+    let mut sorted = numbers.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert!(sorted.len() == numbers.len() && !numbers.contains(&0));
+    assert!(numbers.windows(2).any(|pair| pair[1] < pair[0]), "the numbers did not wrap around");
+
+    // The list forgot the first request. Its answer must not free the window.
+    window.answer = numbers[0];
+    assert_eq!(window.show((400, 300)), None);
+    assert_eq!(window.show(OWN), None);
+    window.answer = numbers[599];
+    assert_eq!(window.show((999, 300)), None);
+    assert_eq!(window.show(OWN), Some(OWN));
+
+    // The program of an older image never answers during the drag. The first request with this
+    // size left the list, so the picture answers the last one.
+    let mut window = Sized::new(false);
+    window.show(SMALL);
+    window.ask(LARGE, 0);
+    for step in 0..256 {
+        window.ask((400 + step, 300), 0);
+    }
+    window.ask(LARGE, 0);
+    assert_eq!(window.show(LARGE), None);
+    assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn an_older_image_answers_equal_sizes_in_their_order() {
+    let mut window = Sized::new(false);
+    window.show(SMALL);
+    for size in [LARGE, SMALL, LARGE] {
+        window.ask(size, 0);
+    }
+    for late in [LARGE, SMALL, LARGE] {
+        assert_eq!(window.show(late), None);
+    }
+    assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn an_older_image_does_not_wait_for_ever() {
+    // The program goes from the first request to the last one in one step. It shows no new size.
+    let after = |pictures| {
+        let mut window = Sized::new(false);
+        window.show(SMALL);
+        window.ask(LARGE, 0);
+        window.ask(SMALL, 0);
+        for _ in 0..pictures {
+            assert_eq!(window.show(SMALL), None);
+        }
+        window.show(OWN)
+    };
+    assert_eq!(after(29), None);
+    assert_eq!(after(30), Some(OWN));
+
+    // An image with numbers says when it has answered, however many pictures it draws before.
+    let mut window = Sized::new(true);
+    window.show(SMALL);
+    window.ask(LARGE, 0);
+    let newest = window.ask(SMALL, 0);
+    for _ in 0..100 {
+        window.show(SMALL);
+    }
+    assert_eq!(window.show(LARGE), None);
+    window.answer = newest;
+    assert_eq!(window.show(SMALL), None);
+    assert_eq!(window.show(OWN), Some(OWN));
+}
+
+#[test]
+fn windows_capability_setter_handles_reconnect_pending_resize_downgrade_and_unsent_retire() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let (id, token) = Sized::map(&mut table, 1);
+    let mut seq = 0u64;
+    let mut present = |table: &mut WindowSurfaceTableV2, (w, h): (u32, u32), request: u32| {
+        seq += 1;
+        let mut pic = make_present(1, token, seq, w, h, (0, 0, w, h), PixelFormatV2::Xrgb8888);
+        pic.request = request;
+        assert!(matches!(
+            table.present(&pic, vec![0; (w * h * 4) as usize]),
+            PresentResultV2::Accepted { .. }
+        ));
+        table.latch_front(id);
+        table.by_host_id(id).unwrap().chosen_size()
+    };
+    let poll_resize = |table: &mut WindowSurfaceTableV2| -> u32 {
+        let ev = table.poll_event();
+        assert_eq!(ev.kind(), RESIZE);
+        (ev.r10 >> REQUEST_SHIFT) as u32
+    };
+
+    // 1. Fresh Windows map enables numbered mode explicitly (no Linux AckConfigure needed).
+    assert!(table.set_window_numbered_resizes(id, true));
+    assert_eq!(present(&mut table, SMALL, 0), Some(SMALL));
+
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    let req1 = poll_resize(&mut table);
+    assert_ne!(req1, 0);
+    // Numbered mode is active from frame 0: 35 still pictures with request=0 never drain req1.
+    for _ in 0..35 {
+        assert_eq!(present(&mut table, SMALL, 0), None);
+    }
+    // Dialog snaps 640x480 -> 636x480 and acknowledges req1; own expansion immediately takes effect.
+    assert_eq!(present(&mut table, (636, 480), req1), None);
+    assert_eq!(present(&mut table, OWN, req1), Some(OWN));
+
+    // 2. Reconnect while a desktop resize is still open: host already dispatched req2 to helper 1,
+    //    then helper 1 dies. Reconnecting helper 2 loses req2; host retires req2 on WinMapped so a
+    //    real user-driven resize in the surviving dialog works BEFORE any second desktop resize.
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    let req2 = poll_resize(&mut table);
+    assert_ne!(req2, 0);
+    assert!(table.set_window_numbered_resizes(id, true));
+    assert_eq!(present(&mut table, OWN, 0), None, "unchanged post-reconnect frame is no choice");
+    assert_eq!(
+        present(&mut table, (380, 290), 0),
+        Some((380, 290)),
+        "user resize in surviving dialog must work before any second desktop resize"
+    );
+
+    // 3. Helper downgrade on reconnect: helper 2 had numbered=true and a pending req3; older
+    //    helper 3 reconnects without CAP_FRAME_REQUEST -> numbered clears back to false AND req3
+    //    is retired so surviving dialog resize works AND later desktop resizes use legacy fallback.
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    let req3 = poll_resize(&mut table);
+    assert_ne!(req3, 0);
+    assert!(table.set_window_numbered_resizes(id, false));
+    assert_eq!(present(&mut table, (400, 300), 0), Some((400, 300)));
+
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    let _req4 = poll_resize(&mut table);
+    for _ in 0..30 {
+        assert_eq!(present(&mut table, (400, 300), 0), None);
+    }
+    assert_eq!(
+        present(&mut table, (420, 310), 0),
+        Some((420, 310)),
+        "cleared numbered mode must fall back to STILL_PICTURES for downgraded helpers"
+    );
+
+    // 4. Reconnect also purges any pre-reconnect RESIZE sitting in poll_queue, and explicit
+    //    retire_resize_request clears an unsent resize discarded while locked or under TX overflow.
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    assert!(table.set_window_numbered_resizes(id, true));
+    assert_eq!(table.poll_event(), PollEventV2::EMPTY);
+    assert_eq!(present(&mut table, (430, 315), 0), Some((430, 315)));
+
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    let req6 = poll_resize(&mut table);
+    assert!(table.retire_resize_request(id, req6));
+    assert!(!table.retire_resize_request(id, req6));
+    assert!(!table.retire_resize_request(id, 0));
+    assert_eq!(present(&mut table, (440, 320), 0), Some((440, 320)));
 }

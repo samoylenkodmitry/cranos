@@ -146,20 +146,12 @@ pub fn request_app_snapshot_by_surface(surface_id: u64, exit_after: bool) -> boo
     false
 }
 
-/// Requests a live snapshot on the first active pooled SMP app slot (used by `POST /vm/snapshot/app`).
-pub fn request_active_app_snapshot(exit_after: bool) -> Option<u64> {
-    let cmd = if exit_after { 2 } else { 1 };
-    for i in 0..MAX_SMP_APP_SLOTS {
-        if SMP_APP_ACTIVE[i].load(Ordering::Acquire) {
-            let sid = SMP_APP_SURFACES[i].load(Ordering::Acquire);
-            if sid != 0 {
-                SMP_APP_SNAPSHOT_CMD[i].store(cmd, Ordering::Release);
-                let _ = pool::wake_vm_vcpu(i, 0);
-                return Some(sid);
-            }
-        }
-    }
-    None
+/// Returns the surface of the first active pooled SMP app slot (used by `POST /vm/snapshot/app`).
+pub fn active_app_surface() -> Option<u64> {
+    (0..MAX_SMP_APP_SLOTS)
+        .filter(|&i| SMP_APP_ACTIVE[i].load(Ordering::Acquire))
+        .map(|i| SMP_APP_SURFACES[i].load(Ordering::Acquire))
+        .find(|sid| *sid != 0)
 }
 
 #[derive(Clone, Copy)]
@@ -830,7 +822,7 @@ fn poll_pooled_vfs(
                         }
                         crate::vfs_ro::VfsRpcDispatch::StorageService(fwd) => {
                             let op = fwd.opcode();
-                            match fwd.submit() {
+                            match fwd.submit(req.binding) {
                                 Ok((ticket, pending_reply)) => {
                                     *pending = Some(BspPendingVfs {
                                         vcpu_id: req.vcpu_id,
@@ -3857,14 +3849,14 @@ fn serve_disks(
 
 /// Freezes pooled VM `slot_idx` and asynchronously drains any in-flight pooled VFS RPC before
 /// snapshot capture so other pooled VMs and desktop ticks continue running on BSP while waiting.
-/// Also saves the home of the guest and returns its fingerprint.
+/// Also saves a home with its own volume and returns its fingerprint.
 async fn freeze_and_drain_pooled_vfs(
     slot_idx: usize,
     shared: &SmpShared<'_>,
     bsp_blk_file: &mut Option<crate::svm_mmio::GuestDiskFile>,
     bsp_vol: &mut Option<crate::guest_volume::Volume>,
     bsp_vfs: &mut Option<BspPendingVfs>,
-) -> (FreezeVfsAction, u64) {
+) -> (FreezeVfsAction, Option<u64>) {
     pool::freeze_pooled_vm(slot_idx, || {
         if let Some(file) = bsp_blk_file.as_mut() {
             let _ = SMP_APP_BLK_CHANNELS[slot_idx].service_once(file);
@@ -3883,7 +3875,7 @@ async fn freeze_and_drain_pooled_vfs(
     shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
     while !shared.pump_blk(&mut shared.devices.lock(), false) {
         if crate::cpu::now_nanos() >= drain_deadline || shared.stop.load(Ordering::Acquire) {
-            return (FreezeVfsAction::DeclineSnapshot, 0);
+            return (FreezeVfsAction::DeclineSnapshot, None);
         }
         if let Some(file) = bsp_blk_file.as_mut() {
             let _ = SMP_APP_BLK_CHANNELS[slot_idx].service_once(file);
@@ -3894,12 +3886,14 @@ async fn freeze_and_drain_pooled_vfs(
         let _ = STORAGE_PART_BLK_CHANNEL.service_once();
         cranos_runtime::checkpoint().await;
     }
-    let home_write_seq = match bsp_vol {
-        Some(vol) => vol.save().await,
-        None => Some(0),
-    };
-    let Some(home_write_seq) = home_write_seq else {
-        return (FreezeVfsAction::DeclineSnapshot, 0);
+    let saved_home = match bsp_vol {
+        Some(vol) => {
+            let Some(fingerprint) = vol.save().await else {
+                return (FreezeVfsAction::DeclineSnapshot, None);
+            };
+            Some(fingerprint)
+        }
+        None => None,
     };
     loop {
         let action = shared.pooled_vfs.lock().finish_for_freeze();
@@ -3907,13 +3901,13 @@ async fn freeze_and_drain_pooled_vfs(
             FreezeVfsAction::NeedDrain => {
                 if crate::cpu::now_nanos() >= drain_deadline || shared.stop.load(Ordering::Acquire)
                 {
-                    return (FreezeVfsAction::DeclineSnapshot, 0);
+                    return (FreezeVfsAction::DeclineSnapshot, None);
                 }
                 let _ = STORAGE_PART_BLK_CHANNEL.service_once();
                 let _ = poll_pooled_vfs(slot_idx, shared, bsp_vfs);
                 cranos_runtime::checkpoint().await;
             }
-            other => return (other, home_write_seq),
+            other => return (other, saved_home),
         }
     }
 }
@@ -3925,7 +3919,7 @@ unsafe fn perform_pooled_snapshot_capture(
     slot_idx: usize,
     shared: &SmpShared<'_>,
     vcpus: &[UnsafeCell<VcpuExecContext>],
-    home_write_seq: u64,
+    saved_home: Option<u64>,
     vfs_action: FreezeVfsAction,
     capture_cfg: Option<&SmpSnapshotCaptureCfg>,
     t0: u64,
@@ -3973,6 +3967,12 @@ unsafe fn perform_pooled_snapshot_capture(
     let cr3 = shared.snapshot_req_cr3.load(Ordering::Relaxed);
     let next_rip = shared.snapshot_req_next_rip.load(Ordering::Relaxed);
     let exit_after = (flags & SNAP_FLAG_EXIT_AFTER_CAPTURE) != 0;
+
+    // The file requests of the guest have ended, so the mark covers all of its own changes.
+    let home = saved_home.or_else(|| {
+        crate::home_mark::keep(SMP_APP_SURFACES[slot_idx].load(Ordering::Acquire), exit_after)
+    });
+    let home_write_seq = home.unwrap_or(0);
 
     let host_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let v0_tsc_off = vcpus
@@ -4135,10 +4135,15 @@ unsafe fn perform_pooled_snapshot_capture(
                     home_write_seq,
                     cap_us,
                 );
-                crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
-                let should_persist = capture_cfg.is_some_and(|c| c.persist_to_store)
-                    || (flags & SNAP_FLAG_LIVE_SESSION) != 0
-                    || is_base_template;
+                // No later start could prove that such a copy fits the files.
+                let has_proof = home != Some(0);
+                if has_proof {
+                    crate::vm_snapshot_host::insert_snapshot(Arc::clone(&snap));
+                }
+                let should_persist = has_proof
+                    && (capture_cfg.is_some_and(|c| c.persist_to_store)
+                        || (flags & SNAP_FLAG_LIVE_SESSION) != 0
+                        || is_base_template);
                 if should_persist {
                     if let Err(err) = crate::vm_snapshot_store::save_snapshot(
                         &snap,
@@ -4443,7 +4448,7 @@ pub(crate) async fn run_smp_guest<'a>(
         while !shared.stop.load(Ordering::Acquire) {
             if shared.snapshot_freeze.load(Ordering::Acquire) {
                 let t0 = crate::cpu::now_nanos();
-                let (vfs_action, home_write_seq) = freeze_and_drain_pooled_vfs(
+                let (vfs_action, saved_home) = freeze_and_drain_pooled_vfs(
                     slot_idx,
                     &shared,
                     &mut bsp_blk_file,
@@ -4456,7 +4461,7 @@ pub(crate) async fn run_smp_guest<'a>(
                         slot_idx,
                         &shared,
                         &vcpus,
-                        home_write_seq,
+                        saved_home,
                         vfs_action,
                         capture_cfg.as_ref(),
                         t0,

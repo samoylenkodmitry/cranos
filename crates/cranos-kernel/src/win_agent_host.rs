@@ -17,10 +17,10 @@ use alloc::vec::Vec;
 use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::guest_eth::GuestEthBridge;
 use cranos_runtime::guest_tcp::{LocalTcpServer, TcpEvent, WIN_AGENT_TCP_PORT};
-use cranos_runtime::surface::{Binding, KEY};
+use cranos_runtime::surface::{Binding, KEY, RESIZE};
 use cranos_runtime::win_agent_proto::{
-    AGENT_PROTO_VERSION, AgentFrame, AgentStreamDecoder, FIRST_PROOF_HOST_CAPS, GuestSessionState,
-    LaunchOutcome, decode_frame_to_rgba8,
+    AGENT_PROTO_VERSION, AgentFrame, AgentStreamDecoder, CAP_FRAME_REQUEST, FIRST_PROOF_HOST_CAPS,
+    GuestSessionState, LaunchOutcome, decode_frame_to_rgba8,
 };
 use cranos_runtime::win_lifecycle::{
     AgentGen, EnvId, EnvPhase, InputOwner, InputRouteResult, RequestId, RunId, SessionGen,
@@ -28,7 +28,7 @@ use cranos_runtime::win_lifecycle::{
 };
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, MetaOpV2, MetaResultV2, PRESENT_FLAG_OPAQUE, PixelFormatV2, PresentV2,
-    WM_V2_VERSION, WindowMetaV2,
+    REQUEST_SHIFT, WM_V2_VERSION, WindowMetaV2,
 };
 
 use crate::sync::SpinMutex;
@@ -254,6 +254,7 @@ pub struct WinAgentHost {
     last_win_session: Option<(u32, u64)>,
     active_session_gen: Option<SessionGen>,
     active_agent_gen: Option<AgentGen>,
+    active_negotiated_caps: u32,
     local_to_host: Vec<MappedWinLink>,
     held_raw_desktop_keys: Vec<u32>,
     pending_desktop_key_releases: Vec<u32>,
@@ -292,6 +293,7 @@ impl WinAgentHost {
             last_win_session: None,
             active_session_gen: None,
             active_agent_gen: None,
+            active_negotiated_caps: 0,
             local_to_host: Vec::new(),
             held_raw_desktop_keys: Vec::new(),
             pending_desktop_key_releases: Vec::new(),
@@ -328,6 +330,7 @@ impl WinAgentHost {
         self.tcp.reset();
         self.decoder.reset();
         self.active_agent_gen = None;
+        self.active_negotiated_caps = 0;
         self.active_session_gen = None;
         self.held_raw_desktop_keys.clear();
         self.pending_desktop_key_releases.clear();
@@ -597,6 +600,14 @@ impl WinAgentHost {
                             && matches!(self.ctrl.input_owner(), InputOwner::MultiWindowAgent(_))
                     };
                     if !allow {
+                        if kind == RESIZE
+                            && let Some(hid) = host_id
+                        {
+                            let req = (ev.r10 >> REQUEST_SHIFT) as u32;
+                            if req != 0 {
+                                live_window::retire_v2_resize_request(b, hid, req);
+                            }
+                        }
                         continue;
                     }
                     let wire_ev = AgentFrame::WinEvent {
@@ -610,6 +621,13 @@ impl WinAgentHost {
                     };
                     if self.tcp.send_urgent(&wire_ev.encode(), now_ns) {
                         self.events_sent = self.events_sent.saturating_add(1);
+                    } else if kind == RESIZE
+                        && let Some(hid) = host_id
+                    {
+                        let req = (ev.r10 >> REQUEST_SHIFT) as u32;
+                        if req != 0 {
+                            live_window::retire_v2_resize_request(b, hid, req);
+                        }
                     }
                 }
             }
@@ -675,9 +693,20 @@ impl WinAgentHost {
         }
     }
 
+    fn retire_all_open_resizes(&self, binding: Option<Binding>) {
+        let Some(b) = binding else {
+            return;
+        };
+        let numbered = (self.active_negotiated_caps & CAP_FRAME_REQUEST) != 0;
+        for link in &self.local_to_host {
+            live_window::set_v2_window_numbered_resizes(b, link.host_id, numbered);
+        }
+    }
+
     fn handle_disconnect(&mut self, _binding: Option<Binding>) {
         self.decoder.reset();
         self.active_agent_gen = None;
+        self.active_negotiated_caps = 0;
         self.pending_agent_key_releases.clear();
         self.ctrl.on_agent_disconnected();
     }
@@ -728,6 +757,9 @@ impl WinAgentHost {
                 }
                 self.active_session_gen = Some(sgen);
                 self.active_agent_gen = Some(agen);
+                let negotiated_caps = caps & FIRST_PROOF_HOST_CAPS;
+                let numbered_resizes = (negotiated_caps & CAP_FRAME_REQUEST) != 0;
+                self.active_negotiated_caps = negotiated_caps;
 
                 if self.ever_connected {
                     let proofs: Vec<(RunId, WindowContinuityProof)> = live_windows
@@ -754,6 +786,13 @@ impl WinAgentHost {
                         if let Some(link) =
                             self.local_to_host.iter().find(|l| l.host_id == *survived)
                         {
+                            if let Some(b) = binding {
+                                live_window::set_v2_window_numbered_resizes(
+                                    b,
+                                    link.host_id,
+                                    numbered_resizes,
+                                );
+                            }
                             let min_commit_seq = binding
                                 .map_or(0, |b| live_window::v2_newest_commit_seq(b, link.host_id));
                             let mapped = AgentFrame::WinMapped {
@@ -766,12 +805,13 @@ impl WinAgentHost {
                         }
                     }
                     kprintln!(
-                        "[win-agent] reconnected gen={} session={} survived={} retired={} fresh={}",
+                        "[win-agent] reconnected gen={} session={} survived={} retired={} fresh={} caps={:#x}",
                         agen.0,
                         sgen.0,
                         summary.survived_host_ids.len(),
                         summary.retired_host_ids.len(),
                         summary.fresh_host_ids.len(),
+                        negotiated_caps,
                     );
                 } else {
                     self.ever_connected = true;
@@ -781,12 +821,12 @@ impl WinAgentHost {
                         agen.0,
                         sgen.0,
                         win_session_id,
-                        caps & FIRST_PROOF_HOST_CAPS
+                        negotiated_caps
                     );
                 }
                 let ack = AgentFrame::HelloAck {
                     agent_gen: agen.0,
-                    caps: caps & FIRST_PROOF_HOST_CAPS,
+                    caps: negotiated_caps,
                 };
                 let _ = self.tcp.send_urgent(&ack.encode(), now_ns);
             }
@@ -801,6 +841,7 @@ impl WinAgentHost {
                 };
                 if self.last_win_session != Some((win_session_id, user_sid_hash)) {
                     self.ctrl.on_session_locked();
+                    self.retire_all_open_resizes(binding);
                     return;
                 }
                 match state {
@@ -818,6 +859,7 @@ impl WinAgentHost {
                     | GuestSessionState::SigningOut
                     | GuestSessionState::AwaitingSignIn => {
                         self.ctrl.on_session_locked();
+                        self.retire_all_open_resizes(binding);
                         kprintln!("[win-agent] session state -> {state:?} (locked/masked)");
                     }
                 }
@@ -831,6 +873,11 @@ impl WinAgentHost {
                         host_id,
                         host_token,
                     } => {
+                        live_window::set_v2_window_numbered_resizes(
+                            b,
+                            host_id,
+                            (self.active_negotiated_caps & CAP_FRAME_REQUEST) != 0,
+                        );
                         self.ctrl.register_mapped_window(
                             host_id,
                             RunId(u64::from(meta.launch_id)),
@@ -886,6 +933,7 @@ impl WinAgentHost {
                 width,
                 height,
                 encoding,
+                request,
                 data,
             } => {
                 if self.ctrl.previews_masked() {
@@ -896,6 +944,11 @@ impl WinAgentHost {
                 };
                 let Some(rgba) = decode_frame_to_rgba8(width, height, encoding, &data) else {
                     return;
+                };
+                let request = if (self.active_negotiated_caps & CAP_FRAME_REQUEST) != 0 {
+                    request
+                } else {
+                    0
                 };
                 let desc = PresentV2 {
                     version: WM_V2_VERSION,
@@ -914,7 +967,7 @@ impl WinAgentHost {
                     geom_w: width,
                     geom_h: height,
                     opaque_flags: PRESENT_FLAG_OPAQUE,
-                    reserved: 0,
+                    request,
                 };
                 if live_window::present_v2(b, &desc, rgba) == 0 {
                     self.frames_decoded = self.frames_decoded.saturating_add(1);

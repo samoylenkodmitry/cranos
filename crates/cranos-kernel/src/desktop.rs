@@ -353,6 +353,8 @@ pub struct DesktopState {
     /// Present while the launcher is open.
     pub launcher: Option<crate::launcher::LauncherState>,
     pub power_menu_open: bool,
+    /// Month that the calendar of the menu bar shows.
+    pub calendar: Option<cranos_runtime::time_zone::Month>,
     pub clipboard_open: bool,
     /// Container that was in front when the clipboard opened. The panel sends to this one.
     pub clipboard_target: Option<cranos_runtime::surface::Binding>,
@@ -437,6 +439,7 @@ impl DesktopState {
             layout: LayoutMode::Floating,
             launcher: None,
             power_menu_open: false,
+            calendar: None,
             clipboard_target: None,
             restart_dialog: false,
             clipboard_open: false,
@@ -453,7 +456,7 @@ impl DesktopState {
             toast_text: String::new(),
             toast_until_ns: 0,
             active_input: InputTarget::None,
-            clock_text: String::from("--:-- UTC"),
+            clock_text: String::from("--:--"),
             gpu: crate::gpu_bridge::desktop_status(),
             layout_rev: 0,
             next_open_gen: 1,
@@ -578,6 +581,7 @@ impl DesktopState {
     pub fn has_popover(&self) -> bool {
         self.launcher.is_some()
             || self.power_menu_open
+            || self.calendar.is_some()
             || self.restart_dialog
             || self.clipboard_open
             || self.dock_overflow_open
@@ -591,6 +595,7 @@ impl DesktopState {
     pub fn close_popovers(&mut self) {
         self.launcher = None;
         self.power_menu_open = false;
+        self.calendar = None;
         self.restart_dialog = false;
         self.clipboard_open = false;
         self.dock_overflow_open = false;
@@ -1224,16 +1229,6 @@ impl TerminalUiState {
     }
 }
 
-/// Date and time of the menu bar, as in `Wed Dec 23   08:00 UTC`.
-pub fn format_clock_utc() -> String {
-    let r = crate::power::rtc_utc();
-    let time = alloc::format!("{:02}:{:02} UTC", r.hour, r.minute);
-    match cranos_shell::shell::date_text(r.year, r.month, r.day) {
-        Some(date) => alloc::format!("{date}   {time}"),
-        None => time,
-    }
-}
-
 fn sort_dir_entries(entries: &mut [FsDirEntry]) {
     entries.sort_by(|a, b| {
         b.is_dir
@@ -1473,7 +1468,7 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         .display_text(wifi_live.as_live_status())
         .unwrap_or_default();
     let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{},\"notice\":\"{}\"}},\"models_scanned\":{},\"launcher\":{},\"launcher_query\":\"{}\",\"power_menu\":{},\"clipboard_open\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
+        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{},\"notice\":\"{}\"}},\"models_scanned\":{},\"launcher\":{},\"launcher_query\":\"{}\",\"power_menu\":{},\"clipboard_open\":{},\"clock\":\"{}\",\"calendar\":\"{}\",\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
         lay,
         d.active_ws + 1,
         foc,
@@ -1486,6 +1481,8 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         crate::tools::json_escape(d.launcher.as_ref().map_or("", |l| &l.query)),
         d.power_menu_open,
         d.clipboard_open,
+        crate::tools::json_escape(&d.clock_text),
+        d.calendar.map_or_else(String::new, |page| page.title()),
         ctx_json,
         d.gpu.label()
     );

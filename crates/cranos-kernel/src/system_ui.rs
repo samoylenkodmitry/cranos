@@ -26,6 +26,7 @@ use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::{
     BootApp, DisplayLayout, DisplayOutputPref, LaunchPersistence, STORE_PATH, SystemConfig, container_key,
 };
+use cranos_runtime::time_zone::{ClockStyle, Zone};
 use cranos_runtime::vfs_bridge::{ContainerMount, MAX_CONTAINER_MOUNTS, MountMode};
 use cranos_shell::appearance::LookPicker;
 use cranos_shell::controls::{
@@ -42,7 +43,7 @@ use crate::files_ui::volume_name;
 use crate::net::InterfaceUiSummary;
 use crate::storage_bridge::LivePartitionStatus;
 use crate::system_config::{ConfigChange, StorageSnapshot};
-use crate::ui_kit::{PopUp, Shared, act, choice, edit};
+use crate::ui_kit::{PopUp, Shared, act, choice, edit, open_choices};
 use crate::ui::{ContainerEditorDraft, SystemSummary, UiAction, UiShared, WifiUiSnapshot};
 use crate::vr_host::VirtualDisplaySummary;
 use crate::wifi::{WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry};
@@ -298,6 +299,9 @@ fn general_page(props: &SystemViewProps, shared: &Shared) {
             rows.value("Address", format!("{}.{}.{}.{}", address[0], address[1], address[2], address[3]));
         }
     });
+    SectionTitle("Date and Time".into());
+    let sh = Rc::clone(shared);
+    Group(move || date_rows(&sh));
     SectionTitle("Performance and Access".into());
     let (power, sh) = (props.power_label.clone(), Rc::clone(shared));
     let ring0 = props.ring0_unlocked;
@@ -334,6 +338,45 @@ fn general_page(props: &SystemViewProps, shared: &Shared) {
         }
     });
     Note("Linux and Windows apps have their own switch under Applications and Containers.".into(), palette().label_secondary);
+}
+
+/// Time zone and form of the clock.
+fn date_rows(shared: &Shared) {
+    let rows = Rows::default();
+    let time = crate::system_config::time();
+    let found = crate::local_time::found_zone();
+    let detail = match (time.zone, found) {
+        (Some(_), _) => "",
+        (None, Some(_)) => "CranOS uses the time zone of the Linux system on this computer.",
+        (None, None) => "The clock shows UTC until you choose a city.",
+    };
+    let sh = Rc::clone(shared);
+    rows.row("Time zone", detail, move || {
+        let automatic = found.map_or_else(|| "Automatic".into(), |zone| format!("Automatic ({})", zone.city()));
+        let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(zone)));
+        // The first line shows the present value on the button. A region opens the menu of its cities.
+        let mut lines = vec![choice(automatic, time.zone.is_none(), set(None))];
+        if let Some(zone) = time.zone.filter(|zone| *zone != Zone::UTC) {
+            lines.push(choice(zone.city(), true, || {}));
+        }
+        let mut regions: Vec<&str> = Zone::all().filter(|zone| *zone != Zone::UTC).map(Zone::region).collect();
+        regions.sort_unstable();
+        regions.dedup();
+        for region in regions {
+            let sh = Rc::clone(&sh);
+            lines.push(choice(format!("{region}…"), false, move || {
+                let mut cities: Vec<_> = Zone::all().filter(|zone| zone.region() == region).map(|zone| (zone.city(), zone)).collect();
+                cities.sort_by(|a, b| a.0.cmp(&b.0));
+                let set = |zone| act(&sh, UiAction::UpdateConfig(ConfigChange::SetZone(Some(zone))));
+                open_choices(&sh, cities.into_iter().map(|(city, zone)| choice(city, time.zone == Some(zone), set(zone))).collect());
+            }));
+        }
+        lines.push(choice("UTC", time.zone == Some(Zone::UTC), set(Some(Zone::UTC))));
+        PopUp(&sh, "time:zone", "Time zone", lines);
+    });
+    let hours = time.clock == ClockStyle::Hours24;
+    let next = if hours { ClockStyle::Hours12 } else { ClockStyle::Hours24 };
+    rows.switch("time:24h", "24-hour clock", "", hours, act(shared, UiAction::UpdateConfig(ConfigChange::SetClock(next))));
 }
 
 /// Menu with the containers that can hold an app.
@@ -1239,7 +1282,46 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
         },
     );
     let state = &props.installer;
-    if !state.status.is_empty() {
+    if let Some(notice) = &state.builder_notice {
+        let (notice, sh) = (notice.clone(), Rc::clone(shared));
+        Group(move || {
+            let rows = Rows::default();
+            rows.note(notice.clone());
+            let sh2 = Rc::clone(&sh);
+            rows.row("Package builder", "Unavailable on this device", move || {
+                PushButton(
+                    "installer:rescan".into(),
+                    "Rescan".into(),
+                    ButtonKind::Normal,
+                    true,
+                    act(&sh2, UiAction::InstallerRescan),
+                );
+            });
+        });
+    }
+    if let Some(active) = &state.active_install {
+        let (active, sh) = (active.clone(), Rc::clone(shared));
+        Group(move || {
+            let rows = Rows::default();
+            let cancel_label = match active.stage {
+                cranos_runtime::installer::InstallStage::Publishing => "Finishing",
+                cranos_runtime::installer::InstallStage::Cancelling => "Cancelling",
+                _ => "Cancel",
+            };
+            let job_id = active.job_id;
+            let can_cancel = active.can_cancel;
+            let sh2 = Rc::clone(&sh);
+            rows.row("Installing", &active.description, move || {
+                PushButton(
+                    "installer:cancel".into(),
+                    cancel_label.into(),
+                    ButtonKind::Normal,
+                    can_cancel,
+                    act(&sh2, UiAction::InstallerCancel(job_id)),
+                );
+            });
+        });
+    } else if !state.status.is_empty() {
         Note(state.status.clone(), palette().label);
     }
     if let Some(error) = &state.error {
@@ -1342,14 +1424,28 @@ fn package_details(name: &str, state: &Rc<InstallerSnapshot>, shared: &Shared) {
                 rows.switch(&format!("installer:option:{key}"), name, detail, on, act(&sh, UiAction::InstallerToggleOption(key)));
             }
         }
-        let (sh2, busy, joins) = (Rc::clone(&sh), state.installing.is_some(), joined.is_some());
+        if let Some(reason) = &state.install_block_reason {
+            rows.note(reason.clone());
+        }
+        let (sh2, busy, joins, blocked) = (
+            Rc::clone(&sh),
+            state.installing.is_some(),
+            joined.is_some(),
+            state.install_block_reason.is_some(),
+        );
         rows.row("", "", move || {
             let label = match (busy, joins) {
                 (true, _) => "Installing",
                 (false, true) => "Install Into Container",
                 (false, false) => "Install",
             };
-            PushButton("installer:install".into(), label.into(), ButtonKind::Primary, !busy, act(&sh2, UiAction::InstallerInstall));
+            PushButton(
+                "installer:install".into(),
+                label.into(),
+                ButtonKind::Primary,
+                !busy && !blocked,
+                act(&sh2, UiAction::InstallerInstall),
+            );
         });
     });
 }

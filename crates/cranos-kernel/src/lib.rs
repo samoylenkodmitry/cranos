@@ -18,6 +18,7 @@ mod build_service;
 mod clipboard;
 mod launcher;
 mod live_window;
+mod local_time;
 mod compose_rt;
 mod core_tls;
 mod cpu;
@@ -45,6 +46,7 @@ mod vr_games;
 mod gpu_hal;
 mod gpu_status;
 mod hda;
+mod home_mark;
 mod hw_watchdog;
 mod hwids;
 mod idt;
@@ -57,6 +59,7 @@ mod kvm;
 mod llm_session;
 mod mem;
 mod net;
+mod net_tasks;
 mod npt;
 mod ntfs;
 mod nvgpu;
@@ -936,9 +939,7 @@ fn init_gpu_and_update_ui(
         s.gpu_ready = false;
         s.gpu_status = effective_gpu_status(false, gpu_bridge::desktop_status());
         if record_error {
-            let msg = String::from(
-                "RTX GPU is currently assigned to the active Venus GPU-service micro-VM",
-            );
+            let msg = cranos_runtime::user_message::gpu_busy_notice();
             s.desktop.show_toast(msg.clone(), cpu::now_nanos());
             s.load_error = Some(msg);
         }
@@ -1313,8 +1314,10 @@ impl BootAutostart {
                     if res.starts_with("error:") {
                         kprintln!("[autostart] Container '{}' failed: {res}", entry.label);
                         let mut s = shared.borrow_mut();
-                        s.desktop
-                            .show_toast(format!("{} did not start: {res}", entry.label), now);
+                        s.desktop.show_toast(
+                            cranos_runtime::user_message::app_launch_failure(&entry.label, &res),
+                            now,
+                        );
                         s.notify();
                     } else {
                         kprintln!(
@@ -2306,10 +2309,11 @@ fn kernel_main(
         s.models_scanned = startup.models_scanned;
         s.thermal_pill = power::format_header_pill();
         s.airgap_mode = net::is_airgap();
-        s.desktop.clock_text = desktop::format_clock_utc();
         if !startup.pending() {
             startup::Startup::load_root(&mut s);
+            local_time::find_zone();
         }
+        s.desktop.clock_text = local_time::clock_text();
     }
     let shared_for_ui = Rc::clone(&shared);
     let mut hw_fb = fb::Framebuffer::new(boot_info.fb);
@@ -2523,6 +2527,7 @@ fn kernel_main(
     let mut active_api: Option<ActiveApiStream> = None;
     let mut terminal_build: Option<tools::BuildReceipt> = None;
     let mut boot_autostart = BootAutostart::new(!diagnostics && external_app.is_none());
+    let mut net_tasks = net_tasks::NetTasks::new();
 
     loop {
         let mut input_triggered_render = false;
@@ -2562,7 +2567,10 @@ fn kernel_main(
                 let mut s = shared.borrow_mut();
                 s.desktop.show_toast(msg, cpu::now_nanos());
                 s.notify();
+            } else if app_installer::poll_progress_ui_tick(cpu::now_nanos()) {
+                shared.borrow_mut().notify();
             }
+            net_tasks.poll(&shared);
         }
 
         if defer_zims && deferred.is_none() && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {
@@ -2973,36 +2981,14 @@ fn kernel_main(
                     limit,
                     engine,
                 } => {
-                    let (status, body) = match web::web_search(&query, limit, engine.as_deref()) {
-                        Ok((results, note)) => ("200 OK", web::format_results_json(&query, &note, &results)),
-                        Err(e) => (
-                            "502 Bad Gateway",
-                            format!("{{\"ok\":false,\"error\":\"{}\"}}\n", openai::json_escape_strict(&e)),
-                        ),
-                    };
-                    net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                    net_tasks.spawn_http_web_search(conn_idx, query, limit, engine);
                 }
                 net::PendingHttpAction::WebFetch {
                     conn_idx,
                     url,
                     max_chars,
                 } => {
-                    let (status, body) = match web::web_fetch_markdown(&url, max_chars) {
-                        Ok((code, final_url, md)) => (
-                            "200 OK",
-                            format!(
-                                "{{\"ok\":true,\"status\":{},\"url\":\"{}\",\"content\":\"{}\"}}\n",
-                                code,
-                                openai::json_escape_strict(&final_url),
-                                openai::json_escape_strict(&md),
-                            ),
-                        ),
-                        Err(e) => (
-                            "502 Bad Gateway",
-                            format!("{{\"ok\":false,\"error\":\"{}\"}}\n", openai::json_escape_strict(&e)),
-                        ),
-                    };
-                    net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                    net_tasks.spawn_http_web_fetch(conn_idx, url, max_chars);
                 }
                 net::PendingHttpAction::SearchIndex {
                     conn_idx,
@@ -3764,31 +3750,7 @@ fn kernel_main(
                     }
                 }
                 net::PendingHttpAction::AppSearch { conn_idx, query } => {
-                    match app_installer::search_packages(&query) {
-                        Ok(_) => {
-                            shared.borrow_mut().notify();
-                            let body = format!("{}\n", app_installer::status_json());
-                            net::finish_http_response(
-                                conn_idx,
-                                "200 OK",
-                                "application/json",
-                                body.as_bytes(),
-                            );
-                        }
-                        Err(err) => {
-                            shared.borrow_mut().notify();
-                            let body = format!(
-                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                tools::json_escape(&err)
-                            );
-                            net::finish_http_response(
-                                conn_idx,
-                                "502 Bad Gateway",
-                                "application/json",
-                                body.as_bytes(),
-                            );
-                        }
-                    }
+                    net_tasks.spawn_http_app_search(conn_idx, query);
                 }
                 net::PendingHttpAction::AppInstall { conn_idx, payload } => {
                     let res: Result<String, String> = (|| {
@@ -3845,6 +3807,60 @@ fn kernel_main(
                             net::finish_http_response(
                                 conn_idx,
                                 "400 Bad Request",
+                                "application/json",
+                                b.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                net::PendingHttpAction::AppInstallCancel { conn_idx, payload } => {
+                    let res: Result<String, (&'static str, String)> = (|| {
+                        let val: serde_json::Value = serde_json::from_str(&payload)
+                            .map_err(|_| ("400 Bad Request", String::from("invalid JSON")))?;
+                        let job_id = match val.get("job_id") {
+                            Some(serde_json::Value::Number(n)) => n
+                                .as_u64()
+                                .filter(|&id| id != 0)
+                                .ok_or_else(|| {
+                                    (
+                                        "400 Bad Request",
+                                        String::from("invalid job_id: expected non-zero u64"),
+                                    )
+                                })?,
+                            Some(serde_json::Value::String(s)) => {
+                                cranos_runtime::installer::parse_job_id_str(s)
+                                    .map_err(|e| ("400 Bad Request", e))?
+                            }
+                            _ => {
+                                return Err((
+                                    "400 Bad Request",
+                                    String::from("missing or invalid required job_id"),
+                                ));
+                            }
+                        };
+                        let msg = app_installer::cancel_install(job_id)
+                            .map_err(|e| ("409 Conflict", e))?;
+                        Ok(format!(
+                            "{{\"ok\":true,\"job_id\":{job_id},\"job_id_str\":\"{job_id}\",\"message\":\"{}\"}}\n",
+                            tools::json_escape(&msg)
+                        ))
+                    })();
+                    shared.borrow_mut().notify();
+                    match res {
+                        Ok(b) => net::finish_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            b.as_bytes(),
+                        ),
+                        Err((status, e)) => {
+                            let b = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&e)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                status,
                                 "application/json",
                                 b.as_bytes(),
                             );
@@ -5330,13 +5346,7 @@ fn kernel_main(
                 }
                 UiAction::InstallerSearch => {
                     let q = shared.borrow().installer_query.clone();
-                    let note = match app_installer::search_packages(&q) {
-                        Ok(hits) => format!("Found {}", ui_kit::counted(hits.len(), "package", "packages")),
-                        Err(e) => format!("Search error: {e}"),
-                    };
-                    let mut s = shared.borrow_mut();
-                    s.desktop.show_toast(note, cpu::now_nanos());
-                    s.notify();
+                    net_tasks.start_installer_search(&shared, &q);
                 }
                 UiAction::InstallerSelect(name, src) => {
                     app_installer::select_package(&name, src);
@@ -5361,6 +5371,18 @@ fn kernel_main(
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
                 }
+                UiAction::InstallerCancel(job_id) => {
+                    let msg = match app_installer::cancel_install(job_id) {
+                        Ok(m) | Err(m) => m,
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.notify();
+                }
+                UiAction::InstallerRescan => {
+                    app_installer::rescan_builder();
+                    shared.borrow_mut().notify();
+                }
                 UiAction::RefreshVrMenu => {
                     let menu = Rc::new(vr_host::local_menu_snapshot());
                     let mut s = shared.borrow_mut();
@@ -5382,7 +5404,10 @@ fn kernel_main(
                 UiAction::NetworkDhcpRefresh => {
                     let msg = match net::run_dhcp_refresh() {
                         Ok(ok) => ok,
-                        Err(err) => format!("DHCP refresh failed: {err}"),
+                        Err(err) => {
+                            kprintln!("[net] DHCP refresh failed: {err}");
+                            cranos_runtime::user_message::network_refresh_failure(&err)
+                        }
                     };
                     let mut s = shared.borrow_mut();
                     s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
@@ -6279,43 +6304,11 @@ fn kernel_main(
                             .actions
                             .push(UiAction::WebFetch(String::from(qt)));
                     } else if !qt.is_empty() {
-                        let t0 = cpu::now_nanos();
-                        match web::web_search(qt, 10, Some(&eng)) {
-                            Ok((res, note)) => {
-                                let ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
-                                let mut s = shared.borrow_mut();
-                                s.web.status = format!("{} in {ms} ms ({note})", ui_kit::counted(res.len(), "result", "results"));
-                                s.web.results = res;
-                                s.web.page_text.clear();
-                                s.scroll_app_to_top(desktop::AppId::Web);
-                                s.notify();
-                            }
-                            Err(e) => {
-                                let mut s = shared.borrow_mut();
-                                s.web.status = format!("Error: {}", e);
-                                s.notify();
-                            }
-                        }
+                        net_tasks.start_web_search(&shared, String::from(qt), eng);
                     }
                 }
                 UiAction::WebFetch(url) => {
-                    let t0 = cpu::now_nanos();
-                    match web::web_fetch_markdown(&url, 16_000) {
-                        Ok((code, final_url, md)) => {
-                            let ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
-                            let mut s = shared.borrow_mut();
-                            s.web.status = format!("HTTP {} in {} ms", code, ms);
-                            s.web.page_url = final_url;
-                            s.web.page_text = md;
-                            s.scroll_app_to_top(desktop::AppId::Web);
-                            s.notify();
-                        }
-                        Err(e) => {
-                            let mut s = shared.borrow_mut();
-                            s.web.status = format!("Fetch error: {}", e);
-                            s.notify();
-                        }
-                    }
+                    net_tasks.start_web_fetch(&shared, url);
                 }
                 UiAction::TerminalOverflow => {
                     {
@@ -6739,7 +6732,7 @@ fn kernel_main(
                 if now.saturating_sub(last_stream_render_ns) >= cadence_ns || input::has_pending() {
                     // Throttle streaming UI redraws (~15 Hz interactive, ~4 Hz headless API)
                     // and record timestamp AFTER render so desktop painting never stalls GPU decode.
-                    let clk = desktop::format_clock_utc();
+                    let clk = local_time::clock_text();
                     if s.desktop.clock_text != clk {
                         s.desktop.clock_text = clk;
                     }
@@ -6751,11 +6744,11 @@ fn kernel_main(
                 }
             }
         } else {
-            // Caret blink + UTC clock & GPU status sync every 550ms while idle
+            // Caret blink + clock & GPU status sync every 550ms while idle
             let now = cpu::now_nanos();
             if now.saturating_sub(last_blink_ns) >= 550_000_000 {
                 last_blink_ns = now;
-                let clk = desktop::format_clock_utc();
+                let clk = local_time::clock_text();
                 let gr = nvgpu::is_ready();
                 let mut s = shared.borrow_mut();
                 let mut changed = false;
@@ -7053,6 +7046,7 @@ fn kernel_main(
                     s.kiwix.catalog = archives.catalog;
                 }
                 startup::Startup::load_root(&mut s);
+                local_time::find_zone();
                 s.notify();
             }
             deferred = None;

@@ -48,6 +48,7 @@ ruzstd = { version = "0.9", default-features = false }
 digest = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2.2", default-features = false }
 embedded-io = { version = "0.7", default-features = false }
+embedded-io-async = { version = "0.7", default-features = false }
 embedded-tls = { version = "0.19", default-features = false, features = ["alloc"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "sha384"] }

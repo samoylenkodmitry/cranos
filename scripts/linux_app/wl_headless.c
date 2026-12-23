@@ -194,6 +194,10 @@ struct surface_state {
     int32_t geom_w, geom_h, pending_geom_w, pending_geom_h;
     int has_geom, pending_has_geom;
     int32_t target_w, target_h;
+    /* Number of the last size request, and the serial of its first configure. An acknowledged
+     * number stays with the commit, and each present names the number of its picture. */
+    uint32_t request, request_serial, acked, queued_answer, answered;
+    int32_t shown_w, shown_h; /* Size of the last picture. */
     int32_t min_w, min_h, max_w, max_h;
     struct surface_state *toplevel_parent;
     char title[64];
@@ -267,6 +271,7 @@ struct readback {
     struct surface_state *surface;
     struct dmabuf_buffer *buffer;
     uint64_t start, submitted, due, commit, observed;
+    uint32_t answer; // Size request that the commit of this buffer answers.
     struct poll_history history;
     int latched, expired;
 };
@@ -1615,6 +1620,9 @@ static int wm_v2_ensure_mapped(struct surface_state *s) {
     }
     s->host_token = tok;
     s->v2_mapped = 1;
+    s->request = s->acked = s->queued_answer = s->answered = 0;
+    if (srv->transfer.surface == s)
+        srv->transfer.answer = 0;
     if (s->wants_maximized)
         (void)wm_v2_send_meta(s, CRANOS_META_OP_SET_MAXIMIZED, 1);
     return 1;
@@ -1820,6 +1828,9 @@ static void wm_v2_present_window(struct surface_state *root) {
     if (gx > 0 || gy > 0 || gw < rw || gh < rh)
         oflags |= CRANOS_PRESENT_SHADOW_OUTER;
     pres.opaque_flags = oflags;
+    pres.request = root->answered;
+    root->shown_w = gw;
+    root->shown_h = gh;
     touch_guest_pages(&pres, sizeof(pres));
 
     uint64_t rc = cranos_vmmcall(CRANOS_HC_WINDOW_PRESENT_V2, (uintptr_t)&pres, sizeof(pres), 0);
@@ -2640,6 +2651,14 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
             target->is_resizing = (state_r10 & CRANOS_STATE_RESIZING) != 0;
             if (target->xdg_toplevel)
                 send_xdg_configure(target);
+            uint32_t number = (uint32_t)(state_r10 >> CRANOS_REQUEST_SHIFT);
+            if (number) {
+                if (!target->request)
+                    (void)wm_v2_send_meta(target, CRANOS_META_OP_ACK_CONFIGURE,
+                                          (uint64_t)number << CRANOS_REQUEST_SHIFT);
+                target->request = number;
+                target->request_serial = srv->serial;
+            }
         }
         break;
     case 6: /* FOCUS */
@@ -3316,6 +3335,7 @@ static void start_next_readback(struct server_state *srv) {
         srv->transfer.buffer = db;
         srv->transfer.surface = s;
         srv->transfer.latched = s->latched;
+        srv->transfer.answer = s->queued_answer;
     }
 }
 
@@ -3392,6 +3412,7 @@ static int poll_readback(void *data) {
         int was_ready = window_ready(root);
         int active = root == srv->focused_surface || popup_visible(srv, root);
         if (!present_transfer(s, job, cranos_vmmcall) && !apply_readback(s, job->buffer)) {
+            s->answered = job->answer;
             set_mapped(s, 1, job->latched);
             update_surface(s, active, was_ready, 1, job->latched);
         }
@@ -3478,6 +3499,22 @@ static void commit_geometry(struct surface_state *s) {
     }
 }
 
+/* An older picture can still wait for the GPU. It must not pass as the answer of this commit.
+ * Returns 1 when the picture on the screen is the answer and has the requested size. The program
+ * may then draw no other picture, so this one goes to the desktop again. */
+static int commit_answer(struct surface_state *s) {
+    struct readback *job = &s->server->transfer;
+    if (s->queued || s->has_pending_buffer) {
+        s->queued_answer = s->acked;
+    } else if (job->surface == s) {
+        job->answer = s->acked;
+    } else if (s->answered != s->acked) {
+        s->answered = s->acked;
+        return s->shown_w == s->target_w && s->shown_h == s->target_h;
+    }
+    return 0;
+}
+
 static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     struct surface_state *s = wl_resource_get_user_data(res);
@@ -3510,7 +3547,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     }
 
     int active = root == srv->focused_surface || popup_visible(srv, root);
-    int updated = 0;
+    int updated = commit_answer(s);
     if (s->has_pending_buffer) {
         output_forget(&srv->vk.output, s);
         struct wl_resource *buf = s->pending_buffer;
@@ -3543,6 +3580,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
                 }
                 if (ingest_shm_buffer(s, shm) == 0) {
                     set_mapped(s, 1, 0);
+                    s->answered = s->acked;
                     updated = 1;
                 }
             } else if (db) {
@@ -4992,8 +5030,11 @@ static void xdg_surface_set_geom(struct wl_client *c, struct wl_resource *r,
 static void xdg_surface_ack(struct wl_client *c, struct wl_resource *r, uint32_t ser) {
     (void)c;
     struct surface_state *s = wl_resource_get_user_data(r);
-    if (s && s->v2_mapped)
-        (void)wm_v2_send_meta(s, CRANOS_META_OP_ACK_CONFIGURE, (uint64_t)ser);
+    if (!s || !s->v2_mapped)
+        return;
+    if (s->request && (int32_t)(ser - s->request_serial) >= 0)
+        s->acked = s->request;
+    (void)wm_v2_send_meta(s, CRANOS_META_OP_ACK_CONFIGURE, (uint64_t)ser);
 }
 
 static const struct xdg_surface_interface xdg_surface_impl = {
@@ -5459,20 +5500,35 @@ static void touch_marker(const char *path) {
         close(fd);
 }
 
+/* Image.compositor() writes etc/cran-restored-windows-v1 only when this marker is present in the binary. */
+__attribute__((used)) static const char RESTORED_WINDOWS_MARKER[] = "cran-restored-windows-v1";
+
+// Shows a window again. Its parent comes first, because the desktop refuses a window whose parent
+// it does not know.
+static void show_again(struct surface_state *s, int depth) {
+    struct surface_state *parent = s->xdg_popup ? s->popup_parent : s->toplevel_parent;
+    if (parent && !parent->v2_mapped && depth < 16)
+        show_again(parent, depth + 1);
+    if ((s->xdg_toplevel && window_ready(s)) || (s->xdg_popup && s->mapped))
+        wm_v2_present_window(s);
+}
+
 static void present_cached_canvas(struct server_state *srv) {
     if (srv->wm_v2 && srv->hypercall && !srv->shutting_down) {
-        /* A snapshot restore enters a fresh host WindowSurfaceTableV2, so re-map
-         * every live toplevel/popup with a fresh host_token and re-present its cached pixels. */
+        /* After a restore the desktop has a new and empty table of windows. The guest gets two signals
+         * then, and it gets the same signals after a checkpoint, where the desktop still has its table.
+         * So a window that the desktop knows keeps its number and only gets its picture again. */
         struct surface_state *s;
         wl_list_for_each(s, &srv->surfaces, all_link) {
-            if (s->parent || s->is_cursor)
-                continue;
-            if ((s->xdg_toplevel && window_ready(s)) || (s->xdg_popup && s->mapped)) {
+            if (s->v2_mapped && wm_v2_send_meta(s, CRANOS_META_OP_UPDATE, 0) == UINT64_MAX) {
                 s->v2_mapped = 0;
                 s->host_token = 0;
                 s->commit_seq = 0;
-                wm_v2_present_window(s);
             }
+        }
+        wl_list_for_each_reverse(s, &srv->surfaces, all_link) {
+            if (!s->parent && !s->is_cursor)
+                show_again(s, 0);
         }
         return;
     }

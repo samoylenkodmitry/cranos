@@ -1607,16 +1607,17 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
         return;
     }
 
+    /* The host has no request for these. EPERM tells a program that the file
+     * system has no hard links and no special files. */
     case FUSE_MKNOD:
-    case FUSE_LINK:
-    case FUSE_SETXATTR:
-    case FUSE_REMOVEXATTR:
-    case FUSE_COPY_FILE_RANGE: {
-        write_reply(resp_buf, resp_cap, in.unique, -EROFS, NULL, 0,
+    case FUSE_LINK: {
+        write_reply(resp_buf, resp_cap, in.unique, -EPERM, NULL, 0,
                     resp_len_out);
         return;
     }
 
+    /* After ENOSYS the kernel copies a file range with reads and writes. It
+     * reports an extended attribute as unsupported. */
     default: {
         write_reply(resp_buf, resp_cap, in.unique, -ENOSYS, NULL, 0,
                     resp_len_out);

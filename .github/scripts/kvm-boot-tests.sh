@@ -35,8 +35,6 @@ devices() {
   boot disk_faults "${efi[@]}" --app dist/private.elf --capture "$tmp/disk-faults"
   boot nvme_namespace "${efi[@]}" --app dist/private.elf
   boot worker "${efi[@]}" --worker dist/worker.elf
-  boot driver "${driver[@]}"
-  boot driver_service "${driver[@]}" --iommu both
   boot igb_nic "${driver[@]}" --iommu both
   boot virtio_blk "${driver[@]}" --iommu both
   boot virtio_gpu "${driver[@]}" --iommu both
@@ -45,6 +43,9 @@ devices() {
 
 toolchain() {
   local volume=$tmp/toolchain.img worker=$tmp/toolchain.elf pin
+  # These driver tests use the published ELF and can run even if compiler setup fails.
+  boot driver "${driver[@]}"
+  boot driver_service "${driver[@]}" --iommu both
   # check_toolchain runs its Cargo example offline on a fresh runner.
   rustup toolchain install nightly --profile minimal --component rust-src \
     && cargo +nightly fetch --locked \

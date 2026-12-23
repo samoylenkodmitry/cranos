@@ -312,9 +312,7 @@ async fn dock_press(scope: PointerInputScope, tag: String, sink: DockSink, pulle
                 let event = events.await_pointer_event().await;
                 let x = event.global_position.x;
                 match event.kind {
-                    PointerEventKind::Down if event.buttons.contains(PointerButton::Secondary) => {
-                        (sink.0)(&tag, DockEvent::Menu);
-                    }
+                    PointerEventKind::ButtonDown(PointerButton::Secondary) => (sink.0)(&tag, DockEvent::Menu),
                     PointerEventKind::Down => {
                         let places = pulled.places.borrow();
                         let left = places.iter().find(|place| place.0 == tag).map(|place| place.1);

@@ -334,9 +334,7 @@ fn pressable(item: &LaunchItem, index: usize, over: MutableState<bool>, on_menu:
                     .await_pointer_event_scope(|events| async move {
                         loop {
                             let event = events.await_pointer_event().await;
-                            if event.kind == PointerEventKind::Down
-                                && event.buttons.contains(PointerButton::Secondary)
-                            {
+                            if event.kind == PointerEventKind::ButtonDown(PointerButton::Secondary) {
                                 event.consume();
                                 (on_menu.0)(index, event.global_position);
                             }

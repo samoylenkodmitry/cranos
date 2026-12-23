@@ -362,6 +362,20 @@ int main(void) {
     memcpy(&out_hdr, resp, sizeof(out_hdr));
     assert(out_hdr.error == -EROFS);
 
+    /* Programs copy a file in another way after ENOSYS. EROFS would stop them. */
+    static const struct { uint32_t op; int error; } unsupported[] = {
+        {FUSE_COPY_FILE_RANGE, -ENOSYS}, {FUSE_SETXATTR, -ENOSYS},
+        {FUSE_REMOVEXATTR, -ENOSYS},     {FUSE_LINK, -EPERM},
+        {FUSE_MKNOD, -EPERM},
+    };
+    for (size_t i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
+        char zero[64] = {0};
+        send_msg(&st, unsupported[i].op, 100 + i, vol0_ino, zero, sizeof(zero),
+                 resp, sizeof(resp));
+        memcpy(&out_hdr, resp, sizeof(out_hdr));
+        assert(out_hdr.error == unsupported[i].error);
+    }
+
     /* 6. FUSE_FORGET produces zero reply and evicts inode cleanly. */
     struct fuse_forget_in fgt;
     memset(&fgt, 0, sizeof(fgt));

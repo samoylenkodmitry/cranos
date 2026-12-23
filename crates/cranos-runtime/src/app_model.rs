@@ -1346,6 +1346,14 @@ pub fn resolve_wine_placement(
     })
 }
 
+/// Tells whether an install into `container` must save it as the container of `app`.
+///
+/// A new entry always gets it. An existing entry keeps the choice of the user. Without a saved choice
+/// an earlier install stopped before it could save the container, so the next one does it.
+pub fn joins_container(saved: &[AppRecord], app: &AppRecord, container: &ContainerTarget, added: bool) -> bool {
+    app.container_target != *container && (added || !saved.iter().any(|a| a.id == app.id))
+}
+
 /// Overlays persisted `CRANCFG.DAT` [`AppRecord`] overrides onto freshly discovered apps.
 ///
 /// For any app that was freshly discovered on this boot, only user-configurable launch
@@ -1453,6 +1461,23 @@ mod tests {
             let (profiles, _) = synthesize_from_linux_entries(&entries);
             assert!(profiles[0].added_entry("two", "B", "/vol0/homes").is_err());
         }
+    }
+
+    #[test]
+    fn a_repeated_install_saves_a_container_that_the_first_one_did_not_save() {
+        let entries = crate::linux_app::parse(b"pkg_a one+share=work A\npkg_a two+share=work B").unwrap();
+        let (_, mut apps) = synthesize_from_linux_entries(&entries);
+        let mine = ContainerTarget::Assigned(String::from("mine"));
+        assert!(joins_container(&[], &apps[1], &mine, true));
+        assert!(joins_container(&[], &apps[1], &mine, false));
+
+        // The user moved the application to another container after the first install.
+        apps[1].container_target = ContainerTarget::Dedicated;
+        let saved = [apps[1].clone()];
+        assert!(!joins_container(&saved, &apps[1], &mine, false));
+        assert!(joins_container(&saved, &apps[1], &mine, true));
+        apps[1].container_target = mine.clone();
+        assert!(!joins_container(&saved, &apps[1], &mine, true));
     }
 
     #[test]

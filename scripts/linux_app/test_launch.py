@@ -472,8 +472,8 @@ time.sleep(10)
 
     WAYLAND = {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1"}
 
-    def keep_alive(self, env, bridge, seconds, clients):
-        """Run a keep-alive session with a display that ends with status 4 after `seconds`."""
+    def prepare_keep_alive(self, env, bridge, seconds, clients):
+        """Prepare a session whose display exits with status 4 after `seconds`."""
         session = (HERE / "session.sh").read_text(encoding="utf-8").replace('test "$UID" = 1000', ":")
         session = session.replace("/dev/dri/renderD128", "/dev/null").replace("/usr/bin/bash", "/bin/bash")
         if sys.platform == "darwin":
@@ -486,23 +486,30 @@ s.bind(os.environ.get("WAYLAND_DISPLAY") or sys.argv[0] + ".socket")
 time.sleep(float(os.environ["SERVER_SECONDS"]))
 sys.exit(4)
 """
-        with tempfile.TemporaryDirectory(dir="/tmp") as td:
-            root = Path(td)
-            for name, text in (("wl_headless" if "CRANOS_WAYLAND" in env else "Xvfb", server), ("x11", f"#!/bin/bash\n{bridge}\n")):
-                (root / name).write_text(text)
-                (root / name).chmod(0o755)
-            (root / "apps").mkdir()
-            for name, text in clients.items():
-                (root / f"apps/{name}.sh").write_text(text.replace("/tmp/", td + "/") + "\n")
-            script = (session.replace("/tmp/", td + "/").replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
-                      .replace("/mnt/", td + "/"))
+        directory = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        td = directory.name
+        root = Path(td)
+        display = "wl_headless" if "CRANOS_WAYLAND" in env else "Xvfb"
+        for name, text in ((display, server), ("x11", f"#!/bin/bash\n{bridge}\n")):
+            (root / name).write_text(text)
+            (root / name).chmod(0o755)
+        (root / "apps").mkdir()
+        for name, text in clients.items():
+            (root / f"apps/{name}.sh").write_text(text.replace("/tmp/", td + "/") + "\n")
+        script = (session.replace("/tmp/", td + "/").replace(f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket")
+                  .replace("/mnt/", td + "/"))
+
+        def run():
             result = subprocess.run(
                 ["bash", "-c", script, "session", f"{td}/apps/{next(iter(clients))}.sh"],
                 env={"HOME": td, "XDG_RUNTIME_DIR": td, "PATH": f"{td}:/usr/bin:/bin",
                      "CRANOS_KEEP_ALIVE": "1", "CRANOS_WL_OBSERVER": f"{td}/x11",
                      "SERVER_SECONDS": seconds, **env},
                 text=True, capture_output=True, timeout=30)
-        return result.returncode, result.stdout.splitlines(), result.stderr
+            return result.returncode, result.stdout.splitlines(), result.stderr
+
+        return run
 
     def test_keep_alive_session_reports_the_display_process_that_ended(self):
         wayland = self.WAYLAND
@@ -515,7 +522,8 @@ sys.exit(4)
             (wayland, "sleep .3; exit 0", "20", None),
         ):
             with self.subTest(reason=reason):
-                *result, errors = self.keep_alive(env, bridge, seconds, {"client": "echo client output"})
+                run = self.prepare_keep_alive(env, bridge, seconds, {"client": "echo client output"})
+                *result, errors = run()
                 self.assertEqual(result, [13, ["client output", reason]] if reason else [0, ["client output"]],
                                  errors)
 
@@ -536,13 +544,18 @@ sys.exit(4)
                 ("both clients end", failed,
                  {"first": f"{until_control} exit 1", "client": "sleep 1; echo no library; exit 137"}),
             ):
-                cases.append((f"{name}, {display}", expected, {**env, "CRANOS_CTL_APPS": [*clients][-1]}, clients))
+                # A reported failure ends the session long before its display.
+                run = self.prepare_keep_alive(
+                    {**env, "CRANOS_CTL_APPS": [*clients][-1]}, "exec sleep 25",
+                    "20" if expected is failed else "3", clients)
+                cases.append((f"{name}, {display}", expected, run))
+        # Close every script before any fork. A child can inherit another
+        # thread's writer and make Linux reject that script with ETXTBSY.
         with ThreadPoolExecutor(len(cases)) as pool:
-            # A reported failure ends the session long before its display.
-            results = pool.map(lambda case: self.keep_alive(
-                case[2], "exec sleep 25", "20" if case[1] is failed else "3", case[3]), cases)
-            for (name, expected, *_), (*result, errors) in zip(cases, results):
+            results = [(name, expected, pool.submit(run)) for name, expected, run in cases]
+            for name, expected, future in results:
                 with self.subTest(name):
+                    *result, errors = future.result()
                     self.assertEqual(result, expected, errors)
 
     def test_display_needs_a_live_process_and_socket(self):

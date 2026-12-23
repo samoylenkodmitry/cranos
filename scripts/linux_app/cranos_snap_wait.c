@@ -153,16 +153,18 @@ static int zone_name_is_safe(const char *name) {
     return 1;
 }
 
-/* Gives the zone of the desktop to the programs that start from now on. A running program keeps
- * the zone of its start. */
-static void apply_zone(const struct cranos_snap_cookie *c) {
+/* Gives the zone of the desktop to the guest. Programs without TZ follow /etc/localtime, also while
+ * they run. launch.sh makes this link from TZ, so before launch.sh TZ names the zone too. */
+static void apply_zone(const struct cranos_snap_cookie *c, int before_launch) {
     const struct cranos_snap_zone *zone = (const void *)((const char *)c + 1600);
     char path[96], *slash;
     if (c->version < 2U || memcmp(zone->mark, "CRNZONE1", sizeof zone->mark) != 0)
         return;
     if (!zone->name[0]) {
+        /* UTC. The saved memory can have another zone. */
         unsetenv("TZ");
         unsetenv("TZDIR");
+        (void)unlink("/etc/localtime");
         return;
     }
     if (!zone_name_is_safe(zone->name) || zone->file_len < 44 || zone->file_len > sizeof zone->file ||
@@ -179,13 +181,23 @@ static void apply_zone(const struct cranos_snap_cookie *c) {
     if (fd < 0)
         return;
     ssize_t n = write(fd, zone->file, zone->file_len);
-    if (close(fd) == 0 && n == (ssize_t)zone->file_len) {
+    if (close(fd) != 0 || n != (ssize_t)zone->file_len)
+        return;
+    if (before_launch) {
         setenv("TZDIR", "/etc/zoneinfo", 1);
         setenv("TZ", zone->name, 1);
+        return;
+    }
+    /* A running program must never see /etc without the link. */
+    (void)unlink("/etc/.localtime");
+    if (symlink(path, "/etc/.localtime") == 0 && rename("/etc/.localtime", "/etc/localtime") == 0) {
+        unsetenv("TZ");
+        unsetenv("TZDIR");
     }
 }
 
-static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id) {
+static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id,
+                               int before_launch) {
     if (c->epoch_secs > 1700000000ULL) {
         struct timespec ts;
         ts.tv_sec = (time_t)c->epoch_secs;
@@ -211,7 +223,7 @@ static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_
             close(mfd);
         }
     }
-    apply_zone(c);
+    apply_zone(c, before_launch);
     char gen_buf[32];
     snprintf(gen_buf, sizeof(gen_buf), "%llu", (unsigned long long)c->restore_gen);
     setenv("CRANOS_RESTORE_GEN", gen_buf, 1);
@@ -634,7 +646,7 @@ static void run_live_snapshot_cycle(
     if (ret == 1ULL) {
         const char *home_env = getenv("CRANOS_HOME");
         int preserve_machine_id = (home_env && strcmp(home_env, "1") == 0);
-        apply_clone_cookie(cookie, preserve_machine_id);
+        apply_clone_cookie(cookie, preserve_machine_id, 0);
     }
 
     /* 8. Rebind virtio_gpu against the fresh host Venus grant and restore node permissions. */
@@ -1030,7 +1042,7 @@ static int run_base_template(void) {
     int64_t t_wake0 = mono_ms();
     unsetenv("CRANOS_OPEN_URL");
     unsetenv("CRANOS_OPEN_FILE");
-    apply_clone_cookie(cookie, 0);
+    apply_clone_cookie(cookie, 0, 1);
     export_base_launch_flags(cookie);
 
     /* Probe and bind only the VirtIO-MMIO devices actually attached for this clone
@@ -1166,6 +1178,8 @@ int main(int argc, char **argv) {
     /* Scratch page pre-populated before capture to prove per-clone CoW memory isolation. */
     uint64_t *scratch = NULL;
     if (test_init) {
+        /* The zone of an older start. A wake must replace it. */
+        setenv("TZ", "OLD+3", 1);
         if (posix_memalign((void **)&scratch, 4096, 4096) == 0 && scratch) {
             scratch[0] = 0x55AA55AA12345678ULL;
         }
@@ -1175,7 +1189,7 @@ int main(int argc, char **argv) {
     uint64_t ret = vmcall2(HC_SNAPSHOT_READY, (uint64_t)(uintptr_t)cookie, flags);
 
     if (ret == 1ULL) {
-        apply_clone_cookie(cookie, 0);
+        apply_clone_cookie(cookie, 0, 0);
         if (test_init) {
             uint64_t before = scratch ? scratch[0] : 0ULL;
             if (scratch) {
@@ -1183,13 +1197,19 @@ int main(int argc, char **argv) {
             }
             struct timespec now_rt = {0, 0};
             (void)clock_gettime(CLOCK_REALTIME, &now_rt);
-            char msg[960];
+            char zone[32] = "";
+            struct tm local;
+            tzset();
+            if (localtime_r(&now_rt.tv_sec, &local))
+                (void)strftime(zone, sizeof(zone), "%Z%z", &local);
+            char msg[1024];
             snprintf(msg, sizeof(msg),
-                     "SNAP_CLONE_OK gen=%llu epoch=%llu rt=%lld rng0=%016llx url=%s file=%s before=%016llx after=%016llx",
+                     "SNAP_CLONE_OK gen=%llu epoch=%llu rt=%lld rng0=%016llx zone=%s url=%s file=%s before=%016llx after=%016llx",
                      (unsigned long long)cookie->restore_gen,
                      (unsigned long long)cookie->epoch_secs,
                      (long long)now_rt.tv_sec,
                      (unsigned long long)cookie->rng64[0],
+                     zone,
                      cookie->open_url,
                      cookie->open_file,
                      (unsigned long long)before,

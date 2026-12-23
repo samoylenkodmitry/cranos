@@ -8,17 +8,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use cranpose::{WindowConfig, WindowLevel, WindowModifierExt, key, prelude::*};
+use cranpose::{key, prelude::*};
 use cranpose_foundation::PointerButton;
 
 use crate::desktop::{
     ALL_APPS, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState,
-    FilesUiState, InputTarget, KiwixUiState, LayoutMode, SYSTEM_APPS, TOOL_APPS,
-    TOP_BAR_H, TerminalUiState, WebUiState,
+    FilesUiState, InputTarget, KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState,
 };
 
 use crate::desktop_apps::{
-    DeBtn, DeCheckbox, DeChip, DeInput, DePill, EditorView, FilesView, KiwixView, TerminalView,
+    DeBtn, DeChip, DeInput, DePill, EditorView, FilesView, KiwixView, TerminalView,
     WebView, WindowFrame, de_txt, fmt_size_compact,
 };
 use crate::desktop_md::MarkdownView;
@@ -1458,8 +1457,6 @@ pub fn CranosApp(handle: UiHandle) {
         )
     };
 
-    let text_primary = Color::from_rgb_u8(238, 244, 252);
-    let text_muted = Color::from_rgb_u8(138, 154, 180);
     let accent_cyan = Color::from_rgb_u8(accent_rgb.0, accent_rgb.1, accent_rgb.2);
 
     let kiwix_total_bytes: u64 = kiwix_state.catalog.iter().map(|z| z.size_bytes).sum();

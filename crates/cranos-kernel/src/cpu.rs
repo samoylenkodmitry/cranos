@@ -274,11 +274,21 @@ pub const PAT_UC_BITS: u64 = (1 << 3) | (1 << 4); // PWT=1, PCD=1, PAT=0 -> PAT3
 
 static TSC_HZ: AtomicU64 = AtomicU64::new(2_500_000_000);
 static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+static HYPERVISOR_LAPIC_DIV16_HZ: AtomicU64 = AtomicU64::new(0);
+
+const MSR_AMD_PSTATE_DEF_0: u32 = 0xC001_0064;
+
+/// Returns the hypervisor-advertised LAPIC timer rate (after divide-by-16 DCR) if leaf
+/// `0x4000_0010` provided a valid bus clock during [`calibrate_tsc`].
+pub fn hypervisor_lapic_div16_hz() -> Option<u64> {
+    let hz = HYPERVISOR_LAPIC_DIV16_HZ.load(Ordering::Relaxed);
+    (hz > 0).then_some(hz)
+}
 
 fn calibrate_tsc_pit() -> u64 {
-    // Use PIT channel 2 one-shot for ~10 ms (11932 ticks at 1_193_182 Hz).
+    // Use PIT channel 2 one-shot for ~2 ms (2386 ticks at 1_193_182 Hz = 0.04% resolution).
     const PIT_HZ: u64 = 1_193_182;
-    const TICKS: u16 = 11_932; // ~10.000 ms
+    const TICKS: u16 = 2_386; // ~2.000 ms
     unsafe {
         let gate = inb(0x61);
         // Disable speaker + lower channel 2 gate before programming counter.
@@ -307,8 +317,12 @@ fn calibrate_tsc_pit() -> u64 {
 
 pub fn calibrate_tsc() -> (u64, &'static str) {
     let mut source = "crystal";
-    let max_leaf = __cpuid(0).eax;
+    let leaf0 = __cpuid(0);
+    let max_leaf = leaf0.eax;
+    let leaf1 = __cpuid(1);
+    let is_hypervisor = (leaf1.ecx & (1 << 31)) != 0;
     let mut hz = 0u64;
+    HYPERVISOR_LAPIC_DIV16_HZ.store(0, Ordering::Relaxed);
 
     // Leaf 0x15: exact TSC / core crystal clock ratio (Alder Lake i5-12400 provides this).
     if max_leaf >= 0x15 {
@@ -326,7 +340,51 @@ pub fn calibrate_tsc() -> (u64, &'static str) {
             hz = base_mhz * 1_000_000;
         }
     }
-    // Fallback: calibrate directly against PIT channel 2 (standard on AMD Zen 2).
+    // Hypervisor timing leaf 0x4000_0010 (KVM / VMware): instant TSC and APIC bus rates.
+    if is_hypervisor {
+        let hv0 = __cpuid(0x4000_0000);
+        if cranos_boot_info::timing::supports_hypervisor_timing_leaf(
+            hv0.eax, hv0.ebx, hv0.ecx, hv0.edx,
+        ) {
+            let hv = __cpuid(0x4000_0010);
+            if let Some(lapic_hz) =
+                cranos_boot_info::timing::decode_hypervisor_lapic_div16_hz(hv.ebx)
+            {
+                HYPERVISOR_LAPIC_DIV16_HZ.store(lapic_hz, Ordering::Relaxed);
+            }
+            if hz == 0
+                && let Some(hv_hz) = cranos_boot_info::timing::decode_hypervisor_tsc_hz(hv.eax)
+            {
+                source = "hypervisor";
+                hz = hv_hz;
+            }
+        }
+    }
+    // Bare-metal AMD Zen 2/3/4 with invariant TSC: exact P0 nominal rate from MSRC001_0064.
+    if hz == 0 && !is_hypervisor {
+        let mut vendor = [0u8; 12];
+        vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+        vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+        let max_ext = __cpuid(0x8000_0000).eax;
+        let invariant_tsc = max_ext >= 0x8000_0007 && (__cpuid(0x8000_0007).edx & (1 << 8)) != 0;
+        if &vendor == b"AuthenticAMD" && invariant_tsc {
+            let base_fam = (leaf1.eax >> 8) & 0xF;
+            let ext_fam = (leaf1.eax >> 20) & 0xFF;
+            let family = if base_fam == 0xF {
+                base_fam + ext_fam
+            } else {
+                base_fam
+            };
+            if let Some(p0_def) = crate::idt::safe_rdmsr_local(MSR_AMD_PSTATE_DEF_0)
+                && let Some(p0_hz) = cranos_boot_info::timing::decode_amd_zen_p0_hz(family, p0_def)
+            {
+                source = "amd_p0";
+                hz = p0_hz;
+            }
+        }
+    }
+    // Fallback: calibrate directly against PIT channel 2 (2 ms one-shot).
     if hz < 400_000_000 || hz > 10_000_000_000 {
         let pit_hz = calibrate_tsc_pit();
         if pit_hz >= 400_000_000 && pit_hz <= 10_000_000_000 {

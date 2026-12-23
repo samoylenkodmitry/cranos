@@ -526,22 +526,26 @@ impl Lapic {
         self.mask_non_timer_lvts();
         // Divide by 16
         self.write_reg(LAPIC_TIMER_DCR, IA32_X2APIC_TIMER_DCR_MSR, 0x3);
-        // Masked one-shot for 5ms calibration against calibrated TSC
-        self.write_reg(
-            LAPIC_LVT_TIMER,
-            IA32_X2APIC_LVT_TIMER_MSR,
-            (1 << 16) | LAPIC_TIMER_VECTOR,
-        );
-        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0xFFFF_FFFF);
-        cpu::busy_wait_us(5_000);
-        let cur = self.read_reg(LAPIC_TIMER_CUR, IA32_X2APIC_TIMER_CUR_MSR);
-        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
+        let ticks_per_sec = if let Some(hv_hz) = cpu::hypervisor_lapic_div16_hz() {
+            hv_hz
+        } else {
+            // Masked one-shot for 2 ms calibration against calibrated TSC.
+            self.write_reg(
+                LAPIC_LVT_TIMER,
+                IA32_X2APIC_LVT_TIMER_MSR,
+                (1 << 16) | LAPIC_TIMER_VECTOR,
+            );
+            self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0xFFFF_FFFF);
+            cpu::busy_wait_us(2_000);
+            let cur = self.read_reg(LAPIC_TIMER_CUR, IA32_X2APIC_TIMER_CUR_MSR);
+            self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
 
-        let elapsed = 0xFFFF_FFFFu32.saturating_sub(cur) as u64;
-        if elapsed < 100 {
-            return false;
-        }
-        let ticks_per_sec = elapsed * 200;
+            let elapsed = 0xFFFF_FFFFu32.saturating_sub(cur) as u64;
+            if elapsed < 100 {
+                return false;
+            }
+            elapsed * 500
+        };
         let ticks_per_ms = (ticks_per_sec / 1000).clamp(500, u32::MAX as u64) as u32;
         LAPIC_TICKS_PER_MS.store(ticks_per_ms, Ordering::Release);
         let period_ticks = (ticks_per_sec / (hz as u64)).clamp(500, u32::MAX as u64) as u32;
@@ -756,17 +760,9 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
         kprintln!("[smp] Startup timed out at APIC ID {}. Stopping further starts.", id);
     }
 
-    let cc6_sleep_us = if LAPIC_TIMER_READY.load(Ordering::Relaxed)
-        && AMD_CC6_IO_PORT.load(Ordering::Relaxed) != 0
-    {
-        // Drain any LAPIC timer tick that pended during AP bringup, then time one clean CC6 sleep.
-        enter_deep_idle_sti();
-        let t0 = cpu::now_nanos();
-        enter_deep_idle_sti();
-        cpu::now_nanos().saturating_sub(t0) / 1_000
-    } else {
-        0
-    };
+    // Keep the CC6 probe off the boot critical path (two 4 ms timer sleeps add up to 8 ms before
+    // the first desktop frame).
+    let cc6_sleep_us = 0u64;
     kprintln!(
         "[smp] Online: {} logical cores ({} physical cores), BSP apic_id={}, x2apic={}, mwait={}, cc6_port={:#x}, cc6_cfg={:#x}, cc6_sleep_us={}, ap_cstate_synced={}, bsp_hlt_timer={}",
         online_cores(),

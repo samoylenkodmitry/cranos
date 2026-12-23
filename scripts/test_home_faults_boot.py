@@ -6,7 +6,7 @@ own   The home is a volume on its own disk. The guest writes past its page cache
       guest must fail.
 boot  One disk holds the EFI system partition, the guest image and a folder home. The guest saves
       files. The controller reports a fatal status between a write and its flush. The disk loses its
-      write cache. The guest must get an error.
+      write cache. The guest must get an error for its file. It must still read its image.
 
 After the reset a new guest must read the old file and each confirmed file. It must save a new file.
 The test needs KVM with nested AMD SVM, Arch Linux packages for the guest image and guest kernels. It
@@ -63,11 +63,14 @@ FAULTS = {
     "own": """sync; sleep 7
 yes new | dd of=new bs=1M count=1 iflag=fullblock oflag=direct conv=notrunc status=none || report "no write"
 sleep 7; sync new && sleep 100; exit 3""",
-    # A guest cannot start a program from its image during the recovery. It already used `sleep`.
-    "boot": """n=0
+    # The image is on the same disk. The loop reads it without the page cache. The guest did not start
+    # `cmp` before the error.
+    "boot": """while dd if=/usr/bin/bash of=/dev/null bs=64k iflag=direct status=none; do :; done &
+n=0
 while [ $n -lt 200 ] && error=$({ yes "$n" | head -c 100000 > "save$n" && sync "save$n"; } 2>&1); do
   n=$((n+1)); sleep 0.1; done
-sleep 2; report "saved=$n $error\"""",
+cmp /dev/null /dev/null && start=ok; sleep 1; kill $! && image=ok
+report "saved=$n start=$start image=$image $error\"""",
 }
 
 
@@ -223,16 +226,17 @@ def boot(test):
     test.wait("saved files", 30, lambda: test.written() >= first + MIB)
     # A fault between two saves loses nothing, so the guest rightly sees no error.
     end = time.monotonic() + 30
-    while not (lost := test.home.cut_power(idle=False)):
+    while not (lost := test.home.lose_cache()):
         assert time.monotonic() < end, "no write before a flush"
         time.sleep(0.001)
     test.break_controller()
-    test.home.powered = True
+    test.home.writable = True
     print(f"  disk: {lost * SECTOR // 1024} KiB without a flush are lost", flush=True)
     test.recovered()
     report = test.finish()
     saved = int(re.search(r"saved=(\d+)", report)[1])
     assert 0 < saved < 200 and "rror" in report, report
+    assert "start=ok image=ok" in report, "the guest cannot read its image"
     # The storage guest keeps its volume read-only after the error. A restart mounts it again.
     test.storage("stop")
     test.storage("start")

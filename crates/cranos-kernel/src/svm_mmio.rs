@@ -162,6 +162,11 @@ impl GuestDiskFile {
         cranos_runtime::vm_snapshot::SnapshotImage::from_ext4(self.size(), &sb)
     }
 
+    /// The storage service has its own requests to the disk. They wait for a recovery there.
+    pub fn is_recovering(&self) -> bool {
+        matches!(self, Self::Ext4(file) if file.is_recovering())
+    }
+
     pub fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
         match self {
             Self::Ext4(f) => f.read_at(offset, dst),

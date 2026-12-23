@@ -15,7 +15,7 @@ type Result<T> = core::result::Result<T, &'static str>;
 type Reply = Arc<OnceLock<Result<Vec<u8>>>>;
 const PAGE: usize = 4096;
 /// A new request waits this long for the recovery of the controller.
-const WAIT: u64 = 5_000_000_000;
+pub const WAIT: u64 = 5_000_000_000;
 const COMMAND_LIMIT: u64 = 5_000_000_000;
 const FLUSH_LIMIT: u64 = 3_000_000_000;
 static BUSY: AtomicBool = AtomicBool::new(false);

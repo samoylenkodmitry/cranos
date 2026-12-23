@@ -29,6 +29,7 @@ class FaultDisk:
         self.newest = {}
         self.fail = set()
         self.powered = True
+        self.writable = True
         # Seconds before the answer to each request.
         self.delay = 0
         # No request gets an answer while this event is clear.
@@ -39,23 +40,31 @@ class FaultDisk:
         self.server.listen(1)
         threading.Thread(target=self._accept, daemon=True).start()
 
-    def cut_power(self, seed=None, idle=True):
+    def cut_power(self, seed=None):
         """Stop the disk and drop the cache. A seed keeps a random part of the cached sectors.
 
-        A drive may write cached sectors in any order. The seed selects one possible result. Without
-        `idle` a disk with an empty cache continues.
+        A drive may write cached sectors in any order. The seed selects one possible result.
         """
         with self.lock:
-            cached = len(self.cache)
-            if not cached and not idle:
-                return 0
             self.powered = False
+            cached = len(self.cache)
             if seed is not None:
                 pick = random.Random(seed)
                 self.cache = [entry for entry in self.cache if pick.random() < 0.5]
                 self._store()
             self.cache, self.newest = [], {}
         return cached
+
+    def lose_cache(self):
+        """Drop the cache and refuse each write and flush until `writable` is set again.
+
+        Reads continue. An empty cache changes nothing.
+        """
+        with self.lock:
+            lost = len(self.cache)
+            self.writable = not lost
+            self.cache, self.newest = [], {}
+        return lost
 
     def close(self):
         self.server.close()
@@ -68,7 +77,7 @@ class FaultDisk:
 
     def _serve(self, kind, offset, length, data):
         with self.lock:
-            if not self.powered:
+            if not self.powered or kind != READ and not self.writable:
                 return errno.EIO, b""
             self.count[NAMES[kind]] += 1
             if NAMES[kind] in self.fail:

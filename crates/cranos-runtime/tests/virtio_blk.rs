@@ -20,6 +20,12 @@ mod smp {
     pub fn wake_bsp() {}
 }
 
+mod cpu {
+    pub fn now_nanos() -> u64 {
+        0
+    }
+}
+
 mod storage_bridge {
     pub struct Parts(pub [super::ApBlkChannel; 2]);
     impl Parts {
@@ -49,6 +55,8 @@ struct Drive {
 
 mod nvme {
     use super::*;
+
+    pub const RECOVERY_WAIT: u64 = 1;
 
     pub struct Job {
         pub drive: Arc<Mutex<Drive>>,
@@ -141,6 +149,9 @@ mod svm_mmio {
     impl GuestDiskFile {
         pub fn size(&self) -> u64 {
             self.0.len() as u64
+        }
+        pub fn is_recovering(&self) -> bool {
+            false
         }
         /// A file can give less than the request asked.
         pub fn read_at(&mut self, at: u64, dst: &mut [u8]) -> Result<usize, &'static str> {

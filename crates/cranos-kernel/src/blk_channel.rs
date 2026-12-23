@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::ap_service::ApBlkMailbox;
 
 use crate::guest_volume::Volume;
-use crate::nvme::Job;
+use crate::nvme::{Job, RECOVERY_WAIT};
 use crate::svm_mmio::GuestDiskFile;
 use crate::sync::SpinMutex;
 
@@ -24,6 +24,18 @@ pub enum Request {
 
 pub type Reply = Result<Vec<u8>, ()>;
 
+fn read(file: &mut GuestDiskFile, offset: u64, len: usize) -> Reply {
+    let mut data = alloc::vec![0; len];
+    let mut done = 0;
+    while done < len {
+        match file.read_at(offset + done as u64, &mut data[done..]) {
+            Ok(0) | Err(_) => return Err(()),
+            Ok(n) => done += n,
+        }
+    }
+    Ok(data)
+}
+
 /// Holds one request at a time.
 pub struct ApBlkChannel {
     mailbox: ApBlkMailbox,
@@ -31,6 +43,8 @@ pub struct ApBlkChannel {
     reply: SpinMutex<Vec<u8>>,
     /// The desktop core holds this lock during each step.
     job: SpinMutex<Option<Job>>,
+    /// A read of the image ends with an error at this time.
+    limit: SpinMutex<Option<u64>>,
     failed: AtomicBool,
 }
 
@@ -41,12 +55,14 @@ impl ApBlkChannel {
             request: SpinMutex::new(None),
             reply: SpinMutex::new(Vec::new()),
             job: SpinMutex::new(None),
+            limit: SpinMutex::new(None),
             failed: AtomicBool::new(false),
         }
     }
 
     fn clear(&self) {
         *self.job.lock() = None;
+        *self.limit.lock() = None;
         *self.request.lock() = None;
         *self.reply.lock() = Vec::new();
     }
@@ -102,7 +118,7 @@ impl ApBlkChannel {
     }
 
     /// One step of the desktop core. `work` gets a new request once. Then it gets `None` until it
-    /// returns a reply. Returns `true` at the end of the request.
+    /// returns a reply, unless it puts the request back. Returns `true` at the end of the request.
     pub fn step(
         &self,
         work: impl FnOnce(Option<Request>, &mut Option<Job>) -> Option<Reply>,
@@ -116,26 +132,29 @@ impl ApBlkChannel {
             return false;
         };
         *job = None;
+        *self.limit.lock() = None;
         let ok = reply.is_ok();
         *self.reply.lock() = reply.unwrap_or_default();
         self.mailbox.complete(ok)
     }
 
-    /// Reads from the image of the guest.
+    /// Reads from the image of the guest. No one changes the image, so a read can run again. It
+    /// waits for a short recovery of the controller, like the requests to a volume.
     pub fn service_once(&self, file: &mut GuestDiskFile) -> bool {
         self.step(|request, _| {
             let Some(Request::Read(offset, len)) = request else {
                 return Some(Err(()));
             };
-            let mut data = alloc::vec![0; len];
-            let mut done = 0;
-            while done < len {
-                match file.read_at(offset + done as u64, &mut data[done..]) {
-                    Ok(0) | Err(_) => return Some(Err(())),
-                    Ok(n) => done += n,
+            let reply = read(file, offset, len);
+            if reply.is_err() && file.is_recovering() {
+                let now = crate::cpu::now_nanos();
+                if now < *self.limit.lock().get_or_insert(now + RECOVERY_WAIT) {
+                    // The next step gets the request again.
+                    *self.request.lock() = Some(Request::Read(offset, len));
+                    return None;
                 }
             }
-            Some(Ok(data))
+            Some(reply)
         })
     }
 

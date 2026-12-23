@@ -23,6 +23,7 @@ use cranos_runtime::linux_app::{
     InstalledEntry, format_catalog, install_folder, is_install_folder, package_app, package_image,
     plan_install, register_install,
 };
+use cranos_runtime::net_tasks::DesktopSearchState;
 use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
 
 use crate::storage_bridge::GuestFolder;
@@ -130,12 +131,7 @@ pub struct InstallerSnapshot {
 }
 
 struct InstallerState {
-    query: String,
-    status: String,
-    error: Option<String>,
-    results: Vec<PackageSearchHit>,
-    selected_pkg: Option<String>,
-    selected_source: PackageSource,
+    search: DesktopSearchState<PackageSearchHit, PackageSource>,
     target_container: Option<String>,
     web: bool,
     gpu: bool,
@@ -177,12 +173,7 @@ impl Drop for BuilderRun {
 }
 
 static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
-    query: String::new(),
-    status: String::new(),
-    error: None,
-    results: Vec::new(),
-    selected_pkg: None,
-    selected_source: PackageSource::Official,
+    search: DesktopSearchState::new(),
     target_container: None,
     web: true,
     gpu: true,
@@ -291,18 +282,14 @@ fn percent_encode(s: &str) -> String {
 pub fn snapshot() -> InstallerSnapshot {
     let builder_available = find_pkgbuilder_entry().is_some();
     let st = STATE.lock();
-    let results = if st.results.is_empty() && st.query.is_empty() {
-        featured_packages()
-    } else {
-        st.results.clone()
-    };
+    let results = st.search.visible_results(featured_packages);
     InstallerSnapshot {
-        query: st.query.clone(),
-        searching: false,
-        status: st.status.clone(),
-        error: st.error.clone(),
+        query: st.search.query.clone(),
+        searching: st.search.searching,
+        status: st.search.status.clone(),
+        error: st.search.error.clone(),
         results,
-        selected_pkg: st.selected_pkg.clone(),
+        selected_pkg: st.search.selected.as_ref().map(|(name, _)| name.clone()),
         target_container: st.target_container.clone(),
         web: st.web,
         gpu: st.gpu,
@@ -315,10 +302,12 @@ pub fn snapshot() -> InstallerSnapshot {
 }
 
 pub fn select_package(name: &str, source: PackageSource) {
-    let mut st = STATE.lock();
-    st.selected_pkg = Some(String::from(name));
-    st.selected_source = source;
-    st.error = None;
+    STATE
+        .lock()
+        .search
+        .select(name, source, featured_packages, |h, n, s| {
+            h.name == n && h.source == s
+        });
 }
 
 /// Tells the user what an install into `target` changes.
@@ -337,7 +326,13 @@ pub fn target_note(target: &ContainerProfile, profiles: &[ContainerProfile]) -> 
     } else if target.home_dir.is_some() {
         note.push_str(" The applications of this container use one home.");
     }
-    if STATE.lock().selected_source == PackageSource::Aur {
+    if STATE
+        .lock()
+        .search
+        .selected
+        .as_ref()
+        .is_some_and(|(_, src)| *src == PackageSource::Aur)
+    {
         note.push_str(" The author of an AUR package can change every program in this image.");
     }
     note
@@ -362,10 +357,10 @@ pub fn toggle_option(opt: &str) {
 
 pub fn selected_options() -> Option<InstallOptions> {
     let st = STATE.lock();
-    let pkg = st.selected_pkg.as_ref()?.clone();
+    let (pkg, source) = st.search.selected.as_ref()?;
     Some(InstallOptions {
-        package: pkg,
-        source: st.selected_source,
+        package: pkg.clone(),
+        source: *source,
         target_container: st.target_container.clone(),
         web: st.web,
         gpu: st.gpu,
@@ -375,28 +370,32 @@ pub fn selected_options() -> Option<InstallOptions> {
     })
 }
 
-/// Queries live Arch Official JSON API and AUR RPC v5 directly over bare-metal TLS 1.3.
-pub fn search_packages(raw_query: &str) -> Result<Vec<PackageSearchHit>, String> {
-    let query = raw_query.trim();
-    if query.is_empty() {
-        let feat = featured_packages();
-        let mut st = STATE.lock();
-        st.query.clear();
-        st.results = feat.clone();
-        st.status = String::from("Showing featured Arch & AUR packages");
-        st.error = None;
-        return Ok(feat);
-    }
-    if query.len() > 64 {
-        return Err(String::from("Search query too long"));
-    }
-    let encoded = percent_encode(query);
+/// Validates `raw_query`, sets immediate UI searching state, clears any prior selection, and
+/// returns a generation + trimmed query for [`fetch_packages_async`], or `Ok(None)` when reset
+/// to featured packages.
+pub fn begin_search(raw_query: &str) -> Result<Option<(u64, String)>, String> {
+    STATE
+        .lock()
+        .search
+        .begin(raw_query, featured_packages)
+        .map_err(String::from)
+}
+
+/// Queries live Arch Official JSON API and AUR RPC v5 concurrently over non-blocking TLS 1.3.
+pub async fn fetch_packages_async(query: String) -> (Vec<PackageSearchHit>, Vec<String>) {
+    let encoded = percent_encode(&query);
+    let official_url = format!("https://archlinux.org/packages/search/json/?q={encoded}");
+    let aur_url = format!("https://aur.archlinux.org/rpc/v5/search/{encoded}");
+    let (official_res, aur_res) = cranos_runtime::net_tasks::join2(
+        web::fetch_url_async(&official_url, 256 * 1024, 6000),
+        web::fetch_url_async(&aur_url, 256 * 1024, 6000),
+    )
+    .await;
+
     let mut hits: Vec<PackageSearchHit> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
-    // 1. Arch Linux Official Repositories JSON API
-    let official_url = format!("https://archlinux.org/packages/search/json/?q={encoded}");
-    match web::fetch_url(&official_url, 256 * 1024, 6000) {
+    match official_res {
         Ok(resp) if resp.status == 200 => {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body)
                 && let Some(arr) = val.get("results").and_then(|v| v.as_array())
@@ -435,9 +434,7 @@ pub fn search_packages(raw_query: &str) -> Result<Vec<PackageSearchHit>, String>
         Err(e) => errors.push(format!("Arch API: {e}")),
     }
 
-    // 2. AUR RPC v5 Search API
-    let aur_url = format!("https://aur.archlinux.org/rpc/v5/search/{encoded}");
-    match web::fetch_url(&aur_url, 256 * 1024, 6000) {
+    match aur_res {
         Ok(resp) if resp.status == 200 => {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body)
                 && let Some(arr) = val.get("results").and_then(|v| v.as_array())
@@ -488,27 +485,22 @@ pub fn search_packages(raw_query: &str) -> Result<Vec<PackageSearchHit>, String>
         (!exact, !prefix, !official)
     });
     hits.truncate(24);
+    (hits, errors)
+}
 
-    let mut st = STATE.lock();
-    st.query = String::from(query);
-    st.results = hits.clone();
-    if let Some(first) = hits.first() {
-        st.selected_pkg = Some(first.name.clone());
-        st.selected_source = first.source;
-    }
-    if hits.is_empty() && !errors.is_empty() {
-        let msg = errors.join("; ");
-        st.error = Some(msg.clone());
-        st.status = String::from("Search failed");
-        return Err(msg);
-    }
-    st.error = if errors.is_empty() {
-        None
-    } else {
-        Some(errors.join("; "))
-    };
-    st.status = format!("Found {} Arch/AUR package(s) for '{}'", hits.len(), query);
-    Ok(hits)
+/// Applies completed desktop search results only if `search_gen` is still active.
+pub fn finish_search(
+    search_gen: u64,
+    query: &str,
+    hits: Vec<PackageSearchHit>,
+    errors: Vec<String>,
+) -> Option<Result<Vec<PackageSearchHit>, String>> {
+    STATE
+        .lock()
+        .search
+        .finish(search_gen, query, hits, errors, |h| {
+            (h.name.clone(), h.source)
+        })
 }
 
 fn find_pkgbuilder_entry() -> Option<cranos_runtime::linux_app::Entry> {
@@ -623,8 +615,8 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
     let msg = format!("Installing '{}' ({}) into {place}...{again}", opts.package, opts.source.label());
     let mut st = STATE.lock();
     st.active = Some(Arc::new(ActiveInstall { opts, out_vol, image, target, replaces, without_gpu }));
-    st.status = msg.clone();
-    st.error = None;
+    st.search.status = msg.clone();
+    st.search.error = None;
     Ok(msg)
 }
 
@@ -707,14 +699,14 @@ pub fn poll_install_completion() -> Option<String> {
     st.active = None;
     let msg = match result {
         Ok(msg) => {
-            st.error = None;
-            st.status = msg.clone();
+            st.search.error = None;
+            st.search.status = msg.clone();
             msg
         }
         Err(error) => {
-            st.status = format!("Install failed for '{}'", active.opts.package);
+            st.search.status = format!("Install failed for '{}'", active.opts.package);
             let msg = format!("Install failed: {error}");
-            st.error = Some(error);
+            st.search.error = Some(error);
             msg
         }
     };
@@ -833,6 +825,31 @@ fn join_container(target: &ContainerProfile, program: &str, added: bool) -> Resu
 
 pub fn status_json() -> String {
     let s = snapshot();
+    format_snapshot_json(&s)
+}
+
+/// Formats a read-only `GET /apps/search` response without mutating desktop search state.
+pub fn http_search_json(
+    query: &str,
+    hits: &[PackageSearchHit],
+    errors: &[String],
+) -> String {
+    let mut s = snapshot();
+    s.searching = false;
+    s.query = String::from(query);
+    if query.is_empty() {
+        s.results = featured_packages();
+        s.error = None;
+        s.status = String::from("Showing featured Arch & AUR packages");
+    } else {
+        s.results = hits.to_vec();
+        s.error = (!errors.is_empty()).then(|| errors.join("; "));
+        s.status = format!("Found {} Arch/AUR package(s) for '{}'", hits.len(), query);
+    }
+    format_snapshot_json(&s)
+}
+
+fn format_snapshot_json(s: &InstallerSnapshot) -> String {
     let results: Vec<serde_json::Value> = s
         .results
         .iter()
@@ -849,6 +866,7 @@ pub fn status_json() -> String {
         .collect();
     serde_json::json!({
         "query": s.query,
+        "searching": s.searching,
         "status": s.status,
         "error": s.error,
         "installing": s.installing,

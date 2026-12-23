@@ -192,7 +192,11 @@ pub enum PartitionOwner {
         mounted: bool,
     },
     /// `storage-service` is flushing journals and unmounting prior to handback or reboot.
-    Unmounting { generation: u64 },
+    Unmounting {
+        generation: u64,
+        rw: bool,
+        mounted: bool,
+    },
 }
 
 /// Active VirtIO-blk partition slot exposed to a running `storage-service` instance.
@@ -424,13 +428,25 @@ impl StorageLeaseTable {
     pub fn begin_unmount(&mut self, generation: u64) -> usize {
         let mut count = 0;
         for entry in &mut self.entries {
-            if matches!(entry.owner, PartitionOwner::StorageService { generation: g, .. } if g == generation)
+            if let PartitionOwner::StorageService { generation: g, rw, mounted } = entry.owner
+                && g == generation
             {
-                entry.owner = PartitionOwner::Unmounting { generation };
+                entry.owner = PartitionOwner::Unmounting { generation, rw, mounted };
                 count += 1;
             }
         }
         count
+    }
+
+    /// Takes [`Self::begin_unmount`] back when the service never got the request.
+    pub fn cancel_unmount(&mut self, generation: u64) {
+        for entry in &mut self.entries {
+            if let PartitionOwner::Unmounting { generation: g, rw, mounted } = entry.owner
+                && g == generation
+            {
+                entry.owner = PartitionOwner::StorageService { generation, rw, mounted };
+            }
+        }
     }
 
     /// Releases all partitions belonging to `generation` back to `HostReadOnly` after clean
@@ -441,7 +457,7 @@ impl StorageLeaseTable {
             let owned_by_gen = matches!(
                 entry.owner,
                 PartitionOwner::StorageService { generation: g, .. }
-                    | PartitionOwner::Unmounting { generation: g }
+                    | PartitionOwner::Unmounting { generation: g, .. }
                     if g == generation
             );
             if owned_by_gen {
@@ -496,7 +512,7 @@ impl StorageLeaseTable {
             .ok_or("unknown storage partition slot")?;
         let (owner_gen, rw) = match entry.owner {
             PartitionOwner::StorageService { generation: g, rw, .. } => (g, rw),
-            PartitionOwner::Unmounting { generation: g } => (g, true),
+            PartitionOwner::Unmounting { generation: g, rw, .. } => (g, rw),
             PartitionOwner::HostReadOnly | PartitionOwner::LegacyCranvol => {
                 return Err("partition not owned by storage-service");
             }

@@ -1115,11 +1115,14 @@ pub enum PendingHttpAction {
     },
 }
 
+mod client;
 mod dhcp;
 pub mod guest;
 mod listener;
 use listener::{ApiConn, ApiConnState, ConnKind, TcpTuple};
 pub mod usb;
+
+pub use client::{AsyncTcpStream, block_on_net, dns_resolve_async};
 
 const DEFERRED_HOST_RX_CAP: usize = 64;
 
@@ -1207,6 +1210,7 @@ struct NetStack {
     pending_reboot_at_ns: u64,
     pending_reboot_entry: Option<u16>,
     deferred_host_rx: DeferredHostRx,
+    client: client::ClientPool,
     next_vr_conn_id: u32,
     vr_events: VecDeque<VrNetEvent>,
 }
@@ -4239,8 +4243,12 @@ impl NetStack {
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/service/stop" {
-            crate::storage_bridge::sync_and_unmount_all();
-            let body = format!("{{\"ok\":true,\"storage_service\":{}}}\n", crate::storage_bridge::status_json());
+            let result = crate::storage_bridge::sync_and_unmount_all();
+            let service = crate::storage_bridge::status_json();
+            let body = match result {
+                Ok(()) => format!("{{\"ok\":true,\"storage_service\":{service}}}\n"),
+                Err(why) => format!("{{\"ok\":false,\"error\":{why:?},\"storage_service\":{service}}}\n"),
+            };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/vfs" {
             let reply = match serde_json::from_str::<serde_json::Value>(body_part) {
@@ -4928,9 +4936,13 @@ impl NetStack {
                 reply[2..4].copy_from_slice(&csum.to_be_bytes());
                 self.send_ipv4_raw_on(iface, src_mac, lease.ip, src_ip, IP_PROTO_ICMP, &reply);
             } else if proto == IP_PROTO_TCP {
-                self.handle_api_tcp(iface, lease.ip, src_mac, src_ip, l4);
+                if !self.handle_client_tcp(iface, src_ip, l4) {
+                    self.handle_api_tcp(iface, lease.ip, src_mac, src_ip, l4);
+                }
             } else if proto == IP_PROTO_UDP {
-                self.dispatch_udp_subs(iface, src_mac, src_ip, dst_ip, l4, cpu::now_nanos());
+                if !self.handle_client_dns(iface, l4) {
+                    self.dispatch_udp_subs(iface, src_mac, src_ip, dst_ip, l4, cpu::now_nanos());
+                }
             }
         }
     }
@@ -5308,6 +5320,7 @@ pub fn init_stack(boot_info: &cranos_boot_info::BootInfo) -> bool {
             pending_reboot_at_ns: 0,
             pending_reboot_entry: None,
             deferred_host_rx: DeferredHostRx::new(),
+            client: client::ClientPool::new(),
             next_vr_conn_id: 1,
             vr_events: VecDeque::new(),
         });
@@ -5872,6 +5885,49 @@ pub fn take_pending_http_action() -> Option<PendingHttpAction> {
     })
 }
 
+pub fn http_conn_token(conn_idx: usize) -> Option<u64> {
+    if !is_ready() {
+        return None;
+    }
+    let guard = NET_STATE.lock();
+    let conn = guard.as_ref()?.api_conns.get(conn_idx)?;
+    (conn.state == ApiConnState::WaitingLlm).then_some(conn.generation)
+}
+
+pub fn http_conn_waiting(conn_idx: usize, token: u64) -> bool {
+    if !is_ready() {
+        return false;
+    }
+    let guard = NET_STATE.lock();
+    guard
+        .as_ref()
+        .and_then(|st| st.api_conns.get(conn_idx))
+        .is_some_and(|c| c.state == ApiConnState::WaitingLlm && c.generation == token)
+}
+
+pub fn finish_http_response_for(
+    conn_idx: usize,
+    token: u64,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) {
+    if !is_ready() {
+        return;
+    }
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return;
+    };
+    if conn_idx >= st.api_conns.len()
+        || st.api_conns[conn_idx].state != ApiConnState::WaitingLlm
+        || st.api_conns[conn_idx].generation != token
+    {
+        return;
+    }
+    st.send_api_http_bytes_extra(conn_idx, status, content_type, "", body);
+}
+
 pub fn finish_http_response(conn_idx: usize, status: &str, content_type: &str, body: &[u8]) {
     finish_http_response_extra(conn_idx, status, content_type, "", body);
 }
@@ -6236,113 +6292,7 @@ pub fn run_dhcp_refresh() -> Result<String, &'static str> {
 
 /// Resolves a hostname via raw UDP DNS A-record query to an active interface's DHCP DNS server.
 pub fn dns_resolve(host: &str) -> Result<[u8; 4], &'static str> {
-    if let Some(ip) = parse_ipv4(host) {
-        return Ok(ip);
-    }
-    if !is_ready() {
-        return Err("no Ethernet NIC ready");
-    }
-    {
-        let mut guard = NET_STATE.lock();
-        let Some(st) = guard.as_mut() else {
-            return Err("NIC missing");
-        };
-        let Some((dns_iface, dns_ip)) = st
-            .router
-            .interfaces()
-            .iter()
-            .filter(|i| i.is_routable() && i.ipv4.is_some_and(|l| l.dns != [0; 4]))
-            .min_by_key(|i| (i.priority, i.id))
-            .and_then(|i| Some((i.id, i.ipv4?.dns)))
-        else {
-            return Err("no IP/DNS configured (run DHCP first)");
-        };
-        let (route, dns_mac) = st
-            .resolve_route_and_mac(Some(dns_iface), dns_ip, 600)
-            .ok_or("ARP resolve for DNS failed")?;
-        let txid = 0x5A00u16 ^ (cpu::now_nanos() as u16);
-        let sport = st.ephemeral_port;
-        st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
-
-        let mut q = Vec::with_capacity(64);
-        q.extend_from_slice(&txid.to_be_bytes());
-        q.extend_from_slice(&0x0100u16.to_be_bytes()); // standard recursive query
-        q.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
-        q.extend_from_slice(&[0; 6]);
-        for label in host.trim().split('.') {
-            if label.is_empty() || label.len() > 63 {
-                return Err("invalid hostname");
-            }
-            q.push(label.len() as u8);
-            q.extend_from_slice(label.as_bytes());
-        }
-        q.push(0);
-        q.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
-        q.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
-
-        st.send_udp_on(route.iface, dns_mac, route.local_ip, dns_ip, sport, 53, &q);
-        let mut buf = [0u8; BUF_SIZE];
-        let deadline = cpu::now_nanos() + 1_500_000_000;
-        while cpu::now_nanos() < deadline {
-            if let Some((rx_iface, n)) = st.recv_frame_any(&mut buf) {
-                let f = &buf[..n];
-                if rx_iface == route.iface
-                    && f.len() >= 14 + 20 + 8 + 12
-                    && u16::from_be_bytes([f[12], f[13]]) == ETH_TYPE_IPV4
-                {
-                    let ip = &f[14..];
-                    let ihl = ((ip[0] & 0x0F) as usize) * 4;
-                    if ip[9] == IP_PROTO_UDP && ip.len() >= ihl + 8 + 12 {
-                        let udp = &ip[ihl..];
-                        if u16::from_be_bytes([udp[2], udp[3]]) == sport {
-                            let dns_p = &udp[8..];
-                            if u16::from_be_bytes([dns_p[0], dns_p[1]]) == txid {
-                                let ancount = u16::from_be_bytes([dns_p[6], dns_p[7]]) as usize;
-                                let mut o = 12usize;
-                                while o < dns_p.len() && dns_p[o] != 0 {
-                                    o += 1 + (dns_p[o] as usize);
-                                }
-                                o += 5; // null + qtype + qclass
-                                for _ in 0..ancount {
-                                    if o + 12 > dns_p.len() {
-                                        break;
-                                    }
-                                    if (dns_p[o] & 0xC0) == 0xC0 {
-                                        o += 2;
-                                    } else {
-                                        while o < dns_p.len() && dns_p[o] != 0 {
-                                            o += 1 + (dns_p[o] as usize);
-                                        }
-                                        o += 1;
-                                    }
-                                    if o + 10 > dns_p.len() {
-                                        break;
-                                    }
-                                    let rtype = u16::from_be_bytes([dns_p[o], dns_p[o + 1]]);
-                                    let rdlen =
-                                        u16::from_be_bytes([dns_p[o + 8], dns_p[o + 9]]) as usize;
-                                    o += 10;
-                                    if rtype == 1 && rdlen == 4 && o + 4 <= dns_p.len() {
-                                        return Ok([
-                                            dns_p[o],
-                                            dns_p[o + 1],
-                                            dns_p[o + 2],
-                                            dns_p[o + 3],
-                                        ]);
-                                    }
-                                    o += rdlen;
-                                }
-                                return Err("DNS response contained no A record");
-                            }
-                        }
-                    }
-                }
-                st.handle_background_frame(rx_iface, f);
-            }
-            core::hint::spin_loop();
-        }
-        Err("DNS query timed out")
-    }
+    block_on_net(dns_resolve_async(host))
 }
 
 /// Sends raw ICMP Echo Requests and measures exact hardware TSC round-trip latency in microseconds.

@@ -45,6 +45,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     keyboard_layouts: Vec::new(),
     keyboard_switch: KeyboardSwitch::Standard,
     containers: Vec::new(),
+    muted: Vec::new(),
     intents: Vec::new(),
     boot_apps: Vec::new(),
     displays: Vec::new(),
@@ -115,6 +116,10 @@ pub enum ConfigChange {
     SetBootOnStart {
         app: BootApp,
         enabled: bool,
+    },
+    SetMuted {
+        key: String,
+        muted: bool,
     },
     SetDisplayMode(DisplayOutputPref),
     SetHotkey(HotkeyBinding),
@@ -250,6 +255,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::SetBootOnStart { app, enabled } => {
                 cfg.set_boot_on_start(app, enabled)?;
             }
+            ConfigChange::SetMuted { key, muted } => cfg.set_muted(&key, muted)?,
             ConfigChange::SetDisplayMode(pref) => {
                 cfg.set_display_pref(pref)?;
             }

@@ -372,6 +372,7 @@ pub struct DesktopState {
     pub snap_preview: Option<SnapZone>,
     pub toast_text: String,
     pub toast_until_ns: u64,
+    pub notices: crate::notices::Notices,
     pub active_input: InputTarget,
     pub clock_text: String,
     pub keyboard: crate::input::KeyboardStatus,
@@ -458,6 +459,7 @@ impl DesktopState {
             snap_preview: None,
             toast_text: String::new(),
             toast_until_ns: 0,
+            notices: Default::default(),
             active_input: InputTarget::None,
             clock_text: String::from("--:--"),
             keyboard: crate::input::keyboard_status(),
@@ -561,17 +563,24 @@ impl DesktopState {
     }
 
     pub fn show_toast(&mut self, msg: String, now_ns: u64) {
+        self.notices.list.add_own(&msg, now_ns);
         self.toast_text = msg;
         self.toast_until_ns = now_ns.saturating_add(3_500_000_000);
     }
 
     pub fn expire_toast(&mut self, now_ns: u64) -> bool {
+        let ended = self.notices.list.expire(now_ns);
         if !self.toast_text.is_empty() && now_ns >= self.toast_until_ns {
             self.toast_text.clear();
             self.toast_until_ns = 0;
             return true;
         }
-        false
+        ended
+    }
+
+    /// A message covers a part of the desktop.
+    pub fn has_banner(&self) -> bool {
+        !self.toast_text.is_empty() || self.notices.list.banners().next().is_some()
     }
 
     pub fn focused(&self) -> Option<AppId> {
@@ -586,6 +595,7 @@ impl DesktopState {
         self.launcher.is_some()
             || self.power_menu_open
             || self.calendar.is_some()
+            || self.notices.open
             || self.restart_dialog
             || self.link_question.is_some()
             || self.clipboard_open
@@ -601,6 +611,7 @@ impl DesktopState {
         self.launcher = None;
         self.power_menu_open = false;
         self.calendar = None;
+        self.notices.open = false;
         self.restart_dialog = false;
         self.link_question = None;
         self.clipboard_open = false;

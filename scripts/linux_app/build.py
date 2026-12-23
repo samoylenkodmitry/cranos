@@ -72,6 +72,14 @@ def build_compositor(build):
     return wl_bin
 
 
+def build_notify(build):
+    exe = build / "cranos_notify"
+    flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "dbus-1", "libpng"], text=True).split()
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_notify.c", *flags, "-o", exe],
+                   check=True)
+    return exe
+
+
 def build_output(build):
     exe = build / "venus-output"
     drm = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libdrm"], text=True).split()
@@ -332,6 +340,22 @@ class Image:
                    "Exec=/usr/bin/xdg-open %u\nMimeType=" + ";".join(LINK_TYPES) + ";\n")
         self.write("etc/xdg/mimeapps.list", "[Default Applications]\n"
                    + "".join(f"{t}=cranos-open.desktop\n" for t in LINK_TYPES))
+
+    def messages(self, build):
+        """Send the messages of programs to the desktop. Call it after all packages.
+
+        The packages find the service on the session bus. An older builder has no helper or no bus.
+        """
+        daemon, helper = Path("/usr/bin/dbus-daemon"), self._prebuilt("cranos_notify")
+        if not daemon.is_file() or (helper is None and self.prebuilt_dir is not None):
+            return
+        if helper is None:
+            helper = build_notify(build)
+        self.binary(daemon)
+        self.binary(helper, "cranos_notify")
+        self.put(HERE / "bus.conf", "usr/share/cranos/bus.conf")
+        self.write("usr/share/cranos/bus/org.freedesktop.Notifications.service",
+                   "[D-BUS Service]\nName=org.freedesktop.Notifications\nExec=/mnt/cranos_notify\n")
 
     def shared_session(self, programs):
         # Use a guest-local window manager. Neither X11 nor D-Bus connects
@@ -1118,6 +1142,7 @@ def main():
         if args.share:
             image.shared_session(args.share)
         image.open_links(temp)
+        image.messages(temp)
         files = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
         size = files + max(192 << 20, files // 8)
         result = temp / "output"

@@ -180,6 +180,18 @@ A closed program can come back from its kept memory. The desktop gives it the fi
 
 An image from an older builder gets a link as a small page and a file as before. An older desktop refuses the request, so `xdg-open` ends with an error. The [boot test](../scripts/test_guest_links_boot.py) runs three guests with new and old images. It needs KVM with nested AMD SVM. The option `--old-desktop` checks a new image on an older desktop.
 
+## Messages of programs
+
+A program sends a message with `org.freedesktop.Notifications`, for example with `notify-send`. The guest has a session bus for its programs. The daemon of the bus starts with the first program that connects. The service [`cranos_notify`](../scripts/linux_app/cranos_notify.c) starts with the first message. It sends the title, the text and a small picture to the desktop as a [request](../crates/cranos-runtime/src/guest_request.rs).
+
+- The desktop shows its own name for the program. The name in the message has no effect.
+- A banner stays for 7 seconds. A click brings the program to the front and tells it which message the person clicked. At most three banners show at a time.
+- The bell in the menu bar opens the list. It keeps the last 60 messages of programs and of CranOS. One program can have 20 of them. The list lives until the next start of CranOS.
+- A program can send six messages at once and then one every two seconds. A title has at most 100 letters and a text 500. Marks, control characters and letters that change the direction of a line go away. An address in a text is plain text.
+- The switch **Show messages** of a container in **Containers & Storage** turns the banners off. The messages stay in the list.
+
+An image from an older builder has no bus, as before. An older desktop refuses the request. The service then ends, so a program that can show its own message does this. The [boot test](../scripts/test_guest_notices_boot.py) covers both. It needs KVM with nested AMD SVM.
+
 ## Public web access
 
 A catalog row can grant web access to one application. A row without the suffix retains loopback access only. The label has no effect on permissions.

@@ -328,6 +328,8 @@ pub struct SystemConfig {
     pub keyboard_layouts: Vec<Layout>,
     pub keyboard_switch: KeyboardSwitch,
     pub containers: Vec<ContainerPref>,
+    /// Containers whose messages get no banner.
+    pub muted: Vec<String>,
     pub intents: Vec<IntentBinding>,
     pub boot_apps: Vec<BootApp>,
     pub displays: Vec<DisplayOutputPref>,
@@ -440,6 +442,26 @@ impl SystemConfig {
         let before = self.containers.len();
         self.containers.retain(|c| c.key != key);
         Ok(self.containers.len() != before)
+    }
+
+    pub fn is_muted(&self, key: &str) -> bool {
+        self.muted.iter().any(|k| k == key)
+    }
+
+    pub fn set_muted(&mut self, key: &str, muted: bool) -> Result<(), &'static str> {
+        if !valid_container_key(key) {
+            return Err("invalid container config key");
+        }
+        self.muted.retain(|k| k != key);
+        let line_start = format!("notices.{key}=");
+        self.unknown.retain(|line| !line.trim_start().starts_with(&line_start));
+        if muted {
+            if self.muted.len() >= MAX_CONTAINER_PREFS {
+                return Err("too many container preferences");
+            }
+            self.muted.push(String::from(key));
+        }
+        Ok(())
     }
 
     pub fn intent_binding(&self, media: MediaType, verb: IntentVerb) -> Option<&IntentTarget> {
@@ -750,6 +772,9 @@ impl SystemConfig {
                 pref.persistence.as_str()
             ));
         }
+        for key in &self.muted {
+            body.push_str(&format!("notices.{key}=off\n"));
+        }
         for (i, binding) in self.intents.iter().enumerate() {
             if self.intents[..i]
                 .iter()
@@ -959,6 +984,12 @@ impl SystemConfig {
                         key: String::from(ckey),
                         persistence: mode,
                     });
+                }
+                _ if key.starts_with("notices.") => {
+                    let ckey = &key["notices.".len()..];
+                    if value != "off" || cfg.set_muted(ckey, true).is_err() {
+                        cfg.unknown.push(String::from(raw_line));
+                    }
                 }
                 _ if key.starts_with("intent.") => {
                     let rest = &key["intent.".len()..];

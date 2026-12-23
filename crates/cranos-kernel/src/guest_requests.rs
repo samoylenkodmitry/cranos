@@ -7,6 +7,7 @@ use cranos_runtime::guest_request::{
     ANSWER_NOT_ALLOWED, ANSWER_UNKNOWN, FIELD_ADDRESS, Frame, KIND_LINK, LinkDesk, LinkRequest,
 };
 use cranos_runtime::intent::IntentTarget;
+use cranos_runtime::notices::{Door, Request};
 use cranos_runtime::surface::Binding;
 
 use crate::cpu::now_nanos;
@@ -14,12 +15,19 @@ use crate::sync::SpinMutex;
 
 static LINKS: SpinMutex<LinkDesk> = SpinMutex::new(LinkDesk::new());
 static LINK_WAITS: AtomicBool = AtomicBool::new(false);
+static NOTICES: SpinMutex<Door> = SpinMutex::new(Door::new());
+static NOTICE_WAITS: AtomicBool = AtomicBool::new(false);
 
 /// Takes a frame of a guest and returns the answer for it.
 pub fn receive(id: Binding, raw: &[u8]) -> u64 {
     match Frame::decode(raw) {
         Ok(frame) if frame.kind == KIND_LINK => receive_link(id, &frame),
-        _ => ANSWER_UNKNOWN,
+        Ok(frame) => {
+            let answer = NOTICES.lock().receive(id, &frame, now_nanos());
+            NOTICE_WAITS.store(true, Ordering::Release);
+            answer
+        }
+        Err(_) => ANSWER_UNKNOWN,
     }
 }
 
@@ -42,6 +50,18 @@ pub fn take_link() -> Option<LinkRequest> {
     let next = LINKS.lock().take();
     if next.is_some() {
         LINK_WAITS.store(true, Ordering::Release);
+    }
+    next
+}
+
+/// Returns the next request about a message.
+pub fn take_notice() -> Option<Request> {
+    if !NOTICE_WAITS.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let next = NOTICES.lock().take();
+    if next.is_some() {
+        NOTICE_WAITS.store(true, Ordering::Release);
     }
     next
 }

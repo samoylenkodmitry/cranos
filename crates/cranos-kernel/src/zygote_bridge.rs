@@ -283,6 +283,13 @@ pub fn app_label_for_launch(binding: Binding, launch_id: u32) -> Option<String> 
         .map(String::from)
 }
 
+/// Returns the labels of all applications in a Zygote session.
+pub fn app_labels(binding: Binding) -> Vec<String> {
+    let guard = GROUPS.lock();
+    let apps = guard.iter().find(|g| g.binding == binding).map(|g| g.table.apps());
+    apps.unwrap_or_default().iter().map(|a| a.label.clone()).collect()
+}
+
 /// Enqueues a `<50 ms` Zygote `fork()` spawn pinned to the exact running `host_binding`,
 /// re-verifying readiness and `host_caps` under lock so a host restart between grant minting
 /// and enqueue never delivers to a replacement VM or mismatched policy.

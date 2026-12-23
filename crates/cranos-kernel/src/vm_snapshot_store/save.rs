@@ -217,7 +217,6 @@ async fn write(copy: Copy) -> Result<(), String> {
 struct Output {
     number: u64,
     disk: nvme::OpenDisk,
-    running: Option<nvme::Job>,
 }
 
 impl Output {
@@ -225,7 +224,7 @@ impl Output {
         let limit = now_nanos() + OPEN_LIMIT_NS;
         loop {
             if let Some(store) = ensure_store_open(&mut STORE.lock()) {
-                return Ok(Self { number: store.number, disk: store.disk, running: None });
+                return Ok(Self { number: store.number, disk: store.disk });
             }
             if NEXT_PROBE.load(Ordering::Acquire) == NEVER || now_nanos() >= limit {
                 return Err(format!("{STORE_FILE_PATH} unavailable"));
@@ -251,42 +250,23 @@ impl Output {
         Ok(value)
     }
 
-    /// Starts to write `data` after the end of the last write. The next step ends it.
     async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {
-        self.finish().await?;
         let ranges = self
             .store(|store| store.translate_slices(at, data.len()))?
             .ok_or("snapshot store write out of extent bounds")?;
-        self.run(nvme::Job::write(self.disk, ranges, data))?;
-        checkpoint().await;
-        Ok(())
+        self.command(nvme::Job::write(self.disk, ranges, data)).await
     }
 
     async fn flush(&mut self) -> Result<(), String> {
-        self.finish().await?;
-        self.run(nvme::Job::flush(self.disk))?;
-        self.finish().await
+        self.command(nvme::Job::flush(self.disk)).await
     }
 
-    fn run(&mut self, job: nvme::Job) -> Result<(), String> {
+    async fn command(&mut self, job: nvme::Job) -> Result<(), String> {
         let mut job = job.without_wait();
-        match job.poll() {
-            Some(done) => self.ended(done),
-            None => {
-                self.running = Some(job);
-                Ok(())
-            }
-        }
-    }
-
-    async fn finish(&mut self) -> Result<(), String> {
-        let Some(mut job) = self.running.take() else { return Ok(()) };
-        let done = poll_fn(|_| job.poll().map_or(Poll::Pending, Poll::Ready)).await;
-        self.ended(done)
-    }
-
-    fn ended(&mut self, (disk, result): (nvme::OpenDisk, Result<Vec<u8>, &'static str>)) -> Result<(), String> {
+        let (disk, result) = poll_fn(|_| job.poll().map_or(Poll::Pending, Poll::Ready)).await;
         self.disk = disk;
+        // The drive takes one command at a time. In this pass the running programs can use it.
+        checkpoint().await;
         result.map(drop).map_err(|error| format!("write CRANDSK2: {error}"))
     }
 }

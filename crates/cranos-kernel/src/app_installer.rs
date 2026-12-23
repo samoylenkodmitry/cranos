@@ -17,8 +17,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::app_model::{
-    ContainerProfile, ContainerTarget, install_target, joins_container, matches_linux_install,
+    ContainerProfile, ContainerTarget, add_app_to_container, install_target, joins_container,
+    matches_linux_install,
 };
+use cranos_runtime::system_config::LaunchPersistence;
 use cranos_runtime::installer::{
     BuilderCapabilities, BuilderPresence, CancelDecision, ExitDecision, InstallLifecycle,
     InstallStage, StorageWait, StorageWaitStep, TargetChoice, aur_question, display_disk_path,
@@ -547,7 +549,12 @@ fn compute_install_block_reason(
     let profiles = crate::app_registry::snapshot().0;
     let target = match target_container {
         Some(wanted) => match install_target(&profiles, wanted) {
-            Ok(profile) => Some(profile.clone()),
+            Ok(profile) => {
+                if let Err(reason) = profile.check_can_add_app() {
+                    return Some(reason);
+                }
+                Some(profile.clone())
+            }
             Err(reason) => return Some(reason),
         },
         None => None,
@@ -650,10 +657,10 @@ pub fn target_note(target: &ContainerProfile, profiles: &[ContainerProfile]) -> 
     if !others.is_empty() {
         note.push_str(&format!(" The image is also used by {}.", others.join(", ")));
     }
-    if !target.shared {
-        note.push_str(" The application gets its own session and its own home.");
-    } else if target.home_dir.is_some() {
-        note.push_str(" The applications of this container use one home.");
+    if target.persistence == LaunchPersistence::Saved && target.home_dir.is_some() {
+        note.push_str(" The applications of this container share one session and one home.");
+    } else if target.persistence == LaunchPersistence::Temporary && target.mounts.is_empty() {
+        note.push_str(" The applications of this container share one session.");
     }
     if STATE
         .lock()
@@ -886,7 +893,7 @@ pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
         Some(wanted) => Some(install_target(&crate::app_registry::snapshot().0, wanted)?.clone()),
         None => None,
     };
-    let added = target.as_ref().map(|t| t.added_entry("app", "App", &homes_dir())).transpose()?;
+    let added = target.as_ref().map(|t| t.added_entry("app", "App")).transpose()?;
     let image = target.as_ref().map_or_else(|| package_image(&opts.package), |t| t.image.clone());
     let used = plan_install(&live_window::catalog(), &image, added.as_ref())?;
     // A new build keeps the packages of an image that a container uses.
@@ -1247,31 +1254,61 @@ fn finish_install(active: &ActiveInstall) -> Result<String, String> {
         program => {
             let label = receipt["label"].as_str().unwrap_or(&opts.package);
             let (program, label) = package_app(&opts.package, program, label)?;
-            let entry = match target {
-                Some(target) => target.added_entry(&program, &label, &homes_dir())?,
-                None => new_entry(opts, image, &program, &label)?,
+            let new_container_entry = match target {
+                Some(target) => {
+                    target.check_can_add_app()?;
+                    None
+                }
+                None => Some(new_entry(opts, image, &program, &label)?),
             };
-            Some((program, entry))
+            Some((program, label, new_container_entry))
         }
     };
-    if let Some((_, entry)) = &app {
-        // A full catalog must stop the install before the image changes.
+    if let Some((program, label, entry)) = &app {
+        // A full catalog or conflict must stop the install before the image changes.
         let mut next = live_window::catalog().to_vec();
-        register_install(&mut next, entry.clone());
+        match target {
+            Some(target) => {
+                let saved = system_config::snapshot();
+                add_app_to_container(&mut next, &saved, target, program, label)?;
+            }
+            None => {
+                if let Some(entry) = entry {
+                    register_install(&mut next, entry.clone());
+                }
+            }
+        }
         format_catalog(&next).map_err(|e| format!("LINUX.CFG cannot take the new entry: {e}"))?;
     }
     // The new image has the programs of all entries that use the old one. The entries work before
     // and after the move, so a power loss needs no repair.
     folder.publish(&format!("{image}.img"), &image_path(out_vol, image))?;
-    let Some((program, entry)) = app else {
+    let Some((program, label, entry)) = app else {
         return Ok(format!("Added '{}' to {image}.img. It has no application of its own.", opts.package));
     };
-    let done = system_config::register_installed_entry(entry)
-        .map_err(|e| format!("Built '{image}.img' but LINUX.CFG update failed: {e}"))?;
-    if let Some(target) = target.as_ref().filter(|t| t.shared) {
-        join_container(target, &program, matches!(done, InstalledEntry::Added(_)))
-            .map_err(|e| format!("'{program}' is not in the container '{}' yet: {e}. Install again.", target.label))?;
-    }
+    let done = match target {
+        Some(target) => {
+            let added = system_config::register_installed_in_container(target, &program, &label)
+                .map_err(|e| format!("Built '{image}.img' but LINUX.CFG update failed: {e}"))?;
+            join_container_profile(
+                &added.profile_id,
+                &target.image,
+                &program,
+                matches!(added.installed, InstalledEntry::Added(_)),
+            )
+            .map_err(|e| {
+                format!(
+                    "'{program}' is not in the container '{}' yet: {e}. Install again.",
+                    target.label
+                )
+            })?;
+            added.installed
+        }
+        None => system_config::register_installed_entry(
+            entry.expect("new container install must construct a catalog entry"),
+        )
+        .map_err(|e| format!("Built '{image}.img' but LINUX.CFG update failed: {e}"))?,
+    };
     // The author of an AUR package chooses the label.
     let from = match opts.source {
         PackageSource::Aur => format!(" from the AUR package {}", opts.package),
@@ -1329,12 +1366,17 @@ fn remove_install_folders(out_vol: &str) {
     }
 }
 
-/// Assigns the application to a shared container. The catalog names a container after its image and
-/// group, so a container with a name from the user needs a saved choice.
-fn join_container(target: &ContainerProfile, program: &str, added: bool) -> Result<(), String> {
-    let assigned = ContainerTarget::Assigned(target.id.clone());
+/// Assigns the application to its container profile. The catalog names a container after its
+/// image and group, so a container with a custom profile ID needs a saved choice.
+fn join_container_profile(
+    profile_id: &str,
+    image: &str,
+    program: &str,
+    added: bool,
+) -> Result<(), String> {
+    let assigned = ContainerTarget::Assigned(String::from(profile_id));
     let Some(mut app) =
-        crate::app_registry::snapshot().1.into_iter().find(|a| matches_linux_install(a, &target.image, program))
+        crate::app_registry::snapshot().1.into_iter().find(|a| matches_linux_install(a, image, program))
     else {
         return Err(format!("the launcher has no entry for {program}"));
     };

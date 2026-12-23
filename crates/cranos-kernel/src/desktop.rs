@@ -528,10 +528,16 @@ impl DesktopState {
         self.focus_gen = self.focus_gen.wrapping_add(1).max(1);
     }
 
-    /// True when no other window covers `state`. The built-in windows, the guest windows and the
-    /// application windows each remember their own focus, so more than one can claim it.
-    pub fn in_front(&self, state: cranpose::WindowState) -> bool {
-        self.active_native_window.is_none_or(|front| front == state)
+    /// True when the title bar of `state` has the colors of the active window.
+    ///
+    /// The built-in windows, the guest windows and the application windows each remember their own
+    /// focus, so more than one can claim it. Only the front window shows it. An open menu or
+    /// panel takes the keyboard from a guest, and the window behind it stays the active one.
+    pub fn shows_active(&self, state: cranpose::WindowState, focused: bool) -> bool {
+        match self.active_native_window {
+            Some(front) => front == state && (focused || self.has_popover()),
+            None => focused,
+        }
     }
 
     pub fn sync_active_native_window(

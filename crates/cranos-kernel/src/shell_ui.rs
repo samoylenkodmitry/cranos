@@ -130,10 +130,14 @@ enum Front {
 
 impl Front {
     fn of(s: &UiShared) -> Self {
-        if let Some((_, label, _)) = crate::live_window::v2_focused_label() {
+        let d = &s.desktop;
+        let guest = d
+            .active_native_window
+            .and_then(crate::live_window::v2_host_id_for_state)
+            .and_then(crate::live_window::v2_app_label);
+        if let Some((label, _)) = guest {
             return Self::Guest(label);
         }
-        let d = &s.desktop;
         let top_builtin = d
             .active_native_window
             .is_none_or(|state| crate::desktop_apps::builtin_app_of(state).is_some());

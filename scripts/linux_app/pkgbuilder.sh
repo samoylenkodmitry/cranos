@@ -1,9 +1,11 @@
 #!/bin/bash
 # Disposable in-CranOS Arch Linux Official & AUR container packager.
-# Reads /host/esp/CRANINST.JSN (or CRANOS_OPEN_FILE), installs the requested
-# package into a writable /tmp/sysroot via pacman --root, packages <image>.img
-# via arch_pkg.py --sysroot --prebuilt-dir /mnt/prebuilt into /host/cranos/,
-# and writes CRANINST.OK so CranOS hot-registers the new app into LINUX.CFG.
+# Reads the job from CRANOS_OPEN_FILE, installs the requested package into a
+# writable /tmp/sysroot via pacman --root and packages <image>.img via
+# arch_pkg.py --sysroot --prebuilt-dir /mnt/prebuilt. /host/pkgout receives the
+# image and CRANINST.OK. It is an empty folder. CranOS checks both files, moves
+# the image into place and adds the app to LINUX.CFG. An older CranOS mounts the
+# folder of all images there.
 set -euo pipefail
 
 if [[ -n ${CRANOS_IMAGES_OUT:-} ]]; then
@@ -75,6 +77,11 @@ print("1" if j.get("gpu_in_use") else "0")
 print(j.get("image") or "")
 print("1" if j.get("add") else "0")
 print(" ".join(j.get("programs") or filter(None, [j.get("program")])))
+# A new CranOS sends the package list of the installed image, or null for an image without a list.
+print("1" if "installed" in j else "0")
+if j.get("installed") is not None:
+    with open("/tmp/cranos-installed", "w", encoding="utf-8") as f:
+        f.write(j["installed"])
 PY
 )"
 readarray -t JOB <<< "$JOB_OUT"
@@ -107,7 +114,8 @@ if [[ $GPU_IN_USE == 1 && ! -d /mnt/venus ]]; then
 fi
 
 PACKAGES="/tmp/cranos-packages"
-PLAN=("$OUT_DIR/$IMG_NAME.img" "$PKG" "$SOURCE" "${PROGRAMS[@]}")
+PLAN=("$PKG" "$SOURCE" "${PROGRAMS[@]}")
+if [[ ${JOB[10]:-0} == 1 ]]; then PLAN=(/tmp/cranos-installed "${PLAN[@]}" --list); else PLAN=("$OUT_DIR/$IMG_NAME.img" "${PLAN[@]}"); fi
 if [[ $ADD == 1 ]]; then PLAN+=(--add); fi
 if ! python3 -B /mnt/image_packages.py "${PLAN[@]}" >"$PACKAGES" 2>/tmp/cranos-plan-error; then
     write_receipt 0 "$PKG" "" "" "" "$(tail -n 1 /tmp/cranos-plan-error | cut -c1-400)"
@@ -115,9 +123,11 @@ if ! python3 -B /mnt/image_packages.py "${PLAN[@]}" >"$PACKAGES" 2>/tmp/cranos-p
 fi
 
 serial_log "starting $PKG ($SOURCE, out=$OUT_DIR, image=$IMG_NAME, add=$ADD)"
-exec >>"$LOG_FILE" 2>&1
+exec 3>&2 >>"$LOG_FILE" 2>&1
 
-trap 'rc=$?; if [[ $rc != 0 ]]; then tail -n 12 "$LOG_FILE" >/dev/ttyS0 2>/dev/null || true; cp -f "$LOG_FILE" "$OUT_DIR/pkgbuilder.log" 2>/dev/null || true; reason="${FAIL_REASON:-build exited with status $rc (see pkgbuilder.log)}"; serial_log "failed rc=$rc: $reason"; write_receipt 0 "$PKG" "" "" "" "$reason"; fi' EXIT
+# The folder of the job ends with the install. The host log gets the end of this log.
+last_line() { grep -v '^[[:space:]]*$' "$LOG_FILE" | tail -n 1 | tr -cd '\40-\176' | cut -c1-400 || true; }
+trap 'rc=$?; if [[ $rc != 0 ]]; then tail -n 12 "$LOG_FILE" >&3 || true; reason="${FAIL_REASON:-$(last_line)}"; reason="${reason:-the build exited with status $rc}"; serial_log "failed rc=$rc: $reason"; write_receipt 0 "$PKG" "" "" "" "$reason"; fi' EXIT
 
 SYSROOT="/tmp/sysroot"
 PKGCACHE="/tmp/pkgcache"
@@ -163,7 +173,7 @@ run_pacman() {
     fi
     FAIL_REASON="$(sed -n 's/^\(.*\[Y\/n\] \)\{0,1\}error: //p' "$LOG_FILE" | tail -n 2 | tr '\n' ';' \
         | tr -cd '\40-\176' | sed 's/;$//; s/;/; /g' | cut -c1-400)"
-    FAIL_REASON="pacman: ${FAIL_REASON:-failed without an error message (see pkgbuilder.log)}"
+    FAIL_REASON="pacman: ${FAIL_REASON:-failed without an error message}"
     return 1
 }
 

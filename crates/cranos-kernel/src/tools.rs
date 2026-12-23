@@ -3026,14 +3026,13 @@ pub fn start_guest_with_file_and_mounts(
     start_guest_inner(entry, temporary, open_file, None, extra_mounts, None)
 }
 
-/// Starts the package builder with its job. The image that it builds stays reserved until the guest
-/// ends.
+/// Starts the package builder with its job. The guest holds `running` until it ends.
 pub fn start_builder_guest(
     target: cranos_runtime::linux_app::Entry,
     job: (String, Vec<u8>),
-    replaces: crate::svm_mmio::ImageReplacement,
+    running: crate::app_installer::BuilderRun,
 ) -> String {
-    start_entry(target, true, Some(job), None, Some(replaces))
+    start_entry(target, true, Some(job), None, Some(running))
 }
 
 /// Launches a synthesized [`cranos_runtime::linux_app::Entry`] tagged with its resolved
@@ -3151,7 +3150,7 @@ fn start_entry(
     temporary: bool,
     open_file: Option<(String, Vec<u8>)>,
     profile_id: Option<String>,
-    replaces: Option<crate::svm_mmio::ImageReplacement>,
+    builder: Option<crate::app_installer::BuilderRun>,
 ) -> String {
     if temporary {
         target.home = None;
@@ -3203,7 +3202,7 @@ fn start_entry(
     let surface = lease.0.surface;
     let result = slot.start(|| {
         (id, async move {
-            let _replaces = replaces;
+            let _builder = builder;
             let handoff = open_file
                 .as_ref()
                 .map(|(rel, bytes)| crate::svm::OpenHandoff::CopiedFile(rel.as_str(), bytes.as_slice()));

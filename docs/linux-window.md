@@ -42,7 +42,7 @@ The [launcher](../scripts/linux_app/launch.sh) replaces the initramfs root with 
 
 ### Installing a package inside CranOS
 
-The App Installer runs [pkgbuilder.sh](../scripts/linux_app/pkgbuilder.sh) in a disposable guest. The guest downloads the package with pacman and writes the new image to the CranOS volume. Build its image on an x86-64 Arch Linux machine. The builder also needs fakeroot and the archlinux-keyring package.
+The App Installer runs [pkgbuilder.sh](../scripts/linux_app/pkgbuilder.sh) in a disposable guest. The guest downloads the package with pacman and builds the new image. Build its image on an x86-64 Arch Linux machine. The builder also needs fakeroot and the archlinux-keyring package.
 
 ```sh
 python3 scripts/linux_app/build_pkgbuilder.py --out dist/linux/pkgbuilder --krel 6.18.65-1-lts
@@ -52,7 +52,15 @@ pacman requires a valid Arch signature on every downloaded package. Arch does no
 
 The image is the only source of keys. A package from a new Arch packager fails with `required key missing from keyring` until you rebuild `pkgbuilder.img` with a current archlinux-keyring package.
 
-The App Installer can add a package to a container that it built earlier. Each image holds a list of its packages in `/cran-packages-v1`. The installer builds all of them again together with the new one, so every package of the container gets its current version. An image from an older installer has no list. Install its own package again first.
+The builder guest reaches the internet and one empty folder, `/<volume>/cranos/images/job-<number>`. It cannot read the volumes, the boot partition or another image. CranOS takes the result after the guest ends:
+
+- It reads the receipt `CRANINST.OK`. The program must be a plain name, because a catalog row can also hold rights.
+- It writes the new image to the disk and moves it over the old one. No application starts from this image between the start of the install and its catalog entry.
+- It adds the entry to `LINUX.CFG` and removes each `job-` folder, also one from an install that a power loss stopped. A folder with more than 4096 files stays. The kernel log names it.
+
+The new image has the programs of each entry that used the old one. The entries therefore work before and after the move.
+
+The App Installer can add a package to a container that it built earlier. Each image holds a list of its packages in `/cran-packages-v1`. The installer builds all of them again together with the new one, so every package of the container gets its current version. CranOS reads the list and sends it with the job. A `pkgbuilder.img` without `/cran-install-list-v1` can only build new containers. An image from an older installer has no list. Install its own package again first.
 
 - The new application gets the settings of the container. It starts in a separate guest with its own home folder.
 - In a container with a share group and a home folder, the applications use one home. See [one home for a group](#one-home-for-a-group).

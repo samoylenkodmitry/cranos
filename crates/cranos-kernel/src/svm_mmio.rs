@@ -373,10 +373,6 @@ impl ImageReplacement {
     pub fn id(&self) -> u64 {
         self.0
     }
-
-    pub fn is_running(id: u64) -> bool {
-        IMAGES.lock().is_replacing(id)
-    }
 }
 
 impl Drop for ImageReplacement {

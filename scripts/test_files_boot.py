@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import time
+from urllib.parse import quote
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
@@ -60,6 +61,12 @@ def exercise(port, capture):
     print("PASS A double click opens a folder, and the history goes both ways", flush=True)
 
     # One click selects a file and shows its text. The arrow keys move the selection.
+    open_row("EFI")
+    wait(lambda: folders() == ["Boot Volume", "EFI"], "the folder does not open")
+    open_row(next(name for name in names() if name.lower() == "cranos"))
+    wait(lambda: "NOTE.TXT" in names(), "the folder of CranOS does not open")
+    place = folders()
+    path = "/esp0/" + "/".join(place[1:]) + "/NOTE.TXT"
     d.press(tag="files:item:NOTE.TXT")
     wait(lambda: "files:open" in shown() and any("walrus" in c["label"] for c in d.controls()), "no preview")
     d.screen("files-preview")
@@ -79,7 +86,7 @@ def exercise(port, capture):
 
     # The app for a kind of file is a choice of the user, and the standard app returns.
     def default():
-        return d.get("/intents?path=%2Fesp0%2FNOTE.TXT")["default"]
+        return d.get("/intents?path=" + quote(path, safe=""))["default"]
 
     before = default()
     d.press(tag="files:open-with")
@@ -104,7 +111,7 @@ def exercise(port, capture):
     key("Escape")
     wait(lambda: "files:hit:0" in shown(), "Escape does not return to the matches")
     key("Escape")
-    wait(lambda: "files:item:EFI" in shown(), "Escape does not return to the folder")
+    wait(lambda: "files:item:NOTE.TXT" in shown(), "Escape does not return to the folder")
     print("PASS The search builds its index and opens a match", flush=True)
 
     # Hidden files stay hidden until the menu shows them.
@@ -114,7 +121,7 @@ def exercise(port, capture):
     d.press(tag="files:place:ram")
     wait(lambda: folders() == ["Memory"], "no memory disk")
     d.press(tag="files:back")
-    wait(lambda: folders() == ["Boot Volume"], "back does not leave the memory disk")
+    wait(lambda: folders() == place, "back does not leave the memory disk")
     print("PASS Places, menu and history work together", flush=True)
 
 

@@ -73,40 +73,6 @@ const AX200_CANDIDATE_NAMES: &[&str] = &[
     "iwlwifi-cc-a0-50.ucode",
 ];
 
-fn decompress_zstd(raw: &[u8]) -> Result<Vec<u8>, String> {
-    let mut dec = ruzstd::decoding::FrameDecoder::new();
-    let mut src = raw;
-    dec.init(&mut src)
-        .map_err(|e| format!("zstd init failed: {e:?}"))?;
-    let mut out = Vec::with_capacity((raw.len() * 3).min(MAX_DECOMPRESSED_BYTES));
-    let mut scratch = vec![0u8; 65536];
-    loop {
-        if !dec.is_finished() {
-            dec.decode_blocks(
-                &mut src,
-                ruzstd::decoding::BlockDecodingStrategy::UptoBytes(65536),
-            )
-            .map_err(|e| format!("zstd decode failed: {e:?}"))?;
-        }
-        while dec.can_collect() > 0 {
-            let want = dec.can_collect().min(scratch.len());
-            let got = ruzstd::io_nostd::Read::read(&mut dec, &mut scratch[..want])
-                .map_err(|e| format!("zstd read failed: {e:?}"))?;
-            if got == 0 {
-                break;
-            }
-            if out.len().saturating_add(got) > MAX_DECOMPRESSED_BYTES {
-                return Err(String::from("decompressed firmware exceeds size limit"));
-            }
-            out.extend_from_slice(&scratch[..got]);
-        }
-        if dec.is_finished() && dec.can_collect() == 0 {
-            break;
-        }
-    }
-    Ok(out)
-}
-
 const EXT4_FIRMWARE_DIRS: &[&str] = &[
     "/usr/lib/firmware/intel/iwlwifi",
     "/usr/lib/firmware",
@@ -114,39 +80,183 @@ const EXT4_FIRMWARE_DIRS: &[&str] = &[
     "/lib/firmware",
 ];
 
-fn read_candidate_bytes() -> Result<(String, Vec<u8>), String> {
+fn read_candidate_source() -> Option<CandidateFirmware> {
     for base in AX200_CANDIDATE_NAMES {
         for dir in EXT4_FIRMWARE_DIRS {
             let ext4_zst = format!("{dir}/{base}.zst");
             if let Ok(compressed) = ext4::read_file_all(&ext4_zst, MAX_FIRMWARE_FILE_BYTES) {
-                let plain = decompress_zstd(&compressed)?;
-                return Ok((format!("{base}.zst"), plain));
+                return Some(CandidateFirmware::Compressed {
+                    source_name: format!("{base}.zst"),
+                    data: compressed,
+                });
             }
             let ext4_raw = format!("{dir}/{base}");
             if let Ok(plain) = ext4::read_file_all(&ext4_raw, MAX_FIRMWARE_FILE_BYTES) {
-                return Ok((String::from(*base), plain));
+                return Some(CandidateFirmware::Plain {
+                    source_name: String::from(*base),
+                    data: plain,
+                });
             }
         }
     }
     for base in AX200_CANDIDATE_NAMES {
         let esp_raw = format!("/esp/EFI/cranos/{base}");
         if let Ok(plain) = fat32::read_file(&esp_raw, MAX_FIRMWARE_FILE_BYTES) {
-            return Ok((String::from(*base), plain));
+            return Some(CandidateFirmware::Plain {
+                source_name: String::from(*base),
+                data: plain,
+            });
         }
         let esp_zst = format!("/esp/EFI/cranos/{base}.zst");
         if let Ok(compressed) = fat32::read_file(&esp_zst, MAX_FIRMWARE_FILE_BYTES) {
-            let plain = decompress_zstd(&compressed)?;
-            return Ok((format!("{base}.zst"), plain));
+            return Some(CandidateFirmware::Compressed {
+                source_name: format!("{base}.zst"),
+                data: compressed,
+            });
         }
     }
-    Err(String::from(
-        "no iwlwifi-cc-a0-*.ucode[.zst] firmware found on ext4 or ESP",
-    ))
+    None
 }
 
-pub fn load_ax200_firmware() -> Result<ParsedFirmware, String> {
-    let (source_name, raw) = read_candidate_bytes()?;
-    parse_tlv_firmware(source_name, &raw)
+enum CandidateFirmware {
+    Plain { source_name: String, data: Vec<u8> },
+    Compressed { source_name: String, data: Vec<u8> },
+}
+
+pub enum FirmwareLoadProgress {
+    Deferred,
+    More,
+    Ready(ParsedFirmware),
+}
+
+enum LoaderStage {
+    Locate,
+    Deferred,
+    Decompressing {
+        source_name: String,
+        compressed: Vec<u8>,
+        cursor: usize,
+        dec: ruzstd::decoding::FrameDecoder,
+        out: Vec<u8>,
+        scratch: Vec<u8>,
+    },
+    Done,
+}
+
+/// Incremental AX200 firmware loader that decodes zstd blocks in bounded slices
+/// so the desktop loop never stalls during boot.
+pub struct IncrementalFirmwareLoader {
+    stage: LoaderStage,
+}
+
+impl IncrementalFirmwareLoader {
+    pub fn new() -> Self {
+        Self {
+            stage: LoaderStage::Locate,
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        now_ns: impl Fn() -> u64,
+        budget_ns: u64,
+        volumes_ready: bool,
+    ) -> Result<FirmwareLoadProgress, String> {
+        let stage = core::mem::replace(&mut self.stage, LoaderStage::Done);
+        match stage {
+            LoaderStage::Locate => match read_candidate_source() {
+                None if !volumes_ready => {
+                    self.stage = LoaderStage::Deferred;
+                    Ok(FirmwareLoadProgress::Deferred)
+                }
+                None => Err(String::from(
+                    "no iwlwifi-cc-a0-*.ucode[.zst] firmware found on ext4 or ESP",
+                )),
+                Some(CandidateFirmware::Plain { source_name, data }) => {
+                    let parsed = parse_tlv_firmware(source_name, &data)?;
+                    Ok(FirmwareLoadProgress::Ready(parsed))
+                }
+                Some(CandidateFirmware::Compressed { source_name, data }) => {
+                    let mut dec = ruzstd::decoding::FrameDecoder::new();
+                    let mut src = data.as_slice();
+                    dec.init(&mut src)
+                        .map_err(|e| format!("zstd init failed: {e:?}"))?;
+                    let cursor = data.len() - src.len();
+                    let out = Vec::with_capacity((data.len() * 3).min(MAX_DECOMPRESSED_BYTES));
+                    let scratch = vec![0u8; 65536];
+                    self.stage = LoaderStage::Decompressing {
+                        source_name,
+                        compressed: data,
+                        cursor,
+                        dec,
+                        out,
+                        scratch,
+                    };
+                    Ok(FirmwareLoadProgress::More)
+                }
+            },
+            LoaderStage::Deferred => {
+                if !volumes_ready {
+                    self.stage = LoaderStage::Deferred;
+                    return Ok(FirmwareLoadProgress::Deferred);
+                }
+                self.stage = LoaderStage::Locate;
+                self.step(now_ns, budget_ns, true)
+            }
+            LoaderStage::Decompressing {
+                source_name,
+                compressed,
+                mut cursor,
+                mut dec,
+                mut out,
+                mut scratch,
+            } => {
+                let start = now_ns();
+                loop {
+                    if !dec.is_finished() {
+                        if cursor >= compressed.len() {
+                            return Err(String::from("truncated zstd firmware stream"));
+                        }
+                        let mut src = &compressed[cursor..];
+                        dec.decode_blocks(
+                            &mut src,
+                            ruzstd::decoding::BlockDecodingStrategy::UptoBytes(65536),
+                        )
+                        .map_err(|e| format!("zstd decode failed: {e:?}"))?;
+                        cursor = compressed.len() - src.len();
+                    }
+                    while dec.can_collect() > 0 {
+                        let want = dec.can_collect().min(scratch.len());
+                        let got = ruzstd::io_nostd::Read::read(&mut dec, &mut scratch[..want])
+                            .map_err(|e| format!("zstd read failed: {e:?}"))?;
+                        if got == 0 {
+                            break;
+                        }
+                        if out.len().saturating_add(got) > MAX_DECOMPRESSED_BYTES {
+                            return Err(String::from("decompressed firmware exceeds size limit"));
+                        }
+                        out.extend_from_slice(&scratch[..got]);
+                    }
+                    if dec.is_finished() && dec.can_collect() == 0 {
+                        let parsed = parse_tlv_firmware(source_name, &out)?;
+                        return Ok(FirmwareLoadProgress::Ready(parsed));
+                    }
+                    if now_ns().saturating_sub(start) >= budget_ns {
+                        self.stage = LoaderStage::Decompressing {
+                            source_name,
+                            compressed,
+                            cursor,
+                            dec,
+                            out,
+                            scratch,
+                        };
+                        return Ok(FirmwareLoadProgress::More);
+                    }
+                }
+            }
+            LoaderStage::Done => Err(String::from("firmware loader already finished")),
+        }
+    }
 }
 
 pub fn parse_tlv_firmware(source_name: String, raw: &[u8]) -> Result<ParsedFirmware, String> {

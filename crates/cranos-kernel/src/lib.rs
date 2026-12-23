@@ -4134,7 +4134,7 @@ fn kernel_main(
                 continue;
             }
             if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev {
-                if (key == KeyCode::Delete && ctrl && alt) || key == KeyCode::F10 {
+                if key == KeyCode::Delete && ctrl && alt {
                     shared.borrow_mut().actions.push(UiAction::Reboot);
                     input_triggered_render = true;
                     continue;

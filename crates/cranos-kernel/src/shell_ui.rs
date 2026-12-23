@@ -644,7 +644,7 @@ fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem
             .checked(task.focused);
         windows.push(command.into());
     }
-    for (entry, name) in named_programs() {
+    for (entry, name) in running_programs() {
         let run = act(shared, UiAction::OpenApplication(entry.status.handle));
         let checked = matches!(front, Front::Native(f) if *f == entry.name);
         windows.push(Command::new(name, run).checked(checked).into());
@@ -1431,12 +1431,9 @@ fn guest_name(task: &V2DockTask) -> String {
     }
 }
 
-/// Running programs with names that are unique in the dock.
-fn named_programs() -> Vec<(Entry, String)> {
-    let programs: Vec<Entry> = crate::applications::entries()
-        .into_iter()
-        .filter(|item| item.status.run.is_some())
-        .collect();
+/// Programs with a unique name for each one.
+pub fn named_programs(shown: impl Fn(&Entry) -> bool) -> Vec<(Entry, String)> {
+    let programs: Vec<Entry> = crate::applications::entries().into_iter().filter(shown).collect();
     let names: Vec<String> = programs
         .iter()
         .map(|item| {
@@ -1448,6 +1445,10 @@ fn named_programs() -> Vec<(Entry, String)> {
         })
         .collect();
     programs.into_iter().zip(names).collect()
+}
+
+fn running_programs() -> Vec<(Entry, String)> {
+    named_programs(|item| item.status.run.is_some())
 }
 
 pub fn program_icon(entry: &Entry) -> AppIcon {
@@ -1487,7 +1488,7 @@ impl DockPlan {
     fn of(s: &UiShared) -> Self {
         let d = &s.desktop;
         let mut apps = d.dynamic_dock_apps();
-        let programs = named_programs();
+        let programs = running_programs();
         let guests = crate::live_window::v2_dock_tasks(48);
         let capacity = parts::dock_capacity(d.screen_w - 2.0 * DOCK_MARGIN);
         let anchors = 1 + DAILY_DOCK_APPS.len();

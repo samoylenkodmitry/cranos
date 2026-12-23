@@ -3297,7 +3297,7 @@ impl VmExecState<'_> {
                             let home = match self.window {
                                 Some(Window::Application(_, _, Some(_))) => Some(self.mmio_bus.home_fingerprint()),
                                 Some(Window::Application(id, _, None)) => {
-                                    crate::home_mark::keep(id.surface, exit_after)
+                                    crate::home_mark::keep(id.surface)
                                 }
                                 _ => None,
                             };
@@ -5574,7 +5574,7 @@ pub async fn run_installed_with_handoff(
     };
     let _home_mark = home_folder
         .as_ref()
-        .map(|folder| crate::home_mark::Lease::open(id, folder.clone(), &target.label));
+        .map(|folder| crate::home_mark::Lease::open(id, folder.clone()));
     let (_vfs_ro, initial_grant_path) = if target.vfs_ro
         || target.allow_grants
         || dir_home_target.is_some()

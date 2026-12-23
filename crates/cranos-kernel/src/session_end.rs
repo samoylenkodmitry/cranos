@@ -350,8 +350,8 @@ fn program(guest: Running) -> Program {
     } else if guest.asks_windows || !guest.open || zygote_bridge::is_zygote_host(guest.id) {
         Way::Request
     } else {
-        let copies = crate::home_mark::save_order(guest.id.surface).is_some_and(|order| order.copies());
-        Way::Snapshot { kept: copies && crate::vm_snapshot_store::is_open() }
+        let keeps = crate::home_mark::can_keep(guest.id.surface);
+        Way::Snapshot { kept: keeps && crate::vm_snapshot_store::is_open() }
     };
     // The window of a build belongs to the compiler.
     let id = if guest.app { guest.id.surface } else { COMPILER };

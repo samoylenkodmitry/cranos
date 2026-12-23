@@ -558,6 +558,8 @@ struct Window {
     /// The last poll of the display program in the guest, or the start.
     alive_ns: u64,
     asks: Asks,
+    /// See [`SURFACE_META_RESTORES`].
+    restores: bool,
     /// The display program ends at its next poll.
     ending: bool,
 }
@@ -741,6 +743,8 @@ pub const SURFACE_META_START_MOVE: u64 = 1 << 1;
 pub const SURFACE_META_LAYOUTS: u64 = 1 << 2;
 /// The guest knows the event `CLOSE`. The number of its windows is exact, also zero.
 pub const SURFACE_META_ASKS: u64 = 1 << 3;
+/// The display server shows each window once after the start from saved memory.
+pub const SURFACE_META_RESTORES: u64 = 1 << 4;
 
 /// Live metadata for the currently focused container window, consumed by the Global System Menu Bar.
 #[derive(Clone, Debug)]
@@ -2661,7 +2665,15 @@ pub fn update_surface_meta(id: Binding, flags: u64, active_windows: u32) {
         if (flags & SURFACE_META_ASKS) != 0 {
             w.asks = Asks::AllAtOnce { windows: active_windows };
         }
+        w.restores |= (flags & SURFACE_META_RESTORES) != 0;
     }
+}
+
+/// False for a guest whose own windows come back twice from saved memory.
+pub fn comes_back_whole(surface: u64) -> bool {
+    let slots = windows();
+    let window = slots.items.iter().find(|w| w.channel.id.surface == surface);
+    window.is_some_and(|w| w.restores || w.asks != Asks::EachWindow)
 }
 
 /// Returns `true` when the currently visible foreground guest surface draws its own client-side decorations.
@@ -3275,6 +3287,7 @@ impl Lease {
             v2_keys: GuestKeyboard::new(layouts),
             alive_ns: cpu::now_nanos(),
             asks: Asks::Nothing,
+            restores: false,
             ending: false,
         });
         drop(slots);
@@ -3376,8 +3389,7 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
 /// without a copy quits. Returns true when the window can go away now.
 pub fn close(surface: u64) -> bool {
     end_guest(surface, |id| {
-        let save = crate::home_mark::save_order(surface).is_some_and(|order| order.copies())
-            && crate::home_mark::save(surface, true);
+        let save = crate::home_mark::can_keep(surface) && crate::home_mark::save(surface, true);
         if save {
             let wait = CloseWait::new(crate::cpu::now_nanos(), crate::home_mark::wait_ns());
             let mut closes = PENDING_CLOSES.lock();

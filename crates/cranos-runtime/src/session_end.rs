@@ -134,6 +134,8 @@ enum Stage {
     Asked,
     /// A silent guest has the order to write its files.
     Waking { since: u64 },
+    /// The guest gets a copy of its memory and ends.
+    Keeping { since: u64 },
     Saving { since: u64 },
     Ending { since: u64 },
     Stopped,
@@ -174,8 +176,15 @@ impl Member {
             // The display of such a guest can end before its files are on the disk, so its silence says
             // nothing.
             (Stage::Ending { .. }, _) if consent => (Stage::Saving { since: now }, Step::Write(id)),
-            (Stage::Saving { .. }, _) if consent => (Stage::Stopped, Step::Stop(id)),
-            (Stage::Ending { .. } | Stage::Saving { .. }, _) => return None,
+            (Stage::Keeping { .. } | Stage::Saving { .. }, _) if consent => {
+                (Stage::Stopped, Step::Stop(id))
+            }
+            // CranOS cannot keep the memory after all. The program runs on.
+            (Stage::Keeping { .. }, Way::Snapshot { kept: false }) => {
+                self.stage = Stage::New;
+                return None;
+            }
+            (Stage::Ending { .. } | Stage::Keeping { .. } | Stage::Saving { .. }, _) => return None,
             // The guest answers again and writes its files. From here on only a click ends it.
             (Stage::Waking { since }, _) if !consent && self.program.alive_ns > since => {
                 self.stage = Stage::Saving { since };
@@ -193,9 +202,8 @@ impl Member {
             }
             (_, Way::Request) if consent || closed => (Stage::Ending { since: now }, Step::End(id)),
             (Stage::New, Way::Request) => (Stage::Asked, Step::Ask(id)),
-            (_, Way::Snapshot { kept }) if kept || consent => {
-                (Stage::Saving { since: now }, if kept { Step::Save(id) } else { Step::Write(id) })
-            }
+            (_, Way::Snapshot { kept: true }) => (Stage::Keeping { since: now }, Step::Save(id)),
+            (_, Way::Snapshot { .. }) if consent => (Stage::Saving { since: now }, Step::Write(id)),
             _ => return None,
         };
         self.stage = stage;
@@ -207,7 +215,10 @@ impl Member {
     fn takes_consent(&self, now: u64) -> bool {
         match self.stage {
             Stage::New | Stage::Asked => !self.consent,
-            Stage::Waking { since } | Stage::Ending { since } | Stage::Saving { since } => {
+            Stage::Waking { since }
+            | Stage::Ending { since }
+            | Stage::Keeping { since }
+            | Stage::Saving { since } => {
                 !self.consent && now.saturating_sub(since) >= SLOW_SAVE_NS
             }
             Stage::Stopped => false,
@@ -223,14 +234,15 @@ impl Member {
     fn quit_status(&self, now: u64) -> &'static str {
         match (self.stage, self.program.way) {
             (Stage::Stopped, _) => "It ends now.",
-            (Stage::Ending { since } | Stage::Saving { since }, _)
+            (Stage::Waking { .. }, _) => "It does not answer. It gets time to write its files.",
+            (Stage::Ending { since } | Stage::Keeping { since } | Stage::Saving { since }, _)
                 if now.saturating_sub(since) >= SLOW_SAVE_NS =>
             {
                 "It still saves its files. Without this its last changes are lost."
             }
             (Stage::Ending { .. }, _) => "It saves its work and ends.",
-            (Stage::Saving { .. }, _) => "It saves its files and ends.",
-            _ if self.silent_ns(now) >= SILENT_NS => "It does not answer.",
+            (Stage::Keeping { .. } | Stage::Saving { .. }, _) => "It saves its files and ends.",
+            _ if self.silent_ns >= SILENT_NS => "It does not answer.",
             (_, Way::Request) => {
                 "It has not closed yet. It can wait for your answer in its window."
             }
@@ -244,15 +256,13 @@ impl Member {
         match (self.stage, self.program.way) {
             (Stage::Stopped, _) => "ends now",
             (Stage::Waking { .. }, _) => "does not answer. It gets time to write its files",
-            (Stage::Ending { since } | Stage::Saving { since }, _)
+            (Stage::Ending { since } | Stage::Keeping { since } | Stage::Saving { since }, _)
                 if now.saturating_sub(since) >= SLOW_SAVE_NS =>
             {
                 "still saves its files. Without this its last changes are lost"
             }
             (Stage::Ending { .. }, _) => "saves its work and ends",
-            (Stage::Saving { .. }, Way::Snapshot { kept: true }) => {
-                "is being saved and comes back at the next start"
-            }
+            (Stage::Keeping { .. }, _) => "is being saved and comes back at the next start",
             (Stage::Saving { .. }, _) => "saves its files and ends",
             _ if self.silent_ns >= SILENT_NS => "does not answer",
             (_, Way::Request) => "has not closed yet",

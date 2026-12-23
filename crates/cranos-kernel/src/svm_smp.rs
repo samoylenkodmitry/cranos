@@ -3900,7 +3900,7 @@ unsafe fn perform_pooled_snapshot_capture(
             let _ = vol.flush();
             Some(vol.superblock_fingerprint())
         }
-        None => crate::home_mark::keep(SMP_APP_SURFACES[slot_idx].load(Ordering::Acquire), exit_after),
+        None => crate::home_mark::keep(SMP_APP_SURFACES[slot_idx].load(Ordering::Acquire)),
     };
     let home_write_seq = home.unwrap_or(0);
 

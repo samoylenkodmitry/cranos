@@ -316,6 +316,19 @@ fn a_program_that_comes_back_needs_no_click() {
 }
 
 #[test]
+fn a_program_that_cannot_be_kept_after_all_runs_on() {
+    let mut desk = Desk::new(&[(1, "Old", Way::Snapshot { kept: true })]);
+    assert_eq!(desk.begin(RESTART, Origin::Person), [Step::Save(1)]);
+    // The storage service cannot watch its folder, so a copy has no use.
+    desk.program(1).way = Way::Snapshot { kept: false };
+    assert_eq!(desk.wait(100, 0), []);
+    let view = desk.view();
+    assert!(view.lines[0].contains("cannot ask it to end") && view.cancel, "{view:?}");
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
+}
+
+#[test]
 fn a_program_that_shows_its_first_window_after_the_request_is_saved() {
     let mut desk = Desk::new(&[(1, "Old", ASKS)]);
     desk.program(1).open = false;
@@ -485,8 +498,10 @@ fn force_quit_needs_a_click() {
     assert_eq!(desk.wait(1, 0), [Step::End(1)]);
     assert_eq!((desk.view().cancel, desk.view().anyway), (false, None));
     // The guest gets its time to save, also when it needs longer than the wish to quit lives.
-    assert_eq!(desk.wait(14, 0), []);
-    assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
+    assert_eq!(desk.wait(100, 0), []);
+    assert_eq!(desk.view().anyway, Some("Force Quit"));
+    desk.end.anyway(desk.now);
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
 
     let mut hangs = quit(ASKS);
     hangs.begin(Goal::Quit, Origin::Person);
@@ -516,6 +531,4 @@ fn a_guest_that_still_saves_is_not_forgotten() {
     assert_eq!(desk.wait(100, 0), [Step::End(1)]);
     assert!(desk.end.is_active());
     assert_eq!(desk.view().anyway, Some("Force Quit"));
-    desk.end.anyway(desk.now);
-    assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
 }

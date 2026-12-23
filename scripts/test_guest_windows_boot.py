@@ -850,11 +850,12 @@ def exercise(client, log_path, capture):
     print("PASS the second Ctrl+Alt+Delete over a Linux window restarted", flush=True)
 
 
-def run(doc, programs, exercise, scripts={}, **machine):
+def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, **machine):
     """Boot CranOS with `programs`, a list of the mode of the test client and its label.
 
     A start script in `scripts` takes the place of the test client. A script without an entry in
-    `programs` is only in the image."""
+    `programs` is only in the image. A mode with "-old" at the end uses another display server.
+    `old_server` changes the text of its source."""
     parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
@@ -870,20 +871,29 @@ def run(doc, programs, exercise, scripts={}, **machine):
                         HERE / "linux_app/x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
                        check=True)
         starts = {}
-        texts = {name.split("+")[0]: START.replace("{arguments}", name) for name, _ in programs}
+        texts = {}
+        for name in (name.split("+")[0] for name, _ in programs):
+            mode, _, old = name.partition("-")
+            text = START.replace("{arguments}", mode)
+            texts[name] = text.replace("/wl_headless", "/wl_old") if old else text
         for name, text in {**texts, **scripts}.items():
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(text)
         for name, text in (("cranos_zygote", NO_GPU_GROUP), ("wl_headless", NO_GPU_SERVER)):
             starts[f"/{name}"] = script = tmp / f"{name}.sh"
             script.write_text(text)
+        servers = {"/wl_headless.bin": server}
+        if text := old_server((HERE / "linux_app/wl_headless.c").read_text()):
+            (tmp / "old").mkdir()
+            (tmp / "old/wl_headless.c").write_text(text)
+            servers["/wl_old"] = build_compositor(tmp / "old", tmp / "old/wl_headless.c")
         image = tmp / "desktop.img"
         shutil.copyfile(args.bundle / "desktop.img", image)
         group = tmp / "cranos_zygote.bin"
         subprocess.run(["debugfs", "-R", f"dump /cranos_zygote {group}", image], check=True, capture_output=True)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
-            "/wl_headless.bin": server, "/cranos_zygote.bin": group, "/twins": client, **starts,
+            **servers, "/cranos_zygote.bin": group, "/twins": client, **starts,
             **libraries(server, ("libwayland-server.so", "libvulkan.so")),
         })
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"

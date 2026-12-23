@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -51,6 +52,9 @@
 #define SNAPSHOT_COOKIE_STR_LEN 384U
 #define SNAPSHOT_COOKIE_MOUNTS_LEN 512U
 #define SNAPSHOT_COOKIE_RESERVED_LEN 448U
+
+/* Image.base() writes etc/cran-wait-socket-v1 only when this marker is present in the binary. */
+__attribute__((used)) static const char WAIT_SOCKET_MARKER[] = "cran-wait-socket-v1";
 
 #define MAX_SESSION_PIDS 1024
 
@@ -805,6 +809,130 @@ static int bind_unbound_virtio_mmio_devices(void) {
     return bound;
 }
 
+static int bind_virtio_mmio_by_addr(const char *addr_hex) {
+    FILE *f = fopen("/proc/iomem", "r");
+    if (!f) return -1;
+    size_t alen = strlen(addr_hex);
+    char line[256];
+    int found = 0;
+    int bound = 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncasecmp(p, addr_hex, alen) != 0 || p[alen] != '-')
+            continue;
+        const char *colon = strchr(p + alen, ':');
+        if (!colon) continue;
+        colon++;
+        while (*colon == ' ' || *colon == '\t') colon++;
+        char dev[64];
+        size_t dlen = 0;
+        while (colon[dlen] && colon[dlen] != '\n' && colon[dlen] != '\r' &&
+               colon[dlen] != ' ' && colon[dlen] != '\t' && dlen + 1 < sizeof(dev)) {
+            dev[dlen] = colon[dlen];
+            dlen++;
+        }
+        dev[dlen] = '\0';
+        if (strncmp(dev, "virtio-mmio.", 12) != 0)
+            continue;
+        found = 1;
+        char drv_path[160];
+        snprintf(drv_path, sizeof(drv_path),
+                 "/sys/bus/platform/devices/%.63s/driver", dev);
+        if (access(drv_path, F_OK) == 0)
+            continue;
+        if (write_sysfs_str("/sys/bus/platform/drivers/virtio-mmio/bind", dev) == 0) {
+            bound++;
+        }
+    }
+    fclose(f);
+    return found ? bound : -1;
+}
+
+static void prewarm_file_sync(const char *path, uint8_t *buf, size_t buf_sz, size_t *budget) {
+    if (*budget == 0) return;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+        (size_t)st.st_size <= *budget) {
+        size_t rem = (size_t)st.st_size;
+        while (rem > 0) {
+            size_t chunk = rem < buf_sz ? rem : buf_sz;
+            ssize_t n = read(fd, buf, chunk);
+            if (n <= 0) break;
+            rem -= (size_t)n;
+        }
+        *budget -= (size_t)st.st_size;
+    }
+    close(fd);
+}
+
+static void prewarm_base_runtime(void) {
+    static const char *const paths[] = {
+        "/mnt/launch.sh",
+        "/mnt/session.sh",
+        "/mnt/vfs_ro",
+        "/mnt/cranos_zygote",
+        "/mnt/x11",
+        "/mnt/wl_headless",
+        "/mnt/net",
+        "/usr/bin/Xvfb",
+        "/usr/bin/xkbcomp",
+        "/usr/bin/bash",
+        "/usr/bin/mount",
+        "/usr/bin/setpriv",
+        "/usr/bin/chown",
+        "/usr/bin/chmod",
+        "/usr/bin/mkdir",
+        "/usr/bin/ln",
+        "/usr/bin/rm",
+        "/usr/lib/libX11.so.6",
+        "/usr/lib/libXtst.so.6",
+        "/usr/lib/libXdamage.so.1",
+        "/usr/lib/libxcb.so.1",
+    };
+    const size_t buf_sz = 65536U;
+    uint8_t *buf = malloc(buf_sz);
+    if (!buf) return;
+    size_t budget = 16U * 1024U * 1024U;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        prewarm_file_sync(paths[i], buf, buf_sz, &budget);
+    }
+    free(buf);
+}
+
+static int run_wait_socket(int argc, char **argv, int idx) {
+    if (idx + 1 >= argc) return 64;
+    char *end = NULL;
+    long pid_val = strtol(argv[idx], &end, 10);
+    if (!end || *end != '\0' || pid_val <= 1 || pid_val > 4194304L) return 1;
+    pid_t pid = (pid_t)pid_val;
+    const char *path = argv[idx + 1];
+    long timeout_ms = 2500;
+    if (idx + 2 < argc) {
+        char *tend = NULL;
+        long t = strtol(argv[idx + 2], &tend, 10);
+        if (!tend || *tend != '\0' || t <= 0 || t > 60000) {
+            return 64;
+        }
+        timeout_ms = t;
+    }
+    int64_t deadline = mono_ms() + timeout_ms;
+    for (;;) {
+        if (kill(pid, 0) != 0) return 1;
+        char pstate = '\0';
+        if (parse_proc_stat(pid, &pstate, NULL, NULL) == 0 && (pstate == 'Z' || pstate == 'X')) {
+            return 1;
+        }
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISSOCK(st.st_mode)) return 0;
+        if (mono_ms() >= deadline) return 1;
+        struct timespec ts = {0, 1000000}; /* 1 ms */
+        nanosleep(&ts, NULL);
+    }
+}
+
 static int run_base_template(void) {
     struct cranos_snap_cookie *cookie = NULL;
     if (posix_memalign((void **)&cookie, 4096, 4096) != 0 || !cookie) {
@@ -824,6 +952,7 @@ static int run_base_template(void) {
         (void)write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/unbind", vgpu_dev);
         wait_dri_render_state(0, 300);
     }
+    prewarm_base_runtime();
     sync();
 
     uint64_t flags = SNAP_FLAG_BASE_TEMPLATE | SNAP_FLAG_EXIT_AFTER_CAPTURE;
@@ -838,23 +967,40 @@ static int run_base_template(void) {
     apply_clone_cookie(cookie, 0);
     export_base_launch_flags(cookie);
 
-    /* Probe and bind any VirtIO-MMIO devices attached for this clone (`virtio_gpu`, `cranos-volume`). */
+    /* Probe and bind only the VirtIO-MMIO devices actually attached for this clone
+     * (`0xD000_3000` Venus `virtio_gpu`, `0xD000_4000` persistent `cranos-volume`). */
     int bind_rc = 0;
     int mmio_bound = 0;
     int64_t t_bind0 = mono_ms();
-    const char *want_venus = getenv("CRANOS_VENUS");
-    if (vgpu_dev[0] != '\0' && want_venus && strcmp(want_venus, "1") == 0) {
-        bind_rc = write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/bind", vgpu_dev);
+    const char *want_venus_env = getenv("CRANOS_VENUS");
+    int want_venus = (want_venus_env && strcmp(want_venus_env, "1") == 0);
+    int want_vol = (strcmp(cookie->launch_home, "vol") == 0);
+    int iomem_missing = 0;
+    if (want_venus) {
+        if (vgpu_dev[0] != '\0') {
+            bind_rc = write_sysfs_str("/sys/bus/virtio/drivers/virtio_gpu/bind", vgpu_dev);
+        } else {
+            int r = bind_virtio_mmio_by_addr("d0003000");
+            if (r < 0) iomem_missing = 1;
+            else mmio_bound += r;
+        }
     }
-    mmio_bound = bind_unbound_virtio_mmio_devices();
+    if (want_vol && !has_cranos_volume()) {
+        int r = bind_virtio_mmio_by_addr("d0004000");
+        if (r < 0) iomem_missing = 1;
+        else mmio_bound += r;
+    }
+    if (iomem_missing) {
+        mmio_bound += bind_unbound_virtio_mmio_devices();
+    }
     int dri_ok = 1;
-    if (want_venus && strcmp(want_venus, "1") == 0) {
+    if (want_venus) {
         wait_dri_render_state(1, 800);
         chmod_all_dri_nodes();
         dri_ok = any_dri_render_node_exists();
     }
     int vol_ok = 1;
-    if (strcmp(cookie->launch_home, "vol") == 0) {
+    if (want_vol) {
         wait_cranos_volume(800);
         vol_ok = has_cranos_volume();
     }
@@ -889,6 +1035,7 @@ int main(int argc, char **argv) {
     int test_init = 0;
     int live_session = 0;
     int base_template = 0;
+    int wait_socket = 0;
     int cmd_idx = 1;
     if (getpid() == 1 && argc <= 1) {
         test_init = 1;
@@ -908,6 +1055,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[cmd_idx], "--base-template") == 0) {
             base_template = 1;
             cmd_idx++;
+        } else if (strcmp(argv[cmd_idx], "--wait-socket") == 0) {
+            wait_socket = 1;
+            cmd_idx++;
+            break;
         } else if (strcmp(argv[cmd_idx], "--") == 0) {
             cmd_idx++;
             break;
@@ -916,6 +1067,9 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (wait_socket) {
+        return run_wait_socket(argc, argv, cmd_idx);
+    }
     if (base_template) {
         return run_base_template();
     }

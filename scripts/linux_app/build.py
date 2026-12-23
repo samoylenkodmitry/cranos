@@ -155,6 +155,8 @@ class Image:
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_snap_wait.c",
                             "-o", snap_wait], check=True)
         self.binary(snap_wait, "cranos_snap_wait")
+        if b"cran-wait-socket-v1" in Path(snap_wait).read_bytes():
+            self.write("etc/cran-wait-socket-v1", "1\n")
         zygote = self._prebuilt("cranos_zygote")
         if zygote is None:
             zygote = build / "cranos_zygote"
@@ -389,6 +391,8 @@ ctl.!default {
         self.binary(vfs_bin, "vfs_ro")
         self.module(release, "fuse")
         self.write("etc/cran-vfs-ro-v1", "1\n")
+        if b"cran-vfs-daemon-v1" in Path(vfs_bin).read_bytes():
+            self.write("etc/cran-vfs-daemon-v1", "1\n")
 
     def install_dxvk(self, dxvk_dir):
         """Install DXVK Direct3D-over-Vulkan DLLs into the Wine prefix."""

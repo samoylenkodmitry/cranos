@@ -5640,13 +5640,6 @@ pub async fn run_installed_with_handoff(
     } else {
         0
     };
-    let guest_kernel = if direct_gpu_hw.is_none()
-        && crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok()
-    {
-        TRIMMED_APP_KERNEL_PATH
-    } else {
-        STOCK_GUEST_KERNEL_PATH
-    };
     let has_copied_file = matches!(handoff, Some(OpenHandoff::CopiedFile(..)));
     let is_zygote = target.program() == "zygote";
     // Mounted containers and shared zygote hosts always boot fresh from `base:{image}` (or cold)
@@ -5919,6 +5912,13 @@ pub async fn run_installed_with_handoff(
         let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
         let _ = crate::vm_snapshot_store::delete_slot(&app_key);
     }
+    let guest_kernel = if direct_gpu_hw.is_none()
+        && crate::ext4::OpenFile::open(TRIMMED_APP_KERNEL_PATH).is_ok()
+    {
+        TRIMMED_APP_KERNEL_PATH
+    } else {
+        STOCK_GUEST_KERNEL_PATH
+    };
     let live_snap_script = if direct_gpu_hw.is_none()
         && target.program() != "zygote"
         && target.program() != "pkgbuilder"

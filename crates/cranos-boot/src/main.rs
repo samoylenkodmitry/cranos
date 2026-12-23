@@ -198,125 +198,118 @@ fn ascii_to_utf16(s: &str, out: &mut [u16; 64]) -> *const u16 {
     out.as_ptr()
 }
 
-fn try_load_fat_model(bs: &BootServices, st: &SystemTable) -> Option<LoadedModel> {
-    let mut handle_count = 0usize;
-    let mut handles: *mut Handle = core::ptr::null_mut();
-    let status = (bs.locate_handle_buffer)(
-        BY_PROTOCOL,
-        &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
-        core::ptr::null(),
-        &mut handle_count,
-        &mut handles,
-    );
-    if status != EFI_SUCCESS || handles.is_null() || handle_count == 0 {
-        return None;
-    }
+fn open_file_ro(dir: *mut FileProtocol, name: &str) -> Option<*mut FileProtocol> {
+    let mut u16_name = [0u16; 64];
+    let name_ptr = ascii_to_utf16(name, &mut u16_name);
+    let mut file: *mut FileProtocol = core::ptr::null_mut();
+    let st = unsafe { ((*dir).open)(dir, &mut file, name_ptr, FILE_MODE_READ, 0) };
+    (st == EFI_SUCCESS && !file.is_null()).then_some(file)
+}
 
+fn dir_file_exists(dir: *mut FileProtocol, name: &str) -> bool {
+    if let Some(file) = open_file_ro(dir, name) {
+        unsafe { ((*file).close)(file) };
+        true
+    } else {
+        false
+    }
+}
+
+fn read_dir_small_file(dir: *mut FileProtocol, name: &str, out: &mut [u8]) -> usize {
+    let Some(file) = open_file_ro(dir, name) else {
+        return 0;
+    };
+    let mut n = out.len();
+    let rd_st = unsafe { ((*file).read)(file, &mut n, out.as_mut_ptr() as *mut c_void) };
+    unsafe { ((*file).close)(file) };
+    if rd_st == EFI_SUCCESS && n > 0 { n } else { 0 }
+}
+
+fn try_load_model_from_root(
+    bs: &BootServices,
+    st: &SystemTable,
+    root: *mut FileProtocol,
+) -> Option<LoadedModel> {
     const CANDIDATES: &[&str] = &[
         "\\model.gguf",
         "\\models\\model.gguf",
         "\\cranos\\model.gguf",
     ];
-
-    let mut loaded: Option<LoadedModel> = None;
-    let handle_slice = unsafe { core::slice::from_raw_parts(handles, handle_count) };
-
-    'outer: for &h in handle_slice {
-        let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
-        if (bs.handle_protocol)(h, &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, &mut sfs_ptr) != EFI_SUCCESS {
+    for &cand in CANDIDATES {
+        let Some(file) = open_file_ro(root, cand) else {
             continue;
-        }
-        let sfs = sfs_ptr as *mut SimpleFileSystemProtocol;
-        let mut root: *mut FileProtocol = core::ptr::null_mut();
-        if unsafe { ((*sfs).open_volume)(sfs, &mut root) } != EFI_SUCCESS || root.is_null() {
-            continue;
-        }
-
-        for &cand in CANDIDATES {
-            let mut u16_name = [0u16; 64];
-            let name_ptr = ascii_to_utf16(cand, &mut u16_name);
-            let mut file: *mut FileProtocol = core::ptr::null_mut();
-            let open_st = unsafe { ((*root).open)(root, &mut file, name_ptr, FILE_MODE_READ, 0) };
-            if open_st != EFI_SUCCESS || file.is_null() {
-                continue;
-            }
-
-            let mut info_buf = [0u8; 256];
-            let mut info_size = info_buf.len();
-            let gi_st = unsafe {
-                ((*file).get_info)(
-                    file,
-                    &FILE_INFO_ID,
-                    &mut info_size,
-                    info_buf.as_mut_ptr() as *mut c_void,
-                )
-            };
-            if gi_st != EFI_SUCCESS {
-                unsafe { ((*file).close)(file) };
-                continue;
-            }
-            let file_info = unsafe { core::ptr::read_unaligned(info_buf.as_ptr() as *const FileInfoHeader) };
-            let file_size = file_info.file_size;
-            if file_size == 0 {
-                unsafe { ((*file).close)(file) };
-                continue;
-            }
-
-            print_ascii(st, "[cranos-boot] Loading FAT ");
-            print_ascii(st, cand);
-            print_ascii(st, " (");
-            print_u64(st, file_size / (1024 * 1024));
-            print_ascii(st, " MiB)...\n");
-
-            // 2 MiB-aligned allocation for optimal huge-page TLB behavior.
-            let align = 2 * 1024 * 1024u64;
-            let pages = ((file_size + align + 4095) / 4096) as usize;
-            let mut raw_addr = 0u64;
-            if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &mut raw_addr)
-                != EFI_SUCCESS
-            {
-                unsafe { ((*file).close)(file) };
-                continue;
-            }
-            let aligned = (raw_addr + align - 1) & !(align - 1);
-
-            let mut offset = 0usize;
-            let mut ok = true;
-            while offset < file_size as usize {
-                let mut chunk = (file_size as usize - offset).min(16 * 1024 * 1024);
-                let rd_st = unsafe {
-                    ((*file).read)(file, &mut chunk, (aligned as *mut u8).add(offset) as *mut c_void)
-                };
-                if rd_st != EFI_SUCCESS || chunk == 0 {
-                    ok = false;
-                    break;
-                }
-                offset += chunk;
-            }
+        };
+        let mut info_buf = [0u8; 256];
+        let mut info_size = info_buf.len();
+        let gi_st = unsafe {
+            ((*file).get_info)(
+                file,
+                &FILE_INFO_ID,
+                &mut info_size,
+                info_buf.as_mut_ptr() as *mut c_void,
+            )
+        };
+        if gi_st != EFI_SUCCESS {
             unsafe { ((*file).close)(file) };
-
-            if ok {
-                let mut name = [0u8; 64];
-                let bytes = cand.as_bytes();
-                let len = bytes.len().min(64);
-                name[..len].copy_from_slice(&bytes[..len]);
-                loaded = Some(LoadedModel {
-                    phys_addr: aligned,
-                    size: file_size,
-                    name,
-                    name_len: len as u32,
-                });
-                unsafe { ((*root).close)(root) };
-                break 'outer;
-            } else {
-                let _ = (bs.free_pages)(raw_addr, pages);
-            }
+            continue;
         }
-        unsafe { ((*root).close)(root) };
-    }
+        let file_info =
+            unsafe { core::ptr::read_unaligned(info_buf.as_ptr() as *const FileInfoHeader) };
+        let file_size = file_info.file_size;
+        if file_size == 0 {
+            unsafe { ((*file).close)(file) };
+            continue;
+        }
 
-    let _ = (bs.free_pool)(handles as *mut c_void);
-    loaded
+        print_ascii(st, "[cranos-boot] Loading FAT ");
+        print_ascii(st, cand);
+        print_ascii(st, " (");
+        print_u64(st, file_size / (1024 * 1024));
+        print_ascii(st, " MiB)...\n");
+
+        // 2 MiB-aligned allocation for optimal huge-page TLB behavior.
+        let align = 2 * 1024 * 1024u64;
+        let pages = ((file_size + align + 4095) / 4096) as usize;
+        let mut raw_addr = 0u64;
+        if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &mut raw_addr)
+            != EFI_SUCCESS
+        {
+            unsafe { ((*file).close)(file) };
+            continue;
+        }
+        let aligned = (raw_addr + align - 1) & !(align - 1);
+
+        let mut offset = 0usize;
+        let mut ok = true;
+        while offset < file_size as usize {
+            let mut chunk = (file_size as usize - offset).min(16 * 1024 * 1024);
+            let rd_st = unsafe {
+                ((*file).read)(file, &mut chunk, (aligned as *mut u8).add(offset) as *mut c_void)
+            };
+            if rd_st != EFI_SUCCESS || chunk == 0 {
+                ok = false;
+                break;
+            }
+            offset += chunk;
+        }
+        unsafe { ((*file).close)(file) };
+
+        if ok {
+            let mut name = [0u8; 64];
+            let bytes = cand.as_bytes();
+            let len = bytes.len().min(64);
+            name[..len].copy_from_slice(&bytes[..len]);
+            return Some(LoadedModel {
+                phys_addr: aligned,
+                size: file_size,
+                name,
+                name_len: len as u32,
+            });
+        } else {
+            let _ = (bs.free_pages)(raw_addr, pages);
+        }
+    }
+    None
 }
 
 struct EspConfig {
@@ -365,107 +358,10 @@ fn parse_ipv4_ascii(s: &str) -> Option<[u8; 4]> {
     }
 }
 
-fn read_esp_small_file(bs: &BootServices, candidates: &[&str], out: &mut [u8]) -> usize {
-    let mut handle_count = 0usize;
-    let mut handles: *mut Handle = core::ptr::null_mut();
-    let status = (bs.locate_handle_buffer)(
-        BY_PROTOCOL,
-        &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
-        core::ptr::null(),
-        &mut handle_count,
-        &mut handles,
-    );
-    if status != EFI_SUCCESS || handles.is_null() || handle_count == 0 {
-        return 0;
-    }
-
-    let mut read_len = 0usize;
-    let handle_slice = unsafe { core::slice::from_raw_parts(handles, handle_count) };
-    'outer: for &h in handle_slice {
-        let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
-        if (bs.handle_protocol)(h, &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, &mut sfs_ptr) != EFI_SUCCESS {
-            continue;
-        }
-        let sfs = sfs_ptr as *mut SimpleFileSystemProtocol;
-        let mut root: *mut FileProtocol = core::ptr::null_mut();
-        if unsafe { ((*sfs).open_volume)(sfs, &mut root) } != EFI_SUCCESS || root.is_null() {
-            continue;
-        }
-        for &cand in candidates {
-            let mut u16_name = [0u16; 64];
-            let name_ptr = ascii_to_utf16(cand, &mut u16_name);
-            let mut file: *mut FileProtocol = core::ptr::null_mut();
-            let open_st = unsafe { ((*root).open)(root, &mut file, name_ptr, FILE_MODE_READ, 0) };
-            if open_st != EFI_SUCCESS || file.is_null() {
-                continue;
-            }
-            let mut n = out.len();
-            let rd_st = unsafe { ((*file).read)(file, &mut n, out.as_mut_ptr() as *mut c_void) };
-            unsafe { ((*file).close)(file) };
-            if rd_st == EFI_SUCCESS && n > 0 {
-                read_len = n;
-                unsafe { ((*root).close)(root) };
-                break 'outer;
-            }
-        }
-        unsafe { ((*root).close)(root) };
-    }
-    let _ = (bs.free_pool)(handles as *mut c_void);
-    read_len
-}
-
-fn esp_file_exists(bs: &BootServices, candidates: &[&str]) -> bool {
-    let mut handle_count = 0usize;
-    let mut handles: *mut Handle = core::ptr::null_mut();
-    let status = (bs.locate_handle_buffer)(
-        BY_PROTOCOL,
-        &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
-        core::ptr::null(),
-        &mut handle_count,
-        &mut handles,
-    );
-    if status != EFI_SUCCESS || handles.is_null() || handle_count == 0 {
-        return false;
-    }
-    let mut found = false;
-    let handle_slice = unsafe { core::slice::from_raw_parts(handles, handle_count) };
-    'outer: for &h in handle_slice {
-        let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
-        if (bs.handle_protocol)(h, &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, &mut sfs_ptr) != EFI_SUCCESS {
-            continue;
-        }
-        let sfs = sfs_ptr as *mut SimpleFileSystemProtocol;
-        let mut root: *mut FileProtocol = core::ptr::null_mut();
-        if unsafe { ((*sfs).open_volume)(sfs, &mut root) } != EFI_SUCCESS || root.is_null() {
-            continue;
-        }
-        for &cand in candidates {
-            let mut u16_name = [0u16; 64];
-            let name_ptr = ascii_to_utf16(cand, &mut u16_name);
-            let mut file: *mut FileProtocol = core::ptr::null_mut();
-            let open_st = unsafe { ((*root).open)(root, &mut file, name_ptr, FILE_MODE_READ, 0) };
-            if open_st == EFI_SUCCESS && !file.is_null() {
-                unsafe { ((*file).close)(file) };
-                found = true;
-                unsafe { ((*root).close)(root) };
-                break 'outer;
-            }
-        }
-        unsafe { ((*root).close)(root) };
-    }
-    let _ = (bs.free_pool)(handles as *mut c_void);
-    found
-}
-
-fn parse_esp_positive_u32(bs: &BootServices, candidates: &[&str]) -> Option<u32> {
-    let mut buf = [0u8; 32];
-    let n = read_esp_small_file(bs, candidates, &mut buf);
-    if n == 0 {
-        return None;
-    }
+fn parse_positive_u32_bytes(buf: &[u8]) -> Option<u32> {
     let mut val = 0u32;
     let mut any_digit = false;
-    for &b in &buf[..n] {
+    for &b in buf {
         if b.is_ascii_digit() {
             any_digit = true;
             val = val.saturating_mul(10).saturating_add((b - b'0') as u32);
@@ -476,14 +372,16 @@ fn parse_esp_positive_u32(bs: &BootServices, candidates: &[&str]) -> Option<u32>
     (any_digit && val > 0).then_some(val)
 }
 
-/// Reads optional headless ESP configuration files:
-/// - `\EFI\cranos\watchdog` (unattended auto-reboot timeout in seconds, clamped 20..=600)
+/// Scans every UEFI SimpleFileSystem volume once (opening each volume and `\EFI\cranos`
+/// directory at most once) to load optional headless ESP configuration and any FAT-resident
+/// `/model.gguf` payload:
+/// - `\EFI\cranos\watchdog` / `\watchdog` (unattended auto-reboot timeout in seconds, clamped 20..=600)
 /// - `\EFI\cranos\TRIALWDT` (optional Slot B trial-only timeout in seconds, clamped 4..=600)
 /// - `\EFI\cranos\token` (optional HTTP Bearer token for HTTP routes only)
 /// - `\EFI\cranos\no_vnc` (presence disables the separate RFB listener)
 /// - `\EFI\cranos\net.cfg` (optional static IPv4 fallback: `ip=... mask=... gw=... dns=...`)
-/// - `\EFI\cranos\airgap` (hardened offline bastion mode: disables all NIC initialization)
-fn load_esp_config(bs: &BootServices, st: &SystemTable) -> EspConfig {
+/// - `\EFI\cranos\airgap` / `\airgap` (hardened offline bastion mode: disables all NIC initialization)
+fn load_esp_config_and_model(bs: &BootServices, st: &SystemTable) -> (EspConfig, Option<LoadedModel>) {
     let mut cfg = EspConfig {
         watchdog_secs: 0,
         trial_watchdog_secs: 0,
@@ -491,70 +389,151 @@ fn load_esp_config(bs: &BootServices, st: &SystemTable) -> EspConfig {
         auth_token_len: 0,
         has_static_net: false,
         airgap_mode: false,
-        vnc_disabled: esp_file_exists(bs, &["\\EFI\\cranos\\no_vnc"]),
+        vnc_disabled: false,
         static_ip: [0; 4],
         static_mask: [255, 255, 255, 0],
         static_gw: [0; 4],
         static_dns: [0; 4],
     };
+    let mut model: Option<LoadedModel> = None;
 
-    if esp_file_exists(bs, &["\\EFI\\cranos\\airgap", "\\airgap"]) {
-        cfg.airgap_mode = true;
-        print_ascii(st, "[cranos-boot] AIR-GAP MODE enabled (network hardware will remain disabled)\n");
+    let mut handle_count = 0usize;
+    let mut handles: *mut Handle = core::ptr::null_mut();
+    let status = (bs.locate_handle_buffer)(
+        BY_PROTOCOL,
+        &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+        core::ptr::null(),
+        &mut handle_count,
+        &mut handles,
+    );
+    if status != EFI_SUCCESS || handles.is_null() || handle_count == 0 {
+        return (cfg, None);
     }
 
-    if let Some(val) = parse_esp_positive_u32(bs, &["\\EFI\\cranos\\watchdog", "\\watchdog"]) {
-        cfg.watchdog_secs = cranos_boot_info::watchdog::clamp_explicit_watchdog_secs(val);
-        print_ascii(st, "[cranos-boot] Unattended watchdog: ");
-        print_u64(st, cfg.watchdog_secs as u64);
-        print_ascii(st, "s\n");
-    }
+    let mut saw_watchdog = false;
+    let mut saw_trial_wdt = false;
+    let mut saw_token = false;
+    let mut saw_net_cfg = false;
 
-    if let Some(val) = parse_esp_positive_u32(bs, &["\\EFI\\cranos\\TRIALWDT"]) {
-        cfg.trial_watchdog_secs = cranos_boot_info::watchdog::clamp_trial_watchdog_secs(val);
-    }
-
-    let mut tbuf = [0u8; 64];
-    let tn = read_esp_small_file(bs, &["\\EFI\\cranos\\token"], &mut tbuf);
-    if tn > 0
-        && let Ok(s) = core::str::from_utf8(&tbuf[..tn])
-    {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            let len = trimmed.len().min(cfg.auth_token.len());
-            cfg.auth_token[..len].copy_from_slice(&trimmed.as_bytes()[..len]);
-            cfg.auth_token_len = len as u32;
-            print_ascii(st, "[cranos-boot] HTTP Bearer auth token loaded from ESP\n");
+    let handle_slice = unsafe { core::slice::from_raw_parts(handles, handle_count) };
+    for &h in handle_slice {
+        let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
+        if (bs.handle_protocol)(h, &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, &mut sfs_ptr) != EFI_SUCCESS {
+            continue;
         }
-    }
+        let sfs = sfs_ptr as *mut SimpleFileSystemProtocol;
+        let mut root: *mut FileProtocol = core::ptr::null_mut();
+        if unsafe { ((*sfs).open_volume)(sfs, &mut root) } != EFI_SUCCESS || root.is_null() {
+            continue;
+        }
 
-    let mut nbuf = [0u8; 256];
-    let nn = read_esp_small_file(bs, &["\\EFI\\cranos\\net.cfg"], &mut nbuf);
-    if nn > 0
-        && let Ok(s) = core::str::from_utf8(&nbuf[..nn])
-    {
-        for part in s.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
-            if let Some((k, v)) = part.split_once('=')
-                && let Some(ip) = parse_ipv4_ascii(v)
-            {
-                if k.eq_ignore_ascii_case("ip") {
-                    cfg.static_ip = ip;
-                    cfg.has_static_net = true;
-                } else if k.eq_ignore_ascii_case("mask") {
-                    cfg.static_mask = ip;
-                } else if k.eq_ignore_ascii_case("gw") || k.eq_ignore_ascii_case("gateway") {
-                    cfg.static_gw = ip;
-                } else if k.eq_ignore_ascii_case("dns") {
-                    cfg.static_dns = ip;
+        let cranos_dir = open_file_ro(root, "\\EFI\\cranos");
+
+        if !cfg.vnc_disabled
+            && let Some(dir) = cranos_dir
+            && dir_file_exists(dir, "no_vnc")
+        {
+            cfg.vnc_disabled = true;
+        }
+
+        if !cfg.airgap_mode
+            && (cranos_dir.is_some_and(|dir| dir_file_exists(dir, "airgap"))
+                || dir_file_exists(root, "\\airgap"))
+        {
+            cfg.airgap_mode = true;
+            print_ascii(st, "[cranos-boot] AIR-GAP MODE enabled (network hardware will remain disabled)\n");
+        }
+
+        if !saw_watchdog {
+            let mut wbuf = [0u8; 32];
+            let wn = cranos_dir
+                .map(|dir| read_dir_small_file(dir, "watchdog", &mut wbuf))
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| read_dir_small_file(root, "\\watchdog", &mut wbuf));
+            if wn > 0 {
+                saw_watchdog = true;
+                if let Some(val) = parse_positive_u32_bytes(&wbuf[..wn]) {
+                    cfg.watchdog_secs = cranos_boot_info::watchdog::clamp_explicit_watchdog_secs(val);
+                    print_ascii(st, "[cranos-boot] Unattended watchdog: ");
+                    print_u64(st, cfg.watchdog_secs as u64);
+                    print_ascii(st, "s\n");
                 }
             }
         }
-        if cfg.has_static_net {
-            print_ascii(st, "[cranos-boot] Static IPv4 fallback loaded from \\EFI\\cranos\\net.cfg\n");
-        }
-    }
 
-    cfg
+        if !saw_trial_wdt && let Some(dir) = cranos_dir {
+            let mut tbuf = [0u8; 32];
+            let tn = read_dir_small_file(dir, "TRIALWDT", &mut tbuf);
+            if tn > 0 {
+                saw_trial_wdt = true;
+                if let Some(val) = parse_positive_u32_bytes(&tbuf[..tn]) {
+                    cfg.trial_watchdog_secs =
+                        cranos_boot_info::watchdog::clamp_trial_watchdog_secs(val);
+                }
+            }
+        }
+
+        if !saw_token && let Some(dir) = cranos_dir {
+            let mut tbuf = [0u8; 64];
+            let tn = read_dir_small_file(dir, "token", &mut tbuf);
+            if tn > 0 {
+                saw_token = true;
+                if let Ok(s) = core::str::from_utf8(&tbuf[..tn]) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        let len = trimmed.len().min(cfg.auth_token.len());
+                        cfg.auth_token[..len].copy_from_slice(&trimmed.as_bytes()[..len]);
+                        cfg.auth_token_len = len as u32;
+                        print_ascii(st, "[cranos-boot] HTTP Bearer auth token loaded from ESP\n");
+                    }
+                }
+            }
+        }
+
+        if !saw_net_cfg && let Some(dir) = cranos_dir {
+            let mut nbuf = [0u8; 256];
+            let nn = read_dir_small_file(dir, "net.cfg", &mut nbuf);
+            if nn > 0 {
+                saw_net_cfg = true;
+                if let Ok(s) = core::str::from_utf8(&nbuf[..nn]) {
+                    for part in s.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+                        if let Some((k, v)) = part.split_once('=')
+                            && let Some(ip) = parse_ipv4_ascii(v)
+                        {
+                            if k.eq_ignore_ascii_case("ip") {
+                                cfg.static_ip = ip;
+                                cfg.has_static_net = true;
+                            } else if k.eq_ignore_ascii_case("mask") {
+                                cfg.static_mask = ip;
+                            } else if k.eq_ignore_ascii_case("gw")
+                                || k.eq_ignore_ascii_case("gateway")
+                            {
+                                cfg.static_gw = ip;
+                            } else if k.eq_ignore_ascii_case("dns") {
+                                cfg.static_dns = ip;
+                            }
+                        }
+                    }
+                    if cfg.has_static_net {
+                        print_ascii(st, "[cranos-boot] Static IPv4 fallback loaded from \\EFI\\cranos\\net.cfg\n");
+                    }
+                }
+            }
+        }
+
+        if let Some(dir) = cranos_dir {
+            unsafe { ((*dir).close)(dir) };
+        }
+
+        if model.is_none() {
+            model = try_load_model_from_root(bs, st, root);
+        }
+
+        unsafe { ((*root).close)(root) };
+    }
+    let _ = (bs.free_pool)(handles as *mut c_void);
+
+    (cfg, model)
 }
 
 const VENTOY_GUID: crate::uefi::Guid = crate::uefi::Guid {
@@ -801,12 +780,10 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     // Keep FAT32 USB `/model.gguf` support for standalone USB boot sticks;
     // NVMe ext4 models are discovered & loaded on demand by cranos-kernel's
     // bare-metal PCIe NVMe driver and Model Chooser UI so boot completes in < 1s!
-    let esp_cfg = load_esp_config(bs, st);
+    let (esp_cfg, model) = load_esp_config_and_model(bs, st);
     let (boot_current, boot_entries_ptr, boot_entries_len) = collect_uefi_boot_entries(bs, st);
     let (ventoy_os_param_addr, ventoy_os_param_len, ventoy_img_loc_addr, ventoy_img_loc_len) =
         collect_ventoy_os_param(bs, st);
-
-    let model = try_load_fat_model(bs, st);
     use cranos_boot_info::slots::{BootInfoV2, BootUpdate, RECOVERY};
     let device = slot_ab::boot_device(bs, image_handle);
     let esp_guid = device.and_then(|d| slot_ab::esp_guid(bs, d)).unwrap_or_default();

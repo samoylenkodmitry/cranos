@@ -95,9 +95,9 @@ def exercise(port, capture):
     # The field of the installer takes the keyboard. Another page releases it.
     page("installer")
     d.press(tag="installer:query")
-    d.post("/input", dict(type="text", text="abc"))
+    d.post("/input", dict(type="text", text="a bc"))
     assert d.get("/desktop")["active_input"] == "installer_query", d.get("/desktop")
-    assert "abc" in labels(), labels()
+    wait(lambda: "a bc" in labels(), labels())
     page("network")
     assert d.get("/desktop")["active_input"] == "none", d.get("/desktop")
     print("PASS A page change releases the keyboard", flush=True)

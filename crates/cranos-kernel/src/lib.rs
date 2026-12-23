@@ -1111,6 +1111,19 @@ fn show_chat(s: &mut UiShared) {
     s.notify();
 }
 
+/// True when the built-in window in front reads `key` for its text field. Cranpose would move its
+/// own focus with an arrow key. It would press the control of the last click with Enter or Space.
+/// A control that shows the ring of the keyboard focus still gets its keys.
+fn window_reads_key(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> bool {
+    let input = s.desktop.active_input;
+    let in_front = |id| ui.active_window_state().is_some_and(|state| desktop_apps::is_builtin_window_state(id, state));
+    input != desktop::InputTarget::None
+        && (key != KeyCode::Tab || input == desktop::InputTarget::EditorBody)
+        && !s.desktop.has_popover()
+        && !cranpose_ui::keyboard_focus_visible()
+        && s.desktop.focused().is_some_and(in_front)
+}
+
 fn is_builtin_window(id: desktop::AppId, title: &str, state: Option<cranpose::WindowState>) -> bool {
     if let Some(st) = state {
         if desktop_apps::is_builtin_window_state(id, st) {
@@ -4475,17 +4488,23 @@ fn kernel_main(
                     continue;
                 }
             }
-            match route_host_input(
-                &mut ui,
-                ev,
-                boot_info.fb.width,
-                boot_info.fb.height,
-                ui_scale,
-                &mut cursor_x,
-                &mut cursor_y,
-                &mut cursor_moved,
-                &mut pointer_dirty,
-            ) {
+            let routed = match ev {
+                InputEvent::KeyDown { key, ctrl, alt, .. } if window_reads_key(&ui, &shared.borrow(), key) => {
+                    RoutedInput::UnhandledKeyDown { key, ctrl, alt }
+                }
+                _ => route_host_input(
+                    &mut ui,
+                    ev,
+                    boot_info.fb.width,
+                    boot_info.fb.height,
+                    ui_scale,
+                    &mut cursor_x,
+                    &mut cursor_y,
+                    &mut cursor_moved,
+                    &mut pointer_dirty,
+                ),
+            };
+            match routed {
                 RoutedInput::Consumed(dirty) => {
                     input_triggered_render |= dirty;
                 }

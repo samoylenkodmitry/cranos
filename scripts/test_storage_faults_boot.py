@@ -53,11 +53,19 @@ def wait_stopped(client, seconds=10):
         time.sleep(0.2)
 
 
-def read_ext4(image, path):
+def debugfs(image, command, *flags):
     # The first partition starts at 1 MiB.
-    done = subprocess.run(["debugfs", "-c", "-R", f"cat {path}", f"{image}?offset=1048576"],
+    done = subprocess.run(["debugfs", *flags, "-R", command, f"{image}?offset=1048576"],
                           check=True, capture_output=True, text=True)
     return done.stdout
+
+
+def read_ext4(image, path):
+    return debugfs(image, f"cat {path}", "-c")
+
+
+def owner(image, path):
+    return re.search(r"User:\s*(\d+)\s+Group:\s*(\d+)", debugfs(image, f"stat {path}", "-c")).groups()
 
 
 def lose_pages(client):
@@ -181,6 +189,8 @@ def main():
             (tmp / "files.img").write_bytes(b"\0" * (1 << 20))
             build_gpt_ext4_disk(str(tmp / "files.img"), str(tmp / "data.img"), str(tmp / "root"),
                                 kernel=str(args.kernel))
+            for field, number in (("uid", "1234"), ("gid", "567")):
+                debugfs(tmp / "data.img", f"set_inode_field <2> {field} {number}", "-w")
             token = secrets.token_hex(32)
             build_image(str(args.efi), str(tmp / "esp.img"), None, token=token,
                         extra_esp_files=[("STORAGE.CPO", str(tmp / "storage.cpio"))],
@@ -196,6 +206,7 @@ def main():
                 shutil.copyfile(tmp / "serial.log", args.capture / f"{case}.log")
             if saved:
                 assert read_ext4(tmp / "data.img", "/kept") == saved, "the disk lost a saved file"
+                assert owner(tmp / "data.img", "/kept") == ("1234", "567"), "the file does not belong to its folder's owner"
         return (args.capture / f"{case}.log").read_text(errors="replace")
 
     if log := boot("pages", lose_pages, "-DSTORAGE_TEST_FAULTS"):
@@ -205,7 +216,7 @@ def main():
     if boot("stop", stop_in_a_request, f"-DSTORAGE_TEST_EXIT_AFTER={REQUESTS}"):
         print("PASS a stopped storage guest fails its request at once and starts again")
     if boot("power", lose_power, faults=True):
-        print("PASS a file survives a power cut after a clean stop of the storage guest")
+        print("PASS a file survives a power cut after a clean stop of the storage guest and has the owner of its folder")
     if boot("flush", fail_flushes, faults=True):
         print("PASS a failed flush ends the writes of the storage guest, and the stop reports it")
     if boot("slow", stop_a_slow_disk, faults=True):

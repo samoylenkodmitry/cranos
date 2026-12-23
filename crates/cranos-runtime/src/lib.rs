@@ -88,6 +88,7 @@ pub mod svm_xstate;
 pub mod system_config;
 pub mod tasks;
 pub mod tcp;
+pub mod time_zone;
 pub mod tool_completion;
 pub mod toolchain;
 pub mod touchpad;

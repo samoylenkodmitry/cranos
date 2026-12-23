@@ -4,6 +4,7 @@
 //! and the host example `gallery` are its two consumers.
 
 pub mod appearance;
+pub mod calendar;
 pub mod chrome;
 pub mod controls;
 pub mod document;

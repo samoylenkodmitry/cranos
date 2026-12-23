@@ -405,6 +405,8 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/cranos_snap_wait.c -o "$RUNNER_TEMP/cranos-snap-wait"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_ro.c -o "$RUNNER_TEMP/test-vfs-ro"
           "$RUNNER_TEMP/test-vfs-ro"
+          cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_home_marks.c -o "$RUNNER_TEMP/test-home-marks"
+          "$RUNNER_TEMP/test-home-marks"
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_storage_svc.c -o "$RUNNER_TEMP/test-storage-svc"
           "$RUNNER_TEMP/test-storage-svc"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_clipboard_wire.c -o "$RUNNER_TEMP/test-clipboard-wire"

@@ -8,7 +8,18 @@
 /* The test does not run as root, so it notes the new owner of an entry. */
 static int note_owner(int dir, const char *name, uid_t uid, gid_t gid, int flags);
 #define fchownat note_owner
+/* Only root can write this attribute, so the test keeps the text of one volume. */
+#include <sys/xattr.h>
+static int write_text(int fd, const char *name, const void *value, size_t size, int flags);
+static int remove_text(int fd, const char *name);
+static ssize_t read_text(const char *path, const char *name, void *value, size_t size);
+#define fsetxattr write_text
+#define fremovexattr remove_text
+#define getxattr read_text
 #include "storage_svc.c"
+#undef fsetxattr
+#undef fremovexattr
+#undef getxattr
 #undef fchownat
 #undef main
 
@@ -80,6 +91,192 @@ static int holds(const char *path, const char *text) {
     size_t n = fread(got, 1, sizeof(got) - 1, f);
     fclose(f);
     return n == strlen(text) && strcmp(got, text) == 0;
+}
+
+static struct { char text[MARKS_TEXT + 1]; int len, error; } on_disk;
+static int write_text(int fd, const char *name, const void *value, size_t size, int flags) {
+    assert(fd >= 0 && flags == 0 && strncmp(name, "trusted.", 8) == 0 && size > 0 && size < MARKS_TEXT);
+    if (on_disk.error) { errno = on_disk.error; return -1; }
+    memcpy(on_disk.text, value, size);
+    on_disk.len = (int)size;
+    return 0;
+}
+static int remove_text(int fd, const char *name) {
+    assert(fd >= 0 && strcmp(name, MARKS_ATTRIBUTE) == 0);
+    errno = on_disk.error ? on_disk.error : ENODATA;
+    if (on_disk.error || on_disk.len == 0) return -1;
+    on_disk.len = 0;
+    return 0;
+}
+static ssize_t read_text(const char *path, const char *name, void *value, size_t size) {
+    assert(path && strcmp(name, MARKS_ATTRIBUTE) == 0 && size >= (size_t)on_disk.len);
+    if (on_disk.len == 0) { errno = ENODATA; return -1; }
+    memcpy(value, on_disk.text, (size_t)on_disk.len);
+    return on_disk.len;
+}
+
+/* One request with the number of a guest, as the kernel sends it. 0 is the desktop. */
+static int mark(uint32_t step, const char *folder, uint64_t number, uint16_t guest_id) {
+    size_t len = strlen(folder);
+    memset(buf, 0, 8192);
+    wr_u32(buf, VFS2_MAGIC);
+    wr_u16(buf + 4, OP_HOME_MARK);
+    wr_u16(buf + 6, guest_id);
+    wr_u64(buf + 8, number);
+    wr_u32(buf + 16, step);
+    wr_u32(buf + 20, (uint32_t)len);
+    memcpy(buf + VFS_HEADER_BYTES, folder, len);
+    handle_rpc(buf);
+    return (int16_t)rd_u16(buf + 6);
+}
+static int asks(uint64_t number) { return mark(MARK_ASK, HOME, number, 0) == 0; }
+
+/* The end of a program without a change, and the mark on the disk. */
+static void closes(uint64_t number) {
+    assert(mark(MARK_WATCH, HOME, number, 5) == 0 && !asks(number));
+    assert(mark(MARK_KEEP, HOME, number, 0) == 0 && asks(number) && on_disk.len > 0);
+}
+
+/* A write of the guest 5 or of the desktop. */
+static int writes(const char *path, uint32_t base, uint16_t guest_id) {
+    size_t len = strlen(path);
+    memset(buf, 0, 8192);
+    wr_u32(buf, VFS2_MAGIC);
+    wr_u16(buf + 4, OP_WRITE);
+    wr_u16(buf + 6, guest_id);
+    wr_u32(buf + 20, (uint32_t)len + 1);
+    wr_u32(buf + 24, (uint32_t)len);
+    wr_u32(buf + 28, base);
+    memcpy(buf + VFS_HEADER_BYTES, path, len);
+    buf[VFS_HEADER_BYTES + len] = 'x';
+    handle_rpc(buf);
+    return (int16_t)rd_u16(buf + 6);
+}
+
+static void test_marks(void) {
+    struct mounted_part *part = &g_parts[0];
+    char *root = realpath("parts/vol0", NULL);
+    assert(root && snprintf(part->root, sizeof(part->root), "%s", root) < (int)sizeof(part->root));
+    free(root);
+    strcpy(part->vol, "vol0");
+    strcpy(part->fs, "ext4");
+    strcpy(part->mp, "parts/vol0");
+    part->rw = part->stamped = 1;
+    part->stamp = (struct mount_stamp){1000, 1, 3};
+    g_part_count = 1;
+    assert(guest(OP_CREATE, HOME "/f") == 0 && host(OP_MKDIR, "/vol0/homes/app2") == 0);
+    assert(host(OP_CREATE, "/vol0/homes/app2/f") == 0);
+
+    /* A close and a start without a change. Reading and the start of a program change nothing. */
+    closes(1);
+    assert(guest(OP_READ, HOME "/f") == 0 && guest(OP_STAT, HOME "/f") == 0 && guest(OP_READDIR, HOME) == 0);
+    assert(guest(OP_FSYNC, HOME "/f") == 0 && guest(OP_STATFS, HOME) == 0);
+    assert(host(OP_MKDIR, "/vol0/homes") == -EEXIST && host(OP_MKDIR, HOME) == -EEXIST);
+    assert(writes("/vol0/homes/app2/f", 0, 0) == 0 && host(OP_MKDIR, "/vol0/homes/app3") == 0 && asks(1));
+    assert(!asks(2) && mark(MARK_ASK, "/vol0/homes/app2", 1, 0) < 0 && mark(MARK_ASK, "/vol0/none", 1, 0) < 0);
+
+    /* Every request that changes something in the home. */
+    const uint16_t changes[] = {OP_WRITE, OP_CREATE, OP_MKDIR, OP_UNLINK, OP_RMDIR, OP_TRUNCATE, OP_CHMOD,
+                                OP_SYMLINK, OP_UTIMENS, OP_FALLOCATE, OP_RENAME, 77};
+    for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+        for (uint32_t base = 0; base <= BASE; base += BASE) {
+            uint16_t op = changes[i];
+            closes(10 + i);
+            if (op == OP_RENAME) (void)renames(HOME "/f", base, HOME "/f", base);
+            else if (op == OP_WRITE || op == OP_SYMLINK) (void)send(op, base, HOME "/f", "x", 1, 0);
+            else if (op == OP_FALLOCATE) (void)send(op, base, HOME "/f", "\10\0\0\0\0\0\0\0", 8, 0);
+            else (void)send(op, base, op == OP_MKDIR || op == OP_RMDIR ? HOME "/new" : HOME "/f", NULL, 0, 0644);
+            assert(!asks(10 + i) && on_disk.len == 0 && g_marks.count == 0);
+            if (op == OP_UNLINK) assert(guest(OP_CREATE, HOME "/f") == 0);
+            if (op == OP_MKDIR) assert(rmdir("parts" HOME "/new") == 0);
+        }
+    }
+
+    /* A move into the home, out of it, and of a folder above it. */
+    closes(30);
+    assert(renames("/vol0/homes/app2/f", 0, HOME "/moved", 0) == 0 && !asks(30));
+    closes(31);
+    assert(renames(HOME "/moved", 0, "/vol0/homes/app2/f", 0) == 0 && !asks(31));
+    closes(32);
+    assert(renames("/vol0/homes", 0, "/vol0/other", 0) == 0 && renames("/vol0/other", 0, "/vol0/homes", 0) == 0);
+    assert(!asks(32));
+
+    /* The desktop comes through a link, once in the middle and once at the end. The file has a second
+     * name outside of the home. */
+    assert(symlink("homes/app", "parts/vol0/way") == 0 && symlink("homes/app/f", "parts/vol0/file") == 0);
+    closes(33);
+    assert(asks(33) && mark(MARK_ASK, "/vol0/way", 33, 0) == 0);
+    assert(writes("/vol0/way/f", 0, 0) == 0 && !asks(33));
+    closes(34);
+    assert(writes("/vol0/file", 0, 0) == 0 && !asks(34));
+    assert(link("parts" HOME "/f", "parts/vol0/second") == 0);
+    closes(35);
+    assert(writes("/vol0/second", 0, 0) == 0 && !asks(35) && unlink("parts/vol0/second") == 0);
+
+    /* The program writes while it ends. Then it stands still. Another guest or the desktop is wrong at
+     * any time. */
+    assert(mark(MARK_WATCH, HOME, 40, 5) == 0 && writes(HOME "/f", BASE, 5) == 0);
+    assert(mark(MARK_KEEP, HOME, 40, 0) == 0 && asks(40) && writes(HOME "/f", BASE, 5) == 0 && !asks(40));
+    for (uint16_t other = 0; other < 7; other += 6) {
+        assert(mark(MARK_WATCH, HOME, 41, 5) == 0 && writes(HOME "/f", BASE, other) == 0);
+        assert(mark(MARK_KEEP, HOME, 41, 0) == -ENOENT && !asks(41));
+    }
+    assert(mark(MARK_KEEP, HOME, 42, 0) < 0 && mark(MARK_WATCH, "/vol0/none", 42, 5) < 0);
+    assert(mark(9, HOME, 42, 5) < 0 && mark(MARK_WATCH, HOME, 42, 0) < 0 && g_marks.count == 0);
+
+    /* Two programs with one folder keep both marks. A mark that is used up leaves the disk. */
+    closes(50);
+    closes(51);
+    assert(asks(50) && asks(51) && mark(MARK_FORGET, HOME, 50, 0) == 0 && !asks(50) && asks(51));
+    assert(!strstr(on_disk.text, "0000000000000032") && mark(MARK_FORGET, HOME, 51, 0) == 0 && on_disk.len == 0);
+
+    /* The disk does not take the lost mark: the change must not happen. */
+    closes(52);
+    on_disk.error = EIO;
+    assert(writes(HOME "/f", 0, 0) == -EIO && writes(HOME "/f", BASE, 5) == -EIO && on_disk.len > 0);
+    on_disk.error = 0;
+    assert(writes(HOME "/f", 0, 0) == 0 && on_disk.len == 0);
+
+    /* An eject and the next mount. Only the last mount of this service counts. */
+    g_marks.count = 0;
+    closes(60);
+    struct mount_stamp before = part->stamp;
+    part->stamp = (struct mount_stamp){2000, 1, 4};
+    g_marks.count = 0;
+    load_marks(0, &before);
+    assert(asks(60) && strncmp(on_disk.text, "1 2000 1 4\n", 11) == 0);
+    g_marks.count = 0;
+    load_marks(0, &before);
+    assert(!asks(60) && on_disk.len == 0);
+    closes(61);
+    g_marks.count = 0;
+    load_marks(0, NULL);
+    assert(!asks(61) && on_disk.len == 0);
+
+    /* Without a stamp the mark lives until the eject. FAT gets none. */
+    strcpy(part->fs, "btrfs");
+    part->stamped = 0;
+    assert(mark(MARK_WATCH, HOME, 70, 5) == 0 && mark(MARK_KEEP, HOME, 70, 0) == 0 && asks(70) && on_disk.len == 0);
+    assert(writes(HOME "/f", 0, 0) == 0 && !asks(70));
+    strcpy(part->fs, "vfat");
+    assert(mark(MARK_WATCH, HOME, 71, 5) == -EOPNOTSUPP);
+    part->rw = 0;
+    assert(mark(MARK_WATCH, HOME, 71, 5) == -EROFS && g_marks.count == 0);
+    g_part_count = 0;
+
+    /* The superblock of an ext4 file system. */
+    uint8_t image[2048] = {0};
+    wr_u16(image + 1024 + 0x38, 0xEF53);
+    wr_u32(image + 1024 + 0x2C, 0xFFFFFFFE);
+    image[1024 + 0x275] = 1;
+    wr_u16(image + 1024 + 0x34, 7);
+    wr_u32(image + 1024 + 0x40, 99);
+    FILE *f = fopen("image", "w");
+    assert(f && fwrite(image, 1, sizeof(image), f) == sizeof(image) && fclose(f) == 0);
+    struct mount_stamp stamp;
+    assert(read_stamp("image", &stamp) && stamp.mounted == 0x1FFFFFFFEULL && stamp.checked == 99 && stamp.mounts == 7);
+    assert(truncate("image", 2047) == 0 && !read_stamp("image", &stamp) && !read_stamp("none", &stamp));
+    printf("PASS a change of the home removes the mark of a saved program\n");
 }
 
 int main(void) {
@@ -165,6 +362,8 @@ int main(void) {
     assert(send(OP_READ, 400, HOME "/g", NULL, 0, 64) < 0);
     assert(guest(OP_READ, HOME "/") < 0 && guest(OP_READ, HOME "/../../private/key") < 0);
     assert(send(OP_RENAME, BASE, HOME "/g", NULL, 0, 0) < 0 && guest(99, HOME "/g") == -ENOSYS);
+
+    test_marks();
 
     /* Eject reports each volume with an error. These folders are not mounted, so both fail. */
     strcpy(g_parts[0].vol, "vol0");

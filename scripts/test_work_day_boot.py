@@ -101,6 +101,9 @@ class Person:
     def open_folder(self, *names):
         """Open the Files window and go down from the Linux disk. Return the number of clicks."""
         self.d.press(tag="dock:files")
+        time.sleep(0.5)
+        if not self.d.controls(tag="files:place:vol0", clickable=True):
+            self.d.press(tag="dock:files")  # Files was in front, so the first click hid it.
         self.d.press(tag="files:place:vol0")
         for name in names:
             row = self.d.control(tag=f"files:item:{name}", clickable=True)

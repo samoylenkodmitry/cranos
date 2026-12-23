@@ -55,8 +55,9 @@ pub struct AudioUiSnapshot {
     pub mic_buffered_bytes: usize,
     pub underruns: u64,
     pub dropped_frames: u64,
-    /// `none`, `idle` or `playing`.
+    /// `none`, `lost`, `idle` or `playing`.
     pub output: &'static str,
+    pub output_restarts: u64,
     pub active_streams: Vec<AudioStreamInfo>,
 }
 
@@ -80,7 +81,7 @@ pub fn config() -> AudioConfig {
 }
 
 pub fn route() -> Route {
-    Route::new(&config(), vr_runtime::is_connected(), hda::is_ready())
+    Route::new(&config(), vr_runtime::is_connected(), hda::is_usable())
 }
 
 pub fn effective_sinks() -> (bool, bool) {
@@ -243,6 +244,7 @@ pub fn snapshot() -> AudioUiSnapshot {
         underruns: stream.underruns,
         dropped_frames: stream.dropped_frames,
         output: hda::state(),
+        output_restarts: hda::restarts(),
         active_streams: map_sources(stream.sources),
     }
 }
@@ -283,6 +285,7 @@ pub fn status_json() -> String {
         "underruns": snap.underruns,
         "dropped_frames": snap.dropped_frames,
         "output": snap.output,
+        "output_restarts": snap.output_restarts,
         "active_streams": streams,
     })
     .to_string()

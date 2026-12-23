@@ -2,7 +2,7 @@
 //!
 //! Producers (native apps and container guests via `vmmcall 0xC4A0_0011`) only enqueue 48 kHz
 //! stereo S16LE samples. One render feeds the local Intel HDA speakers and the CranVR headset.
-//! The desktop core starts and stops the device. Each guest packet also moves the
+//! The desktop core starts, stops and restores the device. Each guest packet also moves the
 //! clock and refills the DMA buffer, because a long task can block the desktop core.
 use super::{ASYNC_STOP_NS, DEVICE, OutputError, PCM_BUF_BYTES};
 use crate::sync::SpinMutex;
@@ -136,7 +136,7 @@ fn service(player: &mut Player, desktop: bool) {
         return;
     }
     if running && position.is_none() {
-        c.stop_stream();
+        c.lose("the stream stopped");
         return;
     }
     let action = player.step(now, route, position, buffer);
@@ -146,10 +146,13 @@ fn service(player: &mut Player, desktop: bool) {
         Action::Start => {
             if c.reset_and_start_stream(PCM_BUF_BYTES) {
                 RUNNING.store(true, Ordering::Release);
+            } else {
+                c.lose("the stream did not start");
             }
         }
         Action::Stop => {
             c.stop_stream();
         }
+        Action::Lost => c.lose("the position stands still"),
     }
 }

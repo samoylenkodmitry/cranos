@@ -10,6 +10,7 @@ pub mod boot_profile;
 pub mod builder;
 pub mod capture_storage;
 pub mod clipboard;
+pub mod clock_rate;
 pub mod compositor;
 pub mod desktop_look;
 pub mod dev_loop;

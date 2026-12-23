@@ -443,7 +443,7 @@ fn apps_page(props: &SystemViewProps, shared: &Shared) {
             rows.row(app.label.clone(), app.command.clone(), move || {
                 target_menu(&sh, &app, &profs, false);
                 let change = ConfigChange::SetBootOnStart { app: boot.clone(), enabled: !on };
-                Hint("At startup");
+                hint("At startup");
                 Switch(format!("app:boot:{}", app.id), "Open at startup".into(), on, act(&sh, UiAction::UpdateConfig(change)));
                 button(&sh, &format!("app:open:{}", app.id), "Open", ButtonKind::Normal, UiAction::LaunchAppRecord(app.id.clone()));
             });
@@ -482,7 +482,7 @@ fn apps_page(props: &SystemViewProps, shared: &Shared) {
 }
 
 /// Small gray name before a control.
-fn Hint(label: &str) {
+fn hint(label: &str) {
     Text(String::from(label), Modifier::empty(), text(palette().label_secondary, size::CAPTION));
 }
 
@@ -533,7 +533,7 @@ fn shortcuts_page(props: &SystemViewProps, shared: &Shared) {
             let detail = if active { "Press the new keys now. Escape keeps the old keys." } else { "" };
             rows.row(hotkey.action.label(), detail, move || {
                 let id = &hotkey.id;
-                Hint("In Linux apps");
+                hint("In Linux apps");
                 let toggle = act(&sh, UiAction::HotkeyToggleGuest(id.clone()));
                 Switch(format!("shortcut:guest:{id}"), "Also in Linux apps".into(), hotkey.intercept_in_guest, toggle);
                 if active {
@@ -621,7 +621,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
         for w in &st.writable_volumes {
             let name = if w.label.is_empty() { w.mount.clone() } else { w.label.clone() };
             let free = format!("{} free of {}", gigabytes(w.free_bytes >> 20), gigabytes(w.total_bytes >> 20));
-            rows.row(name, format!("{}, disk {} partition {}, FAT32", w.mount, w.disk_idx, w.part_num), move || Hint(&free));
+            rows.row(name, format!("{}, disk {} partition {}, FAT32", w.mount, w.disk_idx, w.part_num), move || hint(&free));
         }
         for p in &service.partitions {
             let (color, state) = match (p.rw, p.owner.as_ref()) {
@@ -648,7 +648,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
                 d.disk_idx, d.nsid, d.sector_size
             );
             let size = gigabytes(d.size_mib as u64);
-            rows.row(d.model.trim(), detail, move || Hint(&size));
+            rows.row(d.model.trim(), detail, move || hint(&size));
         }
     });
 
@@ -667,7 +667,7 @@ fn storage_page(props: &SystemViewProps, shared: &Shared) {
                 if duplicate {
                     Badge("Duplicate identity".into(), palette().red);
                 }
-                Hint(&size);
+                hint(&size);
             });
         }
     });
@@ -723,7 +723,7 @@ fn container_rows(props: &SystemViewProps, store: &Rc<StorageSnapshot>, shared: 
                     }
                     PopUp(&sh, &format!("container:session:{index}"), "Session", choices);
                 }
-                Hint("At startup");
+                hint("At startup");
                 let toggle = config(ConfigChange::SetBootOnStart { app: boot.clone(), enabled: !on });
                 Switch(format!("container:boot:{index}"), "Open at startup".into(), on, toggle);
                 button(&sh, &format!("container:edit:{index}"), "Edit", ButtonKind::Normal, UiAction::OpenContainerEditor(Some(index)));
@@ -1024,7 +1024,7 @@ fn sound_page(props: &SystemViewProps, shared: &Shared) {
                     act(&sh, UiAction::SetAudioConfig(next))();
                 });
             });
-            Hint(&format!("{} %", cfg.volume_pct));
+            hint(&format!("{} %", cfg.volume_pct));
         });
         rows.switch("sound:mute", "Mute", "", cfg.muted, act(&sh, mute.clone()));
         let sh2 = Rc::clone(&sh);
@@ -1057,7 +1057,7 @@ fn sound_page(props: &SystemViewProps, shared: &Shared) {
         }
         for s in &audio.active_streams {
             let state = if s.muted { "Muted".into() } else { format!("{} %", s.gain_pct) };
-            rows.row(format!("{} {}", s.kind, s.id), format!("{} frames wait", s.queued_frames), move || Hint(&state));
+            rows.row(format!("{} {}", s.kind, s.id), format!("{} frames wait", s.queued_frames), move || hint(&state));
         }
     });
 
@@ -1263,7 +1263,7 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
             .horizontal_arrangement(LinearArrangement::spaced_by(space::S))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            Hint("Examples");
+            hint("Examples");
             for name in ["keepassxc", "firefox", "vlc", "gimp", "obsidian"] {
                 let search = edit(&sh, move |s| {
                     s.installer_query = name.into();
@@ -1429,7 +1429,7 @@ fn displays_page(props: &SystemViewProps, shared: &Shared) {
         }
         for d in displays.iter() {
             let mode = format!("{} x {}, {} Hz", d.width, d.height, d.fps);
-            rows.row(d.label.clone(), format!("Stream {}, {}", d.stream_id, d.transport), move || Hint(&mode));
+            rows.row(d.label.clone(), format!("Stream {}, {}", d.stream_id, d.transport), move || hint(&mode));
         }
     });
 }

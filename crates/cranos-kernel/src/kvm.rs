@@ -593,9 +593,6 @@ pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
         "key" => {
             let code = json_str(body, "code").ok_or("missing code")?;
             let key = parse_key_code(&code).ok_or("unknown key code")?;
-            if key == KeyCode::F10 {
-                return Ok(true);
-            }
             let ctrl = json_bool(body, "ctrl");
             let alt = json_bool(body, "alt");
             let shift = json_bool(body, "shift");
@@ -679,7 +676,7 @@ pub fn kvm_html_page() -> &'static str {
   <button onclick="downloadFile('/capture.pcap?ms=2000','cranos.pcap')">PCAP 2s</button>
   <button onclick="downloadFile('/bundle.json','cranos-bundle.json')">Bundle</button>
   <button onclick="showDrawer('logs')">Serial Logs</button>
-  <button class="warn" onclick="if(confirm('Reboot back to default OS?')) post({type:'reboot'})">Reboot (F10)</button>
+  <button class="warn" onclick="if(confirm('Reboot back to default OS?')) post({type:'reboot'})">Reboot</button>
 </div>
 <div id="stage">
   <img id="fb" tabindex="0" draggable="false" alt="CranOS Framebuffer">

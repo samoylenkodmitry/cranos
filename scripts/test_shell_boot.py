@@ -132,6 +132,12 @@ def exercise_desktop(client, log_path, capture):
     presented(one)
     wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Example", "ONE.ELF on top")
 
+    # A deferred KVM reboot also returns HTTP 200. Check the reply for each
+    # event and verify the same app is still running after the next launch.
+    for action, shift in (("tap", True), ("down", False), ("up", False)):
+        reply = d.post("/input", dict(type="key", code="F10", action=action, shift=shift))
+        assert reply["ok"] and not reply.get("rebooting"), (action, shift, reply)
+
     # 4. Launch second identically-named process (TWO.ELF "Example") and verify distinct dock pixels.
     two = app("open", second)
     presented(two)
@@ -142,6 +148,8 @@ def exercise_desktop(client, log_path, capture):
         "two Example native windows",
     )
     bmp_dups = d.screen("dup-dock")
+    assert app("metrics", one)["published"], one
+    print("PASS Shift+F10 and F10 leave the native app running", flush=True)
     c_one = dock_button_center(1920, 1080, 2, 0, is_dynamic=True)
     c_two = dock_button_center(1920, 1080, 2, 1, is_dynamic=True)
     px_one = crop_bmp(bmp_dups, c_one[0] - 32, c_one[1] - 20, 64, 40)

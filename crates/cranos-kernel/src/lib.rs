@@ -17,6 +17,7 @@ mod build_service;
 mod clipboard;
 mod launcher;
 mod live_window;
+mod keyboard;
 mod local_time;
 mod compose_rt;
 mod core_tls;
@@ -37,6 +38,8 @@ mod exfat;
 mod ext4;
 mod fat32;
 mod fb;
+mod fields;
+mod file_claim;
 mod files_ui;
 mod forensics;
 mod gdt;
@@ -45,12 +48,15 @@ mod vr_games;
 mod gpu_hal;
 mod gpu_status;
 mod hda;
+mod home_mark;
 mod hw_watchdog;
 mod hwids;
 mod idt;
 mod i2c_hid;
 mod input;
+mod guest_requests;
 mod intents;
+mod links;
 mod iommu;
 mod iso9660;
 mod kvm;
@@ -324,6 +330,9 @@ fn route_host_input<H: InteractiveHost>(
                 fb::sync_live_cursor(*cursor_x as u32, *cursor_y as u32);
                 let _ = host.pointer_move(lx, ly);
                 *pointer_dirty = false;
+            }
+            if pressed {
+                links::note_press();
             }
             let dirty = host.pointer_button(btn, pressed);
             RoutedInput::Consumed(dirty)
@@ -2310,6 +2319,7 @@ fn kernel_main(
         if !startup.pending() {
             startup::Startup::load_root(&mut s);
             local_time::find_zone();
+            keyboard::find_layouts();
         }
         s.desktop.clock_text = local_time::clock_text();
     }
@@ -3268,6 +3278,7 @@ fn kernel_main(
                                     "general" => system_ui::SystemTab::General,
                                     "appearance" => system_ui::SystemTab::Appearance,
                                     "apps" => system_ui::SystemTab::Apps,
+                                    "keyboard" => system_ui::SystemTab::Keyboard,
                                     "shortcuts" => system_ui::SystemTab::Shortcuts,
                                     "installer" => system_ui::SystemTab::Installer,
                                     "audio" | "sound" => system_ui::SystemTab::Audio,
@@ -4174,11 +4185,11 @@ fn kernel_main(
         let dragged = ui.pressed_window_state().and_then(live_window::v2_host_id_for_state);
         if was_guest_target != now_guest_target && (dragged.is_none() || dragged != was_guest_target) {
             if let Some(old_wid) = was_guest_target {
-                for (evdev_code, _) in key_tracker.release_for_blur(old_wid) {
+                for (key, _) in key_tracker.release_for_blur(old_wid) {
                     if old_wid.0 >= 1000 {
-                        live_window::release_v2_evdev_key(old_wid, evdev_code);
+                        live_window::release_v2_key(old_wid, key);
                     } else {
-                        live_window::release_guest_evdev_key(evdev_code);
+                        live_window::release_guest_key(key);
                     }
                 }
             }
@@ -4187,7 +4198,9 @@ fn kernel_main(
         }
         let mut first_action = None;
         let mut pointer_dirty = false;
-        while let Some(ev) = input::pop() {
+        while let Some((ev, usage)) = input::pop_key() {
+            let guest_key = input::guest_key(ev, usage);
+            let key_code = guest_key.as_ref().map_or(0, |key| key.id());
             if first_action.is_none()
                 && matches!(
                     ev,
@@ -4252,7 +4265,7 @@ fn kernel_main(
                     input_triggered_render = true;
                     continue;
                 }
-                if asked {
+                if asked || shared.borrow().desktop.link_question.is_some() {
                     // Only Escape has a meaning here. No other key reaches a program.
                     if key == KeyCode::Escape {
                         let mut s = shared.borrow_mut();
@@ -4330,7 +4343,6 @@ fn kernel_main(
                         capabilities: Default::default(),
                     }
                 };
-                let evdev_code = live_window::keycode_to_linux_evdev(key).unwrap_or(0);
                 // 1. Unified host-reserved global hotkeys run FIRST under explicit `intercept_in_guest`
                 //    policy, recording `HostIntercepted` so repeats are suppressed and KeyUp is consumed.
                 if let Some(key_tok) = key.hotkey_name() {
@@ -4346,8 +4358,8 @@ fn kernel_main(
                     if let Some(binding) = matched {
                         let decision = key_tracker.on_key_down(
                             cranos_runtime::focus_contract::KeyDownInput {
-                                key_code: evdev_code,
-                                is_repeat: evdev_code != 0 && key_tracker.is_held(evdev_code),
+                                key_code,
+                                is_repeat: key_code != 0 && key_tracker.is_held(key_code),
                                 matches_host_global: true,
                                 one_shot_global: true,
                                 intercept_in_guest: binding.intercept_in_guest,
@@ -4371,6 +4383,9 @@ fn kernel_main(
                                 cranos_runtime::hotkeys::HotkeyAction::ToggleClipboard => {
                                     s.desktop.toggle_clipboard();
                                     s.notify();
+                                }
+                                cranos_runtime::hotkeys::HotkeyAction::SwitchKeyboard => {
+                                    input::next_layout();
                                 }
                                 cranos_runtime::hotkeys::HotkeyAction::OpenBuiltin(b) => {
                                     s.actions.push(UiAction::WinOpen(
@@ -4405,8 +4420,8 @@ fn kernel_main(
                         let intercept_guest = matches!(key, KeyCode::PrintScreen);
                         let decision = key_tracker.on_key_down(
                             cranos_runtime::focus_contract::KeyDownInput {
-                                key_code: evdev_code,
-                                is_repeat: evdev_code != 0 && key_tracker.is_held(evdev_code),
+                                key_code,
+                                is_repeat: key_code != 0 && key_tracker.is_held(key_code),
                                 matches_host_global: true,
                                 one_shot_global: true,
                                 intercept_in_guest: intercept_guest,
@@ -4425,11 +4440,44 @@ fn kernel_main(
                         }
                     }
                 }
-                if evdev_code != 0 {
+                if matches!(key, KeyCode::Escape)
+                    && !ctrl
+                    && !alt
+                    && !shift
+                    && !shared.borrow().desktop.has_popover()
+                    && !live_window::has_grabbing_v2_popup()
+                    && let Some(fs_wid) = ui
+                        .top_normal_window()
+                        .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
+                        .and_then(live_window::resolve_v2_focus_target)
+                        .filter(|&wid| live_window::is_v2_window_fullscreen(wid))
+                {
+                    let decision = key_tracker.on_key_down(
+                        cranos_runtime::focus_contract::KeyDownInput {
+                            key_code,
+                            is_repeat: key_code != 0 && key_tracker.is_held(key_code),
+                            matches_host_global: true,
+                            one_shot_global: true,
+                            intercept_in_guest: true,
+                            matches_focused_menu_shortcut: false,
+                        },
+                        &focus_snap,
+                    );
+                    if decision == cranos_runtime::focus_contract::KeyDownDecision::InvokeHostGlobal
+                        && live_window::exit_v2_fullscreen(fs_wid)
+                    {
+                        shared.borrow_mut().notify();
+                        input_triggered_render = true;
+                        continue;
+                    } else if decision == cranos_runtime::focus_contract::KeyDownDecision::Swallow {
+                        continue;
+                    }
+                }
+                if key_code != 0 {
                     let _ = key_tracker.on_key_down(
                         cranos_runtime::focus_contract::KeyDownInput {
-                            key_code: evdev_code,
-                            is_repeat: key_tracker.is_held(evdev_code),
+                            key_code,
+                            is_repeat: key_tracker.is_held(key_code),
                             matches_host_global: false,
                             one_shot_global: false,
                             intercept_in_guest: false,
@@ -4439,15 +4487,15 @@ fn kernel_main(
                     );
                 }
             }
-            if let InputEvent::KeyUp { key } = ev {
-                if let Some(evdev_code) = live_window::keycode_to_linux_evdev(key) {
-                    match key_tracker.on_key_up(evdev_code) {
+            if let InputEvent::KeyUp { .. } = ev {
+                if key_code != 0 {
+                    match key_tracker.on_key_up(key_code) {
                         cranos_runtime::focus_contract::KeyUpDecision::Swallow => continue,
                         cranos_runtime::focus_contract::KeyUpDecision::DeliverToGuest(wid) => {
                             if wid.0 >= 1000 {
-                                live_window::release_v2_evdev_key(wid, evdev_code);
+                                live_window::release_v2_key(wid, key_code);
                             } else {
-                                live_window::release_guest_evdev_key(evdev_code);
+                                live_window::release_guest_key(key_code);
                             }
                             continue;
                         }
@@ -4456,13 +4504,14 @@ fn kernel_main(
                 }
             }
             // The open launcher takes the keys before every window.
-            if let InputEvent::KeyDown { key, ctrl, alt, .. } = ev
-                && launcher::key(&shared, key, ctrl, alt)
+            if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev
+                && launcher::key(&shared, key, shift, ctrl, alt)
             {
                 input_triggered_render = true;
                 continue;
             }
-            if matches!(ev, InputEvent::KeyDown { .. } | InputEvent::KeyUp { .. }) {
+            if let Some(guest_key) = &guest_key {
+                let pressed = matches!(ev, InputEvent::KeyDown { .. });
                 let v2_wid = if !shared.borrow().desktop.has_popover() {
                     ui.top_normal_window()
                         .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
@@ -4471,14 +4520,22 @@ fn kernel_main(
                     None
                 };
                 if let Some(wid) = v2_wid
-                    && live_window::keyboard_v2(wid, ev)
+                    && if pressed {
+                        live_window::press_v2_key(wid, guest_key)
+                    } else {
+                        live_window::release_v2_key(wid, key_code)
+                    }
                 {
                     continue;
                 }
                 if ui
                     .active_window_state()
                     .is_some_and(live_window::is_dedicated_guest_window)
-                    && live_window::keyboard(&shared.borrow().desktop, ev)
+                    && if pressed {
+                        live_window::press_guest_key(&shared.borrow().desktop, guest_key)
+                    } else {
+                        live_window::release_guest_key(key_code)
+                    }
                 {
                     continue;
                 }
@@ -4528,7 +4585,8 @@ fn kernel_main(
                 }
             }
             let routed = match ev {
-                InputEvent::KeyDown { key, ctrl, alt, .. } if window_reads_key(&ui, &shared.borrow(), key) => {
+                InputEvent::KeyDown { key, shift, ctrl, alt } if window_reads_key(&ui, &shared.borrow(), key) => {
+                    ui.set_modifiers(Modifiers { shift, ctrl, alt, meta: ui.modifiers().meta });
                     RoutedInput::UnhandledKeyDown { key, ctrl, alt }
                 }
                 _ => route_host_input(
@@ -4583,6 +4641,8 @@ fn kernel_main(
                     };
                     let in_triage_text = in_triage && active_input != desktop::InputTarget::None;
                     match key {
+                        // The field with the focus comes first. The page gets Home and End only without one.
+                        _ if fields::key(&shared, key, ui.modifiers().shift, ctrl, alt) => {}
                         KeyCode::F9 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
                         }
@@ -4666,32 +4726,14 @@ fn kernel_main(
                             }
                         }
                         KeyCode::Up => {
-                            if active_input == desktop::InputTarget::EditorBody {
-                                let mut s = shared.borrow_mut();
-                                s.editor.move_up();
-                                s.caret_visible = true;
-                                s.notify();
-                            } else if files_ui::arrow(&shared, false) {
-                            } else {
+                            if !files_ui::arrow(&shared, false) {
                                 shared.borrow_mut().scroll_by(-90.0);
                             }
                         }
                         KeyCode::Down => {
-                            if active_input == desktop::InputTarget::EditorBody {
-                                let mut s = shared.borrow_mut();
-                                s.editor.move_down();
-                                s.caret_visible = true;
-                                s.notify();
-                            } else if files_ui::arrow(&shared, true) {
-                            } else {
+                            if !files_ui::arrow(&shared, true) {
                                 shared.borrow_mut().scroll_by(90.0);
                             }
-                        }
-                        KeyCode::Tab if active_input == desktop::InputTarget::EditorBody => {
-                            let mut s = shared.borrow_mut();
-                            s.editor.tab();
-                            s.caret_visible = true;
-                            s.notify();
                         }
                         KeyCode::Home => {
                             shared.borrow_mut().scroll_to_top();
@@ -4700,91 +4742,6 @@ fn kernel_main(
                             let focused = shared.borrow().desktop.focused();
                             if let Some(fid) = focused {
                                 shared.borrow_mut().scroll_app_to_end(fid);
-                            }
-                        }
-                        KeyCode::Char(c) if !ctrl => {
-                            let mut s = shared.borrow_mut();
-                            if active_input == desktop::InputTarget::EditorBody {
-                                s.editor.push_char(c);
-                                s.caret_visible = true;
-                                s.notify();
-                            } else {
-                                let buf = match active_input {
-                                    desktop::InputTarget::ChatDraft => Some(&mut s.draft),
-                                    desktop::InputTarget::KiwixQuery => Some(&mut s.kiwix.query),
-                                    desktop::InputTarget::FilesSearch => Some(&mut s.files.search_query),
-                                    desktop::InputTarget::EditorName => Some(&mut s.editor.filename),
-                                    desktop::InputTarget::WebQuery => Some(&mut s.web.query),
-                                    desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
-                                    desktop::InputTarget::WifiSsid => Some(&mut s.wifi.ssid_input),
-                                    desktop::InputTarget::WifiPassphrase => {
-                                        Some(&mut s.wifi.passphrase_input)
-                                    }
-                                    desktop::InputTarget::ContainerLabel => {
-                                        s.container_editor.as_mut().map(|d| &mut d.label)
-                                    }
-                                    desktop::InputTarget::InstallerQuery => {
-                                        Some(&mut s.installer_query)
-                                    }
-                                    desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
-                                };
-                                if active_input == desktop::InputTarget::TerminalCmd {
-                                    if s.terminal.input_overflow
-                                        || s.terminal.input.len().saturating_add(c.len_utf8()) > 2048
-                                    {
-                                        s.terminal.input_overflow = true;
-                                    } else {
-                                        s.terminal.input.push(c);
-                                        s.caret_visible = true;
-                                        s.notify();
-                                    }
-                                } else if let Some(b) = buf
-                                    && b.len().saturating_add(c.len_utf8()) <= 512
-                                {
-                                    b.push(c);
-                                    s.caret_visible = true;
-                                    s.notify();
-                                }
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            let mut s = shared.borrow_mut();
-                            if active_input == desktop::InputTarget::EditorBody {
-                                if s.editor.backspace() {
-                                    s.caret_visible = true;
-                                    s.notify();
-                                }
-                            } else {
-                                let buf = match active_input {
-                                    desktop::InputTarget::ChatDraft => Some(&mut s.draft),
-                                    desktop::InputTarget::KiwixQuery => Some(&mut s.kiwix.query),
-                                    desktop::InputTarget::FilesSearch => Some(&mut s.files.search_query),
-                                    desktop::InputTarget::EditorName => Some(&mut s.editor.filename),
-                                    desktop::InputTarget::WebQuery => Some(&mut s.web.query),
-                                    desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
-                                    desktop::InputTarget::WifiSsid => Some(&mut s.wifi.ssid_input),
-                                    desktop::InputTarget::WifiPassphrase => {
-                                        Some(&mut s.wifi.passphrase_input)
-                                    }
-                                    desktop::InputTarget::ContainerLabel => {
-                                        s.container_editor.as_mut().map(|d| &mut d.label)
-                                    }
-                                    desktop::InputTarget::InstallerQuery => {
-                                        Some(&mut s.installer_query)
-                                    }
-                                    desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
-                                };
-                                if let Some(b) = buf
-                                    && b.pop().is_some()
-                                {
-                                    if active_input == desktop::InputTarget::TerminalCmd
-                                        && s.terminal.input.is_empty()
-                                    {
-                                        s.terminal.input_overflow = false;
-                                    }
-                                    s.caret_visible = true;
-                                    s.notify();
-                                }
                             }
                         }
                         KeyCode::Enter => match active_input {
@@ -4800,12 +4757,7 @@ fn kernel_main(
                             desktop::InputTarget::FilesSearch => {
                                 shared.borrow_mut().actions.push(UiAction::FilesQuery);
                             }
-                            desktop::InputTarget::EditorBody => {
-                                let mut s = shared.borrow_mut();
-                                s.editor.newline();
-                                s.caret_visible = true;
-                                s.notify();
-                            }
+                            desktop::InputTarget::EditorBody => {}
                             desktop::InputTarget::EditorName => {
                                 shared.borrow_mut().actions.push(UiAction::EditorSave);
                             }
@@ -4908,6 +4860,13 @@ fn kernel_main(
             }
         }
 
+        let keyboard = input::keyboard_status();
+        if shared.borrow().desktop.keyboard != keyboard {
+            let mut s = shared.borrow_mut();
+            s.desktop.keyboard = keyboard;
+            s.notify();
+            input_triggered_render = true;
+        }
         let response = first_action.filter(|_| input_triggered_render);
         // 2. Apply committed HTTP/async tool effects, then drain UI actions.
         let mut need_full_repaint = false;
@@ -6000,6 +5959,7 @@ fn kernel_main(
                         s.notify();
                     }
                 }
+                UiAction::OpenLink { question, allow } => links::open(&shared, &question, allow),
                 UiAction::FilesOpenWith { path, target } => {
                     if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {
                         let mut s = shared.borrow_mut();
@@ -6130,7 +6090,7 @@ fn kernel_main(
                 UiAction::EditorSave => {
                     let (raw_name, src) = {
                         let s = shared.borrow();
-                        (s.editor.filename.clone(), s.editor.text())
+                        (s.editor.filename.clone(), s.editor.source.clone())
                     };
                     let clean = raw_name.trim().trim_start_matches("/ram/");
                     let target = if clean.is_empty() {
@@ -6168,7 +6128,7 @@ fn kernel_main(
                 UiAction::EditorRun => {
                     let (src, is_asm) = {
                         let s = shared.borrow();
-                        (s.editor.text(), s.editor.is_asm)
+                        (s.editor.source.clone(), s.editor.is_asm)
                     };
                     if is_asm {
                         let joined = sandbox::clean_asm_source(&src);
@@ -6238,7 +6198,7 @@ fn kernel_main(
                             let s = shared.borrow();
                             (
                                 s.editor.filename.clone(),
-                                s.editor.text(),
+                                s.editor.source.clone(),
                                 s.editor.is_asm,
                                 s.editor.last_error.clone(),
                                 s.max_gen_tokens,
@@ -6786,6 +6746,8 @@ fn kernel_main(
             &mut force_render,
         );
 
+        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared);
+
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();
         if cur_ram_rev != last_ram_rev {
@@ -7045,6 +7007,7 @@ fn kernel_main(
                 }
                 startup::Startup::load_root(&mut s);
                 local_time::find_zone();
+                keyboard::find_layouts();
                 s.notify();
             }
             deferred = None;

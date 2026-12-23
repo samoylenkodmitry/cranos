@@ -54,7 +54,7 @@ def build_client(build):
     client = build / "twins"
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{build}",
                     HERE / "guest_windows" / "twins.c", *sources, "-o", client,
-                    "-lwayland-client"], check=True)
+                    "-lwayland-client", "-lxkbcommon"], check=True)
     return client
 
 
@@ -186,6 +186,25 @@ def slow_program(d):
     d.click(d.center(d.control(window_id=host, tag="guest:view")))
     idle((520, 340))
     assert windows(d)[host]["w"] == 520, windows(d)
+
+    # A desktop-decorated window also enters full screen without a title bar and returns on Escape.
+    d.post("/input", {"type": "key", "code": "f"})
+    fs = wait("slow full screen", lambda ws: ws[host]["fullscreen"] and " full" in ws[host]["title"] and ws)[host]
+    wait("slow full frame", lambda ws: numbers(ws[host])[3:] == (fs["w"], fs["h"]))
+    view = d.control(window_id=host, tag="guest:view", reachable=True)
+    assert (round(view["x"]), round(view["y"]), round(view["w"]), round(view["h"])) == (
+        0, 0, round(fs["w"]), round(fs["h"])), (view, fs)
+    assert not d.controls(window_id=host, tag="window:title"), "title bar shown in full screen"
+    assert not d.controls(tag="dock:launcher"), "dock shown over full-screen window"
+    assert not d.controls(tag="bar:clock", reachable=True), "menu bar reachable over full-screen window"
+    d.post("/input", {"type": "key", "code": "Escape"})
+    wait("slow exits full screen", lambda ws: not ws[host]["fullscreen"] and " full" not in ws[host]["title"])
+    idle((520, 340))
+    assert windows(d)[host]["w"] == 520 and windows(d)[host]["h"] == before["h"] + 40, windows(d)
+    assert d.controls(window_id=host, tag="window:title", reachable=True), "title bar did not return"
+    assert d.controls(tag="dock:launcher", reachable=True), "dock did not return"
+    assert d.controls(tag="bar:clock", reachable=True), "menu bar did not return"
+
     d.screen("slow-program")
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
     wait_released(d)
@@ -255,6 +274,44 @@ def own_title_bar(d):
     after = windows(d)[host]
     assert [after[side] for side in "xywh"] == [before[side] for side in "xywh"], (before, after)
 
+    # Full screen covers both the menu bar and the dock; Escape returns without leaking a key.
+    key("f")
+    fs = wait("full screen", lambda ws: ws[host]["fullscreen"] and " full" in ws[host]["title"] and ws)[host]
+    assert (fs["x"], fs["y"]) == (0, 0) and fs["h"] > large["h"] and not fs["maximized"], (large, fs)
+    shows(host, 1, 1, 0, fs["w"], fs["h"])
+    view = d.control(window_id=host, tag="guest:view", reachable=True)
+    assert (round(view["x"]), round(view["y"]), round(view["w"]), round(view["h"])) == (
+        0, 0, round(fs["w"]), round(fs["h"])), (view, fs)
+    assert not d.controls(tag="dock:launcher"), "dock shown over full-screen window"
+    assert not d.controls(tag="bar:clock", reachable=True), "menu bar reachable over full-screen window"
+    d.screen("own-bar-fullscreen")
+    key("Escape")
+    wait("exited full screen on Escape",
+         lambda ws: not ws[host]["fullscreen"] and " full" not in ws[host]["title"])
+    shows(host, 1, 1, 0, before["w"], before["h"])
+    after = windows(d)[host]
+    assert [after[side] for side in "xywh"] == [before[side] for side in "xywh"], (before, after)
+    assert d.controls(tag="dock:launcher", reachable=True), "dock did not return after Escape"
+    assert d.controls(tag="bar:clock", reachable=True), "menu bar did not return after Escape"
+
+    # Full screen from maximized returns to maximized on the program's second (unset) request.
+    button(host, 1)
+    shows(host, 1, 1, 1, large["w"], large["h"])
+    key("f")
+    wait("full screen from maximized",
+         lambda ws: ws[host]["fullscreen"] and not ws[host]["maximized"] and " full" in ws[host]["title"])
+    shows(host, 1, 1, 0, fs["w"], fs["h"])
+    assert not d.controls(tag="dock:launcher"), "dock shown over full-screen window"
+    key("f")
+    wait("unset full screen returns to maximized",
+         lambda ws: not ws[host]["fullscreen"] and ws[host]["maximized"] and " full" not in ws[host]["title"])
+    shows(host, 1, 1, 1, large["w"], large["h"])
+    assert d.controls(tag="dock:launcher", reachable=True), "dock did not return after unset_fullscreen"
+    button(host, 1)
+    shows(host, 1, 1, 0, before["w"], before["h"])
+    after = windows(d)[host]
+    assert [after[side] for side in "xywh"] == [before[side] for side in "xywh"], (before, after)
+
     # The program changes its size on its own. The window follows. The size stays when the focus
     # moves to a dialog, although the last request of the desktop named the size before.
     key("g")
@@ -276,12 +333,14 @@ def own_title_bar(d):
     assert (small["w"], small["h"]) == (240, 160), small
     assert abs(small["x"] - owner["x"] - (owner["w"] - 240) / 2) <= 1 and small["y"] > owner["y"], (small, owner)
     button(dialog, 1)
+    key("f")
     for count in (1, 2):
         key("a")
         shows(dialog, count, 1, 0, small["w"], small["h"])
     after = windows(d)[dialog]
     assert [after[side] for side in "xywh"] == [small[side] for side in "xywh"], (small, after)
-    assert not windows(d)[host]["maximized"], windows(d)
+    assert not windows(d)[dialog]["fullscreen"], windows(d)
+    assert not windows(d)[host]["maximized"] and not windows(d)[host]["fullscreen"], windows(d)
     d.screen("small-dialog")
 
     # The dialog takes a larger size on its own. Its window follows.

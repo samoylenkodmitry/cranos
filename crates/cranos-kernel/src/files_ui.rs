@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler};
+use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::Action;
 use cranos_shell::files::{Browser, BrowserView, Hit, Item, Pick, Place, Preview, Search, crumbs};
 use cranos_shell::icons::{FileKind, Symbol};
@@ -407,7 +408,7 @@ fn preview(state: &FilesUiState, has_model: bool, shared: &UiHandle) -> Option<P
     })
 }
 
-fn browser(state: &FilesUiState, disks: Disks, typing: bool, has_model: bool, shared: &UiHandle) -> Browser {
+fn browser(state: &FilesUiState, disks: Disks, cursor: Option<TextEdit>, has_model: bool, shared: &UiHandle) -> Browser {
     let here = full_path(&state.current_path);
     let volumes = volumes(disks);
     let volume = volumes.iter().find(|v| format!("{}/", here.trim_end_matches('/')).starts_with(&format!("{}/", v.root.trim_end_matches('/'))));
@@ -484,7 +485,7 @@ fn browser(state: &FilesUiState, disks: Disks, typing: bool, has_model: bool, sh
         forward: step(Step::Forward),
         up: (path.len() > 1).then(|| act(shared, UiAction::FilesUp)),
         query: state.search_query.clone(),
-        typing,
+        cursor,
         focus_query: edit(shared, |s| s.desktop.active_input = InputTarget::FilesSearch),
         more: open_menu(shared, move |shared| folder_menu(shared, &menu_state)),
         items: items.into(),
@@ -519,7 +520,7 @@ fn browser(state: &FilesUiState, disks: Disks, typing: bool, has_model: bool, sh
 pub fn FilesView(
     state: FilesUiState,
     disks: Disks,
-    typing: bool,
+    cursor: Option<TextEdit>,
     has_model: bool,
     width: f32,
     preview_scroll: ScrollState,
@@ -527,7 +528,7 @@ pub fn FilesView(
 ) {
     let list_scroll = rememberLazyListState();
     shared.0.borrow_mut().files_list_scroll = Some(list_scroll);
-    BrowserView(browser(&state, disks, typing, has_model, &shared), width, list_scroll, preview_scroll);
+    BrowserView(browser(&state, disks, cursor, has_model, &shared), width, list_scroll, preview_scroll);
 }
 
 /// Runs a step of the history. The folder can be gone, then the window stays where it is.

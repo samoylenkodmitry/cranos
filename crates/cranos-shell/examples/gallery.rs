@@ -5,6 +5,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use cranos_shell::chrome::{Bar, FramedBody, LightActions};
+use cranos_runtime::text_edit::{EditKey, Rules, TextEdit};
 use cranos_runtime::time_zone::{ClockStyle, DateTime, Zone};
 use cranos_shell::calendar;
 use cranos_shell::controls::*;
@@ -14,6 +15,7 @@ use cranos_shell::icons::FileKind;
 use cranos_shell::launcher::{Board, LaunchItem, Launcher, LauncherPanel, MenuSink, WIDTH, search};
 use cranos_shell::menu::{Command, Menu, MenuItem};
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
+use cranos_shell::link::{self, LinkAnswers, LinkQuestion, LinkText};
 use cranos_shell::shell::*;
 use cranos_shell::appearance::LookPicker;
 use cranos_shell::theme::{self, metric, Accent, Appearance, DesktopLook, palette, radius, size, space, strong, text};
@@ -26,6 +28,8 @@ use cranpose_render_pixels::PixelsRenderer;
 
 const W: u32 = 1280;
 const H: u32 = 800;
+/// Rules of the fields in the pictures.
+const FIELD: Rules = Rules { lines: 1, max: 512, secret: false };
 
 fn none() {}
 
@@ -134,7 +138,7 @@ fn FilesWindow(width: f32) {
         ],
         title: "Home".into(),
         back: Some(Action::new(none)), forward: None, up: Some(Action::new(none)),
-        query: String::new(), typing: false, focus_query: Action::new(none),
+        query: String::new(), cursor: None, focus_query: Action::new(none),
         more: Action::new(none),
         items: items.into(), pick: Pick::new(|_| {}),
         preview: Some(Preview {
@@ -170,7 +174,7 @@ fn Reader() {
                 Toolbar(|| {
                     IconButton("a".into(), "Back".into(), Symbol::Left, false, true, none);
                     let field = Modifier::empty().weight(1.0);
-                    TextField("b".into(), Some(Symbol::Search), "turing".into(), "Search".into(), false, field, none);
+                    TextField("b".into(), Some(Symbol::Search), "turing".into(), "Search".into(), None, field, none);
                     Segments("c".into(), vec!["Best".into(), "Text".into(), "Title".into()], 0, |_| {});
                     PushButton("d".into(), "Search".into(), ButtonKind::Primary, true, none);
                 });
@@ -202,10 +206,15 @@ fn Reader() {
                     });
                     let field = || Modifier::empty().fill_max_width();
                     let long = "https://example.org/a/long/address/that/does/not/fit/into/the/field/of/this/window/at/all";
-                    TextField("h".into(), Some(Symbol::Globe), long.into(), "Address".into(), true, field(), none);
-                    TextField("i".into(), Some(Symbol::Globe), long.into(), "Address".into(), false, field(), none);
-                    TextArea("j".into(), "First line of a message\nand the second line".into(), "Message".into(), true, field(), none);
-                    TextArea("k".into(), String::new(), "Message".into(), false, field(), none);
+                    let mut selected = TextEdit::at_end(long);
+                    for _ in 0..7 {
+                        selected.key(&mut String::from(long), EditKey::Left, true, false, FIELD);
+                    }
+                    let message = "First line of a message\nand the second line";
+                    TextField("h".into(), Some(Symbol::Globe), long.into(), "Address".into(), Some(selected), field(), none);
+                    TextField("i".into(), Some(Symbol::Globe), long.into(), "Address".into(), None, field(), none);
+                    TextArea("j".into(), message.into(), "Message".into(), Some(TextEdit::at(message, 5)), field(), none);
+                    TextArea("k".into(), String::new(), "Message".into(), None, field(), none);
                     ResultRow("l".into(), "Turing machine".into(), "wikipedia_en, A/Turing".into(), String::new(), false, none);
                     ResultRow("m".into(), "Alan Turing".into(), "wikipedia_en, A/Alan".into(), "A mathematician.".into(), true, none);
                     LookPicker(DesktopLook { appearance: theme::appearance(), accent: Accent::Purple }, |_| {});
@@ -246,7 +255,7 @@ fn Launch(query: &'static str) {
     };
     let height = board.height().min(560.0);
     let state = Launcher {
-        query: query.into(), items, board, selected: Some(if query.is_empty() { 4 } else { 0 }), keys: "Alt+Space".into(), height,
+        query: query.into(), edit: TextEdit::at_end(query), items, board, selected: Some(if query.is_empty() { 4 } else { 0 }), keys: "Alt+Space".into(), height,
         on_menu: MenuSink::new(|_, _| {}),
     };
     place((W as f32 - WIDTH) * 0.5, 110.0, move || {
@@ -363,6 +372,29 @@ fn Desktop() {
     ];
     let width = dock_width(8, 1);
     place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), HoverSink::new(|_, _| {})));
+}
+
+#[composable]
+fn Link() {
+    Backdrop();
+    for (at, more) in [0, 40].into_iter().enumerate() {
+        place(80.0 + at as f32 * 560.0, 180.0, move || {
+            Box(
+                panel(Modifier::empty().size_points(link::WIDTH, link::HEIGHT), radius::PANEL).rounded_corners(radius::PANEL),
+                BoxSpec::default(),
+                move || {
+                    let ask = LinkText {
+                        sender: "Text Editor".into(),
+                        program: "Google Chrome".into(),
+                        place: ["www.", &"long-name.".repeat(more / 4), "example.org"].concat(),
+                        address: format!("https://www.example.org/search?q=first+words&page=2{}", "&data=0123456789".repeat(more)),
+                    };
+                    let nothing = || Action::new(none);
+                    LinkQuestion(ask, LinkAnswers { ready: true, cancel: nothing(), open: nothing(), allow: nothing() });
+                },
+            );
+        });
+    }
 }
 
 /// The menu bar with its calendar.
@@ -485,6 +517,9 @@ fn main() {
         });
         save(folder.join(format!("search-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch("c"));
+        });
+        save(folder.join(format!("link-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Link());
         });
         save(folder.join(format!("calendar-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), ClockAndCalendar);

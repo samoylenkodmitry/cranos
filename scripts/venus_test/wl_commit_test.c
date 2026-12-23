@@ -41,11 +41,39 @@ static VkResult fake_status(void) {
 
 static CranosWindowMetaV2 recorded_metas[32];
 static unsigned recorded_meta_count;
+// Windows that the desktop knows, as in WindowSurfaceTableV2 of cranos-runtime.
+static struct { uint32_t id; uint64_t token; } table[16];
+static unsigned table_len;
+static int strict_table;
 static uint64_t next_test_host_token = 700;
 static int old_desktop;
 // The pictures of the windows in their order.
 static CranosPresentV2 shown[16];
 static unsigned shown_count;
+static uint64_t surface_flags;
+
+static uint64_t strict_meta(const CranosWindowMetaV2 *m) {
+    unsigned at = 0;
+    while (at < table_len && table[at].id != m->local_win_id)
+        ++at;
+    unsigned parent = 0;
+    while (parent < table_len && table[parent].id != m->parent_local_id)
+        ++parent;
+    if (m->parent_local_id && parent == table_len)
+        return UINT64_MAX;
+    if (m->op == CRANOS_META_OP_MAP) {
+        // The desktop accepts each new number, also for a window that it already shows.
+        if (at < table_len || table_len == 16)
+            return UINT64_MAX;
+        table[table_len].id = m->local_win_id;
+        return table[table_len++].token = next_test_host_token++;
+    }
+    if (at == table_len || table[at].token != m->host_token)
+        return UINT64_MAX;
+    if (m->op == CRANOS_META_OP_UNMAP)
+        table[at] = table[--table_len];
+    return 0;
+}
 
 static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     (void)stride;
@@ -53,12 +81,16 @@ static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64
         const CranosWindowMetaV2 *m = (const CranosWindowMetaV2 *)ptr;
         if (recorded_meta_count < 32)
             recorded_metas[recorded_meta_count++] = *m;
+        if (strict_table)
+            return strict_meta(m);
         if (m->op == CRANOS_META_OP_MAP)
             return next_test_host_token++;
         return old_desktop && m->op > CRANOS_META_OP_ACK_CONFIGURE ? UINT64_MAX : 0;
     }
     if (op == CRANOS_HC_WINDOW_PRESENT_V2 && shown_count < 16)
         shown[shown_count++] = *(const CranosPresentV2 *)ptr;
+    if (op == HC_SURFACE_META)
+        surface_flags = ptr;
     return 0;
 }
 
@@ -620,6 +652,92 @@ static void check_v2_button_release(struct surface_state *s, struct surface_stat
     wl_resource_destroy(pointer.res);
 }
 
+// Read the messages of the keyboard. Return the number of keymaps and keep the last modifiers.
+static int keyboard_messages(struct wl_resource *keyboard, uint32_t mods[4]) {
+    int keymaps = 0;
+    wl_client_flush(client);
+    uint32_t head[2], body[64];
+    while (recv(wire, head, sizeof(head), MSG_DONTWAIT) == sizeof(head)) {
+        ssize_t size = (ssize_t)(head[1] >> 16) - (ssize_t)sizeof(head);
+        assert(size >= 0 && size <= (ssize_t)sizeof(body) && recv(wire, body, (size_t)size, 0) == size);
+        if (head[0] != wl_resource_get_id(keyboard))
+            continue;
+        keymaps += (head[1] & 0xffff) == WL_KEYBOARD_KEYMAP;
+        if ((head[1] & 0xffff) == WL_KEYBOARD_MODIFIERS)
+            memcpy(mods, body + 1, 4 * sizeof(*mods));
+    }
+    return keymaps;
+}
+
+static xkb_keysym_t typed(uint32_t key) {
+    return xkb_state_key_get_one_sym(srv.xkb_state, key + 8);
+}
+
+// The words are the ones of the test guest_keyboard.rs.
+static void check_keyboard_layouts(void) {
+    enum { US = 612019, RU = US + (1 << 20), RU_CAPS = 5854899, FOUR = 3377843, FOUR_MORE = 215173 };
+    const uint64_t kind = (uint64_t)CRANOS_EV_KEYBOARD << 48;
+    struct wl_resource *seat = wl_resource_create(client, &wl_seat_interface, 5, 0);
+    assert(seat);
+    wl_resource_set_user_data(seat, &srv);
+    srv.keymap_fd = -1;
+    srv.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    assert(srv.xkb_ctx && !load_keymap(&srv, "us") && typed(KEY_A) == XKB_KEY_a);
+    seat_get_keyboard(client, seat, 0);
+    struct seat_resource *link = wl_container_of(srv.keyboards.next, link, link);
+    struct wl_resource *keyboard = link->res;
+    uint32_t mods[4] = {0};
+
+    // The guest offers the feature at its start and after its memory comes back.
+    int hypercall = srv.hypercall, wm_v2 = srv.wm_v2;
+    srv.hypercall = srv.wm_v2 = 1;
+    struct surface_state *s = toplevel_surface("Keys", "org.example.keys");
+    assert(wm_v2_ensure_mapped(s));
+    surface_flags = 0;
+    offer_layouts(&srv);
+    assert(surface_flags & SURFACE_META_LAYOUTS);
+    surface_flags = 0;
+    on_instant_present(SIGHUP, &srv);
+    assert(surface_flags & SURFACE_META_LAYOUTS);
+
+    wm_v2_dispatch_event(&srv, 6ULL << 48 | 1ULL << 24, s->local_win_id, s->host_token, 1000, 0);
+    assert(keyboard_messages(keyboard, mods) == 1 && !mods[3]);
+    // No window has the number of this event.
+    wm_v2_dispatch_event(&srv, kind | (uint64_t)RU << 24, 99, 1, 1000, 0);
+    assert(typed(KEY_A) == XKB_KEY_Cyrillic_ef && typed(KEY_KP1) == XKB_KEY_KP_1);
+    assert(keyboard_messages(keyboard, mods) == 1 && mods[3] == 1);
+    dispatch_key_event(&srv, KEY_LEFTSHIFT, 1, 0);
+    assert(typed(KEY_A) == XKB_KEY_Cyrillic_EF);
+    dispatch_key_event(&srv, KEY_LEFTSHIFT, 0, 0);
+    dispatch_input_event(&srv, kind | (uint64_t)RU_CAPS << 24);
+    assert(typed(KEY_A) == XKB_KEY_Cyrillic_EF && typed(KEY_1) == XKB_KEY_1);
+    // The same list needs no new keymap.
+    dispatch_input_event(&srv, kind | (uint64_t)US << 24);
+    assert(typed(KEY_A) == XKB_KEY_a);
+    assert(keyboard_messages(keyboard, mods) == 0 && !mods[3] && !(mods[2] & 2));
+
+    // A held Shift stays when the list changes. Then four layouts, the last one active.
+    dispatch_key_event(&srv, KEY_LEFTSHIFT, 1, 0);
+    dispatch_input_event(&srv, kind | (uint64_t)FOUR << 24 | FOUR_MORE);
+    assert(!strcmp(srv.layouts, "us,gb,de,fr") && typed(KEY_1) == XKB_KEY_1 && typed(KEY_A) == XKB_KEY_Q);
+    dispatch_key_event(&srv, KEY_LEFTSHIFT, 0, 0);
+    assert(typed(KEY_A) == XKB_KEY_q && keyboard_messages(keyboard, mods) == 1 && mods[3] == 3);
+
+    // An unknown layout or broken words change nothing.
+    const uint32_t wrong[] = {26 << 5 | 26, 0, US | 3 << 20, 31 << 5 | 31};
+    for (unsigned i = 0; i < 4; ++i)
+        dispatch_input_event(&srv, kind | (uint64_t)wrong[i] << 24);
+    assert(typed(KEY_A) == XKB_KEY_q && keyboard_messages(keyboard, mods) == 0);
+
+    wm_v2_dispatch_event(&srv, 6ULL << 48, s->local_win_id, s->host_token, 1000, 0);
+    drain_wire();
+    wl_resource_destroy(keyboard);
+    wl_resource_destroy(seat);
+    assert(wl_list_empty(&srv.keyboards));
+    srv.hypercall = hypercall;
+    srv.wm_v2 = wm_v2;
+}
+
 static void check_v2_modal_sibling_and_cancelled_close(void) {
     int prev_v2 = srv.wm_v2;
     int prev_hc = srv.hypercall;
@@ -800,6 +918,79 @@ static void check_v2_title_bar_buttons(void) {
     srv.hypercall = prev_hc;
 }
 
+static void check_v2_fullscreen(void) {
+    int prev_v2 = srv.wm_v2;
+    int prev_hc = srv.hypercall;
+    srv.wm_v2 = 1;
+    srv.hypercall = 1;
+    recorded_meta_count = 0;
+    next_test_host_token = 0x5500;
+    drain_wire();
+
+    uint32_t active = 1u << XDG_TOPLEVEL_STATE_ACTIVATED;
+    uint32_t fullscreen = 1u << XDG_TOPLEVEL_STATE_FULLSCREEN;
+    uint64_t resize_fs = (5ULL << 48) | (1920ULL << 24) | 1080ULL;
+    uint64_t resize_win = (5ULL << 48) | (640ULL << 24) | 400ULL;
+    uint64_t focus = 6ULL << 48;
+
+    struct surface_state *s = toplevel_surface("Player", "org.example.video");
+    struct wl_resource *top = s->xdg_toplevel;
+
+    // A program can ask for full screen before its first frame; the meta op fires on map.
+    toplevel_impl.set_fullscreen(client, top, NULL);
+    assert(!recorded_meta_count && s->wants_fullscreen);
+    assert(wm_v2_ensure_mapped(s));
+    assert(recorded_meta_count == 2 && recorded_metas[0].op == CRANOS_META_OP_MAP);
+    assert(recorded_metas[1].op == CRANOS_META_OP_SET_FULLSCREEN &&
+           recorded_metas[1].configure_serial == 1 &&
+           recorded_metas[1].host_token == s->host_token);
+    drain_wire();
+
+    // Desktop accepts full screen with full display dimensions and STATE_FULLSCREEN.
+    wm_v2_dispatch_event(&srv, resize_fs, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED | CRANOS_STATE_FULLSCREEN);
+    assert(configured(top) == (active | fullscreen) &&
+           s->target_w == 1920 && s->target_h == 1080 &&
+           s->is_fullscreen && s->wants_fullscreen);
+    wm_v2_dispatch_event(&srv, focus, s->local_win_id, s->host_token, 1000, 0);
+    assert(configured(top) == fullscreen && !srv.focused_surface);
+    wm_v2_dispatch_event(&srv, focus | (1ULL << 24), s->local_win_id, s->host_token, 1000, 0);
+    assert(configured(top) == (active | fullscreen) && srv.focused_surface == s);
+
+    // Program exits full screen via unset_fullscreen -> CRANOS_META_OP_SET_FULLSCREEN(0).
+    recorded_meta_count = 0;
+    toplevel_impl.unset_fullscreen(client, top);
+    assert(recorded_meta_count == 1 &&
+           recorded_metas[0].op == CRANOS_META_OP_SET_FULLSCREEN &&
+           recorded_metas[0].configure_serial == 0 &&
+           recorded_metas[0].host_token == s->host_token);
+    drain_wire();
+    wm_v2_dispatch_event(&srv, resize_win, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED);
+    assert(configured(top) == active && s->target_w == 640 && s->target_h == 400 &&
+           !s->is_fullscreen && !s->wants_fullscreen);
+
+    // Re-enter full screen, then verify desktop-initiated exit (Escape) clears guest state too.
+    recorded_meta_count = 0;
+    toplevel_impl.set_fullscreen(client, top, NULL);
+    assert(recorded_meta_count == 1 &&
+           recorded_metas[0].op == CRANOS_META_OP_SET_FULLSCREEN &&
+           recorded_metas[0].configure_serial == 1);
+    drain_wire();
+    wm_v2_dispatch_event(&srv, resize_fs, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED | CRANOS_STATE_FULLSCREEN);
+    assert(configured(top) == (active | fullscreen) && s->is_fullscreen);
+    wm_v2_dispatch_event(&srv, resize_win, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED);
+    assert(configured(top) == active && !s->is_fullscreen && !s->wants_fullscreen);
+
+    wl_resource_destroy(top);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+}
+
 static struct wl_resource *sized_buffer(int width, int height) {
     struct wl_resource *buf = buffer(1);
     struct dmabuf_buffer *db = wl_resource_get_user_data(buf);
@@ -905,8 +1096,14 @@ static void check_v2_size_answers(void) {
     assert(shown_count == 1 && shown[0].request == 11);
 
     // A restored guest gets a new table of windows. An old number would answer a new request.
+    strict_table = 1;
     present_cached_canvas(&srv);
+    strict_table = table_len = 0;
     assert(shown_count >= 2 && !shown[shown_count - 1].request);
+    // The second signal of a restore finds the window in the table.
+    uint32_t known = s->local_win_id;
+    present_cached_canvas(&srv);
+    assert(s->local_win_id == known);
     assert(!next_answer(s, wide));
     serial = ask_size(s, 10, 128, 64);
     xdg_surface_ack(client, s->xdg_surface, serial);
@@ -919,6 +1116,97 @@ static void check_v2_size_answers(void) {
     srv.hypercall = prev_hc;
     srv.mirror.interval = prev_interval;
     puts("PASS a picture names the size request that its commit answers");
+}
+
+static void expect_table(struct surface_state **all, unsigned count) {
+    assert(table_len == count);
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned found = 0;
+        for (unsigned j = 0; j < table_len; ++j)
+            found += table[j].id == all[i]->local_win_id && table[j].token == all[i]->host_token;
+        assert(found == 1 && all[i]->v2_mapped);
+    }
+}
+
+/* The desktop gives a program from saved memory a new table. The program must come back with each of
+ * its windows once, although the guest gets two signals. */
+static void check_restored_windows(struct wl_resource *picture) {
+    int prev_v2 = srv.wm_v2, prev_hc = srv.hypercall;
+    uint64_t prev_interval = srv.mirror.interval;
+    struct wl_list others;
+    wl_list_init(&others);
+    wl_list_insert_list(&others, &srv.surfaces);
+    wl_list_init(&srv.surfaces);
+    srv.mirror.interval = 0;
+    srv.wm_v2 = srv.hypercall = strict_table = 1;
+
+    // The dialog is older than its window, and the pop-up is newer than its window.
+    struct surface_state *dialog = toplevel_surface("Save?", "org.example.editor");
+    struct surface_state *first = toplevel_surface("Note 1", "org.example.editor");
+    struct surface_state *second = toplevel_surface("Note 2", "org.example.editor");
+    struct surface_state *menu = surface(), *all[] = {first, second, dialog, menu};
+    toplevel_set_parent(client, dialog->xdg_toplevel, first->xdg_toplevel);
+    menu->xdg_popup = (void *)1;
+    menu->popup_parent = second;
+    menu->popup_w = menu->popup_h = 2;
+    for (unsigned i = 0; i < 4; ++i) {
+        commit(all[i], picture);
+        advance(VK_SUCCESS);
+        wm_v2_present_window(all[i]);
+    }
+    expect_table(all, 4);
+    uint32_t id = first->local_win_id;
+    // The signals must not look for a real GPU on the computer of the test.
+    struct vk_state gpu = srv.vk;
+    srv.vk.enabled = 0;
+    if (!srv.dmabufs.next)
+        wl_list_init(&srv.dmabufs);
+
+    // A checkpoint does not end the program. The desktop keeps the table.
+    on_instant_present(SIGHUP, &srv);
+    on_venus_reattach(SIGUSR2, &srv);
+    expect_table(all, 4);
+    assert(first->local_win_id == id);
+
+    for (int restore = 0; restore < 2; ++restore) {
+        on_venus_detach(SIGUSR1, &srv);
+        table_len = 0;
+        on_instant_present(SIGHUP, &srv);
+        expect_table(all, 4);
+        assert(first->local_win_id != id);
+        id = first->local_win_id;
+        // Without a GPU the second signal does not come.
+        if (restore)
+            on_venus_reattach(SIGUSR2, &srv);
+        expect_table(all, 4);
+        assert(first->local_win_id == id);
+    }
+    // The second signal alone brings the windows back too.
+    table_len = 0;
+    on_venus_reattach(SIGUSR2, &srv);
+    expect_table(all, 4);
+
+    // Two windows that name each other as the parent must not stop the display server.
+    toplevel_set_parent(client, first->xdg_toplevel, dialog->xdg_toplevel);
+    table_len = 0;
+    on_instant_present(SIGHUP, &srv);
+    toplevel_set_parent(client, first->xdg_toplevel, NULL);
+    srv.vk = gpu;
+
+    menu->xdg_popup = NULL;
+    wm_v2_unmap_surface(menu);
+    wl_resource_destroy(menu->resource);
+    for (unsigned i = 3; i-- > 0;) {
+        wl_resource_destroy(all[i]->xdg_toplevel);
+        wl_resource_destroy(all[i]->resource);
+    }
+    drain_wire();
+    strict_table = table_len = 0;
+    wl_list_insert_list(&srv.surfaces, &others);
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+    srv.mirror.interval = prev_interval;
+    puts("PASS a program from saved memory comes back with each window once");
 }
 
 int main(void) {
@@ -1041,7 +1329,10 @@ int main(void) {
     check_vr_windows(second);
     check_v2_modal_sibling_and_cancelled_close();
     check_v2_title_bar_buttons();
+    check_v2_fullscreen();
     check_v2_size_answers();
+    check_restored_windows(second);
+    check_keyboard_layouts();
     wl_event_source_remove(srv.fence_timer);
     srv.shutting_down = 1;
     wl_client_destroy(client);

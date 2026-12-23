@@ -274,6 +274,23 @@ pub fn cache_name(slot: &str) -> String {
     }
 }
 
+/// The name of the saved memory of a program. A folder home is a part of the name, because two entries
+/// can start the same program with different homes.
+pub fn app_slot(container_key: &str, home: Option<&str>) -> String {
+    let Some(home) = home else { return String::from(container_key) };
+    let mut h = Sha256::new();
+    h.update((container_key.len() as u64).to_le_bytes());
+    h.update(container_key);
+    h.update(home);
+    // The store takes names of 128 bytes.
+    let mut slot: String = container_key.chars().filter(char::is_ascii).take(100).collect();
+    slot.push('~');
+    for byte in &h.finalize()[..8] {
+        slot.push_str(&alloc::format!("{byte:02x}"));
+    }
+    slot
+}
+
 /// Identity of an immutable guest image. Each ext4 build creates a new filesystem
 /// UUID. Reading its superblock also detects changes to the filesystem metadata
 /// without scanning the entire image on every launch.
@@ -600,11 +617,12 @@ impl SnapshotManifest {
     /// Apply the same checks to RAM, persistent slots and legacy per-program files.
     /// Old manifests lack an image fingerprint. They can decode but cannot resume
     /// an installed guest without proof that it still uses the captured image.
+    /// `home` is `None` for a program without a home. 0 stands for a home without proof.
     pub fn matches_guest(
         &self,
         key: &str,
         image: SnapshotImage,
-        home_write_seq: u64,
+        home: Option<u64>,
         mem_mib: usize,
         vcpus: u8,
     ) -> bool {
@@ -612,7 +630,8 @@ impl SnapshotManifest {
             p.app_key == key
                 && image.has_identity()
                 && p.image == image
-                && p.home_write_seq == home_write_seq
+                && home != Some(0)
+                && p.home_write_seq == home.unwrap_or(0)
                 && self.mem_mib as usize == mem_mib
                 && self.vcpus.len() == vcpus as usize
         })

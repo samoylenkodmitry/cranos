@@ -1428,9 +1428,9 @@ static void vfs_handle_fuse_msg(VfsState *st, const uint8_t *req_buf,
             int err = vfs_rpc(VFS_OP_READ, rd.offset + got, chunk, node->path,
                               NULL, NULL, dst + got, want - got, &n);
             if (err < 0) {
-                if (got > 0) {
-                    break;
-                }
+                /* A short answer means the end of the file. The guest would cut its size there, and a
+                 * program with a map of the file would end with a bus error. After an error the guest
+                 * reads the missing page again. */
                 write_reply(resp_buf, resp_cap, in.unique, err, NULL, 0,
                             resp_len_out);
                 return;

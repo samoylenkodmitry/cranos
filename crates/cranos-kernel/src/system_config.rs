@@ -12,7 +12,8 @@ use cranos_runtime::app_model::{AppRecord, ContainerProfile};
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::capture_storage::WritableVolumeInfo;
 use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
-use cranos_runtime::hotkeys::HotkeyBinding;
+use cranos_runtime::hotkeys::{HotkeyBinding, KeyboardSwitch};
+use cranos_runtime::keyboard::Layout;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::linux_app::{Entry, InstalledEntry, OpenVrRuntime, register_install};
 use cranos_runtime::render::Backend;
@@ -41,6 +42,8 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
         accent: Accent::Blue,
     },
     time: TimeConfig::new(),
+    keyboard_layouts: Vec::new(),
+    keyboard_switch: KeyboardSwitch::Standard,
     containers: Vec::new(),
     intents: Vec::new(),
     boot_apps: Vec::new(),
@@ -125,6 +128,8 @@ pub enum ConfigChange {
     /// `None` goes back to the zone that the system finds on the disks.
     SetZone(Option<Zone>),
     SetClock(ClockStyle),
+    /// An empty list goes back to the layouts that the system finds on the disks.
+    SetKeyboardLayouts(Vec<Layout>),
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -150,6 +155,7 @@ pub fn restore() {
             vr_host::sync_from_system_config(&cfg.vr);
             crate::audio::sync_from_system_config(cfg.audio);
             cranos_shell::theme::set_look(cfg.look);
+            crate::keyboard::start();
         }
         Err(err) => {
             kprintln!(
@@ -168,6 +174,10 @@ pub fn snapshot() -> SystemConfig {
 
 pub fn time() -> TimeConfig {
     CONFIG.lock().time
+}
+
+pub fn keyboard_layouts() -> Vec<Layout> {
+    CONFIG.lock().keyboard_layouts.clone()
 }
 
 pub fn default_temporary(entry: &Entry) -> bool {
@@ -216,6 +226,7 @@ where
     vr_host::sync_from_system_config(&saved.vr);
     crate::audio::sync_from_system_config(saved.audio);
     cranos_shell::theme::set_look(saved.look);
+    crate::keyboard::apply();
     Ok(saved)
 }
 
@@ -266,6 +277,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::SetLook(look) => cfg.look = look,
             ConfigChange::SetZone(zone) => cfg.set_zone(zone),
             ConfigChange::SetClock(clock) => cfg.set_clock(clock),
+            ConfigChange::SetKeyboardLayouts(layouts) => cfg.set_keyboard_layouts(layouts),
         }
         cfg.vr.validate()?;
         cfg.audio.validate()
@@ -612,6 +624,11 @@ pub fn status_json() -> String {
             "found": crate::local_time::found_zone().map(Zone::name),
             "clock": cfg.time.clock.as_str(),
         },
+        "keyboard": {
+            "chosen": crate::keyboard::ids(&cfg.keyboard_layouts),
+            "layouts": crate::keyboard::ids(&crate::keyboard::layouts()),
+            "found": crate::keyboard::is_found(),
+        },
         "boot_apps": boot_apps_json,
         "container_prefs": prefs_json,
         "intents": intents_json,
@@ -651,6 +668,7 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
                 | "accent"
                 | "time_zone"
                 | "clock"
+                | "keyboard_layouts"
         ) {
             return Err(format!("unknown config field: {key}"));
         }
@@ -734,6 +752,13 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
         if let Some(v) = obj.get("clock") {
             let name = v.as_str().ok_or("invalid clock")?;
             cfg.set_clock(ClockStyle::parse(name).ok_or("unsupported clock")?);
+        }
+        if let Some(v) = obj.get("keyboard_layouts") {
+            cfg.set_keyboard_layouts(match v.as_str() {
+                Some(list) => Layout::parse_list(list).ok_or("unsupported keyboard_layouts")?,
+                None if v.is_null() => Vec::new(),
+                None => return Err("invalid keyboard_layouts"),
+            });
         }
         cfg.vr.validate()
     })?;

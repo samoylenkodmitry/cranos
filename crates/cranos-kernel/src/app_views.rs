@@ -391,6 +391,7 @@ fn code_line(state: &Rc<EditorUiState>, line: (usize, usize, &str), edit: Option
     Button(
         Modifier::empty()
             .fill_max_width()
+            .test_tag(format!("editor:line:{}", index + 1))
             .background(if here { p.group } else { Color::TRANSPARENT })
             .padding_symmetric(space::M, 2.0),
         ButtonSpec::default(),

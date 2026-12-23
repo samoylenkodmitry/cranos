@@ -83,9 +83,10 @@ def exercise(port, capture):
     print("PASS The page scrolls with Home and End when no field has the focus", flush=True)
 
     d.post("/desktop", dict(action="open", app="editor"))
-    line = wait(lambda: [c for c in d.controls(clickable=True) if c["label"].startswith("1 ")], "no line of the editor")
-    d.click(d.center(line[0]))
-    assert d.get("/desktop")["active_input"] == "editor_body", d.get("/desktop")
+    d.press(tag="editor:name")
+    wait(lambda: d.get("/desktop")["active_input"] == "editor_name", "the name does not get the keyboard")
+    d.press(tag="editor:line:1")
+    wait(lambda: d.get("/desktop")["active_input"] == "editor_body", "the line does not get the keyboard")
     d.key("a", ctrl=True)
     d.text("one\ntwo\nthree")
     d.key("Up")

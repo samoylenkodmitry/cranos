@@ -68,7 +68,9 @@ impl Queue {
             cause,
             queued_frames: self.frames(),
             since_packet_ns: self.packet_ns.map(|last| moment.now.saturating_sub(last)),
-            pause_ns: self.pause_ns.filter(|_| moment.since_step_ns.is_some_and(new)),
+            pause_ns: self
+                .pause_ns
+                .filter(|_| moment.since_step_ns.is_some_and(new)),
         }
     }
 }

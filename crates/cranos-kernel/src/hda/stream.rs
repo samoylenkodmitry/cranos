@@ -50,7 +50,8 @@ pub unsafe fn packet(id: Binding, host: u64, len: usize) -> Option<u64> {
     let mut player = PLAYER.lock();
     // The step has the time of the packet. A packet that finds a gap is therefore late.
     let now = crate::cpu::now_nanos();
-    let written = player.mixer.write_or_drop(now, Source::Guest(id), &buf[..len])?;
+    let owner = Source::Guest(id);
+    let written = player.mixer.write_or_drop(now, owner, &buf[..len])?;
     service(&mut player, now, false);
     Some(written as u64)
 }

@@ -164,7 +164,8 @@ impl Player {
             if self.cursor.queued < GUARD {
                 // Restore the whole lead with one gap instead of many short ones.
                 // The device can run faster than the clock, so use its own frames.
-                self.mixer.starved(self.polled_ns + elapsed * spare / played.max(1) as u64);
+                let empty_ns = self.polled_ns + elapsed * spare / played.max(1) as u64;
+                self.mixer.starved(empty_ns);
                 self.cursor.queued = 0;
             }
             let first = played.min(size - old);

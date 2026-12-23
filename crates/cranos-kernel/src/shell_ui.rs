@@ -1643,14 +1643,37 @@ fn overflow_menu(shared: &Shared, plan: &DockPlan, d: &DesktopState) -> Vec<Menu
     items
 }
 
+/// Draws the wallpaper with all cores, because the first frame waits for it.
+fn wallpaper_pixels(look: cranos_shell::theme::Appearance, (width, height): (u32, u32)) -> Vec<u8> {
+    let picture = cranos_shell::wallpaper::Picture::new(look, width, height);
+    let (row, rows) = (picture.row_bytes(), height as usize);
+    let mut pixels = vec![0u8; row * rows];
+    let workers = crate::smp::physical_cores().clamp(1, 16);
+    // The pooled cores must not allocate.
+    let mut columns: Vec<_> = (0..workers).map(|_| picture.columns()).collect();
+    let (out, columns) = (pixels.as_mut_ptr() as usize, columns.as_mut_ptr() as usize);
+    crate::smp::parallel_run(workers, &|worker, total| {
+        let (first, end) = (rows * worker / total, rows * (worker + 1) / total);
+        // SAFETY: each worker has its own rows and its own columns, and `parallel_run` returns
+        // after the last worker, while both vectors are alive.
+        let (band, columns) = unsafe {
+            (
+                core::slice::from_raw_parts_mut((out as *mut u8).add(first * row), (end - first) * row),
+                &mut *(columns as *mut Vec<cranos_shell::wallpaper::Column>).add(worker),
+            )
+        };
+        picture.draw(first, band, columns);
+    });
+    pixels
+}
+
 /// Wallpaper of the desktop. It is one picture in the size of the screen.
 #[composable]
 pub fn Wallpaper(width: f32, height: f32) {
     let look = cranos_shell::theme::appearance();
     let size = crate::cranpose_services_host::screen_pixels();
     let picture = cranpose::rememberMutableStateOf(|| {
-        let pixels = cranos_shell::wallpaper::render(look, size.0, size.1);
-        ImageBitmap::from_rgba8(size.0, size.1, pixels).ok()
+        ImageBitmap::from_rgba8(size.0, size.1, wallpaper_pixels(look, size)).ok()
     });
     let picture = picture.get_non_reactive();
     Box(

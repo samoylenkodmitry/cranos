@@ -34,65 +34,161 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
-/// Color of a hill at `depth` below its ridge.
-fn hill_color(hill: &Hill, depth: f32) -> Rgb {
-    let left = 1.0 - (depth * 3.4).clamp(0.0, 1.0);
-    mix(hill.ridge, hill.foot, 1.0 - left * left)
+/// Whole number colors with 8 bits after the point.
+type Fixed = [u32; 3];
+
+/// Ridge positions count eighths of a pixel, so an edge stays smooth.
+const SUB: i32 = 8;
+/// The color tables hold two values for each pixel of depth.
+const STEP: i32 = SUB / 2;
+/// Height of the soft edge of a ridge.
+const EDGE: i32 = SUB * 3 / 2;
+
+fn fixed(color: Rgb) -> Fixed {
+    color.map(|c| (c * 256.0) as u32)
 }
 
-/// Renders the wallpaper as RGBA rows. The work is linear in the number of pixels.
-pub fn render(appearance: Appearance, width: u32, height: u32) -> Vec<u8> {
-    let (sky, hills) = match appearance {
-        Appearance::Dark => (&DARK_SKY, &DARK_HILLS),
-        Appearance::Light => (&LIGHT_SKY, &LIGHT_HILLS),
-    };
-    let (w, h) = (width as usize, height as usize);
-    let (inv_w, inv_h) = (1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32);
-    let ridges: Vec<[f32; 5]> = (0..w)
-        .map(|x| {
-            let u = x as f32 * inv_w;
-            core::array::from_fn(|i| {
-                let hill = &hills[i];
-                hill.waves.iter().fold(hill.base, |y, &(size, turns, shift)| {
-                    y + size * libm::sinf(u * turns + shift)
+/// Colors of a hill from its ridge down to the depth where they no longer change.
+fn hill_table(hill: &Hill, height: usize) -> Vec<Fixed> {
+    let last = (height as f32 * 2.0 / 3.4) as usize + 1;
+    (0..=last)
+        .map(|at| {
+            let left = 1.0 - (at as f32 / last as f32).min(1.0);
+            fixed(mix(hill.ridge, hill.foot, 1.0 - left * left))
+        })
+        .collect()
+}
+
+/// Brightness of the shade that a hill casts upwards, from its ridge to the end of the shade.
+fn shade_table(height: usize) -> Vec<u32> {
+    let last = height * 2 / 14;
+    (0..=last)
+        .map(|at| {
+            let near = 1.0 - at as f32 / (last + 1) as f32;
+            ((1.0 - 0.13 * near * near) * 256.0) as u32
+        })
+        .collect()
+}
+
+/// The wallpaper of one screen size. The first frame of the desktop waits for the picture, so
+/// the pixels take their colors from tables and several processors can draw parts of it.
+pub struct Picture {
+    width: usize,
+    height: usize,
+    sky: [Rgb; 2],
+    /// Ridge of each hill in each column, in eighths of a pixel.
+    ridges: Vec<[i32; 5]>,
+    colors: [Vec<Fixed>; 5],
+    shades: Vec<u32>,
+}
+
+/// What a band knows about one column.
+#[derive(Clone, Copy)]
+pub struct Column {
+    /// Number of the front hill, or 0 for the sky.
+    front: usize,
+    /// Place where the next hill or its shade begins.
+    calm: i32,
+}
+
+impl Picture {
+    pub fn new(appearance: Appearance, width: u32, height: u32) -> Self {
+        let (sky, hills) = match appearance {
+            Appearance::Dark => (DARK_SKY, &DARK_HILLS),
+            Appearance::Light => (LIGHT_SKY, &LIGHT_HILLS),
+        };
+        let (width, height) = (width as usize, height as usize);
+        let ridges = (0..width)
+            .map(|x| {
+                let u = x as f32 / width as f32;
+                core::array::from_fn(|i| {
+                    let hill = &hills[i];
+                    let y = hill.waves.iter().fold(hill.base, |y, &(size, turns, shift)| {
+                        y + size * libm::sinf(u * turns + shift)
+                    });
+                    (y * (height as i32 * SUB) as f32) as i32
                 })
             })
-        })
-        .collect();
-    // An 8-level ordered pattern hides the steps of a slow gradient.
-    const PATTERN: [[f32; 4]; 4] = [
-        [0.03, 0.53, 0.16, 0.66], [0.78, 0.28, 0.91, 0.41], [0.22, 0.72, 0.09, 0.59], [0.97, 0.47, 0.84, 0.34],
-    ];
-    let mut out = vec![255u8; w * h * 4];
-    // A soft edge of 1.5 rows keeps each ridge smooth without a second pass.
-    let edge = height as f32 / 1.5;
-    for (y, row) in out.chunks_exact_mut(w * 4).enumerate() {
-        let v = y as f32 * inv_h;
-        let base = mix(sky[0], sky[1], (v * 1.7).min(1.0));
-        for (x, px) in row.chunks_exact_mut(4).enumerate() {
-            let heights = &ridges[x];
-            // The front hill that covers the pixel hides all behind it, so the colors start there.
-            let first = (0..hills.len()).rev().find(|&i| v >= heights[i]);
-            let mut c = first.map_or(base, |i| hill_color(&hills[i], v - heights[i]));
-            for i in first.map_or(0, |i| i + 1)..hills.len() {
-                let depth = v - heights[i];
-                if depth <= -inv_h * 1.5 {
-                    // The next hill casts a soft shade upwards on this one.
-                    let near = 1.0 + depth * 14.0;
-                    if near > 0.0 {
-                        let shade = 1.0 - 0.13 * near * near;
-                        c = [c[0] * shade, c[1] * shade, c[2] * shade];
-                    }
-                } else {
-                    c = mix(c, hill_color(&hills[i], depth), depth * edge + 1.0);
-                }
-            }
-            let dither = PATTERN[y & 3][x & 3];
-            px[0] = (c[0] + dither) as u8;
-            px[1] = (c[1] + dither) as u8;
-            px[2] = (c[2] + dither) as u8;
+            .collect();
+        Self {
+            width,
+            height,
+            sky,
+            ridges,
+            colors: core::array::from_fn(|i| hill_table(&hills[i], height)),
+            shades: shade_table(height),
         }
     }
+
+    pub fn row_bytes(&self) -> usize {
+        self.width * 4
+    }
+
+    /// Memory that `draw` needs. A processor without an allocator gets it from its caller.
+    pub fn columns(&self) -> Vec<Column> {
+        vec![Column { front: 0, calm: i32::MIN }; self.width]
+    }
+
+    fn color(&self, hill: usize, depth: i32) -> Fixed {
+        let table = &self.colors[hill];
+        table[((depth / STEP) as usize).min(table.len() - 1)]
+    }
+
+    /// Draws whole RGBA rows from row `first` on, with fresh `columns`.
+    pub fn draw(&self, first: usize, rows: &mut [u8], columns: &mut [Column]) {
+        // An ordered pattern hides the steps of a slow gradient.
+        const PATTERN: [[u32; 4]; 4] =
+            [[8, 136, 41, 169], [200, 72, 233, 105], [56, 184, 23, 151], [248, 120, 215, 87]];
+        let reach = self.shades.len() as i32 * STEP;
+        for (y, row) in (first..).zip(rows.chunks_exact_mut(self.row_bytes().max(1))) {
+            let at = y as i32 * SUB;
+            let t = (y as f32 * 1.7 / self.height as f32).min(1.0);
+            let sky = fixed(mix(self.sky[0], self.sky[1], t));
+            let pattern = &PATTERN[y & 3];
+            for (x, ((px, ridges), Column { front, calm })) in
+                row.chunks_exact_mut(4).zip(&self.ridges).zip(&mut *columns).enumerate()
+            {
+                let busy = at >= *calm;
+                if busy {
+                    // Every hill that has begun hides the hills behind it.
+                    *front = ridges.iter().rposition(|&ridge| at >= ridge).map_or(0, |i| i + 1);
+                    *calm = ridges[*front..].iter().fold(i32::MAX, |row, &r| row.min(r - reach));
+                }
+                let mut c = match *front {
+                    0 => sky,
+                    front => self.color(front - 1, at - ridges[front - 1]),
+                };
+                if busy {
+                    for (i, &ridge) in ridges.iter().enumerate().skip(*front) {
+                        c = self.approach(c, i, ridge - at, reach);
+                    }
+                }
+                let dither = pattern[x & 3];
+                let rgb = c.map(|c| ((c + dither) >> 8) as u8);
+                px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+    }
+
+    /// Color of a pixel at `above` its next hill: the shade of this hill, then its soft edge.
+    fn approach(&self, c: Fixed, hill: usize, above: i32, reach: i32) -> Fixed {
+        if above >= reach {
+            c
+        } else if above >= EDGE {
+            let shade = self.shades[(above / STEP) as usize];
+            c.map(|c| (c * shade) >> 8)
+        } else {
+            let (ridge, rest) = (self.color(hill, 0), above as u32);
+            core::array::from_fn(|n| (c[n] * rest + ridge[n] * (EDGE as u32 - rest)) / EDGE as u32)
+        }
+    }
+}
+
+/// Renders the whole wallpaper as RGBA rows.
+pub fn render(appearance: Appearance, width: u32, height: u32) -> Vec<u8> {
+    let picture = Picture::new(appearance, width, height);
+    let mut out = vec![0; picture.row_bytes() * height as usize];
+    picture.draw(0, &mut out, &mut picture.columns());
     out
 }
 
@@ -106,7 +202,13 @@ mod tests {
             let a = render(look, 320, 200);
             assert_eq!(a.len(), 320 * 200 * 4);
             assert!(a.chunks_exact(4).all(|p| p[3] == 255));
-            assert_eq!(a, render(look, 320, 200));
+            // Bands that several processors draw join without a seam.
+            let picture = Picture::new(look, 320, 200);
+            let mut bands = vec![0; a.len()];
+            for (i, band) in bands.chunks_mut(picture.row_bytes() * 17).enumerate() {
+                picture.draw(i * 17, band, &mut picture.columns());
+            }
+            assert!(a == bands);
         }
     }
 

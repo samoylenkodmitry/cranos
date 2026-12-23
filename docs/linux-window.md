@@ -172,7 +172,7 @@ A program that already runs gets a file or a link in the same session and home. 
 
 A program opens an `http`, `https` or `mailto` address with `xdg-open` or its own system call for links. The [request](../crates/cranos-runtime/src/guest_request.rs) goes from the guest to the desktop. The desktop opens it in the default program for this kind of address. This program can run in another container.
 
-- The desktop takes an address only after a recent click or key in the window of the sender. It limits the rate and the length of the address. It refuses every other scheme, control characters and an address with a user name or a password.
+- The desktop takes an address only after a recent click or key in the window of the sender. It limits the rate and the length of the address. It refuses every other scheme, control characters and an address with an unclear host. A user name before the host is no part of the shown host.
 - The desktop asks when the sender has no network permission and the target has one. It shows the sender, the target, the host and the whole address. The person can allow this pair of programs for the rest of the session.
 - The grants of a container stay the same. A sender without a network permission gets no answer from the page.
 

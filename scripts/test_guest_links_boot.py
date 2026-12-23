@@ -37,7 +37,7 @@ ADDRESSES = {
     "4": "https://four.example/",
     "5": "https://late.example/",
     "6": "https://long.example/" + "y" * 3000,
-    "7": "https://name:word@host.example/",
+    "7": "https://one.example\\@two.example/",
     "8": "mailto:someone@post.example",
 }
 LATE = "5"
@@ -281,7 +281,7 @@ def current(run):
     print("PASS links started the program and then went to the running session", flush=True)
 
     # Links that the desktop refuses. The first one comes seven seconds after the key.
-    for key, label in ((LATE, "a link without a recent key"), ("6", "a long address"), ("7", "a name in the address")):
+    for key, label in ((LATE, "a link without a recent key"), ("6", "a long address"), ("7", "an address with an unclear host")):
         run.focus(sender)
         run.key(key)
         run.quiet(label, 9 if key == LATE else 2)

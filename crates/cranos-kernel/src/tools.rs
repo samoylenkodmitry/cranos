@@ -242,6 +242,11 @@ fn guests() -> std::sync::MutexGuard<'static, GuestJobs> {
     GUESTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Tells if a program or the job of a template runs.
+pub fn guests_busy() -> bool {
+    guests().apps.iter().any(|slot| slot.busy())
+}
+
 fn gpu_service_slot() -> std::sync::MutexGuard<'static, crate::build_job::Slot<()>> {
     GPU_SERVICE_SLOT.lock().unwrap_or_else(|e| e.into_inner())
 }

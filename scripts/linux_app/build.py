@@ -46,7 +46,7 @@ def resolve_real_xkbcomp(host_bin_dir: Path = Path("/usr/bin")) -> Path:
     return cand
 
 
-def build_compositor(build):
+def build_compositor(build, flags=("-O2", "-Wall", "-Wextra", "-Werror")):
     wl_dir = build / "wl"
     wl_dir.mkdir(exist_ok=True)
     for name, xml in (
@@ -61,7 +61,7 @@ def build_compositor(build):
                         wl_dir / f"{name}-protocol.c"], check=True)
     wl_bin = build / "wl_headless"
     subprocess.run([
-        "cc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{wl_dir}",
+        "cc", *flags, f"-I{wl_dir}",
         HERE / "wl_headless.c",
         wl_dir / "xdg-shell-protocol.c",
         wl_dir / "linux-dmabuf-v1-protocol.c",

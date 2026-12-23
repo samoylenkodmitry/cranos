@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Pack the programs that CranOS itself runs in a Linux guest.
+
+The kernel holds this archive. It appends the archive to the start disk of each program guest. The
+first program of the guest puts the tools over the copies in the image (`guest_tools.c`). So an
+update of CranOS reaches the programs in every installed image. Each boot slot has its own tools.
+
+The same sources and the same compiler give the same bytes. The kernel makes the templates of the
+images again when these bytes change.
+"""
+import argparse
+import gzip
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+from build import build_compositor
+
+HERE = Path(__file__).resolve().parent
+# The oldest C library in an installed image. A tool with libraries can use nothing newer.
+IMAGE_GLIBC = (2, 38)
+# Tools without libraries. They are one program with many names.
+STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote")
+# Tools that use the libraries of the image. The guest starts each one once before it takes it.
+DYNAMIC = ("x11", "wl_headless")
+SCRIPTS = {"launch.sh": "launch.sh", "session.sh": "session.sh", "apps/shared.sh": "shared.sh"}
+# The start scripts look for a marker before they use a feature. It comes with the tool.
+MARKERS = {
+    "etc/cran-vfs-ro-v1": "vfs_ro",
+    "etc/cran-vfs-daemon-v1": "vfs_ro",
+    "etc/cran-wait-socket-v1": "cranos_snap_wait",
+    "etc/cran-init-v1": "cranos_init",
+}
+FLAGS = ("-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--build-id=none", "-s")
+
+
+def run(*command, cwd=HERE):
+    subprocess.run([str(part) for part in command], cwd=cwd, check=True)
+
+
+def compile_tools(temp):
+    """Return the bytes of each program by its name."""
+    objects = []
+    for name in STATIC:
+        objects.append(temp / f"{name}.o")
+        run("cc", *FLAGS, f"-Dmain={name}_main", "-ffunction-sections", "-fdata-sections", "-c", f"{name}.c",
+            "-o", objects[-1])
+    run("cc", *FLAGS, "-static", "-Wl,--gc-sections", "cranos_tools.c", *objects, "-o", temp / "cranos_tools")
+    run("cc", *FLAGS, "-Wl,--as-needed", "x11.c", "-o", temp / "x11", "-lX11", "-lXtst", "-lXdamage")
+    build_compositor(temp, FLAGS)
+    run("cc", "-Os", "-ffreestanding", "-fno-stack-protector", "-static", "-nostdlib", "-mstackrealign",
+        "-Wl,--build-id=none", "-s", "cranos_builder_init.c", "-o", temp / "init", cwd=HERE.parent)
+    for name in DYNAMIC:
+        check_glibc(temp / name)
+    return {name: (temp / name).read_bytes() for name in ("cranos_tools", *DYNAMIC, "init")}
+
+
+def check_glibc(path):
+    needs = subprocess.run(["readelf", "--version-info", path], capture_output=True, text=True, check=True).stdout
+    newest = max(tuple(map(int, version.split("."))) for version in re.findall(r"GLIBC_([0-9.]+)", needs))
+    if newest[:2] > IMAGE_GLIBC:
+        raise SystemExit(f"{path.name} needs glibc {newest}. An installed image can have {IMAGE_GLIBC}.")
+
+
+def entries(programs):
+    """Return each entry of the archive as its name with its bytes and mode."""
+    lines = []
+    files = {"init": (programs["init"], 0o100755), "tools/cranos_tools": (programs["cranos_tools"], 0o100755)}
+    for name in STATIC:
+        files[f"tools/{name}"] = (b"/tools/cranos_tools", 0o120777)
+        if name != "guest_tools":
+            lines.append(f"{name} {name}")
+    for name in DYNAMIC:
+        files[f"tools/{name}"] = (programs[name], 0o100755)
+        lines.append(f"{name} {name} test")
+    for path, source in SCRIPTS.items():
+        files[f"tools/{path}"] = ((HERE / source).read_bytes(), 0o100755)
+        lines.append(f"{path} {path}")
+    for path, tool in MARKERS.items():
+        files[f"tools/{path}"] = (b"1\n", 0o100644)
+        lines.append(f"{path} {tool}")
+    files["tools/list"] = (("\n".join(lines) + "\n").encode(), 0o100644)
+    folders = {str(parent) for name in files for parent in Path(name).parents if str(parent) != "."}
+    return files | {name: (b"", 0o040755) for name in folders}
+
+
+def archive(files):
+    """Write the format of an initramfs. The owner, the time and the order are fixed."""
+    out = bytearray()
+    for number, name in enumerate([*sorted(files), "TRAILER!!!"], 1):
+        data, mode = files.get(name, (b"", 0))
+        links = 2 if mode & 0o170000 == 0o040000 else 1
+        fields = (number, mode, 0, 0, links, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0)
+        out += b"070701" + b"".join(b"%08X" % field for field in fields) + name.encode() + b"\0"
+        out += b"\0" * (-len(out) % 4) + data
+        out += b"\0" * (-len(data) % 4)
+    return bytes(out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("out", type=Path)
+    out = parser.parse_args().out.resolve()
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        raise SystemExit("The guest tools need a compiler for x86-64 Linux.")
+    with tempfile.TemporaryDirectory(prefix="cranos-tools-") as directory:
+        plain = archive(entries(compile_tools(Path(directory))))
+    packed = gzip.compress(plain, 9, mtime=0)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # The kernel build looks at the time of the file. Equal bytes must not start it again.
+    if not out.is_file() or out.read_bytes() != packed:
+        fresh = out.with_name(out.name + ".new")
+        fresh.write_bytes(packed)
+        os.replace(fresh, out)
+    print(f"{out}: {len(packed)} bytes, {len(plain)} in the guest")
+
+
+if __name__ == "__main__":
+    main()

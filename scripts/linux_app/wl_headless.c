@@ -5820,6 +5820,8 @@ static void cleanup_launch_sockets(struct server_state *srv) {
 }
 
 int main(int argc, char **argv) {
+    /* A guest asks a new copy of this program if it starts with the libraries of its image. */
+    if (argc == 2 && !strcmp(argv[1], "--self-test")) return 0;
     unlink("/tmp/cranos-ctl.fifo");
     (void)mkfifo("/tmp/cranos-ctl.fifo", 0600);
     struct server_state srv;

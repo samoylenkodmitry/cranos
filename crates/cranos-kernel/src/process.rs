@@ -340,6 +340,10 @@ struct Work {
 #[derive(Default)]
 pub struct Stats {
     pub turns: u64,
+    /// Start times of user CPU slices on the shared monotonic clock.
+    /// Both stay zero until the process first runs.
+    pub first_turn_ns: u64,
+    pub last_turn_ns: u64,
     pub frames: u64,
     pub yields: u64,
     pub cpu_ns: u64,
@@ -525,6 +529,10 @@ impl Process {
             result
         };
         let elapsed = cpu::now_nanos().saturating_sub(start);
+        if self.stats.turns == 0 {
+            self.stats.first_turn_ns = start;
+        }
+        self.stats.last_turn_ns = start;
         self.stats.turns += 1;
         self.stats.longest_ns = self.stats.longest_ns.max(elapsed);
         self.stats.cpu_ns = self.stats.cpu_ns.saturating_add(elapsed);

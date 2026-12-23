@@ -45,17 +45,19 @@ def exercise(port, capture):
     one, two, stall = [item for item in app("list") if item["kind"] == "Process"]
     a = app("open", one)
     b = app("open", two)
-    first = interrupted_frame(a)
-    second = interrupted_frame(b)
-    assert app("metrics", a)["pending"]
-    print("overlap", first, second, flush=True)
-    assert first["pending"] and second["pending"] and first["yields"] and second["yields"]
     left, right = wait_frame(a), wait_frame(b)
     print("completed", left, right, flush=True)
     for result in [left, right]:
         assert result["frames"] == result["published"] == 1 and result["yields"] > 0
         assert result["turns"] == result["yields"] + 1
+        assert 0 < result["first_turn_ns"] < result["last_turn_ns"]
         assert 0 < result["longest_ns"] < result["cpu_ns"]
+    # Both computations must start before either runs its final slice.
+    # A host request can arrive after both frames have already finished.
+    start = max(left["first_turn_ns"], right["first_turn_ns"])
+    end = min(left["last_turn_ns"], right["last_turn_ns"])
+    assert start < end, (left, right)
+    print("overlap_ns", end - start, flush=True)
     d.screen("completed")
     app("stop", a)
     app("stop", b)

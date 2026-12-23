@@ -293,8 +293,10 @@ pub fn metrics(handle: u64, run: u64) -> Result<String, String> {
     let clock = app.view.as_ref().map_or(&empty, |v| &v.clock);
     let (width, height) = app.view.as_ref().map_or((0, 0), |v| (v.width, v.height));
     Ok(format!(
-        r#"{{"width":{width},"height":{height},"turns":{},"yields":{},"frames":{},"published":{},"presented":{},"missed":{},"max_gap_ns":{},"replaced":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{},"io_ns":{},"io_polls":{},"waiting_for_io":{},"loading":{},"load_ns":{},"open_to_frame_ns":{open_to_frame_ns},"load_polls":{}}}"#,
+        r#"{{"width":{width},"height":{height},"turns":{},"first_turn_ns":{},"last_turn_ns":{},"yields":{},"frames":{},"published":{},"presented":{},"missed":{},"max_gap_ns":{},"replaced":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{},"io_ns":{},"io_polls":{},"waiting_for_io":{},"loading":{},"load_ns":{},"open_to_frame_ns":{open_to_frame_ns},"load_polls":{}}}"#,
         s.turns,
+        s.first_turn_ns,
+        s.last_turn_ns,
         s.yields,
         s.frames,
         published,

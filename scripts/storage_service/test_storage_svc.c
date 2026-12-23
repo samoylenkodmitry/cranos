@@ -201,6 +201,12 @@ static void test_marks(void) {
     assert(renames("/vol0/homes", 0, "/vol0/other", 0) == 0 && renames("/vol0/other", 0, "/vol0/homes", 0) == 0);
     assert(!asks(32));
 
+    /* A guest that got a folder above the home. */
+    assert(host(OP_MKDIR, HOME "/deep") == 0 && host(OP_CREATE, HOME "/deep/f") == 0);
+    closes(36);
+    assert(writes("/vol0/homes/app2/f", strlen("/vol0"), 6) == 0 && asks(36));
+    assert(writes(HOME "/deep/f", strlen("/vol0"), 6) == 0 && !asks(36));
+
     /* The desktop comes through a link, once in the middle and once at the end. The file has a second
      * name outside of the home. */
     assert(symlink("homes/app", "parts/vol0/way") == 0 && symlink("homes/app/f", "parts/vol0/file") == 0);
@@ -258,8 +264,13 @@ static void test_marks(void) {
     part->stamped = 0;
     assert(mark(MARK_WATCH, HOME, 70, 5) == 0 && mark(MARK_KEEP, HOME, 70, 0) == 0 && asks(70) && on_disk.len == 0);
     assert(writes(HOME "/f", 0, 0) == 0 && !asks(70));
+    /* The desktop writes disk files in these folders past the service. FAT volumes too. */
+    assert(host(OP_MKDIR, "/vol0/cranos") == 0 && host(OP_MKDIR, "/vol0/cranos/homes") == 0);
+    assert(host(OP_MKDIR, "/vol0/cranos/homes/a") == 0 && mark(MARK_WATCH, "/vol0/cranos/homes/a", 71, 5) == 0);
+    assert(mark(MARK_WATCH, "/vol0/cranos/homes", 71, 5) == -EOPNOTSUPP);
+    assert(mark(MARK_WATCH, "/vol0/cranos", 71, 5) == -EOPNOTSUPP && mark(MARK_WATCH, "/vol0", 71, 5) == -EOPNOTSUPP);
     strcpy(part->fs, "vfat");
-    assert(mark(MARK_WATCH, HOME, 71, 5) == -EOPNOTSUPP);
+    assert(mark(MARK_WATCH, HOME, 71, 5) == -EOPNOTSUPP && mark(MARK_FORGET, HOME, 71, 0) == 0);
     part->rw = 0;
     assert(mark(MARK_WATCH, HOME, 71, 5) == -EROFS && g_marks.count == 0);
     g_part_count = 0;

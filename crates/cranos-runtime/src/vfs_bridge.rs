@@ -53,6 +53,8 @@ pub const OP_STATFS: u16 = 14;
 pub const OP_FSYNC: u16 = 15;
 pub const OP_UTIMENS: u16 = 16;
 pub const OP_FALLOCATE: u16 = 17;
+/// The desktop asks for the mark of a home folder, see [`crate::home_mark`]. No guest can send it.
+pub const OP_HOME_MARK: u16 = 18;
 /// Service-internal opcode instructing `storage-service` to `sync()` and cleanly `umount` all volumes.
 pub const OP_SYNC_UNMOUNT: u16 = 250;
 

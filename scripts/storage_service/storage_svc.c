@@ -76,6 +76,7 @@
 
 #define GUEST_BASE_FEATURE "guest-base-v1"
 #define FOLDER_OWNER_FEATURE "folder-owner-v1"
+#define HOME_MARK_FEATURE "home-mark-v1"
 
 #define MAX_PARTS 16
 
@@ -340,9 +341,10 @@ static void load_marks(int index, const struct mount_stamp *before) {
 static void mount_all_leased_partitions(char *report, size_t report_cap) {
     mkdir("/srv", 0755);
     mkdir(STORAGE_ROOT, 0755);
-    /* The kernel reads what this service can do: requests of guests stay in their folder, and a
-     * new entry gets the owner of its folder. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n", GUEST_BASE_FEATURE, FOLDER_OWNER_FEATURE);
+    /* The kernel reads what this service can do: requests of guests stay in their folder, a new entry
+     * gets the owner of its folder and a change of a home folder removes its marks. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+                                   FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE);
 
     DIR *d = opendir("/sys/block");
     if (!d) return;
@@ -496,7 +498,11 @@ static int real_place(const struct place *p, char *out, size_t cap) {
         char fd_path[40];
         snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", p->dir);
         ssize_t n = readlink(fd_path, folder, sizeof(folder) - 1);
-        if (n < 0) return -1;
+        if (n < 0) {
+            /* The folder is open, so it exists. ENOENT would mean the opposite to the caller. */
+            errno = EIO;
+            return -1;
+        }
         folder[n] = '\0';
     } else {
         char parent[sizeof(p->path)];
@@ -574,8 +580,10 @@ static int handle_mark(const struct place *p, uint32_t step, uint64_t number, ui
     int part = part_of(folder);
     if (part < 0 || !g_parts[part].rw) return -EROFS;
     if (step == MARK_WATCH) {
-        /* The desktop writes FAT volumes by itself too, past this service. */
-        if (strcmp(g_parts[part].fs, "vfat") == 0) return -EOPNOTSUPP;
+        /* The desktop writes FAT volumes and its disk files in this folder by itself, past this
+         * service. */
+        if (strcmp(g_parts[part].fs, "vfat") == 0 || is_within("/cranos/homes", folder + strlen(g_parts[part].root)))
+            return -EOPNOTSUPP;
         int lost = watch_folder(&g_marks, part, folder, number, origin);
         return lost < 0 ? -EINVAL : save_parts((unsigned)lost);
     }

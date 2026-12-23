@@ -464,3 +464,44 @@ fn an_eject_that_waits_behind_a_slow_write_never_reaches_the_service() {
     assert!(text.contains("No disk is ejected"));
     assert_eq!(eject_result(reply, true, true), Eject::Pending(EJECT_STILL_SAVES));
 }
+
+/// The reply of an unclaimed request goes away in each of the four ways in which a request ends.
+#[test]
+fn an_unclaimed_request_runs_and_leaves_no_reply() {
+    let mailbox = MockMailbox::new(1);
+    let mut broker = StorageRpcBroker::new();
+    let send = |broker: &mut StorageRpcBroker, generation, deadline| {
+        broker.enqueue(generation, OP_WRITE, msg(b"x"), deadline).unwrap()
+    };
+    let ahead = send(&mut broker, 1, 100);
+    let queued = send(&mut broker, 1, 100);
+    let late = send(&mut broker, 1, 5);
+    let old = send(&mut broker, 9, 100);
+    for ticket in [queued, late, old] {
+        broker.leave(ticket);
+    }
+    // Both requests reach the service in their order. The late one does not.
+    assert!(broker.advance(0, &mailbox) && mailbox.deliver_reply(OP_WRITE, b""));
+    assert!(broker.advance(10, &mailbox));
+    assert_eq!(mailbox.0.borrow().submitted_ops, [(1, OP_WRITE); 2]);
+    assert!(mailbox.deliver_reply(OP_WRITE, b""));
+    // The mailbox refuses the last one, because its service is gone.
+    assert!(!broker.advance(10, &mailbox));
+    assert!(broker.take_completed(ahead).is_some());
+    assert_eq!((broker.completed_len(), broker.has_pending()), (0, false));
+
+    // The service stops while one waits and one runs. One caller leaves after the end.
+    let running = send(&mut broker, 1, 100);
+    let waiting = send(&mut broker, 1, 100);
+    assert!(broker.advance(20, &mailbox));
+    broker.leave(running);
+    broker.leave(waiting);
+    broker.abort_generation(1);
+    mailbox.abort_generation(1);
+    assert!(!broker.advance(21, &mailbox));
+    let ended = send(&mut broker, 1, 100);
+    assert!(!broker.advance(22, &mailbox));
+    assert_eq!(broker.completed_len(), 1);
+    broker.leave(ended);
+    assert_eq!((broker.completed_len(), broker.has_pending()), (0, false));
+}

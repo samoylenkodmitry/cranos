@@ -1,0 +1,225 @@
+//! A program continues from its saved memory only when nobody changed its home folder since then.
+//!
+//! The storage service watches each change, so it alone can answer this. The desktop gives each saved
+//! memory a random number. The service forgets the number at the first change in the folder.
+//!
+//! 1. A close sends [`STEP_WATCH`] and waits for the reply. Only then the program gets the order to
+//!    save its memory. Its own last changes are fine. A change by anybody else removes the number.
+//! 2. The program stands still and the desktop copies its memory. [`STEP_KEEP`] goes to the service.
+//!    From here on every change removes the number.
+//! 3. The next start sends [`STEP_ASK`] before it touches the folder.
+//!
+//! The service handles all requests of the desktop and of the programs in one order. So this order
+//! alone decides whether a change came before or after the copy.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::storage_rpc::RpcTicket;
+use crate::surface::Binding;
+use crate::vfs_bridge::{STATUS_ENOENT, STATUS_OK};
+
+pub const STEP_ASK: u32 = 0;
+pub const STEP_WATCH: u32 = 1;
+pub const STEP_KEEP: u32 = 2;
+pub const STEP_FORGET: u32 = 3;
+
+/// A close does not wait longer for the storage service. The program ends without a number then.
+pub const WATCH_NS: u64 = 1_000_000_000;
+
+/// A folder on a volume of the storage service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub vol: String,
+    /// Starts with the volume, like `/vol0/homes/app`.
+    pub path: String,
+}
+
+/// One request to the storage service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub step: u32,
+    pub number: u64,
+    /// The guest behind the request, see [`origin`].
+    pub origin: u16,
+    pub folder: Folder,
+}
+
+/// The number of a guest in a storage request. 0 is the desktop.
+pub fn origin(id: Binding) -> u16 {
+    if id.instance == 0 { 0 } else { (id.instance % 65_535) as u16 + 1 }
+}
+
+/// The order to save the memory of the program on this surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Save {
+    pub surface: u64,
+    pub exit_after: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum State {
+    /// No number, or one that the service does not have.
+    None,
+    Sending { number: u64, save: Save, ticket: RpcTicket, until_ns: u64 },
+    Watched(u64),
+}
+
+struct Home {
+    id: Binding,
+    folder: Folder,
+    label: String,
+    state: State,
+}
+
+/// What a request to save a program needs first.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Watch {
+    /// The service gets this. [`Homes::sent`] takes its ticket.
+    Send(Request),
+    /// The answer for an earlier request is on its way. [`Homes::poll`] returns the order.
+    Wait,
+    /// Nothing. The order can go to the program.
+    Ready,
+}
+
+/// What the copy of a program with a home folder is worth.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// The number goes into the copy and the request goes to the service.
+    Valid(Request),
+    /// Nobody watched the folder. The text is for the person.
+    Worthless(String),
+}
+
+/// The running programs with a home folder.
+#[derive(Default)]
+pub struct Homes(Vec<Home>);
+
+impl Homes {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn open(&mut self, id: Binding, folder: Folder, label: &str) {
+        self.0.push(Home { id, folder, label: String::from(label), state: State::None });
+    }
+
+    /// The program ended. The service forgets a watch that led to no copy. Nobody waits for the reply
+    /// of the ticket any more.
+    pub fn close(&mut self, id: Binding) -> Option<(Request, Option<RpcTicket>)> {
+        let i = self.0.iter().position(|h| h.id == id)?;
+        let home = self.0.swap_remove(i);
+        let (number, ticket) = match home.state {
+            State::None => return None,
+            State::Sending { number, ticket, .. } => (number, Some(ticket)),
+            State::Watched(number) => (number, None),
+        };
+        Some((home.request(STEP_FORGET, number), ticket))
+    }
+
+    /// Starts to save the program on `save.surface`. A second click on the close button changes
+    /// nothing.
+    pub fn watch(&mut self, save: Save, number: u64) -> Watch {
+        let Some(home) = self.0.iter_mut().find(|h| h.id.surface == save.surface) else {
+            return Watch::Ready;
+        };
+        match &mut home.state {
+            State::None => Watch::Send(home.request(STEP_WATCH, number)),
+            State::Sending { save: first, .. } => {
+                first.exit_after |= save.exit_after;
+                Watch::Wait
+            }
+            State::Watched(_) => Watch::Ready,
+        }
+    }
+
+    /// The request of [`Self::watch`] left. The answer comes from [`Self::poll`].
+    pub fn sent(&mut self, save: Save, number: u64, ticket: RpcTicket, now_ns: u64) {
+        if let Some(home) = self.0.iter_mut().find(|h| h.id.surface == save.surface) {
+            let until_ns = now_ns.saturating_add(WATCH_NS);
+            home.state = State::Sending { number, save, ticket, until_ns };
+        }
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.0.iter().any(|h| matches!(h.state, State::Sending { .. }))
+    }
+
+    /// Returns the orders whose watch has an answer or waits too long. `answer` looks for the status
+    /// of one ticket. A watch without an answer in time is worthless, because a change can be ahead
+    /// of it. Its ticket comes back, because nobody waits for the reply any more.
+    pub fn poll(
+        &mut self,
+        now_ns: u64,
+        mut answer: impl FnMut(RpcTicket) -> Option<i16>,
+    ) -> Vec<(Save, Option<RpcTicket>)> {
+        let mut orders = Vec::new();
+        for home in &mut self.0 {
+            let State::Sending { number, save, ticket, until_ns } = home.state else { continue };
+            let status = answer(ticket);
+            if status.is_none() && now_ns < until_ns {
+                continue;
+            }
+            home.state = if status == Some(STATUS_OK) { State::Watched(number) } else { State::None };
+            orders.push((save, status.is_none().then_some(ticket)));
+        }
+        orders
+    }
+
+    /// The program stands still and the desktop copies its memory. `None` is a program without a home
+    /// folder.
+    pub fn keep(&mut self, surface: u64) -> Option<Kept> {
+        let home = self.0.iter_mut().find(|h| h.id.surface == surface)?;
+        let State::Watched(number) = home.state else {
+            let label = &home.label;
+            return Some(Kept::Worthless(alloc::format!(
+                "{label} starts fresh next time. CranOS could not watch its files."
+            )));
+        };
+        home.state = State::None;
+        Some(Kept::Valid(home.request(STEP_KEEP, number)))
+    }
+}
+
+impl Home {
+    fn request(&self, step: u32, number: u64) -> Request {
+        let origin = if step == STEP_WATCH { origin(self.id) } else { 0 };
+        Request { step, number, origin, folder: self.folder.clone() }
+    }
+}
+
+/// How a program with a home folder starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// From the copy with this number.
+    Continue(u64),
+    /// Without a copy.
+    New,
+    /// Somebody changed the folder after the copy.
+    Changed,
+    /// The storage service did not answer or it is too old.
+    Unknown,
+}
+
+impl Start {
+    /// `number` belongs to the saved copy. `answer` is the status of [`STEP_ASK`].
+    pub fn decide(number: Option<u64>, answer: Option<i16>) -> Self {
+        match (number, answer) {
+            // An older CranOS saved copies without a number.
+            (None | Some(0), _) => Self::New,
+            (Some(number), Some(STATUS_OK)) => Self::Continue(number),
+            (_, Some(STATUS_ENOENT)) => Self::Changed,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// The person loses text that was never saved, so CranOS says it.
+    pub fn notice(self, label: &str) -> Option<String> {
+        match self {
+            Self::Continue(_) | Self::New => None,
+            Self::Changed => Some(alloc::format!("{label} started fresh, because its files changed.")),
+            Self::Unknown => Some(alloc::format!("{label} started fresh. CranOS could not check its files.")),
+        }
+    }
+}

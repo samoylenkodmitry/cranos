@@ -35,6 +35,8 @@ const BUILDER_NAMES_MARKER: &str = "cran-install-names-v1";
 /// A builder with this file takes the package list of the installed image from the job. An older one
 /// looks for the image in its output folder and finds none there.
 const BUILDER_LIST_MARKER: &str = "cran-install-list-v1";
+/// A builder with this file can build packages from the AUR.
+const BUILDER_AUR_MARKER: &str = "cran-install-aur-v1";
 /// `arch_pkg.py` adds this file with the packages of an image.
 const PACKAGE_LIST: &str = "cran-packages-v1";
 /// The most files that the kernel removes from the folder of an install in one step.
@@ -151,6 +153,8 @@ struct ActiveInstall {
     target: Option<ContainerProfile>,
     /// No guest opens the image before the catalog has its entry.
     replaces: ImageReplacement,
+    /// The user wanted the GPU, but the builder has no driver for a new image.
+    without_gpu: bool,
 }
 
 /// The job of the builder guest, or 0. A job number is random and never 0.
@@ -333,6 +337,9 @@ pub fn target_note(target: &ContainerProfile, profiles: &[ContainerProfile]) -> 
     } else if target.home_dir.is_some() {
         note.push_str(" The applications of this container use one home.");
     }
+    if STATE.lock().selected_source == PackageSource::Aur {
+        note.push_str(" The author of an AUR package can change every program in this image.");
+    }
     note
 }
 
@@ -512,7 +519,7 @@ fn find_pkgbuilder_entry() -> Option<cranos_runtime::linux_app::Entry> {
 }
 
 /// Starts the builder guest for a package. [`poll_install_completion`] finishes the install.
-pub fn start_install(opts: InstallOptions) -> Result<String, String> {
+pub fn start_install(mut opts: InstallOptions) -> Result<String, String> {
     if !valid_package_name(&opts.package) {
         return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
     }
@@ -525,7 +532,7 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
     let used = plan_install(&live_window::catalog(), &image, added.as_ref())?;
     // A new build keeps the packages of an image that a container uses.
     let in_use = target.is_some() || !used.programs.is_empty();
-    if in_use && !crate::storage_bridge::is_service_ready() {
+    if (in_use || opts.source == PackageSource::Aur) && !crate::storage_bridge::is_service_ready() {
         crate::tools::start_storage_service_vm()?;
         return Err(String::from("The storage service starts now. Install again in a few seconds."));
     }
@@ -543,18 +550,27 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
 
     let builder = find_pkgbuilder_entry()
         .ok_or("LINUX.CFG has no pkgbuilder container. Build pkgbuilder.img on a host first.")?;
+    // The line of an AUR package has the source `aur` after the name.
+    let from_aur = |list: &String| list.lines().any(|l| l.split_whitespace().nth(1) == Some("aur"));
+    let aur = opts.source == PackageSource::Aur || packages.as_ref().is_some_and(from_aur);
+    // A build script of the AUR is foreign code. The storage service must keep it in its folder.
+    if aur && !crate::storage_bridge::guests_stay_in_folder() {
+        return Err(String::from("STORAGE.CPO is too old for a package from the AUR. Install a new one."));
+    }
     // An older builder ignores the names in the job. It could build the image of another package, or
     // an image without the packages that are there.
-    let marker = if in_use {
-        Some(BUILDER_LIST_MARKER)
-    } else if !image.starts_with("pkg_") {
-        Some(BUILDER_NAMES_MARKER)
-    } else {
-        None
-    };
-    if marker.is_some_and(|m| !ext4::container_image_has_root_file(&builder.disk(), m)) {
+    let needed = [
+        (in_use, BUILDER_LIST_MARKER),
+        (!image.starts_with("pkg_"), BUILDER_NAMES_MARKER),
+        (aur, BUILDER_AUR_MARKER),
+    ];
+    let disk = builder.disk();
+    if needed.iter().any(|&(need, file)| need && !ext4::container_image_has_root_file(&disk, file)) {
         return Err(String::from("pkgbuilder.img is too old for this install. Build a new one."));
     }
+    // Without a driver in the builder the new image has none, so its entry must not ask for the GPU.
+    let without_gpu = opts.gpu && !in_use && !ext4::container_image_has_root_file(&disk, "venus");
+    opts.gpu &= !without_gpu;
 
     let replaces = ImageReplacement::new(&image_path(&out_vol, &image))
         .map_err(|e| format!("Cannot install '{}': {e}", opts.package))?;
@@ -603,9 +619,10 @@ pub fn start_install(opts: InstallOptions) -> Result<String, String> {
         || String::from("new isolated container"),
         |t| format!("{image}.img of '{}'", t.label),
     );
-    let msg = format!("Installing '{}' ({}) into {place}...", opts.package, opts.source.label());
+    let again = if aur && in_use { " It builds the AUR packages of this container again." } else { "" };
+    let msg = format!("Installing '{}' ({}) into {place}...{again}", opts.package, opts.source.label());
     let mut st = STATE.lock();
-    st.active = Some(Arc::new(ActiveInstall { opts, out_vol, image, target, replaces }));
+    st.active = Some(Arc::new(ActiveInstall { opts, out_vol, image, target, replaces, without_gpu }));
     st.status = msg.clone();
     st.error = None;
     Ok(msg)
@@ -705,7 +722,7 @@ pub fn poll_install_completion() -> Option<String> {
 }
 
 fn finish_install(active: &ActiveInstall) -> Result<String, String> {
-    let ActiveInstall { opts, out_vol, image, target, replaces } = active;
+    let ActiveInstall { opts, out_vol, image, target, replaces, without_gpu } = active;
     let path = format!("{}/{}", images_dir(out_vol), install_folder(replaces.id()));
     let folder = GuestFolder::new(out_vol, path);
     let receipt = read_receipt(&folder, &opts.package, replaces.id())?;
@@ -740,9 +757,17 @@ fn finish_install(active: &ActiveInstall) -> Result<String, String> {
         join_container(target, &program, matches!(done, InstalledEntry::Added(_)))
             .map_err(|e| format!("'{program}' is not in the container '{}' yet: {e}. Install again.", target.label))?;
     }
+    // The author of an AUR package chooses the label.
+    let from = match opts.source {
+        PackageSource::Aur => format!(" from the AUR package {}", opts.package),
+        PackageSource::Official => String::new(),
+    };
     Ok(match done {
-        InstalledEntry::Added(label) => format!("Installed '{label}' — ready to launch in Apps"),
-        InstalledEntry::Kept(label) => format!("Reinstalled '{label}' with its existing container settings"),
+        InstalledEntry::Added(label) if *without_gpu => {
+            format!("Installed '{label}'{from} without the GPU, because pkgbuilder.img has no Venus driver")
+        }
+        InstalledEntry::Added(label) => format!("Installed '{label}'{from} — ready to launch in Apps"),
+        InstalledEntry::Kept(label) => format!("Reinstalled '{label}'{from} with its existing container settings"),
     })
 }
 

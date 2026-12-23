@@ -356,6 +356,11 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     LEASES.lock().active_service_vol(vol_name)
 }
 
+/// Returns true when the running service follows no link that a guest made.
+pub fn guests_stay_in_folder() -> bool {
+    GUESTS_STAY_IN_FOLDER.load(Ordering::Acquire)
+}
+
 /// Handles `HC_STORAGE_SVC_HELLO` (`payload` contains newline-separated `vol_name:rw|ro` records
 /// and the names of features).
 pub(crate) fn handle_hello(report: &[u8]) -> u64 {
@@ -1158,7 +1163,7 @@ pub(crate) fn status_json() -> String {
         "{{\"state\":\"{}\",\"generation\":{},\"guest_folders\":{},\"partitions\":[{}]}}",
         snap.state,
         snap.generation,
-        GUESTS_STAY_IN_FOLDER.load(Ordering::Acquire),
+        guests_stay_in_folder(),
         parts_json
     )
 }

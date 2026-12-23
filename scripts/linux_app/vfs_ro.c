@@ -25,6 +25,7 @@
 #include <linux/fuse.h>
 #include <sys/mount.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #else
 /* Host-portable Linux FUSE 7.23+ ABI definitions for unit testing on non-Linux hosts. */
 #define FUSE_KERNEL_VERSION 7
@@ -1649,17 +1650,28 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
     return 0;
 }
 
-static void write_ready_file(const char *ready_path) {
+/* Image.vfs_ro() writes etc/cran-vfs-daemon-v1 only when this marker is present in the binary. */
+__attribute__((used)) static const char VFS_DAEMON_MARKER[] = "cran-vfs-daemon-v1";
+
+static int write_ready_file(const char *ready_path) {
     if (!ready_path) {
-        return;
+        return 0;
     }
     int rfd = open(ready_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (rfd >= 0) {
-        if (write(rfd, "1\n", 2) < 0) {
-            perror("vfs_ro: write ready");
-        }
-        close(rfd);
+    if (rfd < 0) {
+        perror("vfs_ro: open ready");
+        return -1;
     }
+    ssize_t wr = write(rfd, "1\n", 2);
+    int saved = errno;
+    close(rfd);
+    if (wr != 2) {
+        (void)unlink(ready_path);
+        errno = saved;
+        perror("vfs_ro: write ready");
+        return -1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -1723,9 +1735,49 @@ int main(int argc, char **argv) {
     sa.sa_handler = on_signal;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    signal(SIGXFSZ, SIG_IGN);
+
+    int ready_pipe[2] = {-1, -1};
+    if (daemon_mode) {
+        if (pipe2(ready_pipe, O_CLOEXEC) != 0) {
+            perror("vfs_ro: pipe2");
+            close(fuse_fd);
+            return 1;
+        }
+        pid_t dpid = fork();
+        if (dpid < 0) {
+            perror("vfs_ro: fork");
+            close(ready_pipe[0]);
+            close(ready_pipe[1]);
+            close(fuse_fd);
+            return 1;
+        }
+        if (dpid > 0) {
+            close(ready_pipe[1]);
+            close(fuse_fd);
+            unsigned char ok = 0;
+            ssize_t rn = -1;
+            do {
+                rn = read(ready_pipe[0], &ok, 1);
+            } while (rn < 0 && errno == EINTR);
+            close(ready_pipe[0]);
+            if (rn == 1 && ok == 1) {
+                _exit(0);
+            }
+            if (ready_path) {
+                (void)unlink(ready_path);
+            }
+            (void)kill(dpid, SIGTERM);
+            (void)waitpid(dpid, NULL, 0);
+            _exit(1);
+        }
+        close(ready_pipe[0]);
+        (void)setsid();
+    }
 
     VfsState st;
     if (vfs_state_init(&st) != 0) {
+        if (ready_pipe[1] >= 0) close(ready_pipe[1]);
         close(fuse_fd);
         return 1;
     }
@@ -1738,27 +1790,32 @@ int main(int argc, char **argv) {
         free(req_buf);
         free(resp_buf);
         vfs_state_free(&st);
+        if (ready_pipe[1] >= 0) close(ready_pipe[1]);
         close(fuse_fd);
         return 1;
     }
 
-    if (daemon_mode) {
-        pid_t dpid = fork();
-        if (dpid < 0) {
-            perror("vfs_ro: fork");
+    if (write_ready_file(ready_path) != 0) {
+        free(req_buf);
+        free(resp_buf);
+        vfs_state_free(&st);
+        if (ready_pipe[1] >= 0) close(ready_pipe[1]);
+        close(fuse_fd);
+        return 1;
+    }
+    if (ready_pipe[1] >= 0) {
+        unsigned char ok = 1;
+        ssize_t wn = write(ready_pipe[1], &ok, 1);
+        close(ready_pipe[1]);
+        ready_pipe[1] = -1;
+        if (wn != 1) {
+            if (ready_path) (void)unlink(ready_path);
             free(req_buf);
             free(resp_buf);
             vfs_state_free(&st);
             close(fuse_fd);
             return 1;
         }
-        if (dpid > 0) {
-            write_ready_file(ready_path);
-            _exit(0);
-        }
-        (void)setsid();
-    } else {
-        write_ready_file(ready_path);
     }
 
     while (!g_stop && !st.destroyed) {

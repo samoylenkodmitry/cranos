@@ -1892,7 +1892,123 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         self.assertIn("insmod /mnt/fuse.ko || true", base_block)
         self.assertIn("mount -n -t cgroup2 cgroup2 /sys/fs/cgroup", base_block)
         self.assertEqual(launch_src.count("ip link set lo up"), 1)
-        self.assertIn('vfs_scoped_args=(--daemon "$vfs_base" "$vfs_scoped_ready")', launch_src)
+        self.assertIn("if [[ -f /mnt/etc/cran-vfs-daemon-v1 ]]; then", launch_src)
+        self.assertIn('/mnt/vfs_ro --daemon "${vfs_scoped_args[@]}"', launch_src)
+        build_src = (HERE / "build.py").read_text(encoding="utf-8")
+        self.assertIn('if b"cran-wait-socket-v1" in Path(snap_wait).read_bytes():', build_src)
+        self.assertIn('self.write("etc/cran-wait-socket-v1", "1\\n")', build_src)
+        self.assertIn('if b"cran-vfs-daemon-v1" in Path(vfs_bin).read_bytes():', build_src)
+        self.assertIn('self.write("etc/cran-vfs-daemon-v1", "1\\n")', build_src)
+
+    def test_older_prebuilt_helpers_fall_back_without_capability_markers(self) -> None:
+        # 1. session.sh wait_for_display must NOT call an older cranos_snap_wait without marker,
+        #    and MUST call --wait-socket when etc/cran-wait-socket-v1 is present.
+        session_src = (HERE / "session.sh").read_text(encoding="utf-8")
+        start = session_src.index("wait_for_display() {")
+        gate = session_src[start : session_src.index("\n}", start) + 2]
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            root = Path(td)
+            mnt = root / "mnt"
+            (mnt / "etc").mkdir(parents=True)
+            helper = mnt / "cranos_snap_wait"
+            log = root / "calls.log"
+            helper.write_text(
+                f"#!/bin/bash\nprintf 'CALLED:%s\\n' \"$*\" >> {log}\nexit 0\n",
+                encoding="utf-8",
+            )
+            helper.chmod(0o755)
+            sock_path = root / "X0"
+            rewritten = gate.replace("/mnt", str(mnt))
+
+            with socket.socket(socket.AF_UNIX) as srv:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+                # Without marker: bash loop succeeds without invoking older helper.
+                res = subprocess.run(
+                    ["bash", "-c", f"set -euo pipefail\n{rewritten}\nwait_for_display $$ {sock_path}\n"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(log.exists(), "older helper without marker must not be invoked")
+
+                # With marker: fast C --wait-socket helper is invoked.
+                (mnt / "etc/cran-wait-socket-v1").write_text("1\n", encoding="utf-8")
+                res = subprocess.run(
+                    ["bash", "-c", f"set -euo pipefail\n{rewritten}\nwait_for_display $$ {sock_path}\n"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(f"CALLED:--wait-socket ", log.read_text(encoding="utf-8"))
+
+        # 2. launch.sh scoped VFS block must NOT pass --daemon to an older vfs_ro without marker,
+        #    and MUST pass --daemon when etc/cran-vfs-daemon-v1 is present.
+        launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
+        s_idx = launch_src.index("    vfs_scoped_args=(")
+        e_idx = launch_src.index("\nfi\nif [[ -n $vfs_base ]]; then", s_idx)
+        scoped_block = launch_src[s_idx:e_idx]
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            root = Path(td)
+            mnt = root / "mnt"
+            (mnt / "etc").mkdir(parents=True)
+            log = root / "vfs.log"
+            # Older vfs_ro rejects --daemon with exit 2 (matching pre-#367 vfs_ro.c).
+            vfs_stub = mnt / "vfs_ro"
+            vfs_stub.write_text(
+                f"#!/bin/bash\nset -euo pipefail\nprintf 'ARGS:%s\\n' \"$*\" >> {log}\n"
+                "daemon=0\n"
+                "while [[ $# -gt 0 && $1 == --* ]]; do\n"
+                "  if [[ $1 == --daemon ]]; then\n"
+                "    [[ -f /ALLOW_DAEMON ]] || exit 2\n"
+                "    daemon=1\n"
+                "  fi\n"
+                "  shift\n"
+                "done\n"
+                "printf '1\\n' > \"$2\"\n"
+                "if (( daemon )); then exit 0; fi\n"
+                "sleep 5\n",
+                encoding="utf-8",
+            )
+            vfs_stub.chmod(0o755)
+            allow_flag = root / "allow_daemon"
+            vfs_stub.write_text(
+                vfs_stub.read_text(encoding="utf-8").replace("/ALLOW_DAEMON", str(allow_flag)),
+                encoding="utf-8",
+            )
+            vfs_base = root / "vfs_base"
+            vfs_base.mkdir()
+            ready = root / "scoped.ready"
+
+            # Without marker: old vfs_ro (which rejects --daemon) succeeds via background poll.
+            script = (
+                "set -euo pipefail\n"
+                f"vfs_base={vfs_base}\nvfs_scoped_ready={ready}\nCRANOS_DIR_HOME=1\nCRANOS_MOUNTS=\n"
+                + scoped_block.replace("/mnt", str(mnt))
+                + '\nkill "${vfs_scoped_pid:-}" 2>/dev/null || true\necho "BASE=$vfs_base"\n'
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f"BASE={vfs_base}", res.stdout)
+            self.assertNotIn("--daemon", log.read_text(encoding="utf-8"))
+
+            # With marker: passes --daemon and runs synchronously.
+            ready.unlink(missing_ok=True)
+            log.unlink()
+            allow_flag.write_text("1\n", encoding="utf-8")
+            (mnt / "etc/cran-vfs-daemon-v1").write_text("1\n", encoding="utf-8")
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f"BASE={vfs_base}", res.stdout)
+            self.assertIn("--daemon", log.read_text(encoding="utf-8"))
+
+            # Empty ready file must fail closed (exit 79) under CRANOS_DIR_HOME=1.
+            ready.unlink(missing_ok=True)
+            vfs_stub.write_text("#!/bin/bash\n: > \"$4\"\nexit 0\n", encoding="utf-8")
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 79, res.stdout + res.stderr)
 
     def test_wait_socket_helper_bounded_failure_and_early_exit(self) -> None:
         if sys.platform != "linux":
@@ -1937,6 +2053,7 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             # 4. Real listening Unix socket succeeds immediately.
             with socket.socket(socket.AF_UNIX) as srv:
                 srv.bind(str(sock_path))
+                srv.listen(1)
                 t0 = time.monotonic()
                 res = subprocess.run([str(helper), "--wait-socket", str(os.getpid()), str(sock_path), "500"], check=False)
                 dt_ms = (time.monotonic() - t0) * 1000.0

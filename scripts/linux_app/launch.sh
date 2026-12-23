@@ -225,15 +225,32 @@ elif [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]] || ( [[ ${CRANOS_
     vfs_scoped_ready=/tmp/cranos-vfs-scoped.ready
     mkdir -p -m 700 "$vfs_base"
     rm -f "$vfs_scoped_ready"
-    vfs_scoped_args=(--daemon "$vfs_base" "$vfs_scoped_ready")
+    vfs_scoped_args=("$vfs_base" "$vfs_scoped_ready")
     if [[ ${CRANOS_DIR_HOME:-0} == 1 || ",${CRANOS_MOUNTS:-}," == *":rw,"* ]]; then
         vfs_scoped_args=(--rw "${vfs_scoped_args[@]}")
     fi
-    if ! /mnt/vfs_ro "${vfs_scoped_args[@]}" || [[ ! -f $vfs_scoped_ready ]]; then
-        if [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]]; then
-            exit 79
+    if [[ -f /mnt/etc/cran-vfs-daemon-v1 ]]; then
+        if ! /mnt/vfs_ro --daemon "${vfs_scoped_args[@]}" || [[ ! -s $vfs_scoped_ready ]]; then
+            if [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]]; then
+                exit 79
+            fi
+            vfs_base=
         fi
-        vfs_base=
+    else
+        /mnt/vfs_ro "${vfs_scoped_args[@]}" &
+        vfs_scoped_pid=$!
+        for ((i=0;i<500;i++)); do
+            [[ -f $vfs_scoped_ready ]] && break
+            kill -0 "$vfs_scoped_pid" 2>/dev/null || break
+            if (( i < 40 )); then sleep .002; else sleep .02; fi
+        done
+        if [[ ! -f $vfs_scoped_ready ]] || ! kill -0 "$vfs_scoped_pid" 2>/dev/null; then
+            kill "$vfs_scoped_pid" 2>/dev/null || true
+            if [[ -n ${CRANOS_MOUNTS:-} || ${CRANOS_DIR_HOME:-0} == 1 ]]; then
+                exit 79
+            fi
+            vfs_base=
+        fi
     fi
 fi
 if [[ -n $vfs_base ]]; then

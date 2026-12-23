@@ -104,11 +104,61 @@ def compile_v1_snap_wait(out_bin: Path, tmp: Path) -> None:
         '             "-", "-",',
         1,
     )
+    src_v1 = src_v1.replace(
+        '/* Image.base() writes etc/cran-wait-socket-v1 only when this marker is present in the binary. */\n'
+        '__attribute__((used)) static const char WAIT_SOCKET_MARKER[] = "cran-wait-socket-v1";',
+        "",
+        1,
+    )
+    src_v1 = src_v1.replace(
+        '        } else if (strcmp(argv[cmd_idx], "--wait-socket") == 0) {\n'
+        '            wait_socket = 1;\n'
+        '            cmd_idx++;\n'
+        '            break;\n',
+        "",
+        1,
+    )
+    src_v1 = src_v1.replace(
+        "    if (wait_socket) {\n"
+        "        return run_wait_socket(argc, argv, cmd_idx);\n"
+        "    }\n",
+        "    (void)wait_socket; (void)run_wait_socket;\n",
+        1,
+    )
     assert "launch_mounts" not in src_v1 and "launch_share_group" not in src_v1, (
         "failed to strip v2 cookie fields for legacy v1 control"
     )
+    assert "cran-wait-socket-v1" not in src_v1 and "--wait-socket" not in src_v1, (
+        "failed to strip --wait-socket for legacy v1 control"
+    )
     c_path = tmp / "cranos_snap_wait_v1.c"
     c_path.write_text(src_v1, encoding="utf-8")
+    subprocess.run(
+        ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(out_bin)],
+        check=True,
+    )
+
+
+def compile_legacy_vfs_ro(out_bin: Path, tmp: Path) -> None:
+    """Compile a legacy `vfs_ro` lacking `--daemon` to verify marker-gated fallback."""
+    src = (SCRIPTS / "linux_app/vfs_ro.c").read_text(encoding="utf-8")
+    src_old = src.replace(
+        '/* Image.vfs_ro() writes etc/cran-vfs-daemon-v1 only when this marker is present in the binary. */\n'
+        '__attribute__((used)) static const char VFS_DAEMON_MARKER[] = "cran-vfs-daemon-v1";',
+        "",
+        1,
+    )
+    src_old = src_old.replace(
+        '        } else if (strcmp(argv[i], "--daemon") == 0) {\n'
+        '            daemon_mode = 1;\n',
+        "",
+        1,
+    )
+    assert "cran-vfs-daemon-v1" not in src_old and 'strcmp(argv[i], "--daemon")' not in src_old, (
+        "failed to strip --daemon for legacy vfs_ro control"
+    )
+    c_path = tmp / "vfs_ro_legacy.c"
+    c_path.write_text(src_old, encoding="utf-8")
     subprocess.run(
         ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(c_path), "-o", str(out_bin)],
         check=True,
@@ -137,20 +187,28 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
         img.calculator()
 
         vfs_bin = temp / "vfs_ro"
-        subprocess.run(
-            [
-                "cc", "-O2", "-Wall", "-Wextra", "-Werror",
-                str(SCRIPTS / "linux_app/vfs_ro.c"), "-o", str(vfs_bin),
-            ],
-            check=True,
-        )
+        if legacy_v1:
+            compile_legacy_vfs_ro(vfs_bin, temp)
+        else:
+            subprocess.run(
+                [
+                    "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+                    str(SCRIPTS / "linux_app/vfs_ro.c"), "-o", str(vfs_bin),
+                ],
+                check=True,
+            )
         img.binary(vfs_bin, "vfs_ro")
         img.write("etc/cran-vfs-ro-v1", "1\n")
+        if not legacy_v1:
+            img.write("etc/cran-vfs-daemon-v1", "1\n")
 
         if legacy_v1:
             v1_bin = temp / "cranos_snap_wait_v1"
             compile_v1_snap_wait(v1_bin, temp)
             img.put(v1_bin, "cranos_snap_wait", overwrite=True)
+            wait_marker = tree / "etc/cran-wait-socket-v1"
+            if wait_marker.exists():
+                wait_marker.unlink()
 
             write_xcalc_app(
                 tree, "app_v1_plain", "#d0e040", "540x580+10+60",

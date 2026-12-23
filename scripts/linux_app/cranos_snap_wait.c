@@ -53,6 +53,9 @@
 #define SNAPSHOT_COOKIE_MOUNTS_LEN 512U
 #define SNAPSHOT_COOKIE_RESERVED_LEN 448U
 
+/* Image.base() writes etc/cran-wait-socket-v1 only when this marker is present in the binary. */
+__attribute__((used)) static const char WAIT_SOCKET_MARKER[] = "cran-wait-socket-v1";
+
 #define MAX_SESSION_PIDS 1024
 
 struct cranos_snap_cookie {

@@ -7,6 +7,8 @@ use cranos_runtime::vm_snapshot::{VirtioDevSnapshot, VirtioQueueSnapshot};
 const VIRTIO_MAGIC: u32 = 0x7472_6976;
 const VIRTIO_VENDOR_CRAN: u32 = 0x4352_414E;
 pub(super) const MAX_QUEUE_SIZE: u16 = 64;
+/// The guest writes here after it put a request into the queue.
+pub(super) const QUEUE_NOTIFY: u32 = 0x050;
 pub(super) const VRING_DESC_F_NEXT: u16 = 1;
 pub(super) const VRING_DESC_F_WRITE: u16 = 2;
 
@@ -161,7 +163,7 @@ impl VirtioMmioDev {
                     q.ready = (val & 1) != 0;
                 }
             }
-            0x050 => {
+            QUEUE_NOTIFY => {
                 self.notifies = self.notifies.saturating_add(1);
                 let qidx = val as usize;
                 if qidx < self.queue_count {

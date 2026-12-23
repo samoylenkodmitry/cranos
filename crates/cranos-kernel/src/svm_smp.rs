@@ -16,7 +16,7 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use cranos_runtime::ap_service::ApBlkMailbox;
+use cranos_runtime::ap_service::{ApBlkMailbox, ReplyWait};
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::CopyError;
@@ -964,6 +964,7 @@ pub(super) struct SmpShared<'a> {
     deferred_frees: SpinMutex<Vec<(u64, u64)>>,
     pub(crate) vcpu0_pit_unmasked: AtomicBool,
     pub(crate) vcpu0_dev_irq_hint: AtomicBool,
+    blk_wait: ReplyWait,
     pub(crate) stop: AtomicBool,
     pub(crate) live_vcpus: AtomicU32,
     pub(crate) cow_active: AtomicBool,
@@ -1168,6 +1169,27 @@ impl<'a> SmpShared<'a> {
             }
             SmpSlot::GpuService => crate::svm::AP_GPU_BLK_CHANNEL.has_reply(),
         }) || (self.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.has_reply())
+    }
+
+    /// This CPU sent a request with a write to `gpa`. A fast disk answers before the CPU returns to
+    /// the guest. The other CPUs can use the devices meanwhile. The wait counts against the time
+    /// slice of this CPU. It ends when another guest needs the worker.
+    fn wait_for_disk(&self, gpa: u64, channel: &ApBlkChannel) {
+        channel.wait(
+            &self.blk_wait,
+            || {
+                self.stop.load(Ordering::Acquire)
+                    || self.snapshot_freeze.load(Ordering::Acquire)
+                    || self.pooled_slot.is_some()
+                        && pool::needs_worker(unsafe { core::arch::x86_64::_rdtsc() })
+            },
+            || self.has_blk_reply(),
+            || {
+                let mut dev = self.devices.lock();
+                self.pump_blk(&mut dev, true);
+                dev.mmio_bus.fast_reply(gpa).is_some()
+            },
+        );
     }
 
     /// See [`crate::svm_mmio::MmioBus::pump_blk`].
@@ -2088,8 +2110,11 @@ pub(super) unsafe fn run_vcpu_slice(
                     }
                 } else {
                     // The guest gets another interrupt now. The disk interrupt follows it.
+                    let pic_ok = dev.pic_icw_step == 0 && dev.pic_vec_base >= 0x20;
                     let mut peek = dev.next_device_irq;
-                    if pending_device_irq(&dev.mmio_bus, dev.pic_imr, &mut peek).is_some() {
+                    if pic_ok
+                        && pending_device_irq(&dev.mmio_bus, dev.pic_imr, &mut peek).is_some()
+                    {
                         shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
                         arm_vintr(v, dev.pic_vec_base, &mut vintr_armed, &mut vmcb_clean);
                     }
@@ -2952,6 +2977,11 @@ pub(super) unsafe fn run_vcpu_slice(
                                     &shared.mem,
                                     &mut ensure_ram,
                                 );
+                            }
+                            if let Some(channel) = dev.mmio_bus.fast_reply(exit_info2) {
+                                drop(dev);
+                                shared.wait_for_disk(exit_info2, channel);
+                                dev = shared.devices.lock();
                             }
                             let mut peek = dev.next_device_irq;
                             let dev_irq_pending =
@@ -3849,7 +3879,7 @@ fn serve_disks(
         .as_mut()
         .is_some_and(|volume| SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(volume));
     ended |= shared.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.step();
-    if ended {
+    if ended && !shared.blk_wait.is_taken() {
         shared.complete_blk();
     }
     ended
@@ -3878,11 +3908,13 @@ async fn freeze_and_drain_pooled_vfs(
     });
 
     let drain_deadline = crate::cpu::now_nanos().saturating_add(16_000_000_000);
+    let ended =
+        || crate::cpu::now_nanos() >= drain_deadline || shared.stop.load(Ordering::Acquire);
     // A snapshot cannot hold a request that the disk works on. The other requests stay in the
     // queue of the guest. vCPU 0 starts them after the snapshot.
     shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
     while !shared.pump_blk(&mut shared.devices.lock(), false) {
-        if crate::cpu::now_nanos() >= drain_deadline || shared.stop.load(Ordering::Acquire) {
+        if ended() {
             return (FreezeVfsAction::DeclineSnapshot, 0);
         }
         if let Some(file) = bsp_blk_file.as_mut() {
@@ -3895,8 +3927,8 @@ async fn freeze_and_drain_pooled_vfs(
         cranos_runtime::checkpoint().await;
     }
     let home_write_seq = match bsp_vol {
-        Some(vol) => vol.save().await,
-        None => Some(0),
+        Some(vol) => vol.save_for_snapshot(ended).await,
+        None => (!ended()).then_some(0),
     };
     let Some(home_write_seq) = home_write_seq else {
         return (FreezeVfsAction::DeclineSnapshot, 0);
@@ -3905,8 +3937,7 @@ async fn freeze_and_drain_pooled_vfs(
         let action = shared.pooled_vfs.lock().finish_for_freeze();
         match action {
             FreezeVfsAction::NeedDrain => {
-                if crate::cpu::now_nanos() >= drain_deadline || shared.stop.load(Ordering::Acquire)
-                {
+                if ended() {
                     return (FreezeVfsAction::DeclineSnapshot, 0);
                 }
                 let _ = STORAGE_PART_BLK_CHANNEL.service_once();
@@ -4291,6 +4322,7 @@ pub(crate) async fn run_smp_guest<'a>(
                 .is_some_and(|(s, _)| (s.manifest.device.pic_master_imr & 1) == 0),
         ),
         vcpu0_dev_irq_hint: AtomicBool::new(true),
+        blk_wait: ReplyWait::new(),
         devices: SpinMutex::new(args.devices),
         stop: AtomicBool::new(false),
         live_vcpus: AtomicU32::new(vcpu_count as u32),
@@ -4589,7 +4621,9 @@ pub(crate) async fn run_smp_guest<'a>(
             SmpSlot::GpuService => {
                 if let Some(ref mut file) = bsp_blk_file {
                     while crate::svm::AP_GPU_BLK_CHANNEL.service_once(file) {
-                        shared.complete_blk();
+                        if !shared.blk_wait.is_taken() {
+                            shared.complete_blk();
+                        }
                         if crate::cpu::now_nanos() >= batch_deadline {
                             break;
                         }

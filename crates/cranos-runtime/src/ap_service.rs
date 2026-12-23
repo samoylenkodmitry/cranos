@@ -12,7 +12,7 @@
 //!    BSP from dispatching a `parallel_run` or spawning a new AP task before the
 //!    AP is safely observing the epoch counter again.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering, fence};
 
 /// Lock-free single-slot state machine for proxying AP `virtio-blk` reads to BSP.
 pub struct ApBlkMailbox {
@@ -121,6 +121,49 @@ impl ApBlkMailbox {
 impl Default for ApBlkMailbox {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The hand-over of a reply between the desktop core and the CPUs of a guest that wait for it.
+///
+/// The desktop core stores a reply. Then it asks [`Self::is_taken`]. A CPU first ends its wait. Then
+/// it looks for a reply once more. So at least one side sees the other.
+#[derive(Default)]
+pub struct ReplyWait(AtomicU32);
+
+impl ReplyWait {
+    pub const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// A CPU of the guest takes the reply that the desktop core stored.
+    pub fn is_taken(&self) -> bool {
+        fence(Ordering::SeqCst);
+        self.0.load(Ordering::SeqCst) != 0
+    }
+
+    /// The CPU waits while `goes_on` returns `true`. `has_news` looks for a reply, or for a request
+    /// that another CPU ended. `take` gives the replies to the guest and returns `false` when this
+    /// CPU has nothing more to wait for.
+    pub fn wait(
+        &self,
+        goes_on: impl Fn() -> bool,
+        has_news: impl Fn() -> bool,
+        mut take: impl FnMut() -> bool,
+    ) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        while goes_on() {
+            if !has_news() {
+                core::hint::spin_loop();
+            } else if !take() {
+                break;
+            }
+        }
+        self.0.fetch_sub(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        if has_news() {
+            take();
+        }
     }
 }
 

@@ -9,6 +9,35 @@ const SECTOR: u64 = 512;
 /// One step moves at most this number of bytes. It limits the memory of the host for one request.
 pub const STEP: usize = 1 << 20;
 
+/// A guest CPU waits at most this time for a disk before it returns to the guest. The guest gets the
+/// data of a fast disk without another wake.
+pub const SHORT_WAIT: u64 = 500_000;
+
+/// Remembers whether a disk ends its requests in time. The device runs one request at a time.
+#[derive(Debug, Default)]
+pub struct Pace {
+    started: Option<u64>,
+    slow: bool,
+}
+
+impl Pace {
+    pub fn start(&mut self, now: u64) {
+        self.started = Some(now);
+    }
+
+    pub fn end(&mut self, now: u64) {
+        if let Some(started) = self.started.take() {
+            self.slow = now.saturating_sub(started) >= SHORT_WAIT;
+        }
+    }
+
+    /// A wait for the running request can help. After a slow request it cannot, until a request
+    /// ends in time again.
+    pub fn is_fast(&self, now: u64) -> bool {
+        !self.slow && self.started.is_some_and(|started| now.saturating_sub(started) < SHORT_WAIT)
+    }
+}
+
 pub const OK: u8 = 0;
 pub const IO_ERROR: u8 = 1;
 pub const UNSUPPORTED: u8 = 2;

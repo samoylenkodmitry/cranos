@@ -425,6 +425,13 @@ impl Volume {
         Some(fingerprint(&self.run(SUPERBLOCK).await?))
     }
 
+    /// Saves the volume before a snapshot. The program can close during the save. Then `ended`
+    /// returns `true` and the snapshot must not start.
+    pub async fn save_for_snapshot(&mut self, ended: impl Fn() -> bool) -> Option<u64> {
+        let fingerprint = self.save().await?;
+        (!ended()).then_some(fingerprint)
+    }
+
     /// Computes a fast 64-bit SHA-256 fingerprint of the guest volume's ext4 superblock
     /// to detect any mutation to the saved home across boots.
     pub fn superblock_fingerprint(&mut self) -> u64 {

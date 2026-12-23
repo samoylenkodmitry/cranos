@@ -1173,6 +1173,34 @@ fn a_snapshot_saves_the_volume_without_blocking_the_desktop() {
 }
 
 #[test]
+fn a_program_that_closes_during_the_save_gets_no_snapshot() {
+    for closes in [false, true] {
+        let _machine = boot();
+        let mut volume = home().unwrap();
+        guest_request(&mut volume, Request::Write(0, vec![9; 4096]));
+        // The flush takes 40 ms. The program closes after 20 ms.
+        let start = device().now;
+        (device().hold, device().held_until) = (Some(0), start + 40 * MS);
+        let mut save = Box::pin(
+            volume.save_for_snapshot(|| closes && device().now >= start + 20 * MS),
+        );
+        let fingerprint = loop {
+            if let Poll::Ready(found) = save.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                break found;
+            }
+            background::poll();
+            device().now += MS;
+            device().tick();
+        };
+        drop(save);
+        assert_eq!(fingerprint.is_none(), closes);
+        // The data is safe in both cases.
+        assert_eq!(device().disk[DATA], 9);
+        let _ = close(volume);
+    }
+}
+
+#[test]
 fn a_removed_disk_closes_its_volume() {
     let _machine = boot();
     let mut volume = home().unwrap();

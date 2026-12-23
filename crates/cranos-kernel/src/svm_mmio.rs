@@ -37,7 +37,7 @@ pub use crate::blk_channel::ApBlkChannel;
 pub use blk::BlkBacking;
 use blk::{BlkDevice, Counters};
 use device::{
-    MAX_QUEUE_SIZE, SplitQueue, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev,
+    MAX_QUEUE_SIZE, QUEUE_NOTIFY, SplitQueue, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev,
     ensure_used_ring,
 };
 
@@ -467,6 +467,25 @@ impl<'a> MmioBus<'a> {
             idle &= device.is_idle();
         }
         idle
+    }
+
+    /// The guest CPU wrote to `gpa`. Returns the way of the reply when this started a request to a
+    /// disk that answers fast.
+    pub fn fast_reply(&self, gpa: u64) -> Option<&'a ApBlkChannel> {
+        let (device, base) = if (STORAGE_PART_MMIO_BASE..STORAGE_PARTS_END).contains(&gpa) {
+            let index = (gpa - STORAGE_PART_MMIO_BASE) / STORAGE_PART_MMIO_STRIDE;
+            let base = STORAGE_PART_MMIO_BASE + index * STORAGE_PART_MMIO_STRIDE;
+            (self.storage_parts.get(index as usize)?, base)
+        } else if (VOLUME_BASE..VOLUME_END).contains(&gpa) {
+            (self.volume.as_ref()?, VOLUME_BASE)
+        } else if (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_END).contains(&gpa) {
+            (&self.blk, VIRTIO_BLK_MMIO_BASE)
+        } else if (VIRTIO_BLK_RW_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa) {
+            (&self.blk_rw, VIRTIO_BLK_RW_MMIO_BASE)
+        } else {
+            return None;
+        };
+        if (gpa - base) as u32 == QUEUE_NOTIFY { device.fast_reply() } else { None }
     }
 
     fn read32(&self, gpa: u64) -> u32 {

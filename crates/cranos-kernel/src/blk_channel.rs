@@ -6,7 +6,8 @@
 //! result of each write.
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use cranos_runtime::ap_service::ApBlkMailbox;
+use cranos_runtime::ap_service::{ApBlkMailbox, ReplyWait};
+use cranos_runtime::virtio_blk::SHORT_WAIT;
 
 use crate::guest_volume::Volume;
 use crate::nvme::{Job, RECOVERY_WAIT};
@@ -105,6 +106,24 @@ impl ApBlkChannel {
         if self.mailbox.submit() {
             crate::smp::wake_bsp();
         }
+    }
+
+    /// The CPU that left a request waits for the reply for a short time. It holds no lock. `ended`
+    /// returns `true` when the guest closes or something else needs this CPU. See [`ReplyWait::wait`]
+    /// for `take`.
+    pub fn wait(
+        &self,
+        waits: &ReplyWait,
+        ended: impl Fn() -> bool,
+        other_reply: impl Fn() -> bool,
+        take: impl FnMut() -> bool,
+    ) {
+        let end = crate::cpu::now_nanos().saturating_add(SHORT_WAIT);
+        waits.wait(
+            || crate::cpu::now_nanos() < end && !ended(),
+            || !self.has_pending() || other_reply(),
+            take,
+        );
     }
 
     /// Takes the reply. `None`: the request still runs.

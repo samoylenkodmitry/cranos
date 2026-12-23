@@ -3,8 +3,14 @@
 #![allow(dead_code)] // The kernel uses the rest.
 extern crate alloc;
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cranos_runtime::ap_service::{ApBlkMailbox, ReplyWait};
+use cranos_runtime::virtio_blk::SHORT_WAIT;
 
 #[path = "../../cranos-kernel/src/blk_channel.rs"]
 mod blk_channel;
@@ -21,8 +27,13 @@ mod smp {
 }
 
 mod cpu {
+    use std::cell::Cell;
+    thread_local! { static NOW: Cell<u64> = const { Cell::new(0) }; }
     pub fn now_nanos() -> u64 {
-        0
+        NOW.get()
+    }
+    pub fn pass(time: u64) {
+        NOW.set(NOW.get() + time);
     }
 }
 
@@ -279,6 +290,11 @@ mod svm_mmio {
 
         pub fn set_data(&mut self, at: u64, data: &[u8]) {
             unsafe { assert!(self.mem.write_bytes(DATA + at, data)) };
+        }
+
+        /// A CPU of the guest would wait for the reply to the running request.
+        pub fn is_fast(&self) -> bool {
+            self.device.fast_reply().is_some()
         }
 
         pub fn irq(&self) -> bool {
@@ -618,4 +634,350 @@ fn a_guest_with_one_cpu_waits_for_the_desktop_core() {
         assert_eq!((guest.status(0), guest.answers()), (0, 1));
         assert_eq!(guest.data(0, 1024), image[2 * SECTOR..][..1024]);
     });
+}
+
+const US: u64 = 1000;
+
+/// A guest CPU waits for a read of the image. Each callback of the wait is one point in time and
+/// takes 50 us. The desktop core and the guest do their steps at given points. This runs each order
+/// of the two sides.
+struct Meeting<'a> {
+    channel: &'a ApBlkChannel,
+    waits: ReplyWait,
+    guest: RefCell<Guest<'a>>,
+    file: RefCell<GuestDiskFile>,
+    /// The points of the end of the read, of the look at the waiting CPU and of the reply.
+    desktop: [usize; 3],
+    taken: Cell<bool>,
+    /// The guest or the desktop does this at a point.
+    event: (usize, &'a dyn Fn(&Meeting)),
+    point: Cell<usize>,
+    ended: Cell<bool>,
+    interrupts: Cell<u32>,
+}
+
+impl<'a> Meeting<'a> {
+    fn new(channel: &'a ApBlkChannel, desktop: [usize; 3], event: (usize, &'a dyn Fn(&Meeting))) -> Self {
+        let image: Vec<u8> = (0..16384).map(|i| (i / 7) as u8).collect();
+        Self {
+            channel,
+            waits: ReplyWait::new(),
+            guest: RefCell::new(Guest::new(proxy(channel, image.len()))),
+            file: RefCell::new(GuestDiskFile(image, false)),
+            desktop,
+            taken: Cell::new(false),
+            event,
+            point: Cell::new(0),
+            ended: Cell::new(false),
+            interrupts: Cell::new(0),
+        }
+    }
+
+    /// The guest handles an interrupt and confirms it.
+    fn interrupt(&self) {
+        let mut guest = self.guest.borrow_mut();
+        if guest.irq() {
+            guest.write32(0x064, 1);
+            self.interrupts.set(self.interrupts.get() + 1);
+        }
+    }
+
+    /// The same three steps as the desktop core in the kernel.
+    fn desktop(&self, step: usize) {
+        match step {
+            0 => _ = self.channel.service_once(&mut self.file.borrow_mut()),
+            1 => self.taken.set(self.waits.is_taken()),
+            _ if self.taken.get() => {}
+            _ => {
+                self.guest.borrow_mut().pump(true);
+                self.interrupt();
+            }
+        }
+    }
+
+    fn pass(&self) {
+        let point = self.point.replace(self.point.get() + 1);
+        cpu::pass(50 * US);
+        if point == self.event.0 {
+            (self.event.1)(self);
+        }
+        for step in 0..3 {
+            if point == self.desktop[step] {
+                self.desktop(step);
+            }
+        }
+    }
+
+    /// The CPU writes to the register for a new request. Returns the number of points of its wait.
+    fn notify(&self) -> usize {
+        self.guest.borrow_mut().notify();
+        self.point.set(0);
+        if self.guest.borrow().is_fast() {
+            self.channel.wait(
+                &self.waits,
+                || {
+                    self.pass();
+                    self.ended.get()
+                },
+                || {
+                    self.pass();
+                    false
+                },
+                || {
+                    self.pass();
+                    let mut guest = self.guest.borrow_mut();
+                    guest.pump(true);
+                    guest.is_fast()
+                },
+            );
+        }
+        let points = self.point.get();
+        self.interrupt();
+        points
+    }
+
+    /// The desktop core continues after the wait.
+    fn finish(&self) {
+        while self.point.get() < 40 {
+            self.pass();
+        }
+        while self.channel.service_once(&mut self.file.borrow_mut()) {
+            assert!(!self.waits.is_taken());
+            self.guest.borrow_mut().pump(true);
+            self.interrupt();
+        }
+    }
+}
+
+/// Each order of the three steps of the desktop core, before, during and after the wait.
+fn orders() -> impl Iterator<Item = [usize; 3]> {
+    (0..26).flat_map(|a| (a..28).flat_map(move |b| (b..30).map(move |c| [a, b, c])))
+}
+
+const NEVER: (usize, &dyn Fn(&Meeting)) = (usize::MAX, &|_| {});
+
+#[test]
+fn a_reply_at_any_moment_gives_one_answer_and_one_interrupt() {
+    let (mut during, mut after) = (0, 0);
+    for order in orders() {
+        let channel = ApBlkChannel::new();
+        let meeting = Meeting::new(&channel, order, NEVER);
+        let read = meeting.guest.borrow_mut().put(READ, 3, 0, 1024);
+        let points = meeting.notify();
+        if meeting.guest.borrow().answers() == 1 { during += 1 } else { after += 1 }
+        assert!(points as u64 * 50 * US <= SHORT_WAIT + 200 * US, "{points} points");
+        meeting.finish();
+        let guest = meeting.guest.borrow();
+        assert_eq!((guest.answers(), guest.status(read)), (1, 0), "{order:?}");
+        assert_eq!(meeting.interrupts.get(), 1, "{order:?}");
+        assert_eq!(guest.data(0, 1024), meeting.file.borrow().0[3 * SECTOR..][..1024]);
+    }
+    assert!(during > 100 && after > 100, "{during} {after}");
+}
+
+#[test]
+fn a_reply_taken_by_another_cpu_ends_the_wait() {
+    let channel = ApBlkChannel::new();
+    let other = |meeting: &Meeting| {
+        assert!(meeting.channel.service_once(&mut meeting.file.borrow_mut()));
+        meeting.guest.borrow_mut().pump(true);
+        meeting.interrupt();
+    };
+    let meeting = Meeting::new(&channel, [usize::MAX; 3], (3, &other));
+    meeting.guest.borrow_mut().put(READ, 3, 0, 1024);
+    // The limit comes after 10 points.
+    assert!(meeting.notify() <= 7);
+    assert_eq!((meeting.guest.borrow().answers(), meeting.interrupts.get()), (1, 1));
+}
+
+#[test]
+fn a_device_reset_during_the_wait_drops_the_answer() {
+    for at in 0..20 {
+        for order in orders().step_by(7) {
+            let channel = ApBlkChannel::new();
+            let reset = |meeting: &Meeting| {
+                let mut guest = meeting.guest.borrow_mut();
+                guest.open_queue();
+                guest.put(READ, 9, 4096, 512);
+                guest.notify();
+            };
+            let meeting = Meeting::new(&channel, order, (at, &reset));
+            meeting.guest.borrow_mut().put(READ, 3, 0, 1024);
+            meeting.notify();
+            // An answer before the reset belongs to the old queue.
+            meeting.finish();
+            let guest = meeting.guest.borrow();
+            assert_eq!((guest.answers(), guest.status(0)), (1, 0), "{at} {order:?}");
+            assert_eq!(guest.answer(0), (0, 513), "{at} {order:?}");
+            assert_eq!(guest.data(4096, 512), meeting.file.borrow().0[9 * SECTOR..][..512]);
+            assert!(!channel.has_pending() && !channel.has_reply());
+        }
+    }
+}
+
+#[test]
+fn a_close_ends_the_wait() {
+    for at in 0..20 {
+        for order in orders().step_by(7) {
+            let channel = ApBlkChannel::new();
+            let meeting = Meeting::new(&channel, order, (at, &|meeting| meeting.channel.abort()));
+            meeting.guest.borrow_mut().put(READ, 3, 0, 1024);
+            let points = meeting.notify();
+            assert!(points <= at + 4 || order[0] < at, "{points} points after a close at {at}");
+            meeting.finish();
+            assert!(meeting.guest.borrow().answers() <= 1, "{at} {order:?}");
+            assert!(meeting.interrupts.get() <= 1, "{at} {order:?}");
+
+            // The next guest in this place gets only its own data.
+            channel.reset();
+            let next = Meeting::new(&channel, [0; 3], NEVER);
+            next.guest.borrow_mut().put(READ, 5, 0, 512);
+            next.notify();
+            next.finish();
+            let guest = next.guest.borrow();
+            assert_eq!((guest.answers(), next.interrupts.get()), (1, 1));
+            assert_eq!(guest.data(0, 512), next.file.borrow().0[5 * SECTOR..][..512]);
+        }
+    }
+}
+
+#[test]
+fn a_snapshot_ends_the_wait_and_loses_no_request() {
+    for at in 0..20 {
+        for order in orders().step_by(211) {
+            let channel = ApBlkChannel::new();
+            let meeting = Meeting::new(&channel, order, (at, &|meeting| meeting.ended.set(true)));
+            for sector in [3, 5] {
+                meeting.guest.borrow_mut().put(READ, sector, sector * 512, 512);
+            }
+            let points = meeting.notify();
+            assert!(points <= at + 5, "{points} points after a snapshot at {at}");
+            // The kernel stops the guest here. Then it waits for the running request.
+            while !meeting.guest.borrow_mut().pump(false) {
+                meeting.channel.service_once(&mut meeting.file.borrow_mut());
+            }
+            let (state, ram, sent) = meeting.guest.borrow().snapshot();
+            assert!(!channel.has_pending() && !channel.has_reply());
+            let other = ApBlkChannel::new();
+            let mut copy = Guest::new(proxy(&other, 16384));
+            copy.restore(&state, &ram, sent);
+            for (channel, guest) in [(&channel, &mut *meeting.guest.borrow_mut()), (&other, &mut copy)] {
+                guest.pump(true);
+                while channel.service_once(&mut meeting.file.borrow_mut()) {
+                    guest.pump(true);
+                }
+                assert_eq!((guest.answers(), guest.status(0), guest.status(1)), (2, 0, 0));
+                for sector in [3, 5] {
+                    let data = &meeting.file.borrow().0[sector * SECTOR..][..512];
+                    assert_eq!(guest.data(sector as u64 * 512, 512), data);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_queue_gets_one_limit() {
+    let channel = ApBlkChannel::new();
+    let work = |meeting: &Meeting| {
+        // The desktop core ends one request at each second look of the CPU.
+        meeting.channel.service_once(&mut meeting.file.borrow_mut());
+    };
+    let meeting = Meeting::new(&channel, [usize::MAX; 3], NEVER);
+    for number in 0..8 {
+        meeting.guest.borrow_mut().put(READ, number, number * 512, 512);
+    }
+    let start = cpu::now_nanos();
+    meeting.guest.borrow_mut().notify();
+    channel.wait(
+        &meeting.waits,
+        || {
+            cpu::pass(150 * US);
+            work(&meeting);
+            false
+        },
+        || false,
+        || {
+            let mut guest = meeting.guest.borrow_mut();
+            guest.pump(true);
+            guest.is_fast()
+        },
+    );
+    assert!(cpu::now_nanos() - start <= SHORT_WAIT + 150 * US);
+    let answers = meeting.guest.borrow().answers();
+    assert!((2..8).contains(&answers), "{answers}");
+    meeting.finish();
+    assert_eq!(meeting.guest.borrow().answers(), 8);
+}
+
+#[test]
+fn a_slow_disk_gets_no_more_waits_until_it_is_fast() {
+    let mut file = GuestDiskFile(vec![5; 8192], false);
+    let channel = ApBlkChannel::new();
+    let mut guest = Guest::new(proxy(&channel, 8192));
+    let mut run = |time: u64| {
+        guest.put(READ, 1, 0, 512);
+        guest.notify();
+        let waits = guest.is_fast();
+        cpu::pass(time);
+        // A second request comes during the first one.
+        guest.notify();
+        let again = guest.is_fast();
+        assert!(channel.service_once(&mut file) && guest.pump(true));
+        assert!(!guest.is_fast(), "a wait without a request");
+        (waits, again)
+    };
+    assert_eq!(run(100 * US), (true, true));
+    // The first slow request costs one limit. The next ones cost nothing.
+    assert_eq!(run(5000 * US), (true, false));
+    assert_eq!(run(5000 * US), (false, false));
+    assert_eq!(run(100 * US), (false, false));
+    assert_eq!(run(100 * US), (true, true));
+}
+
+/// Two real threads. The CPU waits for a very short time, so both sides often end together.
+#[test]
+fn two_cores_lose_no_reply() {
+    let (mailbox, waits) = (ApBlkMailbox::new(), ReplyWait::new());
+    let (wake, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+    let mut late = 0;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                if mailbox.has_pending() {
+                    mailbox.complete(true);
+                    if !waits.is_taken() {
+                        wake.store(true, Ordering::Release);
+                    }
+                }
+            }
+        });
+        for turn in 0..200_000 {
+            assert!(mailbox.submit());
+            let (looks, got) = (Cell::new(turn % 40u32), Cell::new(false));
+            waits.wait(
+                || looks.replace(looks.get().saturating_sub(1)) > 0,
+                || mailbox.has_reply(),
+                || {
+                    got.set(mailbox.poll_result().is_some());
+                    false
+                },
+            );
+            let start = Instant::now();
+            while !got.get() {
+                late += 1;
+                if wake.swap(false, Ordering::AcqRel) {
+                    got.set(mailbox.poll_result().is_some());
+                }
+                if start.elapsed() > Duration::from_secs(5) {
+                    stop.store(true, Ordering::Relaxed);
+                    panic!("no side took the reply of turn {turn}");
+                }
+            }
+            // A wake for a reply that this CPU took itself means nothing.
+            wake.store(false, Ordering::Relaxed);
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert!(late > 0);
 }

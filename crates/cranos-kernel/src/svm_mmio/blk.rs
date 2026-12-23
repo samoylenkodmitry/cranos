@@ -11,7 +11,7 @@ use super::device::{
 use crate::blk_channel::{ApBlkChannel, Reply, Request};
 use crate::guest_volume::Volume;
 use cranos_runtime::guest_mem::GuestMemTable;
-use cranos_runtime::virtio_blk::{self, Descriptor, Disk, Header, Step};
+use cranos_runtime::virtio_blk::{self, Descriptor, Disk, Header, Pace, Step};
 use cranos_runtime::vm_snapshot::VirtioDevSnapshot;
 
 const VIRTIO_DEV_BLK: u32 = 2;
@@ -41,7 +41,7 @@ pub enum BlkBacking<'a> {
     },
 }
 
-impl BlkBacking<'_> {
+impl<'a> BlkBacking<'a> {
     /// Total byte capacity of the disk image.
     pub fn len(&self) -> u64 {
         match self {
@@ -74,7 +74,7 @@ impl BlkBacking<'_> {
     }
 
     /// The way to the desktop core. `None`: this CPU has the disk.
-    fn channel(&self) -> Option<&ApBlkChannel> {
+    fn channel(&self) -> Option<&'a ApBlkChannel> {
         match self {
             Self::ApProxy { channel, .. } | Self::ApVolumeProxy { channel, .. } => Some(channel),
             Self::StoragePartProxy { slot, .. } => {
@@ -146,6 +146,7 @@ pub(super) struct BlkDevice<'a> {
     pub backing: BlkBacking<'a>,
     id: Vec<u8>,
     active: Option<Active>,
+    pace: Pace,
     /// The queue can hold a request. The guest sends no other notification for it.
     unread: bool,
 }
@@ -160,6 +161,7 @@ impl<'a> BlkDevice<'a> {
             backing,
             id: [id.as_bytes(), &[0]].concat(),
             active: None,
+            pace: Pace::default(),
             unread: false,
         }
     }
@@ -203,6 +205,13 @@ impl<'a> BlkDevice<'a> {
         self.active.is_none()
     }
 
+    /// The way of the running request, when a guest CPU can wait for its reply for a short time.
+    pub fn fast_reply(&self) -> Option<&'a ApBlkChannel> {
+        let runs = self.active.as_ref().is_some_and(|active| !active.dropped);
+        let fast = runs && self.pace.is_fast(crate::cpu::now_nanos());
+        if fast { self.backing.channel() } else { None }
+    }
+
     /// Takes the replies of the desktop core and starts the next requests. Without `start` the
     /// other requests stay in the queue.
     pub unsafe fn pump(
@@ -217,7 +226,10 @@ impl<'a> BlkDevice<'a> {
                 Some(active) => active,
                 None if !start || !self.unread => return,
                 None => match unsafe { self.next(mem) } {
-                    Some(request) => Active { request, sent: false, dropped: false },
+                    Some(request) => {
+                        self.pace.start(crate::cpu::now_nanos());
+                        Active { request, sent: false, dropped: false }
+                    }
                     None => {
                         self.unread = false;
                         return;
@@ -228,6 +240,7 @@ impl<'a> BlkDevice<'a> {
                 self.active = Some(active);
                 return;
             }
+            self.pace.end(crate::cpu::now_nanos());
             if !active.dropped {
                 unsafe { self.finish(&active.request, mem, ensure_ram, counters) };
             }

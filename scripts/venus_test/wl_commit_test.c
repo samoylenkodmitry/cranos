@@ -645,7 +645,7 @@ static xkb_keysym_t typed(uint32_t key) {
 }
 
 // The words are the ones of the test guest_keyboard.rs.
-static void check_keyboard_layouts(struct surface_state *s) {
+static void check_keyboard_layouts(void) {
     enum { US = 612019, RU = US + (1 << 20), RU_CAPS = 5854899, FOUR = 3377843, FOUR_MORE = 215173 };
     const uint64_t kind = (uint64_t)CRANOS_EV_KEYBOARD << 48;
     struct wl_resource *seat = wl_resource_create(client, &wl_seat_interface, 5, 0);
@@ -660,15 +660,16 @@ static void check_keyboard_layouts(struct surface_state *s) {
     uint32_t mods[4] = {0};
 
     // The guest offers the feature at its start and after its memory comes back.
-    int hypercall = srv.hypercall;
-    srv.hypercall = 1;
+    int hypercall = srv.hypercall, wm_v2 = srv.wm_v2;
+    srv.hypercall = srv.wm_v2 = 1;
+    struct surface_state *s = toplevel_surface("Keys", "org.example.keys");
+    assert(wm_v2_ensure_mapped(s));
     surface_flags = 0;
     offer_layouts(&srv);
     assert(surface_flags & SURFACE_META_LAYOUTS);
     surface_flags = 0;
     on_instant_present(SIGHUP, &srv);
     assert(surface_flags & SURFACE_META_LAYOUTS);
-    srv.hypercall = hypercall;
 
     wm_v2_dispatch_event(&srv, 6ULL << 48 | 1ULL << 24, s->local_win_id, s->host_token, 1000, 0);
     assert(keyboard_messages(keyboard, mods) == 1 && !mods[3]);
@@ -704,6 +705,8 @@ static void check_keyboard_layouts(struct surface_state *s) {
     wl_resource_destroy(keyboard);
     wl_resource_destroy(seat);
     assert(wl_list_empty(&srv.keyboards));
+    srv.hypercall = hypercall;
+    srv.wm_v2 = wm_v2;
 }
 
 static void check_v2_modal_sibling_and_cancelled_close(void) {
@@ -728,7 +731,6 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
     assert(wm_v2_ensure_mapped(sibling));
     check_v2_late_key_release(owner, sibling);
     check_v2_button_release(owner, sibling);
-    check_keyboard_layouts(owner);
 
     // Link modal to owner via xdg_toplevel.set_parent + xdg_dialog_v1.set_modal before map.
     toplevel_set_parent(client, modal->xdg_toplevel, owner->xdg_toplevel);
@@ -1129,6 +1131,7 @@ int main(void) {
     check_v2_modal_sibling_and_cancelled_close();
     check_v2_title_bar_buttons();
     check_v2_size_answers();
+    check_keyboard_layouts();
     wl_event_source_remove(srv.fence_timer);
     srv.shutting_down = 1;
     wl_client_destroy(client);

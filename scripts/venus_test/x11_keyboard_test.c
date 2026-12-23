@@ -75,7 +75,8 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
 int main(void) {
     client = XOpenDisplay(NULL);
     assert(client);
-    Window window = XCreateSimpleWindow(client, DefaultRootWindow(client), 0, 0, 100, 100, 0, 0, 0x1122cc);
+    // The bridge moves a small window to the center, away from the pointer.
+    Window window = XCreateSimpleWindow(client, DefaultRootWindow(client), 0, 0, 320, 200, 0, 0, 0x1122cc);
     XSelectInput(client, window, KeyPressMask);
     XMapWindow(client, window);
     XWarpPointer(client, None, window, 0, 0, 0, 0, 50, 50);

@@ -1905,6 +1905,7 @@ fn run_external_app(
     };
     kprintln!("[CRANOS_READY] boot={}ms app={}", cpu::now_nanos() / 1_000_000, app.name);
     loop {
+        i2c_hid::poll();
         input::poll_serial();
         let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {
@@ -1940,6 +1941,7 @@ fn run_external_app(
                 ExternalHost::Gpu(_) => hw_fb.draw_cursor_direct(cursor_x as u32, cursor_y as u32, false),
             }
         }
+        power::tick(false);
         if !input::has_pending() {
             core::hint::spin_loop();
         }

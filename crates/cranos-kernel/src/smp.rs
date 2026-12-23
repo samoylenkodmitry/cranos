@@ -68,10 +68,9 @@ const MSR_AMD_PSTATE_DEF_BASE: u32 = 0xC001_0064;
 const HWCR_CPB_DIS: u64 = 1 << 25;
 const AP_IDLE_SPINS: u32 = 16_000;
 
-/// Ensures an AP or SMT sibling matches BSP's AMD Zen C-state MSRs and starts at the
-/// quietest idle P-state (`max_p`, boost off) so parked SMT siblings never vote for P0/boost
-/// and every physical core can power-gate into hardware CC6.
-fn sync_amd_idle_msrs_on_ap() {
+/// Ensures an AP or SMT sibling matches BSP's AMD Zen C-state MSRs so every core
+/// can power-gate into hardware CC6.
+fn sync_amd_cstate_msrs_on_ap() {
     // Exercise the lock-free per-core MSR fixup on every AP before readiness
     // (never touches BSP's `FAULT_RECOVERY_ACTIVE` slot).
     let _ = crate::idt::safe_rdmsr_local(0xC000_0080);
@@ -90,6 +89,12 @@ fn sync_amd_idle_msrs_on_ap() {
     {
         unsafe { cpu::wrmsr(MSR_AMD_CSTATE_CFG, want_cfg) };
     }
+}
+
+/// Drops a permanently parked SMT sibling or late AP to the quietest idle P-state
+/// (`max_p`, boost off) so parked threads never vote for P0/boost while online
+/// primary cores stay at full P0 through the first frame and drop together on tick 1.
+fn throttle_parked_ap_pstate() {
     let max_p = AMD_IDLE_MAX_PSTATE.load(Ordering::Acquire);
     if max_p != u32::MAX {
         if let Some(hwcr) = crate::idt::safe_rdmsr_local(MSR_AMD_HWCR) {
@@ -313,7 +318,7 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     cpu::enable_simd_on_current_core();
     cpu::enable_nxe_on_current_core();
     cpu::configure_pat_wc();
-    sync_amd_idle_msrs_on_ap();
+    sync_amd_cstate_msrs_on_ap();
 
     let primary_slot = worker_id as usize;
     let primary = !is_smt_secondary_thread();
@@ -324,7 +329,8 @@ extern "C" fn ap_entry(worker_id: u32) -> ! {
     let mut last_epoch = DISPATCH.epoch.load(Ordering::Acquire);
     let reply = unsafe { &(*(MAILBOX_PHYS as *const ApMailbox)).reply };
     if !reply.report(primary) || !primary {
-        // Park both SMT siblings and processors that missed the deadline in CC6/HLT.
+        // Park both SMT siblings and processors that missed the deadline at idle P-state in CC6/HLT.
+        throttle_parked_ap_pstate();
         park_forever_deep();
     }
 

@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 use cranos_shell::chrome::{Bar, FramedBody, LightActions};
 use cranos_shell::controls::*;
+use cranos_shell::files::{Browser, BrowserView, Item, Pick, Place, Preview};
+use cranos_shell::icons::FileKind;
 use cranos_shell::launcher::{Board, LaunchItem, Launcher, LauncherPanel, MenuSink, WIDTH, search};
 use cranos_shell::menu::{Command, Menu, MenuItem};
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
@@ -95,6 +97,57 @@ fn Backdrop() {
         BoxSpec::default(),
         || {},
     );
+}
+
+/// The Files window with a selected file.
+#[composable]
+fn FilesWindow() {
+    Backdrop();
+    let place = |name: &str, symbol, selected| Place {
+        tag: name.into(), name: name.into(), symbol, selected, open: Action::new(none),
+    };
+    let item = |name: &str, kind, kind_name, bytes, selected| Item { name: name.into(), kind, kind_name, bytes, selected };
+    let items = vec![
+        item("Documents", FileKind::Folder, "Folder", None, false),
+        item("Pictures", FileKind::Folder, "Folder", None, false),
+        item("kernel.rs", FileKind::Code, "Code", Some(48_211), false),
+        item("Notes about the boot order.md", FileKind::Text, "Text", Some(6_420), true),
+        item("screenshot-2026-12-23.png", FileKind::Image, "Image", Some(1_284_000), false),
+        item("talk.mkv", FileKind::Video, "Video", Some(734_003_200), false),
+        item("song.flac", FileKind::Audio, "Audio", Some(31_400_000), false),
+        item("manual.pdf", FileKind::Document, "Document", Some(2_400_000), false),
+        item("wikipedia.zim", FileKind::Book, "Knowledge", Some(98_000_000_000), false),
+        item("model.gguf", FileKind::Model, "Model", Some(5_100_000_000), false),
+        item("desktop.img", FileKind::Disk, "Binary", Some(4_294_967_296), false),
+        item("index.html", FileKind::Web, "Web", Some(1_200), false),
+        item("worker.elf", FileKind::Program, "Binary", Some(912_000), false),
+        item("data.bin", FileKind::Other, "Binary", Some(12), false),
+    ];
+    let state = Browser {
+        places: vec![
+            ("Favorites", vec![place("Home", Symbol::Home, true), place("Memory", Symbol::Chip, false)]),
+            ("Locations", vec![place("Linux Disk", Symbol::Drive, false), place("Windows Disk", Symbol::Drive, false), place("Boot Volume", Symbol::Bolt, false)]),
+        ],
+        title: "Home".into(),
+        back: Some(Action::new(none)), forward: None, up: Some(Action::new(none)),
+        query: String::new(), typing: false, focus_query: Action::new(none),
+        hidden: false, toggle_hidden: Action::new(none), more: Action::new(none),
+        items: items.into(), pick: Pick::new(|_| {}),
+        preview: Some(Preview {
+            name: "Notes about the boot order.md".into(), kind: FileKind::Text, detail: "Text, 6 KB".into(),
+            text: "# Boot order\n\nThe loader reads the kernel from the boot volume.\nThe kernel then starts the other cores.".into(),
+            app: "Files Preview".into(), open: Action::new(none), other_apps: Action::new(none),
+        }),
+        hits: None, clear_hits: Action::new(none),
+        path: ["Linux Disk", "home"].map(|name| (name.into(), Action::new(none))).into(),
+        status: "14 items".into(),
+    };
+    crate::place(140.0, 70.0, move || {
+        let state = state.clone();
+        Window("Files".into(), true, 1000.0, 620.0, move || {
+            BrowserView(state.clone(), 1000.0, remember(|| ScrollState::new(0.0)).with(|s| s.clone()));
+        });
+    });
 }
 
 /// The launcher with its grid, or with the matches of a search.
@@ -319,6 +372,9 @@ fn main() {
         theme::set_appearance(look);
         save(folder.join(format!("icons-{}.png", look.name())), || {
             Box(Modifier::empty().fill_max_size().background(palette().window), BoxSpec::default(), || Icons());
+        });
+        save(folder.join(format!("files-{}.png", look.name())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), FilesWindow);
         });
         save(folder.join(format!("launcher-{}.png", look.name())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch(""));

@@ -537,6 +537,89 @@ pub fn AppIconView(icon: AppIcon, side: f32, badge: String) {
     );
 }
 
+/// Kind of a file in a list. It selects the picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Folder,
+    Text,
+    Code,
+    Web,
+    Image,
+    Video,
+    Audio,
+    Document,
+    Book,
+    Model,
+    Disk,
+    Program,
+    Other,
+}
+
+impl FileKind {
+    pub const ALL: [Self; 13] = [
+        Self::Folder, Self::Text, Self::Code, Self::Web, Self::Image, Self::Video, Self::Audio, Self::Document,
+        Self::Book, Self::Model, Self::Disk, Self::Program, Self::Other,
+    ];
+
+    /// Mark on the sheet of paper and its color.
+    fn mark(self) -> (Option<Symbol>, Color) {
+        let rgb = Color::from_rgb_u8;
+        match self {
+            Self::Folder | Self::Other => (None, rgb(140, 146, 158)),
+            Self::Text => (None, rgb(140, 146, 158)),
+            Self::Code => (Some(Symbol::Terminal), rgb(58, 82, 196)),
+            Self::Web => (Some(Symbol::Globe), rgb(20, 132, 222)),
+            Self::Image => (Some(Symbol::Image), rgb(24, 150, 172)),
+            Self::Video => (Some(Symbol::Play), rgb(146, 74, 222)),
+            Self::Audio => (Some(Symbol::Speaker), rgb(226, 62, 124)),
+            Self::Document => (Some(Symbol::Document), rgb(222, 62, 58)),
+            Self::Book => (Some(Symbol::Info), rgb(228, 136, 28)),
+            Self::Model => (Some(Symbol::Box), rgb(226, 88, 62)),
+            Self::Disk => (Some(Symbol::Drive), rgb(98, 104, 118)),
+            Self::Program => (Some(Symbol::Gear), rgb(98, 104, 118)),
+        }
+    }
+
+    pub fn draw(self, scope: &mut dyn DrawScope, x: f32, y: f32, side: f32) {
+        let rgb = Color::from_rgb_u8;
+        let ink = |scope: &mut dyn DrawScope, ops: &[Op], width: f32, color: Color| {
+            paint(scope, ops, 24.0, (x, y, side), width, color);
+        };
+        if self == Self::Folder {
+            let back = "M 2 7 C 2 5.4 2.9 4.4 4.6 4.4 H 8.8 L 11.2 6.6 H 19.4 C 21.1 6.6 22 7.6 22 9.2 V 13 H 2 Z";
+            ink(scope, &[Fill(back)], 1.0, rgb(40, 134, 226));
+            ink(scope, &[Block(2.0, 8.4, 20.0, 11.8, 2.2)], 1.0, rgb(94, 186, 252));
+            ink(scope, &[Block(2.0, 8.4, 20.0, 1.0, 0.5)], 1.0, WHITE.with_alpha(0.35));
+            return;
+        }
+        let sheet = "M 4.6 3.6 C 4.6 2.6 5.2 2 6.2 2 H 14 L 19.4 7.4 V 20.4 C 19.4 21.4 18.8 22 17.8 22 H 6.2 C 5.2 22 4.6 21.4 4.6 20.4 Z";
+        ink(scope, &[Fill(sheet)], 1.0, rgb(240, 241, 245));
+        ink(scope, &[Line(sheet)], 0.5, rgb(146, 150, 162));
+        ink(scope, &[Fill("M 14 2 L 19.4 7.4 H 15 C 14.4 7.4 14 7 14 6.4 Z")], 1.0, rgb(196, 200, 212));
+        let (mark, color) = self.mark();
+        match mark {
+            Some(symbol) => {
+                let k = side / 24.0;
+                symbol.draw(scope, x + 7.0 * k, y + 9.2 * k, 10.0 * k, color);
+            }
+            None if self == Self::Text => {
+                ink(scope, &[Line("M 7.4 11 H 16.6"), Line("M 7.4 14 H 16.6"), Line("M 7.4 17 H 13.6")], 1.0, color);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Picture of a file or a folder.
+#[composable]
+pub fn FileIconView(kind: FileKind, side: f32) {
+    Box(
+        Modifier::empty().size_points(side, side).draw_behind(move |scope| kind.draw(scope, 0.0, 0.0, side)),
+        BoxSpec::default(),
+        || {},
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,6 +6,7 @@
 pub mod chrome;
 pub mod controls;
 pub mod edge;
+pub mod files;
 pub mod icons;
 pub mod launcher;
 pub mod menu;

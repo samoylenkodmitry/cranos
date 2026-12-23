@@ -16,7 +16,7 @@ from make_usb_image import build_image
 from test_rust_app import Desktop
 from test_task_boot import probe
 
-PHASES = ("entry cpu memory smp barriers ps2 i2c pci nvme esp sandbox catalog "
+PHASES = ("entry cpu memory smp_init ps2 i2c pci nvme esp smp barriers sandbox catalog "
           "diagnostics ui ui_tests frame dispatch sata core_volumes audio ethernet usb volumes discovery network archives ready").split()
 
 
@@ -131,7 +131,8 @@ def check(port, log, cpus=None, check_wall_clock=False):
     assert app("metrics", active)["open_to_frame_ns"] == m["open_to_frame_ns"]
     app("stop", active)
     sample = {key: int(boot[key]) for key in ("loader", "ui", "frame", "dispatch")}
-    sample["processor_start"] = int(boot["smp"]) - int(boot["memory"])
+    sample["processor_finish"] = int(boot["smp"]) - int(boot["esp"])
+    sample["processor_start"] = (int(boot["smp_init"]) - int(boot["memory"])) + sample["processor_finish"]
     sample.update({k: int(v) for k, v in reply.items()})
     sample["open_to_frame"] = m["open_to_frame_ns"] // 1000
     if check_wall_clock:

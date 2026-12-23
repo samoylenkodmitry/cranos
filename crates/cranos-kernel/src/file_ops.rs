@@ -166,6 +166,7 @@ fn volumes(sleep: bool) -> Vec<Volume> {
                     writable_disk: crate::block::is_writable(part.disk),
                     service_runs: ready,
                     service_can_run: can_run,
+                    service_keeps_inside: bridge::guests_stay_in_folder(),
                 }),
                 mounted,
                 hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
@@ -203,6 +204,17 @@ fn claims() -> Vec<Claim> {
         let folders = profile.home_dir.iter().map(String::as_str).chain(profile.mounts.iter().map(|mount| mount.host_path.as_str()));
         out.extend(rules::needs(&profile.label, false, &profile.image, folders, &vols));
     }
+    // A program can also have a single file open that the person handed to it.
+    let programs = crate::live_window::catalog();
+    let labels: Vec<_> = programs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| Some((crate::live_window::running_binding_for_app(index)?, entry.label.as_str())))
+        .collect();
+    for used in crate::vfs_ro::guest_paths().into_iter().filter(|used| used.writable) {
+        let label = labels.iter().find(|(id, _)| *id == used.id).map_or("A program", |(_, label)| label);
+        out.extend(rules::needs(label, true, "", [format!("/{}{}", used.vol, used.path).as_str()], &[]));
+    }
     let windows = "Windows";
     out.extend(rules::needs(windows, false, DEFAULT_WIN11_IMAGE_PATH, [], &vols));
     match crate::svm_uefi::active_backing_mode() {
@@ -228,6 +240,7 @@ async fn work(change: Change) -> Outcome {
         return Err(why.into());
     }
     bridge::ensure_service_ready().await.map_err(|why| format!("The file service did not start: {why}"))?;
+    // The first look at the volume in this change checks the running service again.
     ops::run(&live, &change).await
 }
 

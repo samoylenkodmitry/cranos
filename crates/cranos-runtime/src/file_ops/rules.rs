@@ -41,6 +41,8 @@ pub struct Partition<'a> {
     pub service_runs: bool,
     /// The processor can run the service.
     pub service_can_run: bool,
+    /// The running service keeps a request inside its volume and follows no link on the way.
+    pub service_keeps_inside: bool,
 }
 
 /// Finds the file system with this label.
@@ -67,6 +69,9 @@ pub fn access(part: Partition) -> Access {
     }
     if !part.service_can_run && !part.service_runs {
         return Access::Closed("Changes need the virtualization of an AMD processor. This computer does not offer it.");
+    }
+    if part.service_runs && !part.service_keeps_inside {
+        return Access::Closed("The file service on the boot volume is older than CranOS. Install CranOS again to change files.");
     }
     match part.owner {
         "storage_service" if part.rw => Access::Write,

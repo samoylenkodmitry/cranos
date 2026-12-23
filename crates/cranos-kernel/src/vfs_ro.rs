@@ -18,7 +18,7 @@ use alloc::{format, string::String, vec::Vec};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{
     ContainerMount, DynamicGrant, FLAG_IS_DIR, FLAG_WRITABLE, HostVfsTarget, MAX_DYNAMIC_GRANTS,
-    MAX_VFS_BULK_PAYLOAD_BYTES, OP_CHMOD, OP_CREATE, OP_FALLOCATE, OP_FSYNC, OP_MKDIR, OP_READ,
+    MAX_VFS_BULK_PAYLOAD_BYTES, MountMode, OP_CHMOD, OP_CREATE, OP_FALLOCATE, OP_FSYNC, OP_MKDIR, OP_READ,
     OP_READDIR, OP_READLINK, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYMLINK, OP_TRUNCATE,
     OP_UNLINK, OP_UTIMENS, OP_WRITE, STATUS_EACCES, STATUS_EIO, STATUS_EISDIR, STATUS_EINVAL,
     STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_OK, ScopedAccess, ScopedVfsTarget,
@@ -128,6 +128,33 @@ impl Drop for Lease {
 /// Returns `true` when `id` currently holds an active VFS [`Lease`].
 pub fn is_authorized(id: Binding) -> bool {
     GRANTS.lock().iter().any(|s| s.id == id)
+}
+
+/// A place on a volume that a running guest can use now.
+pub struct GuestPath {
+    pub id: Binding,
+    pub vol: String,
+    /// The path on the volume. It starts with "/".
+    pub path: String,
+    pub writable: bool,
+}
+
+/// Lists the homes, folders and granted files of all running guests. A program that moves, deletes
+/// or formats something asks here who uses it.
+pub fn guest_paths() -> Vec<GuestPath> {
+    let mut out = Vec::new();
+    for s in GRANTS.lock().iter() {
+        let home = s.dir_home.iter().map(|target| (target.clone(), true));
+        let mounts = s.mounts.iter().filter_map(|m| {
+            Some((parse_host_path(&m.host_path).ok()?, m.mode == MountMode::ReadWrite))
+        });
+        let grants = s.grants.iter().map(|g| (g.target.clone(), g.writable));
+        out.extend(home.chain(mounts).chain(grants).filter_map(|(target, writable)| {
+            let (vol, path) = target.service_path()?;
+            Some(GuestPath { id: s.id, vol, path, writable })
+        }));
+    }
+    out
 }
 
 /// Mints a new live file or directory grant for a running container, returning its

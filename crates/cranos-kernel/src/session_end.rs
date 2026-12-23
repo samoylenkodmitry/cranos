@@ -1,5 +1,5 @@
 //! Carries out [`cranos_runtime::session_end`]: finds the programs that run, asks them to end, ejects
-//! the volumes and restarts the computer or turns it off.
+//! the volumes and restarts the computer or turns it off. It also quits one program.
 
 use alloc::format;
 use alloc::string::String;
@@ -23,6 +23,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAVES_DISKS: AtomicBool = AtomicBool::new(false);
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static FINISH: SpinMutex<Option<Goal>> = SpinMutex::new(None);
+/// The programs that a person quits, with the numbers of their surfaces.
+static QUITS: SpinMutex<Vec<(u64, SessionEnd)>> = SpinMutex::new(Vec::new());
+/// The surfaces of the programs that start fresh the next time.
+static FRESH: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
 
 /// The answer to a remote caller leaves the computer before the network stops.
 const ANSWER_NS: u64 = 300_000_000;
@@ -32,6 +36,8 @@ const READ_NS: u64 = 5_000_000_000;
 const COMPILER: u64 = u64::MAX;
 const WINDOWS: u64 = u64::MAX - 1;
 const INSTALL: u64 = 1 << 63;
+/// The number of the panel for the whole session. No surface has it.
+pub const SESSION: u64 = 0;
 
 /// Refuses a new program during a restart.
 pub fn may_start() -> Result<(), &'static str> {
@@ -59,8 +65,88 @@ pub fn panel_was_read() -> bool {
     now_nanos() >= BEGAN_NS.load(Ordering::Acquire) + READ_NS
 }
 
-pub fn view() -> Option<View> {
-    STATE.lock().view(now_nanos())
+/// The panels with their numbers. A program has the number of its surface.
+pub fn panels() -> Vec<(u64, View)> {
+    let now = now_nanos();
+    let session = STATE.lock().view(now).map(|view| (SESSION, view));
+    let quits = QUITS.lock();
+    let quits = quits.iter().filter_map(|(id, end)| Some((*id, end.view(now)?)));
+    session.into_iter().chain(quits).collect()
+}
+
+/// Ends one program in the ordinary way. It can show a question and stay. CranOS deletes the copy of
+/// its memory, so the next start is fresh.
+pub fn quit(guest: Binding) {
+    let id = guest.surface;
+    // The end of the session already asks each program.
+    if is_active() {
+        return;
+    }
+    let mut quits = QUITS.lock();
+    if quits.iter().any(|(quit, _)| *quit == id) {
+        return;
+    }
+    let mut end = SessionEnd::new();
+    if end.request(Goal::Quit, Origin::Person, now_nanos()).is_ok() {
+        quits.push((id, end));
+        FRESH.lock().push(id);
+    }
+}
+
+pub fn poll_quits() {
+    if QUITS.lock().is_empty() {
+        return;
+    }
+    let running = programs();
+    let mut steps = Vec::new();
+    QUITS.lock().retain_mut(|(id, end)| {
+        let mut program: Vec<Program> = running.iter().filter(|p| p.id == *id).cloned().collect();
+        for program in &mut program {
+            if let Way::Snapshot { kept } = &mut program.way {
+                *kept = false;
+            }
+        }
+        let mut next = end.update(now_nanos(), program, Disks::Clean);
+        let ended = next.contains(&Step::Finish(Goal::Quit));
+        next.retain(|step| *step != Step::Finish(Goal::Quit));
+        steps.extend(next);
+        if !ended && !end.is_active() {
+            stays(*id);
+        }
+        !ended && end.is_active()
+    });
+    run(steps);
+}
+
+/// The program goes on, so a later close can keep its memory again.
+fn stays(id: u64) {
+    FRESH.lock().retain(|fresh| *fresh != id);
+}
+
+/// Deletes the copy of a program at its end when the person has quit it.
+pub struct CopyOf {
+    surface: u64,
+    slot: String,
+}
+
+impl CopyOf {
+    pub fn new(surface: u64, slot: &str) -> Self {
+        Self { surface, slot: slot.into() }
+    }
+}
+
+impl Drop for CopyOf {
+    fn drop(&mut self) {
+        let mut fresh = FRESH.lock();
+        let count = fresh.len();
+        fresh.retain(|id| *id != self.surface);
+        if fresh.len() == count {
+            return;
+        }
+        drop(fresh);
+        let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{}", self.slot));
+        let _ = crate::vm_snapshot_store::delete_slot(&self.slot);
+    }
 }
 
 pub fn request(goal: Goal, origin: Origin) -> Result<(), &'static str> {
@@ -71,18 +157,31 @@ pub fn request(goal: Goal, origin: Origin) -> Result<(), &'static str> {
     }
     state.request(goal, origin, now)?;
     ACTIVE.store(true, Ordering::Release);
+    for (id, _) in core::mem::take(&mut *QUITS.lock()) {
+        stays(id);
+    }
     crate::kprintln!("[session] {} for {origin:?}", goal.verb());
     Ok(())
 }
 
-pub fn cancel() {
+/// `panel`: a number from [`panels`].
+pub fn cancel(panel: u64) {
+    if panel != SESSION {
+        QUITS.lock().retain(|(id, _)| *id != panel);
+        stays(panel);
+        return;
+    }
     let steps = STATE.lock().cancel();
     run(steps);
     leave();
 }
 
-pub fn anyway() {
-    STATE.lock().anyway(now_nanos());
+pub fn anyway(panel: u64) {
+    if panel == SESSION {
+        STATE.lock().anyway(now_nanos());
+    } else if let Some((_, end)) = QUITS.lock().iter_mut().find(|(id, _)| *id == panel) {
+        end.anyway(now_nanos());
+    }
 }
 
 /// Works on the end of the session. Returns the goal when nothing holds the computer any more.
@@ -239,7 +338,7 @@ pub fn status_json() -> String {
 /// the request ends without a restart when a program stays open.
 pub fn remote(wish: RemoteEnd) -> String {
     let RemoteEnd::Begin(goal) = wish else {
-        cancel();
+        cancel(SESSION);
         return status_json();
     };
     let names = programs().into_iter().map(|program| program.name).collect();

@@ -144,6 +144,8 @@ pub enum UiAction {
     CloseGuest(u64),
     /// Shows a guest in the common window. A dock click on the guest in front hides the window.
     ShowGuest { binding: cranos_runtime::surface::Binding, dock: bool },
+    /// See [`crate::session_end::quit`].
+    QuitGuest(u64),
     SelectGuest(u64, u64),
     WinMinimize(AppId),
     WinMaximize(AppId),
@@ -232,10 +234,10 @@ pub enum UiAction {
     /// Asks the person before the end of the session.
     AskEnd(Goal),
     EndSession(Goal),
-    /// Keeps the programs that still run.
-    CancelEnd,
-    /// Goes on without the programs and the disks on the panel.
-    EndAnyway,
+    /// Keeps the programs of this panel. See [`crate::session_end::panels`].
+    CancelEnd(u64),
+    /// Goes on without the programs and the disks on this panel.
+    EndAnyway(u64),
 }
 
 /// Redacted UI snapshot of the Network & Wi-Fi form. Holds only `passphrase_len` (never the

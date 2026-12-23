@@ -2718,6 +2718,10 @@ impl Window {
             .unwrap_or_else(|| format!("Container #{}", self.channel.id.surface))
     }
 
+    fn has_shown(&self) -> bool {
+        self.channel.frames > 0 || self.asked_windows().next().is_some()
+    }
+
     /// The windows that take a request. A popup closes with its window.
     fn asked_windows(&self) -> impl Iterator<Item = HostWindowId> + '_ {
         self.v2
@@ -3332,76 +3336,91 @@ pub fn active_binding() -> Option<Binding> {
     windows().items.last().map(|w| w.channel.id)
 }
 
-static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(Binding, bool, CloseWait)>> =
+static PENDING_CLOSES: crate::sync::SpinMutex<Vec<(Binding, CloseWait)>> =
     crate::sync::SpinMutex::new(Vec::new());
 
-/// The supervisor of a group gives its applications 5 seconds to end.
-const GROUP_CLOSE_NS: u64 = 10_000_000_000;
-
-fn close_after(id: Binding, app: bool, wait: CloseWait) {
-    let mut q = PENDING_CLOSES.lock();
-    if !q.iter().any(|entry| entry.0 == id) {
-        q.push((id, app, wait));
-    }
-}
-
-/// Works on the windows that a person closed. See [`cranos_runtime::close_wait`].
-pub fn poll_pending_closes(now_ns: u64) {
+/// Works on the windows that a person closed. See [`cranos_runtime::close_wait`]. Returns the surfaces
+/// of programs without a copy. Such a program needs its window again, because it can show a question.
+pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
     let cannot_save = crate::home_mark::poll(now_ns);
     let mut steps = Vec::new();
-    PENDING_CLOSES.lock().retain_mut(|(id, app, wait)| {
+    PENDING_CLOSES.lock().retain_mut(|(id, wait)| {
         let Some(label) = windows().find(*id).map(|w| w.label(&catalog())) else { return false };
         if cannot_save.contains(&id.surface) {
             wait.cannot_save(now_ns);
         }
         let step = wait.update(now_ns, crate::home_mark::save_order(id.surface));
         if step != Step::Wait {
-            steps.push((*id, *app, step, label));
+            steps.push((*id, step, label));
         }
-        step != Step::Force
+        step != Step::Quit
     });
-    for (id, app, step, label) in steps {
+    let mut stay = Vec::new();
+    for (id, step, label) in steps {
         crate::kprintln!("[close] {label}: {step:?}");
         match step {
             Step::TellSlow => {
                 crate::zygote_bridge::set_notice(alloc::format!("{label} still saves its files."));
             }
-            Step::End if end_display(id) => {}
-            Step::End | Step::Force => crate::tools::close_guest(id.instance, app),
+            Step::Quit => {
+                crate::session_end::quit(id);
+                stay.push(id.surface);
+            }
             Step::Wait => {}
         }
     }
+    stay
 }
 
-pub fn close(surface: u64) {
+/// Closes a guest. CranOS keeps a copy of its memory, so the program comes back where it was. A program
+/// without a copy quits. Returns true when the window can go away now.
+pub fn close(surface: u64) -> bool {
+    end_guest(surface, |id| {
+        let save = crate::home_mark::save_order(surface).is_some_and(|order| order.copies())
+            && crate::home_mark::save(surface, true);
+        if save {
+            let wait = CloseWait::new(crate::cpu::now_nanos(), crate::home_mark::wait_ns());
+            let mut closes = PENDING_CLOSES.lock();
+            if closes.iter().all(|(old, _)| *old != id) {
+                closes.push((id, wait));
+            }
+        }
+        save
+    })
+}
+
+/// See [`crate::session_end::quit`]. Returns true when the window can go away now.
+pub fn quit(surface: u64) -> bool {
+    end_guest(surface, |_| false)
+}
+
+/// `closes`: tries another way than the ordinary end and returns true when it works.
+fn end_guest(surface: u64, closes: impl FnOnce(Binding) -> bool) -> bool {
     let target = windows()
         .items
         .iter()
         .find(|w| w.channel.id.surface == surface)
-        .map(|w| (w.channel.id, w.is_app_window(), w.channel.frames));
-    if let Some((id, app, frames)) = target {
-        let now = crate::cpu::now_nanos();
-        if id.instance == 0 {
-            crate::remote_window::close_active(true);
-        } else if crate::zygote_bridge::request_shutdown(id) {
-            close_after(id, app, CloseWait::end(now, GROUP_CLOSE_NS));
-        } else if app
-            && frames > 0
-            && !crate::zygote_bridge::is_zygote_host(id)
-            && crate::home_mark::save(surface, true)
-        {
-            close_after(id, app, CloseWait::save(now, crate::home_mark::wait_ns()));
-        } else {
-            crate::tools::close_guest(id.instance, app);
-        }
+        .map(|w| (w.channel.id, w.is_app_window(), w.has_shown()));
+    let Some((id, app, shown)) = target else { return true };
+    if id.instance == 0 {
+        crate::remote_window::close_active(true);
+    } else if !app || !shown && !crate::zygote_bridge::is_zygote_host(id) {
+        // A build, or a program without any work yet.
+        crate::tools::close_guest(id.instance, app);
+    } else if !closes(id) {
+        crate::session_end::quit(id);
+        return false;
     }
+    true
 }
 
-/// Closes a guest and shows the next one in the common window of the guests. Returns `false` when
-/// the window shows nothing else. A guest can need seconds for its end, so it leaves the window
-/// first.
-pub fn close_and_show_next(surface: u64) -> bool {
-    close(surface);
+/// Closes a guest with [`close`] or [`quit`] and shows the next one in the common window of the
+/// guests. Returns `false` when the window shows nothing else. A guest can need seconds for its
+/// end, so it leaves the window first. It stays while its program can still show a question.
+pub fn close_and_show_next(surface: u64, close: fn(u64) -> bool) -> bool {
+    if !close(surface) {
+        return true;
+    }
     let mut slot = windows();
     let Some(at) = slot.items.iter().position(|w| w.channel.id.surface == surface) else {
         return slot.menu || slot.next_common().is_some();
@@ -3425,22 +3444,7 @@ pub fn close_and_show_next(surface: u64) -> bool {
 
 /// Closes a live guest surface only if its generation-checked [`Binding`] is still active.
 pub fn close_binding(binding: Binding) -> bool {
-    let target = windows()
-        .items
-        .iter()
-        .find(|w| w.channel.id == binding)
-        .map(Window::is_app_window);
-    let Some(app) = target else {
-        return false;
-    };
-    if binding.instance == 0 {
-        crate::remote_window::close_active(true);
-    } else if crate::zygote_bridge::request_shutdown(binding) {
-        close_after(binding, app, CloseWait::end(crate::cpu::now_nanos(), GROUP_CLOSE_NS));
-    } else {
-        crate::tools::close_guest(binding.instance, app);
-    }
-    true
+    windows().find(binding).is_some() && close(binding.surface)
 }
 
 pub fn record_render(owner: Binding, backend: Backend, stats: Stats) {

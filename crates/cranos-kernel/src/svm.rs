@@ -5685,6 +5685,7 @@ pub async fn run_installed_with_handoff(
         &container_key,
         home_folder.as_ref().map(|folder| folder.path.as_str()),
     );
+    let _copy = crate::session_end::CopyOf::new(id.surface, &app_key);
     let mut opened_blk_ro = if direct_gpu_hw.is_none() {
         crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok()
     } else {

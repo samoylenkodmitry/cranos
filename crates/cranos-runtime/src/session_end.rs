@@ -1,4 +1,4 @@
-//! The end of a session: restart or power off.
+//! The end of a session: restart or power off. One program ends by the same rules.
 //!
 //! Every program gets a request to end and has time to save. Then the disks save and the computer
 //! restarts or turns off. The kernel calls [`SessionEnd::update`] on each pass with the programs that
@@ -30,6 +30,11 @@ pub const UNATTENDED_NS: u64 = 75 * SECOND;
 pub const WATCHDOG_NS: u64 = 105 * SECOND;
 /// From here on the person can restart without a disk that still saves.
 pub const SLOW_DISK_NS: u64 = 30 * SECOND;
+/// The panel of one program appears after this time. Most programs close earlier.
+pub const QUIET_NS: u64 = 8 * SECOND;
+/// CranOS forgets the wish to quit a program that stays open for this time. Its question had the
+/// answer "Cancel", or nobody is there.
+pub const QUIT_NS: u64 = 60 * SECOND;
 /// A program without a window for this time has closed. A shorter gap can be a change of windows.
 pub const CLOSED_NS: u64 = SECOND;
 
@@ -38,6 +43,8 @@ pub enum Goal {
     /// The firmware starts `entry` next. A cancelled restart forgets it.
     Restart { entry: Option<u16> },
     PowerOff,
+    /// One program ends and the computer goes on. The caller passes only this program.
+    Quit,
 }
 
 impl Goal {
@@ -45,6 +52,7 @@ impl Goal {
         match self {
             Self::Restart { .. } => "Restart",
             Self::PowerOff => "Shut Down",
+            Self::Quit => "Quit",
         }
     }
 }
@@ -206,6 +214,32 @@ impl Member {
         }
     }
 
+    /// The person can still keep this program.
+    fn is_undecided(&self) -> bool {
+        !self.consent && matches!(self.stage, Stage::New | Stage::Asked)
+    }
+
+    /// The line about the only program. The title has its name.
+    fn quit_status(&self, now: u64) -> &'static str {
+        match (self.stage, self.program.way) {
+            (Stage::Stopped, _) => "It ends now.",
+            (Stage::Ending { since } | Stage::Saving { since }, _)
+                if now.saturating_sub(since) >= SLOW_SAVE_NS =>
+            {
+                "It still saves its files. Without this its last changes are lost."
+            }
+            (Stage::Ending { .. }, _) => "It saves its work and ends.",
+            (Stage::Saving { .. }, _) => "It saves its files and ends.",
+            _ if self.silent_ns(now) >= SILENT_NS => "It does not answer.",
+            (_, Way::Request) => {
+                "It has not closed yet. It can wait for your answer in its window."
+            }
+            (_, Way::Snapshot { .. } | Way::Nothing) => {
+                "CranOS cannot ask it to save its work. Force Quit loses the unsaved work."
+            }
+        }
+    }
+
     fn status(&self, now: u64) -> &'static str {
         match (self.stage, self.program.way) {
             (Stage::Stopped, _) => "ends now",
@@ -261,8 +295,8 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
     pub goal: Goal,
-    pub title: &'static str,
-    /// Each line starts with the name of the program.
+    pub title: String,
+    /// Each line starts with the name of the program, or the title has the name.
     pub lines: Vec<String>,
     pub cancel: bool,
     /// The label of the button that goes on by force.
@@ -302,12 +336,15 @@ impl SessionEnd {
         if let Some(run) = &mut self.run {
             let same = matches!(
                 (run.goal, goal),
-                (Goal::PowerOff, Goal::PowerOff) | (Goal::Restart { .. }, Goal::Restart { .. })
+                (Goal::PowerOff, Goal::PowerOff)
+                    | (Goal::Restart { .. }, Goal::Restart { .. })
+                    | (Goal::Quit, Goal::Quit)
             );
             if !same {
                 return Err(match run.goal {
                     Goal::Restart { .. } => "The computer already restarts. Cancel this first.",
                     Goal::PowerOff => "The computer already shuts down. Cancel this first.",
+                    Goal::Quit => "The program already ends.",
                 });
             }
             if origin == Origin::Person {
@@ -362,6 +399,13 @@ impl SessionEnd {
         run.disks = disks;
         run.take(now, programs);
         let elapsed = now.saturating_sub(run.began);
+        if run.goal == Goal::Quit
+            && elapsed >= QUIT_NS
+            && !run.members.is_empty()
+            && run.members.iter().all(Member::is_undecided)
+        {
+            return self.leave(Outcome::OutOfTime(Vec::new()));
+        }
         match run.origin {
             Origin::Remote if elapsed >= UNATTENDED_NS && run.can_cancel() => {
                 let open = run.open();
@@ -375,8 +419,10 @@ impl SessionEnd {
         run.advance(now, run.origin == Origin::Watchdog && elapsed >= WATCHDOG_NS)
     }
 
+    /// Returns nothing while a program can still close by itself.
     pub fn view(&self, now: u64) -> Option<View> {
-        self.run.as_ref().map(|run| run.view(now))
+        let run = self.run.as_ref()?;
+        if run.goal == Goal::Quit { run.quit_view(now) } else { Some(run.view(now)) }
     }
 }
 
@@ -450,12 +496,28 @@ impl Run {
         steps
     }
 
+    fn quit_view(&self, now: u64) -> Option<View> {
+        let member = self.members.first()?;
+        let asks = member.program.way == Way::Request;
+        let early = now.saturating_sub(self.began) < QUIET_NS;
+        if early && (asks || !member.is_undecided()) {
+            return None;
+        }
+        Some(View {
+            goal: Goal::Quit,
+            title: member.program.name.clone(),
+            lines: alloc::vec![member.quit_status(now).into()],
+            cancel: member.is_undecided(),
+            anyway: member.takes_consent(now).then_some("Force Quit"),
+        })
+    }
+
     fn view(&self, now: u64) -> View {
         let restart = matches!(self.goal, Goal::Restart { .. });
         let force = if restart { "Restart Anyway" } else { "Shut Down Anyway" };
         let mut view = View {
             goal: self.goal,
-            title: if restart { "The computer restarts" } else { "The computer shuts down" },
+            title: if restart { "The computer restarts" } else { "The computer shuts down" }.into(),
             lines: Vec::new(),
             cancel: self.can_cancel(),
             anyway: None,

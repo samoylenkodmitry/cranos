@@ -1538,7 +1538,8 @@ fn builtin_item(shared: &Shared, d: &DesktopState, id: AppId) -> DockItem {
     }
 }
 
-/// Dock at the bottom of the screen with the label of the icon under the pointer.
+/// Dock at the bottom of the screen with the label of the icon under the pointer. A window that
+/// reaches the bottom of the screen stays behind it.
 #[composable]
 pub fn DockArea(rev: u64, handle: UiHandle) {
     let _ = rev;
@@ -1551,10 +1552,18 @@ pub fn DockArea(rev: u64, handle: UiHandle) {
     };
     let icons = groups.iter().map(Vec::len).sum();
     let lines = groups.iter().filter(|g| !g.is_empty()).count() - 1;
-    let left = (screen.width - parts::dock_width(icons, lines)) * 0.5;
+    let width = parts::dock_width(icons, lines);
+    let left = libm::roundf((screen.width - width) * 0.5);
+    let top = screen.height - DOCK_AREA_H + (DOCK_AREA_H - parts::DOCK_H) * 0.5;
+    let config = WindowConfig::borderless("__dock", width, parts::DOCK_H)
+        .with_position(left, top)
+        .with_transparent(true)
+        .with_shadow(false)
+        .with_level(WindowLevel::AlwaysOnTop)
+        .with_focus(WindowFocus::Never);
     Box(
-        Modifier::empty().fill_max_width().height(DOCK_AREA_H),
-        BoxSpec::default().content_alignment(Alignment::CENTER),
+        Modifier::empty().window(config).size_points(width, parts::DOCK_H),
+        BoxSpec::default(),
         move || {
             let sink = HoverSink::new(move |name, center, on| {
                 let same = hovered

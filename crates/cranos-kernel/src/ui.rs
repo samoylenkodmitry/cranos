@@ -196,7 +196,8 @@ pub enum UiAction {
         title: String,
         excerpt: String,
     },
-    ApproveClipboard(cranos_runtime::surface::Binding),
+    /// The container and the clipboard entry on the screen at the click.
+    ApproveClipboard(cranos_runtime::surface::Binding, u64),
     ToggleContainerClipboardPolicy(cranos_runtime::surface::Binding),
     SelectClipboardEntry(u64),
     DeleteClipboardEntry(u64),

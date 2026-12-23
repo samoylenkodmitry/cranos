@@ -1625,6 +1625,15 @@ impl CranposeHost {
             .and_then(|w| w.window.state())
     }
 
+    /// State of the window that got the press of a button that is still down.
+    pub fn pressed_window_state(&self) -> Option<cranpose::WindowState> {
+        let router = &self.router;
+        let RootId::Window(id) = router.pressed_root.filter(|_| router.pressed_buttons != 0)? else {
+            return None;
+        };
+        router.window_index(id).and_then(|index| router.windows[index].window.state())
+    }
+
     /// Initiates an interactive floating move drag for the visible window matching typed
     /// [`cranpose::WindowState`] using the live cursor position (never matching by title string).
     pub fn start_move_drag_by_state(&mut self, state: cranpose::WindowState) -> bool {

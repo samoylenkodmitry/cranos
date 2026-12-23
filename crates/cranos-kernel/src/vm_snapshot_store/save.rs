@@ -25,7 +25,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::{Future, poll_fn};
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::checkpoint;
 use cranos_runtime::vm_snapshot::{SnapshotManifest, SnapshotStoreSlot, encode_disk_header};
@@ -64,6 +64,8 @@ const RESTART_WAIT_NS: u64 = 60_000_000_000;
 
 /// The first job runs. The other ones wait.
 static JOBS: SpinMutex<VecDeque<Job>> = SpinMutex::new(VecDeque::new());
+/// [`finish`] runs, so nothing else moves on.
+static RESTARTS: AtomicBool = AtomicBool::new(false);
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
 static DONE_MIB: AtomicU64 = AtomicU64::new(0);
 
@@ -134,11 +136,13 @@ pub fn cancel(key: &str) {
 
 /// Completes all jobs before a restart. The computer restarts also when the drive does not answer.
 pub fn finish() {
+    RESTARTS.store(true, Ordering::Release);
     let limit = now_nanos().saturating_add(RESTART_WAIT_NS);
     // The storage service stands still now, so a store that waits for it does not open.
     while step() && now_nanos() < limit && !STORE_COMES.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
+    RESTARTS.store(false, Ordering::Release);
 }
 
 /// Ends all jobs. These programs start fresh after a restart.
@@ -171,6 +175,11 @@ async fn write(copy: Copy) -> Result<(), String> {
     }
 
     let mut out = Output::open().await?;
+    // The new copy can need the place of another one. A program that starts now may still read it.
+    // Such a start does not go on during a restart.
+    while super::LOADS.load(Ordering::Acquire) > 0 && !RESTARTS.load(Ordering::Acquire) {
+        checkpoint().await;
+    }
     let place =
         out.change_index(|store| store.index.make_room(store.capacity, byte_len, &key))?;
     out.flush().await?;

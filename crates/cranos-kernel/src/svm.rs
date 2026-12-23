@@ -5553,6 +5553,7 @@ pub async fn run_installed_with_handoff(
         let svc_path = format!("/{vol}{rel}");
         let folder = Folder { vol, path: svc_path };
         let slot = cranos_runtime::vm_snapshot::app_slot(&container_key, Some(&folder.path));
+        crate::vm_snapshot_store::opened().await;
         home_number = Some(crate::home_mark::start(&slot, &folder, &target.label).await);
         crate::storage_bridge::ensure_dir_all(&folder.vol, &folder.path).await?;
         home_folder = Some(folder);
@@ -5714,26 +5715,6 @@ pub async fn run_installed_with_handoff(
         && target.wine_launch.is_none()
         && direct_gpu_hw.is_none()
         && !has_copied_file;
-    let base_snap_candidate = if base_compatible_target
-        && let Some(image) = snapshot_image
-    {
-        crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
-            target.image(),
-            image,
-            guest_mem_mib,
-            requested_vcpus,
-        )
-        .filter(|snap| {
-            cranos_runtime::vm_snapshot::can_restore_base_cookie(
-                snap.cookie_version(),
-                &base_mounts_str,
-                base_share_group,
-                base_open_file,
-            )
-        })
-    } else {
-        None
-    };
     crate::vm_snapshot_host::make_room(&format!("app:{app_key}"), guest_mem_mib.min(2048) << 20).await;
     let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
@@ -5746,6 +5727,7 @@ pub async fn run_installed_with_handoff(
             guest_mem_mib,
             requested_vcpus,
         )
+        .await
         .filter(|snap| {
             snap.manifest.platform.as_ref().is_some_and(|p| {
                 p.cookie_gpa == 0
@@ -5758,6 +5740,29 @@ pub async fn run_installed_with_handoff(
         // The program changes its home without a trace in the proof. After a loss of power the same
         // copy must not continue again. The mark does this work for a home folder.
         .filter(|_| target.home.is_none() || crate::vm_snapshot_store::forget(&app_key))
+    } else {
+        None
+    };
+    // The template is large too. A program with its own memory does not need it.
+    let base_snap_candidate = if app_snap_candidate.is_none()
+        && base_compatible_target
+        && let Some(image) = snapshot_image
+    {
+        crate::vm_snapshot_host::load_or_get_base_snapshot_checked(
+            target.image(),
+            image,
+            guest_mem_mib,
+            requested_vcpus,
+        )
+        .await
+        .filter(|snap| {
+            cranos_runtime::vm_snapshot::can_restore_base_cookie(
+                snap.cookie_version(),
+                &base_mounts_str,
+                base_share_group,
+                base_open_file,
+            )
+        })
     } else {
         None
     };

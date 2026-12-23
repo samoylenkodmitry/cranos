@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::npt::NptTable;
 use crate::sync::SpinMutex;
-use crate::vm_snapshot_store::save;
+use crate::vm_snapshot_store::{Expected, save};
 use cranos_runtime::npt_plan::PAGE_2M;
 use crate::svm::{
     EFER_SVME, GuestRegs, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3,
@@ -466,13 +466,13 @@ pub fn has_base_snapshot(image: &str) -> bool {
 }
 
 /// A base template predates the app and its home volume.
-pub fn load_or_get_base_snapshot_checked(
+pub async fn load_or_get_base_snapshot_checked(
     image: &str,
     expected_image: SnapshotImage,
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    load_checked(&format!("base:{image}"), None, expected_image, None, mem_mib, vcpus)
+    load_checked(&format!("base:{image}"), None, expected_image, None, mem_mib, vcpus).await
 }
 
 /// Returns the number of the home in the saved memory of a program. 0 comes from an older CranOS.
@@ -483,7 +483,7 @@ pub fn saved_home_seq(app_key: &str) -> Option<u64> {
     Some(snap.manifest.platform.as_ref().map_or(0, |p| p.home_write_seq))
 }
 
-pub fn load_or_get_app_snapshot_checked(
+pub async fn load_or_get_app_snapshot_checked(
     app_key: &str,
     program: &str,
     image: SnapshotImage,
@@ -491,11 +491,26 @@ pub fn load_or_get_app_snapshot_checked(
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    load_checked(app_key, Some(program), image, home, mem_mib, vcpus)
+    load_checked(app_key, Some(program), image, home, mem_mib, vcpus).await
 }
 
-/// Check the manifest even when the slot index or the RAM cache has the right name.
-fn load_checked(
+/// Returns the memory of a program or template from the RAM. The name alone proves nothing.
+pub fn in_ram(
+    slot: &str,
+    image: SnapshotImage,
+    home: Option<u64>,
+    mem_mib: usize,
+    vcpus: u8,
+) -> Option<Arc<LiveVmSnapshot>> {
+    let snap = get_snapshot(&cache_name(slot))?;
+    if snap.manifest.matches_guest(slot, image, home, mem_mib, vcpus) {
+        return Some(snap);
+    }
+    let _ = delete_snapshot(&snap.name);
+    None
+}
+
+async fn load_checked(
     slot: &str,
     program: Option<&str>,
     image: SnapshotImage,
@@ -503,29 +518,34 @@ fn load_checked(
     mem_mib: usize,
     vcpus: u8,
 ) -> Option<Arc<LiveVmSnapshot>> {
-    let key = cache_name(slot);
-    let accept = |manifest: &SnapshotManifest| {
-        manifest.matches_guest(slot, image, home, mem_mib, vcpus)
-    };
-    if let Some(snap) = get_snapshot(&key) {
-        if accept(&snap.manifest) {
-            return Some(snap);
-        }
-        let _ = delete_snapshot(&key);
+    if let Some(snap) = in_ram(slot, image, home, mem_mib, vcpus) {
+        return Some(snap);
     }
-    let mut snap = crate::vm_snapshot_store::load_snapshot(
-        slot, image.size, home.unwrap_or(0), mem_mib, vcpus, accept,
-    )
-    .or_else(|| {
-        // Nobody deletes this file. A program with a home could continue from it again and again.
-        let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program.filter(|_| home.is_none())?);
-        LiveVmSnapshot::from_disk_file(&path, accept).ok()
-    })?;
+    let accept = |manifest: &SnapshotManifest| manifest.matches_guest(slot, image, home, mem_mib, vcpus);
+    let expected =
+        Expected { image_size: image.size, home_write_seq: home.unwrap_or(0), mem_mib, vcpus };
+    let mut snap = match crate::vm_snapshot_store::load_snapshot(slot, expected, accept).await {
+        Some(snap) => snap,
+        None => {
+            // Nobody deletes this file. A program with a home could continue from it again and again.
+            let path = format!("vol0:/cranos/snapshots/{}.cransnp2", program.filter(|_| home.is_none())?);
+            LiveVmSnapshot::from_disk_file(&path, accept).ok()?
+        }
+    };
     if let Some(inner) = Arc::get_mut(&mut snap) {
-        inner.name = key;
+        inner.name = cache_name(slot);
     }
     insert_snapshot(Arc::clone(&snap));
     Some(snap)
+}
+
+/// Tells the person why a program starts new.
+pub fn tell_unreadable(slot: &str) {
+    if let Some(label) = program_label(slot) {
+        let text = format!("CranOS cannot read the saved memory of {label}. It starts new.");
+        crate::kprintln!("[vm-snapshot] {text}");
+        crate::zygote_bridge::set_notice(text);
+    }
 }
 
 /// A start of another program waits this long for the disk copy of a closed one.
@@ -683,12 +703,13 @@ pub fn status_json() -> String {
         })
         .collect();
     format!(
-        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"only_in_ram\":{:?},\"store\":{}}}",
+        "{{\"count\":{},\"sparse_guest_ram_bytes\":{},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"store\":{}}}",
         items.len(),
         mem::sparse_guest_ram_bytes(),
         mem::free_guest_ram_bytes(),
         items.join(","),
         saving.join(","),
+        crate::vm_snapshot_store::load_percent().map_or("null".into(), |percent| percent.to_string()),
         only_in_ram(),
         store,
     )

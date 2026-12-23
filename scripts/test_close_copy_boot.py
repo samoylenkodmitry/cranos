@@ -10,6 +10,7 @@ longest pause with GET /desktop/pause. The program checks all its memory after e
 2. The program goes on after the boot. Cut the power while its memory is on the way to the disk.
 3. Boot again. The program goes on with its whole memory or starts new.
 4. Give CranOS little memory. Close the program and start another one at once. The first one must go on.
+   Its memory comes from the disk. The desktop goes on in that time, and a person can cancel the start.
 With --store 0 the disk has no place for the memory, and CranOS has little memory from the start. The
 copy stays until the second program needs the memory. Then the desktop names the program that starts new.
 
@@ -85,9 +86,15 @@ class Session:
         reply = self.desktop.post("/storage/vfs", dict(action="read", path=f"/vol1/{program}/report"))
         return dict(re.findall(r"(\w+)=(\w+)", reply.get("text", ""))) if reply["ok"] else {}
 
-    def start(self, program):
-        """Start the program and check its memory. Return its report."""
+    def start(self, program, limit=None, picture=False):
+        """Start the program and check its memory. Return its report.
+
+        `limit` is the longest allowed pause until its first picture, for a memory from the disk.
+        `picture` saves the window that shows how much of the memory is there.
+        """
         before = self.report(program)
+        self.longest_ms()
+        began = time.monotonic()
         surface = start_entry(self.desktop, list(PROGRAMS).index(program), saved=True)
 
         def shown():
@@ -95,7 +102,14 @@ class Session:
             assert surface in surfaces(window), f"the program ended: {self.text()[-3000:]}"
             return window["surface_id"] == surface and window["presented"]
 
+        if limit or picture:
+            wait_for("progress", lambda: self.memory()["loading_percent"], 10)
+        if picture:
+            self.desktop.screen("coming-back", settle=0)
         wait_for("first picture", shown, 90)
+        pause = self.longest_ms()
+        print(f"  {program}: a picture after {time.monotonic() - began:.1f} s, longest pause {pause:.1f} ms", flush=True)
+        assert not limit or pause < limit, f"the desktop stood still for {pause:.0f} ms"
         # A new run writes a report without a check. An old one has its report from before the close.
         wait_for("report", lambda: self.report(program), 90)
         self.desktop.post("/desktop", dict(action="open", app="guest", surface_id=surface, x=264, y=72, w=1120, h=735))
@@ -110,6 +124,15 @@ class Session:
         assert report["bad"] == "0", f"damaged memory: {report}"
         time.sleep(1)
         return surface, report
+
+    def stop_start(self, program):
+        """Close the window while the memory of the program comes from the disk."""
+        surface = start_entry(self.desktop, list(PROGRAMS).index(program), saved=True)
+        percent = wait_for("progress", lambda: self.memory()["loading_percent"], 10)
+        self.desktop.press(tag="window:close", owner="desktop:guest")
+        wait_for("end of the start", lambda: surface not in surfaces(self.desktop.get("/vm/window")), 10)
+        assert self.memory()["loading_percent"] is None and "vm-snapshot-store] loaded" not in self.text()
+        print(f"  {program}: the start ended after {percent} % of its memory", flush=True)
 
     def key(self, code):
         self.desktop.post("/input", dict(type="key", code=code))
@@ -227,9 +250,10 @@ def little_memory(session, limit):
     print("PASS the second program got its memory", flush=True)
     session.close("second", surface, limit)
     session.wait_saved(limit)
-    surface, again = session.start("first")
+    session.stop_start("first")
+    surface, again = session.start("first", limit)
     report = same(again, report)
-    print("PASS the first program goes on from the disk", flush=True)
+    print("PASS the first program goes on from the disk, also after a cancelled start", flush=True)
     session.close("first", surface, limit)
     # The copy of the first program is on its way. It arrives in time, or the desktop names the program.
     surface, again = session.start("second")
@@ -237,7 +261,7 @@ def little_memory(session, limit):
     told = session.told("first")
     session.close("second", surface, limit)
     session.wait_saved(limit)
-    _, again = session.start("first")
+    _, again = session.start("first", picture=not told)
     if told:
         assert again["run"] != report["run"], (again, report)
     else:

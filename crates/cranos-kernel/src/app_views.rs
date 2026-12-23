@@ -755,6 +755,8 @@ pub struct Container {
 #[derive(Clone)]
 pub struct ContainersState {
     pub busy: bool,
+    /// The saved memory of the starting program comes from the disk.
+    pub loaded_percent: Option<u64>,
     /// Another session can start.
     pub free: bool,
     /// Names of the whole catalog.
@@ -769,8 +771,17 @@ pub fn ContainersView(state: ContainersState, scroll: ScrollState, shared: Share
     let state = Rc::new(state);
     page(Modifier::empty().fill_max_size(), palette().window, scroll, space::XS, move || {
         if state.busy {
-            let help = "The application appears here. Close the window to cancel the start.";
-            EmptyState(Symbol::Box, "Starting Linux".into(), help.into(), || {});
+            let (title, help) = match state.loaded_percent {
+                Some(percent) => (
+                    format!("Coming Back: {percent} %"),
+                    "CranOS reads the memory of the application from the disk. It goes on where you closed it.",
+                ),
+                None => (
+                    "Starting Linux".into(),
+                    "The application appears here. Close the window to cancel the start.",
+                ),
+            };
+            EmptyState(Symbol::Box, title, help.into(), || {});
             return;
         }
         let sh = Rc::clone(&shared);

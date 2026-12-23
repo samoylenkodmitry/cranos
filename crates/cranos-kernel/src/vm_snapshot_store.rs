@@ -13,9 +13,10 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use cranos_runtime::checkpoint;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::vm_snapshot::{
@@ -39,7 +40,11 @@ const STORE_FILE_PATH: &str = "vol0:/cranos/snapshots.img";
 const MIN_STORE_BYTES: u64 = 64 * 1024 * 1024;
 const BANK_A_OFF: u64 = 0;
 const BANK_B_OFF: u64 = SNAPSHOT_STORE_INDEX_BYTES as u64;
-const PREFETCH_CHUNKS_PER_TICK: usize = 4;
+/// A step of a load should take less than this time. The drive and the free processors decide how many
+/// chunks fit.
+const STEP_NS: u64 = 2_000_000;
+/// A start waits this long for the storage service. It gives the store its file.
+const OPEN_WAIT_NS: u64 = 15_000_000_000;
 const MAX_PREFETCH_RAM_MIB: u64 = 2048;
 
 struct PrefetchState {
@@ -52,6 +57,8 @@ struct PrefetchState {
     sparse_vm_id: SparseVmId,
     chunk_frames: Vec<(usize, u64)>,
     next_chunk: usize,
+    /// The next step reads so many chunks.
+    batch: usize,
     started_ns: u64,
     committed: bool,
 }
@@ -94,6 +101,10 @@ static OPENING: SpinMutex<Option<Opening>> = SpinMutex::new(None);
 /// The store will probably open soon, so the idle loop goes on with it.
 static STORE_COMES: AtomicBool = AtomicBool::new(false);
 static PREFETCH: SpinMutex<Option<PrefetchState>> = SpinMutex::new(None);
+/// So many starts read their memory now. The other two numbers belong to the newest one.
+static LOADS: AtomicUsize = AtomicUsize::new(0);
+static LOADED_MIB: AtomicU64 = AtomicU64::new(0);
+static LOADING_MIB: AtomicU64 = AtomicU64::new(0);
 static PREFETCH_DONE: AtomicBool = AtomicBool::new(false);
 static PREFETCH_BYTES_USED: AtomicU64 = AtomicU64::new(0);
 
@@ -318,6 +329,63 @@ fn verify_chunks_sha256(
     !failed.load(Ordering::Acquire)
 }
 
+#[derive(Clone, Copy)]
+enum Fault {
+    /// Another disk state can have other slots.
+    StoreReopened,
+    Read,
+    Hash,
+}
+
+impl PrefetchState {
+    /// Reads the next chunks and checks their hashes on all cores. Returns true after the last one.
+    fn step(&mut self) -> Result<bool, Fault> {
+        let hdr = self.hdr.as_ref().ok_or(Fault::Read)?;
+        let first = self.next_chunk;
+        let began = crate::cpu::now_nanos();
+        let mut guard = STORE.lock();
+        let store = ensure_store_open(&mut guard)
+            .filter(|store| store.number == self.store)
+            .ok_or(Fault::StoreReopened)?;
+        let new = first..self.chunk_frames.len().min(first + self.batch);
+        for i in new.clone() {
+            let at = self.slot.offset.saturating_add(hdr.chunk_offsets[i]);
+            let len = hdr.manifest.chunks[i].byte_len as usize;
+            store.read_phys(at, self.chunk_frames[i].1, len).map_err(|_| Fault::Read)?;
+        }
+        drop(guard);
+        self.next_chunk = new.end;
+        if !verify_chunks_sha256(&hdr.manifest.chunks[new.clone()], &self.chunk_frames[new]) {
+            crate::kprintln!("[vm-snapshot-store] SHA-256 mismatch in '{}'", self.app_key);
+            return Err(Fault::Hash);
+        }
+        match crate::cpu::now_nanos().saturating_sub(began) {
+            took if took > STEP_NS => self.batch = (self.batch / 2).max(1),
+            took if took < STEP_NS / 2 => self.batch += 1,
+            _ => {}
+        }
+        Ok(self.next_chunk == self.chunk_frames.len())
+    }
+
+    /// Call it after the last step.
+    fn finish(mut self) -> Option<Arc<LiveVmSnapshot>> {
+        let hdr = self.hdr.take()?;
+        self.committed = true;
+        Some(Arc::new(LiveVmSnapshot::from_loaded_parts(
+            cache_name(&self.app_key),
+            self.guest_ram_bytes,
+            hdr.manifest,
+            hdr.header_bytes,
+            self.sparse_vm_id,
+            core::mem::take(&mut self.chunk_frames),
+        )))
+    }
+
+    fn mib(&self) -> (u64, u64) {
+        (self.next_chunk as u64 * 2, self.chunk_frames.len() as u64 * 2)
+    }
+}
+
 fn begin_slot_load(
     store: &StoreBacking,
     slot: &SnapshotStoreSlot,
@@ -365,118 +433,70 @@ fn begin_slot_load(
         sparse_vm_id,
         chunk_frames,
         next_chunk: 0,
+        batch: 1,
         started_ns: crate::cpu::now_nanos(),
         committed: false,
     })
 }
 
-/// Incrementally warms persisted snapshots from `vol0:/cranos/snapshots.img` into `FramePool`
-/// after boot. An idle tick reads 8 MiB and checks their hashes, so even the first app click
-/// after a cold power-off reboot hits RAM CoW restore (`<40–80 ms`) with zero boot delay.
+/// Loads the saved programs into the RAM after a boot, one short step in each idle pass. The first start
+/// of such a program then finds its memory in the RAM.
 pub fn step_prefetch() -> Option<String> {
-    if PREFETCH_DONE.load(Ordering::Acquire) {
+    // A start has the disk for itself.
+    if PREFETCH_DONE.load(Ordering::Acquire) || LOADS.load(Ordering::Acquire) > 0 {
         return None;
     }
-    let mut completed: Option<PrefetchState> = None;
-    {
-        let mut pf_guard = PREFETCH.lock();
-        if pf_guard.is_none() {
-            let mut store_guard = STORE.lock();
-            let Some(store) = ensure_store_open(&mut store_guard) else {
-                PREFETCH_DONE.store(!STORE_COMES.load(Ordering::Acquire), Ordering::Release);
-                return None;
-            };
-            let used_mib = PREFETCH_BYTES_USED.load(Ordering::Relaxed) >> 20;
-            // Consume each candidate once, even if a subsequent launch rejects it.
-            while let Some(slot) = store.prefetch.next_slot(&store.index) {
-                if used_mib.saturating_add(slot.byte_len >> 20) > MAX_PREFETCH_RAM_MIB
-                    || crate::vm_snapshot_host::get_snapshot(&cache_name(&slot.app_key)).is_some()
-                {
-                    continue;
-                }
-                // Skip old manifests before allocating frames. Launch checks the current image.
-                if let Some(state) = begin_slot_load(store, &slot, |manifest| {
-                    manifest.platform.as_ref().is_some_and(|p| {
-                        p.app_key == slot.app_key && p.image.has_identity()
-                    })
-                }) {
-                    *pf_guard = Some(state);
-                    break;
-                }
+    let mut current = PREFETCH.lock();
+    if current.is_none() {
+        let mut store_guard = STORE.lock();
+        let Some(store) = ensure_store_open(&mut store_guard) else {
+            PREFETCH_DONE.store(!STORE_COMES.load(Ordering::Acquire), Ordering::Release);
+            return None;
+        };
+        let used_mib = PREFETCH_BYTES_USED.load(Ordering::Relaxed) >> 20;
+        // Consume each candidate once, even if a subsequent launch rejects it.
+        while let Some(slot) = store.prefetch.next_slot(&store.index) {
+            if used_mib.saturating_add(slot.byte_len >> 20) > MAX_PREFETCH_RAM_MIB
+                || crate::vm_snapshot_host::get_snapshot(&cache_name(&slot.app_key)).is_some()
+            {
+                continue;
             }
-            if pf_guard.is_none() {
-                PREFETCH_DONE.store(true, Ordering::Release);
-                return None;
+            // Skip old manifests before allocating frames. Launch checks the current image.
+            *current = begin_slot_load(store, &slot, |manifest| {
+                manifest.platform.as_ref().is_some_and(|p| p.app_key == slot.app_key && p.image.has_identity())
+            });
+            if current.is_some() {
+                break;
             }
         }
-        if let Some(state) = pf_guard.as_mut() {
-            let mut store_guard = STORE.lock();
-            let Some(store) = ensure_store_open(&mut store_guard).filter(|store| store.number == state.store)
-            else {
-                // The next pass starts again with the open store.
-                *pf_guard = None;
-                return None;
-            };
-            let Some(hdr) = state.hdr.as_ref() else {
-                *pf_guard = None;
-                return None;
-            };
-            let end = (state.next_chunk + PREFETCH_CHUNKS_PER_TICK).min(state.chunk_frames.len());
-            for i in state.next_chunk..end {
-                let (_, hpa) = state.chunk_frames[i];
-                let off = state.slot.offset.saturating_add(hdr.chunk_offsets[i]);
-                let len = hdr.manifest.chunks[i].byte_len as usize;
-                if store.read_phys(off, hpa, len).is_err() {
-                    *pf_guard = None;
-                    PREFETCH_DONE.store(true, Ordering::Release);
-                    return None;
-                }
-            }
-            drop(store_guard);
-            let new = state.next_chunk..end;
-            if !verify_chunks_sha256(&hdr.manifest.chunks[new.clone()], &state.chunk_frames[new]) {
-                crate::kprintln!("[vm-snapshot-store] prefetch SHA-256 mismatch for '{}'", state.app_key);
-                *pf_guard = None;
-                return None;
-            }
-            state.next_chunk = end;
-            if state.next_chunk >= state.chunk_frames.len() {
-                completed = pf_guard.take();
-            }
+        if current.is_none() {
+            PREFETCH_DONE.store(true, Ordering::Release);
+            return None;
         }
     }
-    if let Some(mut state) = completed {
-        let hdr = state.hdr.take()?;
-        let total_ms = crate::cpu::now_nanos().saturating_sub(state.started_ns) / 1_000_000;
-        let chunks = state.chunk_frames.len();
-        let vcpus = hdr.manifest.vcpus.len();
-        let app_key = state.app_key.clone();
-        let snap_name = cache_name(&app_key);
-        state.committed = true;
-        let chunk_frames = core::mem::take(&mut state.chunk_frames);
-        let guest_ram_bytes = state.guest_ram_bytes;
-        let sparse_vm_id = state.sparse_vm_id;
-        PREFETCH_BYTES_USED.fetch_add((chunks as u64) * PAGE_2M, Ordering::Relaxed);
-        let snap = Arc::new(LiveVmSnapshot::from_loaded_parts(
-            snap_name,
-            guest_ram_bytes,
-            hdr.manifest,
-            hdr.header_bytes,
-            sparse_vm_id,
-            chunk_frames,
-        ));
-        crate::vm_snapshot_host::insert_snapshot(snap);
-        crate::kprintln!(
-            "[vm-snapshot-store] prefetched '{}' ({} chunks = {} MiB, vcpus={}) in {} ms",
-            app_key,
-            chunks,
-            chunks * 2,
-            vcpus,
-            total_ms,
-        );
-        return Some(app_key);
+    match current.as_mut()?.step() {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(fault) => {
+            // After a change of the store the next pass starts again.
+            *current = None;
+            PREFETCH_DONE.store(matches!(fault, Fault::Read), Ordering::Release);
+            return None;
+        }
     }
-    None
+    let state = current.take()?;
+    drop(current);
+    let total_ms = crate::cpu::now_nanos().saturating_sub(state.started_ns) / 1_000_000;
+    let app_key = state.app_key.clone();
+    let mib = state.mib().1;
+    let snap = state.finish()?;
+    PREFETCH_BYTES_USED.fetch_add(mib << 20, Ordering::Relaxed);
+    crate::kprintln!(
+        "[vm-snapshot-store] prefetched '{app_key}' ({mib} MiB, vcpus={}) in {total_ms} ms",
+        snap.manifest.vcpus.len(),
+    );
+    crate::vm_snapshot_host::insert_snapshot(snap);
+    Some(app_key)
 }
 
 /// Resets the probe flag (e.g. if `snapshots.img` becomes available after storage init).
@@ -494,143 +514,132 @@ pub fn reset_probe() {
     NEXT_PROBE.store(0, Ordering::Release);
 }
 
-/// Loads and 16-core SHA-256-verifies a persisted snapshot for `app_key` from
-/// `vol0:/cranos/snapshots.img`, validating `expected_image_size`, `expected_home_write_seq`,
-/// and the container's current dynamic or configured RAM/vCPU topology.
-pub fn load_snapshot(
+/// Waits until the store is open or nothing can open it soon. A start in the first seconds after a boot
+/// would not see its saved memory.
+pub async fn opened() {
+    let limit = crate::cpu::now_nanos() + OPEN_WAIT_NS;
+    while ensure_store_open(&mut STORE.lock()).is_none()
+        && STORE_COMES.load(Ordering::Acquire)
+        && crate::cpu::now_nanos() < limit
+    {
+        checkpoint().await;
+    }
+}
+
+/// How much of the memory of a starting program came from the disk, in steps of 5 percent.
+pub fn load_percent() -> Option<u64> {
+    let (done, total) = (LOADED_MIB.load(Ordering::Relaxed), LOADING_MIB.load(Ordering::Relaxed));
+    (LOADS.load(Ordering::Acquire) > 0 && total > 0).then(|| done.min(total) * 20 / total * 5)
+}
+
+/// Returns true once after each change of [`load_percent`].
+pub fn load_percent_changed() -> bool {
+    static SHOWN: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now = load_percent().unwrap_or(u64::MAX);
+    SHOWN.swap(now, Ordering::Relaxed) != now
+}
+
+/// The entry of a program stays in the index while its memory comes from the disk.
+struct Loading;
+
+impl Loading {
+    fn begin() -> Self {
+        LOADED_MIB.store(0, Ordering::Relaxed);
+        LOADING_MIB.store(0, Ordering::Relaxed);
+        LOADS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        LOADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// What a guest expects from its saved memory. Zero fits everything.
+#[derive(Clone, Copy, Default)]
+pub struct Expected {
+    pub image_size: u64,
+    pub home_write_seq: u64,
+    pub mem_mib: usize,
+    pub vcpus: u8,
+}
+
+impl Expected {
+    /// Names the first difference.
+    fn difference(&self, slot: &SnapshotStoreSlot) -> Option<String> {
+        [
+            ("image_size", slot.image_size, self.image_size),
+            ("home_write_seq", slot.home_write_seq, self.home_write_seq),
+            ("mem_mib", slot.mem_mib as u64, self.mem_mib as u64),
+            ("vcpus", slot.vcpu_count as u64, self.vcpus as u64),
+        ]
+        .into_iter()
+        .find(|(_, saved, now)| *now != 0 && saved != now)
+        .map(|(name, saved, now)| format!("{name} {saved} != {now}"))
+    }
+}
+
+fn begin_load(
     app_key: &str,
-    expected_image_size: u64,
-    expected_home_write_seq: u64,
-    expected_mem_mib: usize,
-    expected_vcpus: u8,
-    accept: impl FnOnce(&SnapshotManifest) -> bool,
-) -> Option<Arc<LiveVmSnapshot>> {
-    let t0 = crate::cpu::now_nanos();
-    // Adopt an in-progress background prefetch for `app_key` instead of re-reading already loaded chunks.
-    let adopted = {
-        let mut pf = PREFETCH.lock();
-        if pf.as_ref().is_some_and(|p| p.app_key == app_key) {
-            pf.take()
-        } else {
-            None
-        }
-    };
+    expected: Expected,
+    accept: &impl Fn(&SnapshotManifest) -> bool,
+) -> Option<PrefetchState> {
+    // The preparation after the boot can have a part of this memory.
+    let adopted = PREFETCH.lock().take_if(|state| state.app_key == app_key);
     let mut guard = STORE.lock();
     let store = ensure_store_open(&mut guard)?;
     store.prefetch.skip(app_key);
-    let mut state = match adopted.filter(|state| state.store == store.number) {
-        Some(s) => {
-            if !accept(&s.hdr.as_ref()?.manifest) {
-                return None;
-            }
-            if expected_image_size != 0 && s.slot.image_size != expected_image_size {
-                return None;
-            }
-            if expected_home_write_seq != 0 && s.slot.home_write_seq != expected_home_write_seq {
-                return None;
-            }
-            if expected_mem_mib != 0 && s.slot.mem_mib as usize != expected_mem_mib {
-                return None;
-            }
-            if expected_vcpus != 0 && s.slot.vcpu_count != expected_vcpus {
-                return None;
-            }
-            s
-        }
-        None => {
-            let slot = store
-                .index
-                .slots
-                .iter()
-                .find(|s| s.app_key == app_key)?
-                .clone();
-            if expected_image_size != 0 && slot.image_size != expected_image_size {
-                crate::kprintln!(
-                    "[vm-snapshot-store] ignoring stale '{}' (image_size {} != {})",
-                    app_key,
-                    slot.image_size,
-                    expected_image_size
-                );
-                return None;
-            }
-            if expected_home_write_seq != 0 && slot.home_write_seq != expected_home_write_seq {
-                crate::kprintln!(
-                    "[vm-snapshot-store] ignoring stale '{}' (home_write_seq {} != {})",
-                    app_key,
-                    slot.home_write_seq,
-                    expected_home_write_seq
-                );
-                return None;
-            }
-            if expected_mem_mib != 0 && slot.mem_mib as usize != expected_mem_mib {
-                crate::kprintln!(
-                    "[vm-snapshot-store] ignoring stale '{}' (mem_mib {} != {})",
-                    app_key,
-                    slot.mem_mib,
-                    expected_mem_mib
-                );
-                return None;
-            }
-            if expected_vcpus != 0 && slot.vcpu_count != expected_vcpus {
-                crate::kprintln!(
-                    "[vm-snapshot-store] ignoring stale '{}' (vcpus {} != {})",
-                    app_key,
-                    slot.vcpu_count,
-                    expected_vcpus
-                );
-                return None;
-            }
-            begin_slot_load(store, &slot, accept)?
-        }
-    };
-
-    let hdr = state.hdr.take()?;
-    // 2. Stream any remaining 2 MiB chunks directly from NVMe into their physical 2 MiB frames.
-    let prefetched_chunks = state.next_chunk;
-    let t_read0 = crate::cpu::now_nanos();
-    for i in state.next_chunk..state.chunk_frames.len() {
-        let (_, hpa) = state.chunk_frames[i];
-        let off = state.slot.offset.saturating_add(hdr.chunk_offsets[i]);
-        let len = hdr.manifest.chunks[i].byte_len as usize;
-        if store.read_phys(off, hpa, len).is_err() {
-            return None;
-        }
-    }
-    let read_us = crate::cpu::now_nanos().saturating_sub(t_read0) / 1_000;
-    drop(guard);
-
-    // 3. Verify every 2 MiB chunk SHA-256 in parallel across all physical cores!
-    let t_hash0 = crate::cpu::now_nanos();
-    if !verify_chunks_sha256(&hdr.manifest.chunks, &state.chunk_frames) {
-        crate::kprintln!("[vm-snapshot-store] SHA-256 mismatch loading '{}'", app_key);
+    let slot = store.index.slots.iter().find(|slot| slot.app_key == app_key)?;
+    if let Some(difference) = expected.difference(slot) {
+        crate::kprintln!("[vm-snapshot-store] ignoring stale '{app_key}' ({difference})");
         return None;
     }
-    let hash_us = crate::cpu::now_nanos().saturating_sub(t_hash0) / 1_000;
-    let total_us = crate::cpu::now_nanos().saturating_sub(t0) / 1_000;
-    let chunks = state.chunk_frames.len();
-    let vcpus = hdr.manifest.vcpus.len();
-    crate::kprintln!(
-        "[vm-snapshot-store] loaded '{}' ({} chunks = {} MiB, prefetched={}, vcpus={}) in {} us (nvme={} us, sha256={} us)",
-        app_key,
-        chunks,
-        chunks * 2,
-        prefetched_chunks,
-        vcpus,
-        total_us,
-        read_us,
-        hash_us,
-    );
+    match adopted.filter(|state| state.store == store.number) {
+        Some(state) => accept(&state.hdr.as_ref()?.manifest).then_some(state),
+        None => begin_slot_load(store, slot, accept),
+    }
+}
 
-    state.committed = true;
-    let chunk_frames = core::mem::take(&mut state.chunk_frames);
-    Some(Arc::new(LiveVmSnapshot::from_loaded_parts(
-        cache_name(app_key),
-        state.guest_ram_bytes,
-        hdr.manifest,
-        hdr.header_bytes,
-        state.sparse_vm_id,
-        chunk_frames,
-    )))
+/// Loads the saved memory of `app_key` in short steps of the main loop and checks each hash.
+pub async fn load_snapshot(
+    app_key: &str,
+    expected: Expected,
+    accept: impl Fn(&SnapshotManifest) -> bool,
+) -> Option<Arc<LiveVmSnapshot>> {
+    let began = crate::cpu::now_nanos();
+    let _loading = Loading::begin();
+    let mut state = begin_load(app_key, expected, &accept)?;
+    let prefetched = state.mib().0;
+    loop {
+        let (done, total) = state.mib();
+        LOADED_MIB.store(done, Ordering::Relaxed);
+        LOADING_MIB.store(total, Ordering::Relaxed);
+        if done == total {
+            break;
+        }
+        match state.step() {
+            Ok(_) => {}
+            Err(Fault::StoreReopened) => {
+                opened().await;
+                state = begin_load(app_key, expected, &accept)?;
+            }
+            Err(Fault::Hash | Fault::Read) => {
+                crate::vm_snapshot_host::tell_unreadable(app_key);
+                return None;
+            }
+        }
+        checkpoint().await;
+    }
+    let total = state.mib().1;
+    let snap = state.finish()?;
+    crate::kprintln!(
+        "[vm-snapshot-store] loaded '{app_key}' ({total} MiB, prefetched={prefetched} MiB, vcpus={}) in {} us",
+        snap.manifest.vcpus.len(),
+        crate::cpu::now_nanos().saturating_sub(began) / 1_000,
+    );
+    Some(snap)
 }
 
 /// Removes `app_key` from `vol0:/cranos/snapshots.img`. Returns true after a change.

@@ -22,7 +22,8 @@ from fault_disk import FLUSH, WRITE, FaultDisk
 from make_usb_image import build_image
 from test_task_boot import probe
 
-FOLDER = "/esp/EFI/cranos"
+# The firmware reads the boot loader from this folder at the next start.
+FOLDER = "/esp/EFI/BOOT"
 FILE, BACKUP = f"{FOLDER}/POWER.CFG", f"{FOLDER}/POWER.BAK"
 # A power loss can leave clusters without a file. It can also stop between the two copies of the table.
 HARMLESS = re.compile(r"fsck\.fat |Reclaimed|unused cluster|Free cluster summary|Dirty bit|differences between boot"
@@ -96,7 +97,7 @@ def run(efi, tmp):
     def cuts(client):
         text = lambda number, size: (f"contents {number:06d}\n" * (size // 16 + 1))[:size]
         number = 0
-        client.post_json("/esp/write", {"path": FILE, "content": text(number, 5000), "confirm": True})
+        assert not change(client, FILE, text(number, 5000), None, None)
         for seeded in (False, True):
             for cut in range(1, 100):
                 number += 1

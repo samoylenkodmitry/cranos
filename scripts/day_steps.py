@@ -195,7 +195,8 @@ def png(bmp):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
     head = struct.pack(">IIBBBBB", picture.width, picture.height, 8, 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(bytes(lines), 6)) + chunk(b"IEND", b"")
+    data = chunk(b"IDAT", zlib.compress(bytes(lines), 6))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + data + chunk(b"IEND", b"")
 
 
 FRAME_W, FRAME_H, EDGE, CELL, ACROSS, DOWN = 400, 216, 8, 4, 96, 50

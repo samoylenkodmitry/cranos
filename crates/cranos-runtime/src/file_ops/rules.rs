@@ -1,0 +1,310 @@
+//! What a person can change on a volume.
+//!
+//! The service writes as the administrator of a Linux system. These rules keep it out of the files
+//! of an installed system, out of files in use and off the disks of a Windows that sleeps.
+
+use alloc::{format, string::String, vec::Vec};
+
+use super::{Disk, Fault, Place, Storage, trash::TRASH};
+use crate::storage_service::FsKind;
+
+/// Start of `hiberfil.sys` that decides about the sleep of Windows.
+pub const HIBERFILE_BYTES: usize = 4096;
+const HIBERFILE: &str = "hiberfil.sys";
+
+/// Text for a person whose Windows sleeps.
+pub const WINDOWS_SLEEPS: &str = "Windows is not fully shut down. Start Windows and shut it down completely to change files here.";
+
+/// Who can open a volume now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// `storage-service` holds the volume and can write.
+    Write,
+    /// `storage-service` does not run. It can open the volume after its start.
+    Later,
+    /// Nobody can write. The text says why.
+    Closed(&'static str),
+}
+
+/// Facts about a partition that decide who can write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Partition<'a> {
+    pub fs: FsKind,
+    pub boot: bool,
+    /// Name of the owner from the lease table of the storage service.
+    pub owner: &'a str,
+    /// The service mounted it for writing.
+    pub rw: bool,
+    /// The driver of the disk can write.
+    pub writable_disk: bool,
+    pub service_runs: bool,
+}
+
+/// Decides who can write to a partition.
+pub fn access(part: Partition) -> Access {
+    if part.boot {
+        return Access::Closed("CranOS starts from this volume, so Files does not change it.");
+    }
+    if part.fs == FsKind::Iso9660 {
+        return Access::Closed("A disc image cannot change.");
+    }
+    if !part.fs.supports_rw() {
+        return Access::Closed("CranOS cannot write to this kind of disk.");
+    }
+    if !part.writable_disk {
+        return Access::Closed("CranOS only reads disks on USB and SATA.");
+    }
+    match part.owner {
+        "storage_service" if part.rw => Access::Write,
+        "storage_service" => Access::Closed("The disk needs a check. It is open for reading only."),
+        "storage_mounting" => Access::Later,
+        "unmounting" => Access::Closed("The disk is being ejected."),
+        "legacy_cranvol" => Access::Closed("A program keeps its home or its saved state in a file on this disk, so CranOS only reads the disk."),
+        _ if part.service_runs => Access::Closed("The file service did not open this disk."),
+        _ => Access::Later,
+    }
+}
+
+/// Reason for a place that no partition holds, like the memory or the storage of CranOS.
+pub fn closed_place(vol: &str) -> &'static str {
+    match vol.trim_end_matches(|c: char| c.is_ascii_digit()) {
+        "ram" => "These files live in memory. They end with the next start.",
+        "data" => "CranOS keeps its own data on this volume, so Files does not change it.",
+        "esp" => "CranOS starts from this volume, so Files does not change it.",
+        "iso" => "A disc image cannot change.",
+        _ => "CranOS cannot write to this disk.",
+    }
+}
+
+/// Start of the hibernation file of a volume that the service does not hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hiberfile {
+    Missing,
+    /// Size of the file and its first bytes.
+    Found(u64, Vec<u8>),
+    /// No reader could open the volume.
+    Unknown,
+}
+
+/// A volume that CranOS knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Volume {
+    pub name: String,
+    pub fs: FsKind,
+    pub access: Access,
+    /// The service has mounted the volume, for reading or for writing.
+    pub mounted: bool,
+    /// Only for an NTFS volume without a mount.
+    pub hiberfile: Hiberfile,
+}
+
+/// True when Windows left open state on its disks. `size` is the size of `hiberfil.sys`.
+///
+/// ntfs-3g reads the first four bytes and takes `hibr` and `HIBR` for a sleeping Windows. It and the
+/// older driver of Linux take a file with less than one page for a second volume of a sleeping
+/// Windows. The older driver trusts only a page of zeros. A Windows that woke up writes `wake`, so
+/// this test accepts zeros and `wake`. Every other start counts as sleep.
+pub fn windows_sleeps(size: u64, start: &[u8]) -> bool {
+    let Some(page) = start.get(..HIBERFILE_BYTES).filter(|_| size >= HIBERFILE_BYTES as u64) else {
+        return true;
+    };
+    !(page[..4].eq_ignore_ascii_case(b"wake") || page.iter().all(|byte| *byte == 0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum System {
+    Linux,
+    Windows,
+}
+
+/// What a volume holds, as far as the rules need it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Survey {
+    /// Installed systems and the folders that are their roots.
+    systems: Vec<(System, Place)>,
+    windows_names: bool,
+}
+
+impl Survey {
+    /// Windows reads this volume, so its rules for names apply.
+    pub fn windows_names(&self) -> bool {
+        self.windows_names
+    }
+}
+
+const fn windows_reads(fs: FsKind) -> bool {
+    matches!(fs, FsKind::Ntfs | FsKind::Exfat | FsKind::Vfat)
+}
+
+/// Folders that can be the root of a Linux system. The other names are subvolumes of Btrfs in the
+/// installers of Arch and Ubuntu, Debian, and Fedora.
+const LINUX_ROOTS: [&str; 4] = ["", "@", "@rootfs", "root"];
+
+/// Entries in the root of a Linux system. A person installs programs there with a package manager.
+const LINUX_NAMES: [&str; 29] = [
+    "bin", "boot", "dev", "efi", "etc", "gnu", "initrd.img", "initrd.img.old", "lib", "lib32", "lib64", "libx32", "nix", "opt",
+    "ostree", "proc", "root", "run", "sbin", "snap", "swap.img", "swapfile", "sys", "sysroot", "tmp", "usr", "var", "vmlinuz",
+    "vmlinuz.old",
+];
+
+/// Entries in the root of a Windows system.
+const WINDOWS_NAMES: [&str; 20] = [
+    "$SysReset", "$WINDOWS.~BT", "$WINDOWS.~WS", "$WinREAgent", "Boot", "BOOTNXT", "bootmgr", "Config.Msi", "Documents and Settings",
+    "DumpStack.log", "DumpStack.log.tmp", "EFI", "MSOCache", "PerfLogs", "Program Files", "Program Files (Arm)",
+    "Program Files (x86)", "ProgramData", "Windows", "Windows.old",
+];
+
+/// Entries that a file system or Windows keeps in the root of any volume.
+const VOLUME_NAMES: [&str; 8] = [
+    "$RECYCLE.BIN", "hiberfil.sys", "lost+found", "pagefile.sys", "Recovery", "RECYCLER", "swapfile.sys", "System Volume Information",
+];
+
+/// Folder with the images and the homes of the programs.
+const PROGRAMS: &str = "cranos";
+/// Folders in it that every installed program needs at their place.
+const PROGRAM_FOLDERS: [&str; 2] = ["homes", "images"];
+
+fn listed(names: &[&str], name: &str) -> bool {
+    names.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// Looks at a volume before a change. An error refuses the change.
+pub async fn survey(storage: &impl Storage, vol: &str) -> Result<Survey, Fault> {
+    let volumes = storage.volumes();
+    let Some(volume) = volumes.iter().find(|volume| volume.name == vol) else {
+        return Err(Fault::Refused(closed_place(vol).into()));
+    };
+    match volume.access {
+        Access::Write => {}
+        Access::Closed(why) => return Err(Fault::Refused(why.into())),
+        Access::Later => return Err(Fault::Refused("The file service has not opened this disk yet.".into())),
+    }
+    let disk = Disk(storage);
+    // Windows keeps open state for every disk that it reads, not only for its own.
+    if windows_reads(volume.fs) {
+        for volume in volumes.iter().filter(|volume| volume.fs == FsKind::Ntfs) {
+            if disk.windows_sleeps_on(volume).await? {
+                return Err(Fault::Refused(WINDOWS_SLEEPS.into()));
+            }
+        }
+    }
+    let mut systems = Vec::new();
+    let root = Place::root(vol);
+    for name in LINUX_ROOTS {
+        let base = if name.is_empty() { root.clone() } else { root.child(name) };
+        let etc = base.child("etc");
+        if disk.exists(&etc.child("os-release")).await? || disk.exists(&etc.child("fstab")).await? {
+            systems.push((System::Linux, base));
+        }
+    }
+    if let Some(windows) = disk.find_folder(&root, "Windows").await?
+        && disk.find_folder(&windows, "System32").await?.is_some()
+    {
+        systems.push((System::Windows, root));
+    }
+    Ok(Survey { systems, windows_names: windows_reads(volume.fs) })
+}
+
+impl<S: Storage> Disk<'_, S> {
+    /// Finds a folder. Windows ignores the case of its name.
+    async fn find_folder(&self, parent: &Place, name: &str) -> Result<Option<Place>, Fault> {
+        let entries = self.list(parent).await?;
+        Ok(entries.iter().find(|entry| entry.is_dir && entry.name.eq_ignore_ascii_case(name)).map(|entry| parent.child(&entry.name)))
+    }
+
+    async fn windows_sleeps_on(&self, volume: &Volume) -> Result<bool, Fault> {
+        if !volume.mounted {
+            return match &volume.hiberfile {
+                Hiberfile::Missing => Ok(false),
+                Hiberfile::Found(size, start) => Ok(windows_sleeps(*size, start)),
+                Hiberfile::Unknown => Err(Fault::Refused(format!(
+                    "CranOS cannot read the disk {}, so it cannot see whether Windows is shut down.",
+                    volume.name
+                ))),
+            };
+        }
+        let root = Place::root(&volume.name);
+        let entries = self.list(&root).await?;
+        let Some(entry) = entries.iter().find(|entry| entry.name.eq_ignore_ascii_case(HIBERFILE)) else {
+            return Ok(false);
+        };
+        let start = self.read(&root.child(&entry.name), HIBERFILE_BYTES).await?;
+        Ok(windows_sleeps(entry.size, &start))
+    }
+}
+
+/// A place that a setting names or a running program uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub place: Place,
+    /// Name of the program.
+    pub label: String,
+    /// The program runs now, so everything below the place is in use too.
+    pub running: bool,
+}
+
+/// Returns the reason when a program needs `place` or something below it.
+pub fn claimed(claims: &[Claim], place: &Place) -> Option<String> {
+    let name = place.name();
+    claims.iter().find_map(|claim| {
+        if claim.running && (claim.place.holds(place) || place.holds(&claim.place)) {
+            return Some(format!("{} runs and uses {name}. Close it first.", claim.label));
+        }
+        place.holds(&claim.place).then(|| format!("{} needs {name}. Remove the program first.", claim.label))
+    })
+}
+
+/// Returns the reason when nobody may create, rename, move or delete the entry at `place`.
+pub fn refusal(survey: &Survey, claims: &[Claim], place: &Place) -> Option<String> {
+    let name = place.name();
+    let mut names = place.names();
+    let Some(first) = names.next() else {
+        return Some(format!("{name} is a whole disk."));
+    };
+    let (second, deeper) = (names.next(), names.next().is_some());
+    if first == TRASH {
+        return Some("The Trash is not a folder for other files. Use Put Back.".into());
+    }
+    if listed(&VOLUME_NAMES, first) {
+        return Some(format!("{first} belongs to the disk."));
+    }
+    if first.eq_ignore_ascii_case(PROGRAMS) {
+        let keeps = second.is_none_or(|second| !deeper && listed(&PROGRAM_FOLDERS, second));
+        let home_file = place.names().count() == 3
+            && second.is_some_and(|second| second.eq_ignore_ascii_case(PROGRAM_FOLDERS[0]))
+            && name.len() > 4
+            && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".img");
+        if keeps {
+            return Some(format!("{name} holds the programs of CranOS and their homes."));
+        }
+        if home_file {
+            return Some(format!("{name} is the saved home of a program."));
+        }
+    }
+    for (system, base) in &survey.systems {
+        let holds_system = !base.is_root() && place.holds(base);
+        let entry = if base.holds(place) { place.names().nth(base.names().count()) } else { None };
+        let (known, label): (&[&str], _) = match system {
+            System::Linux => (&LINUX_NAMES, "Linux"),
+            System::Windows => (&WINDOWS_NAMES, "Windows"),
+        };
+        if holds_system || entry.is_some_and(|entry| listed(known, entry)) {
+            return Some(format!("{name} belongs to the installed {label}. Change it there."));
+        }
+        let homes: &[&str] = match system {
+            System::Linux => &["home", "@home"],
+            System::Windows => &["Users"],
+        };
+        if !deeper && listed(homes, first) {
+            return Some(match second {
+                None => format!("{first} holds the home folders of the installed {label}."),
+                Some(person) => format!("{person} is a home folder of the installed {label}."),
+            });
+        }
+        // The other subvolumes of an installed system, like its log and its snapshots.
+        if *system == System::Linux && !base.is_root() && first.starts_with('@') && !listed(homes, first) {
+            return Some(format!("{first} belongs to the installed {label}. Change it there."));
+        }
+    }
+    claimed(claims, place)
+}

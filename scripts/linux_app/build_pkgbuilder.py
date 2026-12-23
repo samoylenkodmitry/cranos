@@ -211,7 +211,7 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         lib64_link = tree / "usr/lib64"
         if not lib64_link.exists() and not lib64_link.is_symlink():
             lib64_link.symlink_to("lib")
-        for script in ("arch_pkg.py", "aur.py", "image_packages.py", "program_icon.py", "build.py",
+        for script in ("arch_pkg.py", "aur.py", "image_packages.py", "program_icon.py", "build.py", "fonts.conf",
                        "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh"):
             src = HERE / script
             if src.is_file():

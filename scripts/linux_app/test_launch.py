@@ -2064,18 +2064,118 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             res = subprocess.run([str(helper), "--wait-socket", str(os.getpid()), str(sock_path), "0"], check=False)
             self.assertEqual(res.returncode, 64)
 
-            # 6. cranos_zygote.c and test_zygote.c compile cleanly under -Werror and pass protocol tests.
+            # 6. cranos_zygote.c and test_zygote.c compile cleanly under -Werror (+FORTIFY=3 on Linux) and pass protocol tests.
+            zyg_cflags = ["-O2", "-Wall", "-Wextra", "-Werror"]
+            if sys.platform == "linux":
+                zyg_cflags.insert(0, "-D_FORTIFY_SOURCE=3")
             zyg = root / "cranos_zygote"
             subprocess.run(
-                ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(HERE / "cranos_zygote.c"), "-ldl", "-o", str(zyg)],
+                ["cc", *zyg_cflags, str(HERE / "cranos_zygote.c"), "-ldl", "-o", str(zyg)],
                 check=True,
             )
             tz = root / "test_zygote"
             subprocess.run(
-                ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(HERE / "test_zygote.c"), "-o", str(tz)],
+                ["cc", *zyg_cflags, str(HERE / "test_zygote.c"), "-o", str(tz)],
                 check=True,
             )
             subprocess.run([str(tz)], check=True)
+
+            # 7. Zygote never arms wl_headless's global CRANOS_OPEN_HANDLER (avoiding empty-inbox
+            #    hypercall polling on shared leases without per-app routing), while chrome children
+            #    get atomic open-file staging + real SingletonSocket second-file handoff.
+            zyg_src = (HERE / "cranos_zygote.c").read_text(encoding="utf-8")
+            self.assertIn('unsetenv("CRANOS_OPEN_HANDLER");', zyg_src)
+            self.assertNotIn('setenv("CRANOS_OPEN_HANDLER", "/tmp/cranos-chrome-open.sh", 1);', zyg_src)
+
+            z_grants = root / "z_grants"
+            z_tmp = root / "z_tmp"
+            z_home = root / "z_home"
+            z_d1 = root / "z_d1"
+            z_d2 = root / "z_d2"
+            for dpath in (z_grants, z_tmp, z_home / "profile", z_d1, z_d2):
+                dpath.mkdir(parents=True, exist_ok=True)
+            zf1 = z_d1 / "doc.txt"
+            zf2 = z_d2 / "doc.txt"
+            zf1.write_bytes(b"zygote-first-body")
+            zf2.write_bytes(b"zygote-second-body")
+
+            # Non-chrome sibling with chrome.sh present gets no handler and creates no handler script.
+            r_other = subprocess.run(
+                [str(tz), "--spawn-open", "keepassxc", str(z_tmp), str(z_grants)],
+                env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(zf1)},
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            self.assertIn("HANDLER=UNSET", r_other.stdout)
+            self.assertFalse((z_tmp / "cranos-chrome-open.sh").exists())
+
+            # Chrome first + second same-basename open preserves first inode and forwards to SingletonSocket.
+            r_c1 = subprocess.run(
+                [str(tz), "--spawn-open", "chrome", str(z_tmp), str(z_grants)],
+                env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(zf1)},
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            c1_map = dict(line.split("=", 1) for line in r_c1.stdout.strip().splitlines())
+            self.assertEqual(c1_map["HANDLER"], "/tmp/cranos-chrome-open.sh")
+            z_staged1 = Path(c1_map["STAGED"])
+            self.assertEqual(z_staged1, z_tmp / "open/doc.txt")
+            z_ino1 = z_staged1.stat().st_ino
+            with z_staged1.open("rb") as held_first:
+                z_sock = z_home / "profile/SingletonSocket"
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as z_srv:
+                    z_srv.bind(str(z_sock))
+                    z_srv.listen(1)
+
+                    r_c2 = subprocess.run(
+                        [str(tz), "--spawn-open", "chrome", str(z_tmp), str(z_grants)],
+                        env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(zf2)},
+                        text=True,
+                        capture_output=True,
+                        check=True,
+                    )
+                    c2_map = dict(line.split("=", 1) for line in r_c2.stdout.strip().splitlines())
+                    z_staged2 = Path(c2_map["STAGED"])
+                    self.assertEqual(z_staged2, z_staged1)
+                    self.assertNotEqual(z_staged2.stat().st_ino, z_ino1)
+                    self.assertEqual(held_first.read(), b"zygote-first-body")
+                    self.assertEqual(z_staged2.read_bytes(), b"zygote-second-body")
+
+                    fwd_log = root / "zyg_chrome_fwd.log"
+                    fake_chrome = root / "zyg_fake_chrome"
+                    fake_chrome.write_text(
+                        f"#!{sys.executable}\n"
+                        "import pathlib, sys\n"
+                        'p = sys.argv[-1].removeprefix("file://")\n'
+                        f"pathlib.Path({str(fwd_log)!r}).write_text(sys.argv[-1] + '|' + pathlib.Path(p).read_text())\n",
+                        encoding="utf-8",
+                    )
+                    fake_chrome.chmod(0o755)
+                    z_handler = z_tmp / "cranos-chrome-open.sh"
+                    chrome_src = (HERE / "chrome.sh").read_text(encoding="utf-8").replace("/mnt/", str(root) + "/")
+                    chrome_src = chrome_src.replace("/dev/dri/renderD128", "/dev/null")
+                    chrome_src = chrome_src.replace("/opt/google/chrome/chrome", str(fake_chrome))
+                    res_warm = subprocess.run(
+                        ["bash", "-c", chrome_src],
+                        env={
+                            "PATH": "/usr/bin:/bin",
+                            "HOME": str(z_home),
+                            "WAYLAND_DISPLAY": "cranos-zygote-0",
+                            "CRANOS_OPEN_FILE": str(z_staged2),
+                            "CRANOS_OPEN_HANDLER": str(z_handler),
+                        },
+                        text=True,
+                        capture_output=True,
+                        check=True,
+                    )
+                    self.assertEqual(res_warm.returncode, 0, res_warm.stderr)
+                    self.assertTrue(z_sock.exists(), "SingletonSocket must stay intact")
+                    self.assertEqual(
+                        fwd_log.read_text(encoding="utf-8"),
+                        f"file://{z_staged2}|zygote-second-body",
+                    )
 
 
 class CranosInitParityTests(unittest.TestCase):
@@ -2101,9 +2201,20 @@ class CranosInitParityTests(unittest.TestCase):
         res = subprocess.run([str(self._bin), "--self-test"], check=True, text=True, capture_output=True)
         self.assertIn("TEST_CRANOS_INIT_SELF_OK", res.stdout)
 
-        # Verify cranos_snap_wait.c prewarms /mnt/cranos_init and marker-gates execution.
+        # Verify cranos_snap_wait.c prewarms /mnt/cranos_init + Venus Wayland runtime libs and marker-gates execution.
         snap_src = (HERE / "cranos_snap_wait.c").read_text(encoding="utf-8")
-        self.assertIn('"/mnt/cranos_init"', snap_src)
+        for expected_prewarm in (
+            '"/mnt/cranos_init"',
+            '"/mnt/venus-output"',
+            '"/usr/share/vulkan/icd.d/virtio_icd.json"',
+            '"/usr/lib/libwayland-server.so.0"',
+            '"/usr/lib/libxkbcommon.so.0"',
+            '"/usr/lib/libvulkan.so.1"',
+            '"/usr/lib/libvulkan_virtio.so"',
+            '"/usr/lib/libdrm.so.2"',
+            '"/usr/lib/libgbm.so.1"',
+        ):
+            self.assertIn(expected_prewarm, snap_src)
         self.assertIn('access("/mnt/cranos_init", X_OK) == 0 && access("/mnt/etc/cran-init-v1", F_OK) == 0', snap_src)
         build_src = (HERE / "build.py").read_text(encoding="utf-8")
         self.assertIn('if b"cran-init-v1" in Path(cranos_init).read_bytes():', build_src)
@@ -2740,6 +2851,22 @@ sys.exit(4)
                     forward_log.read_text(encoding="utf-8"),
                     f"file://{staged2}|second-version-payload",
                 )
+
+            # Symlinked `<tmp>/open` directory MUST fail closed without following the link.
+            sym_tmp = root / "symlink_open_tmp"
+            sym_tmp.mkdir()
+            sym_victim = root / "victim_dir"
+            sym_victim.mkdir()
+            (sym_tmp / "open").symlink_to(sym_victim)
+            r_sym = subprocess.run(
+                [str(self._bin), "--stage-open", str(sym_tmp), str(grants)],
+                env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(f1)},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(r_sym.returncode, 0, r_sym.stdout + r_sym.stderr)
+            self.assertFalse((sym_victim / "report.txt").exists())
 
     def test_web_network_setup_parity_with_launch_sh(self) -> None:
         start = LAUNCH_SH.index("if [[ ${CRANOS_WEB:-0} == 1 || -n ${CRANOS_VR_PORT:-} ]]; then")

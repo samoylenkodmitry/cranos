@@ -235,6 +235,23 @@ fn ec_read_ram(offset: u8) -> Option<u8> {
     Some(unsafe { inb(EC_DATA_PORT) })
 }
 
+/// Asks the controller for its next event. The ACPI standard defines both the bit and the command.
+/// Zero means no event.
+pub fn controller_event() -> Option<u8> {
+    const EVENT_WAITS: u8 = 1 << 5;
+    const QUERY: u8 = 0x84;
+    let status = unsafe { inb(EC_CMD_PORT) };
+    // A port without a device reads as ones.
+    if status == 0xFF || status & EVENT_WAITS == 0 || !ec_wait_ibf_clear() {
+        return None;
+    }
+    unsafe { outb(EC_CMD_PORT, QUERY) };
+    if !ec_wait_ibf_clear() || !ec_wait_obf_set() {
+        return None;
+    }
+    Some(unsafe { inb(EC_DATA_PORT) }).filter(|event| *event != 0)
+}
+
 /// Reads live GPU1 temperature from Clevo NH5xAx EC via ACPI `0x64` (`Fan2Info`) sequence:
 /// `FDAT = 0x00; FCMD = 0xC0 -> read (FDAT, FBUF, FBF1); FCMD = 0x00`.
 fn read_clevo_ec_gpu_temp_c() -> Option<u8> {

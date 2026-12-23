@@ -61,6 +61,13 @@ pub fn set(percent: u8) {
     }
 }
 
+/// A brightness key. Returns the new value.
+pub fn step(brighter: bool) -> Option<u8> {
+    let next = cranos_runtime::brightness::step(percent()?, brighter);
+    set(next);
+    Some(next)
+}
+
 /// Works on the last order. `wanted`: a person looks at the brightness. The first look asks the GPU, so
 /// a start of the computer does not touch the mailbox. Returns true when the desktop shows a new value.
 pub fn poll(now_ns: u64, wanted: bool) -> bool {

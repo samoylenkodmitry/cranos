@@ -1,5 +1,6 @@
 #![no_std]
 extern crate alloc;
+pub mod acpi_events;
 pub mod acpi_fields;
 pub mod acpi_sleep;
 pub mod ap_service;

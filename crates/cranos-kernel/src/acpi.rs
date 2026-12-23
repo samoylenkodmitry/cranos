@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use cranos_runtime::acpi_sleep::{
-    ACPI_MODE, PowerPorts, SleepType, WAKE_STATUS, find_s5, power_ports, sleep_writes,
+    ACPI_MODE, PowerPorts, SleepType, WAKE_STATUS, find_s5, sleep_writes,
 };
 
 use crate::kprintln;
@@ -226,9 +226,31 @@ pub fn code_tables() -> Vec<Vec<u8>> {
     tables
 }
 
+/// The power registers of this computer.
+pub fn power_ports() -> Option<PowerPorts> {
+    cranos_runtime::acpi_sleep::power_ports(&find_table_bytes(b"FACP")?)
+}
+
+/// The firmware leaves the power events to CranOS from now on. Returns false when it refuses.
+pub fn enter_acpi_mode(ports: PowerPorts) -> bool {
+    let is_on = || unsafe { inw(ports.control_a) } & ACPI_MODE != 0;
+    if is_on() {
+        return true;
+    }
+    let Some((port, value)) = ports.enable else { return false };
+    unsafe { outb(port, value) };
+    for _ in 0..3000 {
+        if is_on() {
+            return true;
+        }
+        crate::cpu::busy_wait_us(1000);
+    }
+    false
+}
+
 /// Returns `None` when CranOS cannot turn this computer off.
 pub fn power_off_plan() -> Option<PowerOff> {
-    let ports = power_ports(&find_table_bytes(b"FACP")?)?;
+    let ports = power_ports()?;
     match find_s5(code_tables().iter().map(Vec::as_slice)) {
         Ok(sleep) => Some(PowerOff { ports, sleep }),
         Err(why) => {
@@ -243,17 +265,7 @@ pub fn power_off(plan: PowerOff) {
     let PowerOff { ports, sleep } = plan;
     unsafe {
         core::arch::asm!("cli", options(nomem, nostack));
-        if inw(ports.control_a) & ACPI_MODE == 0
-            && let Some((port, value)) = ports.enable
-        {
-            outb(port, value);
-            for _ in 0..3000 {
-                if inw(ports.control_a) & ACPI_MODE != 0 {
-                    break;
-                }
-                crate::cpu::busy_wait_us(1000);
-            }
-        }
+        enter_acpi_mode(ports);
         for status in [ports.status_a, ports.status_b].into_iter().flatten() {
             outw(status, WAKE_STATUS);
         }

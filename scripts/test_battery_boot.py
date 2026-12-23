@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Boot CranOS with the firmware names of a laptop battery and change the battery while it runs.
+"""Boot CranOS with the firmware names of a laptop battery and change the battery while it runs. Then
+press the power button.
 
 QEMU gets one more ACPI table. It names the registers of the controller in a window of memory. This
 window is a file, so the test plays the controller. No program needs KVM here."""
@@ -11,7 +12,9 @@ import time
 
 from cranos_ctl import CranosClient
 from make_usb_image import build_image
+from test_driver_boot import qmp_exec
 from test_rust_app import Desktop
+from test_shell_boot import turns_off
 from test_task_boot import probe
 
 WINDOW = 0x2_0000_0000
@@ -50,7 +53,7 @@ class Controller:
             file.write(window)
 
 
-def exercise(client, controller, capture):
+def exercise(client, controller, qmp, log, capture):
     d = Desktop(client, capture)
 
     def supply(label, ready):
@@ -86,6 +89,18 @@ def exercise(client, controller, capture):
     assert not d.controls(tag="bar:battery")
     print("PASS the desktop shows the battery and warns before it is empty", flush=True)
 
+    # The button asks like the menu. It does not turn the computer off by itself.
+    qmp_exec(qmp, "system_powerdown")
+    d.control(tag="restart:confirm", label="Shut Down", reachable=True)
+    d.screen("power-button")
+    d.press(tag="restart:cancel")
+    time.sleep(1)
+    assert not d.controls(tag="restart:confirm")
+    qmp_exec(qmp, "system_powerdown")
+    point = d.center(d.control(tag="restart:confirm", clickable=True))
+    turns_off(client, log, lambda: d.click(point))
+    print("PASS the power button asks and then turns the computer off", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -99,14 +114,16 @@ def main():
         table, controller = tmp / "battery.aml", Controller(tmp / "controller")
         table.write_bytes(firmware_table())
         controller.set(PRESENT, 1, 1000, 1250)
-        image = tmp / "esp.img"
+        image, qmp = tmp / "esp.img", tmp / "power.qmp"
         build_image(str(args.efi), str(image), None,
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         probe(tmp, image, virtual_clock=True,
               extra_devices=("-m", "slots=1,maxmem=16G", "-acpitable", f"file={table}",
                              "-object", f"memory-backend-file,id=ec,size={SIZE},mem-path={controller.path},share=on",
-                             "-device", f"pc-dimm,memdev=ec,addr={WINDOW:#x}"),
-              exercise=lambda port: exercise(CranosClient("127.0.0.1", port), controller, args.capture))
+                             "-device", f"pc-dimm,memdev=ec,addr={WINDOW:#x}",
+                             "-qmp", f"unix:{qmp},server=on,wait=off"),
+              exercise=lambda port: exercise(CranosClient("127.0.0.1", port), controller, qmp,
+                                             tmp / "serial.log", args.capture))
 
 
 if __name__ == "__main__":

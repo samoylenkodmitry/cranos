@@ -132,7 +132,7 @@ fn fields_at(code: &[u8]) -> Option<(Name, Vec<(Name, Register)>)> {
 }
 
 /// Returns the last part of a name with its path, and the number of its bytes.
-fn name(code: &[u8]) -> Option<(Name, usize)> {
+pub(crate) fn name(code: &[u8]) -> Option<(Name, usize)> {
     let path = code.iter().take_while(|byte| matches!(byte, b'\\' | b'^')).count();
     let (skip, parts) = match *code.get(path)? {
         0x2E => (1, 2),

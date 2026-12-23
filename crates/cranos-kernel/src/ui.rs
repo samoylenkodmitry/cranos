@@ -112,7 +112,8 @@ pub enum UiAction {
     InstallerSelect(String, crate::app_installer::PackageSource),
     InstallerToggleOption(&'static str),
     InstallerSetTargetContainer(Option<String>),
-    InstallerInstall,
+    /// See [`crate::app_installer::install_selected`].
+    InstallerInstall { confirmed: bool },
     InstallerCancel(u64),
     InstallerRescan,
     RefreshVrMenu,

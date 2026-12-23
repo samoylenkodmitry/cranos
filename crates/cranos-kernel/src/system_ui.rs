@@ -1570,6 +1570,18 @@ fn package_details(name: &str, state: &Rc<InstallerSnapshot>, shared: &Shared) {
             joined.is_some(),
             state.install_block_reason.is_some(),
         );
+        if let Some(target) = joined.as_ref().filter(|_| state.asks_target && !busy) {
+            let package = state.selected_pkg.as_deref().unwrap_or_default();
+            rows.note(crate::app_installer::target_question(package, target));
+            let into = format!("Install Into {}", target.label);
+            rows.row("", "", move || {
+                let install = act(&sh2, UiAction::InstallerInstall { confirmed: true });
+                PushButton("installer:into".into(), into.clone(), ButtonKind::Normal, !blocked, install);
+                let new = act(&sh2, UiAction::InstallerSetTargetContainer(None));
+                PushButton("installer:new".into(), "Use a New Container".into(), ButtonKind::Primary, true, new);
+            });
+            return;
+        }
         rows.row("", "", move || {
             let label = match (busy, joins) {
                 (true, _) => "Installing",
@@ -1581,7 +1593,7 @@ fn package_details(name: &str, state: &Rc<InstallerSnapshot>, shared: &Shared) {
                 label.into(),
                 ButtonKind::Primary,
                 !busy && !blocked,
-                act(&sh2, UiAction::InstallerInstall),
+                act(&sh2, UiAction::InstallerInstall { confirmed: false }),
             );
         });
     });

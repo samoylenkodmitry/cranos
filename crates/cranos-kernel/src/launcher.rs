@@ -8,6 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use cranos_runtime::system_config::{BootApp, container_key};
+use cranos_runtime::text_edit::{EditKey, TextEdit};
 use cranos_shell::controls::Action;
 use cranos_shell::icons::AppIcon;
 use cranos_shell::launcher::{
@@ -23,7 +24,6 @@ use crate::system_config::ConfigChange;
 use crate::system_ui::SystemTab;
 use crate::ui::{UiAction, UiShared};
 
-const QUERY_LIMIT: usize = 120;
 const APPLICATIONS: &str = "Applications";
 const SYSTEM: &str = "CranOS";
 
@@ -31,6 +31,7 @@ const SYSTEM: &str = "CranOS";
 #[derive(Clone, Debug, Default)]
 pub struct LauncherState {
     pub query: String,
+    pub edit: TextEdit,
     /// Place in the visible items.
     pub selected: Option<usize>,
     /// Tag of the item with an open menu and the place of the pointer.
@@ -225,7 +226,7 @@ fn visible(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Boar
 }
 
 /// Gives a key to the open launcher. Returns false when the key belongs to somebody else.
-pub fn key(shared: &Shared, key: KeyCode, ctrl: bool, alt: bool) -> bool {
+pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) -> bool {
     if alt {
         return false;
     }
@@ -237,7 +238,21 @@ pub fn key(shared: &Shared, key: KeyCode, ctrl: bool, alt: bool) -> bool {
         let mut next = state.clone();
         let mut open = None;
         let mut close = false;
+        // The arrow keys go to the applications. With Shift they select a part of the text.
+        let edit_key = crate::fields::edit_key(key).filter(|key| match key {
+            EditKey::Left | EditKey::Right => shift,
+            EditKey::Backspace => !ctrl,
+            EditKey::Enter | EditKey::Up | EditKey::Down => false,
+            _ => true,
+        });
         match key {
+            _ if let Some(key) = edit_key => {
+                let mut query = next.query.clone();
+                crate::fields::press(&mut query, &mut next.edit, key, shift, ctrl, crate::fields::LINE);
+                if query != next.query {
+                    next.set_query(query);
+                }
+            }
             KeyCode::Escape if next.menu.is_some() => next.menu = None,
             KeyCode::Escape if !next.query.is_empty() => next.set_query(String::new()),
             KeyCode::Escape => close = true,
@@ -245,20 +260,7 @@ pub fn key(shared: &Shared, key: KeyCode, ctrl: bool, alt: bool) -> bool {
                 let (items, _) = visible(shared, &s, &next.query);
                 open = next.selected.and_then(|at| items.get(at)).map(|item| item.open.clone());
             }
-            KeyCode::Backspace => {
-                let mut query = next.query.clone();
-                if ctrl {
-                    query.clear();
-                } else {
-                    query.pop();
-                }
-                next.set_query(query);
-            }
-            KeyCode::Char(c) if !ctrl => {
-                if next.query.chars().count() < QUERY_LIMIT {
-                    next.set_query(format!("{}{c}", next.query));
-                }
-            }
+            KeyCode::Backspace => next.set_query(String::new()),
             KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Tab => {
                 let step = match key {
                     KeyCode::Left => Step::Left,
@@ -270,12 +272,7 @@ pub fn key(shared: &Shared, key: KeyCode, ctrl: bool, alt: bool) -> bool {
                 next.selected = board.step(next.selected, step);
                 next.menu = None;
             }
-            KeyCode::Char(_)
-            | KeyCode::Delete
-            | KeyCode::Home
-            | KeyCode::End
-            | KeyCode::PageUp
-            | KeyCode::PageDown => {}
+            KeyCode::PageUp | KeyCode::PageDown => {}
             // The function keys keep their work.
             _ => return false,
         }
@@ -335,6 +332,7 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
     };
     let panel = Launcher {
         query: state.query,
+        edit: state.edit,
         items,
         board,
         selected: state.selected,

@@ -1,4 +1,4 @@
-//! Callbacks and pop-up menus that the windows of the desktop share.
+//! Callbacks, pop-up menus and texts that the windows of the desktop share.
 
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -13,6 +13,11 @@ use crate::desktop::{ChoiceMenu, InputTarget};
 use crate::ui::{UiAction, UiShared};
 
 pub type Shared = Rc<RefCell<UiShared>>;
+
+/// Number with its noun, like "1 item" or "3 items".
+pub fn counted(number: usize, one: &str, many: &str) -> String {
+    format!("{number} {}", if number == 1 { one } else { many })
+}
 
 /// Callback that hands one action to the desktop.
 pub fn act(shared: &Shared, action: UiAction) -> impl Fn() + 'static {

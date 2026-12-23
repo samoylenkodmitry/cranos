@@ -14,8 +14,8 @@ fn utc(year: i32, month: u8, day: u8, hour: i64, minute: i64) -> i64 {
 fn the_clock_changes_at_the_right_second() {
     // Zone, first second of the new offset in UTC, offset before and after in minutes.
     for (name, at, before, after) in [
-        ("Europe/Berlin", utc(2027, 3, 28, 1, 0), 60, 120),
-        ("Europe/Berlin", utc(2027, 10, 31, 1, 0), 120, 60),
+        ("Europe/Paris", utc(2027, 3, 28, 1, 0), 60, 120),
+        ("Europe/Paris", utc(2027, 10, 31, 1, 0), 120, 60),
         ("Europe/London", utc(2027, 3, 28, 1, 0), 0, 60),
         ("Europe/Kyiv", utc(2027, 10, 31, 1, 0), 180, 120),
         ("America/New_York", utc(2027, 3, 14, 7, 0), -300, -240),

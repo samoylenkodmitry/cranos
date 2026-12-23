@@ -53,7 +53,7 @@ pub fn clock_text() -> String {
     format!("{}   {}{utc}", now.short_date(), system_config::time().clock.time(&now))
 }
 
-/// City and offset, as in `Berlin, UTC+1`.
+/// City and offset, as in `Tokyo, UTC+9`.
 pub fn zone_text() -> String {
     let zone = zone();
     match offset_text(zone.offset(unix_now().unwrap_or(0))) {

@@ -22,7 +22,7 @@ fn until(name: &str) -> Option<(i64, &'static str)> {
     })
 }
 
-/// Zone of the table, like `Europe/Berlin`.
+/// Zone of the table, like `Asia/Tokyo`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Zone {
     name: &'static str,
@@ -55,7 +55,7 @@ impl Zone {
         self.name
     }
 
-    /// Part of the name before the city, like `Europe`.
+    /// Part of the name before the city, like `Asia`.
     pub fn region(self) -> &'static str {
         self.name.split('/').next().unwrap_or(self.name)
     }
@@ -150,7 +150,7 @@ pub struct Rule {
 const DAY: i64 = 86_400;
 
 impl Rule {
-    /// Reads the form of the POSIX variable TZ, like `CET-1CEST,M3.5.0,M10.5.0/3`.
+    /// Reads the form of the POSIX variable TZ, like `EST5EDT,M3.2.0,M11.1.0`.
     pub fn parse(text: &str) -> Option<Self> {
         let rest = after_name(text)?;
         let (west, rest) = time(rest)?;

@@ -369,8 +369,8 @@ fn Desktop() {
 #[composable]
 fn ClockAndCalendar() {
     let p = palette();
-    let berlin = Zone::find("Europe/Berlin").expect("zone");
-    let now = DateTime::local(1_798_015_260, berlin);
+    let lisbon = Zone::find("Europe/Lisbon").expect("zone");
+    let now = DateTime::local(1_798_018_860, lisbon);
     Backdrop();
     place(0.0, 0.0, move || {
         Row(
@@ -391,7 +391,7 @@ fn ClockAndCalendar() {
     place(W as f32 - calendar::WIDTH - 6.0, 36.0, move || {
         let size = Modifier::empty().size_points(calendar::WIDTH, calendar::HEIGHT);
         Box(panel(size, radius::PANEL).rounded_corners(radius::PANEL), BoxSpec::default(), move || {
-            calendar::Calendar(now, "Berlin, UTC+1".into(), now.month(), |_| {}, none);
+            calendar::Calendar(now, "Lisbon, UTC".into(), now.month(), |_| {}, none);
         });
     });
 }

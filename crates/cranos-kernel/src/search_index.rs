@@ -210,12 +210,13 @@ fn join_path(dir: &str, name: &str) -> String {
     }
 }
 
-/// Walks `root` on mounted `ext4` (e.g. `/etc`, `/home/s/develop`) or `NTFS` (`/ntfs0/...`)
+/// Walks `root` on a mounted volume (e.g. `/etc`, `/ntfs0/...`, `/esp0`, `/ram`)
 /// and replaces the RAM-resident trigram + BM25 search index.
 pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexStats, String> {
     let t0 = cpu::now_nanos();
     let root_norm = if root.trim().is_empty() { "/" } else { root.trim() };
     let is_ntfs = root_norm.starts_with("/ntfs");
+    let is_other = ["/esp", "/data", "/ram", "/exfat", "/iso"].iter().any(|volume| root_norm.starts_with(volume));
     let max_docs = max_files.clamp(1, 32_000);
     let max_bytes = max_mb.clamp(1, 512) * 1024 * 1024;
 
@@ -245,6 +246,10 @@ pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexS
         let listed: Result<Vec<(String, bool, u64)>, &'static str> = if is_ntfs {
             ntfs::list_dir(&dir)
                 .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+        } else if is_other {
+            crate::desktop::list_any_dir(&dir)
+                .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
+                .map_err(|_| "the folder has no list")
         } else {
             ext4::list_dir(&dir)
                 .map(|v| v.into_iter().map(|e| (e.name, e.is_dir, e.size)).collect())
@@ -271,12 +276,7 @@ pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexS
                 idx.skipped += 1;
                 continue;
             }
-            let read_res = if is_ntfs {
-                ntfs::read_file_range(&child, 0, size as usize)
-            } else {
-                ext4::read_file_range(&child, 0, size as usize)
-            };
-            let Ok((raw, _)) = read_res else {
+            let Ok((raw, _)) = crate::desktop::read_any_bytes(&child, size as usize) else {
                 idx.skipped += 1;
                 continue;
             };

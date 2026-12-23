@@ -4567,11 +4567,7 @@ fn kernel_main(
                             s.desktop.active_input,
                         )
                     };
-                    let in_triage_text = in_triage
-                        && matches!(
-                            active_input,
-                            desktop::InputTarget::WifiSsid | desktop::InputTarget::WifiPassphrase
-                        );
+                    let in_triage_text = in_triage && active_input != desktop::InputTarget::None;
                     match key {
                         KeyCode::F9 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);

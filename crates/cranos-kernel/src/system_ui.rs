@@ -1238,7 +1238,8 @@ fn installer_page(props: &SystemViewProps, shared: &Shared) {
     if state.results.is_empty() {
         return;
     }
-    SectionTitle(format!("Results ({})", state.results.len()));
+    let first = state.query.is_empty();
+    SectionTitle(if first { "Suggestions".into() } else { format!("Results ({})", state.results.len()) });
     let (state, sh) = (Rc::clone(state), Rc::clone(shared));
     Group(move || {
         let rows = Rows::default();

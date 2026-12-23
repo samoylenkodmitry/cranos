@@ -164,11 +164,11 @@ impl AppId {
         match self {
             Self::Chat => InputTarget::ChatDraft,
             Self::Kiwix => InputTarget::KiwixQuery,
-            Self::Files => InputTarget::FilesSearch,
             Self::Editor => InputTarget::EditorBody,
             Self::Web => InputTarget::WebQuery,
             Self::Terminal => InputTarget::TerminalCmd,
-            Self::Models | Self::Triage | Self::Guest | Self::ComposeApp | Self::CranVr => {
+            // The list of Files has the keyboard. Ctrl+F or a click starts a search.
+            Self::Files | Self::Models | Self::Triage | Self::Guest | Self::ComposeApp | Self::CranVr => {
                 InputTarget::None
             }
         }

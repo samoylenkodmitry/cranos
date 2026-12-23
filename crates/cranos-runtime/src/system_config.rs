@@ -15,6 +15,7 @@ use crate::hotkeys::{
 use crate::intent::{IntentBinding, IntentTarget, IntentVerb, MAX_INTENT_BINDINGS, MediaType};
 use crate::linux_app::{Entry, OpenVrRuntime};
 use crate::render::Backend;
+use crate::time_zone::{ClockStyle, TimeConfig, Zone};
 use crate::vr_bus::Codec;
 use crate::vr_presentation::{
     BITRATE_PRESETS_MBPS, REFRESH_PRESETS, SCALE_PRESETS, StreamPreferences,
@@ -321,6 +322,7 @@ pub struct SystemConfig {
     pub vr: VrConfig,
     pub audio: AudioConfig,
     pub look: DesktopLook,
+    pub time: TimeConfig,
     pub containers: Vec<ContainerPref>,
     pub intents: Vec<IntentBinding>,
     pub boot_apps: Vec<BootApp>,
@@ -579,6 +581,17 @@ impl SystemConfig {
         });
     }
 
+    /// Sets the time zone. Without a zone the system looks for one on the disks.
+    pub fn set_zone(&mut self, zone: Option<Zone>) {
+        self.time.zone = zone;
+        self.unknown.retain(|line| !line.trim_start().starts_with("time.zone="));
+    }
+
+    pub fn set_clock(&mut self, clock: ClockStyle) {
+        self.time.clock = clock;
+        self.unknown.retain(|line| !line.trim_start().starts_with("time.clock="));
+    }
+
     pub fn set_boot_on_start(&mut self, app: BootApp, enabled: bool) -> Result<bool, &'static str> {
         if let BootApp::Container(ref key) = app
             && !valid_container_key(key)
@@ -679,6 +692,12 @@ impl SystemConfig {
         }
         if self.look.accent != usual.accent {
             body.push_str(&format!("desktop.accent={}\n", self.look.accent.as_str()));
+        }
+        if let Some(zone) = self.time.zone {
+            body.push_str(&format!("time.zone={}\n", zone.name()));
+        }
+        if self.time.clock != ClockStyle::default() {
+            body.push_str(&format!("time.clock={}\n", self.time.clock.as_str()));
         }
         for (i, pref) in self.containers.iter().enumerate() {
             if !valid_container_key(&pref.key) {
@@ -838,6 +857,16 @@ impl SystemConfig {
                 "desktop.accent" => {
                     cfg.look.accent = Accent::parse(value).ok_or("invalid desktop.accent")?;
                 }
+                // The list of zones changes with each release. A zone from another release must not
+                // cost the other settings.
+                "time.zone" => match Zone::find(value) {
+                    Some(zone) => cfg.time.zone = Some(zone),
+                    None => cfg.unknown.push(String::from(raw_line)),
+                },
+                "time.clock" => match ClockStyle::parse(value) {
+                    Some(clock) => cfg.time.clock = clock,
+                    None => cfg.unknown.push(String::from(raw_line)),
+                },
                 "audio.volume_pct" => {
                     cfg.audio.volume_pct =
                         value.parse().map_err(|_| "invalid audio.volume_pct")?;

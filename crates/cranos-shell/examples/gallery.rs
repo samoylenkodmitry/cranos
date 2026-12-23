@@ -5,6 +5,8 @@ use std::io::Write;
 use std::rc::Rc;
 
 use cranos_shell::chrome::{Bar, FramedBody, LightActions};
+use cranos_runtime::time_zone::{ClockStyle, DateTime, Zone};
+use cranos_shell::calendar;
 use cranos_shell::controls::*;
 use cranos_shell::document::{CodeActions, Document};
 use cranos_runtime::file_ops::edit::NameEdit;
@@ -351,7 +353,7 @@ fn Desktop() {
                 for s in [Symbol::Clipboard, Symbol::Speaker, Symbol::Ethernet, Symbol::Search, Symbol::Controls] {
                     BarSymbol(String::new(), "x".into(), s, None, String::new(), false, false, none);
                 }
-                BarText(String::new(), "Wed Dec 23  09:41".into(), false, false, false, none);
+                BarText(String::new(), "Wed Dec 23   09:41".into(), false, false, false, none);
             },
         );
     });
@@ -436,6 +438,37 @@ fn Desktop() {
     ];
     let width = dock_width(8, 1);
     place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), HoverSink::new(|_, _| {})));
+}
+
+/// The menu bar with its calendar.
+#[composable]
+fn ClockAndCalendar() {
+    let p = palette();
+    let tokyo = Zone::find("Asia/Tokyo").expect("zone");
+    let now = DateTime::local(1_797_986_460, tokyo);
+    Backdrop();
+    place(0.0, 0.0, move || {
+        Row(
+            Modifier::empty().size_points(W as f32, 30.0).background(p.menu_bar).padding_symmetric(space::S, 0.0),
+            RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
+            move || {
+                BarSymbol(String::new(), "System".into(), Symbol::Logo, None, String::new(), false, false, none);
+                BarText(String::new(), "Files".into(), true, false, false, none);
+                Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
+                for s in [Symbol::Clipboard, Symbol::Speaker, Symbol::Ethernet, Symbol::Controls] {
+                    BarSymbol(String::new(), "x".into(), s, None, String::new(), false, false, none);
+                }
+                let clock = format!("{}   {}", now.short_date(), ClockStyle::Hours24.time(&now));
+                BarText(String::new(), clock, false, true, false, none);
+            },
+        );
+    });
+    place(W as f32 - calendar::WIDTH - 6.0, 36.0, move || {
+        let size = Modifier::empty().size_points(calendar::WIDTH, calendar::HEIGHT);
+        Box(panel(size, radius::PANEL).rounded_corners(radius::PANEL), BoxSpec::default(), move || {
+            calendar::Calendar(now, "Tokyo, UTC+9".into(), now.month(), |_| {}, none);
+        });
+    });
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -538,6 +571,9 @@ fn main() {
         });
         save(folder.join(format!("search-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch("c"));
+        });
+        save(folder.join(format!("calendar-{}.png", look.as_str())), || {
+            Box(Modifier::empty().fill_max_size(), BoxSpec::default(), ClockAndCalendar);
         });
         save(folder.join(format!("desktop-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Desktop());

@@ -74,7 +74,7 @@ fn volume(name: &str, fs: FsKind) -> Volume {
 
 impl Fake {
     fn new(files: &[&str]) -> Self {
-        let mut tree: Tree = ["/vol0", "/vol1", "/ntfs0", "/ntfs1"].map(|root| (root.into(), Node::Folder)).into();
+        let mut tree: Tree = ["/vol0", "/vol1", "/ntfs0", "/ntfs1", "/btrfs0"].map(|root| (root.into(), Node::Folder)).into();
         for file in files {
             add(&mut tree, file);
         }
@@ -85,6 +85,7 @@ impl Fake {
                 volume("vol1", FsKind::Ext4),
                 volume("ntfs0", FsKind::Ntfs),
                 volume("ntfs1", FsKind::Ntfs),
+                volume("btrfs0", FsKind::Btrfs),
             ],
             claims: Vec::new(),
         }
@@ -193,6 +194,10 @@ impl State {
             }
             if self.tree.contains_key(&to) {
                 return Err(STATUS_EEXIST);
+            }
+            // The folder `part` is a file system of its own.
+            if from.contains("/part/") != to.contains("/part/") {
+                return Err(STATUS_EXDEV);
             }
             if to.starts_with(&format!("{from}/")) {
                 return Err(STATUS_EINVAL);
@@ -495,6 +500,32 @@ fn an_item_with_a_path_that_is_too_long_stays_complete() {
     assert!(error.contains("too long") && error.contains("1 of 2 items are deleted"), "{error}");
     assert_eq!(fake.text("/vol0/.Trash-0/files/deep/a"), "/vol0/.Trash-0/files/deep/a");
     assert!(!fake.tree().contains_key("/vol0/.Trash-0/files/z"));
+}
+
+#[test]
+fn an_empty_trash_names_the_items_that_stay() {
+    let files: Vec<String> = (0..5).map(|i| format!("/vol0/.Trash-0/files/used {i}/x")).collect();
+    let mut paths: Vec<&str> = files.iter().map(String::as_str).collect();
+    paths.push("/vol0/.Trash-0/files/free");
+    let mut fake = Fake::new(&paths);
+    for file in &files {
+        fake = fake.claim(file, true);
+    }
+    let error = fake.run(empty_trash("vol0")).unwrap_err();
+    for part in ["used 0 stays. Editor runs", "used 1 stays.", "used 2 stays.", "And 2 more.", "1 of 6 items are deleted"] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert!(!error.contains("used 3"), "{error}");
+    assert_eq!(files.iter().filter(|file| fake.tree().contains_key(*file)).count(), 5);
+}
+
+#[test]
+fn a_disk_with_snapshots_keeps_its_trash() {
+    let fake = Fake::new(&["/btrfs0/a/snapshot/x"]);
+    fake.run(trash(&fake, &["/btrfs0/a"])).unwrap();
+    let before = fake.tree();
+    assert!(fake.run(empty_trash("btrfs0")).unwrap_err().contains("snapshot"));
+    assert_eq!(fake.tree(), before);
 }
 
 #[test]
@@ -841,7 +872,7 @@ fn an_empty_trash_keeps_programs_from_another_desktop() {
             ("/vol0/.Trash-0/info/thing.trashinfo".into(), Node::File(text, true)),
         ]);
         let error = fake.run(empty_trash("vol0")).unwrap_err();
-        assert_eq!(error, "thing holds programs of CranOS. Put it back. (1 of 2 items are deleted)", "{old}/{item}");
+        assert_eq!(error, "thing stays. It holds programs of CranOS. Put it back. (1 of 2 items are deleted)", "{old}/{item}");
         assert!(!fake.tree().contains_key("/vol0/.Trash-0/files/a.txt"));
         fake.run(put_back(&fake, "thing")).unwrap();
         for file in &files {
@@ -1098,6 +1129,23 @@ fn typing_replaces_the_name_and_keeps_the_extension() {
 fn transfer(fake: &Fake, way: Way, paths: &[&str], to: &str, clash: Option<Clash>) -> Change {
     let tree = fake.tree();
     Change::Transfer { items: paths.iter().map(|path| seen(&tree, path)).collect(), to: place(to), way, clash, date: DATE.into() }
+}
+
+#[test]
+fn a_move_deletes_no_folder_that_can_hold_a_snapshot() {
+    let fake = Fake::new(&["/btrfs0/a/snapshot/x", "/btrfs0/part/b/y", "/btrfs0/part/z", "/btrfs0/w", "/vol0/part/c/v", "/vol0/keep"]);
+    let before = fake.tree();
+    for (path, to) in [("/btrfs0/a", "/vol0"), ("/btrfs0/part/b", "/btrfs0")] {
+        let error = fake.run(transfer(&fake, Way::Move, &[path], to, None)).unwrap_err();
+        assert!(error.contains("Copy it instead"), "{path}: {error}");
+        assert_eq!(fake.tree(), before, "{path}");
+    }
+    // Files and the folders of other disks still move.
+    for (path, to) in [("/btrfs0/w", "/vol0"), ("/btrfs0/part/z", "/btrfs0"), ("/vol0/part/c", "/vol0")] {
+        fake.run(transfer(&fake, Way::Move, &[path], to, None)).unwrap();
+        assert!(!fake.tree().contains_key(path), "{path}");
+    }
+    assert!(fake.tree().contains_key("/vol0/c/v") && fake.tree().contains_key("/btrfs0/z") && fake.tree().contains_key("/vol0/w"));
 }
 
 /// Everything below a folder without the path of the folder.

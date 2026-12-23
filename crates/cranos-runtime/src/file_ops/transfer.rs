@@ -158,6 +158,9 @@ impl<S: Storage> Disk<'_, S> {
                     return Err(Fault::Refused(format!("{name} is in this folder already")));
                 }
                 self.check(source, place)?;
+                if vol != job.to.vol() {
+                    self.check_snapshots(source, place).await?;
+                }
             }
             check_name(survey.windows_names(), name)?;
             self.check_new(survey, &job.to.child(name))?;
@@ -172,6 +175,14 @@ impl<S: Storage> Disk<'_, S> {
             return Err(Fault::Refused(format!("The disk has too little space. It needs {} MB more.", (bytes - free).div_ceil(1_000_000))));
         }
         Ok((here, bytes))
+    }
+
+    /// The delete after a copy must not go into another file system below the folder.
+    async fn check_snapshots(&self, source: &Survey, place: &Place) -> Result<(), Fault> {
+        if source.snapshots() && self.stat(place).await?.is_dir {
+            return Err(Fault::Refused("A folder on a Btrfs disk can hold a snapshot, so Files does not delete it after a copy. Copy it instead.".into()));
+        }
+        Ok(())
     }
 
     /// Adds the sizes of all files below a place.
@@ -226,7 +237,7 @@ impl<S: Storage> Disk<'_, S> {
             if from.vol() == job.to.vol() {
                 match self.give_name(survey, from, job, item, old.as_ref()).await {
                     // Two parts of one volume can be file systems of their own, like in Btrfs.
-                    Err(Fault::Status(STATUS_EXDEV)) => {}
+                    Err(Fault::Status(STATUS_EXDEV)) => self.check_snapshots(source, from).await?,
                     Ok(place) => {
                         self.sync_parent(from).await?;
                         return Ok(place);

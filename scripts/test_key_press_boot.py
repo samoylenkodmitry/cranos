@@ -50,9 +50,10 @@ def exercise(port, capture):
             key("Tab")
             key("Enter")
             time.sleep(1)
-            if page() != before:
+            if (after := page()) != before:
                 d.screen("keys-ring")
-                return control
+                print(f"  step {control} changed {[c for c in after if c not in before][:3] or 'the window'}", flush=True)
+                return
         raise AssertionError("Return does not press the control with the ring")
 
     def without_ring():

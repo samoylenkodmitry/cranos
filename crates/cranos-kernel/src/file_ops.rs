@@ -15,6 +15,7 @@ use cranos_runtime::file_ops::rules::{self, Access, Hiberfile, Partition};
 use cranos_runtime::file_ops::{self as ops, Ask, Change, Claim, Done, Fault, Place, Progress, Request, Storage, Survey, Volume};
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::storage_service::FsKind;
+use cranos_runtime::time_zone::DateTime;
 use cranos_runtime::app_model::DEFAULT_WIN11_IMAGE_PATH;
 use cranos_runtime::vfs_bridge::{STATUS_EROFS, STATUS_OK};
 
@@ -403,26 +404,27 @@ pub fn closed(vol: &str) -> Option<String> {
     }
 }
 
-/// Reason why nobody can rename or move one of these items, as far as CranOS knows it now.
+/// Reason why nobody can rename or move one of these items, as far as CranOS knows it now. Before the
+/// first look at a volume only an installed system on it is unknown.
 pub fn refusal(places: &[Place]) -> Option<String> {
     let first = places.first()?;
-    let survey = known(first.vol())?;
+    let survey = known(first.vol()).unwrap_or_default();
     let claims = claims();
     places.iter().find_map(|place| rules::refusal(&survey, &claims, place))
 }
 
 /// Reason why nobody can make an entry in this folder.
 pub fn refuses_new(folder: &Place) -> Option<String> {
-    rules::refuses_new(&known(folder.vol())?, folder)
+    rules::refuses_new(&known(folder.vol()).unwrap_or_default(), folder)
 }
 
 fn known(vol: &str) -> Option<Survey> {
     WORK.lock().known.iter().find(|known| known.vol == vol)?.survey.clone().ok()
 }
 
-/// Time for the Trash.
+/// Local time for the Trash, as other Linux desktops write it.
 pub fn date() -> String {
-    let now = crate::power::rtc_utc();
+    let now = crate::local_time::now().unwrap_or_else(|| DateTime::from_unix(0));
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", now.year, now.month, now.day, now.hour, now.minute, now.second)
 }
 

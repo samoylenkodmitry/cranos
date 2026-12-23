@@ -93,6 +93,11 @@ def exercise(port, capture):
     wait(lambda: "files:menu:open" in shown(), "the menu has no Open")
     row = shown()["files:menu:open"]
     assert abs(row["x"] - point[0]) < 40 and 0 <= row["y"] - point[1] < 40, (point, row)
+    # Return and Space do not reach the list behind the menu.
+    for code in ("Enter", " "):
+        key(code)
+        time.sleep(1)
+        assert "files:menu:open" in shown() and "files:list" not in shown(), f"{code!r} went to the list behind the menu"
     d.press(tag="files:menu:open")
     wait(lambda: "files:list" in shown() and any("walrus" in c["label"] for c in d.controls()), "Open shows another file")
     key("Escape")
@@ -113,6 +118,33 @@ def exercise(port, capture):
     d.press(tag="files:default")
     wait(lambda: default() == before, "the standard app does not return")
     print("PASS Open With stores a default app and takes it back", flush=True)
+
+    # The Tab key brings the ring to the button. Its menu opens at the button, not at the pointer.
+    d.press(tag="files:item:NOTE.TXT")
+    d.post("/input", dict(type="mouse", action="move", x=8, y=700))
+    for _ in range(60):
+        key("Tab")
+        ring = next((c for c in d.controls() if c["focused"]), None)
+        if ring and ring["tag"] == "files:open-with":
+            break
+    else:
+        raise AssertionError(("the Tab key does not reach the button", ring))
+    key("Enter")
+    wait(lambda: "files:default" in shown() or any(tag.startswith("files:always:") for tag in shown()), "Return opens no menu")
+    d.screen("files-key-menu")
+    left = min(c["x"] for tag, c in shown().items() if tag.startswith("files:always:"))
+    top = min(c["y"] for tag, c in shown().items() if tag.startswith("files:always:"))
+    assert abs(left - ring["x"]) < 60 and 0 < top - ring["y"] < 200, (ring, left, top)
+    key("Escape")
+    wait(lambda: not any(tag.startswith("files:always:") for tag in shown()), "Escape does not close the menu")
+    # A click after the key opens the menu at the pointer again.
+    x, y = d.center(d.control(tag="files:item:NOTE.TXT", clickable=True))
+    d.post("/input", dict(type="mouse", action="click", x=x, y=y, button=1))
+    row = wait(lambda: shown().get("files:menu:open"), "the right button opens no menu after a key")
+    assert abs(row["x"] - x) < 40 and 0 <= row["y"] - y < 40, (x, y, row)
+    key("Escape")
+    wait(lambda: "files:menu:open" not in shown(), "Escape does not close the menu of the item")
+    print("PASS The menu of a button opens at the button when a key pressed it", flush=True)
 
     # Nobody can change the boot volume. Its menu shows the commands in gray, with the reason.
     code, reply = client.post_json("/desktop", {"action": "files_change", "op": "access", "path": path})

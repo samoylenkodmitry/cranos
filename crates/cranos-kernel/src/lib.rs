@@ -17,6 +17,7 @@ mod build_service;
 mod clipboard;
 mod launcher;
 mod live_window;
+mod local_time;
 mod compose_rt;
 mod core_tls;
 mod cpu;
@@ -402,7 +403,7 @@ fn controls_json(controls: &[cranpose_host::ScreenControl]) -> String {
             out.push(',');
         }
         out.push_str(&format!(
-            "{{\"window\":\"{}\",\"window_id\":{},\"owner\":\"{}\",\"label\":\"{}\",\"tag\":\"{}\",\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"clickable\":{},\"enabled\":{},\"selected\":{},\"toggled\":{},\"reachable\":{}}}",
+            "{{\"window\":\"{}\",\"window_id\":{},\"owner\":\"{}\",\"label\":\"{}\",\"tag\":\"{}\",\"x\":{:.1},\"y\":{:.1},\"w\":{:.1},\"h\":{:.1},\"clickable\":{},\"enabled\":{},\"selected\":{},\"toggled\":{},\"focused\":{},\"reachable\":{}}}",
             tools::json_escape(&c.window),
             c.window_id,
             c.owner,
@@ -416,6 +417,7 @@ fn controls_json(controls: &[cranpose_host::ScreenControl]) -> String {
             c.enabled,
             flag(c.selected),
             flag(c.toggled),
+            c.focused,
             c.reachable,
         ));
     }
@@ -2331,10 +2333,11 @@ fn kernel_main(
         s.models_scanned = startup.models_scanned;
         s.thermal_pill = power::format_header_pill();
         s.airgap_mode = net::is_airgap();
-        s.desktop.clock_text = desktop::format_clock_utc();
         if !startup.pending() {
             startup::Startup::load_root(&mut s);
+            local_time::find_zone();
         }
+        s.desktop.clock_text = local_time::clock_text();
     }
     let shared_for_ui = Rc::clone(&shared);
     let mut hw_fb = fb::Framebuffer::new(boot_info.fb);
@@ -4562,6 +4565,14 @@ fn kernel_main(
                 InputEvent::KeyDown { key, .. } => key_reader(&ui, &shared.borrow(), key),
                 _ => KeyReader::Cranpose,
             };
+            if let InputEvent::KeyDown { .. } | InputEvent::MouseButton { .. } = ev {
+                // The key can open the menu of this control. The pointer can be far away from it.
+                let presses = matches!(ev, InputEvent::KeyDown { key: KeyCode::Enter | KeyCode::Char(' '), .. })
+                    && reader == KeyReader::Cranpose
+                    && cranpose_ui::keyboard_focus_visible();
+                let ring = if presses { ui.controls().into_iter().find(|control| control.focused) } else { None };
+                shared.borrow_mut().ring_place = ring.map(|control| (control.x, control.y + control.h));
+            }
             let routed = match ev {
                 InputEvent::KeyDown { key, shift, ctrl, alt } if reader == KeyReader::Window => {
                     ui.set_modifiers(Modifiers { shift, ctrl, alt, meta: ui.modifiers().meta });
@@ -6752,7 +6763,7 @@ fn kernel_main(
                 if now.saturating_sub(last_stream_render_ns) >= cadence_ns || input::has_pending() {
                     // Throttle streaming UI redraws (~15 Hz interactive, ~4 Hz headless API)
                     // and record timestamp AFTER render so desktop painting never stalls GPU decode.
-                    let clk = desktop::format_clock_utc();
+                    let clk = local_time::clock_text();
                     if s.desktop.clock_text != clk {
                         s.desktop.clock_text = clk;
                     }
@@ -6764,11 +6775,11 @@ fn kernel_main(
                 }
             }
         } else {
-            // Caret blink + UTC clock & GPU status sync every 550ms while idle
+            // Caret blink + clock & GPU status sync every 550ms while idle
             let now = cpu::now_nanos();
             if now.saturating_sub(last_blink_ns) >= 550_000_000 {
                 last_blink_ns = now;
-                let clk = desktop::format_clock_utc();
+                let clk = local_time::clock_text();
                 let gr = nvgpu::is_ready();
                 let mut s = shared.borrow_mut();
                 let mut changed = false;
@@ -7066,6 +7077,7 @@ fn kernel_main(
                     s.kiwix.catalog = archives.catalog;
                 }
                 startup::Startup::load_root(&mut s);
+                local_time::find_zone();
                 s.notify();
             }
             deferred = None;

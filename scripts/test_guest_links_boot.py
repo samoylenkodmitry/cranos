@@ -39,6 +39,7 @@ ADDRESSES = {
     "6": "https://long.example/" + "y" * 3000,
     "7": "https://one.example\\@two.example/",
     "8": "mailto:someone@post.example",
+    "9": "https://nine.example/",
 }
 LATE = "5"
 NOTE = "vol0:/cranos/note.txt"
@@ -64,7 +65,7 @@ while IFS= read -r line; do
     [[ $line =~ wl_keyboard.*key\\([0-9]+,\\ [0-9]+,\\ ([0-9]+),\\ 1\\) ]] || continue
     key=$((BASH_REMATCH[1] - 1))
     [[ -n ${address[$key]:-} ]] || continue
-    if [[ $key == {late} ]]; then sleep 7; fi
+    if [[ $key == {late} ]]; then sleep 7; elif [[ $key == 9 ]]; then sleep 2.5; fi
     code=0
     /usr/bin/xdg-open "${address[$key]}" 2>/tmp/reason || code=$?
     printf 'SENT %s code %s %s\\n' "$key" "$code" "$(< /tmp/reason)"
@@ -169,11 +170,39 @@ class Links:
     def question(self):
         return self.d.controls(tag="link:open")
 
+    def answer_early(self, when):
+        """Use the pointer at the place of the answer before the first second of the question ends."""
+        d = self.d
+        [free] = self.wait("the question", self.question)
+        assert not free["enabled"], free
+        shown, (x, y) = time.monotonic(), d.center(free)
+        if when == "click":
+            time.sleep(0.1)
+            d.click((x, y))
+        else:
+            # The person presses the button too early and holds it until the answers are free.
+            mouse = dict(type="mouse", x=x, y=y)
+            d.post("/input", dict(mouse, action="down"))
+            self.wait("free answers", lambda: self.question()[0]["enabled"])
+            d.post("/input", dict(mouse, action="up"))
+            time.sleep(0.15)
+        took = time.monotonic() - shown
+        assert when != "click" or took < 1, took
+        assert self.question(), f"the {when} answered the question"
+
     def quiet(self, label, seconds=2):
         """Nothing opens and nothing asks."""
         before, end = set(windows(self.d)), time.monotonic() + seconds
         while time.monotonic() < end:
             assert not self.question(), (label, "the desktop asks")
+            assert set(windows(self.d)) == before, (label, windows(self.d))
+            time.sleep(0.1)
+
+    def quiet_question(self, label, seconds=2):
+        """The question stays and nothing opens."""
+        before, end = set(windows(self.d)), time.monotonic() + seconds
+        while time.monotonic() < end:
+            assert self.question(), (label, "the question went away")
             assert set(windows(self.d)) == before, (label, windows(self.d))
             time.sleep(0.1)
 
@@ -235,6 +264,31 @@ def kept_memory(run, letters):
     print("PASS an older program told that it cannot open the file, and started fresh with it", flush=True)
 
 
+def dialog_first(run, sender):
+    """A link of a program does not close a dialog that the person opened."""
+    d = run.d
+    # The sender waits 2.5 seconds before it sends the address of the key 9.
+    for seconds, asks in ((6, True), (35, False)):
+        run.focus(sender)
+        run.key("9")
+        d.press(tag="bar:system")
+        d.press(tag="menu:restart")
+        d.control(tag="restart:cancel")
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            assert d.controls(tag="restart:cancel") and not run.question(), "the dialog went away"
+            time.sleep(0.1)
+        d.screen("dialog")
+        d.press(tag="restart:cancel")
+        if asks:
+            run.wait("the question after the dialog", run.question)
+            d.press(tag="link:cancel")
+            run.wait("no question", lambda: not run.question())
+        else:
+            run.quiet("a link that waited too long")
+    print("PASS a link waited for an open dialog and ended after 30 seconds", flush=True)
+
+
 def current(run):
     d = run.d
     d.post("/clipboard", {"text": "before the links"})
@@ -262,9 +316,21 @@ def current(run):
     assert run.clipboard() == before, run.clipboard()
     print("PASS the question showed the address, and Cancel opened nothing", flush=True)
 
+    dialog_first(run, sender)
+
     # The program does not run yet. It starts with the address.
+    # A click in the first second belongs to something else, for example to a double click.
     run.focus(sender)
     run.key("2")
+    run.answer_early("click")
+    run.quiet_question("a click in the first second")
+    d.press(tag="link:cancel")
+    run.wait("no question", lambda: not run.question())
+    run.focus(sender)
+    run.key("2")
+    run.answer_early("press")
+    run.quiet_question("a press in the first second")
+    print("PASS a click from before the question answered nothing", flush=True)
     d.press(tag="link:open", timeout=30)
     [first] = run.shows("Reader", 1)
     # It runs now. It gets the next address in the same session.

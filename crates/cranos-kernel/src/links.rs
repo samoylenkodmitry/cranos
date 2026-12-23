@@ -2,10 +2,12 @@
 //! the same way as the program for a type of file.
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use cranos_runtime::guest_request::{LinkRequest, link_page, must_ask};
+use cranos_runtime::guest_request::{AnswerGate, LinkRequest, link_page, must_ask};
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler, resolve_media};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::program_types::opens_of;
@@ -19,9 +21,18 @@ use crate::shell_ui::{Popover, Shared, act, change};
 use crate::ui::UiAction;
 use crate::{app_registry, guest_requests, intents, live_window, system_config, tools};
 
+/// The time at which the person pressed a button of the pointer.
+static PRESSED_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The desktop calls this before a press of the pointer reaches a panel.
+pub fn note_press() {
+    PRESSED_NS.store(crate::cpu::now_nanos(), Ordering::Relaxed);
+}
+
 /// A link that waits for the answer of the person.
 #[derive(Clone, Debug)]
 pub struct Question {
+    gate: AnswerGate,
     request: LinkRequest,
     target: IntentTarget,
     sender: String,
@@ -47,11 +58,12 @@ fn has_network(target: &IntentTarget) -> bool {
     }
 }
 
-/// Takes the next link of a guest. It opens the link or asks the person about it. Returns `true`
-/// when the desktop changed.
+/// Takes the next link of a guest. It opens the link or asks the person about it. A link waits while
+/// a menu or a dialog is open, because the next click of the person belongs there. Returns `true` when
+/// the desktop changed.
 pub fn poll(shared: &Shared) -> bool {
-    if shared.borrow().desktop.link_question.is_some() {
-        return false;
+    if shared.borrow().desktop.has_popover() {
+        return turn_gate(shared);
     }
     let Some(request) = guest_requests::take_link() else {
         return false;
@@ -71,17 +83,31 @@ pub fn poll(shared: &Shared) -> bool {
         has_network(&chosen.target),
         guest_requests::is_allowed(request.sender, &chosen.target),
     );
-    let question = Question { request, target: chosen.target, sender, program: chosen.label };
+    let gate = AnswerGate::default();
+    let question = Question { gate, request, target: chosen.target, sender, program: chosen.label };
     if ask {
         guest_requests::asked(question.request.sender);
         let mut s = shared.borrow_mut();
-        s.desktop.close_popovers();
         s.desktop.link_question = Some(question);
         s.notify();
     } else {
         open(shared, &question, false);
     }
     true
+}
+
+/// Frees the answers of an open question after its first second.
+fn turn_gate(shared: &Shared) -> bool {
+    if shared.borrow().desktop.link_question.as_ref().is_none_or(|question| question.gate.is_open()) {
+        return false;
+    }
+    let mut s = shared.borrow_mut();
+    let now = crate::cpu::now_nanos();
+    let free = s.desktop.link_question.as_mut().is_some_and(|question| question.gate.turn(now));
+    if free {
+        s.notify();
+    }
+    free
 }
 
 fn say(shared: &Shared, note: String) {
@@ -158,9 +184,18 @@ pub fn QuestionPanel(shared: &Shared, question: &Question, screen: Size) {
         address: question.request.link.address.clone(),
     };
     let answer = |allow: bool| {
-        Action::new(act(shared, UiAction::OpenLink { question: question.clone(), allow }))
+        let run = act(shared, UiAction::OpenLink { question: question.clone(), allow });
+        let shared = Rc::clone(shared);
+        Action::new(move || {
+            let pressed = PRESSED_NS.load(Ordering::Relaxed);
+            let takes = shared.borrow().desktop.link_question.as_ref().is_some_and(|q| q.gate.takes(pressed));
+            if takes {
+                run();
+            }
+        })
     };
     let answers = LinkAnswers {
+        ready: question.gate.is_open(),
         cancel: Action::new(change(shared, |_| {})),
         open: answer(false),
         allow: answer(true),

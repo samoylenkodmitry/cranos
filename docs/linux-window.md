@@ -187,7 +187,9 @@ A program that already runs gets a file or a link in the same session and home. 
 A program opens an `http`, `https` or `mailto` address with `xdg-open` or its own system call for links. The [request](../crates/cranos-runtime/src/guest_request.rs) goes from the guest to the desktop. The desktop opens it in the default program for this kind of address. This program can run in another container.
 
 - The desktop takes an address only after a recent click or key in the window of the sender. It limits the rate and the length of the address. It refuses every other scheme, control characters and an address with an unclear host. A user name before the host is no part of the shown host.
-- The desktop asks when the sender has no network permission and the target has one. It shows the sender, the target, the host and the whole address. The person can allow this pair of programs for the rest of the session.
+- The desktop asks when the sender has no network permission and the target has one. It shows the sender, the target, the host and the whole address. The person can allow this pair of programs for the rest of the session. The question comes right after a click in the sender. So it takes no answer in its first second. **Cancel** works at once.
+- A mail address can name more receivers, also hidden ones. The question shows the first receiver and the number of the others.
+- A link waits while a menu or a dialog of the desktop is open. After 30 seconds it ends.
 - The grants of a container stay the same. A sender without a network permission gets no answer from the page.
 
 A closed program can come back from its kept memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.

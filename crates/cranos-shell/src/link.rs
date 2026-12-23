@@ -29,6 +29,8 @@ pub struct LinkText {
 
 #[derive(Clone, PartialEq)]
 pub struct LinkAnswers {
+    /// `open` and `allow` take a click. `cancel` always does.
+    pub ready: bool,
     pub cancel: Action,
     pub open: Action,
     /// Opens the address and asks no more for this pair of programs in this session.
@@ -110,11 +112,11 @@ pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
                 Modifier::empty().fill_max_width(),
                 RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
                 move || {
-                    let LinkAnswers { cancel, open, allow } = answers.clone();
+                    let LinkAnswers { ready, cancel, open, allow } = answers.clone();
                     PushButton("link:cancel".into(), "Cancel".into(), ButtonKind::Normal, true, move || cancel.run());
                     Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
-                    PushButton("link:allow".into(), "Allow for This Session".into(), ButtonKind::Normal, true, move || allow.run());
-                    PushButton("link:open".into(), "Open".into(), ButtonKind::Primary, true, move || open.run());
+                    PushButton("link:allow".into(), "Allow for This Session".into(), ButtonKind::Normal, ready, move || allow.run());
+                    PushButton("link:open".into(), "Open".into(), ButtonKind::Primary, ready, move || open.run());
                 },
             );
         },

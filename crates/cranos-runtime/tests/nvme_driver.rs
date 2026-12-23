@@ -30,7 +30,7 @@ mod queue;
 #[allow(dead_code)] // The kernel uses the rest.
 mod sync;
 use controller::NvmeController;
-use disk::{OpenDisk, read_bytes, read_bytes_phys, write_bytes};
+use disk::{OpenDisk, read_bytes, read_bytes_phys};
 use guest_volume::{Request, Volume};
 use job::Job;
 use queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
@@ -513,6 +513,12 @@ fn transfer(disk: &OpenDisk, at: usize, data: &mut [u8], write: bool) -> (Result
         background::poll();
         device().now += MS / 4;
     }
+}
+
+fn write_bytes(index: usize, offset: u64, data: &[u8]) -> Result<(), &'static str> {
+    let mut disk = OpenDisk::new(index)?;
+    disk.write(offset, data)?;
+    disk.flush()
 }
 
 fn read_page(page: usize) -> Result<u8, &'static str> {

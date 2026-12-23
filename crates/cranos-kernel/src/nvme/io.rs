@@ -73,7 +73,7 @@ impl NvmeController {
         self.run(cmd, 3_000)
     }
 
-    pub(super) fn write_bytes_bounce_noflush(
+    pub(super) fn write_bytes_bounce(
         &mut self,
         nsid: u32,
         sector_size: usize,
@@ -112,17 +112,6 @@ impl NvmeController {
             src = &src[take..];
         }
         Ok(())
-    }
-
-    pub(super) fn write_bytes_bounce(
-        &mut self,
-        nsid: u32,
-        sector_size: usize,
-        byte_off: u64,
-        src: &[u8],
-    ) -> Result<(), &'static str> {
-        self.write_bytes_bounce_noflush(nsid, sector_size, byte_off, src)?;
-        self.flush_ns(nsid)
     }
 
     pub(super) fn read_bytes_phys(

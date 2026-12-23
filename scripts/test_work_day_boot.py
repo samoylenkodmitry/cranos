@@ -370,8 +370,21 @@ def day(p, record):
     with steps("open a page of the disk in the browser", needs=["install a browser"]):
         steps.ready()
         p.open_folder("docs")
-        p.open_with("work-day.html", browser["label"])
-        p.page.wait("test page in the browser", seconds=120)
+        for attempt in range(3):
+            began = time.monotonic()
+            p.open_with("work-day.html", browser["label"])
+            try:
+                p.page.wait("test page in the browser", seconds=120)
+                break
+            except AssertionError:
+                # The steps after this one need a page. A person would also start the browser again.
+                steps.fault(f"the browser shows no page within 120 s after start {attempt + 1}")
+                p.end_all()
+                p.open_folder("docs")
+        else:
+            raise AssertionError("no test page in the browser after three starts")
+        steps.number("time until the page", round(time.monotonic() - began, 1), "s")
+        steps.number("starts until the page", attempt + 1)
         steps.picture("page")
     page = ["open a page of the disk in the browser"]
     with steps("type with Shift and punctuation", needs=page):

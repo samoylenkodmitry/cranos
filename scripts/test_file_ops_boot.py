@@ -115,9 +115,8 @@ def make_volumes(tmp, kernel):
 class Files:
     """The Files window, and the same changes through the API."""
 
-    def __init__(self, port, token, capture):
-        self.client = CranosClient("127.0.0.1", port, token=token)
-        self.d = Desktop(self.client, capture)
+    def __init__(self, desktop):
+        self.client, self.d = desktop.client, desktop
 
     def ask(self, op, *paths, **more):
         code, reply = self.client.post_json("/desktop", {"action": "files_change", "op": op, "paths": paths, **more})
@@ -545,7 +544,7 @@ def main():
             disk = FaultDisk(tmp / "data.img", tmp / "disk") if faults else None
             try:
                 probe(tmp, tmp / "esp.img", model_disk=disk.uri if faults else tmp / "data.img", cpus=4,
-                      console_token=token, exercise=lambda port: exercise(Files(port, token, capture), disk))
+                      console_token=token, exercise=lambda port: exercise(Files(Desktop(CranosClient("127.0.0.1", port, token=token), capture)), disk))
             finally:
                 shutil.copyfile(tmp / "serial.log", log)
             if case == "power":

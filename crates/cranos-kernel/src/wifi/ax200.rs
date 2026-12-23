@@ -15,7 +15,7 @@ use cranos_runtime::wifi::frame::{
 };
 
 use crate::wifi::firmware::{
-    self, API_SCAN_EXT_CHAN_VER, API_SMART_FIFO_OFFLOAD, API_WIFI_MCC_UPDATE, CAPA_CDB_SUPPORT,
+    API_SCAN_EXT_CHAN_VER, API_SMART_FIFO_OFFLOAD, API_WIFI_MCC_UPDATE, CAPA_CDB_SUPPORT,
     CAPA_CT_KILL_BY_FW, CAPA_DQA_SUPPORT, CAPA_DS_PARAM_SET_IE_SUPPORT, CAPA_LAR_MULTI_MCC,
     CAPA_LAR_SUPPORT, CAPA_ULTRA_HB_CHANNELS, FW_CMD_VER_UNKNOWN, FwCmdVersion, FwSection,
     ParsedFirmware,
@@ -29,7 +29,6 @@ use crate::{cpu, kprintln, mem, pci};
 
 const BAR0_MAP_SIZE: u64 = 64 * 1024;
 const CMD_TIMEOUT_MS: u64 = 1500;
-const ALIVE_TIMEOUT_MS: u64 = 2000;
 const SCAN_ABORT_TIMEOUT_MS: u64 = 500;
 const TX_SLOT_SIZE: usize = 4096;
 const MAX_DEFERRED_EVENTS: usize = 256;
@@ -236,8 +235,18 @@ pub struct Ax200Hw {
     rx_replays: u64,
 }
 
-impl Ax200Hw {
-    pub fn probe_and_init(pml4_phys: u64) -> Result<Option<Self>, String> {
+pub struct Ax200PciProbe {
+    pci_bus: u8,
+    pci_dev: u8,
+    pci_func: u8,
+    vendor_id: u16,
+    device_id: u16,
+    mmio: u64,
+    hw_rev: u32,
+}
+
+impl Ax200PciProbe {
+    pub fn probe(pml4_phys: u64) -> Result<Option<Self>, String> {
         let Some(dev) = pci::devices()
             .iter()
             .find(|d| d.vendor == INTEL_VENDOR_ID && d.device == AX200_DEVICE_ID)
@@ -265,16 +274,32 @@ impl Ax200Hw {
             ));
         }
 
-        let fw = firmware::load_ax200_firmware()?;
-        kprintln!(
-            "[wifi] Found Intel AX200 [{:04x}:{:04x}] @ {:02x}:{:02x}.{} BAR0={:#x} hw_rev={:#x} fw={} ({})",
-            dev.vendor,
-            dev.device,
-            dev.bus,
-            dev.dev,
-            dev.func,
+        Ok(Some(Self {
+            pci_bus: dev.bus,
+            pci_dev: dev.dev,
+            pci_func: dev.func,
+            vendor_id: dev.vendor,
+            device_id: dev.device,
             mmio,
             hw_rev,
+        }))
+    }
+}
+
+impl Ax200Hw {
+    pub fn from_probe_and_firmware(
+        probe: Ax200PciProbe,
+        fw: &ParsedFirmware,
+    ) -> Result<Self, String> {
+        kprintln!(
+            "[wifi] Found Intel AX200 [{:04x}:{:04x}] @ {:02x}:{:02x}.{} BAR0={:#x} hw_rev={:#x} fw={} ({})",
+            probe.vendor_id,
+            probe.device_id,
+            probe.pci_bus,
+            probe.pci_dev,
+            probe.pci_func,
+            probe.mmio,
+            probe.hw_rev,
             fw.source_name,
             fw.version_str
         );
@@ -296,14 +321,14 @@ impl Ax200Hw {
         let tx_ant = (((fw.phy_sku >> FW_PHY_CFG_TX_CHAIN_POS) & 0x0F) as u8).max(1);
         let rx_ant = (((fw.phy_sku >> FW_PHY_CFG_RX_CHAIN_POS) & 0x0F) as u8).max(1);
 
-        let mut hw = Self {
-            pci_bus: dev.bus,
-            pci_dev: dev.dev,
-            pci_func: dev.func,
-            vendor_id: dev.vendor,
-            device_id: dev.device,
-            mmio,
-            hw_rev,
+        Ok(Self {
+            pci_bus: probe.pci_bus,
+            pci_dev: probe.pci_dev,
+            pci_func: probe.pci_func,
+            vendor_id: probe.vendor_id,
+            device_id: probe.device_id,
+            mmio: probe.mmio,
+            hw_rev: probe.hw_rev,
             mac: [0; 6],
 
             fw_version: fw.version_str.clone(),
@@ -357,14 +382,7 @@ impl Ax200Hw {
             tx_errors: 0,
             rx_ccmp_errors: 0,
             rx_replays: 0,
-        };
-
-        if let Err(err) = hw.boot_hardware(&fw) {
-            hw.shutdown_dma();
-            return Err(err);
-        }
-
-        Ok(Some(hw))
+        })
     }
 
     pub fn pci_loc(&self) -> (u8, u8, u8) {
@@ -503,51 +521,43 @@ impl Ax200Hw {
         }
     }
 
-    fn set_hw_ready(&self) -> bool {
+    pub fn request_hw_ready(&self) {
         set_bits(
             self.mmio,
             CSR_HW_IF_CONFIG_REG,
             CSR_HW_IF_CONFIG_REG_BIT_NIC_READY,
         );
-        let ready = self.poll_bit(
-            CSR_HW_IF_CONFIG_REG,
-            CSR_HW_IF_CONFIG_REG_BIT_NIC_READY,
-            CSR_HW_IF_CONFIG_REG_BIT_NIC_READY,
-            50_000,
-        );
+    }
+
+    pub fn poll_hw_ready(&self) -> bool {
+        let ready = (r32(self.mmio, CSR_HW_IF_CONFIG_REG) & CSR_HW_IF_CONFIG_REG_BIT_NIC_READY)
+            == CSR_HW_IF_CONFIG_REG_BIT_NIC_READY;
         if ready {
             set_bits(self.mmio, CSR_MBOX_SET_REG, CSR_MBOX_SET_REG_OS_ALIVE);
         }
         ready
     }
 
-    fn prepare_card_hw(&self) -> Result<(), String> {
-        if self.set_hw_ready() {
-            return Ok(());
-        }
+    pub fn disable_link_pwr_mgmt(&self) {
         set_bits(
             self.mmio,
             CSR_DBG_LINK_PWR_MGMT_REG,
             CSR_RESET_LINK_PWR_MGMT_DISABLED,
         );
-        cpu::busy_wait_us(1000);
-        for _ in 0..10 {
-            set_bits(
-                self.mmio,
-                CSR_HW_IF_CONFIG_REG,
-                CSR_HW_IF_CONFIG_REG_PREPARE,
-            );
-            let mut waited = 0u64;
-            while waited < 150_000 {
-                if self.set_hw_ready() {
-                    return Ok(());
-                }
-                cpu::busy_wait_us(200);
-                waited += 200;
-            }
-            cpu::busy_wait_us(25_000);
-        }
-        Err(String::from("AX200 prepare_card_hw timed out"))
+    }
+
+    pub fn request_prepare(&self) {
+        set_bits(
+            self.mmio,
+            CSR_HW_IF_CONFIG_REG,
+            CSR_HW_IF_CONFIG_REG_PREPARE,
+        );
+    }
+
+    pub fn start_sw_reset(&self) -> Result<(), String> {
+        self.clear_persistence_bit()?;
+        set_bits(self.mmio, CSR_RESET, CSR_RESET_REG_FLAG_SW_RESET);
+        Ok(())
     }
 
     fn clear_persistence_bit(&self) -> Result<(), String> {
@@ -695,10 +705,7 @@ impl Ax200Hw {
         Ok(())
     }
 
-    fn boot_hardware(&mut self, fw: &ParsedFirmware) -> Result<(), String> {
-        self.prepare_card_hw()?;
-        self.clear_persistence_bit()?;
-        self.sw_reset();
+    pub fn start_firmware_load(&mut self, fw: &ParsedFirmware) -> Result<(), String> {
         self.apm_init()?;
 
         // Select legacy MSI CSR status mode (PCI MSI itself remains masked for pure polling).
@@ -795,25 +802,25 @@ impl Ax200Hw {
         w32(self.mmio, CSR_LTR_LONG_VAL_AD, CSR_LTR_LONG_VAL_250US);
         self.write_prph_unlocked(UREG_CPU_INIT_RUN, 1);
         self.nic_unlock();
+        Ok(())
+    }
 
-        // Wait for ALIVE interrupt & ALIVE RX notification with status 0xCAFE.
-        let start = cpu::now_nanos();
-        let limit = ALIVE_TIMEOUT_MS * 1_000_000;
-        while !self.alive_ok {
+    pub fn poll_alive_once(&mut self) -> bool {
+        if !self.alive_ok {
             self.poll_hw_internal();
-            if self.alive_ok {
-                break;
-            }
-            if cpu::now_nanos().saturating_sub(start) >= limit {
-                let csr_int = r32(self.mmio, CSR_INT);
-                return Err(format!(
-                    "AX200 firmware ALIVE timeout (rfh_primed={} csr_int={:#x})",
-                    self.rfh_primed, csr_int
-                ));
-            }
-            cpu::busy_wait_us(200);
         }
+        self.alive_ok
+    }
 
+    pub fn alive_timeout_error(&self) -> String {
+        let csr_int = r32(self.mmio, CSR_INT);
+        format!(
+            "AX200 firmware ALIVE timeout (rfh_primed={} csr_int={:#x})",
+            self.rfh_primed, csr_int
+        )
+    }
+
+    pub fn send_init_cmds(&mut self) -> Result<(), String> {
         let tx_nv = self.lookup_notif_ver(LONG_GROUP, CMD_TX);
         self.rate_n_flags_v2 = tx_nv != FW_CMD_VER_UNKNOWN && tx_nv > 6;
 
@@ -827,19 +834,17 @@ impl Ax200Hw {
             0,
             &nvm_done,
         )?;
+        Ok(())
+    }
 
-        let init_start = cpu::now_nanos();
-        while !self.init_complete {
+    pub fn poll_init_complete_once(&mut self) -> bool {
+        if !self.init_complete {
             self.poll_hw_internal();
-            if self.init_complete {
-                break;
-            }
-            if cpu::now_nanos().saturating_sub(init_start) >= ALIVE_TIMEOUT_MS * 1_000_000 {
-                return Err(String::from("AX200 INIT_COMPLETE_NOTIF timeout"));
-            }
-            cpu::busy_wait_us(200);
         }
+        self.init_complete
+    }
 
+    pub fn finish_mvm_init(&mut self) -> Result<(), String> {
         self.mac = self.read_csr_mac().ok_or_else(|| {
             String::from("AX200 hardware MAC address unavailable in CSR STRAP/OTP")
         })?;

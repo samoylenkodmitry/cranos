@@ -5534,12 +5534,12 @@ fn kernel_main(
                     }
                 },
                 UiAction::StopStorageService => {
-                    storage_bridge::sync_and_unmount_all();
+                    let text = match storage_bridge::sync_and_unmount_all() {
+                        Ok(()) => String::from("All disks of the storage service are ejected"),
+                        Err(why) => why,
+                    };
                     let mut s = shared.borrow_mut();
-                    s.desktop.show_toast(
-                        String::from("All disks of the storage service are ejected"),
-                        cpu::now_nanos(),
-                    );
+                    s.desktop.show_toast(text, cpu::now_nanos());
                     s.notify();
                 }
                 UiAction::OpenContainerEditor(idx_opt) => {

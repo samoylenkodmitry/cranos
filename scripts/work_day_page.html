@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Work day</title>
+<!-- The page of the work day tests. It shows its state as a picture of bits, because a test can
+     read the screen of CranOS and no program inside a guest. day_steps.py reads the picture. -->
+<style>
+body { margin: 0; font: 20px sans-serif; background: #20304a; color: white; overflow: hidden; }
+#code { position: absolute; left: 10px; top: 10px; width: 400px; height: 216px; image-rendering: pixelated; }
+#text { position: absolute; left: 430px; top: 10px; width: 420px; height: 210px; font: 20px monospace; }
+#keys { position: absolute; left: 10px; top: 240px; width: 840px; display: grid; gap: 10px;
+        grid-template-columns: repeat(5, 1fr); }
+button { height: 64px; font: 20px sans-serif; }
+</style>
+<canvas id="code" width="400" height="216"></canvas>
+<textarea id="text" spellcheck="false" autocomplete="off"></textarea>
+<div id="keys">
+<button id="sign">Sign in</button>
+<button id="save">Save a file</button>
+<button id="big">Save 256 MiB</button>
+<button id="copy">Copy</button>
+<button id="tone">Tone</button>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const state = { saves: 0, tone: "", copied: 0, error: "" };
+window.onerror = message => { state.error = String(message).slice(0, 60); show(); };
+
+function login() {
+    const found = /(?:^|; )login=([^;]*)/.exec(document.cookie);
+    return found ? found[1] : "";
+}
+function stored() {
+    try { return localStorage.getItem("login") || ""; } catch (error) { return "denied"; }
+}
+function crc32(bytes) {
+    let crc = -1;
+    for (const byte of bytes) {
+        crc ^= byte;
+        for (let i = 0; i < 8; i++) crc = crc >>> 1 ^ (crc & 1 ? 0xEDB88320 : 0);
+    }
+    return ~crc >>> 0;
+}
+// A magenta frame of 8 pixels holds 96 x 50 cells of 4 x 4 pixels. The bits are a length of 16 bits,
+// a CRC-32 of the text and the text itself.
+function draw(text) {
+    const body = new TextEncoder().encode(text), crc = crc32(body);
+    const bytes = [body.length >> 8, body.length & 255, crc >>> 24, crc >>> 16 & 255, crc >>> 8 & 255, crc & 255, ...body];
+    const c = $("code").getContext("2d");
+    c.fillStyle = "#ff00ff";
+    c.fillRect(0, 0, 400, 216);
+    c.fillStyle = "black";
+    c.fillRect(8, 8, 384, 200);
+    c.fillStyle = "white";
+    bytes.forEach((byte, at) => {
+        for (let bit = 0; bit < 8; bit++) {
+            const cell = at * 8 + bit;
+            if (byte >> 7 - bit & 1) c.fillRect(8 + cell % 96 * 4, 8 + Math.floor(cell / 96) * 4, 4, 4);
+        }
+    });
+}
+function show() {
+    const place = {};
+    for (const id of ["text", "sign", "save", "big", "copy", "tone"]) {
+        const box = $(id).getBoundingClientRect();
+        place[id] = [Math.round(box.x + box.width / 2) - 10, Math.round(box.y + box.height / 2) - 10];
+    }
+    const text = $("text").value.slice(-80);
+    draw(JSON.stringify({ ...state, text, login: login(), stored: stored(), focus: document.activeElement === $("text"), place }));
+}
+function file(name, parts) {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob(parts, { type: "text/plain" }));
+    link.download = name;
+    link.click();
+    state.saves += 1;
+    show();
+}
+$("text").oninput = $("text").onfocus = $("text").onblur = show;
+$("sign").onclick = () => {
+    const value = String(Date.now());
+    document.cookie = `login=${value}; max-age=86400; path=/`;
+    try { localStorage.setItem("login", value); } catch (error) { state.error = "localStorage"; }
+    show();
+};
+$("save").onclick = () => file("work-day.txt", ["Work day file\n".repeat(8000)]);
+$("big").onclick = () => file("work-day.bin", Array(256).fill(new Uint8Array(1 << 20).fill(77)));
+$("copy").onclick = () => {
+    const held = $("text").value;
+    $("text").value = "Copied in the browser: 1 + 1 = 2!";
+    $("text").select();
+    state.copied += document.execCommand("copy") ? 1 : 0;
+    $("text").value = held;
+    show();
+};
+$("tone").onclick = () => {
+    const audio = new AudioContext({ sampleRate: 48000 });
+    const tone = new OscillatorNode(audio, { frequency: 960 });
+    tone.connect(new GainNode(audio, { gain: 0.25 })).connect(audio.destination);
+    tone.start();
+    audio.onstatechange = () => { state.tone = audio.state; show(); };
+    state.tone = audio.state;
+    show();
+};
+$("text").focus();
+show();
+</script>
+</html>

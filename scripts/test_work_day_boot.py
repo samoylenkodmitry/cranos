@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""Use CranOS for one day as a person does: install programs, work, restart and continue.
+
+first  starts CranOS with an empty disk. It shows what a new user reads before the first program.
+day    installs a browser, a second program in the same container and a package from the AUR. Then it
+       types, copies, downloads, opens files, plays a sound, restarts, ends programs and fills the disk.
+
+The test clicks and types. It reads the web page from the screen. A failed step does not stop the
+others. The table at the end lists each step and each fault that a person would notice.
+The host needs KVM with nested AMD SVM, internet access and about 24 GiB of free memory. Pass the
+pkgbuilder.img from linux_app/build_pkgbuilder.py and the CranOS guest kernel.
+"""
+import argparse
+import json
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+from audio_capture import RATE, level, tail
+from day_steps import NO_ANSWER, NotRun, Page, Steps, connect, wait_for
+from linux_guest import surfaces
+from make_usb_image import build_image
+from test_disk_faults_boot import Monitor
+from test_ext4_boot import build_gpt_ext4_disk
+from test_task_boot import probe
+
+HERE = Path(__file__).resolve().parent
+READY = "[CRANOS_READY]"
+TYPED = "It's 5 o'clock: \"A+B\" ~50% (done)?!"
+NOTE = "The quick brown walrus reads the boot order.\n"
+DOCS = "/vol0/docs"
+SHIFTED = dict(zip('~!@#$%^&*()_+{}|:"<>?', "`1234567890-=[]\\;',./"))
+QCODES = {" ": "spc", "`": "grave_accent", "-": "minus", "=": "equal", "[": "bracket_left", "]": "bracket_right",
+          "\\": "backslash", ";": "semicolon", "'": "apostrophe", ",": "comma", ".": "dot", "/": "slash"}
+
+
+class Person:
+    """Clicks, types and looks at the screen."""
+
+    def __init__(self, port, args, folder, log, token, monitor=None):
+        self.d = connect(port, None, token=token)
+        self.args, self.log, self.monitor = args, log, monitor
+        self.steps = Steps(self.d, folder, log)
+        self.page = Page(self.d)
+        self.said = []
+
+    # The screen
+
+    def labels(self):
+        return [c["label"] for c in self.d.controls() if c["label"]]
+
+    def message(self):
+        """The text of the message at the top right. It leaves the screen after a few seconds."""
+        found = [c["label"] for c in self.d.controls(window="__toast") if c["label"] not in ("", "CranOS")]
+        for text in found:
+            if text not in self.said:
+                self.said.append(text)
+                self.steps.note(f"message: {text}")
+        return " ".join(found)
+
+    def catalog(self):
+        return self.d.get("/config")["catalog"]
+
+    def sessions(self):
+        return surfaces(self.d.get("/vm/window"))
+
+    # The hands
+
+    def launcher(self, words, tag):
+        """Open the launcher, type a word and press a result."""
+        self.d.press(tag="dock:launcher")
+        self.d.control(tag="launcher:search")
+        self.text(words)
+        self.d.press(tag=tag)
+
+    def text(self, text):
+        # One request takes at most 256 characters.
+        for at in range(0, len(text), 200):
+            self.d.post("/input", dict(type="text", text=text[at:at + 200]))
+            time.sleep(0.3)
+
+    def key(self, code, **held):
+        self.d.post("/input", dict(type="key", code=code, **held))
+
+    def keyboard(self, text):
+        """Press the keys of a US keyboard on the emulated hardware."""
+        for char in text:
+            base = SHIFTED.get(char, char.lower())
+            keys = [QCODES.get(base, base)]
+            if char in SHIFTED or char.isupper():
+                keys.insert(0, "shift")
+            self.monitor.call("send-key", keys=[{"type": "qcode", "data": key} for key in keys])
+            time.sleep(0.15)
+
+    def open_folder(self, *names):
+        """Open the Files window and go down from the Linux disk. Return the number of clicks."""
+        self.d.press(tag="dock:files")
+        self.d.press(tag="files:place:vol0")
+        for name in names:
+            row = self.d.control(tag=f"files:item:{name}", clickable=True)
+            for _ in range(2):
+                point = self.d.center(row)
+                self.d.post("/input", dict(type="mouse", action="click", x=point[0], y=point[1]))
+            wait_for(f"folder {name}", lambda: any(c["label"] == name for c in self.d.controls()
+                                                   if c["tag"].startswith("files:path:")), 20)
+        return 2 + 2 * len(names)
+
+    def open_with(self, name, program):
+        """Open a file of the current folder in a program from the menu Open With."""
+        self.d.press(tag=f"files:item:{name}")
+        self.d.press(tag="files:open-with")
+        rows = wait_for("menu", lambda: [c for c in self.d.controls(clickable=True)
+                                         if c["tag"].startswith("files:with:")], 10)
+        found = [c for c in rows if program.lower() in c["label"].lower()]
+        assert found, (f"{program} is not in the menu", [c["label"] for c in rows])
+        self.d.click(self.d.center(found[0]))
+
+    # Longer work
+
+    def install(self, package, aur=False, into=None):
+        """Install one package with the installer window. Return its row in the catalog."""
+        d, steps = self.d, self.steps
+        known = {(e["image"], e["program"]) for e in self.catalog()}
+        self.launcher("install", "launcher:installer")
+        d.press(tag="installer:query")
+        # An empty field shows its hint. Remove the words of the search before this one.
+        old = d.control(tag="installer:query")["label"]
+        if not old.startswith("Search "):
+            self.key("End")
+            for _ in old:
+                self.key("Backspace")
+        self.text(package)
+        wait_for("name in the field", lambda: d.control(tag="installer:query")["label"] == package, 10)
+        slowest = self.search()
+        steps.number(f"longest wait for an answer during the search for {package}", round(slowest, 2), "s")
+        if slowest > 1:
+            steps.fault(f"the desktop did not answer for {slowest:.1f} s during a package search")
+        steps.picture("results")
+        d.press(tag=f"installer:get:{package}", timeout=30)
+        if into:
+            d.press(tag="installer:target")
+            rows = wait_for("containers", lambda: [c for c in d.controls(clickable=True)
+                                                   if c["tag"].startswith("choice:")], 10)
+            steps.note(f"containers: {[c['label'] for c in rows]}")
+            d.click(d.center(next(c for c in rows if into.lower() in c["label"].lower())))
+        elif not self.args.gpu:
+            # The emulator has no graphics card for a guest.
+            if d.control(tag="installer:option:gpu")["toggled"]:
+                d.press(tag="installer:option:gpu")
+        steps.picture("choices")
+        began = time.monotonic()
+        self.said = []
+        d.press(tag="installer:install")
+        for attempt in range(6):
+            time.sleep(3)
+            text = self.message()
+            state = d.get("/apps/install/status")
+            if state["installing"]:
+                break
+            if "Install again" in text or "Install again" in str(state["error"]):
+                if attempt == 0:
+                    steps.fault("the installer asks for a second click because a service starts first")
+                time.sleep(5)
+                d.press(tag="installer:install")
+        else:
+            raise AssertionError(f"the install does not start: {state['error']} {self.said}")
+        steps.picture("installing")
+        while (state := d.get("/apps/install/status"))["installing"]:
+            assert time.monotonic() - began < self.args.timeout, state
+            self.message()
+            time.sleep(1)
+        steps.number(f"install of {package}", round(time.monotonic() - began), "s")
+        time.sleep(1)
+        self.message()
+        steps.picture("done")
+        assert not state["error"], state["error"]
+        fresh = [e for e in self.catalog() if (e["image"], e["program"]) not in known]
+        assert fresh, ("no new program in the launcher", state["status"])
+        return fresh[0]
+
+    def search(self):
+        """Press Search. Return the longest time without an answer of the desktop."""
+        point = self.d.center(self.d.control(tag="installer:search", clickable=True))
+        self.d.post("/input", dict(type="mouse", action="click", x=point[0], y=point[1]))
+        slowest, end = 0, time.monotonic() + 15
+        while time.monotonic() < end:
+            at = time.monotonic()
+            try:
+                self.d.client.get("/health", timeout=30)
+            except NO_ANSWER:
+                pass
+            slowest = max(slowest, time.monotonic() - at)
+            time.sleep(0.05)
+        return slowest
+
+    def index(self, entry):
+        return next(i for i, e in enumerate(self.catalog())
+                    if (e["image"], e["program"]) == (entry["image"], entry["program"]))
+
+    def start(self, entry):
+        """Start a program from the launcher. Return its surface after the first picture."""
+        known = self.sessions()
+        began = time.monotonic()
+        self.launcher(entry["label"], f"launcher:container:{self.index(entry)}")
+
+        def drawn():
+            self.message()
+            state = self.d.get("/vm/window")
+            fresh = surfaces(state) - known
+            return state["surface_id"] if state["surface_id"] in fresh and state["presented"] else None
+
+        surface = wait_for(f"picture of {entry['label']}", drawn, 120, 0.3)
+        self.steps.number(f"start of {entry['label']}", round(time.monotonic() - began, 1), "s")
+        time.sleep(6)
+        self.steps.picture(entry["label"])
+        return surface
+
+    def end(self, surface, seconds=30):
+        self.d.post("/desktop", dict(action="open", app="guest"))
+        if self.d.get("/vm/window")["surface_id"] != surface:
+            self.d.press(tag=f"guest:session:{surface}")
+        self.d.press(tag="window:close", owner="desktop:guest")
+        at = time.monotonic()
+        wait_for("end of the program", lambda: surface not in self.sessions(), seconds)
+        return time.monotonic() - at
+
+    def end_all(self):
+        for surface in self.sessions():
+            self.end(surface)
+
+    def vfs(self, action, path, **more):
+        """Use the file interface of the storage service. It reports an error with the status 200."""
+        reply = self.d.post("/storage/vfs", {"action": action, "path": path, **more})
+        assert reply["ok"], (action, path, reply["error"])
+        return reply
+
+    def folder(self, path):
+        """Return the names and sizes of a folder. A missing folder is empty."""
+        reply = self.d.post("/storage/vfs", {"action": "readdir", "path": path})
+        return {e["name"]: e["size"] for e in reply.get("entries", [])}
+
+    def restart(self):
+        d, boots = self.d, self.log.read_text(errors="replace").count(READY)
+        d.press(tag="bar:system")
+        self.steps.picture("system menu")
+        d.press(tag="menu:restart")
+        point = d.center(d.control(tag="restart:confirm", clickable=True))
+        self.steps.picture("question")
+        try:
+            d.client.post_json("/input", dict(type="mouse", action="click", x=point[0], y=point[1]), timeout=5)
+        except NO_ANSWER:
+            pass  # CranOS can stop before it answers.
+        at = time.monotonic()
+        wait_for("restart", lambda: self.log.read_text(errors="replace").count(READY) > boots, 180, 0.5)
+        wait_for("desktop", lambda: d.get("/desktop"), 90, 0.5)
+        self.steps.number("restart until the desktop answers", round(time.monotonic() - at, 1), "s")
+
+
+def first_start(p):
+    steps, d = p.steps, p.d
+    with steps("first look at the desktop"):
+        time.sleep(3)
+        steps.picture("desktop")
+        shown = p.labels()
+        steps.note(f"texts: {shown}")
+        if not any(word in text.lower() for text in shown for word in ("welcome", "start here", "first")):
+            steps.fault("an empty CranOS shows no hint about the first step")
+    with steps("the system menu can switch the computer off"):
+        d.press(tag="bar:system")
+        rows = [c["label"] for c in d.controls(clickable=True) if c["tag"].startswith("menu:")]
+        steps.note(f"menu: {rows}")
+        steps.picture("menu")
+        p.key("Escape")
+        assert any(word in row for row in rows for word in ("Shut Down", "Power Off", "Turn Off")), rows
+    with steps("the launcher offers a program"):
+        d.press(tag="dock:launcher")
+        time.sleep(1)
+        steps.picture("launcher")
+        steps.note(f"programs: {[c['label'] for c in d.controls() if c['tag'].startswith('launcher:')]}")
+        p.key("Escape")
+    with steps("the installer tells before the click that it cannot install"):
+        p.launcher("install", "launcher:installer")
+        time.sleep(1)
+        steps.picture("installer")
+        d.press(tag="installer:get:keepassxc")
+        shown = p.labels()
+        steps.picture("details")
+        button = d.control(tag="installer:install")
+        told = [text for text in shown if "pkgbuilder" in text or "cannot" in text.lower() or "not installed" in text]
+        d.press(tag="installer:install")
+        answer = wait_for("answer of the installer", lambda: d.get("/apps/install/status")["error"] or p.message(), 30)
+        steps.picture("answer")
+        steps.note(f"after the click: {answer}")
+        assert told or not button["enabled"], f"the page offers Install and says only after the click: {answer}"
+
+
+def day(p, record):
+    steps, d, args = p.steps, p.d, p.args
+    browser = second = aur = None
+
+    with steps("install a browser"):
+        browser = p.install(args.browser)
+        steps.note(f"row: {browser}")
+    with steps("install a second program into the same container", needs=["install a browser"]):
+        steps.ready()
+        second = p.install(args.second, into=browser["label"])
+        steps.note(f"row: {second}")
+        homes = [e.get("home_dir") for e in (browser, second)]
+        if homes[0] != homes[1]:
+            steps.fault(f"two programs of one container have two homes, so they share no files: {homes}")
+    with steps("install a package from the AUR"):
+        if not args.aur:
+            raise NotRun("no --aur package")
+        aur = p.install(args.aur, aur=True)
+
+    with steps("start the browser from the launcher", needs=["install a browser"]):
+        steps.ready()
+        surface = p.start(browser)
+        running = [c["label"] for c in d.controls(clickable=True) if c["tag"].startswith("dock:")]
+        steps.note(f"dock: {running}")
+        if not any(browser["label"].split()[0] in text for text in running):
+            steps.fault("the dock shows no icon with the name of the running program")
+        p.end(surface)
+    with steps("start the second program and the AUR program", needs=["install a second program into the same container"]):
+        steps.ready()
+        for entry in filter(None, (second, aur)):
+            p.start(entry)
+            steps.note(f"messages: {p.said}")
+        p.end_all()
+
+    with steps("open a page of the disk in the browser", needs=["install a browser"]):
+        steps.ready()
+        p.open_folder("docs")
+        p.open_with("work-day.html", browser["label"])
+        p.page.wait("test page in the browser", seconds=120)
+        steps.picture("page")
+    page = ["open a page of the disk in the browser"]
+    with steps("type with Shift and punctuation", needs=page):
+        steps.ready()
+        p.page.click("text")
+        p.keyboard(TYPED)
+        steps.note(p.page.wait("typed text", lambda s: len(s["text"]) >= len(TYPED), 20)["text"])
+        assert p.page.look()["text"] == TYPED, p.page.look()["text"]
+    with steps("copy from the browser to a window of CranOS", needs=page):
+        steps.ready()
+        p.page.click("copy")
+        p.page.wait("copy", lambda s: s["copied"], 10)
+        entry = wait_for("text in the clipboard", lambda: [e for e in d.get("/clipboard")["entries"]
+                                                           if "Copied in the browser" in e["preview"]], 10)[0]
+        steps.note(f"clipboard: {entry['preview']} from {entry['source']}")
+        p.launcher("install", "launcher:installer")
+        d.press(tag="installer:query")
+        p.key("v", ctrl=True)
+        shown = wait_for("pasted text", lambda: "Copied in the browser" in d.control(tag="installer:query")["label"], 10)
+        assert shown
+        d.press(tag="window:close", owner="desktop:system")
+    with steps("copy from CranOS to the browser", needs=page):
+        steps.ready()
+        d.post("/clipboard", {"text": "From CranOS: 100% & more"})
+        d.post("/desktop", dict(action="open", app="guest"))
+        steps.picture("before the paste")
+        d.press(tag="guest:paste")
+        steps.note("one click on Paste Clip in the title bar allows it")
+        p.page.click("text")
+        p.key("v", ctrl=True)
+        p.page.wait("pasted text", lambda s: "From CranOS: 100% & more" in s["text"], 15)
+    with steps("sign in", needs=page):
+        steps.ready()
+        p.page.click("sign")
+        steps.login = p.page.wait("login", lambda s: s["stored"], 10)["stored"]
+
+    home = "/vol0/cranos/homes/" + (browser["image"] if browser else "")
+    if browser and browser.get("home_dir"):
+        home = "/" + browser["home_dir"].strip("/")
+    with steps("download a file", needs=page):
+        steps.ready()
+        p.page.click("save")
+        size = wait_for("the file in Downloads", lambda: p.folder(home + "/Downloads").get("work-day.txt"), 30)
+        steps.note(f"{home}/Downloads/work-day.txt, {size} B")
+        assert size == 14 * 8000, size
+    with steps("find the download in Files", needs=["download a file"]):
+        steps.ready()
+        clicks = p.open_folder(*home.split("/")[2:], "Downloads")
+        d.press(tag="files:item:work-day.txt")
+        wait_for("preview", lambda: any("Work day file" in text for text in p.labels()), 10)
+        steps.picture("found")
+        steps.number("clicks from the desktop to the download", clicks + 1)
+        if clicks > 6:
+            steps.fault(f"a person needs {clicks + 1} clicks and the names of three system folders to find a download")
+    with steps("open the download in the running browser", needs=["download a file"]):
+        steps.ready()
+        p.said = []
+        p.open_with("work-day.txt", browser["label"])
+        for _ in range(10):
+            time.sleep(1)
+            p.message()
+        steps.picture("second file")
+        refused = [text for text in p.said if "did not open" in text]
+        assert not refused, refused
+
+    with steps("sound of the browser during file saves", needs=page):
+        steps.ready()
+        d.post("/desktop", dict(action="open", app="guest"))
+        d.post("/audio", {"volume_pct": 100, "muted": False})
+        before = d.get("/audio")
+        p.page.click("tone")
+
+        def loud():
+            return max(level(side, 960, 0, len(side)) for side in tail(record)) > 2000
+
+        wait_for("tone", loud, 30)
+        silent, saves, end = 0, 0, time.monotonic() + args.sound
+        while time.monotonic() < end:
+            if saves % 8:
+                p.vfs("write", DOCS + "/save.txt", text="x" * 50000)
+            else:
+                p.page.click("save")
+            saves += 1
+            silent += not loud()
+            time.sleep(0.5)
+        after = d.get("/audio")
+        steps.note(f"{saves} saves, {silent} quiet samples, underruns {before['underruns']} to {after['underruns']}, "
+                   f"restarts {before['output_restarts']} to {after['output_restarts']}")
+        assert after["output_restarts"] == before["output_restarts"] and silent == 0
+
+    with steps("change a setting"):
+        old = d.get("/config")["desktop"]["appearance"]
+        p.launcher("dark", "launcher:settings:appearance")
+        d.press(label="Light" if old == "dark" else "Dark", clickable=True)
+        steps.look = wait_for("change", lambda: (now := d.get("/config")["desktop"]["appearance"]) != old and now, 10)
+
+    with steps("restart from the menu"):
+        steps.files = p.folder(home) if browser else {}
+        p.restart()
+        steps.picture("after")
+    again = ["restart from the menu"]
+    with steps("the settings and the programs are there after the restart", needs=again):
+        steps.ready()
+        assert d.get("/config")["desktop"]["appearance"] == steps.look, "the appearance changed back"
+        rows = {(e["image"], e["program"]) for e in p.catalog()}
+        missing = [e["label"] for e in (browser, second, aur) if e and (e["image"], e["program"]) not in rows]
+        assert not missing, missing
+        dock = [c["label"] for c in d.controls(clickable=True) if c["tag"].startswith("dock:")]
+        steps.note(f"dock: {dock}")
+    with steps("the browser knows the login after the restart", needs=["sign in", *again]):
+        steps.ready()
+        p.open_folder("docs")
+        p.open_with("work-day.html", browser["label"])
+        stored = p.page.wait("test page after the restart", seconds=120)["stored"]
+        assert stored == steps.login, f"stored: {stored or 'nothing'}"
+        size = p.folder(home + "/Downloads").get("work-day.txt")
+        assert size == 14 * 8000, f"the download has {size} B"
+    with steps("start the other programs again", needs=again):
+        steps.ready()
+        for entry in filter(None, (second, aur)):
+            p.start(entry)
+        p.end_all()
+
+    hurt(p, browser, home)
+
+
+def hurt(p, browser, home):
+    """A program that hangs, a guest that dies and a full disk."""
+    steps, d, args = p.steps, p.d, p.args
+
+    def test_program(name):
+        found = [e for e in p.catalog() if e["program"] == name]
+        if not found:
+            raise NotRun("needs --image with the test programs")
+        return found[0]
+
+    with steps("close a program that does not answer"):
+        surface = p.start(test_program("refuses"))
+        p.said = []
+        p.text("Keep me")
+        time.sleep(1)
+        d.press(tag="window:close", owner="desktop:guest")
+        time.sleep(0.5)
+        steps.picture("after the click")
+        asked = [text for text in p.labels() if "Force" in text or "unsaved" in text.lower() or "not respond" in text]
+        at = time.monotonic()
+        while surface in p.sessions():
+            assert time.monotonic() - at < 60, "the program stays"
+            p.message()
+            time.sleep(0.2)
+        steps.note(f"it ended after {time.monotonic() - at:.1f} s, question: {asked}, messages: {p.said}")
+        if not asked and not p.said:
+            steps.fault("CranOS ends a program that did not answer and says nothing about lost work")
+    with steps("a guest that dies tells the person"):
+        p.said = []
+        surface = p.start(test_program("crash"))
+        end = time.monotonic() + 40
+        while surface in p.sessions():
+            assert time.monotonic() < end, "the guest did not die"
+            p.message()
+            time.sleep(0.2)
+        for _ in range(10):
+            p.message()
+            time.sleep(0.3)
+        steps.picture("after the end")
+        assert p.said, "the window is gone and no message says why"
+        steps.note(f"texts on the screen: {p.said}")
+        time.sleep(6)
+        if not p.message():
+            steps.fault("the only message about the dead program left the screen after a few seconds")
+    with steps("a full disk", needs=["download a file"]):
+        steps.ready()
+        p.end_all()
+        p.open_folder("docs")
+        p.open_with("work-day.html", browser["label"])
+        p.page.wait("test page", seconds=120)
+
+        def free():
+            return p.vfs("statfs", "/vol0/")["free_mib"]
+
+        p.said = []
+        steps.note(f"free: {free()} MiB")
+        for count in range(80):
+            if free() < 64:
+                break
+            p.page.click("big")
+            time.sleep(4)
+            p.message()
+        steps.note(f"free after {count} downloads: {free()} MiB")
+        time.sleep(10)
+        steps.picture("full")
+        p.message()
+        if not any("full" in text.lower() or "space" in text.lower() for text in p.said + p.labels()):
+            steps.fault("CranOS shows no message about a full disk")
+        names = p.folder(home + "/Downloads")
+        assert names.get("work-day.txt") == 14 * 8000, f"an old file is damaged: {names}"
+        steps.note(f"messages: {p.said}")
+        assert p.page.look(), "the browser does not show its page any more"
+
+
+def add_files(disk, files, folders):
+    """Write into the first partition of a disk image. It starts at 1 MiB."""
+    commands = [f"mkdir {folder}" for folder in folders]
+    for path, source in files.items():
+        commands += [f"write {source} {path}", f"sif {path} mode 0100644"]
+    subprocess.run(["debugfs", "-w", "-f", "-", f"{disk}?offset={1 << 20}"], input="\n".join(commands) + "\n",
+                   text=True, check=True, stdout=subprocess.DEVNULL)
+    for path, source in files.items():
+        found = subprocess.run(["debugfs", "-R", f"stat {path}", f"{disk}?offset={1 << 20}"], check=True,
+                               capture_output=True, text=True).stdout
+        assert f"Size: {Path(source).stat().st_size}" in found, (path, found)
+
+
+def test_image(tmp, source):
+    """Put a program that never ends and a program that kills its guest into a copy of the image."""
+    image = tmp / "desktop.img"
+    subprocess.run(["cp", "--sparse=always", source, image], check=True)
+    for name, flags in (("test_unsaved", ["-lX11"]), ("test_tone", ["-lasound", "-lm"])):
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / f"{name}.c", *flags, "-o", tmp / name],
+                       check=True)
+    (tmp / "refuses.sh").write_text("exec /mnt/test_unsaved refuse\n")
+    (tmp / "crash.sh").write_text("/mnt/test_tone 480 left crash 12 &\nexec /mnt/test_unsaved\n")
+    commands = [f"write {name} /{name}\nsif /{name} mode 0100755" for name in ("test_unsaved", "test_tone")]
+    commands += ["sif /test_tone mode 0104755", "sif /test_tone uid 0"]
+    commands += [f"write {name}.sh /apps/{name}.sh\nsif /apps/{name}.sh mode 0100755" for name in ("refuses", "crash")]
+    subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, input="\n".join(commands) + "\n", text=True,
+                   check=True, stdout=subprocess.DEVNULL)
+    return image
+
+
+def boot(case, args):
+    folder = args.capture / case
+    with tempfile.TemporaryDirectory(prefix="cranos-day-", dir=args.work) as directory:
+        tmp = Path(directory)
+        catalog, files, folders = "", {}, ["/docs"]
+        seed = tmp / "pkgbuilder.img"
+        if case == "first":
+            seed = tmp / "empty.txt"
+            seed.write_text("\n")
+        else:
+            subprocess.run(["cp", "--sparse=always", args.builder, seed], check=True)
+            # The hole at the end takes no blocks. It leaves room for the new images on the volume.
+            subprocess.run(["truncate", "-s", f"+{args.room}G", seed], check=True)
+            catalog = "pkgbuilder pkgbuilder+web+ram=8192+vcpus=4 Arch Package Builder\n"
+            files["/docs/work-day.html"] = HERE / "work_day_page.html"
+            (tmp / "note.txt").write_text(NOTE)
+            files["/docs/note.txt"] = tmp / "note.txt"
+            if args.image:
+                files["/cranos/desktop.img"] = test_image(tmp, args.image)
+                catalog += ("desktop refuses+home=dir:/vol0/homes/refuses Refuses\n"
+                            "desktop crash+audio+home=dir:/vol0/homes/crash Crash\n")
+        disk, esp = tmp / "data.img", tmp / "esp.img"
+        build_gpt_ext4_disk(str(seed), str(disk), str(tmp / "root"), kernel=str(args.kernel))
+        if files:
+            add_files(disk, files, folders)
+        (tmp / "LINUX.CFG").write_text(catalog)
+        extra = [("CRANOSBL.CPO", str(args.initrd)), ("STORAGE.CPO", str(args.storage_initrd))]
+        if catalog:
+            extra.append(("LINUX.CFG", str(tmp / "LINUX.CFG")))
+        token = secrets.token_hex(32)
+        build_image(str(args.efi), str(esp), None, token=token, no_vnc=True, extra_esp_files=extra,
+                    net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+        endpoint, record = tmp / "monitor", folder / "sound.wav"
+        folder.mkdir(parents=True, exist_ok=True)
+
+        def exercise(port):
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(60)
+                sock.connect(str(endpoint))
+                with sock.makefile("rb") as stream:
+                    person = Person(port, args, folder, tmp / "serial.log", token, Monitor(sock, stream))
+                    first_start(person) if case == "first" else day(person, record)
+                    return person.steps
+
+        try:
+            return probe(tmp, esp, model_disk=disk, memory_mib=20480 if case == "day" else 8192, cpus=8,
+                         allow_web=True, allow_reboot=True, console_token=token, no_vnc=True, audio_capture=record,
+                         extra_devices=["-qmp", f"unix:{endpoint},server=on,wait=off"], exercise=exercise)
+        finally:
+            shutil.copyfile(tmp / "serial.log", folder / "serial.log")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for option in ("efi", "kernel", "initrd", "storage-initrd", "capture"):
+        parser.add_argument("--" + option, required=True, type=Path)
+    parser.add_argument("--builder", type=Path, help="pkgbuilder.img, for the case day")
+    parser.add_argument("--image", type=Path, help="desktop.img from linux_app/build.py --audio, for the hanging program")
+    parser.add_argument("--case", choices=("first", "day"), action="append", help="the default is both")
+    parser.add_argument("--browser", default="firefox")
+    parser.add_argument("--second", default="keepassxc")
+    parser.add_argument("--aur", default="google-chrome", help="an empty text skips the AUR")
+    parser.add_argument("--gpu", action="store_true", help="keep the graphics card on for the new programs")
+    parser.add_argument("--room", type=int, default=12, help="GiB of free space on the data disk")
+    parser.add_argument("--sound", type=int, default=75, help="seconds of sound during the file saves")
+    parser.add_argument("--timeout", type=int, default=1500, help="seconds for one install")
+    parser.add_argument("--work", type=Path, help="folder for the temporary disks")
+    args = parser.parse_args()
+    cases = args.case or ["first", "day"]
+    if "day" in cases and not args.builder:
+        parser.error("the case day needs --builder")
+    results = [boot(case, args) for case in cases]
+    print("\n".join(steps.table() for steps in results), flush=True)
+    failed = [name for steps in results for name in steps.failed()]
+    print(json.dumps({"failed": failed, "faults": sum(len(steps.faults) for steps in results)}))
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

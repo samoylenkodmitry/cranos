@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 
-from build import build_compositor
+from build import CHROME_TYPES, build_compositor
 
 HERE = Path(__file__).resolve().parent
 # The oldest C library in an installed image. A tool with libraries can use nothing newer.
@@ -26,13 +26,24 @@ IMAGE_GLIBC = (2, 38)
 STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote")
 # Tools that use the libraries of the image. The guest starts each one once before it takes it.
 DYNAMIC = ("x11", "wl_headless")
-SCRIPTS = {"launch.sh": "launch.sh", "session.sh": "session.sh", "apps/shared.sh": "shared.sh"}
+# Each file of the image with its source. An image without the last entry does not get the file.
+SCRIPTS = {
+    "launch.sh": ("launch.sh", "launch.sh"),
+    "session.sh": ("session.sh", "session.sh"),
+    "open_again.sh": ("open_again.sh", "session.sh"),
+    "apps/shared.sh": ("shared.sh", "apps/shared.sh"),
+    # The session script of an earlier image gave Chrome its later files. This is one pair of scripts.
+    "apps/chrome.sh": ("chrome.sh", "apps/chrome.sh"),
+}
+# The types of the files that Chrome takes. The guest opens a later file only with this list.
+TYPES = {"apps/chrome.open": (CHROME_TYPES, "apps/chrome.sh")}
 # The start scripts look for a marker before they use a feature. It comes with the tool.
 MARKERS = {
     "etc/cran-vfs-ro-v1": "vfs_ro",
     "etc/cran-vfs-daemon-v1": "vfs_ro",
     "etc/cran-wait-socket-v1": "cranos_snap_wait",
     "etc/cran-init-v1": "cranos_init",
+    "etc/cran-restored-windows-v1": "wl_headless",
 }
 FLAGS = ("-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--build-id=none", "-s")
 
@@ -76,9 +87,12 @@ def entries(programs):
     for name in DYNAMIC:
         files[f"tools/{name}"] = (programs[name], 0o100755)
         lines.append(f"{name} {name} test")
-    for path, source in SCRIPTS.items():
+    for path, (source, need) in SCRIPTS.items():
         files[f"tools/{path}"] = ((HERE / source).read_bytes(), 0o100755)
-        lines.append(f"{path} {path}")
+        lines.append(f"{path} {need}")
+    for path, (types, need) in TYPES.items():
+        files[f"tools/{path}"] = ("".join(t + "\n" for t in types).encode(), 0o100644)
+        lines.append(f"{path} {need}")
     for path, tool in MARKERS.items():
         files[f"tools/{path}"] = (b"1\n", 0o100644)
         lines.append(f"{path} {tool}")

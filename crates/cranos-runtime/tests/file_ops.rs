@@ -446,6 +446,16 @@ fn an_empty_trash_deletes_links_and_not_their_targets() {
 }
 
 #[test]
+fn an_item_with_a_path_that_is_too_long_stays_complete() {
+    let long = format!("/vol0/.Trash-0/files/deep/{}/{}", "x".repeat(250), "y".repeat(250));
+    let fake = Fake::new(&["/vol0/.Trash-0/files/deep/a", &long, "/vol0/.Trash-0/files/z"]);
+    let error = fake.run(empty_trash("vol0")).unwrap_err();
+    assert!(error.contains("too long") && error.contains("1 of 2 items are deleted"), "{error}");
+    assert_eq!(fake.text("/vol0/.Trash-0/files/deep/a"), "/vol0/.Trash-0/files/deep/a");
+    assert!(!fake.tree().contains_key("/vol0/.Trash-0/files/z"));
+}
+
+#[test]
 fn a_large_folder_leaves_the_trash() {
     let files: Vec<String> = (0..200).map(|i| format!("/vol0/many/{}/file {i}", i % 7)).collect();
     let fake = Fake::new(&files.iter().map(String::as_str).collect::<Vec<_>>());
@@ -788,10 +798,9 @@ fn an_empty_trash_keeps_programs_from_another_desktop() {
             ("/vol0/.Trash-0/info".into(), Node::Folder),
             ("/vol0/.Trash-0/info/thing.trashinfo".into(), Node::File(text, true)),
         ]);
-        let before = fake.tree();
-        assert_eq!(fake.run(empty_trash("vol0")).unwrap_err(), "thing holds programs of CranOS. Put it back.", "{old}/{item}");
-        // The file before it in the list stays too.
-        assert_eq!(fake.tree(), before);
+        let error = fake.run(empty_trash("vol0")).unwrap_err();
+        assert_eq!(error, "thing holds programs of CranOS. Put it back. (1 of 2 items are deleted)", "{old}/{item}");
+        assert!(!fake.tree().contains_key("/vol0/.Trash-0/files/a.txt"));
         fake.run(put_back(&fake, "thing")).unwrap();
         for file in &files {
             assert_eq!(fake.text(&file.replace(".Trash-0/files/thing", old)), *file);

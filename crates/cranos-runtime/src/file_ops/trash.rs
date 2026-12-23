@@ -239,7 +239,8 @@ impl<S: Storage> Disk<'_, S> {
         }
     }
 
-    /// Looks at an item of the Trash and at everything below it. An error keeps the whole item.
+    /// Looks at an item of the Trash and at everything below it before the first file goes, so an
+    /// item that has to stay stays complete.
     async fn check_delete(&self, item: &Place, is_dir: bool) -> Result<(), Fault> {
         if let Some(why) = rules::claimed(&self.0.claims(), item) {
             return Err(Fault::Refused(why));
@@ -268,30 +269,29 @@ impl<S: Storage> Disk<'_, S> {
             Err(Fault::Status(STATUS_ENOENT)) => Vec::new(),
             items => items.map_err(|fault| fault.text("The Trash"))?,
         };
-        // The whole Trash passes the checks before the first file goes.
+        let (mut done, mut deleted, mut kept) = (0, 0, None);
         for item in &items {
-            self.0.progress(Progress { done: 0, name: item.name.clone() });
-            self.check_delete(&files.child(&item.name), item.is_dir).await.map_err(|fault| fault.text(&item.name))?;
-        }
-        let mut done = 0;
-        for (index, item) in items.iter().enumerate() {
             let place = files.child(&item.name);
             let gone = async {
                 self.stopped()?;
-                if let Some(why) = rules::claimed(&self.0.claims(), &place) {
-                    return Err(Fault::Refused(why));
-                }
+                self.check_delete(&place, item.is_dir).await?;
                 self.delete(&place, item.is_dir, &mut done).await?;
                 match self.unlink(&info_of(vol, &item.name)).await {
                     Err(Fault::Status(STATUS_ENOENT)) => Ok(()),
                     done => done,
                 }
             };
-            if let Err(fault) = gone.await {
-                return Err(partly(&fault.text(&item.name), index, items.len(), "deleted"));
+            match gone.await {
+                Ok(()) => deleted += 1,
+                // This item stays complete. The others can go.
+                Err(Fault::Refused(why)) => kept = kept.or(Some(why)),
+                Err(fault) => return Err(partly(&fault.text(&item.name), deleted, items.len(), "deleted")),
             }
         }
         self.forget_lost_items(vol).await.map_err(|fault| fault.text("The Trash"))?;
+        if let Some(why) = kept {
+            return Err(partly(&why, deleted, items.len(), "deleted"));
+        }
         Ok(Done { message: "The Trash is empty".into(), places: Vec::new() })
     }
 

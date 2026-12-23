@@ -2553,5 +2553,343 @@ sys.exit(4)
                     self.assertEqual(launched, ["zmain", "app001", "app064", "app065"], (mode, runner, launched))
 
 
+class XkbcompCacheTests(unittest.TestCase):
+    """Verify compiled `/usr/bin/xkbcomp` keymap cache hit, lossless fallback, and fail-closed checks."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._td = tempfile.TemporaryDirectory(dir="/tmp", prefix="cranos-xkb-test-")
+        cls._bin = Path(cls._td.name) / "test_xkbcomp_cache"
+        cflags = ["-O2", "-Wall", "-Wextra", "-Werror"]
+        if sys.platform == "linux":
+            cflags.insert(0, "-D_FORTIFY_SOURCE=3")
+        subprocess.run(
+            ["cc", *cflags, str(HERE / "test_xkbcomp_cache.c"), "-o", str(cls._bin)],
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._td.cleanup()
+
+    def test_cache_hit_miss_long_pipe_corrupt_and_failed_write(self) -> None:
+        import resource
+
+        sys.path.insert(0, str(HERE))
+        try:
+            from build import DEFAULT_XKB_SPEC, fnv1a64
+        finally:
+            sys.path.pop(0)
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            root = Path(td)
+            xkb_root = root / "xkb"
+            xkb_root.mkdir()
+            cache_dir = root / "cache"
+            cache_dir.mkdir()
+            spec_path = cache_dir / "default.spec"
+            xkm_path = cache_dir / "default.xkm"
+            meta_path = cache_dir / "default.meta"
+
+            cached_xkm = b"XKM_CACHED_PAYLOAD_" + (b"0123456789abcdef" * 800)  # ~12.8 KiB
+            spec_bytes = DEFAULT_XKB_SPEC.encode("utf-8")
+            valid_meta = f"{len(cached_xkm)} {fnv1a64(cached_xkm):016x} {len(spec_bytes)} {fnv1a64(spec_bytes):016x}\n"
+            spec_path.write_bytes(spec_bytes)
+            xkm_path.write_bytes(cached_xkm)
+            meta_path.write_text(valid_meta, encoding="utf-8")
+
+            real_log = root / "real_calls.log"
+            real_stdin_dump = root / "real_stdin.bin"
+            real_bin = root / "xkbcomp.real"
+            real_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\nfrom pathlib import Path\n"
+                f"with open({str(real_log)!r}, 'a') as f: f.write('CALL:' + ' '.join(sys.argv[1:]) + '\\n')\n"
+                "data = sys.stdin.buffer.read()\n"
+                f"Path({str(real_stdin_dump)!r}).write_bytes(data)\n"
+                "rc = int(os.environ.get('REAL_RC', '0'))\n"
+                "if rc == 0:\n"
+                "    try:\n"
+                "        Path(sys.argv[-1]).write_bytes(b'REAL:' + data[:32])\n"
+                "    except OSError as exc:\n"
+                "        sys.stderr.write(f'real write err: {exc}\\n')\n"
+                "        sys.exit(9)\n"
+                "sys.exit(rc)\n",
+                encoding="utf-8",
+            )
+            real_bin.chmod(0o755)
+
+            base_env = {
+                "PATH": "/usr/bin:/bin",
+                "XKB_TEST_REAL": str(real_bin),
+                "XKB_TEST_ROOT": str(xkb_root),
+                "XKB_TEST_SPEC": str(spec_path),
+                "XKB_TEST_XKM": str(xkm_path),
+                "XKB_TEST_META": str(meta_path),
+            }
+            std_args = [
+                "-w", "1", f"-R{xkb_root}", "-xkm", "-",
+                "-em1", "The XKEYBOARD keymap compiler (xkbcomp) reports:",
+                "-emp", "> ", "-eml", "Errors from xkbcomp are not fatal to the X server",
+            ]
+
+            def run_wrap(args: list[str], stdin_bytes: bytes, extra_env: dict[str, str] | None = None, preexec=None):
+                env = {**base_env, **(extra_env or {})}
+                return subprocess.run(
+                    [str(self._bin), *args],
+                    input=stdin_bytes,
+                    env=env,
+                    capture_output=True,
+                    timeout=10,
+                    preexec_fn=preexec,
+                )
+
+            # 1. Exact cache HIT: copies cached_xkm without ever invoking xkbcomp.real.
+            out_hit = root / "server-0.xkm"
+            r = run_wrap([*std_args, str(out_hit)], DEFAULT_XKB_SPEC.encode("utf-8"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(out_hit.read_bytes(), cached_xkm)
+            self.assertFalse(real_log.exists(), "xkbcomp.real must not run on cache hit")
+
+            # 2. Changed keymap (miss): invokes real_bin exactly once with exact stdin & preserves exit status.
+            changed = DEFAULT_XKB_SPEC.replace("pc+us+inet(evdev)", "pc+de+inet(evdev)").encode("utf-8")
+            out_de = root / "server-de.xkm"
+            r = run_wrap([*std_args, str(out_de)], changed)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(len(real_log.read_text().splitlines()), 1)
+            self.assertEqual(real_stdin_dump.read_bytes(), changed)
+            self.assertEqual(out_de.read_bytes(), b"REAL:" + changed[:32])
+
+            real_log.unlink()
+            r_err = run_wrap([*std_args, str(out_de)], changed, {"REAL_RC": "42"})
+            self.assertEqual(r_err.returncode, 42)
+            self.assertEqual(len(real_log.read_text().splitlines()), 1)
+            self.assertEqual(real_stdin_dump.read_bytes(), changed)
+
+            # 3. Pipe input longer than cached spec (20 KiB > 4 KiB buffer): real_bin sees full stdin once & keeps rc.
+            long_stdin = (DEFAULT_XKB_SPEC + "// " + ("ABCDEFGH01234567" * 1250) + "\n").encode("utf-8")
+            self.assertGreater(len(long_stdin), 20000)
+            for want_rc in (0, 7):
+                real_log.unlink(missing_ok=True)
+                out_long = root / f"long-{want_rc}.xkm"
+                proc = subprocess.Popen(
+                    [str(self._bin), *std_args, str(out_long)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env={**base_env, "REAL_RC": str(want_rc)},
+                )
+                _so, se = proc.communicate(input=long_stdin, timeout=10)
+                self.assertEqual(proc.returncode, want_rc, se)
+                self.assertEqual(len(real_log.read_text().splitlines()), 1)
+                self.assertEqual(real_stdin_dump.read_bytes(), long_stdin)
+
+            # 4. Truncated cache, bit-flipped cache, mixed spec/meta, and legacy 2-field/corrupt meta
+            #    NEVER report success from mismatched or corrupted cache.
+            for kind, req_bytes, mutate in (
+                ("truncated_xkm", spec_bytes, lambda: xkm_path.write_bytes(cached_xkm[:-1])),
+                ("corrupt_xkm", spec_bytes, lambda: xkm_path.write_bytes(bytes([cached_xkm[0] ^ 1]) + cached_xkm[1:])),
+                ("mixed_spec_mismatch", changed, lambda: spec_path.write_bytes(changed)),
+                ("legacy_2field_meta", spec_bytes, lambda: meta_path.write_text(f"{len(cached_xkm)} {fnv1a64(cached_xkm):016x}\n", encoding="utf-8")),
+                ("corrupt_meta", spec_bytes, lambda: meta_path.write_text("not-valid\n", encoding="utf-8")),
+            ):
+                with self.subTest(bad_cache=kind):
+                    spec_path.write_bytes(spec_bytes)
+                    xkm_path.write_bytes(cached_xkm)
+                    meta_path.write_text(valid_meta, encoding="utf-8")
+                    mutate()
+                    real_log.unlink(missing_ok=True)
+                    out_bad = root / f"bad-{kind}.xkm"
+                    # When real compiler fails, wrapper must NOT report success.
+                    r_fail = run_wrap([*std_args, str(out_bad)], req_bytes, {"REAL_RC": "5"})
+                    self.assertEqual(r_fail.returncode, 5)
+                    self.assertEqual(len(real_log.read_text().splitlines()), 1)
+                    self.assertEqual(real_stdin_dump.read_bytes(), req_bytes)
+                    self.assertFalse(out_bad.exists())
+                    # When real compiler succeeds, transparent fallback produces real output.
+                    real_log.unlink(missing_ok=True)
+                    r_ok = run_wrap([*std_args, str(out_bad)], req_bytes)
+                    self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+                    self.assertEqual(len(real_log.read_text().splitlines()), 1)
+                    self.assertTrue(out_bad.read_bytes().startswith(b"REAL:"))
+
+            # Restore clean cache.
+            spec_path.write_bytes(spec_bytes)
+            xkm_path.write_bytes(cached_xkm)
+            meta_path.write_text(valid_meta, encoding="utf-8")
+
+            # 5. Failed write (missing parent dir and RLIMIT_FSIZE=10) must NEVER report success or leave partial xkm.
+            real_log.unlink(missing_ok=True)
+            r_nodir = run_wrap([*std_args, str(root / "no_such_dir/out.xkm")], DEFAULT_XKB_SPEC.encode("utf-8"))
+            self.assertNotEqual(r_nodir.returncode, 0)
+            self.assertEqual(len(real_log.read_text().splitlines()), 1)
+
+            def limit_fsize():
+                resource.setrlimit(resource.RLIMIT_FSIZE, (10, 10))
+
+            real_log.unlink(missing_ok=True)
+            out_fsize = root / "fsize.xkm"
+            r_fsize = run_wrap(
+                [*std_args, str(out_fsize)],
+                DEFAULT_XKB_SPEC.encode("utf-8"),
+                {"REAL_RC": "9"},
+                preexec=limit_fsize,
+            )
+            self.assertNotEqual(r_fsize.returncode, 0)
+            self.assertFalse(out_fsize.exists(), "partial .xkm must be unlinked on failed write")
+
+            # 6. Unknown option or different -R root delegates immediately without consuming stdin.
+            for extra in (["-I/tmp", *std_args, str(root / "u1.xkm")], ["-w", "1", "-R/other", "-xkm", "-", str(root / "u2.xkm")]):
+                real_log.unlink(missing_ok=True)
+                r_u = run_wrap(extra, DEFAULT_XKB_SPEC.encode("utf-8"))
+                self.assertEqual(r_u.returncode, 0, r_u.stderr)
+                self.assertEqual(len(real_log.read_text().splitlines()), 1)
+                self.assertEqual(real_stdin_dump.read_bytes(), DEFAULT_XKB_SPEC.encode("utf-8"))
+
+    def test_linux_fortify_build_and_real_xvfb_handshake_with_changed_keymap(self) -> None:
+        if sys.platform != "linux":
+            self.skipTest("production xkbcomp_cache + Xvfb E2E targets Linux")
+        import shutil
+        import signal
+        import time
+
+        sys.path.insert(0, str(HERE))
+        try:
+            from build import DEFAULT_XKB_SPEC, fnv1a64
+        finally:
+            sys.path.pop(0)
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            root = Path(td)
+            prod = root / "xkbcomp_cache"
+            subprocess.run(
+                [
+                    "cc", "-D_FORTIFY_SOURCE=3", "-O2", "-Wall", "-Wextra", "-Werror",
+                    str(HERE / "xkbcomp_cache.c"), "-o", str(prod),
+                ],
+                check=True,
+            )
+            self.assertIn(b"cran-xkbcomp-cache-v1", prod.read_bytes())
+
+            snap_src = (HERE / "cranos_snap_wait.c").read_text(encoding="utf-8")
+            for p in ('"/mnt/etc/xkb-cache/default.spec"', '"/mnt/etc/xkb-cache/default.xkm"', '"/mnt/etc/xkb-cache/default.meta"'):
+                self.assertIn(p, snap_src)
+
+            real_xkbcomp = Path("/usr/bin/xkbcomp.real")
+            if not real_xkbcomp.is_file():
+                real_xkbcomp = Path("/usr/bin/xkbcomp")
+            xvfb = shutil.which("Xvfb")
+            if not (real_xkbcomp.is_file() and xvfb and Path("/usr/share/X11/xkb").is_dir()):
+                return
+
+            # Build real default.xkm with the real compiler and confirm cache hit is byte-identical.
+            xkm_ref = root / "default.xkm"
+            subprocess.run(
+                [str(real_xkbcomp), "-w", "1", "-R/usr/share/X11/xkb", "-xkm", "-", str(xkm_ref)],
+                input=DEFAULT_XKB_SPEC.encode("utf-8"),
+                check=True,
+            )
+            xkm_bytes = xkm_ref.read_bytes()
+            self.assertGreater(len(xkm_bytes), 1000)
+            spec_p = root / "default.spec"
+            meta_p = root / "default.meta"
+            spec_b = DEFAULT_XKB_SPEC.encode("utf-8")
+            spec_p.write_bytes(spec_b)
+            meta_p.write_text(
+                f"{len(xkm_bytes)} {fnv1a64(xkm_bytes):016x} {len(spec_b)} {fnv1a64(spec_b):016x}\n",
+                encoding="utf-8",
+            )
+
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "XKB_TEST_REAL": str(real_xkbcomp),
+                "XKB_TEST_ROOT": "/usr/share/X11/xkb",
+                "XKB_TEST_SPEC": str(spec_p),
+                "XKB_TEST_XKM": str(xkm_ref),
+                "XKB_TEST_META": str(meta_p),
+            }
+            out_hit = root / "hit.xkm"
+            subprocess.run(
+                [str(self._bin), "-w", "1", "-R/usr/share/X11/xkb", "-xkm", "-", str(out_hit)],
+                input=DEFAULT_XKB_SPEC.encode("utf-8"),
+                env=env,
+                check=True,
+            )
+            self.assertEqual(out_hit.read_bytes(), xkm_bytes)
+
+            # Real Xvfb handshake via -displayfd (parallel-safe, never touches other displays)
+            # + changed keymap (pc+de+inet(evdev)) compiled via wrapper fallback.
+            import select
+
+            r_fd, w_fd = os.pipe()
+            os.set_inheritable(w_fd, True)
+            proc = subprocess.Popen(
+                [
+                    xvfb, "-displayfd", str(w_fd),
+                    "-screen", "0", "1120x700x24", "-nolisten", "tcp", "-noreset", "-extension", "GLX",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(w_fd,),
+                start_new_session=True,
+            )
+            os.close(w_fd)
+            try:
+                buf = b""
+                deadline = time.monotonic() + 8.0
+                try:
+                    while b"\n" not in buf:
+                        rem = deadline - time.monotonic()
+                        self.assertGreater(rem, 0, "Xvfb -displayfd timed out")
+                        ready, _, _ = select.select([r_fd], [], [], rem)
+                        self.assertTrue(ready, "Xvfb -displayfd timed out")
+                        chunk = os.read(r_fd, 64)
+                        self.assertTrue(chunk, "Xvfb exited before reporting display number")
+                        buf += chunk
+                finally:
+                    os.close(r_fd)
+                disp = int(buf.decode("ascii").strip())
+
+                deadline = time.monotonic() + 8.0
+                handshake_ok = False
+                while time.monotonic() < deadline:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        s.connect(f"/tmp/.X11-unix/X{disp}")
+                        s.sendall(b"l\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+                        resp = s.recv(8)
+                        handshake_ok = resp[:1] == b"\x01"
+                        s.close()
+                        if handshake_ok:
+                            break
+                    except OSError:
+                        s.close()
+                    time.sleep(0.01)
+                self.assertTrue(handshake_ok, "real Xvfb handshake failed")
+
+                # Changed keymap compiled via wrapper fallback must load onto the live Xvfb display.
+                changed_spec = DEFAULT_XKB_SPEC.replace("pc+us+inet(evdev)", "pc+de+inet(evdev)").encode("utf-8")
+                out_de = root / "de.xkm"
+                subprocess.run(
+                    [str(self._bin), "-w", "1", "-R/usr/share/X11/xkb", "-xkm", "-", str(out_de)],
+                    input=changed_spec,
+                    env=env,
+                    check=True,
+                )
+                self.assertNotEqual(out_de.read_bytes(), xkm_bytes)
+                subprocess.run(
+                    [str(self._bin), "-w", "0", str(out_de), f":{disp}"],
+                    env=env,
+                    check=True,
+                )
+            finally:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=3)
+
+
 if __name__ == "__main__":
     unittest.main()

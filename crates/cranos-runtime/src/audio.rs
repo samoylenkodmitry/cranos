@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 pub mod mic;
 pub mod mixer;
 pub mod player;
+pub mod retry;
 
 /// Target audio output route managed centrally by CranOS (shared by native apps, containers, and CranVR).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

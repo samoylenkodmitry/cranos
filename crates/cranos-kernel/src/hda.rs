@@ -28,6 +28,7 @@ use crate::pci::{self, pci_read32, pci_write32};
 use crate::ps2;
 use crate::sync::SpinMutex;
 use crate::xhci;
+use cranos_runtime::audio::retry::{Attempt, Retry};
 
 // Intel HDA Global Registers
 const REG_GCAP: usize = 0x00;
@@ -112,6 +113,8 @@ struct HdaController {
     dac_nids: Vec<u8>,
     dac_amps: Vec<(u8, u32)>,
     pin_nids: Vec<u8>,
+    /// The answered settings of the output path. A controller reset clears them.
+    setup: Vec<(u8, u32)>,
     corb_phys: u64,
     rirb_phys: u64,
     corb_entries: usize,
@@ -122,6 +125,7 @@ struct HdaController {
     bdl_phys: u64,
     pcm_phys: u64,
     dma_verified: bool,
+    retry: Retry,
 }
 
 static HDA_READY: AtomicBool = AtomicBool::new(false);
@@ -130,6 +134,8 @@ static ASYNC_STOP_NS: AtomicU64 = AtomicU64::new(0);
 static DEVICE: SpinMutex<Option<HdaController>> = SpinMutex::new(None);
 /// The PCI address `bus << 16 | dev << 8 | func` of the claimed controller.
 static LOCATION: AtomicU32 = AtomicU32::new(u32::MAX);
+static LOST: AtomicBool = AtomicBool::new(false);
+static RESTARTS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn mmio_r8(base: u64, off: usize) -> u8 {
@@ -170,6 +176,65 @@ fn configure_ring_size(reg_val: u8) -> (u8, usize) {
     } else {
         (0x00, 2)
     }
+}
+
+/// Reset the controller and its link. Return the codecs that answer.
+fn reset_link(bar0: u64) -> Option<u16> {
+    for run in [0, 1] {
+        mmio_w32(bar0, REG_GCTL, run);
+        let deadline = cpu::now_nanos() + 20_000_000;
+        while mmio_r32(bar0, REG_GCTL) & 1 != run {
+            if cpu::now_nanos() >= deadline {
+                return None;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    cpu::busy_wait_us(2_000);
+    mmio_w16(bar0, REG_WAKEEN, 0);
+    mmio_w32(bar0, REG_INTCTL, 0);
+    Some(mmio_r16(bar0, REG_STATESTS))
+}
+
+/// Start both verb rings from entry zero. Return their lengths.
+fn start_rings(bar0: u64, corb_phys: u64, rirb_phys: u64) -> (usize, usize) {
+    // Stop CORB & RIRB DMA before configuring
+    mmio_w8(bar0, REG_CORBCTL, 0);
+    mmio_w8(bar0, REG_RIRBCTL, 0);
+    cpu::busy_wait_us(200);
+
+    let (corb_sel, corb_entries) = configure_ring_size(mmio_r8(bar0, REG_CORBSIZE));
+    let (rirb_sel, rirb_entries) = configure_ring_size(mmio_r8(bar0, REG_RIRBSIZE));
+    mmio_w8(bar0, REG_CORBSIZE, corb_sel);
+    mmio_w8(bar0, REG_RIRBSIZE, rirb_sel);
+
+    mmio_w32(bar0, REG_CORBLBASE, corb_phys as u32);
+    mmio_w32(bar0, REG_CORBUBASE, (corb_phys >> 32) as u32);
+    mmio_w32(bar0, REG_RIRBLBASE, rirb_phys as u32);
+    mmio_w32(bar0, REG_RIRBUBASE, (rirb_phys >> 32) as u32);
+
+    // Reset CORB Read Pointer (bit 15 -> 1 -> 0) and Write Pointer = 0
+    mmio_w16(bar0, REG_CORBRP, 0x8000);
+    let dr1 = cpu::now_nanos() + 2_000_000;
+    while (mmio_r16(bar0, REG_CORBRP) & 0x8000) == 0 && cpu::now_nanos() < dr1 {
+        core::hint::spin_loop();
+    }
+    mmio_w16(bar0, REG_CORBRP, 0x0000);
+    let dr2 = cpu::now_nanos() + 2_000_000;
+    while (mmio_r16(bar0, REG_CORBRP) & 0x8000) != 0 && cpu::now_nanos() < dr2 {
+        core::hint::spin_loop();
+    }
+    mmio_w16(bar0, REG_CORBWP, 0);
+
+    // Reset RIRB Write Pointer and enable CORB + RIRB DMA
+    mmio_w16(bar0, REG_RIRBWP, 0x8000);
+    mmio_w16(bar0, REG_RINTCNT, 0xFF);
+    mmio_w8(bar0, REG_RIRBSTS, 0x05);
+    fence(Ordering::SeqCst);
+    mmio_w8(bar0, REG_CORBCTL, 0x02);
+    mmio_w8(bar0, REG_RIRBCTL, 0x02);
+    cpu::busy_wait_us(200);
+    (corb_entries, rirb_entries)
 }
 
 impl HdaController {
@@ -326,13 +391,20 @@ impl HdaController {
         None
     }
 
+    /// Send a setting and keep it for the restoration of the codec.
+    fn set(&mut self, nid: u8, payload: u32) {
+        if self.verb(nid, payload).is_some() {
+            self.setup.push((nid, payload));
+        }
+    }
+
     fn configure_output_path(&mut self, pin_nid: u8, pincap: u32, path: &[(u8, u8)]) -> Option<(u8, u32)> {
         // Power pin to D0
-        let _ = self.verb(pin_nid, 0x70500);
+        self.set(pin_nid, 0x70500);
         if let Some(&(_, first_idx)) = path.first() {
             let pin_conns = self.get_conn_list(pin_nid);
             if pin_conns.len() > 1 {
-                let _ = self.verb(pin_nid, 0x70100 | (first_idx as u32));
+                self.set(pin_nid, 0x70100 | (first_idx as u32));
             }
         }
         // Enable Pin Widget OUT (+ HP amp if supported) and EAPD (critical for laptop speaker amps!)
@@ -340,32 +412,34 @@ impl HdaController {
         if (pincap & 0x08) != 0 {
             pin_ctl |= 0x80; // HP_EN
         }
-        let _ = self.verb(pin_nid, 0x70700 | pin_ctl);
+        self.set(pin_nid, 0x70700 | pin_ctl);
         if (pincap & (1 << 16)) != 0 {
-            let _ = self.verb(pin_nid, 0x70C02); // EAPD enable
+            self.set(pin_nid, 0x70C02); // EAPD enable
         }
         // Unmute pin output amplifier
-        let _ = self.verb(pin_nid, 0x3B000);
+        self.set(pin_nid, 0x3B000);
 
         let mut dac_info = None;
         for i in 0..path.len() {
             let (nid, _) = path[i];
-            let _ = self.verb(nid, 0x70500); // D0
+            self.set(nid, 0x70500); // D0
             let wcaps = self.get_param(nid, 0x09);
             let wtype = (wcaps >> 20) & 0xF;
             if let Some(&(_, next_idx)) = path.get(i + 1) {
                 // Select connection on selector & unmute input amp on mixer/selector
                 if wtype == 0x3 {
-                    let _ = self.verb(nid, 0x70100 | (next_idx as u32));
+                    self.set(nid, 0x70100 | (next_idx as u32));
                 }
-                let _ = self.verb(nid, 0x37000 | ((next_idx as u32) << 8));
+                self.set(nid, 0x37000 | ((next_idx as u32) << 8));
                 // Also unmute output amp if mixer/selector has one
-                let _ = self.verb(nid, 0x3B000);
+                self.set(nid, 0x3B000);
             }
             if wtype == 0x0 {
                 // Configure Audio Output DAC: Stream 1, Channel 0, 48 kHz 16-bit stereo
-                let _ = self.verb(nid, 0x70600 | (STREAM_TAG << 4));
-                let _ = self.verb(nid, 0x20000 | (FMT_48KHZ_16BIT_STEREO as u32));
+                // Set the format first. QEMU ends the clock of a converter that
+                // receives a format while its stream runs.
+                self.set(nid, 0x20000 | (FMT_48KHZ_16BIT_STEREO as u32));
+                self.set(nid, 0x70600 | (STREAM_TAG << 4));
                 // Set DAC hardware amp to 0 dB / max clean step; software mixer scales live volume
                 // and `set_hw_volume` tracks user Master Volume + Mute on hardware DAC amps.
                 let amp_cap = self.get_param(nid, 0x12);
@@ -376,22 +450,21 @@ impl HdaController {
                 } else {
                     0
                 };
-                let _ = self.verb(nid, 0x3B000 | gain);
+                self.set(nid, 0x3B000 | gain);
                 dac_info = Some((nid, nsteps));
             }
         }
         dac_info
     }
 
-    fn stop_stream(&self) -> bool {
+    fn stop_stream(&mut self) -> bool {
         let sd = self.sd_out_base;
         let ctl = mmio_r32(sd, SD_CTL);
         mmio_w32(sd, SD_CTL, ctl & !(1 << 1));
         let deadline = cpu::now_nanos() + 5_000_000;
         while (mmio_r32(sd, SD_CTL) & (1 << 1)) != 0 {
             if cpu::now_nanos() >= deadline {
-                // Leave the owner intact. The desktop poll retries the stop.
-                ASYNC_STOP_NS.store(cpu::now_nanos() + 10_000_000, Ordering::Release);
+                self.lose("the stream did not stop");
                 return false;
             }
             core::hint::spin_loop();
@@ -404,7 +477,7 @@ impl HdaController {
         true
     }
 
-    fn reset_and_start_stream(&self, total_bytes: usize) -> bool {
+    fn reset_and_start_stream(&mut self, total_bytes: usize) -> bool {
         let sd = self.sd_out_base;
         if !self.stop_stream() {
             return false;
@@ -469,6 +542,61 @@ impl HdaController {
         true
     }
 
+    /// Give up the device until the next restoration. A device that still reads
+    /// the DMA buffer finds silence there.
+    fn lose(&mut self, reason: &str) {
+        unsafe { (self.pcm_phys as *mut u8).write_bytes(0, PCM_BUF_BYTES) };
+        stream::RUNNING.store(false, Ordering::Release);
+        OWNER.store(0, Ordering::Release);
+        ASYNC_STOP_NS.store(0, Ordering::Release);
+        if self.retry.lose(cpu::now_nanos()) {
+            kprintln!("[hda] Output lost: {}", reason);
+            LOST.store(true, Ordering::Release);
+        }
+    }
+
+    /// Program a returned controller and its codec again. Use the same DMA memory.
+    fn restore(&mut self) -> Attempt {
+        let (bus, dev, func) = self.pci_loc;
+        if pci_read32(bus, dev, func, 0) as u16 != self.vendor {
+            return Attempt::Empty;
+        }
+        // A power cycle clears the bus address and the command register.
+        if pci_read32(bus, dev, func, 0x10) & !0xF != self.bar0 as u32 {
+            pci_write32(bus, dev, func, 0x10, self.bar0 as u32);
+            if self.bar0 >> 32 != 0 {
+                pci_write32(bus, dev, func, 0x14, (self.bar0 >> 32) as u32);
+            }
+        }
+        let command = pci_read32(bus, dev, func, 0x04) & 0xFFFF;
+        pci_write32(bus, dev, func, 0x04, command | 0x06 | (1 << 10));
+        // The specification requires a stopped stream before the reset.
+        mmio_w32(self.sd_out_base, SD_CTL, 0);
+        if matches!(mmio_r16(self.bar0, REG_GCAP), 0 | 0xFFFF)
+            || reset_link(self.bar0).is_none_or(|codecs| codecs & (1 << self.codec_addr) == 0)
+        {
+            return Attempt::Failed;
+        }
+        start_rings(self.bar0, self.corb_phys, self.rirb_phys);
+        self.corb_wp = 0;
+        self.rirb_rp = 0;
+        let setup = core::mem::take(&mut self.setup);
+        let done = setup.iter().enumerate().all(|(i, &(nid, payload))| {
+            let answered = self.verb(nid, payload).is_some();
+            if i == 0 {
+                // The first setting powers the function group.
+                cpu::busy_wait_us(1_000);
+            }
+            answered
+        });
+        self.setup = setup;
+        if !done {
+            return Attempt::Failed;
+        }
+        self.set_volume(crate::audio::amplifier_config());
+        Attempt::Restored
+    }
+
     /// Program the output amplifiers of all configured DACs.
     fn set_volume(&mut self, config: cranos_runtime::audio::AudioConfig) {
         let vol = u32::from(config.volume_pct.min(100));
@@ -493,7 +621,7 @@ impl HdaController {
         mmio_r32(self.sd_out_base, SD_LPIB)
     }
 
-    fn verify_dma_silent(&self) -> (bool, u32) {
+    fn verify_dma_silent(&mut self) -> (bool, u32) {
         let frames = (SAMPLE_RATE * 25) / 1000; // 25 ms
         let bytes = ((frames * 4 + 255) & !255).min(PCM_BUF_BYTES);
         unsafe {
@@ -555,31 +683,10 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
     }
     let sd_out_base = bar0 + 0x80 + iss * 0x20;
 
-    // Controller reset: CRST 0 -> wait -> 1 -> wait + 2 ms codec settle
-    mmio_w32(bar0, REG_GCTL, 0);
-    let d0 = cpu::now_nanos() + 20_000_000;
-    while (mmio_r32(bar0, REG_GCTL) & 1) != 0 {
-        if cpu::now_nanos() >= d0 {
-            kprintln!("[hda] {:02x}:{:02x}.{} CRST=0 timeout", dev.bus, dev.dev, dev.func);
-            return None;
-        }
-        core::hint::spin_loop();
-    }
-    mmio_w32(bar0, REG_GCTL, 1);
-    let d1 = cpu::now_nanos() + 20_000_000;
-    while (mmio_r32(bar0, REG_GCTL) & 1) == 0 {
-        if cpu::now_nanos() >= d1 {
-            kprintln!("[hda] {:02x}:{:02x}.{} CRST=1 timeout", dev.bus, dev.dev, dev.func);
-            return None;
-        }
-        core::hint::spin_loop();
-    }
-    cpu::busy_wait_us(2_000);
-
-    mmio_w16(bar0, REG_WAKEEN, 0);
-    mmio_w32(bar0, REG_INTCTL, 0);
-
-    let statests = mmio_r16(bar0, REG_STATESTS);
+    let Some(statests) = reset_link(bar0) else {
+        kprintln!("[hda] {:02x}:{:02x}.{} CRST timeout", dev.bus, dev.dev, dev.func);
+        return None;
+    };
     kprintln!(
         "[hda] Probe {:02x}:{:02x}.{} {:04x}:{:04x} BAR0={:#x} GCAP={:#x} STATESTS={:#x}",
         dev.bus, dev.dev, dev.func, dev.vendor, dev.device, bar0, gcap, statests
@@ -594,42 +701,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
     let bdl_phys = mem::alloc_dma_zeroed(4096, 4096)?;
     let pcm_phys = mem::alloc_dma_zeroed(PCM_BUF_BYTES, 4096)?;
 
-    // Stop CORB & RIRB DMA before configuring
-    mmio_w8(bar0, REG_CORBCTL, 0);
-    mmio_w8(bar0, REG_RIRBCTL, 0);
-    cpu::busy_wait_us(200);
-
-    let (corb_sel, corb_entries) = configure_ring_size(mmio_r8(bar0, REG_CORBSIZE));
-    let (rirb_sel, rirb_entries) = configure_ring_size(mmio_r8(bar0, REG_RIRBSIZE));
-    mmio_w8(bar0, REG_CORBSIZE, corb_sel);
-    mmio_w8(bar0, REG_RIRBSIZE, rirb_sel);
-
-    mmio_w32(bar0, REG_CORBLBASE, corb_phys as u32);
-    mmio_w32(bar0, REG_CORBUBASE, (corb_phys >> 32) as u32);
-    mmio_w32(bar0, REG_RIRBLBASE, rirb_phys as u32);
-    mmio_w32(bar0, REG_RIRBUBASE, (rirb_phys >> 32) as u32);
-
-    // Reset CORB Read Pointer (bit 15 -> 1 -> 0) and Write Pointer = 0
-    mmio_w16(bar0, REG_CORBRP, 0x8000);
-    let dr1 = cpu::now_nanos() + 2_000_000;
-    while (mmio_r16(bar0, REG_CORBRP) & 0x8000) == 0 && cpu::now_nanos() < dr1 {
-        core::hint::spin_loop();
-    }
-    mmio_w16(bar0, REG_CORBRP, 0x0000);
-    let dr2 = cpu::now_nanos() + 2_000_000;
-    while (mmio_r16(bar0, REG_CORBRP) & 0x8000) != 0 && cpu::now_nanos() < dr2 {
-        core::hint::spin_loop();
-    }
-    mmio_w16(bar0, REG_CORBWP, 0);
-
-    // Reset RIRB Write Pointer and enable CORB + RIRB DMA
-    mmio_w16(bar0, REG_RIRBWP, 0x8000);
-    mmio_w16(bar0, REG_RINTCNT, 0xFF);
-    mmio_w8(bar0, REG_RIRBSTS, 0x05);
-    fence(Ordering::SeqCst);
-    mmio_w8(bar0, REG_CORBCTL, 0x02);
-    mmio_w8(bar0, REG_RIRBCTL, 0x02);
-    cpu::busy_wait_us(200);
+    let (corb_entries, rirb_entries) = start_rings(bar0, corb_phys, rirb_phys);
 
     // Probe each responding codec address for an analog output path
     for cad in 0..15u8 {
@@ -647,6 +719,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
             dac_nids: Vec::new(),
             dac_amps: Vec::new(),
             pin_nids: Vec::new(),
+            setup: Vec::new(),
             corb_phys,
             rirb_phys,
             corb_entries,
@@ -657,6 +730,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
             bdl_phys,
             pcm_phys,
             dma_verified: false,
+            retry: Retry::new(),
         };
 
         let vendor_id = match ctrl.verb(0, 0xF0000) {
@@ -693,7 +767,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
         };
 
         // Power AFG to D0 without resetting vendor BIOS pin configs
-        let _ = ctrl.verb(afg, 0x70500);
+        ctrl.set(afg, 0x70500);
         cpu::busy_wait_us(1_000);
 
         // Scan AFG widgets for connected output pins (Speaker=1, LineOut=0, HPOut=2)
@@ -803,9 +877,20 @@ pub fn is_ready() -> bool {
     HDA_READY.load(Ordering::Acquire)
 }
 
+/// The output exists and has not lost its device.
+pub fn is_usable() -> bool {
+    is_ready() && !LOST.load(Ordering::Acquire)
+}
+
+pub fn restarts() -> u64 {
+    RESTARTS.load(Ordering::Acquire)
+}
+
 pub fn state() -> &'static str {
     if !is_ready() {
         "none"
+    } else if !is_usable() {
+        "lost"
     } else if stream::RUNNING.load(Ordering::Acquire) || ASYNC_STOP_NS.load(Ordering::Acquire) != 0 {
         "playing"
     } else {
@@ -817,7 +902,7 @@ pub fn summary_line() -> String {
     let stream::Status { underruns, dropped_frames, .. } = stream::status();
     match DEVICE.lock().as_ref().filter(|_| is_ready()) {
         Some(c) => format!(
-            "{:02x}:{:02x}.{} {:04x}:{:04x} codec={:#010x} pins={:?} dacs={:?} dma={} output={} underruns={} dropped={}",
+            "{:02x}:{:02x}.{} {:04x}:{:04x} codec={:#010x} pins={:?} dacs={:?} dma={} output={} restarts={} underruns={} dropped={}",
             c.pci_loc.0,
             c.pci_loc.1,
             c.pci_loc.2,
@@ -828,6 +913,7 @@ pub fn summary_line() -> String {
             c.dac_nids,
             if c.dma_verified { "ok" } else { "init" },
             state(),
+            restarts(),
             underruns,
             dropped_frames,
         ),
@@ -842,8 +928,9 @@ pub fn claimed_pci_bdf() -> Option<(u8, u8, u8)> {
 }
 
 /// Programs real Intel HDA DAC output amplifier gain and mute bits across all configured DACs.
+/// The restoration of a lost output applies the current volume.
 pub fn set_hw_volume(config: cranos_runtime::audio::AudioConfig) {
-    if is_ready()
+    if is_usable()
         && let Some(c) = DEVICE.lock().as_mut()
     {
         c.set_volume(config);
@@ -852,7 +939,7 @@ pub fn set_hw_volume(config: cranos_runtime::audio::AudioConfig) {
 
 /// Stops local Intel HDA DMA playback without clearing CranVR headset audio state.
 pub fn stop_speakers_only() {
-    if let Some(c) = DEVICE.lock().as_ref().filter(|_| is_ready()) {
+    if let Some(c) = DEVICE.lock().as_ref().filter(|_| is_usable()) {
         let ctl = mmio_r32(c.sd_out_base, SD_CTL);
         mmio_w32(c.sd_out_base, SD_CTL, ctl & !(1 << 1));
         stream::RUNNING.store(false, Ordering::Release);
@@ -861,7 +948,7 @@ pub fn stop_speakers_only() {
 
 pub fn stop() {
     ASYNC_STOP_NS.store(0, Ordering::Release);
-    if let Some(c) = DEVICE.lock().as_ref().filter(|_| is_ready()) {
+    if let Some(c) = DEVICE.lock().as_mut().filter(|_| is_usable()) {
         c.stop_stream();
     }
 }
@@ -876,8 +963,8 @@ pub fn shutdown() {
     // bus mastering stops all DMA of the controller in that case.
     let deadline = cpu::now_nanos() + 5_000_000;
     while cpu::now_nanos() < deadline {
-        if let Some(device) = DEVICE.try_lock() {
-            if let Some(c) = device.as_ref() {
+        if let Some(mut device) = DEVICE.try_lock() {
+            if let Some(c) = device.as_mut() {
                 c.stop_stream();
                 mmio_w32(c.bar0, REG_INTCTL, 0);
                 mmio_w8(c.bar0, REG_CORBCTL, 0);
@@ -890,12 +977,26 @@ pub fn shutdown() {
     pci::pci_disable_bus_master(bus, dev, func);
 }
 
-/// Stops an expired clip and feeds the stream. Called from the kernel idle/present loops.
+/// Stops an expired clip, restores a lost output and feeds the stream. Called from the kernel
+/// idle/present loops.
 pub fn poll() {
+    let now = cpu::now_nanos();
+    if LOST.load(Ordering::Acquire)
+        && let Some(c) = DEVICE.lock().as_mut()
+        && c.retry.is_due(now)
+    {
+        let attempt = c.restore();
+        c.retry.tried(cpu::now_nanos(), attempt);
+        if attempt == Attempt::Restored {
+            RESTARTS.fetch_add(1, Ordering::AcqRel);
+            LOST.store(false, Ordering::Release);
+            kprintln!("[hda] Output restored");
+        }
+    }
     let stop_at = ASYNC_STOP_NS.load(Ordering::Acquire);
     if stop_at == 0 {
         stream::poll();
-    } else if cpu::now_nanos() >= stop_at {
+    } else if now >= stop_at {
         stop();
     }
 }
@@ -1176,13 +1277,13 @@ impl Drop for Output {
     }
 }
 
-/// Play one clip on the selected outputs. A muted output plays nothing.
+/// Play one clip on the selected outputs. A muted or lost output plays nothing.
 fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
     let (to_speakers, to_headset) = crate::audio::effective_sinks();
     let now = cpu::now_nanos();
     if to_speakers {
-        let device = DEVICE.lock();
-        let c = device.as_ref().filter(|c| c.dma_verified).ok_or(OutputError::Unavailable)?;
+        let mut device = DEVICE.lock();
+        let c = device.as_mut().filter(|c| c.dma_verified).ok_or(OutputError::Unavailable)?;
         if !c.stop_stream() {
             return Err(OutputError::Timeout);
         }
@@ -1195,6 +1296,7 @@ fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
             tail.fill(0);
         }
         if !c.reset_and_start_stream(PCM_BUF_BYTES) {
+            c.lose("the clip did not start");
             return Err(OutputError::Timeout);
         }
         let duration = (pcm.len() / 4) as u64 * 1_000_000_000 / SAMPLE_RATE as u64;

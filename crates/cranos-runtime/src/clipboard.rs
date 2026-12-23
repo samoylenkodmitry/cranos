@@ -431,15 +431,21 @@ impl ContainerClipboardGate {
         self.last_delivered_gen = generation;
     }
 
-    /// Explicitly approves `host_gen` for delivery to this container.
-    pub fn approve(&mut self, host_gen: u64) {
-        if host_gen > 0 {
-            self.approved_gen = host_gen;
-            if self.last_delivered_gen == host_gen {
-                // Allow explicit re-send if the user clicks Paste Clip again.
-                self.last_delivered_gen = 0;
-            }
+    /// Approves the entry `shown` for delivery to this container. `host_gen` is the newest entry.
+    /// The user saw another content if the two differ.
+    pub fn approve(&mut self, shown: u64, host_gen: u64) -> Result<(), &'static str> {
+        if host_gen == 0 {
+            return Err("The clipboard is empty");
         }
+        if shown != host_gen {
+            return Err("The clipboard changed. Check it and approve again");
+        }
+        self.approved_gen = host_gen;
+        if self.last_delivered_gen == host_gen {
+            // Allow explicit re-send if the user clicks Paste Clip again.
+            self.last_delivered_gen = 0;
+        }
+        Ok(())
     }
 
     /// Switches live clipboard policy for this container.
@@ -549,7 +555,7 @@ mod tests {
         assert_eq!(manual.pending_delivery(g1), None);
 
         // User clicks "Paste Clip" -> generation becomes visible once.
-        manual.approve(g1);
+        manual.approve(g1, g1).unwrap();
         assert!(!manual.needs_manual_approval(g1));
         assert_eq!(manual.pending_delivery(g1), Some(g1));
         manual.mark_delivered(g1);
@@ -580,6 +586,26 @@ mod tests {
             .unwrap();
         auto.note_exported(g3);
         assert_eq!(auto.pending_delivery(g3), None);
+    }
+
+    #[test]
+    fn an_approval_never_covers_an_entry_that_the_user_did_not_see() {
+        let mut hist = ClipboardHistory::new();
+        let mut gate = ContainerClipboardGate::new(ClipboardPolicy::Manual);
+        assert!(gate.approve(0, 0).is_err());
+        let shown = hist.set_text("CranOS".into(), 1, "shown").unwrap();
+        // A new copy arrives between the picture and the click.
+        let newer = hist.set_text("CranOS".into(), 2, "secret").unwrap();
+        assert!(gate.approve(shown, hist.current_generation()).is_err());
+        assert_eq!(gate.pending_delivery(newer), None);
+        assert!(gate.needs_manual_approval(newer));
+        // The next click sees the new entry.
+        gate.approve(newer, hist.current_generation()).unwrap();
+        assert_eq!(gate.pending_delivery(newer), Some(newer));
+        // A failed approval keeps the older one, but a newer entry still waits.
+        let last = hist.set_text("CranOS".into(), 3, "another").unwrap();
+        assert!(gate.approve(newer, last).is_err());
+        assert_eq!(gate.pending_delivery(last), None);
     }
 
     #[test]

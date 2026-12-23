@@ -71,6 +71,7 @@ int main(void) {
     for (size_t i = 0; i < sizeof(folders) / sizeof(*folders); i++) assert(!mkdir(in(folders[i]), 0755));
     file("image/launch.sh", "old launch");
     file("image/x11", "old x11");
+    file("image/keeper", "old keeper");
     file("image/etc/cran-guest", "1");
     file("image/etc/hosts", "hosts");
     file("image/etc/fonts/one", "font");
@@ -80,17 +81,20 @@ int main(void) {
     file("tools/launch.sh", "new launch");
     file("tools/open_again.sh", "again");
     file("tools/vfs_ro", "new vfs");
+    file("tools/many", "one program");
+    assert(!symlink(in("tools/many"), in("tools/keeper")));
     file("tools/x11", "#!/bin/sh\n[ \"$1\" = --self-test ] && [ \"$LD_BIND_NOW\" = 1 ]\n");
     file("tools/etc/cran-x11-v2", "1");
     file("tools/etc/cran-vfs-daemon-v1", "1");
     file("tools/etc/cran-guest", "2");
     file("tools/apps/shared.sh", "shared");
     file("tools/list",
-         "launch.sh launch.sh\nx11 x11 test\netc/cran-x11-v2 x11\nvfs_ro vfs_ro\n"
+         "launch.sh launch.sh\nkeeper keeper\nx11 x11 test\netc/cran-x11-v2 x11\nvfs_ro vfs_ro\n"
          "etc/cran-vfs-daemon-v1 vfs_ro\nopen_again.sh -\napps/shared.sh launch.sh\netc/cran-guest etc/cran-guest\n");
 
     /* A tool replaces the copy of the image. An image without vfs_ro gets neither it nor its marker. */
     assert(run() == 0);
+    assert(is("mnt/keeper", "one program") && is("image/keeper", "old keeper"));
     assert(is("mnt/launch.sh", "new launch") && is("mnt/open_again.sh", "again") && !is("mnt/x11", "old x11"));
     assert(is("mnt/etc/cran-x11-v2", "1") && is("mnt/etc/hosts", "hosts") && is("mnt/etc/cran-guest", "2"));
     assert(is("mnt/etc/fonts/one", "font") && is("mnt/vfs_ro", NULL) && is("mnt/etc/cran-vfs-daemon-v1", NULL));

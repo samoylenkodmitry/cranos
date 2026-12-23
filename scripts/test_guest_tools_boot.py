@@ -10,7 +10,6 @@ when the session ends. The test needs no GPU and no internet. It runs on Linux w
 compiler, wayland-scanner and debugfs."""
 import argparse
 import gzip
-import hashlib
 from pathlib import Path
 import re
 import shutil
@@ -34,6 +33,21 @@ from build import build_compositor  # noqa: E402
 
 STORE_BYTES = 3 << 30
 FILES = ("x11", "wl_headless", "launch.sh", "session.sh", "cranos_snap_wait", "cranos_init", "cranos_zygote")
+# A small image has no program for checksums. This one prints the real path and the checksum of a file.
+LOOK = r"""#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    unsigned crc = ~0u;
+    char *path = argc == 2 ? realpath(argv[1], NULL) : NULL;
+    FILE *file = path ? fopen(argv[1], "rb") : NULL;
+    if (!file) return puts("none none") < 0;
+    for (int c; (c = getc(file)) != EOF;) {
+        crc ^= (unsigned)c;
+        for (int bit = 0; bit < 8; bit++) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320u : 0);
+    }
+    return printf("%s %08x\n", path, ~crc) < 0;
+}
+"""
 # The number of the start tells if the program came back from its kept memory.
 REPORT = r"""#!/bin/bash
 set -euo pipefail
@@ -45,9 +59,11 @@ for ((i = 0; i < 200; i++)); do
     [[ ! -S $XDG_RUNTIME_DIR/tools-0 ]] || break
     sleep .05
 done
-sum() { local text; text=$(sha256sum "$1" 2>/dev/null) || text=none; printf '%s' "${text:0:16}"; }
+sum() { local place crc; read -r place crc < <(/mnt/look "$1"); printf '%s' "$crc"; }
 report() {
-    local path line="REPORT start=$start when=$1 place=$(realpath /mnt/usr/bin/bash)"
+    local path place rest line
+    read -r place rest < <(/mnt/look /mnt/usr/bin/bash)
+    line="REPORT start=$start when=$1 place=$place"
     line+=" display=$(sum "/proc/$display/exe") bridge=$(sum "/proc/$(< /tmp/cranos-x11.pid)/exe")"
     for path in {files}; do
         [[ ! -e /mnt/$path ]] || line+=" $path=$(sum "/mnt/$path")"
@@ -67,6 +83,10 @@ kill "$(< /tmp/cranos-x11.pid)"
 CATALOG = ("desktop report Report\n"
            "desktop calc Calculator\n"
            "own report Own tools\n")
+
+
+def checksum(data):
+    return f"{zlib.crc32(data):08x}"
 
 
 class Tools:
@@ -108,7 +128,7 @@ class Tools:
         data = self.data(name)
         if data == b"/tools/cranos_tools":
             data = self.data("cranos_tools")
-        return hashlib.sha256(data).hexdigest()[:16]
+        return checksum(data)
 
     def write(self, out, change):
         """Write an EFI with other tools of the same size. Zeros may follow the compressed part."""
@@ -138,7 +158,7 @@ def of_image(image, tmp):
         copy.unlink(missing_ok=True)
         subprocess.run(["debugfs", "-R", f"dump /{name} {copy}", image], check=True, capture_output=True)
         if copy.exists() and copy.stat().st_size:
-            found[name] = hashlib.sha256(copy.read_bytes()).hexdigest()[:16]
+            found[name] = checksum(copy.read_bytes())
     return found
 
 
@@ -147,12 +167,13 @@ def images(tmp, source):
     early = tmp / "early"
     early.mkdir()
     server, client = build_compositor(early, ("-O1", "-g")), build_client(tmp)
-    report, one = tmp / "report.sh", tmp / "one"
+    report, one, look = tmp / "report.sh", tmp / "one", tmp / "look"
     report.write_text(REPORT)
+    subprocess.run(["cc", "-O2", "-static", "-x", "c", "-", "-o", look], input=LOOK, text=True, check=True)
     one.write_text("1\n")
     system, own = tmp / "desktop.img", tmp / "own.img"
     shutil.copyfile(source, system)
-    add_files(system, {"/twins": client, "/wl_headless": server, "/apps/report.sh": report,
+    add_files(system, {"/twins": client, "/look": look, "/wl_headless": server, "/apps/report.sh": report,
                        **libraries(server, ("libwayland-server.so", "libvulkan.so"))})
     shutil.copyfile(system, own)
     add_files(own, {"/etc/cran-own-tools": one})
@@ -180,7 +201,7 @@ class Boot:
     def report(self, index, close=False):
         """Start the program, ask it once more with a key, and return its lines."""
         d, before = self.d, len(self.text())
-        surface = start_entry(d, index, saved=True)
+        surface = start_entry(d, index)
         [host] = self.wait("the window", lambda: [w["host_id"] for w in windows(d).values()], 90)
         d.click(d.center(d.control(window_id=host, tag="guest:view")))
         self.wait("focus", lambda: windows(d)[host]["focused"])

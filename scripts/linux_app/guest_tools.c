@@ -68,7 +68,8 @@ static int show_all(const char *from, const char *to) {
 static int hide(const char *path) {
     struct stat st;
     if (lstat(path, &st)) return errno != ENOENT;
-    return S_ISLNK(st.st_mode) ? unlink(path) : umount2(path, MNT_DETACH);
+    if (!S_ISLNK(st.st_mode) && umount2(path, MNT_DETACH)) return -1;
+    return S_ISDIR(st.st_mode) ? 0 : unlink(path);
 }
 
 /* Puts a tool at its path. A folder on the way shows its entries one by one from then on. */

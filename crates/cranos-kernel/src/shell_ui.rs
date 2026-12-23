@@ -495,7 +495,8 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
     if d.dock_overflow_open {
         let items = overflow_menu(&shared, &DockPlan::of(&s), d);
         if !items.is_empty() {
-            MenuPopover("__dock_overflow", screen.width, screen.height, screen, items);
+            let top = screen.height - DOCK_AREA_H - menu_height(&items);
+            MenuPopover("__dock_overflow", screen.width, top, screen, items);
         }
     }
     if d.power_menu_open {
@@ -1471,9 +1472,10 @@ pub fn DockArea(rev: u64, handle: UiHandle) {
     let _ = rev;
     let shared = handle.0;
     let hovered = cranpose::rememberMutableStateOf(|| None::<(String, f32)>);
-    let (groups, screen) = {
+    let (groups, screen, list_open) = {
         let s = shared.borrow();
-        (dock_groups(&shared, &s), Size::new(s.desktop.screen_w, s.desktop.screen_h))
+        let d = &s.desktop;
+        (dock_groups(&shared, &s), Size::new(d.screen_w, d.screen_h), d.dock_overflow_open)
     };
     let icons = groups.iter().map(Vec::len).sum();
     let lines = groups.iter().filter(|g| !g.is_empty()).count() - 1;
@@ -1495,7 +1497,9 @@ pub fn DockArea(rev: u64, handle: UiHandle) {
             Dock(groups.clone(), sink);
         },
     );
-    DockLabel(hovered, left, screen.height - DOCK_AREA_H);
+    if !list_open {
+        DockLabel(hovered, left, screen.height - DOCK_AREA_H);
+    }
 }
 
 /// Label over the icon under the pointer. Only this composable reads the hover state.

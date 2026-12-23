@@ -3225,13 +3225,19 @@ fn start_entry(
         Err(reason) => return format!("error: {reason}"),
     };
     let surface = lease.0.surface;
+    if let Some(ref b) = builder {
+        b.attach_session(id);
+    }
     let result = slot.start(|| {
         (id, async move {
-            let _builder = builder;
+            let mut builder = builder;
             let run = crate::svm::run_installed_with_handoff(&target, lease.0, handoff.as_ref());
             if let Err(reason) = run.await {
                 crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
                 lease.failed(&reason);
+            }
+            if let Some(ref mut b) = builder {
+                b.mark_exited();
             }
         })
     });

@@ -922,3 +922,89 @@ fn an_older_image_does_not_wait_for_ever() {
     assert_eq!(window.show(SMALL), None);
     assert_eq!(window.show(OWN), Some(OWN));
 }
+
+#[test]
+fn windows_capability_setter_handles_reconnect_pending_resize_downgrade_and_unsent_retire() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let (id, token) = Sized::map(&mut table, 1);
+    let mut seq = 0u64;
+    let mut present = |table: &mut WindowSurfaceTableV2, (w, h): (u32, u32), request: u32| {
+        seq += 1;
+        let mut pic = make_present(1, token, seq, w, h, (0, 0, w, h), PixelFormatV2::Xrgb8888);
+        pic.request = request;
+        assert!(matches!(
+            table.present(&pic, vec![0; (w * h * 4) as usize]),
+            PresentResultV2::Accepted { .. }
+        ));
+        table.latch_front(id);
+        table.by_host_id(id).unwrap().chosen_size()
+    };
+    let poll_resize = |table: &mut WindowSurfaceTableV2| -> u32 {
+        let ev = table.poll_event();
+        assert_eq!(ev.kind(), RESIZE);
+        (ev.r10 >> REQUEST_SHIFT) as u32
+    };
+
+    // 1. Fresh Windows map enables numbered mode explicitly (no Linux AckConfigure needed).
+    assert!(table.set_window_numbered_resizes(id, true));
+    assert_eq!(present(&mut table, SMALL, 0), Some(SMALL));
+
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    let req1 = poll_resize(&mut table);
+    assert_ne!(req1, 0);
+    // Numbered mode is active from frame 0: 35 still pictures with request=0 never drain req1.
+    for _ in 0..35 {
+        assert_eq!(present(&mut table, SMALL, 0), None);
+    }
+    // Dialog snaps 640x480 -> 636x480 and acknowledges req1; own expansion immediately takes effect.
+    assert_eq!(present(&mut table, (636, 480), req1), None);
+    assert_eq!(present(&mut table, OWN, req1), Some(OWN));
+
+    // 2. Reconnect while a desktop resize is still open: host already dispatched req2 to helper 1,
+    //    then helper 1 dies. Reconnecting helper 2 loses req2; host retires req2 on WinMapped so a
+    //    real user-driven resize in the surviving dialog works BEFORE any second desktop resize.
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    let req2 = poll_resize(&mut table);
+    assert_ne!(req2, 0);
+    assert!(table.set_window_numbered_resizes(id, true));
+    assert_eq!(present(&mut table, OWN, 0), None, "unchanged post-reconnect frame is no choice");
+    assert_eq!(
+        present(&mut table, (380, 290), 0),
+        Some((380, 290)),
+        "user resize in surviving dialog must work before any second desktop resize"
+    );
+
+    // 3. Helper downgrade on reconnect: helper 2 had numbered=true and a pending req3; older
+    //    helper 3 reconnects without CAP_FRAME_REQUEST -> numbered clears back to false AND req3
+    //    is retired so surviving dialog resize works AND later desktop resizes use legacy fallback.
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    let req3 = poll_resize(&mut table);
+    assert_ne!(req3, 0);
+    assert!(table.set_window_numbered_resizes(id, false));
+    assert_eq!(present(&mut table, (400, 300), 0), Some((400, 300)));
+
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    let _req4 = poll_resize(&mut table);
+    for _ in 0..30 {
+        assert_eq!(present(&mut table, (400, 300), 0), None);
+    }
+    assert_eq!(
+        present(&mut table, (420, 310), 0),
+        Some((420, 310)),
+        "cleared numbered mode must fall back to STILL_PICTURES for downgraded helpers"
+    );
+
+    // 4. Reconnect also purges any pre-reconnect RESIZE sitting in poll_queue, and explicit
+    //    retire_resize_request clears an unsent resize discarded while locked or under TX overflow.
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    assert!(table.set_window_numbered_resizes(id, true));
+    assert_eq!(table.poll_event(), PollEventV2::EMPTY);
+    assert_eq!(present(&mut table, (430, 315), 0), Some((430, 315)));
+
+    assert!(table.push_event(id, RESIZE, LARGE.0, LARGE.1, SCALE_1X_MILLI, STATE_ACTIVATED));
+    let req6 = poll_resize(&mut table);
+    assert!(table.retire_resize_request(id, req6));
+    assert!(!table.retire_resize_request(id, req6));
+    assert!(!table.retire_resize_request(id, 0));
+    assert_eq!(present(&mut table, (440, 320), 0), Some((440, 320)));
+}

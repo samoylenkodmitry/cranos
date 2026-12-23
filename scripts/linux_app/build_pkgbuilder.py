@@ -222,6 +222,8 @@ def build_pkgbuilder_image(out_dir: Path, krel: str, venus_dir: Path | None) -> 
         img.write("cran-install-list-v1", "1\n")
         # The kernel looks for this file before it sends a package from the AUR.
         img.write("cran-install-aur-v1", "1\n")
+        # Build-time media verification checks this release against the shipped guest vmlinuz.
+        img.write("cran-krel-v1", f"{krel}\n")
         (tree / "apps/pkgbuilder.sh").chmod(0o755)
         img.write("apps/pkgbuilder.x11", "")
 

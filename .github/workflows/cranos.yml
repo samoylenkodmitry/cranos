@@ -15,6 +15,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Each Cargo dependency key ends with the full lock and crate manifests.
+# A prefix match reuses only dependencies under the same build inputs.
+# previous-key lets the first build reuse the existing exact cache on main.
 jobs:
   # A change of guest files, documents or the renderer needs only some of the jobs.
   plan:
@@ -120,7 +123,9 @@ jobs:
           print(h.hexdigest())
           PY
           )
-          echo "deps-key=offline-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ steps.toolchain.outputs.commit }}-${vendor_hash}-${{ steps.key.outputs.manifest-hash }}" >> "$GITHUB_OUTPUT"
+          lock=$(python3 .github/scripts/cargo-cache.py --key)
+          echo "deps-prefix=offline-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ steps.toolchain.outputs.commit }}-${vendor_hash}-$lock-${{ hashFiles('Cargo.toml', 'crates/cranos-web-time/**', 'x86_64-unknown-cranos.json', 'crates/cranos-user/app.ld', 'scripts/build_user.sh', 'scripts/sandbox.ld', 'scripts/pack_source_store.py') }}-" >> "$GITHUB_OUTPUT"
+          echo "previous-key=offline-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ steps.toolchain.outputs.commit }}-${vendor_hash}-${{ steps.key.outputs.manifest-hash }}" >> "$GITHUB_OUTPUT"
       # Cache only external dependencies and rust-src keyed by the exact unpacked vendor tree.
       # Workspace crates (except key-hashed web-time) are stripped before saving.
       - name: Reuse offline build dependencies
@@ -128,7 +133,10 @@ jobs:
         if: steps.apps.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ${{ steps.unpack.outputs.deps-key }}
+          key: ${{ steps.unpack.outputs.deps-prefix }}${{ hashFiles('Cargo.lock', 'crates/*/Cargo.toml') }}
+          restore-keys: |
+            ${{ steps.unpack.outputs.deps-prefix }}
+            ${{ steps.unpack.outputs.previous-key }}
           path: |
             ${{ steps.toolchain.outputs.library }}
             ${{ runner.temp }}/offline-target/release/build
@@ -152,13 +160,13 @@ jobs:
         if: steps.apps.outputs.cache-hit != 'true' && steps.deps.outputs.cache-hit != 'true'
         run: |
           git diff --exit-code -- Cargo.lock
-          python3 .github/scripts/trim-cache.py "$RUNNER_TEMP/offline-target/release/build" \
+          python3 .github/scripts/cargo-cache.py "$RUNNER_TEMP/offline-target/release/build" \
             "$RUNNER_TEMP/offline-target/x86_64-unknown-cranos/release/build"
       - name: Keep offline build dependencies
         if: steps.apps.outputs.cache-hit != 'true' && steps.deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ${{ steps.unpack.outputs.deps-key }}
+          key: ${{ steps.deps.outputs.cache-primary-key }}
           path: |
             ${{ steps.toolchain.outputs.library }}
             ${{ runner.temp }}/offline-target/release/build
@@ -211,12 +219,18 @@ jobs:
           rustup toolchain install "$CRANOS_BUILD_TOOLCHAIN" --profile minimal --component rust-src --target x86_64-unknown-uefi
           sysroot=$(rustc "+$CRANOS_BUILD_TOOLCHAIN" --print sysroot)
           echo "library=$sysroot/lib/rustlib/src/rust/library" >> "$GITHUB_OUTPUT"
+          lock=$(python3 .github/scripts/cargo-cache.py --key)
+          echo "deps-prefix=kernel-v3-${{ runner.os }}-${{ runner.arch }}-${{ env.CRANOS_BUILD_TOOLCHAIN }}-$lock-${{ hashFiles('Cargo.toml', 'crates/cranos-web-time/**', 'scripts/build.sh', 'x86_64-cranos.json', 'crates/cranos-kernel/linker.ld') }}-" >> "$GITHUB_OUTPUT"
+          echo "previous-key=kernel-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/cranos-web-time/**', 'scripts/build.sh', 'x86_64-cranos.json', 'crates/cranos-kernel/linker.ld') }}" >> "$GITHUB_OUTPUT"
       # Build scripts still check timestamps in rust-src and the registry.
       - name: Reuse kernel dependencies
         id: deps
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: kernel-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/cranos-web-time/**', 'scripts/build.sh', 'x86_64-cranos.json', 'crates/cranos-kernel/linker.ld') }}
+          key: ${{ steps.toolchain.outputs.deps-prefix }}${{ hashFiles('Cargo.lock', 'crates/*/Cargo.toml') }}
+          restore-keys: |
+            ${{ steps.toolchain.outputs.deps-prefix }}
+            ${{ steps.toolchain.outputs.previous-key }}
           path: |
             ${{ steps.toolchain.outputs.library }}
             ~/.cargo/registry/src
@@ -255,7 +269,7 @@ jobs:
         if: steps.deps.outputs.cache-hit != 'true'
         run: |
           git diff --exit-code -- Cargo.lock
-          python3 .github/scripts/trim-cache.py target/release/build target/x86_64-cranos/release/build
+          python3 .github/scripts/cargo-cache.py target/release/build target/x86_64-cranos/release/build
 
   host:
     runs-on: ubuntu-latest
@@ -268,7 +282,10 @@ jobs:
         id: toolchain
         run: |
           rustup toolchain install nightly --profile minimal --component rust-src --target x86_64-pc-windows-gnu
-          echo "compiler=$(rustc +nightly -vV | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          compiler=$(rustc +nightly -vV | sha256sum | cut -d' ' -f1)
+          lock=$(python3 .github/scripts/cargo-cache.py --key)
+          echo "deps-prefix=host-deps-v2-${{ runner.os }}-${{ runner.arch }}-$compiler-$lock-${{ hashFiles('Cargo.toml', 'crates/cranos-web-time/**') }}-" >> "$GITHUB_OUTPUT"
+          echo "previous-key=host-deps-v1-${{ runner.os }}-${{ runner.arch }}-$compiler-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/cranos-web-time/**') }}" >> "$GITHUB_OUTPUT"
       - run: python3 scripts/audit_sass.py
       - run: cargo +nightly test --locked --manifest-path tools/native-rustc/assembler/Cargo.toml
       - run: cargo +nightly test --locked --manifest-path tools/cranos-win-agent/Cargo.toml
@@ -277,14 +294,17 @@ jobs:
         id: deps
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: host-deps-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.compiler }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/cranos-web-time/**') }}
+          key: ${{ steps.toolchain.outputs.deps-prefix }}${{ hashFiles('Cargo.lock', 'crates/*/Cargo.toml') }}
+          restore-keys: |
+            ${{ steps.toolchain.outputs.deps-prefix }}
+            ${{ steps.toolchain.outputs.previous-key }}
           path: ${{ runner.temp }}/host-tests/debug/build
       - name: Test the host crates
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/host-tests
           CARGO_UNSTABLE_CHECKSUM_FRESHNESS: "true"
           CARGO_BUILD_FINGERPRINT: content
-          CACHE_HIT: ${{ steps.deps.outputs.cache-hit }}
+          CACHE_RESTORED: ${{ steps.deps.outputs.cache-matched-key != '' }}
         run: |
           crates=(cranos-runtime cranos-window cranos-shell cranos-boot-info)
           args=()
@@ -292,7 +312,7 @@ jobs:
             args+=(-p "$crate")
           done
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            if [[ "$CACHE_HIT" == true ]]; then
+            if [[ "$CACHE_RESTORED" == true ]]; then
               # Keep the dependency profile from main. Only the local crates need a build.
               for crate in "${crates[@]}"; do
                 args+=(--config "profile.test.package.$crate.opt-level=0")
@@ -405,6 +425,10 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/cranos_snap_wait.c -o "$RUNNER_TEMP/cranos-snap-wait"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_ro.c -o "$RUNNER_TEMP/test-vfs-ro"
           "$RUNNER_TEMP/test-vfs-ro"
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_kept.c -o "$RUNNER_TEMP/test-vfs-kept"
+          "$RUNNER_TEMP/test-vfs-kept"
+          cc -O2 -Wall -Wextra -Werror scripts/test_home_files.c -o "$RUNNER_TEMP/home-files"
+          python3 -m py_compile scripts/test_home_files_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_storage_svc.c -o "$RUNNER_TEMP/test-storage-svc"
           "$RUNNER_TEMP/test-storage-svc"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_clipboard_wire.c -o "$RUNNER_TEMP/test-clipboard-wire"
@@ -459,12 +483,13 @@ jobs:
           python3 scripts/linux_app/test_image_packages.py
           python3 scripts/linux_app/test_pkgbuilder.py
           python3 scripts/linux_app/test_aur.py
+          python3 scripts/linux_app/test_media_builder.py
           for script in scripts/linux_app/*.sh; do bash -n "$script"; done
       - name: Keep workspace crates out of the host dependency cache
         if: github.event_name == 'push' && steps.deps.outputs.cache-hit != 'true'
         run: |
           git diff --exit-code -- Cargo.lock
-          python3 .github/scripts/trim-cache.py "$RUNNER_TEMP/host-tests/debug/build"
+          python3 .github/scripts/cargo-cache.py "$RUNNER_TEMP/host-tests/debug/build"
       - name: Save host test dependencies for subsequent runs
         if: github.event_name == 'push' && steps.deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

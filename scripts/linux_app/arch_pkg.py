@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -28,6 +29,10 @@ import image_packages
 IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 HOME_ID_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
 FIELD_CODE_RE = re.compile(r"%[fFuUdDnNickvm]")
+# Stands in a command at the place of the file or the link. No Exec line can contain this character.
+TARGET = "\0"
+MIME_RE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}")
+MAX_TYPES = 512
 
 # Host paths and docs/headers that must never leak into a guest application image.
 EXCLUDED_PREFIXES = (
@@ -89,7 +94,25 @@ def sanitize_label(raw: str, *, fallback: str = "Linux App") -> str:
     return cleaned or fallback
 
 
-def parse_desktop_entry(text: str, *, allow_terminal: bool = False) -> dict[str, str] | None:
+class DesktopApp(NamedTuple):
+    """An application of a package. `argv` can contain TARGET. `types` are its MIME types."""
+    label: str
+    argv: list[str]
+    types: list[str]
+    icon: str = ""
+
+
+class Member(NamedTuple):
+    """A program of an image. `types` is None for a program that takes no file."""
+    program: str
+    argv: list[str]
+    x11: bool
+    types: list[str] | None
+    icon: str = ""
+
+
+def parse_desktop_entry(text: str, *, allow_terminal: bool = False,
+                        allow_hidden: bool = False) -> dict[str, str] | None:
     """Parse the [Desktop Entry] section of a freedesktop .desktop file."""
     in_entry = False
     entry: dict[str, str] = {}
@@ -113,7 +136,7 @@ def parse_desktop_entry(text: str, *, allow_terminal: bool = False) -> dict[str,
         return None
     if entry.get("Type", "Application") != "Application":
         return None
-    if entry.get("NoDisplay", "").lower() == "true":
+    if entry.get("NoDisplay", "").lower() == "true" and not allow_hidden:
         return None
     if entry.get("Hidden", "").lower() == "true":
         return None
@@ -124,21 +147,37 @@ def parse_desktop_entry(text: str, *, allow_terminal: bool = False) -> dict[str,
     return entry
 
 
-def parse_desktop_exec(exec_value: str) -> list[str]:
-    """Split a freedesktop Exec= value into argv tokens, stripping field codes."""
+def parse_desktop_exec(exec_value: str, *, keep_target: bool = False) -> list[str]:
+    """Split a freedesktop Exec= value into argv tokens, stripping field codes.
+
+    `keep_target` puts TARGET at the place of the first %f, %F, %u or %U.
+    """
     if any(ord(c) < 32 for c in exec_value):
         raise ValueError("Exec command contains control characters")
-    tokens = shlex.split(exec_value)
     argv: list[str] = []
-    for tok in tokens:
-        if tok in ("%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%i", "%c", "%k", "%v", "%m"):
-            continue
-        expanded = FIELD_CODE_RE.sub("", tok).replace("%%", "%")
+    for tok in shlex.split(exec_value):
+        expanded = ""
+        # The pairs keep the "f" of "%%f". It is a percent sign and a letter.
+        for part in re.findall(r"%.|[^%]+|%", tok):
+            if part == "%%":
+                expanded += "%"
+            elif part in ("%f", "%F", "%u", "%U"):
+                if keep_target:
+                    expanded += TARGET
+                    keep_target = False
+            elif not FIELD_CODE_RE.fullmatch(part):
+                expanded += part
         if expanded:
             argv.append(expanded)
-    if not argv:
+    if not argv or argv[0] == TARGET:
         raise ValueError("Exec command has no executable after stripping field codes")
     return argv
+
+
+def parse_mime_types(value: str) -> list[str]:
+    """Return the valid types of a MimeType= value without repetition."""
+    types = [t.strip().lower() for t in value.split(";")]
+    return list(dict.fromkeys(t for t in types if MIME_RE.fullmatch(t)))[:MAX_TYPES]
 
 
 def discover_desktop_app(
@@ -146,7 +185,7 @@ def discover_desktop_app(
     *,
     root: Path = Path("/"),
     terminal_argv: list[str] | None = None,
-) -> tuple[str, list[str]] | None:
+) -> DesktopApp | None:
     """Find the first visible GUI (or terminal-wrapped) .desktop entry among owned files."""
     candidates = sorted(
         f for f in owned_files
@@ -162,11 +201,27 @@ def discover_desktop_app(
         )
         if not parsed:
             continue
-        argv = parse_desktop_exec(parsed["Exec"])
+        argv = parse_desktop_exec(parsed["Exec"], keep_target=True)
+        label = sanitize_label(parsed.get("Name", Path(argv[0]).name))
+        # A package can have one entry for each kind of document, all with the same executable.
+        types = parsed.get("MimeType", "")
+        for other in candidates:
+            if other == rel or not (root / other.lstrip("/")).is_file():
+                continue
+            entry = parse_desktop_entry(
+                (root / other.lstrip("/")).read_text(encoding="utf-8", errors="replace"),
+                allow_terminal=True, allow_hidden=True,
+            )
+            if entry and entry.get("MimeType"):
+                try:
+                    same = parse_desktop_exec(entry["Exec"])[0] == argv[0]
+                except ValueError:
+                    continue
+                if same:
+                    types += ";" + entry["MimeType"]
         if parsed.get("Terminal", "").lower() == "true" and terminal_argv:
             argv = [*terminal_argv, *argv]
-        label = sanitize_label(parsed.get("Name", Path(argv[0]).name))
-        return label, argv
+        return DesktopApp(label, argv, parse_mime_types(types), parsed.get("Icon", ""))
     return None
 
 
@@ -184,7 +239,7 @@ def parse_shared_member(spec: str) -> tuple[str, list[str], bool]:
     prog = prog.strip()
     if not IDENT_RE.fullmatch(prog) or prog == "shared":
         raise ValueError(f"invalid shared member program identifier: {prog!r}")
-    argv = parse_desktop_exec(cmd.strip())
+    argv = parse_desktop_exec(cmd.strip(), keep_target=True)
     return prog, argv, x11
 
 
@@ -335,19 +390,41 @@ def install_keepassxc_native_messaging(tree: Path, *, proxy_path: str = "/usr/bi
 
 
 def render_app_script(argv: list[str]) -> str:
+    """Write the start script of a program. A file or a link goes to the place of TARGET.
+
+    A command without TARGET gets a file as its last argument.
+    """
     if not argv:
         raise ValueError("application argv cannot be empty")
     for token in argv:
-        if any(ord(c) < 32 for c in token):
+        if any(ord(c) < 32 and c != TARGET for c in token):
             raise ValueError("application argv contains control characters")
-    quoted = " ".join(shlex.quote(tok) for tok in argv)
+    plain = " ".join(shlex.quote(tok) for tok in argv if TARGET not in tok)
+
+    def command(variable: str) -> str:
+        if not any(TARGET in tok for tok in argv):
+            return f'{plain} "${variable}"'
+        return " ".join(
+            f'"${variable}"'.join(shlex.quote(part) if part else "" for part in tok.split(TARGET))
+            if TARGET in tok else shlex.quote(tok)
+            for tok in argv
+        )
+
+    link = ""
+    if any(TARGET in tok for tok in argv):
+        link = (
+            "if [[ -n ${CRANOS_OPEN_URL:-} ]]; then\n"
+            f"    exec {command('CRANOS_OPEN_URL')}\n"
+            "fi\n"
+        )
     return (
         "#!/bin/bash\n"
         "set -euo pipefail\n"
         "if [[ -n ${CRANOS_OPEN_FILE:-} && -r $CRANOS_OPEN_FILE ]]; then\n"
-        f"    exec {quoted} \"$CRANOS_OPEN_FILE\"\n"
+        f"    exec {command('CRANOS_OPEN_FILE')}\n"
         "fi\n"
-        f"exec {quoted}\n"
+        f"{link}"
+        f"exec {plain}\n"
     )
 
 
@@ -794,9 +871,13 @@ def finalize_runtime_caches(tree: Path, sysroot: Path = Path("/")) -> None:
             shutil.copy2(src_im, immodules_cache)
 
 
+def takes_files(argv: list[str]) -> bool:
+    return any(TARGET in tok for tok in argv)
+
+
 def package_members(listed, *, sysroot: Path, terminal_argv, x11: bool):
     """Return (members, packages, label of the last application) for a list of image_packages.py."""
-    members: list[tuple[str, list[str], bool]] = []
+    members: list[Member] = []
     packages: dict[str, tuple[str, str]] = {}
     label = ""
     for package, (source, program) in listed.items():
@@ -806,15 +887,16 @@ def package_members(listed, *, sysroot: Path, terminal_argv, x11: bool):
             raise SystemExit(f"The package {package} has no desktop application")
         label = ""
         if found:
-            label, argv = found
-            argv = resolve_executable(argv, root=sysroot)
+            label = found.label
+            argv = resolve_executable(found.argv, root=sysroot)
             if not (sysroot / argv[0].lstrip("/")).exists():
                 raise SystemExit(f"Resolved executable does not exist: {argv[0]}")
             # A package update can rename its executable. The entry of the user keeps its program name.
             program = program or sanitize_ident(Path(argv[0]).name, fallback="app")
-            if any(program == other for other, _, _ in members):
+            if any(program == other.program for other in members):
                 raise SystemExit(f"Two packages have a program with the name {program}")
-            members.append((program, argv, x11))
+            types = found.types if takes_files(argv) else None
+            members.append(Member(program, argv, x11, types, found.icon))
         packages[package] = (source, program)
     return members, packages, label
 
@@ -826,7 +908,7 @@ def build_container(args) -> tuple[Path, str]:
         args.pkg, include_deps=not args.no_deps, sysroot=sysroot,
     )
     terminal_argv = parse_desktop_exec(args.terminal_emu) if args.terminal_emu else None
-    members: list[tuple[str, list[str], bool]] = []
+    members: list[Member] = []
     packages = getattr(args, "packages", None)
     if packages:
         members, packages, default_label = package_members(
@@ -838,18 +920,23 @@ def build_container(args) -> tuple[Path, str]:
             resolved = resolve_executable(raw_argv, root=sysroot)
             if not (sysroot / resolved[0].lstrip("/")).exists() and not Path(resolved[0]).exists():
                 raise SystemExit(f"Resolved member executable does not exist: {resolved[0]}")
-            members.append((prog, resolved, member_x11 or bool(args.x11)))
+            # The builder of the image wrote this command. It got a file as its last argument before.
+            icon = Path(resolved[0]).name
+            members.append(Member(prog, resolved, member_x11 or bool(args.x11), [], icon))
         program_name = "shared"
-        default_label = sanitize_label(" + ".join(m[0] for m in members[:3]), fallback="Shared Apps")
+        default_label = sanitize_label(" + ".join(m.program for m in members[:3]), fallback="Shared Apps")
     else:
         discovered = discover_desktop_app(primary_files, root=sysroot, terminal_argv=terminal_argv)
+        types = discovered.types if discovered else []
         if args.exec_cmd:
-            argv = parse_desktop_exec(args.exec_cmd)
+            argv = parse_desktop_exec(args.exec_cmd, keep_target=True)
             if terminal_argv:
                 argv = [*terminal_argv, *argv]
             default_label = sanitize_label(Path(argv[0]).name)
         elif discovered:
-            default_label, argv = discovered
+            default_label, argv = discovered.label, discovered.argv
+            if not takes_files(argv):
+                types = None
         else:
             raise SystemExit(
                 f"No visible GUI .desktop entry found in package {args.pkg[0]!r}; pass --exec <command>"
@@ -861,7 +948,8 @@ def build_container(args) -> tuple[Path, str]:
         if not entry_bin.exists():
             raise SystemExit(f"Resolved executable does not exist: {argv[0]}")
         program_name = args.program or sanitize_ident(entry_bin.name, fallback="app")
-        members.append((program_name, argv, bool(args.x11)))
+        icon = discovered.icon if discovered else entry_bin.name
+        members.append(Member(program_name, argv, bool(args.x11), types, icon))
 
     image_name = args.image or sanitize_ident(f"pkg_{args.pkg[0]}", fallback="pkg")
     label = sanitize_label(args.label or default_label)
@@ -914,7 +1002,7 @@ def build_container(args) -> tuple[Path, str]:
             if src.exists() or src.is_symlink():
                 copy_package_file(src, tree, rel, host_root=sysroot)
         # Ensure all dynamic libraries required by ELF entrypoints are present.
-        for _prog, m_argv, _m_x11 in members:
+        for m_argv in (m.argv for m in members):
             m_bin = sysroot / m_argv[0].lstrip("/")
             if not m_bin.exists():
                 m_bin = Path(m_argv[0])
@@ -928,11 +1016,14 @@ def build_container(args) -> tuple[Path, str]:
             dst_font_dir = tree / "usr/share/fonts" / family
             if font_dir.is_dir() and not dst_font_dir.exists():
                 shutil.copytree(font_dir, dst_font_dir)
-        for m_prog, m_argv, m_x11 in members:
-            img.write(f"apps/{m_prog}.sh", render_app_script(m_argv))
-            (tree / f"apps/{m_prog}.sh").chmod(0o755)
-            if m_x11:
-                img.write(f"apps/{m_prog}.x11", "")
+        for member in members:
+            img.write(f"apps/{member.program}.sh", render_app_script(member.argv))
+            (tree / f"apps/{member.program}.sh").chmod(0o755)
+            if member.x11:
+                img.write(f"apps/{member.program}.x11", "")
+            if member.types is not None:
+                img.takes_files(member.program, member.types)
+            img.icon(member.program, member.icon)
         if any("keepassxc" in p.lower() for p in args.pkg) or (tree / "usr/bin/keepassxc-proxy").exists():
             proxy_src = Path("/usr/bin/keepassxc-proxy")
             if proxy_src.is_file() and is_elf_file(proxy_src):
@@ -941,8 +1032,9 @@ def build_container(args) -> tuple[Path, str]:
         if packages:
             img.write(image_packages.NAME, image_packages.render(packages))
         elif len(members) >= 2:
-            img.shared_session([m[0] for m in members])
+            img.shared_session([m.program for m in members])
         finalize_runtime_caches(tree, sysroot=sysroot)
+        img.open_links(temp)
         img.refresh_xkb_cache(temp)
 
         files_bytes = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file() and not p.is_symlink())

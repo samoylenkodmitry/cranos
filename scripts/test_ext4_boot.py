@@ -128,7 +128,8 @@ def build_minimal_ntfs_partition() -> bytes:
     return bytes(img)
 
 
-def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str, *, kernel=None) -> None:
+def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str, *, kernel=None, others=None) -> None:
+    """`others` maps a path on the volume to one more file for it."""
     if os.path.exists(stage_root):
         shutil.rmtree(stage_root)
     os.makedirs(os.path.join(stage_root, "cranos"))
@@ -152,6 +153,11 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str, *, kern
     except OSError:
         shutil.copyfile(model_path, dst_model)
 
+    more_mb = 0
+    for path, source in (others or {}).items():
+        shutil.copyfile(source, os.path.join(stage_root, path))
+        more_mb += os.path.getsize(source) // (1024 * 1024)
+
     part_img = out_disk + ".part"
     for p in (part_img, out_disk):
         if os.path.exists(p):
@@ -159,7 +165,7 @@ def build_gpt_ext4_disk(model_path: str, out_disk: str, stage_root: str, *, kern
 
     file_mb = os.path.getsize(model_path) // (1024 * 1024)
     overhead_mb = max(128, (file_mb // 12) + 128)
-    model_mb = file_mb + overhead_mb
+    model_mb = file_mb + overhead_mb + more_mb
     subprocess.check_call(["truncate", "-s", f"{model_mb}M", part_img])
     subprocess.check_call(["mkfs.ext4", "-q", "-F", "-m", "0", "-d", stage_root, part_img])
 

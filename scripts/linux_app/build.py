@@ -16,6 +16,11 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import program_icon
+
 MAX_CATALOG_ENTRIES = 32
 MAX_CATALOG_BYTES = 8192
 DEFAULT_XKB_SPEC = (
@@ -78,6 +83,17 @@ def build_output(build):
     subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", HERE / "venus_output.c",
                     *drm, "-o", exe], check=True)
     return exe
+
+
+# The desktop opens these addresses in the program that the person chose.
+LINK_TYPES = ("x-scheme-handler/http", "x-scheme-handler/https", "x-scheme-handler/mailto")
+# The types that Chrome shows in a tab.
+CHROME_TYPES = (
+    "x-scheme-handler/http", "x-scheme-handler/https", "text/html", "application/xhtml+xml",
+    "application/pdf", "inode/directory", "text/plain", "text/xml", "application/xml",
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/svg+xml",
+    "audio/flac", "audio/mpeg", "audio/ogg", "audio/wav", "audio/aac", "video/mp4", "video/webm",
+)
 
 
 class Image:
@@ -208,8 +224,11 @@ class Image:
             self.binary("/usr/bin/" + program)
         self._install_xkbcomp(build)
         self.put("/usr/bin/bash", "usr/bin/sh")
-        for script in ("launch.sh", "session.sh"):
+        for script in ("launch.sh", "session.sh", "open_again.sh"):
             self.put(HERE / script, script)
+            self.target(script).chmod(0o755)
+        # The kernel looks for this file. Without it the image says nothing about the files of its programs.
+        self.write("cran-open-v1", "1\n")
         for name in ("xkb", "locale"):
             self.directory("/usr/share/X11/" + name)
         self.refresh_xkb_cache(build)
@@ -222,8 +241,14 @@ class Image:
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
         for font in Path("/usr/share/fonts/TTF").glob("DejaVu*.ttf"):
             self.put(font)
-        self.write("etc/fonts/fonts.conf",
-                   "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>")
+        self.put(HERE / "fonts.conf", "etc/fonts/fonts.conf")
+
+    def takes_files(self, program, types):
+        """Tell the guest and the kernel that a program can take a file or a link after its start.
+
+        `types` are the MIME types of its package. An empty list means that they are not known.
+        """
+        self.write(f"apps/{program}.open", "".join(t + "\n" for t in types))
 
     def _install_xkbcomp(self, build, host_bin_dir: Path = Path("/usr/bin")):
         real_xkbcomp = resolve_real_xkbcomp(host_bin_dir)
@@ -287,6 +312,30 @@ class Image:
             # GTK 4 reads the key only from a desktop portal. The guest has none.
             self.write("etc/gtk-4.0/settings.ini",
                        "[Settings]\ngtk-decoration-layout=close,minimize,maximize:\n")
+
+    def open_links(self, build):
+        """Send a click on a web or a mail address to the desktop. Call it after all packages.
+
+        Chrome, Electron, Qt and LibreOffice start xdg-open. GTK reads mimeapps.list. The values
+        are defaults of the image, so a choice in the home of the user stays in effect.
+        """
+        helper = self._prebuilt("xdg_open")
+        if helper is None and self.prebuilt_dir is not None:
+            return
+        if helper is None:
+            helper = build / "xdg_open"
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "xdg_open.c",
+                            "-o", helper], check=True)
+        package = self.root / "usr/bin/xdg-open"
+        if package.is_symlink() or package.exists():
+            # The script of the package opens the files of this container.
+            package.rename(package.with_name("xdg-open.package"))
+        self.binary(helper, "usr/bin/xdg-open")
+        self.write("usr/share/applications/cranos-open.desktop",
+                   "[Desktop Entry]\nType=Application\nName=CranOS\nNoDisplay=true\n"
+                   "Exec=/usr/bin/xdg-open %u\nMimeType=" + ";".join(LINK_TYPES) + ";\n")
+        self.write("etc/xdg/mimeapps.list", "[Default Applications]\n"
+                   + "".join(f"{t}=cranos-open.desktop\n" for t in LINK_TYPES))
 
     def shared_session(self, programs):
         # Use a guest-local window manager. Neither X11 nor D-Bus connects
@@ -540,6 +589,8 @@ ctl.!default {
             raise ValueError("The Wine image needs the guest UID 1000 for its overlay files")
         self.module(release, "overlay")
         self.binary("/usr/bin/wine")
+        self.icon("wine", "wine")
+        self.takes_files("wine", ())
         self.binary(wineserver or "/usr/bin/wineserver", "usr/bin/wineserver")
         for lib in ("libXext.so.6", "libXi.so.6", "libXcursor.so.1", "libXfixes.so.3", "libXrandr.so.2",
                     "libXinerama.so.1", "libXcomposite.so.1", "libXrender.so.1", "libgnutls.so.30",
@@ -565,6 +616,7 @@ ctl.!default {
             for game in games:
                 install_game(game, client)
             self.put(HERE / "steam.sh", "apps/steam.sh")
+            self.icon("steam", "steam")
             self.write("apps/steam.x11", "")
 
     def module(self, release, name):
@@ -619,8 +671,16 @@ ctl.!default {
         if url:
             self.write("url", url + "\n")
 
+    def icon(self, program, name):
+        """Add the picture that the dock and the launcher show for a program."""
+        picture = program_icon.picture(name, self.sysroot or Path("/"))
+        if picture:
+            self.target(f"apps/{program}.icon").write_bytes(picture)
+
     def browser(self, book, article):
         self.put(HERE / "chrome.sh", "apps/chrome.sh")
+        self.icon("chrome", "/opt/google/chrome/product_logo_128.png")
+        self.takes_files("chrome", CHROME_TYPES)
         chrome = Path("/opt/google/chrome")
         self.binary(chrome / "chrome")
         self.binary(chrome / "chrome_crashpad_handler")
@@ -1070,6 +1130,7 @@ def main():
             image.write("steam-no-cef-sandbox", "1\n")
         if args.share:
             image.shared_session(args.share)
+        image.open_links(temp)
         files = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
         size = files + max(192 << 20, files // 8)
         result = temp / "output"

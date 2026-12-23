@@ -6,6 +6,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Where the package builder image (`pkgbuilder.img`) was found on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +167,8 @@ pub enum InstallStage {
     Publishing = 6,
     /// Cancel has been requested; waiting for the builder guest to stop before releasing locks.
     Cancelling = 7,
+    /// The install needs files that only the storage service can read. The service starts first.
+    StartingStorage = 8,
 }
 
 impl InstallStage {
@@ -180,6 +183,7 @@ impl InstallStage {
             5 => Some(Self::Saving),
             6 => Some(Self::Publishing),
             7 => Some(Self::Cancelling),
+            8 => Some(Self::StartingStorage),
             _ => None,
         }
     }
@@ -195,6 +199,7 @@ impl InstallStage {
             Self::Saving => "saving",
             Self::Publishing => "publishing",
             Self::Cancelling => "cancelling",
+            Self::StartingStorage => "starting_storage",
         }
     }
 
@@ -209,6 +214,7 @@ impl InstallStage {
             Self::Saving => "Saving image to disk",
             Self::Publishing => "Finishing install",
             Self::Cancelling => "Cancelling install",
+            Self::StartingStorage => "Starting the storage service",
         }
     }
 
@@ -522,4 +528,125 @@ impl<T> InstallLifecycle<T> {
             None
         }
     }
+}
+
+/// An install that waits for the storage service. The person presses the button once.
+#[derive(Debug)]
+pub struct StorageWait<T> {
+    pub job_id: u64,
+    pub package: String,
+    pub started_ns: u64,
+    pub payload: T,
+}
+
+/// The next step of a [`StorageWait`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum StorageWaitStep<T> {
+    Wait,
+    /// The service is ready, so the install can start.
+    Install(T),
+    /// The text tells the person why the install did not start.
+    Failed(String),
+}
+
+impl<T> StorageWait<T> {
+    /// The service needs a few seconds. A disk with many errors can need more.
+    pub const LIMIT_NS: u64 = 60_000_000_000;
+
+    /// Looks at the service. Every answer except [`StorageWaitStep::Wait`] empties the slot.
+    pub fn step(slot: &mut Option<Self>, ready: bool, running: bool, now_ns: u64) -> StorageWaitStep<T> {
+        let Some(wait) = slot.as_ref() else {
+            return StorageWaitStep::Wait;
+        };
+        let late = now_ns.saturating_sub(wait.started_ns) >= Self::LIMIT_NS;
+        if !ready && running && !late {
+            return StorageWaitStep::Wait;
+        }
+        let Some(wait) = slot.take() else {
+            return StorageWaitStep::Wait;
+        };
+        match (ready, running) {
+            (true, _) => StorageWaitStep::Install(wait.payload),
+            (false, false) => StorageWaitStep::Failed(format!(
+                "Cannot install '{}': the storage service did not start.", wait.package
+            )),
+            (false, true) => StorageWaitStep::Failed(format!(
+                "Cannot install '{}': the storage service is not ready after {} s.",
+                wait.package,
+                Self::LIMIT_NS / 1_000_000_000
+            )),
+        }
+    }
+
+    /// Ends the wait with the number `job_id`. Returns the name of its package.
+    pub fn cancel(slot: &mut Option<Self>, job_id: u64) -> Option<String> {
+        slot.take_if(|wait| wait.job_id == job_id).map(|wait| wait.package)
+    }
+}
+
+/// The container of the next install. A new container is the default, so a package joins a container
+/// only after a choice of the person for this package.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TargetChoice {
+    container: Option<String>,
+    asks: bool,
+}
+
+impl TargetChoice {
+    pub const fn new() -> Self {
+        Self { container: None, asks: false }
+    }
+
+    /// The identifier of a container, or nothing for a new one.
+    pub fn container(&self) -> Option<&str> {
+        self.container.as_deref()
+    }
+
+    /// True while the page shows the question about a package from the AUR.
+    pub fn asks(&self) -> bool {
+        self.asks
+    }
+
+    pub fn choose(&mut self, container: Option<String>) {
+        *self = Self { container, asks: false };
+    }
+
+    /// The person or a search selected another package. A package from the AUR runs the code of its
+    /// author, so it starts again with a new container.
+    pub fn package_selected(&mut self, aur: bool) {
+        self.asks = false;
+        if aur {
+            self.container = None;
+        }
+    }
+
+    /// An install ended with a success, a failure or a cancel.
+    pub fn install_ended(&mut self) {
+        *self = Self::new();
+    }
+
+    /// A click on the install button. Returns true when the install can start. A package from the AUR
+    /// needs a second click for a container that exists. `confirmed`: the click was on the button of
+    /// the question. A fast second click on the first button confirms nothing.
+    pub fn install_pressed(&mut self, aur: bool, confirmed: bool) -> bool {
+        let starts = !aur || self.container.is_none() || (confirmed && self.asks);
+        self.asks = !starts;
+        starts
+    }
+}
+
+/// The question before a package from the AUR joins a container. `programs`: the programs that use
+/// the image of the container.
+pub fn aur_question(package: &str, programs: &[&str], container: &str) -> String {
+    const SHOWN: usize = 3;
+    let mut names: Vec<String> = programs.iter().take(SHOWN).map(|name| String::from(*name)).collect();
+    if programs.len() > SHOWN {
+        names.push(format!("{} more", programs.len() - SHOWN));
+    }
+    let names = match names.split_last() {
+        None => String::from("every program in this container"),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    };
+    format!("{package} from the AUR can change {names}. Install into {container}?")
 }

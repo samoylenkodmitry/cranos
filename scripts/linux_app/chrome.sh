@@ -57,37 +57,13 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         gpu_flags+=(--use-webgpu-adapter=opengles)
     fi
 fi
-if [[ -n ${CRANOS_OPEN_HANDLER:-} ]]; then
-    cat >"$CRANOS_OPEN_HANDLER" <<'OPENSH'
-#!/bin/bash
-set -euo pipefail
-[[ $# -eq 1 && -r $1 ]] || exit 2
-encoded=$1
-if [[ -d $1 && $encoded != */ ]]; then
-    encoded="$encoded/"
-fi
-encoded=${encoded//%/%25}
-encoded=${encoded//#/%23}
-encoded=${encoded//\?/%3F}
-encoded=${encoded// /%20}
-platform=x11
-if [[ -n ${WAYLAND_DISPLAY:-} ]]; then
-    platform=wayland
-fi
-exec /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --ozone-platform="$platform" "file://$encoded"
-OPENSH
-    chmod 700 "$CRANOS_OPEN_HANDLER"
-fi
 audio_flags=()
 if [[ ${CRANOS_AUDIO:-0} == 1 && -c /dev/snd/pcmC0D0p ]]; then
     audio_flags=(--alsa-output-device=default)
 fi
-# Never remove Singleton* files when an instance for this profile is already running;
-# warm-open handoffs must forward into the live browser without breaking its session.
-if [[ -S "$HOME/profile/SingletonSocket" && -n ${CRANOS_OPEN_FILE:-} && -x ${CRANOS_OPEN_HANDLER:-} ]]; then
-    exec "$CRANOS_OPEN_HANDLER" "$CRANOS_OPEN_FILE"
-fi
-if [[ ! -S "$HOME/profile/SingletonSocket" ]]; then
+# A second start gives its page to the browser that already uses this profile. Chrome removes the
+# files of a dead browser itself. Only a first start can find the files of an earlier guest.
+if [[ ${CRANOS_OPEN_AGAIN:-0} != 1 && ! -S "$HOME/profile/SingletonSocket" ]]; then
     rm -f "$HOME/profile/SingletonLock" "$HOME/profile/SingletonSocket" "$HOME/profile/SingletonCookie"
 fi
 /opt/google/chrome/chrome --user-data-dir="$HOME/profile" --no-first-run \

@@ -10,6 +10,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::program_types::{MAX_TYPES_BYTES, ProgramTypes};
+
 use crate::block;
 use crate::kprintln;
 
@@ -1423,6 +1425,8 @@ pub struct DiscoveredContainerImage {
     pub has_vfs_ro: bool,
     pub has_venus_core: bool,
     pub has_vr_audio: bool,
+    /// What the packages say about the files of the programs. Empty for an image from an older builder.
+    pub program_types: Vec<ProgramTypes>,
 }
 
 fn valid_ident(s: &str) -> bool {
@@ -1596,17 +1600,29 @@ fn inspect_container_image(
     let root = nested_list_dir(&mut file, &sb, ROOT_INO)?;
     let apps_ino = root.iter().find(|(n, _)| n == "apps").map(|(_, i)| *i);
     let etc_ino = root.iter().find(|(n, _)| n == "etc").map(|(_, i)| *i);
+    let names_types = root.iter().any(|(n, _)| n == "cran-open-v1");
 
     let mut programs: Vec<String> = Vec::new();
+    let mut program_types: Vec<ProgramTypes> = Vec::new();
     if let Some(aino) = apps_ino
         && let Some(entries) = nested_list_dir(&mut file, &sb, aino)
     {
-        for (name, _) in entries {
+        for (name, _) in &entries {
             if let Some(stem) = name.strip_suffix(".sh")
                 && valid_ident(stem)
                 && !programs.iter().any(|p| p == stem)
             {
                 programs.push(String::from(stem));
+                if names_types {
+                    let text = entries
+                        .iter()
+                        .find(|(n, _)| n.strip_suffix(".open") == Some(stem))
+                        .and_then(|(_, ino)| nested_read_inode(&mut file, &sb, *ino))
+                        .filter(|inode| inode.is_regular() && inode.size as usize <= MAX_TYPES_BYTES)
+                        .and_then(|inode| nested_read_bytes(&mut file, &sb, &inode))
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                    program_types.push(ProgramTypes::new(&image, stem, text.as_deref()));
+                }
             }
         }
     }
@@ -1646,6 +1662,7 @@ fn inspect_container_image(
         has_vfs_ro,
         has_venus_core,
         has_vr_audio,
+        program_types,
     })
 }
 

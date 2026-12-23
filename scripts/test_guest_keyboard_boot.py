@@ -91,7 +91,8 @@ def new_image(d):
     d.tap("esc")
     d.type("y")
     d.shows("z")
-    d.close_guest(session)
+    reply = d.post("/vm/snapshot/app", {"surface_id": session, "exit": True})
+    assert reply["ok"], reply
     wait_windows(d, "the end", lambda ws: not ws)
     end = time.monotonic() + 20
     while not d.get("/vm/snapshots")["snapshots"]:

@@ -969,13 +969,49 @@ fn a_closed_guest_leaves_no_read_of_its_image() {
     device().config[1] &= !4;
     channel.submit(Request::Read(4096, 512));
     assert!(!channel.service_once(&mut GuestDiskFile));
+    // The guest closes while its read waits. A new guest gets the channel during the recovery.
     channel.abort();
     assert_eq!(channel.take_reply(), Some(Err(())));
     channel.reset();
-    wait_until(Health::Ready, 200);
-    let commands = device().commands.len();
     assert!(!channel.service_once(&mut GuestDiskFile) && !channel.has_reply());
-    assert_eq!(device().commands.len(), commands);
+    channel.submit(Request::Read(8192, 512));
+    while !channel.service_once(&mut GuestDiskFile) {
+        background::poll();
+        device().now += MS;
+        device().tick();
+    }
+    assert_eq!(channel.take_reply(), Some(Ok(vec![3; 512])));
+    // The drive got only the read of the new guest.
+    assert_eq!(device().commands, [2]);
+}
+
+#[test]
+fn only_a_read_of_the_image_runs_again() {
+    for request in [|| Request::Write(0, vec![9; 4096]), || Request::Flush] {
+        let _machine = boot();
+        let channel = ApBlkChannel::new();
+        let mut volume = home().unwrap();
+        // The image accepts no change, also during a recovery.
+        device().config[1] &= !4;
+        assert!(read_bytes(0, 0, &mut [0; 512]).is_err());
+        channel.submit(request());
+        assert!(channel.service_once(&mut GuestDiskFile));
+        assert_eq!(channel.take_reply(), Some(Err(())));
+        wait_until(Health::Ready, 200);
+        // The home loses its request with the controller.
+        device().config[1] &= !4;
+        channel.submit(request());
+        while !channel.service_volume_once(&mut volume) {
+            background::poll();
+            device().now += MS;
+            device().tick();
+        }
+        assert_eq!(channel.take_reply(), Some(Err(())));
+        wait_until(Health::Ready, 200);
+        assert!(!channel.service_volume_once(&mut volume) && volume.failed());
+        assert_eq!((device().commands.len(), device().disk[DATA]), (0, 3));
+        let _ = close(volume);
+    }
 }
 
 fn id() -> Id {

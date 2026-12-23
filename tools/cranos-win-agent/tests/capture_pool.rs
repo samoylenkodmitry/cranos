@@ -477,14 +477,49 @@ fn win_event_queue_coalesces_shift_flaps_and_paces_modifier_transitions() {
     assert_eq!(q.take_all_modifier_releases(), vec![56]);
     assert!(q.is_empty());
 
-    // Mid-burst disconnect/unmap after Shift DOWN was already dispatched (before Shift UP arrives):
-    // must still release Shift so Win32 global modifier state never sticks!
+    // Mid-burst disconnect/unmap after Shift DOWN was *actually dispatched* (before Shift UP):
+    // must still release Shift, whereas a failed Shift UP must KEEP the held bit until cleanup!
     q.push(key_ev(5, 101, 42, true));
     q.push(key_ev(5, 101, 35, true));
-    let _ = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    for ev in q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT) {
+        q.record_modifier_dispatch(ev.local_win_id, ev.a, ev.b != 0, true);
+    }
     assert_eq!(q.take_window_modifier_releases(5), vec![42]);
 
-    q.push(key_ev(6, 102, 29, true));
-    let _ = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    // Rejected Shift UP (SendInput failed -> succeeded=false) MUST preserve held Shift bit so a
+    // subsequent disconnect or session lock still emits Shift UP!
+    q.push(key_ev(6, 102, 42, true));
+    q.push(key_ev(6, 102, 35, true));
+    q.push(key_ev(6, 102, 35, false));
+    q.push(key_ev(6, 102, 42, false));
+    for ev in q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT) {
+        q.record_modifier_dispatch(ev.local_win_id, ev.a, ev.b != 0, true);
+    }
+    // Tick 2 pops Shift UP; simulate SendInput failure (`succeeded = false`):
+    let rel_batch = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    assert_eq!(rel_batch.len(), 1);
+    assert_eq!((rel_batch[0].a, rel_batch[0].b), (42, 0));
+    q.record_modifier_dispatch(rel_batch[0].local_win_id, rel_batch[0].a, false, false);
+    assert_eq!(q.take_all_modifier_releases(), vec![42]);
+
+    // Undispatched queued Shift DOWN + Shift UP discarded on session lock does NOT emit spurious
+    // releases, while an already-dispatched Shift DOWN + queued burst releases Shift and discards
+    // all remaining queued events cleanly.
+    q.push(key_ev(7, 103, 42, true));
+    q.push(key_ev(7, 103, 35, true));
+    q.push(key_ev(7, 103, 35, false));
+    q.push(key_ev(7, 103, 42, false));
+    assert!(q.take_all_modifier_releases().is_empty());
+    assert!(q.is_empty());
+
+    q.push(key_ev(8, 104, 29, true));
+    q.push(key_ev(8, 104, 49, true));
+    q.push(key_ev(8, 104, 49, false));
+    q.push(key_ev(8, 104, 29, false));
+    for ev in q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT) {
+        q.record_modifier_dispatch(ev.local_win_id, ev.a, ev.b != 0, true);
+    }
+    assert!(!q.is_empty()); // Ctrl UP still queued when session locks
     assert_eq!(q.take_all_modifier_releases(), vec![29]);
+    assert!(q.is_empty());
 }

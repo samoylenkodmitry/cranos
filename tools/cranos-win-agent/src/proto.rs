@@ -791,9 +791,35 @@ impl WinEventQueue {
         self.queue.len()
     }
 
-    /// Clears all queued events on disconnect and returns any deduplicated modifier key-up evdev
-    /// codes (both already-dispatched held modifiers and queued releases) that must still be
-    /// released globally via `SendInput`.
+    /// Records the outcome of an actually-attempted `SendInput` for a modifier key on
+    /// `local_win_id`. Only a confirmed successful `SendInput` updates the held modifier set:
+    /// - Successful key-down (`pressed && succeeded`) adds `(local_win_id, evdev_code)`.
+    /// - Successful key-up (`!pressed && succeeded`) clears `(local_win_id, evdev_code)`.
+    /// - Failed key-up (`!pressed && !succeeded`) intentionally preserves the held bit so a
+    ///   subsequent window unmap, session lock, or disconnect still releases the stuck modifier.
+    pub fn record_modifier_dispatch(
+        &mut self,
+        local_win_id: u32,
+        evdev_code: u32,
+        pressed: bool,
+        succeeded: bool,
+    ) {
+        if !succeeded || !is_modifier_evdev_key(evdev_code) {
+            return;
+        }
+        if pressed {
+            if !self.dispatched_mods.contains(&(local_win_id, evdev_code)) {
+                self.dispatched_mods.push((local_win_id, evdev_code));
+            }
+        } else {
+            self.dispatched_mods
+                .retain(|&(wid, c)| !(wid == local_win_id && c == evdev_code));
+        }
+    }
+
+    /// Clears all queued events on disconnect or session lock and returns deduplicated modifier
+    /// key-up evdev codes for all currently-held dispatched modifiers (plus any queued bare
+    /// releases not preceded by an undispatched press in the same queue).
     pub fn take_all_modifier_releases(&mut self) -> Vec<u32> {
         let mut releases = Vec::new();
         for (_, code) in self.dispatched_mods.drain(..) {
@@ -801,21 +827,28 @@ impl WinEventQueue {
                 releases.push(code);
             }
         }
+        let mut undispatched_downs: Vec<(u32, u32)> = Vec::new();
         for ev in self.queue.drain(..) {
-            if ev.kind == EV_KEY
-                && ev.b == 0
-                && is_modifier_evdev_key(ev.a)
-                && !releases.contains(&ev.a)
-            {
-                releases.push(ev.a);
+            if ev.kind == EV_KEY && is_modifier_evdev_key(ev.a) {
+                if ev.b != 0 {
+                    if !undispatched_downs.contains(&(ev.local_win_id, ev.a)) {
+                        undispatched_downs.push((ev.local_win_id, ev.a));
+                    }
+                } else if !undispatched_downs.contains(&(ev.local_win_id, ev.a))
+                    && !releases.contains(&ev.a)
+                {
+                    releases.push(ev.a);
+                } else {
+                    undispatched_downs.retain(|&(w, c)| !(w == ev.local_win_id && c == ev.a));
+                }
             }
         }
         releases
     }
 
-    /// Removes queued events for an unmapped window and returns any deduplicated modifier key-up
-    /// evdev codes (held for that window or queued for it, excluding modifiers still held by a
-    /// surviving window) so global Win32 modifier state never sticks when a window closes.
+    /// Removes queued events for an unmapped window and returns deduplicated modifier key-up
+    /// evdev codes (held for that window or bare-queued for it, excluding modifiers still held by
+    /// a surviving window) so global Win32 modifier state never sticks when a window closes.
     pub fn take_window_modifier_releases(&mut self, local_win_id: u32) -> Vec<u32> {
         let mut candidates = Vec::new();
         self.dispatched_mods.retain(|&(wid, code)| {
@@ -828,14 +861,19 @@ impl WinEventQueue {
                 true
             }
         });
+        let mut undispatched_downs: Vec<u32> = Vec::new();
         self.queue.retain(|ev| {
             if ev.local_win_id == local_win_id {
-                if ev.kind == EV_KEY
-                    && ev.b == 0
-                    && is_modifier_evdev_key(ev.a)
-                    && !candidates.contains(&ev.a)
-                {
-                    candidates.push(ev.a);
+                if ev.kind == EV_KEY && is_modifier_evdev_key(ev.a) {
+                    if ev.b != 0 {
+                        if !undispatched_downs.contains(&ev.a) {
+                            undispatched_downs.push(ev.a);
+                        }
+                    } else if !undispatched_downs.contains(&ev.a) && !candidates.contains(&ev.a) {
+                        candidates.push(ev.a);
+                    } else {
+                        undispatched_downs.retain(|&c| c != ev.a);
+                    }
                 }
                 false
             } else {
@@ -919,16 +957,7 @@ impl WinEventQueue {
                 let ev = self.queue.pop_front().unwrap();
                 key_target = Some(target);
                 dispatched_any_key = true;
-                if is_mod {
-                    if ev.b != 0 {
-                        if !self.dispatched_mods.contains(&(ev.local_win_id, ev.a)) {
-                            self.dispatched_mods.push((ev.local_win_id, ev.a));
-                        }
-                    } else {
-                        self.dispatched_mods
-                            .retain(|&(wid, c)| !(wid == ev.local_win_id && c == ev.a));
-                    }
-                } else {
+                if !is_mod {
                     dispatched_non_mod_key = true;
                 }
                 out.push(ev);

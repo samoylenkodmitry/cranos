@@ -24,12 +24,13 @@ fn main() {
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
     use cranos_win_agent::proto::{
-        AGENT_STREAM_MAGIC, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES, GuestSessionState,
-        HostFrame, HostFrameDecoder, META_FLAG_CSD, META_FLAG_RESIZABLE, META_OP_MAP,
-        META_OP_UNMAP, META_OP_UPDATE, QueuedWinEvent, WinEventQueue, WindowContinuityProof,
-        WindowMetaV2, append_bounded_log, copy_c_utf8, encode_heartbeat_ack, encode_hello,
-        encode_launch_failed, encode_launch_started, encode_run_exited, encode_session_state,
-        encode_win_frame, encode_win_meta, parse_cli_args, select_wire_frame,
+        AGENT_STREAM_MAGIC, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES, EV_KEY,
+        GuestSessionState, HostFrame, HostFrameDecoder, META_FLAG_CSD, META_FLAG_RESIZABLE,
+        META_OP_MAP, META_OP_UNMAP, META_OP_UPDATE, QueuedWinEvent, WinEventQueue,
+        WindowContinuityProof, WindowMetaV2, append_bounded_log, copy_c_utf8, encode_heartbeat_ack,
+        encode_hello, encode_launch_failed, encode_launch_started, encode_run_exited,
+        encode_session_state, encode_win_frame, encode_win_meta, parse_cli_args,
+        select_wire_frame,
     };
 
     use win32::{
@@ -267,13 +268,21 @@ fn main() {
                         host_token,
                         ..
                     } => {
-                        event_queue.push(QueuedWinEvent {
-                            kind,
-                            a,
-                            b,
-                            local_win_id,
-                            host_token,
-                        });
+                        // Validate window ownership & token BEFORE queueing/coalescing so a stale
+                        // token can never coalesce against or perturb a live window's input queue.
+                        if let Some(&hwnd) = hwnd_by_local.get(&local_win_id)
+                            && let Some(tw) = windows_by_hwnd.get(&hwnd)
+                            && tw.host_token != 0
+                            && tw.host_token == host_token
+                        {
+                            event_queue.push(QueuedWinEvent {
+                                kind,
+                                a,
+                                b,
+                                local_win_id,
+                                host_token,
+                            });
+                        }
                     }
                     HostFrame::LaunchApp {
                         req_id,
@@ -305,48 +314,67 @@ fn main() {
                 }
             }
 
-            // 1b. Dispatch one ordered event batch per tick (pacing modifier transitions cleanly
-            //     across 4 ms ticks so WinUI/RichEdit queues observe accurate live modifier state).
-            for ev in event_queue.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT) {
-                if let Some(&hwnd) = hwnd_by_local.get(&ev.local_win_id)
-                    && let Some(tw) = windows_by_hwnd.get(&hwnd)
-                    && tw.host_token == ev.host_token
-                {
-                    let out = dispatch_win_event(
-                        hwnd,
-                        ev.kind,
-                        ev.a,
-                        ev.b,
-                        tw.last_sent_w,
-                        tw.last_sent_h,
-                    );
-                    if out.refocused {
-                        logger.log(&format!(
-                            "EV_KEY refocused hwnd=0x{hwnd:x} fg_before=0x{:x}",
-                            out.fg_before
-                        ));
-                    }
-                    if let Some(err) = out.send_input_err {
-                        logger.log(&format!(
-                            "SendInput failed kind={} win32_err={err}",
-                            ev.kind
-                        ));
+            // 2. Track interactive session lock/unlock transitions positively BEFORE dispatching
+            //    any queued WinEvents: if the desktop is locked or not ready, discard pending
+            //    input and immediately release any held Win32 modifiers.
+            let cur_state = monitor.current_state();
+            if hello_acked && last_state != Some(cur_state) {
+                last_state = Some(cur_state);
+                tx_queue.extend_from_slice(&encode_session_state(
+                    cur_state,
+                    win_session_id,
+                    user_sid_hash,
+                ));
+            }
+            if !hello_acked || cur_state != GuestSessionState::DesktopReadyUnlocked {
+                let mod_rel = event_queue.take_all_modifier_releases();
+                if !mod_rel.is_empty() {
+                    release_modifier_keys(&mod_rel);
+                }
+            } else {
+                // 2b. Dispatch one ordered event batch per tick (pacing modifier transitions
+                //     cleanly across 4 ms ticks so WinUI/RichEdit queues observe accurate live
+                //     modifier state, and accounting held modifiers strictly on successful
+                //     SendInput dispatch).
+                for ev in event_queue.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT) {
+                    if let Some(&hwnd) = hwnd_by_local.get(&ev.local_win_id)
+                        && let Some(tw) = windows_by_hwnd.get(&hwnd)
+                        && tw.host_token != 0
+                        && tw.host_token == ev.host_token
+                    {
+                        let out = dispatch_win_event(
+                            hwnd,
+                            ev.kind,
+                            ev.a,
+                            ev.b,
+                            tw.last_sent_w,
+                            tw.last_sent_h,
+                        );
+                        if ev.kind == EV_KEY {
+                            event_queue.record_modifier_dispatch(
+                                ev.local_win_id,
+                                ev.a,
+                                ev.b != 0,
+                                out.send_input_err.is_none(),
+                            );
+                        }
+                        if out.refocused {
+                            logger.log(&format!(
+                                "EV_KEY refocused hwnd=0x{hwnd:x} fg_before=0x{:x}",
+                                out.fg_before
+                            ));
+                        }
+                        if let Some(err) = out.send_input_err {
+                            logger.log(&format!(
+                                "SendInput failed kind={} win32_err={err}",
+                                ev.kind
+                            ));
+                        }
                     }
                 }
             }
 
-            // 2. Track interactive session lock/unlock transitions positively.
             if hello_acked {
-                let st = monitor.current_state();
-                if last_state != Some(st) {
-                    last_state = Some(st);
-                    tx_queue.extend_from_slice(&encode_session_state(
-                        st,
-                        win_session_id,
-                        user_sid_hash,
-                    ));
-                }
-
                 // 3. Reap exited runs and synchronize visible Win32 windows every 50 ms.
                 if last_enum.elapsed() >= Duration::from_millis(50) {
                     last_enum = Instant::now();

@@ -2,11 +2,11 @@ use core::cell::RefCell;
 
 use cranos_runtime::storage_rpc::{
     FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit,
-    StorageMailboxOps, StorageRpcBroker, VfsMessage,
+    StorageMailboxOps, StorageRpcBroker, VfsMessage, EJECT_STILL_SAVES, Eject, eject_result,
 };
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{PickDecision, PoolScheduler, VcpuKey, YieldOutcome};
-use cranos_runtime::vfs_bridge::{OP_READ, OP_STAT, OP_WRITE, STATUS_EIO, STATUS_OK};
+use cranos_runtime::vfs_bridge::{OP_READ, OP_STAT, OP_SYNC_UNMOUNT, OP_WRITE, STATUS_EIO, STATUS_OK};
 
 #[derive(Default)]
 struct MockMailboxState {
@@ -446,4 +446,41 @@ fn pending_dedicated_demand_prevents_pooled_tick_from_stealing_reclaimed_ap_and_
     sched.release_dedicated_demand(1);
     assert_eq!(sched.pending_dedicated_demand(), 0);
     assert_eq!(sched.pool_grow_count(3, 1), 1, "cancelled reclamation must restore AP to pool");
+}
+
+fn eject_reply(status: i16, names: &str) -> Result<VfsMessage, i16> {
+    Ok(VfsMessage { status, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: names.into() })
+}
+
+#[test]
+fn an_eject_reports_the_volumes_that_did_not_save() {
+    assert_eq!(eject_result(eject_reply(STATUS_OK, ""), true, true), Eject::Ended(Ok(())));
+    let error = |answer| match eject_result(answer, false, true) {
+        Eject::Ended(Err(text)) => text,
+        other => panic!("{other:?}"),
+    };
+    let named = error(eject_reply(STATUS_EIO, "vol0, ntfs1"));
+    assert_eq!(named, "Not every change is saved on: vol0, ntfs1");
+    assert_eq!(error(eject_reply(STATUS_EIO, "")), "A volume did not save every change.");
+    assert!(error(Err(STATUS_EIO)).contains("did not confirm"));
+    // The text reaches the screen and a JSON answer.
+    let wild = error(eject_reply(STATUS_EIO, &"\"\n\u{202e}x".repeat(500)));
+    assert!(wild.len() < 200 && !wild.contains(['"', '\n', '\u{202e}']));
+}
+
+#[test]
+fn an_eject_that_waits_behind_a_slow_write_never_reaches_the_service() {
+    let mailbox = MockMailbox::new(1);
+    let mut broker = StorageRpcBroker::new();
+    let request = || VfsMessage { status: 0, arg0: 0, arg1: 0, aux0: 0, aux1: 0, payload: Vec::new() };
+    broker.enqueue(1, OP_WRITE, request(), 1_000).unwrap();
+    assert!(broker.advance(0, &mailbox));
+    let eject = broker.enqueue(1, OP_SYNC_UNMOUNT, request(), 1_100).unwrap();
+    broker.advance(1_101, &mailbox);
+    let reply = broker.take_completed(eject).expect("the time of the eject is over");
+    assert_eq!(mailbox.0.borrow().submitted_ops, [(1, OP_WRITE)]);
+    // The person must not wait for an end that never comes.
+    let Eject::Pending(text) = eject_result(reply.clone(), true, false) else { panic!() };
+    assert!(text.contains("No disk is ejected"));
+    assert_eq!(eject_result(reply, true, true), Eject::Pending(EJECT_STILL_SAVES));
 }

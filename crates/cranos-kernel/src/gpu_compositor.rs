@@ -47,6 +47,7 @@ pub struct DesktopLayerInput<'a> {
     pub content_rev: u64,
     pub visible: bool,
     pub translucent: bool,
+    pub opacity: u8,
     pub backdrop_blur_radius: u8,
     pub rgba: &'a [u8],
 }
@@ -634,6 +635,7 @@ pub fn compose_and_present(
                 .map(|e| (e.backing_gen, e.surface_w, e.surface_h))
             {
                 let _ = scene.set_visible(layer.host_id, layer.visible);
+                let _ = scene.set_opacity(layer.host_id, layer.opacity);
                 if ex_w != layer.width || ex_h != layer.height {
                     let rf = scene.active_retire_fence();
                     if let Some(new_gen) =
@@ -711,7 +713,7 @@ pub fn compose_and_present(
                     width: layer.width,
                     height: layer.height,
                     translucent: layer.translucent,
-                    opacity: 255,
+                    opacity: layer.opacity,
                     backdrop_blur_radius: layer.backdrop_blur_radius,
                 });
                 if let Some(pos) = prepared_backings

@@ -4239,8 +4239,12 @@ impl NetStack {
             };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/service/stop" {
-            crate::storage_bridge::sync_and_unmount_all();
-            let body = format!("{{\"ok\":true,\"storage_service\":{}}}\n", crate::storage_bridge::status_json());
+            let result = crate::storage_bridge::sync_and_unmount_all();
+            let service = crate::storage_bridge::status_json();
+            let body = match result {
+                Ok(()) => format!("{{\"ok\":true,\"storage_service\":{service}}}\n"),
+                Err(why) => format!("{{\"ok\":false,\"error\":{why:?},\"storage_service\":{service}}}\n"),
+            };
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/storage/vfs" {
             let reply = match serde_json::from_str::<serde_json::Value>(body_part) {

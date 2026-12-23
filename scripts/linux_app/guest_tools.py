@@ -37,6 +37,8 @@ SCRIPTS = {
 }
 # The types of the files that Chrome takes. The guest opens a later file only with this list.
 TYPES = {"apps/chrome.open": (CHROME_TYPES, "apps/chrome.sh")}
+# launch.sh gives this file to an image with the font settings of an earlier builder.
+TEXTS = {"cranos/fonts.conf": ("fonts.conf", "launch.sh")}
 # A click on a link goes to the desktop. launch.sh adds this folder to an image that has no program
 # of CranOS for links.
 LINKS = {
@@ -96,6 +98,9 @@ def entries(programs):
         lines.append(f"{name} {name} test")
     for path, (source, need) in SCRIPTS.items():
         files[f"tools/{path}"] = ((HERE / source).read_bytes(), 0o100755)
+        lines.append(f"{path} {need}")
+    for path, (source, need) in TEXTS.items():
+        files[f"tools/{path}"] = ((HERE / source).read_bytes(), 0o100644)
         lines.append(f"{path} {need}")
     for path, (types, need) in TYPES.items():
         files[f"tools/{path}"] = ("".join(t + "\n" for t in types).encode(), 0o100644)

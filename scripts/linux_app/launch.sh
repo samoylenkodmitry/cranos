@@ -46,6 +46,15 @@ for f in /mnt/etc/* /mnt/etc/.[!.]*; do
     base=${f##*/}
     [[ $base == machine-id ]] || ln -sfn "$f" "/etc/$base"
 done
+# Images from before the rules for the general font names have this one line. It gives one font for
+# sans-serif, serif and monospace. An image with other font settings keeps them.
+if [[ -f /mnt/cranos/fonts.conf && -f /mnt/etc/fonts/fonts.conf && $(< /mnt/etc/fonts/fonts.conf) == \
+      '<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>' ]]; then
+    rm /etc/fonts
+    mkdir /etc/fonts
+    ln -s /mnt/etc/fonts/* /etc/fonts/
+    ln -sfn /mnt/cranos/fonts.conf /etc/fonts/fonts.conf
+fi
 if [[ -n ${TZDIR:-} && -n ${TZ:-} && -f $TZDIR/$TZ ]]; then
     ln -sfn "$TZDIR/$TZ" /etc/localtime
     unset TZ TZDIR

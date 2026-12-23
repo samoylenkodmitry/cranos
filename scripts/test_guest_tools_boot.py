@@ -32,6 +32,8 @@ sys.path.insert(0, str(HERE / "linux_app"))
 from build import build_compositor  # noqa: E402
 
 STORE_BYTES = 3 << 29
+# The font settings in the images of earlier builders.
+FONTS = "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>"
 FILES = ("x11", "wl_headless", "launch.sh", "session.sh", "cranos_snap_wait", "cranos_init", "cranos_zygote")
 # A small image has no program for checksums. This one prints the real path and the checksum of a file.
 LOOK = r"""#include <stdio.h>
@@ -72,6 +74,7 @@ report() {
     done
     for path in /mnt/etc/cran-*; do line+=" ${path##*/}=mark"; done
     line+=" link=$(type -P xdg-open || true)"
+    if [[ $(< /etc/fonts/fonts.conf) == *cran-fonts-v1* ]]; then line+=" fonts=rules"; else line+=" fonts=line"; fi
     if : 2>/dev/null >/mnt/new; then line+=" mnt=writable"; else line+=" mnt=readonly"; fi
     printf '%s\n' "$line"
 }
@@ -177,13 +180,14 @@ def images(tmp, source):
     # A small image has no display program. It gets one from another build.
     if not dump(source, "wl_headless", tmp):
         changed["/wl_headless"] = server
-    report, one, look = tmp / "report.sh", tmp / "one", tmp / "look"
+    report, one, look, fonts = tmp / "report.sh", tmp / "one", tmp / "look", tmp / "fonts.conf"
+    fonts.write_text(FONTS)
     report.write_text(REPORT)
     subprocess.run(["cc", "-O2", "-static", "-x", "c", "-", "-o", look], input=LOOK, text=True, check=True)
     one.write_text("1\n")
     system, own = tmp / "desktop.img", tmp / "own.img"
     shutil.copyfile(source, system)
-    add_files(system, {"/twins": client, "/look": look, "/apps/report.sh": report, **changed,
+    add_files(system, {"/twins": client, "/look": look, "/apps/report.sh": report, "/etc/fonts/fonts.conf": fonts, **changed,
                        **libraries(server, ("libwayland-server.so", "libvulkan.so"))})
     shutil.copyfile(system, own)
     add_files(own, {"/etc/cran-own-tools": one})
@@ -263,6 +267,7 @@ def first(boot, tools, image):
     if "cranos_snap_wait" in image:
         assert lines[0].get("cran-wait-socket-v1") == "mark", lines
     assert own[0]["link"] != "/mnt/cranos/bin/xdg-open" and lines[0]["link"] == "/mnt/cranos/bin/xdg-open", (own, lines)
+    assert (own[0]["fonts"], lines[0]["fonts"]) == ("line", "rules"), (own, lines)
     # The image has no vfs_ro. So no script may see its marker.
     assert "vfs_ro" in image or "cran-vfs-ro-v1" not in lines[0], lines
     print(f"PASS a start from the template has them too, first window after {boot.took:.2f} s", flush=True)

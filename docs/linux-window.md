@@ -118,6 +118,7 @@ The first program of the guest [puts the tools over the copies](../scripts/linux
 
 - A guest gets a tool only when its image has the same tool. An image without the folder service stays without it.
 - The X11 bridge and the Wayland server use libraries of the image. The guest starts each one once with `--self-test`. A tool that does not start within three seconds leaves the copy of the image in its place, together with the markers of its abilities.
+- An image from an earlier builder has no font rules for `sans-serif`, `serif` and `monospace`. It gets the [current rules](../scripts/linux_app/fonts.conf). Other font settings stay.
 - An image with the file `etc/cran-own-tools` keeps all its tools. A developer can test an image in this way.
 - A program from its kept memory keeps the tools that it had. It gets the new ones after a quit and a new start.
 - The templates of the images hold the tools too. After an update CranOS makes each template again in the background. This work stops when a person starts a program.

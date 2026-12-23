@@ -119,8 +119,8 @@ fn an_abort_without_effect_leads_to_a_reset() {
     (d.held, d.abort_works) = (Some(7), false);
     let before = r.epoch();
     r.fault(now, Fault::Timeout(7), &mut d);
-    assert_eq!(run(&mut r, &mut d, &mut now, 3_000), [Event::ResetStarted, Event::ResetDone]);
-    assert!((1_000 * MS..1_100 * MS).contains(&now), "{now}");
+    assert_eq!(run(&mut r, &mut d, &mut now, 30_000), [Event::ResetStarted, Event::ResetDone]);
+    assert!((25_000 * MS..25_100 * MS).contains(&now), "{now}");
     assert_eq!(d.resets, 1);
     assert_ne!(r.epoch(), before);
 }
@@ -171,7 +171,7 @@ fn commands_that_never_finish_do_not_cause_endless_resets() {
         if r.health() == Health::Failed {
             break;
         }
-        events.extend(run(&mut r, &mut d, &mut now, 3_000));
+        events.extend(run(&mut r, &mut d, &mut now, 30_000));
     }
     assert_eq!(events.last(), Some(&Event::Failed("the disk lost several commands in a row")));
     assert_eq!(d.resets, 3);

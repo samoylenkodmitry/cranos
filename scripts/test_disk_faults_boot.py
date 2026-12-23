@@ -5,6 +5,7 @@ Each case boots a new machine with a disposable disk behind a PCIe slot:
 
 read    a read never completes
 write   a write never completes
+slow    a read completes after 8 s
 fatal   the controller loses bus master access and reports a fatal status
 remove  the slot loses its power during a save, then the same disk returns
 other   the disk leaves while it is idle, then another disk appears in the slot, then the right one
@@ -225,8 +226,17 @@ def lost_command(test, kind):
     waited = test.open(1, IO_ERROR)
     assert waited > 4, "the disk did not hold the request"
     # The disk still holds the request. Only the reset ends it.
-    test.wait_for("ready after a reset", 10)
+    test.wait_for("ready after a reset", 40)
     test.machine.hold(None)
+
+
+def slow(test):
+    test.hold_next("read")
+    assert test.open(1, IO_ERROR) > 4, "the disk did not hold the request"
+    time.sleep(3)
+    test.machine.hold(None)
+    test.wait_for("the lost command finished, no reset", 5)
+    assert "controller reset" not in test.log.read_text(errors="replace")
 
 
 def fatal(test):
@@ -304,6 +314,8 @@ def run(case, args, tmp):
                 watch = Watch(port)
                 if case in ("read", "write"):
                     lost_command(test, case)
+                elif case == "slow":
+                    slow(test)
                 elif case == "fatal":
                     fatal(test)
                 elif case == "remove":
@@ -332,7 +344,7 @@ def run(case, args, tmp):
     assert data.read_bytes().count(TEXT) == (3 if case in ("write", "remove") else 2)
 
 
-CASES = ("read", "write", "fatal", "remove", "other")
+CASES = ("read", "write", "slow", "fatal", "remove", "other")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

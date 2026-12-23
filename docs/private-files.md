@@ -56,8 +56,8 @@ A command has a limit of 5 s. A flush has a limit of 3 s. The driver reads the s
 
 The [recovery](../crates/cranos-runtime/src/nvme_recovery.rs) advances by one step in each desktop turn. No step waits.
 
-1. The driver sends an Abort for the lost command and waits 1 s for its completion.
-2. It then resets the controller. It clears the queues after the controller reports that it stopped. It creates the I/O queue again and compares the serial number, the model and the size of each namespace.
+1. The driver sends an Abort for the lost command and waits 25 s for its completion. A slow drive needs no reset.
+2. The driver then resets the controller. A fatal status causes the reset at once. The reset covers every partition of the drive. It sends no write. It clears the queues after the controller reports that it stopped. It creates the I/O queue again and compares the serial number, the model and the size of each namespace.
 3. A controller that does not stop or start gets no bus access. The disk counts as failed. The same happens after four lost commands in a row. The driver tries again after 5 s. The interval doubles up to 60 s.
 4. A removed disk can return to the same slot. The driver restores its address and its payload size. Another disk in that slot gets no request.
 
@@ -65,7 +65,7 @@ New requests wait at most 5 s for a reset. They fail immediately with a failed o
 
 A reset can drop the write cache of the drive. A guest or a store that wrote data without a flush gets an error for its next request. A guest that used a removed disk gets an error too. Both must open the disk again. A private file needs no such step because each request checks the volume and each save ends with a flush.
 
-The [fault test](../scripts/test_disk_faults_boot.py) runs five cases with KVM: a lost read, a lost write, a fatal status, a disk removed during a save and another disk in the slot. Each case checks the answer time of the desktop, the saved file and a new save. The [namespace test](../scripts/test_nvme_namespace_boot.py) replaces a namespace of a running controller. The test ran on QEMU 11.1.3. No case ran on real hardware. The synchronous path still blocks the desktop for up to 5 s when a command gets no answer. Linux guests and the boot disk use this path.
+The [fault test](../scripts/test_disk_faults_boot.py) runs six cases with KVM: a lost read, a lost write, a slow read, a fatal status, a disk removed during a save and another disk in the slot. Each case checks the answer time of the desktop, the saved file and a new save. The [namespace test](../scripts/test_nvme_namespace_boot.py) replaces a namespace of a running controller. The test ran on QEMU 11.1.3. No case ran on real hardware. The synchronous path still blocks the desktop for up to 5 s when a command gets no answer. Linux guests and the boot disk use this path.
 
 ```sh
 bash scripts/build_user.sh

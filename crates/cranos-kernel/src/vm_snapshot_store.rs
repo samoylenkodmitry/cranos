@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::block_volume::PhysicalExtent;
 use cranos_runtime::frame_pool::SparseVmId;
@@ -19,7 +19,7 @@ use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, DiskSnapshotHeader, MAX_SNAPSHOT_STORE_SLOTS, SNAPSHOT_STORE_INDEX_BYTES,
     SnapshotManifest, SnapshotPrefetch, SnapshotStoreIndex, SnapshotStoreSlot, cache_name,
-    decode_disk_header, decode_store_index, encode_disk_header, encode_store_index, sha256_chunk,
+    decode_disk_header, encode_disk_header, encode_store_index, newest_store_index, sha256_chunk,
 };
 
 use crate::ext4;
@@ -61,14 +61,17 @@ struct StoreBacking {
     extents: Vec<PhysicalExtent>,
     index: SnapshotStoreIndex,
     prefetch: SnapshotPrefetch,
-    legacy_claim: Option<(usize, u64, u64)>,
+    legacy_claim: (usize, u64, u64),
 }
 
 static STORE: SpinMutex<Option<StoreBacking>> = SpinMutex::new(None);
-static PROBED: AtomicBool = AtomicBool::new(false);
+/// The time of the next look for the store file.
+static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
+const NEVER: u64 = u64::MAX;
+const RETRY: u64 = 1_000_000_000;
 static PREFETCH: SpinMutex<Option<PrefetchState>> = SpinMutex::new(None);
 static PREFETCH_DONE: AtomicBool = AtomicBool::new(false);
-static PREFETCH_BYTES_USED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PREFETCH_BYTES_USED: AtomicU64 = AtomicU64::new(0);
 
 impl StoreBacking {
     fn translate_slices(&self, offset: u64, len: usize) -> Option<Vec<(u64, usize)>> {
@@ -153,81 +156,77 @@ impl StoreBacking {
     }
 }
 
+impl Drop for StoreBacking {
+    fn drop(&mut self) {
+        let (disk, start, len) = self.legacy_claim;
+        crate::storage_bridge::release_legacy_range(disk, start, len);
+    }
+}
+
 fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut StoreBacking> {
     // The disk was reset inside a save, or it left the slot. The store reads its index again.
-    if let Some(old) = guard.take_if(|store| store.disk.check().is_err()) {
-        if let Some((disk, start, len)) = old.legacy_claim {
-            crate::storage_bridge::release_legacy_range(disk, start, len);
-        }
-        PROBED.store(false, Ordering::Release);
+    if guard.take_if(|store| store.disk.check().is_err()).is_some() {
+        NEXT_PROBE.store(0, Ordering::Release);
     }
-    if guard.is_none() && !PROBED.swap(true, Ordering::AcqRel) {
-        if let Ok(mut file) = ext4::OpenFile::open(STORE_FILE_PATH) {
-            let cap = file.size() & !((SnapshotStoreIndex::SLOT_ALIGN) - 1);
-            if cap >= MIN_STORE_BYTES
-                && let Ok((disk, _sector_size, extents)) = file.verified_nvme_extents(cap)
-            {
-                let bounds = extents.iter().fold(None, |acc: Option<(u64, u64)>, e| {
-                    let s = e.phys_start;
-                    let end = e.phys_start.saturating_add(e.len);
-                    Some(match acc {
-                        Some((a, b)) => (a.min(s), b.max(end)),
-                        None => (s, end),
-                    })
-                });
-                let legacy_claim = bounds.and_then(|(s, e)| {
-                    let len = e.saturating_sub(s);
-                    crate::storage_bridge::claim_legacy_range(disk, s, len)
-                        .ok()
-                        .map(|()| (disk, s, len))
-                });
-                if legacy_claim.is_some()
-                    && let Ok(disk) = nvme::OpenDisk::new(disk)
-                {
-                    let mut backing = StoreBacking {
-                        disk,
-                        capacity: cap,
-                        extents,
-                        index: SnapshotStoreIndex::default(),
-                        prefetch: SnapshotPrefetch::default(),
-                        legacy_claim,
-                    };
-                    let mut bank_a = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
-                    let mut bank_b = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
-                    let idx_a = backing
-                        .read_bytes(BANK_A_OFF, &mut bank_a)
-                        .ok()
-                        .and_then(|()| decode_store_index(&bank_a).ok());
-                    let idx_b = backing
-                        .read_bytes(BANK_B_OFF, &mut bank_b)
-                        .ok()
-                        .and_then(|()| decode_store_index(&bank_b).ok());
-                    backing.index = match (idx_a, idx_b) {
-                        (Some(a), Some(b)) => {
-                            if b.seq > a.seq {
-                                b
-                            } else {
-                                a
-                            }
-                        }
-                        (Some(a), None) => a,
-                        (None, Some(b)) => b,
-                        (None, None) => SnapshotStoreIndex::default(),
-                    };
-                    backing.prefetch = SnapshotPrefetch::new(&backing.index);
-                    crate::kprintln!(
-                        "[vm-snapshot-store] mounted {} ({} MiB, {} slot(s), seq={})",
-                        STORE_FILE_PATH,
-                        cap >> 20,
-                        backing.index.slots.len(),
-                        backing.index.seq,
-                    );
-                    *guard = Some(backing);
-                }
+    let now = crate::cpu::now_nanos();
+    if guard.is_none() && now >= NEXT_PROBE.load(Ordering::Acquire) {
+        let next = match open_store() {
+            Ok(store) => {
+                *guard = store;
+                NEVER
             }
-        }
+            // An index without an answer from the disk is unknown, not empty. A save could
+            // overwrite snapshots in use.
+            Err(_) => now + RETRY,
+        };
+        NEXT_PROBE.store(next, Ordering::Release);
     }
     guard.as_mut()
+}
+
+/// Returns `None` without a usable store file. An error means that the disk did not answer.
+fn open_store() -> Result<Option<StoreBacking>, &'static str> {
+    let mut file = match ext4::OpenFile::open(STORE_FILE_PATH) {
+        Err("path not found") => return Ok(None),
+        file => file?,
+    };
+    let cap = file.size() & !((SnapshotStoreIndex::SLOT_ALIGN) - 1);
+    if cap < MIN_STORE_BYTES {
+        return Ok(None);
+    }
+    let (disk, _sector_size, extents) = file.verified_nvme_extents(cap)?;
+    let open = nvme::OpenDisk::new(disk)?;
+    let start = extents.iter().map(|e| e.phys_start).min();
+    let end = extents.iter().map(|e| e.phys_start.saturating_add(e.len)).max();
+    let (Some(start), Some(end)) = (start, end) else {
+        return Ok(None);
+    };
+    let legacy_claim = (disk, start, end - start);
+    if crate::storage_bridge::claim_legacy_range(disk, start, end - start).is_err() {
+        return Ok(None);
+    }
+    // From here an error drops the backing. The drop releases the claim.
+    let mut backing = StoreBacking {
+        disk: open,
+        capacity: cap,
+        extents,
+        index: SnapshotStoreIndex::default(),
+        prefetch: SnapshotPrefetch::default(),
+        legacy_claim,
+    };
+    let mut banks = [[0u8; SNAPSHOT_STORE_INDEX_BYTES]; 2];
+    backing.read_bytes(BANK_A_OFF, &mut banks[0])?;
+    backing.read_bytes(BANK_B_OFF, &mut banks[1])?;
+    backing.index = newest_store_index(&banks);
+    backing.prefetch = SnapshotPrefetch::new(&backing.index);
+    crate::kprintln!(
+        "[vm-snapshot-store] mounted {} ({} MiB, {} slot(s), seq={})",
+        STORE_FILE_PATH,
+        cap >> 20,
+        backing.index.slots.len(),
+        backing.index.seq,
+    );
+    Ok(Some(backing))
 }
 
 fn cancel_prefetch_for(app_key: &str) {
@@ -445,13 +444,8 @@ pub fn reset_probe() {
     *PREFETCH.lock() = None;
     PREFETCH_DONE.store(false, Ordering::Release);
     PREFETCH_BYTES_USED.store(0, Ordering::Relaxed);
-    let mut guard = STORE.lock();
-    if let Some(old) = guard.take()
-        && let Some((disk, s, len)) = old.legacy_claim
-    {
-        crate::storage_bridge::release_legacy_range(disk, s, len);
-    }
-    PROBED.store(false, Ordering::Release);
+    *STORE.lock() = None;
+    NEXT_PROBE.store(0, Ordering::Release);
 }
 
 /// Persists `snap` into `vol0:/cranos/snapshots.img` under `app_key` with atomic A/B index flip.

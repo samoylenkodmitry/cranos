@@ -10,8 +10,9 @@ pub const READY: u32 = 1;
 pub const FATAL: u32 = 2;
 
 const MS: u64 = 1_000_000;
-/// The controller gets this time to finish a command after an Abort.
-const ABORT: u64 = 1_000 * MS;
+/// The controller gets this time to finish a command after an Abort. The caller already has its
+/// error. A slow drive needs no reset, and a reset can drop the write cache of other users.
+const ABORT: u64 = 25_000 * MS;
 const SETUP: u64 = 10_000 * MS;
 const PROBE: u64 = 1_000 * MS;
 const FIRST_RETRY: u64 = 5_000 * MS;

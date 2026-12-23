@@ -1464,3 +1464,13 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
     }
     Ok(SnapshotStoreIndex { seq, slots })
 }
+
+/// Selects the valid bank with the higher `seq`. A new store has no valid bank. The caller must
+/// have read both banks from the disk: a bank without an answer can hold the newest index.
+pub fn newest_store_index(banks: &[[u8; SNAPSHOT_STORE_INDEX_BYTES]; 2]) -> SnapshotStoreIndex {
+    banks
+        .iter()
+        .filter_map(|bank| decode_store_index(bank).ok())
+        .max_by_key(|index| index.seq)
+        .unwrap_or_default()
+}

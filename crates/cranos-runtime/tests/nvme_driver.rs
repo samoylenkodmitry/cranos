@@ -127,6 +127,8 @@ struct Device {
     /// The next command with this opcode never finishes.
     hold: Option<u32>,
     held: Option<Held>,
+    /// A slow device finishes the held command at this time.
+    held_until: u64,
     abort_works: bool,
     stops: bool,
     commands: Vec<u32>,
@@ -181,6 +183,9 @@ impl Device {
         }
         if let Some(held) = &self.held {
             assert!(buffer(&held.cmd) == held.memory, "the driver reuses memory of a lost command");
+        }
+        if self.now >= self.held_until {
+            self.finish_held(0);
         }
         let enable = self.bar[5] & 1 != 0;
         if self.enabled && !enable && self.stops {
@@ -347,6 +352,7 @@ fn boot() -> Machine {
             serial: b"SERIAL-1            ",
             hold: None,
             held: None,
+            held_until: u64::MAX,
             abort_works: false,
             stops: true,
             commands: Vec::new(),
@@ -458,7 +464,7 @@ fn a_command_without_an_answer_ends_in_a_reset() {
         assert!(read_bytes(0, 0, &mut [0; 512]).is_err());
         assert!(write_bytes(0, 0, &[9; 512]).is_err());
         assert!(device().now - start < 2 * MS);
-        assert!(wait_until(Health::Ready, 1_500) >= 900);
+        assert!(wait_until(Health::Ready, 26_000) >= 24_000);
         assert_eq!(device().events[1..], [Event::ResetStarted, Event::ResetDone]);
         assert!(matches!(device().events[0], Event::AbortSent(_)));
         works_again();
@@ -478,12 +484,35 @@ fn an_abort_that_works_needs_no_reset() {
 #[test]
 fn a_request_waits_for_a_short_recovery() {
     let _machine = boot();
-    device().hold = Some(2);
+    (device().hold, device().held_until) = (Some(2), device().now + 8_000 * MS);
     assert!(read_page(0).is_err());
     let mut data = [0; 4096];
     let (result, waited) = transfer(&OpenDisk::new(0).unwrap(), 4096, &mut data, false);
     assert_eq!((result, data[0]), (Ok(()), 2));
-    assert!((900..1_500).contains(&waited), "{waited} ms");
+    assert!((2_900..3_100).contains(&waited), "{waited} ms");
+}
+
+#[test]
+fn a_slow_command_of_a_healthy_disk_causes_no_reset() {
+    for (opcode, abort_works) in [(2, false), (2, true), (1, false), (0, false)] {
+        let _machine = boot();
+        let mut other = OpenDisk::new(0).unwrap();
+        other.write(8192, &[7; 512]).unwrap();
+        (device().hold, device().abort_works) = (Some(opcode), abort_works);
+        device().held_until = device().now + 28_000 * MS;
+        let (result, waited) =
+            transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0x55; 4096], opcode != 2);
+        assert_eq!(result, Err("NVMe command timeout"));
+        assert!(waited < 5_100, "{waited} ms");
+        let waited = wait_until(Health::Ready, 26_000);
+        assert_eq!(waited < 100, abort_works, "{waited} ms");
+        assert!(matches!(device().events[..], [Event::AbortSent(_), Event::Finished]));
+        assert_eq!(device().resets, 0);
+        // The early abort changes nothing for a guest with a write in the cache of the drive.
+        other.flush().unwrap();
+        assert_eq!(device().disk[8192], 7);
+        works_again();
+    }
 }
 
 #[test]
@@ -493,7 +522,7 @@ fn a_controller_that_never_stops_keeps_the_memory() {
     assert!(read_page(0).is_err());
     let (result, waited) = transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0; 4096], false);
     assert!(result.is_err() && waited < 5_100, "{result:?} after {waited} ms");
-    wait_until(Health::Failed, 5_000);
+    wait_until(Health::Failed, 26_000);
     assert!(!device().bus_master() && device().resets == 0);
     let (result, waited) = transfer(&OpenDisk::new(0).unwrap(), 0, &mut [0; 4096], false);
     assert_eq!((result, waited), (Err("the NVMe controller failed"), 0));
@@ -609,7 +638,7 @@ fn a_reset_between_a_write_and_its_flush_is_no_save() {
     disk.write(0, &[9; 512]).unwrap();
     device().hold = Some(2);
     assert!(read_page(1).is_err());
-    wait_until(Health::Ready, 2_000);
+    wait_until(Health::Ready, 26_000);
     // The reset dropped the write cache.
     assert_eq!(device().disk[0], 1);
     let lost = Err("a reset came between a write and its flush");
@@ -631,7 +660,7 @@ fn synchronous_requests_have_a_bound_and_recover() {
     assert_eq!(read_bytes(0, 0, &mut sector), Err("NVMe command timeout"));
     assert!(device().now - start < 5_010 * MS);
     assert!(read_bytes(0, 0, &mut sector).is_err());
-    wait_until(Health::Ready, 2_000);
+    wait_until(Health::Ready, 26_000);
     read_bytes(0, 0, &mut sector).unwrap();
     assert_eq!(sector, [1; 512]);
     // A stopped controller ends the wait early.
@@ -683,7 +712,7 @@ fn a_read_never_gives_the_device_the_buffer_of_the_caller() {
     assert!(read_bytes_phys(0, 0, target, 4096).is_err());
     let held = device().held.as_ref().unwrap();
     assert_eq!(held.cmd.prp1, controller().bounce_phys);
-    wait_until(Health::Ready, 2_000);
+    wait_until(Health::Ready, 26_000);
     assert_eq!(page.0, [0; 4096], "the late data reached the caller");
 }
 

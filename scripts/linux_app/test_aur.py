@@ -1,8 +1,24 @@
 #!/usr/bin/env python3
-"""Check the build order of AUR packages without a network."""
+"""Check the build order of AUR packages. On Arch, also build packages of a local AUR.
+
+The builds need the Arch mirrors, makepkg and user namespaces. They change no file outside their
+temporary directory.
+"""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import http.server
+import io
+import json
 from pathlib import Path
+import shlex
+import shutil
+import subprocess
 import sys
+import tarfile
+import tempfile
+import threading
 import unittest
+import urllib.parse
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -92,6 +108,122 @@ class PlanTests(unittest.TestCase):
         chain = [Source(f"p{i}", [f"p{i}"], [f"p{i + 1}"]) for i in range(100)]
         with self.assertRaisesRegex(BuildError, "more than 32 packages"):
             self.order(chain, "p0")
+
+
+NAMESPACE = ["unshare", "--map-root-user", "--map-auto", "--mount", "--pid", "--fork", "--mount-proc"]
+
+
+def can_build():
+    return all(map(shutil.which, ("pacman", "makepkg", "unshare"))) and subprocess.run(
+        [*NAMESPACE, "true"], capture_output=True).returncode == 0
+
+
+class LocalAur(http.server.BaseHTTPRequestHandler):
+    """Answers like the AUR. `packages` maps a name to its build script and .SRCINFO."""
+    packages = {}
+
+    def do_GET(self):
+        url = urllib.parse.urlparse(self.path)
+        if url.path == "/rpc/v5/info":
+            name = urllib.parse.parse_qs(url.query)["arg[]"][0]
+            found = [{"Name": name, "PackageBase": name}] if name in self.packages else []
+            body = json.dumps({"results": found}).encode()
+        else:
+            name = Path(url.path).name.removesuffix(".tar.gz")
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode="w:gz") as tar:
+                for file, text in self.packages[name].items():
+                    info = tarfile.TarInfo(f"{name}/{file}")
+                    info.size = len(text.encode())
+                    tar.addfile(info, io.BytesIO(text.encode()))
+            body = data.getvalue()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def recipe(name, body, depends=(), makedepends=(), text="data\n", checksum=None):
+    checksum = checksum or hashlib.sha256(text.encode()).hexdigest()
+    lines = [f"pkgbase = {name}", *(f"\tdepends = {dep}" for dep in depends),
+             *(f"\tmakedepends = {dep}" for dep in makedepends), f"pkgname = {name}"]
+    script = (f"pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\ndepends=({shlex.join(depends)})\n"
+              f"makedepends=({shlex.join(makedepends)})\nsource=(data.txt)\nsha256sums=({checksum})\n"
+              f"build() {{\n[[ $(id -u) == {aur.BUILDER} ]]\n}}\npackage() {{\n{body}\n}}\n")
+    return {"PKGBUILD": script, ".SRCINFO": "\n".join(lines) + "\n", "data.txt": text}
+
+
+# It runs in the namespace and prints the files of the packages.
+DRIVER = """
+import contextlib, io, json, sys, tarfile
+from pathlib import Path
+sys.path.insert(0, sys.argv.pop(1))
+import aur
+aur.SITE = sys.argv.pop(1)
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    aur.main()
+packages = {}
+for file in map(Path, out.getvalue().split()):
+    with tarfile.open(file) as tar:
+        packages[aur.package_name(file)] = {
+            m.name: tar.extractfile(m).read().decode() for m in tar if m.isreg() and m.name.startswith("usr/")}
+print(json.dumps({"packages": packages, "build root": (file.parent.parent / "root").exists()}))
+"""
+
+
+@unittest.skipUnless(can_build(), "needs Arch Linux with user namespaces")
+class BuildTests(unittest.TestCase):
+    def test_builds_of_a_local_aur(self):
+        LocalAur.packages = {
+            # The second build needs a program from the first one. The first leaves a process.
+            "engine": recipe("engine", 'install -Dm755 /dev/stdin "$pkgdir/usr/bin/engine" <<< "echo engine"\n'
+                             "setsid sleep 1000 &"),
+            "shop": recipe("shop", 'mkdir -p "$pkgdir/usr/share/shop"\n'
+                           'bash /usr/bin/engine > "$pkgdir/usr/share/shop/made-by"\n'
+                           'cp "$srcdir/data.txt" "$pkgdir/usr/share/shop/"', makedepends=["engine>=1", "bash"]),
+            "broken": recipe("broken", "false"),
+            "altered": recipe("altered", "true", checksum="0" * 64),
+        }
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalAur)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory(prefix="cranos-aur-") as directory:
+            base = Path(directory)
+            config = base / "pacman.conf"
+            config.write_text("[options]\nArchitecture = x86_64\nGPGDir = /etc/pacman.d/gnupg\n"
+                              "SigLevel = Required DatabaseOptional\nLocalFileSigLevel = Optional\n"
+                              "[core]\nInclude = /etc/pacman.d/mirrorlist\n"
+                              "[extra]\nInclude = /etc/pacman.d/mirrorlist\n")
+            (base / "driver.py").write_text(DRIVER)
+
+            def build(name):
+                work = base / name
+                work.mkdir()
+                done = subprocess.run(
+                    [*NAMESPACE, "bash", "-c", 'mount -t tmpfs none "$1" && mkdir "$1/cache" && exec "${@:2}"', "build",
+                     work, sys.executable, "-B", base / "driver.py", HERE, f"http://127.0.0.1:{server.server_port}",
+                     "--work", work / "work", "--config", config, "--cache", work / "cache", name],
+                    text=True, capture_output=True, timeout=300)
+                return done.returncode, done.stdout, done.stderr
+
+            names = ("shop", "broken", "altered")
+            with ThreadPoolExecutor() as pool:
+                results = dict(zip(names, pool.map(build, names)))
+        status, output, log = results["shop"]
+        self.assertEqual(status, 0, log[-3000:])
+        self.assertEqual(json.loads(output), {
+            "packages": {"engine": {"usr/bin/engine": "echo engine\n"},
+                         "shop": {"usr/share/shop/data.txt": "data\n", "usr/share/shop/made-by": "engine\n"}},
+            "build root": False})
+        for name in ("broken", "altered"):
+            status, output, log = results[name]
+            self.assertEqual((status, output), (1, ""), log[-3000:])
+            self.assertRegex(log, rf"\nAUR: makepkg cannot build {name} \(status \d+\)\n$")
+        self.assertIn("did not pass the validity check", results["altered"][2])
 
 
 if __name__ == "__main__":

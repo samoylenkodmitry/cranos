@@ -231,7 +231,7 @@ class Builder:
         """End what a build script left behind. It could hold a mount or change a later build."""
         for _ in range(20):
             left = [int(path.name) for path in Path("/proc").iterdir()
-                    if path.name.isdigit() and owner(path) == BUILDER]
+                    if path.name.isdigit() and runs_as(path, BUILDER)]
             for pid in left:
                 try:
                     os.kill(pid, signal.SIGKILL)
@@ -258,16 +258,18 @@ class Builder:
     def clean(self):
         """Free the memory of the build root. Keep it when a mount of the guest is still in it."""
         for mount in reversed(self.mounts):
-            if subprocess.run(["umount", "-R", "-l", mount], stderr=sys.stderr).returncode != 0:
+            if subprocess.run(["umount", "-l", mount], stderr=sys.stderr).returncode != 0:
                 return
         shutil.rmtree(self.root, ignore_errors=True)
 
 
-def owner(path: Path) -> int | None:
+def runs_as(process: Path, user: int) -> bool:
     try:
-        return path.stat().st_uid
+        # A process that ended can stay in the list until its parent asks for the status.
+        state = (process / "stat").read_text(errors="replace").rpartition(")")[2].split()[0]
+        return state not in "ZX" and process.stat().st_uid == user
     except OSError:
-        return None
+        return False
 
 
 def package_name(file: Path) -> str:

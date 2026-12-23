@@ -146,9 +146,9 @@ struct Picture {
 }
 
 /// A restart or a shutdown runs.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct End {
-    title: &'static str,
+    title: String,
     /// The number of the programs that still run.
     programs: usize,
     cancel: bool,
@@ -394,20 +394,20 @@ fn Ends(shown: &Picture, state: &Rc<State>) {
     if shown.screen.cancel {
         return;
     }
-    let (ends, state) = (shown.ends, Rc::clone(state));
+    let (ends, state) = (shown.ends.clone(), Rc::clone(state));
     Row(
         Modifier::empty().height(28.0),
         RowSpec::default()
             .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
             .vertical_alignment(VerticalAlignment::CenterVertically),
-        move || match ends {
+        move || match &ends {
             Some(End { title, programs, cancel }) => {
-                let line = match programs {
+                let line = match *programs {
                     0 => format!("{title}."),
-                    _ => format!("{title}. {} still open.", counted(programs, "program is", "programs are")),
+                    n => format!("{title}. {} still open.", counted(n, "program is", "programs are")),
                 };
                 Label(line, text(WHITE, size::BODY), Modifier::empty().test_tag("lock:ends"));
-                if cancel {
+                if *cancel {
                     PushButton("lock:keep".into(), "Cancel".into(), ButtonKind::Normal, true, click(&state, Click::KeepRunning));
                 }
             }

@@ -438,6 +438,11 @@ jobs:
           "$RUNNER_TEMP/test-storage-svc"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_clipboard_wire.c -o "$RUNNER_TEMP/test-clipboard-wire"
           "$RUNNER_TEMP/test-clipboard-wire"
+          cc -O2 -Wall -Wextra -Werror scripts/linux_app/xdg_open.c -o "$RUNNER_TEMP/xdg-open"
+          for test in test_open_inbox test_xdg_open; do
+            cc -O2 -Wall -Wextra -Werror "scripts/linux_app/$test.c" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
           python3 -m py_compile scripts/test_cranvr_displays_boot.py
           cc -static -Wall -Wextra -Werror scripts/test_home_origin.c -o "$RUNNER_TEMP/cranos-origin"
           cc -O2 -Wall -Wextra -Werror -pthread scripts/venus_test/queue_test.c -o "$RUNNER_TEMP/venus-queue-test"

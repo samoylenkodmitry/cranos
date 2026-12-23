@@ -8,6 +8,7 @@
 use alloc::{format, string::String, vec::Vec};
 
 use crate::linux_app::Entry;
+use crate::program_types::{Opens, ProgramTypes, opens_of};
 use crate::system_config::{container_key, valid_container_key};
 
 /// Maximum single-file payload copied into a Linux container workspace for an open intent.
@@ -41,10 +42,20 @@ pub enum MediaType {
     AudioOgg,
     AudioAac,
     Pdf,
+    /// A letter or another text of an office program.
+    TextDocument,
+    Spreadsheet,
+    Presentation,
+    Ebook,
+    Archive,
     ElfBinary,
     DiskImage,
     Directory,
     Binary,
+    /// An address of the web. No file has this type.
+    WebLink,
+    /// An address of a mail. No file has this type.
+    MailLink,
 }
 
 impl MediaType {
@@ -79,6 +90,11 @@ impl MediaType {
                 "ogg" | "opus" => return Self::AudioOgg,
                 "m4a" | "aac" => return Self::AudioAac,
                 "pdf" => return Self::Pdf,
+                "odt" | "ott" | "docx" | "doc" | "rtf" => return Self::TextDocument,
+                "ods" | "xlsx" | "xls" => return Self::Spreadsheet,
+                "odp" | "pptx" | "ppt" => return Self::Presentation,
+                "epub" => return Self::Ebook,
+                "zip" | "tar" | "gz" | "tgz" | "xz" | "txz" | "zst" | "7z" | "rar" => return Self::Archive,
                 "elf" | "efi" => return Self::ElfBinary,
                 "img" | "iso" | "raw" | "qcow2" => return Self::DiskImage,
                 _ => {}
@@ -172,6 +188,13 @@ impl MediaType {
             Self::AudioOgg => "audio/ogg",
             Self::AudioAac => "audio/aac",
             Self::Pdf => "application/pdf",
+            Self::TextDocument => "application/vnd.oasis.opendocument.text",
+            Self::Spreadsheet => "application/vnd.oasis.opendocument.spreadsheet",
+            Self::Presentation => "application/vnd.oasis.opendocument.presentation",
+            Self::Ebook => "application/epub+zip",
+            Self::Archive => "application/zip",
+            Self::WebLink => "x-scheme-handler/https",
+            Self::MailLink => "x-scheme-handler/mailto",
             Self::ElfBinary => "application/x-elf",
             Self::DiskImage => "application/x-disk-image",
             Self::Directory => "inode/directory",
@@ -203,6 +226,13 @@ impl MediaType {
             "audio/ogg" => Some(Self::AudioOgg),
             "audio/aac" => Some(Self::AudioAac),
             "application/pdf" => Some(Self::Pdf),
+            "application/vnd.oasis.opendocument.text" => Some(Self::TextDocument),
+            "application/vnd.oasis.opendocument.spreadsheet" => Some(Self::Spreadsheet),
+            "application/vnd.oasis.opendocument.presentation" => Some(Self::Presentation),
+            "application/epub+zip" => Some(Self::Ebook),
+            "application/zip" => Some(Self::Archive),
+            "x-scheme-handler/https" => Some(Self::WebLink),
+            "x-scheme-handler/mailto" => Some(Self::MailLink),
             "application/x-elf" => Some(Self::ElfBinary),
             "application/x-disk-image" => Some(Self::DiskImage),
             "inode/directory" => Some(Self::Directory),
@@ -228,7 +258,9 @@ impl MediaType {
             Self::AudioFlac | Self::AudioMp3 | Self::AudioWav | Self::AudioOgg | Self::AudioAac => {
                 "Audio"
             }
-            Self::Pdf => "Document",
+            Self::Pdf | Self::TextDocument | Self::Spreadsheet | Self::Presentation | Self::Ebook => "Document",
+            Self::Archive => "Archive",
+            Self::WebLink | Self::MailLink => "Link",
             Self::Directory => "Folder",
             Self::ElfBinary | Self::DiskImage | Self::Binary => "Binary",
         }
@@ -238,6 +270,17 @@ impl MediaType {
         matches!(
             self,
             Self::PlainText | Self::SourceCode | Self::Markdown | Self::Html
+        )
+    }
+
+    pub fn is_link(self) -> bool {
+        matches!(self, Self::WebLink | Self::MailLink)
+    }
+
+    pub fn is_document(self) -> bool {
+        matches!(
+            self,
+            Self::Pdf | Self::TextDocument | Self::Spreadsheet | Self::Presentation | Self::Ebook
         )
     }
 
@@ -423,10 +466,11 @@ pub fn resolve_intent(
     bindings: &[IntentBinding],
     catalog: &[Entry],
 ) -> IntentResolution {
-    resolve_intent_for_kind(path, false, magic, verb, bindings, catalog)
+    resolve_intent_for_kind(path, false, magic, verb, bindings, catalog, &[])
 }
 
 /// Resolves the default handler and ordered "Open With..." candidates for a file or directory path.
+/// `programs` holds what the packages say about the programs of `catalog`.
 pub fn resolve_intent_for_kind(
     path: &str,
     is_dir: bool,
@@ -434,12 +478,25 @@ pub fn resolve_intent_for_kind(
     verb: Option<IntentVerb>,
     bindings: &[IntentBinding],
     catalog: &[Entry],
+    programs: &[ProgramTypes],
 ) -> IntentResolution {
     let media = if is_dir {
         MediaType::Directory
     } else {
         MediaType::detect(path, magic)
     };
+    resolve_media(media, verb, bindings, catalog, programs)
+}
+
+/// Resolves the default handler and the candidates for a type. A link has no file, so it uses this.
+/// `candidates` is empty when nothing can open the type.
+pub fn resolve_media(
+    media: MediaType,
+    verb: Option<IntentVerb>,
+    bindings: &[IntentBinding],
+    catalog: &[Entry],
+    programs: &[ProgramTypes],
+) -> IntentResolution {
     let verb = verb.unwrap_or_else(|| IntentVerb::default_for(media));
 
     let mut candidates: Vec<IntentCandidate> = Vec::new();
@@ -479,6 +536,8 @@ pub fn resolve_intent_for_kind(
         MediaType::Directory => {
             push_native(NativeHandler::FilesPreview, "Browse folder in CranOS Files");
         }
+        MediaType::WebLink => push_native(NativeHandler::WebReader, "Text of the page in CranOS Web"),
+        MediaType::MailLink => {}
         _ => {
             push_native(NativeHandler::FilesPreview, "Native metadata & hex preview");
         }
@@ -492,16 +551,26 @@ pub fn resolve_intent_for_kind(
     // 2. Installed Linux containers (skipping dedicated VR headset game entries by default).
     let mut scored_containers: Vec<(u8, IntentCandidate)> = Vec::new();
     for entry in catalog {
-        if entry.vrbus || entry.vr_grant.is_some() || !entry.allow_grants {
+        if entry.vrbus || entry.vr_grant.is_some() || !(entry.allow_grants || media.is_link()) {
             continue;
         }
-        let score = container_affinity(media, verb, entry);
+        let score = match opens_of(programs, entry) {
+            // An empty list of types says nothing about the file.
+            None => container_affinity(media, verb, entry),
+            Some(Opens::Types(types)) if types.is_empty() => container_affinity(media, verb, entry),
+            Some(opens) => package_affinity(media, opens),
+        };
+        if media.is_link() && !opens_link(media, score, entry) {
+            continue;
+        }
         let key = container_key(entry);
         let target = IntentTarget::Container { key };
         if scored_containers.iter().any(|(_, c)| c.target == target) {
             continue;
         }
-        let detail = if score >= 2 {
+        let detail = if media.is_link() {
+            format!("Linux container ({})", entry.program())
+        } else if score >= 2 {
             format!("Linux container ({}, live zero-copy grant)", entry.program())
         } else {
             format!("Linux container ({}, live capability grant)", entry.program())
@@ -533,6 +602,8 @@ pub fn resolve_intent_for_kind(
         .find(|b| b.media == media && b.verb == verb)
         .map(|b| &b.target)
         .filter(|target| target_available(target, catalog))
+        // A saved choice gives no network permission to a program that has none now.
+        .filter(|target| !media.is_link() || candidates.iter().any(|c| c.target == **target))
         .cloned();
 
     let default = if let Some(target) = user_target {
@@ -567,11 +638,14 @@ pub fn resolve_intent_for_kind(
         target
     } else {
         match (media, verb) {
+            (MediaType::WebLink | MediaType::MailLink, _) => {
+                best_container.unwrap_or(IntentTarget::Native(NativeHandler::WebReader))
+            }
             (MediaType::KiwixZim, _) => IntentTarget::Native(NativeHandler::KiwixReader),
             (MediaType::GgufModel, _) => IntentTarget::Native(NativeHandler::ModelsLoader),
             (_, IntentVerb::Edit) => IntentTarget::Native(NativeHandler::CodeEditor),
             (_, IntentVerb::AskAi) => IntentTarget::Native(NativeHandler::AiChat),
-            (m, _) if m.is_audio() || m.is_video() || m == MediaType::Pdf => best_container
+            (m, _) if m.is_audio() || m.is_video() || m.is_document() || m == MediaType::Archive => best_container
                 .unwrap_or(IntentTarget::Native(NativeHandler::FilesPreview)),
             _ => IntentTarget::Native(NativeHandler::FilesPreview),
         }
@@ -607,6 +681,34 @@ fn target_available(target: &IntentTarget, catalog: &[Entry]) -> bool {
     }
 }
 
+/// How well a program fits a file: 3 for a listed type, 2 for a type that every browser shows,
+/// 1 for another type and 0 for a program that takes no file.
+fn package_affinity(media: MediaType, opens: &Opens) -> u8 {
+    if *opens == Opens::Nothing {
+        0
+    } else if opens.lists(media) {
+        3
+    } else if opens.is_browser()
+        && (media.is_image()
+            || matches!(
+                media,
+                MediaType::Html | MediaType::Pdf | MediaType::Directory | MediaType::PlainText
+                    | MediaType::VideoMp4 | MediaType::VideoWebm | MediaType::AudioFlac
+                    | MediaType::AudioMp3 | MediaType::AudioWav | MediaType::AudioOgg | MediaType::AudioAac
+            ))
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// A link is offered only to a program that opens its scheme. A web page also needs the network.
+fn opens_link(media: MediaType, score: u8, entry: &Entry) -> bool {
+    score >= 3 && (media != MediaType::WebLink || entry.web)
+}
+
+/// Guesses from the program name. Only an image from an older builder needs this.
 fn container_affinity(media: MediaType, verb: IntentVerb, entry: &Entry) -> u8 {
     let prog = entry.program().to_ascii_lowercase();
     let label = entry.label.to_ascii_lowercase();
@@ -657,7 +759,7 @@ fn container_affinity(media: MediaType, verb: IntentVerb, entry: &Entry) -> u8 {
     match media {
         MediaType::Directory if is_file_manager => 3,
         MediaType::Directory if is_browser => 2,
-        MediaType::Html if is_browser => 3,
+        MediaType::Html | MediaType::WebLink if is_browser => 3,
         MediaType::Pdf if is_pdf => 3,
         m if m.is_audio() && is_audio => 3,
         m if m.is_audio() && is_browser => 2,
@@ -868,4 +970,48 @@ fn looks_like_utf8_text(bytes: &[u8]) -> bool {
         return false;
     }
     core::str::from_utf8(sample).is_ok()
+}
+
+/// A program from kept memory has this time to ask for its item. The time starts when the guest runs
+/// again.
+pub const KEPT_OPEN_NS: u64 = 5_000_000_000;
+
+/// A file or an address for a program that comes back from its kept memory. A guest that can open
+/// one more item asks the desktop for items all the time. An older guest never asks. It would lose
+/// the item without a word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptOpen {
+    name: Option<String>,
+    until_ns: Option<u64>,
+}
+
+impl KeptOpen {
+    pub fn file(name: &str) -> Self {
+        Self { name: Some(name.into()), until_ns: None }
+    }
+
+    pub fn address() -> Self {
+        Self { name: None, until_ns: None }
+    }
+
+    /// The guest runs again. Before this moment its programs stand still and have no GPU.
+    pub fn wake(&mut self, now_ns: u64) {
+        self.until_ns.get_or_insert(now_ns.saturating_add(KEPT_OPEN_NS));
+    }
+
+    pub fn is_awake(&self) -> bool {
+        self.until_ns.is_some()
+    }
+
+    pub fn is_lost(&self, now_ns: u64) -> bool {
+        self.until_ns.is_some_and(|until| now_ns >= until)
+    }
+
+    pub fn lost_text(&self, program: &str) -> String {
+        let (what, again) = match &self.name {
+            Some(name) => (name.as_str(), "file"),
+            None => ("the address", "address"),
+        };
+        format!("{program} came back as you left it and cannot open {what}. Quit it, then open the {again} again.")
+    }
 }

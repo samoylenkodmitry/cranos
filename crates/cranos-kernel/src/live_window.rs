@@ -16,13 +16,15 @@ use cranos_runtime::focus_contract::{
     resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
 use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayouts};
+use cranos_runtime::guest_request::{Link, link_page};
+use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
 use cranos_runtime::window_protocol_v2::{
     CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
-    PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED,
-    WindowMetaV2, WindowSurfaceTableV2,
+    PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_FULLSCREEN,
+    STATE_MAXIMIZED, WindowMetaV2, WindowSurfaceTableV2,
 };
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
 use cranos_shell::controls::Action;
@@ -210,6 +212,35 @@ pub const OPEN_INBOX_DIRECT_PATH_SENTINEL: u32 = u32::MAX;
 enum OpenInboxItem {
     Copied { name: String, bytes: Vec<u8> },
     DirectPath(String),
+    Link(String),
+}
+
+/// The last click or key of the person in a guest. The window can close before the guest answers,
+/// so this keeps the number of its program.
+#[derive(Clone, Copy)]
+pub struct PersonInput {
+    pub at_ns: u64,
+    pub launch_id: u32,
+}
+
+/// Returns the last click or key of the person in this guest.
+pub fn last_person_input(id: Binding) -> Option<PersonInput> {
+    windows().find(id)?.person_input
+}
+
+/// Names a program of a running guest. The name comes from the desktop. The guest cannot change it.
+pub fn trusted_label(id: Binding, launch_id: u32) -> String {
+    let session = {
+        let slot = windows();
+        slot.items.iter().find(|w| w.channel.id == id).and_then(|w| match w.app {
+            Some(app) => catalog().get(app).map(|e| e.label.clone()),
+            None => w.shared_title.clone(),
+        })
+    };
+    crate::zygote_bridge::app_label_for_launch(id, launch_id)
+        .or_else(|| crate::win_agent_host::app_label_for_launch(id, launch_id))
+        .or(session)
+        .unwrap_or_else(|| String::from("A program"))
 }
 
 /// Polls the live open-file inbox for `id`, marking this surface as inbox-capable and
@@ -221,10 +252,89 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
     if (caps & 1) != 0 {
         w.live_grants_supported = true;
     }
-    w.open_inbox.front().map(|item| match item {
+    w.links_supported = (caps & 2) != 0;
+    if w.kept_open.as_ref().is_some_and(|open| !open.is_awake()) {
+        return None;
+    }
+    let item = w.open_inbox.front_mut()?;
+    if !w.links_supported
+        && let OpenInboxItem::Link(address) = item
+    {
+        // An older guest takes no links. Its browser can open a page with the link.
+        let page = link_page(&Link::parse(address).ok()?);
+        *item = OpenInboxItem::Copied { name: "link.html".into(), bytes: page.into_bytes() };
+    }
+    let found = match item {
         OpenInboxItem::Copied { name, bytes } => (name.clone(), bytes.len() as u32),
+        OpenInboxItem::DirectPath(_) if caps & 1 == 0 => return None,
         OpenInboxItem::DirectPath(path) => (path.clone(), OPEN_INBOX_DIRECT_PATH_SENTINEL),
-    })
+        OpenInboxItem::Link(address) => (String::from("@link"), address.len() as u32),
+    };
+    w.kept_open = None;
+    Some(found)
+}
+
+/// Gives an item to a program that comes back from its kept memory. The item waits in the inbox until
+/// the guest runs again. `path` is the place of a granted file in the guest.
+pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff, path: &str) {
+    use crate::svm::OpenHandoff;
+    let item = match handoff {
+        OpenHandoff::LiveGrant { .. } => OpenInboxItem::DirectPath(path.into()),
+        OpenHandoff::Link(address) => OpenInboxItem::Link(address.clone()),
+        OpenHandoff::CopiedFile(_, bytes) => {
+            OpenInboxItem::Copied { name: file_name(path).into(), bytes: bytes.clone() }
+        }
+    };
+    if let Some(w) = windows().find(id) {
+        w.kept_open = Some(kept_open_of(&item));
+        w.open_inbox.push_front(item);
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn kept_open_of(item: &OpenInboxItem) -> KeptOpen {
+    match item {
+        OpenInboxItem::Copied { name, .. } => KeptOpen::file(name),
+        OpenInboxItem::DirectPath(path) => KeptOpen::file(file_name(path)),
+        OpenInboxItem::Link(_) => KeptOpen::address(),
+    }
+}
+
+/// The program starts again without its kept memory. The new start gets the item itself. Later items
+/// wait for the new guest.
+pub fn forget_kept_open(id: Binding) {
+    if let Some(w) = windows().find(id)
+        && w.kept_open.take().is_some()
+    {
+        w.open_inbox.pop_front();
+    }
+}
+
+/// The snapshot helper of a guest asks for work. After a restore it does this when the program and
+/// its display run again.
+pub fn note_snapshot_poll(id: Binding) {
+    if let Some(open) = windows().find(id).and_then(|w| w.kept_open.as_mut()) {
+        open.wake(cpu::now_nanos());
+    }
+}
+
+/// Takes the item back from a program that did not ask for it. Returns the text for the person. The
+/// next item gets the same time, so the person reads about each file.
+pub fn take_lost_open(now_ns: u64) -> Option<String> {
+    let mut slot = windows();
+    let w = slot.items.iter_mut().find(|w| w.kept_open.as_ref().is_some_and(|open| open.is_lost(now_ns)))?;
+    let open = w.kept_open.take()?;
+    w.open_inbox.pop_front();
+    w.kept_open = w.open_inbox.front().map(|item| {
+        let mut next = kept_open_of(item);
+        next.wake(now_ns);
+        next
+    });
+    let program = w.app.and_then(|app| catalog().get(app).map(|e| e.label.clone()));
+    Some(open.lost_text(program.as_deref().unwrap_or("The program")))
 }
 
 /// Reads the next chunk of the head live open-file inbox item for `id`, popping it on completion
@@ -236,9 +346,13 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
         w.open_inbox.pop_front();
         return Some((Vec::new(), true));
     }
-    let OpenInboxItem::Copied { bytes, .. } = w.open_inbox.front()? else {
-        w.open_inbox.pop_front();
-        return Some((Vec::new(), true));
+    let bytes = match w.open_inbox.front()? {
+        OpenInboxItem::Copied { bytes, .. } => bytes.as_slice(),
+        OpenInboxItem::Link(address) => address.as_bytes(),
+        OpenInboxItem::DirectPath(_) => {
+            w.open_inbox.pop_front();
+            return Some((Vec::new(), true));
+        }
     };
     let total = bytes.len();
     if offset >= total {
@@ -254,13 +368,17 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
     Some((chunk, done))
 }
 
-fn push_inbox_item(app_index: usize, require_live_grants: bool, item: OpenInboxItem) -> Result<Binding, OpenInboxItem> {
+fn push_inbox_item(
+    app_index: usize,
+    fits: impl Fn(&Window) -> bool,
+    item: OpenInboxItem,
+) -> Result<Binding, OpenInboxItem> {
     let binding = {
         let mut slot = windows();
         let Some(pos) = slot.items.iter().rposition(|w| {
             w.app == Some(app_index)
                 && w.inbox_supported
-                && (!require_live_grants || w.live_grants_supported)
+                && fits(w)
                 && w.open_inbox.len() < 4
         }) else {
             return Err(item);
@@ -314,7 +432,7 @@ pub fn deliver_open_grant_to_running(
     }
     .ok_or_else(|| String::from("no running live-grant container"))?;
     let grant_path = crate::vfs_ro::add_live_grant(binding, host_path, is_dir)?;
-    match push_inbox_item(app_index, true, OpenInboxItem::DirectPath(grant_path.clone())) {
+    match push_inbox_item(app_index, |w| w.live_grants_supported, OpenInboxItem::DirectPath(grant_path.clone())) {
         Ok(b) => Ok((b, grant_path)),
         Err(_) => Err(String::from("running container closed before delivery")),
     }
@@ -333,7 +451,7 @@ pub fn deliver_open_file_to_running(
     }
     match push_inbox_item(
         app_index,
-        false,
+        |_| true,
         OpenInboxItem::Copied {
             name: String::from(name),
             bytes,
@@ -341,8 +459,14 @@ pub fn deliver_open_file_to_running(
     ) {
         Ok(b) => Ok(b),
         Err(OpenInboxItem::Copied { bytes, .. }) => Err(bytes),
-        Err(OpenInboxItem::DirectPath(_)) => Err(Vec::new()),
+        Err(_) => Err(Vec::new()),
     }
+}
+
+/// Gives an address to a program that already runs. Returns `false` when its guest takes no links
+/// or still has older items to open.
+pub fn deliver_link_to_running(app_index: usize, address: &str) -> bool {
+    push_inbox_item(app_index, |w| w.links_supported, OpenInboxItem::Link(String::from(address))).is_ok()
 }
 
 struct Windows {
@@ -401,6 +525,9 @@ struct Window {
     fixed_fit: cranos_runtime::win_platform::FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
+    kept_open: Option<KeptOpen>,
+    links_supported: bool,
+    person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
     pending_v2_move: Option<HostWindowId>,
     /// Requests of the programs for the dock or for a new size, the newest last.
@@ -427,6 +554,9 @@ struct V2HostWindow {
     rect: WinRect,
     saved_rect: Option<WinRect>,
     maximized: bool,
+    fullscreen: bool,
+    pre_fullscreen_rect: Option<WinRect>,
+    pre_fullscreen_maximized: bool,
     /// In the dock only. The window keeps its place and takes no new picture.
     minimized: bool,
     bitmap: Option<ImageBitmap>,
@@ -444,7 +574,16 @@ impl V2HostWindow {
 
     /// Height of the title bar that the desktop draws.
     fn bar(&self) -> f32 {
-        if self.csd || self.is_overlay() { 0.0 } else { TITLE_BAR_H + 1.0 }
+        if self.csd || self.is_overlay() || self.fullscreen { 0.0 } else { TITLE_BAR_H + 1.0 }
+    }
+
+    /// Screen-space top-left origin of this window. Full-screen windows start at `(0, 0)` over the menu bar.
+    fn screen_pos(&self) -> (f32, f32) {
+        if self.fullscreen {
+            (0.0, 0.0)
+        } else {
+            (self.rect.x, TOP_BAR_H + self.rect.y)
+        }
     }
 
     /// Smallest size of the window. The three lights and a short title fit into the title bar.
@@ -622,7 +761,9 @@ pub fn handle_meta_v2_result(id: Binding, meta: &WindowMetaV2) -> MetaResultV2 {
         MetaResultV2::StartMove(host_id) => {
             w.pending_v2_move = Some(host_id);
         }
-        MetaResultV2::Minimize(_) | MetaResultV2::SetMaximized { .. } => {
+        MetaResultV2::Minimize(_)
+        | MetaResultV2::SetMaximized { .. }
+        | MetaResultV2::SetFullscreen { .. } => {
             // A program that repeats a request adds nothing to the list.
             w.pending_v2_state.retain(|r| *r != res);
             w.pending_v2_state.push(res);
@@ -649,7 +790,8 @@ pub fn handle_meta_v2(id: Binding, raw: &[u8]) -> u64 {
         | MetaResultV2::StartResize { .. }
         | MetaResultV2::AckedConfigure { .. }
         | MetaResultV2::Minimize(_)
-        | MetaResultV2::SetMaximized { .. } => 0,
+        | MetaResultV2::SetMaximized { .. }
+        | MetaResultV2::SetFullscreen { .. } => 0,
         MetaResultV2::Rejected => u64::MAX,
     }
 }
@@ -802,6 +944,9 @@ pub fn push_v2_event_by_host_id(
     let mut slot = windows();
     for w in &mut slot.items {
         if w.v2.by_host_id(host_id).is_some() {
+            if kind == BUTTON && b != 0 {
+                w.note_person(Some(host_id));
+            }
             if (kind, a) == (FOCUS, 0) {
                 w.v2_keys.blur();
             }
@@ -886,13 +1031,24 @@ pub fn take_v2_move_drag_request() -> Option<HostWindowId> {
 }
 
 /// Does what the programs asked with the buttons of their own title bars.
-fn apply_v2_state_requests(work_w: f32, work_h: f32) -> bool {
+fn apply_v2_state_requests(s: &mut UiShared) -> bool {
+    let work_w = s.desktop.workspace_w();
+    let work_h = s.desktop.workspace_h();
+    let screen_w = s.desktop.screen_w;
+    let screen_h = s.desktop.screen_h;
     let requests: Vec<MetaResultV2> =
         windows().items.iter_mut().flat_map(|w| core::mem::take(&mut w.pending_v2_state)).collect();
+    let mut changed = false;
     for request in &requests {
         match *request {
-            MetaResultV2::Minimize(host_id) => minimize_v2_windows(Some(host_id)),
+            MetaResultV2::Minimize(host_id) => {
+                minimize_v2_windows(Some(host_id));
+                changed = true;
+            }
             MetaResultV2::SetMaximized { host_id, on } => {
+                if is_v2_window_fullscreen(host_id) {
+                    changed |= set_v2_window_fullscreen(host_id, false, screen_w, screen_h);
+                }
                 let differs = V2_HOST_WINDOWS
                     .lock()
                     .windows
@@ -900,12 +1056,21 @@ fn apply_v2_state_requests(work_w: f32, work_h: f32) -> bool {
                     .any(|w| w.host_id == host_id && w.maximized != on);
                 if differs {
                     toggle_v2_window_maximize(host_id, work_w, work_h);
+                    changed = true;
+                }
+            }
+            MetaResultV2::SetFullscreen { host_id, on } => {
+                if set_v2_window_fullscreen(host_id, on, screen_w, screen_h) {
+                    if on {
+                        s.desktop.close_popovers();
+                    }
+                    changed = true;
                 }
             }
             _ => {}
         }
     }
-    !requests.is_empty()
+    changed
 }
 
 fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id: &str) -> String {
@@ -1013,6 +1178,21 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
     Some(eff)
 }
 
+/// Brings the last used window of a program to the front. The program got a file or an address, and
+/// the person wants to see it. Does nothing for a program without a window of its own.
+pub fn raise_program(label: &str) {
+    let last = V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .rev()
+        .find(|w| matches!(w.kind, WindowKind::Normal) && w.app_label == label)
+        .map(|w| w.host_id);
+    if let Some(host_id) = last {
+        let _ = activate_v2_dock_task(host_id);
+    }
+}
+
 /// Puts `host_id` with its owners and their windows back on the desktop.
 fn restore_v2_windows_locked(st: &mut V2HostWindowsState, host_id: HostWindowId) {
     let back = window_group(&v2_window_entries_locked(st), host_id);
@@ -1030,11 +1210,18 @@ fn restore_v2_windows_locked(st: &mut V2HostWindowsState, host_id: HostWindowId)
 /// the focus. `None` moves all guest windows.
 pub fn minimize_v2_windows(only: Option<HostWindowId>) {
     let _ = dismiss_grabbing_v2_popups(None);
-    let lost_focus = {
+    let (lost_focus, exited_fs) = {
         let mut st = V2_HOST_WINDOWS.lock();
         let gone = only.map(|host| window_group(&v2_window_entries_locked(&st), host));
+        let mut exited = Vec::new();
         for w in &mut st.windows {
             if gone.as_ref().is_none_or(|gone| gone.contains(&w.host_id)) {
+                if w.fullscreen {
+                    restore_window_from_fullscreen(w);
+                    let (bw, bh) = w.body();
+                    w.last_sent_resize = (bw, bh);
+                    exited.push((w.host_id, bw, bh, v2_state_flags(w, false)));
+                }
                 w.minimized = true;
                 // The next frame draws a new surface when the window comes back.
                 w.window_state = None;
@@ -1043,8 +1230,14 @@ pub fn minimize_v2_windows(only: Option<HostWindowId>) {
         let focused = st.focused;
         st.pending_raise = None;
         st.layout_rev = st.layout_rev.wrapping_add(1);
-        st.windows.iter().any(|w| w.minimized && focused == Some(w.host_id))
+        (
+            st.windows.iter().any(|w| w.minimized && focused == Some(w.host_id)),
+            exited,
+        )
     };
+    for (hid, bw, bh, flags) in exited_fs {
+        let _ = push_v2_event_by_host_id(hid, RESIZE, bw, bh, flags);
+    }
     if lost_focus {
         set_v2_focus(None);
     }
@@ -1154,6 +1347,9 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
 pub fn sync_v2_window_moved(host_id: HostWindowId, sx: f32, sy: f32) {
     let mut st = V2_HOST_WINDOWS.lock();
     if let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) {
+        if w.fullscreen {
+            return;
+        }
         w.rect.x = sx;
         w.rect.y = (sy - TOP_BAR_H).max(0.0);
     }
@@ -1167,6 +1363,9 @@ pub fn sync_v2_window_resized(host_id: HostWindowId, w_px: f32, h_px: f32) -> bo
         let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) else {
             return false;
         };
+        if w.fullscreen {
+            return false;
+        }
         let least = w.least();
         w.rect.w = w_px.max(least.0);
         w.rect.h = h_px.max(least.1);
@@ -1176,11 +1375,145 @@ pub fn sync_v2_window_resized(host_id: HostWindowId, w_px: f32, h_px: f32) -> bo
             return false;
         }
         w.last_sent_resize = (bw, bh);
-        let flags = if is_focused { STATE_ACTIVATED } else { 0 }
-            | if w.maximized { STATE_MAXIMIZED } else { 0 };
-        (bw, bh, flags)
+        (bw, bh, v2_state_flags(w, is_focused))
     };
     push_v2_event_by_host_id(host_id, RESIZE, target_body.0, target_body.1, target_body.2);
+    true
+}
+
+fn v2_state_flags(w: &V2HostWindow, focused: bool) -> u64 {
+    (if focused { STATE_ACTIVATED } else { 0 })
+        | (if w.maximized { STATE_MAXIMIZED } else { 0 })
+        | (if w.fullscreen { STATE_FULLSCREEN } else { 0 })
+}
+
+fn restore_window_from_fullscreen(w: &mut V2HostWindow) {
+    w.fullscreen = false;
+    w.maximized = w.pre_fullscreen_maximized;
+    w.pre_fullscreen_maximized = false;
+    if let Some(prev) = w.pre_fullscreen_rect.take() {
+        w.rect = prev;
+    }
+}
+
+/// Returns `true` while any visible, non-minimized v2 guest window is in full screen.
+#[allow(dead_code)] // Power management uses this to keep the display on during full-screen playback.
+pub fn has_fullscreen_v2_window() -> bool {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
+    V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .any(|w| w.fullscreen && !w.is_hidden(rec_binding))
+}
+
+/// Returns `true` when the currently focused visible v2 guest window is in full screen.
+pub fn has_focused_fullscreen_v2_window() -> bool {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
+    let st = V2_HOST_WINDOWS.lock();
+    let Some(foc) = st.focused else {
+        return false;
+    };
+    st.windows
+        .iter()
+        .any(|w| w.host_id == foc && w.fullscreen && !w.is_hidden(rec_binding))
+}
+
+/// Returns `true` if `host_id` is currently a visible full-screen v2 window.
+pub fn is_v2_window_fullscreen(host_id: HostWindowId) -> bool {
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
+    V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .any(|w| w.host_id == host_id && w.fullscreen && !w.is_hidden(rec_binding))
+}
+
+/// Exits full screen on `host_id` (e.g. when the user presses Escape), restoring its previous bounds.
+pub fn exit_v2_fullscreen(host_id: HostWindowId) -> bool {
+    set_v2_window_fullscreen(host_id, false, 0.0, 0.0)
+}
+
+/// Enters or exits full screen on a single normal v2 window over the menu bar and dock.
+pub fn set_v2_window_fullscreen(
+    host_id: HostWindowId,
+    on: bool,
+    screen_w: f32,
+    screen_h: f32,
+) -> bool {
+    let mut resizes: Vec<(HostWindowId, u32, u32, u64)> = Vec::new();
+    let mut focus_change: Option<(Option<HostWindowId>, HostWindowId)> = None;
+    {
+        let mut st = V2_HOST_WINDOWS.lock();
+        let Some(pos) = st.windows.iter().position(|w| w.host_id == host_id) else {
+            return false;
+        };
+        if on {
+            if st.windows[pos].kind != WindowKind::Normal || st.windows[pos].minimized {
+                return false;
+            }
+            let entries = v2_window_entries_locked(&st);
+            if resolve_blocking_modal(&entries, host_id) != host_id {
+                return false;
+            }
+            // Keep at most one v2 window in full screen at a time.
+            for w in &mut st.windows {
+                if w.host_id != host_id && w.fullscreen {
+                    restore_window_from_fullscreen(w);
+                    let (bw, bh) = w.body();
+                    w.last_sent_resize = (bw, bh);
+                    resizes.push((w.host_id, bw, bh, v2_state_flags(w, false)));
+                }
+            }
+            let prev_focused = st.focused;
+            let mut target = st.windows.remove(pos);
+            if !target.fullscreen {
+                target.pre_fullscreen_rect = Some(target.rect);
+                target.pre_fullscreen_maximized = target.maximized;
+                target.fullscreen = true;
+                target.maximized = false;
+            }
+            target.rect = WinRect {
+                x: 0.0,
+                y: 0.0,
+                w: screen_w.max(MIN_WIN_W),
+                h: screen_h.max(MIN_WIN_H),
+            };
+            let (bw, bh) = target.body();
+            target.last_sent_resize = (bw, bh);
+            let flags = v2_state_flags(&target, true);
+            st.windows.push(target);
+            st.focused = Some(host_id);
+            st.pending_raise = Some(host_id);
+            st.layout_rev = st.layout_rev.wrapping_add(1);
+            if prev_focused != Some(host_id) {
+                focus_change = Some((prev_focused, host_id));
+            }
+            resizes.push((host_id, bw, bh, flags));
+        } else {
+            if !st.windows[pos].fullscreen {
+                return false;
+            }
+            let is_focused = st.focused == Some(host_id);
+            let w = &mut st.windows[pos];
+            restore_window_from_fullscreen(w);
+            let (bw, bh) = w.body();
+            w.last_sent_resize = (bw, bh);
+            resizes.push((host_id, bw, bh, v2_state_flags(w, is_focused)));
+            st.layout_rev = st.layout_rev.wrapping_add(1);
+        }
+    }
+    if let Some((prev_foc, new_foc)) = focus_change {
+        if let Some(old_id) = prev_foc
+            && old_id != new_foc
+        {
+            let _ = push_v2_event_by_host_id(old_id, FOCUS, 0, 0, 0);
+        }
+        let _ = focus_v2_window(new_foc);
+    }
+    for (hid, bw, bh, flags) in resizes {
+        let _ = push_v2_event_by_host_id(hid, RESIZE, bw, bh, flags);
+    }
     true
 }
 
@@ -1199,6 +1532,9 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
             let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) else {
                 return;
             };
+            if w.fullscreen {
+                restore_window_from_fullscreen(w);
+            }
             if w.maximized {
                 w.maximized = false;
                 if let Some(prev) = w.saved_rect.take() {
@@ -1218,9 +1554,7 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
             }
             let (bw, bh) = w.body();
             w.last_sent_resize = (bw, bh);
-            let flags = if is_focused { STATE_ACTIVATED } else { 0 }
-                | if w.maximized { STATE_MAXIMIZED } else { 0 };
-            (bw, bh, flags)
+            (bw, bh, v2_state_flags(w, is_focused))
         };
         st.layout_rev = st.layout_rev.wrapping_add(1);
         res
@@ -1438,6 +1772,12 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
         } else {
             st.focused = None;
         }
+        let touched_fs = st.windows.iter().any(|w| {
+            w.fullscreen && (Some(w.host_id) == old || Some(w.host_id) == st.focused)
+        });
+        if touched_fs {
+            st.layout_rev = st.layout_rev.wrapping_add(1);
+        }
         (old, st.focused)
     };
     if let Some(old_id) = prev
@@ -1452,19 +1792,22 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
 
 /// Sends the release of a key to a specific v2 [`HostWindowId`]. The number is from [`GuestKey::id`].
 pub fn release_v2_key(host_id: HostWindowId, key: u32) -> bool {
-    v2_key(host_id, |keys| keys.release(key))
+    v2_key(host_id, false, |keys| keys.release(key))
 }
 
 /// Routes the press of a key directly to v2 window `host_id`.
 pub fn press_v2_key(host_id: HostWindowId, key: &GuestKey) -> bool {
-    v2_key(host_id, |keys| keys.press(key))
+    v2_key(host_id, true, |keys| keys.press(key))
 }
 
-fn v2_key(host_id: HostWindowId, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
+fn v2_key(host_id: HostWindowId, pressed: bool, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
     let mut slot = windows();
     let Some(w) = slot.items.iter_mut().find(|w| w.v2.by_host_id(host_id).is_some()) else {
         return false;
     };
+    if pressed {
+        w.note_person(Some(host_id));
+    }
     let events = change(&mut w.v2_keys);
     w.push_v2_keys(host_id, events);
     drop(slot);
@@ -1489,11 +1832,7 @@ pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scr
             .iter()
             .find(|w| w.host_id == host_id)
             .map(|w| {
-                let chrome = if w.csd || !matches!(w.kind, WindowKind::Normal | WindowKind::Dialog) {
-                    0.0
-                } else {
-                    TITLE_BAR_H + 1.0
-                };
+                let chrome = w.bar();
                 (
                     w.rect.w.max(1.0),
                     (w.rect.h - chrome).max(1.0),
@@ -1804,6 +2143,9 @@ fn sync_v2_windows(
                     rect: WinRect { x: 64.0 + step * 38.0, y: 20.0 + step * 30.0, w: 0.0, h: 0.0 },
                     saved_rect: None,
                     maximized: false,
+                    fullscreen: false,
+                    pre_fullscreen_rect: None,
+                    pre_fullscreen_maximized: false,
                     minimized,
                     bitmap: None,
                     bitmap_seq: 0,
@@ -1861,7 +2203,7 @@ fn sync_v2_windows(
                     frame.geom_w,
                     frame.geom_h,
                     cropped,
-                    hw.csd,
+                    hw.csd || hw.fullscreen,
                     can_fb,
                     sn.chosen_size == Some((frame.geom_w, frame.geom_h)),
                 ));
@@ -1905,11 +2247,11 @@ fn sync_v2_windows(
         let _ = push_v2_event_by_host_id(old_foc, FOCUS, 0, 0, 0);
     }
 
+    changed |= apply_v2_state_requests(s);
     if let Some((_, ws)) = take_v2_pending_raise() {
         let _ = ui.raise_window_by_state(ws);
         changed = true;
     }
-    changed |= apply_v2_state_requests(s.desktop.workspace_w(), s.desktop.workspace_h());
 
     for (hid, seq, gw, gh, pixels, csd, can_fb, chosen) in frames_to_build {
         let top_chrome_px = if csd { 0 } else { (TITLE_BAR_H + 1.0) as u32 };
@@ -1948,7 +2290,7 @@ fn sync_v2_windows(
                 hw.bitmap_seq = seq;
                 hw.frame_geom_w = gw;
                 hw.frame_geom_h = gh;
-                if (first || chosen) && !hw.maximized {
+                if (first || chosen) && !hw.maximized && !hw.fullscreen {
                     let before = (hw.rect.w, hw.rect.h);
                     if first && !hw.is_overlay() {
                         hw.place(owner, (gw, gh), work_w, work_h);
@@ -2019,23 +2361,25 @@ fn V2GuestWindowFrame(
     } else {
         format!("Window #{}", win.local_win_id)
     };
-    let win_state = rememberWindowStateAt(win.rect.x, TOP_BAR_H + win.rect.y, win.rect.w, win.rect.h);
+    let (pos_x, pos_y) = win.screen_pos();
+    let win_state = rememberWindowStateAt(pos_x, pos_y, win.rect.w, win.rect.h);
     bind_v2_window_state(hid, win_state);
     let applied_rev = cranpose::rememberMutableStateOf(|| layout_rev);
     if applied_rev.get_non_reactive() != layout_rev {
         applied_rev.set(layout_rev);
-        win_state.set_position(Some(Point::new(win.rect.x, TOP_BAR_H + win.rect.y)));
+        win_state.set_position(Some(Point::new(pos_x, pos_y)));
         win_state.set_size(Size::new(win.rect.w, win.rect.h));
     }
 
     let maximized = win.maximized;
-    let can_resize = !is_overlay && win.resizable && !maximized;
+    let fullscreen = win.fullscreen;
+    let can_resize = !is_overlay && win.resizable && !maximized && !fullscreen;
     let least = win.least();
     let sh_res = Rc::clone(&shared);
     let setup = WindowSetup::new(move |config| {
         let sh_res = Rc::clone(&sh_res);
         let config = config
-            .with_shadow(!is_overlay && !maximized)
+            .with_shadow(!is_overlay && !maximized && !fullscreen)
             .with_resizable(can_resize)
             .with_min_size(least.0, least.1)
             .on_moved(move |sx, sy| {
@@ -2074,7 +2418,7 @@ fn V2GuestWindowFrame(
             sh_min.borrow_mut().notify();
         })
     });
-    let bar = (!win.csd && !is_overlay).then(|| {
+    let bar = (!win.csd && !is_overlay && !fullscreen).then(|| {
         let mut drag = Modifier::empty();
         if !maximized {
             drag = drag.window_drag_area(|| {}, || {});
@@ -2099,7 +2443,7 @@ fn V2GuestWindowFrame(
     });
     let bitmap = win.bitmap.clone();
     let body = Action::new(move || {
-        if is_overlay {
+        if is_overlay || fullscreen {
             GuestPicture(hid, bitmap.clone());
             return;
         }
@@ -2251,6 +2595,12 @@ fn windows() -> SpinMutexGuard<'static, Windows> {
 impl Window {
     fn is_app_window(&self) -> bool {
         self.app.is_some() || self.shared_title.is_some()
+    }
+
+    /// Remembers a click or a key of the person. `window` is the host window that got it.
+    fn note_person(&mut self, window: Option<HostWindowId>) {
+        let launch_id = window.and_then(|w| self.v2.by_host_id(w)).map_or(0, |w| w.launch_id);
+        self.person_input = Some(PersonInput { at_ns: cpu::now_nanos(), launch_id });
     }
 
     fn focus(&mut self, focused: bool, now: u64) {
@@ -2682,6 +3032,9 @@ impl Lease {
             fixed_fit: cranos_runtime::win_platform::FixedGuestFit::new(),
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),
+            kept_open: None,
+            links_supported: false,
+            person_input: None,
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
@@ -2973,15 +3326,15 @@ pub fn send_container_ctl(binding: Binding, app_idx_1based: u32, cycle_window: b
 
 /// Sends the press of a key to the guest in front.
 pub fn press_guest_key(d: &DesktopState, key: &GuestKey) -> bool {
-    focused(d) && guest_key(|keys| keys.press(key))
+    focused(d) && guest_key(true, |keys| keys.press(key))
 }
 
 /// Sends the release of a key to the guest in front. The number is from [`GuestKey::id`].
 pub fn release_guest_key(key: u32) -> bool {
-    guest_key(|keys| keys.release(key))
+    guest_key(false, |keys| keys.release(key))
 }
 
-fn guest_key(change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
+fn guest_key(pressed: bool, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
     let mut slot = windows();
     if slot.menu {
         return false;
@@ -2990,6 +3343,9 @@ fn guest_key(change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
     let Some(w) = slot.items.last_mut().filter(|w| w.channel.id.instance != 0) else {
         return false;
     };
+    if pressed {
+        w.note_person(None);
+    }
     let (id, now) = (w.channel.id, cpu::now_nanos());
     for (kind, a, b) in change(&mut w.keys) {
         w.channel.push(id, kind, a, b, now);
@@ -3095,6 +3451,9 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
             }
         }
     } else if let Some((btn_code, pressed)) = button {
+        if pressed != 0 {
+            w.note_person(None);
+        }
         w.channel.push(id, BUTTON, btn_code, pressed, now);
     }
     drop(slot);
@@ -3440,6 +3799,7 @@ pub fn status_json() -> String {
                     "focused": st.focused == Some(w.host_id),
                     "minimized": w.minimized,
                     "maximized": w.maximized,
+                    "fullscreen": w.fullscreen,
                 })
                 .to_string()
             })

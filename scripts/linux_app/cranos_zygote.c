@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "open_file_stage.h"
+#include "open_inbox.h"
 
 #ifndef ZYGOTE_HOST_TEST
 #include <grp.h>
@@ -78,7 +79,7 @@ struct zygote_spawn_req {
     char program[64];
     char home_subpath[256];
     char mounts_csv[512];
-    char open_file[512];
+    char open_file[CRANOS_INBOX_MAX_LINK + 1]; /* The path of a file, or a link. */
     char wine_exe[512];
     char wine_workdir[512];
     char wine_args[512];
@@ -191,8 +192,10 @@ static size_t encode_event_frame(
     return ZYGOTE_HEADER_BYTES + mlen;
 }
 
-static const char *chrome_open_handler_for_program(const char *prog) {
-    return (prog && strcmp(prog, "chrome") == 0) ? "/tmp/cranos-chrome-open.sh" : NULL;
+/* Gives a link to the start script of the program. Returns 0 for a path. */
+static int set_open_link(const char *target) {
+    unsetenv("CRANOS_OPEN_URL");
+    return cranos_inbox_link(target) && setenv("CRANOS_OPEN_URL", target, 1) == 0;
 }
 
 static int stage_zygote_open_file(
@@ -476,8 +479,7 @@ static void start_warm_display_stack(void) {
                 snprintf(ctl_fd_str, sizeof(ctl_fd_str), "3");
             }
             if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
-            /* Keep global inbox polling off on shared wl_headless until program + profile match;
-             * individual chrome spawns still get CRANOS_OPEN_HANDLER in handle_spawn(). */
+            /* The host sends one more file for a program of this guest as one more spawn. */
             unsetenv("CRANOS_OPEN_HANDLER");
             char *argv[] = {
                 "/mnt/wl_headless",
@@ -664,7 +666,7 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         }
         char staged_open[512];
         staged_open[0] = '\0';
-        if (req->open_file[0] != '\0') {
+        if (!set_open_link(req->open_file) && req->open_file[0] != '\0') {
             if (stage_zygote_open_file(req->open_file, "/grants", "/tmp", 1,
                                        staged_open, sizeof(staged_open)) < 0) {
                 int e = errno ? errno : EIO;
@@ -692,12 +694,7 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
         } else {
             unsetenv("CRANOS_OPEN_FILE");
         }
-        const char *open_h = chrome_open_handler_for_program(req->program);
-        if (open_h) {
-            setenv("CRANOS_OPEN_HANDLER", open_h, 1);
-        } else {
-            unsetenv("CRANOS_OPEN_HANDLER");
-        }
+        unsetenv("CRANOS_OPEN_HANDLER");
         if (req->wine_exe[0] != '\0') {
             setenv("CRANOS_WINE_EXE", req->wine_exe, 1);
         } else {

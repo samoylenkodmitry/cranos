@@ -80,6 +80,26 @@ def build_output(build):
     return exe
 
 
+def show_window_buttons(tree):
+    """Give the title bar that a GTK program or Chrome draws its three buttons.
+
+    The GNOME default has only the close button. The new value is a default of the image, so a
+    value in the home of the user stays in effect. "appmenu" keeps the menu of a GTK 3 program.
+    """
+    schemas = tree / "usr/share/glib-2.0/schemas"
+    tool = shutil.which("glib-compile-schemas")
+    if tool is None or not (schemas / "org.gnome.desktop.wm.preferences.gschema.xml").is_file():
+        return
+    (schemas / "90_cranos.gschema.override").write_text(
+        "[org.gnome.desktop.wm.preferences]\nbutton-layout='close,minimize,maximize:appmenu'\n",
+        encoding="utf-8",
+    )
+    subprocess.run([tool, schemas], check=False)
+    if (compiled := schemas / "gschemas.compiled").is_file():
+        # The programs of the guest have another user than the builder.
+        compiled.chmod(0o644)
+
+
 class Image:
     def __init__(self, root, modules_root=None, prebuilt_dir=None, sysroot=None):
         self.root = root
@@ -606,6 +626,7 @@ ctl.!default {
         for lib in Path("/usr/lib").glob("libxcb-*.so.[0-9]"):
             self.binary(lib)
         self.directory("/usr/share/glib-2.0/schemas")
+        show_window_buttons(self.root)
         if book:
             self.binary("/usr/bin/kiwix-serve")
             self.put(book, "library.zim")

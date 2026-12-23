@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host-side integration tests for scripts/linux_app/arch_pkg.py."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -485,6 +486,62 @@ def test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache():
         assert (tree / "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache").read_text(encoding="utf-8") == "# cache\n"
 
 
+def test_an_image_shows_all_window_buttons_until_the_user_chooses():
+    schema = "org.gnome.desktop.wm.preferences"
+
+    def finish(folder, files, tool):
+        tree, sysroot = folder / "tree", folder / "sysroot"
+        schemas = tree / "usr/share/glib-2.0/schemas"
+        for path in (schemas, sysroot):
+            path.mkdir(parents=True)
+        for name in files:
+            (schemas / f"{name}.gschema.xml").write_text(
+                f'''<schemalist><schema id="{name}" path="/{name.replace(".", "/")}/">
+                <key name="button-layout" type="s"><default>'appmenu:close'</default></key>
+                <key name="theme" type="s"><default>'Adwaita'</default></key>
+                </schema></schemalist>''', encoding="utf-8")
+        orig_which, umask = arch_pkg.shutil.which, os.umask(0o077)
+        arch_pkg.shutil.which = lambda name: tool if name == "glib-compile-schemas" else None
+        try:
+            arch_pkg.finalize_runtime_caches(tree, sysroot=sysroot)
+        finally:
+            arch_pkg.shutil.which = orig_which
+            os.umask(umask)
+        return schemas
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fake = root / "compile"
+        fake.write_text('#!/bin/sh\ncat "$1"/* > "$1/gschemas.compiled"\n', encoding="utf-8")
+        fake.chmod(0o755)
+        compiled = finish(root / "gtk", [schema], str(fake)) / "gschemas.compiled"
+        assert "\nbutton-layout='close,minimize,maximize:appmenu'\n" in compiled.read_text(encoding="utf-8")
+        assert compiled.stat().st_mode & 0o777 == 0o644
+        # An image without the GNOME schemas has no program that reads the key.
+        assert not list(finish(root / "other", ["org.example"], str(fake)).glob("*.override"))
+        # A failed compiler must not stop the build of an image.
+        assert not (finish(root / "broken", [schema], shutil.which("false")) / "gschemas.compiled").exists()
+
+        compiler, reader = shutil.which("glib-compile-schemas"), shutil.which("gsettings")
+        if not (compiler and reader):
+            print("SKIP the real GSettings tools are not installed")
+            return
+        schemas = finish(root / "real", [schema], compiler)
+        config = root / "home"
+
+        def get(key):
+            env = {"GSETTINGS_SCHEMA_DIR": str(schemas), "GSETTINGS_BACKEND": "keyfile",
+                   "XDG_CONFIG_HOME": str(config), "HOME": str(root)}
+            return subprocess.check_output([reader, "get", schema, key], env=env, text=True).strip()
+
+        assert get("button-layout") == "'close,minimize,maximize:appmenu'"
+        assert get("theme") == "'Adwaita'"
+        own = config / "glib-2.0/settings/keyfile"
+        own.parent.mkdir(parents=True, exist_ok=True)
+        own.write_text("[org/gnome/desktop/wm/preferences]\nbutton-layout=':close'\n", encoding="utf-8")
+        assert get("button-layout") == "':close'"
+
+
 def test_finalize_runtime_caches_builds_the_mime_cache_from_every_package():
     def run(tool):
         with tempfile.TemporaryDirectory() as tmp:
@@ -772,6 +829,7 @@ def main():
     test_builtin_kernel_module_is_skipped_cleanly()
     test_keepassxc_native_messaging_manifest()
     test_finalize_runtime_caches_copies_gschemas_and_pixbuf_cache()
+    test_an_image_shows_all_window_buttons_until_the_user_chooses()
     test_finalize_runtime_caches_builds_the_mime_cache_from_every_package()
     test_every_package_of_a_container_starts_its_own_application()
     test_image_base_installs_executable_cranos_zygote_from_prebuilt()

@@ -7,8 +7,8 @@
  *
  * With the argument "own" the program opens one window and draws the title bar itself. The
  * two buttons at the right end of this bar ask the desktop for the dock and for the whole
- * screen. The key D opens a dialog that blocks the window. The title shows the keys, the
- * states from the desktop and the size of the last frame. */
+ * screen. The key D opens a small dialog that blocks the window. The key G makes the dialog
+ * larger. The title shows the keys, the states from the desktop and the size of the last frame. */
 #define _GNU_SOURCE
 #include <linux/input-event-codes.h>
 #include <stdint.h>
@@ -141,6 +141,14 @@ static void top_close(void *data, struct xdg_toplevel *top) {
 static const struct xdg_toplevel_listener top_listener = {
     .configure = top_configure, .close = top_close};
 
+/* The user cannot change this size, because the smallest and the largest size are the same. */
+static void fix_size(struct twin *t, int width, int height) {
+    t->width = width;
+    t->height = height;
+    xdg_toplevel_set_min_size(t->toplevel, width, height);
+    xdg_toplevel_set_max_size(t->toplevel, width, height);
+}
+
 static void open_window(struct twin *t, struct twin *owner) {
     t->width = WIDTH;
     t->height = HEIGHT;
@@ -154,6 +162,7 @@ static void open_window(struct twin *t, struct twin *owner) {
         xdg_toplevel_set_parent(t->toplevel, owner->toplevel);
         t->dialog = xdg_wm_dialog_v1_get_xdg_dialog(dialogs, t->toplevel);
         xdg_dialog_v1_set_modal(t->dialog);
+        fix_size(t, 240, 160);
     }
     if (!own_bar) {
         /* The host draws the title bar of a window with server side decoration. */
@@ -196,6 +205,12 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
     if (own_bar && code == KEY_D && !twins[1].surface) {
         twins[1].color = 0xff2e9e6bu;
         open_window(&twins[1], keyboard_twin);
+        return;
+    }
+    if (own_bar && code == KEY_G && keyboard_twin->dialog) {
+        fix_size(keyboard_twin, 300, 220);
+        show_counts(keyboard_twin);
+        draw(keyboard_twin);
         return;
     }
     keyboard_twin->keys++;

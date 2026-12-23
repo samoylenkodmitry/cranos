@@ -20,8 +20,8 @@ use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
-    PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED,
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, GuestSize, LogicalRect, MetaResultV2,
+    POINTER_LEAVE, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED,
     WindowMetaV2, WindowSurfaceTableV2,
 };
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
@@ -419,6 +419,7 @@ struct V2HostWindow {
     modal_scope: ModalScope,
     csd: bool,
     resizable: bool,
+    min_size: (u32, u32),
     grab_input: bool,
     app_label: String,
     title: String,
@@ -432,8 +433,43 @@ struct V2HostWindow {
     bitmap_seq: u64,
     frame_geom_w: u32,
     frame_geom_h: u32,
-    last_sent_resize: (u32, u32),
+    size: GuestSize,
     window_state: Option<cranpose::WindowState>,
+}
+
+impl V2HostWindow {
+    fn is_overlay(&self) -> bool {
+        matches!(self.kind, WindowKind::Popup | WindowKind::Tooltip)
+    }
+
+    /// Height of the title bar that the desktop draws.
+    fn bar(&self) -> f32 {
+        if self.csd || self.is_overlay() { 0.0 } else { TITLE_BAR_H + 1.0 }
+    }
+
+    /// Smallest size of the window. The three lights and a short title fit into the title bar.
+    fn least(&self) -> (f32, f32) {
+        if self.is_overlay() {
+            return (16.0, 16.0);
+        }
+        let (w, h) = (self.min_size.0 as f32, self.min_size.1 as f32);
+        (w.max(if self.csd { 64.0 } else { 160.0 }), h.max(64.0) + self.bar())
+    }
+
+    /// Gives the window the size of a picture. A large picture gets the size of the work area.
+    fn fit(&mut self, picture: (u32, u32), work_w: f32, work_h: f32) {
+        let least = self.least();
+        self.rect.w = (picture.0 as f32).max(least.0).min(work_w);
+        self.rect.h = (picture.1 as f32 + self.bar()).max(least.1).min(work_h);
+    }
+
+    /// Size of the picture that fills the window.
+    fn body(&self) -> (u32, u32) {
+        (
+            (self.rect.w as u32).clamp(64, 3840),
+            ((self.rect.h - self.bar()).max(64.0) as u32).clamp(64, 2160),
+        )
+    }
 }
 
 struct V2HostWindowsState {
@@ -531,6 +567,7 @@ pub struct V2WindowSnapshot {
     pub modal_scope: ModalScope,
     pub csd: bool,
     pub resizable: bool,
+    pub min_size: (u32, u32),
     pub grab_input: bool,
     pub title: String,
     pub app_id: String,
@@ -653,6 +690,7 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
                     modal_scope: v.modal_scope,
                     csd: v.csd,
                     resizable: v.resizable,
+                    min_size: v.min_size,
                     grab_input: v.grab_input,
                     title: v.title.clone(),
                     app_id: v.app_id.clone(),
@@ -1086,15 +1124,13 @@ pub fn sync_v2_window_resized(host_id: HostWindowId, w_px: f32, h_px: f32) -> bo
         let Some(w) = st.windows.iter_mut().find(|w| w.host_id == host_id) else {
             return false;
         };
-        w.rect.w = w_px.max(MIN_WIN_W);
-        w.rect.h = h_px.max(MIN_WIN_H);
-        let chrome = if w.csd { 0.0 } else { TITLE_BAR_H + 1.0 };
-        let bw = (w.rect.w as u32).clamp(64, 3840);
-        let bh = ((w.rect.h - chrome).max(64.0) as u32).clamp(64, 2160);
-        if w.last_sent_resize == (bw, bh) {
+        let least = w.least();
+        w.rect.w = w_px.max(least.0);
+        w.rect.h = h_px.max(least.1);
+        let (bw, bh) = w.body();
+        if !w.size.ask((bw, bh)) {
             return false;
         }
-        w.last_sent_resize = (bw, bh);
         let flags = if is_focused { STATE_ACTIVATED } else { 0 }
             | if w.maximized { STATE_MAXIMIZED } else { 0 };
         (bw, bh, flags)
@@ -1123,6 +1159,8 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
                 if let Some(prev) = w.saved_rect.take() {
                     w.rect = prev;
                 }
+            } else if !w.resizable {
+                return;
             } else {
                 w.saved_rect = Some(w.rect);
                 w.maximized = true;
@@ -1133,10 +1171,8 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
                     h: work_h.max(MIN_WIN_H),
                 };
             }
-            let chrome = if w.csd { 0.0 } else { TITLE_BAR_H + 1.0 };
-            let bw = (w.rect.w as u32).clamp(64, 3840);
-            let bh = ((w.rect.h - chrome).max(64.0) as u32).clamp(64, 2160);
-            w.last_sent_resize = (bw, bh);
+            let (bw, bh) = w.body();
+            let _ = w.size.ask((bw, bh));
             let flags = if is_focused { STATE_ACTIVATED } else { 0 }
                 | if w.maximized { STATE_MAXIMIZED } else { 0 };
             (bw, bh, flags)
@@ -1714,6 +1750,7 @@ fn sync_v2_windows(
                     changed = true;
                 }
                 hw.resizable = sn.resizable;
+                hw.min_size = sn.min_size;
                 hw.grab_input = sn.grab_input;
                 if is_overlay
                     && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
@@ -1743,35 +1780,8 @@ fn sync_v2_windows(
                 }
             } else {
                 let count = st.windows.len();
-                let chrome = if sn.csd || is_overlay { 0.0 } else { TITLE_BAR_H + 1.0 };
-                let (fw, fh) = sn
-                    .front
-                    .as_ref()
-                    .map_or((960.0, 680.0), |f| (f.geom_w as f32, f.geom_h as f32));
-                let rect = if is_overlay
-                    && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
-                {
-                    let clamped = LogicalRect {
-                        x: pr.x as i32 + anc.x,
-                        y: pr.y as i32 + anc.y,
-                        w: (fw as u32).max(anc.w).max(1),
-                        h: (fh as u32).max(anc.h).max(1),
-                    }
-                    .clamp_to_work_area(work_rect);
-                    WinRect {
-                        x: clamped.x as f32,
-                        y: clamped.y as f32,
-                        w: clamped.w as f32,
-                        h: clamped.h as f32,
-                    }
-                } else {
-                    let w = fw.clamp(MIN_WIN_W, work_w.max(MIN_WIN_W));
-                    let h = (fh + chrome).clamp(MIN_WIN_H, work_h.max(MIN_WIN_H));
-                    let x = (64.0 + ((count % 6) as f32) * 38.0).min((work_w - w).max(0.0));
-                    let y = (20.0 + ((count % 6) as f32) * 30.0).min((work_h - h).max(0.0));
-                    WinRect { x, y, w, h }
-                };
-                st.windows.push(V2HostWindow {
+                let (fw, fh) = sn.front.as_ref().map_or((960, 680), |f| (f.geom_w, f.geom_h));
+                let mut hw = V2HostWindow {
                     host_id: sn.host_id,
                     binding: sn.binding,
                     local_win_id: sn.local_win_id,
@@ -1781,21 +1791,55 @@ fn sync_v2_windows(
                     modal_scope: sn.modal_scope,
                     csd: sn.csd,
                     resizable: sn.resizable,
+                    min_size: sn.min_size,
                     grab_input: sn.grab_input,
                     app_label: app_label.clone(),
                     title: sn.title.clone(),
                     app_id: sn.app_id.clone(),
-                    rect,
+                    rect: WinRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
                     saved_rect: None,
                     maximized: false,
                     minimized,
                     bitmap: None,
                     bitmap_seq: 0,
-                    frame_geom_w: fw as u32,
-                    frame_geom_h: fh as u32,
-                    last_sent_resize: (0, 0),
+                    frame_geom_w: fw,
+                    frame_geom_h: fh,
+                    size: GuestSize::default(),
                     window_state: None,
-                });
+                };
+                if is_overlay
+                    && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
+                {
+                    let clamped = LogicalRect {
+                        x: pr.x as i32 + anc.x,
+                        y: pr.y as i32 + anc.y,
+                        w: fw.max(anc.w).max(1),
+                        h: fh.max(anc.h).max(1),
+                    }
+                    .clamp_to_work_area(work_rect);
+                    hw.rect = WinRect {
+                        x: clamped.x as f32,
+                        y: clamped.y as f32,
+                        w: clamped.w as f32,
+                        h: clamped.h as f32,
+                    };
+                } else {
+                    hw.fit((fw, fh), work_w, work_h);
+                    let (w, h) = (hw.rect.w, hw.rect.h);
+                    let (x, y) = match parent_rect {
+                        // A dialog opens in the upper middle of its window.
+                        Some(pr) if sn.kind == WindowKind::Dialog => {
+                            (pr.x + (pr.w - w) * 0.5, pr.y + (pr.h - h) * 0.3)
+                        }
+                        _ => {
+                            let step = (count % 6) as f32;
+                            (64.0 + step * 38.0, 20.0 + step * 30.0)
+                        }
+                    };
+                    hw.rect.x = libm::roundf(x).min(work_w - w).max(0.0);
+                    hw.rect.y = libm::roundf(y).min(work_h - h).max(0.0);
+                }
+                st.windows.push(hw);
                 st.layout_rev = st.layout_rev.wrapping_add(1);
                 newly_mapped.push(sn.host_id);
                 changed = true;
@@ -1896,19 +1940,12 @@ fn sync_v2_windows(
         if let Ok(img) = ImageBitmap::from_rgba8(gw, gh, pixels) {
             let mut st = V2_HOST_WINDOWS.lock();
             if let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == hid) {
-                let is_overlay = matches!(hw.kind, WindowKind::Popup | WindowKind::Tooltip);
-                let chrome = if hw.csd || is_overlay { 0.0 } else { TITLE_BAR_H + 1.0 };
-                let first_frame = hw.bitmap.is_none();
                 hw.bitmap = Some(img);
                 hw.bitmap_seq = seq;
                 hw.frame_geom_w = gw;
                 hw.frame_geom_h = gh;
-                if first_frame && !hw.maximized {
-                    let nw = (gw as f32).clamp(if is_overlay { 16.0 } else { MIN_WIN_W }, work_w);
-                    let nh = (gh as f32 + chrome)
-                        .clamp(if is_overlay { 16.0 } else { MIN_WIN_H }, work_h);
-                    hw.rect.w = nw;
-                    hw.rect.h = nh;
+                if hw.size.show((gw, gh)) && !hw.maximized {
+                    hw.fit((gw, gh), work_w, work_h);
                     st.layout_rev = st.layout_rev.wrapping_add(1);
                 }
                 changed = true;
@@ -1954,7 +1991,7 @@ fn V2GuestWindowFrame(
     shared: Rc<RefCell<UiShared>>,
 ) {
     let hid = win.host_id;
-    let is_overlay = matches!(win.kind, WindowKind::Popup | WindowKind::Tooltip);
+    let is_overlay = win.is_overlay();
     let display_title = if !win.title.is_empty() {
         win.title.clone()
     } else if !win.app_id.is_empty() {
@@ -1973,14 +2010,14 @@ fn V2GuestWindowFrame(
 
     let maximized = win.maximized;
     let can_resize = !is_overlay && win.resizable && !maximized;
+    let least = win.least();
     let sh_res = Rc::clone(&shared);
     let setup = WindowSetup::new(move |config| {
         let sh_res = Rc::clone(&sh_res);
-        let (min_w, min_h) = if is_overlay { (16.0, 16.0) } else { (MIN_WIN_W, MIN_WIN_H) };
         let config = config
             .with_shadow(!is_overlay && !maximized)
             .with_resizable(can_resize)
-            .with_min_size(min_w, min_h)
+            .with_min_size(least.0, least.1)
             .on_moved(move |sx, sy| {
                 sync_v2_window_moved(hid, sx, sy);
             })
@@ -2034,7 +2071,7 @@ fn V2GuestWindowFrame(
                     shared.borrow_mut().notify();
                 })),
                 minimize,
-                zoom: Some(zoom),
+                zoom: win.resizable.then_some(zoom),
             },
             drag: on_double_press(drag, hid.0, Rc::new(move || double.run())),
             inset: 80.0,

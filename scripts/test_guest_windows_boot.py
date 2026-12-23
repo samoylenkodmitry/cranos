@@ -195,7 +195,9 @@ def own_title_bar(d):
 
     # The dialog keeps its size and its place. Its next key proves that the desktop handled the
     # request before it.
-    small = windows(d)[dialog]
+    small, owner = (windows(d)[one] for one in (dialog, host))
+    assert (small["w"], small["h"]) == (240, 160), small
+    assert abs(small["x"] - owner["x"] - (owner["w"] - 240) / 2) <= 1 and small["y"] > owner["y"], (small, owner)
     button(dialog, 1)
     for count in (1, 2):
         key("a")
@@ -203,6 +205,12 @@ def own_title_bar(d):
     after = windows(d)[dialog]
     assert [after[side] for side in "xywh"] == [small[side] for side in "xywh"], (small, after)
     assert not windows(d)[host]["maximized"], windows(d)
+    d.screen("small-dialog")
+
+    # The dialog takes a larger size on its own. Its window follows.
+    key("g")
+    wait("a larger dialog", lambda ws: (ws[dialog]["w"], ws[dialog]["h"]) == (300, 220))
+    shows(dialog, 2, 1, 0, 300, 220)
 
     button(dialog, 2)
     wait("minimized windows", lambda ws: all(w["minimized"] for w in ws.values()))

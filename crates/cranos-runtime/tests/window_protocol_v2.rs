@@ -3,8 +3,8 @@ use core::mem::{offset_of, size_of};
 use cranos_runtime::focus_contract::{HostWindowId, ModalScope, WindowKind};
 use cranos_runtime::surface::{BUTTON, Binding, Channel, FOCUS, KEY, MOTION, RESIZE};
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, LogicalRect, META_FLAG_ANCHOR_RECT, META_FLAG_CSD,
-    META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PRESENT_FLAG_OPAQUE,
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, GuestSize, LogicalRect, META_FLAG_ANCHOR_RECT,
+    META_FLAG_CSD, META_FLAG_GRAB_INPUT, META_FLAG_RESIZABLE, MetaOpV2, MetaResultV2, PRESENT_FLAG_OPAQUE,
     PRESENT_FLAG_SHADOW_OUTER, PixelFormatV2, PresentResultV2, PresentV2, SCALE_1X_MILLI,
     STATE_ACTIVATED, WM_V2_VERSION, WindowMetaV2, WindowSurfaceTableV2,
 };
@@ -575,4 +575,45 @@ fn a_program_asks_for_the_dock_and_for_the_whole_desktop() {
     assert_eq!(ask(unknown, 1, window_token, 0), MetaResultV2::Rejected);
     assert_eq!(ask(MetaOpV2::Update as u32, 1, window_token, 0), MetaResultV2::Updated(window));
     assert_eq!(table.windows().len(), 3);
+}
+
+#[test]
+fn a_window_follows_its_program_and_waits_for_an_answer() {
+    let (small, large, own) = ((300, 200), (640, 480), (320, 260));
+    let mut size = GuestSize::default();
+    // The desktop can place a window before the first picture. The first picture wins.
+    assert!(size.ask((960, 680)));
+    assert!(size.show(small));
+    assert!(!size.ask(small), "the guest has this size");
+
+    // Pictures of the old size and of a size between must not move the edge under the pointer.
+    assert!(size.ask((400, 300)) && size.ask(large));
+    for late in [small, (400, 300), large, large] {
+        assert!(!size.show(late));
+    }
+    // The program changes its size on its own. The window follows, and no request goes back.
+    assert!(size.show(own));
+    assert!(!size.show(own) && !size.ask(own));
+
+    // A program that refuses a size keeps the picture until the next request.
+    assert!(size.ask(large));
+    assert!(!size.show(own) && !size.show(small));
+    assert!(size.ask(small));
+    assert!(size.show(own));
+}
+
+#[test]
+fn equal_limits_fix_the_size_of_a_window() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let mut meta = zero_meta(MetaOpV2::Map, 1);
+    (meta.min_w, meta.min_h, meta.max_w, meta.max_h) = (240, 160, 240, 160);
+    let MetaResultV2::Mapped { host_id, host_token } = table.handle_meta(&meta, || HostWindowId(9)) else {
+        panic!("not mapped");
+    };
+    let window = table.by_host_id(host_id).unwrap();
+    assert!(!window.resizable && window.min_size == (240, 160));
+
+    (meta.op, meta.host_token, meta.max_h) = (MetaOpV2::Update as u32, host_token, 0);
+    assert_eq!(table.handle_meta(&meta, || unreachable!()), MetaResultV2::Updated(host_id));
+    assert!(table.by_host_id(host_id).unwrap().resizable);
 }

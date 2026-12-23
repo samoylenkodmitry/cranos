@@ -215,6 +215,12 @@ impl WindowMetaV2 {
         out
     }
 
+    /// A program fixes its size with the same smallest and largest size.
+    fn resizable(&self) -> bool {
+        let fixed = self.min_w != 0 && self.min_h != 0 && (self.min_w, self.min_h) == (self.max_w, self.max_h);
+        self.flags & META_FLAG_RESIZABLE != 0 && !fixed
+    }
+
     pub fn validate(&self) -> bool {
         self.version == WM_V2_VERSION
             && MetaOpV2::from_u32(self.op).is_some()
@@ -529,6 +535,38 @@ impl LogicalRect {
     }
 }
 
+/// Size of the picture of a guest window, and the size that the desktop asked for.
+///
+/// The desktop stretches the last picture until the guest answers. A guest can also take a new
+/// size on its own. Then the window follows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GuestSize {
+    picture: (u32, u32),
+    sent: (u32, u32),
+    waits: bool,
+}
+
+impl GuestSize {
+    /// Takes the size of the window. Returns whether the guest must hear about it.
+    pub fn ask(&mut self, size: (u32, u32)) -> bool {
+        self.waits = size != self.picture;
+        core::mem::replace(&mut self.sent, size) != size
+    }
+
+    /// Takes the size of a new picture. Returns whether the window takes this size too.
+    pub fn show(&mut self, size: (u32, u32)) -> bool {
+        let first = self.picture == (0, 0);
+        let changed = core::mem::replace(&mut self.picture, size) != size;
+        if first || (changed && !self.waits) {
+            self.sent = size;
+            self.waits = false;
+            return true;
+        }
+        self.waits &= size != self.sent;
+        false
+    }
+}
+
 /// Live mapped guest window tracked inside one [`WindowSurfaceTableV2`].
 #[derive(Clone, Debug)]
 pub struct MappedSurfaceV2 {
@@ -541,6 +579,8 @@ pub struct MappedSurfaceV2 {
     pub modal_scope: ModalScope,
     pub csd: bool,
     pub resizable: bool,
+    /// Smallest picture that the program accepts. 0 means that it did not say.
+    pub min_size: (u32, u32),
     pub grab_input: bool,
     pub title: String,
     pub app_id: String,
@@ -689,7 +729,8 @@ impl WindowSurfaceTableV2 {
                     kind: meta.decoded_kind(),
                     modal_scope,
                     csd: (meta.flags & META_FLAG_CSD) != 0,
-                    resizable: (meta.flags & META_FLAG_RESIZABLE) != 0,
+                    resizable: meta.resizable(),
+                    min_size: (meta.min_w, meta.min_h),
                     grab_input: (meta.flags & META_FLAG_GRAB_INPUT) != 0,
                     title: meta.title_str(),
                     app_id: meta.app_id_str(),
@@ -752,7 +793,8 @@ impl WindowSurfaceTableV2 {
                     win.app_id = new_app_id;
                 }
                 win.csd = (meta.flags & META_FLAG_CSD) != 0;
-                win.resizable = (meta.flags & META_FLAG_RESIZABLE) != 0;
+                win.resizable = meta.resizable();
+                win.min_size = (meta.min_w, meta.min_h);
                 win.grab_input = (meta.flags & META_FLAG_GRAB_INPUT) != 0;
                 if (meta.flags & META_FLAG_ANCHOR_RECT) != 0 {
                     win.anchor = Some(LogicalRect {

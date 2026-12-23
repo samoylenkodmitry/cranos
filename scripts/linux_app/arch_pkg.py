@@ -942,6 +942,7 @@ def build_container(args) -> tuple[Path, str]:
         elif len(members) >= 2:
             img.shared_session([m[0] for m in members])
         finalize_runtime_caches(tree, sysroot=sysroot)
+        img.refresh_xkb_cache(temp)
 
         files_bytes = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file() and not p.is_symlink())
         size = files_bytes + max(128 << 20, files_bytes // 6)

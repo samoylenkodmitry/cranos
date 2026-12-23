@@ -402,10 +402,11 @@ pub fn focus_on_press(key: impl PartialEq + core::hash::Hash + 'static, focus: i
 #[composable(no_skip)]
 fn GuestControls(surface: Option<u64>, shared: &Rc<RefCell<UiShared>>) {
     if let Some(binding) = crate::live_window::active_binding() {
-        let needs = crate::clipboard::ui_snapshot(Some(binding)).focused_needs_approval;
+        let clip = crate::clipboard::ui_snapshot(Some(binding));
+        let (needs, shown) = (clip.focused_needs_approval, clip.current_gen);
         let shared = Rc::clone(shared);
         IconButton("guest:paste".into(), "Paste Clip".into(), Symbol::Clipboard, needs, true, move || {
-            shared.borrow_mut().actions.push(UiAction::ApproveClipboard(binding));
+            shared.borrow_mut().actions.push(UiAction::ApproveClipboard(binding, shown));
         });
     }
     if let Some(from) = surface

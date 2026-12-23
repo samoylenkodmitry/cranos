@@ -1090,7 +1090,7 @@ const CLIPBOARD_ROW_H: f32 = 46.0;
 /// Question before a restart. No key confirms it.
 #[composable(no_skip)]
 fn RestartDialog(shared: &Shared, screen: Size) {
-    let (width, height) = (300.0, 178.0);
+    let (width, height) = (260.0, 156.0);
     let place = Rect {
         x: libm::roundf((screen.width - width) * 0.5),
         y: libm::roundf((screen.height - height) * 0.38),
@@ -1116,7 +1116,7 @@ fn RestartDialog(shared: &Shared, screen: Size) {
                 );
                 let shared = Rc::clone(&shared);
                 Row(
-                    Modifier::empty().padding_symmetric(0.0, space::S),
+                    Modifier::empty().padding_each(0.0, space::S, 0.0, 0.0),
                     RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
                     move || {
                         let cancel = change(&shared, |_| {});
@@ -1207,7 +1207,7 @@ fn ClipboardContainer(
     let shared = Rc::clone(shared);
     let label = clip.focused_label.clone();
     let auto = clip.focused_policy == ClipboardPolicy::Auto;
-    let needs = clip.focused_needs_approval;
+    let (needs, shown) = (clip.focused_needs_approval, clip.current_gen);
     Row(
         Modifier::empty().fill_max_width().height(48.0),
         RowSpec::default()
@@ -1234,7 +1234,7 @@ fn ClipboardContainer(
             let kind = if needs { ButtonKind::Primary } else { ButtonKind::Normal };
             let label = if needs { "Approve and Send" } else { "Send Now" };
             PushButton("clipboard:send".into(), label.into(), kind, true, move || {
-                send.borrow_mut().actions.push(UiAction::ApproveClipboard(binding));
+                send.borrow_mut().actions.push(UiAction::ApproveClipboard(binding, shown));
             });
         },
     );
@@ -1280,7 +1280,7 @@ fn ClipboardRow(
                 });
             } else if let Some(binding) = container {
                 PushButton("clipboard:send:current".into(), "Send".into(), ButtonKind::Normal, true, move || {
-                    run.borrow_mut().actions.push(UiAction::ApproveClipboard(binding));
+                    run.borrow_mut().actions.push(UiAction::ApproveClipboard(binding, generation));
                 });
             }
             let delete = Rc::clone(&shared);

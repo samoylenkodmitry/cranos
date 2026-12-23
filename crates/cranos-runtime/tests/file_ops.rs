@@ -35,6 +35,8 @@ enum Trouble {
     LostBefore,
     /// The disk does the work, but nobody hears it.
     LostAfter,
+    /// The answer comes too late, and the disk does the work after the next request.
+    Late,
     Cancel,
 }
 
@@ -47,6 +49,7 @@ struct State {
     history: Vec<Tree>,
     cancelled: bool,
     lost: bool,
+    late: Option<Request>,
 }
 
 /// Volumes with the rules of `storage_svc.c`.
@@ -89,7 +92,11 @@ impl Fake {
     }
 
     fn run(&self, change: Change) -> Result<Done, String> {
-        now(run(self, &change))
+        let result = now(run(self, &change));
+        let mut state = self.state.lock().unwrap();
+        let late = state.late.take();
+        state.finish(late);
+        result
     }
 
     fn tree(&self) -> Tree {
@@ -139,6 +146,15 @@ fn below<'a>(tree: &'a Tree, folder: &str) -> Vec<&'a String> {
 }
 
 impl State {
+    /// Does the work of a request that nobody waits for any more.
+    fn finish(&mut self, late: Option<Request>) {
+        if let Some(late) = late {
+            let _ = self.answer(&late);
+            let tree = self.tree.clone();
+            self.history.push(tree);
+        }
+    }
+
     /// Finds the path of a request. The part after `base` must have no link before its last name.
     fn find(&self, path: &[u8], base: u32) -> Result<String, i16> {
         let path = String::from_utf8(path.to_vec()).unwrap();
@@ -255,6 +271,7 @@ impl Storage for Fake {
         if state.lost {
             return Err(Fault::Lost);
         }
+        let late = state.late.take();
         let answer = match trouble {
             Some(Trouble::Status(status)) => Err(Fault::Status(status)),
             Some(Trouble::LostBefore) => {
@@ -266,6 +283,10 @@ impl Storage for Fake {
                 state.lost = true;
                 Err(Fault::Lost)
             }
+            Some(Trouble::Late) => {
+                state.late = Some(request);
+                Err(Fault::Lost)
+            }
             Some(Trouble::Cancel) => {
                 state.cancelled = true;
                 state.answer(&request).map_err(Fault::Status)
@@ -274,6 +295,7 @@ impl Storage for Fake {
         };
         let tree = state.tree.clone();
         state.history.push(tree);
+        state.finish(late);
         answer
     }
 
@@ -486,6 +508,7 @@ fn a_failure_at_any_request_loses_no_item() {
                 Trouble::Status(STATUS_EIO),
                 Trouble::LostBefore,
                 Trouble::LostAfter,
+                Trouble::Late,
                 Trouble::Cancel,
             ] {
                 let fake = Fake::new(&files).trouble(at, trouble);
@@ -529,7 +552,7 @@ fn a_put_back_that_fails_keeps_the_item() {
     clean.run(put_back(&clean, "x")).unwrap();
     let requests = clean.state.lock().unwrap().requests;
     for at in 0..requests {
-        for trouble in [Trouble::Status(STATUS_ENOSPC), Trouble::LostBefore, Trouble::LostAfter] {
+        for trouble in [Trouble::Status(STATUS_ENOSPC), Trouble::LostBefore, Trouble::LostAfter, Trouble::Late] {
             let fake = make().trouble(at, trouble);
             let _ = fake.run(put_back(&fake, "x"));
             for tree in fake.state.lock().unwrap().history.iter().map(after_power_loss) {

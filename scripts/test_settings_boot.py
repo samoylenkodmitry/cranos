@@ -28,7 +28,7 @@ OWNER = "desktop:system"
 def wait(check, message, timeout=20):
     end = time.monotonic() + timeout
     while not (value := check()):
-        assert time.monotonic() < end, message
+        assert time.monotonic() < end, message() if callable(message) else message
         time.sleep(0.1)
     return value
 
@@ -87,7 +87,8 @@ def exercise(port, capture):
     d.post("/input", dict(type="text", text=" Two"))
     d.screen("settings-container")
     d.press(tag="container:save")
-    saved = wait(lambda: next((c for c in config()["catalog"] if c["label"] == "Notes Two"), None), "not saved")
+    saved = wait(lambda: next((c for c in config()["catalog"] if c["label"] == "Notes Two"), None),
+                 lambda: ("not saved", config()["catalog"], d.get("/desktop"), labels()))
     assert saved["memory_mib"] != memory, saved
     assert "container:edit:0" in [c["tag"] for c in d.controls()], "the list does not come back"
     print("PASS The container editor cancels and saves a draft", flush=True)

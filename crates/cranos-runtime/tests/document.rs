@@ -17,6 +17,8 @@ struct Folder {
     disk: Files,
     doc: Document,
     full: bool,
+    /// The desktop has time to delete files.
+    cleans: bool,
 }
 
 impl Folder {
@@ -26,6 +28,7 @@ impl Folder {
             disk: disk.map(|(n, t)| (n.into(), t.into())).into(),
             doc: Document::new("note.txt", "note.txt", 7),
             full: false,
+            cleans: true,
         }
     }
 
@@ -55,6 +58,12 @@ impl Folder {
             }
         }
         self.doc.done(plan.change, kept);
+        if self.cleans {
+            for hidden in self.doc.take_waste() {
+                assert!(hidden.starts_with(HIDDEN));
+                self.disk.remove(&hidden);
+            }
+        }
         Ok(())
     }
 
@@ -227,11 +236,38 @@ fn a_program_cannot_fill_the_folder_with_files() {
 
     // Files without a name count too.
     let mut f = Folder::new();
+    f.cleans = false;
     let made = (0..999)
         .take_while(|_| f.create("a", 0).is_ok() && f.rename("a", "b", 0).is_ok())
         .count();
     assert!((16..64).contains(&made), "{made}");
     assert_eq!(f.end(), after("old"));
+}
+
+#[test]
+fn a_program_with_a_backup_file_can_save_all_day() {
+    let mut f = Folder::new();
+    for n in 0..200 {
+        f.rename("note.txt", "note.txt~", 0).unwrap();
+        f.create("note.txt", EXCL).unwrap();
+        f.write("note.txt", &n.to_string()).unwrap();
+        f.flush("note.txt").unwrap();
+        assert!(f.disk.len() <= 3, "{:?}", f.disk);
+    }
+    assert_eq!((f.on_disk(), f.read("note.txt~").unwrap().as_str()), ("199", "198"));
+    assert_eq!(f.end(), after("199"));
+
+    // A full disk refuses many new files. A save works again after that.
+    let mut f = Folder::new();
+    f.full = true;
+    for _ in 0..200 {
+        assert_eq!(f.create("t", EXCL), Err(STATUS_ENOSPC));
+    }
+    f.full = false;
+    f.create("t", EXCL).unwrap();
+    f.write("t", "new").unwrap();
+    f.rename("t", "note.txt", 0).unwrap();
+    assert_eq!(f.end(), after("new"));
 }
 
 /// Random requests give the same names and texts as in a usual folder. The real document is there

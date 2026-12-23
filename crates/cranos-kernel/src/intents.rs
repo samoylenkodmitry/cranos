@@ -291,7 +291,7 @@ fn dispatch(
             let host_target = parse_host_path(p).ok();
             let host_grantable = host_target.is_some();
             let access = match host_target {
-                Some(host) if res.media.is_document() => {
+                Some(host) if res.media.is_editable() => {
                     documents::access(entry, &host, live_window::grant_binding(idx), waited)
                 }
                 _ => Access::Read(String::new()),

@@ -13,7 +13,7 @@ use cranos_runtime::linux_app::Entry;
 use cranos_runtime::storage_rpc::RpcTicket;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{
-    HostVfsTarget, OP_READDIR, OP_UNLINK, STATUS_OK, unpack_readdir_page,
+    FLAG_IS_SYMLINK, HostVfsTarget, OP_READDIR, OP_STAT, OP_UNLINK, STATUS_OK, unpack_readdir_page,
 };
 
 use crate::cpu::now_nanos;
@@ -96,9 +96,16 @@ struct Clean {
 
 enum Work {
     Remove(Vec<String>),
+    /// Look if the document is a link. The guest with this grant cannot change a link.
+    Check { document: String, grant: (Binding, u64) },
     /// Look for files that a power loss left beside this document.
     Search { document: String, cursor: u64, found: Vec<String>, seen: bool },
 }
+
+/// The names of a folder come in parts of this size.
+const PAGE_BYTES: u32 = 32 << 10;
+/// Files that wait for a delete at one time. Documents keep more of them in their own lists.
+const MAX_CLEAN: usize = 64;
 
 struct Queue {
     waiting: Vec<Waiting>,
@@ -119,16 +126,21 @@ pub fn open_later(path: &str, verb: Option<IntentVerb>, target: IntentTarget) ->
     Ok(())
 }
 
+pub fn has_room() -> bool {
+    QUEUE.lock().clean.len() < MAX_CLEAN
+}
+
 /// Deletes these hidden files of a document.
-pub fn remove(vol: String, folder: String, names: Vec<String>) {
+pub fn remove(vol: &str, folder: &str, names: Vec<String>) {
     if !names.is_empty() {
-        push(Clean { vol, folder, work: Work::Remove(names) });
+        push(Clean { vol: vol.into(), folder: folder.into(), work: Work::Remove(names) });
     }
 }
 
-/// Deletes the hidden files that an earlier run left beside this document.
-pub fn search(vol: String, folder: String, document: String) {
-    push(Clean { vol, folder, work: Work::Search { document, cursor: 0, found: Vec::new(), seen: false } });
+/// Checks a document that a guest can change now, and deletes the hidden files that an earlier run
+/// left beside it.
+pub fn search(vol: &str, folder: &str, document: &str, grant: (Binding, u64)) {
+    push(Clean { vol: vol.into(), folder: folder.into(), work: Work::Check { document: document.into(), grant } });
 }
 
 fn push(clean: Clean) {
@@ -176,7 +188,13 @@ fn poll_clean() {
         None => None,
     };
     let failed = matches!(answer, Some(Err(_)));
-    if let (Work::Search { document, cursor, found, seen }, Some(Ok(page))) = (&mut job.work, &answer) {
+    if let (Work::Check { document, grant }, Some(Ok(file))) = (&mut job.work, &answer) {
+        if file.status == STATUS_OK && file.arg1 & FLAG_IS_SYMLINK != 0 {
+            vfs_ro::stop_changes(grant.0, grant.1);
+        }
+        let document = core::mem::take(document);
+        job.work = Work::Search { document, cursor: 0, found: Vec::new(), seen: false };
+    } else if let (Work::Search { document, cursor, found, seen }, Some(Ok(page))) = (&mut job.work, &answer) {
         let entries = if page.status == STATUS_OK { unpack_readdir_page(&page.payload).ok() } else { None };
         let start = hidden_start(document);
         for entry in entries.into_iter().flatten().filter(|e| !e.is_dir) {
@@ -195,11 +213,12 @@ fn poll_clean() {
     let base = job.folder.len() as u32;
     let next = match &mut job.work {
         Work::Remove(names) => names.pop().map(|name| (OP_UNLINK, 0, format!("{}/{name}", job.folder), base)),
+        Work::Check { document, .. } => Some((OP_STAT, 0, format!("{}/{document}", job.folder), base)),
         Work::Search { cursor, .. } => Some((OP_READDIR, *cursor, job.folder.clone(), base)),
     };
     let sent = next.filter(|_| !failed).and_then(|(op, arg0, path, base)| {
         let bytes = path.into_bytes();
-        storage_bridge::submit_vfs2_rpc(&job.vol, op == OP_UNLINK, op, arg0, 0, 0, base, bytes).ok()
+        storage_bridge::submit_vfs2_rpc(&job.vol, op == OP_UNLINK, op, arg0, PAGE_BYTES, 0, base, bytes).ok()
     });
     if sent.is_some() {
         keep(job, sent);

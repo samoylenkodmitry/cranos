@@ -103,6 +103,8 @@ pub struct Document {
     files: Vec<File>,
     /// Hidden files without a name in the guest.
     waste: Vec<String>,
+    /// The volume has not confirmed this new file yet. The guest can end before that.
+    unconfirmed: Option<String>,
 }
 
 impl Document {
@@ -116,6 +118,7 @@ impl Document {
             name: Name::Document,
             files: Vec::new(),
             waste: Vec::new(),
+            unconfirmed: None,
         }
     }
 
@@ -137,13 +140,19 @@ impl Document {
     /// Ends the access and returns the hidden files. The document needs none of them.
     pub fn end(&mut self) -> Vec<String> {
         self.set_name(Name::Document);
-        let mut out = core::mem::take(&mut self.waste);
+        let mut out = self.take_waste();
+        out.extend(self.unconfirmed.take());
         for file in self.files.drain(..) {
             if let Place::Hidden(hidden) = file.place {
                 out.push(hidden);
             }
         }
         out
+    }
+
+    /// Takes the hidden files that have no name in the guest any more. The caller deletes them.
+    pub fn take_waste(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.waste)
     }
 
     /// The names that the guest sees in the folder of the document.
@@ -218,9 +227,12 @@ impl Document {
         match change {
             Change::None => {}
             Change::DocumentIs(NewName::Gone) => self.name = Name::Gone,
-            Change::DocumentIs(NewName::File(hidden)) => self.set_name(Name::New(hidden)),
+            Change::DocumentIs(NewName::File(hidden)) => {
+                self.unconfirmed = None;
+                self.set_name(Name::New(hidden));
+            }
             Change::Add { name, hidden } => {
-                self.waste.retain(|w| *w != hidden);
+                self.unconfirmed = None;
                 self.files.push(File { name, place: Place::Hidden(hidden) });
             }
             Change::Drop(name) => self.files.retain(|f| f.name != name),
@@ -262,8 +274,7 @@ impl Document {
                 } else {
                     return Err(STATUS_ENOSPC);
                 };
-                // The guest can end before the answer. The file is then waste.
-                self.waste.push(hidden.clone());
+                self.unconfirmed = Some(hidden.clone());
                 Ok(Plan { step: Step::Create(hidden), change })
             }
         }
@@ -317,9 +328,6 @@ impl Document {
     }
 
     fn set_name(&mut self, name: Name) {
-        if let Name::New(hidden) = &name {
-            self.waste.retain(|w| w != hidden);
-        }
         if let Name::New(old) = core::mem::replace(&mut self.name, name) {
             self.waste.push(old);
         }
@@ -334,6 +342,8 @@ impl Document {
     }
 
     fn new_hidden(&mut self) -> Result<String, i16> {
+        // The volume refused the last new file, or its answer got lost.
+        self.waste.extend(self.unconfirmed.take());
         if self.waste.len() >= MAX_WASTE {
             return Err(STATUS_ENOSPC);
         }

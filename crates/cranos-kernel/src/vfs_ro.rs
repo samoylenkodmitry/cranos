@@ -72,7 +72,14 @@ struct OpenDocument {
 impl OpenDocument {
     fn forget(mut self) {
         let hidden = self.rules.end();
-        crate::documents::remove(self.vol, self.folder, hidden);
+        crate::documents::remove(&self.vol, &self.folder, hidden);
+    }
+
+    /// A slow volume keeps the files in the list of the document. The list has a limit.
+    fn clean(&mut self) {
+        if crate::documents::has_room() {
+            crate::documents::remove(&self.vol, &self.folder, self.rules.take_waste());
+        }
     }
 }
 
@@ -85,7 +92,7 @@ impl SessionLease {
         let Some(g) = self.grants.iter_mut().find(|g| g.id == grant && !g.is_dir) else { return };
         let Some((vol, folder, name)) = crate::documents::place(&g.target) else { return };
         g.writable = true;
-        crate::documents::search(vol.clone(), folder.clone(), name.clone());
+        crate::documents::search(&vol, &folder, &name, (self.id, grant));
         let rules = Document::new(&g.display_name, &name, crate::cpu::now_nanos());
         self.documents.push(OpenDocument { grant, vol, folder, rules });
     }
@@ -439,6 +446,7 @@ impl AfterStep {
         let session = guard.iter_mut().find(|s| s.id == self.guest);
         if let Some(open) = session.and_then(|s| s.documents.iter_mut().find(|d| d.grant == self.grant)) {
             open.rules.done(self.change, kept_old);
+            open.clean();
         }
     }
 }
@@ -764,10 +772,12 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
     };
     let open = &mut documents[at];
     let (grant, name) = first?;
-    let service = |real: &str| ServicePath {
-        vol: open.vol.clone(),
-        path: format!("{}/{real}", open.folder),
-        base: open.folder.len() as u32,
+    // The program can read a document that is a link, as before. A change follows no link.
+    let service = |real: &str| {
+        let path = format!("{}/{real}", open.folder);
+        let only_reads = !req.is_mutating() && real == open.rules.real();
+        let base = if only_reads { path.len() } else { open.folder.len() };
+        ServicePath { vol: open.vol.clone(), base: base as u32, path }
     };
     let reply = |arg1: u32, aux0: u32, payload: Vec<u8>| {
         Some(VfsRpcDispatch::Immediate(VfsReply { op, status: STATUS_OK, arg0: 0, arg1, aux0, aux1: 0, payload }))

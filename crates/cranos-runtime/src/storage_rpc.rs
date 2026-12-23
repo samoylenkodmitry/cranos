@@ -37,14 +37,37 @@ pub struct VfsMessage {
     pub payload: Vec<u8>,
 }
 
-/// Reads the reply of the storage service to `OP_SYNC_UNMOUNT`. The error is a text for the person.
-/// The payload names the volumes with an error. An older service sends no names.
-pub fn eject_result(reply: Result<VfsMessage, i16>) -> Result<(), String> {
-    let Ok(reply) = reply else {
-        return Err(String::from("The storage service did not confirm that every change is saved."));
+/// What an eject did. Each text is for the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Eject {
+    /// The service unmounted all volumes or it ended. The error names what is not saved.
+    Ended(Result<(), String>),
+    /// The service still runs. Its VM must not end now, because it can be in the middle of a write.
+    Pending(&'static str),
+}
+
+/// The text for a service that has the eject and still writes to a slow disk.
+pub const EJECT_STILL_SAVES: &str =
+    "A slow disk still saves changes. Remove it after the storage service has stopped.";
+
+/// Reads the reply of the storage service to `OP_SYNC_UNMOUNT`. The payload names the volumes with
+/// an error. An older service sends no names. `runs`: the service has not ended. `received`: it
+/// took the eject. An eject that waits too long behind other requests never reaches the service.
+pub fn eject_result(reply: Result<VfsMessage, i16>, runs: bool, received: bool) -> Eject {
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(_) if runs && received => return Eject::Pending(EJECT_STILL_SAVES),
+        Err(_) if runs => {
+            return Eject::Pending("The storage service is busy. No disk is ejected. Try again.");
+        }
+        Err(_) => {
+            return Eject::Ended(Err(String::from(
+                "The storage service did not confirm that every change is saved.",
+            )));
+        }
     };
     if reply.status == STATUS_OK {
-        return Ok(());
+        return Eject::Ended(Ok(()));
     }
     // The service reads file systems that it does not trust, so its text is limited here.
     let names: String = String::from_utf8_lossy(&reply.payload)
@@ -52,10 +75,11 @@ pub fn eject_result(reply: Result<VfsMessage, i16>) -> Result<(), String> {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | ' ' | '_' | '-'))
         .take(120)
         .collect();
-    if names.is_empty() {
-        return Err(String::from("A volume did not save every change."));
-    }
-    Err(format!("Not every change is saved on: {names}"))
+    Eject::Ended(Err(if names.is_empty() {
+        String::from("A volume did not save every change.")
+    } else {
+        format!("Not every change is saved on: {names}")
+    }))
 }
 
 /// Low-level single-slot storage mailbox operations driven exclusively by [`StorageRpcBroker`].

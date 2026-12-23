@@ -34,6 +34,7 @@ timed() { TMPDIR=/dev/shm boot "$@"; }
 desktop() {
   boot settings "${efi[@]}" --capture "$tmp/settings"
   boot local_time "${efi[@]}" --capture "$tmp/local-time"
+  boot keyboard "${efi[@]}" --capture "$tmp/keyboard"
   boot installer_readiness "${efi[@]}"
   boot launch_failure_notice "${efi[@]}"
 }
@@ -41,13 +42,14 @@ desktop() {
 devices() {
   timed network "${efi[@]}"
   timed nonblocking_fetch "${efi[@]}"
+  timed sntp "${efi[@]}"
   timed io "${efi[@]}" --app dist/cadence.elf --store dist/private.elf --capture "$tmp/delayed"
-  boot worker "${efi[@]}" --worker dist/worker.elf
-  boot driver "${driver[@]}"
-  boot driver_service "${driver[@]}" --iommu both
-  boot igb_nic "${driver[@]}" --iommu both
-  boot virtio_blk "${driver[@]}" --iommu both
-  boot virtio_gpu "${driver[@]}" --iommu both
+  timed worker "${efi[@]}" --worker dist/worker.elf
+  timed driver "${driver[@]}"
+  timed driver_service "${driver[@]}" --iommu both
+  timed igb_nic "${driver[@]}" --iommu both
+  timed virtio_blk "${driver[@]}" --iommu both
+  timed virtio_gpu "${driver[@]}" --iommu both
   timed dev_loop "${driver[@]}"
 }
 

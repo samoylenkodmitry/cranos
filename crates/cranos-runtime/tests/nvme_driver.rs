@@ -121,7 +121,24 @@ mod svm_mmio {
         }
     }
 }
+mod file_claim {
+    use super::PhysicalExtent;
+    pub const LATER: &str = "later";
+    pub const NEEDS_SERVICE: &str = "needs the storage service";
+    pub struct FileClaim {
+        pub disk: usize,
+        pub extents: Vec<PhysicalExtent>,
+    }
+    impl FileClaim {
+        pub async fn take(_: &str, _: u64) -> Result<Self, &'static str> {
+            Err("path not found")
+        }
+    }
+}
 mod storage_bridge {
+    pub async fn ensure_service_ready() -> Result<(), String> {
+        Ok(())
+    }
     pub fn claim_legacy_range(_: usize, _: u64, _: u64) -> Result<(), &'static str> {
         Ok(())
     }

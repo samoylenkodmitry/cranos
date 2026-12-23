@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use crate::blk_channel::Request;
 use crate::ext4;
+use crate::file_claim::{self, FileClaim};
 use crate::nvme;
 use crate::sync::SpinMutex;
 use cranos_runtime::block_volume::{
@@ -215,31 +216,44 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
 struct Grant {
     id: Id,
     backing: VolumeBacking,
-    legacy_claim: Option<(usize, u64, u64)>,
+    _claim: Claim,
+}
+
+/// Keeps the storage service away from the blocks of a home.
+enum Claim {
+    /// The service does not mount this partition.
+    Partition(usize, u64, u64),
+    File(#[allow(dead_code)] FileClaim),
+}
+
+impl Claim {
+    fn partition(backing: &VolumeBacking) -> Result<Self, &'static str> {
+        let VolumeBacking::Range(range) = backing else {
+            return Err("a home in a file has another claim");
+        };
+        crate::storage_bridge::claim_legacy_range(range.disk, range.base_byte, range.len)?;
+        Ok(Self::Partition(range.disk, range.base_byte, range.len))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Self::Partition(disk, start, len) = *self {
+            crate::storage_bridge::release_legacy_range(disk, start, len);
+        }
+    }
 }
 
 impl Grant {
-    fn new(id: Id, backing: VolumeBacking) -> Result<Self, &'static str> {
-        let legacy_claim = backing_physical_claim(&backing);
-        if let Some((disk, start, claim_len)) = legacy_claim {
-            crate::storage_bridge::claim_legacy_range(disk, start, claim_len)?;
-        }
-        if let Err(err) = WRITERS.lock().acquire_backing(backing.clone()) {
-            if let Some((disk, start, claim_len)) = legacy_claim {
-                crate::storage_bridge::release_legacy_range(disk, start, claim_len);
-            }
-            return Err(err);
-        }
-        Ok(Self { id, backing, legacy_claim })
+    fn new(id: Id, backing: VolumeBacking, claim: Claim) -> Result<Self, &'static str> {
+        WRITERS.lock().acquire_backing(backing.clone())?;
+        Ok(Self { id, backing, _claim: claim })
     }
 }
 
 impl Drop for Grant {
     fn drop(&mut self) {
         WRITERS.lock().release_backing(&self.backing);
-        if let Some((disk, start, claim_len)) = self.legacy_claim {
-            crate::storage_bridge::release_legacy_range(disk, start, claim_len);
-        }
     }
 }
 
@@ -290,6 +304,47 @@ pub async fn closed(id: Id) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Opens a volume for a program. The storage service can hold the disk of a home in a file for a moment,
+/// or it must first open a disk that nobody unmounted.
+pub async fn ready(id: Id) -> Result<Volume, String> {
+    const PAUSE: u64 = 100_000_000;
+    closed(id).await?;
+    let limit = crate::cpu::now_nanos() + CLOSE_WAIT;
+    loop {
+        let error = match Volume::open(id).await {
+            Err(error @ (file_claim::LATER | file_claim::NEEDS_SERVICE)) => error,
+            result => return result.map_err(String::from),
+        };
+        if error == file_claim::NEEDS_SERVICE {
+            let started = crate::storage_bridge::ensure_service_ready().await;
+            started.map_err(|reason| format!("{error} {reason}"))?;
+        }
+        let next = crate::cpu::now_nanos() + PAUSE;
+        if next > limit {
+            return Err(String::from(error));
+        }
+        while crate::cpu::now_nanos() < next {
+            cranos_runtime::checkpoint().await;
+        }
+    }
+}
+
+/// Claims the file of a home. The storage service can have changed the file system since the search, so
+/// only the blocks of the claim count.
+async fn claim_file(id: Id, path: &str, len: u64) -> Result<(VolumeBacking, Claim), &'static str> {
+    const GONE: &str = "Linux home volume unavailable";
+    let size = len.checked_add(HEADER as u64).ok_or(GONE)?;
+    let claim = FileClaim::take(path, size).await?;
+    let first = claim.extents.first().ok_or(GONE)?;
+    let sector_size = nvme::disk_info(claim.disk).ok_or(GONE)?.sector_size;
+    let mut header = [0u8; HEADER];
+    nvme::read_bytes(claim.disk, first.phys_start, &mut header)?;
+    match ExtentMap::new(claim.disk, &header, size, sector_size, &claim.extents) {
+        Some((found, map)) if found == id => Ok((VolumeBacking::Extents(map), Claim::File(claim))),
+        _ => Err(GONE),
+    }
+}
+
 pub struct Volume {
     /// `None` only after the close.
     grant: Option<Grant>,
@@ -300,26 +355,16 @@ pub struct Volume {
     changes: bool,
 }
 
-fn backing_physical_claim(backing: &VolumeBacking) -> Option<(usize, u64, u64)> {
-    match backing {
-        VolumeBacking::Range(r) => Some((r.disk, r.base_byte, r.len)),
-        VolumeBacking::Extents(map) => {
-            let (start, len) = map.physical_bounds()?;
-            Some((map.disk, start, len))
-        }
-    }
-}
-
 impl Volume {
-    pub fn open(id: Id) -> Result<Self, &'static str> {
+    async fn open(id: Id) -> Result<Self, &'static str> {
         let count = nvme::disk_count();
         let mut disks = Vec::with_capacity(count);
         for disk in 0..count {
             let info = nvme::disk_info(disk).ok_or("missing NVMe namespace")?;
             disks.push((info.sector_size, info.total_sectors));
         }
-        let mut selected: Option<VolumeBacking> = match discover_unique_volume(id, &disks, nvme::read_bytes) {
-            Ok(range) => Some(VolumeBacking::Range(range)),
+        let mut selected = match discover_unique_volume(id, &disks, nvme::read_bytes) {
+            Ok(range) => Some((VolumeBacking::Range(range), None)),
             Err("Linux home volume unavailable") => None,
             Err(err) => return Err(err),
         };
@@ -328,19 +373,32 @@ impl Volume {
             // The missing file can hold a second volume with this identifier.
             return Err(error);
         }
-        for (file_id, backing, _) in files {
-            if file_id == id && selected.replace(backing).is_some() {
+        for (file_id, backing, source) in files {
+            let path = source.file_path().map(String::from);
+            if file_id == id && selected.replace((backing, path)).is_some() {
                 return Err("duplicate Linux home volume");
             }
         }
-        Self::new(id, selected.ok_or("Linux home volume unavailable")?)
+        match selected.ok_or("Linux home volume unavailable")? {
+            (backing, Some(path)) => {
+                let (backing, claim) = claim_file(id, &path, backing.len()).await?;
+                Self::with_claim(id, backing, claim)
+            }
+            (backing, None) => Self::new(id, backing),
+        }
     }
 
+    /// Opens a volume that is a whole disk or a partition.
     pub(crate) fn new(id: Id, backing: VolumeBacking) -> Result<Self, &'static str> {
+        let claim = Claim::partition(&backing)?;
+        Self::with_claim(id, backing, claim)
+    }
+
+    fn with_claim(id: Id, backing: VolumeBacking, claim: Claim) -> Result<Self, &'static str> {
         Ok(Self {
             disk: nvme::OpenDisk::new(backing.disk())?,
             len: backing.len(),
-            grant: Some(Grant::new(id, backing)?),
+            grant: Some(Grant::new(id, backing, claim)?),
             failed: false,
             changes: false,
         })

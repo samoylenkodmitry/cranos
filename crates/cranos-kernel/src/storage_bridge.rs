@@ -903,13 +903,15 @@ pub fn forget_last_eject() {
 /// Ejects all volumes before a restart. A slow disk gets more time than one request, but the
 /// computer restarts in every case.
 pub fn unmount_before_restart() {
-    let deadline = crate::cpu::now_nanos().saturating_add(2 * VFS2_RPC_TIMEOUT_NS);
-    let mut last_power_ns = crate::cpu::now_nanos();
-    while sync_and_unmount_all().is_err()
-        && SERVICE_READY.load(Ordering::Acquire)
-        && !SERVICE_STOPPING.load(Ordering::Acquire)
-        && crate::cpu::now_nanos() < deadline
-    {
+    const START_NS: u64 = 5_000_000_000;
+    let start = crate::cpu::now_nanos();
+    let mut last_power_ns = start;
+    while sync_and_unmount_all().is_err() && !SERVICE_STOPPING.load(Ordering::Acquire) {
+        // A service that still starts can have mounted its volumes already.
+        let limit = if SERVICE_READY.load(Ordering::Acquire) { 2 * VFS2_RPC_TIMEOUT_NS } else { START_NS };
+        if crate::cpu::now_nanos() >= start.saturating_add(limit) {
+            break;
+        }
         pump_rpc_broker();
         keep_power(&mut last_power_ns);
         core::hint::spin_loop();

@@ -53,7 +53,8 @@ impl Snapshot {
         let skip = offset % PAGE;
         let size = (skip + count).next_multiple_of(PAGE);
         let mut pages = vec![0; size];
-        nvme::background::transfer(self.volume.disk_idx, offset - skip, &mut pages, false).await?;
+        let disk = nvme::OpenDisk::new(self.volume.disk_idx)?;
+        nvme::background::transfer(&disk, offset - skip, &mut pages, false).await?;
         if !self.current() {
             return Err("FAT revision changed");
         }

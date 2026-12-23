@@ -1,7 +1,7 @@
 //! Launch installed processes. A detached process retains its private pages.
 //! Its channel and image belong to one attachment only.
 use crate::{
-    app_window::{AppWindow, HEADER_H, Limits},
+    app_window::{AppWindow, HEADER_H, Limits, first_place},
     applications::Entry,
     cpu,
     fat32,
@@ -498,8 +498,8 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
         .collect();
     for (index, adaptive, has_files, handle, name, id, focus_gen, w, h, image, seq) in windows {
         cranpose::key(0x5052_4f43_0000_0000u64 ^ id.surface, move || {
-            let pos = 100.0 + index as f32 * 50.;
-            let state = rememberWindowStateAt(pos, pos, w, h + HEADER_H);
+            let place = first_place(100.0 + index as f32 * 50., w, h + HEADER_H);
+            let state = rememberWindowStateAt(place.x, place.y, w, h + HEADER_H);
             bind_window(id, state);
             let hide = move || {
                 let _ = dispatch(

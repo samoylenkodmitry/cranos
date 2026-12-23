@@ -114,7 +114,7 @@ def images(tmp, bundle):
     for program in (daemon, helper, talk):
         for line in subprocess.check_output(["ldd", program], text=True).splitlines():
             name = line.split()[0]
-            if "=>" in line and not name.startswith(("libc.so", "libm.so", "ld-linux")):
+            if "=>" in line and not name.startswith(("libc.so", "libm.so", "/")):
                 shared[f"/usr/lib/{name}"] = Path(line.split("=>")[1].split()[0]).resolve()
     programs = {"/twins": client, "/wl_headless": server, "/talk": talk, **shared,
                 "/apps/talker.sh": file("talker.sh", TALKER), "/apps/other.sh": file("other.sh", OTHER),

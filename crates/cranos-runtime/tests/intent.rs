@@ -1,5 +1,5 @@
 use cranos_runtime::intent::{
-    IntentTarget, IntentVerb, MediaType, NativeHandler, describe_binary_preview, resolve_intent,
+    IntentTarget, IntentVerb, KEPT_OPEN_NS, KeptOpen, KeptOpenState, MediaType, NativeHandler, describe_binary_preview, resolve_intent,
     resolve_intent_for_kind, resolve_media, sanitize_open_filename,
 };
 use cranos_runtime::linux_app::parse as parse_catalog;
@@ -294,4 +294,19 @@ fn a_link_goes_only_to_a_program_that_opens_its_scheme() {
     let none = resolve_media(MediaType::WebLink, None, &[], &[], &[]);
     assert_eq!(none.default, IntentTarget::Native(NativeHandler::WebReader));
     assert!(resolve_media(MediaType::MailLink, None, &[], &[], &[]).candidates.is_empty());
+}
+
+#[test]
+fn a_program_from_kept_memory_takes_its_file_or_the_person_reads_why_not() {
+    let file = KeptOpen::new("note.txt", true, 1_000);
+    let end = 1_000 + KEPT_OPEN_NS;
+    // A guest with an open handler asks for items.
+    assert_eq!(file.state(true, true, 2_000), KeptOpenState::Taken);
+    assert_eq!(file.state(false, false, end - 1), KeptOpenState::Waits);
+    // An older guest never asks. A guest without the folder for grants cannot read the file.
+    assert_eq!(file.state(false, false, end), KeptOpenState::Lost);
+    assert_eq!(file.state(true, false, end), KeptOpenState::Lost);
+    assert_eq!(KeptOpen::new("the address", false, 0).state(true, false, 1), KeptOpenState::Taken);
+    let text = file.lost_text("Letters");
+    assert!(text.starts_with("Letters came back as you left it and cannot open note.txt."), "{text}");
 }

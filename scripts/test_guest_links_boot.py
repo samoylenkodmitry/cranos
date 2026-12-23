@@ -40,6 +40,7 @@ ADDRESSES = {
     "8": "mailto:someone@post.example",
 }
 LATE = "5"
+NOTE = "/vol0/home/s/note.txt"
 WINDOWS = """#!/bin/bash
 set -euo pipefail
 export WAYLAND_DISPLAY=links-0
@@ -93,6 +94,8 @@ def images(tmp, bundle):
     subprocess.run([*flags, "-Wl,--as-needed", GUEST / "x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
                    check=True)
     subprocess.run([*flags, GUEST / "xdg_open.c", "-o", link], check=True)
+    keeper = tmp / "cranos_snap_wait"
+    subprocess.run([*flags, "-static", GUEST / "cranos_snap_wait.c", "-o", keeper], check=True)
 
     def file(name, text):
         path = tmp / name
@@ -110,7 +113,7 @@ def images(tmp, bundle):
     for image in (new, old):
         shutil.copyfile(bundle / "desktop.img", image)
     add_files(new, {
-        **programs, "/x11": bridge, "/usr/bin/xdg-open": link, "/cran-open-v1": file("one", "1\n"),
+        **programs, "/x11": bridge, "/usr/bin/xdg-open": link, "/cranos_snap_wait": keeper, "/cran-open-v1": file("one", "1\n"),
         **{f"/{name}": GUEST / name for name in ("launch.sh", "session.sh", "open_again.sh")},
         "/apps/sender.sh": sender, "/apps/reader.sh": receiver, "/apps/letters.sh": receiver,
         "/apps/reader.open": web, "/apps/letters.open": text,
@@ -171,6 +174,20 @@ class Links:
         state = self.d.get("/clipboard")
         return [(e["generation"], e["source"], e["preview"], e["total_bytes"]) for e in state["entries"]]
 
+    def open_file(self, program):
+        reply = self.d.post("/files/open", {"path": NOTE, "target": f"container:{program}"})
+        assert reply["ok"], reply
+
+    def kept(self, program):
+        return any(program in s["name"] for s in self.d.get("/vm/snapshots")["snapshots"])
+
+    def close(self, program, host, menu="menu:close-container"):
+        """Close the container of a program with its menu."""
+        self.focus(host)
+        self.d.press(tag="bar:container")
+        self.d.press(tag=menu)
+        self.wait(f"the end of {program}", lambda: not self.of(program))
+
     def leave(self, program, host):
         """End a program with the key Q. Return the lines that it wrote."""
         start = len(self.text())
@@ -178,6 +195,33 @@ class Links:
         self.key("q")
         self.wait(f"the end of {program}", lambda: not self.of(program))
         return start
+
+
+def kept_memory(run, letters, old):
+    """A closed program comes back from its kept memory and has to open a file."""
+    d = run.d
+    run.close("Letters", list(letters)[0])
+    run.wait("kept memory of Letters", lambda: run.kept("desktop/letters"))
+    run.open_file("desktop/letters")
+    # Its two windows are back. The file has one more.
+    letters = run.shows("Letters", 3)
+    assert len({w["session_surface"] for w in letters.values()}) == 1, letters
+    print("PASS a program from kept memory opened a file", flush=True)
+
+    # The older image has no handler for one more file. The person must read that.
+    run.close("Older reader", list(old)[0])
+    run.wait("kept memory of the older image", lambda: run.kept("older/webview"))
+    run.open_file("older/webview")
+    old = run.shows("Older reader", 1)
+    shown = run.wait("the message", lambda: d.controls(window="__toast"), 30)
+    text = " ".join(c["label"] for c in shown)
+    assert "Older reader came back as you left it and cannot open note.txt" in text, shown
+    d.screen("kept-older-image")
+    run.close("Older reader", list(old)[0], "menu:close-fresh")
+    run.wait("no kept memory", lambda: not run.kept("older/webview"))
+    run.open_file("older/webview")
+    print("PASS an older program told that it cannot open the file, and started fresh with it", flush=True)
+    return letters, run.shows("Older reader", 1)
 
 
 def current(run):
@@ -253,13 +297,12 @@ def current(run):
     d.screen("older-image")
 
     # A file goes to a program that runs. The program has no network and no question.
-    path = "/vol0/home/s/note.txt"
     for number in (1, 2):
-        reply = d.post("/files/open", {"path": path, "target": "container:desktop/letters"})
-        assert reply["ok"], reply
+        run.open_file("desktop/letters")
         letters = run.shows("Letters", number)
     assert len({w["session_surface"] for w in letters.values()}) == 1, letters
     print("PASS a running program got a second file", flush=True)
+    letters, old = kept_memory(run, letters, old)
 
     for program, found in (("Letters", letters), ("Older reader", old), ("Reader", three), ("Sender", [sender])):
         for host in list(found):
@@ -272,7 +315,8 @@ def current(run):
     links = [(again, link) for again, link, _ in got if link]
     assert links == [("0", ADDRESSES["2"]), ("1", ADDRESSES["3"]), ("1", ADDRESSES["4"])], got
     files = [(again, Path(name).name) for again, _, name in got if name.endswith("note.txt")]
-    assert files == [("0", "note.txt"), ("1", "note.txt")], got
+    # Letters got three of them in one session. The older program got one in its fresh start.
+    assert sorted(files) == [("0", "note.txt")] * 2 + [("1", "note.txt")] * 2, got
     pages = [name for _, _, name in got if name.endswith(".html")]
     assert len(pages) == 1 and ADDRESSES["2"] in log.split(pages[0])[1], got
     sent = dict(re.findall(r"SENT (\d) code (\d+)", log))

@@ -971,3 +971,49 @@ fn looks_like_utf8_text(bytes: &[u8]) -> bool {
     }
     core::str::from_utf8(sample).is_ok()
 }
+
+/// A program from kept memory has this time to ask for the item that it has to open.
+pub const KEPT_OPEN_NS: u64 = 5_000_000_000;
+
+/// A file or an address for a program that came back from its kept memory. A guest that can open
+/// one more item asks the desktop for items all the time. An older guest never asks. It would lose
+/// the item without a word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptOpen {
+    what: String,
+    needs_grants: bool,
+    until_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptOpenState {
+    Waits,
+    Taken,
+    Lost,
+}
+
+impl KeptOpen {
+    /// `needs_grants` is set for a file that the guest reads through its folder for grants.
+    pub fn new(what: &str, needs_grants: bool, now_ns: u64) -> Self {
+        Self { what: what.into(), needs_grants, until_ns: now_ns.saturating_add(KEPT_OPEN_NS) }
+    }
+
+    /// `asks` says that the guest asked for items after its return. `has_grants` says that it has
+    /// the folder for grants.
+    pub fn state(&self, asks: bool, has_grants: bool, now_ns: u64) -> KeptOpenState {
+        if asks && (has_grants || !self.needs_grants) {
+            KeptOpenState::Taken
+        } else if now_ns >= self.until_ns {
+            KeptOpenState::Lost
+        } else {
+            KeptOpenState::Waits
+        }
+    }
+
+    pub fn lost_text(&self, program: &str) -> String {
+        format!(
+            "{program} came back as you left it and cannot open {}. Choose Close and Start Fresh in its menu, then open it again.",
+            self.what
+        )
+    }
+}

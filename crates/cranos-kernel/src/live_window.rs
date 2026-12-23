@@ -16,6 +16,7 @@ use cranos_runtime::focus_contract::{
     purge_v2_session_windows, release_chord, resolve_blocking_modal, resolve_global_bar_app_label,
     resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
+use cranos_runtime::intent::{KeptOpen, KeptOpenState};
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
@@ -258,6 +259,55 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
     })
 }
 
+/// Hands an item to a program that comes back from its kept memory. The cookie of the start names a
+/// link or a grant. A copied file goes through the inbox, because the kept memory has no copy of it.
+pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff) {
+    use crate::svm::OpenHandoff;
+    let (what, needs_grants, item) = match handoff {
+        OpenHandoff::LiveGrant { host_path, .. } => (file_name(host_path), true, None),
+        OpenHandoff::Link(_) => ("the address", false, None),
+        OpenHandoff::CopiedFile(path, bytes) => {
+            let name = String::from(file_name(path));
+            (file_name(path), false, Some(OpenInboxItem::Copied { name, bytes: bytes.clone() }))
+        }
+    };
+    if let Some(w) = windows().find(id) {
+        w.kept_open = Some(KeptOpen::new(what, needs_grants, cpu::now_nanos()));
+        w.open_inbox.extend(item);
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', ':']).next().unwrap_or(path)
+}
+
+/// The program starts again without its kept memory. The new start gets the item itself.
+pub fn forget_kept_open(id: Binding) {
+    if let Some(w) = windows().find(id) {
+        w.kept_open = None;
+        w.open_inbox.clear();
+    }
+}
+
+/// Returns the text for a program that did not take its item.
+pub fn take_lost_open(now_ns: u64) -> Option<String> {
+    let mut slot = windows();
+    for w in &mut slot.items {
+        let Some(open) = &w.kept_open else { continue };
+        match open.state(w.inbox_supported, w.live_grants_supported, now_ns) {
+            KeptOpenState::Waits => {}
+            KeptOpenState::Taken => w.kept_open = None,
+            KeptOpenState::Lost => {
+                let open = w.kept_open.take()?;
+                w.open_inbox.clear();
+                let program = w.app.and_then(|app| catalog().get(app).map(|e| e.label.clone()));
+                return Some(open.lost_text(program.as_deref().unwrap_or("The program")));
+            }
+        }
+    }
+    None
+}
+
 /// Reads the next chunk of the head live open-file inbox item for `id`, popping it on completion
 /// or when `offset == usize::MAX` (guest abort, direct-path ack, or 0-byte acknowledgement).
 pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Option<(Vec<u8>, bool)> {
@@ -446,6 +496,7 @@ struct Window {
     fixed_fit: cranos_runtime::win_platform::FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
+    kept_open: Option<KeptOpen>,
     links_supported: bool,
     person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
@@ -2760,6 +2811,7 @@ impl Lease {
             fixed_fit: cranos_runtime::win_platform::FixedGuestFit::new(),
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),
+            kept_open: None,
             links_supported: false,
             person_input: None,
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
@@ -2840,9 +2892,32 @@ fn close_after(id: Binding, app: bool, wait_ns: u64) {
     }
 }
 
+/// Programs that close now and start fresh the next time, by their surface.
+static FRESH_CLOSES: crate::sync::SpinMutex<Vec<(u64, String)>> = crate::sync::SpinMutex::new(Vec::new());
+
+/// The next close of this program drops its kept memory. Its files reach the disk as usual.
+pub fn start_fresh_after_close(surface: u64) {
+    let app = windows().items.iter().find(|w| w.channel.id.surface == surface).and_then(|w| w.app);
+    if let Some(key) = app.and_then(|app| catalog().get(app).map(container_key)) {
+        FRESH_CLOSES.lock().push((surface, key));
+    }
+}
+
+fn drop_fresh_closes() {
+    let gone: Vec<_> = FRESH_CLOSES
+        .lock()
+        .extract_if(.., |(surface, _)| !windows().items.iter().any(|w| w.channel.id.surface == *surface))
+        .collect();
+    for (_, key) in gone {
+        let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{key}"));
+        let _ = crate::vm_snapshot_store::delete_slot(&key);
+    }
+}
+
 /// Force-closes any guest that did not end by its deadline: an app without its
 /// hibernate-on-close snapshot (e.g. legacy images without `cranos_snap_wait`) or a group host.
 pub fn poll_pending_closes(now_ns: u64) {
+    drop_fresh_closes();
     let mut expired = Vec::new();
     {
         let mut q = PENDING_CLOSES.lock();

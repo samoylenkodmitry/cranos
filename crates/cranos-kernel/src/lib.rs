@@ -5820,6 +5820,10 @@ fn kernel_main(
                         s.notify();
                     }
                 }
+                UiAction::CloseGuestFresh(surface) => {
+                    live_window::start_fresh_after_close(surface);
+                    shared.borrow_mut().actions.push(UiAction::CloseGuest(surface));
+                }
                 UiAction::WinClose(id) => {
                     let mut s = shared.borrow_mut();
                     s.desktop.close(id);
@@ -6784,7 +6788,7 @@ fn kernel_main(
             &mut force_render,
         );
 
-        force_render |= links::poll(&shared);
+        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

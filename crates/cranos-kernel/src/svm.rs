@@ -5817,10 +5817,13 @@ pub async fn run_installed_with_handoff(
                     },
                 )
             } else {
+                if let Some(handoff) = handoff {
+                    crate::live_window::expect_kept_open(id, handoff);
+                }
                 crate::vm_snapshot_host::make_fresh_cookie(
                     restore_gen,
                     if opens_link { base_open_file } else { "" },
-                    if opens_link { "" } else { open_path_arg.unwrap_or("") },
+                    if opens_link || has_copied_file { "" } else { open_path_arg.unwrap_or("") },
                 )
             };
             let t_restore0 = crate::cpu::now_nanos();
@@ -5922,6 +5925,7 @@ pub async fn run_installed_with_handoff(
                     &res.serial_out,
                 );
             }
+            crate::live_window::forget_kept_open(id);
             crate::kprintln!(
                 "[guest-app-snap] retrying '{}' cleanly from fresh guest to guarantee Venus GPU",
                 target.label

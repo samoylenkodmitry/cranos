@@ -133,6 +133,20 @@ pub fn apply_default_json(body: &str) -> Result<String, String> {
     Ok(resolution_json(None, None))
 }
 
+/// Tells the person about a program from kept memory that did not take its file or address. Returns
+/// `true` when the desktop changed.
+pub fn poll_kept_opens(shared: &Rc<RefCell<UiShared>>) -> bool {
+    let now = crate::cpu::now_nanos();
+    let Some(text) = live_window::take_lost_open(now) else {
+        return false;
+    };
+    let mut s = shared.borrow_mut();
+    s.files.status = text.clone();
+    s.desktop.show_toast(text, now);
+    s.notify();
+    true
+}
+
 /// Fails when the program runs with its saved home. The home belongs to the running session, so a
 /// second guest cannot start with it.
 pub fn check_not_running(index: usize, entry: &Entry) -> Result<(), String> {

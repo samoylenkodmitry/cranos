@@ -145,21 +145,21 @@ def fail_flushes(client, disk):
 
 def stop_a_slow_disk(client, disk):
     start(client)
-    text = "a long text for a slow disk " * 30_000
-    for i in range(4):
-        assert vfs(client, "write", f"/vol0/part-{i}", text)["ok"]
-    assert vfs(client, "write", "/vol0/kept", text)["ok"]
-    disk.write_seconds = 1
+    text = "a file on a slow disk " * 2700
+    for name in ("kept", *(f"part-{i}" for i in range(40))):
+        assert vfs(client, "write", f"/vol0/{name}", text)["ok"]
+    disk.delay = 1
     before, asked = disk.count["write"], time.monotonic()
     reply = json.loads(client.post_json("/storage/service/stop", {}, timeout=60)[1])
     waited = time.monotonic() - asked
-    print(f"  the stop answered after {waited:.1f} s: {reply['ok']} {reply.get('error')}", flush=True)
-    assert waited > 14 and not reply["ok"] and "still saves" in reply["error"], (waited, reply)
-    assert reply["storage_service"]["state"] == "unmounting", reply
+    print(f"  the stop answered after {waited:.1f} s: {reply}", flush=True)
     wait_stopped(client, 180)
     print(f"  the guest ended after {time.monotonic() - asked:.1f} s and "
           f"{disk.count['write'] - before} writes, the disk lost {disk.cut_power()} sectors", flush=True)
-    return text
+    for name in ("kept", "part-39"):
+        assert read_ext4(disk.image.name, f"/{name}") == text, f"the disk lost {name}"
+    assert waited > 14 and not reply["ok"] and "still saves" in reply["error"], (waited, reply)
+    assert reply["storage_service"]["state"] == "unmounting", reply
 
 
 def main():

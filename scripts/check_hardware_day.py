@@ -268,7 +268,8 @@ def prepare(args, state):
         ssh(args.ssh, f"cat > {shlex.quote(f'{folder}/{name}')}", text)
     state.save(prepared=time.time(), confirmed_by=args.confirmed_by, folder=folder, restore=restore, host=args.ssh,
                created=[], proof=None, backup=backup)
-    print(f"\nNow a person runs on {args.ssh}:\n  sudo bash {folder}/stage.sh\nand starts CranOS after the usual checks. "
+    print(f"\nNow a person runs on {args.ssh}:\n  sudo bash {folder}/stage.sh\n"
+          "and starts CranOS after the usual checks. "
           "Then: check_hardware_day.py check")
 
 
@@ -414,7 +415,8 @@ def start_of_day(m):
     with steps("Wi-Fi"):
         state = d.get("/wifi/status")
         # The names of the networks are private. They stay out of the notes.
-        steps.note({key: state.get(key) for key in ("state", "connected", "rssi_dbm", "channel", "last_error") if key in state})
+        shown = ("state", "connected", "rssi_dbm", "channel", "last_error")
+        steps.note({key: state[key] for key in shown if key in state})
         waits = []
         for _ in range(100):
             at = time.monotonic()
@@ -616,7 +618,8 @@ def later(m, args):
         m.launcher("containers", "launcher:settings:containers & storage")
         m.said = []
         d.press(tag="storage:stop")
-        state = wait_for("end of the storage service", lambda: (s := d.get("/storage/service"))["state"] != "ready" and s, 60)
+        state = wait_for("end of the storage service",
+                         lambda: (s := d.get("/storage/service"))["state"] != "ready" and s, 60)
         time.sleep(1)
         m.message()
         steps.picture("ejected")

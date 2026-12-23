@@ -306,7 +306,8 @@ def first_start(p):
         steps.note(f"texts about it: {told}, button: {button and button['enabled']}")
         if button and button["enabled"]:
             d.press(tag="installer:install")
-            answer = wait_for("answer of the installer", lambda: d.get("/apps/install/status")["error"] or p.message(), 30)
+            answer = wait_for("answer of the installer",
+                              lambda: d.get("/apps/install/status")["error"] or p.message(), 30)
             steps.picture("answer")
             assert told, f"the page offers Install and says only after the click: {answer}"
         assert told, "the page does not say why the button is off"
@@ -339,7 +340,8 @@ def day(p, record):
     steps, d, args = p.steps, p.d, p.args
     browser, second, aur = installs(p)
 
-    with steps("start the second program and the AUR program", needs=["install a second program into the same container"]):
+    with steps("start the second program and the AUR program",
+               needs=["install a second program into the same container"]):
         steps.ready()
         for entry in filter(None, (second, aur)):
             p.start(entry)
@@ -369,7 +371,8 @@ def day(p, record):
         p.launcher("install", "launcher:installer")
         d.press(tag="installer:query")
         p.key("v", ctrl=True)
-        shown = wait_for("pasted text", lambda: "Copied in the browser" in d.control(tag="installer:query")["label"], 10)
+        shown = wait_for("pasted text",
+                         lambda: "Copied in the browser" in d.control(tag="installer:query")["label"], 10)
         assert shown
         d.press(tag="window:close", owner="desktop:system")
     with steps("copy from CranOS to the browser", needs=page):
@@ -718,7 +721,8 @@ def main():
     for option in ("efi", "kernel", "initrd", "storage-initrd", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--builder", type=Path, help="pkgbuilder.img, for the case day")
-    parser.add_argument("--image", type=Path, help="desktop.img from linux_app/build.py --audio, for the hanging program")
+    parser.add_argument("--image", type=Path,
+                        help="desktop.img from linux_app/build.py --audio, for the hanging program")
     parser.add_argument("--case", choices=("first", "install", "day"), action="append",
                         help="the default is first and day. The case install keeps the disks for later days")
     parser.add_argument("--keep", type=Path, help="folder with the disks of the case install")

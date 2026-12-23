@@ -261,7 +261,8 @@ class Session:
 
     def confirm(self, point):
         try:
-            self.desktop.client.post_json("/input", dict(type="mouse", action="click", x=point[0], y=point[1]), timeout=5)
+            click = dict(type="mouse", action="click", x=point[0], y=point[1])
+            self.desktop.client.post_json("/input", click, timeout=5)
         except NO_ANSWER:
             pass  # CranOS can stop before it answers.
 
@@ -445,7 +446,8 @@ def run(home, way, args):
 
         try:
             return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", volumes=volumes,
-                         memory_mib=24576 if way == "close-memory" else 12288, cpus=8, allow_reboot=True, exercise=exercise)
+                         memory_mib=24576 if way == "close-memory" else 12288, cpus=8, allow_reboot=True,
+                         exercise=exercise)
         finally:
             shutil.copyfile(tmp / "serial.log", args.capture / f"{name}.log")
             if way == "browser":

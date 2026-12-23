@@ -138,19 +138,56 @@ def exercise(client, capture):
     assert counts[kept]["title"] == "Twin keys 2 buttons 2", counts
     assert counts[kept]["focused"] and not counts[gone]["focused"], counts
 
+    # The yellow light moves one window into the dock. The other window takes the keyboard.
+    before = counts[kept]
+    d.press(window_id=kept, tag="window:minimize")
+    wait("minimized window", lambda ws: ws[kept]["minimized"] and not ws[kept]["focused"])
+    end = time.monotonic() + 10
+    while d.controls(window_id=kept):
+        assert time.monotonic() < end, "the minimized window is still on the desktop"
+        time.sleep(0.05)
+    d.control(tag=f"dock:minimized:window:{kept}")
+    d.screen("minimized")
+    d.click(d.center(d.control(window_id=gone, tag="guest:view")))
+    d.post("/input", {"type": "key", "code": "a"})
+    counts = wait("key for the window that stays",
+                  lambda ws: ws[gone]["title"] == "Twin keys 2 buttons 2" and ws)
+    assert counts[kept]["title"] == before["title"], counts
+    # The dock brings it back to its place, in front and with the keyboard.
+    d.press(tag=f"dock:minimized:window:{kept}")
+    wait("restored window", lambda ws: ws[kept]["focused"] and not ws[kept]["minimized"])
+    d.control(window_id=kept, tag="window:title", reachable=True)
+    after = windows()[kept]
+    assert [after[key] for key in "xywh"] == [before[key] for key in "xywh"], (before, after)
+    d.post("/input", {"type": "key", "code": "a"})
+    wait("key for the restored window", lambda ws: ws[kept]["title"].startswith("Twin keys 3 "))
+    assert not d.controls(tag=f"dock:minimized:window:{kept}")
+    # Show Desktop moves both windows away.
+    d.post("/desktop", {"action": "minimize_all"})
+    wait("free desktop", lambda ws: all(w["minimized"] for w in ws.values()))
+    for host in (gone, kept):
+        d.press(tag=f"dock:minimized:window:{host}")
+        wait("restored window", lambda ws: ws[host]["focused"])
+    print("PASS a guest window went into the dock and came back with its place and input",
+          flush=True)
+    counts = windows()
+
     # Both windows show the same title again before the close.
     d.click(d.center(d.control(window_id=gone, tag="guest:view")))
     d.post("/input", {"type": "key", "code": "a"})
+    wait("typed key", lambda ws: ws[gone]["title"] == "Twin keys 3 buttons 3")
+    d.click(d.center(d.control(window_id=kept, tag="guest:view")))
     wait("same titles", lambda ws: len({w["title"] for w in ws.values()}) == 1)
+    title = windows()[kept]["title"]
     d.press(window_id=gone, tag="window:close")
     left = wait("one window", lambda ws: len(ws) == 1 and ws)
-    assert list(left) == [kept] and left[kept]["title"] == "Twin keys 2 buttons 2", left
+    assert list(left) == [kept] and left[kept]["title"] == title, left
     assert not d.controls(window_id=gone), "the closed window still has controls"
     d.screen("one-twin")
     d.click(d.center(d.control(window_id=kept, tag="guest:view")))
     d.post("/input", {"type": "key", "code": "b"})
     wait("input after the close",
-         lambda ws: ws[kept]["title"] == "Twin keys 3 buttons 3")
+         lambda ws: ws[kept]["title"].startswith("Twin keys 4 "))
     print("PASS closed one of two guest windows with one title, the other took the input",
           flush=True)
     d.press(window_id=kept, tag="window:close")

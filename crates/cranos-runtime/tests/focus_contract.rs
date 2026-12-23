@@ -3,7 +3,7 @@ use cranos_runtime::focus_contract::{
     KeyDownDecision, KeyDownInput, KeyRecipient, KeyRecipientTracker, KeyUpDecision,
     MenuClickToken, MenuOwnerId, ModalScope, NotificationClickResult, NotificationId,
     PointerButtonCode, RunId, ShellFocusState, V2WindowEntry, WindowKind, build_v2_dock_tasks,
-    capture_focused_owner_chain, compute_dock_layout, release_chord, resolve_blocking_modal,
+    capture_focused_owner_chain, compute_dock_layout, owned_windows, release_chord, resolve_blocking_modal,
     resolve_global_bar_app_label, resolve_v2_focus_after_sync, purge_v2_session_windows,
 };
 
@@ -873,4 +873,22 @@ fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibli
         purge_v2_session_windows(win_only, Some(HostWindowId(1005)), win_session);
     assert_eq!(removed3.len(), 4);
     assert_eq!(next_focus3, None);
+}
+
+#[test]
+fn minimized_window_takes_its_dialogs_and_menus_but_no_other_window() {
+    let none = ModalScope::None;
+    let windows = [
+        v2_win(1000, None, WindowKind::Normal, none, "Editor", "Note 1"),
+        v2_win(1001, None, WindowKind::Normal, none, "Editor", "Note 2"),
+        v2_win(1002, Some(1000), WindowKind::Dialog, none, "Editor", "Find"),
+        v2_win(1003, None, WindowKind::Dialog, ModalScope::Window(HostWindowId(1002)), "Editor", "Error"),
+        v2_win(1004, Some(1003), WindowKind::Popup, none, "Editor", ""),
+        // The owner of this menu is gone.
+        v2_win(1005, Some(900), WindowKind::Popup, none, "Editor", ""),
+    ];
+    let owned = |id| owned_windows(&windows, HostWindowId(id)).iter().map(|w| w.0).collect::<Vec<_>>();
+    assert_eq!(owned(1000), [1000, 1002, 1003, 1004]);
+    assert_eq!(owned(1002), [1002, 1003, 1004]);
+    assert_eq!(owned(1001), [1001]);
 }

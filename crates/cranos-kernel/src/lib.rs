@@ -3111,6 +3111,7 @@ fn kernel_main(
                             }
                             "minimize_all" => {
                                 let mut s = shared.borrow_mut();
+                                live_window::minimize_v2_windows(None);
                                 s.desktop.minimize_all();
                                 s.notify();
                             }
@@ -5756,7 +5757,12 @@ fn kernel_main(
                     }
                     let _ = raise_builtin_window(&mut ui, id);
                 }
+                UiAction::MinimizeV2Window(host_id) => {
+                    live_window::minimize_v2_windows(Some(host_id));
+                    shared.borrow_mut().notify();
+                }
                 UiAction::WinMinimizeAll => {
+                    live_window::minimize_v2_windows(None);
                     let mut s = shared.borrow_mut();
                     s.desktop.minimize_all();
                     s.notify();

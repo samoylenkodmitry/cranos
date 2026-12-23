@@ -120,6 +120,8 @@ def exercise(client, capture):
     d.screen("guest-over-files")
     d.press(tag="bar:control")
     d.control(tag="control:network", reachable=True)
+    # The open panel takes the keyboard. The guest stays the front app of the bar.
+    d.control(tag="bar:container")
     d.screen("guest-control-center")
     d.press(tag="bar:control")
     d.click(d.center(d.control(tag="window:title", window_id=files["window_id"])))

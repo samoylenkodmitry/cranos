@@ -1015,8 +1015,7 @@ impl KiwixUiState {
 #[derive(Clone)]
 pub struct EditorUiState {
     pub filename: String,
-    pub lines: Vec<String>,
-    pub cursor_line: usize,
+    pub source: String,
     pub is_asm: bool,
     pub dirty: bool,
     pub ram_files: Vec<(String, usize)>,
@@ -1054,8 +1053,7 @@ impl Default for EditorUiState {
         let (name, is_asm, src) = EDITOR_TEMPLATES[0];
         let mut s = Self {
             filename: String::from(name),
-            lines: Vec::new(),
-            cursor_line: 0,
+            source: String::new(),
             is_asm,
             dirty: false,
             ram_files: Vec::new(),
@@ -1078,78 +1076,16 @@ impl EditorUiState {
         } else {
             String::from(clean_name)
         };
-        self.lines = src.lines().take(240).map(String::from).collect();
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-        }
-        self.cursor_line = self.lines.len().saturating_sub(1);
+        let lines: Vec<_> = src.lines().take(crate::fields::PAGE.lines).collect();
+        self.source = lines.join("\n");
         self.is_asm = is_asm;
         self.dirty = true;
         self.last_error.clear();
         self.status = alloc::format!(
             "{} lines ({})",
-            self.lines.len(),
+            lines.len(),
             if is_asm { "x86_64 Ring-3" } else { "CranScript" }
         );
-    }
-
-    pub fn text(&self) -> String {
-        self.lines.join("\n")
-    }
-
-    pub fn push_char(&mut self, ch: char) {
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-        }
-        let idx = self.cursor_line.min(self.lines.len() - 1);
-        if self.lines[idx].chars().count() < 160 {
-            self.lines[idx].push(ch);
-            self.dirty = true;
-        }
-    }
-
-    pub fn tab(&mut self) {
-        self.push_char(' ');
-        self.push_char(' ');
-    }
-
-    pub fn backspace(&mut self) -> bool {
-        if self.lines.is_empty() {
-            return false;
-        }
-        let idx = self.cursor_line.min(self.lines.len() - 1);
-        if self.lines[idx].pop().is_some() {
-            self.dirty = true;
-            return true;
-        }
-        if idx > 0 {
-            let tail = self.lines.remove(idx);
-            self.cursor_line = idx - 1;
-            self.lines[self.cursor_line].push_str(&tail);
-            self.dirty = true;
-            return true;
-        }
-        false
-    }
-
-    pub fn newline(&mut self) {
-        if self.lines.len() >= 240 {
-            return;
-        }
-        let idx = self.cursor_line.min(self.lines.len().saturating_sub(1));
-        self.lines.insert(idx + 1, String::new());
-        self.cursor_line = idx + 1;
-        self.dirty = true;
-    }
-
-    pub fn move_up(&mut self) {
-        self.cursor_line = self.cursor_line.saturating_sub(1);
-    }
-
-    pub fn move_down(&mut self) {
-        if self.cursor_line + 1 < self.lines.len() {
-            self.cursor_line += 1;
-        }
     }
 }
 

@@ -118,8 +118,8 @@ class Session:
         self.key("a")
         time.sleep(.5)
         running = self.longest_ms()
-        self.desktop.press(tag="window:close", owner="desktop:guest")
         began = time.monotonic()
+        self.desktop.press(tag="window:close", owner="desktop:guest")
         wait_for("end of the program", lambda: surface not in surfaces(self.desktop.get("/vm/window")), 30)
         gone, pause = (time.monotonic() - began) * 1000, self.longest_ms()
         print(f"  {program}: gone after {gone:.0f} ms, longest pause {pause:.1f} ms "

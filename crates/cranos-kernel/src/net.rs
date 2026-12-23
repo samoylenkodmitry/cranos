@@ -3040,7 +3040,8 @@ impl NetStack {
                     Some("approve") => {
                         let binding = crate::live_window::active_binding()
                             .ok_or_else(|| String::from("no active container"))?;
-                        let (g, label) = crate::clipboard::approve_container(binding)
+                        let shown = val.get("generation").and_then(|v| v.as_u64());
+                        let (g, label) = crate::clipboard::approve_container(binding, shown)
                             .map_err(String::from)?;
                         Ok(format!(
                             "{{\"ok\":true,\"generation\":{g},\"container\":\"{}\"}}\n",

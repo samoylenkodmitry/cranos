@@ -24,18 +24,18 @@ fn main() {
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
     use cranos_win_agent::proto::{
-        AGENT_STREAM_MAGIC, DEFAULT_MAX_LOG_BYTES, GuestSessionState, HostFrame, HostFrameDecoder,
-        META_FLAG_CSD, META_FLAG_RESIZABLE, META_OP_MAP, META_OP_UNMAP, META_OP_UPDATE,
-        WindowContinuityProof, WindowMetaV2, append_bounded_log, copy_c_utf8, encode_heartbeat_ack,
-        encode_hello, encode_launch_failed, encode_launch_started, encode_run_exited,
-        encode_session_state, encode_win_frame, encode_win_meta, parse_cli_args,
-        select_wire_frame,
+        AGENT_STREAM_MAGIC, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES, GuestSessionState,
+        HostFrame, HostFrameDecoder, META_FLAG_CSD, META_FLAG_RESIZABLE, META_OP_MAP,
+        META_OP_UNMAP, META_OP_UPDATE, QueuedWinEvent, WinEventQueue, WindowContinuityProof,
+        WindowMetaV2, append_bounded_log, copy_c_utf8, encode_heartbeat_ack, encode_hello,
+        encode_launch_failed, encode_launch_started, encode_run_exited, encode_session_state,
+        encode_win_frame, encode_win_meta, parse_cli_args, select_wire_frame,
     };
 
     use win32::{
         CapturedPixels, DiscoveredWin, RunTracker, SessionMonitor, SingleInstanceGuard,
         attach_parent_console, capture_window_bgra, dispatch_win_event, enumerate_visible_windows,
-        query_session_identity,
+        query_session_identity, release_modifier_keys,
     };
 
     struct AgentLogger {
@@ -208,6 +208,7 @@ fn main() {
         ));
 
         let mut decoder = HostFrameDecoder::new();
+        let mut event_queue = WinEventQueue::new();
         let mut rx_buf = [0u8; 32 * 1024];
         let mut hello_acked = false;
         let mut last_state: Option<GuestSessionState> = None;
@@ -266,12 +267,13 @@ fn main() {
                         host_token,
                         ..
                     } => {
-                        if let Some(&hwnd) = hwnd_by_local.get(&local_win_id)
-                            && let Some(tw) = windows_by_hwnd.get(&hwnd)
-                            && tw.host_token == host_token
-                        {
-                            dispatch_win_event(hwnd, kind, a, b, tw.last_sent_w, tw.last_sent_h);
-                        }
+                        event_queue.push(QueuedWinEvent {
+                            kind,
+                            a,
+                            b,
+                            local_win_id,
+                            host_token,
+                        });
                     }
                     HostFrame::LaunchApp {
                         req_id,
@@ -300,6 +302,36 @@ fn main() {
                         tx_queue.extend_from_slice(&encode_heartbeat_ack(millis));
                     }
                     HostFrame::HeartbeatAck { .. } => {}
+                }
+            }
+
+            // 1b. Dispatch one ordered event batch per tick (pacing modifier transitions cleanly
+            //     across 4 ms ticks so WinUI/RichEdit queues observe accurate live modifier state).
+            for ev in event_queue.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT) {
+                if let Some(&hwnd) = hwnd_by_local.get(&ev.local_win_id)
+                    && let Some(tw) = windows_by_hwnd.get(&hwnd)
+                    && tw.host_token == ev.host_token
+                {
+                    let out = dispatch_win_event(
+                        hwnd,
+                        ev.kind,
+                        ev.a,
+                        ev.b,
+                        tw.last_sent_w,
+                        tw.last_sent_h,
+                    );
+                    if out.refocused {
+                        logger.log(&format!(
+                            "EV_KEY refocused hwnd=0x{hwnd:x} fg_before=0x{:x}",
+                            out.fg_before
+                        ));
+                    }
+                    if let Some(err) = out.send_input_err {
+                        logger.log(&format!(
+                            "SendInput failed kind={} win32_err={err}",
+                            ev.kind
+                        ));
+                    }
                 }
             }
 
@@ -338,6 +370,11 @@ fn main() {
                     for h in gone {
                         if let Some(tw) = windows_by_hwnd.remove(&h) {
                             hwnd_by_local.remove(&tw.local_win_id);
+                            let mod_rel =
+                                event_queue.take_window_modifier_releases(tw.local_win_id);
+                            if !mod_rel.is_empty() {
+                                release_modifier_keys(&mod_rel);
+                            }
                             if tw.host_token != 0 {
                                 let meta = WindowMetaV2 {
                                     op: META_OP_UNMAP,
@@ -516,6 +553,10 @@ fn main() {
             std::thread::sleep(Duration::from_millis(4));
         }
 
+        let mod_rel = event_queue.take_all_modifier_releases();
+        if !mod_rel.is_empty() {
+            release_modifier_keys(&mod_rel);
+        }
         logger.log("gateway connection closed; reconnecting");
         std::thread::sleep(Duration::from_millis(250));
     }

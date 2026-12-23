@@ -1,6 +1,8 @@
 //! Framed binary wire protocol shared with `cranos-runtime::win_agent_proto` and
 //! `cranos-runtime::window_protocol_v2` (zero external dependencies).
 
+use std::collections::VecDeque;
+
 pub const AGENT_STREAM_MAGIC: [u8; 8] = *b"CRNW2\x00\x01\x00";
 pub const AGENT_PROTO_VERSION: u16 = 1;
 pub const WM_V2_VERSION: u32 = 2;
@@ -739,6 +741,207 @@ where
         }
     }
     opts
+}
+
+pub const MAX_QUEUED_WIN_EVENTS: usize = 4096;
+pub const DEFAULT_EVENT_BATCH_LIMIT: usize = 32;
+
+/// Returns `true` when `evdev_code` is a Linux evdev modifier key (Shift, Ctrl, Alt, Meta).
+pub const fn is_modifier_evdev_key(evdev_code: u32) -> bool {
+    matches!(evdev_code, 42 | 54 | 29 | 97 | 56 | 100 | 125 | 126)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuedWinEvent {
+    pub kind: u16,
+    pub a: u32,
+    pub b: u32,
+    pub local_win_id: u32,
+    pub host_token: u64,
+}
+
+/// Ordered inbound event queue that:
+/// 1. Preserves strict FIFO order across pointer, focus, close, and keyboard events.
+/// 2. Coalesces adjacent zero-gap redundant `[Modifier UP, same Modifier DOWN]` pairs on the exact
+///    same `(local_win_id, host_token)` (turning rapid per-character Shift flaps into held spans).
+/// 3. Splits modifier-state transitions across 4 ms event-loop ticks whenever non-modifier keys
+///    were already dispatched in the same tick, preventing `Shift UP` / `Ctrl UP` / `Shift DOWN`
+///    from racing ahead of WinUI / RichEdit message queues reading live modifier state.
+#[derive(Clone, Debug, Default)]
+pub struct WinEventQueue {
+    queue: VecDeque<QueuedWinEvent>,
+    /// Tracks `(local_win_id, evdev_mod_code)` currently held in Win32 via `SendInput` so an
+    /// unexpected window unmap or TCP disconnect mid-burst never leaves a modifier stuck down.
+    dispatched_mods: Vec<(u32, u32)>,
+}
+
+impl WinEventQueue {
+    pub fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            dispatched_mods: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Clears all queued events on disconnect and returns any deduplicated modifier key-up evdev
+    /// codes (both already-dispatched held modifiers and queued releases) that must still be
+    /// released globally via `SendInput`.
+    pub fn take_all_modifier_releases(&mut self) -> Vec<u32> {
+        let mut releases = Vec::new();
+        for (_, code) in self.dispatched_mods.drain(..) {
+            if !releases.contains(&code) {
+                releases.push(code);
+            }
+        }
+        for ev in self.queue.drain(..) {
+            if ev.kind == EV_KEY
+                && ev.b == 0
+                && is_modifier_evdev_key(ev.a)
+                && !releases.contains(&ev.a)
+            {
+                releases.push(ev.a);
+            }
+        }
+        releases
+    }
+
+    /// Removes queued events for an unmapped window and returns any deduplicated modifier key-up
+    /// evdev codes (held for that window or queued for it, excluding modifiers still held by a
+    /// surviving window) so global Win32 modifier state never sticks when a window closes.
+    pub fn take_window_modifier_releases(&mut self, local_win_id: u32) -> Vec<u32> {
+        let mut candidates = Vec::new();
+        self.dispatched_mods.retain(|&(wid, code)| {
+            if wid == local_win_id {
+                if !candidates.contains(&code) {
+                    candidates.push(code);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.queue.retain(|ev| {
+            if ev.local_win_id == local_win_id {
+                if ev.kind == EV_KEY
+                    && ev.b == 0
+                    && is_modifier_evdev_key(ev.a)
+                    && !candidates.contains(&ev.a)
+                {
+                    candidates.push(ev.a);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        candidates.retain(|code| !self.dispatched_mods.iter().any(|&(_, c)| c == *code));
+        candidates
+    }
+
+    pub fn push(&mut self, ev: QueuedWinEvent) {
+        // Coalesce adjacent redundant `[Mod UP, same Mod DOWN]` on the same window.
+        if ev.kind == EV_KEY
+            && ev.b != 0
+            && is_modifier_evdev_key(ev.a)
+            && let Some(back) = self.queue.back()
+            && back.kind == EV_KEY
+            && back.a == ev.a
+            && back.b == 0
+            && back.local_win_id == ev.local_win_id
+            && back.host_token == ev.host_token
+        {
+            self.queue.pop_back();
+            return;
+        }
+        // Coalesce consecutive pointer moves on the same window.
+        if ev.kind == EV_MOTION
+            && let Some(back) = self.queue.back_mut()
+            && back.kind == EV_MOTION
+            && back.local_win_id == ev.local_win_id
+            && back.host_token == ev.host_token
+        {
+            *back = ev;
+            return;
+        }
+        if self.queue.len() >= MAX_QUEUED_WIN_EVENTS {
+            if let Some(pos) = self.queue.iter().position(|e| e.kind == EV_MOTION) {
+                self.queue.remove(pos);
+            } else if let Some(pos) = self
+                .queue
+                .iter()
+                .position(|e| !(e.kind == EV_KEY && e.b == 0 && is_modifier_evdev_key(e.a)))
+            {
+                self.queue.remove(pos);
+            } else {
+                self.queue.pop_front();
+            }
+        }
+        self.queue.push_back(ev);
+    }
+
+    /// Pops one tick's ordered batch (at most `max_events`), yielding before any modifier state
+    /// transition that follows non-modifier keys in the same tick, before cross-window key target
+    /// switches, or before non-key events after key injections.
+    pub fn pop_tick_batch(&mut self, max_events: usize) -> Vec<QueuedWinEvent> {
+        let limit = max_events.max(1);
+        let mut out = Vec::new();
+        let mut dispatched_non_mod_key = false;
+        let mut dispatched_any_key = false;
+        let mut dispatched_non_key = false;
+        let mut key_target: Option<(u32, u64)> = None;
+
+        while out.len() < limit {
+            let Some(&next) = self.queue.front() else {
+                break;
+            };
+            if next.kind == EV_KEY {
+                if dispatched_non_key {
+                    break;
+                }
+                let target = (next.local_win_id, next.host_token);
+                if let Some(prev_target) = key_target
+                    && prev_target != target
+                {
+                    break;
+                }
+                let is_mod = is_modifier_evdev_key(next.a);
+                if is_mod && dispatched_non_mod_key {
+                    break;
+                }
+                let ev = self.queue.pop_front().unwrap();
+                key_target = Some(target);
+                dispatched_any_key = true;
+                if is_mod {
+                    if ev.b != 0 {
+                        if !self.dispatched_mods.contains(&(ev.local_win_id, ev.a)) {
+                            self.dispatched_mods.push((ev.local_win_id, ev.a));
+                        }
+                    } else {
+                        self.dispatched_mods
+                            .retain(|&(wid, c)| !(wid == ev.local_win_id && c == ev.a));
+                    }
+                } else {
+                    dispatched_non_mod_key = true;
+                }
+                out.push(ev);
+            } else {
+                if dispatched_any_key {
+                    break;
+                }
+                dispatched_non_key = true;
+                out.push(self.queue.pop_front().unwrap());
+            }
+        }
+        out
+    }
 }
 
 /// Appends `line` (ensuring a trailing `\n`) to `existing` while keeping the resulting byte count

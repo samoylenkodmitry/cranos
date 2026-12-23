@@ -3,9 +3,10 @@ use std::time::{Duration, Instant};
 
 use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
 use cranos_win_agent::proto::{
-    AgentCliOptions, DEFAULT_AGENT_ADDR, FrameEncoding, HostFrame, HostFrameDecoder,
-    MAX_PIXEL_PAYLOAD, WIN_FRAME_PREFIX_BYTES, WIN32_MOUSEEVENTF_HWHEEL, WIN32_MOUSEEVENTF_WHEEL,
-    append_bounded_log, downsample_bgra_box2x2, encode_rle_bgra, fnv1a_64,
+    AgentCliOptions, DEFAULT_AGENT_ADDR, DEFAULT_EVENT_BATCH_LIMIT, EV_BUTTON, EV_FOCUS, EV_KEY,
+    EV_MOTION, FrameEncoding, HostFrame, HostFrameDecoder, MAX_PIXEL_PAYLOAD, QueuedWinEvent,
+    WIN_FRAME_PREFIX_BYTES, WIN32_MOUSEEVENTF_HWHEEL, WIN32_MOUSEEVENTF_WHEEL, WinEventQueue,
+    append_bounded_log, downsample_bgra_box2x2, encode_rle_bgra, fnv1a_64, is_modifier_evdev_key,
     map_motion_to_window_offset, parse_cli_args, select_wire_frame, should_refocus_before_key,
     translate_wheel_event,
 };
@@ -301,4 +302,189 @@ fn cli_args_and_bounded_log_behave_deterministically() {
     assert!(utf8_tail.len() <= 10);
     assert!(utf8_tail.ends_with('\n'));
     assert_eq!(append_bounded_log("abc\n", "def", 0), "");
+}
+
+#[test]
+fn win_event_queue_coalesces_shift_flaps_and_paces_modifier_transitions() {
+    let key_ev = |win: u32, tok: u64, code: u32, down: bool| QueuedWinEvent {
+        kind: EV_KEY,
+        a: code,
+        b: u32::from(down),
+        local_win_id: win,
+        host_token: tok,
+    };
+
+    // Simulate the full 108-event wire burst for "HELLO FROM CRANOS WIN11 AGENT!" where each
+    // shifted character arrives wrapped in individual Shift(42) down/up events.
+    let mut q = WinEventQueue::new();
+    let mut push_text = |text: &str| {
+        for ch in text.chars() {
+            let (code, shifted) = match ch {
+                'H' => (35, true),
+                'E' => (18, true),
+                'L' => (38, true),
+                'O' => (24, true),
+                'F' => (33, true),
+                'R' => (19, true),
+                'M' => (50, true),
+                'C' => (46, true),
+                'A' => (30, true),
+                'N' => (49, true),
+                'S' => (31, true),
+                'W' => (17, true),
+                'I' => (23, true),
+                'G' => (34, true),
+                'T' => (20, true),
+                '!' => (2, true),
+                '1' => (2, false),
+                ' ' => (57, false),
+                _ => panic!("unexpected char {ch}"),
+            };
+            if shifted {
+                q.push(key_ev(1, 77, 42, true));
+            }
+            q.push(key_ev(1, 77, code, true));
+            q.push(key_ev(1, 77, code, false));
+            if shifted {
+                q.push(key_ev(1, 77, 42, false));
+            }
+        }
+    };
+    push_text("HELLO FROM CRANOS WIN11 AGENT!");
+
+    // Collect every tick batch and replay a strict synchronous keyboard state machine.
+    let mut batches = Vec::new();
+    while !q.is_empty() {
+        let b = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+        assert!(!b.is_empty());
+        batches.push(b);
+    }
+
+    // Every single shifted run (HELLO, FROM, CRANOS, WIN, AGENT!) holds Shift cleanly across the
+    // whole word (5 Shift downs total instead of 24 rapid flaps!), and NO batch ever injects a
+    // modifier transition after non-modifier keys in the same tick.
+    let mut shift_down = false;
+    let mut shift_presses = 0usize;
+    let mut reconstructed = String::new();
+    for batch in &batches {
+        let mut saw_non_mod = false;
+        for ev in batch {
+            assert_eq!(ev.kind, EV_KEY);
+            if is_modifier_evdev_key(ev.a) {
+                assert!(
+                    !saw_non_mod,
+                    "modifier transition raced after non-modifier key in same tick: {batch:?}"
+                );
+                if ev.a == 42 {
+                    shift_down = ev.b != 0;
+                    if shift_down {
+                        shift_presses += 1;
+                    }
+                }
+            } else {
+                saw_non_mod = true;
+                if ev.b != 0 {
+                    let ch = match (ev.a, shift_down) {
+                        (35, true) => 'H',
+                        (18, true) => 'E',
+                        (38, true) => 'L',
+                        (24, true) => 'O',
+                        (33, true) => 'F',
+                        (19, true) => 'R',
+                        (50, true) => 'M',
+                        (46, true) => 'C',
+                        (30, true) => 'A',
+                        (49, true) => 'N',
+                        (31, true) => 'S',
+                        (17, true) => 'W',
+                        (23, true) => 'I',
+                        (34, true) => 'G',
+                        (20, true) => 'T',
+                        (2, true) => '!',
+                        (2, false) => '1',
+                        (57, false) => ' ',
+                        other => panic!("unexpected key/shift state: {other:?}"),
+                    };
+                    reconstructed.push(ch);
+                }
+            }
+        }
+    }
+    assert_eq!(reconstructed, "HELLO FROM CRANOS WIN11 AGENT!");
+    assert!(!shift_down, "Shift must end cleanly released");
+    assert_eq!(shift_presses, 5);
+
+    // Ctrl+N chord: Ctrl DOWN + N DOWN + N UP in tick 1, Ctrl UP in tick 2.
+    q.push(key_ev(1, 77, 29, true));
+    q.push(key_ev(1, 77, 49, true));
+    q.push(key_ev(1, 77, 49, false));
+    q.push(key_ev(1, 77, 29, false));
+    let t1 = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    let t2 = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    assert_eq!(t1.len(), 3);
+    assert_eq!(t2.len(), 1);
+    assert_eq!((t2[0].a, t2[0].b), (29, 0));
+
+    // Never coalesce across different windows, never reorder pointer/focus events past keys,
+    // and purge cleanly when a window unmaps.
+    q.push(QueuedWinEvent {
+        kind: EV_MOTION,
+        a: 10,
+        b: 20,
+        local_win_id: 1,
+        host_token: 77,
+    });
+    q.push(QueuedWinEvent {
+        kind: EV_MOTION,
+        a: 15,
+        b: 25,
+        local_win_id: 1,
+        host_token: 77,
+    });
+    q.push(QueuedWinEvent {
+        kind: EV_BUTTON,
+        a: 1,
+        b: 1,
+        local_win_id: 1,
+        host_token: 77,
+    });
+    q.push(key_ev(1, 77, 42, false));
+    q.push(key_ev(2, 88, 42, true));
+    q.push(QueuedWinEvent {
+        kind: EV_FOCUS,
+        a: 1,
+        b: 0,
+        local_win_id: 2,
+        host_token: 88,
+    });
+    let b_mouse = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    assert_eq!(b_mouse.len(), 2); // coalesced motion + button before first key
+    assert_eq!((b_mouse[0].kind, b_mouse[0].a, b_mouse[0].b), (EV_MOTION, 15, 25));
+    assert_eq!(b_mouse[1].kind, EV_BUTTON);
+    let b_w1 = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    assert_eq!(b_w1.len(), 1);
+    assert_eq!((b_w1[0].local_win_id, b_w1[0].a, b_w1[0].b), (1, 42, 0));
+    // Removing window 2 returns no modifier release since its Shift was a key-down,
+    // while removing a window with pending Shift-up + Ctrl-up returns both deduplicated.
+    assert!(q.take_window_modifier_releases(2).is_empty());
+    assert!(q.is_empty());
+
+    q.push(key_ev(3, 99, 42, false));
+    q.push(key_ev(3, 99, 29, false));
+    q.push(key_ev(3, 99, 42, false));
+    q.push(key_ev(4, 100, 56, false));
+    assert_eq!(q.take_window_modifier_releases(3), vec![42, 29]);
+    assert_eq!(q.take_all_modifier_releases(), vec![56]);
+    assert!(q.is_empty());
+
+    // Mid-burst disconnect/unmap after Shift DOWN was already dispatched (before Shift UP arrives):
+    // must still release Shift so Win32 global modifier state never sticks!
+    q.push(key_ev(5, 101, 42, true));
+    q.push(key_ev(5, 101, 35, true));
+    let _ = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    assert_eq!(q.take_window_modifier_releases(5), vec![42]);
+
+    q.push(key_ev(6, 102, 29, true));
+    let _ = q.pop_tick_batch(DEFAULT_EVENT_BATCH_LIMIT);
+    assert_eq!(q.take_all_modifier_releases(), vec![29]);
 }

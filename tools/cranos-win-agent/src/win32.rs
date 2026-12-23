@@ -1188,6 +1188,13 @@ fn evdev_to_scancode(code: u32) -> Option<(WORD, bool)> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DispatchOutcome {
+    pub refocused: bool,
+    pub fg_before: u64,
+    pub send_input_err: Option<DWORD>,
+}
+
 pub fn dispatch_win_event(
     hwnd_raw: u64,
     kind: u16,
@@ -1195,7 +1202,8 @@ pub fn dispatch_win_event(
     b: u32,
     sent_w: u32,
     sent_h: u32,
-) {
+) -> DispatchOutcome {
+    let mut outcome = DispatchOutcome::default();
     let hwnd = hwnd_raw as usize as HWND;
     match kind {
         EV_CLOSE_REQUEST => unsafe {
@@ -1246,7 +1254,7 @@ pub fn dispatch_win_event(
                         MOUSEEVENTF_MIDDLEUP
                     }
                 }
-                _ => return,
+                _ => return outcome,
             };
             let inp = INPUT {
                 kind: INPUT_MOUSE,
@@ -1262,12 +1270,14 @@ pub fn dispatch_win_event(
                 },
             };
             unsafe {
-                let _ = SendInput(1, &inp, size_of::<INPUT>() as i32);
+                if SendInput(1, &inp, size_of::<INPUT>() as i32) == 0 {
+                    outcome.send_input_err = Some(GetLastError());
+                }
             }
         }
         EV_WHEEL => {
             let Some((dw_flags, delta)) = translate_wheel_event(a, b) else {
-                return;
+                return outcome;
             };
             let inp = INPUT {
                 kind: INPUT_MOUSE,
@@ -1283,7 +1293,9 @@ pub fn dispatch_win_event(
                 },
             };
             unsafe {
-                let _ = SendInput(1, &inp, size_of::<INPUT>() as i32);
+                if SendInput(1, &inp, size_of::<INPUT>() as i32) == 0 {
+                    outcome.send_input_err = Some(GetLastError());
+                }
             }
         }
         EV_KEY => {
@@ -1299,6 +1311,8 @@ pub fn dispatch_win_event(
                         (fg as usize as u64, fg_owner as usize as u64)
                     };
                     if should_refocus_before_key(hwnd_raw, fg_raw, fg_owner_raw, true) {
+                        outcome.refocused = true;
+                        outcome.fg_before = fg_raw;
                         focus_hwnd(hwnd);
                     }
                 }
@@ -1322,11 +1336,43 @@ pub fn dispatch_win_event(
                     },
                 };
                 unsafe {
-                    let _ = SendInput(1, &inp, size_of::<INPUT>() as i32);
+                    if SendInput(1, &inp, size_of::<INPUT>() as i32) == 0 {
+                        outcome.send_input_err = Some(GetLastError());
+                    }
                 }
             }
         }
         _ => {}
+    }
+    outcome
+}
+
+/// Releases any pending modifier evdev keys globally via `SendInput(KEYEVENTF_KEYUP)` without
+/// changing foreground focus (used when a window unmaps or the gateway disconnects mid-burst).
+pub fn release_modifier_keys(codes: &[u32]) {
+    for &code in codes {
+        let Some((scan, ext)) = evdev_to_scancode(code) else {
+            continue;
+        };
+        let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+        if ext {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let inp = INPUT {
+            kind: INPUT_KEYBOARD,
+            u: INPUT_UNION {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            let _ = SendInput(1, &inp, size_of::<INPUT>() as i32);
+        }
     }
 }
 

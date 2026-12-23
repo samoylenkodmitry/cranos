@@ -1,0 +1,89 @@
+// A program with much memory for the test of a close. Each page has values that depend on its number,
+// on a random number of this run and on the version of its block. The key F3 checks all pages, writes
+// the result into the home and then changes every seventh block. The result shows if the memory is
+// whole and if it belongs to the same run. Each letter counts as typed text.
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/random.h>
+#include <unistd.h>
+
+enum { PAGE = 4096, WORDS = PAGE / 8, BLOCK = 512 };
+
+static uint64_t run;
+static uint64_t *memory;
+static uint8_t *versions;
+static size_t pages;
+
+static uint64_t first(size_t page) {
+    return (run ^ (page + 1) * 0x9e3779b97f4a7c15u) + versions[page / BLOCK];
+}
+
+static void fill(size_t page) {
+    uint64_t value = first(page), *words = memory + page * WORDS;
+    for (int i = 0; i < WORDS; i++)
+        words[i] = value += 0xd1b54a32d192ed03u;
+}
+
+static int whole(size_t page) {
+    uint64_t value = first(page), *words = memory + page * WORDS, wrong = 0;
+    for (int i = 0; i < WORDS; i++)
+        wrong |= words[i] ^ (value += 0xd1b54a32d192ed03u);
+    return !wrong;
+}
+
+static int report(int checks, int keys, size_t bad) {
+    FILE *file = fopen("report.part", "w");
+    if (!file)
+        return 0;
+    fprintf(file, "run=%016llx checks=%d keys=%d pages=%zu bad=%zu\n", (unsigned long long)run, checks, keys,
+            pages, bad);
+    return !fclose(file) && !rename("report.part", "report");
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2 || getrandom(&run, sizeof(run), 0) != sizeof(run))
+        return 2;
+    pages = strtoul(argv[1], NULL, 10) * 256;
+    memory = mmap(NULL, pages * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    versions = calloc(pages / BLOCK + 1, 1);
+    if (memory == MAP_FAILED || !versions)
+        return 3;
+    for (size_t page = 0; page < pages; page++)
+        fill(page);
+    Display *display = XOpenDisplay(NULL);
+    if (!display)
+        return 4;
+    Window window = XCreateSimpleWindow(display, DefaultRootWindow(display), 0, 0, 1120, 700, 0, 0, 0x4080c0);
+    XSelectInput(display, window, KeyPressMask | StructureNotifyMask);
+    XMapWindow(display, window);
+    for (int checks = 0, keys = 0;;) {
+        XEvent event;
+        XNextEvent(display, &event);
+        if (event.type == MapNotify) {
+            XSetInputFocus(display, window, RevertToPointerRoot, CurrentTime);
+            if (!report(checks, keys, 0))
+                return 5;
+        } else if (event.type == KeyPress) {
+            KeySym key = XLookupKeysym(&event.xkey, 0);
+            if (key >= XK_a && key <= XK_z)
+                keys++;
+            if (key != XK_F3)
+                continue;
+            size_t bad = 0;
+            for (size_t page = 0; page < pages; page++)
+                bad += !whole(page);
+            if (!report(++checks, keys, bad))
+                return 5;
+            for (size_t block = checks % 7; block * BLOCK < pages; block += 7) {
+                versions[block]++;
+                for (size_t page = block * BLOCK; page < (block + 1) * BLOCK && page < pages; page++)
+                    fill(page);
+            }
+        }
+    }
+}

@@ -87,3 +87,77 @@ fn auto_guest_resources_scales_ram_and_vcpus_without_manual_knobs() {
     let single = auto_guest_resources(4usize << 30, 1, false, 0, 4);
     assert_eq!(single.vcpus, 1);
 }
+
+/// A guest as a list of its frames, the way its page table names them.
+struct Guest {
+    id: SparseVmId,
+    frames: Vec<u64>,
+}
+
+fn start(pool: &mut FramePool, id: u64, copy: &[u64], new: usize) -> Guest {
+    let id = SparseVmId(id);
+    let own = std::iter::repeat_with(|| pool.alloc_sparse_frame(id, 0).unwrap()).take(new);
+    Guest { id, frames: copy.iter().copied().chain(own).collect() }
+}
+
+/// The guest ends. The snapshot takes its memory over and needs no second memory.
+fn close(pool: &mut FramePool, guest: Guest) -> Vec<u64> {
+    let before = pool.used_bytes();
+    assert!(pool.keep_frames(guest.id, guest.frames.iter().copied()));
+    assert_eq!(pool.used_bytes(), before);
+    pool.release_all_sparse(guest.id);
+    guest.frames
+}
+
+#[test]
+fn a_snapshot_takes_the_memory_of_an_ended_guest() {
+    // The guest uses three of four frames. A copy would find no memory.
+    let mut pool = FramePool::new(1 << 32, 4 * FRAME_2M);
+    let guest = start(&mut pool, 1, &[], 3);
+    let id = guest.id;
+    let copy = close(&mut pool, guest);
+    assert_eq!(pool.sparse_bytes(), 3 * FRAME_2M);
+    assert!(!pool.free_sparse_frame(id, copy[0]), "the guest no longer owns the frame");
+    // A new guest gets none of the frames.
+    let other = pool.alloc_sparse_frame(SparseVmId(2), 0).unwrap();
+    assert!(!copy.contains(&other));
+    assert_eq!(pool.alloc_sparse_frame(SparseVmId(2), 0), None);
+    assert_eq!(pool.release_kept(copy.iter().copied()), 3);
+    assert_eq!(pool.release_kept(copy.iter().copied()), 0, "a second release frees nothing");
+    assert_eq!(pool.sparse_bytes(), FRAME_2M);
+}
+
+#[test]
+fn each_close_of_a_restored_guest_needs_the_same_memory() {
+    let mut pool = FramePool::new(1 << 32, 16 * FRAME_2M);
+    let first = start(&mut pool, 1, &[], 5);
+    let mut copy = close(&mut pool, first);
+    for id in 2..100 {
+        // The program changes the first two frames and reads the other ones.
+        let next = start(&mut pool, id, &copy[2..], 2);
+        let newer = close(&mut pool, next);
+        assert_eq!(pool.sparse_bytes(), 7 * FRAME_2M);
+        assert_eq!(pool.release_kept(copy.iter().copied()), 2);
+        assert_eq!(pool.sparse_bytes(), 5 * FRAME_2M, "close {id}");
+        copy = newer;
+    }
+    assert_eq!(pool.release_kept(copy.iter().copied()), 5);
+    assert_eq!(pool.model_limit_bytes(), 16 * FRAME_2M);
+}
+
+#[test]
+fn a_snapshot_takes_no_memory_of_anybody_else() {
+    let mut pool = FramePool::new(1 << 32, 8 * FRAME_2M);
+    let device = pool.reserve_contiguous(0, 2 * FRAME_2M).unwrap();
+    let guest = start(&mut pool, 1, &[], 2);
+    let other = start(&mut pool, 2, &[], 1);
+    let base = pool.base_hpa();
+    for foreign in [other.frames[0], base + device.offset() as u64, base, base - 1, base + 1, u64::MAX] {
+        let list = [guest.frames[0], foreign];
+        assert!(!pool.keep_frames(guest.id, list.into_iter()), "{foreign:#x}");
+    }
+    // Every refused call changed nothing.
+    assert_eq!(pool.release_kept(guest.frames.iter().copied()), 0);
+    assert_eq!(pool.release_all_sparse(guest.id), 2);
+    assert_eq!(pool.release_all_sparse(other.id), 1);
+}

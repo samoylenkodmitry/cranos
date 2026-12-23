@@ -55,6 +55,12 @@ impl Job {
         })
     }
 
+    /// The desktop core does other work until the disk answers.
+    pub fn without_wait(mut self) -> Self {
+        self.wait = 0;
+        self
+    }
+
     /// Returns the disk for the next request and the data of a read.
     pub fn poll(&mut self) -> Option<(OpenDisk, Result<Vec<u8>>)> {
         let start = cpu::now_nanos();

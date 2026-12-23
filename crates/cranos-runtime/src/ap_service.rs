@@ -52,6 +52,14 @@ impl ApBlkMailbox {
         self.state.load(Ordering::Acquire) == Self::ABORTED
     }
 
+    /// Returns `true` when [`Self::poll_result`] has a result.
+    pub fn has_reply(&self) -> bool {
+        matches!(
+            self.state.load(Ordering::Acquire),
+            Self::DONE_OK | Self::DONE_ERR | Self::ABORTED
+        )
+    }
+
     /// Called on the AP to transition `IDLE -> PENDING` after publishing request fields.
     /// Returns `false` if already aborted or busy.
     pub fn submit(&self) -> bool {

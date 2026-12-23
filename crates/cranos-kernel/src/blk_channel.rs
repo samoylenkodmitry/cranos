@@ -1,0 +1,163 @@
+//! A disk request on its way from a guest to the desktop core and back.
+//!
+//! The guest CPU leaves a request and continues. The desktop core works on it in its loop and
+//! leaves the reply. The request and the reply own their data, so a guest can end or reset its
+//! device at any time. The desktop core still finishes the request, because a volume must see the
+//! result of each write.
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+use cranos_runtime::ap_service::ApBlkMailbox;
+
+use crate::guest_volume::Volume;
+use crate::nvme::Job;
+use crate::svm_mmio::GuestDiskFile;
+use crate::sync::SpinMutex;
+
+/// The offset counts from the start of the disk of the guest.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Read(u64, usize),
+    /// The data can stay in the write cache of the drive until a flush.
+    Write(u64, Vec<u8>),
+    Flush,
+}
+
+pub type Reply = Result<Vec<u8>, ()>;
+
+/// Holds one request at a time.
+pub struct ApBlkChannel {
+    mailbox: ApBlkMailbox,
+    request: SpinMutex<Option<Request>>,
+    reply: SpinMutex<Vec<u8>>,
+    /// The desktop core holds this lock during each step.
+    job: SpinMutex<Option<Job>>,
+    failed: AtomicBool,
+}
+
+impl ApBlkChannel {
+    pub const fn new() -> Self {
+        Self {
+            mailbox: ApBlkMailbox::new(),
+            request: SpinMutex::new(None),
+            reply: SpinMutex::new(Vec::new()),
+            job: SpinMutex::new(None),
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    fn clear(&self) {
+        *self.job.lock() = None;
+        *self.request.lock() = None;
+        *self.reply.lock() = Vec::new();
+    }
+
+    /// Prepares the channel for a new guest.
+    pub fn reset(&self) {
+        self.clear();
+        self.failed.store(false, Ordering::Relaxed);
+        self.mailbox.reset();
+    }
+
+    /// Ends the current request and each later request of this guest with an error.
+    pub fn abort(&self) {
+        self.mailbox.abort();
+        self.clear();
+    }
+
+    /// The desktop core has work.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.mailbox.has_pending()
+    }
+
+    /// The guest can get a reply.
+    #[inline]
+    pub fn has_reply(&self) -> bool {
+        self.mailbox.has_reply()
+    }
+
+    /// The volume lost a write of the guest.
+    #[inline]
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Leaves a request. The caller takes the reply to the last request first.
+    pub fn submit(&self, request: Request) {
+        *self.request.lock() = Some(request);
+        // An aborted channel gives an error as its reply.
+        if self.mailbox.submit() {
+            crate::smp::wake_bsp();
+        }
+    }
+
+    /// Takes the reply. `None`: the request still runs.
+    pub fn take_reply(&self) -> Option<Reply> {
+        if !self.mailbox.has_reply() {
+            return None;
+        }
+        // The next request can use the channel after `poll_result`.
+        let data = core::mem::take(&mut *self.reply.lock());
+        Some(self.mailbox.poll_result()?.then_some(data).ok_or(()))
+    }
+
+    /// One step of the desktop core. `work` gets a new request once. Then it gets `None` until it
+    /// returns a reply. Returns `true` at the end of the request.
+    pub fn step(
+        &self,
+        work: impl FnOnce(Option<Request>, &mut Option<Job>) -> Option<Reply>,
+    ) -> bool {
+        if !self.mailbox.has_pending() {
+            return false;
+        }
+        let mut job = self.job.lock();
+        let request = self.request.lock().take();
+        let Some(reply) = work(request, &mut job) else {
+            return false;
+        };
+        *job = None;
+        let ok = reply.is_ok();
+        *self.reply.lock() = reply.unwrap_or_default();
+        self.mailbox.complete(ok)
+    }
+
+    /// Reads from the image of the guest.
+    pub fn service_once(&self, file: &mut GuestDiskFile) -> bool {
+        self.step(|request, _| {
+            let Some(Request::Read(offset, len)) = request else {
+                return Some(Err(()));
+            };
+            let mut data = alloc::vec![0; len];
+            let mut done = 0;
+            while done < len {
+                match file.read_at(offset + done as u64, &mut data[done..]) {
+                    Ok(0) | Err(_) => return Some(Err(())),
+                    Ok(n) => done += n,
+                }
+            }
+            Some(Ok(data))
+        })
+    }
+
+    /// Advances a request to the volume of the guest. The desktop core continues with its other
+    /// work between two calls.
+    pub fn service_volume_once(&self, volume: &mut Volume) -> bool {
+        self.step(|request, job| {
+            if let Some(request) = request {
+                *job = volume.start(request);
+            }
+            let reply = match job {
+                None => Err(()),
+                Some(job) => {
+                    let (disk, result) = job.poll()?;
+                    volume.finish(disk, result.is_ok());
+                    result.map_err(|_| ())
+                }
+            };
+            if volume.failed() {
+                self.failed.store(true, Ordering::Release);
+            }
+            Some(reply)
+        })
+    }
+}

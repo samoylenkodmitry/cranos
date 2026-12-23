@@ -9,6 +9,7 @@ import random
 import socket
 import struct
 import threading
+import time
 
 SECTOR = 512
 READ, WRITE, DISC, FLUSH = range(4)
@@ -28,6 +29,11 @@ class FaultDisk:
         self.newest = {}
         self.fail = set()
         self.powered = True
+        # Seconds before the answer to each request.
+        self.delay = 0
+        # No request gets an answer while this event is clear.
+        self.open = threading.Event()
+        self.open.set()
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(str(endpoint))
         self.server.listen(1)
@@ -108,6 +114,8 @@ class FaultDisk:
                 if kind == DISC:
                     return
                 data = take(length) if kind == WRITE else b""
+                time.sleep(self.delay)
+                self.open.wait()
                 error, payload = self._serve(kind, offset, length, data)
                 sock.sendall(struct.pack(">IIQ", 0x67446698, error, handle) + payload)
         except (EOFError, OSError, ValueError):

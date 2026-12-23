@@ -16,6 +16,9 @@ mod controller;
 #[path = "../../cranos-kernel/src/nvme/disk.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
 mod disk;
+#[path = "../../cranos-kernel/src/blk_channel.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
+mod blk_channel;
 #[path = "../../cranos-kernel/src/guest_volume.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
 mod guest_volume;
@@ -29,9 +32,10 @@ mod queue;
 #[path = "../../cranos-kernel/src/sync.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
 mod sync;
+use blk_channel::Request;
 use controller::NvmeController;
 use disk::{OpenDisk, read_bytes, read_bytes_phys, write_bytes};
-use guest_volume::{Request, Volume};
+use guest_volume::Volume;
 use job::Job;
 use queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
 
@@ -97,6 +101,17 @@ mod ext4 {
         }
         pub fn verified_nvme_extents(&self, _: u64) -> Result<(usize, usize, Vec<PhysicalExtent>)> {
             Err("path not found")
+        }
+    }
+}
+mod smp {
+    pub fn wake_bsp() {}
+}
+mod svm_mmio {
+    pub struct GuestDiskFile;
+    impl GuestDiskFile {
+        pub fn read_at(&mut self, _: u64, _: &mut [u8]) -> Result<usize, &'static str> {
+            Err("no image")
         }
     }
 }
@@ -795,7 +810,7 @@ fn a_job_copies_any_range_in_several_commands() {
     let ranges = vec![(4096, BOUNCE + 4096), (300, 1000)];
     let data: Vec<u8> = (0..BOUNCE + 5096).map(|i| (i % 251) as u8).collect();
     let before = device().disk.clone();
-    let (disk, result, _) = finish(Job::write(disk, ranges.clone(), &data));
+    let (disk, result, _) = finish(Job::write(disk, ranges.clone(), data.clone()));
     assert_eq!(result, Ok(vec![]));
     assert_eq!(device().commands, [1, 1, 2, 1]);
     assert!(device().disk == before, "the write needs no flush");
@@ -820,7 +835,7 @@ fn a_lost_command_of_a_guest_never_blocks_the_desktop() {
         device().hold = Some(opcode);
         let job = match opcode {
             2 => Job::read(disk, vec![(0, 4096)]),
-            1 => Job::write(disk, vec![(0, 4096)], &[9; 4096]),
+            1 => Job::write(disk, vec![(0, 4096)], vec![9; 4096]),
             _ => Job::flush(disk),
         };
         let (_, result, waited) = finish(job);
@@ -840,11 +855,11 @@ fn a_lost_command_of_a_guest_never_blocks_the_desktop() {
 fn a_stopped_guest_leaves_its_write_to_the_driver() {
     let _machine = boot();
     device().hold = Some(1);
-    let mut job = Job::write(OpenDisk::new(0).unwrap(), vec![(0, 4096)], &[9; 4096]);
+    let mut job = Job::write(OpenDisk::new(0).unwrap(), vec![(0, 4096)], vec![9; 4096]);
     assert!(job.poll().is_none());
     drop(job);
     // The next guest waits. The model checks the memory of the first write in this time.
-    let mut next = Job::write(OpenDisk::new(0).unwrap(), vec![(4096, 4096)], &[7; 4096]);
+    let mut next = Job::write(OpenDisk::new(0).unwrap(), vec![(4096, 4096)], vec![7; 4096]);
     assert!(next.poll().is_none());
     device().finish_held(0);
     let (disk, result, _) = finish(next);
@@ -856,7 +871,7 @@ fn a_stopped_guest_leaves_its_write_to_the_driver() {
 #[test]
 fn a_reset_after_the_write_of_a_guest_fails_its_flush() {
     let _machine = boot();
-    let mut job = Job::write(OpenDisk::new(0).unwrap(), vec![(0, 512)], &[9; 512]);
+    let mut job = Job::write(OpenDisk::new(0).unwrap(), vec![(0, 512)], vec![9; 512]);
     let (disk, result) = job.poll().unwrap();
     assert_eq!(result, Ok(vec![]));
     device().bar[7] |= 2;
@@ -869,7 +884,7 @@ fn a_reset_after_the_write_of_a_guest_fails_its_flush() {
 #[test]
 fn a_reset_before_the_guest_sees_the_end_of_its_write_fails_its_flush() {
     let _machine = boot();
-    let mut job = Job::write(OpenDisk::new(0).unwrap(), vec![(0, 512)], &[9; 512]);
+    let mut job = Job::write(OpenDisk::new(0).unwrap(), vec![(0, 512)], vec![9; 512]);
     // The device holds the write until the desktop looks away.
     device().hold = Some(1);
     assert!(job.poll().is_none());
@@ -900,7 +915,7 @@ const DATA: usize = 8192;
 /// The desktop runs a request of the guest to its end.
 fn guest_request(home: &mut Volume, request: Request) {
     let (disk, result, _) = finish(home.start(request).unwrap());
-    home.finish(disk, result.is_err());
+    home.finish(disk, result.is_ok());
     result.unwrap();
 }
 
@@ -937,7 +952,7 @@ fn close(home_volume: Volume) -> (u64, Result<(), &'static str>) {
 fn a_closed_volume_writes_its_data_before_a_new_program_gets_it() {
     let _machine = boot();
     let mut volume = home().unwrap();
-    guest_request(&mut volume, Request::Write(0, &[9; 4096]));
+    guest_request(&mut volume, Request::Write(0, vec![9; 4096]));
     assert_eq!(device().disk[DATA], 3);
     // The drive takes 40 ms for the flush.
     (device().hold, device().held_until) = (Some(0), device().now + 40 * MS);
@@ -952,7 +967,7 @@ fn a_closed_volume_writes_its_data_before_a_new_program_gets_it() {
 fn a_volume_without_new_data_needs_no_flush() {
     let _machine = boot();
     let mut volume = home().unwrap();
-    guest_request(&mut volume, Request::Write(0, &[9; 4096]));
+    guest_request(&mut volume, Request::Write(0, vec![9; 4096]));
     guest_request(&mut volume, Request::Flush);
     assert_eq!(close(volume), (0, Ok(())));
     assert_eq!(device().commands, [1, 0]);
@@ -970,12 +985,12 @@ fn a_volume_closes_during_a_lost_request() {
         let _machine = boot();
         let mut volume = home().unwrap();
         if earlier {
-            guest_request(&mut volume, Request::Write(0, &[9; 4096]));
+            guest_request(&mut volume, Request::Write(0, vec![9; 4096]));
         }
         device().hold = Some(opcode);
         let request = match opcode {
             2 => Request::Read(8192, 4096),
-            1 => Request::Write(4096, &[8; 4096]),
+            1 => Request::Write(4096, vec![8; 4096]),
             _ => Request::Flush,
         };
         let mut job = volume.start(request).unwrap();
@@ -988,7 +1003,7 @@ fn a_volume_closes_during_a_lost_request() {
         assert_eq!(device().resets, 1);
         wait_until(Health::Ready, 2_000);
         let mut volume = home().unwrap();
-        guest_request(&mut volume, Request::Write(0, &[5; 4096]));
+        guest_request(&mut volume, Request::Write(0, vec![5; 4096]));
         assert_eq!(close(volume).1, Ok(()));
         assert_eq!(device().disk[DATA], 5);
     }
@@ -1000,11 +1015,11 @@ fn a_volume_closes_during_a_slow_request() {
         for seconds in [1, 8, 20] {
             let _machine = boot();
             let mut volume = home().unwrap();
-            guest_request(&mut volume, Request::Write(0, &[9; 4096]));
+            guest_request(&mut volume, Request::Write(0, vec![9; 4096]));
             (device().hold, device().held_until) = (Some(opcode), device().now + seconds * 1000 * MS);
             let request = match opcode {
                 2 => Request::Read(8192, 4096),
-                1 => Request::Write(4096, &[8; 4096]),
+                1 => Request::Write(4096, vec![8; 4096]),
                 _ => Request::Flush,
             };
             let mut job = volume.start(request).unwrap();
@@ -1019,10 +1034,37 @@ fn a_volume_closes_during_a_slow_request() {
 }
 
 #[test]
+fn a_snapshot_saves_the_volume_without_blocking_the_desktop() {
+    for lost in [false, true] {
+        let _machine = boot();
+        let mut volume = home().unwrap();
+        guest_request(&mut volume, Request::Write(0, vec![9; 4096]));
+        let until = if lost { u64::MAX } else { device().now + 40 * MS };
+        (device().hold, device().held_until) = (Some(0), until);
+        let mut save = Box::pin(volume.save());
+        let fingerprint = loop {
+            let before = device().now;
+            let done = save.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            assert!(device().now - before <= 2 * MS, "a snapshot blocks the desktop");
+            if let Poll::Ready(fingerprint) = done {
+                break fingerprint;
+            }
+            background::poll();
+            device().now += MS;
+            device().tick();
+        };
+        drop(save);
+        assert_eq!(fingerprint.is_none(), lost);
+        assert_eq!(device().disk[DATA], if lost { 3 } else { 9 });
+        close(volume);
+    }
+}
+
+#[test]
 fn a_removed_disk_closes_its_volume() {
     let _machine = boot();
     let mut volume = home().unwrap();
-    guest_request(&mut volume, Request::Write(0, &[9; 4096]));
+    guest_request(&mut volume, Request::Write(0, vec![9; 4096]));
     device().unplug();
     let (waited, answer) = close(volume);
     assert!(waited < 2_000, "{waited} ms");

@@ -1,0 +1,570 @@
+//! Runs the block device of the kernel on the memory of a small guest and on a model of a disk.
+//! The test plays the guest CPU and the desktop core by turns.
+#![allow(dead_code)] // The kernel uses the rest.
+extern crate alloc;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+#[path = "../../cranos-kernel/src/blk_channel.rs"]
+mod blk_channel;
+#[path = "../../cranos-kernel/src/sync.rs"]
+mod sync;
+
+use blk_channel::{ApBlkChannel, Request};
+
+const SECTOR: usize = 512;
+const MIB: usize = 1 << 20;
+
+mod smp {
+    pub fn wake_bsp() {}
+}
+
+mod storage_bridge {
+    pub struct Parts(pub [super::ApBlkChannel; 2]);
+    impl Parts {
+        pub fn part(&self, slot: usize) -> Option<&super::ApBlkChannel> {
+            self.0.get(slot)
+        }
+    }
+    pub static STORAGE_PART_BLK_CHANNEL: Parts = Parts([const { super::ApBlkChannel::new() }; 2]);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    Start(&'static str),
+    End(&'static str),
+}
+use Event::{End, Start};
+
+#[derive(Default)]
+struct Drive {
+    data: Vec<u8>,
+    events: Vec<Event>,
+    /// No request gets an answer.
+    held: bool,
+    /// The results of the next requests.
+    errors: VecDeque<bool>,
+}
+
+mod nvme {
+    use super::*;
+
+    pub struct Job {
+        pub drive: Arc<Mutex<Drive>>,
+        pub request: Request,
+    }
+
+    impl Job {
+        pub fn poll(&mut self) -> Option<((), Result<Vec<u8>, &'static str>)> {
+            let mut drive = self.drive.lock().unwrap();
+            if drive.held {
+                return None;
+            }
+            drive.events.push(End(name(&self.request)));
+            if drive.errors.pop_front().unwrap_or(false) {
+                return Some(((), Err("no answer")));
+            }
+            let mut data = Vec::new();
+            match &self.request {
+                Request::Read(at, len) => data.extend(&drive.data[*at as usize..][..*len]),
+                Request::Write(at, src) => {
+                    drive.data[*at as usize..][..src.len()].copy_from_slice(src)
+                }
+                Request::Flush => {}
+            }
+            Some(((), Ok(data)))
+        }
+    }
+}
+
+fn name(request: &Request) -> &'static str {
+    match request {
+        Request::Read(..) => "read",
+        Request::Write(..) => "write",
+        Request::Flush => "flush",
+    }
+}
+
+mod guest_volume {
+    use super::*;
+
+    pub struct Volume {
+        pub len: u64,
+        pub drive: Arc<Mutex<Drive>>,
+        pub lost: bool,
+        pub changes: bool,
+    }
+
+    /// The same rules as in the kernel: a lost write ends all later writes and flushes.
+    impl Volume {
+        pub fn start(&mut self, request: Request) -> Option<nvme::Job> {
+            self.changes = !matches!(request, Request::Read(..));
+            if self.changes && self.lost {
+                return None;
+            }
+            self.drive.lock().unwrap().events.push(Start(name(&request)));
+            Some(nvme::Job { drive: self.drive.clone(), request })
+        }
+        pub fn finish(&mut self, _: (), ok: bool) {
+            self.lost |= self.changes && !ok;
+        }
+        pub fn failed(&self) -> bool {
+            self.lost
+        }
+        pub fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+            unreachable!("the guest CPU has no disk")
+        }
+        pub fn write(&mut self, _: u64, _: &[u8]) -> bool {
+            unreachable!("the guest CPU has no disk")
+        }
+        pub fn flush(&mut self) -> bool {
+            unreachable!("the guest CPU has no disk")
+        }
+    }
+}
+
+#[path = "."]
+mod svm_mmio {
+    use super::*;
+    use cranos_runtime::guest_mem::GuestMemTable;
+    use cranos_runtime::vm_snapshot::VirtioDevSnapshot;
+
+    #[path = "../../cranos-kernel/src/svm_mmio/blk.rs"]
+    mod blk;
+    #[path = "../../cranos-kernel/src/svm_mmio/device.rs"]
+    mod device;
+    pub use blk::BlkBacking;
+    use blk::{BlkDevice, Counters};
+
+    pub struct GuestDiskFile(pub Vec<u8>);
+    impl GuestDiskFile {
+        pub fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        /// A file can give less than the request asked.
+        pub fn read_at(&mut self, at: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
+            let len = dst.len().min(700);
+            dst[..len].copy_from_slice(&self.0[at as usize..][..len]);
+            Ok(len)
+        }
+    }
+
+    const TABLE: u64 = 0x1000;
+    const AVAILABLE: u64 = 0x2000;
+    const USED: u64 = 0x3000;
+    const HEADERS: u64 = 0x4000;
+    const STATUS: u64 = 0x5000;
+    pub const DATA: u64 = 0x10_0000;
+    const QUEUE: u16 = 32;
+
+    pub struct Guest<'a> {
+        device: BlkDevice<'a>,
+        counters: Counters,
+        mem: GuestMemTable,
+        ram: Box<[u64]>,
+        sent: u16,
+    }
+
+    impl<'a> Guest<'a> {
+        pub fn new(backing: BlkBacking<'a>) -> Self {
+            let mut ram: Box<[u64]> = vec![0; 16 * MIB / 8].into();
+            let mut guest = Self {
+                device: BlkDevice::new(backing, "disk"),
+                counters: Counters::default(),
+                mem: GuestMemTable::linear(ram.as_mut_ptr() as u64, ram.len() * 8),
+                ram,
+                sent: 0,
+            };
+            guest.open_queue();
+            guest
+        }
+
+        pub fn write32(&mut self, off: u32, val: u32) {
+            self.device.write32(off, val, &self.mem, &mut |_, _| {}, &mut self.counters);
+        }
+
+        /// The driver starts the device with an empty queue.
+        pub fn open_queue(&mut self) {
+            self.write32(0x070, 0);
+            for ring in [AVAILABLE, USED] {
+                unsafe { assert!(self.mem.write_u32(ring, 0)) };
+            }
+            self.sent = 0;
+            for (off, val) in [
+                (0x038, QUEUE as u32),
+                (0x080, TABLE as u32),
+                (0x090, AVAILABLE as u32),
+                (0x0A0, USED as u32),
+                (0x044, 1),
+                (0x070, 15),
+            ] {
+                self.write32(off, val);
+            }
+        }
+
+        /// Puts a request into the queue. It can hold one part of data at `DATA + at`.
+        pub fn put(&mut self, kind: u32, sector: u64, at: u64, len: usize) -> u16 {
+            let number = self.sent;
+            let (head, writable) = (number % (QUEUE / 4) * 4, if kind == 1 { 0 } else { 2 });
+            let header = HEADERS + number as u64 * 16;
+            unsafe {
+                assert!(self.mem.write_u32(header, kind) && self.mem.write_u64(header + 8, sector));
+                assert!(self.mem.write_u8(STATUS + number as u64, 0xFF));
+                let mut parts = vec![(header, 16, 0)];
+                if len > 0 {
+                    parts.push((DATA + at, len as u32, writable));
+                }
+                parts.push((STATUS + number as u64, 1, 2));
+                for (i, (addr, len, flags)) in parts.iter().enumerate() {
+                    let entry = TABLE + (head as u64 + i as u64) * 16;
+                    let more = u16::from(i + 1 < parts.len());
+                    assert!(self.mem.write_u64(entry, *addr) && self.mem.write_u32(entry + 8, *len));
+                    assert!(self.mem.write_u16(entry + 12, flags | more));
+                    assert!(self.mem.write_u16(entry + 14, head + i as u16 + 1));
+                }
+                let slot = AVAILABLE + 4 + (number % QUEUE) as u64 * 2;
+                assert!(self.mem.write_u16(slot, head));
+                self.sent += 1;
+                assert!(self.mem.write_u16(AVAILABLE + 2, self.sent));
+            }
+            number
+        }
+
+        pub fn notify(&mut self) {
+            self.write32(0x050, 0);
+        }
+
+        pub fn pump(&mut self, start: bool) -> bool {
+            unsafe { self.device.pump(start, &self.mem, &mut |_, _| {}, &mut self.counters) };
+            self.device.is_idle()
+        }
+
+        /// The status byte of a request. 0xFF: no answer yet.
+        pub fn status(&self, number: u16) -> u8 {
+            unsafe { self.mem.read_u8(STATUS + number as u64).unwrap() }
+        }
+
+        /// The number of answers in the used ring.
+        pub fn answers(&self) -> u16 {
+            unsafe { self.mem.read_u16(USED + 2).unwrap() }
+        }
+
+        /// The first descriptor and the length of an answer.
+        pub fn answer(&self, index: u16) -> (u32, u32) {
+            let slot = USED + 4 + index as u64 * 8;
+            unsafe { (self.mem.read_u32(slot).unwrap(), self.mem.read_u32(slot + 4).unwrap()) }
+        }
+
+        pub fn data(&self, at: u64, len: usize) -> Vec<u8> {
+            let mut data = vec![0; len];
+            unsafe { assert!(self.mem.read_bytes(DATA + at, &mut data)) };
+            data
+        }
+
+        pub fn set_data(&mut self, at: u64, data: &[u8]) {
+            unsafe { assert!(self.mem.write_bytes(DATA + at, data)) };
+        }
+
+        pub fn irq(&self) -> bool {
+            self.device.irq_pending()
+        }
+
+        pub fn counters(&self) -> (u32, u32, u32) {
+            (self.counters.reads, self.counters.writes, self.counters.rejected)
+        }
+
+        pub fn snapshot(&self) -> (VirtioDevSnapshot, Box<[u64]>, u16) {
+            (self.device.dev.snapshot(0), self.ram.clone(), self.sent)
+        }
+
+        pub fn restore(&mut self, state: &VirtioDevSnapshot, ram: &[u64], sent: u16) {
+            let bytes: Vec<u8> = ram.iter().flat_map(|word| word.to_ne_bytes()).collect();
+            unsafe { assert!(self.mem.write_bytes(0, &bytes)) };
+            self.device.restore(state);
+            self.sent = sent;
+        }
+    }
+}
+
+use guest_volume::Volume;
+use svm_mmio::{BlkBacking, Guest, GuestDiskFile};
+
+const READ: u32 = 0;
+const WRITE: u32 = 1;
+const FLUSH: u32 = 4;
+const GET_ID: u32 = 8;
+
+fn drive(len: usize) -> Arc<Mutex<Drive>> {
+    let data = (0..len).map(|i| (i / SECTOR + i) as u8).collect();
+    Arc::new(Mutex::new(Drive { data, ..Drive::default() }))
+}
+
+fn volume(drive: &Arc<Mutex<Drive>>) -> Volume {
+    let len = drive.lock().unwrap().data.len() as u64;
+    Volume { len, drive: drive.clone(), lost: false, changes: false }
+}
+
+fn proxy(channel: &ApBlkChannel, len: usize) -> BlkBacking<'_> {
+    BlkBacking::ApVolumeProxy { len: len as u64, channel }
+}
+
+/// The desktop core works until the disk has no request with an answer.
+fn work(channel: &ApBlkChannel, volume: &mut Volume, guest: &mut Guest) {
+    while channel.service_volume_once(volume) {
+        guest.pump(true);
+    }
+}
+
+#[test]
+fn the_guest_cpu_continues_while_its_request_runs() {
+    let (channel, drive) = (ApBlkChannel::new(), drive(MIB));
+    let mut volume = volume(&drive);
+    let mut guest = Guest::new(proxy(&channel, MIB));
+    drive.lock().unwrap().held = true;
+    let first = guest.put(READ, 3, 0, 4096);
+    guest.notify();
+    work(&channel, &mut volume, &mut guest);
+    // The second notification comes during the first request.
+    let second = guest.put(READ, 9, 8192, 512);
+    guest.notify();
+    work(&channel, &mut volume, &mut guest);
+    assert_eq!((guest.answers(), guest.irq()), (0, false));
+    assert_eq!((guest.status(first), guest.status(second)), (0xFF, 0xFF));
+
+    drive.lock().unwrap().held = false;
+    work(&channel, &mut volume, &mut guest);
+    assert_eq!((guest.answers(), guest.irq()), (2, true));
+    assert_eq!((guest.status(first), guest.status(second)), (0, 0));
+    assert_eq!((guest.answer(0), guest.answer(1)), ((0, 4097), (4, 513)));
+    let drive = drive.lock().unwrap();
+    assert_eq!(guest.data(0, 4096), drive.data[3 * SECTOR..][..4096]);
+    assert_eq!(guest.data(8192, 512), drive.data[9 * SECTOR..][..512]);
+    assert_eq!(drive.events, [Start("read"), End("read"), Start("read"), End("read")]);
+    assert_eq!(guest.counters(), (2, 0, 0));
+    assert!(!channel.has_pending() && !channel.has_reply());
+}
+
+#[test]
+fn a_flush_starts_after_the_end_of_each_earlier_write() {
+    let (channel, drive) = (ApBlkChannel::new(), drive(MIB));
+    let mut volume = volume(&drive);
+    let mut guest = Guest::new(proxy(&channel, MIB));
+    guest.set_data(0, &[7; 1024]);
+    for (kind, sector, len) in [(WRITE, 1, 512), (WRITE, 2, 1024), (FLUSH, 0, 0), (WRITE, 5, 512)] {
+        guest.put(kind, sector, 0, len);
+    }
+    guest.notify();
+    // The guest changes its memory. The disk still gets the first contents of the running write.
+    guest.set_data(0, &[8; 512]);
+    work(&channel, &mut volume, &mut guest);
+    assert_eq!(guest.answers(), 4);
+    let drive = drive.lock().unwrap();
+    let write = [Start("write"), End("write")];
+    let flush = [Start("flush"), End("flush")];
+    assert_eq!(drive.events, [write.clone(), write.clone(), flush, write].concat());
+    assert_eq!(drive.data[SECTOR..][..512], [7; 512]);
+}
+
+#[test]
+fn a_long_request_moves_in_steps() {
+    let len = 5 * MIB / 2;
+    let (channel, drive) = (ApBlkChannel::new(), drive(4 * MIB));
+    let mut volume = volume(&drive);
+    let mut guest = Guest::new(proxy(&channel, 4 * MIB));
+    let read = guest.put(READ, 1, 0, len);
+    guest.notify();
+    work(&channel, &mut volume, &mut guest);
+    assert_eq!((guest.answers(), guest.status(read), guest.answer(0)), (1, 0, (0, len as u32 + 1)));
+    assert_eq!(guest.data(0, len), drive.lock().unwrap().data[SECTOR..][..len]);
+    assert_eq!(drive.lock().unwrap().events.len(), 6);
+
+    // An error in the second step ends the request.
+    drive.lock().unwrap().errors = [false, true].into();
+    let read = guest.put(READ, 1, 0, len);
+    guest.notify();
+    work(&channel, &mut volume, &mut guest);
+    assert_eq!((guest.answers(), guest.status(read), guest.answer(1)), (2, 1, (4, 1)));
+    assert_eq!(drive.lock().unwrap().events.len(), 10);
+}
+
+#[test]
+fn a_device_reset_drops_the_answer_but_not_a_lost_write() {
+    let (channel, drive) = (ApBlkChannel::new(), drive(MIB));
+    let mut volume = volume(&drive);
+    let mut guest = Guest::new(proxy(&channel, MIB));
+    drive.lock().unwrap().held = true;
+    drive.lock().unwrap().errors = [true].into();
+    guest.put(WRITE, 0, 0, 512);
+    guest.notify();
+    work(&channel, &mut volume, &mut guest);
+    guest.open_queue();
+    // The new queue has other requests. The old one still runs.
+    let read = guest.put(READ, 4, 0, 512);
+    let flush = guest.put(FLUSH, 0, 0, 0);
+    guest.notify();
+    assert_eq!((guest.answers(), guest.status(read)), (0, 0xFF));
+
+    drive.lock().unwrap().held = false;
+    work(&channel, &mut volume, &mut guest);
+    assert_eq!(guest.answers(), 2, "the old request got an answer");
+    assert_eq!((guest.status(read), guest.status(flush)), (0, 1));
+    assert_eq!(guest.data(0, 512), drive.lock().unwrap().data[4 * SECTOR..][..512]);
+    assert!(channel.failed());
+}
+
+#[test]
+fn a_queue_without_entries_gets_no_answer() {
+    let (channel, drive) = (ApBlkChannel::new(), drive(MIB));
+    let mut volume = volume(&drive);
+    let mut guest = Guest::new(proxy(&channel, MIB));
+    guest.put(READ, 0, 0, 512);
+    guest.notify();
+    guest.write32(0x038, 0);
+    work(&channel, &mut volume, &mut guest);
+    assert!(guest.pump(true));
+    assert_eq!(guest.answers(), 0);
+}
+
+#[test]
+fn a_snapshot_holds_no_running_request() {
+    let (channel, drive) = (ApBlkChannel::new(), drive(MIB));
+    let mut volume = volume(&drive);
+    let mut guest = Guest::new(proxy(&channel, MIB));
+    let first = guest.put(READ, 1, 0, 512);
+    let second = guest.put(READ, 2, 4096, 512);
+    guest.notify();
+    assert!(!guest.pump(false));
+    assert!(channel.service_volume_once(&mut volume));
+    assert!(guest.pump(false));
+    assert_eq!((guest.status(first), guest.status(second)), (0, 0xFF));
+    assert!(!channel.has_pending(), "the second request started");
+
+    // The first guest continues after the snapshot. A copy starts from the snapshot.
+    let (state, ram, sent) = guest.snapshot();
+    let other = ApBlkChannel::new();
+    let mut copy = Guest::new(proxy(&other, MIB));
+    copy.restore(&state, &ram, sent);
+    for (channel, guest) in [(&channel, &mut guest), (&other, &mut copy)] {
+        guest.pump(true);
+        work(channel, &mut volume, guest);
+        assert_eq!((guest.answers(), guest.status(second)), (2, 0));
+        assert_eq!(guest.data(4096, 512), drive.lock().unwrap().data[2 * SECTOR..][..512]);
+    }
+}
+
+#[test]
+fn a_new_guest_never_gets_the_answer_of_the_old_one() {
+    let (channel, drive) = (ApBlkChannel::new(), drive(MIB));
+    let mut old = volume(&drive);
+    let mut guest = Guest::new(proxy(&channel, MIB));
+    drive.lock().unwrap().held = true;
+    let read = guest.put(READ, 1, 0, 512);
+    guest.notify();
+    work(&channel, &mut old, &mut guest);
+    // The guest ends while the disk works.
+    channel.abort();
+    assert!(guest.pump(true));
+    assert_eq!((guest.status(read), guest.data(0, 512)), (1, vec![0; 512]));
+    drive.lock().unwrap().held = false;
+    assert!(!channel.service_volume_once(&mut old));
+    let late = guest.put(READ, 1, 0, 512);
+    guest.notify();
+    assert_eq!(guest.status(late), 1);
+
+    channel.reset();
+    let mut volume = volume(&drive);
+    let mut next = Guest::new(proxy(&channel, MIB));
+    assert!(!channel.has_pending() && !channel.has_reply());
+    let read = next.put(READ, 6, 0, 512);
+    next.notify();
+    work(&channel, &mut volume, &mut next);
+    assert_eq!((next.answers(), next.status(read)), (1, 0));
+    assert_eq!(next.data(0, 512), drive.lock().unwrap().data[6 * SECTOR..][..512]);
+}
+
+#[test]
+fn a_partition_does_not_hold_another_one() {
+    let parts = &storage_bridge::STORAGE_PART_BLK_CHANNEL;
+    let (slow, fast) = (drive(MIB), drive(MIB));
+    let mut volumes = [volume(&slow), volume(&fast)];
+    let part = |slot| BlkBacking::StoragePartProxy { slot, len: MIB as u64, rw: slot == 0 };
+    let mut guests = [Guest::new(part(0)), Guest::new(part(1))];
+    slow.lock().unwrap().held = true;
+    for guest in &mut guests {
+        guest.put(READ, 1, 0, 512);
+        guest.notify();
+    }
+    for (slot, (volume, guest)) in volumes.iter_mut().zip(&mut guests).enumerate() {
+        work(parts.part(slot).unwrap(), volume, guest);
+    }
+    assert_eq!((guests[0].answers(), guests[1].answers()), (0, 1));
+    guests[1].open_queue();
+    slow.lock().unwrap().held = false;
+    work(parts.part(0).unwrap(), &mut volumes[0], &mut guests[0]);
+    assert_eq!((guests[0].answers(), guests[0].status(0)), (1, 0));
+
+    // A read-only partition has nothing to flush.
+    let write = guests[1].put(WRITE, 0, 0, 512);
+    let flush = guests[1].put(FLUSH, 0, 0, 0);
+    guests[1].notify();
+    assert_eq!((guests[1].status(write), guests[1].status(flush)), (2, 0));
+    assert!(!parts.part(1).unwrap().has_pending());
+}
+
+#[test]
+fn an_invalid_request_never_reaches_the_disk() {
+    let (channel, drive) = (ApBlkChannel::new(), drive(MIB));
+    let mut volume = volume(&drive);
+    let mut guest = Guest::new(proxy(&channel, MIB));
+    let sectors = (MIB / SECTOR) as u64;
+    for (kind, sector, at, len, status) in [
+        (READ, sectors, 0, 512, 1),
+        (READ, sectors - 1, 0, 1024, 1),
+        (READ, u64::MAX, 0, 512, 1),
+        (READ, 0, 0, 100, 1),
+        (WRITE, 0, 64 * MIB as u64, 512, 1),
+        (READ, 0, 0, 0, 2),
+        (77, 0, 0, 512, 2),
+    ] {
+        let request = guest.put(kind, sector, at, len);
+        guest.notify();
+        assert_eq!(guest.status(request), status, "{kind} {sector} {at} {len}");
+        assert_eq!(guest.answers(), request + 1);
+    }
+    work(&channel, &mut volume, &mut guest);
+    assert_eq!(drive.lock().unwrap().events, []);
+    assert_eq!(guest.counters(), (0, 0, 2));
+    guest.open_queue();
+    guest.put(GET_ID, 0, 0, 20);
+    guest.notify();
+    assert_eq!((guest.status(0), guest.data(0, 6), guest.answer(0)), (0, b"disk\0\0".to_vec(), (0, 6)));
+}
+
+#[test]
+fn a_disk_of_the_guest_cpu_answers_at_once() {
+    let image: Vec<u8> = (0..8192).map(|i| (i / 7) as u8).collect();
+    for backing in [BlkBacking::Slice(&image), BlkBacking::File(GuestDiskFile(image.clone()))] {
+        let mut guest = Guest::new(backing);
+        guest.put(READ, 1, 0, 4096);
+        guest.notify();
+        assert_eq!((guest.status(0), guest.answers()), (0, 1));
+        assert_eq!(guest.data(0, 4096), image[SECTOR..][..4096]);
+    }
+}
+
+#[test]
+fn a_guest_with_one_cpu_waits_for_the_desktop_core() {
+    let image: Vec<u8> = (0..8192).map(|i| (i / 7) as u8).collect();
+    let channel = ApBlkChannel::new();
+    let mut file = GuestDiskFile(image.clone());
+    std::thread::scope(|scope| {
+        scope.spawn(|| while !channel.service_once(&mut file) {});
+        let backing = BlkBacking::ApProxy { len: 8192, channel: &channel, waits: true };
+        let mut guest = Guest::new(backing);
+        guest.put(READ, 2, 0, 1024);
+        guest.notify();
+        assert_eq!((guest.status(0), guest.answers()), (0, 1));
+        assert_eq!(guest.data(0, 1024), image[2 * SECTOR..][..1024]);
+    });
+}

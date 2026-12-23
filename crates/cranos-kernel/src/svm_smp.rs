@@ -1142,15 +1142,54 @@ impl<'a> SmpShared<'a> {
     }
 
     fn wake_vcpu0(&self, sender_vcpu: u8, local_exits: &mut LocalExitCounts) {
-        if sender_vcpu != 0 {
-            if self.notify[0].polling.load(Ordering::SeqCst) {
-                local_exits.inc(ExitStat::IpiSkipped);
-            } else if let Some(slot_idx) = self.pooled_slot {
-                let _ = pool::wake_vm_vcpu(slot_idx, 0);
-            } else {
-                crate::smp::wake_ap(self.notify[0].host_apic_id.load(Ordering::Acquire));
+        if sender_vcpu != 0 && !self.wake_vcpu0_from_host() {
+            local_exits.inc(ExitStat::IpiSkipped);
+        }
+    }
+
+    /// Returns `false` when vCPU 0 polls and needs no interrupt.
+    fn wake_vcpu0_from_host(&self) -> bool {
+        if self.notify[0].polling.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(slot_idx) = self.pooled_slot {
+            let _ = pool::wake_vm_vcpu(slot_idx, 0);
+        } else {
+            crate::smp::wake_ap(self.notify[0].host_apic_id.load(Ordering::Acquire));
+        }
+        true
+    }
+
+    /// The desktop core finished a disk request that no CPU of the guest took yet.
+    fn has_blk_reply(&self) -> bool {
+        (match self.slot {
+            SmpSlot::App(i) => {
+                SMP_APP_BLK_CHANNELS[i].has_reply() || SMP_APP_VOL_CHANNELS[i].has_reply()
+            }
+            SmpSlot::GpuService => crate::svm::AP_GPU_BLK_CHANNEL.has_reply(),
+        }) || (self.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.has_reply())
+    }
+
+    /// See [`crate::svm_mmio::MmioBus::pump_blk`].
+    fn pump_blk(&self, dev: &mut SmpDevices<'_>, start: bool) -> bool {
+        let mut ensure_ram = |gpa: u64, len: usize| {
+            self.ensure_ram_mapped(gpa, len);
+        };
+        unsafe { dev.mmio_bus.pump_blk(start, &self.mem, &mut ensure_ram) }
+    }
+
+    /// The desktop core puts its reply into the memory of the guest and starts the next request.
+    /// A CPU of the guest can hold the devices. Then vCPU 0 does this work.
+    fn complete_blk(&self) {
+        if let Some(mut dev) = self.devices.try_lock() {
+            self.pump_blk(&mut dev, true);
+            let mut peek = dev.next_device_irq;
+            if pending_device_irq(&dev.mmio_bus, dev.pic_imr, &mut peek).is_none() {
+                return;
             }
         }
+        self.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
+        self.wake_vcpu0_from_host();
     }
 
     fn dispatch_icr(&self, sender: u8, action: IcrAction, local_exits: &mut LocalExitCounts) {
@@ -1929,6 +1968,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         || !crate::gpu_bridge::is_service_hypercall_active()
                         || crate::gpu_bridge::has_service_hypercall_wake());
                 let need_dev_poll = msi_pending
+                    || shared.has_blk_reply()
                     || (eventinj_free
                         && (gpu_ctrl_needs_poll
                             || shared
@@ -1938,6 +1978,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             || shared.vcpu0_dev_irq_hint.swap(false, Ordering::AcqRel)));
                 if need_dev_poll {
                 let mut dev = shared.devices.lock();
+                shared.pump_blk(&mut dev, true);
                 if msi_pending && let Some(pci) = dev.pci_rt.as_mut() {
                     let mut any_msi = false;
                     let x2apic_active = vlapic.is_x2apic();
@@ -2045,6 +2086,13 @@ pub(super) unsafe fn run_vcpu_slice(
                             arm_vintr(v, d.pic_vec_base, &mut vintr_armed, &mut vmcb_clean);
                         }
                     }
+                } else {
+                    // The guest gets another interrupt now. The disk interrupt follows it.
+                    let mut peek = dev.next_device_irq;
+                    if pending_device_irq(&dev.mmio_bus, dev.pic_imr, &mut peek).is_some() {
+                        shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
+                        arm_vintr(v, dev.pic_vec_base, &mut vintr_armed, &mut vmcb_clean);
+                    }
                 }
                 }
             }
@@ -2068,6 +2116,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                 && (((shared.direct_gpu || shared.gpu_service_ctrl)
                                     && crate::idt::has_gpu_msi_pending())
                                     || shared.vcpu0_dev_irq_hint.load(Ordering::Acquire)
+                                    || shared.has_blk_reply()
                                     || (shared.gpu_service_ctrl
                                         && (crate::gpu_bridge::is_service_stopping()
                                             || crate::gpu_bridge::service_vcpu0_needs_wake()))
@@ -3786,15 +3835,36 @@ pub(crate) struct SmpRunArgs<'a> {
     pub snapshot_restore: Option<(Arc<crate::vm_snapshot_host::LiveVmSnapshot>, SnapshotCookie)>,
 }
 
+/// One step of the desktop core for the disks of a guest. Returns `true` when a request ended.
+fn serve_disks(
+    slot_idx: usize,
+    shared: &SmpShared<'_>,
+    file: &mut Option<crate::svm_mmio::GuestDiskFile>,
+    volume: &mut Option<crate::guest_volume::Volume>,
+) -> bool {
+    let mut ended = file
+        .as_mut()
+        .is_some_and(|file| SMP_APP_BLK_CHANNELS[slot_idx].service_once(file));
+    ended |= volume
+        .as_mut()
+        .is_some_and(|volume| SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(volume));
+    ended |= shared.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.step();
+    if ended {
+        shared.complete_blk();
+    }
+    ended
+}
+
 /// Freezes pooled VM `slot_idx` and asynchronously drains any in-flight pooled VFS RPC before
 /// snapshot capture so other pooled VMs and desktop ticks continue running on BSP while waiting.
+/// Also saves the home of the guest and returns its fingerprint.
 async fn freeze_and_drain_pooled_vfs(
     slot_idx: usize,
     shared: &SmpShared<'_>,
     bsp_blk_file: &mut Option<crate::svm_mmio::GuestDiskFile>,
     bsp_vol: &mut Option<crate::guest_volume::Volume>,
     bsp_vfs: &mut Option<BspPendingVfs>,
-) -> FreezeVfsAction {
+) -> (FreezeVfsAction, u64) {
     pool::freeze_pooled_vm(slot_idx, || {
         if let Some(file) = bsp_blk_file.as_mut() {
             let _ = SMP_APP_BLK_CHANNELS[slot_idx].service_once(file);
@@ -3808,19 +3878,42 @@ async fn freeze_and_drain_pooled_vfs(
     });
 
     let drain_deadline = crate::cpu::now_nanos().saturating_add(16_000_000_000);
+    // A snapshot cannot hold a request that the disk works on. The other requests stay in the
+    // queue of the guest. vCPU 0 starts them after the snapshot.
+    shared.vcpu0_dev_irq_hint.store(true, Ordering::Release);
+    while !shared.pump_blk(&mut shared.devices.lock(), false) {
+        if crate::cpu::now_nanos() >= drain_deadline || shared.stop.load(Ordering::Acquire) {
+            return (FreezeVfsAction::DeclineSnapshot, 0);
+        }
+        if let Some(file) = bsp_blk_file.as_mut() {
+            let _ = SMP_APP_BLK_CHANNELS[slot_idx].service_once(file);
+        }
+        if let Some(vol) = bsp_vol.as_mut() {
+            let _ = SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(vol);
+        }
+        let _ = STORAGE_PART_BLK_CHANNEL.service_once();
+        cranos_runtime::checkpoint().await;
+    }
+    let home_write_seq = match bsp_vol {
+        Some(vol) => vol.save().await,
+        None => Some(0),
+    };
+    let Some(home_write_seq) = home_write_seq else {
+        return (FreezeVfsAction::DeclineSnapshot, 0);
+    };
     loop {
         let action = shared.pooled_vfs.lock().finish_for_freeze();
         match action {
             FreezeVfsAction::NeedDrain => {
                 if crate::cpu::now_nanos() >= drain_deadline || shared.stop.load(Ordering::Acquire)
                 {
-                    return FreezeVfsAction::DeclineSnapshot;
+                    return (FreezeVfsAction::DeclineSnapshot, 0);
                 }
                 let _ = STORAGE_PART_BLK_CHANNEL.service_once();
                 let _ = poll_pooled_vfs(slot_idx, shared, bsp_vfs);
                 cranos_runtime::checkpoint().await;
             }
-            other => return other,
+            other => return (other, home_write_seq),
         }
     }
 }
@@ -3832,12 +3925,13 @@ unsafe fn perform_pooled_snapshot_capture(
     slot_idx: usize,
     shared: &SmpShared<'_>,
     vcpus: &[UnsafeCell<VcpuExecContext>],
-    bsp_vol: &mut Option<crate::guest_volume::Volume>,
+    home_write_seq: u64,
     vfs_action: FreezeVfsAction,
     capture_cfg: Option<&SmpSnapshotCaptureCfg>,
     t0: u64,
 ) -> bool {
-    let mut resolved_vfs_wake_mask = 0u8;
+    // vCPU 0 looks at the queues of the disks again.
+    let mut resolved_vfs_wake_mask = 1u8;
     let vfs_ready = match vfs_action {
         FreezeVfsAction::ReadyToSnapshot => true,
         FreezeVfsAction::ApplyReply {
@@ -3864,7 +3958,7 @@ unsafe fn perform_pooled_snapshot_capture(
         FreezeVfsAction::NeedDrain | FreezeVfsAction::DeclineSnapshot => false,
     };
     if !vfs_ready {
-        crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: pending VFS did not drain");
+        crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: a file or disk request did not end");
         SMP_APP_SNAPSHOT_CMD[slot_idx].store(0, Ordering::Release);
         shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
         shared.snapshot_freeze.store(false, Ordering::Release);
@@ -3879,15 +3973,6 @@ unsafe fn perform_pooled_snapshot_capture(
     let cr3 = shared.snapshot_req_cr3.load(Ordering::Relaxed);
     let next_rip = shared.snapshot_req_next_rip.load(Ordering::Relaxed);
     let exit_after = (flags & SNAP_FLAG_EXIT_AFTER_CAPTURE) != 0;
-
-    // Flush saved home volume and read its ext4 superblock fingerprint while guest is frozen!
-    let home_write_seq = match bsp_vol.as_mut() {
-        Some(vol) => {
-            let _ = vol.flush();
-            vol.superblock_fingerprint()
-        }
-        None => 0,
-    };
 
     let host_tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let v0_tsc_off = vcpus
@@ -4358,7 +4443,7 @@ pub(crate) async fn run_smp_guest<'a>(
         while !shared.stop.load(Ordering::Acquire) {
             if shared.snapshot_freeze.load(Ordering::Acquire) {
                 let t0 = crate::cpu::now_nanos();
-                let vfs_action = freeze_and_drain_pooled_vfs(
+                let (vfs_action, home_write_seq) = freeze_and_drain_pooled_vfs(
                     slot_idx,
                     &shared,
                     &mut bsp_blk_file,
@@ -4371,7 +4456,7 @@ pub(crate) async fn run_smp_guest<'a>(
                         slot_idx,
                         &shared,
                         &vcpus,
-                        &mut bsp_vol,
+                        home_write_seq,
                         vfs_action,
                         capture_cfg.as_ref(),
                         t0,
@@ -4384,20 +4469,8 @@ pub(crate) async fn run_smp_guest<'a>(
             let batch_deadline = crate::cpu::now_nanos().saturating_add(2_000_000);
             let mut coalesce_until = 0u64;
             loop {
-                let mut did_work = false;
-                if let Some(ref mut file) = bsp_blk_file
-                    && SMP_APP_BLK_CHANNELS[slot_idx].service_once(file)
-                {
-                    did_work = true;
-                }
-                if let Some(ref mut vol) = bsp_vol
-                    && SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(vol)
-                {
-                    did_work = true;
-                }
-                if shared.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.service_once() {
-                    did_work = true;
-                }
+                let mut did_work =
+                    serve_disks(slot_idx, &shared, &mut bsp_blk_file, &mut bsp_vol);
                 if shared.proxy.service_once() {
                     did_work = true;
                 }
@@ -4516,6 +4589,7 @@ pub(crate) async fn run_smp_guest<'a>(
             SmpSlot::GpuService => {
                 if let Some(ref mut file) = bsp_blk_file {
                     while crate::svm::AP_GPU_BLK_CHANNEL.service_once(file) {
+                        shared.complete_blk();
                         if crate::cpu::now_nanos() >= batch_deadline {
                             break;
                         }
@@ -4535,20 +4609,7 @@ pub(crate) async fn run_smp_guest<'a>(
                 }
             }
             SmpSlot::App(i) => loop {
-                let mut did_work = false;
-                if let Some(ref mut file) = bsp_blk_file
-                    && SMP_APP_BLK_CHANNELS[i].service_once(file)
-                {
-                    did_work = true;
-                }
-                if let Some(ref mut vol) = bsp_vol
-                    && SMP_APP_VOL_CHANNELS[i].service_volume_once(vol)
-                {
-                    did_work = true;
-                }
-                if shared.storage_service_ctrl && STORAGE_PART_BLK_CHANNEL.service_once() {
-                    did_work = true;
-                }
+                let mut did_work = serve_disks(i, &shared, &mut bsp_blk_file, &mut bsp_vol);
                 if shared.proxy.service_once() {
                     did_work = true;
                 }

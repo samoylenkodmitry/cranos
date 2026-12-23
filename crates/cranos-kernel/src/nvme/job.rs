@@ -37,8 +37,7 @@ impl Job {
     }
 
     /// The data can stay in the write cache of the drive until a flush.
-    pub fn write(mut disk: OpenDisk, ranges: Vec<(u64, usize)>, data: &[u8]) -> Self {
-        let data = data.to_vec();
+    pub fn write(mut disk: OpenDisk, ranges: Vec<(u64, usize)>, data: Vec<u8>) -> Self {
         Self::new(async move {
             let result = write(&mut disk, &ranges, &data).await;
             (disk, result.map(|_| Vec::new()))

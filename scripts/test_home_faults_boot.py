@@ -69,7 +69,7 @@ report "saved=$n $error\"""",
 }
 
 
-def build_app_image(out, case):
+def build_app_image(out, programs, commands):
     with tempfile.TemporaryDirectory(prefix="cranos-home-", dir=out.parent) as directory:
         temp = Path(directory)
         tree = temp / "tree"
@@ -79,10 +79,11 @@ def build_app_image(out, case):
         subprocess.run(["cc", "-O2", str(source), "-o", temp / "vfs_ro"], check=True)
         image.binary(temp / "vfs_ro", "vfs_ro")
         image.write("etc/cran-vfs-ro-v1", "1\n")
-        for command in ("cmp", "dd", "head", "sleep", "sync", "tr", "yes"):
+        for command in commands:
             image.binary(f"/usr/bin/{command}")
-        image.write("apps/files.sh", PROGRAM % FAULTS[case])
-        (tree / "apps/files.sh").chmod(0o755)
+        for name, program in programs.items():
+            image.write(f"apps/{name}.sh", program)
+            (tree / f"apps/{name}.sh").chmod(0o755)
         files = sum(path.stat().st_size for path in tree.rglob("*") if path.is_file())
         with out.open("xb") as file:
             file.truncate((files + max(128 * MIB, files // 4)) // MIB * MIB + MIB)
@@ -145,16 +146,23 @@ class Test:
         return found
 
     def reports(self):
-        return re.findall(r"vm_log='REPORT (.*?) files ended with", self.log.read_text(errors="replace"))
+        return re.findall(r"vm_log='REPORT (.*?) \w+ ended with", self.log.read_text(errors="replace"))
 
-    def start(self):
+    def start(self, index=0):
         self.known = len(self.reports())
-        reply = self.post("/vr/menu/request", dict(action="run", id="cranos.open", subject="linux:0"))
+        # Only the first program has a saved home.
+        action = "cranos.open_temp" if index else "cranos.open"
+        reply = self.post("/vr/menu/request", dict(action="run", id=action, subject=f"linux:{index}"))
         assert "Starting" in reply["notice"], reply
 
-    def finish(self):
+    def report(self):
         line = self.wait("report of the guest", 60, lambda: self.reports()[self.known:])[0].strip()
+        self.known += 1
         print("  guest:", line, flush=True)
+        return line
+
+    def finish(self):
+        line = self.report()
         self.wait("end of the guest", 20, lambda: not self.get("/vm/window")["active"])
         return line
 
@@ -222,16 +230,27 @@ def boot(test):
     return saved
 
 
-def run(case, args, tmp):
+def build_disks(args, tmp, program, commands, own, **others):
+    """Builds the boot disk, the disk with the guest image and the optional disk of the home.
+
+    The other programs have no home.
+    """
     build_initrd(tmp / "CRANOSBL.CPO")
     build_storage_initrd(tmp / "STORAGE.CPO")
-    build_app_image(tmp / "homes.img", case)
+    build_app_image(tmp / "homes.img", {"files": program, **others}, commands)
     build_data_disk(tmp / "homes.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
-    home = create(tmp / "home.img", 128) if case == "own" else f"dir:{FOLDER}"
-    (tmp / "LINUX.CFG").write_text(f"homes files+home={home} Files\n")
+    home = create(tmp / "home.img", 128) if own else f"dir:{FOLDER}"
+    rows = [f"files+home={home} Files", *(f"{name} {name.title()}" for name in others)]
+    (tmp / "LINUX.CFG").write_text("".join(f"homes {row}\n" for row in rows))
     files = {name: tmp / name for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")}
     build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG,
                 extra_esp_files=[(name, str(path)) for name, path in files.items()])
+    return [args.efi, *files.values()]
+
+
+def run(case, args, tmp):
+    commands = ("cmp", "dd", "head", "sleep", "sync", "tr", "yes")
+    files = build_disks(args, tmp, PROGRAM % FAULTS[case], commands, case == "own")
     endpoint = tmp / "monitor"
     devices = ["-qmp", f"unix:{endpoint},server=on,wait=off"]
     disk = FaultDisk(tmp / "home.img", tmp / "home") if case == "own" else None
@@ -270,7 +289,7 @@ def run(case, args, tmp):
               memory_mib=8192, cpus=8)
     finally:
         shutil.copyfile(tmp / "serial.log", args.capture / f"{case}.log")
-    check_system_partition(image, [args.efi, *files.values()])
+    check_system_partition(image, files)
 
 
 CASES = {"own": own, "boot": boot}

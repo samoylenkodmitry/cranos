@@ -809,8 +809,8 @@ static struct wl_resource *sized_buffer(int width, int height) {
 }
 
 /* Sends a size request and returns the serial of its configure. */
-static uint32_t ask_size(struct surface_state *s, uint32_t number) {
-    const uint64_t resize = (5ULL << 48) | (960ULL << 24) | 640ULL;
+static uint32_t ask_size(struct surface_state *s, uint32_t number, uint32_t w, uint32_t h) {
+    const uint64_t resize = (5ULL << 48) | ((uint64_t)w << 24) | h;
     wm_v2_dispatch_event(&srv, resize, s->local_win_id, s->host_token, 1000,
                          CRANOS_STATE_ACTIVATED | (uint64_t)number << CRANOS_REQUEST_SHIFT);
     assert(s->is_activated && !s->is_maximized && !s->is_resizing);
@@ -839,7 +839,7 @@ static void check_v2_size_answers(void) {
 
     // An older desktop sends no number and rejects a picture with one.
     recorded_meta_count = 0;
-    uint32_t serial = ask_size(s, 0);
+    uint32_t serial = ask_size(s, 0, 960, 640);
     xdg_surface_ack(client, s->xdg_surface, serial);
     assert(recorded_meta_count == 1 && recorded_metas[0].op == CRANOS_META_OP_ACK_CONFIGURE &&
            recorded_metas[0].configure_serial == serial);
@@ -850,8 +850,8 @@ static void check_v2_size_answers(void) {
     shown_count = 0;
     commit(s, wide);
     commit(s, tall);
-    uint32_t older = ask_size(s, 7);
-    uint32_t newest = ask_size(s, 8);
+    uint32_t older = ask_size(s, 7, 960, 640);
+    uint32_t newest = ask_size(s, 8, 1, 1);
     xdg_surface_ack(client, s->xdg_surface, older);
     advance(VK_SUCCESS);
     assert(busy && shown_count == 1 && shown[0].geom_w == 2 && !shown[0].request);
@@ -864,7 +864,7 @@ static void check_v2_size_answers(void) {
 
     // The GPU drops the picture that answers the next request. The old picture on the screen
     // does not answer it. The next picture does.
-    serial = ask_size(s, 9);
+    serial = ask_size(s, 9, 2, 1);
     xdg_surface_ack(client, s->xdg_surface, serial);
     struct wl_resource *lost = sized_buffer(2, 1);
     ((struct dmabuf_buffer *)wl_resource_get_user_data(lost))->imported = 0;
@@ -880,23 +880,31 @@ static void check_v2_size_answers(void) {
     xdg_surface_ack(client, s->xdg_surface, srv.serial);
     assert(next_answer(s, wide) == 9);
 
-    // The serial of the guest wraps around between the request and its acknowledgement. A commit
-    // without a buffer answers with the picture on the screen.
+    // The program acknowledges first and draws later. The old picture is no answer.
+    serial = ask_size(s, 10, 1, 1);
+    xdg_surface_ack(client, s->xdg_surface, serial);
+    shown_count = 0;
+    surface_commit(client, s->resource);
+    assert(!shown_count);
+    assert(next_answer(s, start) == 10);
+
+    // The picture on the screen already has the requested size, and the program draws no other.
+    // The serial of the guest wraps around between this request and its acknowledgement.
     srv.serial = UINT32_MAX - 1;
-    ask_size(s, 10);
+    ask_size(s, 11, 1, 1);
     wm_v2_dispatch_event(&srv, focus | (1ULL << 24), s->local_win_id, s->host_token, 1000, 0);
     assert(srv.serial < 64);
     xdg_surface_ack(client, s->xdg_surface, srv.serial);
-    surface_commit(client, s->resource);
     shown_count = 0;
-    wm_v2_present_window(s);
-    assert(shown_count == 1 && shown[0].request == 10);
+    surface_commit(client, s->resource);
+    surface_commit(client, s->resource);
+    assert(shown_count == 1 && shown[0].request == 11);
 
     // A restored guest gets a new table of windows. An old number would answer a new request.
     present_cached_canvas(&srv);
     assert(shown_count >= 2 && !shown[shown_count - 1].request);
     assert(!next_answer(s, wide));
-    serial = ask_size(s, 10);
+    serial = ask_size(s, 10, 2, 1);
     xdg_surface_ack(client, s->xdg_surface, serial);
     assert(next_answer(s, wide) == 10);
 

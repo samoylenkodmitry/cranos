@@ -197,6 +197,7 @@ struct surface_state {
     /* Number of the last size request, and the serial of its first configure. An acknowledged
      * number stays with the commit, and each present names the number of its picture. */
     uint32_t request, request_serial, acked, queued_answer, answered;
+    int32_t shown_w, shown_h; /* Size of the last picture. */
     int32_t min_w, min_h, max_w, max_h;
     struct surface_state *toplevel_parent;
     char title[64];
@@ -1828,6 +1829,8 @@ static void wm_v2_present_window(struct surface_state *root) {
         oflags |= CRANOS_PRESENT_SHADOW_OUTER;
     pres.opaque_flags = oflags;
     pres.request = root->answered;
+    root->shown_w = gw;
+    root->shown_h = gh;
     touch_guest_pages(&pres, sizeof(pres));
 
     uint64_t rc = cranos_vmmcall(CRANOS_HC_WINDOW_PRESENT_V2, (uintptr_t)&pres, sizeof(pres), 0);
@@ -3492,15 +3495,20 @@ static void commit_geometry(struct surface_state *s) {
     }
 }
 
-/* An older picture can still wait for the GPU. It must not pass as the answer of this commit. */
-static void commit_answer(struct surface_state *s) {
+/* An older picture can still wait for the GPU. It must not pass as the answer of this commit.
+ * Returns 1 when the picture on the screen is the answer and has the requested size. The program
+ * may then draw no other picture, so this one goes to the desktop again. */
+static int commit_answer(struct surface_state *s) {
     struct readback *job = &s->server->transfer;
-    if (s->queued || s->has_pending_buffer)
+    if (s->queued || s->has_pending_buffer) {
         s->queued_answer = s->acked;
-    else if (job->surface == s)
+    } else if (job->surface == s) {
         job->answer = s->acked;
-    else
+    } else if (s->answered != s->acked) {
         s->answered = s->acked;
+        return s->shown_w == s->target_w && s->shown_h == s->target_h;
+    }
+    return 0;
 }
 
 static void surface_commit(struct wl_client *client, struct wl_resource *res) {
@@ -3512,7 +3520,6 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
         (void)drain_hypercall_input(srv);
 
     commit_geometry(s);
-    commit_answer(s);
     if ((s->xdg_toplevel || s->xdg_popup) && !s->configured)
         send_xdg_configure(s);
 
@@ -3536,7 +3543,7 @@ static void surface_commit(struct wl_client *client, struct wl_resource *res) {
     }
 
     int active = root == srv->focused_surface || popup_visible(srv, root);
-    int updated = 0;
+    int updated = commit_answer(s);
     if (s->has_pending_buffer) {
         output_forget(&srv->vk.output, s);
         struct wl_resource *buf = s->pending_buffer;

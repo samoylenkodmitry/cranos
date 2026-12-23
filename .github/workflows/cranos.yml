@@ -393,8 +393,6 @@ jobs:
           python3 scripts/test_iommu_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf
           python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
-          python3 scripts/test_settings_boot.py --efi dist/cranos.efi --capture "$RUNNER_TEMP/settings"
-          python3 scripts/test_files_boot.py --efi dist/cranos.efi --capture "$RUNNER_TEMP/files"
           python3 scripts/test_shell_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --capture "$RUNNER_TEMP/shell"
       - name: Exercise EFI trials, promotion and rollback

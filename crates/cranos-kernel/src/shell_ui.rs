@@ -66,7 +66,7 @@ pub fn open_settings(shared: &Shared, tab: SystemTab) -> impl Fn() + 'static {
     let shared = Rc::clone(shared);
     move || {
         let mut s = shared.borrow_mut();
-        s.system_tab = tab;
+        crate::system_ui::select_tab(&mut s, tab);
         s.actions.push(UiAction::WinOpen(AppId::Triage));
         s.desktop.close_popovers();
         s.notify();

@@ -61,6 +61,29 @@ impl SystemTab {
     }
 }
 
+||||||| 451e7cf
+
+/// Shows one page of System Settings and starts the reads that the page needs.
+pub fn select_tab(s: &mut UiShared, tab: SystemTab) {
+    s.system_tab = tab;
+    let page_of_input = match s.desktop.active_input {
+        InputTarget::WifiSsid | InputTarget::WifiPassphrase => Some(SystemTab::Network),
+        InputTarget::ContainerLabel => Some(SystemTab::Storage),
+        InputTarget::InstallerQuery => Some(SystemTab::Installer),
+        _ => None,
+    };
+    if page_of_input.is_some_and(|page| page != tab) {
+        s.desktop.active_input = InputTarget::None;
+    }
+    match tab {
+        SystemTab::Storage => s.actions.push(UiAction::RefreshStorage),
+        SystemTab::Apps => s.actions.push(UiAction::RefreshApps),
+        SystemTab::Displays => s.actions.push(UiAction::RefreshDisplays),
+        SystemTab::Triage if s.triage_report.is_empty() => s.actions.push(UiAction::RefreshTriage),
+        _ => {}
+    }
+}
+
 #[derive(Clone)]
 pub struct SystemViewProps {
     pub tab: SystemTab,
@@ -152,35 +175,7 @@ pub fn SystemWindowView(
                                 let st = Rc::clone(&s_tabs);
                                 DeChip(String::from(label), tab == t, accent_cyan, move || {
                                     let mut sh = st.borrow_mut();
-                                    sh.system_tab = t;
-                                    if t != SystemTab::Network
-                                        && matches!(
-                                            sh.desktop.active_input,
-                                            InputTarget::WifiSsid | InputTarget::WifiPassphrase
-                                        )
-                                    {
-                                        sh.desktop.active_input = InputTarget::None;
-                                    }
-                                    if t != SystemTab::Storage
-                                        && sh.desktop.active_input == InputTarget::ContainerLabel
-                                    {
-                                        sh.desktop.active_input = InputTarget::None;
-                                    }
-                                    if t != SystemTab::Installer
-                                        && sh.desktop.active_input == InputTarget::InstallerQuery
-                                    {
-                                        sh.desktop.active_input = InputTarget::None;
-                                    }
-                                    if t == SystemTab::Storage {
-                                        sh.actions.push(UiAction::RefreshStorage);
-                                    } else if t == SystemTab::Apps {
-                                        sh.actions.push(UiAction::RefreshApps);
-                                    } else if t == SystemTab::Displays {
-                                        sh.actions.push(UiAction::RefreshDisplays);
-                                    } else if t == SystemTab::Triage && sh.triage_report.is_empty()
-                                    {
-                                        sh.actions.push(UiAction::RefreshTriage);
-                                    }
+                                    select_tab(&mut sh, t);
                                     sh.notify();
                                 });
                             }

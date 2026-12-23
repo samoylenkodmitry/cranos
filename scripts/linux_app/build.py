@@ -16,6 +16,11 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import program_icon
+
 MAX_CATALOG_ENTRIES = 32
 MAX_CATALOG_BYTES = 8192
 DEFAULT_XKB_SPEC = (
@@ -585,6 +590,7 @@ ctl.!default {
             raise ValueError("The Wine image needs the guest UID 1000 for its overlay files")
         self.module(release, "overlay")
         self.binary("/usr/bin/wine")
+        self.icon("wine", "wine")
         self.takes_files("wine", ())
         self.binary(wineserver or "/usr/bin/wineserver", "usr/bin/wineserver")
         for lib in ("libXext.so.6", "libXi.so.6", "libXcursor.so.1", "libXfixes.so.3", "libXrandr.so.2",
@@ -611,6 +617,7 @@ ctl.!default {
             for game in games:
                 install_game(game, client)
             self.put(HERE / "steam.sh", "apps/steam.sh")
+            self.icon("steam", "steam")
             self.write("apps/steam.x11", "")
 
     def module(self, release, name):
@@ -665,8 +672,15 @@ ctl.!default {
         if url:
             self.write("url", url + "\n")
 
+    def icon(self, program, name):
+        """Add the picture that the dock and the launcher show for a program."""
+        picture = program_icon.picture(name, self.sysroot or Path("/"))
+        if picture:
+            self.target(f"apps/{program}.icon").write_bytes(picture)
+
     def browser(self, book, article):
         self.put(HERE / "chrome.sh", "apps/chrome.sh")
+        self.icon("chrome", "/opt/google/chrome/product_logo_128.png")
         self.takes_files("chrome", CHROME_TYPES)
         chrome = Path("/opt/google/chrome")
         self.binary(chrome / "chrome")

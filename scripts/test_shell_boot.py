@@ -544,13 +544,29 @@ def exercise_two_guests(client, log_path, capture):
 
     # 7. Close both running guests cleanly -> zero VM arena leaked. A close can wait two seconds
     #    for its snapshot, so request each close once and wait for that session to leave.
-    while (info := vm_win())["active"]:
-        closing = info["surface_id"]
-        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": closing})
+    def leaves(closing):
         end = time.monotonic() + 15
         while closing in surfaces(vm_win()):
             assert time.monotonic() < end, vm_win()
             time.sleep(0.05)
+
+    # The guest behind the closed one keeps the window.
+    d.post("/desktop", {"action": "open", "app": "guest"})
+    closing = vm_win()["surface_id"]
+    d.press(tag="window:close", owner="desktop:guest")
+    leaves(closing)
+    info = vm_win()
+    assert info["active"] and {info["surface_id"]} == {s1, s2} - {closing}, info
+    guest = next(w for w in d.get("/desktop")["windows"] if w["app"] == "guest")
+    assert guest["open"] and not guest["minimized"], guest
+    d.control(tag="window:close", owner="desktop:guest")
+    d.screen("guest-next")
+    print("PASS a closed guest leaves the window to the other one", flush=True)
+
+    while (info := vm_win())["active"]:
+        closing = info["surface_id"]
+        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": closing})
+        leaves(closing)
     # Without the snapshots, the launch below is a cold start.
     wait_released(d)
 

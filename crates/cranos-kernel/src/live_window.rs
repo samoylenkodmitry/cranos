@@ -2852,6 +2852,25 @@ pub fn close(surface: u64) {
     }
 }
 
+/// Closes a guest and shows the next one in the common window of the guests. Returns `false` when
+/// no other guest runs. A guest can need seconds for its end, so it leaves the window first.
+pub fn close_and_show_next(surface: u64) -> bool {
+    close(surface);
+    let mut ending: Vec<u64> = PENDING_CLOSES.lock().iter().map(|pending| pending.0).collect();
+    ending.push(surface);
+    let mut slot = windows();
+    let Some(next) = slot.items.iter().rposition(|w| !ending.contains(&w.channel.id.surface)) else {
+        return false;
+    };
+    slot.blur();
+    let mut next = slot.items.remove(next);
+    next.opening = true;
+    next.drawn = 0;
+    slot.items.push(next);
+    slot.menu = false;
+    true
+}
+
 /// Closes a live guest surface only if its generation-checked [`Binding`] is still active.
 pub fn close_binding(binding: Binding) -> bool {
     let target = windows()

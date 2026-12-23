@@ -3101,10 +3101,11 @@ fn kernel_main(
                             "close" => {
                                 if let Some(id) = app_opt {
                                     let mut s = shared.borrow_mut();
-                                    if id == desktop::AppId::Guest {
-                                        live_window::close(live_window::surface());
+                                    if id != desktop::AppId::Guest
+                                        || !live_window::close_and_show_next(live_window::surface())
+                                    {
+                                        s.desktop.close(id);
                                     }
-                                    s.desktop.close(id);
                                     s.notify();
                                 }
                             }
@@ -5750,9 +5751,11 @@ fn kernel_main(
                 }
                 UiAction::CloseGuest(surface) => {
                     if surface == live_window::surface() {
-                        live_window::close(surface);
+                        let others = live_window::close_and_show_next(surface);
                         let mut s = shared.borrow_mut();
-                        s.desktop.close(desktop::AppId::Guest);
+                        if !others {
+                            s.desktop.close(desktop::AppId::Guest);
+                        }
                         s.notify();
                     }
                 }

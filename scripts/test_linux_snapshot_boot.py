@@ -283,8 +283,9 @@ def main() -> None:
             assert "SNAP_CLONE_OK gen=1 " in c1["serial"], c1
             assert "url=https://www.google.com " in c1["serial"], c1
             assert "file=/grants/first.pdf " in c1["serial"], c1
-            # The saved memory has TZ from its own start. The desktop has UTC.
-            assert " zone=UTC+0000 " in c1["serial"], c1
+            # The saved memory has TZ from its own start. The desktop has UTC. A program with TZ of its
+            # own keeps this zone, because nobody can change the environment of a running program.
+            assert " zone=UTC+0000 kept=UTC+0000 kept_tz=OLD-0300 " in c1["serial"], c1
             assert "before=55aa55aa12345678 after=cafe000000000001" in c1["serial"], c1
             print(
                 f"[clone1] ok fork_us={c1['fork_us']} total_us={c1['total_us']} "
@@ -312,7 +313,7 @@ def main() -> None:
             assert "SNAP_CLONE_OK gen=2 " in c2["serial"], c2
             assert "url=https://example.org " in c2["serial"], c2
             assert "file=/grants/second.txt " in c2["serial"], c2
-            assert " zone=JST+0900 " in c2["serial"], c2
+            assert " zone=JST+0900 kept=JST+0900 kept_tz=OLD-0300 " in c2["serial"], c2
             assert "before=55aa55aa12345678 after=cafe000000000002" in c2["serial"], c2
             print(
                 f"[clone2] ok fork_us={c2['fork_us']} total_us={c2['total_us']} "
@@ -338,7 +339,7 @@ def main() -> None:
             assert "SNAP_CLONE_OK gen=3 " in c3["serial"], c3
             assert "url=https://www.google.com/search?q=cranos " in c3["serial"], c3
             assert "file=/grants/cold.bin " in c3["serial"], c3
-            assert " zone=JST+0900 " in c3["serial"], c3
+            assert " zone=JST+0900 kept=JST+0900 kept_tz=OLD-0300 " in c3["serial"], c3
             assert "before=55aa55aa12345678 after=cafe000000000003" in c3["serial"], c3
             print(
                 f"[clone3-disk] ok fork_us={c3['fork_us']} total_us={c3['total_us']} "

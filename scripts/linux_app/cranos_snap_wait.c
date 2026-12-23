@@ -177,18 +177,19 @@ static void apply_zone(const struct cranos_snap_cookie *c, int before_launch) {
         (void)mkdir(path, 0755);
         *slash = '/';
     }
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    /* A program from the saved memory can read both names now, so each change is one rename. */
+    static const char next[] = "/etc/zoneinfo/.next";
+    (void)unlink(next);
+    int fd = open(next, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0)
         return;
     ssize_t n = write(fd, zone->file, zone->file_len);
-    if (close(fd) != 0 || n != (ssize_t)zone->file_len)
+    if (close(fd) != 0 || n != (ssize_t)zone->file_len || rename(next, path) != 0)
         return;
-    if (before_launch) {
-        setenv("TZDIR", "/etc/zoneinfo", 1);
-        setenv("TZ", zone->name, 1);
+    setenv("TZDIR", "/etc/zoneinfo", 1);
+    setenv("TZ", zone->name, 1);
+    if (before_launch)
         return;
-    }
-    /* A running program must never see /etc without the link. */
     (void)unlink("/etc/.localtime");
     if (symlink(path, "/etc/.localtime") == 0 && rename("/etc/.localtime", "/etc/localtime") == 0) {
         unsetenv("TZ");
@@ -1112,6 +1113,45 @@ static int run_base_template(void) {
     return 127;
 }
 
+static void zone_now(char *zone, size_t size) {
+    time_t now = time(NULL);
+    struct tm *local = localtime(&now);
+    zone[0] = 0;
+    if (local)
+        (void)strftime(zone, size, "%Z%z", local);
+}
+
+/* A program of the test start that already runs at the save. Its answer comes after the wake. */
+struct kept_program {
+    int ask, answer;
+};
+
+static struct kept_program keep_program(const char *tz) {
+    struct kept_program kept = {-1, -1};
+    int ask[2], answer[2];
+    if (pipe(ask) != 0 || pipe(answer) != 0)
+        return kept;
+    if (fork() == 0) {
+        char zone[32], go;
+        if (tz)
+            setenv("TZ", tz, 1);
+        zone_now(zone, sizeof(zone));
+        if (read(ask[0], &go, 1) != 1)
+            _exit(1);
+        zone_now(zone, sizeof(zone));
+        _exit(write(answer[1], zone, sizeof(zone)) != sizeof(zone));
+    }
+    kept.ask = ask[1];
+    kept.answer = answer[0];
+    return kept;
+}
+
+static void ask_program(struct kept_program kept, char *zone, size_t size) {
+    zone[0] = 0;
+    if (write(kept.ask, "", 1) == 1 && read(kept.answer, zone, size) <= 0)
+        zone[0] = 0;
+}
+
 int main(int argc, char **argv) {
     int exit_after_capture = 0;
     int test_init = 0;
@@ -1177,7 +1217,10 @@ int main(int argc, char **argv) {
 
     /* Scratch page pre-populated before capture to prove per-clone CoW memory isolation. */
     uint64_t *scratch = NULL;
+    struct kept_program without_tz = {-1, -1}, with_tz = {-1, -1};
     if (test_init) {
+        without_tz = keep_program(NULL);
+        with_tz = keep_program("OLD+3");
         /* The zone of an older start. A wake must replace it. */
         setenv("TZ", "OLD+3", 1);
         if (posix_memalign((void **)&scratch, 4096, 4096) == 0 && scratch) {
@@ -1197,19 +1240,20 @@ int main(int argc, char **argv) {
             }
             struct timespec now_rt = {0, 0};
             (void)clock_gettime(CLOCK_REALTIME, &now_rt);
-            char zone[32] = "";
-            struct tm local;
-            tzset();
-            if (localtime_r(&now_rt.tv_sec, &local))
-                (void)strftime(zone, sizeof(zone), "%Z%z", &local);
-            char msg[1024];
+            char zone[32], kept[32], kept_tz[32];
+            zone_now(zone, sizeof(zone));
+            ask_program(without_tz, kept, sizeof(kept));
+            ask_program(with_tz, kept_tz, sizeof(kept_tz));
+            char msg[1152];
             snprintf(msg, sizeof(msg),
-                     "SNAP_CLONE_OK gen=%llu epoch=%llu rt=%lld rng0=%016llx zone=%s url=%s file=%s before=%016llx after=%016llx",
+                     "SNAP_CLONE_OK gen=%llu epoch=%llu rt=%lld rng0=%016llx zone=%s kept=%s kept_tz=%s url=%s file=%s before=%016llx after=%016llx",
                      (unsigned long long)cookie->restore_gen,
                      (unsigned long long)cookie->epoch_secs,
                      (long long)now_rt.tv_sec,
                      (unsigned long long)cookie->rng64[0],
                      zone,
+                     kept,
+                     kept_tz,
                      cookie->open_url,
                      cookie->open_file,
                      (unsigned long long)before,

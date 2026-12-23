@@ -2562,7 +2562,7 @@ fn kernel_main(
             defer_zims = false;
             let list = zim::discover(false);
             let mut s = shared.borrow_mut();
-            s.kiwix.status = format!("{} archive(s) found", list.len());
+            s.kiwix.status = format!("Found {}", ui_kit::counted(list.len(), "archive", "archives"));
             s.kiwix.catalog = list;
             s.notify();
         }
@@ -5320,7 +5320,7 @@ fn kernel_main(
                 UiAction::InstallerSearch => {
                     let q = shared.borrow().installer_query.clone();
                     let note = match app_installer::search_packages(&q) {
-                        Ok(hits) => format!("Found {} Arch/AUR package(s)", hits.len()),
+                        Ok(hits) => format!("Found {}", ui_kit::counted(hits.len(), "package", "packages")),
                         Err(e) => format!("Search error: {e}"),
                     };
                     let mut s = shared.borrow_mut();
@@ -5849,7 +5849,7 @@ fn kernel_main(
                     defer_zims = false;
                     let list = zim::discover(true);
                     let mut s = shared.borrow_mut();
-                    s.kiwix.status = format!("{} archive(s) found", list.len());
+                    s.kiwix.status = format!("Found {}", ui_kit::counted(list.len(), "archive", "archives"));
                     s.kiwix.catalog = list;
                     s.notify();
                 }
@@ -5867,8 +5867,8 @@ fn kernel_main(
                             Ok((hits, used, us)) => {
                                 let mut s = shared.borrow_mut();
                                 s.kiwix.status = format!(
-                                    "{} hit(s) in {}.{} ms ({})",
-                                    hits.len(),
+                                    "{} in {}.{} ms ({})",
+                                    ui_kit::counted(hits.len(), "match", "matches"),
                                     us / 1000,
                                     (us % 1000) / 100,
                                     used
@@ -6268,7 +6268,7 @@ fn kernel_main(
                             Ok((res, note)) => {
                                 let ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
                                 let mut s = shared.borrow_mut();
-                                s.web.status = format!("{} hit(s) in {} ms ({})", res.len(), ms, note);
+                                s.web.status = format!("{} in {ms} ms ({note})", ui_kit::counted(res.len(), "result", "results"));
                                 s.web.results = res;
                                 s.web.page_text.clear();
                                 s.scroll_app_to_top(desktop::AppId::Web);
@@ -6369,7 +6369,7 @@ fn kernel_main(
                     let (_, apps, _) = app_registry::refresh();
                     let mut s = shared.borrow_mut();
                     if tell {
-                        let found = format!("Found {} programs", apps.len());
+                        let found = format!("Found {}", ui_kit::counted(apps.len(), "program", "programs"));
                         s.desktop.show_toast(found, cpu::now_nanos());
                     }
                     s.notify();

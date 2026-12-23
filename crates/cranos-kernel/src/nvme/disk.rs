@@ -76,6 +76,14 @@ impl OpenDisk {
         self.client.check(epoch)
     }
 
+    pub(super) fn wrote(&mut self, epoch: Epoch) {
+        self.client.wrote(epoch);
+    }
+
+    pub(super) fn flushed(&mut self) {
+        self.client.flushed();
+    }
+
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
         self.check()?;
         read_bytes(self.index, offset, dst)
@@ -92,7 +100,7 @@ impl OpenDisk {
         if src.is_empty() {
             return Ok(());
         }
-        self.client.wrote(epoch(self.index)?);
+        self.wrote(epoch(self.index)?);
         let (controller, nsid, sector) = locate(self.index, offset, src.len() as u64)?;
         controller.write_bytes_bounce_noflush(nsid, sector, offset, src)
     }
@@ -102,7 +110,7 @@ impl OpenDisk {
         let (controller, nsid, _) = locate(self.index, 0, 0)?;
         controller.prepare_sync()?;
         controller.flush_ns(nsid)?;
-        self.client.flushed();
+        self.flushed();
         Ok(())
     }
 }

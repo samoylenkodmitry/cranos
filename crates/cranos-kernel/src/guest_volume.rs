@@ -3,6 +3,7 @@
 //! This path never formats media and never mutates host ext4 filesystem metadata.
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ext4;
@@ -205,6 +206,13 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
     out
 }
 
+/// A request of a guest. The offset counts from the start of the volume.
+pub enum Request<'a> {
+    Read(u64, usize),
+    Write(u64, &'a [u8]),
+    Flush,
+}
+
 pub struct Volume {
     backing: VolumeBacking,
     disk: nvme::OpenDisk,
@@ -268,70 +276,60 @@ impl Volume {
         })
     }
 
-    pub fn read(&mut self, offset: u64, dst: &mut [u8]) -> bool {
+    /// The ranges of the disk behind a range of the volume.
+    fn ranges(&self, offset: u64, len: usize) -> Option<Vec<(u64, usize)>> {
         match &self.backing {
-            VolumeBacking::Range(range) => {
-                let Some(off) = range.translate(offset, dst.len()) else {
-                    return false;
-                };
-                self.disk.read(off, dst).is_ok()
-            }
-            VolumeBacking::Extents(map) => {
-                let Some(slices) = map.translate_slices(offset, dst.len()) else {
-                    return false;
-                };
-                let mut pos = 0usize;
-                for (phys, chunk_len) in slices {
-                    if self.disk.read(phys, &mut dst[pos..pos + chunk_len]).is_err() {
-                        return false;
-                    }
-                    pos += chunk_len;
-                }
-                pos == dst.len()
-            }
+            VolumeBacking::Range(range) => Some(vec![(range.translate(offset, len)?, len)]),
+            VolumeBacking::Extents(map) => map.translate_slices(offset, len),
         }
+    }
+
+    pub fn read(&mut self, offset: u64, mut dst: &mut [u8]) -> bool {
+        let Some(ranges) = self.ranges(offset, dst.len()) else {
+            return false;
+        };
+        ranges.into_iter().all(|(at, len)| {
+            let (part, rest) = core::mem::take(&mut dst).split_at_mut(len);
+            dst = rest;
+            self.disk.read(at, part).is_ok()
+        })
     }
 
     // Writes go to the NVMe write cache without per-sector flushes; durability is enforced on
     // explicit `VIRTIO_BLK_T_FLUSH` barriers (`flush()`) and when the volume closes (`Drop`).
-    pub fn write(&mut self, offset: u64, src: &[u8]) -> bool {
-        match &self.backing {
-            VolumeBacking::Range(range) => {
-                let Some(off) = range.translate(offset, src.len()) else {
-                    return false;
-                };
-                if !self.failed {
-                    self.failed = self.disk.write(off, src).is_err();
-                }
-                !self.failed
-            }
-            VolumeBacking::Extents(map) => {
-                let Some(slices) = map.translate_slices(offset, src.len()) else {
-                    return false;
-                };
-                if !self.failed {
-                    let mut pos = 0usize;
-                    for (phys, chunk_len) in slices {
-                        if self.disk.write(phys, &src[pos..pos + chunk_len]).is_err() {
-                            self.failed = true;
-                            break;
-                        }
-                        pos += chunk_len;
-                    }
-                }
-                !self.failed
-            }
+    pub fn write(&mut self, offset: u64, mut src: &[u8]) -> bool {
+        let Some(ranges) = self.ranges(offset, src.len()) else {
+            return false;
+        };
+        for (at, len) in ranges {
+            let (part, rest) = src.split_at(len);
+            src = rest;
+            self.failed = self.failed || self.disk.write(at, part).is_err();
         }
+        !self.failed
     }
 
     pub fn flush(&mut self) -> bool {
-        if self.failed {
-            return false;
-        }
-        if self.disk.flush().is_err() {
-            self.failed = true;
-        }
+        self.failed = self.failed || self.disk.flush().is_err();
         !self.failed
+    }
+
+    /// Starts a request of a guest. A volume with a lost write accepts no other write.
+    pub fn start(&self, request: Request) -> Option<nvme::Job> {
+        match request {
+            Request::Read(offset, len) => Some(nvme::Job::read(self.disk, self.ranges(offset, len)?)),
+            _ if self.failed => None,
+            Request::Write(offset, src) => {
+                Some(nvme::Job::write(self.disk, self.ranges(offset, src.len())?, src))
+            }
+            Request::Flush => Some(nvme::Job::flush(self.disk)),
+        }
+    }
+
+    /// Takes the disk back at the end of the request. `lost` means a failed write or flush.
+    pub fn finish(&mut self, disk: nvme::OpenDisk, lost: bool) {
+        self.disk = disk;
+        self.failed |= lost;
     }
 
     pub fn failed(&self) -> bool {

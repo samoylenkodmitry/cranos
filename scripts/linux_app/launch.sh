@@ -46,6 +46,10 @@ for f in /mnt/etc/* /mnt/etc/.[!.]*; do
     base=${f##*/}
     [[ $base == machine-id ]] || ln -sfn "$f" "/etc/$base"
 done
+if [[ -n ${TZDIR:-} && -n ${TZ:-} && -f $TZDIR/$TZ ]]; then
+    ln -sfn "$TZDIR/$TZ" /etc/localtime
+    unset TZ TZDIR
+fi
 read -r uuid < /proc/sys/kernel/random/uuid
 printf '%s\n' "${uuid//-/}" >/etc/machine-id
 mkdir -p /var/tmp /var/cache /run
@@ -553,6 +557,11 @@ if [[ ${1:-} == zygote ]]; then
 fi
 if [[ ${1:-} == pkgbuilder ]]; then
     exec /usr/bin/bash /mnt/apps/pkgbuilder.sh
+fi
+# The package data decides if a program can take one more file after its start. The display process
+# gives such a file to this handler.
+if [[ -n ${1:-} && -f /mnt/apps/$1.open && -x /mnt/open_again.sh ]]; then
+    export CRANOS_OPEN_HANDLER=/mnt/open_again.sh CRANOS_OPEN_APP=/mnt/apps/$1.sh
 fi
 session=(/usr/bin/bash /mnt/session.sh "/mnt/apps/$1.sh")
 if [[ ${CRANOS_SNAPSHOT_PREPARE:-0} == 1 && -x /mnt/cranos_snap_wait ]]; then

@@ -87,11 +87,26 @@ def type_everything(typist):
     typist.layouts("us,ru", "ru", caps=True)
     typist.tap(A)
     typist.expect("Ф")
+    # A person with only the Russian layout: the desktop adds the US layout for the shortcuts.
     # Xlib reads a waiting key with the newest list, so the list changes after the letter.
+    typist.layouts("ru,us", "ru")
+    typist.tap(A)
+    typist.expect("Фф")
+    for _ in range(12):
+        typist.layouts("ru,us", "us")
+        typist.tap(CTRL, C)
+        typist.layouts("ru,us", "ru")
+        typist.tap(C)
+        typist.expect("Фф^c", "Фф^cс")
+        typist.tap(1)
+        typist.expect("")
+        typist.tap(SHIFT, A)
+        typist.tap(A)
+        typist.expect("Ф", "Фф")
     typist.layouts("de,us", "de")
     typist.tap(ALT_GR, Q)
     typist.tap(KEYPAD_7)
-    typist.expect("Ф@", "Ф@7")
+    typist.expect("Фф@", "Фф@7")
 
 
 def main():
@@ -119,7 +134,7 @@ def main():
                 # The dead key goes to the program. The desktop does not join it with the letter.
                 typist.tap(CIRCUMFLEX)
                 typist.tap(E)
-                typist.expect("Ф@7[dead_circumflex]", "Ф@7[dead_circumflex]e")
+                typist.expect("Фф@7[dead_circumflex]", "Фф@7[dead_circumflex]e")
                 typist.close()
                 print("PASS a Wayland program gets the letters of each layout", flush=True)
 

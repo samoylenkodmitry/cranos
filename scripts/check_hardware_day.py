@@ -408,6 +408,32 @@ def start_of_day(m):
         for name in ("frame", "usb", "network", "ready"):
             if name in times:
                 steps.number(f"start until {name}", round(times[name] / 1000), "ms")
+    with steps("clock"):
+        state = d.get("/health")
+        if "clock" not in state:
+            raise NotRun("this version gives no numbers of its clock")
+        if state["uptime_s"] < 6:
+            time.sleep(6 - state["uptime_s"])
+            state = d.get("/health")
+        clock = state["clock"]
+        steps.note(", ".join(f"{key} {clock[key]}" for key in ("state", "source", "first_hz", "hz", "first_error_ppm")))
+
+        def both():
+            # The answer that took the shortest time gives the best pair of the two clocks.
+            pairs = []
+            for _ in range(10):
+                start = time.monotonic()
+                there = d.get("/health")["clock"]["now_ns"] / 1e9
+                pairs.append((time.monotonic() - start, start, there))
+            wait, start, there = min(pairs)
+            return start + wait / 2, there, wait
+        here, there, wait = both()
+        time.sleep(20)
+        later, then, last = both()
+        error = ((then - there) / (later - here) - 1) * 1e6
+        steps.number("error against the clock of this computer", round(error), "ppm")
+        steps.note(f"the error of this measurement is at most {(wait + last) / 2 / (later - here) * 1e6:.0f} ppm")
+        assert clock["state"] == "corrected", f"the state of the clock is {clock['state']}"
     with steps("temperature and fans at rest"):
         steps.numbers["rest"] = health(m)
         steps.note(steps.numbers["rest"])

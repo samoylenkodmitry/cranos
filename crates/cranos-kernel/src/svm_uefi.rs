@@ -19,7 +19,7 @@ use core::arch::asm;
 use core::arch::x86_64::{__cpuid_count, _rdtsc};
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::frame_pool::SparseVmId;
@@ -51,7 +51,8 @@ use cranos_runtime::vlapic::{
     X2APIC_MSR_BASE, X2APIC_MSR_END, pci_msi_ipi_dest,
 };
 use cranos_runtime::win_lifecycle::{
-    ActiveWindowsBacking, classify_uefi_disk_spec_with_mode,
+    ActiveWindowsBacking, TempDiskContainer, TempDiskOverlayId, TempDiskUsage, TempDiskWarning,
+    TempDiskWarningTracker, classify_uefi_disk_spec_with_mode,
 };
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
@@ -121,6 +122,43 @@ static UEFI_BG_TASK: SpinMutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>
     SpinMutex::new(None);
 
 static UEFI_PENDING_TOAST_ERR: SpinMutex<Option<String>> = SpinMutex::new(None);
+static NEXT_TEMP_DISK_OVERLAY_ID: AtomicU64 = AtomicU64::new(1);
+static TEMP_DISK_TRACKER: SpinMutex<TempDiskWarningTracker> =
+    SpinMutex::new(TempDiskWarningTracker::new());
+
+struct TempDiskOverlayGuard(TempDiskOverlayId);
+
+impl Drop for TempDiskOverlayGuard {
+    fn drop(&mut self) {
+        TEMP_DISK_TRACKER.lock().end_overlay(self.0);
+    }
+}
+
+/// Monotonic revision bumped whenever the temporary disk banner, Apps usage readout, or fatal
+/// notice changes.
+pub fn temp_disk_revision() -> u64 {
+    TEMP_DISK_TRACKER.lock().revision()
+}
+
+/// Returns the active non-modal temporary disk warning banner, if any.
+pub fn active_temp_disk_warning() -> Option<TempDiskWarning> {
+    TEMP_DISK_TRACKER.lock().active_warning()
+}
+
+/// Returns the live temporary disk container identity and usage for the persistent Apps readout.
+pub fn active_temp_disk_usage() -> Option<(TempDiskContainer, TempDiskUsage)> {
+    TEMP_DISK_TRACKER.lock().active_usage()
+}
+
+/// Dismisses the active temporary disk warning for `overlay_id` until a fresh overlay opens.
+pub fn dismiss_temp_disk_warning(overlay_id: TempDiskOverlayId) -> bool {
+    TEMP_DISK_TRACKER.lock().dismiss(overlay_id)
+}
+
+/// Returns and clears any pending host-authored fatal temporary-disk / low-memory stop notice.
+pub fn take_temp_disk_fatal_notice() -> Option<String> {
+    TEMP_DISK_TRACKER.lock().take_fatal_notice()
+}
 
 /// Returns and clears any unacknowledged background UEFI/Windows VM error so the desktop UI
 /// surfaces it cleanly as a toast instead of failing silently.
@@ -209,6 +247,8 @@ pub struct UefiVmLaunchConfig {
     /// Optional explicit backing identity (e.g. dedicated vs profile-scoped managed image)
     /// checked by `check_running_windows_reuse`.
     pub backing_override: Option<ActiveWindowsBacking>,
+    /// Optional host-authored container display name for temporary-disk notices and Apps usage.
+    pub container_label: Option<String>,
 }
 
 /// Spawns a UEFI / Windows 11 guest VM into the background desktop loop so the CranOS compositor
@@ -228,6 +268,7 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     *UEFI_ACTIVE_BACKING.lock() = Some(backing);
     UEFI_AGENT_MODE.store(cfg.agent_mode, Ordering::Release);
     let fut = Box::pin(async move {
+        let min_overlay_id = TempDiskOverlayId(NEXT_TEMP_DISK_OVERLAY_ID.load(Ordering::Relaxed));
         if let Err(err) = boot_uefi_vm_http(cfg).await {
             *UEFI_ACTIVE_BACKING.lock() = None;
             UEFI_AGENT_MODE.store(false, Ordering::Release);
@@ -235,7 +276,12 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             st.running = false;
             st.last_error = err.clone();
             drop(st);
-            *UEFI_PENDING_TOAST_ERR.lock() = Some(format!("Windows 11 VM failed: {err}"));
+            if !TEMP_DISK_TRACKER.lock().had_fatal_since(min_overlay_id) {
+                let mut toast = UEFI_PENDING_TOAST_ERR.lock();
+                if toast.is_none() {
+                    *toast = Some(format!("Windows 11 VM failed: {err}"));
+                }
+            }
             kprintln!("[uefi] background VM error: {err}");
         }
     });
@@ -1731,6 +1777,93 @@ fn format_cow_full_error(reject: CowReject, disk: &UefiDiskSet) -> String {
     )
 }
 
+fn resolve_overlay_container(
+    overlay_id: TempDiskOverlayId,
+    backing: &ActiveWindowsBacking,
+    explicit_label: Option<&str>,
+) -> TempDiskContainer {
+    let shared = matches!(
+        backing,
+        ActiveWindowsBacking::ManagedImage { shared: true, .. }
+            | ActiveWindowsBacking::PhysicalPartitionEphemeral { shared: true, .. }
+    );
+    let container_name = explicit_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| match backing {
+            ActiveWindowsBacking::ManagedImage {
+                profile_id,
+                shared: true,
+                ..
+            }
+            | ActiveWindowsBacking::PhysicalPartitionEphemeral {
+                profile_id,
+                shared: true,
+                ..
+            } => crate::app_registry::container_label(profile_id)
+                .unwrap_or_else(|| String::from("Shared Windows")),
+            ActiveWindowsBacking::ManagedImage { shared: false, .. }
+            | ActiveWindowsBacking::PhysicalPartitionEphemeral { shared: false, .. } => {
+                String::from("Dedicated Windows")
+            }
+            ActiveWindowsBacking::LegacyWholeDisk { .. } => String::from("Windows Desktop"),
+        });
+    TempDiskContainer {
+        overlay_id,
+        container_name,
+        shared,
+    }
+}
+
+fn sync_temp_disk_tracker(
+    overlay_id: TempDiskOverlayId,
+    agent_mode: bool,
+    binding: Binding,
+    disk: &UefiDiskSet,
+) {
+    let usage = TempDiskUsage {
+        used_pages: disk.cow_pages(),
+        cap_pages: disk.cow_cap_pages(),
+    };
+    let collect_labels = agent_mode
+        && usage.is_low_space()
+        && TEMP_DISK_TRACKER
+            .lock()
+            .needs_affected_apps(overlay_id, usage);
+    if collect_labels {
+        let active_ids = crate::live_window::v2_launch_ids_for_binding(binding);
+        let apps = crate::win_agent_host::app_labels_for_binding(binding, &active_ids);
+        TEMP_DISK_TRACKER
+            .lock()
+            .update_usage(overlay_id, usage, apps);
+    } else {
+        TEMP_DISK_TRACKER
+            .lock()
+            .update_usage_pages_only(overlay_id, usage);
+    }
+}
+
+fn record_fatal_cow_stop(
+    overlay_id: TempDiskOverlayId,
+    reject: CowReject,
+    disk: &UefiDiskSet,
+) -> (String, String) {
+    let shutdown_reason = match reject.reason {
+        CowRejectReason::BudgetExceeded => String::from("cow_overlay_full"),
+        CowRejectReason::HostMemoryLow => String::from("host_memory_low"),
+        CowRejectReason::AllocFailed => String::from("alloc_failed"),
+        CowRejectReason::BackingReadFailed | CowRejectReason::InvalidRange => {
+            String::from("cow_write_failed")
+        }
+    };
+    let diag_err = format_cow_full_error(reject, disk);
+    TEMP_DISK_TRACKER
+        .lock()
+        .record_fatal_stop(overlay_id, reject.reason);
+    (shutdown_reason, diag_err)
+}
+
 unsafe fn write_flash_slice(flash_frames: &[u64], start_off: usize, src: &[u8]) {
     let mut rem = src;
     let mut off = start_off;
@@ -2055,11 +2188,23 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
         ));
     }
     let mut disk = UefiDiskSet::open(disk_spec)?;
-    *UEFI_ACTIVE_BACKING.lock() = Some(
-        cfg.backing_override
-            .clone()
-            .unwrap_or_else(|| disk.active_backing(disk_spec, agent_mode)),
+    let active_backing = cfg
+        .backing_override
+        .clone()
+        .unwrap_or_else(|| disk.active_backing(disk_spec, agent_mode));
+    *UEFI_ACTIVE_BACKING.lock() = Some(active_backing.clone());
+    // Live overlay lifetime ID stays fixed across warm resets (which retain dirty CoW pages)
+    // and advances on every fresh overlay boot so a new VM warns independently.
+    let overlay_id = TempDiskOverlayId(NEXT_TEMP_DISK_OVERLAY_ID.fetch_add(1, Ordering::Relaxed));
+    let overlay_container = resolve_overlay_container(
+        overlay_id,
+        &active_backing,
+        cfg.container_label.as_deref(),
     );
+    TEMP_DISK_TRACKER
+        .lock()
+        .begin_overlay(overlay_container, disk.cow_cap_pages());
+    let _overlay_guard = TempDiskOverlayGuard(overlay_id);
     let mem_mib = mem_mib.clamp(512, MAX_GUEST_RAM_MIB);
     let ram_bytes = (mem_mib << 20).div_ceil(PAGE_2M as usize) * (PAGE_2M as usize);
     let ram_layout = GuestRamLayout::new(ram_bytes);
@@ -2730,9 +2875,9 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                 break;
             }
             if let Some(reject) = disk.fatal_cow_reject() {
-                shutdown_reason = String::from("cow_overlay_full");
-                last_error = format_cow_full_error(reject, &disk);
-                *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
+                let (reason, diag) = record_fatal_cow_stop(overlay_id, reject, &disk);
+                shutdown_reason = reason;
+                last_error = diag;
                 break;
             }
         if UEFI_GRACEFUL_SHUTDOWN_REQ.swap(false, Ordering::AcqRel)
@@ -2996,6 +3141,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                         last_debug_snap_ns = now_ns;
                     }
                 }
+                sync_temp_disk_tracker(overlay_id, agent_mode, net_binding, &disk);
                 hlt_ctrl.on_yield();
                 let yield_t0 = cpu::now_nanos();
                 cranos_runtime::checkpoint().await;
@@ -3758,10 +3904,13 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                         }
                         WarmResetOutcome::FatalCow => {
                             if let Some(reject) = fatal_cow {
-                                last_error = format_cow_full_error(reject, &disk);
-                                *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
+                                let (reason, diag) =
+                                    record_fatal_cow_stop(overlay_id, reject, &disk);
+                                shutdown_reason = reason;
+                                last_error = diag;
+                            } else {
+                                shutdown_reason = String::from("cow_overlay_full");
                             }
-                            shutdown_reason = String::from("cow_overlay_full");
                             break;
                         }
                         WarmResetOutcome::TimedOut => {
@@ -4524,6 +4673,7 @@ pub async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String
                     last_debug_snap_ns = post_ns;
                 }
             }
+            sync_temp_disk_tracker(overlay_id, agent_mode, net_binding, &disk);
             if slice_exits > 0 {
                 crate::power::note_guest_activity(false);
             }

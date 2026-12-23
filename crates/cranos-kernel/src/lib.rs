@@ -2420,6 +2420,7 @@ fn kernel_main(
     let mut last_ram_rev = cranscript::ram_files_rev();
     let mut last_wifi_rev = wifi::ui_revision();
     let mut last_windows_launch_rev = win_agent_host::pending_launch_revision();
+    let mut last_temp_disk_rev = svm_uefi::temp_disk_revision();
     let mut check_windows_notices = true;
     let mut last_net_rev = net::interfaces_revision();
     let mut last_host_diag = if power::snapshot().is_hypervisor {
@@ -3542,6 +3543,7 @@ fn kernel_main(
                         title,
                         agent_mode,
                         backing_override: None,
+                        container_label: None,
                     };
                     let reply = if background {
                         match svm_uefi::spawn_background(cfg) {
@@ -6267,6 +6269,11 @@ fn kernel_main(
                     s.desktop.show_toast(String::from(msg), cpu::now_nanos());
                     s.notify();
                 }
+                UiAction::DismissWindowsTempDiskWarning(overlay_id) => {
+                    if svm_uefi::dismiss_temp_disk_warning(overlay_id) {
+                        shared.borrow_mut().notify();
+                    }
+                }
                 UiAction::SetWinRecoveryDesktop(open) => {
                     let now = cpu::now_nanos();
                     let msg = match win_agent_host::set_recovery_desktop(open) {
@@ -6670,6 +6677,12 @@ fn kernel_main(
             shared.borrow_mut().notify();
             force_render = true;
         }
+        let temp_disk_rev = svm_uefi::temp_disk_revision();
+        if temp_disk_rev != last_temp_disk_rev {
+            last_temp_disk_rev = temp_disk_rev;
+            shared.borrow_mut().notify();
+            force_render = true;
+        }
         let cur_wifi_rev = wifi::ui_revision();
         let cur_net_rev = net::interfaces_revision();
         if cur_wifi_rev != last_wifi_rev || cur_net_rev != last_net_rev {
@@ -6734,7 +6747,8 @@ fn kernel_main(
         {
             force_render = true;
         }
-        if let Some(msg) = svm_uefi::take_error_toast()
+        if let Some(msg) = svm_uefi::take_temp_disk_fatal_notice()
+            .or_else(svm_uefi::take_error_toast)
             .or_else(cranpose_services_host::take_toast)
             .or_else(zygote_bridge::take_notice)
             .or_else(|| {

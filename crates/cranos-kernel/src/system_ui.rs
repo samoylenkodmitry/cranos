@@ -420,6 +420,55 @@ pub fn SystemWindowView(
                                     }
                                 },
                             );
+                            if let Some((td_container, td_usage)) =
+                                crate::svm_uefi::active_temp_disk_usage()
+                                && td_usage.cap_pages > 0
+                            {
+                                let td_low = td_usage.is_low_space();
+                                let td_kind = if td_container.shared {
+                                    "Shared temporary disk"
+                                } else {
+                                    "Dedicated temporary disk"
+                                };
+                                let td_text = format!(
+                                    "{} ({}): {}",
+                                    td_container.container_name,
+                                    td_kind,
+                                    td_usage.format_apps_usage(),
+                                );
+                                Row(
+                                    Modifier::empty()
+                                        .fill_max_width()
+                                        .background(if td_low {
+                                            Color::from_rgb_u8(54, 38, 16).with_alpha(0.92)
+                                        } else {
+                                            Color::from_rgb_u8(16, 26, 44).with_alpha(0.88)
+                                        })
+                                        .rounded_corners(8.0)
+                                        .border(
+                                            1.0,
+                                            if td_low {
+                                                accent_amber.with_alpha(0.65)
+                                            } else {
+                                                Color::from_rgb_u8(255, 255, 255).with_alpha(0.10)
+                                            },
+                                            RoundedCornerShape::uniform(8.0),
+                                        )
+                                        .padding_symmetric(10.0, 6.0),
+                                    RowSpec::default()
+                                        .vertical_alignment(VerticalAlignment::CenterVertically),
+                                    move || {
+                                        Text(
+                                            td_text.clone(),
+                                            Modifier::empty(),
+                                            de_txt(
+                                                if td_low { accent_amber } else { text_muted },
+                                                11.5,
+                                            ),
+                                        );
+                                    },
+                                );
+                            }
                             if win_apps.is_empty() {
                                 Text(
                                     String::from("No Windows apps found on mounted NTFS volumes."),

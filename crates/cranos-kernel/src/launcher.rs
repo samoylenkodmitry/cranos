@@ -18,7 +18,7 @@ use cranpose::prelude::*;
 
 use crate::desktop::{ALL_APPS, AppId, DOCK_AREA_H, SYSTEM_APPS, TOOL_APPS, TOP_BAR_H};
 use crate::input::KeyCode;
-use crate::shell_ui::{GAP, MenuPopover, Popover, Shared, act, app_icon, open_settings, program_icon};
+use crate::shell_ui::{GAP, MenuPopover, Popover, Shared, act, app_icon, named_programs, open_settings, program_icon};
 use crate::system_config::ConfigChange;
 use crate::system_ui::SystemTab;
 use crate::ui::{UiAction, UiShared};
@@ -77,10 +77,9 @@ fn builtin(shared: &Shared, s: &UiShared, id: AppId) -> LaunchItem {
 
 /// Applications, built-in apps and the pages of System Settings.
 fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
-    let mut items: Vec<LaunchItem> = crate::applications::entries()
+    let mut items: Vec<LaunchItem> = named_programs(|entry| entry.pinned)
         .into_iter()
-        .filter(|entry| entry.pinned)
-        .map(|entry| LaunchItem {
+        .map(|(entry, name)| LaunchItem {
             tag: format!("launcher:run:{}", entry.status.handle),
             icon: program_icon(&entry),
             detail: String::from(entry.kind),
@@ -88,7 +87,7 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
             section: Some(APPLICATIONS),
             words: "",
             open: Action::new(act(shared, UiAction::OpenApplication(entry.status.handle))),
-            name: entry.name,
+            name,
         })
         .collect();
     let config = crate::system_config::snapshot();

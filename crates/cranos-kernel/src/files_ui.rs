@@ -212,20 +212,32 @@ struct Volume {
     symbol: Symbol,
 }
 
+/// Name of the volume `root`, like `vol0` or `esp0`. A volume without a known kind has the name "Disk".
+pub fn volume_name(root: &str) -> &'static str {
+    match root.trim_end_matches(|c: char| c.is_ascii_digit()) {
+        "vol" => "Linux Disk",
+        "ntfs" => "Windows Disk",
+        "data" => "CranOS Storage",
+        "esp" => "Boot Volume",
+        _ => "Disk",
+    }
+}
+
 /// Disks in the order of the sidebar.
 fn volumes([linux, windows, data, boot]: Disks) -> Vec<Volume> {
     let mut out = Vec::new();
-    let mut add = |count: usize, name: &str, symbol, root: &dyn Fn(usize) -> String| {
+    let mut add = |count: usize, kind: &str, symbol, root: &dyn Fn(usize) -> String| {
+        let name = volume_name(kind);
         for index in 0..count {
             let name = if count > 1 { format!("{name} {}", index + 1) } else { String::from(name) };
             out.push(Volume { root: root(index), name, symbol });
         }
     };
-    add(linux, "Linux Disk", Symbol::Drive, &|i| format!("vol{i}:/"));
-    add(windows, "Windows Disk", Symbol::Windows, &|i| format!("/ntfs{i}/"));
-    add(data, "CranOS Storage", Symbol::Box, &|i| format!("/data{i}/"));
-    add(boot, "Boot Volume", Symbol::Bolt, &|_| String::from("/esp0/"));
-    add(1, "Memory", Symbol::Chip, &|_| String::from("/ram"));
+    add(linux, "vol", Symbol::Drive, &|i| format!("vol{i}:/"));
+    add(windows, "ntfs", Symbol::Windows, &|i| format!("/ntfs{i}/"));
+    add(data, "data", Symbol::Box, &|i| format!("/data{i}/"));
+    add(boot, "esp", Symbol::Bolt, &|_| String::from("/esp0/"));
+    out.push(Volume { root: "/ram".into(), name: "Memory".into(), symbol: Symbol::Chip });
     out
 }
 

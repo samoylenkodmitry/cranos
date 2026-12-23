@@ -8,7 +8,10 @@
  * With the argument "own" the program opens one window and draws the title bar itself. The
  * two buttons at the right end of this bar ask the desktop for the dock and for the whole
  * screen. The key D opens a small dialog that blocks the window. The key G makes a window
- * larger. The title shows the keys, the states from the desktop and the size of the last frame. */
+ * larger. The title shows the keys, the states from the desktop and the size of the last frame.
+ *
+ * With the argument "slow" the program opens one window with the title bar of the desktop. It
+ * needs 700 ms for each answer to the desktop. The title shows the same numbers. */
 #define _GNU_SOURCE
 #include <linux/input-event-codes.h>
 #include <stdint.h>
@@ -36,6 +39,7 @@ struct twin {
     int width, height, active, maximized;
 };
 
+static struct wl_display *display;
 static struct wl_compositor *compositor;
 static struct wl_shm *shm;
 static struct wl_seat *seat;
@@ -45,7 +49,7 @@ static struct xdg_wm_dialog_v1 *dialogs;
 static struct twin twins[TWINS] = {
     {.color = 0xff2f6fdeu}, {.color = 0xff2e9e6bu}, {.color = 0xffb0662eu}};
 static struct twin *keyboard_twin, *pointer_twin;
-static int own_bar, pointer_x, pointer_y;
+static int own_bar, slow, pointer_x, pointer_y;
 
 static struct twin *twin_of(struct wl_surface *surface) {
     for (int i = 0; i < TWINS; i++)
@@ -56,7 +60,7 @@ static struct twin *twin_of(struct wl_surface *surface) {
 
 static void show_counts(struct twin *t) {
     char title[96];
-    if (own_bar)
+    if (own_bar || slow)
         snprintf(title, sizeof title, "Own keys %d active %d maximized %d size %dx%d", t->keys,
                  t->active, t->maximized, t->width, t->height);
     else
@@ -95,12 +99,17 @@ static void draw(struct twin *t) {
 
 static void xdg_configure(void *data, struct xdg_surface *xdg, uint32_t serial) {
     struct twin *t = data;
+    if (slow && t->drawn)
+        usleep(700000);
     xdg_surface_ack_configure(xdg, serial);
-    if (!t->drawn || own_bar) {
+    if (!t->drawn || own_bar || slow) {
         t->drawn = 1;
-        if (own_bar)
+        if (own_bar || slow)
             show_counts(t);
         draw(t);
+        /* The next size can wait in the same queue. This picture must go out before it. */
+        if (slow)
+            wl_display_flush(display);
     }
 }
 static const struct xdg_surface_listener xdg_listener = {.configure = xdg_configure};
@@ -109,7 +118,7 @@ static void top_configure(void *data, struct xdg_toplevel *top, int32_t w, int32
                           struct wl_array *states) {
     struct twin *t = data;
     (void)top;
-    if (!own_bar)
+    if (!own_bar && !slow)
         return;
     if (w > 0 && h > 0) {
         t->width = w;
@@ -209,7 +218,7 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, 
         open_window(&twins[1], keyboard_twin);
         return;
     }
-    if (own_bar && code == KEY_G) {
+    if ((own_bar || slow) && code == KEY_G) {
         if (keyboard_twin->dialog) {
             fix_size(keyboard_twin, 300, 220);
         } else {
@@ -313,8 +322,9 @@ static const struct wl_registry_listener registry_listener = {.global = global,
                                                               .global_remove = gone};
 
 int main(int argc, char **argv) {
-    struct wl_display *display = wl_display_connect(NULL);
+    display = wl_display_connect(NULL);
     own_bar = argc > 1 && !strcmp(argv[1], "own");
+    slow = argc > 1 && !strcmp(argv[1], "slow");
     if (!display)
         return 1;
     wl_registry_add_listener(wl_display_get_registry(display), &registry_listener, NULL);
@@ -324,7 +334,7 @@ int main(int argc, char **argv) {
     xdg_wm_base_add_listener(shell, &shell_listener, NULL);
     wl_keyboard_add_listener(wl_seat_get_keyboard(seat), &keyboard_listener, NULL);
     wl_pointer_add_listener(wl_seat_get_pointer(seat), &pointer_listener, NULL);
-    for (int i = 0; i < (own_bar ? 1 : TWINS); i++)
+    for (int i = 0; i < (own_bar || slow ? 1 : TWINS); i++)
         open_window(&twins[i], NULL);
     while (twins[0].surface || twins[1].surface || twins[2].surface)
         if (wl_display_dispatch(display) < 0)

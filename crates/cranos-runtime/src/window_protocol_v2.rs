@@ -33,6 +33,8 @@ pub const SCALE_1X_MILLI: u64 = 1000;
 pub const STATE_ACTIVATED: u64 = 1 << 0;
 pub const STATE_MAXIMIZED: u64 = 1 << 1;
 pub const STATE_RESIZING: u64 = 1 << 2;
+/// A RESIZE event has a request number above its state flags. [`PresentV2::request`] returns it.
+pub const REQUEST_SHIFT: u32 = 32;
 
 /// Maximum raster dimensions accepted by `PRESENT_V2_GVA`.
 pub const MAX_SURFACE_W: u32 = 3840;
@@ -269,7 +271,9 @@ pub struct PresentV2 {
     pub geom_w: u32,
     pub geom_h: u32,
     pub opaque_flags: u32,
-    pub reserved: u32,
+    /// Newest size request that the program had acknowledged with this picture. 0 comes from a
+    /// guest without numbers, or before the first request.
+    pub request: u32,
 }
 
 impl PresentV2 {
@@ -310,7 +314,7 @@ impl PresentV2 {
             geom_w: u32_at(64),
             geom_h: u32_at(68),
             opaque_flags: u32_at(72),
-            reserved: u32_at(76),
+            request: u32_at(76),
         };
         p.validate().then_some(p)
     }
@@ -333,7 +337,7 @@ impl PresentV2 {
         out[64..68].copy_from_slice(&self.geom_w.to_le_bytes());
         out[68..72].copy_from_slice(&self.geom_h.to_le_bytes());
         out[72..76].copy_from_slice(&self.opaque_flags.to_le_bytes());
-        out[76..80].copy_from_slice(&self.reserved.to_le_bytes());
+        out[76..80].copy_from_slice(&self.request.to_le_bytes());
         out
     }
 
@@ -343,7 +347,6 @@ impl PresentV2 {
             || self.local_win_id == 0
             || self.host_token == 0
             || self.commit_seq == 0
-            || self.reserved != 0
             || (self.opaque_flags & !PRESENT_FLAGS_MASK) != 0
         {
             return false;
@@ -535,39 +538,80 @@ impl LogicalRect {
     }
 }
 
-/// Size of the picture of a guest window, and the size that the desktop asked for.
+/// Sizes that the desktop asked for, and the size that the program chose itself.
 ///
-/// The desktop stretches the last picture until the guest answers. A guest can also take a new
-/// size on its own. Then the window follows.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct GuestSize {
+/// A late picture can have the size of an older request, also after the window went back to its
+/// first size. A picture thus counts as the choice of the program only when no request is open.
+#[derive(Clone, Debug)]
+struct WindowSizes {
     picture: (u32, u32),
+    chosen: Option<(u32, u32)>,
+    /// Last size that went to the guest. The guest names it again at each change of the focus.
     sent: (u32, u32),
-    waits: bool,
+    flags: u64,
+    /// Numbers and sizes of the requests without an answer, the oldest first.
+    open: Vec<(u32, (u32, u32))>,
+    /// The guest names the request that a picture answers.
+    numbered: bool,
+    /// Pictures since the last request that did not change the size.
+    still: u32,
 }
 
-impl GuestSize {
-    /// Takes the size of the window. Returns whether the guest must hear about it. A window
-    /// without a picture has only a guessed size. The guest does not hear about this one.
-    pub fn ask(&mut self, size: (u32, u32)) -> bool {
-        if self.picture == (0, 0) {
-            return false;
+impl WindowSizes {
+    /// Enough for a long drag. A program that never answers must not fill the memory.
+    const MAX_OPEN: usize = 256;
+    /// An older Linux image sends no numbers. A program that draws so many pictures without a
+    /// new size there does not work at a request any more.
+    const STILL_PICTURES: u32 = 30;
+
+    fn new() -> Self {
+        Self {
+            picture: (0, 0),
+            chosen: None,
+            sent: (0, 0),
+            flags: 0,
+            open: Vec::new(),
+            numbered: false,
+            still: 0,
         }
-        self.waits = size != self.picture;
-        core::mem::replace(&mut self.sent, size) != size
     }
 
-    /// Takes the size of a new picture. Returns whether the window takes this size too.
-    pub fn show(&mut self, size: (u32, u32)) -> bool {
-        let first = self.picture == (0, 0);
-        let changed = core::mem::replace(&mut self.picture, size) != size;
-        if first || (changed && !self.waits) {
-            self.sent = size;
-            self.waits = false;
-            return true;
+    /// Takes a request with its number.
+    fn ask(&mut self, size: (u32, u32), flags: u64, number: u32) {
+        (self.sent, self.flags, self.chosen, self.still) = (size, flags, None, 0);
+        if !self.open.is_empty() || size != self.picture {
+            if self.open.len() == Self::MAX_OPEN {
+                self.open.remove(0);
+            }
+            self.open.push((number, size));
         }
-        self.waits &= size != self.sent;
-        false
+    }
+
+    /// Takes a picture that answers the request with this number and all requests before it.
+    fn show(&mut self, size: (u32, u32), number: u32) {
+        let changed = core::mem::replace(&mut self.picture, size) != size;
+        self.still = if changed { 0 } else { self.still.saturating_add(1) };
+        self.numbered |= number != 0;
+        let answered = if self.numbered {
+            self.open.iter().position(|open| open.0 == number)
+        } else if changed {
+            self.open.iter().position(|open| open.1 == size)
+        } else {
+            self.open.len().checked_sub(1).filter(|_| self.still >= Self::STILL_PICTURES)
+        };
+        if let Some(last) = answered {
+            self.open.drain(..=last);
+        } else if changed && self.open.is_empty() {
+            self.chosen = Some(size);
+        }
+    }
+
+    /// Size that the guest must hear before a change of the focus. It would name the size of the
+    /// last request again, and the program would go back to it.
+    fn correct(&mut self) -> Option<(u32, u32)> {
+        let size = self.chosen?;
+        let asked = self.sent != (0, 0) && self.flags & STATE_MAXIMIZED == 0;
+        (asked && core::mem::replace(&mut self.sent, size) != size).then_some(size)
     }
 }
 
@@ -589,30 +633,16 @@ pub struct MappedSurfaceV2 {
     pub title: String,
     pub app_id: String,
     pub anchor: Option<LogicalRect>,
-    pub last_acked_configure: u64,
     pub newest_accepted_seq: u64,
     pub front: Option<Arc<FrameV2>>,
     pub pending: Option<Arc<FrameV2>>,
-    request: SizeRequest,
-}
-
-/// Last size that went to the guest. The guest names it again at each change of the focus.
-#[derive(Clone, Copy, Debug, Default)]
-struct SizeRequest {
-    size: (u32, u32),
-    flags: u64,
-    answered: bool,
+    sizes: WindowSizes,
 }
 
 impl MappedSurfaceV2 {
-    fn newest_size(&self) -> Option<(u32, u32)> {
-        self.pending.as_ref().or(self.front.as_ref()).map(|f| (f.geom_w, f.geom_h))
-    }
-
-    /// Size that the program took on its own after it had answered the last request.
-    fn own_size(&self) -> Option<(u32, u32)> {
-        let free = self.request.answered && self.request.flags & STATE_MAXIMIZED == 0;
-        self.newest_size().filter(|&size| free && size != self.request.size)
+    /// Size of the newest picture when the program chose it without a request of the desktop.
+    pub fn chosen_size(&self) -> Option<(u32, u32)> {
+        self.sizes.chosen
     }
 }
 
@@ -660,6 +690,9 @@ pub struct WindowSurfaceTableV2 {
     retained_bytes: usize,
     windows: Vec<MappedSurfaceV2>,
     poll_queue: VecDeque<PollEventV2>,
+    /// Number of the last size request. All windows share the numbers, so a picture cannot answer
+    /// the request of another window.
+    size_request: u32,
     pub dropped_events: u64,
     pub rejected_presents: u64,
 }
@@ -672,6 +705,8 @@ impl WindowSurfaceTableV2 {
             retained_bytes: 0,
             windows: Vec::new(),
             poll_queue: VecDeque::new(),
+            // The numbers wrap around during the first long drag, so each test passes this place.
+            size_request: u32::MAX - 8,
             dropped_events: 0,
             rejected_presents: 0,
         }
@@ -760,11 +795,10 @@ impl WindowSurfaceTableV2 {
                     title: meta.title_str(),
                     app_id: meta.app_id_str(),
                     anchor,
-                    last_acked_configure: 0,
                     newest_accepted_seq: 0,
                     front: None,
                     pending: None,
-                    request: SizeRequest::default(),
+                    sizes: WindowSizes::new(),
                 });
                 MetaResultV2::Mapped { host_id, host_token }
             }
@@ -885,7 +919,6 @@ impl WindowSurfaceTableV2 {
                 else {
                     return MetaResultV2::Rejected;
                 };
-                win.last_acked_configure = win.last_acked_configure.max(meta.configure_serial);
                 MetaResultV2::AckedConfigure {
                     host_id: win.host_id,
                     serial: meta.configure_serial,
@@ -979,7 +1012,7 @@ impl WindowSurfaceTableV2 {
 
         let win = &mut self.windows[idx];
         win.newest_accepted_seq = desc.commit_seq;
-        win.request.answered |= (desc.geom_w, desc.geom_h) == win.request.size;
+        win.sizes.show((desc.geom_w, desc.geom_h), desc.request);
         win.pending = Some(frame);
         self.retained_bytes = projected;
         PresentResultV2::Accepted {
@@ -1016,27 +1049,9 @@ impl WindowSurfaceTableV2 {
         let Some(win) = self.windows.iter_mut().find(|w| w.host_id == host_id) else {
             return false;
         };
-        if kind == RESIZE {
-            let size = (a, b);
-            let answered = win.newest_size() == Some(size);
-            win.request = SizeRequest { size, flags: state_flags, answered };
-        } else if kind == FOCUS
-            && let Some((w, h)) = win.own_size()
-        {
-            // Without this the guest would go back to the size of the last request.
-            let flags = win.request.flags;
-            self.push_event(host_id, RESIZE, w, h, scale_milli, flags);
-            return self.push_event(host_id, FOCUS, a, b, scale_milli, state_flags);
-        }
-        let Some(ev) = PollEventV2::encode(
-            kind,
-            a,
-            b,
-            win.local_win_id,
-            win.host_token,
-            scale_milli,
-            state_flags,
-        ) else {
+        let (id, token) = (win.local_win_id, win.host_token);
+        let encode = |kind, (a, b), flags| PollEventV2::encode(kind, a, b, id, token, scale_milli, flags);
+        let Some(mut ev) = encode(kind, (a, b), state_flags) else {
             return false;
         };
         if matches!(kind, MOTION | RESIZE)
@@ -1046,7 +1061,28 @@ impl WindowSurfaceTableV2 {
             && back.r8 == ev.r8
         {
             self.poll_queue.pop_back();
+            if kind == RESIZE {
+                // The guest never sees the last request.
+                win.sizes.open.pop();
+            }
         }
+        let mut correction = None;
+        if kind == RESIZE {
+            self.size_request = self.size_request.wrapping_add(1).max(1);
+            win.sizes.ask((a, b), state_flags, self.size_request);
+            ev.r10 |= u64::from(self.size_request) << REQUEST_SHIFT;
+        } else if kind == FOCUS
+            && let Some(size) = win.sizes.correct()
+        {
+            correction = encode(RESIZE, size, win.sizes.flags);
+        }
+        for ev in correction.into_iter().chain([ev]) {
+            self.queue_event(ev);
+        }
+        true
+    }
+
+    fn queue_event(&mut self, ev: PollEventV2) {
         if self.poll_queue.len() >= MAX_POLL_V2_QUEUE {
             self.dropped_events = self.dropped_events.saturating_add(1);
             if let Some(pos) = self.poll_queue.iter().position(|e| e.kind() == MOTION) {
@@ -1056,7 +1092,6 @@ impl WindowSurfaceTableV2 {
             }
         }
         self.poll_queue.push_back(ev);
-        true
     }
 
     /// Pops the next targeted `POLL_V2` event (or [`PollEventV2::EMPTY`] when idle).

@@ -120,15 +120,85 @@ def focus_button(host):
     return press
 
 
+def numbers(window):
+    """The numbers in the title of the program: keys, active, maximized, width, height."""
+    return tuple(int(word) for word in window["title"].replace("x", " ").split() if word.isdigit())
+
+
+def slow_program(d):
+    """A window goes to another size and back before its program answers. The late picture of the
+    other size must not move the window. A size that the program chooses later still counts."""
+    def wait(label, ready):
+        return wait_windows(d, label, ready)
+
+    def mouse(action, x, y):
+        d.post("/input", {"type": "mouse", "action": action, "x": round(x), "y": round(y)})
+
+    def idle(size, active=1):
+        wait(f"answer {size}", lambda ws: numbers(ws[host])[1:] == (active, 0, *size))
+
+    def same_window(label):
+        """Follow the late pictures. The title tells the size of each of them."""
+        seen, end, last = [(480, 300)], time.monotonic() + 20, None
+        while last is None or time.monotonic() < last:
+            now = windows(d)[host]
+            assert all(now[side] == before[side] for side in ("x", "y", "w", "h", "maximized")), (
+                label, seen, before, now)
+            size = numbers(now)[3:]
+            if size != seen[-1]:
+                seen.append(size)
+            if last is None and len(seen) > 2 and size == seen[0]:
+                last = time.monotonic() + 1.5
+            assert time.monotonic() < end, (label, seen, now)
+        assert max(seen) > seen[0], (label, seen)
+        print(f"{label}: late pictures {seen}", flush=True)
+
+    session = start_entry(d, 2)
+    [host] = wait("one window", lambda ws: len(ws) == 1 and ws)
+    d.click(d.center(d.control(window_id=host, tag="guest:view")))
+    idle((480, 300))
+    before = windows(d)[host]
+
+    d.press(window_id=host, tag="window:zoom")
+    wait("maximized window", lambda ws: ws[host]["maximized"])
+    d.press(window_id=host, tag="window:zoom")
+    wait("restored window", lambda ws: not ws[host]["maximized"])
+    same_window("quick maximize and restore")
+
+    view = d.control(window_id=host, tag="guest:view")
+    corner = view["x"] + view["w"] - 6, view["y"] + view["h"] - 6
+    mouse("down", *corner)
+    mouse("move", corner[0] + 160, corner[1] + 120)
+    wait("larger window", lambda ws: ws[host]["w"] > before["w"])
+    time.sleep(0.1)
+    mouse("move", *corner)
+    wait("first size", lambda ws: ws[host]["w"] == before["w"])
+    mouse("up", *corner)
+    same_window("drag there and back")
+
+    # The next size is the choice of the program. It stays when the focus goes away and returns.
+    d.post("/input", {"type": "key", "code": "g"})
+    wait("own size", lambda ws: ws[host]["w"] == 520 and ws[host]["h"] == before["h"] + 40)
+    idle((520, 340))
+    d.post("/desktop", {"action": "open", "app": "files"})
+    idle((520, 340), active=0)
+    d.post("/desktop", {"action": "close", "app": "files"})
+    d.click(d.center(d.control(window_id=host, tag="guest:view")))
+    idle((520, 340))
+    assert windows(d)[host]["w"] == 520, windows(d)
+    d.screen("slow-program")
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    wait_released(d)
+    print("PASS late pictures of a slow program did not move its window", flush=True)
+
+
 def own_title_bar(d):
     """Use the buttons of a title bar that the program draws. The desktop draws none for it."""
     def wait(label, ready):
         return wait_windows(d, label, ready)
 
     def state(host):
-        """The numbers in the title of the program: keys, active, maximized, width, height."""
-        words = windows(d)[host]["title"].replace("x", " ").split()
-        return tuple(int(word) for word in words if word.isdigit())
+        return numbers(windows(d)[host])
 
     def shows(host, *numbers):
         wait(f"{host} shows {numbers}", lambda ws: state(host)[:len(numbers)] == numbers)
@@ -478,6 +548,7 @@ def exercise(client, log_path, capture):
     d.press(tag="bar:control")
     print("PASS the container ended during a drag, and the desktop took the input back", flush=True)
     own_title_bar(d)
+    slow_program(d)
 
     # A Linux window has the keyboard. The first Ctrl+Alt+Delete asks and a held key changes
     # nothing. The desktop sees the release too, so the second press restarts.
@@ -516,7 +587,7 @@ def main():
                         HERE / "linux_app/x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
                        check=True)
         starts = {}
-        for name, arguments in (("twins", ""), ("own", "own")):
+        for name, arguments in (("twins", ""), ("own", "own"), ("slow", "slow")):
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
             script.write_text(START.replace("{arguments}", arguments))
         image = tmp / "desktop.img"
@@ -527,7 +598,7 @@ def main():
             **libraries(server, ("libwayland-server.so", "libvulkan.so")),
         })
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
-        cfg.write_text("desktop twins Twins\ndesktop own Own title bar\n")
+        cfg.write_text("desktop twins Twins\ndesktop own Own title bar\ndesktop slow Slow program\n")
         build_image(str(args.efi), str(esp), None,
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))

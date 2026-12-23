@@ -20,8 +20,8 @@ use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, KEY, MOTION, RESIZE, WHEEL};
 use cranos_runtime::window_protocol_v2::{
-    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, GuestSize, LogicalRect, MetaResultV2,
-    POINTER_LEAVE, PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED,
+    CLOSE_REQUEST, DEFAULT_SESSION_BYTE_BUDGET, FrameV2, LogicalRect, MetaResultV2, POINTER_LEAVE,
+    PollEventV2, PresentResultV2, PresentV2, SCALE_1X_MILLI, STATE_ACTIVATED, STATE_MAXIMIZED,
     WindowMetaV2, WindowSurfaceTableV2,
 };
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
@@ -433,7 +433,7 @@ struct V2HostWindow {
     bitmap_seq: u64,
     frame_geom_w: u32,
     frame_geom_h: u32,
-    size: GuestSize,
+    last_sent_resize: (u32, u32),
     window_state: Option<cranpose::WindowState>,
 }
 
@@ -586,6 +586,8 @@ pub struct V2WindowSnapshot {
     pub csd: bool,
     pub resizable: bool,
     pub min_size: (u32, u32),
+    /// Size of the newest picture when the program chose it.
+    pub chosen_size: Option<(u32, u32)>,
     pub grab_input: bool,
     pub title: String,
     pub app_id: String,
@@ -709,6 +711,7 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
                     csd: v.csd,
                     resizable: v.resizable,
                     min_size: v.min_size,
+                    chosen_size: v.chosen_size(),
                     grab_input: v.grab_input,
                     title: v.title.clone(),
                     app_id: v.app_id.clone(),
@@ -1146,9 +1149,11 @@ pub fn sync_v2_window_resized(host_id: HostWindowId, w_px: f32, h_px: f32) -> bo
         w.rect.w = w_px.max(least.0);
         w.rect.h = h_px.max(least.1);
         let (bw, bh) = w.body();
-        if !w.size.ask((bw, bh)) {
+        // A window without a picture has only a guessed size.
+        if w.bitmap.is_none() || w.last_sent_resize == (bw, bh) {
             return false;
         }
+        w.last_sent_resize = (bw, bh);
         let flags = if is_focused { STATE_ACTIVATED } else { 0 }
             | if w.maximized { STATE_MAXIMIZED } else { 0 };
         (bw, bh, flags)
@@ -1190,7 +1195,7 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
                 };
             }
             let (bw, bh) = w.body();
-            let _ = w.size.ask((bw, bh));
+            w.last_sent_resize = (bw, bh);
             let flags = if is_focused { STATE_ACTIVATED } else { 0 }
                 | if w.maximized { STATE_MAXIMIZED } else { 0 };
             (bw, bh, flags)
@@ -1715,7 +1720,7 @@ fn sync_v2_windows(
     let mut changed = false;
     let mut newly_focused: Option<HostWindowId> = None;
     let mut focus_cleared = false;
-    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, Vec<u8>, bool, bool)> = Vec::new();
+    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, Vec<u8>, bool, bool, bool)> = Vec::new();
     let focused_before;
 
     {
@@ -1822,7 +1827,7 @@ fn sync_v2_windows(
                     bitmap_seq: 0,
                     frame_geom_w: fw,
                     frame_geom_h: fh,
-                    size: GuestSize::default(),
+                    last_sent_resize: (0, 0),
                     window_state: None,
                 };
                 hw.set_min_size(sn.min_size, work_w, work_h);
@@ -1876,6 +1881,7 @@ fn sync_v2_windows(
                     cropped,
                     hw.csd,
                     can_fb,
+                    sn.chosen_size == Some((frame.geom_w, frame.geom_h)),
                 ));
             }
         }
@@ -1923,7 +1929,7 @@ fn sync_v2_windows(
     }
     changed |= apply_v2_state_requests(s.desktop.workspace_w(), s.desktop.workspace_h());
 
-    for (hid, seq, gw, gh, pixels, csd, can_fb) in frames_to_build {
+    for (hid, seq, gw, gh, pixels, csd, can_fb, chosen) in frames_to_build {
         let top_chrome_px = if csd { 0 } else { (TITLE_BAR_H + 1.0) as u32 };
         if can_fb
             && let Some(ws) = v2_window_state(hid)
@@ -1944,7 +1950,9 @@ fn sync_v2_windows(
             continue;
         }
         if let Ok(img) = ImageBitmap::from_rgba8(gw, gh, pixels) {
+            let mut answer = None;
             let mut st = V2_HOST_WINDOWS.lock();
+            let activated = if st.focused == Some(hid) { STATE_ACTIVATED } else { 0 };
             let rect_of = |id| st.windows.iter().find(|w| w.host_id == id).map(|w| w.rect);
             let owner = st
                 .windows
@@ -1958,15 +1966,27 @@ fn sync_v2_windows(
                 hw.bitmap_seq = seq;
                 hw.frame_geom_w = gw;
                 hw.frame_geom_h = gh;
-                if hw.size.show((gw, gh)) && !hw.maximized {
+                if (first || chosen) && !hw.maximized {
+                    let before = (hw.rect.w, hw.rect.h);
                     if first && !hw.is_overlay() {
                         hw.place(owner, (gw, gh), work_w, work_h);
                     } else {
                         hw.fit((gw, gh), work_w, work_h);
                     }
-                    st.layout_rev = st.layout_rev.wrapping_add(1);
+                    if !hw.is_overlay() {
+                        // The window can be smaller or larger than the program wants.
+                        hw.last_sent_resize = hw.body();
+                        answer = Some(hw.last_sent_resize).filter(|&body| body != (gw, gh));
+                    }
+                    if first || before != (hw.rect.w, hw.rect.h) {
+                        st.layout_rev = st.layout_rev.wrapping_add(1);
+                    }
                 }
                 changed = true;
+            }
+            drop(st);
+            if let Some((w, h)) = answer {
+                let _ = push_v2_event_by_host_id(hid, RESIZE, w, h, activated);
             }
         }
     }

@@ -938,11 +938,11 @@ fn a_copy_never_takes_the_place_of_a_starting_program() {
     start_large("two", 2, 20);
     let mut start = begin_start("one");
     let memory = loop {
-        disk().now += 1_000_000;
-        assert!(save::step());
         if let Some(memory) = start.pass() {
             break memory;
         }
+        disk().now += 1_000_000;
+        assert!(save::step());
     };
     assert_eq!(memory, Some(1));
     drop(start);

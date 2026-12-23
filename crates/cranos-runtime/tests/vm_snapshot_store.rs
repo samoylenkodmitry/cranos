@@ -243,7 +243,15 @@ mod nvme {
         }
     }
 
-    /// The first poll gives the command to the drive. The second one takes the answer.
+    pub mod background {
+        /// The driver takes the answer of the drive.
+        pub fn poll() -> bool {
+            crate::disk().end_command();
+            true
+        }
+    }
+
+    /// The first poll gives the command to the drive. The answer comes after a poll of the driver.
     pub struct Job(OpenDisk, super::Command, Option<Result<()>>);
     impl Job {
         pub fn write(disk: OpenDisk, ranges: Vec<(u64, usize)>, mut data: &[u8]) -> Self {
@@ -267,8 +275,9 @@ mod nvme {
                 return None;
             };
             let result = submitted.and_then(|()| self.0.check()).map(|()| Vec::new());
-            if result.is_ok() {
-                disk().end_command();
+            if result.is_ok() && disk().in_flight.is_some() {
+                self.2 = Some(submitted);
+                return None;
             }
             Some((self.0, result))
         }
@@ -344,6 +353,7 @@ fn start(key: &str, fill: u8) {
 /// One pass of the main loop.
 fn pass() -> bool {
     disk().now += 1_000_000;
+    nvme::background::poll();
     save::step()
 }
 

@@ -827,13 +827,6 @@ pub fn v2_host_windows_for_bridge() -> Vec<(HostWindowId, Binding, String, WinRe
         .collect()
 }
 
-/// Returns the count of ordinary top-level v2 windows eligible for Dock task buttons.
-pub fn v2_dock_task_count() -> usize {
-    let st = V2_HOST_WINDOWS.lock();
-    let entries = v2_window_entries_locked(&st);
-    entries.iter().filter(|w| is_v2_dock_eligible(w)).count()
-}
-
 /// Builds stable-ordered Dock task entries for ordinary top-level v2 windows.
 pub fn v2_dock_tasks(max_chars: usize) -> Vec<V2DockTask> {
     let st = V2_HOST_WINDOWS.lock();
@@ -1935,7 +1928,7 @@ fn V2GuestWindowFrame(
         Bar {
             title: display_title.clone(),
             detail: String::new(),
-            active: focused,
+            active: focused && shared.borrow().desktop.in_front(win_state),
             maximized,
             actions: LightActions {
                 close: Some(Action::new(move || {

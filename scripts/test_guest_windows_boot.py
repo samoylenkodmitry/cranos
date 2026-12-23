@@ -108,6 +108,24 @@ def exercise(client, capture):
         host: f"guest:{host}" for host in pair}, closes
     gone, kept = sorted(pair)
 
+    # A desktop window covers both. The dock brings one guest window to the front again.
+    d.post("/desktop", {"action": "open", "app": "files"})
+    files = d.control(tag="window:title", owner="desktop:files")
+    covered = d.controls(tag="window:title", window_id=kept, reachable=True)
+    assert not covered, covered
+    d.press(tag=f"dock:window:{kept}")
+    d.control(tag="window:title", window_id=kept, reachable=True)
+    # The menu of the bar belongs to the container only while its window is in front.
+    d.control(tag="bar:container", reachable=True)
+    d.screen("guest-over-files")
+    d.press(tag="bar:control")
+    d.control(tag="control:network", reachable=True)
+    d.screen("guest-control-center")
+    d.press(tag="bar:control")
+    d.click(d.center(d.control(tag="window:title", window_id=files["window_id"])))
+    assert not d.controls(tag="bar:container"), "the desktop window shows the container menu"
+    d.post("/desktop", {"action": "close", "app": "files"})
+
     # Real input reaches only the window that the pointer selects.
     for host, keys in ((gone, 1), (kept, 1), (kept, 2)):
         d.click(d.center(d.control(window_id=host, tag="guest:view")))

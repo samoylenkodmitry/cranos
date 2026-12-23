@@ -492,10 +492,11 @@ pub fn WindowFrame(
             }
         }))
     };
+    let active = focused && shared.borrow().desktop.in_front(win_state);
     let bar = (!is_csd).then(|| Bar {
         title: String::from(id.name()),
         detail: subtitle,
-        active: focused,
+        active,
         maximized,
         actions: LightActions {
             close: push(Rc::new(move || Some(close()))),

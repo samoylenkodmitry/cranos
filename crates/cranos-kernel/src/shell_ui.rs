@@ -318,6 +318,15 @@ fn BarTitles(shared: &Shared) {
     }
 }
 
+/// Symbol of the network link. A cable and a radio link have different symbols.
+fn link_symbol(link: Option<&crate::net::DesktopLink>) -> Symbol {
+    match link {
+        Some(link) if link.wireless => if link.up { Symbol::Wifi } else { Symbol::WifiOff },
+        Some(link) if link.up => Symbol::Ethernet,
+        _ => Symbol::EthernetOff,
+    }
+}
+
 #[composable(no_skip)]
 fn BarStatus(shared: &Shared) {
     use crate::gpu_status::GpuStatus;
@@ -373,7 +382,7 @@ fn BarStatus(shared: &Shared) {
     status("bar:sound", "Sound", symbol, None, String::new(), false, run);
 
     if !s.airgap_mode {
-        let symbol = if crate::net::is_ready() { Symbol::Wifi } else { Symbol::WifiOff };
+        let symbol = link_symbol(s.sys.link.as_ref());
         let run = Rc::new(open_settings(shared, SystemTab::Network));
         status("bar:network", "Network", symbol, None, String::new(), false, run);
     }
@@ -813,7 +822,7 @@ fn shortcut_hint(shortcut: cranpose::menu_host::KeyShortcut) -> String {
 }
 
 const CONTROL_CENTER_W: f32 = 328.0;
-const CONTROL_CENTER_H: f32 = 392.0;
+const CONTROL_CENTER_H: f32 = 382.0;
 
 /// Panel with the switches that the menu bar had in separate buttons before.
 #[composable(no_skip)]
@@ -826,8 +835,23 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
         width: CONTROL_CENTER_W,
         height: CONTROL_CENTER_H.min(d.screen_h - TOP_BAR_H - 2.0 * GAP),
     };
-    let network = if s.airgap_mode { String::from("Air gap, off") } else { s.sys.net_summary.clone() };
-    let online = !s.airgap_mode && crate::net::is_ready();
+    let link = s.sys.link.clone().filter(|_| !s.airgap_mode);
+    let network = match &link {
+        _ if s.airgap_mode => String::from("Air gap, off"),
+        None => s.sys.net_summary.clone(),
+        Some(link) => match link.address {
+            Some([a, b, c, d]) => format!("{a}.{b}.{c}.{d}"),
+            None if link.up => String::from("No address"),
+            None => String::from("Not connected"),
+        },
+    };
+    let network_name = match &link {
+        Some(link) if link.wireless => "Wi-Fi",
+        Some(_) => "Ethernet",
+        None => "Network",
+    };
+    let online = link.as_ref().is_some_and(|link| link.up);
+    let network_symbol = link_symbol(link.as_ref());
     let model = model_activity(s).unwrap_or_else(|| {
         if s.sys.has_model { s.sys.model_name.clone() } else { String::from("Not loaded") }
     });
@@ -875,9 +899,9 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                         let run = Rc::clone(&net_click);
                         ControlTile(
                             "control:network".into(),
-                            if online { Symbol::Wifi } else { Symbol::WifiOff },
+                            network_symbol,
                             online,
-                            "Network".into(),
+                            network_name.into(),
                             network.clone(),
                             move || run(),
                         );

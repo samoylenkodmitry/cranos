@@ -2244,6 +2244,7 @@ fn kernel_main(
         } else {
             net::summary_line()
         },
+        link: net::desktop_link(),
         model_name: String::new(),
         model_detail: String::new(),
         has_model: false,
@@ -4051,9 +4052,11 @@ fn kernel_main(
                 hw_watchdog::pet();
             }
             let cur_net = net::summary_line();
+            let link = net::desktop_link();
             let mut s = shared.borrow_mut();
-            if s.sys.net_summary != cur_net {
+            if s.sys.net_summary != cur_net || s.sys.link != link {
                 s.sys.net_summary = cur_net;
+                s.sys.link = link;
                 s.notify();
             }
         }
@@ -6951,6 +6954,7 @@ fn kernel_main(
                 s.sys.storage_summary = startup.storage_summary(nvme_disks, esp_vols);
                 s.sys.audio_summary = startup.audio_summary();
                 s.sys.net_summary = net::summary_line();
+                s.sys.link = net::desktop_link();
                 if startup.models_scanned {
                     s.discovered_models = core::mem::take(&mut startup.models);
                     s.models_scanned = true;

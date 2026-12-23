@@ -118,6 +118,8 @@ pub enum Symbol {
     Logo,
     Search,
     Controls,
+    Ethernet,
+    EthernetOff,
     Wifi,
     WifiOff,
     Speaker,
@@ -177,6 +179,13 @@ impl Symbol {
             Self::Controls => &[
                 Frame(3.0, 4.5, 18.0, 6.6, 3.3), Dot(17.4, 7.8, 2.1),
                 Frame(3.0, 13.4, 18.0, 6.6, 3.3), Dot(6.6, 16.7, 2.1),
+            ],
+            Self::Ethernet => &[
+                Line("M 7.4 6.2 L 2.6 12 L 7.4 17.8"), Line("M 16.6 6.2 L 21.4 12 L 16.6 17.8"),
+                Dot(8.2, 12.0, 1.3), Dot(12.0, 12.0, 1.3), Dot(15.8, 12.0, 1.3),
+            ],
+            Self::EthernetOff => &[
+                Line("M 7.4 6.2 L 2.6 12 L 7.4 17.8"), Line("M 16.6 6.2 L 21.4 12 L 16.6 17.8"), Line("M 15 4 L 9 20"),
             ],
             Self::Wifi => &[
                 Line("M 2.6 9.4 C 8 4.4 16 4.4 21.4 9.4"), Line("M 6 13 C 9.4 9.8 14.6 9.8 18 13"),
@@ -527,8 +536,9 @@ pub fn AppIconView(icon: AppIcon, side: f32, badge: String) {
 mod tests {
     use super::*;
 
-    const ALL: [Symbol; 48] = [
+    const ALL: [Symbol; 50] = [
         Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,
+        Symbol::Ethernet, Symbol::EthernetOff,
         Symbol::SpeakerOff, Symbol::Clipboard, Symbol::Thermometer, Symbol::Chip, Symbol::Bolt, Symbol::Lock,
         Symbol::Power, Symbol::Restart, Symbol::Gear, Symbol::Grid, Symbol::Folder, Symbol::Document,
         Symbol::Image, Symbol::Drive, Symbol::Home, Symbol::Globe, Symbol::Display, Symbol::Keyboard,

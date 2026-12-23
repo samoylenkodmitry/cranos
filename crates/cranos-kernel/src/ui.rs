@@ -59,6 +59,7 @@ pub struct SystemSummary {
     pub storage_summary: String,
     pub audio_summary: String,
     pub net_summary: String,
+    pub link: Option<crate::net::DesktopLink>,
     pub model_name: String,
     pub model_detail: String,
     pub has_model: bool,
@@ -610,10 +611,6 @@ impl UiShared {
         }
         false
     }
-}
-
-fn fmt_tenths(x10: u64) -> String {
-    format!("{}.{}", x10 / 10, x10 % 10)
 }
 
 fn fmt_size_gib(bytes: u64) -> String {
@@ -1329,16 +1326,6 @@ fn ModelsWindowView(
             }
         },
     );
-}
-
-fn truncate_label(name: &str, max_chars: usize) -> String {
-    if name.chars().count() <= max_chars {
-        return String::from(name);
-    }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = name.chars().take(keep).collect();
-    out.push('…');
-    out
 }
 
 #[composable]

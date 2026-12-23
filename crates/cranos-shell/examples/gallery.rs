@@ -38,7 +38,7 @@ fn Icons() {
         place(30.0 + col * 150.0, 40.0 + row * 150.0, move || AppIconView(icon.clone(), 128.0, String::new()));
     }
     let symbols = [
-        Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,
+        Symbol::Logo, Symbol::Search, Symbol::Controls, Symbol::Ethernet, Symbol::EthernetOff, Symbol::Wifi, Symbol::WifiOff, Symbol::Speaker,
         Symbol::SpeakerOff, Symbol::Clipboard, Symbol::Thermometer, Symbol::Chip, Symbol::Bolt, Symbol::Lock,
         Symbol::Power, Symbol::Restart, Symbol::Gear, Symbol::Grid, Symbol::Folder, Symbol::Document,
         Symbol::Image, Symbol::Drive, Symbol::Home, Symbol::Globe, Symbol::Display, Symbol::Keyboard,
@@ -107,7 +107,7 @@ fn Desktop() {
                 }
                 Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
                 BarSymbol(String::new(), "Model".into(), Symbol::Chip, None, "42 tok/s".into(), false, false, none);
-                for s in [Symbol::Clipboard, Symbol::Speaker, Symbol::Wifi, Symbol::Search, Symbol::Controls] {
+                for s in [Symbol::Clipboard, Symbol::Speaker, Symbol::Ethernet, Symbol::Search, Symbol::Controls] {
                     BarSymbol(String::new(), "x".into(), s, None, String::new(), false, false, none);
                 }
                 BarText(String::new(), "Wed Dec 23  09:41".into(), false, false, false, none);
@@ -167,7 +167,7 @@ fn Desktop() {
             panel(Modifier::empty().width(320.0), radius::PANEL).rounded_corners(radius::PANEL).padding(space::M),
             ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
             || {
-                ControlTile(String::new(), Symbol::Wifi, true, "Network".into(), "Ethernet, 10.0.2.15".into(), none);
+                ControlTile(String::new(), Symbol::Ethernet, true, "Ethernet".into(), "10.0.2.15".into(), none);
                 ControlTile(String::new(), Symbol::SpeakerOff, false, "Sound".into(), "Muted".into(), none);
             },
         );

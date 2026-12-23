@@ -527,6 +527,12 @@ impl DesktopState {
         self.focus_gen = self.focus_gen.wrapping_add(1).max(1);
     }
 
+    /// True when no other window covers `state`. The built-in windows, the guest windows and the
+    /// application windows each remember their own focus, so more than one can claim it.
+    pub fn in_front(&self, state: cranpose::WindowState) -> bool {
+        self.active_native_window.is_none_or(|front| front == state)
+    }
+
     pub fn sync_active_native_window(
         &mut self,
         top: Option<(&str, Option<cranpose::WindowState>)>,
@@ -1267,9 +1273,14 @@ impl TerminalUiState {
     }
 }
 
+/// Date and time of the menu bar, as in `Wed 23 Dec   08:00 UTC`.
 pub fn format_clock_utc() -> String {
     let r = crate::power::rtc_utc();
-    alloc::format!("{:02}:{:02} UTC", r.hour, r.minute)
+    let time = alloc::format!("{:02}:{:02} UTC", r.hour, r.minute);
+    match cranos_shell::shell::date_text(r.year, r.month, r.day) {
+        Some(date) => alloc::format!("{date}   {time}"),
+        None => time,
+    }
 }
 
 fn sort_dir_entries(entries: &mut [FsDirEntry]) {

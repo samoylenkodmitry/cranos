@@ -1,6 +1,10 @@
+use core::sync::atomic::{AtomicU8, Ordering};
 use cranos_runtime::power_policy::{
-    ACTIVE_HOLD_NS, FanCurve, PowerProfile, WorkloadState, advance_thermal_tier,
-    evaluate_workload, is_within_hold, select_fan_curves, select_pstate,
+    ACTIVE_HOLD_NS, CLEVO_ALL_CHANNELS_MASK, CLEVO_EC_CMD_SET_FAN, CLEVO_EC_FBUF, CLEVO_EC_FCMD,
+    CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, PowerProfile, WorkloadState,
+    advance_thermal_tier, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
+    evaluate_cpu_temp_sample, evaluate_workload, is_within_hold, select_fan_curves,
+    select_fan_duty_step, select_pstate, should_poll_gpu_temp, should_reconcile_pstate,
 };
 
 #[test]
@@ -133,4 +137,163 @@ fn thermal_tier_gates_cpb_boost_at_84c_and_steps_down_quietly_with_hysteresis() 
     assert_eq!(tier, 3);
     assert_eq!(advance_thermal_tier(tier, 89), 3);
     assert_eq!(advance_thermal_tier(tier, 88), 2);
+}
+
+#[test]
+fn missing_first_temp_sample_fails_closed_then_recovers_to_initial_fan_duty() {
+    // Missing first sample on either AMD SMN or Intel DTS with Clevo EC must fail closed
+    // to firmware automatic fan control rather than falling back to a low 40 C quiet floor.
+    assert_eq!(
+        evaluate_cpu_temp_sample(true, true, None, 0),
+        CpuTempStep::FailClosedToFirmware
+    );
+    assert_eq!(
+        evaluate_cpu_temp_sample(true, true, Some(0), 0),
+        CpuTempStep::FailClosedToFirmware
+    );
+    // Non-EC platforms (e.g. desktop or hypervisor) continue safely with cached temperature.
+    assert_eq!(
+        evaluate_cpu_temp_sample(true, false, None, 58),
+        CpuTempStep::UseCached(58)
+    );
+    assert_eq!(
+        evaluate_cpu_temp_sample(false, false, None, 0),
+        CpuTempStep::UseCached(0)
+    );
+
+    // First valid sample after a missing-sample tick keeps last_written == 0, so duty jumps
+    // directly to initial_duty instead of slewing upward from zero.
+    assert_eq!(
+        evaluate_cpu_temp_sample(true, true, Some(62), 0),
+        CpuTempStep::Valid(62)
+    );
+    assert_eq!(select_fan_duty_step(0, 48, 2, 0), 48);
+    // Subsequent ticks once EC has been written use the slewed duty.
+    assert_eq!(select_fan_duty_step(48, 60, 52, 0), 52);
+    // Explicit manual override wins in both initial and steady-state ticks.
+    assert_eq!(select_fan_duty_step(0, 48, 2, 180), 180);
+    assert_eq!(select_fan_duty_step(48, 60, 52, 180), 180);
+}
+
+#[test]
+fn initial_gpu_poll_fires_under_two_seconds_and_first_tick_forces_pstate_reconcile() {
+    // At 120 ms uptime, last_poll_ns == 0 must trigger the first EC GPU read immediately.
+    assert!(should_poll_gpu_temp(120_000_000, 0, 2_000_000_000));
+    // Subsequent polls respect the 2 s idle interval.
+    assert!(!should_poll_gpu_temp(500_000_000, 120_000_000, 2_000_000_000));
+    assert!(should_poll_gpu_temp(2_120_000_000, 120_000_000, 2_000_000_000));
+
+    // Forced first-tick reconciliation pushes P-state/CPB even if target matches boot P0+boost.
+    assert!(should_reconcile_pstate(0, true, 0, true, true));
+    assert!(!should_reconcile_pstate(0, true, 0, true, false));
+    assert!(should_reconcile_pstate(0, true, 2, false, false));
+}
+
+struct FakeClevoEc {
+    writes: Vec<(u8, u8)>,
+    fail_on_call: Option<usize>,
+    calls: usize,
+    delays_us: Vec<u64>,
+}
+
+impl FakeClevoEc {
+    fn new(fail_on_call: Option<usize>) -> Self {
+        Self {
+            writes: Vec::new(),
+            fail_on_call,
+            calls: 0,
+            delays_us: Vec::new(),
+        }
+    }
+}
+
+impl ClevoEcIo for FakeClevoEc {
+    fn write_ram(&mut self, offset: u8, val: u8) -> bool {
+        self.calls += 1;
+        if self.fail_on_call == Some(self.calls) {
+            return false;
+        }
+        self.writes.push((offset, val));
+        true
+    }
+
+    fn delay_us(&mut self, us: u64) {
+        self.delays_us.push(us);
+    }
+}
+
+#[test]
+fn partial_fan_write_after_channel_one_still_restores_automatic_control() {
+    let manual_mask = AtomicU8::new(0);
+    // Channel 1 writes 1..=3 succeed, then write 4 (FDAT for channel 2) fails.
+    let mut write_io = FakeClevoEc::new(Some(4));
+    assert!(!clevo_write_fan_duties_with(&manual_mask, 48, 42, &mut write_io));
+    assert_eq!(manual_mask.load(Ordering::Acquire), 0b0001);
+    assert_eq!(
+        write_io.writes,
+        vec![
+            (CLEVO_EC_FDAT, 1),
+            (CLEVO_EC_FBUF, 48),
+            (CLEVO_EC_FCMD, CLEVO_EC_CMD_SET_FAN),
+        ]
+    );
+
+    // Restoring automatic control must still issue the restore sequence for channel 1.
+    let mut restore_io = FakeClevoEc::new(None);
+    assert!(clevo_restore_auto_fans_with(&manual_mask, &mut restore_io));
+    assert_eq!(manual_mask.load(Ordering::Acquire), 0);
+    assert_eq!(
+        restore_io.writes,
+        vec![
+            (CLEVO_EC_FDAT, 0xFF),
+            (CLEVO_EC_FBUF, 1),
+            (CLEVO_EC_FCMD, CLEVO_EC_CMD_SET_FAN),
+        ]
+    );
+
+    // Once all channels have returned to automatic control, further restores are no-ops.
+    let mut noop_io = FakeClevoEc::new(None);
+    assert!(clevo_restore_auto_fans_with(&manual_mask, &mut noop_io));
+    assert!(noop_io.writes.is_empty());
+
+    // Ambiguous failure on FCMD itself (write 3 of channel 1) also arms restoration.
+    let mut fcmd_fail_io = FakeClevoEc::new(Some(3));
+    assert!(!clevo_write_fan_duties_with(&manual_mask, 55, 50, &mut fcmd_fail_io));
+    assert_eq!(manual_mask.load(Ordering::Acquire), 0b0001);
+    let mut recover_io = FakeClevoEc::new(None);
+    assert!(clevo_restore_auto_fans_with(&manual_mask, &mut recover_io));
+    assert_eq!(manual_mask.load(Ordering::Acquire), 0);
+    assert_eq!(recover_io.writes.len(), 3);
+}
+
+#[test]
+fn incomplete_auto_fan_restore_retries_until_all_channels_succeed() {
+    let manual_mask = AtomicU8::new(0);
+    let mut write_io = FakeClevoEc::new(None);
+    assert!(clevo_write_fan_duties_with(&manual_mask, 60, 52, &mut write_io));
+    assert_eq!(manual_mask.load(Ordering::Acquire), CLEVO_ALL_CHANNELS_MASK);
+    assert_eq!(write_io.writes.len(), 12);
+
+    // First restore attempt fails on write 5 (FBUF for channel 2); channels 1, 3, and 4 succeed.
+    let mut first_restore = FakeClevoEc::new(Some(5));
+    assert!(!clevo_restore_auto_fans_with(&manual_mask, &mut first_restore));
+    assert_eq!(manual_mask.load(Ordering::Acquire), 0b0010);
+
+    // Second restore attempt retries channel 2 and clears the last pending restoration bit.
+    let mut retry_restore = FakeClevoEc::new(None);
+    assert!(clevo_restore_auto_fans_with(&manual_mask, &mut retry_restore));
+    assert_eq!(manual_mask.load(Ordering::Acquire), 0);
+    assert_eq!(
+        retry_restore.writes,
+        vec![
+            (CLEVO_EC_FDAT, 0xFF),
+            (CLEVO_EC_FBUF, 2),
+            (CLEVO_EC_FCMD, CLEVO_EC_CMD_SET_FAN),
+        ]
+    );
+
+    // Third call makes zero EC writes now that every channel is back in automatic control.
+    let mut done_restore = FakeClevoEc::new(None);
+    assert!(clevo_restore_auto_fans_with(&manual_mask, &mut done_restore));
+    assert!(done_restore.writes.is_empty());
 }

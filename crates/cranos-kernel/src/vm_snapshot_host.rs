@@ -30,10 +30,10 @@ use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 use cranos_runtime::vm_snapshot::{
-    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, PlatformSnapshot, SNAPSHOT_COOKIE_VERSION,
-    SegmentSnapshot, SnapshotChunkDesc, SnapshotCookie, SnapshotImage, SnapshotManifest,
-    VcpuSnapshot, cache_name, cookie_version_from_header, decode_disk_header, decode_manifest,
-    encode_disk_header, encode_manifest, sha256_chunk, verify_disk_chunk,
+    DISK_SNAPSHOT_ALIGN, DeviceSnapshot, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
+    SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
+    cookie_version_from_header, decode_disk_header, decode_manifest, encode_disk_header,
+    encode_manifest, sha256_chunk, verify_disk_chunk,
 };
 
 /// Immutable live VM snapshot holding dedicated 2 MiB physical frames mapped read-only into
@@ -806,13 +806,8 @@ pub(crate) fn inject_cookie(
     if cookie_gpa == 0 {
         return Ok(());
     }
-    let version = if guest_cookie_version == 0 {
-        SNAPSHOT_COOKIE_VERSION
-    } else {
-        guest_cookie_version
-    };
     let encoded = cookie
-        .encode_for_version(version)
+        .encode_for_version(guest_cookie_version)
         .map_err(|e| format!("encode snapshot cookie failed: {e}"))?;
     npt.ensure_ram_range_writable_with(
         cookie_gpa,

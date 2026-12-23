@@ -446,7 +446,7 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
     use cranos_runtime::vm_snapshot::{
         SNAPSHOT_COOKIE_BYTES, SNAPSHOT_COOKIE_BYTES_V2, SNAPSHOT_COOKIE_MOUNTS_BYTES,
         SNAPSHOT_COOKIE_SHORT_BYTES, SNAPSHOT_COOKIE_VERSION, SNAPSHOT_COOKIE_VERSION_V2,
-        SnapshotCookie, can_restore_base_cookie, cookie_version_from_header,
+        SnapshotCookie, can_restore_app_cookie, can_restore_base_cookie, cookie_version_from_header,
     };
 
     let base_v1 = SnapshotCookie {
@@ -501,5 +501,19 @@ fn snapshot_cookie_v2_carries_mounts_and_share_group_and_v1_fails_closed() {
     assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION_V2, &too_long_mounts, None, ""));
     assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION_V2, "", Some(&too_long_group), ""));
     assert!(!can_restore_base_cookie(SNAPSHOT_COOKIE_VERSION_V2, "a\0b", None, ""));
-    assert!(!can_restore_base_cookie(0, "", None, ""));
+
+    // Exact version matching: unsupported/future versions (0, 3, u32::MAX) must fail closed
+    // across base restore, fresh app snapshot restore, and cookie encoding.
+    assert!(can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION, ""));
+    assert!(can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION, "/grants/1/a.txt"));
+    assert!(can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION_V2, "/grants/1/a.txt"));
+    assert!(!can_restore_app_cookie(SNAPSHOT_COOKIE_VERSION_V2, "bad\0path"));
+    for unsupported in [0u32, 3u32, u32::MAX] {
+        assert!(!can_restore_base_cookie(unsupported, "", None, ""));
+        assert!(!can_restore_base_cookie(unsupported, "alpha:ro", Some("group_a"), ""));
+        assert!(!can_restore_app_cookie(unsupported, ""));
+        assert!(!can_restore_app_cookie(unsupported, "/grants/1/a.txt"));
+        assert!(base_v1.encode_for_version(unsupported).is_err());
+        assert!(mounted_group.encode_for_version(unsupported).is_err());
+    }
 }

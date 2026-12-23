@@ -3953,6 +3953,13 @@ async unsafe fn run_guest_sliced_ex(
         fork_us = ((unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t_fork0) as u128)
             * 1_000_000u128
             / (tsc_hz as u128)) as u64;
+        crate::kprintln!(
+            "[vm-snapshot] forked '{}' ({} vcpus, cookie_v={}) in {} us",
+            snap.name,
+            snap.manifest.vcpus.len(),
+            snap.cookie_version(),
+            fork_us,
+        );
         let ram = GuestRamBacking::Sparse {
             vm_id: clone_vm_id,
             size_bytes: snap.guest_ram_bytes,
@@ -5640,6 +5647,10 @@ pub async fn run_installed_with_handoff(
     };
     let has_copied_file = matches!(handoff, Some(OpenHandoff::CopiedFile(..)));
     let is_zygote = target.program() == "zygote";
+    // Mounted containers and shared zygote hosts always boot fresh from `base:{image}` (or cold)
+    // instead of reusing or capturing `app:{app_key}`, because `app_key` does not capture per-run
+    // mount policies and a restored `app:` snapshot would keep stale mounts/vfs_ro flags.
+    let allow_app_snap = !is_zygote && target.mounts.is_empty();
     let base_mounts_str: String = target
         .mounts
         .iter()
@@ -5685,7 +5696,7 @@ pub async fn run_installed_with_handoff(
     } else {
         None
     };
-    let app_snap_candidate = if !is_zygote
+    let app_snap_candidate = if allow_app_snap
         && let Some(image) = snapshot_image
     {
         crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
@@ -5696,6 +5707,15 @@ pub async fn run_installed_with_handoff(
             guest_mem_mib,
             requested_vcpus,
         )
+        .filter(|snap| {
+            snap.manifest.platform.as_ref().is_some_and(|p| {
+                p.cookie_gpa == 0
+                    || cranos_runtime::vm_snapshot::can_restore_app_cookie(
+                        snap.cookie_version(),
+                        open_path_arg.unwrap_or(""),
+                    )
+            })
+        })
     } else {
         None
     };
@@ -5708,8 +5728,10 @@ pub async fn run_installed_with_handoff(
     if let (Some((snap, is_base_template)), Some(image)) = (restore_pick, snapshot_image) {
         let snap_key = snap.name.clone();
         let snap_vcpus = snap.manifest.vcpus.len();
-        if !is_base_template && target.has_persistent_home() {
-            let _ = crate::vm_snapshot_host::delete_snapshot(&snap_key);
+        if (!is_base_template && target.has_persistent_home())
+            || (!allow_app_snap && !is_zygote)
+        {
+            let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
             let _ = crate::vm_snapshot_store::delete_slot(&app_key);
         }
         let (blk_ro, smp_vcpus) = if snap_vcpus >= 2
@@ -5750,6 +5772,8 @@ pub async fn run_installed_with_handoff(
                 if target.render == Some(cranos_runtime::render::Backend::Venus) { fl.push("venus"); }
                 if !is_zygote {
                     fl.push("keep_alive");
+                }
+                if allow_app_snap {
                     fl.push("live_snap");
                 }
                 let flags_str = fl.join(",");
@@ -5807,14 +5831,14 @@ pub async fn run_installed_with_handoff(
                         demand_premap: None,
                         storage_service: None,
                         snapshot_capture: None,
-                        smp_snapshot_capture: if is_zygote {
-                            None
-                        } else {
+                        smp_snapshot_capture: if allow_app_snap {
                             Some(crate::svm_smp::SmpSnapshotCaptureCfg {
                                 app_key: app_key.clone(),
                                 image,
                                 persist_to_store: true,
                             })
+                        } else {
+                            None
                         },
                         snapshot_restore: Some((snap, cookie)),
                     },
@@ -5889,7 +5913,7 @@ pub async fn run_installed_with_handoff(
             }
         }
     }
-    if target.has_persistent_home() {
+    if target.has_persistent_home() || (!allow_app_snap && !is_zygote) {
         let _ = crate::vm_snapshot_host::delete_snapshot(&format!("app:{app_key}"));
         let _ = crate::vm_snapshot_store::delete_slot(&app_key);
     }
@@ -5916,10 +5940,15 @@ pub async fn run_installed_with_handoff(
     if let Some(ref s) = live_snap_script {
         ws_files[0] = (".cmd.sh", s.as_bytes());
     }
-    let capture_command = live_snap_script.as_ref()
-        .map(|cmd| format!("export CRANOS_LIVE_SNAP=1\n{cmd}"));
+    let capture_command = if allow_app_snap {
+        live_snap_script
+            .as_ref()
+            .map(|cmd| format!("export CRANOS_LIVE_SNAP=1\n{cmd}"))
+    } else {
+        None
+    };
     let smp_snap_cfg = snapshot_image
-        .filter(|_| !target.vrbus && target.program() != "pkgbuilder")
+        .filter(|_| allow_app_snap && !target.vrbus && target.program() != "pkgbuilder")
         .map(|image| crate::svm_smp::SmpSnapshotCaptureCfg {
             app_key,
             image,

@@ -392,8 +392,8 @@ pub fn cookie_version_from_header(header: &[u8]) -> Option<u32> {
 /// Returns `true` when a captured `base:{image}` snapshot whose guest helper advertised
 /// `guest_cookie_version` can safely carry `mounts`, `share_group`, and `open_file`.
 ///
-/// Fails closed (returns `false`) when mounts or a share group are requested on an older v1
-/// snapshot so the caller falls back to a cold container boot instead of dropping policy.
+/// Matches exact supported cookie protocol versions (`1` or `2`) and fails closed (returns
+/// `false`) for unsupported versions (`0`, `>= 3`) or when mounts/share_group are requested on v1.
 pub fn can_restore_base_cookie(
     guest_cookie_version: u32,
     mounts: &str,
@@ -410,11 +410,26 @@ pub fn can_restore_base_cookie(
     if group.len() >= SNAPSHOT_COOKIE_SHORT_BYTES || group.as_bytes().contains(&0) {
         return false;
     }
-    if !mounts.is_empty() || !group.is_empty() {
-        guest_cookie_version >= SNAPSHOT_COOKIE_VERSION_V2
-    } else {
-        guest_cookie_version >= SNAPSHOT_COOKIE_VERSION
+    let needs_v2 = !mounts.is_empty() || !group.is_empty();
+    match guest_cookie_version {
+        SNAPSHOT_COOKIE_VERSION_V2 => true,
+        SNAPSHOT_COOKIE_VERSION => !needs_v2,
+        _ => false,
     }
+}
+
+/// Returns `true` when a captured `app:` snapshot whose guest helper advertised
+/// `guest_cookie_version` supports injecting a fresh restore cookie carrying `open_file`.
+///
+/// Fails closed for unsupported or uninitialized cookie versions (`0`, `>= 3`).
+pub fn can_restore_app_cookie(guest_cookie_version: u32, open_file: &str) -> bool {
+    if open_file.len() >= SNAPSHOT_COOKIE_STR_BYTES || open_file.as_bytes().contains(&0) {
+        return false;
+    }
+    matches!(
+        guest_cookie_version,
+        SNAPSHOT_COOKIE_VERSION | SNAPSHOT_COOKIE_VERSION_V2
+    )
 }
 
 fn write_cookie_str(dst: &mut [u8], value: &str, err: &'static str) -> Result<(), &'static str> {
@@ -494,14 +509,13 @@ impl SnapshotCookie {
         Ok(out)
     }
 
-    /// Encodes the cookie matching the `guest_version` advertised in the captured snapshot page.
+    /// Encodes the cookie matching the exact `guest_version` (`1` or `2`) advertised in the
+    /// captured snapshot page. Fails closed on unsupported versions (`0`, `>= 3`).
     pub fn encode_for_version(&self, guest_version: u32) -> Result<Vec<u8>, &'static str> {
-        if guest_version >= SNAPSHOT_COOKIE_VERSION_V2 {
-            Ok(self.encode_v2()?.to_vec())
-        } else if guest_version == SNAPSHOT_COOKIE_VERSION {
-            Ok(self.encode()?.to_vec())
-        } else {
-            Err("unsupported snapshot cookie version")
+        match guest_version {
+            SNAPSHOT_COOKIE_VERSION_V2 => Ok(self.encode_v2()?.to_vec()),
+            SNAPSHOT_COOKIE_VERSION => Ok(self.encode()?.to_vec()),
+            _ => Err("unsupported snapshot cookie version"),
         }
     }
 
@@ -530,7 +544,7 @@ impl SnapshotCookie {
         let launch_flags = read_nul_utf8(&bytes[192..256])?;
         let open_url = read_nul_utf8(&bytes[256..256 + SNAPSHOT_COOKIE_STR_BYTES])?;
         let open_file = read_nul_utf8(&bytes[640..640 + SNAPSHOT_COOKIE_STR_BYTES])?;
-        let (launch_mounts, launch_share_group) = if version >= SNAPSHOT_COOKIE_VERSION_V2 {
+        let (launch_mounts, launch_share_group) = if version == SNAPSHOT_COOKIE_VERSION_V2 {
             (
                 read_nul_utf8(&bytes[1024..1024 + SNAPSHOT_COOKIE_MOUNTS_BYTES])?,
                 read_nul_utf8(&bytes[1536..1536 + SNAPSHOT_COOKIE_SHORT_BYTES])?,

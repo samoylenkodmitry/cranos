@@ -57,6 +57,7 @@ from test_rust_app import Desktop
 import build as linux_build
 
 COLOR_GA = (0x20, 0xD0, 0x60)
+COLOR_GA2 = (0x20, 0xE0, 0xE0)
 COLOR_GB = (0x20, 0x90, 0xF0)
 COLOR_DED = (0xF0, 0xA0, 0x20)
 COLOR_GC = (0xE0, 0x40, 0xC0)
@@ -187,7 +188,7 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
                 '} > "$HOME/report_ga1.txt"',
             )
             write_xcalc_app(
-                tree, "app_ga2", "#20d060", "540x580+560+60",
+                tree, "app_ga2", "#20e0e0", "540x580+560+60",
                 '{\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
                 '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo MISSING)"\n'
@@ -216,11 +217,15 @@ def build_image_variant(out_img: Path, *, legacy_v1: bool) -> None:
             )
             write_xcalc_app(
                 tree, "app_ded", "#f0a020", "540x580+10+60",
+                'if test -w /host/beta; then\n'
+                '  printf "written-by-ded-beta" > /host/beta/ded_written.txt\n'
+                'fi\n'
                 '{\n'
                 '  printf "group=%s\\n" "${CRANOS_SHARE_GROUP:-}"\n'
-                '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo MISSING)"\n'
-                '  printf "beta=%s\\n" "$(test -e /host/beta && echo PRESENT || echo ABSENT)"\n'
-                '  printf "link=%s\\n" "$(test -L "$HOME/Host/alpha" && cat "$HOME/Host/alpha/a.txt" || echo NONE)"\n'
+                '  printf "alpha=%s\\n" "$(cat /host/alpha/a.txt 2>/dev/null || echo ABSENT)"\n'
+                '  printf "beta=%s\\n" "$(cat /host/beta/b.txt 2>/dev/null || echo ABSENT)"\n'
+                '  printf "link_alpha=%s\\n" "$(test -L "$HOME/Host/alpha" && cat "$HOME/Host/alpha/a.txt" || echo NONE)"\n'
+                '  printf "link_beta=%s\\n" "$(test -L "$HOME/Host/beta" && cat "$HOME/Host/beta/b.txt" || echo NONE)"\n'
                 '} > "$HOME/report_ded.txt"',
             )
             write_xcalc_app(
@@ -432,13 +437,30 @@ def warm_base(d: Desktop, log: Path, image: str, timeout_s: float = 40.0) -> Non
     raise AssertionError(f"base:{image} did not become ready:\n{log.read_text(errors='replace')[off:]}")
 
 
-def parse_fork_us(serial_delta: str, snap_name: str) -> int:
-    m = re.search(
-        rf"restored from '{re.escape(snap_name)}' \(\d+ vcpus\) in (\d+) us fork",
-        serial_delta,
+def wait_fork_us(
+    log: Path,
+    off: int,
+    snap_name: str,
+    *,
+    expected_cookie_v: int,
+    timeout_s: float = 2.0,
+) -> tuple[int, str]:
+    pattern = re.compile(
+        rf"\[vm-snapshot\] forked '{re.escape(snap_name)}' \(\d+ vcpus, cookie_v=(\d+)\) in (\d+) us"
     )
-    assert m is not None, f"missing restore line for '{snap_name}' in serial delta:\n{serial_delta}"
-    return int(m.group(1))
+    deadline = time.monotonic() + timeout_s
+    delta = ""
+    while time.monotonic() < deadline:
+        delta = log.read_text(errors="replace")[off:]
+        m = pattern.search(delta)
+        if m is not None:
+            got_v = int(m.group(1))
+            assert got_v == expected_cookie_v, (
+                f"expected cookie_v={expected_cookie_v} for '{snap_name}', got {got_v}:\n{delta}"
+            )
+            return int(m.group(2)), delta
+        time.sleep(0.02)
+    raise AssertionError(f"missing fork line for '{snap_name}' in serial delta:\n{delta}")
 
 
 def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
@@ -469,7 +491,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid})
     wait_app_released(d, baseline, drop_snapshots=True)
     delta = log.read_text(errors="replace")[off:]
-    assert "restored from 'base:btst'" not in delta, delta
+    assert "[vm-snapshot] forked 'base:btst'" not in delta, delta
     assert vfs(d, "unlink", "/vol0/homes/ga/report_ga1.txt").get("ok") is True
     print(
         f"PASS [1/6] cold control group_a: presented={cold_pres_ms:.1f}ms "
@@ -496,7 +518,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_a["link"] == "alpha-secret-a", rep_a
     assert int(rep_a["gtk"]) >= 1 and int(rep_a["qt"]) >= 1, rep_a
 
-    # Spawn sibling GroupA2 inside live group_a.
+    # Spawn sibling GroupA2 inside live group_a; measure BOTH script report and distinct #20e0e0 pixels.
     t2 = time.monotonic()
     d.post("/vr/desktop/grant", {})
     try:
@@ -505,14 +527,21 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     finally:
         d.post("/vr/desktop/revoke", {})
     rep_a2 = wait_vfs_report(d, "/vol0/homes/ga/report_ga2.txt")
-    ga2_ms = (time.monotonic() - t2) * 1000.0
+    ga2_rep_ms = (time.monotonic() - t2) * 1000.0
     assert rep_a2["group"] == "group_a" and rep_a2["alpha"] == "alpha-secret-a", rep_a2
+    sib_deadline = t2 + 15.0
+    while True:
+        bmp = d.screen("base-ga2", scale=4, settle=0)
+        if count_color_pixels(bmp, COLOR_GA2) >= 80:
+            ga2_vis_ms = (time.monotonic() - t2) * 1000.0
+            break
+        assert time.monotonic() < sib_deadline, "GroupA2 cyan pixels never rendered"
+        time.sleep(0.03)
 
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_a})
     wait_app_released(d, baseline, drop_snapshots=False)
-    delta_a = log.read_text(errors="replace")[off:]
+    fork_a_us, delta_a = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     assert "[zygote] group='group_a'" in delta_a, delta_a
-    fork_a_us = parse_fork_us(delta_a, "base:btst")
     snaps_after_a = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(n.startswith("app:") for n in snaps_after_a), f"zygote must not save app snap: {snaps_after_a}"
 
@@ -538,50 +567,135 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
 
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_b})
     wait_app_released(d, baseline, drop_snapshots=False)
-    delta_b = log.read_text(errors="replace")[off:]
+    fork_b_us, delta_b = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     assert "[zygote] group='group_b'" in delta_b, delta_b
-    fork_b_us = parse_fork_us(delta_b, "base:btst")
     snaps_after_b = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(n.startswith("app:") for n in snaps_after_b), f"zygote must not save app snap: {snaps_after_b}"
     print(
         f"PASS [3/6] two shared groups from ONE base:btst: "
-        f"group_a(fork={fork_a_us}us pres={ga_pres_ms:.1f}ms vis={ga_vis_ms:.1f}ms sib={ga2_ms:.1f}ms) "
+        f"group_a(fork={fork_a_us}us pres={ga_pres_ms:.1f}ms vis={ga_vis_ms:.1f}ms "
+        f"sib_rep={ga2_rep_ms:.1f}ms sib_vis={ga2_vis_ms:.1f}ms) "
         f"group_b(fork={fork_b_us}us pres={gb_pres_ms:.1f}ms vis={gb_vis_ms:.1f}ms)",
         flush=True,
     )
 
-    # 4. Dedicated mounted container from base:btst (catalog index 4).
+    # 4. Dedicated container mount transitions edited IN PLACE on ONE catalog row (index 4,
+    #    container_key `btst/app_ded`): no-mounts -> add alpha:ro -> change to beta:rw -> remove mounts.
+    # 4a. Unmounted launch captures `app:btst/app_ded`.
+    off = len(log.read_text(errors="replace"))
+    t0 = time.monotonic()
+    sid_d0 = start_entry(d, 4, saved=True)
+    _, d0_vis_ms, _, tick_us = wait_visible_app(
+        d, sid_d0, COLOR_DED, "base-ded-nomount1", t0=t0, max_rtt_ms=max_stall_ms
+    )
+    worst_tick_us = max(worst_tick_us, tick_us)
+    rep_d0 = wait_vfs_report(d, "/vol0/homes/dm/report_ded.txt")
+    assert rep_d0["alpha"] == "ABSENT" and rep_d0["beta"] == "ABSENT", rep_d0
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d0})
+    wait_app_released(d, baseline, drop_snapshots=False)
+    wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    snaps_d0 = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
+    assert "app:btst/app_ded" in snaps_d0, f"expected unmounted app snapshot, got {snaps_d0}"
+    assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
+
+    # 4b. Edit index 4 in place to add mount alpha:ro: must skip & drop app:btst/app_ded,
+    #     restore fresh from base:btst, and leave no app: snapshot behind.
+    upd = d.post("/config/containers", {
+        "action": "upsert",
+        "index": 4,
+        "mounts": [{"alias": "alpha", "host_path": "/vol0/alpha", "mode": "ro"}],
+    })
+    assert upd["catalog"][4]["mounts"] == [{"alias": "alpha", "host_path": "/vol0/alpha", "mode": "ro"}], upd
     off = len(log.read_text(errors="replace"))
     t0 = time.monotonic()
     sid_d = start_entry(d, 4, saved=True)
     ded_pres_ms, ded_vis_ms, rtt_d, tick_us = wait_visible_app(
-        d, sid_d, COLOR_DED, "base-ded", t0=t0, max_rtt_ms=max_stall_ms
+        d, sid_d, COLOR_DED, "base-ded-alpha", t0=t0, max_rtt_ms=max_stall_ms
     )
     worst_tick_us = max(worst_tick_us, tick_us)
     rep_d = wait_vfs_report(d, "/vol0/homes/dm/report_ded.txt")
     assert rep_d["group"] == "" and rep_d["alpha"] == "alpha-secret-a" and rep_d["beta"] == "ABSENT", rep_d
-    assert rep_d["link"] == "alpha-secret-a", rep_d
+    assert rep_d["link_alpha"] == "alpha-secret-a", rep_d
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d})
     wait_app_released(d, baseline, drop_snapshots=False)
-    delta_d = log.read_text(errors="replace")[off:]
-    fork_d_us = parse_fork_us(delta_d, "base:btst")
+    fork_d_us, _ = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    snaps_d1 = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
+    assert "app:btst/app_ded" not in snaps_d1, f"mounted launch must drop/skip app snap: {snaps_d1}"
+    assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
+
+    # 4c. Edit index 4 in place to replace alpha:ro with beta:rw: must restore fresh from base:btst.
+    upd = d.post("/config/containers", {
+        "action": "upsert",
+        "index": 4,
+        "mounts": [{"alias": "beta", "host_path": "/vol0/beta", "mode": "rw"}],
+    })
+    assert upd["catalog"][4]["mounts"] == [{"alias": "beta", "host_path": "/vol0/beta", "mode": "rw"}], upd
+    off = len(log.read_text(errors="replace"))
+    t0 = time.monotonic()
+    sid_db = start_entry(d, 4, saved=True)
+    _, db_vis_ms, _, tick_us = wait_visible_app(
+        d, sid_db, COLOR_DED, "base-ded-beta", t0=t0, max_rtt_ms=max_stall_ms
+    )
+    worst_tick_us = max(worst_tick_us, tick_us)
+    rep_db = wait_vfs_report(d, "/vol0/homes/dm/report_ded.txt")
+    assert rep_db["group"] == "" and rep_db["alpha"] == "ABSENT" and rep_db["beta"] == "beta-secret-b", rep_db
+    assert rep_db["link_beta"] == "beta-secret-b", rep_db
+    ded_w = vfs(d, "read", "/vol0/beta/ded_written.txt")
+    assert ded_w.get("ok") is True and ded_w.get("text") == "written-by-ded-beta", ded_w
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_db})
+    wait_app_released(d, baseline, drop_snapshots=False)
+    fork_db_us, _ = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
+
+    # 4d. Edit index 4 in place to remove all mounts: must restore fresh from base:btst, not stale app:.
+    upd = d.post("/config/containers", {
+        "action": "upsert",
+        "index": 4,
+        "mounts": [],
+    })
+    assert upd["catalog"][4]["mounts"] == [], upd
+    off = len(log.read_text(errors="replace"))
+    t0 = time.monotonic()
+    sid_d2 = start_entry(d, 4, saved=True)
+    _, d2_vis_ms, _, tick_us = wait_visible_app(
+        d, sid_d2, COLOR_DED, "base-ded-nomount2", t0=t0, max_rtt_ms=max_stall_ms
+    )
+    worst_tick_us = max(worst_tick_us, tick_us)
+    rep_d2 = wait_vfs_report(d, "/vol0/homes/dm/report_ded.txt")
+    assert rep_d2["alpha"] == "ABSENT" and rep_d2["beta"] == "ABSENT", rep_d2
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d2})
+    wait_app_released(d, baseline, drop_snapshots=False)
+    wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     print(
-        f"PASS [4/6] dedicated mounted container from base:btst: "
-        f"fork={fork_d_us}us pres={ded_pres_ms:.1f}ms vis={ded_vis_ms:.1f}ms max_rtt={rtt_d:.1f}ms",
+        f"PASS [4/6] dedicated in-place mount edits (index 4) from base:btst: "
+        f"nomount1={d0_vis_ms:.1f}ms alpha(fork={fork_d_us}us vis={ded_vis_ms:.1f}ms) "
+        f"beta_rw(fork={fork_db_us}us vis={db_vis_ms:.1f}ms) nomount2={d2_vis_ms:.1f}ms max_rtt={rtt_d:.1f}ms",
         flush=True,
     )
 
-    # 5. Cancelled first launch of shared zygote group_c + clean retry from base:btst (catalog index 5).
+    # 5. Strict mid-restore cancel of shared zygote group_c + clean retry (catalog index 5).
     off_cancel = len(log.read_text(errors="replace"))
     sid_cancel = start_entry(d, 5, saved=True)
-    # Wait briefly until base:btst restore starts so close cancels mid-restore, before zygote ready.
-    cancel_deadline = time.monotonic() + 2.0
+    # Require the restore marker BEFORE closing, and verify group_c has NOT reached ready yet.
+    cancel_deadline = time.monotonic() + 3.0
+    saw_restore = False
     while time.monotonic() < cancel_deadline:
-        if "restoring 'base:btst'" in log.read_text(errors="replace")[off_cancel:]:
+        delta_pre = log.read_text(errors="replace")[off_cancel:]
+        if "restoring 'base:btst'" in delta_pre:
+            saw_restore = True
             break
-        time.sleep(0.01)
+        time.sleep(0.005)
+    assert saw_restore, f"never observed base:btst restore marker before cancel:\n{log.read_text(errors='replace')[off_cancel:]}"
+    delta_pre = log.read_text(errors="replace")[off_cancel:]
+    assert "[zygote] group='group_c' ready" not in delta_pre, (
+        f"group_c already reached ready before cancel:\n{delta_pre}"
+    )
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_cancel})
     wait_app_released(d, baseline, drop_snapshots=False)
+    # Prove the cancelled run left no stale report that could satisfy the retry.
+    assert vfs(d, "read", "/vol0/homes/gc/report_gc1.txt").get("ok") is False, (
+        "cancelled mid-restore run must not leave a stale report_gc1.txt"
+    )
 
     off = len(log.read_text(errors="replace"))
     t0 = time.monotonic()
@@ -594,11 +708,10 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_c["group"] == "group_c" and rep_c["alpha"] == "alpha-secret-a", rep_c
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_c})
     wait_app_released(d, baseline, drop_snapshots=False)
-    delta_c = log.read_text(errors="replace")[off:]
+    fork_c_us, delta_c = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     assert "[zygote] group='group_c'" in delta_c, delta_c
-    fork_c_us = parse_fork_us(delta_c, "base:btst")
     print(
-        f"PASS [5/6] cancelled launch + clean retry from base:btst: "
+        f"PASS [5/6] mid-restore cancel + clean retry from base:btst: "
         f"fork={fork_c_us}us pres={gc_pres_ms:.1f}ms vis={gc_vis_ms:.1f}ms max_rtt={rtt_c:.1f}ms",
         flush=True,
     )
@@ -616,7 +729,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     worst_tick_us = max(worst_tick_us, tick_us)
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1p})
     wait_app_released(d, baseline, drop_snapshots=False)
-    fork_v1p_us = parse_fork_us(log.read_text(errors="replace")[off:], "base:btst_v1")
+    fork_v1p_us, _ = wait_fork_us(log, off, "base:btst_v1", expected_cookie_v=1)
 
     # 6b. Mounted container MUST fail closed to cold boot on v1 base template (catalog index 8).
     off = len(log.read_text(errors="replace"))
@@ -631,7 +744,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_v1m})
     wait_app_released(d, baseline, drop_snapshots=False)
     delta_v1m = log.read_text(errors="replace")[off:]
-    assert "restored from 'base:btst_v1'" not in delta_v1m, f"v1 mounted must fail closed:\n{delta_v1m}"
+    assert "[vm-snapshot] forked 'base:btst_v1'" not in delta_v1m, f"v1 mounted must fail closed:\n{delta_v1m}"
 
     # 6c. Shared-group container MUST fail closed to cold boot on v1 base template (catalog index 9).
     off = len(log.read_text(errors="replace"))
@@ -647,7 +760,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     wait_app_released(d, baseline, drop_snapshots=True)
     delta_v1g = log.read_text(errors="replace")[off:]
     assert "[zygote] group='gv1'" in delta_v1g, delta_v1g
-    assert "restored from 'base:btst_v1'" not in delta_v1g, f"v1 shared-group must fail closed:\n{delta_v1g}"
+    assert "[vm-snapshot] forked 'base:btst_v1'" not in delta_v1g, f"v1 shared-group must fail closed:\n{delta_v1g}"
 
     print(
         f"PASS [6/6] v1 compatibility + fail-closed: "
@@ -697,7 +810,7 @@ def main() -> None:
             "btst app_ga2+share=group_a+home=dir:/vol0/homes/ga+mount=alpha=/vol0/alpha:ro GroupA2\n"
             "btst app_gb1+share=group_b+home=dir:/vol0/homes/gb+mount=beta=/vol0/beta:rw GroupB1\n"
             "btst app_gb2+share=group_b+home=dir:/vol0/homes/gb+mount=beta=/vol0/beta:rw GroupB2\n"
-            "btst app_ded+home=dir:/vol0/homes/dm+mount=alpha=/vol0/alpha:ro DedMounted\n"
+            "btst app_ded+home=dir:/vol0/homes/dm DedMounted\n"
             "btst app_gc1+share=group_c+home=dir:/vol0/homes/gc+mount=alpha=/vol0/alpha:ro GroupC1\n"
             "btst app_gc2+share=group_c+home=dir:/vol0/homes/gc+mount=alpha=/vol0/alpha:ro GroupC2\n"
             "btst_v1 app_v1_plain V1Plain\n"

@@ -1,16 +1,29 @@
 //! Cooperative I/O on the desktop core. One outstanding command owns the
 //! controller's queue, PRP list and bounce buffer. Only the controller sees
 //! the DMA address. No reference to the submitter survives a poll.
-use super::{NVME_CTRLS, NVME_DISKS, NvmeCmd, NvmeController, cpu};
+use super::controller::NvmeController;
+use super::disk::{OpenDisk, locate};
+use super::queue::NvmeCmd;
+use super::{NVME_CTRLS, cpu};
 use core::future::poll_fn;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Poll;
+use cranos_runtime::nvme_recovery::Health;
 use std::sync::{Arc, OnceLock};
 
 type Result<T> = core::result::Result<T, &'static str>;
 type Reply = Arc<OnceLock<Result<Vec<u8>>>>;
 const PAGE: usize = 4096;
+/// A new request waits this long for the recovery of the controller.
+const WAIT: u64 = 5_000_000_000;
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// The time of the next look at an idle controller or of the next recovery step.
+static NEXT_STEP: AtomicU64 = AtomicU64::new(0);
+
+/// A command failed outside of `poll`. The recovery starts in the next pass.
+pub(super) fn wake() {
+    NEXT_STEP.store(0, Ordering::Release);
+}
 
 #[derive(Default)]
 pub(super) struct Slot {
@@ -32,15 +45,6 @@ struct Command {
     reply: Reply,
 }
 
-impl Slot {
-    pub(super) fn check_idle(&self) -> Result<()> {
-        if self.command.is_some() {
-            return Err("NVMe queue busy");
-        }
-        Ok(())
-    }
-}
-
 impl NvmeController {
     fn begin_io(
         &mut self,
@@ -51,8 +55,6 @@ impl NvmeController {
         write: bool,
         reply: Reply,
     ) -> Result<()> {
-        self.background.check_idle()?;
-        self.io_q.prepare()?;
         let cmd = self.transfer_command(
             nsid,
             sector,
@@ -65,6 +67,8 @@ impl NvmeController {
                 core::ptr::copy_nonoverlapping(data.as_ptr(), cmd.prp1 as *mut u8, data.len())
             };
         }
+        let now = cpu::now_nanos();
+        self.command_started(now);
         self.background.command = Some(Command {
             cid: self.io_q.submit(cmd),
             nsid,
@@ -74,7 +78,7 @@ impl NvmeController {
                 Operation::Read(data.len())
             },
             reply,
-            deadline: cpu::now_nanos().saturating_add(5_000_000_000),
+            deadline: now + 5_000_000_000,
         });
         BUSY.store(true, Ordering::Release);
         Ok(())
@@ -87,19 +91,25 @@ impl NvmeController {
         while self.progress_io() {
             core::hint::spin_loop();
         }
-        self.background.check_idle()?;
-        self.io_q.prepare()
+        self.recover()
     }
 
     fn progress_io(&mut self) -> bool {
-        let Some(command) = &mut self.background.command else {
+        let Some(mut command) = self.background.command.take() else {
             return false;
         };
+        let now = cpu::now_nanos();
         let result = match self.io_q.completion(command.cid) {
-            None if cpu::now_nanos() < command.deadline => return true,
+            None if self.stopped_during_command(now) => {
+                self.io_q.retire();
+                Err("the NVMe controller stopped")
+            }
+            None if now < command.deadline => {
+                self.background.command = Some(command);
+                return true;
+            }
             None => {
-                self.io_q
-                    .timeout(command.cid, matches!(command.op, Operation::Read(_)));
+                self.io_q.abandon(command.cid);
                 Err("NVMe command timeout")
             }
             // A matching error status completes the DMA. The queue itself
@@ -118,33 +128,44 @@ impl NvmeController {
                     flush.nsid = command.nsid;
                     command.cid = self.io_q.submit(flush);
                     command.op = Operation::Flush;
-                    command.deadline = cpu::now_nanos().saturating_add(3_000_000_000);
+                    command.deadline = now + 3_000_000_000;
+                    self.background.command = Some(command);
                     return true;
                 }
                 Operation::Flush => Ok(Vec::new()),
             },
         };
+        if self.io_q.fault().is_none() {
+            self.recovery.answered();
+        }
         let _ = command.reply.set(result);
-        self.background.command = None;
         false
     }
 }
 
 /// Only the desktop core calls this function. A cancelled recipient cannot
 /// delay later users of this controller. The driver still reaps its command.
+/// The recovery of a controller also advances here.
 pub(crate) fn poll() -> bool {
-    if !BUSY.load(Ordering::Acquire) {
+    let now = cpu::now_nanos();
+    if !BUSY.load(Ordering::Acquire) && now < NEXT_STEP.load(Ordering::Acquire) {
         return false;
     }
     let mut busy = false;
     let mut completed = false;
+    let mut next = u64::MAX;
     for controller in unsafe { &mut *(&raw mut NVME_CTRLS) } {
         let submitted = controller.background.command.is_some();
         let pending = controller.progress_io();
         busy |= pending;
         completed |= submitted && !pending;
+        if !pending {
+            let _ = controller.recover();
+            next = next.min(controller.next_step(now));
+        }
     }
     BUSY.store(busy, Ordering::Release);
+    NEXT_STEP.store(next, Ordering::Release);
     completed
 }
 
@@ -170,45 +191,45 @@ pub(crate) fn ready_before_idle() -> bool {
 
 /// The caller supplies page-aligned ranges on a dedicated volume. An async
 /// task may issue at most one command per poll. No poll waits on the device.
+/// A request waits for a short recovery. Each command and each wait has a bound.
 pub(crate) async fn transfer(
-    index: usize,
+    disk: &OpenDisk,
     offset: usize,
     data: &mut [u8],
     write: bool,
 ) -> Result<()> {
-    let (controller, nsid, sector, chunk) = {
-        let disk = unsafe { &*(&raw const NVME_DISKS) }
-            .get(index)
-            .ok_or("missing namespace")?;
-        let ctrl = unsafe { &*(&raw const NVME_CTRLS) }
-            .get(disk.ctrl_idx)
-            .ok_or("missing controller")?;
-        if !matches!(disk.sector_size, 512 | 4096)
-            || offset % PAGE != 0
-            || data.is_empty()
-            || data.len() % PAGE != 0
-            || offset
-                .checked_add(data.len())
-                .is_none_or(|end| (end / disk.sector_size) as u64 > disk.total_sectors)
-        {
-            return Err("invalid NVMe page range");
-        }
-        let chunk = ctrl.max_xfer_bytes.min(128 * 1024) / PAGE * PAGE;
-        if chunk == 0 {
-            return Err("invalid NVMe transfer limit");
-        }
-        (disk.ctrl_idx, disk.nsid, disk.sector_size, chunk)
-    };
+    let (controller, _, sector) = locate(disk.index, offset as u64, data.len() as u64)?;
+    if !matches!(sector, 512 | 4096)
+        || offset % PAGE != 0
+        || data.is_empty()
+        || data.len() % PAGE != 0
+    {
+        return Err("invalid NVMe page range");
+    }
+    let chunk = controller.max_xfer_bytes.min(128 * 1024) / PAGE * PAGE;
+    if chunk == 0 {
+        return Err("invalid NVMe transfer limit");
+    }
     for (i, part) in data.chunks_mut(chunk).enumerate() {
         let reply = Arc::new(OnceLock::new());
         let mut submitted = false;
+        let mut limit = None;
         poll_fn(|_| {
             if !submitted {
-                let ctrl = &mut unsafe { &mut *(&raw mut NVME_CTRLS) }[controller];
-                if ctrl.background.command.is_none() {
-                    ctrl.begin_io(nsid, sector, offset + i * chunk, part, write, reply.clone())?;
-                    submitted = true;
+                let (controller, nsid, sector) = locate(disk.index, 0, 0)?;
+                if controller.background.command.is_some() {
+                    // The bound of the other command also limits this wait.
+                    return Poll::Pending;
                 }
+                if let Err(error) = controller.recover() {
+                    let now = cpu::now_nanos();
+                    let wait = controller.recovery.health() == Health::Recovering
+                        && now < *limit.get_or_insert(now + WAIT);
+                    return if wait { Poll::Pending } else { Poll::Ready(Err(error)) };
+                }
+                disk.check_at(controller.epoch())?;
+                controller.begin_io(nsid, sector, offset + i * chunk, part, write, reply.clone())?;
+                submitted = true;
             }
             let Some(result) = reply.get() else {
                 return Poll::Pending;

@@ -93,6 +93,7 @@ def build_test_image(out_img: Path) -> None:
         )
         img.binary(vfs_bin, "vfs_ro")
         img.write("etc/cran-vfs-ro-v1", "1\n")
+        img.write("etc/cran-vfs-daemon-v1", "1\n")
 
         (tree / "apps/calc_persist.sh").write_text(
             '#!/bin/bash\nset -euo pipefail\n'

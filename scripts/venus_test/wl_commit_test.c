@@ -540,6 +540,32 @@ static void drain_wire(void) {
     }
 }
 
+static void check_v2_late_key_release(struct surface_state *first, struct surface_state *second) {
+    const uint64_t blur = 6ULL << 48;
+    const uint64_t focus = blur | (1ULL << 24);
+    const uint64_t key = (3ULL << 48) | ((uint64_t)KEY_A << 24);
+    const uint64_t button = (2ULL << 48) | ((uint64_t)BTN_LEFT << 24);
+    wm_v2_dispatch_event(&srv, focus, first->local_win_id, first->host_token, 1000, 0);
+    wm_v2_dispatch_event(&srv, key | 1, first->local_win_id, first->host_token, 1000, 0);
+    assert(srv.pressed_keys[KEY_A]);
+    wm_v2_dispatch_event(&srv, blur, first->local_win_id, first->host_token, 1000, 0);
+    assert(!srv.pressed_keys[KEY_A] && !srv.focused_surface);
+
+    // A click changes focus before the host drains the old window's held keys.
+    wm_v2_dispatch_event(&srv, focus, second->local_win_id, second->host_token, 1000, 0);
+    wm_v2_dispatch_event(&srv, button | 1, second->local_win_id, second->host_token, 1000, 0);
+    wm_v2_dispatch_event(&srv, key | 1, second->local_win_id, second->host_token, 1000, 0);
+    wm_v2_dispatch_event(&srv, key, first->local_win_id, first->host_token, 1000, 0);
+    assert(srv.focused_surface == second && srv.pointer_surface == second);
+    assert(srv.pressed_keys[KEY_A] && srv.pressed_buttons == 1);
+    wm_v2_dispatch_event(&srv, key, second->local_win_id, second->host_token, 1000, 0);
+    assert(!srv.pressed_keys[KEY_A]);
+    wm_v2_dispatch_event(&srv, blur, second->local_win_id, second->host_token, 1000, 0);
+    assert(!srv.pressed_buttons && !srv.focused_surface);
+    wm_v2_dispatch_event(&srv, key, first->local_win_id, first->host_token, 1000, 0);
+    assert(!srv.focused_surface);
+}
+
 static void check_v2_modal_sibling_and_cancelled_close(void) {
     int prev_v2 = srv.wm_v2;
     int prev_hc = srv.hypercall;
@@ -560,6 +586,7 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
 
     assert(wm_v2_ensure_mapped(owner));
     assert(wm_v2_ensure_mapped(sibling));
+    check_v2_late_key_release(owner, sibling);
 
     // Link modal to owner via xdg_toplevel.set_parent + xdg_dialog_v1.set_modal before map.
     toplevel_set_parent(client, modal->xdg_toplevel, owner->xdg_toplevel);

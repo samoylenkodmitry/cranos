@@ -18,6 +18,32 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 MAX_CATALOG_ENTRIES = 32
 MAX_CATALOG_BYTES = 8192
+DEFAULT_XKB_SPEC = (
+    'xkb_keymap "default" {\n'
+    '    xkb_keycodes             { include "evdev+aliases(qwerty)" };\n'
+    '    xkb_types                { include "complete" };\n'
+    '    xkb_compatibility        { include "complete" };\n'
+    '    xkb_symbols              { include "pc+us+inet(evdev)" };\n'
+    '    xkb_geometry             { include "pc(pc105)" };\n'
+    '};\n'
+)
+
+
+def fnv1a64(data: bytes) -> int:
+    h = 0xCBF29CE484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def resolve_real_xkbcomp(host_bin_dir: Path = Path("/usr/bin")) -> Path:
+    """Return the actual xkbcomp binary, never the xkbcomp_cache wrapper."""
+    cand = host_bin_dir / "xkbcomp.real"
+    if not cand.is_file():
+        cand = host_bin_dir / "xkbcomp"
+    if cand.is_file() and b"cran-xkbcomp-cache-v1" in cand.read_bytes():
+        raise RuntimeError(f"refusing to treat xkbcomp cache wrapper as real compiler: {cand}")
+    return cand
 
 
 def build_compositor(build):
@@ -61,6 +87,7 @@ class Image:
         self.prebuilt_dir = Path(prebuilt_dir).resolve() if prebuilt_dir else None
         # The root folder of the packages when they are not installed on this machine.
         self.sysroot = Path(sysroot).resolve() if sysroot and Path(sysroot) != Path("/") else None
+        self._xkbcomp_cache_enabled = False
 
     def _prebuilt(self, name):
         if self.prebuilt_dir:
@@ -177,13 +204,15 @@ class Image:
         if b"cran-group-home-v1" in Path(zygote).read_bytes():
             self.write("cran-group-home-v1", "1\n")
         for program in ("bash", "cp", "cat", "chmod", "chown", "chroot", "ln", "mkdir", "mount", "umount", "rm",
-                        "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb", "xkbcomp"):
+                        "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb"):
             self.binary("/usr/bin/" + program)
+        self._install_xkbcomp(build)
         self.put("/usr/bin/bash", "usr/bin/sh")
         for script in ("launch.sh", "session.sh"):
             self.put(HERE / script, script)
         for name in ("xkb", "locale"):
             self.directory("/usr/share/X11/" + name)
+        self.refresh_xkb_cache(build)
         self.put("/usr/share/zoneinfo/UTC", "etc/localtime")
         self.write("etc/cran-home-v1", "1\n")
         self.write("etc/cran-guest", "1\n")
@@ -195,6 +224,47 @@ class Image:
             self.put(font)
         self.write("etc/fonts/fonts.conf",
                    "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>")
+
+    def _install_xkbcomp(self, build, host_bin_dir: Path = Path("/usr/bin")):
+        real_xkbcomp = resolve_real_xkbcomp(host_bin_dir)
+        cache_bin = self._prebuilt("xkbcomp_cache")
+        if cache_bin is None and self.prebuilt_dir is None:
+            cache_bin = build / "xkbcomp_cache"
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "xkbcomp_cache.c",
+                            "-o", cache_bin], check=True)
+        if cache_bin is not None and b"cran-xkbcomp-cache-v1" in Path(cache_bin).read_bytes():
+            self.binary(real_xkbcomp, "usr/bin/xkbcomp.real")
+            self.binary(cache_bin, "usr/bin/xkbcomp")
+            self._xkbcomp_cache_enabled = True
+        else:
+            self.binary(real_xkbcomp, "usr/bin/xkbcomp")
+            self._xkbcomp_cache_enabled = False
+
+    def refresh_xkb_cache(self, build, host_bin_dir: Path = Path("/usr/bin")):
+        if not self._xkbcomp_cache_enabled:
+            return
+        real_xkbcomp = resolve_real_xkbcomp(host_bin_dir)
+        final_xkb_dir = self.root / "usr/share/X11/xkb"
+        if not real_xkbcomp.is_file() or not final_xkb_dir.is_dir():
+            return
+        xkm_out = Path(build) / "default.xkm"
+        if xkm_out.exists():
+            xkm_out.unlink()
+        subprocess.run(
+            [str(real_xkbcomp), "-w", "1", f"-R{final_xkb_dir}", "-xkm", "-", str(xkm_out)],
+            input=DEFAULT_XKB_SPEC.encode("utf-8"),
+            check=True,
+        )
+        xkm_bytes = xkm_out.read_bytes()
+        if not xkm_bytes:
+            raise RuntimeError("real xkbcomp produced empty default.xkm")
+        spec_bytes = DEFAULT_XKB_SPEC.encode("utf-8")
+        self.write("etc/xkb-cache/default.spec", DEFAULT_XKB_SPEC)
+        self.put(xkm_out, "etc/xkb-cache/default.xkm", overwrite=True)
+        self.write(
+            "etc/xkb-cache/default.meta",
+            f"{len(xkm_bytes)} {fnv1a64(xkm_bytes):016x} {len(spec_bytes)} {fnv1a64(spec_bytes):016x}\n",
+        )
 
     def shared_session(self, programs):
         # Use a guest-local window manager. Neither X11 nor D-Bus connects

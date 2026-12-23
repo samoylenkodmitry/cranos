@@ -55,8 +55,9 @@ pub struct AudioUiSnapshot {
     pub mic_buffered_bytes: usize,
     pub underruns: u64,
     pub dropped_frames: u64,
-    /// `none`, `idle` or `playing`.
+    /// `none`, `lost`, `idle` or `playing`.
     pub output: &'static str,
+    pub output_restarts: u64,
     pub active_streams: Vec<AudioStreamInfo>,
 }
 
@@ -80,12 +81,22 @@ pub fn config() -> AudioConfig {
 }
 
 pub fn route() -> Route {
-    Route::new(&config(), vr_runtime::is_connected(), hda::is_ready())
+    Route::new(&config(), vr_runtime::is_connected(), hda::is_usable())
 }
 
 pub fn effective_sinks() -> (bool, bool) {
     let route = route();
     (route.speakers, route.headset)
+}
+
+/// The settings of the local amplifiers. A route without speakers mutes them.
+pub fn amplifier_config() -> AudioConfig {
+    let cfg = config();
+    let (to_speakers, _) = cfg.output_sink.resolve(vr_runtime::is_connected(), hda::is_ready());
+    AudioConfig {
+        muted: cfg.muted || !to_speakers,
+        ..cfg
+    }
 }
 
 /// Applies a persisted or updated [`AudioConfig`] live to Intel HDA hardware amps and VR mic state.
@@ -98,12 +109,9 @@ pub fn sync_from_system_config(cfg: AudioConfig) {
         }
         cfg.mic_enabled && cfg.mic_source != MicSource::Off && st.mic_consumers > 0
     };
-    let (to_speakers, _) = cfg.output_sink.resolve(vr_runtime::is_connected(), hda::is_ready());
-    hda::set_hw_volume(AudioConfig {
-        muted: cfg.muted || !to_speakers,
-        ..cfg
-    });
-    if !to_speakers || cfg.muted {
+    let amplifier = amplifier_config();
+    hda::set_hw_volume(amplifier);
+    if amplifier.muted {
         hda::stop_speakers_only();
     }
     vr_runtime::set_mic_wanted(want_mic);
@@ -243,6 +251,7 @@ pub fn snapshot() -> AudioUiSnapshot {
         underruns: stream.underruns,
         dropped_frames: stream.dropped_frames,
         output: hda::state(),
+        output_restarts: hda::restarts(),
         active_streams: map_sources(stream.sources),
     }
 }
@@ -283,6 +292,7 @@ pub fn status_json() -> String {
         "underruns": snap.underruns,
         "dropped_frames": snap.dropped_frames,
         "output": snap.output,
+        "output_restarts": snap.output_restarts,
         "active_streams": streams,
     })
     .to_string()

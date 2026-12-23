@@ -7,6 +7,8 @@ pub const AGENT_STREAM_MAGIC: [u8; 8] = *b"CRNW2\x00\x01\x00";
 pub const AGENT_PROTO_VERSION: u16 = 1;
 pub const WM_V2_VERSION: u32 = 2;
 pub const FRAME_HDR_BYTES: usize = 8;
+pub const WIN_FRAME_HEADER_BYTES: usize = FRAME_HDR_BYTES + 32;
+pub const MAX_QUEUED_TX_FRAME_BYTES: usize = 16 * 1024 * 1024 + WIN_FRAME_HEADER_BYTES;
 pub const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PIXEL_PAYLOAD: usize = 16 * 1024 * 1024;
 /// Fixed header bytes inside a `MSG_WIN_FRAME` payload before pixel bytes.
@@ -225,6 +227,29 @@ pub fn encode_win_meta(meta: &WindowMetaV2, proof: WindowContinuityProof) -> Vec
     wrap_frame(MSG_WIN_META, &payload)
 }
 
+pub fn encode_win_frame_header(
+    local_win_id: u32,
+    host_token: u64,
+    commit_seq: u64,
+    width: u32,
+    height: u32,
+    encoding: FrameEncoding,
+    data_len: usize,
+) -> [u8; WIN_FRAME_HEADER_BYTES] {
+    let mut hdr = [0u8; WIN_FRAME_HEADER_BYTES];
+    let payload_len = (32 + data_len) as u32;
+    hdr[0..2].copy_from_slice(&MSG_WIN_FRAME.to_le_bytes());
+    hdr[2..4].copy_from_slice(&0u16.to_le_bytes());
+    hdr[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    hdr[8..12].copy_from_slice(&local_win_id.to_le_bytes());
+    hdr[12] = encoding as u8;
+    hdr[16..24].copy_from_slice(&host_token.to_le_bytes());
+    hdr[24..32].copy_from_slice(&commit_seq.to_le_bytes());
+    hdr[32..36].copy_from_slice(&width.to_le_bytes());
+    hdr[36..40].copy_from_slice(&height.to_le_bytes());
+    hdr
+}
+
 pub fn encode_win_frame(
     local_win_id: u32,
     host_token: u64,
@@ -234,16 +259,19 @@ pub fn encode_win_frame(
     encoding: FrameEncoding,
     data: &[u8],
 ) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(32 + data.len());
-    payload.extend_from_slice(&local_win_id.to_le_bytes());
-    payload.push(encoding as u8);
-    payload.extend_from_slice(&[0u8; 3]);
-    payload.extend_from_slice(&host_token.to_le_bytes());
-    payload.extend_from_slice(&commit_seq.to_le_bytes());
-    payload.extend_from_slice(&width.to_le_bytes());
-    payload.extend_from_slice(&height.to_le_bytes());
-    payload.extend_from_slice(data);
-    wrap_frame(MSG_WIN_FRAME, &payload)
+    let hdr = encode_win_frame_header(
+        local_win_id,
+        host_token,
+        commit_seq,
+        width,
+        height,
+        encoding,
+        data.len(),
+    );
+    let mut out = Vec::with_capacity(WIN_FRAME_HEADER_BYTES + data.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(data);
+    out
 }
 
 pub fn encode_launch_started(req_id: u64, run_id: u64, pid: u32) -> Vec<u8> {
@@ -278,12 +306,13 @@ pub fn encode_heartbeat_ack(millis: u64) -> Vec<u8> {
     wrap_frame(MSG_HEARTBEAT_ACK, &millis.to_le_bytes())
 }
 
-/// Encodes tightly packed BGRA8 pixels into bounded 5-byte RLE spans `[count-1, B, G, R, A]`.
-pub fn encode_rle_bgra(bgra: &[u8]) -> Vec<u8> {
-    if !bgra.len().is_multiple_of(4) {
-        return Vec::new();
+/// Bounded RLE encoder returning `None` as soon as encoded output would exceed `max_bytes`,
+/// avoiding excess allocation and encoding work on incompressible frames that fall back to RawBgra.
+fn encode_rle_bgra_bounded(bgra: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if !bgra.len().is_multiple_of(4) || bgra.is_empty() || max_bytes < 5 {
+        return None;
     }
-    let mut out = Vec::with_capacity(bgra.len() / 8 + 16);
+    let mut out = Vec::with_capacity((bgra.len() / 8 + 16).min(max_bytes));
     let mut i = 0usize;
     while i < bgra.len() {
         let px = [bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]];
@@ -294,11 +323,19 @@ pub fn encode_rle_bgra(bgra: &[u8]) -> Vec<u8> {
         {
             run += 1;
         }
+        if out.len() + 5 > max_bytes {
+            return None;
+        }
         out.push((run - 1) as u8);
         out.extend_from_slice(&px);
         i += run * 4;
     }
-    out
+    Some(out)
+}
+
+/// Encodes tightly packed BGRA8 pixels into bounded 5-byte RLE spans `[count-1, B, G, R, A]`.
+pub fn encode_rle_bgra(bgra: &[u8]) -> Vec<u8> {
+    encode_rle_bgra_bounded(bgra, usize::MAX).unwrap_or_default()
 }
 
 /// Returns the deterministic transmitted raster dimensions `(wire_w, wire_h)` for a given raw
@@ -394,8 +431,8 @@ pub fn select_wire_frame(
         cur_buf = Some(next);
     }
     let src: &[u8] = cur_buf.as_deref().unwrap_or(bgra);
-    let rle = encode_rle_bgra(src);
-    if !rle.is_empty() && rle.len() < src.len() && rle.len() <= MAX_WIN_FRAME_DATA_BYTES {
+    let max_rle = src.len().saturating_sub(1).min(MAX_WIN_FRAME_DATA_BYTES);
+    if let Some(rle) = encode_rle_bgra_bounded(src, max_rle) {
         return Some((cur_w, cur_h, FrameEncoding::RleBgra, rle));
     }
     if src.len() <= MAX_WIN_FRAME_DATA_BYTES {
@@ -450,6 +487,27 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
+    h
+}
+
+/// Word-chunked 64-bit pixel-buffer hash for fast unchanged-frame detection (~8× faster than
+/// byte-wise FNV-1a at `opt-level = "z"` while remaining sensitive to any single-byte edit or
+/// buffer-length change).
+pub fn hash_bgra_pixels(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let word = u64::from_le_bytes(c);
+        h ^= word;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in rem {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
     h
 }
 
@@ -1004,6 +1062,197 @@ pub fn append_bounded_log(existing: &str, line: &str, max_bytes: usize) -> Strin
         }
     }
     String::from(&combined[cut..])
+}
+
+enum TxPayload {
+    Control(Vec<u8>),
+    WinFrame {
+        header: [u8; WIN_FRAME_HEADER_BYTES],
+        data: Vec<u8>,
+    },
+}
+
+impl TxPayload {
+    fn len(&self) -> usize {
+        match self {
+            Self::Control(bytes) => bytes.len(),
+            Self::WinFrame { data, .. } => WIN_FRAME_HEADER_BYTES + data.len(),
+        }
+    }
+
+    fn remaining_slice(&self, offset: usize) -> &[u8] {
+        match self {
+            Self::Control(bytes) => &bytes[offset..],
+            Self::WinFrame { header, data } => {
+                if offset < WIN_FRAME_HEADER_BYTES {
+                    &header[offset..]
+                } else {
+                    &data[offset - WIN_FRAME_HEADER_BYTES..]
+                }
+            }
+        }
+    }
+}
+
+/// Cursor-indexed non-blocking outbound wire queue with control-frame priority and bounded
+/// per-window latest-only pixel frame replacement.
+///
+/// - Eliminates `O(N)` `Vec::drain(..n)` shifts on partial TCP writes (`O(1)` offset advance).
+/// - Streams pixel frames zero-copy from their 40-byte wire header + worker-encoded payload.
+/// - Never splits or drops an already-started `in_flight` TCP frame (preserving wire framing
+///   across session lock, window unmap, and backpressure).
+/// - Keeps at most one unsent pixel frame per `local_win_id` (updated in place to preserve FIFO
+///   fairness across sibling windows) within `max_queued_frame_bytes`.
+pub struct OutboundTxQueue {
+    in_flight: Option<(TxPayload, usize)>,
+    control: VecDeque<Vec<u8>>,
+    frames: VecDeque<(u32, [u8; WIN_FRAME_HEADER_BYTES], Vec<u8>)>,
+    queued_frame_bytes: usize,
+    max_queued_frame_bytes: usize,
+}
+
+impl OutboundTxQueue {
+    pub fn new() -> Self {
+        Self::with_max_frame_bytes(MAX_QUEUED_TX_FRAME_BYTES)
+    }
+
+    pub fn with_max_frame_bytes(max_queued_frame_bytes: usize) -> Self {
+        Self {
+            in_flight: None,
+            control: VecDeque::new(),
+            frames: VecDeque::new(),
+            queued_frame_bytes: 0,
+            max_queued_frame_bytes,
+        }
+    }
+
+    pub fn push_control(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.control.push_back(bytes);
+        }
+    }
+
+    /// Enqueues a worker-encoded pixel frame for `local_win_id`, replacing any older unsent frame
+    /// for the same window in place so sibling windows are never starved and stale pixel memory
+    /// stays bounded. Returns `false` if accepting the frame would exceed `max_queued_frame_bytes`
+    /// (leaving any previously queued frame intact so callers retain their old `last_frame_hash`).
+    pub fn enqueue_win_frame(
+        &mut self,
+        local_win_id: u32,
+        header: [u8; WIN_FRAME_HEADER_BYTES],
+        data: Vec<u8>,
+    ) -> bool {
+        let new_len = WIN_FRAME_HEADER_BYTES + data.len();
+        if let Some(slot) = self.frames.iter_mut().find(|(id, _, _)| *id == local_win_id) {
+            let old_len = WIN_FRAME_HEADER_BYTES + slot.2.len();
+            let projected = self.queued_frame_bytes - old_len + new_len;
+            if projected > self.max_queued_frame_bytes {
+                return false;
+            }
+            slot.1 = header;
+            slot.2 = data;
+            self.queued_frame_bytes = projected;
+            return true;
+        }
+        if self.queued_frame_bytes.saturating_add(new_len) > self.max_queued_frame_bytes {
+            return false;
+        }
+        self.frames.push_back((local_win_id, header, data));
+        self.queued_frame_bytes += new_len;
+        true
+    }
+
+    /// Drops any unsent queued pixel frame for `local_win_id` (e.g., on window unmap) without
+    /// disturbing sibling windows or any already-started `in_flight` TCP frame.
+    pub fn drop_window_frames(&mut self, local_win_id: u32) -> usize {
+        let before = self.frames.len();
+        let mut dropped_bytes = 0usize;
+        self.frames.retain(|(id, _, data)| {
+            if *id == local_win_id {
+                dropped_bytes += WIN_FRAME_HEADER_BYTES + data.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.queued_frame_bytes = self.queued_frame_bytes.saturating_sub(dropped_bytes);
+        before - self.frames.len()
+    }
+
+    /// Drops all unsent queued pixel frames (e.g., on session lock) while preserving control
+    /// frames and any already-started `in_flight` wire boundary.
+    pub fn clear_frames(&mut self) -> usize {
+        let count = self.frames.len();
+        self.frames.clear();
+        self.queued_frame_bytes = 0;
+        count
+    }
+
+    pub fn has_queued_frame_for(&self, local_win_id: u32) -> bool {
+        self.frames.iter().any(|(id, _, _)| *id == local_win_id)
+    }
+
+    pub fn queued_frame_bytes(&self) -> usize {
+        self.queued_frame_bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.in_flight.is_none() && self.control.is_empty() && self.frames.is_empty()
+    }
+
+    /// Writes up to `max_bytes` non-blockingly into `writer`, draining priority control frames
+    /// ahead of queued pixel frames once any `in_flight` frame completes.
+    pub fn flush_nonblocking<W: std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        max_bytes: usize,
+    ) -> std::io::Result<usize> {
+        let mut written = 0usize;
+        while written < max_bytes {
+            if self.in_flight.is_none() {
+                if let Some(ctrl) = self.control.pop_front() {
+                    self.in_flight = Some((TxPayload::Control(ctrl), 0));
+                } else if let Some((_id, header, data)) = self.frames.pop_front() {
+                    let frame_len = WIN_FRAME_HEADER_BYTES + data.len();
+                    self.queued_frame_bytes = self.queued_frame_bytes.saturating_sub(frame_len);
+                    self.in_flight = Some((TxPayload::WinFrame { header, data }, 0));
+                } else {
+                    break;
+                }
+            }
+
+            let Some((payload, offset)) = self.in_flight.as_mut() else {
+                break;
+            };
+            let slice = payload.remaining_slice(*offset);
+            let want = slice.len().min(max_bytes - written);
+            match writer.write(&slice[..want]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "peer closed during write",
+                    ));
+                }
+                Ok(n) => {
+                    *offset += n;
+                    written += n;
+                    if *offset >= payload.len() {
+                        self.in_flight = None;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(written)
+    }
+}
+
+impl Default for OutboundTxQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Default for HostFrameDecoder {

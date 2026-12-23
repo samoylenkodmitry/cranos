@@ -17,10 +17,10 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_win_agent::proto::{
-    EV_BUTTON, EV_CLOSE_REQUEST, EV_FOCUS, EV_KEY, EV_MOTION, EV_RESIZE, EV_WHEEL,
+    EV_BUTTON, EV_CLOSE_REQUEST, EV_FOCUS, EV_KEY, EV_MOTION, EV_RESIZE, EV_WHEEL, FrameEncoding,
     GuestSessionState, MODAL_SCOPE_NONE, MODAL_SCOPE_WINDOW, WIN_KIND_DIALOG, WIN_KIND_NORMAL,
-    WindowContinuityProof, fnv1a_64, map_motion_to_window_offset, should_refocus_before_key,
-    translate_wheel_event,
+    WindowContinuityProof, fnv1a_64, hash_bgra_pixels, map_motion_to_window_offset,
+    select_wire_frame, should_refocus_before_key, translate_wheel_event,
 };
 
 pub type BOOL = i32;
@@ -983,17 +983,22 @@ pub fn enumerate_visible_windows(
     out
 }
 
-pub struct CapturedPixels {
+pub struct EncodedCapture {
     pub width: u32,
     pub height: u32,
     pub hash: u64,
-    pub bgra: Vec<u8>,
+    pub encoding: FrameEncoding,
+    pub data: Vec<u8>,
 }
 
-/// Captures a single HWND synchronously into a top-down 32-bit BGRA buffer.
-/// Designed to run inside [`cranos_win_agent::capture_pool::CapturePool`] worker threads so a
-/// hung UI thread can never stall sibling windows.
-pub fn capture_window_bgra(hwnd_raw: u64) -> Option<CapturedPixels> {
+/// Captures a single HWND synchronously into a top-down 32-bit BGRA DIB section, hashes pixels
+/// directly in place (skipping unchanged frames with zero allocation), and runs wire encoding
+/// (`select_wire_frame`) off the main input loop inside [`cranos_win_agent::capture_pool::CapturePool`]
+/// worker threads.
+pub fn capture_and_encode_window(
+    hwnd_raw: u64,
+    last_frame_hash: Option<u64>,
+) -> Option<EncodedCapture> {
     let hwnd = hwnd_raw as usize as HWND;
     unsafe {
         if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
@@ -1048,13 +1053,18 @@ pub fn capture_window_bgra(hwnd_raw: u64) -> Option<CapturedPixels> {
         let byte_len = (w as usize) * (h as usize) * 4;
         let result = if ok {
             let slice = std::slice::from_raw_parts(bits.cast::<u8>(), byte_len);
-            let hash = fnv1a_64(slice);
-            Some(CapturedPixels {
-                width: w,
-                height: h,
-                hash,
-                bgra: slice.to_vec(),
-            })
+            let hash = hash_bgra_pixels(slice);
+            if last_frame_hash == Some(hash) {
+                None
+            } else {
+                select_wire_frame(w, h, slice).map(|(fw, fh, encoding, data)| EncodedCapture {
+                    width: fw,
+                    height: fh,
+                    hash,
+                    encoding,
+                    data,
+                })
+            }
         } else {
             None
         };

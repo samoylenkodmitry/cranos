@@ -82,6 +82,8 @@ pub struct StorageSnapshot {
     pub esp_free_mib: Option<u64>,
     pub esp_total_mib: Option<u64>,
     pub captures_root: Option<String>,
+    /// Folders that a container can get.
+    pub shares: Vec<ContainerMount>,
 }
 
 #[derive(Clone, Debug)]
@@ -280,6 +282,28 @@ pub fn save_vr_stream(stream: StreamPreferences) -> Result<(), String> {
     Ok(())
 }
 
+/// The home folders and the volumes of this computer. A container reads them and writes nothing.
+fn share_folders() -> Vec<ContainerMount> {
+    let mut shares: Vec<(String, String)> = Vec::new();
+    let mut homes = 0;
+    for volume in 0..ext4::volume_count() {
+        for entry in ext4::list_dir(&format!("vol{volume}:/home")).unwrap_or_default() {
+            if entry.is_dir && !entry.name.starts_with('.') && entry.name != "lost+found" && homes < 4 {
+                homes += 1;
+                let alias = if homes == 1 { "home".into() } else { format!("home{homes}") };
+                shares.push((alias, format!("/vol{volume}/home/{}", entry.name)));
+            }
+        }
+        shares.push((format!("vol{volume}"), format!("/vol{volume}")));
+    }
+    shares.extend((0..crate::ntfs::volume_count()).map(|i| (format!("ntfs{i}"), format!("/ntfs{i}"))));
+    shares.push(("esp".into(), "/esp".into()));
+    let mode = MountMode::ReadOnly;
+    let mounts = shares.into_iter().map(|(alias, host_path)| ContainerMount { alias, host_path, mode });
+    // The catalog has no form for some names, for example a name with a space.
+    mounts.filter(|mount| mount.validate().is_ok()).collect()
+}
+
 /// Scans live NVMe namespaces, verified GPT/raw/file-backed `CRANVOL1` home volumes,
 /// and installed `vol0:/cranos/*.img` container images cross-referenced against `LINUX.CFG`.
 pub fn discover_storage_snapshot() -> StorageSnapshot {
@@ -332,6 +356,7 @@ pub fn discover_storage_snapshot() -> StorageSnapshot {
         esp_free_mib: fat32::esp_free_bytes().map(|b| b >> 20),
         esp_total_mib: fat32::esp_total_bytes().map(|b| b >> 20),
         captures_root: crate::vr_captures::active_storage_root(),
+        shares: share_folders(),
     }
 }
 

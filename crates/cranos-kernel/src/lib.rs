@@ -1113,14 +1113,19 @@ fn show_chat(s: &mut UiShared) {
     s.notify();
 }
 
-/// True when the built-in window in front reads `key` for its text field. Cranpose would move its
-/// own focus with an arrow key. It would press the control of the last click with Enter or Space.
+/// True when the built-in window in front reads `key` for its text field or for the list of Files.
+/// Cranpose would move its own focus with an arrow key. It would press the control of the last
+/// click with Enter or Space.
 /// A control that shows the ring of the keyboard focus still gets its keys.
 fn window_reads_key(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> bool {
     let input = s.desktop.active_input;
     let in_front = |id| ui.active_window_state().is_some_and(|state| desktop_apps::is_builtin_window_state(id, state));
-    input != desktop::InputTarget::None
-        && (key != KeyCode::Tab || input == desktop::InputTarget::EditorBody)
+    let reads = match key {
+        KeyCode::Tab => input == desktop::InputTarget::EditorBody,
+        KeyCode::Up | KeyCode::Down | KeyCode::Enter if s.desktop.is_focused(desktop::AppId::Files) => true,
+        _ => input != desktop::InputTarget::None,
+    };
+    reads
         && !s.desktop.has_popover()
         && !cranpose_ui::keyboard_focus_visible()
         && s.desktop.focused().is_some_and(in_front)

@@ -13,7 +13,7 @@ use cranos_shell::controls::{
 use cranos_shell::document::{CodeActions, Document, Snippet, code_color};
 use cranos_shell::files::bytes_text;
 use cranos_shell::icons::Symbol;
-use cranos_shell::theme::{code, palette, radius, size, space, strong, text};
+use cranos_shell::theme::{code, metric, palette, radius, size, space, strong, text};
 use cranpose::prelude::*;
 
 use crate::desktop::{AppId, EDITOR_TEMPLATES, EditorUiState, InputTarget, KiwixUiState, TerminalUiState, WebUiState};
@@ -130,7 +130,7 @@ fn split_window<T: 'static>(
     let (left, right) = (Rc::new(left), Rc::new(right));
     Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
         let (left, st, sh) = (Rc::clone(&left), Rc::clone(&state), Rc::clone(&shared));
-        Sidebar(move || left(&st, &sh));
+        Sidebar(metric::SIDEBAR_W, move || left(&st, &sh));
         let (right, st, sh) = (Rc::clone(&right), Rc::clone(&state), Rc::clone(&shared));
         Column(Modifier::empty().weight(1.0).fill_max_height(), ColumnSpec::default(), move || right(&st, &sh));
     });
@@ -715,8 +715,8 @@ fn computer(sys: &SystemSummary, shared: &Shared) {
 fn PageRow(title: &'static str, trailing: impl Fn() + 'static) {
     let trailing = Rc::new(trailing);
     Row(
-        Modifier::empty().fill_max_width(),
-        RowSpec::default().vertical_alignment(VerticalAlignment::Bottom),
+        Modifier::empty().fill_max_width().padding_each(0.0, space::S, 0.0, space::S),
+        RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             SectionTitle(title.into());
             Spacer(Modifier::empty().weight(1.0));

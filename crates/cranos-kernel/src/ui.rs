@@ -858,13 +858,8 @@ pub fn CranosApp(handle: UiHandle) {
                         let is_foc = focused_app == Some(id);
                         let is_max = win_flags[id.index()].2;
                         let subtitle = match id {
-                            AppId::Chat => {
-                                if sys_ws.has_model {
-                                    sys_ws.model_name.clone()
-                                } else {
-                                    String::from("No model loaded")
-                                }
-                            }
+                            // The toolbar of the chat names the model.
+                            AppId::Chat => String::new(),
                             AppId::Kiwix => format!(
                                 "{} {} | {} offline",
                                 kw_ws.catalog.len(),

@@ -48,10 +48,14 @@ class Console:
             self.log += data
 
     def command(self, command, reply, timeout=30):
-        # Ctrl+T raises Terminal. Let the desktop apply the focus change before
-        # sending text, then pace the input to fit the 16550 receive FIFO.
+        # Ctrl+T opens Terminal. Wait for its first visible frame before typing.
+        # An already focused window produces no new desktop summary.
         self.proc.stdin.write(b"\x14")
-        time.sleep(0.2)
+        if b'"Terminal"@(' in self.log:
+            time.sleep(0.2)
+        else:
+            self.expect(rb'\[cranpose-host\] desktop active=Window\([^\r\n]*"Terminal"@\([^\r\n)]*,v=1\)', timeout)
+        # Pace the input to fit the 16550 receive FIFO.
         for byte in command.encode("ascii") + b"\r":
             self.proc.stdin.write(bytes([byte]))
             time.sleep(0.008)

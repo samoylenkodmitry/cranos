@@ -188,6 +188,7 @@ struct surface_state {
     int v2_mapped;
     int is_activated;
     int is_maximized;
+    int wants_maximized; /* the last request of the program, or the state from the desktop */
     int is_resizing;
     int popup_grab;
     int32_t geom_w, geom_h, pending_geom_w, pending_geom_h;
@@ -1614,6 +1615,8 @@ static int wm_v2_ensure_mapped(struct surface_state *s) {
     }
     s->host_token = tok;
     s->v2_mapped = 1;
+    if (s->wants_maximized)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_SET_MAXIMIZED, 1);
     return 1;
 }
 
@@ -2633,6 +2636,7 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
             target->target_h = (int32_t)b;
             target->is_activated = (state_r10 & CRANOS_STATE_ACTIVATED) != 0;
             target->is_maximized = (state_r10 & CRANOS_STATE_MAXIMIZED) != 0;
+            target->wants_maximized = target->is_maximized;
             target->is_resizing = (state_r10 & CRANOS_STATE_RESIZING) != 0;
             if (target->xdg_toplevel)
                 send_xdg_configure(target);
@@ -4594,8 +4598,28 @@ static void toplevel_set_fs(struct wl_client *c, struct wl_resource *r, struct w
     if (s)
         send_xdg_configure(s);
 }
-static void toplevel_noop(struct wl_client *c, struct wl_resource *r) {
-    (void)c; (void)r;
+static void set_maximized(struct surface_state *s, int on) {
+    if (!s)
+        return;
+    s->wants_maximized = on;
+    if (s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_SET_MAXIMIZED, (uint64_t)on);
+    /* The program waits for an answer. The new size follows when the desktop agrees. */
+    send_xdg_configure(s);
+}
+static void toplevel_set_maximized(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    set_maximized(wl_resource_get_user_data(r), 1);
+}
+static void toplevel_unset_maximized(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    set_maximized(wl_resource_get_user_data(r), 0);
+}
+static void toplevel_set_minimized(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    struct surface_state *s = wl_resource_get_user_data(r);
+    if (s && s->v2_mapped)
+        (void)wm_v2_send_meta(s, CRANOS_META_OP_MINIMIZE, 0);
 }
 
 static const struct xdg_toplevel_interface toplevel_impl = {
@@ -4608,11 +4632,11 @@ static const struct xdg_toplevel_interface toplevel_impl = {
     .resize = toplevel_resize,
     .set_max_size = toplevel_set_max_size,
     .set_min_size = toplevel_set_min_size,
-    .set_maximized = toplevel_reconfigure,
-    .unset_maximized = toplevel_reconfigure,
+    .set_maximized = toplevel_set_maximized,
+    .unset_maximized = toplevel_unset_maximized,
     .set_fullscreen = toplevel_set_fs,
     .unset_fullscreen = toplevel_reconfigure,
-    .set_minimized = toplevel_noop,
+    .set_minimized = toplevel_set_minimized,
 };
 
 static void xdg_toplevel_destroy_handler(struct wl_resource *res) {
@@ -4656,6 +4680,7 @@ static void xdg_surface_get_toplevel(struct wl_client *client, struct wl_resourc
     }
     s->xdg_toplevel = tr;
     s->csd_mode = 1;
+    s->wants_maximized = 0;
     wl_resource_set_implementation(tr, &toplevel_impl, s, xdg_toplevel_destroy_handler);
 }
 

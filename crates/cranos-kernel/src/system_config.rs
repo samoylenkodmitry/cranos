@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use cranos_runtime::app_model::{AppRecord, ContainerProfile};
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::capture_storage::WritableVolumeInfo;
+use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 use cranos_runtime::hotkeys::HotkeyBinding;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
 use cranos_runtime::linux_app::{Entry, InstalledEntry, OpenVrRuntime, register_install};
@@ -34,6 +35,10 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
         floor_offset_mm: 0,
     },
     audio: cranos_runtime::audio::AudioConfig::default_const(),
+    look: DesktopLook {
+        appearance: Appearance::Dark,
+        accent: Accent::Blue,
+    },
     containers: Vec::new(),
     intents: Vec::new(),
     boot_apps: Vec::new(),
@@ -42,6 +47,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     hotkeys_custom: false,
     profiles: Vec::new(),
     apps: Vec::new(),
+    unknown: Vec::new(),
 });
 
 #[derive(Clone, Debug)]
@@ -113,6 +119,7 @@ pub enum ConfigChange {
     RemoveProfile(String),
     UpsertApp(AppRecord),
     RemoveApp(String),
+    SetLook(DesktopLook),
 }
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
@@ -124,18 +131,20 @@ pub fn restore() {
     match SystemConfig::decode(&raw) {
         Ok(cfg) => {
             kprintln!(
-                "[config] Restored {} (vr={} {}Hz scale={}% floor={}mm, {} container pref(s), {} boot app(s))",
+                "[config] Restored {} (vr={} {}Hz scale={}% floor={}mm, {} container pref(s), {} boot app(s), {} unknown key(s))",
                 STORE_PATH,
                 cfg.vr.runtime.as_str(),
                 cfg.vr.stream.refresh_hz,
                 cfg.vr.stream.scale_pct,
                 cfg.vr.floor_offset_mm,
                 cfg.containers.len(),
-                cfg.boot_apps.len()
+                cfg.boot_apps.len(),
+                cfg.unknown.len()
             );
             *CONFIG.lock() = cfg.clone();
             vr_host::sync_from_system_config(&cfg.vr);
             crate::audio::sync_from_system_config(cfg.audio);
+            cranos_shell::theme::set_look(cfg.look);
         }
         Err(err) => {
             kprintln!(
@@ -183,7 +192,7 @@ pub fn apply_vr_floor(raw_y: f32) -> f32 {
 fn persist_config(next: SystemConfig) -> Result<SystemConfig, String> {
     let bytes = next.encode().map_err(String::from)?;
     fat32::write_file_safe(STORE_PATH, &bytes)
-        .map_err(|e| format!("ESP config write failed: {e}"))?;
+        .map_err(|e| format!("the boot disk did not take the settings file ({e})"))?;
     *CONFIG.lock() = next.clone();
     Ok(next)
 }
@@ -197,6 +206,7 @@ where
     let saved = persist_config(next)?;
     vr_host::sync_from_system_config(&saved.vr);
     crate::audio::sync_from_system_config(saved.audio);
+    cranos_shell::theme::set_look(saved.look);
     Ok(saved)
 }
 
@@ -244,6 +254,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::RemoveApp(id) => {
                 cfg.remove_app(&id);
             }
+            ConfigChange::SetLook(look) => cfg.look = look,
         }
         cfg.vr.validate()?;
         cfg.audio.validate()
@@ -581,6 +592,10 @@ pub fn status_json() -> String {
             "mic_enabled": cfg.audio.mic_enabled,
             "mic_source": cfg.audio.mic_source.as_str(),
         },
+        "desktop": {
+            "appearance": cfg.look.appearance.as_str(),
+            "accent": cfg.look.accent.as_str(),
+        },
         "boot_apps": boot_apps_json,
         "container_prefs": prefs_json,
         "intents": intents_json,
@@ -616,6 +631,8 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
                 | "persistence"
                 | "boot_app"
                 | "boot_on_start"
+                | "appearance"
+                | "accent"
         ) {
             return Err(format!("unknown config field: {key}"));
         }
@@ -680,6 +697,14 @@ pub fn apply_json_patch(body: &str) -> Result<String, String> {
             let enabled = en_val.as_bool().ok_or("invalid boot_on_start")?;
             let app = BootApp::parse(app_str)?;
             cfg.set_boot_on_start(app, enabled)?;
+        }
+        if let Some(v) = obj.get("appearance") {
+            let name = v.as_str().ok_or("invalid appearance")?;
+            cfg.look.appearance = Appearance::parse(name).ok_or("unsupported appearance")?;
+        }
+        if let Some(v) = obj.get("accent") {
+            let name = v.as_str().ok_or("invalid accent")?;
+            cfg.look.accent = Accent::parse(name).ok_or("unsupported accent")?;
         }
         cfg.vr.validate()
     })?;

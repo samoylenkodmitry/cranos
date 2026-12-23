@@ -3,6 +3,7 @@
 //! The crate holds no kernel state. A component gets plain values and callbacks. The kernel
 //! and the host example `gallery` are its two consumers.
 
+pub mod appearance;
 pub mod chrome;
 pub mod controls;
 pub mod document;

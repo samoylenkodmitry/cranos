@@ -36,14 +36,17 @@ use crate::nvgpu_ui_kernels;
 use crate::sync::SpinMutex;
 use crate::vram_arbiter::{self, UiVramSlice};
 use cranos_runtime::vulkan::{
-    CommandBuffer, PhysicalDeviceProperties, RecordedCmd, VK_API_VERSION_1_2,
+    AcquiredStereoEyePair, BandPresentOutcome, CommandBuffer, CompositeDestination, DisplayRect,
+    PhysicalDeviceProperties, RecordedCmd, StereoSwapchain, SubmittedStereoFrame, SurfaceBinding,
+    SurfacePresentPlan, SurfaceSlotTable, SwapchainSurfaceTarget, VK_API_VERSION_1_2,
     VK_BUFFER_USAGE_INDEX_BUFFER, VK_BUFFER_USAGE_TRANSFER_DST, VK_BUFFER_USAGE_TRANSFER_SRC,
     VK_BUFFER_USAGE_UNIFORM_BUFFER, VK_BUFFER_USAGE_VERTEX_BUFFER,
     VK_IMAGE_USAGE_COLOR_ATTACHMENT, VK_IMAGE_USAGE_SAMPLED, VK_IMAGE_USAGE_STORAGE,
-    VK_IMAGE_USAGE_TRANSFER_SRC, VN_CMD_FLAG_GENERATE_REPLY, VenusCommand, VkAttachmentLoadOp,
-    VkBuffer, VkDeviceMemory, VkFence, VkFormat, VkImage, VkPipeline, VkPipelineBindPoint,
-    VkResult, VkSemaphore, VkSwapchain, VulkanDeviceState, decode_venus_replies,
-    decode_venus_stream, encode_venus_command, encode_venus_reply,
+    VK_IMAGE_USAGE_TRANSFER_SRC, VN_CMD_FLAG_GENERATE_REPLY, VenusBackend, VenusCommand,
+    VenusPresentOp, VenusSession, VkAttachmentLoadOp, VkDeviceMemory, VkFence, VkFormat, VkImage,
+    VkPipeline, VkPipelineBindPoint, VkResult, VkSemaphore, VkSwapchain, VramSlab,
+    VulkanDeviceState, decode_venus_replies, encode_venus_command, execute_direct_dma_bands,
+    execute_venus_session, plan_composite_rects, plan_present_subrects, teardown_venus_session,
 };
 
 const VULKAN_SLAB_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB fits inside 8.09 MiB GOP_VRAM_RESERVE
@@ -105,6 +108,8 @@ fn ensure_vulkan_slab() -> Result<UiVramSlice, String> {
 #[derive(Clone, Copy)]
 enum NativePipeline {
     Graphics {
+        vs_mem: VkDeviceMemory,
+        fs_mem: VkDeviceMemory,
         vs_va: u64,
         vs_gprs: u32,
         fs_va: u64,
@@ -112,6 +117,7 @@ enum NativePipeline {
         alpha_blend: bool,
     },
     Compute {
+        prog_mem: VkDeviceMemory,
         prog_va: u64,
         kernel: &'static NvKernelBlob,
         param_bytes: [u8; 64],
@@ -124,10 +130,87 @@ enum NativePipeline {
 pub struct NativeVulkanDevice {
     pub props: PhysicalDeviceProperties,
     pub state: VulkanDeviceState,
-    slab: UiVramSlice,
-    bump_off: u64,
+    vram: VramSlab,
     pipelines: BTreeMap<VkPipeline, NativePipeline>,
     next_pipeline: u64,
+}
+
+struct KernelVenusBackend<'a> {
+    vram: &'a mut VramSlab,
+    composite_dst: Option<CompositeDestination>,
+    actual_presents: u64,
+}
+
+impl VenusBackend for KernelVenusBackend<'_> {
+    fn alloc_vram(
+        &mut self,
+        state: &mut VulkanDeviceState,
+        size_bytes: u64,
+        align: u64,
+    ) -> Result<VkDeviceMemory, VkResult> {
+        self.vram.alloc(state, size_bytes, align)
+    }
+
+    fn free_vram(&mut self, state: &mut VulkanDeviceState, memory: VkDeviceMemory) {
+        let _ = self.vram.free(state, memory);
+    }
+
+    fn on_present(&mut self, op: VenusPresentOp) -> Result<u64, VkResult> {
+        let cur_seq = TOTAL_ZERO_COPY_PRESENTS.load(Ordering::Acquire);
+        match op.plan {
+            SurfacePresentPlan::NoOp => Ok(cur_seq),
+            SurfacePresentPlan::DirectDma(calls) => {
+                let stats = execute_direct_dma_bands(&calls, false, cur_seq, |call, pace| {
+                    let s = nvgpu_ui::present_vram_subrect(
+                        call.src_va,
+                        call.src_stride_bytes,
+                        call.src_x,
+                        call.src_y,
+                        call.dst_x,
+                        call.dst_y,
+                        call.width,
+                        call.height,
+                        pace,
+                    )
+                    .map_err(|_| VkResult::ErrorDeviceLost)?;
+                    Ok(BandPresentOutcome {
+                        elapsed_us: s.elapsed_us,
+                        skipped_busy: s.skipped_busy,
+                        present_seq: s.present_seq,
+                    })
+                })
+                .map_err(|(err, _)| err)?;
+                self.actual_presents = self.actual_presents.saturating_add(1);
+                Ok(stats.present_seq)
+            }
+            SurfacePresentPlan::Composite(calls) => {
+                let Some(dst) = self.composite_dst else {
+                    return Err(VkResult::ErrorFormatNotSupported);
+                };
+                for call in &calls {
+                    nvgpu_ui::composite_vram_rect(
+                        dst.dst_va,
+                        dst.dst_pitch_px,
+                        call.src_va,
+                        call.src_pitch_px,
+                        call.dst_x,
+                        call.dst_y,
+                        call.src_x,
+                        call.src_y,
+                        call.width,
+                        call.height,
+                        call.blend,
+                        call.swap_rb,
+                        call.straight_alpha,
+                        call.opacity,
+                    )
+                    .map_err(|_| VkResult::ErrorDeviceLost)?;
+                }
+                self.actual_presents = self.actual_presents.saturating_add(1);
+                Ok(cur_seq.saturating_add(self.actual_presents))
+            }
+        }
+    }
 }
 
 impl NativeVulkanDevice {
@@ -141,31 +224,33 @@ impl NativeVulkanDevice {
         Ok(Self {
             props: PhysicalDeviceProperties::turing_tu106m(vram_bytes, 256u64 << 20),
             state: VulkanDeviceState::new(),
-            slab,
-            bump_off: 0,
+            vram: VramSlab::new(slab.gpu_va, slab.size),
             pipelines: BTreeMap::new(),
             next_pipeline: 1,
         })
     }
 
+    pub fn vram_used_bytes(&self) -> u64 {
+        self.vram.used_bytes()
+    }
+
     pub fn alloc_vram(&mut self, size_bytes: u64, align: u64) -> Result<VkDeviceMemory, String> {
-        let align = align.max(256).next_power_of_two();
-        let aligned = (self.bump_off + align - 1) & !(align - 1);
-        let end = aligned
-            .checked_add(size_bytes.max(256))
-            .ok_or_else(|| String::from("VRAM sub-alloc overflow"))?;
-        if end > self.slab.size {
-            return Err(format!(
-                "Vulkan slab OOM (need {} KiB, remaining {} KiB)",
-                size_bytes >> 10,
-                self.slab.size.saturating_sub(self.bump_off) >> 10
-            ));
-        }
-        let gpu_va = self.slab.gpu_va + aligned;
-        self.bump_off = end;
-        self.state
-            .register_memory(size_bytes.max(256), 0, gpu_va)
-            .map_err(|r| format!("register_memory failed: {r:?}"))
+        self.vram
+            .alloc(&mut self.state, size_bytes, align)
+            .map_err(|_| {
+                format!(
+                    "Vulkan slab OOM (need {} KiB, free {} KiB, largest {} KiB)",
+                    size_bytes >> 10,
+                    self.vram.free_bytes() >> 10,
+                    self.vram.largest_free_block() >> 10,
+                )
+            })
+    }
+
+    pub fn free_vram(&mut self, mem: VkDeviceMemory) -> Result<(), String> {
+        self.vram
+            .free(&mut self.state, mem)
+            .map_err(|r| format!("VRAM sub-allocator free failed: {r:?}"))
     }
 
     pub fn upload_memory(&self, mem: VkDeviceMemory, offset: u64, bytes: &[u8]) -> Result<(), String> {
@@ -214,19 +299,31 @@ impl NativeVulkanDevice {
         alpha_blend: bool,
     ) -> Result<VkPipeline, String> {
         let vs_mem = self.alloc_vram((128 + vs_code.len() + 255) as u64, 256)?;
-        let fs_mem = self.alloc_vram((128 + fs_code.len() + 255) as u64, 256)?;
+        let fs_mem = match self.alloc_vram((128 + fs_code.len() + 255) as u64, 256) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = self.free_vram(vs_mem);
+                return Err(e);
+            }
+        };
         let vs_va = self.state.memories.get(&vs_mem).unwrap().gpu_va;
         let fs_va = self.state.memories.get(&fs_mem).unwrap().gpu_va;
-        nvgpu_exec::with_compute(|st| {
+        if let Err(e) = nvgpu_exec::with_compute(|st| {
             upload_shader_stage(st, vs_va, vs_hdr, vs_code)?;
             upload_shader_stage(st, fs_va, fs_hdr, fs_code)?;
             Ok(())
-        })?;
+        }) {
+            let _ = self.free_vram(vs_mem);
+            let _ = self.free_vram(fs_mem);
+            return Err(e);
+        }
         let handle = VkPipeline(self.next_pipeline);
         self.next_pipeline += 1;
         self.pipelines.insert(
             handle,
             NativePipeline::Graphics {
+                vs_mem,
+                fs_mem,
                 vs_va,
                 vs_gprs,
                 fs_va,
@@ -264,6 +361,7 @@ impl NativeVulkanDevice {
     }
 
     /// Allocates a multi-buffered `DEVICE_LOCAL` VRAM swapchain ready for zero-copy PDISP scanout.
+    /// Rolls back all previously allocated buffers if any image allocation fails.
     pub fn create_swapchain_vram(
         &mut self,
         width: u32,
@@ -271,35 +369,71 @@ impl NativeVulkanDevice {
         format: VkFormat,
         image_count: usize,
     ) -> Result<(VkSwapchain, Vec<(VkImage, VkDeviceMemory)>), String> {
+        self.create_swapchain_vram_with_pitch(width, height, format, image_count, None)
+    }
+
+    /// Allocates a multi-buffered `DEVICE_LOCAL` VRAM swapchain with an optional explicit padded
+    /// row pitch in bytes, rolling back all allocated buffers on any failure.
+    pub fn create_swapchain_vram_with_pitch(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: VkFormat,
+        image_count: usize,
+        explicit_pitch_bytes: Option<u32>,
+    ) -> Result<(VkSwapchain, Vec<(VkImage, VkDeviceMemory)>), String> {
         let count = image_count.clamp(2, 4);
-        let mut pairs = Vec::with_capacity(count);
-        let mut handles = Vec::with_capacity(count);
+        let mut pairs: Vec<(VkImage, VkDeviceMemory)> = Vec::with_capacity(count);
+        let mut handles: Vec<VkImage> = Vec::with_capacity(count);
+        let usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT
+            | VK_IMAGE_USAGE_STORAGE
+            | VK_IMAGE_USAGE_SAMPLED
+            | VK_IMAGE_USAGE_TRANSFER_SRC;
+        let rollback = |this: &mut Self, allocated: Vec<(VkImage, VkDeviceMemory)>| {
+            for (img, mem) in allocated {
+                let _ = this.state.destroy_image(img);
+                let _ = this.free_vram(mem);
+            }
+        };
         for _ in 0..count {
-            let img = self
-                .state
-                .create_image(
-                    width,
-                    height,
-                    format,
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT
-                        | VK_IMAGE_USAGE_STORAGE
-                        | VK_IMAGE_USAGE_SAMPLED
-                        | VK_IMAGE_USAGE_TRANSFER_SRC,
-                )
-                .map_err(|r| format!("swapchain create_image failed: {r:?}"))?;
-            let bytes = self.state.image_byte_size(img).unwrap();
-            let mem = self.alloc_vram(bytes, 4096)?;
-            self.state
-                .bind_image_memory(img, mem, 0)
-                .map_err(|r| format!("swapchain bind_image_memory failed: {r:?}"))?;
+            let img_res = match explicit_pitch_bytes {
+                Some(pitch) => self
+                    .state
+                    .create_image_with_pitch(width, height, format, usage, pitch),
+                None => self.state.create_image(width, height, format, usage),
+            };
+            let img = match img_res {
+                Ok(img) => img,
+                Err(r) => {
+                    rollback(self, pairs);
+                    return Err(format!("swapchain create_image failed: {r:?}"));
+                }
+            };
+            let bytes = self.state.image_byte_size(img).unwrap_or(0);
+            let mem = match self.alloc_vram(bytes, 4096) {
+                Ok(mem) => mem,
+                Err(e) => {
+                    let _ = self.state.destroy_image(img);
+                    rollback(self, pairs);
+                    return Err(e);
+                }
+            };
+            if let Err(r) = self.state.bind_image_memory(img, mem, 0) {
+                let _ = self.state.destroy_image(img);
+                let _ = self.free_vram(mem);
+                rollback(self, pairs);
+                return Err(format!("swapchain bind_image_memory failed: {r:?}"));
+            }
             handles.push(img);
             pairs.push((img, mem));
         }
-        let sc = self
-            .state
-            .create_swapchain(width, height, format, handles)
-            .map_err(|r| format!("create_swapchain failed: {r:?}"))?;
-        Ok((sc, pairs))
+        match self.state.create_swapchain(width, height, format, handles) {
+            Ok(sc) => Ok((sc, pairs)),
+            Err(r) => {
+                rollback(self, pairs);
+                Err(format!("create_swapchain failed: {r:?}"))
+            }
+        }
     }
 
     /// Presents one acquired swapchain image directly from VRAM to PDISP GOP scanout (`0` CPU copy).
@@ -329,7 +463,10 @@ impl NativeVulkanDevice {
         }
         let prog_mem = self.alloc_vram((kernel.code.len() + 255) as u64, 256)?;
         let prog_va = self.state.memories.get(&prog_mem).unwrap().gpu_va;
-        nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(prog_va, kernel.code))?;
+        if let Err(e) = nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(prog_va, kernel.code)) {
+            let _ = self.free_vram(prog_mem);
+            return Err(e);
+        }
         let mut param_bytes = [0u8; 64];
         param_bytes[..params.len()].copy_from_slice(params);
         let handle = VkPipeline(self.next_pipeline);
@@ -337,6 +474,7 @@ impl NativeVulkanDevice {
         self.pipelines.insert(
             handle,
             NativePipeline::Compute {
+                prog_mem,
                 prog_va,
                 kernel,
                 param_bytes,
@@ -345,6 +483,215 @@ impl NativeVulkanDevice {
             },
         );
         Ok(handle)
+    }
+
+    pub fn destroy_pipeline(&mut self, pipeline: VkPipeline) -> bool {
+        let Some(p) = self.pipelines.remove(&pipeline) else {
+            return false;
+        };
+        match p {
+            NativePipeline::Graphics { vs_mem, fs_mem, .. } => {
+                let _ = self.free_vram(vs_mem);
+                let _ = self.free_vram(fs_mem);
+            }
+            NativePipeline::Compute { prog_mem, .. } => {
+                let _ = self.free_vram(prog_mem);
+            }
+        }
+        true
+    }
+
+    /// Destroys a VRAM-backed swapchain and reclaims all of its images and VRAM blocks.
+    pub fn destroy_swapchain_vram(
+        &mut self,
+        swapchain: VkSwapchain,
+        backing: &[(VkImage, VkDeviceMemory)],
+    ) {
+        let _ = self.state.destroy_swapchain(swapchain);
+        for &(img, mem) in backing {
+            let _ = self.state.destroy_image(img);
+            let _ = self.free_vram(mem);
+        }
+    }
+
+    /// Presents one acquired swapchain image across all unoccluded visible sub-rectangles of a
+    /// generation-bound compositor surface slot straight from VRAM to PDISP GOP scanout (`0` CPU
+    /// bytes copied). Rejects closed windows or reused slots without painting.
+    pub fn present_swapchain_to_surface(
+        &mut self,
+        swapchain: VkSwapchain,
+        image_index: u32,
+        binding: SurfaceBinding,
+        slots: &SurfaceSlotTable,
+        pace_vsync: bool,
+    ) -> Result<nvgpu_ui::PresentStats, String> {
+        let target = slots
+            .resolve(binding)
+            .ok_or_else(|| String::from("surface lost or generation mismatch"))?;
+        let img = self
+            .state
+            .swapchains
+            .get(&swapchain)
+            .ok_or_else(|| String::from("invalid swapchain"))?
+            .images
+            .get(image_index as usize)
+            .copied()
+            .ok_or_else(|| String::from("swapchain image index out of range"))?;
+        let (src_va, desc) = self
+            .state
+            .image_gpu_va(img)
+            .ok_or_else(|| String::from("unbound swapchain VkImage"))?;
+        let calls = plan_present_subrects(src_va, desc, target)
+            .map_err(|r| format!("plan_present_subrects failed: {r:?}"))?;
+        let cur_seq = TOTAL_ZERO_COPY_PRESENTS.load(Ordering::Acquire);
+        if calls.is_empty() {
+            let _ = self
+                .state
+                .record_swapchain_present(swapchain, image_index)
+                .map_err(|r| format!("swapchain present failed: {r:?}"))?;
+            self.state.total_presents = self.state.total_presents.saturating_add(1);
+            return Ok(nvgpu_ui::PresentStats {
+                elapsed_us: 0,
+                skipped_busy: false,
+                present_seq: cur_seq,
+            });
+        }
+        let mut last_err: Option<String> = None;
+        let band_res = execute_direct_dma_bands(&calls, pace_vsync, cur_seq, |call, pace| {
+            match nvgpu_ui::present_vram_subrect(
+                call.src_va,
+                call.src_stride_bytes,
+                call.src_x,
+                call.src_y,
+                call.dst_x,
+                call.dst_y,
+                call.width,
+                call.height,
+                pace,
+            ) {
+                Ok(s) => Ok(BandPresentOutcome {
+                    elapsed_us: s.elapsed_us,
+                    skipped_busy: s.skipped_busy,
+                    present_seq: s.present_seq,
+                }),
+                Err(e) => {
+                    last_err = Some(e);
+                    Err(VkResult::ErrorDeviceLost)
+                }
+            }
+        });
+        match band_res {
+            Ok(stats) => {
+                let _ = self
+                    .state
+                    .record_swapchain_present(swapchain, image_index)
+                    .map_err(|r| format!("swapchain present failed: {r:?}"))?;
+                self.state.total_presents = self.state.total_presents.saturating_add(1);
+                TOTAL_ZERO_COPY_PRESENTS.fetch_add(1, Ordering::Relaxed);
+                Ok(nvgpu_ui::PresentStats {
+                    elapsed_us: stats.elapsed_us,
+                    skipped_busy: false,
+                    present_seq: stats.present_seq,
+                })
+            }
+            Err((VkResult::NotReady, partial)) => Ok(nvgpu_ui::PresentStats {
+                elapsed_us: partial.elapsed_us,
+                skipped_busy: true,
+                present_seq: partial.present_seq,
+            }),
+            Err((r, _)) => Err(last_err.unwrap_or_else(|| format!("present failed: {r:?}"))),
+        }
+    }
+
+    /// Composites an acquired swapchain image across all unoccluded visible sub-rectangles of a
+    /// generation-bound compositor surface slot into a target `DEVICE_LOCAL` desktop VRAM surface
+    /// via `sm_75` `ui_composite_rect` (stride in **pixels**, `0` CPU bytes copied).
+    pub fn composite_swapchain_to_vram(
+        &mut self,
+        swapchain: VkSwapchain,
+        image_index: u32,
+        dst_va: u64,
+        dst_pitch_px: u32,
+        binding: SurfaceBinding,
+        slots: &SurfaceSlotTable,
+    ) -> Result<usize, String> {
+        let target = slots
+            .resolve(binding)
+            .ok_or_else(|| String::from("surface lost or generation mismatch"))?;
+        let img = self
+            .state
+            .swapchains
+            .get(&swapchain)
+            .ok_or_else(|| String::from("invalid swapchain"))?
+            .images
+            .get(image_index as usize)
+            .copied()
+            .ok_or_else(|| String::from("swapchain image index out of range"))?;
+        let (src_va, desc) = self
+            .state
+            .image_gpu_va(img)
+            .ok_or_else(|| String::from("unbound swapchain VkImage"))?;
+        let calls = plan_composite_rects(src_va, desc, target)
+            .map_err(|r| format!("plan_composite_rects failed: {r:?}"))?;
+        for call in &calls {
+            nvgpu_ui::composite_vram_rect(
+                dst_va,
+                dst_pitch_px,
+                call.src_va,
+                call.src_pitch_px,
+                call.dst_x,
+                call.dst_y,
+                call.src_x,
+                call.src_y,
+                call.width,
+                call.height,
+                call.blend,
+                call.swap_rb,
+                call.straight_alpha,
+                call.opacity,
+            )?;
+        }
+        let _ = self
+            .state
+            .record_swapchain_present(swapchain, image_index)
+            .map_err(|r| format!("swapchain present failed: {r:?}"))?;
+        self.state.total_presents = self.state.total_presents.saturating_add(1);
+        if !calls.is_empty() {
+            TOTAL_ZERO_COPY_PRESENTS.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(calls.len())
+    }
+
+    /// Pairs left + right eye VRAM swapchains for direct bare-metal stereo VR submission.
+    pub fn create_stereo_swapchain(
+        &self,
+        left: VkSwapchain,
+        right: VkSwapchain,
+    ) -> Result<StereoSwapchain, String> {
+        StereoSwapchain::new(&self.state, left, right)
+            .map_err(|r| format!("create_stereo_swapchain failed: {r:?}"))
+    }
+
+    pub fn acquire_stereo_pair(
+        &mut self,
+        stereo: &mut StereoSwapchain,
+    ) -> Result<AcquiredStereoEyePair, String> {
+        stereo
+            .acquire_pair(&mut self.state)
+            .map_err(|r| format!("acquire_stereo_pair failed: {r:?}"))
+    }
+
+    pub fn submit_stereo_pair(
+        &mut self,
+        stereo: &mut StereoSwapchain,
+        left_index: u32,
+        right_index: u32,
+    ) -> Result<SubmittedStereoFrame, String> {
+        let frame = stereo
+            .submit_pair(&mut self.state, left_index, right_index)
+            .map_err(|r| format!("submit_stereo_pair failed: {r:?}"))?;
+        TOTAL_ZERO_COPY_PRESENTS.fetch_add(2, Ordering::Relaxed);
+        Ok(frame)
     }
 
     /// Executes a recorded Vulkan [`CommandBuffer`] on bare-metal Turing `0xC597` / `0xC5C0` / `0xC5B5`.
@@ -359,6 +706,7 @@ impl NativeVulkanDevice {
         }
         let t0 = cpu::now_nanos();
         let mut pb: Vec<u32> = Vec::with_capacity(192);
+        let mut transient_vram: Vec<VkDeviceMemory> = Vec::new();
         let mut active_compute: Option<NativePipeline> = None;
         let mut render_passes = 0u64;
         let mut dispatches = 0u64;
@@ -378,7 +726,9 @@ impl NativeVulkanDevice {
             Ok(())
         };
 
+        let mut exec_err: Option<String> = None;
         for &cmd in &cb.cmds {
+            let step_res: Result<(), String> = (|| -> Result<(), String> {
             match cmd {
                 RecordedCmd::BeginRenderPass {
                     color_image,
@@ -441,6 +791,7 @@ impl NativeVulkanDevice {
                                 fs_va,
                                 fs_gprs,
                                 alpha_blend,
+                                ..
                             },
                         ) => {
                             if alpha_blend {
@@ -601,6 +952,7 @@ impl NativeVulkanDevice {
                         };
                         let tsc = TscDesc::new(addr, addr, filt, filt, false);
                         let pool_mem = self.alloc_vram(512, 256)?;
+                        transient_vram.push(pool_mem);
                         let pool_va = self.state.memories.get(&pool_mem).unwrap().gpu_va;
                         let mut pool_bytes = [0u8; 512];
                         pool_bytes[0..32].copy_from_slice(&tic.to_bytes());
@@ -649,6 +1001,7 @@ impl NativeVulkanDevice {
                         param_bytes,
                         param_len,
                         block_x,
+                        ..
                     }) = active_compute
                     else {
                         return Err(String::from("no compute pipeline bound"));
@@ -715,8 +1068,24 @@ impl NativeVulkanDevice {
                     flush_pb(&mut pb, "cranos_vk_barrier")?;
                 }
             }
+            Ok(())
+            })();
+            if let Err(e) = step_res {
+                exec_err = Some(e);
+                break;
+            }
         }
-        flush_pb(&mut pb, "cranos_vk_submit_tail")?;
+        if exec_err.is_none()
+            && let Err(e) = flush_pb(&mut pb, "cranos_vk_submit_tail")
+        {
+            exec_err = Some(e);
+        }
+        for mem in transient_vram {
+            let _ = self.free_vram(mem);
+        }
+        if let Some(e) = exec_err {
+            return Err(e);
+        }
 
         if let Some((sem, val)) = signal_sem {
             self.state
@@ -763,193 +1132,57 @@ impl NativeVulkanDevice {
         Ok(stats)
     }
 
-    /// Decodes and executes a VirtIO-GPU Venus binary command stream natively on bare-metal
-    /// CranOS Vulkan with ZERO Linux `gpu-service` micro-VM.
-    pub fn execute_venus_stream(&mut self, stream: &[u8]) -> Result<(usize, Vec<u8>), String> {
-        let envelopes = decode_venus_stream(stream).map_err(String::from)?;
-        let mut replies = Vec::with_capacity(envelopes.len() * 24);
-        let mut mem_map: BTreeMap<u64, VkDeviceMemory> = BTreeMap::new();
-        let mut buf_map: BTreeMap<u64, VkBuffer> = BTreeMap::new();
-        let mut img_map: BTreeMap<u64, VkImage> = BTreeMap::new();
-        let mut sem_map: BTreeMap<u64, VkSemaphore> = BTreeMap::new();
-        let mut fence_map: BTreeMap<u64, VkFence> = BTreeMap::new();
+    /// Executes a VirtIO-GPU Venus wire command stream against a persistent [`VenusSession`]
+    /// on bare-metal CranOS Vulkan (retaining handles and VRAM across batches, supporting
+    /// `SwapchainKHR` creation, acquire, and zero-copy clipped VRAM-to-PDISP present).
+    pub fn execute_venus_session_stream(
+        &mut self,
+        session: &mut VenusSession,
+        stream: &[u8],
+        composite_dst: Option<CompositeDestination>,
+    ) -> Result<(usize, Vec<u8>), String> {
+        let prev_submits = self.state.total_submits;
+        let mut backend = KernelVenusBackend {
+            vram: &mut self.vram,
+            composite_dst,
+            actual_presents: 0,
+        };
+        let res = execute_venus_session(
+            &self.props,
+            &mut self.state,
+            session,
+            stream,
+            &mut backend,
+        )
+        .map_err(String::from)?;
 
-        for env in &envelopes {
-            let reply_needed = (env.flags & VN_CMD_FLAG_GENERATE_REPLY) != 0;
-            let mut words: Vec<u32> = Vec::new();
-            let res = match env.cmd {
-                VenusCommand::CreateInstance { .. }
-                | VenusCommand::DestroyInstance { .. }
-                | VenusCommand::CreateDevice { .. }
-                | VenusCommand::DestroyDevice { .. }
-                | VenusCommand::DeviceWaitIdle { .. } => VkResult::Success,
-                VenusCommand::EnumeratePhysicalDevices { .. } => {
-                    words.push(1); // 1 physical device (Turing TU106M)
-                    words.push(1); // phys_dev_id lo
-                    words.push(0); // phys_dev_id hi
-                    VkResult::Success
-                }
-                VenusCommand::GetPhysicalDeviceProperties { .. } => {
-                    words.push(self.props.api_version);
-                    words.push(self.props.vendor_id);
-                    words.push(self.props.device_id);
-                    words.push(self.props.sm_version);
-                    words.push(self.props.max_image_dimension_2d);
-                    VkResult::Success
-                }
-                VenusCommand::GetPhysicalDeviceMemoryProperties { .. } => {
-                    words.push(self.props.memory_heaps.len() as u32);
-                    words.push((self.props.memory_heaps[0].size_bytes >> 20) as u32);
-                    words.push((self.props.memory_heaps[1].size_bytes >> 20) as u32);
-                    VkResult::Success
-                }
-                VenusCommand::AllocateMemory {
-                    memory_id,
-                    size_bytes,
-                    ..
-                } => match self.alloc_vram(size_bytes, 256) {
-                    Ok(h) => {
-                        mem_map.insert(memory_id, h);
-                        VkResult::Success
-                    }
-                    Err(_) => VkResult::ErrorOutOfDeviceMemory,
-                },
-                VenusCommand::FreeMemory { memory_id, .. } => {
-                    if let Some(h) = mem_map.remove(&memory_id) {
-                        let _ = self.state.free_memory(h);
-                    }
-                    VkResult::Success
-                }
-                VenusCommand::CreateBuffer {
-                    buffer_id,
-                    size_bytes,
-                    usage,
-                    ..
-                } => match self.state.create_buffer(size_bytes, usage) {
-                    Ok(h) => {
-                        buf_map.insert(buffer_id, h);
-                        VkResult::Success
-                    }
-                    Err(e) => e,
-                },
-                VenusCommand::BindBufferMemory {
-                    buffer_id,
-                    memory_id,
-                    offset,
-                    ..
-                } => match (buf_map.get(&buffer_id).copied(), mem_map.get(&memory_id).copied()) {
-                    (Some(b), Some(m)) => self
-                        .state
-                        .bind_buffer_memory(b, m, offset)
-                        .map(|_| VkResult::Success)
-                        .unwrap_or_else(|e| e),
-                    _ => VkResult::ErrorOutOfDeviceMemory,
-                },
-                VenusCommand::CreateImage {
-                    image_id,
-                    width,
-                    height,
-                    format,
-                    usage,
-                    ..
-                } => match VkFormat::from_raw(format) {
-                    Some(fmt) => match self.state.create_image(width, height, fmt, usage) {
-                        Ok(h) => {
-                            img_map.insert(image_id, h);
-                            VkResult::Success
-                        }
-                        Err(e) => e,
-                    },
-                    None => VkResult::ErrorFormatNotSupported,
-                },
-                VenusCommand::BindImageMemory {
-                    image_id,
-                    memory_id,
-                    offset,
-                    ..
-                } => match (img_map.get(&image_id).copied(), mem_map.get(&memory_id).copied()) {
-                    (Some(i), Some(m)) => self
-                        .state
-                        .bind_image_memory(i, m, offset)
-                        .map(|_| VkResult::Success)
-                        .unwrap_or_else(|e| e),
-                    _ => VkResult::ErrorOutOfDeviceMemory,
-                },
-                VenusCommand::CreateSemaphore {
-                    semaphore_id,
-                    initial_value,
-                    ..
-                } => {
-                    let h = self.state.create_semaphore(initial_value);
-                    sem_map.insert(semaphore_id, h);
-                    VkResult::Success
-                }
-                VenusCommand::SignalSemaphore {
-                    semaphore_id,
-                    value,
-                    ..
-                } => match sem_map.get(&semaphore_id).copied() {
-                    Some(s) => self
-                        .state
-                        .signal_semaphore(s, value)
-                        .map(|()| VkResult::Success)
-                        .unwrap_or_else(|e| e),
-                    None => VkResult::ErrorDeviceLost,
-                },
-                VenusCommand::CreateFence {
-                    fence_id, signaled, ..
-                } => {
-                    let h = self.state.create_fence(signaled);
-                    fence_map.insert(fence_id, h);
-                    VkResult::Success
-                }
-                VenusCommand::WaitForFences { fence_id, .. } => {
-                    match fence_map.get(&fence_id).and_then(|f| self.state.fences.get(f)) {
-                        Some(fs) if fs.signaled => VkResult::Success,
-                        Some(_) => VkResult::NotReady,
-                        None => VkResult::ErrorDeviceLost,
-                    }
-                }
-                VenusCommand::QueueSubmit {
-                    fence_id,
-                    signal_semaphore_id,
-                    signal_value,
-                    ..
-                } => {
-                    if let Some(s) = sem_map.get(&signal_semaphore_id).copied() {
-                        let _ = self.state.signal_semaphore(s, signal_value);
-                    }
-                    if let Some(f) = fence_map.get(&fence_id).copied() {
-                        let _ = self.state.signal_fence(f);
-                    }
-                    self.state.total_submits += 1;
-                    TOTAL_SUBMITS.fetch_add(1, Ordering::Relaxed);
-                    VkResult::Success
-                }
-            };
-            if reply_needed {
-                encode_venus_reply(&mut replies, env.cmd_type, res, &words);
-            }
-            self.state.total_venus_cmds += 1;
-        }
-        // Cleanly release temporary Venus handles owned by this batch.
-        for (_, h) in buf_map {
-            let _ = self.state.destroy_buffer(h);
-        }
-        for (_, h) in img_map {
-            let _ = self.state.destroy_image(h);
-        }
-        for (_, h) in sem_map {
-            let _ = self.state.destroy_semaphore(h);
-        }
-        for (_, h) in fence_map {
-            let _ = self.state.destroy_fence(h);
-        }
-        for (_, h) in mem_map {
-            let _ = self.state.free_memory(h);
-        }
-        TOTAL_VENUS_CMDS.fetch_add(envelopes.len() as u64, Ordering::Relaxed);
-        Ok((envelopes.len(), replies))
+        TOTAL_SUBMITS.fetch_add(
+            self.state.total_submits.saturating_sub(prev_submits),
+            Ordering::Relaxed,
+        );
+        TOTAL_ZERO_COPY_PRESENTS.fetch_add(backend.actual_presents, Ordering::Relaxed);
+        TOTAL_VENUS_CMDS.fetch_add(res.0 as u64, Ordering::Relaxed);
+        Ok(res)
+    }
+
+    /// Reclaims every Vulkan handle and VRAM block owned by `session`.
+    pub fn teardown_venus_session(&mut self, session: &mut VenusSession) {
+        let mut backend = KernelVenusBackend {
+            vram: &mut self.vram,
+            composite_dst: None,
+            actual_presents: 0,
+        };
+        teardown_venus_session(&mut self.state, session, &mut backend);
+    }
+
+    /// Decodes and executes a one-shot VirtIO-GPU Venus binary command stream natively on
+    /// bare-metal CranOS Vulkan with ZERO Linux `gpu-service` micro-VM, reclaiming all
+    /// temporary handles and VRAM on completion.
+    pub fn execute_venus_stream(&mut self, stream: &[u8]) -> Result<(usize, Vec<u8>), String> {
+        let mut session = VenusSession::new();
+        let res = self.execute_venus_session_stream(&mut session, stream, None);
+        self.teardown_venus_session(&mut session);
+        res
     }
 }
 
@@ -1223,16 +1456,66 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     dev.download_memory(dst_mem, 0, &mut copied)?;
     let dma_ok = copied == pattern;
 
-    // ---- 4. Zero-Copy Swapchain VRAM-to-PDISP Direct Scanout (`vkQueuePresentKHR`) ----
+    // ---- 4. Zero-Copy Swapchain VRAM-to-PDISP Direct Scanout & Generation-Guarded Composite ----
     let (present_us, present_seq, present_ok) = if present_to_screen {
         let p1 = dev.queue_present_swapchain(swapchain, sc_idx0, 64, 64, false)?;
-        let p2 = dev.queue_present_swapchain(swapchain, sc_idx1, 336, 64, false)?;
+        let (gw, gh) = nvgpu_ui::gop_geometry().map_or((1920, 1080), |(w, h, _, _)| (w, h));
+        let mut p_slots = SurfaceSlotTable::new();
+        let p_bind = p_slots.open_slot(1, SwapchainSurfaceTarget::direct(336, 64, gw, gh));
+        let p2 = dev.present_swapchain_to_surface(swapchain, sc_idx1, p_bind, &p_slots, false)?;
+        p_slots.close_slot(1);
+        let closed_rejected = dev
+            .present_swapchain_to_surface(swapchain, sc_idx1, p_bind, &p_slots, false)
+            .is_err();
         let us = p1.elapsed_us.saturating_add(p2.elapsed_us);
         LAST_PRESENT_US.store(us, Ordering::Relaxed);
-        (us, p2.present_seq, !p1.skipped_busy && !p2.skipped_busy)
+        (
+            us,
+            p2.present_seq,
+            !p1.skipped_busy && !p2.skipped_busy && closed_rejected,
+        )
     } else {
         (0, 0, true)
     };
+
+    // Exercise GPU multi-rect occluded composite (`composite_swapchain_to_vram`, stride in pixels)
+    // and direct zero-copy stereo VR swapchain submission (`StereoSwapchain`), freeing both right
+    // away to verify full VRAM reclamation.
+    let comp_dst_mem = dev.alloc_vram(rt_bytes, 4096)?;
+    let comp_dst_va = dev.state.memories.get(&comp_dst_mem).unwrap().gpu_va;
+    let sentinel = vec![0xAAu8; rt_bytes as usize];
+    dev.upload_memory(comp_dst_mem, 0, &sentinel)?;
+    let mut comp_slots = SurfaceSlotTable::new();
+    let comp_bind = comp_slots.open_slot(
+        2,
+        SwapchainSurfaceTarget::direct(0, 0, W, H).with_occluders(vec![DisplayRect {
+            x: 0,
+            y: 100,
+            width: W,
+            height: 56,
+        }]),
+    );
+    let comp_passes =
+        dev.composite_swapchain_to_vram(swapchain, sc_idx0, comp_dst_va, W, comp_bind, &comp_slots)?;
+    let mut comp_dst_readback = vec![0u8; rt_bytes as usize];
+    dev.download_memory(comp_dst_mem, 0, &mut comp_dst_readback)?;
+    let _ = dev.free_vram(comp_dst_mem);
+    let below_off = (200 * W + (W / 2)) as usize * 4;
+    let composite_ok = comp_passes == 2
+        && comp_dst_readback[0..4] == corner_px
+        && comp_dst_readback[center_off..center_off + 4] == [0xAA, 0xAA, 0xAA, 0xAA]
+        && comp_dst_readback[below_off..below_off + 4] == rt_readback[below_off..below_off + 4];
+
+    let (left_sc, left_pairs) = dev.create_swapchain_vram(64, 64, VkFormat::R8G8B8A8Unorm, 2)?;
+    let (right_sc, right_pairs) = dev.create_swapchain_vram(64, 64, VkFormat::R8G8B8A8Unorm, 2)?;
+    let mut stereo = dev.create_stereo_swapchain(left_sc, right_sc)?;
+    let eye_pair = dev.acquire_stereo_pair(&mut stereo)?;
+    let stereo_frame = dev.submit_stereo_pair(&mut stereo, eye_pair.left_index, eye_pair.right_index)?;
+    let stereo_ok = stereo_frame.seq == 1
+        && stereo_frame.left_va != stereo_frame.right_va
+        && stereo_frame.pitch_bytes == 64 * 4;
+    dev.destroy_swapchain_vram(left_sc, &left_pairs);
+    dev.destroy_swapchain_vram(right_sc, &right_pairs);
 
     // ---- 5. Native Bare-Metal VirtIO-GPU Venus Wire Roundtrip (0 Linux VMs!) ----
     let mut venus_cs = Vec::with_capacity(256);
@@ -1301,32 +1584,36 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     let sem_val = dev.state.semaphore_value(timeline).unwrap_or(0);
     let fence_sig = dev.state.fences.get(&fence).is_some_and(|f| f.signaled);
 
-    // Clean teardown of all bench handles inside `dev.state`.
-    let _ = dev.state.destroy_swapchain(swapchain);
+    let peak_slab_used_kib = dev.vram_used_bytes() >> 10;
+
+    // Clean teardown of all bench handles and VRAM inside `dev`.
+    let _ = dev.destroy_pipeline(gfx_pipe);
+    let _ = dev.destroy_pipeline(comp_pipe);
+    dev.destroy_swapchain_vram(swapchain, &sc_pairs);
     let _ = dev.state.destroy_descriptor_set(desc_set);
     let _ = dev.state.destroy_sampler(sampler);
     let _ = dev.state.destroy_semaphore(timeline);
     let _ = dev.state.destroy_fence(fence);
-    let _ = dev.state.destroy_image(rt_img);
-    let _ = dev.state.destroy_image(comp_img);
     let _ = dev.state.destroy_buffer(vb);
     let _ = dev.state.destroy_buffer(ib);
     let _ = dev.state.destroy_buffer(ubo);
     let _ = dev.state.destroy_buffer(src_buf);
     let _ = dev.state.destroy_buffer(dst_buf);
-    let _ = dev.state.free_memory(rt_mem);
-    let _ = dev.state.free_memory(comp_mem);
-    let _ = dev.state.free_memory(vb_mem);
-    let _ = dev.state.free_memory(ib_mem);
-    let _ = dev.state.free_memory(ubo_mem);
-    let _ = dev.state.free_memory(src_mem);
-    let _ = dev.state.free_memory(dst_mem);
+    let _ = dev.free_vram(vb_mem);
+    let _ = dev.free_vram(ib_mem);
+    let _ = dev.free_vram(ubo_mem);
+    let _ = dev.free_vram(src_mem);
+    let _ = dev.free_vram(dst_mem);
+    let vram_reclaimed = dev.vram_used_bytes() == 0 && dev.state.live_object_count() == 0;
 
     let all_ok = gfx_ok
         && comp_ok
         && dma_ok
         && present_ok
+        && composite_ok
+        && stereo_ok
         && venus_all_success
+        && vram_reclaimed
         && sem_val == 3
         && fence_sig;
     let dma_mbs = if dma_1mib_us > 0 {
@@ -1337,11 +1624,14 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     let head_vline = nvgpu_ui::raster_head_pos().map_or(0, |p| p.vline);
 
     Ok(format!(
-        "{{\"ok\":{},\"device\":{:?},\"linux_gpu_vm_used\":false,\"vram_mode\":{:?},\"init_us\":{},\"swapchain\":{{\"images\":2,\"indexed_quad\":true,\"tic_tsc_bound\":true}},\"render_3d\":{{\"ok\":{},\"us\":{},\"size\":\"256x256\",\"corner_rgba\":[{},{},{},{}],\"center_rgba\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\"}},\"compute\":{{\"ok\":{},\"us\":{},\"size\":\"256x256\",\"fnv1a64\":\"{:#018x}\"}},\"dma_copy_1mib\":{{\"ok\":{},\"us\":{},\"approx_mib_s\":{}}},\"zero_copy_present\":{{\"ok\":{},\"us\":{},\"present_seq\":{},\"pdisp_vline\":{},\"cpu_bytes_copied\":0}},\"venus_native\":{{\"ok\":{},\"cmds\":{},\"replies\":{},\"us\":{}}},\"timeline_semaphore\":{},\"fence_signaled\":{},\"slab_used_kib\":{}}}\n",
+        "{{\"ok\":{},\"device\":{:?},\"linux_gpu_vm_used\":false,\"vram_mode\":{:?},\"init_us\":{},\"swapchain\":{{\"images\":2,\"indexed_quad\":true,\"tic_tsc_bound\":true,\"composite_ok\":{},\"composite_passes\":{},\"stereo_ok\":{}}},\"render_3d\":{{\"ok\":{},\"us\":{},\"size\":\"256x256\",\"corner_rgba\":[{},{},{},{}],\"center_rgba\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\"}},\"compute\":{{\"ok\":{},\"us\":{},\"size\":\"256x256\",\"fnv1a64\":\"{:#018x}\"}},\"dma_copy_1mib\":{{\"ok\":{},\"us\":{},\"approx_mib_s\":{}}},\"zero_copy_present\":{{\"ok\":{},\"us\":{},\"present_seq\":{},\"pdisp_vline\":{},\"cpu_bytes_copied\":0}},\"venus_native\":{{\"ok\":{},\"cmds\":{},\"replies\":{},\"us\":{}}},\"timeline_semaphore\":{},\"fence_signaled\":{},\"slab_used_kib\":{},\"vram_reclaimed\":{}}}\n",
         all_ok,
         dev.props.device_name,
         vram_arbiter::mode().as_str(),
         init_us,
+        composite_ok,
+        comp_passes,
+        stereo_ok,
         gfx_ok,
         render_3d_us,
         corner_px[0],
@@ -1369,7 +1659,8 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
         venus_us,
         sem_val,
         fence_sig,
-        dev.bump_off >> 10,
+        peak_slab_used_kib,
+        vram_reclaimed,
     ))
 }
 

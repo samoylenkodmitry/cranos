@@ -116,12 +116,12 @@ fn BarItem(
     );
 }
 
-/// Gets the name and the center of a dock icon, and whether the pointer is over it.
+/// Gets the tag of a dock icon, and whether the pointer is over it.
 #[derive(Clone)]
-pub struct HoverSink(Rc<dyn Fn(&str, f32, bool)>);
+pub struct HoverSink(Rc<dyn Fn(&str, bool)>);
 
 impl HoverSink {
-    pub fn new(sink: impl Fn(&str, f32, bool) + 'static) -> Self {
+    pub fn new(sink: impl Fn(&str, bool) + 'static) -> Self {
         Self(Rc::new(sink))
     }
 }
@@ -180,7 +180,6 @@ pub fn Dock(groups: Vec<Vec<DockItem>>, on_hover: HoverSink) {
             .padding_symmetric(metric::DOCK_GAP * 0.5 + 1.0, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            let mut x = metric::DOCK_GAP * 0.5 + 1.0;
             for (index, group) in groups.iter().filter(|g| !g.is_empty()).enumerate() {
                 if index > 0 {
                     Box(
@@ -192,26 +191,36 @@ pub fn Dock(groups: Vec<Vec<DockItem>>, on_hover: HoverSink) {
                         BoxSpec::default(),
                         || {},
                     );
-                    x += SEPARATOR_W;
                 }
                 for item in group {
-                    let center = x + (metric::DOCK_ICON + metric::DOCK_GAP) * 0.5;
                     let on_hover = on_hover.clone();
                     let item = item.clone();
                     cranpose::key(item.tag.clone(), move || {
-                        DockIcon(item.clone(), center, on_hover.clone());
+                        DockIcon(item.clone(), on_hover.clone());
                     });
-                    x += metric::DOCK_ICON + metric::DOCK_GAP;
                 }
             }
         },
     );
 }
 
+/// Name and center of the dock icon with this tag. An icon that left the dock has none.
+pub fn dock_label(groups: &[Vec<DockItem>], tag: &str) -> Option<(String, f32)> {
+    let step = metric::DOCK_ICON + metric::DOCK_GAP;
+    let mut x = metric::DOCK_GAP * 0.5 + 1.0;
+    for group in groups.iter().filter(|g| !g.is_empty()) {
+        if let Some(place) = group.iter().position(|item| item.tag == tag) {
+            return Some((group[place].name.clone(), x + step * (place as f32 + 0.5)));
+        }
+        x += step * group.len() as f32 + SEPARATOR_W;
+    }
+    None
+}
+
 #[composable]
-fn DockIcon(item: DockItem, center: f32, on_hover: HoverSink) {
+fn DockIcon(item: DockItem, on_hover: HoverSink) {
     let p = palette();
-    let name = item.name.clone();
+    let tag = item.tag.clone();
     let (running, open) = (item.running, item.open);
     let click = item.on_click.clone();
     let icon = item.icon.clone();
@@ -233,9 +242,9 @@ fn DockIcon(item: DockItem, center: f32, on_hover: HoverSink) {
                     scope.draw_circle(Brush::solid(p.label), dot, 2.0);
                 }
             })
-            .pointer_input((item.name.clone(), center.to_bits()), move |scope| {
-                let (on_hover, name) = (on_hover.clone(), name.clone());
-                hover(scope, move |on| (on_hover.0)(&name, center, on))
+            .pointer_input(item.tag.clone(), move |scope| {
+                let (on_hover, tag) = (on_hover.clone(), tag.clone());
+                hover(scope, move |on| (on_hover.0)(&tag, on))
             })
             .clickable_with_indication(Indication::NONE, move |_| click.run())
             .padding_each(0.0, 5.0, 0.0, 0.0),

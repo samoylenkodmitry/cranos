@@ -624,29 +624,25 @@ pub fn encode_profiles(profiles: &[ContainerProfile], out: &mut String) -> Resul
     Ok(())
 }
 
+/// Returns `false` for a field that this version does not know.
 pub fn decode_profile_field(
     profiles: &mut Vec<ContainerProfile>,
     rest: &str,
     value: &str,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     let (id, field) = rest.rsplit_once('.').ok_or("malformed profile key")?;
     if !valid_id(id) {
         return Err("invalid profile id");
     }
-    let idx = if let Some(pos) = profiles.iter().position(|p| p.id == id) {
-        pos
-    } else {
-        if profiles.len() >= MAX_CONTAINER_PROFILES {
-            return Err("too many container profiles");
-        }
-        profiles.push(ContainerProfile::new_default(
+    let mut added = None;
+    let p = match profiles.iter().position(|p| p.id == id) {
+        Some(at) => &mut profiles[at],
+        None => added.insert(ContainerProfile::new_default(
             String::from(id),
             String::from(id),
             String::from("desktop"),
-        ));
-        profiles.len() - 1
+        )),
     };
-    let p = &mut profiles[idx];
     match field {
         "label" => p.label = String::from(value),
         "image" => {
@@ -733,9 +729,15 @@ pub fn decode_profile_field(
         }
         "ram" => p.memory_mib = value.parse().map_err(|_| "invalid profile ram")?,
         "vcpus" => p.vcpus = value.parse().map_err(|_| "invalid profile vcpus")?,
-        _ => return Err("unknown profile field"),
+        _ => return Ok(false),
     }
-    Ok(())
+    if let Some(profile) = added {
+        if profiles.len() >= MAX_CONTAINER_PROFILES {
+            return Err("too many container profiles");
+        }
+        profiles.push(profile);
+    }
+    Ok(true)
 }
 
 pub fn encode_apps(apps: &[AppRecord], out: &mut String) -> Result<(), &'static str> {
@@ -764,22 +766,20 @@ pub fn encode_apps(apps: &[AppRecord], out: &mut String) -> Result<(), &'static 
     Ok(())
 }
 
+/// Returns `false` for a field that this version does not know.
 pub fn decode_app_field(
     apps: &mut Vec<AppRecord>,
     rest: &str,
     value: &str,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     let (id, field) = rest.rsplit_once('.').ok_or("malformed app key")?;
     if !valid_id(id) {
         return Err("invalid app id");
     }
-    let idx = if let Some(pos) = apps.iter().position(|a| a.id == id) {
-        pos
-    } else {
-        if apps.len() >= MAX_APP_RECORDS {
-            return Err("too many app records");
-        }
-        apps.push(AppRecord {
+    let mut added = None;
+    let a = match apps.iter().position(|a| a.id == id) {
+        Some(at) => &mut apps[at],
+        None => added.insert(AppRecord {
             id: String::from(id),
             label: String::from(id),
             source: AppSource::Linux,
@@ -788,10 +788,8 @@ pub fn decode_app_field(
             container_target: ContainerTarget::AnyShared,
             steam_app_id: None,
             library_root: None,
-        });
-        apps.len() - 1
+        }),
     };
-    let a = &mut apps[idx];
     match field {
         "label" => a.label = String::from(value),
         "source" => a.source = AppSource::parse(value).ok_or("invalid app source")?,
@@ -804,9 +802,15 @@ pub fn decode_app_field(
         "lib_root" => {
             a.library_root = if value.is_empty() { None } else { Some(String::from(value)) };
         }
-        _ => return Err("unknown app field"),
+        _ => return Ok(false),
     }
-    Ok(())
+    if let Some(app) = added {
+        if apps.len() >= MAX_APP_RECORDS {
+            return Err("too many app records");
+        }
+        apps.push(app);
+    }
+    Ok(true)
 }
 
 /// Default managed Windows 11 disk image path used for unassigned/dedicated Windows apps.

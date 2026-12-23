@@ -13,7 +13,8 @@ use cranos_shell::launcher::{Board, LaunchItem, Launcher, LauncherPanel, MenuSin
 use cranos_shell::menu::{Command, Menu, MenuItem};
 use cranos_shell::icons::{AppIcon, AppIconView, Symbol, SymbolView};
 use cranos_shell::shell::*;
-use cranos_shell::theme::{self, metric, Appearance, palette, radius, size, space, strong, text};
+use cranos_shell::appearance::LookPicker;
+use cranos_shell::theme::{self, metric, Accent, Appearance, DesktopLook, palette, radius, size, space, strong, text};
 use cranos_shell::{FONTS, wallpaper};
 use cranpose::LayerShape;
 use cranpose::prelude::*;
@@ -205,6 +206,7 @@ fn Reader() {
                     TextArea("k".into(), String::new(), "Message".into(), false, field(), none);
                     ResultRow("l".into(), "Turing machine".into(), "wikipedia_en, A/Turing".into(), String::new(), false, none);
                     ResultRow("m".into(), "Alan Turing".into(), "wikipedia_en, A/Alan".into(), "A mathematician.".into(), true, none);
+                    LookPicker(DesktopLook { appearance: theme::appearance(), accent: Accent::Purple }, |_| {});
                     EmptyState(Symbol::Search, "Offline Library".into(), "Choose an archive and type some words.".into(), || {
                         PushButton("n".into(), "Scan Disks".into(), ButtonKind::Primary, true, none);
                     });
@@ -358,7 +360,7 @@ fn Desktop() {
         vec![item("Terminal", AppIcon::Terminal, true), two, item("Chrome", AppIcon::Letter("Google Chrome".into()), true)],
     ];
     let width = dock_width(8, 1);
-    place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), HoverSink::new(|_, _, _| {})));
+    place((W as f32 - width) * 0.5, H as f32 - DOCK_H - 6.0, move || Dock(groups.clone(), HoverSink::new(|_, _| {})));
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -432,26 +434,26 @@ fn main() {
     let folder = std::path::PathBuf::from(std::env::args().nth(1).expect("output folder"));
     std::fs::create_dir_all(&folder).expect("folder");
     for look in [Appearance::Dark, Appearance::Light] {
-        theme::set_appearance(look);
-        save(folder.join(format!("icons-{}.png", look.name())), || {
+        theme::set_look(DesktopLook { appearance: look, ..Default::default() });
+        save(folder.join(format!("icons-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size().background(palette().window), BoxSpec::default(), || Icons());
         });
-        save(folder.join(format!("files-{}.png", look.name())), || {
+        save(folder.join(format!("files-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(1000.0));
         });
-        save(folder.join(format!("files-narrow-{}.png", look.name())), || {
+        save(folder.join(format!("files-narrow-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || FilesWindow(500.0));
         });
-        save(folder.join(format!("reader-{}.png", look.name())), || {
+        save(folder.join(format!("reader-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), Reader);
         });
-        save(folder.join(format!("launcher-{}.png", look.name())), || {
+        save(folder.join(format!("launcher-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch(""));
         });
-        save(folder.join(format!("search-{}.png", look.name())), || {
+        save(folder.join(format!("search-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Launch("c"));
         });
-        save(folder.join(format!("desktop-{}.png", look.name())), || {
+        save(folder.join(format!("desktop-{}.png", look.as_str())), || {
             Box(Modifier::empty().fill_max_size(), BoxSpec::default(), || Desktop());
         });
     }

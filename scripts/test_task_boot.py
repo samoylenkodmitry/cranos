@@ -158,7 +158,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
           audio_capture=None, disk_bps=None, esp_read_bps=None, allow_web=False,
           console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
           before_start=None, extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False,
-          allow_reboot=False, fast_forward_idle=True, split_irqchip=False):
+          allow_reboot=False, fast_forward_idle=True, split_irqchip=False, force_tcg=False):
     code, template = ovmf_paths()
     variables = tmp / "vars.fd"
     shutil.copyfile(template, variables)
@@ -173,7 +173,11 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
                 vnc.bind(("127.0.0.1", 0))
                 vnc_port = vnc.getsockname()[1]
                 extra = f",hostfwd=tcp:127.0.0.1:{vnc_port}-:5900"
-    accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.R_OK | os.W_OK) else ["-cpu", "max"]
+    accel = (
+        ["-enable-kvm", "-cpu", "host"]
+        if (not force_tcg and os.access("/dev/kvm", os.R_OK | os.W_OK))
+        else ["-cpu", "max"]
+    )
     if virtual_clock and "-enable-kvm" not in accel:
         # Charge emulated instruction time instead of host translation time
         # against a user-mode deadline. KVM always uses its native clock.

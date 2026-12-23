@@ -29,6 +29,11 @@ flowchart TB
     GSVC <-->|"Venus / NVENC / VR-Bus"| APPS
 ```
 
+## Desktop
+
+![Files with a selected document and the page Appearance of System Settings](docs/screenshots/desktop.png)
+*Files and System Settings in QEMU with KVM at 1920x1080. Alt+Space opens the search of the launcher. The page Appearance offers a light and a dark look with eight accent colors.*
+
 ## Screenshots (Bare Metal, Native `1920x1080`)
 
 ### 60 ms Instant Hardware-Accelerated Chrome (AMD SVM CoW + RTX 2070 Venus)

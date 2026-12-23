@@ -3,8 +3,9 @@ use cranos_runtime::focus_contract::{
     KeyDownDecision, KeyDownInput, KeyRecipient, KeyRecipientTracker, KeyUpDecision,
     MenuClickToken, MenuOwnerId, ModalScope, NotificationClickResult, NotificationId,
     PointerButtonCode, RunId, ShellFocusState, V2WindowEntry, WindowKind, build_v2_dock_tasks,
-    capture_focused_owner_chain, compute_dock_layout, release_chord, resolve_blocking_modal,
-    resolve_global_bar_app_label, resolve_v2_focus_after_sync, purge_v2_session_windows,
+    capture_focused_owner_chain, compute_dock_layout, purge_v2_session_windows, release_chord,
+    resolve_blocking_modal, resolve_global_bar_app_label, resolve_v2_focus_after_sync,
+    topmost_v2_window, window_group, window_of_session,
 };
 
 #[test]
@@ -440,6 +441,7 @@ fn v2_win_scoped(
         modal_scope,
         app_label: String::from(app),
         title: String::from(title),
+        hidden: false,
     }
 }
 
@@ -873,4 +875,75 @@ fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibli
         purge_v2_session_windows(win_only, Some(HostWindowId(1005)), win_session);
     assert_eq!(removed3.len(), 4);
     assert_eq!(next_focus3, None);
+}
+
+#[test]
+fn a_window_goes_to_the_dock_with_its_dialogs_and_menus() {
+    let none = ModalScope::None;
+    let mut windows = vec![
+        v2_win(1000, None, WindowKind::Normal, none, "Editor", "Note 1"),
+        v2_win(1001, None, WindowKind::Normal, none, "Editor", "Note 2"),
+        v2_win(1002, Some(1000), WindowKind::Dialog, none, "Editor", "Find"),
+        v2_win(1003, None, WindowKind::Dialog, ModalScope::Window(HostWindowId(1002)), "Editor", "Error"),
+        v2_win(1004, Some(1003), WindowKind::Popup, none, "Editor", ""),
+        // The owner of this menu is gone.
+        v2_win(1005, Some(900), WindowKind::Popup, none, "Editor", ""),
+        v2_win_scoped(1006, 1, 2, None, WindowKind::Normal, none, "Clock", "Clock"),
+    ];
+    let group = |windows: &[V2WindowEntry], id| {
+        window_group(windows, HostWindowId(id)).iter().map(|w| w.0).collect::<Vec<_>>()
+    };
+    // The window and each of its dialogs name the same group.
+    for id in [1000, 1002, 1003, 1004] {
+        assert_eq!(group(&windows, id), [1000, 1002, 1003, 1004]);
+    }
+    assert_eq!(group(&windows, 1001), [1001]);
+    assert_eq!(group(&windows, 900), []);
+
+    // A dialog that blocks the whole program takes the program with it.
+    let run = ModalScope::Run(RunId(1));
+    windows.push(v2_win(1007, None, WindowKind::Dialog, run, "Editor", "Save changes?"));
+    for id in [1000, 1001, 1007] {
+        assert_eq!(group(&windows, id), [1000, 1001, 1002, 1003, 1004, 1005, 1007]);
+    }
+    assert_eq!(group(&windows, 1006), [1006]);
+}
+
+#[test]
+fn a_hidden_window_never_gets_the_focus() {
+    let none = ModalScope::None;
+    let shown = |id, guest| v2_win_scoped(id, guest, 1, None, WindowKind::Normal, none, "App", "Window");
+    let hidden = |id, guest| V2WindowEntry { hidden: true, ..shown(id, guest) };
+    let id = |id| Some(HostWindowId(id));
+
+    // Guest 1 ends. The highest window of the other guests is in the dock.
+    let windows = [shown(1000, 2), hidden(1001, 1), hidden(1002, 3), shown(1003, 1)];
+    let (removed, next) = purge_v2_session_windows(&windows, id(1003), 1);
+    assert_eq!(removed, [HostWindowId(1001), HostWindowId(1003)]);
+    assert_eq!(next, id(1000));
+    let (_, next) = purge_v2_session_windows(&windows, id(1000), 2);
+    assert_eq!(next, id(1003));
+    let (_, next) = purge_v2_session_windows(&[hidden(1002, 3), shown(1003, 1)], id(1003), 1);
+    assert_eq!(next, None);
+
+    // The recovery desktop closes. The window that had the focus before is in the dock now.
+    let windows = [shown(1000, 1), shown(1001, 2), hidden(1002, 1)];
+    assert_eq!(resolve_v2_focus_after_sync(&windows, id(1002), &[], &[]), id(1001));
+    assert_eq!(topmost_v2_window(&windows), id(1001));
+    assert_eq!(topmost_v2_window(&[hidden(1002, 1)]), None);
+
+    // A person asks for a running program. A window on the desktop comes first. With all windows
+    // in the dock the highest one comes back.
+    assert_eq!(window_of_session(&windows, 1), id(1000));
+    assert_eq!(window_of_session(&[hidden(1000, 1), hidden(1002, 1), shown(1003, 2)], 1), id(1002));
+    assert_eq!(window_of_session(&windows, 3), None);
+
+    // A new window that is already hidden, and a dialog in the dock that blocks nothing.
+    let newest = [HostWindowId(1002)];
+    assert_eq!(resolve_v2_focus_after_sync(&windows, id(1000), &[], &newest), id(1000));
+    let owner = ModalScope::Window(HostWindowId(1000));
+    let mut dialog = v2_win(1002, Some(1000), WindowKind::Dialog, owner, "App", "Error");
+    assert_eq!(resolve_blocking_modal(&[shown(1000, 1), dialog.clone()], HostWindowId(1000)), HostWindowId(1002));
+    dialog.hidden = true;
+    assert_eq!(resolve_blocking_modal(&[shown(1000, 1), dialog], HostWindowId(1000)), HostWindowId(1000));
 }

@@ -96,6 +96,7 @@ struct QueuedRpc {
     op: u16,
     request: VfsMessage,
     deadline_ns: u64,
+    unclaimed: bool,
 }
 
 struct InFlightTicket {
@@ -147,8 +148,24 @@ impl StorageRpcBroker {
             op,
             request,
             deadline_ns,
+            unclaimed: false,
         });
         Ok(ticket)
+    }
+
+    /// Nobody waits for the reply of `ticket`. The service still gets the request, unlike after
+    /// [`Self::cancel`].
+    pub fn leave(&mut self, ticket: RpcTicket) {
+        match self.queue.iter_mut().find(|q| q.ticket == ticket) {
+            Some(queued) => queued.unclaimed = true,
+            None => self.cancel(ticket),
+        }
+    }
+
+    fn finish(&mut self, ticket: RpcTicket, unclaimed: bool, result: Result<VfsMessage, i16>) {
+        if !unclaimed {
+            self.completed.push((ticket, result));
+        }
     }
 
     /// Advances the active mailbox operation and dispatches the next queued ticket when idle.
@@ -159,9 +176,7 @@ impl StorageRpcBroker {
             && let Some(result) = mailbox.poll(cur.generation, now_ns >= cur.deadline_ns)
         {
             let done = self.in_flight.take().expect("in_flight checked");
-            if !done.cancelled {
-                self.completed.push((done.ticket, result));
-            }
+            self.finish(done.ticket, done.cancelled, result);
         }
 
         while self.in_flight.is_none() {
@@ -169,7 +184,7 @@ impl StorageRpcBroker {
                 return false;
             };
             if now_ns >= next.deadline_ns {
-                self.completed.push((next.ticket, Err(STATUS_EIO)));
+                self.finish(next.ticket, next.unclaimed, Err(STATUS_EIO));
                 continue;
             }
             match mailbox.submit(next.generation, next.op, next.request) {
@@ -178,12 +193,12 @@ impl StorageRpcBroker {
                         ticket: next.ticket,
                         generation: next.generation,
                         deadline_ns: next.deadline_ns,
-                        cancelled: false,
+                        cancelled: next.unclaimed,
                     });
                     return true;
                 }
                 Err(status) => {
-                    self.completed.push((next.ticket, Err(status)));
+                    self.finish(next.ticket, next.unclaimed, Err(status));
                 }
             }
         }
@@ -224,7 +239,7 @@ impl StorageRpcBroker {
         let mut remaining = VecDeque::with_capacity(self.queue.len());
         while let Some(item) = self.queue.pop_front() {
             if item.generation == generation {
-                self.completed.push((item.ticket, Err(STATUS_EIO)));
+                self.finish(item.ticket, item.unclaimed, Err(STATUS_EIO));
             } else {
                 remaining.push_back(item);
             }

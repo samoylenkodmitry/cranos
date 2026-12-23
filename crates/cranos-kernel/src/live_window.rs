@@ -2763,9 +2763,13 @@ fn close_after(id: Binding, app: bool, wait_ns: u64) {
 /// Force-closes any guest that did not end by its deadline: an app without its
 /// hibernate-on-close snapshot (e.g. legacy images without `cranos_snap_wait`) or a group host.
 pub fn poll_pending_closes(now_ns: u64) {
+    let cannot_save = crate::home_mark::poll(now_ns);
     let mut expired = Vec::new();
     {
         let mut q = PENDING_CLOSES.lock();
+        for entry in q.iter_mut().filter(|e| cannot_save.contains(&e.0)) {
+            entry.3 = now_ns;
+        }
         let mut i = 0;
         while i < q.len() {
             let (surface, instance, app, deadline) = q[i];
@@ -2799,10 +2803,9 @@ pub fn close(surface: u64) {
         } else if app
             && frames > 0
             && !crate::zygote_bridge::is_zygote_host(id)
-            && (crate::svm_smp::request_app_snapshot_by_surface(surface, true)
-                || crate::svm::request_single_vcpu_snapshot_by_surface(surface, true))
+            && crate::home_mark::save(surface, true)
         {
-            close_after(id, app, 2_000_000_000);
+            close_after(id, app, 2_000_000_000 + crate::home_mark::wait_ns());
         } else {
             crate::tools::close_guest(id.instance, app);
         }

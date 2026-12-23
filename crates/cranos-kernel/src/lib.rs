@@ -46,6 +46,7 @@ mod vr_games;
 mod gpu_hal;
 mod gpu_status;
 mod hda;
+mod home_mark;
 mod hw_watchdog;
 mod hwids;
 mod idt;

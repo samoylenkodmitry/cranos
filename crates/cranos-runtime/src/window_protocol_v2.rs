@@ -588,8 +588,19 @@ impl WindowSizes {
         }
     }
 
+    /// Sets whether the guest tags frames with resize request numbers and retires any open
+    /// requests from a previous connection.
+    fn set_numbered(&mut self, numbered: bool) {
+        self.numbered = numbered;
+        self.still = 0;
+        self.open.clear();
+    }
+
     /// Takes a picture that answers the request with this number and all requests before it.
     fn show(&mut self, size: (u32, u32), number: u32) {
+        if number != 0 {
+            self.numbered = true;
+        }
         let changed = core::mem::replace(&mut self.picture, size) != size;
         self.still = if changed { 0 } else { self.still.saturating_add(1) };
         let answered = if self.numbered {
@@ -947,6 +958,34 @@ impl WindowSurfaceTableV2 {
                 }
             }
         }
+    }
+
+    /// Configures whether `host_id` tags presented frames with resize request numbers, retiring
+    /// any open or queued resize requests from a prior connection so the reconnected guest starts
+    /// with a clean resize state.
+    pub fn set_window_numbered_resizes(&mut self, host_id: HostWindowId, numbered: bool) -> bool {
+        let Some(win) = self.windows.iter_mut().find(|w| w.host_id == host_id) else {
+            return false;
+        };
+        let (local_id, token) = (win.local_win_id, win.host_token);
+        win.sizes.set_numbered(numbered);
+        self.poll_queue
+            .retain(|ev| !(ev.kind() == RESIZE && ev.local_win_id() == local_id && ev.r8 == token));
+        true
+    }
+
+    /// Drops an open resize request that could not be delivered to the guest (e.g., discarded
+    /// while the session was locked or TCP urgent TX was full).
+    pub fn retire_resize_request(&mut self, host_id: HostWindowId, request: u32) -> bool {
+        if request == 0 {
+            return false;
+        }
+        let Some(win) = self.windows.iter_mut().find(|w| w.host_id == host_id) else {
+            return false;
+        };
+        let before = win.sizes.open.len();
+        win.sizes.open.retain(|open| open.0 != request);
+        win.sizes.open.len() != before
     }
 
     /// Commits a presented frame for `(desc.local_win_id, desc.host_token)` under the hard

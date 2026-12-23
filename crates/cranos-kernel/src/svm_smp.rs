@@ -4073,14 +4073,15 @@ pub(crate) async fn run_smp_guest<'a>(
         if plat.cookie_gpa != 0
             && let Some(npt) = args.npt.as_mut()
         {
-            let _ = crate::vm_snapshot_host::inject_cookie(
+            crate::vm_snapshot_host::inject_cookie(
                 npt,
                 &args.mem,
                 args.sparse_vm_id,
                 plat.cookie_gpa,
+                snap.cookie_version(),
                 cookie,
                 || {},
-            );
+            )?;
         }
     }
 

@@ -4215,6 +4215,7 @@ async unsafe fn run_guest_sliced_ex(
             mmio_bus.enable_render(owner, backend);
         }
         if let Some(id) = volume {
+            crate::guest_volume::closed(id).await?;
             let vol = crate::guest_volume::Volume::open(id)?;
             if let Some((ref res, _)) = smp_vcpus
                 && let crate::svm_smp::SmpSlot::App(slot_idx) = res.slot()
@@ -5632,6 +5633,7 @@ pub async fn run_installed_with_handoff(
     };
     let snapshot_image = opened_blk_ro.as_mut().and_then(|file| file.snapshot_image());
     let expected_home_seq = if let Some(home_id) = target.home {
+        crate::guest_volume::closed(home_id).await?;
         crate::guest_volume::Volume::open(home_id)
             .ok()
             .map_or(0, |mut v| v.superblock_fingerprint())

@@ -1,5 +1,8 @@
 //! Runs the kernel driver against a model of a controller. The model does everything that a broken
 //! controller may do. It writes the memory of a lost command as late as the rules allow.
+extern crate alloc;
+
+use cranos_runtime::block_volume::{Id, PhysicalExtent, VolumeBacking, VolumeRange};
 use cranos_runtime::nvme_recovery::{Event, Health};
 use std::pin::pin;
 use std::sync::{Mutex, MutexGuard};
@@ -13,13 +16,23 @@ mod controller;
 #[path = "../../cranos-kernel/src/nvme/disk.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
 mod disk;
+#[path = "../../cranos-kernel/src/guest_volume.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
+mod guest_volume;
 #[path = "../../cranos-kernel/src/nvme/io.rs"]
 mod io;
+#[path = "../../cranos-kernel/src/nvme/job.rs"]
+mod job;
 #[path = "../../cranos-kernel/src/nvme/queue.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
 mod queue;
+#[path = "../../cranos-kernel/src/sync.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
+mod sync;
 use controller::NvmeController;
 use disk::{OpenDisk, read_bytes, read_bytes_phys, write_bytes};
+use guest_volume::{Request, Volume};
+use job::Job;
 use queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
 
 const LOCATION: (u8, u8, u8) = (1, 0, 0);
@@ -35,6 +48,63 @@ mod cpu {
         device.tick();
         device.now
     }
+}
+
+macro_rules! kprintln {
+    ($($text:tt)*) => { println!($($text)*) };
+}
+use kprintln;
+
+/// The parts of the kernel around a guest volume. No test has a volume in a file.
+mod nvme {
+    pub use super::disk::{OpenDisk, read_bytes};
+    pub use super::job::Job;
+    pub struct Info {
+        pub sector_size: usize,
+        pub total_sectors: u64,
+    }
+    pub fn disk_count() -> usize {
+        0
+    }
+    pub fn disk_info(_: usize) -> Option<Info> {
+        None
+    }
+}
+#[allow(dead_code)]
+mod ext4 {
+    use super::PhysicalExtent;
+    type Result<T> = core::result::Result<T, &'static str>;
+    pub struct Entry {
+        pub name: String,
+        pub is_dir: bool,
+    }
+    pub struct OpenFile;
+    pub fn nvme_vol_indices() -> Vec<usize> {
+        Vec::new()
+    }
+    pub fn list_dir(_: &str) -> Result<Vec<Entry>> {
+        Err("path not found")
+    }
+    impl OpenFile {
+        pub fn open(_: &str) -> Result<Self> {
+            Err("path not found")
+        }
+        pub fn size(&self) -> u64 {
+            0
+        }
+        pub fn read_at(&mut self, _: u64, _: &mut [u8]) -> Result<usize> {
+            Err("path not found")
+        }
+        pub fn verified_nvme_extents(&self, _: u64) -> Result<(usize, usize, Vec<PhysicalExtent>)> {
+            Err("path not found")
+        }
+    }
+}
+mod storage_bridge {
+    pub fn claim_legacy_range(_: usize, _: u64, _: u64) -> Result<(), &'static str> {
+        Ok(())
+    }
+    pub fn release_legacy_range(_: usize, _: u64, _: u64) {}
 }
 
 struct NvmeNamespace {
@@ -699,6 +769,264 @@ fn a_cancelled_request_keeps_its_memory_until_the_answer() {
     assert_eq!(device().commands, [2, 1, 0]);
     assert_eq!(device().disk[4096], 6);
     assert!(device().events.is_empty());
+}
+
+/// Polls a job like the desktop. Each poll must be short.
+fn finish(mut job: Job) -> (OpenDisk, Result<Vec<u8>, &'static str>, u64) {
+    let start = device().now;
+    loop {
+        let before = device().now;
+        let done = job.poll();
+        assert!(device().now - before <= 2 * MS, "a guest request blocks the desktop");
+        if let Some((disk, result)) = done {
+            return (disk, result, (device().now - start) / MS);
+        }
+        background::poll();
+        device().now += MS;
+        device().tick();
+    }
+}
+
+#[test]
+fn a_job_copies_any_range_in_several_commands() {
+    let _machine = boot();
+    let disk = OpenDisk::new(0).unwrap();
+    // The first range is longer than one command. The second range has partial sectors.
+    let ranges = vec![(4096, BOUNCE + 4096), (300, 1000)];
+    let data: Vec<u8> = (0..BOUNCE + 5096).map(|i| (i % 251) as u8).collect();
+    let before = device().disk.clone();
+    let (disk, result, _) = finish(Job::write(disk, ranges.clone(), &data));
+    assert_eq!(result, Ok(vec![]));
+    assert_eq!(device().commands, [1, 1, 2, 1]);
+    assert!(device().disk == before, "the write needs no flush");
+    let (disk, result, _) = finish(Job::flush(disk));
+    assert_eq!(result, Ok(vec![]));
+    let mut expected = before;
+    expected[4096..8192 + BOUNCE].copy_from_slice(&data[..BOUNCE + 4096]);
+    expected[300..1300].copy_from_slice(&data[BOUNCE + 4096..]);
+    assert!(device().disk == expected);
+    assert!(finish(Job::read(disk, ranges)).1 == Ok(data));
+    // A range past the end of the disk fails without a command.
+    device().commands.clear();
+    assert!(finish(Job::read(disk, vec![(SECTORS as u64 * 512 - 1, 2)])).1.is_err());
+    assert!(device().commands.is_empty());
+}
+
+#[test]
+fn a_lost_command_of_a_guest_never_blocks_the_desktop() {
+    for opcode in [2, 1, 0] {
+        let _machine = boot();
+        let disk = OpenDisk::new(0).unwrap();
+        device().hold = Some(opcode);
+        let job = match opcode {
+            2 => Job::read(disk, vec![(0, 4096)]),
+            1 => Job::write(disk, vec![(0, 4096)], &[9; 4096]),
+            _ => Job::flush(disk),
+        };
+        let (_, result, waited) = finish(job);
+        assert_eq!(result, Err("NVMe command timeout"));
+        assert!((3_000..5_100).contains(&waited), "opcode {opcode}: {waited} ms");
+        // The next request gets an error too. It does not block the desktop.
+        let read = || Job::read(OpenDisk::new(0).unwrap(), vec![(4096, 512)]);
+        let (_, result, waited) = finish(read());
+        assert_eq!(result, Err("the NVMe controller is in recovery"));
+        assert!((4_900..5_100).contains(&waited), "{waited} ms");
+        wait_until(Health::Ready, 26_000);
+        assert_eq!(finish(read()).1, Ok(vec![2; 512]));
+    }
+}
+
+#[test]
+fn a_stopped_guest_leaves_its_write_to_the_driver() {
+    let _machine = boot();
+    device().hold = Some(1);
+    let mut job = Job::write(OpenDisk::new(0).unwrap(), vec![(0, 4096)], &[9; 4096]);
+    assert!(job.poll().is_none());
+    drop(job);
+    // The next guest waits. The model checks the memory of the first write in this time.
+    let mut next = Job::write(OpenDisk::new(0).unwrap(), vec![(4096, 4096)], &[7; 4096]);
+    assert!(next.poll().is_none());
+    device().finish_held(0);
+    let (disk, result, _) = finish(next);
+    assert_eq!(result, Ok(vec![]));
+    finish(Job::flush(disk)).1.unwrap();
+    assert_eq!((device().disk[0], device().disk[4096]), (9, 7));
+}
+
+#[test]
+fn a_reset_after_the_write_of_a_guest_fails_its_flush() {
+    let _machine = boot();
+    let mut job = Job::write(OpenDisk::new(0).unwrap(), vec![(0, 512)], &[9; 512]);
+    let (disk, result) = job.poll().unwrap();
+    assert_eq!(result, Ok(vec![]));
+    device().bar[7] |= 2;
+    assert!(read_page(1).is_err());
+    wait_until(Health::Ready, 2_000);
+    assert_eq!(finish(Job::flush(disk)).1, Err("a reset came between a write and its flush"));
+    assert_eq!(device().disk[0], 1);
+}
+
+#[test]
+fn a_reset_before_the_guest_sees_the_end_of_its_write_fails_its_flush() {
+    let _machine = boot();
+    let mut job = Job::write(OpenDisk::new(0).unwrap(), vec![(0, 512)], &[9; 512]);
+    // The device holds the write until the desktop looks away.
+    device().hold = Some(1);
+    assert!(job.poll().is_none());
+    device().finish_held(0);
+    assert!(background::poll());
+    device().bar[7] |= 2;
+    background::wake();
+    while device().resets == 0 {
+        background::poll();
+        device().now += MS;
+    }
+    wait_until(Health::Ready, 2_000);
+    let (disk, result, _) = finish(job);
+    assert_eq!(result, Ok(vec![]));
+    assert_eq!(finish(Job::flush(disk)).1, Err("a reset came between a write and its flush"));
+}
+
+fn id() -> Id {
+    Id::parse("07070707070707070707070707070707").unwrap()
+}
+
+/// The volume starts at the second page of the disk. A page with its header lies before the data.
+fn home() -> Result<Volume, &'static str> {
+    Volume::new(id(), VolumeBacking::Range(VolumeRange { disk: 0, base_byte: 4096, len: 64 * 1024 }))
+}
+const DATA: usize = 8192;
+
+/// The desktop runs a request of the guest to its end.
+fn guest_request(home: &mut Volume, request: Request) {
+    let (disk, result, _) = finish(home.start(request).unwrap());
+    home.finish(disk, result.is_err());
+    result.unwrap();
+}
+
+/// Closes the volume and starts the program again. Each turn of the desktop must be short. Returns
+/// the time from the close to the free volume and the error of the new start.
+fn close(home_volume: Volume) -> (u64, Result<(), &'static str>) {
+    let start = device().now;
+    drop(home_volume);
+    assert!(device().now - start <= 2 * MS, "the close waits for the disk");
+    let mut next = pin!(guest_volume::closed(id()));
+    let mut answer = None;
+    loop {
+        if answer.is_none()
+            && let Poll::Ready(result) = next.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        {
+            answer = Some(result);
+        }
+        match home() {
+            Ok(_) => return ((device().now - start) / MS, answer.unwrap_or(Ok(()))),
+            Err(error) => assert_eq!(error, "Linux home already in use"),
+        }
+        assert_ne!(answer, Some(Ok(())), "the new start does not wait for the last flush");
+        assert!(device().now - start < 60_000 * MS, "the volume stays closed");
+        let before = device().now;
+        background::poll();
+        guest_volume::poll_closing();
+        assert!(device().now - before <= 4 * MS, "the last flush blocks the desktop");
+        device().now += MS;
+        device().tick();
+    }
+}
+
+#[test]
+fn a_closed_volume_writes_its_data_before_a_new_program_gets_it() {
+    let _machine = boot();
+    let mut volume = home().unwrap();
+    guest_request(&mut volume, Request::Write(0, &[9; 4096]));
+    assert_eq!(device().disk[DATA], 3);
+    // The drive takes 40 ms for the flush.
+    (device().hold, device().held_until) = (Some(0), device().now + 40 * MS);
+    let (waited, answer) = close(volume);
+    assert!((40..60).contains(&waited), "{waited} ms");
+    assert_eq!(answer, Ok(()));
+    assert_eq!(device().disk[DATA], 9);
+    assert_eq!(device().commands, [1, 0]);
+}
+
+#[test]
+fn a_volume_without_new_data_needs_no_flush() {
+    let _machine = boot();
+    let mut volume = home().unwrap();
+    guest_request(&mut volume, Request::Write(0, &[9; 4096]));
+    guest_request(&mut volume, Request::Flush);
+    assert_eq!(close(volume), (0, Ok(())));
+    assert_eq!(device().commands, [1, 0]);
+    // The start of a program reads the volume and closes it again.
+    let mut volume = home().unwrap();
+    volume.superblock_fingerprint();
+    drop(volume);
+    drop(home().unwrap());
+    assert_eq!(device().commands, [1, 0, 2]);
+}
+
+#[test]
+fn a_volume_closes_during_a_lost_request() {
+    for (opcode, earlier) in [(2, true), (1, true), (0, true), (1, false)] {
+        let _machine = boot();
+        let mut volume = home().unwrap();
+        if earlier {
+            guest_request(&mut volume, Request::Write(0, &[9; 4096]));
+        }
+        device().hold = Some(opcode);
+        let request = match opcode {
+            2 => Request::Read(8192, 4096),
+            1 => Request::Write(4096, &[8; 4096]),
+            _ => Request::Flush,
+        };
+        let mut job = volume.start(request).unwrap();
+        assert!(job.poll().is_none());
+        drop(job);
+        // The reset drops the cache of the drive. The volume is free after that.
+        let (waited, answer) = close(volume);
+        assert!((27_900..31_000).contains(&waited), "opcode {opcode}: {waited} ms");
+        assert_eq!(answer, Err("the last program still saves its files to this Linux home"));
+        assert_eq!(device().resets, 1);
+        wait_until(Health::Ready, 2_000);
+        let mut volume = home().unwrap();
+        guest_request(&mut volume, Request::Write(0, &[5; 4096]));
+        assert_eq!(close(volume).1, Ok(()));
+        assert_eq!(device().disk[DATA], 5);
+    }
+}
+
+#[test]
+fn a_volume_closes_during_a_slow_request() {
+    for opcode in [2, 1, 0] {
+        for seconds in [1, 8, 20] {
+            let _machine = boot();
+            let mut volume = home().unwrap();
+            guest_request(&mut volume, Request::Write(0, &[9; 4096]));
+            (device().hold, device().held_until) = (Some(opcode), device().now + seconds * 1000 * MS);
+            let request = match opcode {
+                2 => Request::Read(8192, 4096),
+                1 => Request::Write(4096, &[8; 4096]),
+                _ => Request::Flush,
+            };
+            let mut job = volume.start(request).unwrap();
+            assert!(job.poll().is_none());
+            drop(job);
+            let (waited, answer) = close(volume);
+            assert!((seconds * 1000 - 5..seconds * 1000 + 50).contains(&waited), "{waited} ms");
+            assert_eq!(answer.is_ok(), seconds < 10);
+            assert_eq!((device().resets, device().disk[DATA]), (0, 9), "opcode {opcode}");
+        }
+    }
+}
+
+#[test]
+fn a_removed_disk_closes_its_volume() {
+    let _machine = boot();
+    let mut volume = home().unwrap();
+    guest_request(&mut volume, Request::Write(0, &[9; 4096]));
+    device().unplug();
+    let (waited, answer) = close(volume);
+    assert!(waited < 2_000, "{waited} ms");
+    assert_eq!(answer, Ok(()));
 }
 
 #[test]

@@ -11,7 +11,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 
+use crate::guest_volume::{Request, Volume};
 use crate::npt::NptTable;
+use crate::nvme::Job;
 use crate::svm::GuestRegs;
 use crate::sync::SpinMutex;
 use cranos_runtime::ap_service::ApBlkMailbox;
@@ -437,6 +439,7 @@ pub struct ApBlkChannel {
     is_write: AtomicBool,
     is_flush: AtomicBool,
     failed: AtomicBool,
+    job: SpinMutex<Option<Job>>,
 }
 
 impl ApBlkChannel {
@@ -449,6 +452,7 @@ impl ApBlkChannel {
             is_write: AtomicBool::new(false),
             is_flush: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            job: SpinMutex::new(None),
         }
     }
 
@@ -467,12 +471,14 @@ impl ApBlkChannel {
         self.is_write.store(false, Ordering::Relaxed);
         self.is_flush.store(false, Ordering::Relaxed);
         self.failed.store(false, Ordering::Relaxed);
+        *self.job.lock() = None;
         self.mailbox.reset();
     }
 
     /// Aborts any pending or future AP block operation so teardown/cancellation can never deadlock.
     pub fn abort(&self) {
         self.mailbox.abort();
+        *self.job.lock() = None;
     }
 
     /// Called on BSP to service one pending AP `virtio-blk` read against `file`.
@@ -504,27 +510,42 @@ impl ApBlkChannel {
         true
     }
 
-    /// Called on BSP to service one pending AP `virtio-blk` read, write, or flush against `volume`.
-    pub fn service_volume_once(&self, volume: &mut crate::guest_volume::Volume) -> bool {
+    /// Advances the request of the guest on the BSP. Returns `true` at its end. The guest waits
+    /// meanwhile. The desktop core continues with its other work.
+    pub fn service_volume_once(&self, volume: &mut Volume) -> bool {
         if !self.mailbox.has_pending() {
             return false;
         }
+        let mut job = self.job.lock();
+        let offset = self.offset.load(Ordering::Relaxed);
+        let ptr = self.dst_ptr.load(Ordering::Relaxed);
+        let len = self.dst_len.load(Ordering::Relaxed);
         let is_flush = self.is_flush.load(Ordering::Relaxed);
-        let ok = if is_flush {
-            volume.flush()
-        } else {
-            let offset = self.offset.load(Ordering::Relaxed);
-            let ptr = self.dst_ptr.load(Ordering::Relaxed);
-            let len = self.dst_len.load(Ordering::Relaxed);
-            let is_write = self.is_write.load(Ordering::Relaxed);
-            if ptr.is_null() {
-                false
-            } else if is_write {
-                let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-                volume.write(offset, src)
+        let is_read = !is_flush && !self.is_write.load(Ordering::Relaxed);
+        if job.is_none() {
+            *job = if is_flush {
+                volume.start(Request::Flush)
+            } else if ptr.is_null() {
+                None
+            } else if is_read {
+                volume.start(Request::Read(offset, len))
             } else {
-                let dst = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-                volume.read(offset, dst)
+                let src = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+                volume.start(Request::Write(offset, src))
+            };
+        }
+        let ok = match job.as_mut().map(Job::poll) {
+            None => false,
+            Some(None) => return false,
+            Some(Some((disk, result))) => {
+                *job = None;
+                volume.finish(disk, !is_read && result.is_err());
+                if let Ok(data) = &result
+                    && is_read
+                {
+                    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+                }
+                result.is_ok()
             }
         };
         if volume.failed() {
@@ -589,7 +610,7 @@ pub enum BlkBacking<'a> {
     Slice(&'a [u8]),
     RamRw(&'a mut [u8]),
     File(GuestDiskFile),
-    Volume(crate::guest_volume::Volume),
+    Volume(Volume),
     ApProxy {
         len: u64,
         channel: &'a ApBlkChannel,

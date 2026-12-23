@@ -613,11 +613,12 @@ pub fn WindowFrame(
                                                 Color::from_rgb_u8(116, 134, 162),
                                             )
                                         };
+                                        let shown = clip.current_gen;
                                         DeBtn(paste_lbl, pbg, pfg, move || {
                                             s_paste
                                                 .borrow_mut()
                                                 .actions
-                                                .push(UiAction::ApproveClipboard(binding));
+                                                .push(UiAction::ApproveClipboard(binding, shown));
                                         });
                                         let s_pol = Rc::clone(&sm);
                                         let is_auto = clip.focused_policy

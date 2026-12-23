@@ -349,6 +349,7 @@ struct server_state {
     int32_t pointer_x;
     int32_t pointer_y;
     uint32_t pressed_buttons;
+    uint32_t button_window_id;
     unsigned char pressed_keys[256];
     int seat_focused;
     int last_meta_csd;
@@ -2191,10 +2192,25 @@ static int switch_window_key(struct server_state *srv, uint32_t key, uint32_t do
     return 1;
 }
 
-static void dispatch_button_event(struct server_state *srv, uint32_t btn, uint32_t state, uint32_t t) {
+static void dispatch_button_event(struct server_state *srv, struct surface_state *window,
+                                  uint32_t btn, uint32_t state, uint32_t t) {
     if (btn < 272 || btn > 279)
         return;
     uint32_t bit = 1U << (btn - 272);
+    // Blur releases held buttons. A late up must not move the pointer or
+    // release a button held by a new drag in another window.
+    if (!state && (!(srv->pressed_buttons & bit) || (window && window->local_win_id != srv->button_window_id)))
+        return;
+    if (window) {
+        // The host captures all held buttons for one window.
+        srv->button_window_id = window->local_win_id;
+        if (!srv->pointer_surface || surface_root(srv->pointer_surface) != window) {
+            if (srv->pointer_surface)
+                send_pointer_leave(srv, srv->pointer_surface);
+            srv->pointer_surface = window;
+            send_pointer_enter(srv, window, srv->pointer_x, srv->pointer_y);
+        }
+    }
     if (state)
         srv->pressed_buttons |= bit;
     else
@@ -2256,7 +2272,7 @@ static void dispatch_input_event(struct server_state *srv, uint64_t e) {
         break;
     }
     case 2:
-        dispatch_button_event(srv, a, !!b, t);
+        dispatch_button_event(srv, NULL, a, !!b, t);
         break;
     case 3:
         if (!switch_window_key(srv, a, !!b, t))
@@ -2302,7 +2318,7 @@ static void dispatch_input_event(struct server_state *srv, uint64_t e) {
             srv->switch_tab = 0;
             for (uint32_t i = 0; i < 8; ++i) {
                 if (srv->pressed_buttons & (1U << i))
-                    dispatch_button_event(srv, 272 + i, 0, t);
+                    dispatch_button_event(srv, NULL, 272 + i, 0, t);
             }
             for (uint32_t k = 0; k < 248; ++k) {
                 if (srv->pressed_keys[k])
@@ -2569,17 +2585,16 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
         break;
     }
     case 2: /* BUTTON */
-        if (!srv->pointer_surface || surface_root(srv->pointer_surface) != target) {
-            if (srv->pointer_surface)
-                send_pointer_leave(srv, srv->pointer_surface);
-            srv->pointer_surface = target;
-            send_pointer_enter(srv, target, srv->pointer_x, srv->pointer_y);
-        }
-        dispatch_button_event(srv, a, !!b, t);
+        dispatch_button_event(srv, target, a, !!b, t);
         break;
     case 3: /* KEY */
-        if (srv->focused_surface != target)
+        if (srv->focused_surface != target) {
+            // Blur already released this window's keys. A late key-up must
+            // leave the new window's focus and pressed keys intact.
+            if (!b)
+                break;
             set_focused_surface(srv, target);
+        }
         dispatch_key_event(srv, a, !!b, t);
         break;
     case 4: { /* WHEEL */
@@ -2628,7 +2643,7 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
             if (srv->focused_surface == target) {
                 for (uint32_t i = 0; i < 8; ++i) {
                     if (srv->pressed_buttons & (1U << i))
-                        dispatch_button_event(srv, 272 + i, 0, t);
+                        dispatch_button_event(srv, NULL, 272 + i, 0, t);
                 }
                 for (uint32_t k = 0; k < 248; ++k) {
                     if (srv->pressed_keys[k])

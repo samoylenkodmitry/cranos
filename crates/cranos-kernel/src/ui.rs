@@ -202,7 +202,8 @@ pub enum UiAction {
         title: String,
         excerpt: String,
     },
-    ApproveClipboard(cranos_runtime::surface::Binding),
+    /// The container and the clipboard entry on the screen at the click.
+    ApproveClipboard(cranos_runtime::surface::Binding, u64),
     ToggleContainerClipboardPolicy(cranos_runtime::surface::Binding),
     SelectClipboardEntry(u64),
     DeleteClipboardEntry(u64),
@@ -3404,6 +3405,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     let is_auto = snap.focused_policy
                                         == cranos_runtime::clipboard::ClipboardPolicy::Auto;
                                     let needs = snap.focused_needs_approval;
+                                    let shown = snap.current_gen;
                                     Row(
                                         Modifier::empty()
                                             .fill_max_width()
@@ -3445,7 +3447,7 @@ pub fn CranosApp(handle: UiHandle) {
                                                         },
                                                         move || {
                                                             s_send.borrow_mut().actions.push(
-                                                                UiAction::ApproveClipboard(binding),
+                                                                UiAction::ApproveClipboard(binding, shown),
                                                             );
                                                         },
                                                     );
@@ -3564,7 +3566,7 @@ pub fn CranosApp(handle: UiHandle) {
                                                                 accent_green,
                                                                 move || {
                                                                     ss.borrow_mut().actions.push(
-                                                                        UiAction::ApproveClipboard(b),
+                                                                        UiAction::ApproveClipboard(b, gen_id),
                                                                     );
                                                                 },
                                                             );

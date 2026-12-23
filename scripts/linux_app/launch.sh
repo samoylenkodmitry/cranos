@@ -279,7 +279,10 @@ if [[ -n $vfs_base ]]; then
     # Surface every mounted host directory cleanly inside ~/Host/<alias> and both GTK-3 and Qt
     # file-chooser sidebars so apps like KeePassXC, Firefox, and Chrome immediately see host files.
     host_bookmarks=()
-    mkdir -p /tmp/home/Host /tmp/home/.config/gtk-3.0 /tmp/home/config/gtk-3.0
+    # The application writes its settings here. An older launcher left these folders to root in a
+    # saved home, so give them to the application at each start.
+    home_owned=(/tmp/home/Host /tmp/home/{.config,config}{,/gtk-3.0})
+    mkdir -p "${home_owned[@]}"
     if [[ ${CRANOS_VFS_RO:-0} == 1 && -d /cranos ]]; then
         ln -sfn /cranos /tmp/home/Host/CranOS
         host_bookmarks+=("file:///cranos CranOS Host")
@@ -307,8 +310,9 @@ shortcuts=$qt_urls
 sidebarUrls=$qt_urls
 QTCFG
         cp /tmp/home/config/QtProject.conf /tmp/home/.config/QtProject.conf 2>/dev/null || true
-        chown -R 1000:1000 /tmp/home/Host /tmp/home/.config /tmp/home/config 2>/dev/null || true
+        home_owned+=(/tmp/home/{.config,config}/{gtk-3.0/bookmarks,QtProject.conf})
     fi
+    chown 1000:1000 "${home_owned[@]}" 2>/dev/null || true
 fi
 if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then
     if [[ $CRANOS_OPEN_FILE == /grants/* && $CRANOS_OPEN_FILE != *..* && -e $CRANOS_OPEN_FILE && ! -L $CRANOS_OPEN_FILE ]]; then

@@ -1,16 +1,31 @@
 //! The wait for a program after a person closed its window. The program saves its memory first. A
 //! program that cannot do this ends in the ordinary way. A program without an answer ends by force.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const NONE: u32 = 0;
 const SAVE: u32 = 1;
 const SAVE_AND_END: u32 = 2;
+const WRITE_AND_END: u32 = 3;
 /// The program has seen the order.
 const TAKEN: u32 = 1 << 31;
 
-/// The order to save the memory of one guest. The guest asks for it.
-pub struct SaveOrder(AtomicU32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// The guest writes its files and CranOS copies its memory. The guest goes on.
+    Checkpoint,
+    /// The same, but the guest ends.
+    SaveAndEnd,
+    /// The guest writes its files and ends. CranOS keeps no copy of its memory.
+    WriteAndEnd,
+}
+
+/// The order for one guest. The guest asks for it.
+pub struct SaveOrder {
+    order: AtomicU32,
+    /// CranOS can start this program from a copy of its memory.
+    copies: AtomicBool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
@@ -23,26 +38,47 @@ pub enum Progress {
 
 impl SaveOrder {
     pub const fn new() -> Self {
-        Self(AtomicU32::new(NONE))
+        Self { order: AtomicU32::new(NONE), copies: AtomicBool::new(false) }
     }
 
-    pub fn give(&self, end_after: bool) {
-        self.0.store(if end_after { SAVE_AND_END } else { SAVE }, Ordering::Release);
+    /// Starts the work for a new guest.
+    pub fn open(&self, copies: bool) {
+        self.copies.store(copies, Ordering::Release);
+        self.clear();
+    }
+
+    pub fn copies(&self) -> bool {
+        self.copies.load(Ordering::Acquire)
+    }
+
+    pub fn give(&self, order: Order) {
+        let order = match order {
+            Order::Checkpoint => SAVE,
+            Order::SaveAndEnd => SAVE_AND_END,
+            Order::WriteAndEnd => WRITE_AND_END,
+        };
+        self.order.store(order, Ordering::Release);
     }
 
     pub fn clear(&self) {
-        self.0.store(NONE, Ordering::Release);
+        self.order.store(NONE, Ordering::Release);
     }
 
-    /// The answer to a guest that asks: 0 for no order, 1 to save and 2 to save and end.
+    /// The answer to a guest that asks: 0 for no order, 1 to save and 2 to save and end. The guest does
+    /// the same work with and without a copy.
     pub fn take(&self) -> u64 {
         let mark = |order| (order != NONE).then_some(order | TAKEN);
-        let order = self.0.try_update(Ordering::AcqRel, Ordering::Acquire, mark);
-        u64::from(order.unwrap_or(NONE) & !TAKEN)
+        let order = self.order.try_update(Ordering::AcqRel, Ordering::Acquire, mark);
+        u64::from((order.unwrap_or(NONE) & !TAKEN).min(SAVE_AND_END))
+    }
+
+    /// Returns true when CranOS copies the memory of the guest that has written its files.
+    pub fn wants_copy(&self) -> bool {
+        self.copies() && self.order.load(Ordering::Acquire) & !TAKEN != WRITE_AND_END
     }
 
     pub fn progress(&self) -> Progress {
-        match self.0.load(Ordering::Acquire) {
+        match self.order.load(Ordering::Acquire) {
             NONE => Progress::Done,
             order if order & TAKEN != 0 => Progress::Taken,
             _ => Progress::Open,
@@ -52,7 +88,7 @@ impl SaveOrder {
     /// Takes back an order that the guest has not seen. Returns the progress before.
     fn withdraw(&self) -> Progress {
         let open = |order: u32| (order != NONE && order & TAKEN == 0).then_some(NONE);
-        match self.0.try_update(Ordering::AcqRel, Ordering::Acquire, open) {
+        match self.order.try_update(Ordering::AcqRel, Ordering::Acquire, open) {
             Ok(_) => Progress::Open,
             Err(_) => self.progress(),
         }
@@ -130,8 +166,8 @@ impl CloseWait {
                 *self = Self { phase: Phase::Leaving, until_ns: now_ns + TAKE_NS };
                 Step::Wait
             }
-            Phase::Leaving if late => self.end_now(now_ns),
-            Phase::Saving | Phase::Ending if late => Step::Force,
+            Phase::Saving | Phase::Leaving if late => self.end_now(now_ns),
+            Phase::Ending if late => Step::Force,
             _ => Step::Wait,
         }
     }

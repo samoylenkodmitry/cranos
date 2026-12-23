@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::mem;
 use crate::ring0;
 pub(crate) use cranos_runtime::guest::Window;
-use cranos_runtime::close_wait::SaveOrder;
+use cranos_runtime::close_wait::{Order, SaveOrder};
 use cranos_runtime::guest::{Budget, Exhausted};
 use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
 use cranos_runtime::guest_mem::GuestMemTable;
@@ -145,10 +145,9 @@ pub(crate) const VMEXIT_NPF: u64 = 0x400;
 static SINGLE_VCPU_SNAP_SURFACE: AtomicU64 = AtomicU64::new(0);
 static SINGLE_VCPU_SAVE_ORDER: SaveOrder = SaveOrder::new();
 
-/// Requests a live checkpoint (`exit_after = false`) or hibernate-on-close (`exit_after = true`)
-/// for an active 1-vCPU app VM matching `surface_id`.
-pub(crate) fn request_single_vcpu_snapshot_by_surface(surface_id: u64, exit_after: bool) -> bool {
-    save_order(surface_id).inspect(|order| order.give(exit_after)).is_some()
+/// Gives an order to the supervisor of the active 1-vCPU app that owns `surface_id`.
+pub(crate) fn give_order(surface_id: u64, order: Order) -> bool {
+    save_order(surface_id).inspect(|save| save.give(order)).is_some()
 }
 
 pub(crate) fn save_order(surface_id: u64) -> Option<&'static SaveOrder> {
@@ -3236,7 +3235,14 @@ impl VmExecState<'_> {
                         let flags = self.regs.rcx;
                         let cookie_gva = self.regs.rbx;
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
+                        let live = flags & cranos_runtime::vm_snapshot::SNAP_FLAG_LIVE_SESSION != 0;
+                        let without_copy = live
+                            && matches!(self.window, Some(Window::Application(id, ..))
+                                if save_order(id.surface).is_some_and(|order| !order.wants_copy()));
                         let capture_res: Result<u64, String> = (|| {
+                            if without_copy {
+                                return Ok(1);
+                            }
                             let snap_name = self
                                 .snapshot_capture_name
                                 .as_deref()
@@ -4578,9 +4584,9 @@ async unsafe fn run_guest_sliced_ex(
         )
     } else {
         let single_snap_guard = if let Some(Window::Application(id, ..)) = window
-            && smp_snapshot_capture.is_some()
+            && let Some(cfg) = &smp_snapshot_capture
         {
-            SINGLE_VCPU_SAVE_ORDER.clear();
+            SINGLE_VCPU_SAVE_ORDER.open(cfg.copies);
             SINGLE_VCPU_SNAP_SURFACE.store(id.surface, Ordering::Release);
             SingleVcpuSnapGuard(id.surface)
         } else {
@@ -5826,8 +5832,6 @@ pub async fn run_installed_with_handoff(
                 if target.render == Some(cranos_runtime::render::Backend::Venus) { fl.push("venus"); }
                 if !is_zygote {
                     fl.push("keep_alive");
-                }
-                if allow_app_snap {
                     fl.push("live_snap");
                 }
                 let flags_str = fl.join(",");
@@ -5885,15 +5889,14 @@ pub async fn run_installed_with_handoff(
                         demand_premap: None,
                         storage_service: None,
                         snapshot_capture: None,
-                        smp_snapshot_capture: if allow_app_snap {
-                            Some(crate::svm_smp::SmpSnapshotCaptureCfg {
+                        smp_snapshot_capture: (!is_zygote).then(|| {
+                            crate::svm_smp::SmpSnapshotCaptureCfg {
                                 app_key: app_key.clone(),
                                 image,
                                 persist_to_store: true,
-                            })
-                        } else {
-                            None
-                        },
+                                copies: allow_app_snap,
+                            }
+                        }),
                         snapshot_restore: Some((snap, cookie)),
                     },
                 )
@@ -6002,19 +6005,18 @@ pub async fn run_installed_with_handoff(
     if let Some(ref s) = live_snap_script {
         ws_files[0] = (".cmd.sh", s.as_bytes());
     }
-    let capture_command = if allow_app_snap {
-        live_snap_script
-            .as_ref()
-            .map(|cmd| format!("export CRANOS_LIVE_SNAP=1\n{cmd}"))
-    } else {
-        None
-    };
+    // The supervisor in the guest writes the files before a close, also when no copy stays.
+    let capture_command = live_snap_script
+        .as_ref()
+        .filter(|_| !is_zygote)
+        .map(|cmd| format!("export CRANOS_LIVE_SNAP=1\n{cmd}"));
     let smp_snap_cfg = snapshot_image
-        .filter(|_| allow_app_snap && !target.vrbus && target.program() != "pkgbuilder")
+        .filter(|_| !is_zygote && !target.vrbus && target.program() != "pkgbuilder")
         .map(|image| crate::svm_smp::SmpSnapshotCaptureCfg {
             app_key,
             image,
             persist_to_store: true,
+            copies: allow_app_snap,
         });
     let res = workspace_job_ex(
         guest_kernel,
@@ -7954,6 +7956,7 @@ pub async fn capture_base_container_template(image: &str) -> Result<(), String> 
         app_key: format!("base:{image}"),
         image: snapshot_image,
         persist_to_store: true,
+        copies: true,
     });
     let _ = workspace_job_ex(
         guest_kernel,

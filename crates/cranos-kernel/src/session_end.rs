@@ -131,6 +131,9 @@ fn run(steps: Vec<Step>) {
             Step::Save(id) => {
                 crate::home_mark::save(id, true);
             }
+            Step::Write(id) => {
+                crate::home_mark::write_files(id);
+            }
             Step::End(id) => with_guest(id, |guest| {
                 if !zygote_bridge::request_shutdown(guest) && !live_window::end_display(guest) {
                     tools::close_guest(guest.instance, true);
@@ -201,7 +204,8 @@ fn program(guest: Running) -> Program {
     } else if guest.asks_windows || !guest.open || zygote_bridge::is_zygote_host(guest.id) {
         Way::Request { end_ns: GUEST_END_NS }
     } else {
-        Way::Snapshot { kept: crate::vm_snapshot_store::is_open() }
+        let copies = crate::home_mark::save_order(guest.id.surface).is_some_and(|order| order.copies());
+        Way::Snapshot { kept: copies && crate::vm_snapshot_store::is_open() }
     };
     // The window of a build belongs to the compiler.
     let id = if guest.app { guest.id.surface } else { COMPILER };

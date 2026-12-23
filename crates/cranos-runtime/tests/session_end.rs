@@ -256,9 +256,12 @@ fn a_program_that_does_not_come_back_needs_a_click_and_saves_its_files() {
     assert_eq!(desk.wait(100, 0), []);
     assert!(desk.view().lines[0].contains("cannot ask it to end"));
     desk.end.anyway();
-    assert_eq!(desk.wait(1, 0), [Step::Save(1)]);
+    assert_eq!(desk.wait(1, 0), [Step::Write(1)]);
     assert!(desk.view().lines[0].contains("saves its files"));
-    assert_eq!(desk.wait(9, 0), []);
+    // The time of a slow disk has an end, because the person accepted the loss.
+    assert_eq!(desk.wait(10, 0), []);
+    assert!(desk.view().lines[0].contains("takes long to save its files"));
+    assert_eq!(desk.wait(19, 0), []);
     assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
 }
 

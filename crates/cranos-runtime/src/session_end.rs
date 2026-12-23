@@ -12,8 +12,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 const SECOND: u64 = 1_000_000_000;
-/// The time for a guest to save its files and to stand still for the copy of its memory.
-pub const SAVE_NS: u64 = 10 * SECOND;
+/// The time for a guest to write its files and to stand still for the copy of its memory.
+pub const SAVE_NS: u64 = 30 * SECOND;
+/// From here on the panel says that a guest writes slowly.
+pub const SLOW_SAVE_NS: u64 = 10 * SECOND;
 /// From here on the panel says that a guest does not answer.
 pub const SILENT_NS: u64 = 10 * SECOND;
 /// A guest that has not answered for this time cannot save anything. It ends without a click.
@@ -60,8 +62,8 @@ pub enum Way {
     /// It takes a request and may refuse it. After its last window or after the consent it gets
     /// `end_ns` to end.
     Request { end_ns: u64 },
-    /// It takes no request, but CranOS can copy its memory. It saves its files first. `kept`: the copy
-    /// reaches the disk, so the program comes back at the next start. Otherwise the person decides.
+    /// It takes no request, but its guest can write its files. `kept`: CranOS also copies its memory
+    /// to the disk, so the program comes back at the next start. Otherwise the person decides.
     Snapshot { kept: bool },
     /// It takes no request and has no snapshot. It ends by itself or by force.
     Nothing,
@@ -97,8 +99,10 @@ pub enum Step {
     Ask(u64),
     /// Take back the request.
     GoOn(u64),
-    /// Let the guest save its files, copy its memory, then end the guest.
+    /// Let the guest write its files, copy its memory, then end the guest.
     Save(u64),
+    /// Let the guest write its files, then end the guest.
+    Write(u64),
     /// Signal the program to end, wait for it and sync.
     End(u64),
     /// Drop the guest.
@@ -153,7 +157,7 @@ impl Member {
             }
             (Stage::New, Way::Request { .. }) => (Stage::Asked, Step::Ask(id)),
             (Stage::New | Stage::Asked, Way::Snapshot { kept }) if kept || consent => {
-                (Stage::Saving { since: now }, Step::Save(id))
+                (Stage::Saving { since: now }, if kept { Step::Save(id) } else { Step::Write(id) })
             }
             _ => return None,
         };
@@ -166,7 +170,7 @@ impl Member {
             (Stage::Stopped, _) => "ends now",
             _ if self.silent_ns(now) >= SILENT_NS => "does not answer",
             (Stage::Ending { .. }, _) => "saves its work and ends",
-            (Stage::Saving { since }, way) if now.saturating_sub(since) < SAVE_NS => match way {
+            (Stage::Saving { since }, way) if now.saturating_sub(since) < SLOW_SAVE_NS => match way {
                 Way::Snapshot { kept: true } => "is being saved and comes back at the next start",
                 _ => "saves its files and ends",
             },

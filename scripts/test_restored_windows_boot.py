@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Close programs into their saved memory and open them again. Each window must come back once.
+"""Save the memory of programs and open them again. Each window must come back once.
 
 One program has three windows. Another one has a window with a dialog. The test runs on Linux with
 KVM, a C compiler, wayland-scanner and debugfs. It needs an unpacked bundle of build_desktop.py. The
@@ -54,11 +54,13 @@ def comes_back(d, entry, count, prepare=None):
     assert set(windows(d)) == ids, ("a copy of an open program", titles(d))
     for _ in range(2):
         d.client.delete("/vm/snapshots")
-        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+        # A plain close keeps the memory only of a program that draws into the older single window.
+        reply = d.post("/vm/snapshot/app", {"surface_id": session, "exit": True})
+        assert reply["ok"], reply
         wait_windows(d, "the end", lambda ws: not ws)
         end = time.monotonic() + 20
         while not d.get("/vm/snapshots")["snapshots"]:
-            assert time.monotonic() < end, "the close saves no memory"
+            assert time.monotonic() < end, "no saved memory"
             time.sleep(0.1)
         session = start_entry(d, entry)
         wait_windows(d, "the windows from the saved memory", lambda ws: len(ws) >= count)

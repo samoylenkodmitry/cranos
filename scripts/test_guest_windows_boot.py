@@ -18,6 +18,7 @@ from linux_guest import start_entry, wait_released
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
 from test_rust_app import Desktop
+from test_shell_boot import TEARDOWN, ends
 from test_task_boot import probe
 
 HERE = Path(__file__).resolve().parent
@@ -78,7 +79,7 @@ def libraries(binary, names):
     return found
 
 
-def exercise(client, capture):
+def exercise(client, log_path, capture):
     d = Desktop(client, capture)
 
     def windows():
@@ -259,7 +260,28 @@ def exercise(client, capture):
     d.press(tag="restart:cancel")
     d.press(tag="bar:control")
     d.control(tag="control:network", reachable=True)
+    d.press(tag="bar:control")
     print("PASS the container ended during a drag, and the desktop took the input back", flush=True)
+
+    # A Linux window has the keyboard. The first Ctrl+Alt+Delete asks and a held key changes
+    # nothing. The desktop sees the release too, so the second press restarts.
+    def chord(action):
+        d.post("/input", {"type": "key", "code": "Delete", "ctrl": True, "alt": True,
+                          "action": action})
+
+    start_entry(d, 0)
+    front = max(wait("three windows", lambda ws: len(ws) == 3 and ws))
+    use(front, 1)
+    for _ in range(3):
+        chord("down")
+        d.control(tag="restart:cancel")
+    time.sleep(0.5)
+    shows(front, 1, 1, 1)
+    chord("up")
+    d.control(tag="restart:cancel")
+    assert TEARDOWN not in log_path.read_text(errors="replace"), "a held key restarts"
+    ends(log_path, lambda: chord("down"))
+    print("PASS the second Ctrl+Alt+Delete over a Linux window restarted", flush=True)
 
 
 def main():
@@ -285,7 +307,8 @@ def main():
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
         probe(tmp, esp, model_disk=disk,
-              exercise=lambda port: exercise(CranosClient("127.0.0.1", port), args.capture))
+              exercise=lambda port: exercise(CranosClient("127.0.0.1", port), tmp / "serial.log",
+                                             args.capture))
 
 
 if __name__ == "__main__":

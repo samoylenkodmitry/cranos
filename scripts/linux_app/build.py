@@ -82,6 +82,9 @@ def build_output(build):
 
 # The desktop opens these addresses in the program that the person chose.
 LINK_TYPES = ("x-scheme-handler/http", "x-scheme-handler/https", "x-scheme-handler/mailto")
+LINK_ENTRY = ("[Desktop Entry]\nType=Application\nName=CranOS\nNoDisplay=true\n"
+              "Exec=xdg-open %u\nMimeType=" + ";".join(LINK_TYPES) + ";\n")
+LINK_DEFAULTS = "[Default Applications]\n" + "".join(f"{t}=cranos-open.desktop\n" for t in LINK_TYPES)
 # The types that Chrome shows in a tab.
 CHROME_TYPES = (
     "x-scheme-handler/http", "x-scheme-handler/https", "text/html", "application/xhtml+xml",
@@ -327,11 +330,8 @@ class Image:
             # The script of the package opens the files of this container.
             package.rename(package.with_name("xdg-open.package"))
         self.binary(helper, "usr/bin/xdg-open")
-        self.write("usr/share/applications/cranos-open.desktop",
-                   "[Desktop Entry]\nType=Application\nName=CranOS\nNoDisplay=true\n"
-                   "Exec=/usr/bin/xdg-open %u\nMimeType=" + ";".join(LINK_TYPES) + ";\n")
-        self.write("etc/xdg/mimeapps.list", "[Default Applications]\n"
-                   + "".join(f"{t}=cranos-open.desktop\n" for t in LINK_TYPES))
+        self.write("usr/share/applications/cranos-open.desktop", LINK_ENTRY)
+        self.write("etc/xdg/mimeapps.list", LINK_DEFAULTS)
 
     def shared_session(self, programs):
         # Use a guest-local window manager. Neither X11 nor D-Bus connects

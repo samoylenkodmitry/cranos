@@ -71,6 +71,7 @@ report() {
         [[ ! -e /mnt/$path ]] || line+=" $path=$(sum "/mnt/$path")"
     done
     for path in /mnt/etc/cran-*; do line+=" ${path##*/}=mark"; done
+    line+=" link=$(type -P xdg-open || true)"
     if : 2>/dev/null >/mnt/new; then line+=" mnt=writable"; else line+=" mnt=readonly"; fi
     printf '%s\n' "$line"
 }
@@ -256,6 +257,7 @@ def first(boot, tools, image):
     expect(lines[0], {name: tools.sum(name) for name in image})
     if "cranos_snap_wait" in image:
         assert lines[0].get("cran-wait-socket-v1") == "mark", lines
+    assert own[0]["link"] != "/mnt/cranos/bin/xdg-open" and lines[0]["link"] == "/mnt/cranos/bin/xdg-open", (own, lines)
     # The image has no vfs_ro. So no script may see its marker.
     assert "vfs_ro" in image or "cran-vfs-ro-v1" not in lines[0], lines
     print("PASS an installed image runs with the tools of the EFI, also from its template", flush=True)

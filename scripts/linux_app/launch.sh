@@ -214,6 +214,10 @@ chown 1000:1000 /tmp/home /tmp/run
 chmod 700 /tmp/home /tmp/run
 export XDG_RUNTIME_DIR=/tmp/run HOME=/tmp/home LANG=C.UTF-8 DISPLAY=:0
 export XDG_CONFIG_HOME=/tmp/home/config XDG_CACHE_HOME=/tmp/home/cache
+# An image from an older builder has no program that gives a link to the desktop.
+if [[ -x /mnt/cranos/bin/xdg-open && ! -f /mnt/usr/share/applications/cranos-open.desktop ]]; then
+    export PATH=/mnt/cranos/bin:$PATH XDG_DATA_DIRS=/mnt/cranos/share:/usr/share:/usr/local/share
+fi
 # Scoped live VFS grants (/grants) and per-container configured host mounts (/host/<alias>).
 vfs_base=
 if [[ ${CRANOS_VFS_RO:-0} == 1 && -n ${CRANOS_VFS_ROOT:-} && -d ${CRANOS_VFS_ROOT:-} ]]; then

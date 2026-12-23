@@ -17,13 +17,13 @@ import subprocess
 import sys
 import tempfile
 
-from build import CHROME_TYPES, build_compositor
+from build import CHROME_TYPES, LINK_DEFAULTS, LINK_ENTRY, build_compositor
 
 HERE = Path(__file__).resolve().parent
 # The oldest C library in an installed image. A tool with libraries can use nothing newer.
 IMAGE_GLIBC = (2, 38)
 # Tools without libraries. They are one program with many names.
-STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote")
+STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open")
 # Tools that use the libraries of the image. The guest starts each one once before it takes it.
 DYNAMIC = ("x11", "wl_headless")
 # Each file of the image with its source. An image without the last entry does not get the file.
@@ -37,6 +37,12 @@ SCRIPTS = {
 }
 # The types of the files that Chrome takes. The guest opens a later file only with this list.
 TYPES = {"apps/chrome.open": (CHROME_TYPES, "apps/chrome.sh")}
+# A click on a link goes to the desktop. launch.sh adds this folder to an image that has no program
+# of CranOS for links.
+LINKS = {
+    "cranos/share/applications/cranos-open.desktop": LINK_ENTRY,
+    "cranos/share/applications/mimeapps.list": LINK_DEFAULTS,
+}
 # The start scripts look for a marker before they use a feature. It comes with the tool.
 MARKERS = {
     "etc/cran-vfs-ro-v1": "vfs_ro",
@@ -81,9 +87,10 @@ def entries(programs):
     lines = []
     files = {"init": (programs["init"], 0o100755), "tools/cranos_tools": (programs["cranos_tools"], 0o100755)}
     for name in STATIC:
-        files[f"tools/{name}"] = (b"/tools/cranos_tools", 0o120777)
+        path = "cranos/bin/xdg-open" if name == "xdg_open" else name
+        files[f"tools/{path}"] = (b"/tools/cranos_tools", 0o120777)
         if name != "guest_tools":
-            lines.append(f"{name} {name}")
+            lines.append(f"{path} {'launch.sh' if name == 'xdg_open' else name}")
     for name in DYNAMIC:
         files[f"tools/{name}"] = (programs[name], 0o100755)
         lines.append(f"{name} {name} test")
@@ -93,6 +100,9 @@ def entries(programs):
     for path, (types, need) in TYPES.items():
         files[f"tools/{path}"] = ("".join(t + "\n" for t in types).encode(), 0o100644)
         lines.append(f"{path} {need}")
+    for path, text in LINKS.items():
+        files[f"tools/{path}"] = (text.encode(), 0o100644)
+        lines.append(f"{path} launch.sh")
     for path, tool in MARKERS.items():
         files[f"tools/{path}"] = (b"1\n", 0o100644)
         lines.append(f"{path} {tool}")

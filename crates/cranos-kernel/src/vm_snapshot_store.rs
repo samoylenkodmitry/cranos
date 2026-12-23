@@ -56,7 +56,7 @@ impl Drop for PrefetchState {
 }
 
 struct StoreBacking {
-    disk: usize,
+    disk: nvme::OpenDisk,
     capacity: u64,
     extents: Vec<PhysicalExtent>,
     index: SnapshotStoreIndex,
@@ -104,7 +104,7 @@ impl StoreBacking {
             .ok_or("snapshot store read out of extent bounds")?;
         let mut pos = 0usize;
         for (phys, chunk_len) in slices {
-            nvme::read_bytes(self.disk, phys, &mut dst[pos..pos + chunk_len])?;
+            self.disk.read(phys, &mut dst[pos..pos + chunk_len])?;
             pos += chunk_len;
         }
         Ok(())
@@ -116,7 +116,7 @@ impl StoreBacking {
             .ok_or("snapshot store phys read out of extent bounds")?;
         let mut cur_phys = dst_phys;
         for (phys, chunk_len) in slices {
-            nvme::read_bytes_phys(self.disk, phys, cur_phys, chunk_len)?;
+            self.disk.read_phys(phys, cur_phys, chunk_len)?;
             cur_phys = cur_phys
                 .checked_add(chunk_len as u64)
                 .ok_or("snapshot store dst_phys overflow")?;
@@ -124,20 +124,20 @@ impl StoreBacking {
         Ok(())
     }
 
-    fn write_bytes_noflush(&self, offset: u64, src: &[u8]) -> Result<(), &'static str> {
+    fn write_bytes_noflush(&mut self, offset: u64, src: &[u8]) -> Result<(), &'static str> {
         let slices = self
             .translate_slices(offset, src.len())
             .ok_or("snapshot store write out of extent bounds")?;
         let mut pos = 0usize;
         for (phys, chunk_len) in slices {
-            nvme::write_bytes_noflush(self.disk, phys, &src[pos..pos + chunk_len])?;
+            self.disk.write(phys, &src[pos..pos + chunk_len])?;
             pos += chunk_len;
         }
         Ok(())
     }
 
-    fn flush(&self) -> Result<(), &'static str> {
-        nvme::flush_disk(self.disk)
+    fn flush(&mut self) -> Result<(), &'static str> {
+        self.disk.flush()
     }
 
     fn commit_index(&mut self) -> Result<(), &'static str> {
@@ -154,6 +154,13 @@ impl StoreBacking {
 }
 
 fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut StoreBacking> {
+    // The disk was reset inside a save, or it left the slot. The store reads its index again.
+    if let Some(old) = guard.take_if(|store| store.disk.check().is_err()) {
+        if let Some((disk, start, len)) = old.legacy_claim {
+            crate::storage_bridge::release_legacy_range(disk, start, len);
+        }
+        PROBED.store(false, Ordering::Release);
+    }
     if guard.is_none() && !PROBED.swap(true, Ordering::AcqRel) {
         if let Ok(mut file) = ext4::OpenFile::open(STORE_FILE_PATH) {
             let cap = file.size() & !((SnapshotStoreIndex::SLOT_ALIGN) - 1);
@@ -174,7 +181,9 @@ fn ensure_store_open<'a>(guard: &'a mut Option<StoreBacking>) -> Option<&'a mut 
                         .ok()
                         .map(|()| (disk, s, len))
                 });
-                if legacy_claim.is_some() {
+                if legacy_claim.is_some()
+                    && let Ok(disk) = nvme::OpenDisk::new(disk)
+                {
                     let mut backing = StoreBacking {
                         disk,
                         capacity: cap,

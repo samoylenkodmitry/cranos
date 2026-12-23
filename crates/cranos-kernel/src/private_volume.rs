@@ -7,15 +7,15 @@ use cranos_runtime::files::{
     self, AsyncVolume, Config, DENIED, IO, Namespace, PAGE, Result, SIZE, UNAVAILABLE,
 };
 
-struct Disk(usize);
+struct Disk(nvme::OpenDisk);
 impl AsyncVolume for Disk {
     async fn read_pages(&mut self, offset: usize, data: &mut [u8]) -> Result<()> {
-        nvme::background::transfer(self.0, offset, data, false)
+        nvme::background::transfer(&self.0, offset, data, false)
             .await
             .map_err(|_| IO)
     }
     async fn write_pages(&mut self, offset: usize, data: &[u8]) -> Result<()> {
-        nvme::background::transfer(self.0, offset, &mut data.to_vec(), true)
+        nvme::background::transfer(&self.0, offset, &mut data.to_vec(), true)
             .await
             .map_err(|_| IO)
     }
@@ -32,7 +32,7 @@ async fn mount(volume: &[u8; 16]) -> Result<Disk> {
         {
             continue;
         }
-        let mut disk = Disk(i);
+        let mut disk = Disk(nvme::OpenDisk::new(i).map_err(|_| UNAVAILABLE)?);
         disk.read_pages(0, &mut page).await?;
         if page == expected && mounted.replace(disk).is_some() {
             return Err(UNAVAILABLE);

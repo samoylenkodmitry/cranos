@@ -185,6 +185,7 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
 
 pub struct Volume {
     backing: VolumeBacking,
+    disk: nvme::OpenDisk,
     pub len: u64,
     failed: bool,
     legacy_claim: Option<(usize, u64, u64)>,
@@ -220,6 +221,7 @@ impl Volume {
         }
         let backing = selected.ok_or("Linux home volume unavailable")?;
         let len = backing.len();
+        let disk = nvme::OpenDisk::new(backing.disk())?;
         let legacy_claim = backing_physical_claim(&backing);
         if let Some((disk, start, claim_len)) = legacy_claim {
             crate::storage_bridge::claim_legacy_range(disk, start, claim_len)?;
@@ -232,6 +234,7 @@ impl Volume {
         }
         Ok(Self {
             backing,
+            disk,
             len,
             failed: false,
             legacy_claim,
@@ -244,7 +247,7 @@ impl Volume {
                 let Some(off) = range.translate(offset, dst.len()) else {
                     return false;
                 };
-                nvme::read_bytes(range.disk, off, dst).is_ok()
+                self.disk.read(off, dst).is_ok()
             }
             VolumeBacking::Extents(map) => {
                 let Some(slices) = map.translate_slices(offset, dst.len()) else {
@@ -252,7 +255,7 @@ impl Volume {
                 };
                 let mut pos = 0usize;
                 for (phys, chunk_len) in slices {
-                    if nvme::read_bytes(map.disk, phys, &mut dst[pos..pos + chunk_len]).is_err() {
+                    if self.disk.read(phys, &mut dst[pos..pos + chunk_len]).is_err() {
                         return false;
                     }
                     pos += chunk_len;
@@ -271,7 +274,7 @@ impl Volume {
                     return false;
                 };
                 if !self.failed {
-                    self.failed = nvme::write_bytes_noflush(range.disk, off, src).is_err();
+                    self.failed = self.disk.write(off, src).is_err();
                 }
                 !self.failed
             }
@@ -282,9 +285,7 @@ impl Volume {
                 if !self.failed {
                     let mut pos = 0usize;
                     for (phys, chunk_len) in slices {
-                        if nvme::write_bytes_noflush(map.disk, phys, &src[pos..pos + chunk_len])
-                            .is_err()
-                        {
+                        if self.disk.write(phys, &src[pos..pos + chunk_len]).is_err() {
                             self.failed = true;
                             break;
                         }
@@ -300,11 +301,7 @@ impl Volume {
         if self.failed {
             return false;
         }
-        let disk = match &self.backing {
-            VolumeBacking::Range(range) => range.disk,
-            VolumeBacking::Extents(map) => map.disk,
-        };
-        if nvme::flush_disk(disk).is_err() {
+        if self.disk.flush().is_err() {
             self.failed = true;
         }
         !self.failed

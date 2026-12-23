@@ -1002,11 +1002,11 @@ impl GuestFolder {
         let paths = format!("{src}{dst}").into_bytes();
         checked(OP_RENAME, execute_vfs2_rpc(&self.vol, true, OP_RENAME, 0, 0, len, base, paths))?;
         let parent = dst.rsplit_once('/').map_or("", |(parent, _)| parent);
+        // The move changes both folders in one step of the ext4 journal.
         let synced = execute_vfs2_rpc(&self.vol, true, OP_FSYNC, 0, 0, 0, 0, parent.as_bytes().to_vec());
-        if let Err(error) = checked(OP_FSYNC, synced) {
-            crate::kprintln!("[storage] {dst} is in place, but its folder is not on the disk yet: {error}");
-        }
-        Ok(())
+        checked(OP_FSYNC, synced)
+            .map(|_| ())
+            .map_err(|error| format!("{name} moved, but its folder could not be saved ({error}). Install again."))
     }
 
     /// Removes the folder and at most `budget` entries in it.

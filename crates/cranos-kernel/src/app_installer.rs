@@ -17,10 +17,11 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::app_model::{
-    ContainerProfile, ContainerTarget, install_target, matches_linux_install,
+    ContainerProfile, ContainerTarget, install_target, joins_container, matches_linux_install,
 };
 use cranos_runtime::linux_app::{
-    InstalledEntry, install_folder, is_install_folder, package_app, package_image, plan_install,
+    InstalledEntry, format_catalog, install_folder, is_install_folder, package_app, package_image,
+    plan_install, register_install,
 };
 use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
 
@@ -721,6 +722,12 @@ fn finish_install(active: &ActiveInstall) -> Result<String, String> {
             Some((program, entry))
         }
     };
+    if let Some((_, entry)) = &app {
+        // A full catalog must stop the install before the image changes.
+        let mut next = live_window::catalog().to_vec();
+        register_install(&mut next, entry.clone());
+        format_catalog(&next).map_err(|e| format!("LINUX.CFG cannot take the new entry: {e}"))?;
+    }
     // The new image has the programs of all entries that use the old one. The entries work before
     // and after the move, so a power loss needs no repair.
     folder.publish(&format!("{image}.img"), &image_path(out_vol, image))?;
@@ -728,14 +735,11 @@ fn finish_install(active: &ActiveInstall) -> Result<String, String> {
         return Ok(format!("Added '{}' to {image}.img. It has no application of its own.", opts.package));
     };
     let done = system_config::register_installed_entry(entry)
-        .and_then(|done| {
-            // An existing entry keeps the choice of the user.
-            if let Some(target) = target.as_ref().filter(|t| t.shared && matches!(done, InstalledEntry::Added(_))) {
-                join_container(target, &program)?;
-            }
-            Ok(done)
-        })
         .map_err(|e| format!("Built '{image}.img' but LINUX.CFG update failed: {e}"))?;
+    if let Some(target) = target.as_ref().filter(|t| t.shared) {
+        join_container(target, &program, matches!(done, InstalledEntry::Added(_)))
+            .map_err(|e| format!("'{program}' is not in the container '{}' yet: {e}. Install again.", target.label))?;
+    }
     Ok(match done {
         InstalledEntry::Added(label) => format!("Installed '{label}' — ready to launch in Apps"),
         InstalledEntry::Kept(label) => format!("Reinstalled '{label}' with its existing container settings"),
@@ -787,14 +791,14 @@ fn remove_install_folders(out_vol: &str) {
 
 /// Assigns the application to a shared container. The catalog names a container after its image and
 /// group, so a container with a name from the user needs a saved choice.
-fn join_container(target: &ContainerProfile, program: &str) -> Result<(), String> {
+fn join_container(target: &ContainerProfile, program: &str, added: bool) -> Result<(), String> {
     let assigned = ContainerTarget::Assigned(target.id.clone());
     let Some(mut app) =
         crate::app_registry::snapshot().1.into_iter().find(|a| matches_linux_install(a, &target.image, program))
     else {
         return Err(format!("the launcher has no entry for {program}"));
     };
-    if app.container_target != assigned {
+    if joins_container(&system_config::snapshot().apps, &app, &assigned, added) {
         app.container_target = assigned;
         system_config::apply_change(system_config::ConfigChange::UpsertApp(app))?;
         crate::app_registry::refresh();

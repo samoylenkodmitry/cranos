@@ -204,6 +204,10 @@ class SignatureTests(unittest.TestCase):
         self.assertEqual((receipt["ok"], receipt.get("program")), (True, "hello-app"), log)
         self.assertEqual(images, {"pkg_shop.img": b"other\nhello\n"})
 
+    def test_the_receipt_has_the_last_line_of_a_failed_step(self):
+        self.rejected("can't open file .*no-packager.py", signer=self.packager,
+                      config=lambda text: text.replace("arch_pkg.py \"", "no-packager.py \""))
+
     def test_the_job_can_bring_the_package_list(self):
         # The builder of a new CranOS gets an empty folder. It cannot read the installed image.
         job = {"image": "pkg_shop", "programs": ["old-name"], "add": True}

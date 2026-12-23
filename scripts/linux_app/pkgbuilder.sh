@@ -123,9 +123,11 @@ if ! python3 -B /mnt/image_packages.py "${PLAN[@]}" >"$PACKAGES" 2>/tmp/cranos-p
 fi
 
 serial_log "starting $PKG ($SOURCE, out=$OUT_DIR, image=$IMG_NAME, add=$ADD)"
-exec >>"$LOG_FILE" 2>&1
+exec 3>&2 >>"$LOG_FILE" 2>&1
 
-trap 'rc=$?; if [[ $rc != 0 ]]; then tail -n 12 "$LOG_FILE" >/dev/ttyS0 2>/dev/null || true; cp -f "$LOG_FILE" "$OUT_DIR/pkgbuilder.log" 2>/dev/null || true; reason="${FAIL_REASON:-build exited with status $rc (see pkgbuilder.log)}"; serial_log "failed rc=$rc: $reason"; write_receipt 0 "$PKG" "" "" "" "$reason"; fi' EXIT
+# The folder of the job ends with the install. The host log gets the end of this log.
+last_line() { grep -v '^[[:space:]]*$' "$LOG_FILE" | tail -n 1 | tr -cd '\40-\176' | cut -c1-400 || true; }
+trap 'rc=$?; if [[ $rc != 0 ]]; then tail -n 12 "$LOG_FILE" >&3 || true; reason="${FAIL_REASON:-$(last_line)}"; reason="${reason:-the build exited with status $rc}"; serial_log "failed rc=$rc: $reason"; write_receipt 0 "$PKG" "" "" "" "$reason"; fi' EXIT
 
 SYSROOT="/tmp/sysroot"
 PKGCACHE="/tmp/pkgcache"
@@ -171,7 +173,7 @@ run_pacman() {
     fi
     FAIL_REASON="$(sed -n 's/^\(.*\[Y\/n\] \)\{0,1\}error: //p' "$LOG_FILE" | tail -n 2 | tr '\n' ';' \
         | tr -cd '\40-\176' | sed 's/;$//; s/;/; /g' | cut -c1-400)"
-    FAIL_REASON="pacman: ${FAIL_REASON:-failed without an error message (see pkgbuilder.log)}"
+    FAIL_REASON="pacman: ${FAIL_REASON:-failed without an error message}"
     return 1
 }
 

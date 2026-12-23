@@ -100,7 +100,9 @@ def exercise(port, capture):
     print("PASS Open With stores a default app and takes it back", flush=True)
 
     # Without an index the search offers to build one. Then it finds the text of the file.
-    d.press(tag="files:query")
+    assert d.get("/desktop")["active_input"] == "none", d.get("/desktop")
+    d.post("/input", dict(type="key", code="f", ctrl=True))
+    wait(lambda: d.get("/desktop")["active_input"] == "files_search", "Ctrl+F does not start a search")
     d.post("/input", dict(type="text", text="walrus"))
     key("Enter")
     d.press(tag="files:index")

@@ -4643,6 +4643,11 @@ fn kernel_main(
                         KeyCode::Char(c) if ctrl && (c == 'c' || c == 'C') => {
                             shared.borrow_mut().actions.push(UiAction::StopGeneration);
                         }
+                        KeyCode::Char('f' | 'F') if ctrl && shared.borrow().desktop.is_focused(desktop::AppId::Files) => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.active_input = desktop::InputTarget::FilesSearch;
+                            s.notify();
+                        }
                         KeyCode::Char(c) if ctrl && (c == 'l' || c == 'L') => {
                             if active_input == desktop::InputTarget::TerminalCmd {
                                 shared.borrow_mut().actions.push(UiAction::TerminalExec(String::from("clear")));

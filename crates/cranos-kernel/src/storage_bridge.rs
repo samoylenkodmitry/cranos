@@ -45,6 +45,9 @@ static SERVICE_READY: AtomicBool = AtomicBool::new(false);
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
 static GUESTS_STAY_IN_FOLDER: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING: AtomicBool = AtomicBool::new(false);
+/// The service got no time to answer an eject, because a disk is slow. It still writes, and it ends
+/// when everything is saved.
+static EJECT_IS_LATE: AtomicBool = AtomicBool::new(false);
 static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
 static SERVICE_POOLED_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -378,6 +381,7 @@ pub(crate) fn begin_service_session() -> (u64, Vec<LeasedPartitionSlot>) {
     refresh_partitions();
     SERVICE_READY.store(false, Ordering::Release);
     SERVICE_STOPPING.store(false, Ordering::Release);
+    EJECT_IS_LATE.store(false, Ordering::Release);
     let (generation, slots) = LEASES.lock().claim_partitions_for_service();
     STORAGE_PART_BLK_CHANNEL.open(&slots);
     RPC.start(generation);
@@ -661,7 +665,8 @@ pub fn execute_vfs2_rpc(
 
 /// Flushes all dirty caches and cleanly unmounts every RW filesystem owned by `storage-service`
 /// prior to reboot or shutdown. The service stops also when a volume did not save every change.
-/// The error is a text for the person.
+/// A service that does not answer in time keeps running, because `SERVICE_STOPPING` ends its VM in
+/// the middle of a write. A second call ends it in every case. The error is a text for the person.
 pub fn sync_and_unmount_all() -> Result<(), String> {
     let generation = ACTIVE_GEN.load(Ordering::Acquire);
     if generation == 0 {
@@ -675,6 +680,12 @@ pub fn sync_and_unmount_all() -> Result<(), String> {
     }
     let _ = LEASES.lock().begin_unmount(generation);
     let reply = execute_vfs2_rpc("", false, OP_SYNC_UNMOUNT, 0, 0, 0, 0, Vec::new());
+    let still_runs = reply.is_err() && SERVICE_READY.load(Ordering::Acquire);
+    if still_runs && !EJECT_IS_LATE.swap(true, Ordering::AcqRel) {
+        return Err(String::from(
+            "A slow disk still saves changes. Remove it after the storage service has stopped.",
+        ));
+    }
     SERVICE_STOPPING.store(true, Ordering::Release);
     wake_service_vcpu0();
     let result = eject_result(reply);
@@ -708,7 +719,9 @@ pub struct StorageServiceSnapshot {
 /// Captures a structured snapshot of `storage-service` state and every discovered partition.
 pub fn snapshot_status() -> StorageServiceSnapshot {
     let generation = ACTIVE_GEN.load(Ordering::Acquire);
-    let state = if SERVICE_STOPPING.load(Ordering::Acquire) {
+    let state = if generation != 0
+        && (SERVICE_STOPPING.load(Ordering::Acquire) || EJECT_IS_LATE.load(Ordering::Acquire))
+    {
         "unmounting"
     } else if SERVICE_READY.load(Ordering::Acquire) {
         "ready"

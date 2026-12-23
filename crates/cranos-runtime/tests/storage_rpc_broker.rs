@@ -437,7 +437,7 @@ fn an_eject_reports_the_volumes_that_did_not_save() {
     let error = |answer| eject_result(answer).unwrap_err();
     assert_eq!(error(reply(STATUS_EIO, "vol0, ntfs1")), "Not every change is saved on: vol0, ntfs1");
     assert_eq!(error(reply(STATUS_EIO, "")), "A volume did not save every change.");
-    assert!(error(Err(STATUS_EIO)).contains("did not answer"));
+    assert!(error(Err(STATUS_EIO)).contains("did not confirm"));
     // The text reaches the screen and a JSON answer.
     let wild = error(reply(STATUS_EIO, &"\"\n\u{202e}x".repeat(500)));
     assert!(wild.len() < 200 && !wild.contains(['"', '\n', '\u{202e}']));

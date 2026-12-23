@@ -41,7 +41,7 @@ pub struct VfsMessage {
 /// The payload names the volumes with an error. An older service sends no names.
 pub fn eject_result(reply: Result<VfsMessage, i16>) -> Result<(), String> {
     let Ok(reply) = reply else {
-        return Err(String::from("The storage service did not answer. Some changes may be lost."));
+        return Err(String::from("The storage service did not confirm that every change is saved."));
     };
     if reply.status == STATUS_OK {
         return Ok(());

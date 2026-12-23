@@ -364,7 +364,7 @@ static int sync_and_unmount_all(char *failed, size_t cap) {
     size_t len = 0;
     if (cap > 0) failed[0] = '\0';
     if (g_part_count == 0) return 0;
-    for (int i = 0; i < g_part_count; i++) {
+    for (int i = g_part_count - 1; i >= 0; i--) {
         int error = eject(&g_parts[i]);
         if (error == 0) continue;
         fprintf(stderr, "[storage-svc] %s did not take all its data: %s\n", g_parts[i].vol, strerror(error));

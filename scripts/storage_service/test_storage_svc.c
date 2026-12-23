@@ -133,7 +133,7 @@ int main(void) {
     strcpy(g_parts[1].vol, "vol1");
     strcpy(g_parts[1].mp, "parts/missing");
     g_part_count = 2;
-    assert(host(OP_SYNC_UNMOUNT, "") < 0 && reply_is("vol0, vol1") && g_part_count == 0);
+    assert(host(OP_SYNC_UNMOUNT, "") < 0 && reply_is("vol1, vol0") && g_part_count == 0);
     assert(host(OP_SYNC_UNMOUNT, "") == 0 && reply_is(""));
     char few[6];
     g_part_count = 2;

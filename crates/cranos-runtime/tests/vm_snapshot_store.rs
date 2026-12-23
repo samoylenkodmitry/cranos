@@ -931,6 +931,29 @@ fn a_start_reads_its_memory_in_short_steps() {
 }
 
 #[test]
+fn a_start_takes_over_the_preparation_after_the_boot() {
+    let _lock = boot();
+    save_large("one", 1, 20).unwrap();
+    save_large("two", 2, 1).unwrap();
+    restart();
+    disk().read_ns = 500_000;
+    let began = disk().now;
+    for _ in 0..4 {
+        let _ = step_prefetch();
+    }
+    // The preparation begins with the newest program.
+    assert_eq!(cached(), [("two".into(), 2)]);
+    let mut start = begin_start("one");
+    assert!(start.pass().is_none());
+    // The start has the disk for itself.
+    let before = disk().now;
+    assert!(step_prefetch().is_none() && disk().now == before);
+    while start.pass().is_none() {}
+    // The disk read each of the 21 blocks once.
+    assert_eq!(disk().now - began, 21 * 500_000);
+}
+
+#[test]
 fn a_copy_never_takes_the_place_of_a_starting_program() {
     let _lock = boot();
     save_large("one", 1, 20).unwrap();

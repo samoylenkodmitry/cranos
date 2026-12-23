@@ -45,7 +45,9 @@ static ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
 static SERVICE_READY: AtomicBool = AtomicBool::new(false);
 /// A service with this feature follows no link that a guest made. See `vfs_bridge::ServicePath`.
 const GUEST_BASE_FEATURE: &str = "guest-base-v1";
+const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
 static GUESTS_STAY_IN_FOLDER: AtomicBool = AtomicBool::new(false);
+static NEW_ENTRIES_TAKE_OWNER: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING: AtomicBool = AtomicBool::new(false);
 /// The service took an eject. It ends by itself when everything is saved.
 static EJECT_RECEIVED: AtomicBool = AtomicBool::new(false);
@@ -415,6 +417,11 @@ pub fn guests_stay_in_folder() -> bool {
     GUESTS_STAY_IN_FOLDER.load(Ordering::Acquire)
 }
 
+/// Returns true when a new file gets the owner of its folder. An older service leaves it to root.
+pub fn new_entries_take_owner() -> bool {
+    NEW_ENTRIES_TAKE_OWNER.load(Ordering::Acquire)
+}
+
 /// Handles `HC_STORAGE_SVC_HELLO` (`payload` contains newline-separated `vol_name:rw|ro` records
 /// and the names of features).
 pub(crate) fn handle_hello(report: &[u8]) -> u64 {
@@ -446,6 +453,8 @@ pub(crate) fn handle_hello(report: &[u8]) -> u64 {
         crate::kprintln!("[storage] STORAGE.CPO is too old. A guest can leave its granted folder through a link.");
     }
     GUESTS_STAY_IN_FOLDER.store(confined, Ordering::Release);
+    let owner = text.lines().any(|line| line.trim() == FOLDER_OWNER_FEATURE);
+    NEW_ENTRIES_TAKE_OWNER.store(owner, Ordering::Release);
     SERVICE_READY.store(true, Ordering::Release);
     crate::smp::wake_bsp();
     confirmed

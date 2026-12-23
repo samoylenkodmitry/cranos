@@ -13,8 +13,28 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-EFI_SRC="${1:-$ROOT/dist/cranos.efi}"
-MODEL_SRC="${2:-}"
+EFI_SRC="$ROOT/dist/cranos.efi"
+MODEL_SRC=""
+PKGBUILDER_SRC=""
+GUEST_KERNEL_SRC=""
+APP_INITRD_SRC=""
+STORAGE_INITRD_SRC=""
+REPLACE_BUILDER=0
+POSITIONAL=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --pkgbuilder) PKGBUILDER_SRC="$2"; shift 2 ;;
+        --guest-kernel) GUEST_KERNEL_SRC="$2"; shift 2 ;;
+        --app-initrd) APP_INITRD_SRC="$2"; shift 2 ;;
+        --storage-initrd) STORAGE_INITRD_SRC="$2"; shift 2 ;;
+        --replace-builder) REPLACE_BUILDER=1; shift ;;
+        *) POSITIONAL+=("$1"); shift ;;
+    esac
+done
+if [[ ${#POSITIONAL[@]} -ge 1 ]]; then EFI_SRC="${POSITIONAL[0]}"; fi
+if [[ ${#POSITIONAL[@]} -ge 2 ]]; then MODEL_SRC="${POSITIONAL[1]}"; fi
+
 ESP_MOUNT="/boot/efi"
 EFI_DIR="$ESP_MOUNT/EFI/cranos"
 EFI_DST="$EFI_DIR/cranos.efi"
@@ -22,7 +42,7 @@ EFI_REL='\EFI\cranos\cranos.efi'
 LABEL="CranOS Bare-Metal AI"
 
 if [[ $EUID -ne 0 ]]; then
-    echo "Run with sudo: sudo bash $0 [cranos.efi] [model.gguf]" >&2
+    echo "Run with sudo: sudo bash $0 [cranos.efi] [model.gguf] [--pkgbuilder IMG --guest-kernel VMLINUZ --app-initrd CRANOSBL.CPO --storage-initrd STORAGE.CPO]" >&2
     exit 1
 fi
 
@@ -34,6 +54,33 @@ fi
 if [[ ! -d "$ESP_MOUNT/EFI" ]]; then
     echo "ESP is not mounted at $ESP_MOUNT" >&2
     exit 1
+fi
+
+CRANOS_DATA_DIR="/cranos"
+if mountpoint -q /media/data 2>/dev/null; then
+    CRANOS_DATA_DIR="/media/data/cranos"
+fi
+
+# Preflight optional builder arguments, krel match, and existing-kernel compatibility BEFORE
+# modifying cranos.efi or any other live file on the ESP or data partition.
+BUILDER_COMMON_ARGS=()
+if [[ -n "$PKGBUILDER_SRC" || -n "$GUEST_KERNEL_SRC" || -n "$APP_INITRD_SRC" || -n "$STORAGE_INITRD_SRC" ]]; then
+    if [[ -z "$PKGBUILDER_SRC" || -z "$GUEST_KERNEL_SRC" || -z "$APP_INITRD_SRC" || -z "$STORAGE_INITRD_SRC" ]]; then
+        echo "error: --pkgbuilder, --guest-kernel, --app-initrd, and --storage-initrd must all be supplied together" >&2
+        exit 1
+    fi
+    BUILDER_COMMON_ARGS=(
+        --pkgbuilder "$PKGBUILDER_SRC"
+        --guest-kernel "$GUEST_KERNEL_SRC"
+        --app-initrd "$APP_INITRD_SRC"
+        --storage-initrd "$STORAGE_INITRD_SRC"
+        --cranos-dir "$CRANOS_DATA_DIR"
+    )
+    if [[ $REPLACE_BUILDER == 1 ]]; then
+        BUILDER_COMMON_ARGS+=(--replace-builder)
+    fi
+    echo "==> Preflighting optional package builder bundle before modifying ESP..."
+    python3 "$ROOT/scripts/linux_app/media_builder.py" preflight "${BUILDER_COMMON_ARGS[@]}"
 fi
 
 esp_src="$(findmnt -no SOURCE "$ESP_MOUNT" | tail -n1)"
@@ -57,6 +104,11 @@ if [[ -n "$MODEL_SRC" && -f "$MODEL_SRC" ]]; then
             || install -m 0644 "$MODEL_SRC" "$MODEL_DST"
     fi
     echo "==> Model ready at $MODEL_DST ($(du -h "$MODEL_DST" | awk '{print $1}'))"
+fi
+
+if [[ ${#BUILDER_COMMON_ARGS[@]} -gt 0 ]]; then
+    echo "==> Installing verified optional package builder (preserving existing builder/catalog/homes)..."
+    python3 "$ROOT/scripts/linux_app/media_builder.py" install "${BUILDER_COMMON_ARGS[@]}" --esp-dir "$EFI_DIR"
 fi
 
 find_boot_num() {

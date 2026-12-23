@@ -254,6 +254,16 @@ mv() { echo "TRACE mv ${*: -1}" | sed 's,mv .*/,mv ,'; command mv "$@"; }
         self.assertEqual(re.findall(r"^TRACE (.*)$", log, re.M),
                          ["sync pkg_hello.img.tmp", "mv pkg_hello.img", "sync out", "receipt"])
 
+    def test_progress_stages_are_logged_in_order(self):
+        receipt, _, log = self.install(signer=self.packager)
+        self.assertTrue(receipt["ok"], log)
+        stages = re.findall(r"^(downloading \d+ official|packaging |writing |installed )", log, re.M)
+        self.assertEqual(
+            stages,
+            ["downloading 1 official", "packaging ", "writing ", "installed "],
+            log,
+        )
+
     def test_altered_package_is_rejected(self):
         self.rejected(r'^pacman: hello: signature from "packager .*" is invalid; .*PGP signature',
                       signer=self.packager, altered=True)

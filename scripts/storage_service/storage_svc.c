@@ -62,6 +62,7 @@
 #define FLAG_WRITABLE   (1U << 2)
 
 #define GUEST_BASE_FEATURE "guest-base-v1"
+#define FOLDER_OWNER_FEATURE "folder-owner-v1"
 
 #define MAX_PARTS 16
 
@@ -246,11 +247,25 @@ static void leave_place(const struct place *p) {
     if (p->guest) close(p->dir);
 }
 
+/* The service runs as root. A new entry gets the user and the group of its folder, so that the
+ * person can change it in another system too. FAT and NTFS volumes keep no owner. */
+static void take_folder_owner(const struct place *p) {
+    struct stat folder;
+    char path[sizeof(p->path)] = ".";
+    const char *leaf = strrchr(p->name, '/');
+    if (leaf && leaf != p->name) snprintf(path, sizeof(path), "%.*s", (int)(leaf - p->name), p->name);
+    if (fstatat(p->dir, path, &folder, 0) == 0
+        && fchownat(p->dir, p->name, folder.st_uid, folder.st_gid, AT_SYMLINK_NOFOLLOW) != 0
+        && errno != EPERM && errno != EOPNOTSUPP && errno != EINVAL)
+        fprintf(stderr, "[storage-svc] a new entry stays with root: %s\n", strerror(errno));
+}
+
 static void mount_all_leased_partitions(char *report, size_t report_cap) {
     mkdir("/srv", 0755);
     mkdir(STORAGE_ROOT, 0755);
-    /* This line tells the kernel that requests of guests stay in their folder. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n", GUEST_BASE_FEATURE);
+    /* The kernel reads what this service can do: requests of guests stay in their folder, and a
+     * new entry gets the owner of its folder. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n", GUEST_BASE_FEATURE, FOLDER_OWNER_FEATURE);
 
     DIR *d = opendir("/sys/block");
     if (!d) return;
@@ -484,10 +499,14 @@ static void handle_file(uint8_t *buf, uint16_t op, const struct place *p, size_t
     }
     case OP_CREATE: {
         int oflags = O_CREAT | O_RDWR;
-        if (aux0 & O_EXCL) oflags |= O_EXCL;
         if (aux0 & O_TRUNC) oflags |= O_TRUNC;
         mode_t mode = (mode_t)(arg1 ? (arg1 & 07777U) : 0644U);
-        fd = open_place(p, oflags, mode);
+        fd = open_place(p, oflags | O_EXCL, mode);
+        if (fd >= 0) {
+            take_folder_owner(p);
+        } else if (errno == EEXIST && !(aux0 & O_EXCL)) {
+            fd = open_place(p, oflags, mode);
+        }
         if (fd < 0) break;
         struct stat st;
         int st_rc = fstat(fd, &st);
@@ -503,6 +522,7 @@ static void handle_file(uint8_t *buf, uint16_t op, const struct place *p, size_t
     case OP_MKDIR: {
         mode_t mode = (mode_t)(arg1 ? (arg1 & 07777U) : 0755U);
         if (mkdirat(p->dir, p->name, mode) != 0) break;
+        take_folder_owner(p);
         write_reply_hdr(buf, op, 0, 0, FLAG_IS_DIR | FLAG_WRITABLE, 0, (uint32_t)(S_IFDIR | mode), 0);
         return;
     }
@@ -526,6 +546,7 @@ static void handle_file(uint8_t *buf, uint16_t op, const struct place *p, size_t
         memcpy(target, pay + len, tlen);
         target[tlen] = '\0';
         rc = symlinkat(target, p->dir, p->name);
+        if (rc == 0) take_folder_owner(p);
         break;
     }
     case OP_READLINK: {

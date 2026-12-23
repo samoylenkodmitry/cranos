@@ -914,7 +914,7 @@ impl WinAgentHost {
                     geom_w: width,
                     geom_h: height,
                     opaque_flags: PRESENT_FLAG_OPAQUE,
-                    reserved: 0,
+                    request: 0,
                 };
                 if live_window::present_v2(b, &desc, rgba) == 0 {
                     self.frames_decoded = self.frames_decoded.saturating_add(1);

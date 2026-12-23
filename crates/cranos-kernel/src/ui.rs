@@ -215,6 +215,8 @@ pub enum UiAction {
     HotkeyCancelRecord,
     HotkeyToggleGuest(String),
     HotkeyAddApp(String),
+    /// Asks the user before a restart.
+    AskRestart,
     Reboot,
 }
 

@@ -414,10 +414,18 @@ def shared_guest(d):
         wait_until(lambda: not d.controls(window="__dock_menu"), "the menu stays open")
         return found
 
-    # The first click starts the guest, the next one adds a program to it.
-    d.press(tag=left)
+    # The guest runs without a program at first. The requests below add one each. A click on the icon
+    # of a program without a GPU asks for X11, which has no windows of its own here.
+    def start(program):
+        reply = d.post("/zygote/spawn", {"group": "pair", "program": program})
+        assert reply["ok"], reply
+
+    d.post("/zygote/warm", {"group": "pair", "image": "desktop", "venus": False, "web": False})
+    wait_until(lambda: any(g["ready"] for g in d.get("/zygote/status")["groups"]),
+               lambda: d.get("/zygote/status"), timeout=60)
+    start("left")
     [own] = wait_windows(d, "the left window", lambda ws: len(ws) == 1 and ws)
-    d.press(tag=right)
+    start("right")
     both = wait_windows(d, "all windows", lambda ws: len(ws) == 4 and ws)
     state = d.get("/vm/window")
     assert len(state["sessions"]) == 1, state["sessions"]
@@ -430,14 +438,14 @@ def shared_guest(d):
         d.press(tag=tag)
         wait_windows(d, tag, lambda ws: any(ws[host]["focused"] for host in group))
 
-    # One program ends. The other one keeps its windows, and a click starts the first one again.
+    # One program ends and starts again. The other one keeps its windows.
     dock.menu(right)
     dock.choose("item:quit")
     wait_windows(d, "one window", lambda ws: list(ws) == [own])
     assert icon_tags(dock) == ["dock:launcher", right, left], icon_tags(dock)
     wait_until(lambda: [a["program"] for g in d.get("/zygote/status")["groups"] for a in g["apps"]
                         if a["state"] == "running"] == ["left"], lambda: d.get("/zygote/status"))
-    d.press(tag=right)
+    start("right")
     wait_windows(d, "all windows again", lambda ws: len(ws) == 4)
     assert rows(left) == {own}, windows(d)
     d.post("/config", {"dock": USUAL})
@@ -743,7 +751,8 @@ def main():
         build_image(str(args.efi), str(esp), None,
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))
-        probe(tmp, esp, model_disk=disk,
+        # A shared guest needs two processors of its own.
+        probe(tmp, esp, model_disk=disk, cpus=4,
               exercise=lambda port: exercise(CranosClient("127.0.0.1", port), tmp / "serial.log",
                                              args.capture))
 

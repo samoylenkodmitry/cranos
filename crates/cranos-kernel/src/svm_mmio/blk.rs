@@ -15,8 +15,12 @@ use cranos_runtime::virtio_blk::{self, Descriptor, Disk, Header, Pace, Step};
 use cranos_runtime::vm_snapshot::VirtioDevSnapshot;
 
 const VIRTIO_DEV_BLK: u32 = 2;
+const VIRTIO_BLK_F_SEG_MAX: u32 = 1 << 2;
 const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
+/// A request can hold this number of pieces of memory. The queue also needs a descriptor for the
+/// header and one for the status. Linux puts one piece into a request without this number.
+const SEG_MAX: u32 = MAX_QUEUE_SIZE as u32 - 2;
 
 /// Backing storage attached to a guest `virtio-blk` MMIO device.
 pub enum BlkBacking<'a> {
@@ -157,7 +161,7 @@ impl<'a> BlkDevice<'a> {
         // data leaves the write cache of the drive.
         let feature = if backing.is_writable() { VIRTIO_BLK_F_FLUSH } else { VIRTIO_BLK_F_RO };
         Self {
-            dev: VirtioMmioDev::new(VIRTIO_DEV_BLK, feature, 1),
+            dev: VirtioMmioDev::new(VIRTIO_DEV_BLK, feature | VIRTIO_BLK_F_SEG_MAX, 1),
             backing,
             id: [id.as_bytes(), &[0]].concat(),
             active: None,
@@ -167,7 +171,10 @@ impl<'a> BlkDevice<'a> {
     }
 
     pub fn read32(&self, off: u32) -> u32 {
-        self.dev.read32(off, self.backing.len() / 512)
+        match off {
+            0x10C if self.dev.feat_lo & VIRTIO_BLK_F_SEG_MAX != 0 => SEG_MAX,
+            _ => self.dev.read32(off, self.backing.len() / 512),
+        }
     }
 
     pub fn irq_pending(&self) -> bool {
@@ -197,6 +204,8 @@ impl<'a> BlkDevice<'a> {
 
     pub fn restore(&mut self, state: &VirtioDevSnapshot) {
         self.dev.restore(state);
+        // The guest chose from these features at its start.
+        self.dev.feat_lo = state.feat_lo;
         self.unread = true;
     }
 

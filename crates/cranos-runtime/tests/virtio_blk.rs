@@ -182,7 +182,7 @@ mod svm_mmio {
     const HEADERS: u64 = 0x4000;
     const STATUS: u64 = 0x5000;
     pub const DATA: u64 = 0x10_0000;
-    const QUEUE: u16 = 32;
+    const QUEUE: u16 = 64;
 
     pub struct Guest<'a> {
         device: BlkDevice<'a>,
@@ -229,18 +229,25 @@ mod svm_mmio {
             }
         }
 
+        pub fn read32(&self, off: u32) -> u32 {
+            self.device.read32(off)
+        }
+
         /// Puts a request into the queue. It can hold one part of data at `DATA + at`.
         pub fn put(&mut self, kind: u32, sector: u64, at: u64, len: usize) -> u16 {
-            let number = self.sent;
-            let (head, writable) = (number % (QUEUE / 4) * 4, if kind == 1 { 0 } else { 2 });
+            let head = self.sent % (QUEUE / 4) * 4;
+            self.put_parts(head, kind, sector, &[(at, len)][..usize::from(len > 0)])
+        }
+
+        /// Puts a request with several parts into the queue. Its descriptors start at `head`.
+        pub fn put_parts(&mut self, head: u16, kind: u32, sector: u64, data: &[(u64, usize)]) -> u16 {
+            let (number, writable) = (self.sent, if kind == 1 { 0 } else { 2 });
             let header = HEADERS + number as u64 * 16;
             unsafe {
                 assert!(self.mem.write_u32(header, kind) && self.mem.write_u64(header + 8, sector));
                 assert!(self.mem.write_u8(STATUS + number as u64, 0xFF));
                 let mut parts = vec![(header, 16, 0)];
-                if len > 0 {
-                    parts.push((DATA + at, len as u32, writable));
-                }
+                parts.extend(data.iter().map(|&(at, len)| (DATA + at, len as u32, writable)));
                 parts.push((STATUS + number as u64, 1, 2));
                 for (i, (addr, len, flags)) in parts.iter().enumerate() {
                     let entry = TABLE + (head as u64 + i as u64) * 16;
@@ -634,6 +641,56 @@ fn a_guest_with_one_cpu_waits_for_the_desktop_core() {
         assert_eq!((guest.status(0), guest.answers()), (0, 1));
         assert_eq!(guest.data(0, 1024), image[2 * SECTOR..][..1024]);
     });
+}
+
+#[test]
+fn a_request_holds_many_pieces_of_memory() {
+    let (channel, drive) = (ApBlkChannel::new(), drive(MIB));
+    let mut volume = volume(&drive);
+    let mut guest = Guest::new(proxy(&channel, MIB));
+    let pieces = guest.read32(0x10C) as usize;
+    assert_ne!(guest.read32(0x010) & 1 << 2, 0);
+    // The header and the status also need a descriptor.
+    assert_eq!(pieces + 2, guest.read32(0x034) as usize);
+    assert_eq!(guest.read32(0x100) as usize, MIB / SECTOR);
+
+    // The pages lie apart and in reverse order.
+    let page = |i: usize| ((pieces - i) * 8192) as u64;
+    let parts: Vec<_> = (0..pieces).map(|i| (page(i), 4096)).collect();
+    let read = guest.put_parts(0, READ, 1, &parts);
+    guest.notify();
+    work(&channel, &mut volume, &mut guest);
+    assert_eq!((guest.answers(), guest.status(read)), (1, 0));
+    assert_eq!(guest.answer(0), (0, (pieces * 4096) as u32 + 1));
+    for i in 0..pieces {
+        let data = &drive.lock().unwrap().data[SECTOR + i * 4096..][..4096];
+        assert_eq!(guest.data(page(i), 4096), data, "piece {i}");
+    }
+    // One request to the disk is enough.
+    assert_eq!(drive.lock().unwrap().events, [Start("read"), End("read")]);
+
+    for i in 0..pieces {
+        guest.set_data(page(i), &[i as u8 + 1; 4096]);
+    }
+    let write = guest.put_parts(0, WRITE, 9, &parts);
+    guest.notify();
+    work(&channel, &mut volume, &mut guest);
+    assert_eq!((guest.answers(), guest.status(write)), (2, 0));
+    let expected: Vec<u8> = (0..pieces).flat_map(|i| [i as u8 + 1; 4096]).collect();
+    assert_eq!(drive.lock().unwrap().data[9 * SECTOR..][..expected.len()], expected);
+}
+
+#[test]
+fn a_guest_from_an_old_snapshot_keeps_its_features() {
+    let channel = ApBlkChannel::new();
+    let (mut state, ram, sent) = Guest::new(proxy(&channel, MIB)).snapshot();
+    let mut guest = Guest::new(proxy(&channel, MIB));
+    guest.restore(&state, &ram, sent);
+    assert_eq!((guest.read32(0x010) & 1 << 2, guest.read32(0x10C)), (1 << 2, 62));
+    // The older kernel did not offer the number of pieces.
+    state.feat_lo &= !(1 << 2);
+    guest.restore(&state, &ram, sent);
+    assert_eq!((guest.read32(0x010), guest.read32(0x10C)), (1 << 9, 0));
 }
 
 const US: u64 = 1000;

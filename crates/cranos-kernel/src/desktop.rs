@@ -766,11 +766,16 @@ impl DesktopState {
     }
 
     pub fn toggle_layout(&mut self) {
-        self.layout = match self.layout {
+        self.set_layout(match self.layout {
             LayoutMode::Floating => LayoutMode::Tiled,
             LayoutMode::Tiled => LayoutMode::Floating,
-        };
-        self.ws_layouts[self.active_ws as usize] = self.layout;
+        });
+    }
+
+    /// Each window takes the place given by the layout.
+    pub fn set_layout(&mut self, layout: LayoutMode) {
+        self.layout = layout;
+        self.ws_layouts[self.active_ws as usize] = layout;
         self.layout_rev = self.layout_rev.wrapping_add(1);
         self.snap_preview = None;
         self.close_popovers();

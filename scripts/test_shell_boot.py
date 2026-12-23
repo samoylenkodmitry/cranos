@@ -242,21 +242,28 @@ def exercise_desktop(client, log_path, capture):
     dialog(True)
     d.press(tag="dock:files")
     dialog(False)
-    assert "[cranos] Clean teardown and reboot" not in log_path.read_text(errors="replace")
+    assert TEARDOWN not in log_path.read_text(errors="replace")
     print("PASS a restart asks first, and Escape or Cancel stops it", flush=True)
     d.press(tag="bar:control")
     d.press(tag="control:restart")
     point = d.center(d.control(tag="restart:confirm", clickable=True))
-    # The computer can stop before it answers this click.
+    ends(log_path, lambda: d.click(point))
+    print("PASS the confirmed restart ends the desktop", flush=True)
+
+
+TEARDOWN = "[cranos] Clean teardown and reboot"
+
+
+def ends(log_path, confirm):
+    """Run `confirm`. The desktop must end. It can stop before it answers the request."""
     try:
-        d.click(point)
+        confirm()
     except (OSError, HTTPException):
         pass
     end = time.monotonic() + 30
-    while "[cranos] Clean teardown and reboot" not in log_path.read_text(errors="replace"):
+    while TEARDOWN not in log_path.read_text(errors="replace"):
         assert time.monotonic() < end, "the confirmed restart did not start"
         time.sleep(0.05)
-    print("PASS the confirmed restart ends the desktop", flush=True)
 
 
 def exercise_narrow(client, log_path, capture):
@@ -330,6 +337,26 @@ def exercise_narrow(client, log_path, capture):
     print(f"PASS {width}x{height} narrow display dock overflow popover reachable and raises obscured native process", flush=True)
     for item in running:
         app("stop", item)
+
+    # 2. A held Ctrl+Alt+Delete repeats its down event. Only a new press confirms the restart.
+    def chord(action):
+        d.post("/input", dict(type="key", code="Delete", ctrl=True, alt=True, action=action))
+
+    def asked():
+        return bool(d.controls(tag="restart:confirm", reachable=True))
+
+    chord("down")
+    d.control(tag="restart:confirm", reachable=True)
+    for _ in range(5):
+        chord("down")
+        time.sleep(0.05)
+    time.sleep(1)
+    assert asked() and TEARDOWN not in log_path.read_text(errors="replace"), "a held key restarts"
+    chord("up")
+    assert asked(), "the release closes the question"
+    print("PASS a held Ctrl+Alt+Delete asks and does not restart", flush=True)
+    ends(log_path, lambda: chord("down"))
+    print("PASS a second press of Ctrl+Alt+Delete restarts", flush=True)
 
 
 def exercise_two_guests(client, log_path, capture):

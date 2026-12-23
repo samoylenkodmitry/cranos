@@ -761,6 +761,8 @@ img.addEventListener('wheel', e => {
 window.addEventListener('keydown', e => {
   if (e.metaKey) return;
   e.preventDefault();
+  // The page sends each event as a press and a release. A repeat of the restart keys would count as a new press.
+  if (e.repeat && e.key === 'Delete' && e.ctrlKey && e.altKey) return;
   const code = e.key.length === 1 ? e.key : e.key;
   post({type:'key', code, ctrl:e.ctrlKey, alt:e.altKey, shift:e.shiftKey});
 });

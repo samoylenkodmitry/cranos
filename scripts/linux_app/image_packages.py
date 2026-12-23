@@ -36,6 +36,14 @@ def debugfs(image: Path, command: str) -> str:
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
 
+def load(path: Path) -> dict[str, tuple[str, str]]:
+    """Return the list in a text file."""
+    packages = parse(path.read_text(encoding="utf-8"))
+    if not packages:
+        raise ValueError("the package list of the image is broken")
+    return packages
+
+
 def read(image: Path) -> dict[str, tuple[str, str]] | None:
     """Return the list in an ext4 image, or None for an image without a list."""
     names = [line.split("/")[5] for line in debugfs(image, "ls -p /").splitlines() if line.count("/") > 5]
@@ -70,16 +78,19 @@ def plan(installed, programs: list[str], package: str, source: str, add: bool):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=Path)
+    parser.add_argument("image", type=Path, help="the installed image, or its list with --list")
     parser.add_argument("package")
     parser.add_argument("source", choices=SOURCES)
     parser.add_argument("programs", nargs="*")
     parser.add_argument("--add", action="store_true")
+    parser.add_argument("--list", action="store_true",
+                        help="the kernel read the list, because this guest cannot reach the image")
     args = parser.parse_args()
     try:
         # A new container replaces the image of an entry that the user removed.
         used = args.programs or args.add
-        installed = read(args.image) if used and args.image.is_file() else None
+        source = load if args.list else read
+        installed = source(args.image) if used and args.image.is_file() else None
         packages = plan(installed, args.programs, args.package, args.source, args.add)
     except (ValueError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

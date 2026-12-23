@@ -123,7 +123,9 @@ pub fn focus_on_press(key: impl PartialEq + core::hash::Hash + 'static, focus: i
 /// Clipboard and app list of the guest window in its title bar.
 #[composable(no_skip)]
 fn GuestControls(surface: Option<u64>, shared: &Rc<RefCell<UiShared>>) {
-    if let Some(binding) = crate::live_window::active_binding() {
+    // Another session can be active before this title bar draws again.
+    let binding = crate::live_window::active_binding().filter(|binding| Some(binding.surface) == surface);
+    if let Some(binding) = binding {
         let clip = crate::clipboard::ui_snapshot(Some(binding));
         let (needs, shown) = (clip.focused_needs_approval, clip.current_gen);
         let shared = Rc::clone(shared);

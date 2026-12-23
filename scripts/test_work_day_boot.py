@@ -23,7 +23,7 @@ import tempfile
 import time
 
 from audio_capture import RATE, level, tail
-from day_steps import NO_ANSWER, NotRun, Page, Steps, connect, folder_support, wait_for
+from day_steps import NO_ANSWER, NotRun, Page, Steps, connect, folder_support, program_blocks, wait_for
 from linux_guest import surfaces
 from make_usb_image import build_image
 from test_disk_faults_boot import Monitor
@@ -440,10 +440,10 @@ def day(p, record):
         entry = next((e for e in p.catalog() if e["program"] == "mounted"), None)
         if not entry:
             raise NotRun("needs --image with the test programs")
-        surface = p.start(entry)
-        found = re.search(r"REPORT mount=\[(.*)\]", p.log.read_text(errors="replace"))
-        p.end(surface)
-        assert found and found[1] == NOTE.strip(), found and found[1]
+        p.start(entry)
+        p.key("F5")  # CranOS logs the output of a session only at its end.
+        found = wait_for("report", lambda: re.search(r"REPORT mount=\[(.*)\]", p.log.read_text(errors="replace")), 30)
+        assert found[1] == NOTE.strip(), found[1]
     with steps("sound of the browser during file saves", needs=page):
         steps.ready()
         p.front()
@@ -516,11 +516,13 @@ def hurt(p, browser, home):
             raise NotRun("needs --image with the test programs")
         return found[0]
 
-    with steps("close a program that does not answer"):
-        surface = p.start(test_program("refuses"))
+    with steps("close a program that hangs and start it again"):
+        entry = test_program("refuses")
+        surface = p.start(entry)
         p.said = []
         p.text("Keep me")
-        time.sleep(1)
+        wait_for("typed text", lambda: program_blocks(d)[0] == 7, 10)
+        p.key("F6")
         d.press(tag="window:close", owner="desktop:guest")
         time.sleep(0.5)
         steps.picture("after the click")
@@ -531,8 +533,18 @@ def hurt(p, browser, home):
             p.message()
             time.sleep(0.2)
         steps.note(f"it ended after {time.monotonic() - at:.1f} s, question: {asked}, messages: {p.said}")
-        if not asked and not p.said:
+        surface = p.start(entry)
+        typed = program_blocks(d)[0]
+        p.text("!")
+        time.sleep(2)
+        steps.picture("the second start")
+        now = program_blocks(d)[0]
+        steps.note(f"characters after the second start: {typed}, after one more key: {now}")
+        if typed and now == typed:
+            steps.fault("a program that hangs comes back hanging after Close and a new start")
+        elif not typed and not asked and not p.said:
             steps.fault("CranOS ends a program that did not answer and says nothing about lost work")
+        p.end(surface)
     with steps("a guest that dies tells the person"):
         p.said = []
         surface = p.start(test_program("crash"))

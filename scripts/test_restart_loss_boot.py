@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time
 
-from day_steps import NO_ANSWER, Page, Picture, Steps, connect, folder_support, wait_for
+from day_steps import NO_ANSWER, Page, Steps, connect, folder_support, program_blocks, wait_for
 from linux_guest import start_entry, surfaces
 from make_guest_volume import create
 from make_usb_image import build_image
@@ -48,7 +48,6 @@ PROGRAMS = {
 }
 WORK = "It's 5 o'clock: \"A+B\" ~50% (done)?!"
 CHANGED = "Changed on the desktop after the close"
-BLUE, GREEN, YELLOW = (0x20, 0x60, 0xC0), (0x20, 0x80, 0x40), (0xE0, 0xC0, 0x20)
 READY = "[CRANOS_READY]"
 KEPT = {"save30": "kept", "save5": "kept", "save1": "kept", "work": WORK}
 
@@ -144,19 +143,8 @@ class Session:
         wait_for("session in front", lambda: d.get("/vm/window")["surface_id"] == surface)
         d.post("/desktop", dict(action="open", app="guest", surface_id=surface, x=264, y=72, w=1120, h=735))
 
-    def view(self):
-        found = self.desktop.controls(tag="guest:view")
-        if not found:
-            raise LookupError("no guest picture on the desktop")
-        return tuple(round(found[0][key]) for key in ("x", "y", "w", "h"))
-
     def blocks(self):
-        """Count the typed characters and the saved files, and see if the program reads its keys."""
-        x, y, width, height = self.view()
-        picture = Picture(self.desktop.client.get("/screen.bmp?scale=1", timeout=45)[0])
-        return (picture.blocks(y + round(68 * height / 700), x, width, BLUE),
-                picture.blocks(y + round(116 * height / 700), x, width, GREEN),
-                picture.blocks(y + round(176 * height / 700), x, width, YELLOW))
+        return program_blocks(self.desktop)
 
     def type(self, text):
         before = self.blocks()[0]

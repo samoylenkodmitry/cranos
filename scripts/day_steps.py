@@ -248,6 +248,20 @@ def decode(picture, left, top, width, height):
     return state
 
 
+BLUE, GREEN, YELLOW = (0x20, 0x60, 0xC0), (0x20, 0x80, 0x40), (0xE0, 0xC0, 0x20)
+
+
+def program_blocks(desktop):
+    """Read the window of test_unsaved.c: typed characters, saved files, and 1 if it reads its keys."""
+    found = desktop.controls(tag="guest:view")
+    if not found:
+        raise LookupError("no guest picture on the desktop")
+    x, y, width, height = (round(found[0][key]) for key in ("x", "y", "w", "h"))
+    picture = Picture(desktop.client.get("/screen.bmp?scale=1", timeout=45)[0])
+    return tuple(picture.blocks(y + round(row * height / 700), x, width, color)
+                 for row, color in ((68, BLUE), (116, GREEN), (176, YELLOW)))
+
+
 class Page:
     """The test page in a browser window that is on the screen."""
 

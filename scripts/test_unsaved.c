@@ -9,7 +9,7 @@
 // can also keep the memory of the program. The next start then shows the same window. The key F3
 // prints the line with the text from the memory. The key F4 saves the text like an editor does. The
 // key F5 ends the display of the session. CranOS logs the output of a session with an error only, and a
-// session goes on without its program.
+// session goes on without its program. After the key F6 the program hangs.
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
@@ -148,6 +148,9 @@ int main(int argc, char **argv) {
                     report("same", text);
                 else if (key == XK_F5)
                     return end_session();
+                else if (key == XK_F6)
+                    for (;;)
+                        pause();
                 else if (key == XK_F4 && !save("work", text, len, 0))
                     return 8;
                 else if (count == 1 && typed[0] >= ' ' && typed[0] < 127 && len + 1 < sizeof(text))

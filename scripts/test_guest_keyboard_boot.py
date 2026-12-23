@@ -24,6 +24,8 @@ from test_task_boot import probe
 sys.path.insert(0, str(HERE / "linux_app"))
 from build import build_compositor  # noqa: E402
 
+SERVER = "--socket twins-0 &\n"
+
 
 class Guest(Keyboard):
     def open(self, entry):
@@ -151,7 +153,9 @@ def main():
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "linux_app/x11.c",
                         "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
         start, cfg = tmp / "letters.sh", tmp / "LINUX.CFG"
-        start.write_text(START.replace("{arguments}", "typing"))
+        assert SERVER in START
+        start.write_text(START.replace("{arguments}", "typing").replace(
+            SERVER, SERVER + "echo $! >/tmp/cranos-wl.pid\n"))
         cfg.write_text("desktop letters Letters\n")
         monitor = tmp / "monitor"
 

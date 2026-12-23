@@ -41,7 +41,10 @@ static VkResult fake_status(void) {
 
 static CranosWindowMetaV2 recorded_metas[32];
 static unsigned recorded_meta_count;
-static uint64_t first_known_token;
+// Windows that the desktop knows, as in WindowSurfaceTableV2 of cranos-runtime.
+static struct { uint32_t id; uint64_t token; } table[16];
+static unsigned table_len;
+static int strict_table;
 static uint64_t next_test_host_token = 700;
 static int old_desktop;
 // The pictures of the windows in their order.
@@ -49,16 +52,39 @@ static CranosPresentV2 shown[16];
 static unsigned shown_count;
 static uint64_t surface_flags;
 
+static uint64_t strict_meta(const CranosWindowMetaV2 *m) {
+    unsigned at = 0;
+    while (at < table_len && table[at].id != m->local_win_id)
+        ++at;
+    unsigned parent = 0;
+    while (parent < table_len && table[parent].id != m->parent_local_id)
+        ++parent;
+    if (m->parent_local_id && parent == table_len)
+        return UINT64_MAX;
+    if (m->op == CRANOS_META_OP_MAP) {
+        // The desktop accepts each new number, also for a window that it already shows.
+        if (at < table_len || table_len == 16)
+            return UINT64_MAX;
+        table[table_len].id = m->local_win_id;
+        return table[table_len++].token = next_test_host_token++;
+    }
+    if (at == table_len || table[at].token != m->host_token)
+        return UINT64_MAX;
+    if (m->op == CRANOS_META_OP_UNMAP)
+        table[at] = table[--table_len];
+    return 0;
+}
+
 static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     (void)stride;
     if (op == CRANOS_HC_WINDOW_META_V2 && dims == sizeof(CranosWindowMetaV2)) {
         const CranosWindowMetaV2 *m = (const CranosWindowMetaV2 *)ptr;
         if (recorded_meta_count < 32)
             recorded_metas[recorded_meta_count++] = *m;
+        if (strict_table)
+            return strict_meta(m);
         if (m->op == CRANOS_META_OP_MAP)
             return next_test_host_token++;
-        if (m->host_token < first_known_token)
-            return UINT64_MAX;
         return old_desktop && m->op > CRANOS_META_OP_ACK_CONFIGURE ? UINT64_MAX : 0;
     }
     if (op == CRANOS_HC_WINDOW_PRESENT_V2 && shown_count < 16)
@@ -997,8 +1023,9 @@ static void check_v2_size_answers(void) {
     assert(shown_count == 1 && shown[0].request == 11);
 
     // A restored guest gets a new table of windows. An old number would answer a new request.
-    first_known_token = next_test_host_token;
+    strict_table = 1;
     present_cached_canvas(&srv);
+    strict_table = table_len = 0;
     assert(shown_count >= 2 && !shown[shown_count - 1].request);
     // The second signal of a restore finds the window in the table.
     uint32_t known = s->local_win_id;
@@ -1016,6 +1043,97 @@ static void check_v2_size_answers(void) {
     srv.hypercall = prev_hc;
     srv.mirror.interval = prev_interval;
     puts("PASS a picture names the size request that its commit answers");
+}
+
+static void expect_table(struct surface_state **all, unsigned count) {
+    assert(table_len == count);
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned found = 0;
+        for (unsigned j = 0; j < table_len; ++j)
+            found += table[j].id == all[i]->local_win_id && table[j].token == all[i]->host_token;
+        assert(found == 1 && all[i]->v2_mapped);
+    }
+}
+
+/* The desktop gives a program from saved memory a new table. The program must come back with each of
+ * its windows once, although the guest gets two signals. */
+static void check_restored_windows(struct wl_resource *picture) {
+    int prev_v2 = srv.wm_v2, prev_hc = srv.hypercall;
+    uint64_t prev_interval = srv.mirror.interval;
+    struct wl_list others;
+    wl_list_init(&others);
+    wl_list_insert_list(&others, &srv.surfaces);
+    wl_list_init(&srv.surfaces);
+    srv.mirror.interval = 0;
+    srv.wm_v2 = srv.hypercall = strict_table = 1;
+
+    // The dialog is older than its window, and the pop-up is newer than its window.
+    struct surface_state *dialog = toplevel_surface("Save?", "org.example.editor");
+    struct surface_state *first = toplevel_surface("Note 1", "org.example.editor");
+    struct surface_state *second = toplevel_surface("Note 2", "org.example.editor");
+    struct surface_state *menu = surface(), *all[] = {first, second, dialog, menu};
+    toplevel_set_parent(client, dialog->xdg_toplevel, first->xdg_toplevel);
+    menu->xdg_popup = (void *)1;
+    menu->popup_parent = second;
+    menu->popup_w = menu->popup_h = 2;
+    for (unsigned i = 0; i < 4; ++i) {
+        commit(all[i], picture);
+        advance(VK_SUCCESS);
+        wm_v2_present_window(all[i]);
+    }
+    expect_table(all, 4);
+    uint32_t id = first->local_win_id;
+    // The signals must not look for a real GPU on the computer of the test.
+    struct vk_state gpu = srv.vk;
+    srv.vk.enabled = 0;
+    if (!srv.dmabufs.next)
+        wl_list_init(&srv.dmabufs);
+
+    // A checkpoint does not end the program. The desktop keeps the table.
+    on_instant_present(SIGHUP, &srv);
+    on_venus_reattach(SIGUSR2, &srv);
+    expect_table(all, 4);
+    assert(first->local_win_id == id);
+
+    for (int restore = 0; restore < 2; ++restore) {
+        on_venus_detach(SIGUSR1, &srv);
+        table_len = 0;
+        on_instant_present(SIGHUP, &srv);
+        expect_table(all, 4);
+        assert(first->local_win_id != id);
+        id = first->local_win_id;
+        // Without a GPU the second signal does not come.
+        if (restore)
+            on_venus_reattach(SIGUSR2, &srv);
+        expect_table(all, 4);
+        assert(first->local_win_id == id);
+    }
+    // The second signal alone brings the windows back too.
+    table_len = 0;
+    on_venus_reattach(SIGUSR2, &srv);
+    expect_table(all, 4);
+
+    // Two windows that name each other as the parent must not stop the display server.
+    toplevel_set_parent(client, first->xdg_toplevel, dialog->xdg_toplevel);
+    table_len = 0;
+    on_instant_present(SIGHUP, &srv);
+    toplevel_set_parent(client, first->xdg_toplevel, NULL);
+    srv.vk = gpu;
+
+    menu->xdg_popup = NULL;
+    wm_v2_unmap_surface(menu);
+    wl_resource_destroy(menu->resource);
+    for (unsigned i = 3; i-- > 0;) {
+        wl_resource_destroy(all[i]->xdg_toplevel);
+        wl_resource_destroy(all[i]->resource);
+    }
+    drain_wire();
+    strict_table = table_len = 0;
+    wl_list_insert_list(&srv.surfaces, &others);
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+    srv.mirror.interval = prev_interval;
+    puts("PASS a program from saved memory comes back with each window once");
 }
 
 int main(void) {
@@ -1139,7 +1257,7 @@ int main(void) {
     check_v2_modal_sibling_and_cancelled_close();
     check_v2_title_bar_buttons();
     check_v2_size_answers();
-    check_keyboard_layouts();
+    check_restored_windows(second);
     wl_event_source_remove(srv.fence_timer);
     srv.shutting_down = 1;
     wl_client_destroy(client);

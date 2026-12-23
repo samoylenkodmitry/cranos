@@ -4,7 +4,8 @@
 The guest runs the display server of the Linux bundle and a small client. Both need no
 GPU. The test selects a window by its ID, clicks the real control of this window and
 proves with the title of the other window that the other window still takes input. It
-runs on Linux with KVM, a C compiler, wayland-scanner and debugfs."""
+runs on Linux with KVM, a C compiler, wayland-scanner and debugfs. The X11
+bridge needs the development files for X11, Xtst and Xdamage."""
 import argparse
 from pathlib import Path
 import shutil
@@ -326,11 +327,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cranos-twins-") as directory:
         tmp = Path(directory)
         server, client = build_compositor(tmp), build_client(tmp)
+        # An older bundle ends the session when the last client exits. The current
+        # session script keeps it alive through the control FIFO created by x11.
+        bridge = tmp / "x11"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed",
+                        HERE / "linux_app/x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
+                       check=True)
         start = tmp / "twins.sh"
         start.write_text(START)
         image = tmp / "desktop.img"
         shutil.copyfile(args.bundle / "desktop.img", image)
         add_files(image, {
+            "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
             "/wl_headless": server, "/twins": client, "/apps/twins.sh": start,
             **libraries(server, ("libwayland-server.so", "libvulkan.so")),
         })

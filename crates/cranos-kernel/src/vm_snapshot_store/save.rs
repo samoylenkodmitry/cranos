@@ -58,6 +58,9 @@ struct Job {
     work: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 }
 
+/// A drive without an answer does not hold a restart longer.
+const RESTART_WAIT_NS: u64 = 60_000_000_000;
+
 /// The first job runs. The other ones wait.
 static JOBS: SpinMutex<VecDeque<Job>> = SpinMutex::new(VecDeque::new());
 static BEGAN_NS: AtomicU64 = AtomicU64::new(0);
@@ -126,6 +129,14 @@ pub fn cancel(key: &str) {
         DONE_MIB.store(0, Ordering::Relaxed);
     }
     jobs.retain(|job| job.key != key);
+}
+
+/// Completes all jobs before a restart. The computer restarts also when the drive does not answer.
+pub fn finish() {
+    let limit = now_nanos().saturating_add(RESTART_WAIT_NS);
+    while step() && now_nanos() < limit {
+        core::hint::spin_loop();
+    }
 }
 
 /// Ends all jobs. These programs start fresh after a restart.

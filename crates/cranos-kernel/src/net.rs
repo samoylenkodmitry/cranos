@@ -5686,6 +5686,7 @@ pub fn poll() {
         }
         crate::interactive::checkpoint();
         kprintln!("[net] Executing remote KVM reboot request...");
+        crate::vm_snapshot_store::save::finish();
         cpu::reboot();
     }
 }

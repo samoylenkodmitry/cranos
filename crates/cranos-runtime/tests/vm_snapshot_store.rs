@@ -599,6 +599,12 @@ fn a_restart_sees_each_copy_until_it_is_on_the_disk() {
         }
     }
     assert_eq!(last, 0);
+    start("one", 4);
+    start("two", 5);
+    save::finish();
+    assert!(names().is_empty());
+    power_cut(|_, _| false);
+    assert_eq!((load("one"), load("two")), (Some(4), Some(5)));
     start("three", 3);
     pass();
     save::abandon();

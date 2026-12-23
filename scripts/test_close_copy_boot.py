@@ -6,7 +6,8 @@ shows the picture and mixes the sound, so a long pause of it stops everything. T
 longest pause with GET /desktop/pause. The program checks all its memory after each start.
 
 1. Close the program. Start it again while its memory is on the way to the disk, then after that.
-2. Boot again. The program goes on. Cut the power while its memory is on the way to the disk.
+   Restart during the last copy.
+2. The program goes on after the boot. Cut the power while its memory is on the way to the disk.
 3. Boot again. The program goes on with its whole memory or starts new.
 4. Give CranOS little memory. Close the program and start another one at once. The first one must go on.
 With --store 0 the disk has no place for the memory, and CranOS has little memory from the start. The
@@ -184,7 +185,11 @@ def first_boot(session, limit, store):
     report = same(again, report)
     print("PASS a start after the copy goes on with the same memory", flush=True)
     session.close("first", surface, limit)
-    session.wait_saved(limit)
+    left = [(copy["done_mib"], copy["total_mib"]) for copy in session.saving()]
+    assert left, "no copy is on its way"
+    session.desktop.post("/reboot", {})
+    wait_for("restart", lambda: "[reboot] DMA quiesced" in session.text(), 60)
+    print(f"  a restart with {left} MiB on the disk", flush=True)
     return report
 
 
@@ -196,7 +201,7 @@ def second_boot(session, limit, report):
     assert pause < limit, f"the desktop stood still for {pause:.0f} ms"
     surface, again = session.start("first")
     report = same(again, report)
-    print("PASS the program goes on after a restart", flush=True)
+    print("PASS the program goes on after a restart during its copy", flush=True)
     session.close("first", surface, limit)
     wait_for("half of the copy", lambda: any(c["done_mib"] * 2 > c["total_mib"] for c in session.saving()), 30, 0)
     print("  the power fails in the middle of the copy", flush=True)

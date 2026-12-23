@@ -4085,6 +4085,7 @@ fn kernel_main(
                         interactive::checkpoint();
                         hda::stop();
                         power::restore_auto_fans();
+                        vm_snapshot_store::save::finish();
                         cpu::reboot();
                     }
                     cranos_boot_info::watchdog::WatchdogDeadline::Remaining(left) => {
@@ -6495,6 +6496,7 @@ fn kernel_main(
                     if session.take().is_some() {
                         mem::release_model_arena();
                     }
+                    vm_snapshot_store::save::finish();
                     cpu::reboot();
                 }
             }

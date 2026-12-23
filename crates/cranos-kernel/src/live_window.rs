@@ -16,6 +16,8 @@ use cranos_runtime::focus_contract::{
     resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
 use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayouts};
+use cranos_runtime::guest_request::{Link, link_page};
+use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::surface::{BUTTON, Binding, CTL, Channel, FOCUS, MOTION, RESIZE, WHEEL};
@@ -210,6 +212,35 @@ pub const OPEN_INBOX_DIRECT_PATH_SENTINEL: u32 = u32::MAX;
 enum OpenInboxItem {
     Copied { name: String, bytes: Vec<u8> },
     DirectPath(String),
+    Link(String),
+}
+
+/// The last click or key of the person in a guest. The window can close before the guest answers,
+/// so this keeps the number of its program.
+#[derive(Clone, Copy)]
+pub struct PersonInput {
+    pub at_ns: u64,
+    pub launch_id: u32,
+}
+
+/// Returns the last click or key of the person in this guest.
+pub fn last_person_input(id: Binding) -> Option<PersonInput> {
+    windows().find(id)?.person_input
+}
+
+/// Names a program of a running guest. The name comes from the desktop. The guest cannot change it.
+pub fn trusted_label(id: Binding, launch_id: u32) -> String {
+    let session = {
+        let slot = windows();
+        slot.items.iter().find(|w| w.channel.id == id).and_then(|w| match w.app {
+            Some(app) => catalog().get(app).map(|e| e.label.clone()),
+            None => w.shared_title.clone(),
+        })
+    };
+    crate::zygote_bridge::app_label_for_launch(id, launch_id)
+        .or_else(|| crate::win_agent_host::app_label_for_launch(id, launch_id))
+        .or(session)
+        .unwrap_or_else(|| String::from("A program"))
 }
 
 /// Polls the live open-file inbox for `id`, marking this surface as inbox-capable and
@@ -221,10 +252,89 @@ pub fn poll_open_inbox_meta(id: Binding, caps: u64) -> Option<(String, u32)> {
     if (caps & 1) != 0 {
         w.live_grants_supported = true;
     }
-    w.open_inbox.front().map(|item| match item {
+    w.links_supported = (caps & 2) != 0;
+    if w.kept_open.as_ref().is_some_and(|open| !open.is_awake()) {
+        return None;
+    }
+    let item = w.open_inbox.front_mut()?;
+    if !w.links_supported
+        && let OpenInboxItem::Link(address) = item
+    {
+        // An older guest takes no links. Its browser can open a page with the link.
+        let page = link_page(&Link::parse(address).ok()?);
+        *item = OpenInboxItem::Copied { name: "link.html".into(), bytes: page.into_bytes() };
+    }
+    let found = match item {
         OpenInboxItem::Copied { name, bytes } => (name.clone(), bytes.len() as u32),
+        OpenInboxItem::DirectPath(_) if caps & 1 == 0 => return None,
         OpenInboxItem::DirectPath(path) => (path.clone(), OPEN_INBOX_DIRECT_PATH_SENTINEL),
-    })
+        OpenInboxItem::Link(address) => (String::from("@link"), address.len() as u32),
+    };
+    w.kept_open = None;
+    Some(found)
+}
+
+/// Gives an item to a program that comes back from its kept memory. The item waits in the inbox until
+/// the guest runs again. `path` is the place of a granted file in the guest.
+pub fn expect_kept_open(id: Binding, handoff: &crate::svm::OpenHandoff, path: &str) {
+    use crate::svm::OpenHandoff;
+    let item = match handoff {
+        OpenHandoff::LiveGrant { .. } => OpenInboxItem::DirectPath(path.into()),
+        OpenHandoff::Link(address) => OpenInboxItem::Link(address.clone()),
+        OpenHandoff::CopiedFile(_, bytes) => {
+            OpenInboxItem::Copied { name: file_name(path).into(), bytes: bytes.clone() }
+        }
+    };
+    if let Some(w) = windows().find(id) {
+        w.kept_open = Some(kept_open_of(&item));
+        w.open_inbox.push_front(item);
+    }
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn kept_open_of(item: &OpenInboxItem) -> KeptOpen {
+    match item {
+        OpenInboxItem::Copied { name, .. } => KeptOpen::file(name),
+        OpenInboxItem::DirectPath(path) => KeptOpen::file(file_name(path)),
+        OpenInboxItem::Link(_) => KeptOpen::address(),
+    }
+}
+
+/// The program starts again without its kept memory. The new start gets the item itself. Later items
+/// wait for the new guest.
+pub fn forget_kept_open(id: Binding) {
+    if let Some(w) = windows().find(id)
+        && w.kept_open.take().is_some()
+    {
+        w.open_inbox.pop_front();
+    }
+}
+
+/// The snapshot helper of a guest asks for work. After a restore it does this when the program and
+/// its display run again.
+pub fn note_snapshot_poll(id: Binding) {
+    if let Some(open) = windows().find(id).and_then(|w| w.kept_open.as_mut()) {
+        open.wake(cpu::now_nanos());
+    }
+}
+
+/// Takes the item back from a program that did not ask for it. Returns the text for the person. The
+/// next item gets the same time, so the person reads about each file.
+pub fn take_lost_open(now_ns: u64) -> Option<String> {
+    let mut slot = windows();
+    let w = slot.items.iter_mut().find(|w| w.kept_open.as_ref().is_some_and(|open| open.is_lost(now_ns)))?;
+    let open = w.kept_open.take()?;
+    w.open_inbox.pop_front();
+    w.kept_open = w.open_inbox.front().map(|item| {
+        let mut next = kept_open_of(item);
+        next.wake(now_ns);
+        next
+    });
+    let program = w.app.and_then(|app| catalog().get(app).map(|e| e.label.clone()));
+    Some(open.lost_text(program.as_deref().unwrap_or("The program")))
 }
 
 /// Reads the next chunk of the head live open-file inbox item for `id`, popping it on completion
@@ -236,9 +346,13 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
         w.open_inbox.pop_front();
         return Some((Vec::new(), true));
     }
-    let OpenInboxItem::Copied { bytes, .. } = w.open_inbox.front()? else {
-        w.open_inbox.pop_front();
-        return Some((Vec::new(), true));
+    let bytes = match w.open_inbox.front()? {
+        OpenInboxItem::Copied { bytes, .. } => bytes.as_slice(),
+        OpenInboxItem::Link(address) => address.as_bytes(),
+        OpenInboxItem::DirectPath(_) => {
+            w.open_inbox.pop_front();
+            return Some((Vec::new(), true));
+        }
     };
     let total = bytes.len();
     if offset >= total {
@@ -254,13 +368,17 @@ pub fn read_open_inbox_chunk(id: Binding, offset: usize, max_len: usize) -> Opti
     Some((chunk, done))
 }
 
-fn push_inbox_item(app_index: usize, require_live_grants: bool, item: OpenInboxItem) -> Result<Binding, OpenInboxItem> {
+fn push_inbox_item(
+    app_index: usize,
+    fits: impl Fn(&Window) -> bool,
+    item: OpenInboxItem,
+) -> Result<Binding, OpenInboxItem> {
     let binding = {
         let mut slot = windows();
         let Some(pos) = slot.items.iter().rposition(|w| {
             w.app == Some(app_index)
                 && w.inbox_supported
-                && (!require_live_grants || w.live_grants_supported)
+                && fits(w)
                 && w.open_inbox.len() < 4
         }) else {
             return Err(item);
@@ -314,7 +432,7 @@ pub fn deliver_open_grant_to_running(
     }
     .ok_or_else(|| String::from("no running live-grant container"))?;
     let grant_path = crate::vfs_ro::add_live_grant(binding, host_path, is_dir)?;
-    match push_inbox_item(app_index, true, OpenInboxItem::DirectPath(grant_path.clone())) {
+    match push_inbox_item(app_index, |w| w.live_grants_supported, OpenInboxItem::DirectPath(grant_path.clone())) {
         Ok(b) => Ok((b, grant_path)),
         Err(_) => Err(String::from("running container closed before delivery")),
     }
@@ -333,7 +451,7 @@ pub fn deliver_open_file_to_running(
     }
     match push_inbox_item(
         app_index,
-        false,
+        |_| true,
         OpenInboxItem::Copied {
             name: String::from(name),
             bytes,
@@ -341,8 +459,14 @@ pub fn deliver_open_file_to_running(
     ) {
         Ok(b) => Ok(b),
         Err(OpenInboxItem::Copied { bytes, .. }) => Err(bytes),
-        Err(OpenInboxItem::DirectPath(_)) => Err(Vec::new()),
+        Err(_) => Err(Vec::new()),
     }
+}
+
+/// Gives an address to a program that already runs. Returns `false` when its guest takes no links
+/// or still has older items to open.
+pub fn deliver_link_to_running(app_index: usize, address: &str) -> bool {
+    push_inbox_item(app_index, |w| w.links_supported, OpenInboxItem::Link(String::from(address))).is_ok()
 }
 
 struct Windows {
@@ -401,6 +525,9 @@ struct Window {
     fixed_fit: cranos_runtime::win_platform::FixedGuestFit,
     pressed_buttons: u8,
     open_inbox: VecDeque<OpenInboxItem>,
+    kept_open: Option<KeptOpen>,
+    links_supported: bool,
+    person_input: Option<PersonInput>,
     v2: WindowSurfaceTableV2,
     pending_v2_move: Option<HostWindowId>,
     /// Requests of the programs for the dock or for a new size, the newest last.
@@ -817,6 +944,9 @@ pub fn push_v2_event_by_host_id(
     let mut slot = windows();
     for w in &mut slot.items {
         if w.v2.by_host_id(host_id).is_some() {
+            if kind == BUTTON && b != 0 {
+                w.note_person(Some(host_id));
+            }
             if (kind, a) == (FOCUS, 0) {
                 w.v2_keys.blur();
             }
@@ -1046,6 +1176,21 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
     }
     set_v2_focus(Some(eff));
     Some(eff)
+}
+
+/// Brings the last used window of a program to the front. The program got a file or an address, and
+/// the person wants to see it. Does nothing for a program without a window of its own.
+pub fn raise_program(label: &str) {
+    let last = V2_HOST_WINDOWS
+        .lock()
+        .windows
+        .iter()
+        .rev()
+        .find(|w| matches!(w.kind, WindowKind::Normal) && w.app_label == label)
+        .map(|w| w.host_id);
+    if let Some(host_id) = last {
+        let _ = activate_v2_dock_task(host_id);
+    }
 }
 
 /// Puts `host_id` with its owners and their windows back on the desktop.
@@ -1647,19 +1792,22 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
 
 /// Sends the release of a key to a specific v2 [`HostWindowId`]. The number is from [`GuestKey::id`].
 pub fn release_v2_key(host_id: HostWindowId, key: u32) -> bool {
-    v2_key(host_id, |keys| keys.release(key))
+    v2_key(host_id, false, |keys| keys.release(key))
 }
 
 /// Routes the press of a key directly to v2 window `host_id`.
 pub fn press_v2_key(host_id: HostWindowId, key: &GuestKey) -> bool {
-    v2_key(host_id, |keys| keys.press(key))
+    v2_key(host_id, true, |keys| keys.press(key))
 }
 
-fn v2_key(host_id: HostWindowId, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
+fn v2_key(host_id: HostWindowId, pressed: bool, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
     let mut slot = windows();
     let Some(w) = slot.items.iter_mut().find(|w| w.v2.by_host_id(host_id).is_some()) else {
         return false;
     };
+    if pressed {
+        w.note_person(Some(host_id));
+    }
     let events = change(&mut w.v2_keys);
     w.push_v2_keys(host_id, events);
     drop(slot);
@@ -2449,6 +2597,12 @@ impl Window {
         self.app.is_some() || self.shared_title.is_some()
     }
 
+    /// Remembers a click or a key of the person. `window` is the host window that got it.
+    fn note_person(&mut self, window: Option<HostWindowId>) {
+        let launch_id = window.and_then(|w| self.v2.by_host_id(w)).map_or(0, |w| w.launch_id);
+        self.person_input = Some(PersonInput { at_ns: cpu::now_nanos(), launch_id });
+    }
+
     fn focus(&mut self, focused: bool, now: u64) {
         if self.focused == focused { return; }
         self.focused = focused;
@@ -2878,6 +3032,9 @@ impl Lease {
             fixed_fit: cranos_runtime::win_platform::FixedGuestFit::new(),
             pressed_buttons: 0,
             open_inbox: VecDeque::new(),
+            kept_open: None,
+            links_supported: false,
+            person_input: None,
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,
             pending_v2_state: Vec::new(),
@@ -3169,15 +3326,15 @@ pub fn send_container_ctl(binding: Binding, app_idx_1based: u32, cycle_window: b
 
 /// Sends the press of a key to the guest in front.
 pub fn press_guest_key(d: &DesktopState, key: &GuestKey) -> bool {
-    focused(d) && guest_key(|keys| keys.press(key))
+    focused(d) && guest_key(true, |keys| keys.press(key))
 }
 
 /// Sends the release of a key to the guest in front. The number is from [`GuestKey::id`].
 pub fn release_guest_key(key: u32) -> bool {
-    guest_key(|keys| keys.release(key))
+    guest_key(false, |keys| keys.release(key))
 }
 
-fn guest_key(change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
+fn guest_key(pressed: bool, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
     let mut slot = windows();
     if slot.menu {
         return false;
@@ -3186,6 +3343,9 @@ fn guest_key(change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event>) -> bool {
     let Some(w) = slot.items.last_mut().filter(|w| w.channel.id.instance != 0) else {
         return false;
     };
+    if pressed {
+        w.note_person(None);
+    }
     let (id, now) = (w.channel.id, cpu::now_nanos());
     for (kind, a, b) in change(&mut w.keys) {
         w.channel.push(id, kind, a, b, now);
@@ -3291,6 +3451,9 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
             }
         }
     } else if let Some((btn_code, pressed)) = button {
+        if pressed != 0 {
+            w.note_person(None);
+        }
         w.channel.push(id, BUTTON, btn_code, pressed, now);
     }
     drop(slot);

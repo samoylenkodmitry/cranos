@@ -53,7 +53,9 @@ mod hwids;
 mod idt;
 mod i2c_hid;
 mod input;
+mod guest_requests;
 mod intents;
+mod links;
 mod iommu;
 mod iso9660;
 mod kvm;
@@ -327,6 +329,9 @@ fn route_host_input<H: InteractiveHost>(
                 fb::sync_live_cursor(*cursor_x as u32, *cursor_y as u32);
                 let _ = host.pointer_move(lx, ly);
                 *pointer_dirty = false;
+            }
+            if pressed {
+                links::note_press();
             }
             let dirty = host.pointer_button(btn, pressed);
             RoutedInput::Consumed(dirty)
@@ -4259,7 +4264,7 @@ fn kernel_main(
                     input_triggered_render = true;
                     continue;
                 }
-                if asked {
+                if asked || shared.borrow().desktop.link_question.is_some() {
                     // Only Escape has a meaning here. No other key reaches a program.
                     if key == KeyCode::Escape {
                         let mut s = shared.borrow_mut();
@@ -6058,6 +6063,7 @@ fn kernel_main(
                         s.notify();
                     }
                 }
+                UiAction::OpenLink { question, allow } => links::open(&shared, &question, allow),
                 UiAction::FilesOpenWith { path, target } => {
                     if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {
                         let mut s = shared.borrow_mut();
@@ -6843,6 +6849,8 @@ fn kernel_main(
             &mut hold_static_canvas,
             &mut force_render,
         );
+
+        force_render |= links::poll(&shared) | intents::poll_kept_opens(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

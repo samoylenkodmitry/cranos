@@ -359,6 +359,7 @@ pub struct DesktopState {
     /// Container that was in front when the clipboard opened. The panel sends to this one.
     pub clipboard_target: Option<cranos_runtime::surface::Binding>,
     pub restart_dialog: bool,
+    pub link_question: Option<crate::links::Question>,
     pub dock_overflow_open: bool,
     pub bar_menu: Option<BarMenu>,
     pub choices: Option<ChoiceMenu>,
@@ -443,6 +444,7 @@ impl DesktopState {
             calendar: None,
             clipboard_target: None,
             restart_dialog: false,
+            link_question: None,
             clipboard_open: false,
             dock_overflow_open: false,
             bar_menu: None,
@@ -585,6 +587,7 @@ impl DesktopState {
             || self.power_menu_open
             || self.calendar.is_some()
             || self.restart_dialog
+            || self.link_question.is_some()
             || self.clipboard_open
             || self.dock_overflow_open
             || self.bar_menu.is_some()
@@ -599,6 +602,7 @@ impl DesktopState {
         self.power_menu_open = false;
         self.calendar = None;
         self.restart_dialog = false;
+        self.link_question = None;
         self.clipboard_open = false;
         self.dock_overflow_open = false;
         self.bar_menu = None;

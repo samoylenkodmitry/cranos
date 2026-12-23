@@ -65,11 +65,11 @@ yes new | dd of=new bs=1M count=1 iflag=fullblock oflag=direct conv=notrunc stat
 sleep 7; sync new && sleep 100; exit 3""",
     # The image is on the same disk. The loop reads it without the page cache. The guest did not start
     # `cmp` before the error.
-    "boot": """while dd if=/usr/bin/bash of=/dev/null bs=64k iflag=direct status=none; do :; done &
+    "boot": """while dd if=/usr/bin/bash of=/dev/null bs=64k iflag=direct; do :; done 2>/dev/null &
 n=0
 while [ $n -lt 200 ] && error=$({ yes "$n" | head -c 100000 > "save$n" && sync "save$n"; } 2>&1); do
   n=$((n+1)); sleep 0.1; done
-cmp /dev/null /dev/null && start=ok; sleep 1; kill $! && image=ok
+{ cmp /dev/null /dev/null && start=ok; sleep 1; kill $! && image=ok; } 2>/dev/null
 report "saved=$n start=$start image=$image $error\"""",
 }
 

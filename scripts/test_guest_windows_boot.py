@@ -93,24 +93,31 @@ def wait_windows(d, label, ready, timeout=60):
     return found
 
 
-def headset(d, action, title, label, ready):
-    """Press a button of the menu that CranVR shows in the headset, then wait for its effect.
+def headset(d, press, label, ready):
+    """Send one press from the menu that CranVR shows in the headset, then wait for its effect.
 
-    The desktop fills the lists of this menu only while a headset grant is active. The reply does
-    not tell what the desktop did."""
+    The desktop reads these presses while a headset grant is active. The reply does not tell what
+    the desktop did."""
     d.post("/vr/desktop/grant", {})
     try:
-        end = time.monotonic() + 10
-        while not (found := [
-                button["press"] for page in d.get("/vr/menu")["pages"] for item in page["items"]
-                if item.get("title") == title for button in item.get("buttons", [])
-                if (button.get("press") or {}).get("id") == action]):
-            assert time.monotonic() < end, (action, title, d.get("/vr/menu"))
-            time.sleep(0.05)
-        d.post("/vr/menu/request", found[0])
+        d.post("/vr/menu/request", {"action": "run", **press(d)})
         return wait_windows(d, label, ready)
     finally:
         d.post("/vr/desktop/revoke", {})
+
+
+def focus_button(host):
+    """The "Focus" button of one window in the menu. The menu names the window by its title."""
+    def press(d):
+        title, end = windows(d)[host]["title"], time.monotonic() + 10
+        while not (found := [
+                button["press"] for page in d.get("/vr/menu")["pages"] for item in page["items"]
+                if item.get("title") == title for button in item.get("buttons", [])
+                if (button.get("press") or {}).get("id") == "window.focus"]):
+            assert time.monotonic() < end, (title, d.get("/vr/menu"))
+            time.sleep(0.05)
+        return found[0]
+    return press
 
 
 def own_title_bar(d):
@@ -210,7 +217,7 @@ def own_title_bar(d):
     # A person with a headset chooses the blocked window. The same happens as with the dock.
     button(dialog, 2)
     wait("minimized windows", lambda ws: all(w["minimized"] for w in ws.values()))
-    headset(d, "window.focus", windows(d)[host]["title"], "dialog in the headset",
+    headset(d, focus_button(host), "dialog in the headset",
             lambda ws: ws[dialog]["focused"] and not any(w["minimized"] for w in ws.values()))
     key("a")
     shows(dialog, 4, 1)
@@ -396,13 +403,18 @@ def exercise(client, log_path, capture):
     d.post("/desktop", {"action": "minimize_all"})
     wait("free desktop", lambda ws: all(w["minimized"] for w in ws.values()))
     # A person asks for the running program, not for a window. One window comes back.
-    headset(d, "cranos.focus", "Twins", "one window of the program",
+    def program(d):
+        info = d.get("/vm/window")
+        return {"id": "cranos.focus",
+                "subject": f"binding:{info['instance']}:{info['surface_id']}"}
+
+    headset(d, program, "one window of the program",
             lambda ws: [w["focused"] for w in ws.values() if not w["minimized"]] == [True])
     d.post("/desktop", {"action": "minimize_all"})
     wait("free desktop", lambda ws: all(w["minimized"] for w in ws.values()))
     d.press(tag=f"dock:minimized:window:{gone}")
     wait("restored window", lambda ws: ws[gone]["focused"])
-    headset(d, "window.focus", windows(d)[kept]["title"], "window in the headset",
+    headset(d, focus_button(kept), "window in the headset",
             lambda ws: ws[kept]["focused"] and not ws[kept]["minimized"])
     d.post("/input", {"type": "key", "code": "a"})
     shows(kept, 6, 4, 4)

@@ -244,7 +244,7 @@ jobs:
           "$RUNNER_TEMP/test-audio"
           cc -O2 -Wall -Wextra -Werror scripts/test_tone.c -lasound -lm -o "$RUNNER_TEMP/test-tone"
           python3 -B scripts/test_audio_capture.py
-          python3 -m py_compile scripts/test_audio_guests_boot.py scripts/test_audio_loss_boot.py
+          python3 -m py_compile scripts/test_audio_guests_boot.py scripts/test_audio_loss_boot.py scripts/test_audio_stall_boot.py
           python3 -m py_compile scripts/test_wifi_input_boot.py
           python3 -m py_compile scripts/test_persistent_captures_boot.py
           python3 -m py_compile scripts/test_fastboot_lazy_scan.py

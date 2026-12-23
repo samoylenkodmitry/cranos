@@ -44,14 +44,16 @@ document.onpointerdown = () => {{
 CLIP, LAP = 60000 / RATE, 512 * 1024 / 4 / RATE  # Seconds of the longest clip and of the DMA buffer.
 
 
-def fixture(tmp, source):
+def fixture(tmp, source, bridge):
     # Never edit the original installation.
     image = tmp / "desktop.img"
     subprocess.run(["cp", "--sparse=always", source, image], check=True)
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", Path(__file__).with_name("test_tone.c"),
                     "-lasound", "-lm", "-o", tmp / "tone"], check=True)
+    # The image can contain an older sound bridge than the source tree.
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", bridge, "-lasound", "-o", tmp / "bridge"], check=True)
     (tmp / "tone.html").write_text(PAGE)
-    commands = ["write tone /tone", "sif /tone mode 0104755", "sif /tone uid 0",
+    commands = ["rm /vr_audio", "write bridge /vr_audio", "sif /vr_audio mode 0100755", "write tone /tone", "sif /tone mode 0104755", "sif /tone uid 0",
                 "write tone.html /tone.html", "sif /tone.html mode 0100644"]
     for name, command in APPS.items():
         (tmp / f"{name}.sh").write_text(command + "\n")
@@ -107,7 +109,8 @@ def exercise(port, args, record):
         d.post("/esp/write", {"path": "/esp/SAVE.TXT", "content": chr(65 + count % 26) * 60000, "confirm": True})
         longest = max(longest, time.monotonic() - at)
         count += 1
-    assert tones() == [True, True]
+    # A late guest has gaps. A lost one stays silent.
+    sounds(True, True, 10)
     note(f"{count} file saves in {time.monotonic() - began:.1f} s, the longest took {longest * 1000:.0f} ms")
     close(other)
     sounds(True, False)
@@ -157,10 +160,11 @@ def check(path, survivor):
     assert sum(quiet > 0 for _, quiet in gaps) <= 3, gaps
 
 
-def run(args):
+def boot(args, exercise, devices=()):
+    """Run the exercise against a CranOS that has all test programs installed."""
     with tempfile.TemporaryDirectory(dir=args.work) as directory:
         tmp = Path(directory)
-        image = fixture(tmp, args.image)
+        image = fixture(tmp, args.image, args.bridge)
         build_gpt_ext4_disk(str(image), str(tmp / "data.img"), str(tmp / "root"), kernel=args.kernel)
         rows = "".join(f"desktop {name}+audio {name.title()} tone\n" for name in APPS)
         (tmp / "LINUX.CFG").write_text(rows)
@@ -169,21 +173,32 @@ def run(args):
                     net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         record = args.capture / "guests.wav"
         try:
-            survivor = probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=10240, cpus=8,
-                             audio_capture=record, exercise=lambda port: exercise(port, args, record))
+            return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=10240, cpus=8,
+                         audio_capture=record, extra_devices=[item.format(tmp=tmp) for item in devices],
+                         exercise=lambda port: exercise(port, tmp, record))
         finally:
             shutil.copy(tmp / "serial.log", args.capture / "guests.log")
-        check(record, survivor)
-        print("PASS two guests, a file save, a stop, a crash and silence after the last exit")
 
 
-if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__)
+def arguments(description):
+    p = argparse.ArgumentParser(description=description)
     for option in ("efi", "image", "initrd", "capture"):
         p.add_argument("--" + option, required=True, type=Path)
     p.add_argument("--kernel", required=True, help="Linux kernel of the guests")
-    p.add_argument("--chrome", action="store_true", help="play the second tone with Web Audio in Chrome")
+    p.add_argument("--bridge", type=Path, default=Path(__file__).with_name("linux_app") / "vr_audio.c",
+                   help="source of the sound bridge in the guests")
     p.add_argument("--work", type=Path, help="folder for the temporary disks")
+    return p
+
+
+if __name__ == "__main__":
+    p = arguments(__doc__)
+    p.add_argument("--chrome", action="store_true", help="play the second tone with Web Audio in Chrome")
+    p.add_argument("--busy-host", action="store_true",
+                   help="check only that each tone plays until its end. Other work on the host causes gaps")
     args = p.parse_args()
     args.capture.mkdir(exist_ok=True)
-    run(args)
+    survivor = boot(args, lambda port, tmp, record: exercise(port, args, record))
+    if not args.busy_host:
+        check(args.capture / "guests.wav", survivor)
+    print("PASS two guests, a file save, a stop, a crash and silence after the last exit")

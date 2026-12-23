@@ -16,6 +16,7 @@ use crate::desktop::{
     InputTarget, KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState,
 };
 
+use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::files::bytes_text;
 
 use crate::app_views::{ChatState, ChatView, EditorView, KiwixView, ModelsState, ModelsView, TerminalView, WebView};
@@ -396,9 +397,11 @@ impl core::fmt::Debug for WifiUiState {
 impl WifiUiState {
     pub fn clear_passphrase(&mut self) {
         // Zeroize live bytes before clearing so prior keystrokes do not linger in the buffer.
+        // A deleted letter can stay behind the end of the text, so this covers the whole buffer.
         unsafe {
-            for b in self.passphrase_input.as_bytes_mut() {
-                core::ptr::write_volatile(b, 0);
+            let buffer = self.passphrase_input.as_mut_vec();
+            for at in 0..buffer.capacity() {
+                core::ptr::write_volatile(buffer.as_mut_ptr().add(at), 0);
             }
         }
         self.passphrase_input.clear();
@@ -459,6 +462,8 @@ pub struct UiShared {
     pub usb_hid_count: usize,
     pub perf: PerfMetrics,
     pub caret_visible: bool,
+    /// Cursor of the field that got the last key.
+    pub field: (InputTarget, TextEdit),
     pub desktop: DesktopState,
     pub kiwix: KiwixUiState,
     pub files: crate::files_ui::FilesUiState,
@@ -528,6 +533,7 @@ impl UiShared {
             usb_hid_count,
             perf: PerfMetrics::default(),
             caret_visible: true,
+            field: (InputTarget::None, TextEdit::default()),
             desktop: DesktopState::new(screen_w, screen_h, has_model),
             kiwix: KiwixUiState::new(zim_catalog),
             files: crate::files_ui::FilesUiState::default(),
@@ -723,6 +729,7 @@ pub fn CranosApp(handle: UiHandle) {
         focused_app,
         layout_mode,
         active_input,
+        cursor,
         win_flags,
         ws_w,
         ws_h,
@@ -761,6 +768,7 @@ pub fn CranosApp(handle: UiHandle) {
             s.desktop.focused(),
             s.desktop.layout,
             s.desktop.active_input,
+            s.cursor(),
             flags,
             s.desktop.workspace_w(),
             s.desktop.workspace_h(),
@@ -867,6 +875,8 @@ pub fn CranosApp(handle: UiHandle) {
                             continue;
                         }
                         let is_foc = focused_app == Some(id);
+                        // Only the field that gets the keys has the text cursor.
+                        let typing = move |target| (is_foc && active_input == target).then_some(cursor);
                         let is_max = win_flags[id.index()].2;
                         let subtitle = match id {
                             // The toolbar of the chat names the model.
@@ -941,7 +951,7 @@ pub fn CranosApp(handle: UiHandle) {
                                                 tools_enabled,
                                                 loop_label: loopcd_label,
                                                 sys: sy.clone(),
-                                                typing: is_foc && active_input == InputTarget::ChatDraft,
+                                                cursor: typing(InputTarget::ChatDraft),
                                             },
                                             sc,
                                             Rc::clone(&sh),
@@ -964,7 +974,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     move || {
                                         KiwixView(
                                             kw.clone(),
-                                            is_foc && active_input == InputTarget::KiwixQuery,
+                                            typing(InputTarget::KiwixQuery),
                                             hm,
                                             sc,
                                             Rc::clone(&sh),
@@ -988,7 +998,7 @@ pub fn CranosApp(handle: UiHandle) {
                                         crate::files_ui::FilesView(
                                             fs.clone(),
                                             disks,
-                                            is_foc && active_input == InputTarget::FilesSearch,
+                                            typing(InputTarget::FilesSearch),
                                             hm,
                                             rect.w,
                                             sc_fs_prev,
@@ -1012,8 +1022,8 @@ pub fn CranosApp(handle: UiHandle) {
                                     move || {
                                         EditorView(
                                             ed.clone(),
-                                            is_foc && active_input == InputTarget::EditorName,
-                                            is_foc && active_input == InputTarget::EditorBody,
+                                            typing(InputTarget::EditorName),
+                                            typing(InputTarget::EditorBody),
                                             caret_visible,
                                             hm,
                                             sc,
@@ -1037,7 +1047,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     move || {
                                         WebView(
                                             wb.clone(),
-                                            is_foc && active_input == InputTarget::WebQuery,
+                                            typing(InputTarget::WebQuery),
                                             hm,
                                             sc,
                                             Rc::clone(&sh),
@@ -1082,7 +1092,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 let tr = tri_ws.clone();
                                 let hm = sys_ws.has_model;
                                 let pl = pwr_ws.clone();
-                                let (sys_tab, stor_snap, cont_ed, inst_q, hk_rec, disp_out, virt_disp, wifi_ui, cur_input) = {
+                                let (sys_tab, stor_snap, cont_ed, inst_q, hk_rec, disp_out, virt_disp, wifi_ui) = {
                                     let sh_b = s_ws.borrow();
                                     (
                                         sh_b.system_tab,
@@ -1093,7 +1103,6 @@ pub fn CranosApp(handle: UiHandle) {
                                         sh_b.display_outputs.clone(),
                                         Rc::clone(&sh_b.virtual_displays),
                                         sh_b.wifi.redacted_snapshot(),
-                                        sh_b.desktop.active_input,
                                     )
                                 };
                                 let props = crate::system_ui::SystemViewProps {
@@ -1117,7 +1126,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     wifi_saved: crate::wifi::saved_profiles(),
                                     wifi_ui,
                                     audio: crate::audio::snapshot(),
-                                    active_input: cur_input,
+                                    input: (active_input, cursor),
                                     hotkey_recording_id: hk_rec,
                                 };
                                 let sh = Rc::clone(&s_ws);
@@ -1152,7 +1161,7 @@ pub fn CranosApp(handle: UiHandle) {
                                     move || {
                                         TerminalView(
                                             tm.clone(),
-                                            is_foc && active_input == InputTarget::TerminalCmd,
+                                            typing(InputTarget::TerminalCmd),
                                             sc,
                                             Rc::clone(&sh),
                                         );

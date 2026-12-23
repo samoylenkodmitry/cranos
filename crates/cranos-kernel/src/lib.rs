@@ -38,6 +38,7 @@ mod exfat;
 mod ext4;
 mod fat32;
 mod fb;
+mod fields;
 mod file_claim;
 mod files_ui;
 mod forensics;
@@ -4504,8 +4505,8 @@ fn kernel_main(
                 }
             }
             // The open launcher takes the keys before every window.
-            if let InputEvent::KeyDown { key, ctrl, alt, .. } = ev
-                && launcher::key(&shared, key, ctrl, alt)
+            if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev
+                && launcher::key(&shared, key, shift, ctrl, alt)
             {
                 input_triggered_render = true;
                 continue;
@@ -4585,7 +4586,8 @@ fn kernel_main(
                 }
             }
             let routed = match ev {
-                InputEvent::KeyDown { key, ctrl, alt, .. } if window_reads_key(&ui, &shared.borrow(), key) => {
+                InputEvent::KeyDown { key, shift, ctrl, alt } if window_reads_key(&ui, &shared.borrow(), key) => {
+                    ui.set_modifiers(Modifiers { shift, ctrl, alt, meta: ui.modifiers().meta });
                     RoutedInput::UnhandledKeyDown { key, ctrl, alt }
                 }
                 _ => route_host_input(
@@ -4640,6 +4642,8 @@ fn kernel_main(
                     };
                     let in_triage_text = in_triage && active_input != desktop::InputTarget::None;
                     match key {
+                        // The field with the focus comes first. The page gets Home and End only without one.
+                        _ if fields::key(&shared, key, ui.modifiers().shift, ctrl, alt) => {}
                         KeyCode::F9 => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
                         }
@@ -4723,32 +4727,14 @@ fn kernel_main(
                             }
                         }
                         KeyCode::Up => {
-                            if active_input == desktop::InputTarget::EditorBody {
-                                let mut s = shared.borrow_mut();
-                                s.editor.move_up();
-                                s.caret_visible = true;
-                                s.notify();
-                            } else if files_ui::arrow(&shared, false) {
-                            } else {
+                            if !files_ui::arrow(&shared, false) {
                                 shared.borrow_mut().scroll_by(-90.0);
                             }
                         }
                         KeyCode::Down => {
-                            if active_input == desktop::InputTarget::EditorBody {
-                                let mut s = shared.borrow_mut();
-                                s.editor.move_down();
-                                s.caret_visible = true;
-                                s.notify();
-                            } else if files_ui::arrow(&shared, true) {
-                            } else {
+                            if !files_ui::arrow(&shared, true) {
                                 shared.borrow_mut().scroll_by(90.0);
                             }
-                        }
-                        KeyCode::Tab if active_input == desktop::InputTarget::EditorBody => {
-                            let mut s = shared.borrow_mut();
-                            s.editor.tab();
-                            s.caret_visible = true;
-                            s.notify();
                         }
                         KeyCode::Home => {
                             shared.borrow_mut().scroll_to_top();
@@ -4757,91 +4743,6 @@ fn kernel_main(
                             let focused = shared.borrow().desktop.focused();
                             if let Some(fid) = focused {
                                 shared.borrow_mut().scroll_app_to_end(fid);
-                            }
-                        }
-                        KeyCode::Char(c) if !ctrl => {
-                            let mut s = shared.borrow_mut();
-                            if active_input == desktop::InputTarget::EditorBody {
-                                s.editor.push_char(c);
-                                s.caret_visible = true;
-                                s.notify();
-                            } else {
-                                let buf = match active_input {
-                                    desktop::InputTarget::ChatDraft => Some(&mut s.draft),
-                                    desktop::InputTarget::KiwixQuery => Some(&mut s.kiwix.query),
-                                    desktop::InputTarget::FilesSearch => Some(&mut s.files.search_query),
-                                    desktop::InputTarget::EditorName => Some(&mut s.editor.filename),
-                                    desktop::InputTarget::WebQuery => Some(&mut s.web.query),
-                                    desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
-                                    desktop::InputTarget::WifiSsid => Some(&mut s.wifi.ssid_input),
-                                    desktop::InputTarget::WifiPassphrase => {
-                                        Some(&mut s.wifi.passphrase_input)
-                                    }
-                                    desktop::InputTarget::ContainerLabel => {
-                                        s.container_editor.as_mut().map(|d| &mut d.label)
-                                    }
-                                    desktop::InputTarget::InstallerQuery => {
-                                        Some(&mut s.installer_query)
-                                    }
-                                    desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
-                                };
-                                if active_input == desktop::InputTarget::TerminalCmd {
-                                    if s.terminal.input_overflow
-                                        || s.terminal.input.len().saturating_add(c.len_utf8()) > 2048
-                                    {
-                                        s.terminal.input_overflow = true;
-                                    } else {
-                                        s.terminal.input.push(c);
-                                        s.caret_visible = true;
-                                        s.notify();
-                                    }
-                                } else if let Some(b) = buf
-                                    && b.len().saturating_add(c.len_utf8()) <= 512
-                                {
-                                    b.push(c);
-                                    s.caret_visible = true;
-                                    s.notify();
-                                }
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            let mut s = shared.borrow_mut();
-                            if active_input == desktop::InputTarget::EditorBody {
-                                if s.editor.backspace() {
-                                    s.caret_visible = true;
-                                    s.notify();
-                                }
-                            } else {
-                                let buf = match active_input {
-                                    desktop::InputTarget::ChatDraft => Some(&mut s.draft),
-                                    desktop::InputTarget::KiwixQuery => Some(&mut s.kiwix.query),
-                                    desktop::InputTarget::FilesSearch => Some(&mut s.files.search_query),
-                                    desktop::InputTarget::EditorName => Some(&mut s.editor.filename),
-                                    desktop::InputTarget::WebQuery => Some(&mut s.web.query),
-                                    desktop::InputTarget::TerminalCmd => Some(&mut s.terminal.input),
-                                    desktop::InputTarget::WifiSsid => Some(&mut s.wifi.ssid_input),
-                                    desktop::InputTarget::WifiPassphrase => {
-                                        Some(&mut s.wifi.passphrase_input)
-                                    }
-                                    desktop::InputTarget::ContainerLabel => {
-                                        s.container_editor.as_mut().map(|d| &mut d.label)
-                                    }
-                                    desktop::InputTarget::InstallerQuery => {
-                                        Some(&mut s.installer_query)
-                                    }
-                                    desktop::InputTarget::EditorBody | desktop::InputTarget::None => None,
-                                };
-                                if let Some(b) = buf
-                                    && b.pop().is_some()
-                                {
-                                    if active_input == desktop::InputTarget::TerminalCmd
-                                        && s.terminal.input.is_empty()
-                                    {
-                                        s.terminal.input_overflow = false;
-                                    }
-                                    s.caret_visible = true;
-                                    s.notify();
-                                }
                             }
                         }
                         KeyCode::Enter => match active_input {
@@ -4857,12 +4758,7 @@ fn kernel_main(
                             desktop::InputTarget::FilesSearch => {
                                 shared.borrow_mut().actions.push(UiAction::FilesQuery);
                             }
-                            desktop::InputTarget::EditorBody => {
-                                let mut s = shared.borrow_mut();
-                                s.editor.newline();
-                                s.caret_visible = true;
-                                s.notify();
-                            }
+                            desktop::InputTarget::EditorBody => {}
                             desktop::InputTarget::EditorName => {
                                 shared.borrow_mut().actions.push(UiAction::EditorSave);
                             }
@@ -6199,7 +6095,7 @@ fn kernel_main(
                 UiAction::EditorSave => {
                     let (raw_name, src) = {
                         let s = shared.borrow();
-                        (s.editor.filename.clone(), s.editor.text())
+                        (s.editor.filename.clone(), s.editor.source.clone())
                     };
                     let clean = raw_name.trim().trim_start_matches("/ram/");
                     let target = if clean.is_empty() {
@@ -6237,7 +6133,7 @@ fn kernel_main(
                 UiAction::EditorRun => {
                     let (src, is_asm) = {
                         let s = shared.borrow();
-                        (s.editor.text(), s.editor.is_asm)
+                        (s.editor.source.clone(), s.editor.is_asm)
                     };
                     if is_asm {
                         let joined = sandbox::clean_asm_source(&src);
@@ -6307,7 +6203,7 @@ fn kernel_main(
                             let s = shared.borrow();
                             (
                                 s.editor.filename.clone(),
-                                s.editor.text(),
+                                s.editor.source.clone(),
                                 s.editor.is_asm,
                                 s.editor.last_error.clone(),
                                 s.max_gen_tokens,

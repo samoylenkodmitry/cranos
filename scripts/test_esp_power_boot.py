@@ -27,7 +27,7 @@ FOLDER = "/esp/EFI/BOOT"
 FILE, BACKUP = f"{FOLDER}/POWER.CFG", f"{FOLDER}/POWER.BAK"
 # A power loss can leave clusters without a file. It can also stop between the two copies of the table.
 HARMLESS = re.compile(r"fsck\.fat |Reclaimed|unused cluster|Free cluster summary|Dirty bit|differences between boot"
-                      r"|Not automatically|Leaving filesystem unchanged|files, \d+/\d+ clusters|FATs differ but appear"
+                      r"|Not automatically|Auto-correcting|Leaving filesystem unchanged|files, \d+/\d+ clusters|FATs differ but appear"
                       r"|^\s*$|^  ?(\d+:|\d\) |Automatically|No action)|Using first FAT")
 
 

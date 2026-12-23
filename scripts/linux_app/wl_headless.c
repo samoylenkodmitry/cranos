@@ -2195,6 +2195,9 @@ static void dispatch_button_event(struct server_state *srv, uint32_t btn, uint32
     if (btn < 272 || btn > 279)
         return;
     uint32_t bit = 1U << (btn - 272);
+    // Blur releases held buttons before the physical mouse-up arrives.
+    if (!state && !(srv->pressed_buttons & bit))
+        return;
     if (state)
         srv->pressed_buttons |= bit;
     else

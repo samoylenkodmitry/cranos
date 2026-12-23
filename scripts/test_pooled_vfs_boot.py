@@ -262,10 +262,11 @@ def build_data_disk(
     part_img.unlink()
 
 
-def start_qemu(tmp: Path, esp: Path, disk: Path | str, *, cpus: int, memory_mib: int = 8192, volumes=(), more=()):
+def start_qemu(tmp: Path, esp: Path, disk: Path | str, *, cpus: int, memory_mib: int = 8192, volumes=(), more=(),
+               variables: Path | None = None):
     code, template = ovmf_paths()
     vars_fd = tmp / "vars.fd"
-    shutil.copyfile(template, vars_fd)
+    shutil.copyfile(variables or template, vars_fd)
     log = tmp / "serial.log"
     log.write_text("", encoding="utf-8")
     with socket.socket() as s:

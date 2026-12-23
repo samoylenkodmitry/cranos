@@ -9,7 +9,7 @@ use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
     GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
-    capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible,
+    capture_focused_owner_chain, decide_targeted_window_button,
     is_v2_focus_eligible, purge_v2_session_windows, release_chord, resolve_blocking_modal,
     resolve_global_bar_app_label, resolve_v2_focus_after_sync,
 };

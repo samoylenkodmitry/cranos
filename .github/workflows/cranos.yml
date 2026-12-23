@@ -480,26 +480,26 @@ jobs:
         id: qemu
         run: |
           bash .github/scripts/install-ubuntu.sh qemu-system-x86 ovmf e2fsprogs
+          test -w /dev/kvm || sudo chown "$(id -un)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm || { echo "KVM is not available"; exit 1; }
       - name: Verify task windows, inference and process recovery
         if: matrix.suite == 'desktop'
         run: |
           # The SMP probe can run without these payloads, but CI requires both paths.
           test -s dist/worker.elf
           test -s dist/stalled.elf
+          # Keep explicit TCG coverage for AMD SVM (absent on Intel KVM runners) and single-core icount.
           python3 scripts/test_smp_sync_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
-            --stalled dist/stalled.elf --cpus 2 --min-cores 2
+            --stalled dist/stalled.elf --cpus 2 --min-cores 2 --tcg --require-svm
           python3 scripts/test_task_boot.py
           python3 scripts/test_boot_timing.py --efi dist/cranos.efi --app dist/cadence.elf
+          python3 scripts/test_boot_timing.py --efi dist/cranos.efi --app dist/cadence.elf --tcg --cpus 1
           python3 scripts/test_pci_boot.py --efi dist/cranos.efi
           python3 scripts/test_iommu_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf
           python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
           python3 scripts/test_shell_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
             --capture "$RUNNER_TEMP/shell"
-      - name: Exercise EFI trials, promotion and rollback
-        if: matrix.suite == 'updates'
-        run: |
-          python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel --group updates
       - name: Exercise private files with disposable NVMe storage
         if: matrix.suite == 'storage'
         run: |
@@ -507,8 +507,6 @@ jobs:
             --capture "$RUNNER_TEMP/private"
           python3 scripts/test_shared_boot.py --efi dist/cranos.efi --app dist/private.elf \
             --reader dist/selected.elf --capture "$RUNNER_TEMP/shared"
-          python3 scripts/test_system_config_boot.py --efi dist/cranos.efi
-          python3 scripts/test_intents_boot.py --efi dist/cranos.efi
       - name: Keep the test dialog on a shared storage timeout
         if: failure() && matrix.suite == 'storage'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -517,11 +515,6 @@ jobs:
           path: ${{ runner.temp }}/shared/*-timeout.bmp
           if-no-files-found: ignore
           retention-days: 1
-      # These five boots use their own temporary disks and the same checked EFI.
-      - name: Check EFI compatibility and rejected updates
-        if: matrix.suite == 'workers'
-        run: |
-          python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel --group compatibility
       - name: Expand procedural macros in isolated CranOS workers
         if: matrix.suite == 'workers'
         run: |
@@ -531,8 +524,6 @@ jobs:
             --source tools/native-rustc/macro-worker/examples.rs --out "$RUNNER_TEMP/macro-worker/macro.elf"
           python3 -B scripts/test_macro_worker_boot.py --efi dist/cranos.efi --worker "$RUNNER_TEMP/macro-worker/macro.elf"
       - name: Run the boot tests that need KVM
-        # Keep the audio checks independent of the earlier workers tests.
-        if: >-
-          ${{ !cancelled() && steps.qemu.outcome == 'success' &&
-              contains(fromJSON('["devices", "programs", "toolchain", "workers"]'), matrix.suite) }}
+        # Keep these checks independent of any earlier step in the same suite.
+        if: ${{ !cancelled() && steps.qemu.outcome == 'success' }}
         run: bash .github/scripts/kvm-boot-tests.sh ${{ matrix.suite }}

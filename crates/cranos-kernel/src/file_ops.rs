@@ -444,9 +444,13 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({ "ok": true }))
         }
         "access" => {
-            let places = paths.iter().map(|path| Place::parse(path)).collect::<Result<Vec<_>, _>>()?;
-            let vol = places.first().ok_or("access needs a path")?.vol();
-            let why = closed(vol).or_else(|| refusal(&places));
+            if paths.is_empty() {
+                return Err("access needs a path".into());
+            }
+            let why = match paths.iter().map(|path| Place::parse(path)).collect::<Result<Vec<_>, _>>() {
+                Ok(places) => closed(places[0].vol()).or_else(|| refusal(&places)),
+                Err(why) => Some(why),
+            };
             Ok(serde_json::json!({ "ok": true, "writable": why.is_none(), "reason": why }))
         }
         _ => {

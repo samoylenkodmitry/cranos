@@ -113,6 +113,9 @@ def exercise(port, capture):
     wait(lambda: "files:menu:trash" not in shown(), "Escape does not close the menu")
     for code in ("Delete", "F2"):
         key(code)
+        wait(lambda: shown().get("files:notice", {}).get("label") == access["reason"], f"{code} does not say why nothing happens")
+        key("Escape")
+        wait(lambda: "files:notice" not in shown(), "Escape does not close the message")
     code, reply = client.post_json("/desktop", {"action": "files_change", "op": "trash", "path": path})
     if code == 200:
         change = json.loads(reply)["id"]

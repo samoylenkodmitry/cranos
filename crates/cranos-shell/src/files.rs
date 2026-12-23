@@ -145,15 +145,17 @@ async fn presses(scope: PointerInputScope, on_menu: impl Fn(), on_press: impl Fn
         .await_pointer_event_scope(|events| async move {
             loop {
                 let event = events.await_pointer_event().await;
-                if event.kind != PointerEventKind::Down || event.is_consumed() {
-                    continue;
-                }
-                if event.buttons.contains(PointerButton::Secondary) {
-                    event.consume();
-                    on_menu();
-                } else {
-                    let held = event.modifiers.unwrap_or_default();
-                    on_press(Pick::of(held.ctrl, held.shift));
+                match event.kind {
+                    _ if event.is_consumed() => {}
+                    PointerEventKind::ButtonDown(PointerButton::Secondary) => {
+                        event.consume();
+                        on_menu();
+                    }
+                    PointerEventKind::Down => {
+                        let held = event.modifiers.unwrap_or_default();
+                        on_press(Pick::of(held.ctrl, held.shift));
+                    }
+                    _ => {}
                 }
             }
         })

@@ -982,6 +982,9 @@ fn a_path_names_one_entry() {
     ] {
         assert!(Place::parse(bad).is_err(), "{bad}");
     }
+    for (shown, word) in [("/ram/x", "memory"), ("/esp0/EFI", "starts from"), ("/data0/x", "its own data")] {
+        assert!(Place::parse(shown).unwrap_err().contains(word), "{shown}");
+    }
     assert!(place("vol0:/a").holds(&place("vol0:/A/b")));
     assert!(!place("vol0:/a").holds(&place("vol0:/ab")));
     assert!(!place("vol0:/a").holds(&place("vol1:/a/b")));

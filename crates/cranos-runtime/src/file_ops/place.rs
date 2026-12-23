@@ -2,8 +2,9 @@
 
 use alloc::{format, string::String, vec::Vec};
 
-use super::Fault;
+use super::{Fault, rules};
 use crate::vfs_bridge::{MAX_VFS_PATH_BYTES, STATUS_EACCES, map_guest_vfs_path};
+use crate::volume_path::volume_kind;
 
 /// A file or a folder. The path starts at the root of the volume.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -96,6 +97,10 @@ impl Place {
             Err(STATUS_EACCES) => return Err(Fault::Refused(format!("{} holds a secret of CranOS", self.name()))),
             Err(_) => None,
         };
+        // The service does not hold the memory, the boot volume, the volume of CranOS and a disc image.
+        if target.is_none() && matches!(volume_kind(&full), Some("ram" | "esp" | "data" | "iso")) {
+            return Err(Fault::Refused(rules::closed_place(&self.vol).into()));
+        }
         let same = target.is_some_and(|(vol, path)| vol == self.vol && path.trim_end_matches('/') == self.path.trim_end_matches('/'));
         let last = self.path.chars().next_back();
         if same && !last.is_some_and(char::is_whitespace) {

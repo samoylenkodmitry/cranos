@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Return and Space press a control only while it shows the ring of the keyboard focus.
 
-A click can remove a row. The next row then takes the place of the control that the person clicked.
-A key that repeats the last click would remove the next row too.
+The Tab key gives a control the focus and the ring. A click hides the ring, but the control keeps the
+focus. A key would then press a control that the person cannot see.
 """
 import argparse
 import json
@@ -34,70 +34,71 @@ def exercise(port, capture):
     def key(code, **held):
         d.post("/input", dict(type="key", code=code, **held))
 
-    def settled(start, number):
-        """Wait for this number of rows, then see that it stays."""
-        end = time.monotonic() + 15
-        while len(rows(start)) != number:
-            assert time.monotonic() < end, (start, number, rows(start))
-            time.sleep(0.1)
-        time.sleep(1)
-        assert len(rows(start)) == number, (start, number, rows(start))
+    def page():
+        return [(c["tag"], c["label"], c["selected"], c["toggled"]) for c in d.controls(owner="desktop:system")]
 
-    def click_then_press(start, name):
-        before = rows(start)
-        assert len(before) > 3, before
-        d.press(tag=before[0])
-        settled(start, len(before) - 1)
-        for code in (" ", "Enter"):
-            key(code)
-            settled(start, len(before) - 1)
-        assert rows(start) == before[1:], (before, rows(start))
-        d.screen(name)
+    def open_page():
+        d.post("/desktop", dict(action="open", app="system", x=40, y=30, w=1000, h=640))
+        d.press(tag="settings:shortcuts")
+        wait(lambda: len(rows("shortcut:guest:")) > 2, "the page shows no shortcuts")
+        return page()
 
-    # A list of a panel over the desktop.
-    for text in ("one", "two", "three", "four", "five"):
-        assert d.post("/clipboard", dict(text=text))["ok"]
-    d.press(tag="bar:clipboard")
-    click_then_press("clipboard:delete:", "keys-clipboard")
-    # Tab brings the ring to the next control. Now a key presses it.
-    before = json.dumps(d.get("/clipboard"))
-    for _ in range(12):
-        key("Tab")
-        key("Enter")
-        time.sleep(0.5)
-        if json.dumps(d.get("/clipboard")) != before:
-            break
-    else:
+    def with_ring():
+        """Return presses the control with the ring."""
+        for control in range(1, 9):
+            before = open_page()
+            key("Tab")
+            key("Enter")
+            time.sleep(1)
+            if page() != before:
+                d.screen("keys-ring")
+                return control
         raise AssertionError("Return does not press the control with the ring")
-    key("Escape")
-    print("PASS A key presses only the control with the ring in a panel", flush=True)
 
-    # A list of a window.
-    d.post("/desktop", dict(action="open", app="system", x=40, y=30, w=1000, h=640))
-    d.press(tag="settings:shortcuts")
-    click_then_press("shortcut:remove:", "keys-shortcuts")
-    print("PASS A key does not repeat the last click in a window", flush=True)
+    def without_ring():
+        """Return and Space leave a control alone after a click hid its ring."""
+        for code in ("Enter", " "):
+            for control in range(1, 9):
+                before = open_page()
+                key("Tab")
+                d.press(tag="settings:shortcuts")
+                key(code)
+                time.sleep(1)
+                if page() != before:
+                    d.screen("keys-hidden")
+                    raise AssertionError(f"{code!r} pressed a control without a ring, step {control}")
 
-    # A text field keeps both keys. Return runs the command, so the field is empty again.
-    d.post("/desktop", dict(action="open", app="terminal", x=40, y=30, w=900, h=600))
-    d.press(tag="terminal:command")
-    d.post("/input", dict(type="text", text="two words\n"))
-    wait(lambda: "Type help" in d.control(tag="terminal:command")["label"], "Return does not run the command")
-    wait(lambda: any("two words" in c["label"] for c in d.controls()), "the command has no Space")
-    # So does the field of a small app. Its window belongs to CranOS, and its content does not.
-    app = """fn App() {
-        let name = remember_text_state("");
-        Column(|| { TextField(name); Text("Name: [" + name.text() + "]"); });
-    }"""
-    reply = d.post("/tool", dict(name="compose_app", args=dict(action="run", name="keys", code=app)))
-    assert reply["ok"], reply
-    label = wait(lambda: [c for c in d.controls() if c["label"] == "Name: []"], "the app does not open")[0]
-    # The field stands above the label.
-    d.post("/input", dict(type="mouse", action="click", x=round(label["x"] + 60), y=round(label["y"] - 14)))
-    d.post("/input", dict(type="text", text="two words"))
-    wait(lambda: any(c["label"] == "Name: [two words]" for c in d.controls()), "the app does not get the Space")
-    d.screen("keys-app")
-    print("PASS A text field keeps Return and Space", flush=True)
+    def text_fields():
+        """A text field of CranOS and one of a small app keep both keys."""
+        d.post("/desktop", dict(action="open", app="terminal", x=40, y=30, w=900, h=600))
+        d.press(tag="terminal:command")
+        d.post("/input", dict(type="text", text="two words\n"))
+        # Return runs the command, so the field is empty again.
+        wait(lambda: "Type help" in d.control(tag="terminal:command")["label"], "Return does not run the command")
+        wait(lambda: any("two words" in c["label"] for c in d.controls()), "the command has no Space")
+        app = """fn App() {
+            let name = remember_text_state("");
+            Column(|| { TextField(name); Text("Name: [" + name.text() + "]"); });
+        }"""
+        reply = d.post("/tool", dict(name="compose_app", args=dict(action="run", name="keys", code=app)))
+        assert reply["ok"], reply
+        label = wait(lambda: [c for c in d.controls() if c["label"] == "Name: []"], "the app does not open")[0]
+        # The field stands above the label.
+        d.post("/input", dict(type="mouse", action="click", x=round(label["x"] + 60), y=round(label["y"] - 14)))
+        d.post("/input", dict(type="text", text="two words"))
+        wait(lambda: any(c["label"] == "Name: [two words]" for c in d.controls()), "the app does not get the Space")
+        d.screen("keys-app")
+
+    failed = []
+    for part in (without_ring, with_ring, text_fields):
+        try:
+            part()
+            print(f"PASS {part.__doc__}", flush=True)
+        except AssertionError as error:
+            failed.append(part.__name__)
+            print(f"  FAILED {part.__doc__} {str(error)[:600]}", flush=True)
+            d.screen(f"failed-{part.__name__}")
+    assert not failed, failed
 
 
 def main():

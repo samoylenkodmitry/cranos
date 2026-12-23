@@ -506,7 +506,8 @@ def stay_responsive(f, disk):
     assert slowest < 0.5, slowest
     disk.delay = 0
     f.wait(lambda: "many" not in f.rows(), "the folder stays", 60)
-    disk.delay = 0.05
+    # A request of the disk takes longer than a question of this test, so Stop comes in time.
+    disk.delay = 0.5
     change = f.begin("empty_trash", "vol0:/", confirm=True)
     f.wait(lambda: f.state(change).get("done", 0) > 3, "the Trash does not get smaller", 60)
     f.ask("stop")

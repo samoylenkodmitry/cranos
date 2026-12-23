@@ -53,6 +53,10 @@ pub const OP_STATFS: u16 = 14;
 pub const OP_FSYNC: u16 = 15;
 pub const OP_UTIMENS: u16 = 16;
 pub const OP_FALLOCATE: u16 = 17;
+/// Only the desktop sends this request. A new complete file becomes the document in one step.
+pub const OP_REPLACE: u16 = 19;
+/// `OP_REPLACE`: the old content gets the name of the new file. The answer is 1 when it has it.
+pub const REPLACE_KEEP_OLD: u32 = 1;
 /// Service-internal opcode instructing `storage-service` to `sync()` and cleanly `umount` all volumes.
 pub const OP_SYNC_UNMOUNT: u16 = 250;
 

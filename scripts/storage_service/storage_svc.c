@@ -55,6 +55,7 @@
 #define OP_FSYNC        15U
 #define OP_UTIMENS      16U
 #define OP_FALLOCATE    17U
+#define OP_REPLACE      19U
 #define OP_SYNC_UNMOUNT 250U
 
 #define FLAG_IS_DIR     (1U << 0)
@@ -63,6 +64,10 @@
 
 #define GUEST_BASE_FEATURE "guest-base-v1"
 #define FOLDER_OWNER_FEATURE "folder-owner-v1"
+#define REPLACE_FEATURE "replace-v1"
+
+/* OP_REPLACE: the old content gets the name of the new file. */
+#define REPLACE_KEEP_OLD 1U
 
 #define MAX_PARTS 16
 
@@ -260,12 +265,58 @@ static void take_folder_owner(const struct place *p) {
         fprintf(stderr, "[storage-svc] a new entry stays with root: %s\n", strerror(errno));
 }
 
+/* Gives the document `to` the complete content of the file `from`. The document has its old or its
+ * new content at every moment, also after a power loss. It keeps its owner and its permissions.
+ * `*kept` tells if the old content now has the name of `from`. Returns 0 or an errno. */
+static int replace_document(const struct place *from, const struct place *to, int keep_old, int *kept) {
+    *kept = 0;
+    int fd = open_place(from, O_RDONLY, 0);
+    if (fd < 0) return errno;
+    struct stat file, old;
+    int error = 0;
+    if (fstat(fd, &file) != 0) {
+        error = errno;
+    } else if (!S_ISREG(file.st_mode)) {
+        error = EINVAL;
+    } else if (fstatat(to->dir, to->name, &old, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(old.st_mode)) {
+            error = EINVAL;
+        } else {
+            /* FAT and NTFS volumes keep no owner. */
+            int owner = fchown(fd, old.st_uid, old.st_gid);
+            if (owner != 0 && errno != EPERM && errno != EOPNOTSUPP && errno != EINVAL) error = errno;
+            if (error == 0 && fchmod(fd, old.st_mode & 07777) != 0 && errno != EPERM && errno != EOPNOTSUPP)
+                error = errno;
+        }
+    } else if (errno != ENOENT) {
+        error = errno;
+    } else {
+        keep_old = 0;
+    }
+    /* A full disk can show only now. The new name must not come before the content. */
+    if (error == 0 && fsync(fd) != 0) error = errno;
+    close(fd);
+    if (error != 0) return error;
+    if (keep_old && renameat2(from->dir, from->name, to->dir, to->name, RENAME_EXCHANGE) == 0) {
+        *kept = 1;
+    } else if (renameat2(from->dir, from->name, to->dir, to->name, 0) != 0) {
+        return errno;
+    }
+    int folder = openat(to->dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (folder >= 0) {
+        if (fsync(folder) != 0 && errno != EINVAL) error = errno;
+        close(folder);
+    }
+    return error;
+}
+
 static void mount_all_leased_partitions(char *report, size_t report_cap) {
     mkdir("/srv", 0755);
     mkdir(STORAGE_ROOT, 0755);
     /* The kernel reads what this service can do: requests of guests stay in their folder, and a
-     * new entry gets the owner of its folder. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n", GUEST_BASE_FEATURE, FOLDER_OWNER_FEATURE);
+     * new entry gets the owner of its folder. The service can replace a document in one step. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+                                   FOLDER_OWNER_FEATURE, REPLACE_FEATURE);
 
     DIR *d = opendir("/sys/block");
     if (!d) return;
@@ -609,7 +660,9 @@ static int handle_rpc(uint8_t *buf) {
         write_reply_hdr(buf, op, error ? errno_to_status(error) : 0, 0, 0, names, 0, 0);
         return 1; /* request clean exit after sending reply */
     }
+    case OP_REPLACE:
     case OP_RENAME: {
+        uint64_t answer = 0;
         if (aux0 == 0 || aux0 >= pay_len) {
             write_reply_hdr(buf, op, -EINVAL, 0, 0, 0, 0, 0);
             return 0;
@@ -618,12 +671,20 @@ static int handle_rpc(uint8_t *buf) {
         if (status == 0) {
             status = find_place(pay + aux0, pay_len - aux0, base >> 16, &to);
             if (status == 0) {
-                if (renameat2(from.dir, from.name, to.dir, to.name, arg1) != 0) status = errno_to_status(errno);
+                if (op == OP_REPLACE) {
+                    int kept = 0;
+                    int error = from.guest && to.guest
+                        ? replace_document(&from, &to, (arg1 & REPLACE_KEEP_OLD) != 0, &kept) : EINVAL;
+                    if (error != 0) status = errno_to_status(error);
+                    answer = (uint64_t)kept;
+                } else if (renameat2(from.dir, from.name, to.dir, to.name, arg1) != 0) {
+                    status = errno_to_status(errno);
+                }
                 leave_place(&to);
             }
             leave_place(&from);
         }
-        write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
+        write_reply_hdr(buf, op, (int16_t)status, answer, 0, 0, 0, 0);
         return 0;
     }
     case OP_WRITE:

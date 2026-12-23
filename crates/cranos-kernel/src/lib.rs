@@ -52,6 +52,7 @@ mod input;
 mod guest_requests;
 mod intents;
 mod links;
+mod documents;
 mod iommu;
 mod iso9660;
 mod kvm;
@@ -6797,7 +6798,7 @@ fn kernel_main(
             &mut force_render,
         );
 
-        force_render |= links::poll(&shared);
+        force_render |= links::poll(&shared) | documents::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();

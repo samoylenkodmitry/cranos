@@ -151,6 +151,26 @@ pub fn dispatch_open(
     explicit_target: Option<IntentTarget>,
     shared: &Rc<RefCell<UiShared>>,
 ) -> Result<DispatchOutcome, String> {
+    dispatch(path, explicit_verb, explicit_target, shared, false)
+}
+
+/// Opens a file that waited for the storage service.
+pub fn dispatch_after_wait(
+    path: &str,
+    verb: Option<IntentVerb>,
+    target: IntentTarget,
+    shared: &Rc<RefCell<UiShared>>,
+) -> Result<DispatchOutcome, String> {
+    dispatch(path, verb, Some(target), shared, true)
+}
+
+fn dispatch(
+    path: &str,
+    explicit_verb: Option<IntentVerb>,
+    explicit_target: Option<IntentTarget>,
+    shared: &Rc<RefCell<UiShared>>,
+    waited: bool,
+) -> Result<DispatchOutcome, String> {
     let p = path.trim();
     if p.is_empty() || p.split('/').any(|seg| seg == "..") {
         return Err(String::from("invalid file path"));
@@ -266,12 +286,29 @@ pub fn dispatch_open(
                 ));
             }
             let is_dir = res.media == MediaType::Directory;
-            let host_grantable = parse_host_path(p).is_ok();
+            let host_target = parse_host_path(p).ok();
+            let host_grantable = host_target.is_some();
+            let access = match host_target {
+                Some(host) if res.media.is_document() => documents::access(entry, &host, waited),
+                _ => Access::Read(""),
+            };
+            if let Access::Wait = access {
+                documents::open_later(p, explicit_verb, target.clone())?;
+                let mut s = shared.borrow_mut();
+                s.files.status = String::from("The volume starts. The file opens in a moment.");
+                s.notify();
+                return Ok(DispatchOutcome { resolution: res, target, detail: format!("{p} opens when the volume is ready") });
+            }
+            let grant = PendingGrant {
+                host_path: String::from(p),
+                is_dir,
+                change: matches!(access, Access::Change),
+            };
             // 1. Prefer live zero-copy VFS grant delivery to an already-running container
             //    (unlimited file size + full directory trees, zero bytes copied).
             if host_grantable
                 && let Ok((_binding, grant_path)) =
-                    live_window::deliver_open_grant_to_running(idx, p, is_dir)
+                    live_window::deliver_open_grant_to_running(idx, &grant)
             {
                 live_window::raise_program(&entry.label);
                 let mut s = shared.borrow_mut();
@@ -286,7 +323,7 @@ pub fn dispatch_open(
             {
                 // 2. Cold-launch a VFS-capable container with an initial zero-copy live grant.
                 let temporary = system_config::default_temporary(entry);
-                let launch = tools::start_guest_with_grant(Some(idx), temporary, String::from(p), is_dir);
+                let launch = tools::start_guest_with_grant(Some(idx), temporary, grant);
                 if let Some(err) = launch.strip_prefix("error: ") {
                     return Err(String::from(err));
                 }

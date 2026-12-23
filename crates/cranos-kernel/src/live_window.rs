@@ -335,8 +335,7 @@ fn push_inbox_item(
 /// an already-running grant-capable container for `app_index` (works for any file size and directories).
 pub fn deliver_open_grant_to_running(
     app_index: usize,
-    host_path: &str,
-    is_dir: bool,
+    grant: &crate::vfs_ro::PendingGrant,
 ) -> Result<(Binding, String), String> {
     let binding = {
         let slot = windows();
@@ -352,7 +351,7 @@ pub fn deliver_open_grant_to_running(
             .map(|w| w.channel.id)
     }
     .ok_or_else(|| String::from("no running live-grant container"))?;
-    let grant_path = crate::vfs_ro::add_live_grant(binding, host_path, is_dir)?;
+    let grant_path = crate::vfs_ro::add_live_grant(binding, grant)?;
     match push_inbox_item(app_index, |w| w.live_grants_supported, OpenInboxItem::DirectPath(grant_path.clone())) {
         Ok(b) => Ok((b, grant_path)),
         Err(_) => Err(String::from("running container closed before delivery")),

@@ -164,6 +164,29 @@ impl MediaType {
         None
     }
 
+    /// Returns `true` for a file that people change in a program: text, office documents and images.
+    /// A program gets every other file only for reading.
+    pub const fn is_document(self) -> bool {
+        matches!(
+            self,
+            Self::PlainText
+                | Self::SourceCode
+                | Self::Markdown
+                | Self::Html
+                | Self::ImagePng
+                | Self::ImageJpeg
+                | Self::ImageBmp
+                | Self::ImageWebp
+                | Self::ImageGif
+                | Self::ImageSvg
+                | Self::Pdf
+                | Self::TextDocument
+                | Self::Spreadsheet
+                | Self::Presentation
+                | Self::Ebook
+        )
+    }
+
     pub fn mime(self) -> &'static str {
         match self {
             Self::PlainText => "text/plain",

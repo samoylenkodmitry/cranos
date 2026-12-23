@@ -857,11 +857,15 @@ pub fn begin_last_eject() {
 /// Returns the state of the disks for [`cranos_runtime::session_end`].
 pub fn poll_last_eject() -> Disks {
     let generation = ACTIVE_GEN.load(Ordering::Acquire);
+    let saves_home = crate::guest_volume::is_closing();
     let mut guard = LAST_EJECT.lock();
     let Some(eject) = guard.as_mut() else {
-        return if generation == 0 { Disks::Clean } else { Disks::InUse };
+        return if generation == 0 && !saves_home { Disks::Clean } else { Disks::InUse };
     };
     if generation == 0 {
+        if saves_home {
+            return Disks::Saving;
+        }
         return eject.fault.clone().map_or(Disks::Clean, Disks::Failed);
     }
     if eject.generation != generation {

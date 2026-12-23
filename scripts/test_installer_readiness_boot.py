@@ -11,6 +11,11 @@ Boot 2: No LINUX.CFG, GPT ext4 disk containing /cranos/pkgbuilder.img with names
   - Verifies auto-discovery (builder_available=true, auto_discovered=true, names=true, list=true,
     aur=false, venus=false, builder_notice=null), Official package (firefox) unblocked, AUR package
     (keepassxc-git) blocked upfront with an AUR reason and disabled Install button.
+
+Boot 3: A builder with the AUR marker and a container with two programs.
+  - An AUR package starts with a new container, also after a choice for another package. It joins the
+    container only after a question with the names of both programs. "Use a New Container" takes the
+    choice back.
 """
 import argparse
 import json
@@ -195,6 +200,62 @@ def exercise_autodiscovered_no_aur(port: int):
     print("PASS auto-discovered builder boot: capabilities probed, Official unblocked, AUR blocked", flush=True)
 
 
+def choose_container(d: Desktop, name: str):
+    press_in_settings(d, "installer:target")
+    rows = wait(lambda: [c for c in d.controls(clickable=True) if c["tag"].startswith("choice:")], "no list of containers")
+    found = [c for c in rows if c["label"] == name]
+    assert len(found) == 1, (name, [c["label"] for c in rows])
+    d.click(d.center(found[0]))
+    wait(lambda: name in d.control(tag="installer:target")["label"], f"{name} was not chosen")
+
+
+def exercise_container_choice(port: int):
+    d = Desktop(CranosClient("127.0.0.1", port), None)
+
+    def status():
+        return d.get("/apps/install/status")
+
+    def target():
+        return status()["options"]["target_container"]
+
+    open_installer(d)
+    press_in_settings(d, "installer:get:vlc")
+    wait_selected(d, "vlc")
+    choose_container(d, "Firefox Container")
+    container = target()
+    assert container, status()
+    press_in_settings(d, "installer:get:gimp")
+    wait_selected(d, "gimp")
+    assert target() == container, "an Arch package lost the choice"
+
+    # The author of an AUR package can change each program of the image.
+    press_in_settings(d, "installer:get:keepassxc-git")
+    wait_selected(d, "keepassxc-git")
+    assert target() is None, "an AUR package keeps the container of the package before"
+    assert "New container" in d.control(tag="installer:target")["label"]
+
+    def ask():
+        choose_container(d, "Firefox Container")
+        press_in_settings(d, "installer:install")
+        wait(lambda: status()["options"]["asks_target"], "no question")
+        text = "keepassxc-git from the AUR can change Firefox and KeePassXC. Install into Firefox Container?"
+        wait(lambda: d.controls(label=text), lambda: ("no text", [c["label"] for c in d.controls()]))
+        assert status()["installing"] is None and not d.controls(tag="installer:install"), status()
+
+    ask()
+    press_in_settings(d, "installer:new")
+    wait(lambda: d.controls(tag="installer:install"), "the question stays")
+    assert target() is None and not status()["options"]["asks_target"], status()
+
+    # This computer has no storage service, so the start of the install ends with an error.
+    ask()
+    press_in_settings(d, "installer:into")
+    message = wait(lambda: [c["label"] for c in d.controls(window="__toast") if c["label"] not in ("", "CranOS")],
+                   "the second click did not start the install")
+    assert not status()["options"]["asks_target"] and status()["installing"] is None, status()
+    print(f"PASS container choice: new for the AUR, question, both answers. Start: {message}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--efi", type=Path, required=True)
@@ -233,6 +294,31 @@ def main():
             net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3",
         )
         probe(b2, esp2, model_disk=disk2, exercise=exercise_autodiscovered_no_aur)
+
+        # Boot 3: two programs of one image. The image itself is not needed before an install.
+        b3 = tmp / "choice"
+        b3.mkdir()
+        pkgbuilder_img = b3 / "pkgbuilder.img"
+        build_minimal_pkgbuilder_img(
+            pkgbuilder_img, ("cran-install-names-v1", "cran-install-list-v1", "cran-install-aur-v1"))
+        disk3 = b3 / "data.img"
+        build_gpt_ext4_disk(str(pkgbuilder_img), str(disk3), str(b3 / "stage"))
+        cfg = b3 / "LINUX.CFG"
+        cfg.write_text(
+            "pkgbuilder pkgbuilder+web+ram=8192+vcpus=4 Arch Package Builder\n"
+            "pkg_firefox firefox Firefox\n"
+            "pkg_firefox keepassxc KeePassXC\n",
+            encoding="utf-8",
+        )
+        esp3 = b3 / "esp.img"
+        build_image(
+            str(args.efi),
+            str(esp3),
+            None,
+            extra_esp_files=[("LINUX.CFG", str(cfg))],
+            net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3",
+        )
+        probe(b3, esp3, model_disk=disk3, exercise=exercise_container_choice)
 
     print("INSTALLER_READINESS_PASS", flush=True)
 

@@ -523,3 +523,70 @@ impl<T> InstallLifecycle<T> {
         }
     }
 }
+
+/// The container of the next install. A new container is the default, so a package joins a container
+/// only after a choice of the person for this package.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TargetChoice {
+    container: Option<String>,
+    asks: bool,
+}
+
+impl TargetChoice {
+    pub const fn new() -> Self {
+        Self { container: None, asks: false }
+    }
+
+    /// The identifier of a container, or nothing for a new one.
+    pub fn container(&self) -> Option<&str> {
+        self.container.as_deref()
+    }
+
+    /// True while the page shows the question about a package from the AUR.
+    pub fn asks(&self) -> bool {
+        self.asks
+    }
+
+    pub fn choose(&mut self, container: Option<String>) {
+        *self = Self { container, asks: false };
+    }
+
+    /// The person or a search selected another package. A package from the AUR runs the code of its
+    /// author, so it starts again with a new container.
+    pub fn package_selected(&mut self, aur: bool) {
+        self.asks = false;
+        if aur {
+            self.container = None;
+        }
+    }
+
+    /// An install ended with a success, a failure or a cancel.
+    pub fn install_ended(&mut self) {
+        *self = Self::new();
+    }
+
+    /// A click on the install button. Returns true when the install can start. A package from the AUR
+    /// needs a second click for a container that exists. `confirmed`: the click was on the button of
+    /// the question. A fast second click on the first button confirms nothing.
+    pub fn install_pressed(&mut self, aur: bool, confirmed: bool) -> bool {
+        let starts = !aur || self.container.is_none() || (confirmed && self.asks);
+        self.asks = !starts;
+        starts
+    }
+}
+
+/// The question before a package from the AUR joins a container. `programs`: the programs that use
+/// the image of the container.
+pub fn aur_question(package: &str, programs: &[&str], container: &str) -> String {
+    const SHOWN: usize = 3;
+    let mut names: Vec<String> = programs.iter().take(SHOWN).map(|name| String::from(*name)).collect();
+    if programs.len() > SHOWN {
+        names.push(format!("{} more", programs.len() - SHOWN));
+    }
+    let names = match names.split_last() {
+        None => String::from("every program in this container"),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    };
+    format!("{package} from the AUR can change {names}. Install into {container}?")
+}

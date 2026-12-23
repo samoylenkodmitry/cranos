@@ -21,8 +21,8 @@ use cranos_runtime::app_model::{
 };
 use cranos_runtime::installer::{
     BuilderCapabilities, BuilderPresence, CancelDecision, ExitDecision, InstallLifecycle,
-    InstallStage, display_disk_path, pack_progress, package_list_has_aur,
-    parse_builder_progress_line, unpack_progress,
+    InstallStage, TargetChoice, aur_question, display_disk_path, pack_progress,
+    package_list_has_aur, parse_builder_progress_line, unpack_progress,
 };
 use cranos_runtime::linux_app::{
     InstalledEntry, format_catalog, install_folder, is_install_folder, package_app, package_image,
@@ -138,6 +138,8 @@ pub struct InstallerSnapshot {
     pub results: Vec<PackageSearchHit>,
     pub selected_pkg: Option<String>,
     pub target_container: Option<String>,
+    /// The page shows [`target_question`].
+    pub asks_target: bool,
     pub web: bool,
     pub gpu: bool,
     pub audio: bool,
@@ -179,7 +181,7 @@ struct TargetProbeResult {
 
 struct InstallerState {
     search: DesktopSearchState<PackageSearchHit, PackageSource>,
-    target_container: Option<String>,
+    target: TargetChoice,
     web: bool,
     gpu: bool,
     audio: bool,
@@ -190,6 +192,14 @@ struct InstallerState {
     builder_cache: Option<(BuilderProbeKey, BuilderCapabilities)>,
     target_cache: Option<(TargetProbeKey, TargetProbeResult)>,
     last_ui_tick: (u64, u8, u16, u64),
+}
+
+impl InstallerState {
+    /// The choice of the container belongs to one package.
+    fn package_selected(&mut self) {
+        let aur = matches!(self.search.selected, Some((_, PackageSource::Aur)));
+        self.target.package_selected(aur);
+    }
 }
 
 /// An install from the start of the builder guest to the entry in the catalog.
@@ -281,7 +291,7 @@ pub fn observe_builder_serial_line(job_id: u64, line: &[u8]) {
 
 static STATE: SpinMutex<InstallerState> = SpinMutex::new(InstallerState {
     search: DesktopSearchState::new(),
-    target_container: None,
+    target: TargetChoice::new(),
     web: true,
     gpu: true,
     audio: true,
@@ -567,7 +577,7 @@ pub fn snapshot() -> InstallerSnapshot {
     let now_ns = crate::cpu::now_nanos();
     let (selected, target_container) = {
         let st = STATE.lock();
-        (st.search.selected.clone(), st.target_container.clone())
+        (st.search.selected.clone(), st.target.container().map(String::from))
     };
     let install_block_reason = compute_install_block_reason(
         &builder_caps,
@@ -600,7 +610,8 @@ pub fn snapshot() -> InstallerSnapshot {
         error: st.search.error.clone(),
         results,
         selected_pkg: st.search.selected.as_ref().map(|(name, _)| name.clone()),
-        target_container: st.target_container.clone(),
+        target_container: st.target.container().map(String::from),
+        asks_target: st.target.asks(),
         web: st.web,
         gpu: st.gpu,
         audio: st.audio,
@@ -616,12 +627,10 @@ pub fn snapshot() -> InstallerSnapshot {
 }
 
 pub fn select_package(name: &str, source: PackageSource) {
-    STATE
-        .lock()
-        .search
-        .select(name, source, featured_packages, |h, n, s| {
-            h.name == n && h.source == s
-        });
+    let mut st = STATE.lock();
+    if st.search.select(name, source, featured_packages, |h, n, s| h.name == n && h.source == s) {
+        st.package_selected();
+    }
 }
 
 /// Tells the user what an install into `target` changes.
@@ -654,7 +663,7 @@ pub fn target_note(target: &ContainerProfile, profiles: &[ContainerProfile]) -> 
 
 pub fn set_target_container(profile_id: Option<String>) {
     let mut st = STATE.lock();
-    st.target_container = profile_id;
+    st.target.choose(profile_id);
 }
 
 pub fn toggle_option(opt: &str) {
@@ -669,13 +678,33 @@ pub fn toggle_option(opt: &str) {
     }
 }
 
-pub fn selected_options() -> Option<InstallOptions> {
+/// The question about a package from the AUR that joins the container `target`.
+pub fn target_question(package: &str, target: &ContainerProfile) -> String {
+    let catalog = live_window::catalog();
+    let programs: Vec<&str> = catalog.iter().filter(|e| e.image() == target.image).map(|e| e.label.as_str()).collect();
+    aur_question(package, &programs, &target.label)
+}
+
+/// Installs the selected package. Returns the message for the person, or nothing when the page asks
+/// about the container first. See [`TargetChoice::install_pressed`].
+pub fn install_selected(confirmed: bool) -> Option<String> {
+    let Some(opts) = selected_options() else {
+        return Some(String::from("Select an Arch or AUR package first."));
+    };
+    if !STATE.lock().target.install_pressed(opts.source == PackageSource::Aur, confirmed) {
+        return None;
+    }
+    let (Ok(message) | Err(message)) = start_install(opts);
+    Some(message)
+}
+
+fn selected_options() -> Option<InstallOptions> {
     let st = STATE.lock();
     let (pkg, source) = st.search.selected.as_ref()?;
     Some(InstallOptions {
         package: pkg.clone(),
         source: *source,
-        target_container: st.target_container.clone(),
+        target_container: st.target.container().map(String::from),
         web: st.web,
         gpu: st.gpu,
         audio: st.audio,
@@ -809,12 +838,10 @@ pub fn finish_search(
     hits: Vec<PackageSearchHit>,
     errors: Vec<String>,
 ) -> Option<Result<Vec<PackageSearchHit>, String>> {
-    STATE
-        .lock()
-        .search
-        .finish(search_gen, query, hits, errors, |h| {
-            (h.name.clone(), h.source)
-        })
+    let mut st = STATE.lock();
+    let found = st.search.finish(search_gen, query, hits, errors, |h| (h.name.clone(), h.source))?;
+    st.package_selected();
+    Some(found)
 }
 
 fn find_pkgbuilder_entry() -> Option<cranos_runtime::linux_app::Entry> {
@@ -1131,6 +1158,7 @@ pub fn poll_install_completion() -> Option<String> {
             let msg = format!("Cancelled install of '{package}'");
             let mut st = STATE.lock();
             let _ = st.lifecycle.finish_cleanup(job_id);
+            st.target.install_ended();
             st.target_cache = None;
             st.search.error = None;
             st.search.status = msg.clone();
@@ -1141,6 +1169,7 @@ pub fn poll_install_completion() -> Option<String> {
             remove_install_folders(&payload.out_vol);
             let mut st = STATE.lock();
             let _ = st.lifecycle.finish_cleanup(job_id);
+            st.target.install_ended();
             st.target_cache = None;
             let msg = match result {
                 Ok(msg) => {
@@ -1351,6 +1380,7 @@ fn format_snapshot_json(s: &InstallerSnapshot) -> String {
         "install_block_reason": s.install_block_reason,
         "options": {
             "target_container": s.target_container,
+            "asks_target": s.asks_target,
             "web": s.web,
             "gpu": s.gpu,
             "audio": s.audio,

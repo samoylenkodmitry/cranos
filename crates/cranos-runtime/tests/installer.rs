@@ -3,8 +3,8 @@ use std::rc::Rc;
 use cranos_runtime::image_lease::ImageLeases;
 use cranos_runtime::installer::{
     BuilderCapabilities, BuilderPresence, CancelDecision, ExitDecision, InstallLifecycle,
-    InstallStage, format_elapsed, pack_progress, package_list_has_aur, parse_builder_progress_line,
-    parse_job_id_str, unpack_progress,
+    InstallStage, TargetChoice, aur_question, format_elapsed, pack_progress, package_list_has_aur,
+    parse_builder_progress_line, parse_job_id_str, unpack_progress,
 };
 
 #[test]
@@ -295,4 +295,69 @@ fn cancel_job_id_decimal_string_parser_preserves_full_u64_and_rejects_bad_values
     ] {
         assert!(parse_job_id_str(bad).is_err(), "should reject {bad:?}");
     }
+}
+
+#[test]
+fn choice_of_a_container_ends_with_the_install() {
+    let mut target = TargetChoice::new();
+    target.choose(Some(String::from("firefox")));
+    // Another package from the repositories of Arch keeps the choice until the install.
+    target.package_selected(false);
+    assert_eq!(target.container(), Some("firefox"));
+    assert!(target.install_pressed(false, false));
+    assert_eq!(target.container(), Some("firefox"));
+    target.install_ended();
+    assert_eq!(target, TargetChoice::new());
+}
+
+#[test]
+fn package_from_the_aur_starts_with_a_new_container() {
+    let mut target = TargetChoice::new();
+    target.choose(Some(String::from("firefox")));
+    target.package_selected(true);
+    assert_eq!(target.container(), None);
+    // A new container has no other programs, so there is no question.
+    assert!(target.install_pressed(true, false));
+    assert!(!target.asks());
+}
+
+#[test]
+fn package_from_the_aur_joins_a_container_only_after_the_question() {
+    let mut target = TargetChoice::new();
+    target.package_selected(true);
+    target.choose(Some(String::from("firefox")));
+    // The button of the question does not exist yet.
+    assert!(!target.install_pressed(true, true));
+    assert!(target.asks());
+    // A double click on the first button does not answer the question.
+    assert!(!target.install_pressed(true, false));
+    assert!(target.asks());
+    assert!(target.install_pressed(true, true));
+    assert!(!target.asks());
+
+    // Another container or another package takes the question away.
+    for change in [
+        |target: &mut TargetChoice| target.choose(Some(String::from("office"))),
+        |target: &mut TargetChoice| target.choose(None),
+        |target: &mut TargetChoice| target.package_selected(false),
+        |target: &mut TargetChoice| target.install_ended(),
+    ] {
+        target.choose(Some(String::from("firefox")));
+        assert!(!target.install_pressed(true, false));
+        change(&mut target);
+        assert!(!target.asks());
+    }
+}
+
+#[test]
+fn question_names_the_programs_of_the_container() {
+    let ask = |programs: &[&str]| aur_question("google-chrome", programs, "Firefox Container");
+    assert_eq!(
+        ask(&["Firefox", "KeePassXC"]),
+        "google-chrome from the AUR can change Firefox and KeePassXC. Install into Firefox Container?"
+    );
+    assert!(ask(&["Firefox"]).contains("change Firefox. Install"));
+    assert!(ask(&["A", "B", "C"]).contains("change A, B and C. Install"));
+    assert!(ask(&["A", "B", "C", "D", "E"]).contains("change A, B, C and 2 more. Install"));
+    assert!(ask(&[]).contains("change every program in this container. Install"));
 }

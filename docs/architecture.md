@@ -204,6 +204,9 @@ flowchart LR
 - **Battery**: The menu bar and Control Center show the battery of a laptop. CranOS warns at 10 and at 5 percent. The [reader](../crates/cranos-runtime/src/battery.rs) finds the registers by their names in the ACPI tables. It only reads them.
   - CranOS knows the names of Clevo laptops. A computer without these names shows no battery.
   - The [boot test](../scripts/test_battery_boot.py) gives QEMU an ACPI table with a battery in memory.
+- **Brightness**: Control Center has a slider for the brightness of a laptop display. The brightness keys do the same. The [mailbox](../crates/cranos-runtime/src/brightness.rs) in the PCI configuration of an NVIDIA GPU takes the value, as the firmware does it.
+  - CranOS uses the mailbox only when the ACPI tables name it and the GPU has it at the same place. It asks the GPU for the first time when a person looks at the slider or presses a key.
+  - The slider ends at 5 percent, because the display is black at 0.
 
 ## 9. Crate & Module Map
 

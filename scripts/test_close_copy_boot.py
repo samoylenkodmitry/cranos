@@ -251,7 +251,8 @@ def main():
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
     parser.add_argument("--memory", type=int, default=1536, help="MiB that the program uses")
-    parser.add_argument("--store", type=int, default=4096, help="MiB for the memory of closed programs on the disk")
+    # A new copy can be larger than the place of the old one. Three copies fit, so none leaves the disk.
+    parser.add_argument("--store", type=int, default=6144, help="MiB for the memory of closed programs on the disk")
     parser.add_argument("--limit", type=float, default=50, help="longest allowed pause in ms")
     parser.add_argument("--little", type=int, default=6144, help="MiB of the computer in the last part")
     args = parser.parse_args()

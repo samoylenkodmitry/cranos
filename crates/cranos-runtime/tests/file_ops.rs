@@ -8,7 +8,9 @@ use cranos_runtime::file_ops::downloads::{self, Home, Program, Target};
 use cranos_runtime::file_ops::edit::NameEdit;
 use cranos_runtime::file_ops::rules::{self, Access, HIBERFILE_BYTES, Hiberfile, Partition, WINDOWS_SLEEPS, access, windows_sleeps};
 use cranos_runtime::file_ops::select::{Pick, Selection};
-use cranos_runtime::file_ops::{Ask, Change, Claim, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, names, run};
+use cranos_runtime::file_ops::{
+    Ask, Change, Claim, Clash, Done, Fault, Place, Progress, Request, Seen, Storage, Volume, Way, names, run,
+};
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::storage_service::FsKind;
 use cranos_runtime::vfs_bridge::*;
@@ -35,8 +37,14 @@ enum Trouble {
     LostBefore,
     /// The disk does the work, but nobody hears it.
     LostAfter,
+    /// The answer comes too late, and the disk does the work after the next request.
+    Late,
     Cancel,
+    /// Another program writes to the file `EDITED` before this request.
+    Edit,
 }
+
+const EDITED: &str = "/vol0/from/b/deep";
 
 #[derive(Default)]
 struct State {
@@ -47,6 +55,10 @@ struct State {
     history: Vec<Tree>,
     cancelled: bool,
     lost: bool,
+    late: Option<Request>,
+    /// Number of bytes that the volumes can still take.
+    free: Option<u64>,
+    progress: Vec<Progress>,
 }
 
 /// Volumes with the rules of `storage_svc.c`.
@@ -89,7 +101,11 @@ impl Fake {
     }
 
     fn run(&self, change: Change) -> Result<Done, String> {
-        now(run(self, &change))
+        let result = now(run(self, &change));
+        let mut state = self.state.lock().unwrap();
+        let late = state.late.take();
+        state.finish(late);
+        result
     }
 
     fn tree(&self) -> Tree {
@@ -139,6 +155,15 @@ fn below<'a>(tree: &'a Tree, folder: &str) -> Vec<&'a String> {
 }
 
 impl State {
+    /// Does the work of a request that nobody waits for any more.
+    fn finish(&mut self, late: Option<Request>) {
+        if let Some(late) = late {
+            let _ = self.answer(&late);
+            let tree = self.tree.clone();
+            self.history.push(tree);
+        }
+    }
+
     /// Finds the path of a request. The part after `base` must have no link before its last name.
     fn find(&self, path: &[u8], base: u32) -> Result<String, i16> {
         let path = String::from_utf8(path.to_vec()).unwrap();
@@ -180,7 +205,7 @@ impl State {
             self.tree.insert(to, node);
             return Ok(reply);
         }
-        let len = if request.op == OP_WRITE { request.aux0 as usize } else { payload.len() };
+        let len = if matches!(request.op, OP_WRITE | OP_SYMLINK) { request.aux0 as usize } else { payload.len() };
         let path = self.find(&payload[..len], request.aux1)?;
         let node = self.tree.get(&path).cloned();
         match (request.op, node) {
@@ -190,14 +215,21 @@ impl State {
                 assert_eq!(request.aux0, 0o200);
                 self.tree.insert(path, Node::File(Vec::new(), false));
             }
+            (OP_SYMLINK, None) if path.starts_with("/ntfs") => return Err(STATUS_EPERM),
+            (OP_SYMLINK, None) => {
+                let target = String::from_utf8(payload[len..].to_vec()).unwrap();
+                self.tree.insert(path, Node::Link(target));
+            }
             (_, None) => return Err(STATUS_ENOENT),
             (OP_STAT, Some(node)) => {
-                reply.arg1 = match &node {
-                    Node::Folder => FLAG_IS_DIR,
-                    Node::Link(_) => FLAG_IS_SYMLINK,
+                (reply.arg1, reply.aux0) = match &node {
+                    Node::Folder => (FLAG_IS_DIR, 0o040750),
+                    Node::Link(_) => (FLAG_IS_SYMLINK, 0o120777),
                     Node::File(data, _) => {
                         reply.arg0 = data.len() as u64;
-                        0
+                        // The time of a file changes with its content.
+                        reply.aux1 = data.iter().fold(1, |sum: u32, byte| sum.wrapping_mul(31).wrapping_add(u32::from(*byte)));
+                        (0, 0o100640)
                     }
                 };
             }
@@ -212,11 +244,27 @@ impl State {
                         size: if let Node::File(data, _) = &self.tree[path] { data.len() as u64 } else { 0 },
                     })
                     .collect();
-                // A small page makes a longer list need a second request.
-                (reply.payload, reply.arg1) = pack_readdir_page(&entries, request.arg0, 300);
+                // The service sends every name. A small page makes a longer list need a second request.
+                for (index, entry) in entries.iter().enumerate().skip(request.arg0 as usize) {
+                    if reply.payload.len() + 12 + entry.name.len() > 300 {
+                        reply.arg1 = index as u32;
+                        break;
+                    }
+                    reply.payload.extend([u8::from(entry.is_dir), 0]);
+                    reply.payload.extend((entry.name.len() as u16).to_le_bytes());
+                    reply.payload.extend(entry.size.to_le_bytes());
+                    reply.payload.extend(entry.name.as_bytes());
+                }
             }
             (OP_READ, Some(Node::File(data, _))) => {
-                reply.payload = data.into_iter().take(request.arg1 as usize).collect();
+                // The disk returns a part of a long text.
+                let part = if request.arg1 > 4096 { 9 } else { 4096 };
+                reply.payload = data.into_iter().skip(request.arg0 as usize).take(part).collect();
+            }
+            (OP_READLINK, Some(Node::Link(target))) => reply.payload = target.into_bytes(),
+            (OP_UTIMENS, Some(_)) => {}
+            (OP_STATFS, Some(Node::Folder)) => {
+                reply.payload = [0, 0, self.free.unwrap_or(1 << 30), 0, 0, 1].iter().flat_map(|number: &u64| number.to_le_bytes()).collect();
             }
             (OP_WRITE, Some(Node::File(mut data, _))) => {
                 // The disk takes a part of a long text.
@@ -255,6 +303,7 @@ impl Storage for Fake {
         if state.lost {
             return Err(Fault::Lost);
         }
+        let late = state.late.take();
         let answer = match trouble {
             Some(Trouble::Status(status)) => Err(Fault::Status(status)),
             Some(Trouble::LostBefore) => {
@@ -266,6 +315,18 @@ impl Storage for Fake {
                 state.lost = true;
                 Err(Fault::Lost)
             }
+            Some(Trouble::Late) => {
+                state.late = Some(request);
+                Err(Fault::Lost)
+            }
+            Some(Trouble::Edit) => {
+                // Nobody can guard the moment between the last look and the delete.
+                let last = request.op == OP_UNLINK && request.payload == EDITED.as_bytes();
+                if !last && let Some(file) = state.tree.get_mut(EDITED) {
+                    *file = Node::File(b"edited".to_vec(), true);
+                }
+                state.answer(&request).map_err(Fault::Status)
+            }
             Some(Trouble::Cancel) => {
                 state.cancelled = true;
                 state.answer(&request).map_err(Fault::Status)
@@ -274,6 +335,7 @@ impl Storage for Fake {
         };
         let tree = state.tree.clone();
         state.history.push(tree);
+        state.finish(late);
         answer
     }
 
@@ -289,7 +351,9 @@ impl Storage for Fake {
         self.state.lock().unwrap().cancelled
     }
 
-    fn progress(&self, _: Progress) {}
+    fn progress(&self, progress: Progress) {
+        self.state.lock().unwrap().progress.push(progress);
+    }
 }
 
 fn trash(fake: &Fake, paths: &[&str]) -> Change {
@@ -486,6 +550,7 @@ fn a_failure_at_any_request_loses_no_item() {
                 Trouble::Status(STATUS_EIO),
                 Trouble::LostBefore,
                 Trouble::LostAfter,
+                Trouble::Late,
                 Trouble::Cancel,
             ] {
                 let fake = Fake::new(&files).trouble(at, trouble);
@@ -529,7 +594,7 @@ fn a_put_back_that_fails_keeps_the_item() {
     clean.run(put_back(&clean, "x")).unwrap();
     let requests = clean.state.lock().unwrap().requests;
     for at in 0..requests {
-        for trouble in [Trouble::Status(STATUS_ENOSPC), Trouble::LostBefore, Trouble::LostAfter] {
+        for trouble in [Trouble::Status(STATUS_ENOSPC), Trouble::LostBefore, Trouble::LostAfter, Trouble::Late] {
             let fake = make().trouble(at, trouble);
             let _ = fake.run(put_back(&fake, "x"));
             for tree in fake.state.lock().unwrap().history.iter().map(after_power_loss) {
@@ -716,7 +781,7 @@ fn a_running_program_does_not_stop_a_new_file() {
 #[test]
 fn the_api_asks_for_the_same_changes() {
     let ask = |op: &str, paths: &[&str], name: Option<&str>, confirm| {
-        Ask { op: op.into(), paths: paths.iter().map(|path| path.to_string()).collect(), name: name.map(String::from), confirm }
+        Ask { op: op.into(), paths: paths.iter().map(|path| path.to_string()).collect(), name: name.map(String::from), confirm, ..Ask::default() }
             .change("2026-12-23T18:00:00".into())
     };
     let seen = |path: &str| Seen { place: place(path), is_dir: None, size: None };
@@ -851,6 +916,21 @@ fn a_disk_of_windows_without_a_mount_counts_too() {
 }
 
 #[test]
+fn a_disk_that_is_only_readable_can_be_a_source() {
+    let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: false, writable_disk: false, service_runs: true, service_can_run: true, service_keeps_inside: true };
+    let stopped = Partition { service_runs: false, ..open };
+    assert_eq!(rules::closed_source(open, true), None);
+    assert_eq!(rules::closed_source(stopped, false), None);
+    for (part, mounted, word) in [
+        (Partition { boot: true, ..open }, true, "starts CranOS"),
+        (open, false, "did not open"),
+        (Partition { service_can_run: false, ..stopped }, false, "virtualization"),
+    ] {
+        assert!(rules::closed_source(part, mounted).unwrap().contains(word));
+    }
+}
+
+#[test]
 fn each_closed_disk_says_why() {
     let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: true, writable_disk: true, service_runs: true, service_can_run: true, service_keeps_inside: true };
     assert_eq!(access(open), Access::Write);
@@ -967,4 +1047,218 @@ fn typing_replaces_the_name_and_keeps_the_extension() {
     start.go(false, false);
     typed(&mut start, "z");
     assert_eq!(start.text(), "zab.c");
+}
+
+fn transfer(fake: &Fake, way: Way, paths: &[&str], to: &str, clash: Option<Clash>) -> Change {
+    let tree = fake.tree();
+    Change::Transfer { items: paths.iter().map(|path| seen(&tree, path)).collect(), to: place(to), way, clash, date: DATE.into() }
+}
+
+/// Everything below a folder without the path of the folder.
+fn inside(tree: &Tree, folder: &str) -> Vec<(String, Node)> {
+    below(tree, folder).into_iter().map(|path| (path[folder.len()..].into(), tree[path].clone())).collect()
+}
+
+const FROM: [&str; 5] =
+    ["/vol0/from/a long name of a file.txt", "/vol0/from/b/deep", "/vol0/from/b/empty/", "/vol0/from/link -> /vol0/outside", "/vol0/outside/keep"];
+
+#[test]
+fn a_copy_and_a_move_take_the_whole_folder() {
+    for (way, to) in [(Way::Copy, "vol0:/"), (Way::Copy, "vol1:/new"), (Way::Move, "vol1:/new"), (Way::Move, "vol0:/new")] {
+        let fake = Fake::new(&[&FROM[..], &["/vol0/new/", "/vol1/new/"]].concat());
+        let before = fake.tree();
+        let done = fake.run(transfer(&fake, way, &["/vol0/from"], to, None)).unwrap();
+        let name = if to == "vol0:/" { "from 2" } else { "from" };
+        assert_eq!(done.places, [place(to).child(name)], "{way:?} to {to}");
+        let (after, end) = (after_power_loss(&fake.tree()), format!("/{}{}", done.places[0].vol(), done.places[0].path()));
+        assert_eq!(inside(&after, &end), inside(&before, "/vol0/from"), "{way:?} to {to}");
+        let source = inside(&after, "/vol0/from");
+        assert_eq!(source, if way == Way::Copy { inside(&before, "/vol0/from") } else { Vec::new() });
+        assert_eq!(after.contains_key("/vol0/from"), way == Way::Copy);
+        assert_eq!(after["/vol0/outside/keep"], before["/vol0/outside/keep"]);
+        let state = fake.state.lock().unwrap();
+        if let Some(last) = state.progress.last() {
+            assert_eq!((last.bytes, last.all), (last.all, FROM[0].len() as u64 + FROM[1].len() as u64), "{way:?} to {to}");
+        } else {
+            assert_eq!((way, to), (Way::Move, "vol0:/new"));
+        }
+    }
+}
+
+#[test]
+fn a_taken_name_is_a_question() {
+    let files = ["/vol0/a/x.txt", "/vol0/a/y.txt", "/vol0/b/x.txt", "/vol1/b/x.txt"];
+    for way in [Way::Copy, Way::Move] {
+        for to in ["/vol0/b", "/vol1/b"] {
+            let make = || Fake::new(&files);
+            let both = ["/vol0/a/x.txt", "/vol0/a/y.txt"];
+            let fake = make();
+            let done = fake.run(transfer(&fake, way, &both, to, None)).unwrap();
+            assert_eq!(done.asks, ["x.txt"]);
+            assert_eq!(done.message, "b has an item with the name x.txt already");
+            assert_eq!(fake.tree(), make().tree());
+
+            let fake = make();
+            let done = fake.run(transfer(&fake, way, &both, to, Some(Clash::KeepBoth))).unwrap();
+            assert_eq!(done.places, [place(to).child("x 2.txt"), place(to).child("y.txt")]);
+            assert_eq!(fake.text(&format!("{to}/x.txt")), format!("{to}/x.txt"));
+            assert_eq!(fake.text(&format!("{to}/x 2.txt")), "/vol0/a/x.txt");
+
+            let fake = make();
+            let done = fake.run(transfer(&fake, way, &both, to, Some(Clash::Replace))).unwrap();
+            assert_eq!(done.places, [place(to).child("x.txt"), place(to).child("y.txt")]);
+            assert_eq!(fake.text(&format!("{to}/x.txt")), "/vol0/a/x.txt");
+            let vol = &to[..5];
+            assert_eq!(fake.text(&format!("{vol}/.Trash-0/files/x.txt")), format!("{to}/x.txt"));
+            fake.run(Change::PutBack { items: vec![seen(&fake.tree(), &format!("{vol}/.Trash-0/files/x.txt"))] }).unwrap();
+            assert_eq!(fake.text(&format!("{to}/x 2.txt")), format!("{to}/x.txt"));
+
+            let fake = make();
+            let done = fake.run(transfer(&fake, way, &both, to, Some(Clash::Skip))).unwrap();
+            assert_eq!(done.places, [place(to).child("y.txt")]);
+            assert!(done.message.ends_with("Left out 1 item"), "{}", done.message);
+            assert_eq!(fake.text(&format!("{to}/x.txt")), format!("{to}/x.txt"));
+            assert_eq!(fake.text("/vol0/a/x.txt"), "/vol0/a/x.txt");
+        }
+    }
+}
+
+#[test]
+fn a_failure_at_any_request_of_a_transfer_loses_nothing() {
+    let old = "/vol1/to/from/old";
+    let files = [&FROM[..], &[old]].concat();
+    let contents = [FROM[0], FROM[1], FROM[4], old];
+    for (way, to) in [(Way::Copy, "/vol1/to"), (Way::Move, "/vol1/to"), (Way::Copy, "/vol0"), (Way::Move, "/vol0/outside")] {
+        for clash in [Clash::Replace, Clash::KeepBoth] {
+            let clean = Fake::new(&files);
+            clean.run(transfer(&clean, way, &["/vol0/from"], to, Some(clash))).unwrap();
+            let requests = clean.state.lock().unwrap().requests;
+            for at in 0..requests {
+                for trouble in [
+                    Trouble::Status(STATUS_ENOSPC),
+                    Trouble::Status(STATUS_EIO),
+                    Trouble::LostBefore,
+                    Trouble::LostAfter,
+                    Trouble::Late,
+                    Trouble::Cancel,
+                    Trouble::Edit,
+                ] {
+                    let fake = Fake::new(&files).trouble(at, trouble);
+                    let before = fake.tree();
+                    let result = fake.run(transfer(&fake, way, &["/vol0/from"], to, Some(clash)));
+                    let context = format!("{way:?} to {to}, {clash:?}, {trouble:?} at request {at} of {requests}: {result:?}");
+                    let state = fake.state.lock().unwrap();
+                    let mut edited = false;
+                    for tree in state.history.iter().map(after_power_loss) {
+                        for content in contents {
+                            let is_edited = trouble == Trouble::Edit && content == EDITED;
+                            edited |= is_edited && !copies(&tree, "edited").is_empty();
+                            let found = !copies(&tree, content).is_empty() || (is_edited && edited);
+                            assert!(found, "{context}: {content} is gone");
+                        }
+                        assert!(!edited || !copies(&tree, "edited").is_empty(), "{context}: the new text is gone");
+                        // A name in the target folder means a whole copy.
+                        for end in ["/vol1/to/from", "/vol1/to/from 2", "/vol0/from 2", "/vol0/outside/from"] {
+                            if tree.contains_key(end) && !tree.contains_key(&format!("{end}/old")) {
+                                let names: Vec<String> = inside(&tree, end).into_iter().map(|(name, _)| name).collect();
+                                assert_eq!(names, inside(&before, "/vol0/from").into_iter().map(|(name, _)| name).collect::<Vec<_>>(), "{context}");
+                                let empty = |node: &Node| matches!(node, Node::File(text, _) if text.is_empty());
+                                assert!(!inside(&tree, end).iter().any(|(_, node)| empty(node)), "{context}: half a file");
+                                // A move takes no mix of the old and the new text.
+                                let deep = tree.get(&format!("{end}/b/deep"));
+                                let whole = [EDITED, "edited"].iter().any(|text| deep == Some(&Node::File(text.as_bytes().to_vec(), true)));
+                                assert!(way == Way::Copy || whole, "{context}: {deep:?}");
+                            }
+                        }
+                    }
+                    if way == Way::Copy && trouble != Trouble::Edit {
+                        assert_eq!(inside(&state.tree, "/vol0/from"), inside(&before, "/vol0/from"), "{context}");
+                    }
+                    if to == "/vol1/to" && !matches!(trouble, Trouble::LostBefore | Trouble::LostAfter | Trouble::Late) {
+                        assert!(state.tree.contains_key("/vol1/to/from"), "{context}: the old item did not come back");
+                    }
+                    if way == Way::Copy && !copies(&state.tree, "edited").is_empty() && copies(&state.tree, EDITED).is_empty() {
+                        let told = result.as_ref().is_ok_and(|done| done.message.ends_with("deep changed during the copy, so its copy can be incomplete"));
+                        assert!(told || result.is_err() || state.tree.values().filter(|node| **node == Node::File(b"edited".to_vec(), true)).count() == 2, "{context}");
+                    }
+                    if result.is_ok() || trouble == Trouble::Cancel {
+                        assert!(!state.tree.keys().any(|path| path.contains(".cran-copy-")), "{context}: a rest stays");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_rest_of_a_lost_copy_goes_away_later() {
+    let fake = Fake::new(&["/vol0/x", "/vol0/to/.cran-copy-1/half", "/vol0/to/.cran-copy-mine"]);
+    fake.run(transfer(&fake, Way::Copy, &["/vol0/x"], "/vol0/to", None)).unwrap();
+    assert_eq!(fake.paths(), ["/vol0/to", "/vol0/to/.cran-copy-mine", "/vol0/to/x", "/vol0/x"].map(String::from)[..]);
+}
+
+#[test]
+fn a_transfer_says_why_it_cannot_start() {
+    let files = ["/vol0/a/b/c", "/vol0/a/x", "/vol0/new/", "/ntfs0/new/", "/vol0/odd/a:b", "/vol0/odd/link -> /vol0/a", "/vol0/links/l -> /vol0/a"];
+    let fake = Fake::new(&files);
+    let run = |way, from: &str, to: &str, clash| fake.run(transfer(&fake, way, &[from], to, clash));
+    for (way, from, to, why) in [
+        (Way::Copy, "/vol0/a", "/vol0/a/b", "a cannot go into itself"),
+        (Way::Move, "/vol0/a", "/vol0/a", "a cannot go into itself"),
+        (Way::Move, "/vol0/a/x", "/vol0/a", "x is in this folder already"),
+        (Way::Copy, "/vol0/a", "/vol0/.Trash-0/files", "The Trash is not a folder for other files. Use Put Back."),
+        (Way::Copy, "/vol0/a", "/vol0/gone", "gone: it is not there any more"),
+        (Way::Copy, "/vol0/odd", "/ntfs0/new", "a:b: A name on this disk cannot have :"),
+        (Way::Move, "/vol0/links", "/ntfs0/new", "l is a link. The other disk cannot hold links."),
+        (Way::Move, "/ntfs0/new", "/vol0/.Trash-0", "The Trash is not a folder for other files. Use Put Back."),
+    ] {
+        let before = fake.tree();
+        assert_eq!(run(way, from, to, None).unwrap_err(), why);
+        assert_eq!(fake.tree(), before, "{from} to {to}");
+    }
+    // A secret of CranOS stays where it is, also inside a folder.
+    let secret = Fake::new(&["/vol0/box/a", "/vol0/box/WIFI.KEY", "/vol1/"]);
+    let why = secret.run(transfer(&secret, Way::Copy, &["/vol0/box"], "/vol1", None)).unwrap_err();
+    assert_eq!(why, "WIFI.KEY holds a secret of CranOS");
+    assert_eq!(copies(&secret.tree(), "/vol0/box/WIFI.KEY"), ["/vol0/box/WIFI.KEY"]);
+    assert_eq!(inside(&secret.tree(), "/vol1"), []);
+    let done = run(Way::Copy, "/vol0/links", "/ntfs0/new", None).unwrap();
+    assert_eq!(done.message, "Copied 1 item to new. This disk cannot hold links, so 1 of them stayed behind");
+    fake.state.lock().unwrap().free = Some(3);
+    assert_eq!(run(Way::Copy, "/vol0/a", "/vol0/new", None).unwrap_err(), "The disk has too little space. It needs 1 MB more.");
+    // An item that stays behind needs no space.
+    let skip = Fake::new(&["/vol0/a/x", "/vol1/x"]);
+    skip.state.lock().unwrap().free = Some(3);
+    assert_eq!(skip.run(transfer(&skip, Way::Copy, &["/vol0/a/x"], "/vol1", Some(Clash::Skip))).unwrap().places, []);
+    // A move on one disk needs no space.
+    run(Way::Move, "/vol0/a", "/vol0/new", None).unwrap();
+
+    // Windows sees no difference between these names.
+    let fake = Fake::new(&["/vol0/A.txt", "/ntfs0/a.TXT"]);
+    assert_eq!(fake.run(transfer(&fake, Way::Copy, &["/vol0/A.txt"], "/ntfs0", None)).unwrap().asks, ["A.txt"]);
+    // A program that runs keeps its files. A copy takes nothing away.
+    let fake = Fake::new(&["/vol0/home/x", "/vol0/to/x"]).claim("vol0:/home", true);
+    assert!(fake.run(transfer(&fake, Way::Move, &["/vol0/home/x"], "/vol1", None)).unwrap_err().contains("Editor runs"));
+    fake.run(transfer(&fake, Way::Copy, &["/vol0/home/x"], "/vol1", None)).unwrap();
+    // The refusal of the last item comes before the first change.
+    let fake = Fake::new(&["/vol0/a", "/vol0/home/x", "/vol1/"]).claim("vol0:/home", true);
+    let before = fake.tree();
+    assert!(fake.run(transfer(&fake, Way::Move, &["/vol0/a", "/vol0/home/x"], "/vol1", None)).unwrap_err().contains("Editor runs"));
+    assert_eq!(fake.tree(), before);
+    let fake = Fake::new(&["/vol0/x", "/vol0/to/x"]).claim("vol0:/to", true);
+    assert!(fake.run(transfer(&fake, Way::Copy, &["/vol0/x"], "/vol0/to", Some(Clash::Replace))).unwrap_err().contains("Editor runs"));
+    fake.run(transfer(&fake, Way::Copy, &["/vol0/x"], "/vol0/to", Some(Clash::KeepBoth))).unwrap();
+}
+
+#[test]
+fn the_api_copies_and_moves_too() {
+    let ask = |op: &str, to: Option<&str>, clash: Option<&str>| {
+        Ask { op: op.into(), paths: vec!["vol0:/x".into()], to: to.map(Into::into), clash: clash.map(Into::into), ..Ask::default() }.change(DATE.into())
+    };
+    let items = vec![Seen { place: place("vol0:/x"), is_dir: None, size: None }];
+    let change = |way, clash| Change::Transfer { items: items.clone(), to: place("vol1:/to"), way, clash, date: DATE.into() };
+    assert_eq!(ask("copy", Some("/vol1/to"), None), Ok(change(Way::Copy, None)));
+    assert_eq!(ask("move", Some("/vol1/to"), Some("replace")), Ok(change(Way::Move, Some(Clash::Replace))));
+    assert_eq!(ask("move", None, None).unwrap_err(), "move needs the folder \"to\"");
+    assert_eq!(ask("copy", Some("/vol1/to"), Some("yes")).unwrap_err(), "CranOS does not know the answer yes");
 }

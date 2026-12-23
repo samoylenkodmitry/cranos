@@ -19,10 +19,12 @@ pub mod names;
 pub mod place;
 pub mod rules;
 pub mod select;
+mod transfer;
 mod trash;
 
 pub use place::Place;
 pub use rules::{Claim, Survey, Volume};
+pub use transfer::{Clash, Way};
 pub use trash::{TRASH, trash_files};
 
 /// One request to `storage-service`.
@@ -96,6 +98,9 @@ pub struct Progress {
     pub done: u64,
     /// Name of the item in work.
     pub name: String,
+    /// Bytes that a copy has written, and bytes of the whole copy.
+    pub bytes: u64,
+    pub all: u64,
 }
 
 /// The kernel side of a change.
@@ -130,6 +135,10 @@ pub struct Ask {
     pub name: Option<String>,
     /// Allows a change that nobody can take back.
     pub confirm: bool,
+    /// Folder that gets the items.
+    pub to: Option<String>,
+    /// `keep_both`, `replace` or `skip`.
+    pub clash: Option<String>,
 }
 
 impl Ask {
@@ -154,6 +163,18 @@ impl Ask {
             }
             "trash" => Ok(Change::Trash { items: seen()?, date }),
             "put_back" => Ok(Change::PutBack { items: seen()? }),
+            "copy" | "move" => {
+                let to = Place::parse(self.to.as_deref().ok_or_else(|| format!("{} needs the folder \"to\"", self.op))?)?;
+                let clash = match self.clash.as_deref() {
+                    None => None,
+                    Some("keep_both") => Some(Clash::KeepBoth),
+                    Some("replace") => Some(Clash::Replace),
+                    Some("skip") => Some(Clash::Skip),
+                    Some(other) => return Err(format!("CranOS does not know the answer {other}")),
+                };
+                let way = if self.op == "copy" { Way::Copy } else { Way::Move };
+                Ok(Change::Transfer { items: seen()?, to, way, clash, date })
+            }
             "empty_trash" if !self.confirm => Err("empty_trash deletes files for good. Send \"confirm\": true.".into()),
             "empty_trash" => Ok(Change::EmptyTrash { vol: one()?.vol().into() }),
             other => Err(format!("CranOS does not know the change {other}")),
@@ -171,11 +192,25 @@ pub enum Change {
     Trash { items: Vec<Seen>, date: String },
     PutBack { items: Vec<Seen> },
     EmptyTrash { vol: String },
+    /// Copies or moves items into the folder `to`. Without an answer in `clash` a name that the
+    /// folder has already changes nothing, and [`Done::asks`] holds the names.
+    Transfer { items: Vec<Seen>, to: Place, way: Way, clash: Option<Clash>, date: String },
 }
 
 impl Change {
+    /// True when the change can add or remove an entry on this volume.
+    pub fn touches(&self, vol: &str) -> bool {
+        let source = match self {
+            Self::Transfer { items, .. } => items.first().map(|item| item.place.vol()),
+            _ => None,
+        };
+        self.vol() == vol || source == Some(vol)
+    }
+
+    /// The volume that gets the change. A move takes the items from another volume perhaps.
     pub fn vol(&self) -> &str {
         match self {
+            Self::Transfer { to, .. } => to.vol(),
             Self::NewFolder { folder, .. } => folder.vol(),
             Self::Rename { item, .. } => item.place.vol(),
             Self::Trash { items, .. } | Self::PutBack { items } => items.first().map_or("", |item| item.place.vol()),
@@ -191,6 +226,8 @@ impl Change {
             Self::Trash { .. } => "Moving to the Trash",
             Self::PutBack { .. } => "Putting back",
             Self::EmptyTrash { .. } => "Emptying the Trash",
+            Self::Transfer { way: Way::Copy, .. } => "Copying",
+            Self::Transfer { way: Way::Move, .. } => "Moving",
         }
     }
 }
@@ -201,6 +238,8 @@ pub struct Done {
     pub message: String,
     /// The items at their new places.
     pub places: Vec<Place>,
+    /// Names that the target folder has already. The change waits for an answer and did nothing.
+    pub asks: Vec<String>,
 }
 
 /// Does one change. An error says what the disk holds now when a part of the work is done.
@@ -214,6 +253,9 @@ pub async fn run(storage: &impl Storage, change: &Change) -> Result<Done, String
         Change::Trash { items, date } => disk.trash(&survey, items, date).await,
         Change::PutBack { items } => disk.put_back(&survey, items).await,
         Change::EmptyTrash { vol } => disk.empty_trash(vol).await,
+        Change::Transfer { items, to, way, clash, date } => {
+            disk.transfer(&survey, &transfer::Transfer { items, to, way: *way, clash: *clash, date }).await
+        }
     }
 }
 
@@ -230,6 +272,25 @@ struct Disk<'a, S>(&'a S);
 struct Stat {
     size: u64,
     is_dir: bool,
+    mode: u32,
+    mtime: u32,
+}
+
+impl Stat {
+    const KIND: u32 = 0o170000;
+
+    fn is_link(&self) -> bool {
+        self.mode & Self::KIND == 0o120000
+    }
+
+    fn is_file(&self) -> bool {
+        self.mode & Self::KIND == 0o100000
+    }
+
+    /// Nobody wrote to the entry between the two looks.
+    fn same_file(&self, before: &Self) -> bool {
+        self == before
+    }
 }
 
 const O_EXCL: u32 = 0o200;
@@ -245,7 +306,7 @@ impl<S: Storage> Disk<'_, S> {
 
     async fn stat(&self, place: &Place) -> Result<Stat, Fault> {
         let reply = self.send(place, false, OP_STAT, (0, 0, 0), &[]).await?;
-        Ok(Stat { size: reply.arg0, is_dir: reply.arg1 & FLAG_IS_DIR != 0 })
+        Ok(Stat { size: reply.arg0, is_dir: reply.arg1 & FLAG_IS_DIR != 0, mode: reply.aux0, mtime: reply.aux1 })
     }
 
     async fn exists(&self, place: &Place) -> Result<bool, Fault> {
@@ -277,7 +338,12 @@ impl<S: Storage> Disk<'_, S> {
     }
 
     async fn read(&self, file: &Place, len: usize) -> Result<Vec<u8>, Fault> {
-        Ok(self.send(file, false, OP_READ, (0, len as u32, 0), &[]).await?.payload)
+        self.read_at(file, 0, len).await
+    }
+
+    /// Reads at most `len` bytes. The end of the file gives an empty part.
+    async fn read_at(&self, file: &Place, at: u64, len: usize) -> Result<Vec<u8>, Fault> {
+        Ok(self.send(file, false, OP_READ, (at, len as u32, 0), &[]).await?.payload)
     }
 
     async fn make_folder(&self, folder: &Place, mode: u32) -> Result<(), Fault> {
@@ -289,9 +355,12 @@ impl<S: Storage> Disk<'_, S> {
         self.send(file, true, OP_CREATE, (0, mode, O_EXCL), &[]).await.map(drop)
     }
 
-    async fn write(&self, file: &Place, mut data: &[u8]) -> Result<(), Fault> {
+    async fn write(&self, file: &Place, data: &[u8]) -> Result<(), Fault> {
+        self.write_at(file, 0, data).await
+    }
+
+    async fn write_at(&self, file: &Place, mut offset: u64, mut data: &[u8]) -> Result<(), Fault> {
         let path_len = file.request_path()?.0.len();
-        let mut offset = 0;
         while !data.is_empty() {
             let part = &data[..data.len().min(MAX_VFS_BULK_PAYLOAD_BYTES - path_len)];
             let wrote = self.send(file, true, OP_WRITE, (offset, 0, path_len as u32), part).await?.arg0;
@@ -392,7 +461,7 @@ impl<S: Storage> Disk<'_, S> {
             }
         };
         let place = made.await.map_err(|fault| fault.text(wanted))?;
-        Ok(Done { message: format!("Made {}", place.name()), places: vec![place] })
+        Ok(Done { message: format!("Made {}", place.name()), places: vec![place], ..Done::default() })
     }
 
     async fn rename_item(&self, survey: &Survey, item: &Seen, name: &str) -> Result<Done, String> {
@@ -417,14 +486,15 @@ impl<S: Storage> Disk<'_, S> {
             Ok(to)
         };
         let place = renamed.await.map_err(|fault| fault.text(from.name()))?;
-        Ok(Done { message: format!("Renamed to {}", place.name()), places: vec![place] })
+        Ok(Done { message: format!("Renamed to {}", place.name()), places: vec![place], ..Done::default() })
     }
 
     /// Deletes an entry and everything below it. A link goes away as an entry. Its target stays.
     ///
     /// Each look at a folder deletes a file, finds a folder below or deletes the folder itself. The
-    /// first error ends the work.
-    async fn delete(&self, top: &Place, is_dir: bool, done: &mut u64) -> Result<(), Fault> {
+    /// first error ends the work. `can_stop` is false for work that has to end.
+    async fn delete(&self, top: &Place, is_dir: bool, done: &mut u64, can_stop: bool) -> Result<(), Fault> {
+        let stopped = || if can_stop { self.stopped() } else { Ok(()) };
         if !is_dir {
             self.unlink(top).await?;
             *done += 1;
@@ -432,7 +502,7 @@ impl<S: Storage> Disk<'_, S> {
         }
         let mut folders = vec![top.clone()];
         while let Some(folder) = folders.last().cloned() {
-            self.stopped()?;
+            stopped()?;
             let (entries, _) = self.page(&folder, 0).await?;
             if entries.is_empty() {
                 self.remove_folder(&folder).await?;
@@ -441,13 +511,13 @@ impl<S: Storage> Disk<'_, S> {
                 continue;
             }
             for entry in entries {
-                self.stopped()?;
+                stopped()?;
                 let place = folder.child(&entry.name);
                 if entry.is_dir {
                     folders.push(place);
                     continue;
                 }
-                self.0.progress(Progress { done: *done, name: entry.name });
+                self.0.progress(Progress { done: *done, name: entry.name, ..Progress::default() });
                 self.unlink(&place).await?;
                 *done += 1;
             }

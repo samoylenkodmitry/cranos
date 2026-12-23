@@ -81,7 +81,7 @@ static WORK: SpinMutex<Work> = SpinMutex::new(Work {
 static CHANGE_JOB: SpinMutex<Slot<Outcome>> = SpinMutex::new(Slot::new());
 static LOOK_JOB: SpinMutex<Slot<Option<Look>>> = SpinMutex::new(Slot::new());
 static STOP: AtomicBool = AtomicBool::new(false);
-static PROGRESS: SpinMutex<Progress> = SpinMutex::new(Progress { done: 0, name: String::new() });
+static PROGRESS: SpinMutex<Progress> = SpinMutex::new(Progress { done: 0, name: String::new(), bytes: 0, all: 0 });
 
 /// The disks as `storage-service` holds them.
 struct Live {
@@ -146,11 +146,35 @@ impl Storage for Live {
     }
 }
 
+/// Facts for the rules about one partition.
+fn facts<'a>(part: &'a bridge::LivePartitionStatus, ready: bool) -> Partition<'a> {
+    Partition {
+        fs: rules::kind_of(&part.fs),
+        boot: part.esp,
+        owner: part.owner,
+        rw: part.rw,
+        writable_disk: crate::block::is_writable(part.disk),
+        service_runs: ready,
+        service_can_run: ready || crate::svm::is_supported(),
+        service_keeps_inside: bridge::guests_stay_in_folder(),
+    }
+}
+
+/// Reason why nobody can copy the files of a volume.
+pub fn closed_source(vol: &str) -> Option<String> {
+    let ready = bridge::is_service_ready();
+    let parts = bridge::snapshot_status().partitions;
+    let Some(part) = parts.iter().find(|part| part.vol == vol) else {
+        return Some("Files cannot copy from this place.".into());
+    };
+    let mounted = ready && bridge::active_service_vol(vol).is_some();
+    rules::closed_source(facts(part, ready), mounted).map(String::from)
+}
+
 /// The partitions that the storage service can open. `sleep` reads the hibernation files of the NTFS
 /// volumes that the service does not hold.
 fn volumes(sleep: bool) -> Vec<Volume> {
     let ready = bridge::is_service_ready();
-    let can_run = ready || crate::svm::is_supported();
     bridge::snapshot_status()
         .partitions
         .into_iter()
@@ -158,16 +182,7 @@ fn volumes(sleep: bool) -> Vec<Volume> {
             let fs = rules::kind_of(&part.fs);
             let mounted = ready && bridge::active_service_vol(&part.vol).is_some();
             Volume {
-                access: rules::access(Partition {
-                    fs,
-                    boot: part.esp,
-                    owner: part.owner,
-                    rw: part.rw,
-                    writable_disk: crate::block::is_writable(part.disk),
-                    service_runs: ready,
-                    service_can_run: can_run,
-                    service_keeps_inside: bridge::guests_stay_in_folder(),
-                }),
+                access: rules::access(facts(&part, ready)),
                 mounted,
                 hiberfile: if sleep && fs == FsKind::Ntfs && !mounted { hiberfile(part.disk, part.part) } else { Hiberfile::Unknown },
                 name: part.vol,
@@ -435,7 +450,8 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({ "ok": true, "writable": why.is_none(), "reason": why }))
         }
         _ => {
-            let change = Ask { op, paths, name: text("name"), confirm: json["confirm"] == true }.change(date())?;
+            let ask = Ask { op, paths, name: text("name"), confirm: json["confirm"] == true, to: text("to"), clash: text("clash") };
+            let change = ask.change(date())?;
             Ok(serde_json::json!({ "ok": true, "id": start(change)? }))
         }
     }
@@ -448,14 +464,19 @@ fn status(id: u64) -> Option<serde_json::Value> {
         return Some(match &report.result {
             Ok(done) => {
                 let places: Vec<String> = done.places.iter().map(Place::shown).collect();
-                serde_json::json!({ "ok": true, "id": id, "state": "done", "message": done.message, "places": places })
+                // With names in `asks` the change did nothing. A new one needs the answer in `clash`.
+                let state = if done.asks.is_empty() { "done" } else { "asks" };
+                serde_json::json!({ "ok": true, "id": id, "state": state, "message": done.message, "places": places, "asks": done.asks })
             }
             Err(why) => serde_json::json!({ "ok": true, "id": id, "state": "failed", "message": why }),
         });
     }
     if work.running.as_ref().is_some_and(|(running, ..)| *running == id) {
         let progress = PROGRESS.lock().clone();
-        return Some(serde_json::json!({ "ok": true, "id": id, "state": "runs", "done": progress.done, "item": progress.name }));
+        return Some(serde_json::json!({
+            "ok": true, "id": id, "state": "runs", "done": progress.done, "item": progress.name,
+            "bytes": progress.bytes, "all_bytes": progress.all,
+        }));
     }
     work.waiting.iter().any(|(waiting, _)| *waiting == id).then(|| state("waits"))
 }

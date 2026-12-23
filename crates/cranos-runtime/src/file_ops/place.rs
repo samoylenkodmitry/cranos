@@ -105,6 +105,14 @@ impl Place {
         }
     }
 
+    /// Refuses a secret of CranOS inside a folder that a person copies.
+    pub(super) fn check_secret(&self) -> Result<(), Fault> {
+        match map_guest_vfs_path(&format!("/{}{}", self.vol, self.path)) {
+            Err(STATUS_EACCES) => Err(Fault::Refused(format!("{} holds a secret of CranOS", self.name()))),
+            _ => Ok(()),
+        }
+    }
+
     /// The path for `storage-service` and the length of its volume part. The service follows no link
     /// after this part.
     pub(super) fn request_path(&self) -> Result<(Vec<u8>, u32), Fault> {

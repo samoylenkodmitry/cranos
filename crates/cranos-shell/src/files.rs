@@ -76,6 +76,8 @@ pub struct Notice {
     pub text: String,
     /// Name of the item in work.
     pub detail: String,
+    /// Part of the work that is done, from 0 to 1.
+    pub part: Option<f32>,
     /// Test tag, label, kind and effect of each button.
     pub buttons: Vec<(&'static str, String, ButtonKind, Action)>,
 }
@@ -272,6 +274,9 @@ fn NoticeBar(notice: Notice) {
                 if !detail.is_empty() {
                     Label(detail.clone(), text(p.label_secondary, size::CAPTION), Modifier::empty());
                 }
+                if let Some(part) = notice.part {
+                    PartBar(part);
+                }
             });
             for (tag, label, kind, run) in notice.buttons.clone() {
                 PushButton(tag.into(), label, kind, true, move || run.run());
@@ -279,6 +284,22 @@ fn NoticeBar(notice: Notice) {
         },
     );
     Separator(0.0);
+}
+
+/// Bar that fills from the left.
+#[composable]
+fn PartBar(part: f32) {
+    let track = Modifier::empty().test_tag("files:part").fill_max_width().height(4.0).rounded_corners(radius::PILL);
+    Spacer(Modifier::empty().height(space::XS));
+    Row(
+        track.background(palette().control).draw_behind(move |scope| {
+            let extent = scope.size();
+            let done = Rect { x: 0.0, y: 0.0, width: extent.width * part.clamp(0.0, 1.0), height: extent.height };
+            scope.draw_round_rect_at(done, Brush::solid(palette().accent), CornerRadii::uniform(extent.height * 0.5));
+        }),
+        RowSpec::default(),
+        || {},
+    );
 }
 
 /// Controls in the toolbar. They stand in the row of the caller.

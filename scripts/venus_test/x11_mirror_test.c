@@ -27,7 +27,15 @@ static int mirror_sleep(useconds_t usec) {
 #define CRANOS_X11_TEST
 #define probe_clock() ((tick + elapsed) * 10000000ULL)
 #define XGetImage(...) (++reads, XGetImage(__VA_ARGS__))
-#define XPending(d) (XSync(d, False), XPending(d))
+// The bridge clears the display at its start. The first client paints after that.
+static void paint(unsigned color);
+static int pending(Display *d) {
+    XSync(d, False);
+    if (!tick && !reads)
+        paint(1);
+    return XPending(d);
+}
+#define XPending pending
 #include "../linux_app/x11.c"
 #undef usleep
 
@@ -181,7 +189,6 @@ int main(void) {
     assert(writer);
     root = DefaultRootWindow(writer);
     XSelectInput(writer, root, ButtonPressMask | ButtonReleaseMask);
-    paint(1);
     int fd = mkstemp(first_frame);
     assert(fd >= 0 && !close(fd) && !unlink(first_frame));
     return run_x11(NULL, first_frame);

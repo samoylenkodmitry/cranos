@@ -2392,6 +2392,7 @@ fn kernel_main(
     let mut cursor_x = (boot_info.fb.width as f32) * 0.5;
     let mut cursor_y = (boot_info.fb.height as f32) * 0.5;
     let mut cursor_moved = xhci_hids > 0;
+    let mut ring_field = desktop::InputTarget::None;
     let mut last_usb_ctrls = xhci_ctrls;
     let mut last_usb_hids = xhci_hids;
     let mut key_tracker = cranos_runtime::focus_contract::KeyRecipientTracker::new();
@@ -4561,6 +4562,13 @@ fn kernel_main(
                     continue;
                 }
             }
+            // Return and Space go to the newest of both, the ring or a text field.
+            let field = shared.borrow().desktop.active_input;
+            let new_field = field != ring_field && field != desktop::InputTarget::None;
+            if new_field || matches!(ev, InputEvent::MouseButton { pressed: true, .. }) {
+                ui.hide_ring();
+            }
+            ring_field = field;
             let reader = match ev {
                 InputEvent::KeyDown { key, .. } => key_reader(&ui, &shared.borrow(), key),
                 _ => KeyReader::Cranpose,

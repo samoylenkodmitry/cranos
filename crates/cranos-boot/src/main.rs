@@ -14,7 +14,7 @@ use core::panic::PanicInfo;
 
 use cranos_boot_info::{
     BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, KERNEL_STACK_TOP, MemoryKind, MemoryRegion,
-    PixelFormat, UefiBootEntry,
+    PixelFormat, UefiBootEntry, slots::HibernateLocation,
 };
 
 use uefi::{
@@ -543,6 +543,36 @@ const VENTOY_GUID: crate::uefi::Guid = crate::uefi::Guid {
     data4: [0x6e, 0x74, 0x6f, 0x79, 0x2e, 0x6e, 0x65, 0x74],
 };
 
+const SYSTEMD_GUID: crate::uefi::Guid = crate::uefi::Guid {
+    data1: 0x8cf2_644b,
+    data2: 0x4b0b,
+    data3: 0x428f,
+    data4: [0x93, 0x87, 0x6d, 0x87, 0x60, 0x50, 0xdc, 0x67],
+};
+
+/// Reads the place of a Linux system that sleeps on a disk.
+fn hibernate_location(st: &SystemTable) -> HibernateLocation {
+    if st.runtime_services.is_null() {
+        return HibernateLocation::NONE;
+    }
+    let rt = unsafe { &*st.runtime_services };
+    let mut name = [0u16; 64];
+    let mut text = [0u8; 2048];
+    let mut len = text.len();
+    let status = (rt.get_variable)(
+        ascii_to_utf16("HibernateLocation", &mut name),
+        &SYSTEMD_GUID,
+        &mut 0,
+        &mut len,
+        text.as_mut_ptr() as *mut c_void,
+    );
+    match status {
+        EFI_SUCCESS => HibernateLocation::new(&text[..len.min(text.len())]),
+        EFI_BUFFER_TOO_SMALL => HibernateLocation::new(&[]),
+        _ => HibernateLocation::NONE,
+    }
+}
+
 /// Captures Ventoy's `VentoyOsParam` UEFI variable and its referenced `ventoy_image_location`
 /// disk-extent table into `EFI_LOADER_DATA` pages before `ExitBootServices`.
 fn collect_ventoy_os_param(bs: &BootServices, st: &SystemTable) -> (u64, u32, u64, u32) {
@@ -784,6 +814,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     let (boot_current, boot_entries_ptr, boot_entries_len) = collect_uefi_boot_entries(bs, st);
     let (ventoy_os_param_addr, ventoy_os_param_len, ventoy_img_loc_addr, ventoy_img_loc_len) =
         collect_ventoy_os_param(bs, st);
+    let hibernate_location = hibernate_location(st);
     use cranos_boot_info::slots::{BootInfoV2, BootUpdate, RECOVERY};
     let device = slot_ab::boot_device(bs, image_handle);
     let esp_guid = device.and_then(|d| slot_ab::esp_guid(bs, d)).unwrap_or_default();
@@ -1041,6 +1072,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             prefix,
             update,
             esp_guid,
+            hibernate_location,
         });
     }
 

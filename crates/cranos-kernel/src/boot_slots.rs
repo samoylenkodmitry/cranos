@@ -12,6 +12,7 @@ struct Boot {
     slot: u8,
     update: Option<BootUpdate>,
     esp_guid: [u8; 16],
+    hibernate_location: Option<HibernateLocation>,
 }
 
 static BOOT: OnceLock<Boot> = OnceLock::new();
@@ -23,7 +24,13 @@ pub fn init(slot: u8, _watchdog: u32, extended: Option<&BootInfoV2>) {
         slot,
         update: extended.map(|b| b.update),
         esp_guid: extended.map_or([0; 16], |b| b.esp_guid),
+        hibernate_location: extended.map(|b| b.hibernate_location),
     });
+}
+
+/// Returns the text of the EFI variable that names the place of a sleeping Linux system.
+pub fn hibernate_location() -> Option<&'static str> {
+    BOOT.get()?.hibernate_location.as_ref()?.text()
 }
 
 pub fn active_slot_label() -> &'static str {

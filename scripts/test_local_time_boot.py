@@ -68,8 +68,8 @@ def without_a_zone(port, capture):
 def choose_a_city(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
     # The disk has the old name of the zone, as many installations do.
-    d.shows(r"Fri Jul 2   0[012]:\d\d")
-    assert d.get("/config")["time"] == {"zone": None, "found": "Europe/Kyiv", "clock": "24h"}
+    d.shows(r"Fri Jul 2   0[345]:\d\d")
+    assert d.get("/config")["time"] == {"zone": None, "found": "Asia/Kolkata", "clock": "24h"}
     print("PASS The clock follows the Linux system on the disk", flush=True)
 
     # The calendar turns its pages. Escape closes it. It opens again at the present month.
@@ -102,11 +102,11 @@ def choose_a_city(port, capture):
     assert d.get("/config")["time"]["zone"] is None
     d.press(tag="time:zone")
     d.choose("Asia…")
-    d.choose("Kolkata")
-    d.shows(r"Fri Jul 2   0[345]:\d\d")
-    assert d.get("/config")["time"]["zone"] == "Asia/Kolkata"
+    d.choose("Tokyo")
+    d.shows(r"Fri Jul 2   0[678]:\d\d")
+    assert d.get("/config")["time"]["zone"] == "Asia/Tokyo"
     d.press(tag="time:24h")
-    d.shows(r"Fri Jul 2   [345]:\d\d AM")
+    d.shows(r"Fri Jul 2   [678]:\d\d AM")
     d.screen("settings")
     print("PASS A city and the 12-hour clock come from the settings", flush=True)
 
@@ -114,16 +114,16 @@ def choose_a_city(port, capture):
     for bad in ("Mars/Base", "", 7):
         status, text = d.client.post_json("/config", {"time_zone": bad})
         assert status >= 400, (bad, status, text)
-    assert d.get("/config")["time"]["zone"] == "Asia/Kolkata"
+    assert d.get("/config")["time"]["zone"] == "Asia/Tokyo"
 
     name = d.post("/vr/captures/screenshot", {})["name"]
-    assert re.search(r"-2027-07-02-0[345]\d{4}-", name), name
+    assert re.search(r"-2027-07-02-0[678]\d{4}-", name), name
     print("PASS A screenshot has the local date in its name", flush=True)
 
 
 def after_a_restart(port, capture):
     d = Clock(CranosClient("127.0.0.1", port), capture)
-    d.shows(r"Fri Jul 2   [345]:\d\d AM")
+    d.shows(r"Fri Jul 2   [678]:\d\d AM")
     d.post("/config", {"time_zone": "America/New_York", "clock": "24h"})
     d.shows(r"Thu Jul 1   1[789]:\d\d")
     d.post("/config", {"time_zone": None})
@@ -142,7 +142,7 @@ def main():
         tmp = Path(directory)
         root, linux, esp = tmp / "root", tmp / "linux.img", tmp / "esp.img"
         (root / "etc").mkdir(parents=True)
-        (root / "etc/localtime").symlink_to("../usr/share/zoneinfo/Europe/Kiev")
+        (root / "etc/localtime").symlink_to("../usr/share/zoneinfo/Asia/Calcutta")
         with linux.open("wb") as disk:
             disk.truncate(64 << 20)
         subprocess.run(["mkfs.ext4", "-q", "-F", "-d", root, linux], check=True)

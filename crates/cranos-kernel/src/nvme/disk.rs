@@ -84,6 +84,16 @@ impl OpenDisk {
         self.client.flushed();
     }
 
+    /// The drive can hold a write of this user in its cache.
+    pub(crate) fn needs_flush(&self) -> bool {
+        self.client.needs_flush()
+    }
+
+    /// The controller can still finish a lost command, or it starts again.
+    pub(crate) fn is_recovering(&self) -> bool {
+        locate(self.index, 0, 0).is_ok_and(|(controller, ..)| controller.is_recovering())
+    }
+
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
         self.check()?;
         read_bytes(self.index, offset, dst)

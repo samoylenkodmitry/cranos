@@ -391,12 +391,21 @@ def fill_disk(f, small):
     print("PASS A full disk loses no file", flush=True)
 
 
-def put_windows_to_sleep(f, person, windows):
-    ntfs = windows["ntfs"]
+def leave_ntfs_alone(f, ntfs):
+    f.write(f"/{ntfs}/file.txt", "text")
+    for op, path, more in (("new_folder", "", dict(name="mine")), ("rename", "/file.txt", dict(name="other.txt")), ("trash", "/file.txt", {})):
+        why = f.refused(op, f"/{ntfs}{path}", **more)
+        assert "NTFS" in why, why
+    names = f.names(f"/{ntfs}")
+    assert "file.txt" in names and not {"mine", "other.txt", ".Trash-0"} & set(names), names
+    print("PASS An NTFS disk does not change", flush=True)
+
+
+def put_windows_to_sleep(f, person, ntfs, others):
     for number, (begin, sleeps) in enumerate((("hibr", True), ("HIBR", True), ("wake", False), ("\0\0\0\0", False))):
         vfs(f.client, "unlink", f"/{ntfs}/hiberfil.sys")
         f.write(f"/{ntfs}/hiberfil.sys", begin.ljust(4096, "\0"))
-        for fs, vol in windows.items():
+        for fs, vol in others.items():
             state = f.end(f.begin("new_folder", f"/{vol}", name=f"round {number}"))
             assert (state["state"] == "failed") == sleeps, (fs, begin, state)
             assert not sleeps or "Windows is not fully shut down" in state["message"], state
@@ -415,12 +424,14 @@ def first_boot(f, disk):
         elif part["fs"] in ("ntfs", "exfat"):
             windows[part["fs"]] = part["vol"]
     assert len(ext4) == 3 and ext4["person"] == "vol0", ext4
+    ntfs = windows.pop("ntfs", None)
     for fs, vol in (("ext4", "vol0"), *windows.items()):
         use_file_system(f, fs, vol)
     try_guards(f, ext4["person"], ext4["system"])
     fill_disk(f, ext4["small"])
-    if "ntfs" in windows:
-        put_windows_to_sleep(f, ext4["person"], windows)
+    if ntfs:
+        leave_ntfs_alone(f, ntfs)
+        put_windows_to_sleep(f, ext4["person"], ntfs, windows)
 
 
 def lose_power(f, disk):
@@ -617,7 +628,9 @@ def copy_items(f, disk):
         assert word in why, why
     assert f.names(f"/{small}") == ["lost+found", "small.txt"], f.names(f"/{small}")
     assert "itself" in f.refused("move", "/vol0/docs/photos", to="/vol0/docs/photos/old")
-    for fs in ("ntfs", "exfat"):
+    if "ntfs" in vols:
+        assert "NTFS" in f.refused("copy", "/vol0/docs/photos", to=f"/{vols['ntfs']}")
+    for fs in ("exfat",):
         if fs not in vols:
             continue
         top = f"/{vols[fs]}"

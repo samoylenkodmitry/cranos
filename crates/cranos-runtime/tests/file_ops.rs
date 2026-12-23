@@ -934,11 +934,12 @@ fn a_disk_that_is_only_readable_can_be_a_source() {
 fn each_closed_disk_says_why() {
     let open = Partition { fs: FsKind::Ext4, boot: false, owner: "storage_service", rw: true, writable_disk: true, service_runs: true, service_can_run: true, service_keeps_inside: true };
     assert_eq!(access(open), Access::Write);
-    assert_eq!(access(Partition { fs: FsKind::Ntfs, ..open }), Access::Write);
+    assert_eq!(access(Partition { fs: FsKind::Exfat, ..open }), Access::Write);
     assert_eq!(access(Partition { owner: "host_ro", service_runs: false, ..open }), Access::Later);
     for (part, word) in [
         (Partition { boot: true, fs: FsKind::Vfat, ..open }, "starts from"),
         (Partition { fs: FsKind::Iso9660, ..open }, "disc image"),
+        (Partition { fs: FsKind::Ntfs, ..open }, "with NTFS yet"),
         (Partition { fs: FsKind::Unknown, ..open }, "this kind of disk"),
         (Partition { writable_disk: false, ..open }, "USB and SATA"),
         (Partition { service_keeps_inside: false, ..open }, "older than CranOS"),

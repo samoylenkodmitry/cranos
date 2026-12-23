@@ -1986,9 +1986,23 @@ pub(crate) struct Uart16550 {
     mcr: u8,
     scr: u8,
     port61_toggle: u8,
+    builder_job_id: u64,
 }
 
 impl Uart16550 {
+    pub(crate) fn for_window(window: Option<Window>) -> Self {
+        let builder_job_id = match window {
+            Some(Window::Application(binding, _, _)) => {
+                crate::app_installer::builder_job_for_session(binding.instance)
+            }
+            _ => 0,
+        };
+        Self {
+            builder_job_id,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn read_port(&mut self, port: u16) -> u64 {
         let dlab = (self.lcr & 0x80) != 0;
         match port {
@@ -2019,6 +2033,17 @@ impl Uart16550 {
                     out.drain(..4096);
                 }
                 out.push(val);
+                if self.builder_job_id != 0 && val == b'\n' {
+                    let end = out.len().saturating_sub(1);
+                    let start = out[..end]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |idx| idx + 1);
+                    crate::app_installer::observe_builder_serial_line(
+                        self.builder_job_id,
+                        &out[start..end],
+                    );
+                }
             }
             0x3F9 if !dlab => self.ier = val,
             0x3FB => self.lcr = val,
@@ -4248,7 +4273,7 @@ async unsafe fn run_guest_sliced_ex(
     };
     let mut restored_fx = XsaveState::reset_default();
     let mut restored_xcr0 = 1u64;
-    let mut restored_uart = Uart16550::default();
+    let mut restored_uart = Uart16550::for_window(window);
     let mut restored_apic_base = 0xFEE0_0900u64;
     let mut restored_pic_imr = 0xFFu8;
     let mut restored_pic_vec_base = 0u8;
@@ -4459,7 +4484,7 @@ async unsafe fn run_guest_sliced_ex(
         let smp_dev = crate::svm_smp::SmpDevices {
             pci_rt,
             mmio_bus,
-            uart: Uart16550::default(),
+            uart: Uart16550::for_window(window),
             serial_out: Vec::new(),
             pit: cranos_runtime::pit::Timer::new(crate::cpu::tsc_hz()),
             last_tick: now_tsc,

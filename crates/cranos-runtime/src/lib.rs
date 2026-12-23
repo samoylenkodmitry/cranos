@@ -52,6 +52,7 @@ pub mod hid_mouse;
 pub mod home_mark;
 pub mod hotkeys;
 pub mod image_lease;
+pub mod installer;
 pub mod intent;
 pub mod interactive;
 pub mod ioapic;

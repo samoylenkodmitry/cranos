@@ -2564,6 +2564,8 @@ fn kernel_main(
                 let mut s = shared.borrow_mut();
                 s.desktop.show_toast(msg, cpu::now_nanos());
                 s.notify();
+            } else if app_installer::poll_progress_ui_tick(cpu::now_nanos()) {
+                shared.borrow_mut().notify();
             }
             net_tasks.poll(&shared);
         }
@@ -3802,6 +3804,60 @@ fn kernel_main(
                             net::finish_http_response(
                                 conn_idx,
                                 "400 Bad Request",
+                                "application/json",
+                                b.as_bytes(),
+                            );
+                        }
+                    }
+                }
+                net::PendingHttpAction::AppInstallCancel { conn_idx, payload } => {
+                    let res: Result<String, (&'static str, String)> = (|| {
+                        let val: serde_json::Value = serde_json::from_str(&payload)
+                            .map_err(|_| ("400 Bad Request", String::from("invalid JSON")))?;
+                        let job_id = match val.get("job_id") {
+                            Some(serde_json::Value::Number(n)) => n
+                                .as_u64()
+                                .filter(|&id| id != 0)
+                                .ok_or_else(|| {
+                                    (
+                                        "400 Bad Request",
+                                        String::from("invalid job_id: expected non-zero u64"),
+                                    )
+                                })?,
+                            Some(serde_json::Value::String(s)) => {
+                                cranos_runtime::installer::parse_job_id_str(s)
+                                    .map_err(|e| ("400 Bad Request", e))?
+                            }
+                            _ => {
+                                return Err((
+                                    "400 Bad Request",
+                                    String::from("missing or invalid required job_id"),
+                                ));
+                            }
+                        };
+                        let msg = app_installer::cancel_install(job_id)
+                            .map_err(|e| ("409 Conflict", e))?;
+                        Ok(format!(
+                            "{{\"ok\":true,\"job_id\":{job_id},\"job_id_str\":\"{job_id}\",\"message\":\"{}\"}}\n",
+                            tools::json_escape(&msg)
+                        ))
+                    })();
+                    shared.borrow_mut().notify();
+                    match res {
+                        Ok(b) => net::finish_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            b.as_bytes(),
+                        ),
+                        Err((status, e)) => {
+                            let b = format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
+                                tools::json_escape(&e)
+                            );
+                            net::finish_http_response(
+                                conn_idx,
+                                status,
                                 "application/json",
                                 b.as_bytes(),
                             );
@@ -5311,6 +5367,18 @@ fn kernel_main(
                     let mut s = shared.borrow_mut();
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
+                }
+                UiAction::InstallerCancel(job_id) => {
+                    let msg = match app_installer::cancel_install(job_id) {
+                        Ok(m) | Err(m) => m,
+                    };
+                    let mut s = shared.borrow_mut();
+                    s.desktop.show_toast(msg, cpu::now_nanos());
+                    s.notify();
+                }
+                UiAction::InstallerRescan => {
+                    app_installer::rescan_builder();
+                    shared.borrow_mut().notify();
                 }
                 UiAction::RefreshVrMenu => {
                     let menu = Rc::new(vr_host::local_menu_snapshot());

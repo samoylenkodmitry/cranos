@@ -403,6 +403,8 @@ struct Window {
     open_inbox: VecDeque<OpenInboxItem>,
     v2: WindowSurfaceTableV2,
     pending_v2_move: Option<HostWindowId>,
+    /// Requests of the programs for the dock or for a new size, the newest last.
+    pending_v2_state: Vec<MetaResultV2>,
     v2_modifiers: [bool; 3],
 }
 
@@ -561,6 +563,13 @@ pub fn handle_meta_v2_result(id: Binding, meta: &WindowMetaV2) -> MetaResultV2 {
         MetaResultV2::StartMove(host_id) => {
             w.pending_v2_move = Some(host_id);
         }
+        MetaResultV2::Minimize(_) | MetaResultV2::SetMaximized { .. } => {
+            // A program that repeats a request adds nothing to the list.
+            w.pending_v2_state.retain(|r| *r != res);
+            w.pending_v2_state.push(res);
+            drop(slot);
+            crate::smp::wake_bsp();
+        }
         MetaResultV2::Rejected => {}
     }
     res
@@ -579,7 +588,9 @@ pub fn handle_meta_v2(id: Binding, raw: &[u8]) -> u64 {
         | MetaResultV2::Updated(_)
         | MetaResultV2::Unmapped(_)
         | MetaResultV2::StartResize { .. }
-        | MetaResultV2::AckedConfigure { .. } => 0,
+        | MetaResultV2::AckedConfigure { .. }
+        | MetaResultV2::Minimize(_)
+        | MetaResultV2::SetMaximized { .. } => 0,
         MetaResultV2::Rejected => u64::MAX,
     }
 }
@@ -791,6 +802,29 @@ pub fn take_v2_move_drag_request() -> Option<HostWindowId> {
         }
     }
     None
+}
+
+/// Does what the programs asked with the buttons of their own title bars.
+fn apply_v2_state_requests(work_w: f32, work_h: f32) -> bool {
+    let requests: Vec<MetaResultV2> =
+        windows().items.iter_mut().flat_map(|w| core::mem::take(&mut w.pending_v2_state)).collect();
+    for request in &requests {
+        match *request {
+            MetaResultV2::Minimize(host_id) => minimize_v2_windows(Some(host_id)),
+            MetaResultV2::SetMaximized { host_id, on } => {
+                let differs = V2_HOST_WINDOWS
+                    .lock()
+                    .windows
+                    .iter()
+                    .any(|w| w.host_id == host_id && w.maximized != on);
+                if differs {
+                    toggle_v2_window_maximize(host_id, work_w, work_h);
+                }
+            }
+            _ => {}
+        }
+    }
+    !requests.is_empty()
 }
 
 fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id: &str) -> String {
@@ -1827,6 +1861,7 @@ fn sync_v2_windows(
         let _ = ui.raise_window_by_state(ws);
         changed = true;
     }
+    changed |= apply_v2_state_requests(s.desktop.workspace_w(), s.desktop.workspace_h());
 
     for (hid, seq, gw, gh, pixels, csd, can_fb) in frames_to_build {
         let top_chrome_px = if csd { 0 } else { (TITLE_BAR_H + 1.0) as u32 };
@@ -2544,6 +2579,7 @@ impl Lease {
             open_inbox: VecDeque::new(),
             v2: WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET),
             pending_v2_move: None,
+            pending_v2_state: Vec::new(),
             v2_modifiers: [false; 3],
         });
         drop(slots);

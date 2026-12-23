@@ -521,3 +521,55 @@ fn independent_frame_pacing_leaves_static_sibling_untouched_across_120_animated_
     assert!(std::sync::Arc::ptr_eq(&b_initial, &b_after));
     assert_eq!(table.retained_bytes(), bytes_after_initial);
 }
+
+#[test]
+fn a_program_asks_for_the_dock_and_for_the_whole_desktop() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let mut next = 1000;
+    let mut alloc = || {
+        next += 1;
+        HostWindowId(next)
+    };
+    let mut map = |table: &mut WindowSurfaceTableV2, local, change: &dyn Fn(&mut WindowMetaV2)| {
+        let mut meta = zero_meta(MetaOpV2::Map, local);
+        change(&mut meta);
+        match table.handle_meta(&meta, &mut alloc) {
+            MetaResultV2::Mapped { host_id, host_token } => (host_id, host_token),
+            other => panic!("{other:?}"),
+        }
+    };
+    let (window, window_token) = map(&mut table, 1, &|_| {});
+    let (dialog, dialog_token) = map(&mut table, 2, &|m| {
+        (m.kind, m.parent_local_id, m.modal_scope) = (1, 1, 1);
+    });
+    let (_, menu_token) = map(&mut table, 3, &|m| (m.kind, m.parent_local_id) = (2, 1));
+
+    let mut ask = |op: u32, local, token, value| {
+        let mut meta = zero_meta(MetaOpV2::Update, local);
+        (meta.op, meta.host_token, meta.configure_serial) = (op, token, value);
+        table.handle_meta(&meta, || panic!("a request makes no window"))
+    };
+    let minimize = MetaOpV2::Minimize as u32;
+    let maximize = MetaOpV2::SetMaximized as u32;
+    assert_eq!(ask(minimize, 1, window_token, 0), MetaResultV2::Minimize(window));
+    // The desktop moves the window that this dialog blocks along with the dialog.
+    assert_eq!(ask(minimize, 2, dialog_token, 0), MetaResultV2::Minimize(dialog));
+    for on in [true, false] {
+        let answer = MetaResultV2::SetMaximized { host_id: window, on };
+        assert_eq!(ask(maximize, 1, window_token, u64::from(on)), answer);
+    }
+
+    // A menu has no title bar. A token of another window and an unknown window name nothing.
+    for op in [minimize, maximize] {
+        for (local, token) in [(3, menu_token), (1, dialog_token), (9, window_token)] {
+            assert_eq!(ask(op, local, token, 1), MetaResultV2::Rejected, "{op} {local}");
+        }
+    }
+
+    // A newer guest may send an operation that this desktop does not know. The guest keeps its
+    // windows and its next message works.
+    let unknown = MetaOpV2::SetMaximized as u32 + 1;
+    assert_eq!(ask(unknown, 1, window_token, 0), MetaResultV2::Rejected);
+    assert_eq!(ask(MetaOpV2::Update as u32, 1, window_token, 0), MetaResultV2::Updated(window));
+    assert_eq!(table.windows().len(), 3);
+}

@@ -24,6 +24,9 @@
 #define CRANOS_META_OP_START_MOVE    4U
 #define CRANOS_META_OP_START_RESIZE  5U
 #define CRANOS_META_OP_ACK_CONFIGURE 6U
+/* The buttons of a title bar that the program draws. An older desktop rejects both. */
+#define CRANOS_META_OP_MINIMIZE      7U
+#define CRANOS_META_OP_SET_MAXIMIZED 8U /* configure_serial: 1 fills the desktop, 0 returns */
 
 /* CranosWindowMetaV2.kind */
 #define CRANOS_WIN_KIND_NORMAL       0U

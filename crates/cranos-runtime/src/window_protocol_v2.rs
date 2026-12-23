@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::focus_contract::{HostWindowId, ModalScope, WindowKind};
+use crate::focus_contract::{HostWindowId, ModalScope, WindowKind, is_v2_focus_eligible};
 use crate::surface::{BUTTON, CTL, FOCUS, KEY, MOTION, RESIZE, TICK, WHEEL};
 
 /// Feature probe magic returned by `HC_SURFACE_META(rbx=1<<63, rcx=1)` (`"CWM\x02"`).
@@ -67,6 +67,10 @@ pub enum MetaOpV2 {
     StartMove = 4,
     StartResize = 5,
     AckConfigure = 6,
+    /// The program asks for the dock. Its own title bar has this button.
+    Minimize = 7,
+    /// `configure_serial` is 1 to fill the desktop and 0 to return to the size before.
+    SetMaximized = 8,
 }
 
 impl MetaOpV2 {
@@ -78,6 +82,8 @@ impl MetaOpV2 {
             4 => Some(Self::StartMove),
             5 => Some(Self::StartResize),
             6 => Some(Self::AckConfigure),
+            7 => Some(Self::Minimize),
+            8 => Some(Self::SetMaximized),
             _ => None,
         }
     }
@@ -573,6 +579,11 @@ pub enum MetaResultV2 {
         host_id: HostWindowId,
         serial: u64,
     },
+    Minimize(HostWindowId),
+    SetMaximized {
+        host_id: HostWindowId,
+        on: bool,
+    },
     Rejected,
 }
 
@@ -810,6 +821,22 @@ impl WindowSurfaceTableV2 {
                 MetaResultV2::AckedConfigure {
                     host_id: win.host_id,
                     serial: meta.configure_serial,
+                }
+            }
+            MetaOpV2::Minimize | MetaOpV2::SetMaximized => {
+                let Some(win) = self.windows.iter().find(|w| {
+                    w.local_win_id == meta.local_win_id
+                        && w.host_token == meta.host_token
+                        && is_v2_focus_eligible(w.kind)
+                }) else {
+                    return MetaResultV2::Rejected;
+                };
+                match op {
+                    MetaOpV2::Minimize => MetaResultV2::Minimize(win.host_id),
+                    _ => MetaResultV2::SetMaximized {
+                        host_id: win.host_id,
+                        on: meta.configure_serial != 0,
+                    },
                 }
             }
         }

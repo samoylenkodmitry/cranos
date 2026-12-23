@@ -183,6 +183,7 @@ struct GpuCompositorState {
     logged_gpu_active: bool,
     gpu_timing: FrameTimingRing,
     cpu_timing: FrameTimingRing,
+    ui_timing: FrameTimingRing,
     uploads: u64,
     zero_upload_frames: u64,
     upload_bytes: u64,
@@ -210,6 +211,7 @@ impl GpuCompositorState {
             logged_gpu_active: false,
             gpu_timing: FrameTimingRing::new(),
             cpu_timing: FrameTimingRing::new(),
+            ui_timing: FrameTimingRing::new(),
             uploads: 0,
             zero_upload_frames: 0,
             upload_bytes: 0,
@@ -376,6 +378,26 @@ pub fn record_cpu_frame_us(us: u64) {
     st.cpu_timing.record(us);
     let cur = GPU_VISIBLE_SEQ.load(Ordering::Acquire);
     SHADOW_SYNCED_SEQ.store(cur, Ordering::Release);
+}
+
+/// Records one painted desktop frame from the start of composition to the end of the present.
+/// `cpu_timing` and `gpu_timing` cover only the composite step inside it.
+pub fn record_ui_frame_us(us: u64) {
+    STATE.lock().ui_timing.record(us);
+}
+
+/// Number of times the root desktop composable ran. A pointer sweep must leave it unchanged.
+static UI_COMPOSITIONS: AtomicU64 = AtomicU64::new(0);
+
+pub fn count_ui_composition() {
+    UI_COMPOSITIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Number of screen pixels that the CPU compositor drew again.
+static CPU_REDRAWN_PX: AtomicU64 = AtomicU64::new(0);
+
+pub fn count_cpu_redrawn_px(pixels: u64) {
+    CPU_REDRAWN_PX.fetch_add(pixels, Ordering::Relaxed);
 }
 
 /// Selects the preferred compositor backend (`cpu_reference` or `gpu_textured_quad`).
@@ -1178,7 +1200,7 @@ pub fn status_json() -> String {
         });
     let (ui_cap, ui_live, ui_retire, ui_free, ui_frags) = vram_arbiter::persistent_pool_stats();
     format!(
-        "{{\"backend\":\"{}\",\"preferred_backend\":\"{}\",\"gpu_attached\":{},\"width\":{},\"height\":{},\"swap_slots\":{},\"front_slot\":{},\"visible_seq\":{},\"gpu_completed_fence\":{},\"windows\":{},\"retired_backings\":{},\"skipped_presents\":{},\"aborted_frames\":{},\"alloc_failures\":{},\"fallback_frames\":{},\"gpu_frames\":{},\"gpu_last_us\":{},\"gpu_avg_us\":{},\"gpu_p99_us\":{},\"cpu_frames\":{},\"cpu_last_us\":{},\"cpu_avg_us\":{},\"cpu_p99_us\":{},\"uploads\":{},\"zero_upload_frames\":{},\"upload_kib\":{},\"capture_reads\":{},\"capture_cache_hits\":{},\"capture_pins\":[{},{},{}],\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{}}}\n",
+        "{{\"backend\":\"{}\",\"preferred_backend\":\"{}\",\"gpu_attached\":{},\"width\":{},\"height\":{},\"swap_slots\":{},\"front_slot\":{},\"visible_seq\":{},\"gpu_completed_fence\":{},\"windows\":{},\"retired_backings\":{},\"skipped_presents\":{},\"aborted_frames\":{},\"alloc_failures\":{},\"fallback_frames\":{},\"gpu_frames\":{},\"gpu_last_us\":{},\"gpu_avg_us\":{},\"gpu_p99_us\":{},\"cpu_frames\":{},\"cpu_last_us\":{},\"cpu_avg_us\":{},\"cpu_p99_us\":{},\"cpu_redrawn_px\":{},\"ui_frames\":{},\"ui_last_us\":{},\"ui_total_us\":{},\"ui_p99_us\":{},\"ui_compositions\":{},\"uploads\":{},\"zero_upload_frames\":{},\"upload_kib\":{},\"capture_reads\":{},\"capture_cache_hits\":{},\"capture_pins\":[{},{},{}],\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{}}}\n",
         st.active_backend.as_str(),
         st.preferred_backend.as_str(),
         nvgpu_ui::is_ready(),
@@ -1202,6 +1224,12 @@ pub fn status_json() -> String {
         st.cpu_timing.last_us,
         st.cpu_timing.avg_us(),
         st.cpu_timing.p99_us(),
+        CPU_REDRAWN_PX.load(Ordering::Relaxed),
+        st.ui_timing.frames,
+        st.ui_timing.last_us,
+        st.ui_timing.total_us,
+        st.ui_timing.p99_us(),
+        UI_COMPOSITIONS.load(Ordering::Relaxed),
         st.uploads,
         st.zero_upload_frames,
         st.upload_bytes >> 10,

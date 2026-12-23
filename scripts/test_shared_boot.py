@@ -18,33 +18,34 @@ from test_task_boot import probe
 
 KVM = os.access("/dev/kvm", os.R_OK | os.W_OK)
 VALUE = "Новый файл".encode()
-# Locate buttons in the rendered desktop, without an API that can mint grants.
-FILES = (36, 84, 124)
-SWITCH = (53, 78, 110)
-COPY = (40, 106, 91)
-SHARE = (38, 97, 150)
-REVOKE = (138, 61, 68)
-CLOSE = (59, 70, 91)
+# Press the buttons of the file dialog with the real pointer. No API can mint grants.
+# Each entry gives the possible starts of a button label.
+SWITCH = ("Show current", "Show backup")
+COPY = ("Back up", "Restore")
+SHARE = ("Allow ",)
+REVOKE = ("Revoke ",)
+CLOSE = ("Close",)
+# The reader paints its state as one solid color.
 DENIED = (255, 0, 0)
 DELIVERED = (0, 255, 0)
 RETIRED = (255, 0, 255)
 
 
-def button(bmp, rgb):
+def painted(bmp, rgb):
+    """Look for the state color of the receiver in the part that no other window covers."""
     off, _, w, height = struct.unpack_from("<IIii", bmp, 10)
     pitch = (w * 3 + 3) & ~3
     # Look for 16 desktop pixels of solid color. Each BMP sample averages a
-    # SCALE by SCALE block. The input API still takes desktop coordinates.
+    # SCALE by SCALE block.
     needle = bytes(reversed(rgb)) * (16 // SCALE)
-    # Only the exposed part of the receiver counts. The owner also paints
-    # green when it reads its own file on the second boot.
-    receiver = rgb in (DENIED, DELIVERED, RETIRED)
-    left, top, right, bottom = (360, 200, 400, 320) if receiver else (0, 0, 900, 550)
+    # The owner also paints green when it reads its own file on the second boot.
+    left, top, right, bottom = 360, 200, 400, 320
     for y in range(top // SCALE, min(bottom // SCALE, abs(height))):
         start = off + (height - 1 - y if height > 0 else y) * pitch
         x = bmp.find(needle, start + left // SCALE * 3, start + min(right // SCALE, w) * 3)
         if x >= 0 and (x - start) % 3 == 0:
-            return ((x - start) // 3 * SCALE + 8, y * SCALE + 3)
+            return True
+    return False
 
 
 class Session:
@@ -77,28 +78,39 @@ class Session:
         self.wait(run)
         return run
 
-    def find(self, color, label, timeout=15):
-        # Controls can replace one another under the pointer. Clear the hover tint.
-        self.d.post("/input", dict(type="mouse", action="move", x=4, y=4))
+    def find(self, names, label, timeout=15):
+        """Wait for a button of the file dialog."""
         end = time.monotonic() + timeout
         while True:
-            bmp = self.d.screen(label, scale=SCALE)
-            point = button(bmp, color)
-            if point:
-                return point
+            found = self.d.controls(window="File access", clickable=True, reachable=True)
+            for c in found:
+                if c["label"].startswith(names):
+                    self.d.screen(label, scale=SCALE, settle=0)
+                    return self.d.center(c)
             if time.monotonic() >= end:
                 # Keep the dialog's status text legible if a control never appears.
                 self.d.screen(label + "-timeout", settle=0)
-                controls = {"Files": FILES, "Close": CLOSE, "Switch": SWITCH, "Copy": COPY}
-                visible = [name for name, rgb in controls.items() if button(bmp, rgb)]
-                raise AssertionError((label, color, "visible controls", visible))
+                raise AssertionError((label, names, "visible controls", [c["label"] for c in found]))
+            time.sleep(0.05)
 
-    def click(self, color, label):
-        self.d.click(self.find(color, label))
+    def receives(self, color, label, timeout=15):
+        """Wait for the state color of the receiver."""
+        end = time.monotonic() + timeout
+        while not painted(self.d.screen(label, scale=SCALE), color):
+            if time.monotonic() >= end:
+                self.d.screen(label + "-timeout", settle=0)
+                raise AssertionError((label, color))
 
-    def transfer(self, restore):
+    def click(self, names, label):
+        self.d.click(self.find(names, label))
+
+    def files(self, owner):
+        """Open the file dialog of one app with the button in its title bar."""
+        self.d.press(tag="app:files", owner=f"app:{owner['surface']}")
+
+    def transfer(self, owner, restore):
         label = "restore" if restore else "backup"
-        self.click(FILES, label + "-files")
+        self.files(owner)
         if restore:
             self.click(SWITCH, label + "-current")
         self.click(COPY, label + "-choice")
@@ -116,14 +128,14 @@ def exercise(port, capture, phase):
     if phase != "restore":
         wait_for_result(s.d, s.app, owner, phase, 0, NEW if phase == "backup" else RESTORED)
     if phase in ("backup", "restore"):
-        s.transfer(phase == "restore")
+        s.transfer(owner, phase == "restore")
         s.app("stop", owner)
         return
 
     reader = s.open(1)
-    s.find(DENIED, "before-grant")
+    s.receives(DENIED, "before-grant")
     if KVM:
-        s.click(FILES, "grant-source")
+        s.files(owner)
         s.click(SHARE, "grant")
         waiting = s.wait(reader, pending=True)
         s.click(REVOKE, "pending-revoke")
@@ -133,26 +145,26 @@ def exercise(port, capture, phase):
         done = s.wait(reader, after=waiting["presented"])
         assert done["frames"] >= waiting["frames"] + 2, (waiting, done)
         # This reader would stay purple after ever receiving a successful read.
-        s.find(DENIED, "cancelled")
+        s.receives(DENIED, "cancelled")
         print("PASS revoked an in-flight shared read before delivery", flush=True)
     else:
         done = s.wait(reader)
-    s.click(FILES, "reopen")
+    s.files(owner)
     s.click(SHARE, "allow")
     s.click(CLOSE, "delivery")
     s.wait(reader, after=done["presented"])
-    s.find(DELIVERED, "received")
-    s.click(FILES, "revoke-source")
+    s.receives(DELIVERED, "received")
+    s.files(owner)
     s.click(REVOKE, "revoke")
     s.click(CLOSE, "revoked")
-    s.find(RETIRED, "lost-access")
-    s.click(FILES, "share-again")
+    s.receives(RETIRED, "lost-access")
+    s.files(owner)
     s.click(SHARE, "again")
     s.click(CLOSE, "granted-again")
-    s.find(DELIVERED, "received-again")
+    s.receives(DELIVERED, "received-again")
     s.app("stop", reader)
     replacement = s.open(1)
-    s.find(DENIED, "restart")
+    s.receives(DENIED, "restart")
     s.app("stop", replacement)
     s.app("stop", owner)
     print("PASS only the live receiver can read the selected document", flush=True)

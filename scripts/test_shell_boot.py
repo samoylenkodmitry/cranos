@@ -13,7 +13,6 @@ from cranos_ctl import CranosClient
 from linux_guest import start_entry, surfaces, wait_released
 from make_usb_image import build_image
 from test_ext4_boot import build_gpt_ext4_disk
-from test_linux_app import picker, region
 from test_rust_app import Desktop
 from test_task_boot import probe
 
@@ -82,20 +81,6 @@ def crop_bmp(bmp, x0, y0, w, h):
     return b"".join(rows)
 
 
-def dock_button_center(screen_w, screen_h, dyn_count, idx, is_dynamic=False):
-    """Exact center (x, y) of dock button for default 76px/8px layout."""
-    anchors = 4
-    total = anchors + dyn_count
-    has_div = dyn_count > 0
-    inner = total * 76 + (total - 1) * 8 + (9 if has_div else 0)
-    left = (screen_w - (inner + 24)) / 2.0 + 12.0
-    if not is_dynamic:
-        x = left + idx * 84 + 38
-    else:
-        x = left + anchors * 84 + 9 + idx * 84 + 38
-    return int(round(x)), int(screen_h - 33)
-
-
 def exercise_desktop(client, log_path, capture):
     d = Desktop(client, capture)
 
@@ -121,14 +106,14 @@ def exercise_desktop(client, log_path, capture):
     assert all(not w["open"] for w in state["windows"]), state
 
     # 2. Click bottom-dock Apps anchor to toggle unified launcher.
-    d.click(dock_button_center(1920, 1080, 0, 0))
+    d.press(tag="dock:launcher")
     wait_host(log_path, lambda _, ws: any(w["title"] == "__launcher" for w in ws), "launcher open")
     assert d.get("/desktop")["launcher"] is True
 
     # 3. Click first pinned native process (ONE.ELF "Example") in launcher.
     first, second = [a for a in app("list") if a["kind"] == "Process"]
     assert first["name"] == second["name"] == "Example"
-    d.click((85, 96))
+    d.press(tag=f"launcher:run:{first['handle']}")
     one = [a for a in app("list") if a["kind"] == "Process"][0]
     presented(one)
     wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Example", "ONE.ELF on top")
@@ -151,15 +136,14 @@ def exercise_desktop(client, log_path, capture):
     bmp_dups = d.screen("dup-dock")
     assert app("metrics", one)["published"], one
     print("PASS Shift+F10 and F10 leave the native app running", flush=True)
-    c_one = dock_button_center(1920, 1080, 2, 0, is_dynamic=True)
-    c_two = dock_button_center(1920, 1080, 2, 1, is_dynamic=True)
+    c_one, c_two = (d.center(d.control(tag=f"dock:run:{item['handle']}")) for item in (one, two))
     px_one = crop_bmp(bmp_dups, c_one[0] - 32, c_one[1] - 20, 64, 40)
     px_two = crop_bmp(bmp_dups, c_two[0] - 32, c_two[1] - 20, 64, 40)
     assert px_one != px_two, "Identically named native processes rendered identical dock buttons"
     print("PASS duplicate native process names render distinct dock badges", flush=True)
 
     # 5. Open Files via pinned Files anchor (index 1) so Files obscures both native windows.
-    d.click(dock_button_center(1920, 1080, 2, 1))
+    d.press(tag="dock:files")
     wait_host(
         log_path,
         lambda _, ws: (top_normal(ws) or {}).get("title") == "Files & Search",
@@ -167,7 +151,7 @@ def exercise_desktop(client, log_path, capture):
     )
 
     # 6. Click obscured ONE.ELF in dock -> must raise & focus ONE.ELF (at x=100,y=100) above Files.
-    d.click(dock_button_center(1920, 1080, 2, 0, is_dynamic=True))
+    d.press(tag=f"dock:run:{one['handle']}")
     _, wins = wait_host(
         log_path,
         lambda _, ws: (top_normal(ws) or {}).get("title") == "Example" and top_normal(ws)["x"] == 100,
@@ -176,7 +160,7 @@ def exercise_desktop(client, log_path, capture):
     print("PASS dock click raises obscured native process window above Files", flush=True)
 
     # 7. Click Files dock anchor while Files is obscured behind ONE.ELF -> must RAISE, NOT minimize!
-    d.click(dock_button_center(1920, 1080, 2, 1))
+    d.press(tag="dock:files")
     wait_host(
         log_path,
         lambda _, ws: (top_normal(ws) or {}).get("title") == "Files & Search",
@@ -185,7 +169,7 @@ def exercise_desktop(client, log_path, capture):
     assert d.get("/desktop")["focused"] == "Files"
 
     # 8. Click Files dock anchor AGAIN while Files IS topmost -> must minimize!
-    d.click(dock_button_center(1920, 1080, 2, 1))
+    d.press(tag="dock:files")
     wait_host(
         log_path,
         lambda _, ws: not any(w["title"] == "Files & Search" and w["v"] == 1 for w in ws),
@@ -193,7 +177,7 @@ def exercise_desktop(client, log_path, capture):
     )
 
     # 9. Click Files dock anchor a third time -> restores Files to top!
-    d.click(dock_button_center(1920, 1080, 2, 1))
+    d.press(tag="dock:files")
     wait_host(
         log_path,
         lambda _, ws: (top_normal(ws) or {}).get("title") == "Files & Search",
@@ -205,7 +189,7 @@ def exercise_desktop(client, log_path, capture):
     d.post("/desktop", {"action": "move_ws", "app": "files", "id": 2})
     d.post("/desktop", {"action": "workspace", "id": 1})
     assert d.get("/desktop")["workspace"] == 1
-    d.click(dock_button_center(1920, 1080, 2, 1))
+    d.press(tag="dock:files")
     end = time.monotonic() + 30
     while d.get("/desktop")["workspace"] != 2:
         assert time.monotonic() < end, "dock click did not switch to WS 2"
@@ -225,27 +209,6 @@ def exercise_desktop(client, log_path, capture):
 
     app("stop", one)
     app("stop", two)
-
-
-def dock_overflow_layout(screen_w, dyn_apps, run_native):
-    """Mirror ui.rs::compute_dock_layout for overflow layouts."""
-    anchors = 4
-    total_dyn = dyn_apps + run_native
-    inner_w = max(screen_w - 24.0, 320.0) - 24.0
-    gap = 6.0
-    min_bw = 70.0
-    avail = max(inner_w - (1.0 + gap if total_dyn > 0 else 0.0), 280.0)
-    max_btns = max(int((avail + gap) / (min_bw + gap)), anchors + 1)
-    vis_slots = max(max_btns - (anchors + 1), 0)
-    vis_dyn_apps = min(dyn_apps, vis_slots)
-    vis_run_native = min(run_native, max(vis_slots - vis_dyn_apps, 0))
-    shown = anchors + vis_dyn_apps + vis_run_native + 1
-    btn_w = max(min_bw, min(76.0, (avail - max(shown - 1, 0) * gap) / shown))
-    total_w = shown * btn_w + max(shown - 1, 0) * gap + (1.0 + gap) + 24.0
-    assert total_w <= screen_w, (total_w, screen_w)
-    left = (screen_w - total_w) / 2.0 + 12.0
-    right_btn_x = left + total_w - 24.0 - btn_w / 2.0
-    return max_btns, vis_slots, int(round(right_btn_x))
 
 
 def exercise_narrow(client, log_path, capture):
@@ -269,8 +232,6 @@ def exercise_narrow(client, log_path, capture):
     _, _, width, height = struct.unpack_from("<IIii", bmp, 10)
     height = abs(height)
     assert width <= 1024 and height <= 768, (width, height)
-    max_btns, vis_slots, ov_x_all = dock_overflow_layout(width, 7, 2)
-    assert 4 + 7 + 2 > max_btns, (width, max_btns)
 
     # 1. Stress-test all 7 dynamic built-in windows + 2 running native processes (13 total) on narrow screen.
     for name in ("guest", "triage", "terminal", "editor", "kiwix", "web", "apps"):
@@ -288,7 +249,14 @@ def exercise_narrow(client, log_path, capture):
         "Files on top (narrow)",
     )
 
-    d.click((ov_x_all, int(height - 33)))
+    # Each item is in the dock or in the popover of its overflow button, never in both.
+    items = {f"dock:{name}" for name in d.get("/desktop")["dock_apps"]}
+    items |= {f"dock:run:{item['handle']}" for item in (one, two)}
+    dock = {c["tag"]: c for c in d.controls(window="", clickable=True) if c["tag"].startswith("dock:")}
+    assert all(c["x"] >= 0 and c["x"] + c["w"] <= width for c in dock.values()), dock
+    hidden = {tag.replace("dock:", "more:", 1) for tag in items - dock.keys()}
+    assert hidden and set(dock) - items == {"dock:more"}, (items, sorted(dock))
+    d.press(tag="dock:more")
     _, wins = wait_host(
         log_path,
         lambda _, ws: any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
@@ -298,36 +266,27 @@ def exercise_narrow(client, log_path, capture):
     assert 0 <= ov["x"] and ov["x"] + ov["w"] <= width, (ov, width)
     assert 0 <= ov["y"] and ov["y"] + ov["h"] <= height, (ov, height)
     d.screen("narrow-overflow-13")
+    rows = [c["tag"] for c in d.controls(window="__dock_overflow", clickable=True)]
+    assert set(rows) <= hidden and rows, (rows, hidden)
 
-    # Keep min(7, vis_slots) dynamic built-ins so overflow holds exactly [ONE.ELF, TWO.ELF] at rows 0 & 1.
-    # At 1024px (vis_slots == 7) the open popover already holds only both native rows; at 800px close 3 built-ins.
-    keep_dyn = min(7, vis_slots)
-    close_count = 7 - keep_dyn
-    if close_count > 0:
-        before_norm = len([w for w in wins if w["v"] == 1 and w["title"] not in POPOVER_TITLES])
-        for name in ("kiwix", "web", "apps", "editor", "terminal", "triage", "guest")[:close_count]:
-            d.post("/desktop", {"action": "close", "app": name})
+    # A narrower dock can put both native processes below the visible part of the popover.
+    # Close built-in windows until the row of ONE.ELF is in reach.
+    row = f"more:run:{one['handle']}"
+    closing = ["kiwix", "web", "apps", "editor", "terminal", "triage", "guest"]
+    while not d.controls(tag=row, reachable=True):
+        d.post("/desktop", {"action": "close", "app": closing.pop(0)})
         d.post("/desktop", {"action": "open", "app": "files"})
-        expected_norm = before_norm - close_count
         wait_host(
             log_path,
-            lambda _, ws: len([w for w in ws if w["v"] == 1 and w["title"] not in POPOVER_TITLES]) == expected_norm
-            and (top_normal(ws) or {}).get("title") == "Files & Search"
+            lambda _, ws: (top_normal(ws) or {}).get("title") == "Files & Search"
             and not any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
-            f"Files on top after closing {close_count} built-ins (narrow)",
+            "Files on top after closing a built-in window (narrow)",
         )
-        _, _, ov_x_native = dock_overflow_layout(width, keep_dyn, 2)
-        d.click((ov_x_native, int(height - 33)))
-        _, wins = wait_host(
-            log_path,
-            lambda _, ws: any(w["title"] == "__dock_overflow" and w["v"] == 1 for w in ws),
-            "dock overflow popover open (native overflow)",
-        )
-        ov = next(w for w in wins if w["title"] == "__dock_overflow" and w["v"] == 1)
+        d.press(tag="dock:more")
         d.screen("narrow-overflow-native")
 
-    # Click the first overflowed native process row inside __dock_overflow -> raises obscured ONE.ELF!
-    d.click((ov["x"] + ov["w"] // 2, ov["y"] + 46))
+    # Click the overflowed native process row inside __dock_overflow -> raises obscured ONE.ELF!
+    d.press(tag=row)
     wait_host(
         log_path,
         lambda _, ws: (top_normal(ws) or {}).get("title") == "Example"
@@ -362,16 +321,9 @@ def exercise_two_guests(client, log_path, capture):
     def vm_win():
         return d.get("/vm/window")
 
-    def menu_buttons(bmp, color):
-        x = 400 + 31
-        col = region(bmp, x, 175, 1, 560)
-        bands = []
-        for y in range(len(col) // 3):
-            if col[3 * y:3 * y + 3] == color:
-                if not bands or y > bands[-1][1] + 2:
-                    bands.append([y, y])
-                bands[-1][1] = y
-        return [(x + 20, 175 + sum(b) // 2) for b in bands]
+    def rows(kind):
+        return [c for c in d.controls(window="Guest", clickable=True, reachable=True)
+                if c["tag"].startswith(f"guest:{kind}:")]
 
     def wait_guest_frame(prev_sessions=0):
         end = time.monotonic() + 90
@@ -383,61 +335,42 @@ def exercise_two_guests(client, log_path, capture):
         raise AssertionError(f"Guest did not present frame: {vm_win()}")
 
     # 1. Open __launcher via real bottom-dock Apps click, then click CONTAINERS row -> opens GuestView.
-    d.click(dock_button_center(1920, 1080, 0, 0))
+    d.press(tag="dock:launcher")
     wait_host(log_path, lambda _, ws: any(w["title"] == "__launcher" for w in ws), "launcher open (guests)")
-    # Two pinned native rows sit at y=96 and y=135; CONTAINERS header + Linux Containers row sit right below (~y=212).
-    d.click((120, 212))
+    d.press(tag="launcher:containers")
     wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Guest", "GuestView opened from launcher")
     assert "guest" in d.get("/desktop")["dock_apps"]
 
-    # Position Guest at known coordinates (x=400, y=72, 1120x735) so menu button probe is deterministic.
     d.post("/desktop", {"action": "open", "app": "guest", "surface_id": 0, "x": 400, "y": 72, "w": 1120, "h": 735})
-    blue = bytes((149, 88, 33))
-    menu1 = d.screen("guest-menu-1")
+    d.screen("guest-menu-1")
     # The launcher hides XCalc. Only Chrome has a row.
-    rows = menu_buttons(menu1, blue)
-    assert len(rows) == 1, f"expected the Chrome row in GuestView: {rows}"
+    programs = [row["key"].partition("+")[0] for row in d.get("/config")["catalog"]]
+    chrome, calculator = programs.index("desktop/chrome"), programs.index("desktop/calc")
+    offered = rows("saved") or rows("temporary")
+    assert [c["tag"].rpartition(":")[2] for c in offered] == [str(chrome)], offered
+    chrome_row = offered[0]["tag"]
 
     # 2. Launch Guest 1 (Calculator) through the menu request, which needs no launcher row.
-    programs = [row["key"].partition("+")[0] for row in d.get("/config")["catalog"]]
-    s1 = start_entry(d, programs.index("desktop/calc"))
+    s1 = start_entry(d, calculator)
     g1 = wait_guest_frame(0)
     assert g1["surface_id"] == s1, g1
     print(f"PASS Guest 1 launched (surface={s1})", flush=True)
 
     # 3. Open Guest titlebar Apps picker and launch Guest 2 (Chrome) concurrently via a real click.
-    bmp_btn = d.screen("guest-apps-btn")
-    clicked_apps = False
-    for y in range(90, 160):
-        row = region(bmp_btn, 1300, y, 220, 1)
-        pos = row.find(blue * 24)
-        if pos >= 0:
-            d.click((1300 + pos // 3 + 14, y + 9))
-            clicked_apps = True
-            break
-    assert clicked_apps, "could not find Guest Apps button"
+    d.press(tag="guest:apps")
     assert vm_win()["menu"], vm_win()
-    menu2 = d.screen("guest-menu-2")
-    rows2 = menu_buttons(menu2, blue)
-    assert len(rows2) == 1, rows2
-    d.click(rows2[0])
+    d.screen("guest-menu-2")
+    d.press(tag=chrome_row)
     g2 = wait_guest_frame(1)
     s2 = g2["surface_id"]
     assert s2 != s1 and len(g2["sessions"]) == 2, g2
     print(f"PASS Guest 2 launched concurrently (surface={s2}, sessions=2)", flush=True)
 
     # 4. Switch from Guest 2 back to Guest 1 via GuestView Resume button (green).
-    bmp_btn2 = d.screen("guest-apps-btn-2")
-    for y in range(90, 160):
-        row = region(bmp_btn2, 1300, y, 220, 1)
-        pos = row.find(blue * 24)
-        if pos >= 0:
-            d.click((1300 + pos // 3 + 14, y + 9))
-            break
-    menu3 = d.screen("guest-menu-resume")
-    resumes = menu_buttons(menu3, bytes((86, 103, 24)))
-    assert len(resumes) == 2, resumes
-    d.click(resumes[0])
+    d.press(tag="guest:apps")
+    d.screen("guest-menu-resume")
+    assert {c["tag"] for c in rows("resume")} == {f"guest:resume:{s}" for s in (s1, s2)}, rows("resume")
+    d.press(tag=f"guest:resume:{s1}")
     end = time.monotonic() + 10
     while vm_win()["surface_id"] != s1:
         assert time.monotonic() < end, vm_win()
@@ -451,13 +384,13 @@ def exercise_two_guests(client, log_path, capture):
     presented(one)
     wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Example", "ONE.ELF over Guest")
     # Dynamic items in dock: index 0 = Guest (Containers), index 1 = ONE.ELF (total dyn = 2).
-    d.click(dock_button_center(1920, 1080, 2, 0, is_dynamic=True))
+    d.press(tag="dock:guest")
     wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Guest", "Guest raised over ONE.ELF")
     # Click Containers dock button again while topmost -> minimizes Guest.
-    d.click(dock_button_center(1920, 1080, 2, 0, is_dynamic=True))
+    d.press(tag="dock:guest")
     wait_host(log_path, lambda _, ws: not any(w["title"] == "Guest" and w["v"] == 1 for w in ws), "Guest minimized")
     # Click Containers dock button again -> restores Guest with both sessions intact!
-    d.click(dock_button_center(1920, 1080, 2, 0, is_dynamic=True))
+    d.press(tag="dock:guest")
     wait_host(log_path, lambda _, ws: (top_normal(ws) or {}).get("title") == "Guest", "Guest restored")
     assert len(vm_win()["sessions"]) == 2
     print("PASS Containers dock click raises over native process, minimizes when topmost, and restores both guests", flush=True)
@@ -465,7 +398,7 @@ def exercise_two_guests(client, log_path, capture):
     # 6. Move Guest to workspace 2, switch to WS 1, click Containers dock button -> jumps to WS 2!
     d.post("/desktop", {"action": "move_ws", "app": "guest", "id": 2, "surface_id": vm_win()["surface_id"]})
     d.post("/desktop", {"action": "workspace", "id": 1})
-    d.click(dock_button_center(1920, 1080, 2, 0, is_dynamic=True))
+    d.press(tag="dock:guest")
     end = time.monotonic() + 10
     while d.get("/desktop")["workspace"] != 2:
         assert time.monotonic() < end
@@ -488,10 +421,8 @@ def exercise_two_guests(client, log_path, capture):
 
     # 8. Start a third launch (Chrome) and immediately cancel before first frame -> clean release!
     d.post("/desktop", {"action": "open", "app": "guest", "surface_id": 0, "x": 400, "y": 72, "w": 1120, "h": 735})
-    menu_cancel = d.screen("guest-menu-cancel")
-    rows_c = menu_buttons(menu_cancel, blue)
-    assert len(rows_c) == 1, rows_c
-    d.click(rows_c[0])
+    d.screen("guest-menu-cancel")
+    d.press(tag=chrome_row)
     end = time.monotonic() + 10
     while not vm_win()["active"]:
         assert time.monotonic() < end, vm_win()

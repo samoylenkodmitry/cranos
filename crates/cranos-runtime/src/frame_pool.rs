@@ -127,6 +127,13 @@ impl FramePool {
             .count()
     }
 
+    /// The same number as [`Self::free_frames_above`] without a look at each frame. The models lie
+    /// below all used frames, so no frame counts twice.
+    pub fn free_frames(&self, model_used_bytes: usize) -> usize {
+        let used = self.contiguous_count + self.sparse_count + self.quarantined_count;
+        self.frames.len().saturating_sub(model_used_bytes.div_ceil(FRAME_2M) + used)
+    }
+
     /// Reserves a contiguous top-down run of 2 MiB frames above `model_used_bytes`.
     pub fn reserve_contiguous(
         &mut self,

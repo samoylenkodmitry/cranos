@@ -17,7 +17,9 @@ const NEXT_WAIT: u64 = 50_000;
 /// time: the owner drops the job, then the driver drops the late answer.
 pub struct Job {
     work: Pin<Box<dyn Future<Output = (OpenDisk, Result<Vec<u8>>)> + Send>>,
+    /// The wait of this turn and of each later one.
     wait: u64,
+    later: u64,
 }
 
 impl Job {
@@ -25,6 +27,7 @@ impl Job {
         Self {
             work: Box::pin(work),
             wait: FIRST_WAIT,
+            later: NEXT_WAIT,
         }
     }
 
@@ -55,9 +58,9 @@ impl Job {
         })
     }
 
-    /// The desktop core does other work until the disk answers.
+    /// The desktop core does other work until the disk answers. No turn waits.
     pub fn without_wait(mut self) -> Self {
-        self.wait = 0;
+        (self.wait, self.later) = (0, 0);
         self
     }
 
@@ -70,7 +73,7 @@ impl Job {
                 return Some(done);
             }
             if cpu::now_nanos() - start >= self.wait {
-                self.wait = NEXT_WAIT;
+                self.wait = self.later;
                 return None;
             }
             core::hint::spin_loop();

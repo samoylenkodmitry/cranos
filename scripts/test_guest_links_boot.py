@@ -47,6 +47,8 @@ set -euo pipefail
 export WAYLAND_DISPLAY=links-0
 if [[ ! -S $XDG_RUNTIME_DIR/links-0 ]]; then
     /mnt/wl_headless --hypercall --no-vulkan --drm /dev/null --width 1280 --height 720 --socket links-0 &
+    # The snapshot helper tells this process that the program came back.
+    echo $! >/tmp/cranos-wl.pid
     for ((i = 0; i < 200; i++)); do
         [[ ! -S $XDG_RUNTIME_DIR/links-0 ]] || break
         sleep .05

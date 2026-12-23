@@ -373,15 +373,6 @@ fn parse_positive_u32_bytes(buf: &[u8]) -> Option<u32> {
     (any_digit && val > 0).then_some(val)
 }
 
-/// Scans every UEFI SimpleFileSystem volume once (opening each volume and `\EFI\cranos`
-/// directory at most once) to load optional headless ESP configuration and any FAT-resident
-/// `/model.gguf` payload:
-/// - `\EFI\cranos\watchdog` / `\watchdog` (unattended auto-reboot timeout in seconds, clamped 20..=600)
-/// - `\EFI\cranos\TRIALWDT` (optional Slot B trial-only timeout in seconds, clamped 4..=600)
-/// - `\EFI\cranos\token` (optional HTTP Bearer token for HTTP routes only)
-/// - `\EFI\cranos\no_vnc` (presence disables the separate RFB listener)
-/// - `\EFI\cranos\net.cfg` (optional static IPv4 fallback: `ip=... mask=... gw=... dns=...`)
-/// - `\EFI\cranos\airgap` / `\airgap` (hardened offline bastion mode: disables all NIC initialization)
 /// Takes the pages of the list from the firmware, so nothing else gets them. `held` gets the ranges
 /// that worked. The firmware refuses a page that is already in use. Then it stays with its user.
 fn hold_bad_pages(bs: &BootServices, st: &SystemTable, root: *mut FileProtocol, modules: u64, held: &mut HeldPages) {
@@ -432,6 +423,15 @@ impl HeldPages {
     }
 }
 
+/// Scans every UEFI SimpleFileSystem volume once (opening each volume and `\EFI\cranos`
+/// directory at most once) to load optional headless ESP configuration and any FAT-resident
+/// `/model.gguf` payload:
+/// - `\EFI\cranos\watchdog` / `\watchdog` (unattended auto-reboot timeout in seconds, clamped 20..=600)
+/// - `\EFI\cranos\TRIALWDT` (optional Slot B trial-only timeout in seconds, clamped 4..=600)
+/// - `\EFI\cranos\token` (optional HTTP Bearer token for HTTP routes only)
+/// - `\EFI\cranos\no_vnc` (presence disables the separate RFB listener)
+/// - `\EFI\cranos\net.cfg` (optional static IPv4 fallback: `ip=... mask=... gw=... dns=...`)
+/// - `\EFI\cranos\airgap` / `\airgap` (hardened offline bastion mode: disables all NIC initialization)
 fn load_esp_config_and_model(
     bs: &BootServices,
     st: &SystemTable,

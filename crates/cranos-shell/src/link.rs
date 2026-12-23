@@ -4,12 +4,15 @@ use cranpose::prelude::*;
 
 use crate::controls::{Action, ButtonKind, Label, PushButton};
 use crate::icons::{Symbol, SymbolView};
-use crate::theme::{code, palette, radius, size, space, strong, text};
+use crate::theme::{code, palette, radius, size, space, text};
 
 pub const WIDTH: f32 = 460.0;
 pub const HEIGHT: f32 = 316.0;
+const ICON: f32 = 32.0;
+const PLACE: f32 = 18.0;
 /// The width of a letter of the code face is 0.6 of its size.
 const COLUMNS: usize = ((WIDTH - 2.0 * space::L - 2.0 * space::S) / (0.6 * size::CAPTION)) as usize;
+const PLACE_COLUMNS: usize = ((WIDTH - 2.0 * space::L - ICON - space::M) / (0.6 * PLACE)) as usize;
 
 /// What the person needs for the answer. All names come from the desktop and not from the sender.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,13 +36,13 @@ pub struct LinkAnswers {
 }
 
 /// The end of a host decides who owns it. A long host loses its start here. The full address below
-/// has all of it.
+/// has all of it. The code face makes the width of the text certain, so the label never cuts the end.
 fn short_place(place: &str) -> String {
-    const MOST: usize = 46;
-    if place.len() <= MOST || !place.is_ascii() {
+    let letters = place.chars().count();
+    if letters <= PLACE_COLUMNS {
         return place.into();
     }
-    ["\u{2026}", &place[place.len() - MOST + 1..]].concat()
+    core::iter::once('\u{2026}').chain(place.chars().skip(letters + 1 - PLACE_COLUMNS)).collect()
 }
 
 /// Cuts the address into lines. A person must be able to see each part of it.
@@ -72,11 +75,11 @@ pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
                 {
                     let place = short_place(&place);
                     move || {
-                        SymbolView(Symbol::Globe, 32.0, p.accent);
+                        SymbolView(Symbol::Globe, ICON, p.accent);
                         let place = place.clone();
                         Column(Modifier::empty().weight(1.0), ColumnSpec::default(), move || {
                             Label("Open this address?".into(), text(p.label_secondary, size::CAPTION), Modifier::empty());
-                            Label(place.clone(), strong(p.label, size::TITLE), Modifier::empty().test_tag("link:place"));
+                            Label(place.clone(), code(p.label, PLACE), Modifier::empty().test_tag("link:place"));
                         });
                     }
                 },
@@ -131,6 +134,6 @@ mod tests {
         let long = format!("bank.example.{}.evil.example", "a".repeat(60));
         assert!(short_place(&long).ends_with(".evil.example"));
         assert!(!short_place(&long).contains("bank"));
-        assert_eq!(short_place(&long).chars().count(), 46);
+        assert_eq!(short_place(&long).chars().count(), PLACE_COLUMNS);
     }
 }

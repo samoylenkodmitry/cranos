@@ -1258,6 +1258,7 @@ int main(void) {
     check_v2_title_bar_buttons();
     check_v2_size_answers();
     check_restored_windows(second);
+    check_keyboard_layouts();
     wl_event_source_remove(srv.fence_timer);
     srv.shutting_down = 1;
     wl_client_destroy(client);

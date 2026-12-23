@@ -10,10 +10,9 @@ use core::cell::RefCell;
 
 use cranpose::{WindowConfig, WindowLevel, WindowModifierExt, key, prelude::*};
 use cranpose_foundation::PointerButton;
-use cranpose_ui::{Dp, GlassMaterial};
 
 use crate::desktop::{
-    ALL_APPS, APP_COUNT, AppId, DAILY_DOCK_APPS, DOCK_AREA_H, DesktopState, EditorUiState,
+    ALL_APPS, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState,
     FilesUiState, InputTarget, KiwixUiState, LayoutMode, SYSTEM_APPS, TOOL_APPS,
     TOP_BAR_H, TerminalUiState, WebUiState,
 };
@@ -1403,7 +1402,6 @@ pub fn CranosApp(handle: UiHandle) {
         ntfs_count,
         esp_count,
         triage_report,
-        airgap_mode,
         loading_progress,
         load_error,
         messages,
@@ -1416,23 +1414,12 @@ pub fn CranosApp(handle: UiHandle) {
         accent_rgb,
         loopcd_label,
         power_label,
-        thermal_pill,
-        perf,
         caret_visible,
         visible_rects,
         focused_app,
-        active_ws,
-        ws_counts,
         layout_mode,
         launcher_open,
-        power_menu_open,
-        dock_overflow_open,
-        context_menu,
-        snap_preview,
-        toast_text,
         active_input,
-        clock_text,
-        gpu,
         win_flags,
         ws_w,
         ws_h,
@@ -1447,7 +1434,6 @@ pub fn CranosApp(handle: UiHandle) {
             let w = s.desktop.windows[id.index()];
             (w.open, w.minimized, w.maximized, w.workspace)
         });
-        let wsc = [s.desktop.ws_open_count(0), s.desktop.ws_open_count(1)];
         (
             s.sys.clone(),
             s.discovered_models.clone(),
@@ -1458,7 +1444,6 @@ pub fn CranosApp(handle: UiHandle) {
             s.ntfs_count,
             s.esp_count,
             s.triage_report.clone(),
-            s.airgap_mode,
             s.loading_progress.clone(),
             s.load_error.clone(),
             s.messages.clone(),
@@ -1471,23 +1456,12 @@ pub fn CranosApp(handle: UiHandle) {
             s.accent_rgb,
             s.loopcd_label,
             s.power_label.clone(),
-            s.thermal_pill.clone(),
-            s.perf,
             s.caret_visible,
             s.desktop.visible_rects(),
             s.desktop.focused(),
-            s.desktop.active_ws,
-            wsc,
             s.desktop.layout,
             s.desktop.launcher_open,
-            s.desktop.power_menu_open,
-            s.desktop.dock_overflow_open,
-            s.desktop.context_menu,
-            s.desktop.snap_preview,
-            s.desktop.toast_text.clone(),
             s.desktop.active_input,
-            s.desktop.clock_text.clone(),
-            s.desktop.gpu,
             flags,
             s.desktop.workspace_w(),
             s.desktop.workspace_h(),
@@ -2018,20 +1992,14 @@ pub fn CranosApp(handle: UiHandle) {
                             .min(ws_h - 16.0);
                         let launcher_cfg = WindowConfig::borderless("__launcher", 404.0, height)
                             .with_position(12.0, TOP_BAR_H + 8.0)
-                            .with_transparent(true)
-                            .with_shadow(false)
+                            .with_shadow(true)
                             .with_level(WindowLevel::AlwaysOnTop);
                         Column(
                             Modifier::empty()
                                 .window(launcher_cfg)
                                 .width(404.0)
-                                .background(Color::from_rgb_u8(16, 23, 38).with_alpha(0.76))
-                                .rounded_corners(15.0)
-                                .border(
-                                    1.0,
-                                    Color::from_rgb_u8(255, 255, 255).with_alpha(0.18),
-                                    RoundedCornerShape::uniform(15.0),
-                                )
+                                .height(height)
+                                .background(cranos_shell::theme::palette().panel)
                                 .vertical_scroll(menu_scroll, false)
                                 .padding(12.0),
                             ColumnSpec::default()

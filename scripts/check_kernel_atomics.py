@@ -179,10 +179,15 @@ def analyze_disassembly(dis: str, pt_tls: tuple[int, int, int, int], required_pa
     lines = dis.splitlines()
 
     for i, line in enumerate(lines):
-        m_fn = FN_RE.match(line)
-        if m_fn:
+        if line.endswith(">:") and (m_fn := FN_RE.match(line)):
             cur_fn = m_fn.group(1)
             carried_lock_prefix = False
+            continue
+        # Only a LOCK byte, an atomic mnemonic or an FS reference can start a
+        # match. After a standalone LOCK, parse every line until it is consumed
+        # or cleared. An unrelated instruction must break the prefix chain.
+        if (not carried_lock_prefix and "f0" not in line and "cmpxchg" not in line
+                and "xadd" not in line and "fs:" not in line):
             continue
         m_in = INSN_RE.match(line)
         if not m_in:
@@ -330,6 +335,8 @@ def verify_ring3_fs_windows(dis: str, syms: dict[str, tuple[int, int]]) -> dict[
     ordered: list[tuple[int, bytes, int]] = []
     cont_re = re.compile(r"^\s*([0-9a-f]+):\s+([0-9a-f]{2}(?:\s+[0-9a-f]{2})*)\s*$")
     for line in dis.splitlines():
+        if not in_stub and "common_exception_stub" not in line:
+            continue
         m_fn = FN_RE.match(line)
         if m_fn:
             in_stub = "common_exception_stub" in m_fn.group(1)
@@ -462,6 +469,26 @@ ffffffff80001013: f0 0f b1 01                  lock cmpxchgl %eax, (%rcx)
 """
     res_multi = verify_disassembly(dis_multi, dummy_tls, alloc_only)
     assert res_multi["matched_atomic_fns"]["ALLOCATOR::alloc"] == [3, 0], res_multi
+
+    # A standalone LOCK can cross another prefix, but never a normal instruction,
+    # a symbol boundary or a blank line. The unlocked instructions have no f0 byte.
+    split_lock = """1000: f0  lock
+1001: 66  data16
+1002: 0f c1 01  xaddw %ax, (%rcx)
+1005: f0  lock
+1006: 90  nop
+1007: 0f b1 01  cmpxchgl %eax, (%rcx)
+100a: f0  lock
+100b <lapic_eoi>:
+100b: 0f c1 01  xaddl %eax, (%rcx)
+100e: 64 48 8b 00  movq %fs:(%rax), %rax
+1012: f0  lock
+
+1013: 0f b1 01  cmpxchgl %eax, (%rcx)
+"""
+    split = analyze_disassembly(split_lock, dummy_tls)
+    assert (split["total_locked"], split["total_unlocked"]) == (1, 3), split
+    assert split["lapic_eoi_fs_refs"] == 1, split
 
     # 3. Negative fixture with ONLY `::dealloc` (no `::alloc`) MUST fail `ALLOCATOR::alloc`.
     dis_dealloc_only = """

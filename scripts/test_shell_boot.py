@@ -19,6 +19,8 @@ from test_task_boot import probe
 WIN_RE = re.compile(r'"([^"]+)"@\((-?\d+),(-?\d+),(\d+)x(\d+),d=(\d+),v=(\d+)\)')
 POPOVER_TITLES = {
     "__launcher",
+    "__launcher_menu",
+    "__choices",
     "__quick_settings",
     "__clipboard_manager",
     "__system_menu",

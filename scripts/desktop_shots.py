@@ -14,7 +14,7 @@ from make_usb_image import build_image
 from test_rust_app import Desktop
 from test_task_boot import probe
 
-TABS = ("apps", "storage", "shortcuts", "installer", "audio", "network", "displays", "triage")
+TABS = ("general", "apps", "storage", "shortcuts", "installer", "audio", "network", "displays", "triage")
 CATALOG = """desktop chrome Google Chrome
 desktop calc Calculator
 """

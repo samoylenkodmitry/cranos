@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Use System Settings with the pointer: pages, switches, pop-up menus and the container editor."""
+import argparse
+import json
+from pathlib import Path
+import tempfile
+import time
+
+from cranos_ctl import CranosClient
+from make_usb_image import build_image
+from test_rust_app import Desktop
+from test_task_boot import probe
+
+PAGES = {
+    "general": "General",
+    "apps": "Applications",
+    "storage": "Containers & Storage",
+    "shortcuts": "Keyboard Shortcuts",
+    "installer": "App Installer",
+    "audio": "Sound",
+    "network": "Network",
+    "displays": "Displays",
+    "triage": "Diagnostics",
+}
+WINDOW = "System Settings"
+
+
+def wait(check, message, timeout=20):
+    end = time.monotonic() + timeout
+    while not (value := check()):
+        assert time.monotonic() < end, message
+        time.sleep(0.1)
+    return value
+
+
+def exercise(port, capture):
+    client = CranosClient("127.0.0.1", port)
+    d = Desktop(client, capture)
+
+    def config():
+        return d.get("/config")
+
+    def labels():
+        return [c["label"] for c in d.controls() if c["window"].endswith(WINDOW)]
+
+    def page(name):
+        d.press(tag=f"settings:{name}")
+        wait(lambda: PAGES[name] in labels(), f"no page {name}: {labels()}")
+
+    d.post("/desktop", dict(action="open", app="triage"))
+    for name in PAGES:
+        page(name)
+        d.screen(f"settings-{name}")
+    print("PASS Every page opens from the sidebar", flush=True)
+
+    # A switch writes the setting, and a second click takes it back.
+    page("general")
+    before = config()["boot_apps"]
+    d.press(tag="startup:files")
+    wait(lambda: "builtin:files" in config()["boot_apps"], "the switch changed nothing")
+    d.press(tag="startup:files")
+    wait(lambda: config()["boot_apps"] == before, "the second click changed nothing")
+    print("PASS A switch writes one setting and restores it", flush=True)
+
+    # Escape closes a pop-up menu without a change. A row of the menu changes the container.
+    page("storage")
+    d.press(tag="container:edit:0")
+    memory = config()["catalog"][0]["memory_mib"]
+    d.press(tag="container:memory")
+    choices = wait(lambda: [c for c in d.controls(clickable=True) if c["tag"].startswith("choice:")], "no menu")
+    d.screen("settings-pop-up")
+    d.post("/input", dict(type="key", code="Escape"))
+    wait(lambda: not [c for c in d.controls() if c["tag"].startswith("choice:")], "the menu stays open")
+    d.press(tag="container:memory")
+    other = wait(lambda: [c for c in d.controls(clickable=True) if c["tag"] == choices[-1]["tag"]], "no menu")[0]
+    d.click(d.center(other))
+    wait(lambda: d.controls(tag="container:memory", window=choices[0]["window"]) == [], "the menu stays open")
+    assert config()["catalog"][0]["memory_mib"] == memory, "a choice was stored before Save"
+
+    # Cancel drops the draft. Save stores it.
+    d.press(tag="container:cancel")
+    assert config()["catalog"][0]["memory_mib"] == memory
+    d.press(tag="container:edit:0")
+    d.press(tag="container:memory")
+    d.press(tag=choices[-1]["tag"])
+    d.press(tag="container:label")
+    d.post("/input", dict(type="text", text=" Two"))
+    d.screen("settings-container")
+    d.press(tag="container:save")
+    saved = wait(lambda: next((c for c in config()["catalog"] if c["label"] == "Calculator Two"), None), "not saved")
+    assert saved["memory_mib"] != memory, saved
+    assert "container:edit:0" in [c["tag"] for c in d.controls()], "the list does not come back"
+    print("PASS The container editor cancels and saves a draft", flush=True)
+
+    # The field of the installer takes the keyboard. Another page releases it.
+    page("installer")
+    d.press(tag="installer:query")
+    d.post("/input", dict(type="text", text="abc"))
+    assert d.get("/desktop")["active_input"] == "installer_query", d.get("/desktop")
+    assert "abc" in labels(), labels()
+    page("network")
+    assert d.get("/desktop")["active_input"] == "none", d.get("/desktop")
+    print("PASS A page change releases the keyboard", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--efi", type=Path, required=True)
+    parser.add_argument("--capture", type=Path)
+    args = parser.parse_args()
+    if args.capture:
+        args.capture.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        catalog, image = tmp / "LINUX.CFG", tmp / "esp.img"
+        catalog.write_text("desktop calc Calculator\ndesktop notes Notes\n")
+        build_image(str(args.efi), str(image), None, extra_esp_files=[("LINUX.CFG", str(catalog))],
+                    net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+        for name, vga in (("wide", "std"), ("narrow", "cirrus")):
+            folder = tmp / name
+            folder.mkdir()
+            capture = args.capture / name if args.capture else None
+            if capture:
+                capture.mkdir(exist_ok=True)
+            probe(folder, image, vga=vga, exercise=lambda port: exercise(port, capture))
+
+
+if __name__ == "__main__":
+    main()

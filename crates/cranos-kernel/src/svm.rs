@@ -5635,7 +5635,7 @@ pub async fn run_installed_with_handoff(
         (None, Some(OpenHandoff::CopiedFile(rel, _))) => Some(*rel),
         _ => None,
     };
-    let script = target.script_with_open_file(open_path_arg);
+    let script = crate::local_time::zone().guest_script(target.script_with_open_file(open_path_arg));
     let mut ws_files: Vec<(&str, &[u8])> = Vec::with_capacity(2);
     ws_files.push((".cmd.sh", script.as_bytes()));
     let disk_mib = if let Some(OpenHandoff::CopiedFile(rel, bytes)) = handoff {

@@ -79,10 +79,10 @@ pub fn access(part: Partition) -> Access {
     }
     match part.owner {
         "storage_service" if part.rw => Access::Write,
-        "storage_service" => Access::Closed("The disk needs a check. It is open for reading only."),
+        "storage_service" => Access::Closed("The disk is open for reading only. It needs a check, or the file service on the boot volume is older than CranOS."),
         "storage_mounting" => Access::Later,
         "unmounting" => Access::Closed("The disk is being ejected."),
-        "legacy_cranvol" => Access::Closed("A program keeps its home or its saved state in a file on this disk, so CranOS only reads the disk."),
+        "legacy_cranvol" => Access::Closed("A running program uses this whole partition as its home."),
         _ if part.service_runs => Access::Closed("The file service did not open this disk."),
         _ => Access::Later,
     }

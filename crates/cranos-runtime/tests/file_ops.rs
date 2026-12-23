@@ -1017,7 +1017,7 @@ fn each_closed_disk_says_why() {
         (Partition { writable_disk: false, ..open }, "USB and SATA"),
         (Partition { service_keeps_inside: false, ..open }, "older than CranOS"),
         (Partition { rw: false, ..open }, "needs a check"),
-        (Partition { owner: "legacy_cranvol", ..open }, "keeps its home"),
+        (Partition { owner: "legacy_cranvol", ..open }, "as its home"),
         (Partition { owner: "unmounting", ..open }, "ejected"),
         (Partition { owner: "host_ro", ..open }, "did not open"),
         (Partition { owner: "host_ro", service_runs: false, service_can_run: false, ..open }, "virtualization"),

@@ -232,7 +232,7 @@ pub struct VfsReply {
 }
 
 impl VfsReply {
-    fn error(op: u16, status: i16) -> Self {
+    pub fn error(op: u16, status: i16) -> Self {
         Self {
             op,
             status,
@@ -336,6 +336,16 @@ impl StorageVfsForward {
     /// Submits this request of the guest `id` to the single-owner storage RPC broker without blocking
     /// BSP.
     pub fn submit(self, id: Binding) -> Result<(RpcTicket, PendingStorageReply), i16> {
+        self.submit_while(id, None).unwrap_or(Err(STATUS_EIO))
+    }
+
+    /// Like [`Self::submit`] for the processor of a guest. Returns `None` without a request when
+    /// `go_on` ends the wait for the broker.
+    pub fn submit_while(
+        self,
+        id: Binding,
+        go_on: Option<&mut dyn FnMut() -> bool>,
+    ) -> Option<Result<(RpcTicket, PendingStorageReply), i16>> {
         let request = VfsMessage {
             status: cranos_runtime::home_mark::origin(id) as i16,
             arg0: self.arg0,
@@ -344,15 +354,10 @@ impl StorageVfsForward {
             aux1: self.aux1,
             payload: self.payload,
         };
-        let ticket =
-            crate::storage_bridge::submit_message(&self.vol, self.require_rw, self.op, request)?;
-        Ok((
-            ticket,
-            PendingStorageReply {
-                op: self.op,
-                kind: self.kind,
-            },
-        ))
+        let reply = PendingStorageReply { op: self.op, kind: self.kind };
+        let sent =
+            crate::storage_bridge::submit_while(&self.vol, self.require_rw, self.op, request, go_on)?;
+        Some(sent.map(|ticket| (ticket, reply)))
     }
 
     /// Executes this request synchronously on BSP (used by non-pooled / BSP-sliced guests).
@@ -375,17 +380,103 @@ impl StorageVfsForward {
 
 /// Dispatch decision for one decoded `VFS2` guest hypercall.
 pub enum VfsRpcDispatch {
-    /// Completed immediately on host without contacting `storage-service`.
+    /// Completed immediately on host. The answer needed no disk.
     Immediate(VfsReply),
     /// Must be forwarded to `storage-service`.
     StorageService(StorageVfsForward),
+    /// Reads a disk with the drivers of the kernel. Only the desktop core may run it.
+    Local(LocalRequest),
+}
+
+/// A request on the desktop core, after its local work.
+pub enum DesktopDispatch {
+    Reply(VfsReply),
+    StorageService(StorageVfsForward),
+}
+
+impl VfsRpcDispatch {
+    /// Reads the disk of a local request. Only the desktop core may call this.
+    pub fn run_local(self) -> DesktopDispatch {
+        match self {
+            Self::Immediate(reply) => DesktopDispatch::Reply(reply),
+            Self::Local(request) => DesktopDispatch::Reply(request.run()),
+            Self::StorageService(forward) => DesktopDispatch::StorageService(forward),
+        }
+    }
+}
+
+/// A request for a disk that the storage service does not have.
+pub struct LocalRequest(LocalWork);
+
+enum LocalWork {
+    Stat(ScopedAccess),
+    Read { acc: ScopedAccess, offset: u64, cap: usize },
+    List { snap: SessionSnapshot, path: String, cursor: u64, cap: usize },
+}
+
+impl LocalRequest {
+    fn run(self) -> VfsReply {
+        match self.0 {
+            LocalWork::Stat(acc) => match local_target(&acc).and_then(stat_host_target) {
+                Ok((is_dir, size)) => VfsReply {
+                    op: OP_STAT,
+                    status: STATUS_OK,
+                    arg0: size,
+                    arg1: if is_dir { FLAG_IS_DIR } else { 0 },
+                    aux0: if is_dir { 0o040555 } else { 0o100444 },
+                    aux1: 0,
+                    payload: Vec::new(),
+                },
+                Err(st) => VfsReply::error(OP_STAT, st),
+            },
+            LocalWork::Read { acc, offset, cap } => {
+                match local_target(&acc).and_then(|target| read_host_target(target, offset, cap)) {
+                    Ok(bytes) => VfsReply {
+                        op: OP_READ,
+                        status: STATUS_OK,
+                        arg0: bytes.len() as u64,
+                        arg1: 0,
+                        aux0: 0,
+                        aux1: 0,
+                        payload: bytes,
+                    },
+                    Err(st) => VfsReply::error(OP_READ, st),
+                }
+            }
+            LocalWork::List { snap, path, cursor, cap } => match list_scoped(&snap, &path) {
+                Ok(entries) => {
+                    let (packed, next_cursor) = pack_readdir_page(&entries, cursor, cap);
+                    VfsReply {
+                        op: OP_READDIR,
+                        status: STATUS_OK,
+                        arg0: 0,
+                        arg1: next_cursor,
+                        aux0: 0,
+                        aux1: 0,
+                        payload: packed,
+                    }
+                }
+                Err(status) => VfsReply::error(OP_READDIR, status),
+            },
+        }
+    }
+}
+
+/// The checked target of a request that the kernel answers from its own disk.
+fn local_target(acc: &ScopedAccess) -> Result<&HostVfsTarget, i16> {
+    check_direct_read(acc)?;
+    match &acc.target {
+        ScopedVfsTarget::Host(target) => Ok(target),
+        _ => Err(STATUS_EINVAL),
+    }
 }
 
 /// Validates and prepares one decoded `VFS2` (or `VFS1`) request against `id`'s scoped lease.
 ///
-/// Local/virtual/read-only-fallback requests return [`VfsRpcDispatch::Immediate`]; requests backed
-/// by `storage-service` return [`VfsRpcDispatch::StorageService`] so pooled guests can submit and
-/// poll them without blocking BSP or pinning a pooled AP core.
+/// Each core can call this, because it reads no disk. Virtual folders and errors return
+/// [`VfsRpcDispatch::Immediate`], requests for a disk of the kernel [`VfsRpcDispatch::Local`].
+/// Requests backed by `storage-service` return [`VfsRpcDispatch::StorageService`] so pooled guests
+/// can submit and poll them without blocking BSP.
 pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcDispatch {
     let op = req.opcode();
     let Some(snap) = snapshot_session(id) else {
@@ -411,21 +502,7 @@ pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsR
                     kind: StorageReplyKind::Raw,
                 });
             }
-            match list_scoped(&snap, &path) {
-                Ok(entries) => {
-                    let (packed, next_cursor) = pack_readdir_page(&entries, cursor, max_pay);
-                    VfsRpcDispatch::Immediate(VfsReply {
-                        op: OP_READDIR,
-                        status: STATUS_OK,
-                        arg0: 0,
-                        arg1: next_cursor,
-                        aux0: 0,
-                        aux1: 0,
-                        payload: packed,
-                    })
-                }
-                Err(status) => VfsRpcDispatch::Immediate(VfsReply::error(OP_READDIR, status)),
-            }
+            VfsRpcDispatch::Local(LocalRequest(LocalWork::List { snap, path, cursor, cap: max_pay }))
         }
         Vfs2Request::Read {
             path,
@@ -618,9 +695,9 @@ pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsR
 
 /// Executes one decoded `VFS2` (or `VFS1`) request synchronously against `id`'s scoped lease.
 pub fn handle_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsReply {
-    match prepare_rpc_v2(id, req, max_payload) {
-        VfsRpcDispatch::Immediate(reply) => reply,
-        VfsRpcDispatch::StorageService(fwd) => fwd.execute_sync(id),
+    match prepare_rpc_v2(id, req, max_payload).run_local() {
+        DesktopDispatch::Reply(reply) => reply,
+        DesktopDispatch::StorageService(fwd) => fwd.execute_sync(id),
     }
 }
 
@@ -816,7 +893,7 @@ fn prepare_stat_scoped(snap: &SessionSnapshot, guest_path: &str) -> VfsRpcDispat
             aux1: 0,
             payload: Vec::new(),
         }),
-        ScopedVfsTarget::Host(ref target) => {
+        ScopedVfsTarget::Host(_) => {
             if let Some(p) = acc.service_path()
                 && let Some((_, svc_rw)) = crate::storage_bridge::active_service_vol(&p.vol)
             {
@@ -834,21 +911,7 @@ fn prepare_stat_scoped(snap: &SessionSnapshot, guest_path: &str) -> VfsRpcDispat
                     },
                 });
             }
-            if let Err(st) = check_direct_read(&acc) {
-                return VfsRpcDispatch::Immediate(VfsReply::error(OP_STAT, st));
-            }
-            match stat_host_target(target) {
-                Ok((is_dir, size)) => VfsRpcDispatch::Immediate(VfsReply {
-                    op: OP_STAT,
-                    status: STATUS_OK,
-                    arg0: size,
-                    arg1: if is_dir { FLAG_IS_DIR } else { 0 },
-                    aux0: if is_dir { 0o040555 } else { 0o100444 },
-                    aux1: 0,
-                    payload: Vec::new(),
-                }),
-                Err(st) => VfsRpcDispatch::Immediate(VfsReply::error(OP_STAT, st)),
-            }
+            VfsRpcDispatch::Local(LocalRequest(LocalWork::Stat(acc)))
         }
     }
 }
@@ -868,7 +931,7 @@ fn prepare_read_scoped(
         | ScopedVfsTarget::GrantsRoot
         | ScopedVfsTarget::GrantIdDir { .. }
         | ScopedVfsTarget::MountsRoot => VfsRpcDispatch::Immediate(VfsReply::error(OP_READ, STATUS_EISDIR)),
-        ScopedVfsTarget::Host(ref target) => {
+        ScopedVfsTarget::Host(_) => {
             if let Some(p) = live_service_path(&acc) {
                 return VfsRpcDispatch::StorageService(StorageVfsForward {
                     vol: p.vol,
@@ -882,24 +945,7 @@ fn prepare_read_scoped(
                     kind: StorageReplyKind::Read,
                 });
             }
-            if let Err(st) = check_direct_read(&acc) {
-                return VfsRpcDispatch::Immediate(VfsReply::error(OP_READ, st));
-            }
-            match read_host_target(target, offset, cap) {
-                Ok(bytes) => {
-                    let n = bytes.len() as u64;
-                    VfsRpcDispatch::Immediate(VfsReply {
-                        op: OP_READ,
-                        status: STATUS_OK,
-                        arg0: n,
-                        arg1: 0,
-                        aux0: 0,
-                        aux1: 0,
-                        payload: bytes,
-                    })
-                }
-                Err(st) => VfsRpcDispatch::Immediate(VfsReply::error(OP_READ, st)),
-            }
+            VfsRpcDispatch::Local(LocalRequest(LocalWork::Read { acc, offset, cap }))
         }
     }
 }

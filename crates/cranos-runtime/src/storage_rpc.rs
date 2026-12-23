@@ -287,6 +287,64 @@ pub enum PooledVfsSubmit {
     Aborted,
 }
 
+/// How long the processor of a guest waits for the answer of the storage service. The service
+/// answers from its memory in 0.05 to 0.3 ms. A request that needs a disk takes longer.
+pub const DIRECT_WAIT_NS: u64 = 1_000_000;
+/// The service itself needs a core. A free core takes its virtual processor in less time than this.
+/// After this time no core is free, so the waiting processor must give its own core away.
+pub const DIRECT_CORE_NS: u64 = 100_000;
+
+/// Why the processor of a guest stops to wait for the storage service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum DirectEnd {
+    /// The answer is here.
+    Answered,
+    /// The time is over.
+    Late,
+    /// Another virtual processor waits for a core.
+    CoreNeeded,
+    /// The guest freezes or ends.
+    Stopped,
+    /// Another core held the lock of the broker, so no request is sent.
+    Locked,
+    /// The request needs a disk of the kernel. Only the desktop core reads these.
+    Local,
+}
+
+impl DirectEnd {
+    pub const COUNT: usize = 6;
+    pub const NAMES: [&str; Self::COUNT] = ["answered", "late", "core_needed", "stopped", "locked", "local"];
+}
+
+/// The wait of one request. It holds no lock and sends nothing.
+pub struct DirectWait {
+    until_ns: u64,
+    core_needed_ns: Option<u64>,
+}
+
+impl DirectWait {
+    pub const fn new(now_ns: u64) -> Self {
+        Self { until_ns: now_ns.saturating_add(DIRECT_WAIT_NS), core_needed_ns: None }
+    }
+
+    /// Returns the reason to end the wait. `core_needed`: a virtual processor waits for a core now.
+    pub fn end(&mut self, now_ns: u64, stopped: bool, core_needed: bool) -> Option<DirectEnd> {
+        if stopped {
+            return Some(DirectEnd::Stopped);
+        }
+        if now_ns >= self.until_ns {
+            return Some(DirectEnd::Late);
+        }
+        if !core_needed {
+            self.core_needed_ns = None;
+            return None;
+        }
+        let since = *self.core_needed_ns.get_or_insert(now_ns);
+        (now_ns.saturating_sub(since) >= DIRECT_CORE_NS).then_some(DirectEnd::CoreNeeded)
+    }
+}
+
 /// Outcome checked at the top of a pooled vCPU slice before re-entering `VMRUN`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PooledVfsResume {
@@ -327,6 +385,8 @@ pub enum FreezeVfsAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PooledVfsState {
     Idle,
+    /// The processor of the guest works on its own request. The desktop core has nothing to do.
+    Direct(PooledVfsReq),
     Submitted(PooledVfsReq),
     InFlight { vcpu_id: u8, next_rip: u64 },
     Completed { vcpu_id: u8, next_rip: u64, ret: u64 },
@@ -355,7 +415,8 @@ impl PooledVfsChannel {
                 self.state = PooledVfsState::Submitted(req);
                 PooledVfsSubmit::SubmittedYield
             }
-            PooledVfsState::Submitted(_)
+            PooledVfsState::Direct(_)
+            | PooledVfsState::Submitted(_)
             | PooledVfsState::InFlight { .. }
             | PooledVfsState::Completed { .. } => {
                 if req.vcpu_id < 8 {
@@ -365,6 +426,42 @@ impl PooledVfsChannel {
             }
             PooledVfsState::Aborted => PooledVfsSubmit::Aborted,
         }
+    }
+
+    /// Like [`Self::submit`], but the processor of the guest keeps the request. It must end this with
+    /// [`Self::finish_direct`], [`Self::give_back`] or [`Self::hand_over`].
+    pub fn submit_direct(&mut self, req: PooledVfsReq) -> PooledVfsSubmit {
+        let result = self.submit(req);
+        if result == PooledVfsSubmit::SubmittedYield {
+            self.state = PooledVfsState::Direct(req);
+        }
+        result
+    }
+
+    /// The processor has the answer. Returns the other processors that wait for this channel, or
+    /// `None` when the guest ended meanwhile.
+    pub fn finish_direct(&mut self) -> Option<u8> {
+        self.leave_direct(|_| PooledVfsState::Idle)?;
+        Some(core::mem::take(&mut self.waiters_mask))
+    }
+
+    /// The desktop core does the request from the start. Nobody sent it to the storage service.
+    pub fn give_back(&mut self) -> bool {
+        self.leave_direct(PooledVfsState::Submitted).is_some()
+    }
+
+    /// The desktop core waits for the answer to a request that the storage service already has.
+    pub fn hand_over(&mut self) -> bool {
+        self.leave_direct(|req| PooledVfsState::InFlight { vcpu_id: req.vcpu_id, next_rip: req.next_rip })
+            .is_some()
+    }
+
+    fn leave_direct(&mut self, next: impl FnOnce(PooledVfsReq) -> PooledVfsState) -> Option<()> {
+        let PooledVfsState::Direct(req) = self.state else {
+            return None;
+        };
+        self.state = next(req);
+        Some(())
     }
 
     /// Takes a newly submitted request on BSP, transitioning `Submitted -> InFlight`.
@@ -417,7 +514,7 @@ impl PooledVfsChannel {
                     wake_waiters_mask,
                 }
             }
-            PooledVfsState::Submitted(req) if req.vcpu_id == vcpu_id => {
+            PooledVfsState::Direct(req) | PooledVfsState::Submitted(req) if req.vcpu_id == vcpu_id => {
                 PooledVfsResume::StillWaiting
             }
             PooledVfsState::InFlight {
@@ -432,7 +529,7 @@ impl PooledVfsChannel {
     pub fn finish_for_freeze(&mut self) -> FreezeVfsAction {
         match self.state {
             PooledVfsState::Idle => FreezeVfsAction::ReadyToSnapshot,
-            PooledVfsState::Submitted(_) | PooledVfsState::InFlight { .. } => {
+            PooledVfsState::Direct(_) | PooledVfsState::Submitted(_) | PooledVfsState::InFlight { .. } => {
                 FreezeVfsAction::NeedDrain
             }
             PooledVfsState::Completed {
@@ -456,7 +553,9 @@ impl PooledVfsChannel {
     /// Aborts the channel on VM stop/cancel and returns a bitmask of every vCPU to wake.
     pub fn abort(&mut self) -> u8 {
         let active_mask = match self.state {
-            PooledVfsState::Submitted(req) if req.vcpu_id < 8 => 1u8 << req.vcpu_id,
+            PooledVfsState::Direct(req) | PooledVfsState::Submitted(req) if req.vcpu_id < 8 => {
+                1u8 << req.vcpu_id
+            }
             PooledVfsState::InFlight { vcpu_id, .. }
             | PooledVfsState::Completed { vcpu_id, .. }
                 if vcpu_id < 8 =>

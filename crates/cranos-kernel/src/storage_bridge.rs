@@ -260,7 +260,8 @@ pub static STORAGE_PART_BLK_CHANNEL: StoragePartBlkChannel = StoragePartBlkChann
 
 static RPC_BROKER: SpinMutex<StorageRpcBroker> = SpinMutex::new(StorageRpcBroker::new());
 static RPC: RpcMailbox = RpcMailbox::new();
-/// The volumes of a service that still gets the open claims. Lock this before `RPC_BROKER`.
+/// The volumes of a service that still gets the open claims. Lock this before `RPC_BROKER`. Lock
+/// `LEASES` after both.
 static OPENING: SpinMutex<Option<Opening>> = SpinMutex::new(None);
 
 fn wake_service_vcpu0() {
@@ -653,32 +654,69 @@ pub fn submit_message(
     op: u16,
     request: VfsMessage,
 ) -> Result<RpcTicket, i16> {
-    let generation = if op == OP_SYNC_UNMOUNT {
-        if !SERVICE_READY.load(Ordering::Acquire) {
-            return Err(STATUS_EIO);
-        }
-        ACTIVE_GEN.load(Ordering::Acquire)
-    } else {
-        let Some((generation, rw)) = active_service_vol(vol_name) else {
-            return Err(STATUS_EIO);
-        };
-        if require_rw && !rw {
-            return Err(STATUS_EROFS);
-        }
-        generation
+    submit_while(vol_name, require_rw, op, request, None).unwrap_or(Err(STATUS_EIO))
+}
+
+/// Like [`submit_message`]. The processor of a guest gives `go_on`, because another core can hold the
+/// broker. Returns `None` without a request when `go_on` ends the wait.
+pub fn submit_while(
+    vol_name: &str,
+    require_rw: bool,
+    op: u16,
+    request: VfsMessage,
+    go_on: Option<&mut dyn FnMut() -> bool>,
+) -> Option<Result<RpcTicket, i16>> {
+    let mut broker = match go_on {
+        None => RPC_BROKER.lock(),
+        Some(go_on) => loop {
+            if let Some(broker) = RPC_BROKER.try_lock() {
+                break broker;
+            }
+            if !go_on() {
+                return None;
+            }
+            core::hint::spin_loop();
+        },
+    };
+    // An eject on the desktop core closes the volume first and sends its request after that. Look at
+    // the volume under the lock of the broker, so no request of a guest comes behind the eject.
+    let generation = match generation_for(vol_name, require_rw, op) {
+        Ok(generation) => generation,
+        Err(status) => return Some(Err(status)),
     };
     let now = crate::cpu::now_nanos();
-    let deadline_ns = now.saturating_add(VFS2_RPC_TIMEOUT_NS);
-    let (ticket, need_wake) = {
-        let mut broker = RPC_BROKER.lock();
-        let ticket = broker.enqueue(generation, op, request, deadline_ns)?;
-        let wake = broker.advance(now, &RPC);
-        (ticket, wake)
-    };
+    let ticket = broker.enqueue(generation, op, request, now.saturating_add(VFS2_RPC_TIMEOUT_NS));
+    let need_wake = ticket.is_ok() && broker.advance(now, &RPC);
+    drop(broker);
     if need_wake {
         wake_service_vcpu0();
     }
-    Ok(ticket)
+    Some(ticket)
+}
+
+fn generation_for(vol_name: &str, require_rw: bool, op: u16) -> Result<u64, i16> {
+    if op == OP_SYNC_UNMOUNT {
+        if !SERVICE_READY.load(Ordering::Acquire) {
+            return Err(STATUS_EIO);
+        }
+        return Ok(ACTIVE_GEN.load(Ordering::Acquire));
+    }
+    let (generation, rw) = active_service_vol(vol_name).ok_or(STATUS_EIO)?;
+    if require_rw && !rw { Err(STATUS_EROFS) } else { Ok(generation) }
+}
+
+/// Looks for the answer to `ticket` from the processor of a guest. Unlike [`poll_vfs2_rpc`] it waits
+/// for no lock and does nothing for [`STORAGE_PART_BLK_CHANNEL`], because only the desktop core uses
+/// the disks.
+pub fn try_take_reply(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
+    let mut broker = RPC_BROKER.try_lock()?;
+    let need_wake = broker.advance(crate::cpu::now_nanos(), &RPC);
+    let reply = broker.take_completed(ticket);
+    drop(broker);
+    if need_wake {
+        wake_service_vcpu0();
+    }
+    reply
 }
 
 /// Pumps `STORAGE_PART_BLK_CHANNEL` and advances the single-owner broker, returning `Some(result)`
@@ -1383,10 +1421,11 @@ pub(crate) fn status_json() -> String {
         ));
     }
     format!(
-        "{{\"state\":\"{}\",\"generation\":{},\"guest_folders\":{},\"partitions\":[{}]}}",
+        "{{\"state\":\"{}\",\"generation\":{},\"guest_folders\":{},\"requests\":{},\"partitions\":[{}]}}",
         snap.state,
         snap.generation,
         guests_stay_in_folder(),
+        crate::svm_smp::direct_vfs::counts_json(),
         parts_json
     )
 }

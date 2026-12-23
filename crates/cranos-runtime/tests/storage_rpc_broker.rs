@@ -1,7 +1,7 @@
 use core::cell::RefCell;
 
 use cranos_runtime::storage_rpc::{
-    FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit,
+    DIRECT_CORE_NS, DIRECT_WAIT_NS, DirectEnd, DirectWait, FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit,
     StorageMailboxOps, StorageRpcBroker, VfsMessage, EJECT_STILL_SAVES, Eject, eject_result,
 };
 use cranos_runtime::surface::Binding;
@@ -523,4 +523,119 @@ fn an_unclaimed_request_runs_and_leaves_no_reply() {
     assert_eq!(broker.completed_len(), 1);
     broker.leave(ended);
     assert_eq!((broker.completed_len(), broker.has_pending()), (0, false));
+}
+
+#[test]
+fn guest_processor_answers_its_own_request() {
+    let mut ch = PooledVfsChannel::new();
+    assert_eq!(ch.submit_direct(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
+    // The desktop core has nothing to do.
+    assert!(!ch.needs_bsp_poll());
+    assert!(ch.take_submitted().is_none());
+    // A second thread of the guest waits, so the order of the requests stays.
+    assert_eq!(ch.submit_direct(req(1, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
+    assert_eq!(ch.submit(req(2, 0x3000, 0x6004)), PooledVfsSubmit::BusyYield);
+
+    assert_eq!(ch.finish_direct(), Some(0b110));
+    assert_eq!(ch.finish_direct(), None);
+    assert_eq!(ch.poll_vcpu_resume(0), PooledVfsResume::NotOwner);
+    assert_eq!(ch.submit_direct(req(1, 0x2000, 0x5004)), PooledVfsSubmit::SubmittedYield);
+}
+
+#[test]
+fn request_reaches_the_desktop_core_one_time() {
+    // Without a request in the service the desktop core starts from the hypercall.
+    let mut ch = PooledVfsChannel::new();
+    let first = req(0, 0x1000, 0x4004);
+    assert_eq!(ch.submit_direct(first), PooledVfsSubmit::SubmittedYield);
+    assert!(ch.give_back());
+    assert!(!ch.give_back());
+    assert!(!ch.hand_over());
+    assert_eq!(ch.finish_direct(), None);
+    assert_eq!(ch.take_submitted(), Some(first));
+    assert_eq!(ch.take_submitted(), None);
+    assert!(ch.complete(0, 0));
+
+    // With a request in the service the desktop core only waits for the answer.
+    let mut ch = PooledVfsChannel::new();
+    assert_eq!(ch.submit_direct(first), PooledVfsSubmit::SubmittedYield);
+    assert!(ch.hand_over());
+    assert!(!ch.hand_over());
+    assert!(!ch.give_back());
+    assert_eq!(ch.take_submitted(), None);
+    assert!(ch.needs_bsp_poll());
+    assert_eq!(ch.poll_vcpu_resume(0), PooledVfsResume::StillWaiting);
+    assert!(ch.complete(0, 7));
+    assert!(!ch.complete(0, 7));
+    assert_eq!(
+        ch.poll_vcpu_resume(0),
+        PooledVfsResume::Ready { ret: 7, next_rip: 0x4004, wake_waiters_mask: 0 }
+    );
+}
+
+#[test]
+fn close_and_freeze_wait_for_the_guest_processor() {
+    let mut ch = PooledVfsChannel::new();
+    assert_eq!(ch.submit_direct(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(ch.finish_for_freeze(), FreezeVfsAction::NeedDrain);
+    assert!(ch.hand_over());
+    assert_eq!(ch.finish_for_freeze(), FreezeVfsAction::NeedDrain);
+    assert!(ch.complete(0, 5));
+    assert_eq!(
+        ch.finish_for_freeze(),
+        FreezeVfsAction::ApplyReply { vcpu_id: 0, next_rip: 0x4004, ret: 5, wake_waiters_mask: 0 }
+    );
+
+    // The guest ends while its processor waits. No way leads back to the desktop core.
+    let mut ch = PooledVfsChannel::new();
+    assert_eq!(ch.submit_direct(req(0, 0x1000, 0x4004)), PooledVfsSubmit::SubmittedYield);
+    assert_eq!(ch.submit_direct(req(1, 0x2000, 0x5004)), PooledVfsSubmit::BusyYield);
+    assert_eq!(ch.abort(), 0b11);
+    assert_eq!(ch.finish_direct(), None);
+    assert!(!ch.give_back() && !ch.hand_over());
+    assert_eq!(ch.submit_direct(req(0, 0x1000, 0x4004)), PooledVfsSubmit::Aborted);
+}
+
+#[test]
+fn a_left_request_keeps_no_answer() {
+    let broker = &mut StorageRpcBroker::new();
+    let mailbox = MockMailbox::new(1);
+    // The guest ends while the service works on its request.
+    let ticket = broker.enqueue(1, OP_WRITE, msg(b"direct"), 1_000).unwrap();
+    assert!(broker.advance(0, &mailbox));
+    broker.cancel(ticket);
+    mailbox.deliver_reply(OP_WRITE, b"late");
+    assert!(!broker.advance(10, &mailbox));
+    assert_eq!(broker.completed_len(), 0);
+    // The service ends while a processor waits. The next start of the service has its own requests.
+    let ticket = broker.enqueue(1, OP_WRITE, msg(b"direct"), 1_000).unwrap();
+    assert!(broker.advance(20, &mailbox));
+    mailbox.abort_generation(1);
+    broker.abort_generation(1);
+    broker.advance(30, &mailbox);
+    assert_eq!(broker.take_completed(ticket), Some(Err(STATUS_EIO)));
+    mailbox.restart(2);
+    let ticket = broker.enqueue(2, OP_STAT, msg(b"new"), 1_000).unwrap();
+    assert!(broker.advance(40, &mailbox));
+    mailbox.deliver_reply(OP_STAT, b"answer");
+    broker.advance(50, &mailbox);
+    assert_eq!(broker.take_completed(ticket).unwrap().unwrap().payload, b"answer");
+    assert_eq!(broker.completed_len(), 0);
+}
+
+#[test]
+fn guest_processor_waits_for_a_short_time() {
+    let mut wait = DirectWait::new(100);
+    assert_eq!(wait.end(100 + DIRECT_WAIT_NS - 1, false, false), None);
+    assert_eq!(wait.end(100 + DIRECT_WAIT_NS, false, false), Some(DirectEnd::Late));
+    assert_eq!(wait.end(101, true, false), Some(DirectEnd::Stopped));
+
+    // The storage service waits for a core for a moment. A free core takes it.
+    let mut wait = DirectWait::new(0);
+    assert_eq!(wait.end(10, false, true), None);
+    assert_eq!(wait.end(DIRECT_CORE_NS, false, false), None);
+    assert_eq!(wait.end(DIRECT_CORE_NS + 10, false, true), None);
+    assert_eq!(wait.end(2 * DIRECT_CORE_NS + 9, false, true), None);
+    // No core is free, so the service needs this one.
+    assert_eq!(wait.end(2 * DIRECT_CORE_NS + 10, false, true), Some(DirectEnd::CoreNeeded));
 }

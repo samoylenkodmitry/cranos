@@ -1,0 +1,365 @@
+//! The lock screen: its files, its picture and its keys.
+//!
+//! [`cranos_runtime::lock`] holds the rules. The screen is a second user interface over the whole
+//! picture, so the desktop draws nothing while it is open. Keys and clicks from the network stop before
+//! the input queue.
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use cranos_runtime::lock::{self, Derive, Disk, File, Key, Press, Screen, View};
+use cranos_runtime::session_end::{Goal, Origin};
+use cranos_shell::controls::{ButtonKind, Label, PushButton, TextField};
+use cranos_shell::icons::{Symbol, SymbolView};
+use cranos_shell::theme::{FollowLook, size, space, strong, text};
+use cranpose::prelude::*;
+
+pub use cranos_runtime::lock::Task;
+
+use crate::cranpose_host::CranposeHost;
+use crate::input::{InputEvent, KeyCode};
+use crate::sync::SpinMutex;
+use crate::ui_kit::counted;
+use crate::{cpu, fat32, kprintln, local_time, session_end, shell_ui, system_config};
+
+const KEY_PATH: &str = "/esp/EFI/cranos/LOCK.KEY";
+const COPY_PATH: &str = "/esp/EFI/cranos/LOCK.BAK";
+const ATTEMPTS_PATH: &str = "/esp/EFI/cranos/LOCKTRY.DAT";
+const MAX_FILE: usize = 256;
+/// The desktop loop gives this time of each pass to the check of a password.
+const WORK_NS: u64 = 4_000_000;
+
+static SCREEN: SpinMutex<Screen> = SpinMutex::new(Screen::new());
+/// The two answers of the screen for other parts of the kernel, without its lock.
+static SHOWN: AtomicBool = AtomicBool::new(false);
+static LOCKED: AtomicBool = AtomicBool::new(false);
+
+struct Files;
+
+impl Disk for Files {
+    fn write_attempts(&mut self, count: u32) -> Result<(), String> {
+        write(ATTEMPTS_PATH, &lock::encode_attempts(count))
+    }
+
+    fn write_key(&mut self, key: Option<&Key>) -> Result<(), String> {
+        let file = lock::encode(key);
+        write(KEY_PATH, &file)?;
+        // The first write left the old password in the copy.
+        let _ = write(COPY_PATH, &file);
+        Ok(())
+    }
+}
+
+fn write(path: &str, data: &[u8]) -> Result<(), String> {
+    fat32::write_file_safe(path, data).map(|_| ()).map_err(|error| {
+        kprintln!("[lock] {path}: {error}");
+        String::from(error)
+    })
+}
+
+fn read(path: &str) -> Result<Vec<u8>, &'static str> {
+    fat32::read_complete(path, MAX_FILE)
+}
+
+fn file<'a>(read: &'a Result<Vec<u8>, &'static str>) -> File<'a> {
+    match read {
+        Ok(bytes) => File::Content(bytes),
+        Err(fat32::NOT_FOUND) => File::Missing,
+        Err(_) => File::Unreadable,
+    }
+}
+
+/// Reads the password before the first picture of the desktop.
+pub fn restore() {
+    let (key, copy, attempts) = (read(KEY_PATH), read(COPY_PATH), read(ATTEMPTS_PATH));
+    let protection = lock::protection(file(&key), file(&copy));
+    with(|screen| *screen = Screen::at_start(protection, lock::decode_attempts(file(&attempts)), cpu::now_nanos()));
+}
+
+fn with<T>(run: impl FnOnce(&mut Screen) -> T) -> T {
+    let mut screen = SCREEN.lock();
+    let result = run(&mut screen);
+    LOCKED.store(screen.is_locked(), Ordering::Release);
+    SHOWN.store(screen.is_shown(), Ordering::Release);
+    result
+}
+
+/// The screen covers the desktop, for the lock or for a change of the password.
+pub fn is_shown() -> bool {
+    SHOWN.load(Ordering::Acquire)
+}
+
+pub fn is_locked() -> bool {
+    LOCKED.load(Ordering::Acquire)
+}
+
+pub fn has_password() -> bool {
+    SCREEN.lock().has_password()
+}
+
+/// Locks the desktop. A computer without a password stays open and gives `false`.
+pub fn lock() -> bool {
+    with(Screen::lock)
+}
+
+/// Opens the page that sets, changes or removes the password.
+pub fn open(task: Task) {
+    const SAMPLE: u32 = 20_000;
+    let began = cpu::now_nanos();
+    core::hint::black_box(Derive::new(b"sample", b"salt", SAMPLE).step(SAMPLE));
+    let rounds = lock::rounds_for(SAMPLE, cpu::now_nanos().saturating_sub(began));
+    let salt = crate::pal::random();
+    with(|screen| screen.open(task, salt, rounds));
+}
+
+/// Does a part of a running check. Returns `true` while more is to do.
+pub fn work() -> bool {
+    if !is_shown() {
+        return false;
+    }
+    with(|screen| {
+        let until = cpu::now_nanos() + WORK_NS;
+        while screen.is_busy() && cpu::now_nanos() < until {
+            screen.work(2_000, cpu::now_nanos(), &mut Files);
+        }
+        screen.is_busy()
+    })
+}
+
+/// What the picture shows. A change of it draws a new picture.
+#[derive(Clone, Default, PartialEq)]
+struct Picture {
+    screen: View,
+    time: String,
+    date: String,
+    ends: Option<End>,
+}
+
+/// A restart or a shutdown runs.
+#[derive(Clone, Copy, PartialEq)]
+struct End {
+    title: &'static str,
+    /// The number of the programs that still run.
+    programs: usize,
+    cancel: bool,
+}
+
+/// Time and date.
+fn clock() -> (String, String) {
+    local_time::now().map_or_else(Default::default, |now| (system_config::time().clock.time(&now), now.long_date()))
+}
+
+fn picture((time, date): (String, String)) -> Picture {
+    Picture {
+        screen: SCREEN.lock().view(cpu::now_nanos()),
+        time,
+        date,
+        ends: session_end::session_view().map(|view| End {
+            title: view.title,
+            programs: session_end::open_programs(),
+            cancel: view.cancel,
+        }),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Click {
+    Enter,
+    Cancel,
+    End(Goal),
+    KeepRunning,
+}
+
+struct State {
+    picture: RefCell<Picture>,
+    clicks: RefCell<Vec<Click>>,
+    /// Counts the changes of the picture.
+    changes: RefCell<Option<MutableState<u64>>>,
+}
+
+/// The user interface of the lock screen.
+pub struct Cover {
+    host: CranposeHost,
+    state: Rc<State>,
+    /// The next look at the hardware clock.
+    clock_ns: u64,
+}
+
+impl Cover {
+    pub fn new((width, height): (u32, u32), scale: f32, fonts: &[&'static [u8]]) -> Self {
+        let state = Rc::new(State {
+            picture: RefCell::new(picture(clock())),
+            clicks: RefCell::default(),
+            changes: RefCell::default(),
+        });
+        let shown = Rc::clone(&state);
+        let area = (width as f32 / scale, height as f32 / scale);
+        let host = CranposeHost::new(width, height, scale, SystemTheme::Dark, fonts, move || {
+            LockApp(&shown, area);
+        });
+        Self { host, state, clock_ns: 0 }
+    }
+
+    pub fn host(&mut self) -> &mut CranposeHost {
+        &mut self.host
+    }
+
+    /// Takes a key. The other events go to the user interface.
+    pub fn takes(&mut self, event: InputEvent) -> bool {
+        let press = match event {
+            InputEvent::KeyDown { ctrl: true, .. } | InputEvent::KeyDown { alt: true, .. } => return true,
+            InputEvent::KeyDown { key, .. } => match key {
+                KeyCode::Char(letter) => Press::Char(letter),
+                KeyCode::Backspace => Press::Backspace,
+                KeyCode::Enter => Press::Enter,
+                KeyCode::Escape => Press::Escape,
+                _ => return true,
+            },
+            InputEvent::KeyUp { .. } | InputEvent::ModifiersChanged { .. } => return true,
+            _ => return false,
+        };
+        with(|screen| screen.press(press, cpu::now_nanos(), &mut Files));
+        true
+    }
+
+    /// Does the clicks and takes the new state into the picture.
+    pub fn poll(&mut self) {
+        for click in self.state.clicks.take() {
+            match click {
+                Click::Enter => with(|screen| screen.enter(cpu::now_nanos(), &mut Files)),
+                Click::Cancel => with(Screen::cancel),
+                // The panel of the desktop names the programs. This screen shows only their number, so a
+                // person who comes by learns no name and ends no program by force.
+                Click::End(goal) => {
+                    let _ = session_end::request(goal, Origin::Person);
+                }
+                Click::KeepRunning => session_end::cancel(session_end::SESSION),
+            }
+        }
+        let now = cpu::now_nanos();
+        let time = if now >= self.clock_ns {
+            self.clock_ns = now + 1_000_000_000;
+            clock()
+        } else {
+            let old = self.state.picture.borrow();
+            (old.time.clone(), old.date.clone())
+        };
+        let picture = picture(time);
+        if *self.state.picture.borrow() != picture {
+            self.state.picture.replace(picture);
+            if let Some(changes) = &*self.state.changes.borrow() {
+                changes.set(changes.get_non_reactive() + 1);
+            }
+        }
+    }
+}
+
+const WHITE: Color = Color(1.0, 1.0, 1.0, 1.0);
+const GRAY: Color = Color(1.0, 1.0, 1.0, 0.72);
+const SHADE: Color = Color(0.0, 0.0, 0.0, 0.42);
+const FIELD_W: f32 = 240.0;
+
+#[composable(no_skip)]
+fn LockApp(state: &Rc<State>, (width, height): (f32, f32)) {
+    FollowLook();
+    let changes = rememberMutableStateOf(|| 0u64);
+    state.changes.borrow_mut().get_or_insert(changes);
+    let _ = changes.get();
+    let shown = state.picture.borrow().clone();
+    let state = Rc::clone(state);
+    Box(Modifier::empty().fill_max_size(), BoxSpec::default(), move || {
+        shell_ui::Wallpaper(width, height);
+        let (shown, state) = (shown.clone(), Rc::clone(&state));
+        Column(
+            Modifier::empty().fill_max_size().background(SHADE).padding(space::XL),
+            ColumnSpec::default().horizontal_alignment(HorizontalAlignment::CenterHorizontally),
+            move || {
+                Spacer(Modifier::empty().height(height * 0.1));
+                Label(shown.date.clone(), strong(GRAY, size::TITLE), Modifier::empty());
+                Label(shown.time.clone(), strong(WHITE, 72.0), Modifier::empty().test_tag("lock:time"));
+                Spacer(Modifier::empty().weight(1.0));
+                Entry(&shown, &state);
+                Spacer(Modifier::empty().height(height * 0.08));
+                Ends(&shown, &state);
+            },
+        );
+    });
+}
+
+fn click(state: &Rc<State>, click: Click) -> impl Fn() + 'static {
+    let state = Rc::clone(state);
+    move || state.clicks.borrow_mut().push(click)
+}
+
+#[composable(no_skip)]
+fn Entry(shown: &Picture, state: &Rc<State>) {
+    let (view, state) = (shown.screen.clone(), Rc::clone(state));
+    Column(
+        Modifier::empty(),
+        ColumnSpec::default()
+            .vertical_arrangement(LinearArrangement::spaced_by(space::M))
+            .horizontal_alignment(HorizontalAlignment::CenterHorizontally),
+        move || {
+            SymbolView(Symbol::Lock, 36.0, WHITE);
+            if !view.title.is_empty() {
+                Label(view.title.into(), strong(WHITE, size::HEADING), Modifier::empty().test_tag("lock:title"));
+            }
+            if let Some(name) = view.field {
+                let dots = "•".repeat(view.letters);
+                TextField("lock:password".into(), None, dots, name.into(), true, Modifier::empty().width(FIELD_W), || {});
+            }
+            // The line keeps its place, so nothing moves when a message appears.
+            let message = if view.busy { "Checking…".into() } else { view.message.clone() };
+            Label(message, text(WHITE, size::BODY), Modifier::empty().height(20.0).test_tag("lock:message"));
+            let (enter, cancel) = (view.field.is_some() && !view.busy && view.letters > 0, view.cancel);
+            let state = Rc::clone(&state);
+            Row(
+                Modifier::empty(),
+                RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
+                move || {
+                    if cancel {
+                        PushButton("lock:cancel".into(), "Cancel".into(), ButtonKind::Normal, true, click(&state, Click::Cancel));
+                    }
+                    let name = if cancel { "Continue" } else { "Unlock" };
+                    PushButton("lock:enter".into(), name.into(), ButtonKind::Primary, enter, click(&state, Click::Enter));
+                },
+            );
+        },
+    );
+}
+
+#[composable(no_skip)]
+fn Ends(shown: &Picture, state: &Rc<State>) {
+    if shown.screen.cancel {
+        return;
+    }
+    let (ends, state) = (shown.ends, Rc::clone(state));
+    Row(
+        Modifier::empty().height(28.0),
+        RowSpec::default()
+            .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
+            .vertical_alignment(VerticalAlignment::CenterVertically),
+        move || match ends {
+            Some(End { title, programs, cancel }) => {
+                let line = match programs {
+                    0 => format!("{title}."),
+                    _ => format!("{title}. {} still open.", counted(programs, "program is", "programs are")),
+                };
+                Label(line, text(WHITE, size::BODY), Modifier::empty().test_tag("lock:ends"));
+                if cancel {
+                    PushButton("lock:keep".into(), "Cancel".into(), ButtonKind::Normal, true, click(&state, Click::KeepRunning));
+                }
+            }
+            None => {
+                let restart = Goal::Restart { entry: None };
+                for (tag, goal) in [("lock:restart", restart), ("lock:shutdown", Goal::PowerOff)] {
+                    PushButton(tag.into(), goal.verb().into(), ButtonKind::Normal, true, click(&state, Click::End(goal)));
+                }
+            }
+        },
+    );
+}

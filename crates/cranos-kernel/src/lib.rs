@@ -68,6 +68,7 @@ mod iommu;
 mod iso9660;
 mod kvm;
 mod llm_session;
+mod lock_screen;
 mod mem;
 mod memory_check;
 mod net;
@@ -413,6 +414,30 @@ fn render_cranpose_frame(
         live_window::presented();
     }
     painted
+}
+
+/// Opens or closes the lock screen over the desktop. Returns `true` after a change.
+fn sync_cover(
+    cover: &mut Option<lock_screen::Cover>,
+    ui: &mut CranposeHost,
+    fb: &fb::Framebuffer,
+    ui_scale: f32,
+    fonts: &[&'static [u8]],
+) -> bool {
+    let shown = lock_screen::is_shown();
+    if shown == cover.is_some() {
+        return false;
+    }
+    if shown {
+        // A click that began on the desktop ends here. Events from before the lock reach nobody.
+        for button in [PointerButton::Primary, PointerButton::Secondary, PointerButton::Middle] {
+            ui.pointer_button(button, false);
+        }
+        while input::pop().is_some() {}
+    }
+    *cover = shown.then(|| lock_screen::Cover::new((fb.width, fb.height), ui_scale, fonts));
+    ui.set_hidden(shown);
+    true
 }
 
 /// `GET /desktop/controls`: the visible controls, front to back, in desktop units.
@@ -2186,6 +2211,7 @@ fn kernel_main(
     if esp_vols > 0 {
         persist::auto_load_if_present();
         system_config::restore();
+        lock_screen::restore();
         tasks::restore();
         interactive::restore();
         native::restore();
@@ -2442,7 +2468,9 @@ fn kernel_main(
     }
 
     trace.mark("ui_tests");
-    repaint_full_cranpose(&mut ui, &mut hw_fb, cursor_moved);
+    let mut cover = None;
+    sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts);
+    repaint_full_cranpose(cover.as_mut().map_or(&mut ui, lock_screen::Cover::host), &mut hw_fb, cursor_moved);
     trace.mark("frame");
     if power::snapshot().is_hypervisor {
         kprintln!("[cranpose-host] desktop {}", ui.debug_summary());
@@ -3416,7 +3444,8 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::DesktopControls { conn_idx } => {
                     // List what is on the screen, not what the last request changed.
-                    render_cranpose_frame(&mut ui, &mut hw_fb, cursor_moved);
+                    let ui = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
+                    render_cranpose_frame(ui, &mut hw_fb, cursor_moved);
                     let body = controls_json(&ui.controls());
                     net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
                 }
@@ -4220,7 +4249,7 @@ fn kernel_main(
         if let Some(ws) = live_window::take_pending_guest_raise() {
             let _ = ui.raise_window_by_state(ws);
         }
-        let v2_active_wid = if !shared.borrow().desktop.has_popover() {
+        let v2_active_wid = if cover.is_none() && !shared.borrow().desktop.has_popover() {
             ui.top_normal_window()
                 .and_then(|(_, st)| st.and_then(live_window::v2_host_id_for_state))
                 .and_then(|wid| {
@@ -4237,9 +4266,8 @@ fn kernel_main(
         };
         let now_guest_target = if let Some(v2_wid) = v2_active_wid {
             Some(v2_wid)
-        } else if ui
-            .active_window_state()
-            .is_some_and(live_window::is_dedicated_guest_window)
+        } else if cover.is_none()
+            && ui.active_window_state().is_some_and(live_window::is_dedicated_guest_window)
             && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
             && !shared.borrow().desktop.has_popover()
         {
@@ -4280,6 +4308,26 @@ fn kernel_main(
                 first_action = Some(cranos_boot_info::timing::stamp());
             }
             watchdog_activity_ns = cpu::now_nanos();
+            if let Some(cover) = &mut cover {
+                if cover.takes(ev) {
+                    input_triggered_render = true;
+                    continue;
+                }
+                if let RoutedInput::Consumed(true) | RoutedInput::WheelConsumed(true) = route_host_input(
+                    cover.host(),
+                    ev,
+                    boot_info.fb.width,
+                    boot_info.fb.height,
+                    ui_scale,
+                    &mut cursor_x,
+                    &mut cursor_y,
+                    &mut cursor_moved,
+                    &mut pointer_dirty,
+                ) {
+                    input_triggered_render = true;
+                }
+                continue;
+            }
             #[cfg(feature = "desktop-demo")]
             if let Some(ref mut d_ui) = demo_ui {
                 if matches!(
@@ -4460,6 +4508,9 @@ fn kernel_main(
                                 }
                                 cranos_runtime::hotkeys::HotkeyAction::SwitchKeyboard => {
                                     input::next_layout();
+                                }
+                                cranos_runtime::hotkeys::HotkeyAction::LockScreen => {
+                                    s.actions.push(UiAction::LockScreen);
                                 }
                                 cranos_runtime::hotkeys::HotkeyAction::OpenBuiltin(b) => {
                                     s.actions.push(UiAction::WinOpen(
@@ -4928,14 +4979,14 @@ fn kernel_main(
         if pointer_dirty {
             let lx = cursor_x / ui_scale;
             let ly = cursor_y / ui_scale;
+            let top_ui = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
             #[cfg(feature = "desktop-demo")]
-            let moved_dirty = if let Some(ref mut d_ui) = demo_ui {
-                d_ui.pointer_move(lx, ly)
-            } else {
-                ui.pointer_move(lx, ly)
+            let moved_dirty = match &mut demo_ui {
+                Some(demo) if !lock_screen::is_shown() => demo.pointer_move(lx, ly),
+                _ => top_ui.pointer_move(lx, ly),
             };
             #[cfg(not(feature = "desktop-demo"))]
-            let moved_dirty = ui.pointer_move(lx, ly);
+            let moved_dirty = top_ui.pointer_move(lx, ly);
             input_triggered_render |= moved_dirty;
         }
         if cursor_moved || fb::is_live_cursor_active() {
@@ -6557,6 +6608,13 @@ fn kernel_main(
                 UiAction::CancelEnd(panel) => session_end::cancel(panel),
                 UiAction::ShowWaiting(panel) => session_end::show(panel),
                 UiAction::EndAnyway(panel) => session_end::anyway(panel),
+                // Without a password the page says how to set one.
+                UiAction::LockScreen => {
+                    if !lock_screen::lock() {
+                        shell_ui::open_settings(&shared, system_ui::SystemTab::LockScreen)();
+                    }
+                }
+                UiAction::Password(task) => lock_screen::open(task),
             }
         }
 
@@ -6904,8 +6962,10 @@ fn kernel_main(
         match buttons::poll(cpu::now_nanos()) {
             Some(Event::Brighter) => brightness_key = Some(true),
             Some(Event::Darker) => brightness_key = Some(false),
-            Some(Event::PowerButton) => shared.borrow_mut().actions.push(UiAction::AskEnd(Goal::PowerOff)),
-            Some(Event::SleepButton | Event::Lid) | None => {}
+            Some(Event::PowerButton) if !lock_screen::is_shown() => {
+                shared.borrow_mut().actions.push(UiAction::AskEnd(Goal::PowerOff));
+            }
+            Some(Event::PowerButton | Event::SleepButton | Event::Lid) | None => {}
         }
         let looks_at_brightness = shared.borrow().desktop.power_menu_open || brightness_key.is_some();
         let new_brightness = brightness::poll(cpu::now_nanos(), looks_at_brightness);
@@ -6938,6 +6998,8 @@ fn kernel_main(
             }
         }
 
+        let checks_password = lock_screen::work();
+        need_full_repaint |= sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts);
         #[cfg(feature = "desktop-demo")]
         let active_demo = demo_ui.is_some();
         #[cfg(not(feature = "desktop-demo"))]
@@ -7034,7 +7096,14 @@ fn kernel_main(
         hda::poll();
         #[cfg(feature = "desktop-demo")]
         demo_host::poll_audio();
-        if active_demo {
+        if let Some(cover) = &mut cover {
+            cover.poll();
+            if need_full_repaint {
+                repaint_full_cranpose(cover.host(), &mut hw_fb, cursor_moved);
+            } else {
+                render_cranpose_frame(cover.host(), &mut hw_fb, cursor_moved);
+            }
+        } else if active_demo {
             #[cfg(feature = "desktop-demo")]
             if let Some(ref mut d_ui) = demo_ui {
                 match d_ui {
@@ -7192,6 +7261,7 @@ fn kernel_main(
                 }
             }
         } else if !guest_busy
+            && !checks_password
             && !net::has_pending_tx()
             && !vr_host::is_busy()
             && !svm_uefi::is_running()

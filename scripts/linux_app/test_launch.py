@@ -2085,7 +2085,7 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             # 7. In a shared guest each further file is one more start of the program. The browser
             #    gives it to the process that already uses the profile.
             zyg_src = (HERE / "cranos_zygote.c").read_text(encoding="utf-8")
-            self.assertNotIn('setenv("CRANOS_OPEN_HANDLER"', zyg_src)
+            self.assertNotRegex(zyg_src, r'\bsetenv\("CRANOS_OPEN_HANDLER"')
 
             z_grants = root / "z_grants"
             z_tmp = root / "z_tmp"
@@ -2101,7 +2101,7 @@ class TestGuestTmpfsScaling(unittest.TestCase):
 
             # Chrome first + second same-basename open preserves first inode and forwards to SingletonSocket.
             r_c1 = subprocess.run(
-                [str(tz), "--spawn-open", "chrome", str(z_tmp), str(z_grants)],
+                [str(tz), "--spawn-open", str(z_tmp), str(z_grants)],
                 env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(zf1)},
                 text=True,
                 capture_output=True,
@@ -2118,7 +2118,7 @@ class TestGuestTmpfsScaling(unittest.TestCase):
                     z_srv.listen(1)
 
                     r_c2 = subprocess.run(
-                        [str(tz), "--spawn-open", "chrome", str(z_tmp), str(z_grants)],
+                        [str(tz), "--spawn-open", str(z_tmp), str(z_grants)],
                         env={"PATH": "/usr/bin:/bin", "CRANOS_OPEN_FILE": str(zf2)},
                         text=True,
                         capture_output=True,

@@ -74,7 +74,8 @@ finish
 RECEIVER = WINDOWS + """
 printf 'GOT again=%s link=%s file=%s\\n' "${CRANOS_OPEN_AGAIN:-0}" "${CRANOS_OPEN_URL:-}" "${CRANOS_OPEN_FILE:-}"
 if [[ -n ${CRANOS_OPEN_FILE:-} ]]; then
-    printf 'TEXT %s\\n' "$(tr '\\n' ' ' < "$CRANOS_OPEN_FILE")"
+    text=$(< "$CRANOS_OPEN_FILE")
+    printf 'TEXT %s\\n' "${text//$'\\n'/ }"
 fi
 /mnt/twins own
 [[ -n ${CRANOS_OPEN_AGAIN:-} ]] || finish
@@ -226,8 +227,8 @@ def kept_memory(run, letters, old):
     d.client.delete("/vm/snapshots")
     assert not run.kept("older/webview")
     run.open_file("older/webview")
+    run.shows("Older reader", 1)
     print("PASS an older program told that it cannot open the file, and started fresh with it", flush=True)
-    return letters, run.shows("Older reader", 1)
 
 
 def current(run):
@@ -313,13 +314,16 @@ def current(run):
         letters = run.shows("Letters", number)
     assert len({w["session_surface"] for w in letters.values()}) == 1, letters
     print("PASS a running program got a second file", flush=True)
-    letters, old = kept_memory(run, letters, old)
+    kept_memory(run, letters, old)
 
-    for program, found in (("Letters", letters), ("Older reader", old), ("Reader", three), ("Sender", [sender])):
-        for host in list(found):
+    for program in ("Letters", "Older reader", "Reader", "Sender"):
+        # The first program of a session ends the other ones.
+        while shown := run.of(program):
+            host = max(shown)
             run.focus(host)
             run.key("q")
-        run.wait(f"the end of {program}", lambda name=program: not run.of(name))
+            run.wait(f"the end of a window of {program}", lambda: host not in run.of(program))
+            time.sleep(1)
     run.wait("the output of the sender", lambda: "SENT 8 code" in run.text(), 30)
     log = run.text()
     got = re.findall(r"GOT again=(\d) link=(\S*) file=(\S*)", log)

@@ -666,6 +666,21 @@ pub fn v2_newest_commit_seq(id: Binding, host_id: HostWindowId) -> u64 {
         .map_or(0, |s| s.newest_accepted_seq)
 }
 
+/// Configures whether `(id, host_id)` reports numbered resize replies and retires open or queued
+/// resize requests from any earlier agent connection.
+pub fn set_v2_window_numbered_resizes(id: Binding, host_id: HostWindowId, numbered: bool) -> bool {
+    let mut slot = windows();
+    slot.find(id)
+        .is_some_and(|w| w.v2.set_window_numbered_resizes(host_id, numbered))
+}
+
+/// Retires an open resize request that was discarded before reaching the guest.
+pub fn retire_v2_resize_request(id: Binding, host_id: HostWindowId, request: u32) -> bool {
+    let mut slot = windows();
+    slot.find(id)
+        .is_some_and(|w| w.v2.retire_resize_request(host_id, request))
+}
+
 /// Pops the next targeted `HC_WINDOW_POLL_V2 (0xC4A0_0023)` event for session `id`.
 /// Returns `None` if the session has been retired so the guest exits cleanly.
 pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {

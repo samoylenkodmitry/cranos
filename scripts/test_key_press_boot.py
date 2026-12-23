@@ -53,6 +53,8 @@ def exercise(port, capture):
             if (after := page()) != before:
                 d.screen("keys-ring")
                 print(f"  step {control} changed {[c for c in after if c not in before][:3] or 'the window'}", flush=True)
+                # The control can wait for the keys of a new shortcut.
+                key("Escape")
                 return
         raise AssertionError("Return does not press the control with the ring")
 

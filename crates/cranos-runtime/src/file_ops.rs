@@ -14,7 +14,6 @@ use crate::storage_rpc::VfsMessage;
 use crate::vfs_bridge::*;
 
 pub mod downloads;
-pub mod edit;
 pub mod names;
 pub mod place;
 pub mod rules;

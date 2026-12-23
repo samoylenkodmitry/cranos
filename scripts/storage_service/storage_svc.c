@@ -30,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "file_claims.h"
 #include "home_marks.h"
 
 #define HC_SHUTDOWN          0xC4A00003ULL
@@ -60,6 +61,7 @@
 #define OP_UTIMENS      16U
 #define OP_FALLOCATE    17U
 #define OP_HOME_MARK    18U
+#define OP_CLAIM_FILE   19U
 #define OP_SYNC_UNMOUNT 250U
 
 #define FLAG_IS_DIR     (1U << 0)
@@ -71,12 +73,16 @@
 #define MARK_WATCH  1U
 #define MARK_KEEP   2U
 #define MARK_FORGET 3U
+
+/* The step of OP_CLAIM_FILE. 0 releases the file. */
+#define CLAIM_TAKE 1U
 /* On the top folder of a volume. Only the administrator sees it. */
 #define MARKS_ATTRIBUTE "trusted.cranos.homes"
 
 #define GUEST_BASE_FEATURE "guest-base-v1"
 #define FOLDER_OWNER_FEATURE "folder-owner-v1"
 #define HOME_MARK_FEATURE "home-mark-v1"
+#define FILE_CLAIM_FEATURE "file-claim-v1"
 
 #define MAX_PARTS 16
 
@@ -344,9 +350,10 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
     mkdir("/srv", 0755);
     mkdir(STORAGE_ROOT, 0755);
     /* The kernel reads what this service can do: requests of guests stay in their folder, a new entry
-     * gets the owner of its folder and a change of a home folder removes its marks. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n", GUEST_BASE_FEATURE,
-                                   FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE);
+     * gets the owner of its folder, a change of a home folder removes its marks and a file of the
+     * desktop keeps its blocks. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+                                   FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, FILE_CLAIM_FEATURE);
 
     DIR *d = opendir("/sys/block");
     if (!d) return;
@@ -364,7 +371,8 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         while (n > 0 && (serial[n - 1] == '\n' || serial[n - 1] == '\r' || serial[n - 1] == '\0')) n--;
         serial[n] = '\0';
 
-        /* Expected serial format: p<slot>:<vol>:<fs>:<rw|ro> */
+        /* Expected serial format: p<slot>:<vol>:<fs>:<rw|rc|ro>. A volume with `rc` has a claimed file.
+         * A service that knows no claims mounts it read-only. */
         if (serial[0] != 'p') continue;
         char *c1 = strchr(serial, ':');
         if (!c1) continue;
@@ -377,7 +385,7 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         if (!c3) continue;
         *c3 = '\0';
         char *mode = c3 + 1;
-        int want_rw = (strcmp(mode, "rw") == 0);
+        int want_rw = strcmp(mode, "rw") == 0 || strcmp(mode, "rc") == 0;
 
         char dev_path[300];
         snprintf(dev_path, sizeof(dev_path), "/dev/%s", de->d_name);
@@ -390,7 +398,8 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
         const char *ro_opts = "";
         if (strcmp(fs, "ext4") == 0) {
             if (want_rw) {
-                opts = "commit=1,errors=remount-ro";
+                /* The superblock can ask for a journal with the bytes of all files. */
+                opts = "commit=1,errors=remount-ro,data=ordered";
             } else {
                 opts = "noload";
             }
@@ -482,6 +491,7 @@ static int sync_and_unmount_all(char *failed, size_t cap) {
     g_part_count = 0;
     g_marks.count = 0;
     g_unsaved = 0;
+    g_claim_count = 0;
     return first;
 }
 
@@ -526,7 +536,7 @@ static int real_place(const struct place *p, char *out, size_t cap) {
 static int only_reads(uint16_t op) {
     switch (op) {
     case OP_STAT: case OP_READDIR: case OP_READ: case OP_READLINK: case OP_STATFS: case OP_FSYNC:
-    case OP_HOME_MARK: case OP_SYNC_UNMOUNT:
+    case OP_HOME_MARK: case OP_CLAIM_FILE: case OP_SYNC_UNMOUNT:
         return 1;
     default:
         return 0;
@@ -606,6 +616,53 @@ static int handle_mark(const struct place *p, uint32_t step, uint64_t number, ui
     }
     if (status != 0) (void)forget_mark(&g_marks, number);
     return status;
+}
+
+/* The answer to a request on a file that the desktop uses, or 0. */
+static int check_claims(const struct place *p, uint16_t op) {
+    char path[PATH_MAX];
+    struct stat st;
+    if (g_claim_count == 0) return 0;
+    switch (op) {
+    /* These only read the entry of the file, or they fail on each file. */
+    case OP_STAT: case OP_READDIR: case OP_READLINK: case OP_STATFS: case OP_FSYNC:
+    case OP_MKDIR: case OP_RMDIR: case OP_SYMLINK:
+        return 0;
+    }
+    int link_itself = p->guest || op == OP_UNLINK || op == OP_RENAME || op == OP_UTIMENS;
+    if (fstatat(p->dir, p->name, &st, link_itself ? AT_SYMLINK_NOFOLLOW : 0) == 0 && find_claim(&st)) return -EBUSY;
+    if (op != OP_RENAME) return 0;
+    /* After a restart of the service the desktop finds the file by its path. */
+    if (real_place(p, path, sizeof(path)) != 0) return errno == ENOENT ? 0 : -errno;
+    for (int i = 0; i < g_claim_count; i++)
+        if (is_within(g_claims[i].path, path)) return -EBUSY;
+    return 0;
+}
+
+/* Returns the number of parts in `g_claim_parts` or an error. After a start of the service the desktop
+ * sends the blocks that it already uses. Another place in the file system is a fault, and only an
+ * unchanged volume keeps the other files safe. */
+static int handle_claim(const struct place *p, uint32_t step, uint64_t bytes, const uint8_t *used, size_t used_len) {
+    char path[PATH_MAX];
+    int count = realpath(p->name, path) ? 0 : -errno;
+    if (step != CLAIM_TAKE) {
+        if (count == 0) leave_claim(path);
+        return count;
+    }
+    int part = count == 0 ? part_of(path) : -1;
+    if (count == 0 && (part < 0 || !g_parts[part].rw || strcmp(g_parts[part].fs, "ext4") != 0)) count = -EROFS;
+    if (count == 0) count = take_claim(path, bytes);
+    size_t len = count > 0 ? (size_t)count * sizeof(g_claim_parts[0]) : 0;
+    if (used_len == 0 || (len == used_len && memcmp(g_claim_parts, used, len) == 0)) return count;
+    fprintf(stderr, "[storage-svc] fault: %s is not where the desktop writes it (%d). Its volume is read-only now.\n",
+            p->name, count);
+    for (int i = 0; i < g_part_count; i++) {
+        if (!is_within(p->name, g_parts[i].mp)) continue;
+        g_parts[i].rw = 0;
+        if (mount(NULL, g_parts[i].mp, NULL, MS_REMOUNT | MS_RDONLY | MS_NOATIME | MS_NODEV | MS_NOSUID, NULL) != 0)
+            fprintf(stderr, "[storage-svc] %s stays writable: %s\n", g_parts[i].mp, strerror(errno));
+    }
+    return -EIO;
 }
 
 static int compare_dirent_names(const void *a, const void *b) {
@@ -825,6 +882,15 @@ static int handle_rpc(uint8_t *buf) {
         write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
         return 0;
     }
+    case OP_CLAIM_FILE: {
+        /* The path, then the blocks in use. */
+        int status = aux0 <= pay_len ? find_place(pay, aux0, 0, &from) : -EINVAL;
+        if (status == 0) status = handle_claim(&from, arg1, rd_u64(buf + 8), pay + aux0, pay_len - aux0);
+        uint32_t size = status > 0 ? (uint32_t)status * (uint32_t)sizeof(g_claim_parts[0]) : 0;
+        memcpy(pay, g_claim_parts, size);
+        write_reply_hdr(buf, op, (int16_t)(status < 0 ? status : 0), 0, 0, size, 0, 0);
+        return 0;
+    }
     case OP_SYNC_UNMOUNT: {
         int error = sync_and_unmount_all((char *)pay, 1024);
         uint32_t names = error ? (uint32_t)strlen((char *)pay) : 0;
@@ -840,7 +906,9 @@ static int handle_rpc(uint8_t *buf) {
         if (status == 0) {
             status = find_place(pay + aux0, pay_len - aux0, base >> 16, &to);
             if (status == 0) {
-                status = before_change(&from, op, origin);
+                status = check_claims(&from, op);
+                if (status == 0) status = check_claims(&to, op);
+                if (status == 0) status = before_change(&from, op, origin);
                 if (status == 0) status = before_change(&to, op, origin);
                 if (status == 0 && renameat2(from.dir, from.name, to.dir, to.name, arg1) != 0) status = errno_to_status(errno);
                 leave_place(&to);
@@ -885,7 +953,8 @@ static int handle_rpc(uint8_t *buf) {
         write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
         return 0;
     }
-    status = before_change(&from, op, origin);
+    status = check_claims(&from, op);
+    if (status == 0) status = before_change(&from, op, origin);
     if (status < 0) write_reply_hdr(buf, op, (int16_t)status, 0, 0, 0, 0, 0);
     else handle_file(buf, op, &from, len);
     leave_place(&from);

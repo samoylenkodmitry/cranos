@@ -191,6 +191,12 @@ def exercise(port, capture):
     wait(lambda: "files:hit:0" in shown(), "Escape does not return to the matches")
     key("Escape")
     wait(lambda: "files:item:NOTE.TXT" in shown(), "Escape does not return to the folder")
+    d.press(tag="files:item:NOTE.TXT")
+    d.post("/input", dict(type="key", code="f", ctrl=True))
+    wait(lambda: d.get("/desktop")["active_input"] == "files_search", "Ctrl+F does not start a search")
+    key("Up")
+    wait(lambda: d.get("/desktop")["active_input"] == "none", "an arrow key does not go from the search field to the list")
+    wait(lambda: not shown()["files:item:NOTE.TXT"]["selected"], "the arrow key does not move the selection")
     print("PASS The search builds its index and opens a match", flush=True)
 
     # Hidden files stay hidden until the menu shows them.

@@ -2,6 +2,8 @@
 
 use alloc::{format, string::String};
 
+use crate::text_edit::TextEdit;
+
 /// Name of a folder before the person gives it one.
 pub const NEW_FOLDER: &str = "untitled folder";
 /// Longest name of a Linux file system, in bytes.
@@ -54,6 +56,13 @@ pub fn split(name: &str) -> (&str, &str) {
         Some(at) if at > 0 && at + 1 < name.len() && !name[at..].contains(' ') => name.split_at(at),
         _ => (name, ""),
     }
+}
+
+/// Selects the part that the first letter of a new name replaces. This is the name without its
+/// extension. A folder has no extension.
+pub fn selected(name: &str, is_dir: bool) -> TextEdit {
+    let stem = if is_dir { name } else { split(name).0 };
+    TextEdit::selecting(name, 0..stem.len())
 }
 
 /// `report.pdf` with the number 2 is `report 2.pdf`. The number 1 keeps the name.

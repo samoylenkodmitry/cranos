@@ -923,6 +923,7 @@ impl WinAgentHost {
                     | MetaResultV2::AckedConfigure { .. }
                     | MetaResultV2::Minimize(_)
                     | MetaResultV2::SetMaximized { .. }
+                    | MetaResultV2::SetFullscreen { .. }
                     | MetaResultV2::Rejected => {}
                 }
             }

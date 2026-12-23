@@ -5,7 +5,6 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use cranos_runtime::file_ops::downloads::{self, Home, Program, Target};
-use cranos_runtime::file_ops::edit::NameEdit;
 use cranos_runtime::file_ops::rules::{self, Access, HIBERFILE_BYTES, Hiberfile, Partition, WINDOWS_SLEEPS, access, windows_sleeps};
 use cranos_runtime::file_ops::select::{Pick, Selection};
 use cranos_runtime::file_ops::{
@@ -13,6 +12,7 @@ use cranos_runtime::file_ops::{
 };
 use cranos_runtime::storage_rpc::VfsMessage;
 use cranos_runtime::storage_service::FsKind;
+use cranos_runtime::text_edit::{EditKey, Rules};
 use cranos_runtime::vfs_bridge::*;
 
 const ELOOP: i16 = -40;
@@ -1101,29 +1101,19 @@ fn a_long_name_fits_into_the_trash() {
 
 #[test]
 fn typing_replaces_the_name_and_keeps_the_extension() {
-    let typed = |edit: &mut NameEdit, text: &str| text.chars().for_each(|c| edit.insert(c));
-    let mut edit = NameEdit::new("report.pdf", false);
-    typed(&mut edit, "plan");
-    assert_eq!(edit.text(), "plan.pdf");
-    edit.go(true, true);
-    edit.backspace();
-    assert_eq!((edit.before.as_str(), edit.after.as_str()), ("plan.pd", ""));
-    edit.go(false, true);
-    typed(&mut edit, "é");
-    edit.delete();
-    edit.go(true, false);
-    typed(&mut edit, "x");
-    edit.go(false, false);
-    edit.backspace();
-    assert_eq!(edit.text(), "éxan.pd");
-
-    let mut folder = NameEdit::new("v1.2", true);
-    folder.backspace();
-    assert_eq!(folder.text(), "");
-    let mut start = NameEdit::new("ab.c", false);
-    start.go(false, false);
-    typed(&mut start, "z");
-    assert_eq!(start.text(), "zab.c");
+    let typed = |name: &str, is_dir: bool, keys: &[EditKey]| {
+        let (mut text, mut edit) = (String::from(name), names::selected(name, is_dir));
+        for key in keys {
+            edit.key(&mut text, *key, false, false, Rules { lines: 1, max: 255, secret: false });
+        }
+        text
+    };
+    let new = ['p', 'l', 'a', 'n'].map(EditKey::Char);
+    assert_eq!(typed("report.pdf", false, &new), "plan.pdf");
+    assert_eq!(typed("v1.2", true, &new), "plan");
+    assert_eq!(typed(".profile", false, &new), "plan");
+    assert_eq!(typed("\u{444}\u{430}\u{439}\u{43b}.txt", false, &[EditKey::Left, EditKey::Char('z')]), "z\u{444}\u{430}\u{439}\u{43b}.txt");
+    assert_eq!(typed("ab.c", false, &[EditKey::Right, EditKey::Char('z')]), "abz.c");
 }
 
 fn transfer(fake: &Fake, way: Way, paths: &[&str], to: &str, clash: Option<Clash>) -> Change {

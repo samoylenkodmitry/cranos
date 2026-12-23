@@ -64,13 +64,14 @@ def start(test, disk):
 
 def slow(test, disk):
     start(test, disk)
-    disk.delay, count, began = DELAY, sum(disk.count.values()), time.monotonic()
+    disk.delay, began = DELAY, time.monotonic()
     test.start(1)
     assert test.report() == "ready"
     print(f"  the other guest was ready after {time.monotonic() - began:.1f} s", flush=True)
     time.sleep(max(0, 5 * DELAY - time.monotonic() + began))
     disk.delay = 0
-    print(f"  the disk had {sum(disk.count.values()) - count} slow requests", flush=True)
+    print(f"  the disk had {disk.delayed} slow requests", flush=True)
+    assert disk.delayed, "no request was slow"
     report = test.finish()
     pauses = [int(pause) for pause in re.search(r"pauses=(.*)", report)[1].split()]
     assert len(pauses) == CPUS and int(re.search(r"saved=(\d+)", report)[1]) == disk.saves[-1], report
@@ -80,7 +81,7 @@ def slow(test, disk):
 def close(test, disk):
     start(test, disk)
     disk.open.clear()
-    time.sleep(1)
+    print("  the disk holds a", test.wait("request without an answer", 10, lambda: disk.held), flush=True)
     newest = disk.saves[-1]
     session, = surfaces(test.get("/vm/window"))
     began = time.monotonic()
@@ -93,6 +94,7 @@ def close(test, disk):
     assert test.finish() == "ready"
     slots = re.findall(r"\[guest-smp\] slot=(\d+)", test.log.read_text(errors="replace"))
     assert len(slots) == 2 and slots[0] == slots[1], slots
+    assert disk.held, "the disk gave an answer before the end of the guest"
     disk.open.set()
     # The disk finishes the last request of the closed guest first.
     time.sleep(2)

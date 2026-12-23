@@ -30,11 +30,14 @@ class FaultDisk:
         self.fail = set()
         self.powered = True
         self.writable = True
-        # Seconds before the answer to each request.
+        # Seconds before the answer to each request. The disk counts these requests.
         self.delay = 0
+        self.delayed = 0
         # No request gets an answer while this event is clear.
         self.open = threading.Event()
         self.open.set()
+        # The request that waits for this event.
+        self.held = None
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(str(endpoint))
         self.server.listen(1)
@@ -126,8 +129,13 @@ class FaultDisk:
                 if kind == DISC:
                     return
                 data = take(length) if kind == WRITE else b""
-                time.sleep(self.delay)
-                self.open.wait()
+                if self.delay:
+                    time.sleep(self.delay)
+                    self.delayed += 1
+                if not self.open.is_set():
+                    self.held = NAMES[kind]
+                    self.open.wait()
+                    self.held = None
                 error, payload = self._serve(kind, offset, length, data)
                 sock.sendall(struct.pack(">IIQ", 0x67446698, error, handle) + payload)
         except (EOFError, OSError, ValueError):

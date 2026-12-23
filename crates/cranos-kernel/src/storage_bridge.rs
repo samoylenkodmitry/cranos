@@ -37,6 +37,9 @@ pub(crate) const HC_STORAGE_SVC_SEND: u64 = 0xC4A0_0017;
 static LEASES: SpinMutex<StorageLeaseTable> = SpinMutex::new(StorageLeaseTable::new());
 static ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
 static SERVICE_READY: AtomicBool = AtomicBool::new(false);
+/// A service with this feature follows no link that a guest made. See `vfs_bridge::ServicePath`.
+const GUEST_BASE_FEATURE: &str = "guest-base-v1";
+static GUESTS_STAY_IN_FOLDER: AtomicBool = AtomicBool::new(false);
 static SERVICE_STOPPING: AtomicBool = AtomicBool::new(false);
 static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -351,7 +354,8 @@ pub fn active_service_vol(vol_name: &str) -> Option<(u64, bool)> {
     LEASES.lock().active_service_vol(vol_name)
 }
 
-/// Handles `HC_STORAGE_SVC_HELLO` (`payload` contains newline-separated `vol_name:rw|ro` records).
+/// Handles `HC_STORAGE_SVC_HELLO` (`payload` contains newline-separated `vol_name:rw|ro` records
+/// and the names of features).
 pub(crate) fn handle_hello(report: &[u8]) -> u64 {
     let generation = ACTIVE_GEN.load(Ordering::Acquire);
     if generation == 0 {
@@ -376,6 +380,11 @@ pub(crate) fn handle_hello(report: &[u8]) -> u64 {
         }
     }
     drop(guard);
+    let confined = text.lines().any(|line| line.trim() == GUEST_BASE_FEATURE);
+    if !confined {
+        crate::kprintln!("[storage] STORAGE.CPO is too old. A guest can leave its granted folder through a link.");
+    }
+    GUESTS_STAY_IN_FOLDER.store(confined, Ordering::Release);
     SERVICE_READY.store(true, Ordering::Release);
     crate::smp::wake_bsp();
     confirmed
@@ -963,7 +972,10 @@ pub(crate) fn status_json() -> String {
         ));
     }
     format!(
-        "{{\"state\":\"{}\",\"generation\":{},\"partitions\":[{}]}}",
-        snap.state, snap.generation, parts_json
+        "{{\"state\":\"{}\",\"generation\":{},\"guest_folders\":{},\"partitions\":[{}]}}",
+        snap.state,
+        snap.generation,
+        GUESTS_STAY_IN_FOLDER.load(Ordering::Acquire),
+        parts_json
     )
 }

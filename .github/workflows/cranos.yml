@@ -246,6 +246,8 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/vfs_ro.c -o "$RUNNER_TEMP/vfs-ro"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_vfs_ro.c -o "$RUNNER_TEMP/test-vfs-ro"
           "$RUNNER_TEMP/test-vfs-ro"
+          cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_storage_svc.c -o "$RUNNER_TEMP/test-storage-svc"
+          "$RUNNER_TEMP/test-storage-svc"
           cc -O2 -Wall -Wextra -Werror scripts/linux_app/test_clipboard_wire.c -o "$RUNNER_TEMP/test-clipboard-wire"
           "$RUNNER_TEMP/test-clipboard-wire"
           python3 -m py_compile scripts/test_cranvr_displays_boot.py

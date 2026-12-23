@@ -471,7 +471,8 @@ impl Ext4Volume {
         Ok(String::from(s))
     }
 
-    fn resolve_path_depth(&self, path: &str, depth: usize) -> Result<u32, &'static str> {
+    /// Returns the inode and the path without links.
+    fn resolve_path_depth(&self, path: &str, depth: usize) -> Result<(u32, Vec<String>), &'static str> {
         if depth > 8 {
             return Err("symlink loop");
         }
@@ -518,11 +519,11 @@ impl Ext4Volume {
             cur_ino = next_ino;
             idx += 1;
         }
-        Ok(cur_ino)
+        Ok((cur_ino, walked))
     }
 
     fn resolve_path(&self, path: &str) -> Result<u32, &'static str> {
-        self.resolve_path_depth(path, 0)
+        Ok(self.resolve_path_depth(path, 0)?.0)
     }
 }
 
@@ -883,6 +884,16 @@ fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, String),
         }
     }
     Err("path not found on any mounted ext4 volume")
+}
+
+/// Returns true when the links in `path` lead out of `folder`. Both name a volume, like `vol0:/data`.
+pub fn leaves(path: &str, folder: &str) -> bool {
+    let real = |path| {
+        let (vol, rel) = resolve_vol_and_path(path).ok()?;
+        Some(vol.resolve_path_depth(&rel, 0).ok()?.1)
+    };
+    // A missing file leaves no folder. The caller reports it.
+    real(path).is_some_and(|path| !real(folder).is_some_and(|folder| path.starts_with(&folder)))
 }
 
 pub fn list_dir(path: &str) -> Result<Vec<FsDirEntry>, &'static str> {

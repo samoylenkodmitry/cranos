@@ -525,32 +525,70 @@ impl Lapic {
         self.write_reg(LAPIC_LVT_ERR, IA32_X2APIC_LVT_ERR_MSR, MASKED);
     }
 
-    fn start_periodic_timer_hz(&self, hz: u32) -> bool {
-        if hz == 0 {
-            return false;
-        }
+    fn begin_oneshot_calibration(&self) -> Option<u64> {
         self.mask_non_timer_lvts();
         // Divide by 16
         self.write_reg(LAPIC_TIMER_DCR, IA32_X2APIC_TIMER_DCR_MSR, 0x3);
+        if cpu::hypervisor_lapic_div16_hz().is_some() {
+            return None;
+        }
+        // Masked one-shot calibration window against calibrated TSC.
+        self.write_reg(
+            LAPIC_LVT_TIMER,
+            IA32_X2APIC_LVT_TIMER_MSR,
+            (1 << 16) | LAPIC_TIMER_VECTOR,
+        );
+        self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, u32::MAX);
+        Some(cpu::now_nanos())
+    }
+
+    fn finish_periodic_timer_hz(&self, hz: u32, cal_start_ns: Option<u64>) -> bool {
+        if hz == 0 {
+            return false;
+        }
         let ticks_per_sec = if let Some(hv_hz) = cpu::hypervisor_lapic_div16_hz() {
             hv_hz
         } else {
-            // Masked one-shot for 2 ms calibration against calibrated TSC.
-            self.write_reg(
-                LAPIC_LVT_TIMER,
-                IA32_X2APIC_LVT_TIMER_MSR,
-                (1 << 16) | LAPIC_TIMER_VECTOR,
-            );
-            self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0xFFFF_FFFF);
-            cpu::busy_wait_us(2_000);
-            let cur = self.read_reg(LAPIC_TIMER_CUR, IA32_X2APIC_TIMER_CUR_MSR);
-            self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
+            let sample_window = |started_ns: u64| -> bringup::LapicCalibration {
+                let rem_us = bringup::remaining_wait_us(
+                    started_ns,
+                    cpu::now_nanos(),
+                    bringup::LAPIC_MIN_CAL_US,
+                );
+                if rem_us > 0 {
+                    cpu::busy_wait_us(rem_us);
+                }
+                let cur = self.read_reg(LAPIC_TIMER_CUR, IA32_X2APIC_TIMER_CUR_MSR);
+                let elapsed_ns = cpu::now_nanos().saturating_sub(started_ns);
+                self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, 0);
+                bringup::lapic_ticks_per_sec_from_window(cur, elapsed_ns)
+            };
 
-            let elapsed = 0xFFFF_FFFFu32.saturating_sub(cur) as u64;
-            if elapsed < 100 {
-                return false;
+            let first = match cal_start_ns {
+                Some(started_ns) => sample_window(started_ns),
+                None => bringup::LapicCalibration::Underflowed,
+            };
+            let result = match first {
+                bringup::LapicCalibration::Hz(hz) => bringup::LapicCalibration::Hz(hz),
+                bringup::LapicCalibration::TooFewTicks => bringup::LapicCalibration::TooFewTicks,
+                bringup::LapicCalibration::Underflowed => {
+                    // Counter underflowed or was not pre-armed: run a fresh 2 ms window.
+                    self.write_reg(LAPIC_TIMER_DCR, IA32_X2APIC_TIMER_DCR_MSR, 0x3);
+                    self.write_reg(
+                        LAPIC_LVT_TIMER,
+                        IA32_X2APIC_LVT_TIMER_MSR,
+                        (1 << 16) | LAPIC_TIMER_VECTOR,
+                    );
+                    self.write_reg(LAPIC_TIMER_INIT, IA32_X2APIC_TIMER_INIT_MSR, u32::MAX);
+                    sample_window(cpu::now_nanos())
+                }
+            };
+            match result {
+                bringup::LapicCalibration::Hz(hz) => hz,
+                bringup::LapicCalibration::Underflowed | bringup::LapicCalibration::TooFewTicks => {
+                    return false;
+                }
             }
-            elapsed * 500
         };
         let ticks_per_ms = (ticks_per_sec / 1000).clamp(500, u32::MAX as u64) as u32;
         LAPIC_TICKS_PER_MS.store(ticks_per_ms, Ordering::Release);
@@ -659,7 +697,20 @@ pub fn idle_wait_tick() {
     }
 }
 
-pub fn init(rsdp_addr: u64, pml4_phys: u64) {
+/// State carried across pre-sandbox BSP initialization so the architectural 10 ms AP
+/// `INIT` reset delay and 2 ms LAPIC calibration window overlap with device discovery.
+pub struct PendingInit {
+    lapic: Lapic,
+    bsp_id: u32,
+    cal_start_ns: Option<u64>,
+    ap_ids: Vec<u32>,
+    init_sent_ns: Option<u64>,
+}
+
+/// Phase 1 of SMP startup: enables the BSP LAPIC, arms masked LAPIC timer calibration
+/// when needed, sends `INIT` IPIs to all MADT APs, and returns immediately without
+/// spinning on the 10 ms reset delay or 2 ms calibration window.
+pub fn begin_init(rsdp_addr: u64, pml4_phys: u64) -> Option<PendingInit> {
     // Enable hardware MONITOR/MWAIT C1 and AMD Zen CC6 deep sleep on bare metal (skip in VMs).
     let leaf1 = __cpuid(1);
     let has_monitor = (leaf1.ecx & (1 << 3)) != 0;
@@ -670,7 +721,7 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
 
     let Some(madt) = acpi::parse_madt(rsdp_addr) else {
         kprintln!("[smp] ACPI MADT not found; running single-core");
-        return;
+        return None;
     };
 
     let lapic = Lapic::new(madt.lapic_addr, pml4_phys);
@@ -679,44 +730,86 @@ pub fn init(rsdp_addr: u64, pml4_phys: u64) {
     LAPIC_X2APIC.store(lapic.x2apic, Ordering::Relaxed);
     LAPIC_READY.store(true, Ordering::Release);
 
-    let timer_ok = lapic.start_periodic_timer_hz(250);
-    LAPIC_TIMER_READY.store(timer_ok, Ordering::Release);
+    let cal_start_ns = lapic.begin_oneshot_calibration();
 
     let bsp_id = lapic.current_id();
     BSP_APIC_ID.store(bsp_id, Ordering::Release);
     PRIMARY_APIC_IDS[0].store(bsp_id, Ordering::Release);
 
-    const AP_STACK_SIZE: usize = 256 * 1024;
     // Exclude the broadcast ID and IDs that would truncate in xAPIC mode.
     let broadcast = if lapic.x2apic { u32::MAX } else { 0xff };
-    let target_aps: Vec<_> = madt
+    let ap_ids: Vec<u32> = madt
         .apic_ids
         .into_iter()
         .filter(|&id| id != bsp_id && id < broadcast)
         .take(MAX_WORKERS - 1)
+        .collect();
+
+    let init_sent_ns = bringup::send_init(
+        &ap_ids,
+        |id| lapic.send_ipi(id, 0x0000_4500),
+        cpu::now_nanos,
+    );
+
+    Some(PendingInit {
+        lapic,
+        bsp_id,
+        cal_start_ns,
+        ap_ids,
+        init_sent_ns,
+    })
+}
+
+/// Phase 2 of SMP startup: allocates AP stacks, finishes LAPIC timer calibration and
+/// starts the 250 Hz periodic timer (including on single-CPU boots), waits only any
+/// remaining microseconds of the 10 ms `INIT` interval, and sends SIPIs to wake APs.
+pub fn finish_init(pending: Option<PendingInit>, pml4_phys: u64) {
+    let Some(PendingInit {
+        lapic,
+        bsp_id,
+        cal_start_ns,
+        ap_ids,
+        init_sent_ns,
+    }) = pending
+    else {
+        return;
+    };
+
+    const AP_STACK_SIZE: usize = 256 * 1024;
+    let target_aps: Vec<_> = ap_ids
+        .into_iter()
         .map_while(|id| {
             let base = mem::alloc_dma_zeroed(AP_STACK_SIZE, 4096)?;
             Some((id, base + AP_STACK_SIZE as u64))
         })
         .collect();
 
+    if !target_aps.is_empty() {
+        // Copy 16-bit -> 64-bit trampoline to 0x8000 while INIT and LAPIC windows finish.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                trampoline::BYTES.as_ptr(),
+                TRAMPOLINE_PHYS as *mut u8,
+                trampoline::BYTES.len(),
+            );
+        }
+    }
+
+    let timer_ok = lapic.finish_periodic_timer_hz(250, cal_start_ns);
+    LAPIC_TIMER_READY.store(timer_ok, Ordering::Release);
+
     if target_aps.is_empty() {
         kprintln!("[smp] 1 core detected (BSP apic_id={})", bsp_id);
         return;
     }
 
-    // Copy 16-bit -> 64-bit trampoline to 0x8000.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            trampoline::BYTES.as_ptr(),
-            TRAMPOLINE_PHYS as *mut u8,
-            trampoline::BYTES.len(),
-        );
-    }
-
-    let failed = bringup::start(
+    let Some(init_sent_ns) = init_sent_ns else {
+        return;
+    };
+    let failed = bringup::wake_after_init(
         &target_aps,
-        |id| lapic.send_ipi(id, 0x0000_4500),
+        init_sent_ns,
+        cpu::now_nanos,
         cpu::busy_wait_us,
         |id, stack_top| {
             let slot = physical_cores();

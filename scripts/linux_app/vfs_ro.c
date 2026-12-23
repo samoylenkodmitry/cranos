@@ -1649,24 +1649,40 @@ static int write_all(int fd, const uint8_t *buf, size_t len) {
     return 0;
 }
 
+static void write_ready_file(const char *ready_path) {
+    if (!ready_path) {
+        return;
+    }
+    int rfd = open(ready_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (rfd >= 0) {
+        if (write(rfd, "1\n", 2) < 0) {
+            perror("vfs_ro: write ready");
+        }
+        close(rfd);
+    }
+}
+
 int main(int argc, char **argv) {
     int rw_mode = 0;
+    int daemon_mode = 0;
     const char *mountpoint = NULL;
     const char *ready_path = NULL;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--rw") == 0) {
             rw_mode = 1;
+        } else if (strcmp(argv[i], "--daemon") == 0) {
+            daemon_mode = 1;
         } else if (!mountpoint) {
             mountpoint = argv[i];
         } else if (!ready_path) {
             ready_path = argv[i];
         } else {
-            fprintf(stderr, "usage: %s [--rw] <mountpoint> [ready-file]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--rw] [--daemon] <mountpoint> [ready-file]\n", argv[0]);
             return 2;
         }
     }
     if (!mountpoint) {
-        fprintf(stderr, "usage: %s [--rw] <mountpoint> [ready-file]\n", argv[0]);
+        fprintf(stderr, "usage: %s [--rw] [--daemon] <mountpoint> [ready-file]\n", argv[0]);
         return 2;
     }
 
@@ -1702,17 +1718,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (ready_path) {
-        int rfd = open(ready_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-                       0644);
-        if (rfd >= 0) {
-            if (write(rfd, "1\n", 2) < 0) {
-                perror("vfs_ro: write ready");
-            }
-            close(rfd);
-        }
-    }
-
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_signal;
@@ -1735,6 +1740,25 @@ int main(int argc, char **argv) {
         vfs_state_free(&st);
         close(fuse_fd);
         return 1;
+    }
+
+    if (daemon_mode) {
+        pid_t dpid = fork();
+        if (dpid < 0) {
+            perror("vfs_ro: fork");
+            free(req_buf);
+            free(resp_buf);
+            vfs_state_free(&st);
+            close(fuse_fd);
+            return 1;
+        }
+        if (dpid > 0) {
+            write_ready_file(ready_path);
+            _exit(0);
+        }
+        (void)setsid();
+    } else {
+        write_ready_file(ready_path);
     }
 
     while (!g_stop && !st.destroyed) {

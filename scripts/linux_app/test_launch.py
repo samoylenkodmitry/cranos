@@ -1886,6 +1886,80 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_base_init_preloads_fuse_cgroup_and_uses_daemon_scoped_vfs(self) -> None:
+        launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
+        base_block = launch_src[: launch_src.index("exec /mnt/cranos_snap_wait --base-template")]
+        self.assertIn("insmod /mnt/fuse.ko || true", base_block)
+        self.assertIn("mount -n -t cgroup2 cgroup2 /sys/fs/cgroup", base_block)
+        self.assertEqual(launch_src.count("ip link set lo up"), 1)
+        self.assertIn('vfs_scoped_args=(--daemon "$vfs_base" "$vfs_scoped_ready")', launch_src)
+
+    def test_wait_socket_helper_bounded_failure_and_early_exit(self) -> None:
+        if sys.platform != "linux":
+            self.skipTest("cranos_snap_wait.c targets Linux")
+        import time
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            root = Path(td)
+            helper = root / "cranos_snap_wait"
+            subprocess.run(
+                [
+                    "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+                    str(HERE / "cranos_snap_wait.c"), "-o", str(helper),
+                ],
+                check=True,
+            )
+            sock_path = root / "X0"
+            # 1. Missing socket with live process fails bounded by timeout_ms.
+            t0 = time.monotonic()
+            res = subprocess.run([str(helper), "--wait-socket", str(os.getpid()), str(sock_path), "80"], check=False)
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            self.assertEqual(res.returncode, 1)
+            self.assertGreaterEqual(dt_ms, 60.0)
+            self.assertLess(dt_ms, 600.0)
+
+            # 2. Regular file at socket path is rejected.
+            sock_path.write_text("not-a-socket", encoding="utf-8")
+            res = subprocess.run([str(helper), "--wait-socket", str(os.getpid()), str(sock_path), "40"], check=False)
+            self.assertEqual(res.returncode, 1)
+            sock_path.unlink()
+
+            # 3. Early-exiting child (alive at start, then exits into unreaped zombie)
+            #    must fail promptly well before the 2000 ms timeout.
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.05)"])
+            t0 = time.monotonic()
+            res = subprocess.run([str(helper), "--wait-socket", str(child.pid), str(sock_path), "2000"], check=False)
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            child.wait()
+            self.assertEqual(res.returncode, 1)
+            self.assertLess(dt_ms, 500.0)
+
+            # 4. Real listening Unix socket succeeds immediately.
+            with socket.socket(socket.AF_UNIX) as srv:
+                srv.bind(str(sock_path))
+                t0 = time.monotonic()
+                res = subprocess.run([str(helper), "--wait-socket", str(os.getpid()), str(sock_path), "500"], check=False)
+                dt_ms = (time.monotonic() - t0) * 1000.0
+                self.assertEqual(res.returncode, 0)
+                self.assertLess(dt_ms, 200.0)
+
+            # 5. Malformed timeout fails closed with exit 64.
+            res = subprocess.run([str(helper), "--wait-socket", str(os.getpid()), str(sock_path), "0"], check=False)
+            self.assertEqual(res.returncode, 64)
+
+            # 6. cranos_zygote.c and test_zygote.c compile cleanly under -Werror and pass protocol tests.
+            zyg = root / "cranos_zygote"
+            subprocess.run(
+                ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(HERE / "cranos_zygote.c"), "-ldl", "-o", str(zyg)],
+                check=True,
+            )
+            tz = root / "test_zygote"
+            subprocess.run(
+                ["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(HERE / "test_zygote.c"), "-o", str(tz)],
+                check=True,
+            )
+            subprocess.run([str(tz)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

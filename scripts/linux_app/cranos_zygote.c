@@ -21,7 +21,6 @@
 #include <unistd.h>
 
 #ifndef ZYGOTE_HOST_TEST
-#include <dlfcn.h>
 #include <grp.h>
 #include <poll.h>
 #include <sched.h>
@@ -324,19 +323,7 @@ static int wait_for_socket(pid_t pid, const char *path, int max_ms) {
     return -1;
 }
 
-static void preload_shared_libraries(void) {
-    static const char *libs[] = {
-        "libm.so.6",
-        "libX11.so.6",
-        "libwayland-client.so.0",
-        "libEGL.so.1",
-        "libvulkan.so.1",
-        "libfontconfig.so.1",
-        "libfreetype.so.6",
-    };
-    for (size_t i = 0; i < sizeof(libs) / sizeof(libs[0]); i++) {
-        (void)dlopen(libs[i], RTLD_LAZY | RTLD_GLOBAL);
-    }
+static void prewarm_chrome_assets(void) {
     static const char *chrome_assets[] = {
         "/opt/google/chrome/chrome",
         "/opt/google/chrome/icudtl.dat",
@@ -344,7 +331,7 @@ static void preload_shared_libraries(void) {
         "/opt/google/chrome/resources.pak",
     };
     for (size_t i = 0; i < sizeof(chrome_assets) / sizeof(chrome_assets[0]); i++) {
-        int fd = open(chrome_assets[i], O_RDONLY);
+        int fd = open(chrome_assets[i], O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             struct stat st;
             if (fstat(fd, &st) == 0 && st.st_size > 0) {
@@ -356,6 +343,17 @@ static void preload_shared_libraries(void) {
 }
 
 static void setup_cgroup2(void) {
+    if (access("/sys/fs/cgroup/cgroup.controllers", R_OK) == 0) {
+        g_caps |= CAP_CGROUP2;
+        int fd = open("/sys/fs/cgroup/cgroup.subtree_control", O_RDONLY | O_CLOEXEC);
+        char buf[64];
+        ssize_t n = (fd >= 0) ? read(fd, buf, sizeof(buf) - 1) : -1;
+        if (fd >= 0) close(fd);
+        if (n <= 0 || (buf[n] = '\0', strstr(buf, "memory") == NULL)) {
+            (void)write_text_file("/sys/fs/cgroup/cgroup.subtree_control", "+memory +pids");
+        }
+        return;
+    }
     mkdir("/sys/fs/cgroup", 0755);
     if (mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, "") == 0 || errno == EBUSY) {
         if (access("/sys/fs/cgroup/cgroup.controllers", R_OK) == 0) {
@@ -835,7 +833,6 @@ int main(void) {
     if (access("/run/cranos-vfs", R_OK) == 0) g_caps |= CAP_VFS;
     if (access("/sys/class/net/cran0", F_OK) == 0) g_caps |= CAP_NET;
     setup_cgroup2();
-    preload_shared_libraries();
     start_warm_display_stack();
 
     (void)vmcall2(HC_ZYGOTE_HELLO, (uint64_t)g_caps, 0);
@@ -850,6 +847,7 @@ int main(void) {
     memset(cmd_buf, 0, MAX_ZYGOTE_MSG);
 
     unsigned idle = 0;
+    int chrome_prewarmed = 0;
     for (;;) {
         reap_children();
         /* Touch writable byte before VMMCALL so PTE.W is guaranteed 1 even without MADV_DONTFORK. */
@@ -858,6 +856,10 @@ int main(void) {
         uint64_t got = vmcall2(HC_ZYGOTE_RECV, (uint64_t)(uintptr_t)cmd_buf, MAX_ZYGOTE_MSG);
         if (got == 0) {
             idle++;
+            if (!chrome_prewarmed && idle == 64) {
+                chrome_prewarmed = 1;
+                prewarm_chrome_assets();
+            }
             if (idle < 64) {
                 __asm__ volatile("pause");
             } else if (idle < 512) {

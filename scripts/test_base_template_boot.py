@@ -419,8 +419,9 @@ def wait_vfs_report(d: Desktop, path: str, timeout_s: float = 10.0) -> dict[str,
     raise AssertionError(f"report {path} never appeared: {last}")
 
 
-def warm_base(d: Desktop, log: Path, image: str, timeout_s: float = 40.0) -> None:
+def warm_base(d: Desktop, log: Path, image: str, timeout_s: float = 40.0) -> float:
     off = len(log.read_text(errors="replace"))
+    t0 = time.monotonic()
     rep = d.post("/vm/warm_base", {"image": image})
     assert rep.get("ok") is True, rep
     marker = f"[warm-pool] base:{image} warm template ready"
@@ -430,10 +431,10 @@ def warm_base(d: Desktop, log: Path, image: str, timeout_s: float = 40.0) -> Non
         if marker in text:
             snaps = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
             assert f"base:{image}" in snaps, f"base:{image} missing from /vm/snapshots: {snaps}"
-            return
+            return (time.monotonic() - t0) * 1000.0
         if f"[warm-pool] base:{image} capture skipped" in text:
             raise AssertionError(f"base:{image} warm capture failed:\n{text}")
-        time.sleep(0.1)
+        time.sleep(0.05)
     raise AssertionError(f"base:{image} did not become ready:\n{log.read_text(errors='replace')[off:]}")
 
 
@@ -509,8 +510,8 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     )
 
     # 2. Warm base:btst (v2 cookie).
-    warm_base(d, log, "btst")
-    print("PASS [2/6] base:btst (v2) warm template captured", flush=True)
+    warm_base_ms = warm_base(d, log, "btst")
+    print(f"PASS [2/6] base:btst (v2) warm template captured in {warm_base_ms:.1f}ms", flush=True)
 
     # 3a. Group A from base:btst (+ warm sibling GroupA2 inside live group_a).
     off = len(log.read_text(errors="replace"))
@@ -551,6 +552,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     wait_app_released(d, baseline, drop_snapshots=False)
     fork_a_us, delta_a = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     assert zygote_ready_marker("group_a", "btst") in delta_a, delta_a
+    assert "Wrong magic value 0x00000000" not in delta_a, f"unexpected unbound virtio-mmio probe:\n{delta_a}"
     snaps_after_a = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(n.startswith("app:") for n in snaps_after_a), f"zygote must not save app snap: {snaps_after_a}"
 
@@ -578,6 +580,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     wait_app_released(d, baseline, drop_snapshots=False)
     fork_b_us, delta_b = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
     assert zygote_ready_marker("group_b", "btst") in delta_b, delta_b
+    assert "Wrong magic value 0x00000000" not in delta_b, f"unexpected unbound virtio-mmio probe:\n{delta_b}"
     snaps_after_b = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert not any(n.startswith("app:") for n in snaps_after_b), f"zygote must not save app snap: {snaps_after_b}"
     print(
@@ -627,7 +630,8 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert rep_d["link_alpha"] == "alpha-secret-a", rep_d
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid_d})
     wait_app_released(d, baseline, drop_snapshots=False)
-    fork_d_us, _ = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    fork_d_us, delta_d = wait_fork_us(log, off, "base:btst", expected_cookie_v=2)
+    assert "Wrong magic value 0x00000000" not in delta_d, f"unexpected unbound virtio-mmio probe:\n{delta_d}"
     snaps_d1 = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]
     assert "app:btst/app_ded" not in snaps_d1, f"mounted launch must drop/skip app snap: {snaps_d1}"
     assert vfs(d, "unlink", "/vol0/homes/dm/report_ded.txt").get("ok") is True
@@ -779,7 +783,7 @@ def exercise(d: Desktop, log: Path, *, max_stall_ms: float) -> None:
     assert 0 < worst_tick_us < 2_000_000, f"invalid or stalled max_tick_us={worst_tick_us}"
     assert ga_vis_ms < cold_vis_ms, f"expected v2 base restore faster than cold ({ga_vis_ms:.1f}ms vs {cold_vis_ms:.1f}ms)"
     print(
-        f"BASE_TEMPLATE_BOOT_PASS cold_vis_ms={cold_vis_ms:.1f} "
+        f"BASE_TEMPLATE_BOOT_PASS warm_base_ms={warm_base_ms:.1f} cold_vis_ms={cold_vis_ms:.1f} "
         f"ga_vis_ms={ga_vis_ms:.1f} gb_vis_ms={gb_vis_ms:.1f} ded_vis_ms={ded_vis_ms:.1f} "
         f"gc_retry_vis_ms={gc_vis_ms:.1f} fork_us=[{fork_a_us},{fork_b_us},{fork_d_us},{fork_c_us}] "
         f"worst_tick_us={worst_tick_us}",

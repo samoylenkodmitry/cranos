@@ -16,6 +16,10 @@ trap cleanup EXIT
 # A live process can still be initializing. A client needs the actual socket.
 wait_for_display() {
     local pid=$1 path=$2 i
+    if [[ -x /mnt/cranos_snap_wait ]]; then
+        /mnt/cranos_snap_wait --wait-socket "$pid" "$path" 2500
+        return $?
+    fi
     for ((i=0;i<100;i++)); do
         kill -0 "$pid" 2>/dev/null || return 1
         [[ -S $path ]] && return 0

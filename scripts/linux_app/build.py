@@ -309,7 +309,15 @@ class Image:
             self.binary("/usr/lib/" + lib)
         self.binary("/usr/bin/vulkaninfo")
         self.binary("/usr/bin/Xwayland")
-        self.binary(self._prebuilt("wl_headless") or build_compositor(build), "wl_headless")
+        self.compositor(build)
+
+    def compositor(self, build):
+        """Install the display server of the guest."""
+        compositor = self._prebuilt("wl_headless") or build_compositor(build)
+        self.binary(compositor, "wl_headless")
+        # With this file the desktop knows that each window comes back once from the saved memory.
+        if b"cran-restored-windows-v1" in Path(compositor).read_bytes():
+            self.write("etc/cran-restored-windows-v1", "1\n")
 
     def direct_graphics(self, build, release, worker):
         sys.path.insert(0, str(HERE.parent))

@@ -162,17 +162,18 @@ def main():
         args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        catalog, image = tmp / "LINUX.CFG", tmp / "esp.img"
+        catalog = tmp / "LINUX.CFG"
         catalog.write_text("desktop notes Notes\ndesktop draw Drawing\n")
-        build_image(str(args.efi), str(image), None, extra_esp_files=[("LINUX.CFG", str(catalog))],
-                    net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
         for name, vga in (("wide", "std"), ("narrow", "cirrus")):
             folder = tmp / name
             folder.mkdir()
+            # Each run changes its disk.
+            build_image(str(args.efi), str(folder / "esp.img"), None, extra_esp_files=[("LINUX.CFG", str(catalog))],
+                        net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
             capture = args.capture / name if args.capture else None
             if capture:
                 capture.mkdir(exist_ok=True)
-            probe(folder, image, vga=vga, exercise=lambda port: exercise(port, capture))
+            probe(folder, folder / "esp.img", vga=vga, exercise=lambda port: exercise(port, capture))
 
 
 if __name__ == "__main__":

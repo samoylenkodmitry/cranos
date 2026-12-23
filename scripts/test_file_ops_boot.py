@@ -32,7 +32,8 @@ from test_task_boot import probe
 
 SECTOR = 512
 MIB = 1 << 20
-PERSON_MIB = 128
+PERSON_MIB = 192
+STORE_MIB = 64
 HEAP = 6000
 LINUX = uuid.UUID("0FC63DAF-8483-4772-8E79-3D69D8477DE4")
 WINDOWS = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
@@ -81,6 +82,8 @@ def make_volumes(tmp, kernel):
     for name, text in (("report.txt", "the report"), ("notes 1.txt", "one"), ("notes 2.txt", "two"),
                        ("photos/a.jpg", "a"), ("photos/old/b.jpg", "b"), ("../outside/keep.txt", "keep")):
         (person / "docs" / name).write_text(text)
+    # CranOS writes its saved states past the file system. mkfs.ext4 makes a hole for each block of zeros.
+    (person / "cranos/snapshots.img").write_bytes(b"\xff" * MIB * STORE_MIB)
     # A delete of these files takes longer than a few questions of a test.
     (person / "heap").mkdir()
     for number in range(HEAP):
@@ -215,6 +218,8 @@ class Files:
 
 
 def use_window(f):
+    # The saved states of the programs share the disk with the files of the person.
+    f.wait(lambda: '"mounted":true' in f.client.get("/vm/snapshots")[0], "CranOS does not open its saved states", 60)
     f.d.post("/desktop", dict(action="open", app="files", x=40, y=20, w=1000, h=600))
     # The menu knows the folders of the programs before anybody looked at the disk.
     f.open("vol0:/", "cranos")
@@ -360,7 +365,9 @@ def try_guards(f, person, system):
     assert f.access(f"/{person}/docs") is None
     for path in ("", "/.Trash-0"):
         f.refused("trash", f"/{person}{path}")
-    f.write(f"/{person}/cranos/snapshots.img", "states")
+    # CranOS uses the blocks of this file now, so the service refuses it too.
+    reply = vfs(f.client, "write", f"/{person}/cranos/snapshots.img", "states")
+    assert "-16" in reply.get("error", ""), reply
     f.write(f"/{person}/cranos/images/tool.img", "image")
     for path in ("", "/homes", "/homes/editor", "/images", "/images/tool.img", "/snapshots.img"):
         for op, more in (("trash", {}), ("rename", dict(name="gone"))):

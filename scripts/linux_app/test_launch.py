@@ -1899,7 +1899,7 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         build_src = (HERE / "build.py").read_text(encoding="utf-8")
         self.assertIn('if b"cran-wait-socket-v1" in Path(snap_wait).read_bytes():', build_src)
         self.assertIn('self.write("etc/cran-wait-socket-v1", "1\\n")', build_src)
-        self.assertIn('if b"cran-vfs-daemon-v1" in Path(vfs_bin).read_bytes():', build_src)
+        self.assertIn('if b"cran-vfs-daemon-v1" in code:', build_src)
         self.assertIn('self.write("etc/cran-vfs-daemon-v1", "1\\n")', build_src)
 
     def test_older_prebuilt_helpers_fall_back_without_capability_markers(self) -> None:

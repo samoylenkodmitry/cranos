@@ -538,8 +538,20 @@ def shared_guest(d):
     # of the front one shows the other one.
     group = d.get("/vm/window")["surface_id"]
     twins = start_entry(d, 0)
-    wait_windows(d, "three own windows", lambda ws: len(ws) == 3)
+    wait_windows(d, "three own windows", lambda ws: len(ws) == 3 and any(w["focused"] for w in ws.values()))
+    host = next(host for host, window in windows(d).items() if window["focused"])
     d.screen("own-windows-over-common")
+    start_entry(d, 5)
+    wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
+
+    # The end of a program behind a guest window takes no keys away.
+    d.click(d.center(d.control(tag="window:title", window_id=host)))
+    wait_windows(d, f"focus of {host}", lambda ws: ws[host]["focused"])
+    dock.menu(names()["Alarm"])
+    dock.choose("item:quit")
+    wait_until(lambda: surfaces(d.get("/vm/window")) == {group, twins}, lambda: d.get("/vm/window"))
+    assert windows(d)[host]["focused"] and not common_window()["open"], (windows(d), common_window())
+
     start_entry(d, 5)
     wait_until(lambda: sorted(names()) == ["Alarm", "Backup"], names)
     dock.menu(names()["Alarm"])

@@ -383,6 +383,7 @@ fn push_inbox_item(
         let mut slot = windows();
         let Some(pos) = slot.items.iter().rposition(|w| {
             w.app == Some(app_index)
+                && !w.leaves
                 && w.inbox_supported
                 && fits(w)
                 && w.open_inbox.len() < 4
@@ -430,6 +431,7 @@ pub fn deliver_open_grant_to_running(
             .rev()
             .find(|w| {
                 w.app == Some(app_index)
+                    && !w.leaves
                     && w.inbox_supported
                     && w.live_grants_supported
                     && w.open_inbox.len() < 4

@@ -13,6 +13,7 @@ clients=()
 # The display process asks this process to end the session.
 export CRANOS_SESSION_PID=$$
 trap 'exit 0' TERM
+rm -f /tmp/cranos-programs
 
 # True while a program of this session runs. A zombie has ended.
 programs_run() {
@@ -40,16 +41,21 @@ count_writes() {
 # The programs end first, so they can write their files and still have their display. A program that
 # writes no file for 5 seconds ends by force.
 cleanup() {
-    local signal client quiet written seen=
+    local signal client last written seen=
     trap '' TERM
+    # open_again.sh starts a program for a later file and writes its group here.
+    while read -r client; do
+        if [[ $client =~ ^[1-9][0-9]{1,8}$ ]]; then clients+=("$client"); fi
+    done 2>/dev/null </tmp/cranos-programs || true
     if (( ${#clients[@]} )); then
         for signal in TERM KILL; do
             for client in "${clients[@]}"; do
                 kill -s "$signal" -- "-$client" 2>/dev/null || true
             done
-            for ((quiet=0;quiet<100;quiet++)); do
+            last=$SECONDS
+            while (( SECONDS - last <= 5 )); do
                 programs_run || break 2
-                if count_writes || [[ $written != "$seen" ]]; then quiet=0; fi
+                if count_writes || [[ $written != "$seen" ]]; then last=$SECONDS; fi
                 seen=$written
                 sleep .05
             done

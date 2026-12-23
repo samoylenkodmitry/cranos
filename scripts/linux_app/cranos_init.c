@@ -97,6 +97,7 @@ struct cranos_init_cfg {
     const char *x11_pid_path;
     const char *wl_pid_path;
     const char *app_pid_path;
+    const char *programs_path; /* open_again.sh writes the group of each later program here. */
     const char *mode_marker_path;
     const char *xvfb_bin;
     const char *x11_bin;
@@ -135,6 +136,7 @@ static const struct cranos_init_cfg PROD_CFG = {
     .x11_pid_path = "/tmp/cranos-x11.pid",
     .wl_pid_path = "/tmp/cranos-wl.pid",
     .app_pid_path = "/tmp/cranos-app.pid",
+    .programs_path = "/tmp/cranos-programs",
     .mode_marker_path = "/tmp/cranos-init.mode",
     .xvfb_bin = "/usr/bin/Xvfb",
     .x11_bin = "/mnt/x11",
@@ -984,7 +986,6 @@ static pid_t spawn_client_app(
     return p;
 }
 
-/* The host waits 15 seconds for the end of the whole guest. */
 /* A program that ends gets this time after its last write. */
 #define PROGRAM_QUIET_MS 5000
 
@@ -1012,17 +1013,34 @@ static size_t end_groups(const pid_t *groups, size_t n, int signal_nr, int quiet
     return live;
 }
 
+/* Adds the programs that open_again.sh started for a later file. Returns the new number of groups. */
+static size_t add_later_programs(const char *path, pid_t *groups, size_t n, size_t max) {
+    FILE *file = fopen(path, "r");
+    if (!file) return n;
+    char line[32];
+    while (n < max && fgets(line, sizeof(line), file)) {
+        long group = strtol(line, NULL, 10);
+        if (group > 1 && group <= INT32_MAX) groups[n++] = (pid_t)group;
+    }
+    fclose(file);
+    return n;
+}
+
 /* The programs end first, so they can write their files and still have their display. Each client is
  * the first process of its own process group. */
 static void kill_all_session_procs(
+    const struct cranos_init_cfg *cfg,
     pid_t primary,
     pid_t bridge,
     pid_t xwl_pid,
     const pid_t *clients,
     size_t n_clients
 ) {
-    if (end_groups(clients, n_clients, SIGTERM, PROGRAM_QUIET_MS) > 0) {
-        (void)end_groups(clients, n_clients, SIGKILL, 500);
+    pid_t groups[2 * MAX_SPAWNED_PIDS];
+    for (size_t i = 0; i < n_clients; i++) groups[i] = clients[i];
+    size_t n = add_later_programs(cfg->programs_path, groups, n_clients, 2 * MAX_SPAWNED_PIDS);
+    if (end_groups(groups, n, SIGTERM, PROGRAM_QUIET_MS) > 0) {
+        (void)end_groups(groups, n, SIGKILL, 500);
     }
     const pid_t display[] = {bridge, xwl_pid, primary};
     for (size_t i = 0; i < 3; i++) {
@@ -1178,7 +1196,7 @@ static int run_session_supervisor(
 ) {
     pid_t first_client = spawn_client_app(cfg, sess->prog, 0, 0);
     if (first_client < 0) {
-        kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid, NULL, 0);
+        kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid, NULL, 0);
         return 127;
     }
     sess->all_clients[sess->all_clients_cnt++] = first_client;
@@ -1203,7 +1221,7 @@ static int run_session_supervisor(
                 break;
             }
         }
-        kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
+        kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
                                sess->all_clients, sess->all_clients_cnt);
         dump_output_tail(cfg->output_path);
         return rc;
@@ -1255,7 +1273,7 @@ static int run_session_supervisor(
                    sess->starting_cnt == 0) {
             if (sess->ctl_fd >= 0) close(sess->ctl_fd);
             free_ctl_apps(sess->ctl_apps, sess->n_ctl_apps);
-            kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
+            kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
                                    sess->all_clients, sess->all_clients_cnt);
             dump_output_tail(cfg->output_path);
             printf("%s\n", sess->failed_msg);
@@ -1277,7 +1295,7 @@ static int run_session_supervisor(
 
     if (sess->ctl_fd >= 0) close(sess->ctl_fd);
     free_ctl_apps(sess->ctl_apps, sess->n_ctl_apps);
-    kill_all_session_procs(sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
+    kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
                            sess->all_clients, sess->all_clients_cnt);
     dump_output_tail(cfg->output_path);
 
@@ -1319,6 +1337,7 @@ static int prepare_session_process(const struct cranos_init_cfg *cfg) {
     char pid[16];
     snprintf(pid, sizeof(pid), "%ld", (long)getpid());
     setenv("CRANOS_SESSION_PID", pid, 1);
+    (void)unlink(cfg->programs_path);
 #ifdef __linux__
     /* Reap the processes that outlive the first process of a program. */
     (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);

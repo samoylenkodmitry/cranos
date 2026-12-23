@@ -2479,6 +2479,15 @@ class CranosInitParityTests(unittest.TestCase):
         disk = writes % "\"254 0 vda 9 0 9 0 $n 0 9 0 0 0 0\" >\"$HOME/diskstats\""
         folder = writes % "$((n * 2)) >\"$HOME/vfs-changes\""
         long_write = "echo 7 >$HOME/vfs-changes; sleep 7; echo 8 >$HOME/vfs-changes; echo saved >>\"$HOME/order\""
+        # The display process starts a second program for a later file, in its own process group.
+        later = (f"CRANOS_OPEN_APP=$HOME/apps/later.sh {shlex.quote(sys.executable)} -c "
+                 "'import os; os.setsid(); os.execvp(\"bash\", [\"bash\", \"apps/open_again.sh\", \"https://example.org\"])' & "
+                 f"until [[ -e $HOME/later ]]; do sleep .01; done; {bridge}")
+        programs = {
+            "client": f"trap 'echo saved >>\"$HOME/order\"; exit 0' TERM; touch $HOME/ready; {loop}",
+            "later": f"trap 'sleep .5; echo later >>\"$HOME/order\"; exit 0' TERM; touch $HOME/later; {loop}",
+            "open_again": (HERE / "open_again.sh").read_text(encoding="utf-8").replace("/usr/bin/bash", "bash"),
+        }
         # The shell script finds the processes in /proc.
         runners = ("cranos_init",) if sys.platform == "darwin" else ("session.sh", "cranos_init")
         cases = [
@@ -2493,6 +2502,8 @@ class CranosInitParityTests(unittest.TestCase):
             )
             for runner in runners
         ]
+        cases += [(f"a later file ({runner})", ["saved", "later", "display"], self._prepare_dual_keep_alive(runner, later, "20", programs))
+                  for runner in runners]
         with ThreadPoolExecutor(len(cases)) as pool:
             for name, expected, future in [(name, expected, pool.submit(run)) for name, expected, run in cases]:
                 with self.subTest(name):

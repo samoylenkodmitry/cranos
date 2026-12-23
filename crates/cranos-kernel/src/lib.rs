@@ -17,6 +17,7 @@ mod build_service;
 mod clipboard;
 mod launcher;
 mod live_window;
+mod keyboard;
 mod local_time;
 mod compose_rt;
 mod core_tls;
@@ -2310,6 +2311,7 @@ fn kernel_main(
         if !startup.pending() {
             startup::Startup::load_root(&mut s);
             local_time::find_zone();
+            keyboard::find_layouts();
         }
         s.desktop.clock_text = local_time::clock_text();
     }
@@ -3266,6 +3268,7 @@ fn kernel_main(
                                     "general" => system_ui::SystemTab::General,
                                     "appearance" => system_ui::SystemTab::Appearance,
                                     "apps" => system_ui::SystemTab::Apps,
+                                    "keyboard" => system_ui::SystemTab::Keyboard,
                                     "shortcuts" => system_ui::SystemTab::Shortcuts,
                                     "installer" => system_ui::SystemTab::Installer,
                                     "audio" | "sound" => system_ui::SystemTab::Audio,
@@ -4131,7 +4134,10 @@ fn kernel_main(
         }
         let mut first_action = None;
         let mut pointer_dirty = false;
-        while let Some(ev) = input::pop() {
+        while let Some((ev, usage)) = input::pop_key() {
+            // A guest knows only the US layout.
+            let guest_ev = input::for_us_guest(ev, usage);
+            let evdev_code = guest_ev.key().and_then(live_window::keycode_to_linux_evdev).unwrap_or(0);
             if first_action.is_none()
                 && matches!(
                     ev,
@@ -4274,7 +4280,6 @@ fn kernel_main(
                         capabilities: Default::default(),
                     }
                 };
-                let evdev_code = live_window::keycode_to_linux_evdev(key).unwrap_or(0);
                 // 1. Unified host-reserved global hotkeys run FIRST under explicit `intercept_in_guest`
                 //    policy, recording `HostIntercepted` so repeats are suppressed and KeyUp is consumed.
                 if let Some(key_tok) = key.hotkey_name() {
@@ -4315,6 +4320,9 @@ fn kernel_main(
                                 cranos_runtime::hotkeys::HotkeyAction::ToggleClipboard => {
                                     s.desktop.toggle_clipboard();
                                     s.notify();
+                                }
+                                cranos_runtime::hotkeys::HotkeyAction::SwitchKeyboard => {
+                                    input::next_layout();
                                 }
                                 cranos_runtime::hotkeys::HotkeyAction::OpenBuiltin(b) => {
                                     s.actions.push(UiAction::WinOpen(
@@ -4383,8 +4391,8 @@ fn kernel_main(
                     );
                 }
             }
-            if let InputEvent::KeyUp { key } = ev {
-                if let Some(evdev_code) = live_window::keycode_to_linux_evdev(key) {
+            if let InputEvent::KeyUp { .. } = ev {
+                if evdev_code != 0 {
                     match key_tracker.on_key_up(evdev_code) {
                         cranos_runtime::focus_contract::KeyUpDecision::Swallow => continue,
                         cranos_runtime::focus_contract::KeyUpDecision::DeliverToGuest(wid) => {
@@ -4415,14 +4423,14 @@ fn kernel_main(
                     None
                 };
                 if let Some(wid) = v2_wid
-                    && live_window::keyboard_v2(wid, ev)
+                    && live_window::keyboard_v2(wid, guest_ev)
                 {
                     continue;
                 }
                 if ui
                     .active_window_state()
                     .is_some_and(live_window::is_dedicated_guest_window)
-                    && live_window::keyboard(&shared.borrow().desktop, ev)
+                    && live_window::keyboard(&shared.borrow().desktop, guest_ev)
                 {
                     continue;
                 }
@@ -4852,6 +4860,13 @@ fn kernel_main(
             }
         }
 
+        let keyboard = input::keyboard_status();
+        if shared.borrow().desktop.keyboard != keyboard {
+            let mut s = shared.borrow_mut();
+            s.desktop.keyboard = keyboard;
+            s.notify();
+            input_triggered_render = true;
+        }
         let response = first_action.filter(|_| input_triggered_render);
         // 2. Apply committed HTTP/async tool effects, then drain UI actions.
         let mut need_full_repaint = false;
@@ -6974,6 +6989,7 @@ fn kernel_main(
                 }
                 startup::Startup::load_root(&mut s);
                 local_time::find_zone();
+                keyboard::find_layouts();
                 s.notify();
             }
             deferred = None;

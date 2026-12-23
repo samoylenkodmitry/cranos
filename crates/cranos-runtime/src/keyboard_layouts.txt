@@ -1,0 +1,406 @@
+# Draft by hand.
+dead 0300 ` AÀ EÈ IÌ NǸ OÒ UÙ WẀ YỲ aà eè iì nǹ oò uù wẁ yỳ ÜǛ üǜ ЕЀ ИЍ еѐ иѝ
+dead 0301 ´ AÁ CĆ EÉ GǴ IÍ KḰ LĹ MḾ NŃ OÓ PṔ RŔ SŚ UÚ WẂ YÝ ZŹ aá cć eé gǵ ií kḱ lĺ mḿ nń oó pṕ rŕ sś uú wẃ yý zź ÇḈ ÜǗ çḉ üǘ ГЃ КЌ гѓ кќ
+dead 0302 ^ AÂ CĈ EÊ GĜ HĤ IÎ JĴ OÔ SŜ UÛ WŴ YŶ ZẐ aâ cĉ eê gĝ hĥ iî jĵ oô sŝ uû wŵ yŷ zẑ
+dead 0303 ~ AÃ EẼ IĨ NÑ OÕ UŨ VṼ YỸ aã eẽ iĩ nñ oõ uũ vṽ yỹ
+dead 0308 ¨ AÄ EË HḦ IÏ OÖ UÜ WẄ XẌ YŸ aä eë hḧ iï oö tẗ uü wẅ xẍ yÿ ІЇ АӒ ЕЁ ЖӜ ЗӞ ИӤ ОӦ УӰ ЧӴ ЫӸ ЭӬ аӓ её жӝ зӟ иӥ оӧ уӱ чӵ ыӹ эӭ ії
+layout us US alt English (US)
+04 a A
+05 b B
+06 c C
+07 d D
+08 e E
+09 f F
+0a g G
+0b h H
+0c i I
+0d j J
+0e k K
+0f l L
+10 m M
+11 n N
+12 o O
+13 p P
+14 q Q
+15 r R
+16 s S
+17 t T
+18 u U
+19 v V
+1a w W
+1b x X
+1c y Y
+1d z Z
+1e 1 !
+1f 2 @
+20 3 #
+21 4 $
+22 5 %
+23 6 ^
+24 7 &
+25 8 *
+26 9 (
+27 0 )
+2c u0020 u0020
+2d - _
+2e = +
+2f [ {
+30 ] }
+31 \ |
+33 ; :
+34 ' "
+35 ` ~
+36 , <
+37 . >
+38 / ?
+64 < >
+layout gb UK altgr English (UK)
+04 a A
+05 b B
+06 c C
+07 d D
+08 e E é no
+09 f F
+0a g G
+0b h H
+0c i I
+0d j J
+0e k K
+0f l L
+10 m M
+11 n N
+12 o O
+13 p P
+14 q Q
+15 r R
+16 s S
+17 t T
+18 u U
+19 v V
+1a w W
+1b x X
+1c y Y
+1d z Z
+1e 1 !
+1f 2 "
+20 3 £
+21 4 $ € no
+22 5 %
+23 6 ^
+24 7 &
+25 8 *
+26 9 (
+27 0 )
+2c u0020 u0020
+2d - _
+2e = +
+2f [ {
+30 ] }
+31 # ~
+33 ; :
+34 ' @
+35 ` ¬
+36 , <
+37 . >
+38 / ?
+64 \ |
+layout de DE altgr German
+04 a A
+05 b B
+06 c C
+07 d D
+08 e E € no
+09 f F
+0a g G
+0b h H
+0c i I
+0d j J
+0e k K
+0f l L
+10 m M µ no
+11 n N
+12 o O
+13 p P
+14 q Q @ no
+15 r R
+16 s S
+17 t T
+18 u U
+19 v V
+1a w W
+1b x X
+1c z Z
+1d y Y
+1e 1 !
+1f 2 "
+20 3 §
+21 4 $
+22 5 %
+23 6 &
+24 7 / { no
+25 8 ( [ no
+26 9 ) ] no
+27 0 = } no
+2c u0020 u0020
+2d ß ? \ no
+2e +0301 +0300
+2f ü Ü
+30 + * ~ no
+31 # '
+33 ö Ö
+34 ä Ä
+35 +0302 °
+36 , ;
+37 . :
+38 - _
+64 < > | no
+layout fr FR altgr French
+04 q Q
+05 b B
+06 c C
+07 d D
+08 e E € no
+09 f F
+0a g G
+0b h H
+0c i I
+0d j J
+0e k K
+0f l L
+10 , ?
+11 n N
+12 o O
+13 p P
+14 a A
+15 r R
+16 s S
+17 t T
+18 u U
+19 v V
+1a z Z
+1b x X
+1c y Y
+1d w W
+1e & 1
+1f é 2 ~ no
+20 " 3 # no
+21 ' 4 { no
+22 ( 5 [ no
+23 - 6 | no
+24 è 7 ` no
+25 _ 8 \ no
+26 ç 9 ^ no
+27 à 0 @ no
+2c u0020 u0020
+2d ) ° ] no
+2e = + } no
+2f +0302 +0308
+30 $ £
+31 * µ
+33 m M
+34 ù %
+35 ² ~
+36 ; .
+37 : /
+38 ! §
+64 < >
+layout es ES altgr Spanish
+04 a A
+05 b B
+06 c C
+07 d D
+08 e E € no
+09 f F
+0a g G
+0b h H
+0c i I
+0d j J
+0e k K
+0f l L
+10 m M
+11 n N
+12 o O
+13 p P
+14 q Q
+15 r R
+16 s S
+17 t T
+18 u U
+19 v V
+1a w W
+1b x X
+1c y Y
+1d z Z
+1e 1 ! | no
+1f 2 " @ no
+20 3 · # no
+21 4 $ ~ no
+22 5 %
+23 6 &
+24 7 /
+25 8 (
+26 9 )
+27 0 =
+2c u0020 u0020
+2d ' ?
+2e ¡ ¿
+2f +0300 +0302 [ no
+30 + * ] no
+31 ç Ç } no
+33 ñ Ñ
+34 +0301 +0308 { no
+35 º ª \ no
+36 , ;
+37 . :
+38 - _
+64 < >
+layout pl PL altgr Polish
+04 a A ą Ą
+05 b B
+06 c C ć Ć
+07 d D
+08 e E ę Ę
+09 f F
+0a g G
+0b h H
+0c i I
+0d j J
+0e k K
+0f l L ł Ł
+10 m M
+11 n N ń Ń
+12 o O ó Ó
+13 p P
+14 q Q
+15 r R
+16 s S ś Ś
+17 t T
+18 u U
+19 v V
+1a w W
+1b x X ź Ź
+1c y Y
+1d z Z ż Ż
+1e 1 !
+1f 2 @
+20 3 #
+21 4 $
+22 5 % € no
+23 6 ^
+24 7 &
+25 8 *
+26 9 (
+27 0 )
+2c u0020 u0020
+2d - _
+2e = +
+2f [ {
+30 ] }
+31 \ |
+33 ; :
+34 ' "
+35 ` ~
+36 , <
+37 . >
+38 / ?
+64 < >
+layout ru RU altgr Russian
+04 ф Ф
+05 и И
+06 с С
+07 в В
+08 у У
+09 а А
+0a п П
+0b р Р
+0c ш Ш
+0d о О
+0e л Л
+0f д Д
+10 ь Ь
+11 т Т
+12 щ Щ
+13 з З
+14 й Й
+15 к К
+16 ы Ы
+17 е Е
+18 г Г
+19 м М
+1a ц Ц
+1b ч Ч
+1c н Н
+1d я Я
+1e 1 !
+1f 2 "
+20 3 №
+21 4 ;
+22 5 %
+23 6 :
+24 7 ?
+25 8 * ₽ no
+26 9 (
+27 0 )
+2c u0020 u0020
+2d - _
+2e = +
+2f х Х
+30 ъ Ъ
+31 \ /
+33 ж Ж
+34 э Э
+35 ё Ё
+36 б Б
+37 ю Ю
+38 . ,
+64 / |
+layout ua UA altgr Ukrainian
+04 ф Ф
+05 и И
+06 с С
+07 в В
+08 у У
+09 а А
+0a п П
+0b р Р
+0c ш Ш
+0d о О
+0e л Л
+0f д Д
+10 ь Ь
+11 т Т
+12 щ Щ
+13 з З
+14 й Й
+15 к К
+16 і І
+17 е Е
+18 г Г ґ Ґ
+19 м М
+1a ц Ц
+1b ч Ч
+1c н Н
+1d я Я
+1e 1 !
+1f 2 "
+20 3 №
+21 4 ;
+22 5 %
+23 6 :
+24 7 ?
+25 8 *
+26 9 (
+27 0 )
+2c u0020 u0020
+2d - _
+2e = +
+2f х Х
+30 ї Ї
+31 \ /
+33 ж Ж
+34 є Є
+35 ' ʼ
+36 б Б
+37 ю Ю
+38 . ,
+64 / |

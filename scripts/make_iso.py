@@ -25,7 +25,9 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "linux_app"))
 import make_usb_image  # noqa: E402
+import media_builder  # noqa: E402
 
 
 def link_entry(src: Path, dest: Path) -> None:
@@ -33,6 +35,41 @@ def link_entry(src: Path, dest: Path) -> None:
     if dest.exists() or dest.is_symlink():
         dest.unlink()
     os.symlink(src.resolve(), dest)
+
+
+def resolve_iso_builder(
+    pkgbuilder: Path | None,
+    guest_kernel: Path | None,
+    esp_by_name: dict[str, Path],
+) -> media_builder.BuilderMediaReport | None:
+    if pkgbuilder is None:
+        return None
+    if guest_kernel is None:
+        raise ValueError("--pkgbuilder requires --guest-kernel so build-time kernel match can be verified")
+    app_initrd = esp_by_name.get("CRANOSBL.CPO")
+    storage_initrd = esp_by_name.get("STORAGE.CPO")
+    if app_initrd is None or storage_initrd is None:
+        raise ValueError("--pkgbuilder requires both CRANOSBL.CPO and STORAGE.CPO via --esp-file")
+    return media_builder.validate_media_builder(pkgbuilder, guest_kernel, app_initrd, storage_initrd)
+
+
+def prepare_esp_entries(
+    extra_esp: list[tuple[str, str]],
+    esp_by_name: dict[str, Path],
+    builder_report: media_builder.BuilderMediaReport | None,
+    tmp_path: Path,
+) -> list[tuple[str, str]]:
+    """Return ESP files for the ISO boot partition.
+
+    On a live ISO 9660 boot without an ext4 `vol0:` partition, `pkgbuilder.img` and `vmlinuz`
+    placed in `/cranos/` on ISO 9660 are install-media payload files for installation to an ext4
+    target volume (via `install-samarch-uefi.sh` / `media_builder.py install`), not runnable
+    directly from ISO 9660 via `vol0:`. The ISO's live-boot `LINUX.CFG` therefore stays unchanged
+    so a live ISO boot never reports a missing builder disk; the catalog snippet is carried beside
+    the bundle as `/cranos/LINUX.CFG.pkgbuilder`.
+    """
+    _ = (esp_by_name, builder_report, tmp_path)
+    return list(extra_esp)
 
 
 def main() -> int:
@@ -75,11 +112,38 @@ def main() -> int:
         default=[],
         help="Optional file or directory placed under /cranos/ in the ISO (repeatable)",
     )
+    ap.add_argument(
+        "--pkgbuilder",
+        type=Path,
+        default=None,
+        help="Optional matched pkgbuilder.img to bundle under /cranos/pkgbuilder.img (requires --guest-kernel, CRANOSBL.CPO, and STORAGE.CPO)",
+    )
+    ap.add_argument(
+        "--guest-kernel",
+        type=Path,
+        default=None,
+        help="Shipped guest Linux bzImage verified against --pkgbuilder and placed under /cranos/",
+    )
     ap.add_argument("--airgap", action="store_true", help="Write /EFI/cranos/AIRGAP in the ESP")
     ap.add_argument("--token", default=None, help="Bearer token written to /EFI/cranos/TOKEN")
     ap.add_argument("--net", default=None, help="Static IPv4 config written to /EFI/cranos/NET.CFG")
     ap.add_argument("--watchdog", type=int, default=None, help="Auto-reboot watchdog seconds")
     args = ap.parse_args()
+
+    extra_esp: list[tuple[str, str]] = []
+    esp_by_name: dict[str, Path] = {}
+    for path in args.esp_file:
+        if not path.is_file():
+            print(f"error: --esp-file not found: {path}", file=sys.stderr)
+            return 1
+        extra_esp.append((path.name, str(path)))
+        esp_by_name[path.name.upper()] = path
+
+    try:
+        builder_report = resolve_iso_builder(args.pkgbuilder, args.guest_kernel, esp_by_name)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     xorriso = shutil.which("xorriso")
     if not xorriso:
@@ -89,18 +153,13 @@ def main() -> int:
         print(f"error: EFI binary not found: {args.efi}", file=sys.stderr)
         return 1
 
-    extra_esp: list[tuple[str, str]] = []
-    for path in args.esp_file:
-        if not path.is_file():
-            print(f"error: --esp-file not found: {path}", file=sys.stderr)
-            return 1
-        extra_esp.append((path.name, str(path)))
-
     with tempfile.TemporaryDirectory(prefix="cranos_iso_") as tmp:
         tmp_path = Path(tmp)
         stage = tmp_path / "root"
         efiboot = stage / "EFI" / "cranos" / "efiboot.img"
         efiboot.parent.mkdir(parents=True, exist_ok=True)
+
+        esp_entries = prepare_esp_entries(extra_esp, esp_by_name, builder_report, tmp_path)
 
         make_usb_image.build_image(
             str(args.efi),
@@ -110,7 +169,7 @@ def main() -> int:
             token=args.token,
             net_cfg=args.net,
             watchdog=args.watchdog,
-            extra_esp_files=extra_esp,
+            extra_esp_files=esp_entries,
             compact_fat32=True,
             raw_partition_only=True,
         )
@@ -149,12 +208,29 @@ def main() -> int:
                 return 1
             link_entry(citem, stage / "cranos" / citem.name)
 
+        if builder_report is not None and args.pkgbuilder is not None and args.guest_kernel is not None:
+            link_entry(args.pkgbuilder, stage / "cranos" / "pkgbuilder.img")
+            link_entry(args.guest_kernel, stage / "cranos" / "vmlinuz-cranos-app")
+            link_entry(args.guest_kernel, stage / "cranos" / "vmlinuz-cranos-storage")
+            (stage / "cranos" / "LINUX.CFG.pkgbuilder").write_text(
+                media_builder.BUILDER_CATALOG_ROW,
+                encoding="utf-8",
+            )
+
         (stage / "README-CRANOS.txt").write_text(
             "CranOS UEFI Hybrid ISO 9660\n"
             "- Drop this ISO onto a Ventoy UEFI USB drive, burn to optical media, or write with dd.\n"
             "- Boot partition (GPT part 2 / El Torito 0xEF): /EFI/BOOT/BOOTX64.EFI\n"
             f"- Bundled Kiwix ZIM archives under /kiwix/: {zim_count}\n"
-            f"- Bundled GGUF models under /models/: {model_count}\n",
+            f"- Bundled GGUF models under /models/: {model_count}\n"
+            + (
+                f"- Carried install-media package builder bundle under /cranos/ "
+                f"(krel={builder_report.kernel_release}; install onto a CranOS ext4 target volume "
+                f"with scripts/install-samarch-uefi.sh or scripts/linux_app/media_builder.py install — "
+                f"live ISO-only boots do not launch guests directly from ISO 9660)\n"
+                if builder_report is not None
+                else ""
+            ),
             encoding="utf-8",
         )
 

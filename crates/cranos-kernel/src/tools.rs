@@ -3200,15 +3200,21 @@ fn start_entry(
         Err(reason) => return format!("error: {reason}"),
     };
     let surface = lease.0.surface;
+    if let Some(ref b) = builder {
+        b.attach_session(id);
+    }
     let result = slot.start(|| {
         (id, async move {
-            let _builder = builder;
+            let mut builder = builder;
             let handoff = open_file
                 .as_ref()
                 .map(|(rel, bytes)| crate::svm::OpenHandoff::CopiedFile(rel.as_str(), bytes.as_slice()));
             if let Err(reason) = crate::svm::run_installed_with_handoff(&target, lease.0, handoff).await {
                 crate::kprintln!("[guest-app] '{}' failed: {reason}", target.label);
                 lease.failed(&reason);
+            }
+            if let Some(ref mut b) = builder {
+                b.mark_exited();
             }
         })
     });

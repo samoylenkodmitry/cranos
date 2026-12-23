@@ -1,5 +1,5 @@
 #!/bin/bash
-# kvm-boot-tests.sh devices|programs|toolchain|workers: run the boot tests that need the speed of KVM.
+# kvm-boot-tests.sh desktop|devices|programs|storage|toolchain|updates|workers: run the boot tests that need KVM.
 # Each test runs, also after a failure. The summary lists the time and the result of each one.
 # Exit code 77 of a test means that this machine cannot run it.
 set -uo pipefail
@@ -31,23 +31,40 @@ boot() { local name=$1; shift; check python3 "scripts/test_${name}_boot.py" "$@"
 # Keep runner disk stalls out of guest deadlines. QEMU still throttles the data drive in io.
 timed() { TMPDIR=/dev/shm boot "$@"; }
 
+desktop() {
+  boot settings "${efi[@]}" --capture "$tmp/settings"
+}
+
 devices() {
   timed network "${efi[@]}"
   timed io "${efi[@]}" --app dist/cadence.elf --store dist/private.elf --capture "$tmp/delayed"
-  boot disk_faults "${efi[@]}" --app dist/private.elf --capture "$tmp/disk-faults"
-  boot nvme_namespace "${efi[@]}" --app dist/private.elf
   boot worker "${efi[@]}" --worker dist/worker.elf
+  boot driver "${driver[@]}"
+  boot driver_service "${driver[@]}" --iommu both
   boot igb_nic "${driver[@]}" --iommu both
   boot virtio_blk "${driver[@]}" --iommu both
   boot virtio_gpu "${driver[@]}" --iommu both
   timed dev_loop "${driver[@]}"
 }
 
+storage() {
+  boot disk_faults "${efi[@]}" --app dist/private.elf --capture "$tmp/disk-faults"
+  boot nvme_namespace "${efi[@]}" --app dist/private.elf
+}
+
+updates() {
+  check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --group updates
+  check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --group compatibility
+  boot files "${efi[@]}" --capture "$tmp/files"
+  boot wifi_input "${efi[@]}"
+  boot persistent_captures "${efi[@]}"
+  check python3 scripts/test_fastboot_lazy_scan.py "${efi[@]}"
+  boot cranvr_displays "${efi[@]}"
+  boot candidate_guest "${efi[@]}" --kernel-elf "$kernel"
+}
+
 toolchain() {
   local volume=$tmp/toolchain.img worker=$tmp/toolchain.elf pin
-  # These driver tests use the published ELF and can run even if compiler setup fails.
-  boot driver "${driver[@]}"
-  boot driver_service "${driver[@]}" --iommu both
   # check_toolchain runs its Cargo example offline on a fresh runner.
   rustup toolchain install nightly --profile minimal --component rust-src \
     && cargo +nightly fetch --locked \
@@ -67,18 +84,13 @@ programs() {
   boot frame "${efi[@]}" --app dist/cadence.elf --stalled dist/stalled.elf --store dist/private.elf \
     --capture "$tmp/frames"
   boot input "${efi[@]}" --app dist/input.elf --capture "$tmp/input"
-  boot settings "${efi[@]}" --capture "$tmp/settings"
-  boot files "${efi[@]}" --capture "$tmp/files"
   boot scheduler "${efi[@]}" --app dist/schedule.elf --stalled dist/stalled.elf --capture "$tmp/scheduling"
-  boot wifi_input "${efi[@]}"
-  boot persistent_captures "${efi[@]}"
-  check python3 scripts/test_fastboot_lazy_scan.py "${efi[@]}"
-  boot cranvr_displays "${efi[@]}"
-  boot candidate_guest "${efi[@]}" --kernel-elf "$kernel"
   check python3 scripts/test_efi_slots.py "${efi[@]}" --app dist/cadence.elf --kernel "$kernel" --ten-gen-only
 }
 
 workers() {
+  boot system_config "${efi[@]}"
+  boot intents "${efi[@]}"
   boot audio "${efi[@]}" --app dist/music.elf --capture "$tmp/audio"
   boot audio "${efi[@]}" --stream --app dist/stream.elf --capture "$tmp/streams"
   boot audio_loss "${efi[@]}" --app dist/stream.elf --capture "$tmp/loss"

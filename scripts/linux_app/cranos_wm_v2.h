@@ -24,6 +24,9 @@
 #define CRANOS_META_OP_START_MOVE    4U
 #define CRANOS_META_OP_START_RESIZE  5U
 #define CRANOS_META_OP_ACK_CONFIGURE 6U
+/* The buttons of a title bar that the program draws. An older desktop rejects both. */
+#define CRANOS_META_OP_MINIMIZE      7U
+#define CRANOS_META_OP_SET_MAXIMIZED 8U /* configure_serial: 1 fills the desktop, 0 returns */
 
 /* CranosWindowMetaV2.kind */
 #define CRANOS_WIN_KIND_NORMAL       0U
@@ -59,6 +62,13 @@
 #define CRANOS_STATE_ACTIVATED       (1ULL << 0)
 #define CRANOS_STATE_MAXIMIZED       (1ULL << 1)
 #define CRANOS_STATE_RESIZING        (1ULL << 2)
+
+/* A RESIZE event has a request number above its state flags. Each picture of the window names the
+ * newest request that the program had acknowledged with this picture. An answer to a request also
+ * answers all requests before it. 0 means no number: an older desktop sends none, and it rejects
+ * a picture with a number. The guest returns its first number at once in the upper half of the
+ * serial of an ACK_CONFIGURE. The desktop then does not take it for an older image. */
+#define CRANOS_REQUEST_SHIFT         32
 
 typedef struct {
     uint32_t version;          /*   0 */
@@ -101,7 +111,7 @@ typedef struct {
     uint32_t geom_w;           /* 64 */
     uint32_t geom_h;           /* 68 */
     uint32_t opaque_flags;     /* 72 */
-    uint32_t reserved;         /* 76 */
+    uint32_t request;          /* 76 */
 } CranosPresentV2;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

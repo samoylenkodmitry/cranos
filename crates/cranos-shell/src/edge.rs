@@ -132,6 +132,53 @@ pub fn strength(active: bool, level: WindowLevel) -> u32 {
     if active || !matches!(level, WindowLevel::Normal) { ACTIVE } else { IDLE }
 }
 
+/// Part of a shadow as a picture. `x` and `y` count from the top left corner of the window.
+pub struct ShadowBand {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Black with the density as alpha. The strength of the shadow is not in it.
+    pub rgba: Vec<u8>,
+}
+
+/// Shadow of a window of `width` x `height` pixels in four parts around it, for a compositor
+/// that blends pictures. The upper and the lower part reach below the window as far as its
+/// round corners show them.
+pub fn shadow_bands(width: u32, height: u32, corner: u32, scale: f32) -> [ShadowBand; 4] {
+    let px = |points: f32| libm::ceilf(points * scale) as i32;
+    let (w, h) = (width as i32, height as i32);
+    // Each part keeps at least one row beside the window. A compositor has no empty pictures.
+    let inside = (corner as i32).min((h - 1) / 2);
+    let (left, right) = (-px(LEFT), w + px(RIGHT));
+    let drop = drop_px(scale);
+    let (mut across, mut down) = (Vec::new(), Vec::new());
+    [
+        (left..right, -px(TOP)..inside),
+        (left..0, inside..h - inside),
+        (w..right, inside..h - inside),
+        (left..right, h - inside..h + px(BOTTOM)),
+    ]
+    .map(|(columns, rows)| {
+        density(0, w, columns.clone(), scale, &mut across);
+        density(drop, h + drop, rows.clone(), scale, &mut down);
+        let mut rgba = Vec::with_capacity(across.len() * down.len() * 4);
+        for &y in &down {
+            for &x in &across {
+                let alpha = (u32::from(x) * u32::from(y) + 127) / 255;
+                rgba.extend_from_slice(&[0, 0, 0, alpha as u8]);
+            }
+        }
+        ShadowBand {
+            x: columns.start,
+            y: rows.start,
+            width: columns.len() as u32,
+            height: rows.len() as u32,
+            rgba,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +194,47 @@ mod tests {
             assert!(cover[pad as usize + 200] == 255);
         }
         assert_eq!(TOP + BOTTOM, LEFT + RIGHT);
+    }
+
+    #[test]
+    fn the_bands_hold_each_shadow_pixel_once() {
+        for (w, h, corner, scale) in [
+            (400u32, 300u32, 11u32, 1.0f32),
+            (60, 24, 6, 1.0),
+            (500, 90, 22, 2.0),
+            (300, 23, 11, 1.0),
+            (300, 22, 11, 1.0),
+            (300, 21, 11, 1.0),
+            (40, 1, 11, 1.0),
+        ] {
+            let bands = shadow_bands(w, h, corner, scale);
+            let (left, top) = ((LEFT * scale) as i32, (TOP * scale) as i32);
+            let (across, down) = (w as i32 + 2 * left, h as i32 + ((TOP + BOTTOM) * scale) as i32);
+            let inside = (corner as i32).min((h as i32 - 1) / 2);
+            let mut seen = vec![None; (across * down) as usize];
+            for band in &bands {
+                assert!(band.width > 0 && band.height > 0, "{w}x{h}");
+                assert_eq!(band.rgba.len(), (band.width * band.height * 4) as usize);
+                for (i, px) in band.rgba.chunks_exact(4).enumerate() {
+                    let x = band.x + left + (i as u32 % band.width) as i32;
+                    let y = band.y + top + (i as u32 / band.width) as i32;
+                    let old = seen[(y * across + x) as usize].replace(px[3]);
+                    assert_eq!(old, None, "two bands hold {x},{y}");
+                }
+            }
+            let (mut columns, mut rows) = (Vec::new(), Vec::new());
+            let drop = drop_px(scale);
+            density(0, w as i32, -left..across - left, scale, &mut columns);
+            density(drop, h as i32 + drop, -top..down - top, scale, &mut rows);
+            for (i, alpha) in seen.iter().enumerate() {
+                let (x, y) = (i as i32 % across - left, i as i32 / across - top);
+                let below = (0..w as i32).contains(&x)
+                    && (inside..h as i32 - inside).contains(&y);
+                let want = u32::from(columns[i % across as usize])
+                    * u32::from(rows[i / across as usize]);
+                assert_eq!(*alpha, (!below).then_some(((want + 127) / 255) as u8), "{x},{y}");
+            }
+        }
     }
 
     #[test]

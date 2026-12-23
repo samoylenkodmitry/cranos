@@ -131,17 +131,17 @@ impl AppId {
 
     pub const fn summary(self) -> &'static str {
         match self {
-            Self::Chat => "Local LLM assistant with tool calling",
-            Self::Kiwix => "Offline Wikipedia, StackOverflow & ZIM reader",
-            Self::Files => "Browse ext4, NTFS, ESP & RAM BM25 index",
-            Self::Editor => "Edit & run CranScript or Ring-3 x86_64 code",
-            Self::Web => "Verified pure-Rust TLS 1.3 web search & reader",
-            Self::Models => "Load GGUF models & configure bare-metal GPU",
-            Self::Triage => "Storage, network, displays & hardware triage",
-            Self::Terminal => "CranScript console & Ring-3 x86_64 sandbox",
-            Self::Guest => "Interactive Linux and remote windows",
-            Self::ComposeApp => "Live Jetpack-Compose-style Cranpose apps",
-            Self::CranVr => "Quest 3 streaming, OpenXR Direct, floor & captures",
+            Self::Chat => "Talk to the language model on this computer",
+            Self::Kiwix => "Read Wikipedia and other archives without a network",
+            Self::Files => "Open the files on the disks of this computer",
+            Self::Editor => "Write programs and run them",
+            Self::Web => "Search the web and read pages",
+            Self::Models => "Choose the language model and its settings",
+            Self::Triage => "Change the settings of this computer",
+            Self::Terminal => "Run commands and scripts",
+            Self::Guest => "Windows of Linux and of other computers",
+            Self::ComposeApp => "Example applications of Cranpose",
+            Self::CranVr => "Show applications in a VR headset",
         }
     }
 
@@ -1383,7 +1383,7 @@ pub fn read_any_text(path: &str) -> Result<String, String> {
         let bytes = crate::fat32::read_file(rel, 12_000).map_err(String::from)?;
         return core::str::from_utf8(&bytes)
             .map(String::from)
-            .map_err(|_| String::from("binary file on ESP"));
+            .map_err(|_| String::from("this file is not text"));
     }
     crate::ext4::read_text_file(p, 1, 160, 12_000).map_err(String::from)
 }

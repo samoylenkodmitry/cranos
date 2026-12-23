@@ -266,6 +266,28 @@ class Image:
             f"{len(xkm_bytes)} {fnv1a64(xkm_bytes):016x} {len(spec_bytes)} {fnv1a64(spec_bytes):016x}\n",
         )
 
+    def window_buttons(self):
+        """Give the title bar that a program draws the same three buttons as the desktop.
+
+        The values are defaults of the image, so a value in the home of the user stays in effect.
+        """
+        schemas = self.root / "usr/share/glib-2.0/schemas"
+        tool = shutil.which("glib-compile-schemas")
+        if tool and (schemas / "org.gnome.desktop.wm.preferences.gschema.xml").is_file():
+            # Chrome and GTK 3 read this key. The GNOME default has only the close button.
+            # "appmenu" keeps the menu of an older GTK 3 program.
+            self.write("usr/share/glib-2.0/schemas/90_cranos.gschema.override",
+                       "[org.gnome.desktop.wm.preferences]\n"
+                       "button-layout='close,minimize,maximize:appmenu'\n")
+            subprocess.run([tool, schemas], check=False)
+            if (compiled := schemas / "gschemas.compiled").is_file():
+                # The programs of the guest have another user than the builder.
+                compiled.chmod(0o644)
+        if (self.root / "usr/lib/libgtk-4.so.1").exists():
+            # GTK 4 reads the key only from a desktop portal. The guest has none.
+            self.write("etc/gtk-4.0/settings.ini",
+                       "[Settings]\ngtk-decoration-layout=close,minimize,maximize:\n")
+
     def shared_session(self, programs):
         # Use a guest-local window manager. Neither X11 nor D-Bus connects
         # to the builder's desktop. All members run as the same guest UID.
@@ -606,6 +628,7 @@ ctl.!default {
         for lib in Path("/usr/lib").glob("libxcb-*.so.[0-9]"):
             self.binary(lib)
         self.directory("/usr/share/glib-2.0/schemas")
+        self.window_buttons()
         if book:
             self.binary("/usr/bin/kiwix-serve")
             self.put(book, "library.zim")

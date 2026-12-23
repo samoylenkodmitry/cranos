@@ -42,6 +42,10 @@ static VkResult fake_status(void) {
 static CranosWindowMetaV2 recorded_metas[32];
 static unsigned recorded_meta_count;
 static uint64_t next_test_host_token = 700;
+static int old_desktop;
+// The pictures of the windows in their order.
+static CranosPresentV2 shown[16];
+static unsigned shown_count;
 
 static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     (void)stride;
@@ -51,8 +55,10 @@ static uint64_t cranos_vmmcall(uint64_t op, uintptr_t ptr, uint64_t dims, uint64
             recorded_metas[recorded_meta_count++] = *m;
         if (m->op == CRANOS_META_OP_MAP)
             return next_test_host_token++;
-        return 0;
+        return old_desktop && m->op > CRANOS_META_OP_ACK_CONFIGURE ? UINT64_MAX : 0;
     }
+    if (op == CRANOS_HC_WINDOW_PRESENT_V2 && shown_count < 16)
+        shown[shown_count++] = *(const CranosPresentV2 *)ptr;
     return 0;
 }
 
@@ -69,7 +75,7 @@ static struct server_state srv;
 static struct wl_event_loop *loop;
 static struct wl_client *client;
 static int wire;
-static uint32_t pixels[4];
+static uint32_t pixels[64 * 128];
 
 static struct surface_state *surface(void) {
     struct surface_state *s = calloc(1, sizeof(*s));
@@ -724,6 +730,197 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
     srv.hypercall = prev_hc;
 }
 
+/* Reads one configure event of `top` and returns its states as bits. */
+static uint32_t configured(struct wl_resource *top) {
+    uint32_t msg[64], states = 0;
+    wl_client_flush(client);
+    assert(recv(wire, msg, sizeof(msg), MSG_DONTWAIT) >= 20);
+    assert(msg[0] == wl_resource_get_id(top) && (msg[1] & 0xffff) == XDG_TOPLEVEL_CONFIGURE);
+    for (uint32_t i = 0; i < msg[4] / 4; ++i)
+        states |= 1U << msg[5 + i];
+    return states;
+}
+
+static void check_v2_title_bar_buttons(void) {
+    const uint32_t active = 1U << XDG_TOPLEVEL_STATE_ACTIVATED;
+    const uint32_t maximized = 1U << XDG_TOPLEVEL_STATE_MAXIMIZED;
+    const uint64_t focus = 6ULL << 48;
+    const uint64_t resize = (5ULL << 48) | (960ULL << 24) | 640ULL;
+    int prev_v2 = srv.wm_v2, prev_hc = srv.hypercall;
+    srv.wm_v2 = srv.hypercall = 1;
+    recorded_meta_count = 0;
+    struct surface_state *s = toplevel_surface("Letter", "org.example.editor");
+    struct wl_resource *top = s->xdg_toplevel;
+
+    // A program can restore its maximized state before its first frame. The request waits for
+    // the window. There is no window to hide yet.
+    toplevel_impl.set_minimized(client, top);
+    toplevel_impl.set_maximized(client, top);
+    assert(!recorded_meta_count);
+    assert(wm_v2_ensure_mapped(s));
+    assert(recorded_meta_count == 2 && recorded_metas[0].op == CRANOS_META_OP_MAP);
+    assert(recorded_metas[1].op == CRANOS_META_OP_SET_MAXIMIZED &&
+           recorded_metas[1].configure_serial == 1 && recorded_metas[1].host_token == s->host_token);
+    drain_wire();
+
+    // An older desktop rejects the requests. The program gets an answer from it too.
+    for (old_desktop = 1; old_desktop >= 0; --old_desktop) {
+        recorded_meta_count = 0;
+        toplevel_impl.set_maximized(client, top);
+        assert(configured(top) == 0);
+        toplevel_impl.set_minimized(client, top);
+        assert(recorded_meta_count == 2 && s->v2_mapped);
+        assert(recorded_metas[1].op == CRANOS_META_OP_MINIMIZE &&
+               recorded_metas[1].local_win_id == s->local_win_id &&
+               recorded_metas[1].host_token == s->host_token);
+    }
+    old_desktop = 0;
+
+    // The desktop answers with a size. The states stay correct through the dock and back.
+    wm_v2_dispatch_event(&srv, resize, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED | CRANOS_STATE_MAXIMIZED);
+    assert(configured(top) == (active | maximized) && s->target_w == 960);
+    wm_v2_dispatch_event(&srv, focus, s->local_win_id, s->host_token, 1000, 0);
+    assert(configured(top) == maximized && !srv.focused_surface);
+    wm_v2_dispatch_event(&srv, focus | (1ULL << 24), s->local_win_id, s->host_token, 1000, 0);
+    assert(configured(top) == (active | maximized) && srv.focused_surface == s);
+
+    recorded_meta_count = 0;
+    toplevel_impl.unset_maximized(client, top);
+    assert(recorded_meta_count == 1 && recorded_metas[0].op == CRANOS_META_OP_SET_MAXIMIZED &&
+           recorded_metas[0].configure_serial == 0);
+    drain_wire();
+    wm_v2_dispatch_event(&srv, resize, s->local_win_id, s->host_token, 1000, CRANOS_STATE_ACTIVATED);
+    assert(configured(top) == active && !s->wants_maximized);
+
+    wl_resource_destroy(top);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+}
+
+static struct wl_resource *sized_buffer(int width, int height) {
+    struct wl_resource *buf = buffer(1);
+    struct dmabuf_buffer *db = wl_resource_get_user_data(buf);
+    db->width = width;
+    db->height = height;
+    return buf;
+}
+
+/* Sends a size request of at least 64x64 and returns the serial of its configure. */
+static uint32_t ask_size(struct surface_state *s, uint32_t number, uint32_t w, uint32_t h) {
+    const uint64_t resize = (5ULL << 48) | ((uint64_t)w << 24) | h;
+    wm_v2_dispatch_event(&srv, resize, s->local_win_id, s->host_token, 1000,
+                         CRANOS_STATE_ACTIVATED | (uint64_t)number << CRANOS_REQUEST_SHIFT);
+    assert(s->target_w == (int32_t)w && s->target_h == (int32_t)h && s->is_activated);
+    return srv.serial;
+}
+
+/* Shows the picture of one more commit and returns the size request that it answers. */
+static uint32_t next_answer(struct surface_state *s, struct wl_resource *buf) {
+    unsigned before = shown_count;
+    commit(s, buf);
+    advance(VK_SUCCESS);
+    assert(!busy && shown_count == before + 1);
+    return shown[before].request;
+}
+
+static void check_v2_size_answers(void) {
+    int prev_v2 = srv.wm_v2, prev_hc = srv.hypercall;
+    uint64_t prev_interval = srv.mirror.interval;
+    srv.wm_v2 = srv.hypercall = 1;
+    srv.mirror.interval = 0;
+    shown_count = 0;
+    struct surface_state *s = toplevel_surface("Photo", "org.example.viewer");
+    struct wl_resource *start = sized_buffer(64, 64), *wide = sized_buffer(128, 64);
+    struct wl_resource *tall = sized_buffer(64, 128);
+    assert(!next_answer(s, start) && s->v2_mapped);
+
+    // An older desktop sends no number and rejects a picture with one.
+    recorded_meta_count = 0;
+    uint32_t serial = ask_size(s, 0, 960, 640);
+    xdg_surface_ack(client, s->xdg_surface, serial);
+    assert(recorded_meta_count == 1 && recorded_metas[0].op == CRANOS_META_OP_ACK_CONFIGURE &&
+           recorded_metas[0].configure_serial == serial);
+    assert(!next_answer(s, start));
+
+    // Two older pictures still wait for the GPU when the program acknowledges the newest of two
+    // requests. They must not pass as the answer.
+    shown_count = 0;
+    commit(s, wide);
+    commit(s, tall);
+    recorded_meta_count = 0;
+    uint32_t older = ask_size(s, 7, 960, 640);
+    uint32_t newest = ask_size(s, 8, 64, 64);
+    // The first number tells the desktop at once that the pictures have numbers.
+    assert(recorded_meta_count == 1 && recorded_metas[0].op == CRANOS_META_OP_ACK_CONFIGURE &&
+           recorded_metas[0].configure_serial == 7ULL << CRANOS_REQUEST_SHIFT);
+    xdg_surface_ack(client, s->xdg_surface, older);
+    advance(VK_SUCCESS);
+    assert(busy && shown_count == 1 && shown[0].geom_w == 128 && !shown[0].request);
+    xdg_surface_ack(client, s->xdg_surface, newest);
+    commit(s, start);
+    advance(VK_SUCCESS);
+    assert(busy && shown_count == 2 && shown[1].geom_h == 128 && !shown[1].request);
+    advance(VK_SUCCESS);
+    assert(!busy && shown_count == 3 && shown[2].geom_h == 64 && shown[2].request == 8);
+
+    // The GPU drops the picture that answers the next request. The old picture on the screen
+    // does not answer it. The next picture does.
+    serial = ask_size(s, 9, 128, 64);
+    xdg_surface_ack(client, s->xdg_surface, serial);
+    struct wl_resource *lost = sized_buffer(128, 64);
+    ((struct dmabuf_buffer *)wl_resource_get_user_data(lost))->imported = 0;
+    commit(s, lost);
+    assert(!busy && !s->queued);
+    wm_v2_present_window(s);
+    assert(shown_count == 4 && shown[3].request == 8);
+    assert(next_answer(s, wide) == 9);
+
+    // The program acknowledges a change of the focus too. It answers the last request again.
+    const uint64_t focus = 6ULL << 48;
+    wm_v2_dispatch_event(&srv, focus, s->local_win_id, s->host_token, 1000, 0);
+    xdg_surface_ack(client, s->xdg_surface, srv.serial);
+    assert(next_answer(s, wide) == 9);
+
+    // The program acknowledges first and draws later. The old picture is no answer.
+    serial = ask_size(s, 10, 64, 64);
+    xdg_surface_ack(client, s->xdg_surface, serial);
+    shown_count = 0;
+    surface_commit(client, s->resource);
+    assert(!shown_count);
+    assert(next_answer(s, start) == 10);
+
+    // The picture on the screen already has the requested size, and the program draws no other.
+    // The serial of the guest wraps around between this request and its acknowledgement.
+    srv.serial = UINT32_MAX - 1;
+    ask_size(s, 11, 64, 64);
+    wm_v2_dispatch_event(&srv, focus | (1ULL << 24), s->local_win_id, s->host_token, 1000, 0);
+    assert(srv.serial < 64);
+    xdg_surface_ack(client, s->xdg_surface, srv.serial);
+    shown_count = 0;
+    surface_commit(client, s->resource);
+    surface_commit(client, s->resource);
+    assert(shown_count == 1 && shown[0].request == 11);
+
+    // A restored guest gets a new table of windows. An old number would answer a new request.
+    present_cached_canvas(&srv);
+    assert(shown_count >= 2 && !shown[shown_count - 1].request);
+    assert(!next_answer(s, wide));
+    serial = ask_size(s, 10, 128, 64);
+    xdg_surface_ack(client, s->xdg_surface, serial);
+    assert(next_answer(s, wide) == 10);
+
+    wl_resource_destroy(s->xdg_toplevel);
+    wl_resource_destroy(s->resource);
+    drain_wire();
+    srv.wm_v2 = prev_v2;
+    srv.hypercall = prev_hc;
+    srv.mirror.interval = prev_interval;
+    puts("PASS a picture names the size request that its commit answers");
+}
+
 int main(void) {
     check_output_retirement();
     check_readback();
@@ -843,6 +1040,8 @@ int main(void) {
 
     check_vr_windows(second);
     check_v2_modal_sibling_and_cancelled_close();
+    check_v2_title_bar_buttons();
+    check_v2_size_answers();
     wl_event_source_remove(srv.fence_timer);
     srv.shutting_down = 1;
     wl_client_destroy(client);

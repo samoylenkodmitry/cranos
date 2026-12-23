@@ -89,6 +89,7 @@ python3 scripts/test_guest_clock.py --efi dist/cranos.efi \
 - **Containers & Storage** lists all detected NVMe namespaces alongside verified primary+backup GPT and raw `CRANVOL1` home volumes (UUID, size, duplicate warnings, and bound `LINUX.CFG` apps). For any container with a bound `CRANVOL1` volume, users can persist its default launch mode (`Saved` or `Temporary`), reflected in both the desktop `GuestView` and the headset CranVR lobby.
 - **CranVR** persists the preferred OpenVR runtime (`Direct OpenXR` or `SteamVR`), stream refresh rate (`72`/`90`/`120` Hz), render scale (`60`/`70`/`85`/`100`%), bitrate preset (`Auto` or `40`–`150` Mbps), codec (`HEVC`/`H.264`), pose prediction toggle, and standing floor height offset (`-1000`..`+1000` mm).
 - Settings persist atomically to `/esp/CRANCFG.DAT` via copy-on-write ESP writes with `.BAK` backup, readback verification, and an IEEE CRC32 integrity check; a missing or corrupted file falls back cleanly to defaults. The same settings and live volume inventory are exposed over `GET /config` and `POST /config`.
+- A line with a key that this version does not know stays in the file unchanged, so an older version keeps the settings of a newer one. Versions from before this rule drop the whole file. A known key with a wrong value makes the whole file invalid.
 
 ```sh
 python3 scripts/test_system_config_boot.py --efi dist/cranos.efi

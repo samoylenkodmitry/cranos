@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::focus_contract::{HostWindowId, ModalScope, WindowKind};
+use crate::focus_contract::{HostWindowId, ModalScope, WindowKind, is_v2_focus_eligible};
 use crate::surface::{BUTTON, CTL, FOCUS, KEY, MOTION, RESIZE, TICK, WHEEL};
 
 /// Feature probe magic returned by `HC_SURFACE_META(rbx=1<<63, rcx=1)` (`"CWM\x02"`).
@@ -33,6 +33,9 @@ pub const SCALE_1X_MILLI: u64 = 1000;
 pub const STATE_ACTIVATED: u64 = 1 << 0;
 pub const STATE_MAXIMIZED: u64 = 1 << 1;
 pub const STATE_RESIZING: u64 = 1 << 2;
+/// A RESIZE event has a request number above its state flags. [`PresentV2::request`] returns it.
+/// The guest also returns its first number at once, above the serial of an `AckConfigure`.
+pub const REQUEST_SHIFT: u32 = 32;
 
 /// Maximum raster dimensions accepted by `PRESENT_V2_GVA`.
 pub const MAX_SURFACE_W: u32 = 3840;
@@ -67,6 +70,10 @@ pub enum MetaOpV2 {
     StartMove = 4,
     StartResize = 5,
     AckConfigure = 6,
+    /// The program asks for the dock. Its own title bar has this button.
+    Minimize = 7,
+    /// `configure_serial` is 1 to fill the desktop and 0 to return to the size before.
+    SetMaximized = 8,
 }
 
 impl MetaOpV2 {
@@ -78,6 +85,8 @@ impl MetaOpV2 {
             4 => Some(Self::StartMove),
             5 => Some(Self::StartResize),
             6 => Some(Self::AckConfigure),
+            7 => Some(Self::Minimize),
+            8 => Some(Self::SetMaximized),
             _ => None,
         }
     }
@@ -209,6 +218,12 @@ impl WindowMetaV2 {
         out
     }
 
+    /// A program fixes its size with the same smallest and largest size.
+    fn resizable(&self) -> bool {
+        let fixed = self.min_w != 0 && self.min_h != 0 && (self.min_w, self.min_h) == (self.max_w, self.max_h);
+        self.flags & META_FLAG_RESIZABLE != 0 && !fixed
+    }
+
     pub fn validate(&self) -> bool {
         self.version == WM_V2_VERSION
             && MetaOpV2::from_u32(self.op).is_some()
@@ -257,7 +272,9 @@ pub struct PresentV2 {
     pub geom_w: u32,
     pub geom_h: u32,
     pub opaque_flags: u32,
-    pub reserved: u32,
+    /// Newest size request that the program had acknowledged with this picture. 0 comes from a
+    /// guest without numbers, or before the first request.
+    pub request: u32,
 }
 
 impl PresentV2 {
@@ -298,7 +315,7 @@ impl PresentV2 {
             geom_w: u32_at(64),
             geom_h: u32_at(68),
             opaque_flags: u32_at(72),
-            reserved: u32_at(76),
+            request: u32_at(76),
         };
         p.validate().then_some(p)
     }
@@ -321,7 +338,7 @@ impl PresentV2 {
         out[64..68].copy_from_slice(&self.geom_w.to_le_bytes());
         out[68..72].copy_from_slice(&self.geom_h.to_le_bytes());
         out[72..76].copy_from_slice(&self.opaque_flags.to_le_bytes());
-        out[76..80].copy_from_slice(&self.reserved.to_le_bytes());
+        out[76..80].copy_from_slice(&self.request.to_le_bytes());
         out
     }
 
@@ -331,7 +348,6 @@ impl PresentV2 {
             || self.local_win_id == 0
             || self.host_token == 0
             || self.commit_seq == 0
-            || self.reserved != 0
             || (self.opaque_flags & !PRESENT_FLAGS_MASK) != 0
         {
             return false;
@@ -523,6 +539,93 @@ impl LogicalRect {
     }
 }
 
+/// Sizes that the desktop asked for, and the size that the program chose itself.
+///
+/// A late picture can have the size of an older request, also after the window went back to its
+/// first size. A picture thus counts as the choice of the program only when no request is open.
+#[derive(Clone, Debug)]
+struct WindowSizes {
+    picture: (u32, u32),
+    chosen: Option<(u32, u32)>,
+    /// Last size that went to the guest. The guest names it again at each change of the focus.
+    sent: (u32, u32),
+    flags: u64,
+    /// Numbers and sizes of the requests without an answer, the oldest first.
+    open: Vec<(u32, (u32, u32))>,
+    /// The guest names the request that a picture answers.
+    numbered: bool,
+    /// Pictures since the last request that did not change the size.
+    still: u32,
+}
+
+impl WindowSizes {
+    /// Enough for a long drag. A program that never answers must not fill the memory.
+    const MAX_OPEN: usize = 256;
+    /// An older Linux image sends no numbers. A program that draws so many pictures without a
+    /// new size there does not work at a request any more.
+    const STILL_PICTURES: u32 = 30;
+
+    fn new() -> Self {
+        Self {
+            picture: (0, 0),
+            chosen: None,
+            sent: (0, 0),
+            flags: 0,
+            open: Vec::new(),
+            numbered: false,
+            still: 0,
+        }
+    }
+
+    /// Takes a request with its number.
+    fn ask(&mut self, size: (u32, u32), flags: u64, number: u32) {
+        (self.sent, self.flags, self.chosen, self.still) = (size, flags, None, 0);
+        if !self.open.is_empty() || size != self.picture {
+            if self.open.len() == Self::MAX_OPEN {
+                self.open.remove(0);
+            }
+            self.open.push((number, size));
+        }
+    }
+
+    /// Sets whether the guest tags frames with resize request numbers and retires any open
+    /// requests from a previous connection.
+    fn set_numbered(&mut self, numbered: bool) {
+        self.numbered = numbered;
+        self.still = 0;
+        self.open.clear();
+    }
+
+    /// Takes a picture that answers the request with this number and all requests before it.
+    fn show(&mut self, size: (u32, u32), number: u32) {
+        if number != 0 {
+            self.numbered = true;
+        }
+        let changed = core::mem::replace(&mut self.picture, size) != size;
+        self.still = if changed { 0 } else { self.still.saturating_add(1) };
+        let answered = if self.numbered {
+            self.open.iter().position(|open| open.0 == number)
+        } else if changed {
+            self.open.iter().position(|open| open.1 == size)
+        } else {
+            self.open.len().checked_sub(1).filter(|_| self.still >= Self::STILL_PICTURES)
+        };
+        if let Some(last) = answered {
+            self.open.drain(..=last);
+        } else if changed && self.open.is_empty() {
+            self.chosen = Some(size);
+        }
+    }
+
+    /// Size that the guest must hear before a change of the focus. It would name the size of the
+    /// last request again, and the program would go back to it.
+    fn correct(&mut self) -> Option<(u32, u32)> {
+        let size = self.chosen?;
+        let asked = self.sent != (0, 0) && self.flags & STATE_MAXIMIZED == 0;
+        (asked && core::mem::replace(&mut self.sent, size) != size).then_some(size)
+    }
+}
+
 /// Live mapped guest window tracked inside one [`WindowSurfaceTableV2`].
 #[derive(Clone, Debug)]
 pub struct MappedSurfaceV2 {
@@ -535,14 +638,23 @@ pub struct MappedSurfaceV2 {
     pub modal_scope: ModalScope,
     pub csd: bool,
     pub resizable: bool,
+    /// Smallest picture that the program accepts. 0 means that it did not say.
+    pub min_size: (u32, u32),
     pub grab_input: bool,
     pub title: String,
     pub app_id: String,
     pub anchor: Option<LogicalRect>,
-    pub last_acked_configure: u64,
     pub newest_accepted_seq: u64,
     pub front: Option<Arc<FrameV2>>,
     pub pending: Option<Arc<FrameV2>>,
+    sizes: WindowSizes,
+}
+
+impl MappedSurfaceV2 {
+    /// Size of the newest picture when the program chose it without a request of the desktop.
+    pub fn chosen_size(&self) -> Option<(u32, u32)> {
+        self.sizes.chosen
+    }
 }
 
 /// Outcome of submitting a `PRESENT_V2_GVA` frame to [`WindowSurfaceTableV2`].
@@ -573,6 +685,11 @@ pub enum MetaResultV2 {
         host_id: HostWindowId,
         serial: u64,
     },
+    Minimize(HostWindowId),
+    SetMaximized {
+        host_id: HostWindowId,
+        on: bool,
+    },
     Rejected,
 }
 
@@ -584,6 +701,9 @@ pub struct WindowSurfaceTableV2 {
     retained_bytes: usize,
     windows: Vec<MappedSurfaceV2>,
     poll_queue: VecDeque<PollEventV2>,
+    /// Number of the last size request. All windows share the numbers, so a picture cannot answer
+    /// the request of another window.
+    size_request: u32,
     pub dropped_events: u64,
     pub rejected_presents: u64,
 }
@@ -596,6 +716,8 @@ impl WindowSurfaceTableV2 {
             retained_bytes: 0,
             windows: Vec::new(),
             poll_queue: VecDeque::new(),
+            // The numbers wrap around during the first long drag, so each test passes this place.
+            size_request: u32::MAX - 8,
             dropped_events: 0,
             rejected_presents: 0,
         }
@@ -678,15 +800,16 @@ impl WindowSurfaceTableV2 {
                     kind: meta.decoded_kind(),
                     modal_scope,
                     csd: (meta.flags & META_FLAG_CSD) != 0,
-                    resizable: (meta.flags & META_FLAG_RESIZABLE) != 0,
+                    resizable: meta.resizable(),
+                    min_size: (meta.min_w, meta.min_h),
                     grab_input: (meta.flags & META_FLAG_GRAB_INPUT) != 0,
                     title: meta.title_str(),
                     app_id: meta.app_id_str(),
                     anchor,
-                    last_acked_configure: 0,
                     newest_accepted_seq: 0,
                     front: None,
                     pending: None,
+                    sizes: WindowSizes::new(),
                 });
                 MetaResultV2::Mapped { host_id, host_token }
             }
@@ -741,7 +864,8 @@ impl WindowSurfaceTableV2 {
                     win.app_id = new_app_id;
                 }
                 win.csd = (meta.flags & META_FLAG_CSD) != 0;
-                win.resizable = (meta.flags & META_FLAG_RESIZABLE) != 0;
+                win.resizable = meta.resizable();
+                win.min_size = (meta.min_w, meta.min_h);
                 win.grab_input = (meta.flags & META_FLAG_GRAB_INPUT) != 0;
                 if (meta.flags & META_FLAG_ANCHOR_RECT) != 0 {
                     win.anchor = Some(LogicalRect {
@@ -806,13 +930,62 @@ impl WindowSurfaceTableV2 {
                 else {
                     return MetaResultV2::Rejected;
                 };
-                win.last_acked_configure = win.last_acked_configure.max(meta.configure_serial);
+                win.sizes.numbered |= meta.configure_serial >> REQUEST_SHIFT != 0;
                 MetaResultV2::AckedConfigure {
                     host_id: win.host_id,
                     serial: meta.configure_serial,
                 }
             }
+            MetaOpV2::Minimize | MetaOpV2::SetMaximized => {
+                // A dialog goes to the dock with the window that it blocks. It keeps its size.
+                let fits = |kind| match op {
+                    MetaOpV2::Minimize => is_v2_focus_eligible(kind),
+                    _ => kind == WindowKind::Normal,
+                };
+                let Some(win) = self.windows.iter().find(|w| {
+                    w.local_win_id == meta.local_win_id
+                        && w.host_token == meta.host_token
+                        && fits(w.kind)
+                }) else {
+                    return MetaResultV2::Rejected;
+                };
+                match op {
+                    MetaOpV2::Minimize => MetaResultV2::Minimize(win.host_id),
+                    _ => MetaResultV2::SetMaximized {
+                        host_id: win.host_id,
+                        on: meta.configure_serial != 0,
+                    },
+                }
+            }
         }
+    }
+
+    /// Configures whether `host_id` tags presented frames with resize request numbers, retiring
+    /// any open or queued resize requests from a prior connection so the reconnected guest starts
+    /// with a clean resize state.
+    pub fn set_window_numbered_resizes(&mut self, host_id: HostWindowId, numbered: bool) -> bool {
+        let Some(win) = self.windows.iter_mut().find(|w| w.host_id == host_id) else {
+            return false;
+        };
+        let (local_id, token) = (win.local_win_id, win.host_token);
+        win.sizes.set_numbered(numbered);
+        self.poll_queue
+            .retain(|ev| !(ev.kind() == RESIZE && ev.local_win_id() == local_id && ev.r8 == token));
+        true
+    }
+
+    /// Drops an open resize request that could not be delivered to the guest (e.g., discarded
+    /// while the session was locked or TCP urgent TX was full).
+    pub fn retire_resize_request(&mut self, host_id: HostWindowId, request: u32) -> bool {
+        if request == 0 {
+            return false;
+        }
+        let Some(win) = self.windows.iter_mut().find(|w| w.host_id == host_id) else {
+            return false;
+        };
+        let before = win.sizes.open.len();
+        win.sizes.open.retain(|open| open.0 != request);
+        win.sizes.open.len() != before
     }
 
     /// Commits a presented frame for `(desc.local_win_id, desc.host_token)` under the hard
@@ -879,6 +1052,7 @@ impl WindowSurfaceTableV2 {
 
         let win = &mut self.windows[idx];
         win.newest_accepted_seq = desc.commit_seq;
+        win.sizes.show((desc.geom_w, desc.geom_h), desc.request);
         win.pending = Some(frame);
         self.retained_bytes = projected;
         PresentResultV2::Accepted {
@@ -901,8 +1075,9 @@ impl WindowSurfaceTableV2 {
         win.front.clone()
     }
 
-    /// Enqueues a targeted `POLL_V2` event for `host_id`, coalescing consecutive `MOTION`/`RESIZE`
-    /// events for the exact same window token and keeping total queue depth bounded.
+    /// Enqueues a targeted `POLL_V2` event for `host_id` and keeps the total queue depth bounded.
+    /// A `MOTION` replaces the last event when this is a `MOTION` of the same window token. A
+    /// `RESIZE` replaces the `RESIZE` of the same window token at any place of the queue.
     pub fn push_event(
         &mut self,
         host_id: HostWindowId,
@@ -912,38 +1087,49 @@ impl WindowSurfaceTableV2 {
         scale_milli: u64,
         state_flags: u64,
     ) -> bool {
-        let Some(win) = self.windows.iter().find(|w| w.host_id == host_id) else {
+        let Some(win) = self.windows.iter_mut().find(|w| w.host_id == host_id) else {
             return false;
         };
-        let Some(ev) = PollEventV2::encode(
-            kind,
-            a,
-            b,
-            win.local_win_id,
-            win.host_token,
-            scale_milli,
-            state_flags,
-        ) else {
+        let (id, token) = (win.local_win_id, win.host_token);
+        let encode = |kind, (a, b), flags| PollEventV2::encode(kind, a, b, id, token, scale_milli, flags);
+        let Some(mut ev) = encode(kind, (a, b), state_flags) else {
             return false;
         };
-        if matches!(kind, MOTION | RESIZE)
-            && let Some(back) = self.poll_queue.back()
-            && back.kind() == kind
-            && back.local_win_id() == ev.local_win_id()
-            && back.r8 == ev.r8
-        {
+        let correction = if kind == FOCUS { win.sizes.correct() } else { None }
+            .and_then(|size| encode(RESIZE, size, win.sizes.flags));
+        let same = |old: &PollEventV2, kind| {
+            old.kind() == kind && old.local_win_id() == ev.local_win_id() && old.r8 == ev.r8
+        };
+        if kind == MOTION && self.poll_queue.back().is_some_and(|old| same(old, MOTION)) {
             self.poll_queue.pop_back();
+        } else if (kind == RESIZE || correction.is_some())
+            && let Some(old) = self.poll_queue.iter().position(|old| same(old, RESIZE))
+            && let Some(old) = self.poll_queue.remove(old)
+        {
+            // The guest never sees this request, so no answer comes.
+            win.sizes.open.retain(|open| u64::from(open.0) != old.r10 >> REQUEST_SHIFT);
         }
+        if kind == RESIZE {
+            self.size_request = self.size_request.wrapping_add(1).max(1);
+            win.sizes.ask((a, b), state_flags, self.size_request);
+            ev.r10 |= u64::from(self.size_request) << REQUEST_SHIFT;
+        }
+        for ev in correction.into_iter().chain([ev]) {
+            self.queue_event(ev);
+        }
+        true
+    }
+
+    fn queue_event(&mut self, ev: PollEventV2) {
         if self.poll_queue.len() >= MAX_POLL_V2_QUEUE {
             self.dropped_events = self.dropped_events.saturating_add(1);
-            if let Some(pos) = self.poll_queue.iter().position(|e| e.kind() == MOTION) {
+            // The guest must hear each size. The queue has at most one new size for each window.
+            let oldest = |lose: fn(u16) -> bool| self.poll_queue.iter().position(|e| lose(e.kind()));
+            if let Some(pos) = oldest(|kind| kind == MOTION).or_else(|| oldest(|kind| kind != RESIZE)) {
                 self.poll_queue.remove(pos);
-            } else {
-                self.poll_queue.pop_front();
             }
         }
         self.poll_queue.push_back(ev);
-        true
     }
 
     /// Pops the next targeted `POLL_V2` event (or [`PollEventV2::EMPTY`] when idle).

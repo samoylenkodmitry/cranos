@@ -23,13 +23,9 @@ fetch_packages() {
         fetch_from_ubuntu "$deadline" install --download-only "$@"
 }
 
-# QEMU jobs usually finish setup in 15 s. Share one deadline between the
-# index and package downloads on the first mirror. The archive gets 90 s each.
-mirror_deadline=0
-if [[ " $* " == *" qemu-system-x86 "* ]]; then
-    mirror_deadline=$((SECONDS + 45))
-fi
-if ! fetch_packages "$mirror_deadline" "$@"; then
+# The first mirror gets 45 s for the index and packages together.
+# The archive gets 90 s for each download stage.
+if ! fetch_packages "$((SECONDS + 45))" "$@"; then
     echo '::warning::Ubuntu mirror failed or timed out. Retrying via the Ubuntu archive.'
     # Preserve the runner's suites, components and signing keys in a temporary source file.
     archive=$(mktemp --suffix=.sources)

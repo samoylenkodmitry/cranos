@@ -33,7 +33,7 @@ for ((i = 0; i < 200; i++)); do
     [[ ! -S $XDG_RUNTIME_DIR/twins-0 ]] || break
     sleep .05
 done
-WAYLAND_DISPLAY=twins-0 /mnt/twins
+WAYLAND_DISPLAY=twins-0 /mnt/twins {arguments}
 """
 
 
@@ -42,6 +42,7 @@ def build_client(build):
         "xdg-shell": "stable/xdg-shell/xdg-shell.xml",
         "xdg-decoration-unstable-v1":
             "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml",
+        "xdg-dialog-v1": "staging/xdg-dialog/xdg-dialog-v1.xml",
     }
     sources = []
     for name, path in protocols.items():
@@ -80,18 +81,246 @@ def libraries(binary, names):
     return found
 
 
+def windows(d):
+    return {w["host_id"]: w for w in d.get("/vm/window").get("v2_windows", [])}
+
+
+def wait_windows(d, label, ready, timeout=60):
+    end = time.monotonic() + timeout
+    while not (found := ready(windows(d))):
+        assert time.monotonic() < end, (label, d.get("/vm/window"))
+        time.sleep(0.05)
+    return found
+
+
+def headset(d, press, label, ready):
+    """Send one press from the menu that CranVR shows in the headset, then wait for its effect.
+
+    The desktop reads these presses while a headset grant is active. The reply does not tell what
+    the desktop did."""
+    d.post("/vr/desktop/grant", {})
+    try:
+        d.post("/vr/menu/request", {"action": "run", **press(d)})
+        return wait_windows(d, label, ready)
+    finally:
+        d.post("/vr/desktop/revoke", {})
+
+
+def focus_button(host):
+    """The "Focus" button of one window in the menu. The menu names the window by its title."""
+    def press(d):
+        title, end = windows(d)[host]["title"], time.monotonic() + 10
+        while not (found := [
+                button["press"] for page in d.get("/vr/menu")["pages"] for item in page["items"]
+                if item.get("title") == title for button in item.get("buttons", [])
+                if (button.get("press") or {}).get("id") == "window.focus"]):
+            assert time.monotonic() < end, (title, d.get("/vr/menu"))
+            time.sleep(0.05)
+        return found[0]
+    return press
+
+
+def numbers(window):
+    """The numbers in the title of the program: keys, active, maximized, width, height."""
+    return tuple(int(word) for word in window["title"].replace("x", " ").split() if word.isdigit())
+
+
+def slow_program(d):
+    """A window goes to another size and back before its program answers. The late picture of the
+    other size must not move the window. A size that the program chooses later still counts."""
+    def wait(label, ready):
+        return wait_windows(d, label, ready)
+
+    def mouse(action, x, y):
+        d.post("/input", {"type": "mouse", "action": action, "x": round(x), "y": round(y)})
+
+    def idle(size, active=1):
+        wait(f"answer {size}", lambda ws: numbers(ws[host])[1:] == (active, 0, *size))
+
+    def same_window(label):
+        """Follow the late pictures. The title tells the size of each of them."""
+        seen, end, last = [(480, 300)], time.monotonic() + 20, None
+        while last is None or time.monotonic() < last:
+            now = windows(d)[host]
+            assert all(now[side] == before[side] for side in ("x", "y", "w", "h", "maximized")), (
+                label, seen, before, now)
+            size = numbers(now)[3:]
+            if size != seen[-1]:
+                seen.append(size)
+            if last is None and len(seen) > 2 and size == seen[0]:
+                last = time.monotonic() + 1.5
+            assert time.monotonic() < end, (label, seen, now)
+        assert max(seen) > seen[0], (label, seen)
+        print(f"{label}: late pictures {seen}", flush=True)
+
+    session = start_entry(d, 2)
+    [host] = wait("one window", lambda ws: len(ws) == 1 and ws)
+    d.click(d.center(d.control(window_id=host, tag="guest:view")))
+    idle((480, 300))
+    before = windows(d)[host]
+
+    d.press(window_id=host, tag="window:zoom")
+    wait("maximized window", lambda ws: ws[host]["maximized"])
+    d.press(window_id=host, tag="window:zoom")
+    wait("restored window", lambda ws: not ws[host]["maximized"])
+    same_window("quick maximize and restore")
+
+    view = d.control(window_id=host, tag="guest:view")
+    corner = view["x"] + view["w"] - 6, view["y"] + view["h"] - 6
+    mouse("down", *corner)
+    mouse("move", corner[0] + 160, corner[1] + 120)
+    wait("larger window", lambda ws: ws[host]["w"] > before["w"])
+    time.sleep(0.1)
+    mouse("move", *corner)
+    wait("first size", lambda ws: ws[host]["w"] == before["w"])
+    mouse("up", *corner)
+    same_window("drag there and back")
+
+    # The next size is the choice of the program. It stays when the focus goes away and returns.
+    d.post("/input", {"type": "key", "code": "g"})
+    wait("own size", lambda ws: ws[host]["w"] == 520 and ws[host]["h"] == before["h"] + 40)
+    idle((520, 340))
+    d.post("/desktop", {"action": "open", "app": "files"})
+    idle((520, 340), active=0)
+    d.post("/desktop", {"action": "close", "app": "files"})
+    d.click(d.center(d.control(window_id=host, tag="guest:view")))
+    idle((520, 340))
+    assert windows(d)[host]["w"] == 520, windows(d)
+    d.screen("slow-program")
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    wait_released(d)
+    print("PASS late pictures of a slow program did not move its window", flush=True)
+
+
+def own_title_bar(d):
+    """Use the buttons of a title bar that the program draws. The desktop draws none for it."""
+    def wait(label, ready):
+        return wait_windows(d, label, ready)
+
+    def state(host):
+        return numbers(windows(d)[host])
+
+    def shows(host, *numbers):
+        wait(f"{host} shows {numbers}", lambda ws: state(host)[:len(numbers)] == numbers)
+
+    def button(host, from_right):
+        view = d.control(window_id=host, tag="guest:view", reachable=True)
+        d.click((round(view["x"] + view["w"]) - 32 * from_right + 16, round(view["y"]) + 16))
+
+    def key(code):
+        d.post("/input", {"type": "key", "code": code})
+
+    session = start_entry(d, 1)
+    [host] = wait("one window", lambda ws: len(ws) == 1 and ws)
+    assert windows(d)[host]["csd"], windows(d)
+    assert not d.controls(window_id=host, tag="window:minimize"), "the desktop draws a title bar"
+    d.click(d.center(d.control(window_id=host, tag="guest:view")))
+    shows(host, 0, 1, 0)
+    d.screen("own-bar")
+
+    # The button of the program moves the window into the dock. The program learns that it lost
+    # the focus. After the return it has the focus, draws again and gets the keys.
+    before = windows(d)[host]
+    button(host, 2)
+    wait("minimized window", lambda ws: ws[host]["minimized"] and not ws[host]["focused"])
+    shows(host, 0, 0, 0)
+    assert not d.controls(window_id=host), "the minimized window is still on the desktop"
+    d.press(tag=f"dock:minimized:window:{host}")
+    wait("restored window", lambda ws: ws[host]["focused"] and not ws[host]["minimized"])
+    shows(host, 0, 1, 0)
+    after = wait("a new frame", lambda ws: ws[host]["commit_seq"] > before["commit_seq"] and ws)[host]
+    assert [after[side] for side in "xywh"] == [before[side] for side in "xywh"], (before, after)
+    key("a")
+    shows(host, 1, 1, 0)
+
+    # The other button fills the desktop. The same button returns to the size before.
+    button(host, 1)
+    shows(host, 1, 1, 1)
+    large = windows(d)[host]
+    assert (large["x"], large["y"]) == (0, 0) and large["w"] > before["w"], (before, large)
+    wait("a large frame", lambda ws: state(host)[3:] == (large["w"], large["h"]))
+    # The pointer left the dock. The label of its icon is gone too, also after the window came back
+    # from there.
+    end = time.monotonic() + 10
+    while d.controls(tag="dock:label"):
+        assert time.monotonic() < end, "the label of the dock stays"
+        time.sleep(0.05)
+    d.screen("own-bar-maximized")
+    button(host, 2)
+    wait("minimized large window", lambda ws: ws[host]["minimized"])
+    d.press(tag=f"dock:minimized:window:{host}")
+    shows(host, 1, 1, 1, large["w"], large["h"])
+    button(host, 1)
+    shows(host, 1, 1, 0, before["w"], before["h"])
+    after = windows(d)[host]
+    assert [after[side] for side in "xywh"] == [before[side] for side in "xywh"], (before, after)
+
+    # The program changes its size on its own. The window follows. The size stays when the focus
+    # moves to a dialog, although the last request of the desktop named the size before.
+    key("g")
+    shows(host, 1, 1, 0, 520, 340)
+    wait("a larger window", lambda ws: (ws[host]["w"], ws[host]["h"]) == (520, 340))
+
+    # A dialog that blocks the window asks for the dock. Both go there and come back together.
+    # The dialog has the focus before and after.
+    key("d")
+    both = wait("the dialog", lambda ws: len(ws) == 2 and ws)
+    [dialog] = both.keys() - {host}
+    wait("focus of the dialog", lambda ws: ws[dialog]["focused"])
+    shows(dialog, 0, 1, 0)
+    shows(host, 1, 0, 0, 520, 340)
+
+    # The dialog keeps its size and its place. Its next key proves that the desktop handled the
+    # request before it.
+    small, owner = (windows(d)[one] for one in (dialog, host))
+    assert (small["w"], small["h"]) == (240, 160), small
+    assert abs(small["x"] - owner["x"] - (owner["w"] - 240) / 2) <= 1 and small["y"] > owner["y"], (small, owner)
+    button(dialog, 1)
+    for count in (1, 2):
+        key("a")
+        shows(dialog, count, 1, 0, small["w"], small["h"])
+    after = windows(d)[dialog]
+    assert [after[side] for side in "xywh"] == [small[side] for side in "xywh"], (small, after)
+    assert not windows(d)[host]["maximized"], windows(d)
+    d.screen("small-dialog")
+
+    # The dialog takes a larger size on its own. Its window follows.
+    key("g")
+    wait("a larger dialog", lambda ws: (ws[dialog]["w"], ws[dialog]["h"]) == (300, 220))
+    shows(dialog, 2, 1, 0, 300, 220)
+
+    button(dialog, 2)
+    wait("minimized windows", lambda ws: all(w["minimized"] for w in ws.values()))
+    assert not d.controls(tag=f"dock:minimized:window:{dialog}"), "the dialog has its own icon"
+    d.press(tag=f"dock:minimized:window:{host}")
+    wait("restored dialog", lambda ws: ws[dialog]["focused"]
+         and not any(w["minimized"] for w in ws.values()))
+    key("a")
+    shows(dialog, 3, 1)
+    shows(host, 1, 0)
+
+    # A person with a headset chooses the blocked window. The same happens as with the dock.
+    button(dialog, 2)
+    wait("minimized windows", lambda ws: all(w["minimized"] for w in ws.values()))
+    headset(d, focus_button(host), "dialog in the headset",
+            lambda ws: ws[dialog]["focused"] and not any(w["minimized"] for w in ws.values()))
+    key("a")
+    shows(dialog, 4, 1)
+    shows(host, 1, 0)
+    key("q")
+    wait("the window after its dialog", lambda ws: dialog not in ws and ws[host]["focused"])
+    key("q")
+    wait("no window", lambda ws: not ws)
+    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
+    wait_released(d)
+    print("PASS a program with its own title bar used the dock and the whole desktop", flush=True)
+
+
 def exercise(client, log_path, capture):
     d = Desktop(client, capture)
 
-    def windows():
-        return {w["host_id"]: w for w in d.get("/vm/window").get("v2_windows", [])}
-
     def wait(label, ready, timeout=60):
-        end = time.monotonic() + timeout
-        while not (found := ready(windows())):
-            assert time.monotonic() < end, (label, d.get("/vm/window"))
-            time.sleep(0.05)
-        return found
+        return wait_windows(d, label, ready, timeout)
 
     def title(keys, presses, releases):
         return f"Twin keys {keys} presses {presses} releases {releases}"
@@ -104,6 +333,9 @@ def exercise(client, log_path, capture):
     twins = wait("three windows", lambda ws: len(ws) == 3 and ws)
     titles = {w["title"] for w in twins.values()}
     assert titles == {title(0, 0, 0)}, twins
+    # The desktop shows each picture in its own size, also the small one.
+    views = [d.controls(window_id=host, tag="guest:view")[0] for host in twins]
+    assert sorted((v["w"], v["h"]) for v in views) == [(220, 120), (480, 300), (480, 300)], views
     # Move the windows apart. Each view and each title bar is then in reach.
     for host, target in zip(sorted(twins), ((420, 300), (1040, 300), (420, 680))):
         x, y = d.center(d.control(window_id=host, tag="window:title"))
@@ -144,7 +376,7 @@ def exercise(client, log_path, capture):
 
     for host, count in ((gone, 1), (kept, 1), (kept, 2)):
         use(host, count)
-    counts = windows()
+    counts = windows(d)
     assert counts[gone]["title"] == title(1, 1, 1), counts
     assert counts[kept]["focused"] and not counts[gone]["focused"], counts
 
@@ -229,7 +461,7 @@ def exercise(client, log_path, capture):
     print("PASS a window closed during its drag, and the next window got the keys", flush=True)
 
     # The yellow light moves one window into the dock. The other window takes the keyboard.
-    before = windows()[kept]
+    before = windows(d)[kept]
     d.click(d.center(d.control(window_id=kept, tag="window:title")))
     d.press(window_id=kept, tag="window:minimize")
     wait("minimized window", lambda ws: ws[kept]["minimized"] and not ws[kept]["focused"])
@@ -239,13 +471,18 @@ def exercise(client, log_path, capture):
         time.sleep(0.05)
     d.control(tag=f"dock:minimized:window:{kept}")
     d.screen("minimized")
-    use(gone, 6)
+    # The next letter needs no click.
+    wait("focus of the other window", lambda ws: ws[gone]["focused"])
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(gone, 6, 5, 5)
+    d.click(d.center(d.control(window_id=gone, tag="guest:view")))
+    shows(gone, 6, 6, 6)
     shows(kept, 4, 4, 4)
     # The dock brings it back to its place, in front and with the keyboard.
     d.press(tag=f"dock:minimized:window:{kept}")
     wait("restored window", lambda ws: ws[kept]["focused"] and not ws[kept]["minimized"])
     d.control(window_id=kept, tag="window:title", reachable=True)
-    after = windows()[kept]
+    after = windows(d)[kept]
     assert [after[key] for key in "xywh"] == [before[key] for key in "xywh"], (before, after)
     d.post("/input", {"type": "key", "code": "a"})
     shows(kept, 5, 4, 4)
@@ -253,17 +490,31 @@ def exercise(client, log_path, capture):
     # Show Desktop moves both windows away.
     d.post("/desktop", {"action": "minimize_all"})
     wait("free desktop", lambda ws: all(w["minimized"] for w in ws.values()))
-    for host in (gone, kept):
-        d.press(tag=f"dock:minimized:window:{host}")
-        wait("restored window", lambda ws: ws[host]["focused"])
+    # A person asks for the running program, not for a window. One window comes back.
+    def program(d):
+        info = d.get("/vm/window")
+        return {"id": "cranos.focus",
+                "subject": f"binding:{info['instance']}:{info['surface_id']}"}
+
+    headset(d, program, "one window of the program",
+            lambda ws: [w["focused"] for w in ws.values() if not w["minimized"]] == [True])
+    d.post("/desktop", {"action": "minimize_all"})
+    wait("free desktop", lambda ws: all(w["minimized"] for w in ws.values()))
+    d.press(tag=f"dock:minimized:window:{gone}")
+    wait("restored window", lambda ws: ws[gone]["focused"])
+    headset(d, focus_button(kept), "window in the headset",
+            lambda ws: ws[kept]["focused"] and not ws[kept]["minimized"])
+    d.post("/input", {"type": "key", "code": "a"})
+    shows(kept, 6, 4, 4)
+    shows(gone, 6, 6, 6)
     print("PASS a guest window went into the dock and came back with its place and input",
           flush=True)
 
     # Both windows show the same title again before the close.
-    d.click(d.center(d.control(window_id=kept, tag="guest:view")))
-    shows(kept, 5, 5, 5)
-    use(kept, 6)
-    assert {w["title"] for w in windows().values()} == {title(6, 6, 6)}, windows()
+    for count in (5, 6):
+        d.click(d.center(d.control(window_id=kept, tag="guest:view")))
+        shows(kept, 6, count, count)
+    assert {w["title"] for w in windows(d).values()} == {title(6, 6, 6)}, windows(d)
     d.press(window_id=gone, tag="window:close")
     left = wait("one window", lambda ws: len(ws) == 1 and ws)
     assert list(left) == [kept] and left[kept]["title"] == title(6, 6, 6), left
@@ -287,7 +538,7 @@ def exercise(client, log_path, capture):
     shows(front, 0, 1, 0)
     d.post("/desktop", {"action": "close", "app": "guest", "surface_id": session})
     wait_released(d)
-    assert not windows(), windows()
+    assert not windows(d), windows(d)
     d.post("/input", {"type": "key", "code": "Delete", "ctrl": True, "alt": True})
     d.control(tag="restart:cancel")
     mouse("up", point)
@@ -296,6 +547,8 @@ def exercise(client, log_path, capture):
     d.control(tag="control:network", reachable=True)
     d.press(tag="bar:control")
     print("PASS the container ended during a drag, and the desktop took the input back", flush=True)
+    own_title_bar(d)
+    slow_program(d)
 
     # A Linux window has the keyboard. The first Ctrl+Alt+Delete asks and a held key changes
     # nothing. The desktop sees the release too, so the second press restarts.
@@ -333,17 +586,19 @@ def main():
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed",
                         HERE / "linux_app/x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
                        check=True)
-        start = tmp / "twins.sh"
-        start.write_text(START)
+        starts = {}
+        for name, arguments in (("twins", ""), ("own", "own"), ("slow", "slow")):
+            starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"
+            script.write_text(START.replace("{arguments}", arguments))
         image = tmp / "desktop.img"
         shutil.copyfile(args.bundle / "desktop.img", image)
         add_files(image, {
             "/session.sh": HERE / "linux_app/session.sh", "/x11": bridge,
-            "/wl_headless": server, "/twins": client, "/apps/twins.sh": start,
+            "/wl_headless": server, "/twins": client, **starts,
             **libraries(server, ("libwayland-server.so", "libvulkan.so")),
         })
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
-        cfg.write_text("desktop twins Twins\n")
+        cfg.write_text("desktop twins Twins\ndesktop own Own title bar\ndesktop slow Slow program\n")
         build_image(str(args.efi), str(esp), None,
                     extra_esp_files=[("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))])
         build_gpt_ext4_disk(str(image), str(disk), str(tmp / "root"), kernel=str(args.kernel))

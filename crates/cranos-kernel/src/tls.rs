@@ -11,12 +11,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use digest::Digest;
-use embedded_io::{ErrorType, Read, Write};
-use embedded_tls::blocking::{
+use embedded_io::ErrorType;
+use embedded_io_async::{Read as AsyncRead, Write as AsyncWrite};
+use embedded_tls::{
     Aes128GcmSha256, Aes256GcmSha384, CertificateEntryRef, CertificateRef, CertificateVerifyRef,
-    CryptoProvider, TlsCipherSuite, TlsConfig, TlsConnection, TlsContext, TlsError, TlsVerifier,
+    CryptoProvider, SignatureScheme, TlsCipherSuite, TlsConfig, TlsConnection, TlsContext,
+    TlsError, TlsVerifier,
 };
-use embedded_tls::SignatureScheme;
 use rand_core::{CryptoRng, Error as RandError, RngCore};
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rustls_pki_types::{
@@ -28,7 +29,7 @@ use sha2::{Sha256, Sha384, Sha512};
 use signature::Verifier;
 
 use crate::cpu;
-use crate::net::NetTcpStream;
+use crate::net::AsyncTcpStream;
 use crate::openai::rtc_to_unix_secs;
 use crate::power;
 
@@ -476,37 +477,38 @@ impl embedded_io::Error for TcpIoErr {
     }
 }
 
-struct TlsSocket {
-    inner: NetTcpStream,
-    timeout_ms: u64,
+struct AsyncTlsSocket {
+    inner: AsyncTcpStream,
 }
 
-impl ErrorType for TlsSocket {
+impl ErrorType for AsyncTlsSocket {
     type Error = TcpIoErr;
 }
 
-impl Read for TlsSocket {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+impl AsyncRead for AsyncTlsSocket {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
         self.inner
-            .read(buf, self.timeout_ms)
+            .read_async(buf)
+            .await
             .map_err(|_| TcpIoErr(embedded_io::ErrorKind::TimedOut))
     }
 }
 
-impl Write for TlsSocket {
-    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+impl AsyncWrite for AsyncTlsSocket {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
         self.inner
-            .write_all(buf)
+            .write_all_async(buf)
+            .await
             .map(|()| buf.len())
             .map_err(|_| TcpIoErr(embedded_io::ErrorKind::BrokenPipe))
     }
 
-    fn flush(&mut self) -> Result<(), Self::Error> {
+    async fn flush(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
 }
 
-fn exchange_with_suite<CS: TlsCipherSuite + 'static>(
+async fn exchange_with_suite_async<CS: TlsCipherSuite + 'static>(
     ip: [u8; 4],
     host: &str,
     port: u16,
@@ -514,36 +516,36 @@ fn exchange_with_suite<CS: TlsCipherSuite + 'static>(
     max_bytes: usize,
     timeout_ms: u64,
 ) -> Result<Vec<u8>, TlsError> {
-    let tcp = NetTcpStream::connect(ip, port, timeout_ms).map_err(|_| TlsError::IoError)?;
-    let sock = TlsSocket {
-        inner: tcp,
-        timeout_ms,
-    };
+    let tcp = AsyncTcpStream::connect(ip, port, timeout_ms)
+        .await
+        .map_err(|_| TlsError::IoError)?;
+    let sock = AsyncTlsSocket { inner: tcp };
     let mut rx_rec = vec![0u8; 32_768];
     let mut tx_rec = vec![0u8; 8_192];
     let config = TlsConfig::new()
         .with_server_name(host)
         .enable_rsa_signatures();
-    let mut conn: TlsConnection<'_, TlsSocket, CS> =
+    let mut conn: TlsConnection<'_, AsyncTlsSocket, CS> =
         TlsConnection::new(sock, &mut rx_rec, &mut tx_rec);
-    conn.open(TlsContext::new(&config, CranOsProvider::<CS>::new()))?;
+    conn.open(TlsContext::new(&config, CranOsProvider::<CS>::new()))
+        .await?;
 
     let mut sent = 0usize;
     while sent < request.len() {
-        let n = conn.write(&request[sent..])?;
+        let n = conn.write(&request[sent..]).await?;
         if n == 0 {
             return Err(TlsError::ConnectionClosed);
         }
         sent += n;
     }
-    conn.flush()?;
+    conn.flush().await?;
 
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     let deadline = cpu::now_nanos() + timeout_ms.saturating_mul(2) * 1_000_000;
     let mut read_err = false;
     while out.len() < max_bytes && cpu::now_nanos() < deadline {
-        match conn.read(&mut chunk) {
+        match conn.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
                 let take = n.min(max_bytes - out.len());
@@ -563,14 +565,14 @@ fn exchange_with_suite<CS: TlsCipherSuite + 'static>(
         }
     }
     if !read_err {
-        let _ = conn.close();
+        let _ = conn.close().await;
     }
     Ok(out)
 }
 
-/// Connects over TLS 1.3 with full Mozilla root CA verification, sends `request`,
+/// Connects over non-blocking TLS 1.3 with full Mozilla root CA verification, sends `request`,
 /// and reads up to `max_bytes` of decrypted response payload.
-pub fn https_exchange(
+pub async fn https_exchange_async(
     ip: [u8; 4],
     host: &str,
     port: u16,
@@ -578,11 +580,22 @@ pub fn https_exchange(
     max_bytes: usize,
     timeout_ms: u64,
 ) -> Result<Vec<u8>, String> {
-    match exchange_with_suite::<Aes128GcmSha256>(ip, host, port, request, max_bytes, timeout_ms) {
+    match exchange_with_suite_async::<Aes128GcmSha256>(ip, host, port, request, max_bytes, timeout_ms)
+        .await
+    {
         Ok(data) => Ok(data),
+        Err(TlsError::IoError) => Err(format!("TLS 1.3 TCP connect failed for {}", host)),
         Err(first_err) => {
-            exchange_with_suite::<Aes256GcmSha384>(ip, host, port, request, max_bytes, timeout_ms)
-                .map_err(|e| format!("TLS 1.3 failed for {} (aes128={:?}, aes256={:?})", host, first_err, e))
+            exchange_with_suite_async::<Aes256GcmSha384>(
+                ip, host, port, request, max_bytes, timeout_ms,
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "TLS 1.3 failed for {} (aes128={:?}, aes256={:?})",
+                    host, first_err, e
+                )
+            })
         }
     }
 }

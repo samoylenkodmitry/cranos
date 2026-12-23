@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::host_desktop::{
     BridgeStatus, CatalogItem, CatalogKind, ContainerCommand, ContainerPersistence,
     DesktopPixelFormat, DisplayRectPx, HostDesktopPolicy, HostInputAction, RunningContainer,
@@ -139,13 +140,14 @@ impl BridgeState {
     fn push_pending(&mut self, action: PendingBridgeAction) {
         if self.pending.len() < MAX_PENDING_ACTIONS {
             self.pending.push(action);
+            PENDING_HINT.store(true, Ordering::Release);
         }
     }
 }
 
 static BRIDGE: SpinMutex<BridgeState> = SpinMutex::new(BridgeState::new());
 static GRANT_ACTIVE_HINT: AtomicBool = AtomicBool::new(false);
-static PENDING_TOAST_HINT: AtomicBool = AtomicBool::new(false);
+static PENDING_HINT: AtomicBool = AtomicBool::new(false);
 
 fn emit_input_actions(actions: &[HostInputAction]) {
     for &action in actions {
@@ -271,8 +273,8 @@ pub fn status_json() -> String {
 ///    host desktop session grant is active (zero work when inactive).
 pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
     let grant_active = GRANT_ACTIVE_HINT.load(Ordering::Acquire);
-    let has_toast = PENDING_TOAST_HINT.swap(false, Ordering::AcqRel);
-    if !grant_active && !has_toast {
+    let has_pending = PENDING_HINT.swap(false, Ordering::AcqRel);
+    if !grant_active && !has_pending {
         return false;
     }
     if grant_active {
@@ -495,16 +497,7 @@ pub fn focus_window(grant_id: u64, window_id: u32) -> Result<(), BridgeStatus> {
                 Err(BridgeStatus::StaleWindow)
             }
         }
-        WindowIdentity::HostWindow(host_id) => {
-            if live_window::focus_v2_window(host_id) {
-                BRIDGE
-                    .lock()
-                    .push_pending(PendingBridgeAction::Ui(UiAction::WinOpen(AppId::Guest)));
-                Ok(())
-            } else {
-                Err(BridgeStatus::StaleWindow)
-            }
-        }
+        WindowIdentity::HostWindow(host_id) => choose_guest_window(host_id),
         WindowIdentity::Native {
             app_index,
             open_gen,
@@ -518,6 +511,18 @@ pub fn focus_window(grant_id: u64, window_id: u32) -> Result<(), BridgeStatus> {
             Ok(())
         }
     }
+}
+
+/// Does what a click on the icon of the window in the dock does. The window comes back from the
+/// dock with its dialogs, and the dialog that blocks it gets the focus.
+fn choose_guest_window(host_id: HostWindowId) -> Result<(), BridgeStatus> {
+    if live_window::resolve_v2_focus_target(host_id).is_none() {
+        return Err(BridgeStatus::StaleWindow);
+    }
+    BRIDGE
+        .lock()
+        .push_pending(PendingBridgeAction::Ui(UiAction::FocusV2Window(host_id)));
+    Ok(())
 }
 
 /// Injects targeted pointer input directly into a generation-checked lifted VR window panel
@@ -724,16 +729,7 @@ pub fn focus_local_window(window_id: u32) -> Result<(), BridgeStatus> {
                 Err(BridgeStatus::StaleWindow)
             }
         }
-        WindowIdentity::HostWindow(host_id) => {
-            if live_window::focus_v2_window(host_id) {
-                BRIDGE
-                    .lock()
-                    .push_pending(PendingBridgeAction::Ui(UiAction::WinOpen(AppId::Guest)));
-                Ok(())
-            } else {
-                Err(BridgeStatus::StaleWindow)
-            }
-        }
+        WindowIdentity::HostWindow(host_id) => choose_guest_window(host_id),
     }
 }
 
@@ -858,7 +854,6 @@ pub fn show_host_toast(message: &str) {
     BRIDGE
         .lock()
         .push_pending(PendingBridgeAction::Toast(truncated));
-    PENDING_TOAST_HINT.store(true, Ordering::Release);
 }
 
 /// Shows a short toast banner on the CranOS desktop.

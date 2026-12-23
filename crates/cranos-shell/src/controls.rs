@@ -66,6 +66,7 @@ pub fn PushButton(tag: String, label: String, kind: ButtonKind, enabled: bool, o
     let fill = if enabled || kind != ButtonKind::Primary { fill } else { p.control };
     Button(
         tagged(Modifier::empty(), &tag)
+            .semantics(move |c| c.enabled = enabled)
             .height(metric::CONTROL_H)
             .background(fill)
             .rounded_corners(radius::CONTROL)

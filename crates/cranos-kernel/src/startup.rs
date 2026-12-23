@@ -3,9 +3,10 @@
 
 use crate::{
     ahci, block, boot_trace::Trace, exfat, ext4, hda, iso9660, kprintln, net, ntfs, pci,
-    ui::UiShared, xhci,
+    ui::UiShared, wifi, xhci,
 };
 use cranos_boot_info::BootInfo;
+use cranos_runtime::wifi::init::WifiInitOutcome;
 
 #[derive(Default)]
 enum Probe {
@@ -29,6 +30,8 @@ pub struct Startup {
     scan_models: bool,
     core_ready: bool,
     usb_disk_start: usize,
+    wifi_started: bool,
+    wifi_done: bool,
     pub models_scanned: bool,
     pub ext4: usize,
     pub ntfs: usize,
@@ -66,6 +69,29 @@ impl Startup {
         }
     }
 
+    fn step_wifi_background(&mut self, info: &BootInfo, volumes_ready: bool) -> bool {
+        if !self.wifi_started {
+            self.wifi_started = true;
+            if wifi::begin_init(info.pml4_phys_addr, info.airgap_mode != 0) {
+                self.wifi_done = true;
+                return false;
+            }
+            return true;
+        }
+        if self.wifi_done {
+            return false;
+        }
+        match wifi::step_init(volumes_ready, false) {
+            WifiInitOutcome::Done { ready } => {
+                self.network |= ready;
+                self.wifi_done = true;
+                true
+            }
+            WifiInitOutcome::Progressed => true,
+            WifiInitOutcome::Waiting { .. } => false,
+        }
+    }
+
     fn step_with(&mut self, info: &BootInfo, trace: &mut Trace, blocking_settle: bool) {
         self.next = match self.next {
             Probe::Sata => {
@@ -96,10 +122,12 @@ impl Startup {
                 Probe::Usb { started: false }
             }
             Probe::Usb { started } => {
+                let wifi_progressed = self.step_wifi_background(info, false);
+                let xhci_sleep = blocking_settle && !wifi_progressed;
                 if !started && xhci::begin_init(pci::devices()) {
                     trace.mark("usb");
                     Probe::UsbVolumes
-                } else if xhci::step_init(info.pml4_phys_addr, blocking_settle) {
+                } else if xhci::step_init(info.pml4_phys_addr, xhci_sleep) {
                     trace.mark("usb");
                     Probe::UsbVolumes
                 } else {
@@ -132,13 +160,32 @@ impl Startup {
                 self.models = ext4::discover_models();
                 self.models_scanned = true;
                 trace.mark("discovery");
+                let _ = self.step_wifi_background(info, true);
                 Probe::Wifi
             }
             Probe::Wifi => {
-                let wireless = crate::wifi::init(info.pml4_phys_addr, info.airgap_mode != 0);
-                self.network |= wireless;
-                trace.mark("network");
-                Probe::Done
+                if !self.wifi_started {
+                    self.wifi_started = true;
+                    if wifi::begin_init(info.pml4_phys_addr, info.airgap_mode != 0) {
+                        self.wifi_done = true;
+                    }
+                }
+                if self.wifi_done {
+                    trace.mark("network");
+                    Probe::Done
+                } else {
+                    match wifi::step_init(true, blocking_settle) {
+                        WifiInitOutcome::Done { ready } => {
+                            self.network |= ready;
+                            self.wifi_done = true;
+                            trace.mark("network");
+                            Probe::Done
+                        }
+                        WifiInitOutcome::Progressed | WifiInitOutcome::Waiting { .. } => {
+                            Probe::Wifi
+                        }
+                    }
+                }
             }
             Probe::Done => return,
         };

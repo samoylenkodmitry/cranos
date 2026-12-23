@@ -146,8 +146,9 @@ def main():
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--cpus", type=int, help="number of QEMU processors for the startup check")
+    parser.add_argument("--tcg", action="store_true", help="force QEMU TCG emulation instead of KVM")
     args = parser.parse_args()
-    kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
+    kvm = (not args.tcg) and os.access("/dev/kvm", os.R_OK | os.W_OK)
     cpus = args.cpus if args.cpus is not None else (2 if kvm else 1)
     if not 1 <= cpus <= 64:
         parser.error("CranOS supports 1 to 64 processors")
@@ -164,7 +165,7 @@ def main():
             build_image(str(args.efi), str(image), None,
                         extra_esp_files=[("APPS.TXT", str(manifest)), ("PACE.ELF", str(args.app))],
                         net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
-            samples.append(probe(tmp, image, cpus=cpus, virtual_clock=cpus == 1,
+            samples.append(probe(tmp, image, cpus=cpus, virtual_clock=cpus == 1, force_tcg=args.tcg,
                                  exercise=lambda port: check(port, tmp / "serial.log", cpus, check_wall_clock=kvm)))
     clock = "KVM" if kvm else ("TCG virtual clock" if cpus == 1 else "TCG")
     print(f"PASS fresh QEMU boots={len(samples)} ({clock}, cpus={cpus}), times in microseconds")

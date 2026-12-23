@@ -581,8 +581,9 @@ fn a_program_asks_for_the_dock_and_for_the_whole_desktop() {
 fn a_window_follows_its_program_and_waits_for_an_answer() {
     let (small, large, own) = ((300, 200), (640, 480), (320, 260));
     let mut size = GuestSize::default();
-    // The desktop can place a window before the first picture. The first picture wins.
-    assert!(size.ask((960, 680)));
+    // The desktop can place a window before the first picture. The program must not take this
+    // guess for a request. Its first picture gives the size.
+    assert!(!size.ask((960, 680)));
     assert!(size.show(small));
     assert!(!size.ask(small), "the guest has this size");
 

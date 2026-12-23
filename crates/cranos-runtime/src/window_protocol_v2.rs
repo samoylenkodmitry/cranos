@@ -547,8 +547,12 @@ pub struct GuestSize {
 }
 
 impl GuestSize {
-    /// Takes the size of the window. Returns whether the guest must hear about it.
+    /// Takes the size of the window. Returns whether the guest must hear about it. A window
+    /// without a picture has only a guessed size. The guest does not hear about this one.
     pub fn ask(&mut self, size: (u32, u32)) -> bool {
+        if self.picture == (0, 0) {
+            return false;
+        }
         self.waits = size != self.picture;
         core::mem::replace(&mut self.sent, size) != size
     }

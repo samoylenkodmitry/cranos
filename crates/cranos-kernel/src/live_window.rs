@@ -456,6 +456,24 @@ impl V2HostWindow {
         (w.max(if self.csd { 64.0 } else { 160.0 }), h.max(64.0) + self.bar())
     }
 
+    /// Takes the smallest size that the program named, up to the size of the work area.
+    fn set_min_size(&mut self, (w, h): (u32, u32), work_w: f32, work_h: f32) {
+        self.min_size = (w.min(work_w as u32), h.min((work_h - self.bar()) as u32));
+    }
+
+    /// Gives a new window its size and moves it into the work area. A dialog opens in the upper
+    /// middle of its owner.
+    fn place(&mut self, owner: Option<WinRect>, picture: (u32, u32), work_w: f32, work_h: f32) {
+        self.fit(picture, work_w, work_h);
+        let r = &mut self.rect;
+        if let (WindowKind::Dialog, Some(owner)) = (self.kind, owner) {
+            r.x = libm::roundf(owner.x + (owner.w - r.w) * 0.5);
+            r.y = libm::roundf(owner.y + (owner.h - r.h) * 0.3);
+        }
+        r.x = r.x.min(work_w - r.w).max(0.0);
+        r.y = r.y.min(work_h - r.h).max(0.0);
+    }
+
     /// Gives the window the size of a picture. A large picture gets the size of the work area.
     fn fit(&mut self, picture: (u32, u32), work_w: f32, work_h: f32) {
         let least = self.least();
@@ -1750,7 +1768,7 @@ fn sync_v2_windows(
                     changed = true;
                 }
                 hw.resizable = sn.resizable;
-                hw.min_size = sn.min_size;
+                hw.set_min_size(sn.min_size, work_w, work_h);
                 hw.grab_input = sn.grab_input;
                 if is_overlay
                     && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
@@ -1779,7 +1797,7 @@ fn sync_v2_windows(
                     }
                 }
             } else {
-                let count = st.windows.len();
+                let step = (st.windows.len() % 6) as f32;
                 let (fw, fh) = sn.front.as_ref().map_or((960, 680), |f| (f.geom_w, f.geom_h));
                 let mut hw = V2HostWindow {
                     host_id: sn.host_id,
@@ -1791,12 +1809,12 @@ fn sync_v2_windows(
                     modal_scope: sn.modal_scope,
                     csd: sn.csd,
                     resizable: sn.resizable,
-                    min_size: sn.min_size,
+                    min_size: (0, 0),
                     grab_input: sn.grab_input,
                     app_label: app_label.clone(),
                     title: sn.title.clone(),
                     app_id: sn.app_id.clone(),
-                    rect: WinRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                    rect: WinRect { x: 64.0 + step * 38.0, y: 20.0 + step * 30.0, w: 0.0, h: 0.0 },
                     saved_rect: None,
                     maximized: false,
                     minimized,
@@ -1807,6 +1825,7 @@ fn sync_v2_windows(
                     size: GuestSize::default(),
                     window_state: None,
                 };
+                hw.set_min_size(sn.min_size, work_w, work_h);
                 if is_overlay
                     && let (Some(pr), Some(anc)) = (parent_rect, sn.anchor)
                 {
@@ -1824,20 +1843,7 @@ fn sync_v2_windows(
                         h: clamped.h as f32,
                     };
                 } else {
-                    hw.fit((fw, fh), work_w, work_h);
-                    let (w, h) = (hw.rect.w, hw.rect.h);
-                    let (x, y) = match parent_rect {
-                        // A dialog opens in the upper middle of its window.
-                        Some(pr) if sn.kind == WindowKind::Dialog => {
-                            (pr.x + (pr.w - w) * 0.5, pr.y + (pr.h - h) * 0.3)
-                        }
-                        _ => {
-                            let step = (count % 6) as f32;
-                            (64.0 + step * 38.0, 20.0 + step * 30.0)
-                        }
-                    };
-                    hw.rect.x = libm::roundf(x).min(work_w - w).max(0.0);
-                    hw.rect.y = libm::roundf(y).min(work_h - h).max(0.0);
+                    hw.place(parent_rect, (fw, fh), work_w, work_h);
                 }
                 st.windows.push(hw);
                 st.layout_rev = st.layout_rev.wrapping_add(1);
@@ -1939,13 +1945,25 @@ fn sync_v2_windows(
         }
         if let Ok(img) = ImageBitmap::from_rgba8(gw, gh, pixels) {
             let mut st = V2_HOST_WINDOWS.lock();
+            let rect_of = |id| st.windows.iter().find(|w| w.host_id == id).map(|w| w.rect);
+            let owner = st
+                .windows
+                .iter()
+                .find(|w| w.host_id == hid)
+                .and_then(|w| w.parent_host_id)
+                .and_then(rect_of);
             if let Some(hw) = st.windows.iter_mut().find(|w| w.host_id == hid) {
+                let first = hw.bitmap.is_none();
                 hw.bitmap = Some(img);
                 hw.bitmap_seq = seq;
                 hw.frame_geom_w = gw;
                 hw.frame_geom_h = gh;
                 if hw.size.show((gw, gh)) && !hw.maximized {
-                    hw.fit((gw, gh), work_w, work_h);
+                    if first && !hw.is_overlay() {
+                        hw.place(owner, (gw, gh), work_w, work_h);
+                    } else {
+                        hw.fit((gw, gh), work_w, work_h);
+                    }
                     st.layout_rev = st.layout_rev.wrapping_add(1);
                 }
                 changed = true;

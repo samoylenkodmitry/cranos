@@ -1,0 +1,233 @@
+//! The playback clock of the mixer. The driver supplies the device position and the time.
+//!
+//! One render feeds both outputs. The headset receives a copy of the frames
+//! that enter the speaker buffer.
+use super::{
+    AudioConfig, FRAME_BYTES, PACKET_BYTES, RATE,
+    mixer::{CAPACITY, Cursor, GUARD, Mixer, RESERVE, Source},
+};
+use alloc::collections::VecDeque;
+
+const PACKET_FRAMES: usize = PACKET_BYTES / FRAME_BYTES;
+const PACKET_NS: u64 = PACKET_FRAMES as u64 * 1_000_000_000 / RATE as u64;
+const QUEUE_FRAMES: usize = CAPACITY / FRAME_BYTES;
+/// The clock runs through short gaps of a client with bursty output.
+const PARK_NS: u64 = 200_000_000;
+
+pub type Frame = [i16; 2];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub speakers: bool,
+    pub headset: bool,
+    pub volume_pct: u8,
+}
+
+impl Route {
+    pub const fn new(config: &AudioConfig, headset_connected: bool, speakers_work: bool) -> Self {
+        let audible = !config.muted && config.volume_pct != 0;
+        let (speakers, headset) = config.output_sink.resolve(headset_connected, speakers_work);
+        Self {
+            speakers: speakers && audible,
+            headset: headset && audible,
+            volume_pct: config.volume_pct,
+        }
+    }
+}
+
+/// The work of the driver after a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Keep,
+    Start,
+    Stop,
+}
+
+/// Return the position of a running device in frames. A device that lost its
+/// stream, its power or its bus address has no position.
+pub fn position(control: u32, bytes: u32) -> Option<usize> {
+    let running = control & 2 != 0 && control != u32::MAX;
+    (running && bytes as usize <= super::PLAYBACK_BYTES)
+        .then(|| bytes as usize / FRAME_BYTES % (super::PLAYBACK_BYTES / FRAME_BYTES))
+}
+
+pub struct Player {
+    pub mixer: Mixer,
+    pub peak: u16,
+    cursor: Cursor,
+    /// The time of the last step with a device position.
+    polled_ns: u64,
+    /// The real time up to which a route without speakers consumed the queues.
+    drained_ns: u64,
+    idle_since: Option<u64>,
+    flush: bool,
+    headset: VecDeque<Frame>,
+}
+
+impl Player {
+    pub const fn new() -> Self {
+        Self {
+            mixer: Mixer::new(),
+            peak: 0,
+            cursor: Cursor {
+                position: 0,
+                queued: 0,
+            },
+            polled_ns: 0,
+            drained_ns: 0,
+            idle_since: None,
+            flush: false,
+            headset: VecDeque::new(),
+        }
+    }
+
+    pub fn open(&mut self, owner: Source) -> bool {
+        // A step on another core must not allocate.
+        self.headset.reserve(QUEUE_FRAMES - self.headset.len());
+        self.mixer.open(owner)
+    }
+
+    pub fn close(&mut self, owner: Source) {
+        // Erase the frames in the device buffer with the last source.
+        self.flush |= self.mixer.close(owner) && self.mixer.is_empty();
+    }
+
+    /// Move the clock and fill the cyclic device buffer.
+    ///
+    /// `position` is None while the device stands still. Only the owner of the
+    /// device carries out the action. A repeated step returns the action again.
+    pub fn step(
+        &mut self,
+        now: u64,
+        route: Route,
+        position: Option<usize>,
+        buffer: &mut [Frame],
+    ) -> Action {
+        // A device that failed its DMA test has no buffer.
+        if !route.speakers || buffer.is_empty() {
+            if position.is_some() {
+                return Action::Stop;
+            }
+            self.drain(now, route);
+            return Action::Keep;
+        }
+        self.drained_ns = 0;
+        let size = buffer.len();
+        if let Some(position) = position {
+            if now.saturating_sub(self.polled_ns) >= size as u64 * 1_000_000_000 / RATE as u64 {
+                // The position is ambiguous after a whole lap.
+                self.mixer.starved();
+                return Action::Stop;
+            }
+            let old = self.cursor.position;
+            let played = self.cursor.advance(position, size);
+            if self.cursor.queued < GUARD {
+                // Restore the whole lead with one gap instead of many short ones.
+                self.mixer.starved();
+                self.cursor.queued = 0;
+            }
+            let first = played.min(size - old);
+            buffer[old..old + first].fill([0; 2]);
+            buffer[..played - first].fill([0; 2]);
+        }
+        if position.is_none() {
+            // A source that ended on another route must not hold up this one.
+            self.mixer.discard(0);
+        }
+        self.mixer.admit(now, RESERVE);
+        let pending = self.mixer.pending();
+        if position.is_none() {
+            if pending == 0 {
+                self.peak = 0;
+                return Action::Keep;
+            }
+            buffer.fill([0; 2]);
+            self.cursor = Cursor::default();
+        }
+        self.polled_ns = now;
+        if core::mem::take(&mut self.flush) {
+            buffer.fill([0; 2]);
+            self.cursor.queued = 0;
+        }
+        if pending == 0 && self.cursor.queued == 0 {
+            self.peak = 0;
+            let since = *self.idle_since.get_or_insert(now);
+            return if now.saturating_sub(since) >= PARK_NS {
+                Action::Stop
+            } else {
+                Action::Keep
+            };
+        }
+        self.idle_since = None;
+        let mut level = Some(core::mem::take(&mut self.peak));
+        loop {
+            // A source that runs dry leaves the mix. The others can then fill the lead.
+            let (offset, frames) =
+                self.cursor.refill(size, self.mixer.pending(), self.mixer.ready());
+            if frames == 0 {
+                break;
+            }
+            level = None;
+            let first = frames.min(size - offset);
+            for (start, count) in [(offset, first), (0, frames - first)] {
+                self.render(&mut buffer[start..start + count], route);
+            }
+        }
+        // The peak describes the last rendered frames.
+        self.peak = level.unwrap_or(self.peak);
+        if position.is_none() {
+            Action::Start
+        } else {
+            Action::Keep
+        }
+    }
+
+    /// Consume the queues in real time without a device clock.
+    fn drain(&mut self, now: u64, route: Route) {
+        self.peak = 0;
+        // The headset keeps its own reserve.
+        self.mixer.admit(now, 0);
+        if self.mixer.pending() == 0 {
+            self.drained_ns = 0;
+            return;
+        }
+        let longest = (QUEUE_FRAMES / PACKET_FRAMES) as u64 * PACKET_NS;
+        if self.drained_ns == 0 || now.saturating_sub(self.drained_ns) > longest {
+            self.drained_ns = now.saturating_sub(PACKET_NS);
+        }
+        while now.saturating_sub(self.drained_ns) >= PACKET_NS {
+            self.drained_ns += PACKET_NS;
+            let frames = self.mixer.pending().min(PACKET_FRAMES);
+            if route.headset {
+                self.render(&mut [[0; 2]; PACKET_FRAMES][..frames], route);
+            } else {
+                self.mixer.discard(frames);
+            }
+        }
+    }
+
+    fn render(&mut self, frames: &mut [Frame], route: Route) {
+        self.peak = self.peak.max(self.mixer.render_scaled(frames, route.volume_pct, false));
+        if route.headset {
+            let extra = (self.headset.len() + frames.len()).saturating_sub(QUEUE_FRAMES);
+            self.headset.drain(..extra.min(self.headset.len()));
+            self.headset.extend(frames.iter());
+        }
+    }
+
+    /// Take the next packet for the headset.
+    pub fn headset_packet(&mut self, packet: &mut [u8; PACKET_BYTES]) -> usize {
+        let frames = self.headset.len().min(PACKET_FRAMES);
+        for (out, frame) in packet.chunks_exact_mut(FRAME_BYTES).zip(self.headset.drain(..frames)) {
+            out[..2].copy_from_slice(&frame[0].to_le_bytes());
+            out[2..].copy_from_slice(&frame[1].to_le_bytes());
+        }
+        frames * FRAME_BYTES
+    }
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self::new()
+    }
+}

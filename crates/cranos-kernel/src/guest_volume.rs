@@ -84,28 +84,50 @@ pub struct DiscoveredHome {
     pub duplicate: bool,
 }
 
-fn scan_file_backed_homes() -> Vec<(Id, VolumeBacking, HomeSource)> {
+type FileHome = (Id, VolumeBacking, HomeSource);
+
+/// Returns the homes in files and the last error of a disk. After an error the list can lack a home.
+fn scan_file_backed_homes() -> (Vec<FileHome>, Option<&'static str>) {
     let mut found = Vec::new();
+    let mut failed = None;
+    let mut skip = |error| {
+        if !matches!(error, "path not found" | "not a directory" | "not a regular file") {
+            failed = Some(error);
+        }
+    };
     for vol_idx in ext4::nvme_vol_indices() {
         let dir = format!("vol{vol_idx}:/cranos/homes");
-        let Ok(entries) = ext4::list_dir(&dir) else {
-            continue;
+        let entries = match ext4::list_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                skip(error);
+                continue;
+            }
         };
         for entry in entries {
             if entry.is_dir || !entry.name.ends_with(".img") {
                 continue;
             }
             let full_path = format!("{dir}/{}", entry.name);
-            let Ok(mut file) = ext4::OpenFile::open(&full_path) else {
-                continue;
+            let mut file = match ext4::OpenFile::open(&full_path) {
+                Ok(file) => file,
+                Err(error) => {
+                    skip(error);
+                    continue;
+                }
             };
             let file_size = file.size();
             if file_size < (HEADER as u64) + (64 << 20) {
                 continue;
             }
             let mut hdr = [0u8; HEADER];
-            if file.read_at(0, &mut hdr).ok() != Some(HEADER) {
-                continue;
+            match file.read_at(0, &mut hdr) {
+                Ok(HEADER) => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    skip(error);
+                    continue;
+                }
             }
             let Some((_, cap)) = parse_header(&hdr, file_size) else {
                 continue;
@@ -131,7 +153,7 @@ fn scan_file_backed_homes() -> Vec<(Id, VolumeBacking, HomeSource)> {
             ));
         }
     }
-    found
+    (found, failed)
 }
 
 /// Lists all verified `CRANVOL1` home volumes (raw NVMe, GPT partitions, and non-sparse
@@ -163,7 +185,7 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
         })
         .collect();
 
-    for (id, backing, source) in scan_file_backed_homes() {
+    for (id, backing, source) in scan_file_backed_homes().0 {
         out.push(DiscoveredHome {
             id,
             source,
@@ -185,6 +207,7 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
 
 pub struct Volume {
     backing: VolumeBacking,
+    disk: nvme::OpenDisk,
     pub len: u64,
     failed: bool,
     legacy_claim: Option<(usize, u64, u64)>,
@@ -213,13 +236,19 @@ impl Volume {
             Err("Linux home volume unavailable") => None,
             Err(err) => return Err(err),
         };
-        for (file_id, backing, _) in scan_file_backed_homes() {
+        let (files, failed) = scan_file_backed_homes();
+        if let Some(error) = failed {
+            // The missing file can hold a second volume with this identifier.
+            return Err(error);
+        }
+        for (file_id, backing, _) in files {
             if file_id == id && selected.replace(backing).is_some() {
                 return Err("duplicate Linux home volume");
             }
         }
         let backing = selected.ok_or("Linux home volume unavailable")?;
         let len = backing.len();
+        let disk = nvme::OpenDisk::new(backing.disk())?;
         let legacy_claim = backing_physical_claim(&backing);
         if let Some((disk, start, claim_len)) = legacy_claim {
             crate::storage_bridge::claim_legacy_range(disk, start, claim_len)?;
@@ -232,6 +261,7 @@ impl Volume {
         }
         Ok(Self {
             backing,
+            disk,
             len,
             failed: false,
             legacy_claim,
@@ -244,7 +274,7 @@ impl Volume {
                 let Some(off) = range.translate(offset, dst.len()) else {
                     return false;
                 };
-                nvme::read_bytes(range.disk, off, dst).is_ok()
+                self.disk.read(off, dst).is_ok()
             }
             VolumeBacking::Extents(map) => {
                 let Some(slices) = map.translate_slices(offset, dst.len()) else {
@@ -252,7 +282,7 @@ impl Volume {
                 };
                 let mut pos = 0usize;
                 for (phys, chunk_len) in slices {
-                    if nvme::read_bytes(map.disk, phys, &mut dst[pos..pos + chunk_len]).is_err() {
+                    if self.disk.read(phys, &mut dst[pos..pos + chunk_len]).is_err() {
                         return false;
                     }
                     pos += chunk_len;
@@ -271,7 +301,7 @@ impl Volume {
                     return false;
                 };
                 if !self.failed {
-                    self.failed = nvme::write_bytes_noflush(range.disk, off, src).is_err();
+                    self.failed = self.disk.write(off, src).is_err();
                 }
                 !self.failed
             }
@@ -282,9 +312,7 @@ impl Volume {
                 if !self.failed {
                     let mut pos = 0usize;
                     for (phys, chunk_len) in slices {
-                        if nvme::write_bytes_noflush(map.disk, phys, &src[pos..pos + chunk_len])
-                            .is_err()
-                        {
+                        if self.disk.write(phys, &src[pos..pos + chunk_len]).is_err() {
                             self.failed = true;
                             break;
                         }
@@ -300,11 +328,7 @@ impl Volume {
         if self.failed {
             return false;
         }
-        let disk = match &self.backing {
-            VolumeBacking::Range(range) => range.disk,
-            VolumeBacking::Extents(map) => map.disk,
-        };
-        if nvme::flush_disk(disk).is_err() {
+        if self.disk.flush().is_err() {
             self.failed = true;
         }
         !self.failed

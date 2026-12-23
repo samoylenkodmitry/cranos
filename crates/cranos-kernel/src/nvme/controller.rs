@@ -1,0 +1,352 @@
+//! One controller: its registers, its DMA memory and the hardware steps of its recovery.
+use super::queue::{NvmeCmd, NvmeQueue, Q_DEPTH};
+use super::{background, cpu, log, pci_read32, pci_write32, rd32, wr32, wr64};
+use cranos_runtime::nvme_recovery::{
+    Controller, Epoch, FATAL, Fault, Health, Lost, READY, Recovery, Setup,
+};
+
+type Result<T> = core::result::Result<T, &'static str>;
+
+const CC: u64 = 0x14;
+const CSTS: u64 = 0x1C;
+const COMMAND: u8 = 0x04;
+const BAR: u8 = 0x10;
+const MEMORY_SPACE: u32 = 0x0002;
+const BUS_MASTER: u32 = 0x0004;
+const SECOND: u64 = 1_000_000_000;
+
+pub(super) struct NvmeController {
+    pub(super) pci_loc: (u8, u8, u8),
+    pub(super) bar0: u64,
+    pub(super) model: String,
+    pub(super) serial: String,
+    pub(super) firmware: String,
+    pub(super) max_xfer_bytes: usize,
+    pub(super) admin_q: NvmeQueue,
+    pub(super) admin_buf_phys: u64,
+    pub(super) io_q: NvmeQueue,
+    pub(super) background: background::Slot,
+    pub(super) prp_list_phys: u64,
+    pub(super) bounce_phys: u64,
+    /// Identifier, sector size and number of sectors.
+    pub(super) namespaces: Vec<(u32, usize, u64)>,
+    pub(super) recovery: Recovery,
+    pci: PciState,
+    setup: SetupProgress,
+    /// The time of the next look at the status register.
+    next_check: u64,
+}
+
+/// Values of the firmware. A device that comes back has lost them.
+struct PciState {
+    id: u32,
+    command: u32,
+    bar: [u32; 2],
+    /// Offset and value of the PCIe device control register. It holds the payload size limits.
+    device_control: Option<(u8, u32)>,
+}
+
+impl PciState {
+    fn read((bus, dev, func): (u8, u8, u8)) -> Self {
+        let read = |at| pci_read32(bus, dev, func, at);
+        let mut device_control = None;
+        let mut at = if read(COMMAND) & (1 << 20) != 0 { read(0x34) as u8 & !3 } else { 0 };
+        for _ in 0..48 {
+            if at < 0x40 {
+                break;
+            }
+            let header = read(at);
+            if header as u8 == 0x10 {
+                device_control = Some((at + 8, read(at + 8) & 0xFFFF));
+                break;
+            }
+            at = (header >> 8) as u8 & !3;
+        }
+        Self {
+            id: read(0),
+            command: read(COMMAND) & 0xFFFF,
+            bar: [read(BAR), read(BAR + 4)],
+            device_control,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SetupProgress {
+    step: usize,
+    cid: Option<u16>,
+}
+
+/// The steps before the first namespace.
+pub(super) const IDENTIFY: usize = 0;
+pub(super) const QUEUE_COUNT: usize = 1;
+pub(super) const COMPLETION_QUEUE: usize = 2;
+pub(super) const SUBMISSION_QUEUE: usize = 3;
+const NAMESPACES: usize = 4;
+
+/// Serial number and model from an Identify Controller reply.
+pub(super) fn identity(reply: &[u8]) -> (String, String) {
+    let text = |bytes| core::str::from_utf8(bytes).unwrap_or("").trim();
+    let model = match text(&reply[24..64]) {
+        "" => "NVMe SSD",
+        model => model,
+    };
+    (text(&reply[4..24]).into(), model.into())
+}
+
+/// Sector size and number of sectors from an Identify Namespace reply.
+pub(super) fn geometry(reply: &[u8]) -> Option<(usize, u64)> {
+    let sectors = u64::from_le_bytes(reply[..8].try_into().unwrap());
+    let format = (reply[26] & 0x0F) as usize;
+    let shift = reply[128 + format * 4 + 2];
+    (sectors != 0 && (9..=12).contains(&shift)).then(|| (1usize << shift, sectors))
+}
+
+impl NvmeController {
+    pub(super) fn new(
+        pci_loc: (u8, u8, u8),
+        bar0: u64,
+        ready_limit_ms: u64,
+        admin_q: NvmeQueue,
+        io_q: NvmeQueue,
+        admin_buf_phys: u64,
+        prp_list_phys: u64,
+    ) -> Self {
+        Self {
+            pci_loc,
+            bar0,
+            admin_q,
+            io_q,
+            admin_buf_phys,
+            prp_list_phys,
+            pci: PciState::read(pci_loc),
+            recovery: Recovery::new(ready_limit_ms),
+            model: String::new(),
+            serial: String::new(),
+            firmware: String::new(),
+            max_xfer_bytes: 0,
+            bounce_phys: 0,
+            namespaces: Vec::new(),
+            background: background::Slot::default(),
+            setup: SetupProgress::default(),
+            next_check: 0,
+        }
+    }
+
+    pub(super) fn admin_reply(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.admin_buf_phys as *const u8, 4096) }
+    }
+
+    pub(super) fn setup_command(&self, step: usize) -> NvmeCmd {
+        const SIZE: u32 = (((Q_DEPTH - 1) as u32) << 16) | 1;
+        let mut cmd = NvmeCmd::ZERO;
+        match step {
+            IDENTIFY => (cmd.cdw0, cmd.prp1, cmd.cdw10) = (0x06, self.admin_buf_phys, 1),
+            // Strict controllers need the number of queues before the first queue. One
+            // submission queue and one completion queue are enough.
+            QUEUE_COUNT => (cmd.cdw0, cmd.cdw10) = (0x09, 0x07),
+            // The queue memory is contiguous. The queue sends no interrupt.
+            COMPLETION_QUEUE => {
+                (cmd.cdw0, cmd.prp1, cmd.cdw10, cmd.cdw11) = (0x05, self.io_q.rings().1, SIZE, 1)
+            }
+            SUBMISSION_QUEUE => {
+                (cmd.cdw0, cmd.prp1, cmd.cdw10, cmd.cdw11) =
+                    (0x01, self.io_q.rings().0, SIZE, (1 << 16) | 1)
+            }
+            _ => cmd = self.identify_namespace(self.namespaces[step - NAMESPACES].0),
+        }
+        cmd
+    }
+
+    pub(super) fn identify_namespace(&self, nsid: u32) -> NvmeCmd {
+        let mut cmd = NvmeCmd::ZERO;
+        (cmd.cdw0, cmd.nsid, cmd.prp1) = (0x06, nsid, self.admin_buf_phys);
+        cmd
+    }
+
+    /// The disk in the slot must be the known one.
+    fn check_setup(&self, step: usize, result: Result<u32>) -> Result<()> {
+        match step {
+            QUEUE_COUNT => return Ok(()),
+            _ => result?,
+        };
+        let same = match step {
+            IDENTIFY => identity(self.admin_reply()) == (self.serial.clone(), self.model.clone()),
+            COMPLETION_QUEUE | SUBMISSION_QUEUE => true,
+            _ => {
+                let (_, sector, count) = self.namespaces[step - NAMESPACES];
+                geometry(self.admin_reply()) == Some((sector, count))
+            }
+        };
+        if same { Ok(()) } else { Err("another disk is in the slot") }
+    }
+
+    /// The controller accepts commands and reports no fatal error.
+    pub(super) fn is_working(&mut self) -> bool {
+        matches!(self.status(), Some(status) if status & (READY | FATAL) == READY)
+    }
+
+    /// Admin commands change no recovery state. They wait for a working controller.
+    pub(super) fn admin_ready(&mut self) -> bool {
+        self.recovery.is_ready() && self.admin_q.prepare().is_ok()
+    }
+
+    pub(super) fn epoch(&self) -> Epoch {
+        self.recovery.epoch()
+    }
+
+    /// Checks the status register while a command is in flight. The caller asks in each poll. Most
+    /// calls read no register.
+    pub(super) fn stopped_during_command(&mut self, now: u64) -> bool {
+        if now < self.next_check {
+            return false;
+        }
+        self.next_check = now + SECOND / 100;
+        !self.is_working()
+    }
+
+    pub(super) fn command_started(&mut self, now: u64) {
+        self.next_check = now + SECOND / 100;
+    }
+
+    /// Advances the recovery by one step. No call waits. No command may be in flight.
+    pub(super) fn recover(&mut self) -> Result<()> {
+        let now = cpu::now_nanos();
+        let mut recovery = core::mem::take(&mut self.recovery);
+        let event = if !recovery.is_ready() {
+            recovery.step(now, self)
+        } else if self.io_q.prepare().is_err() {
+            self.io_q.fault().and_then(|fault| recovery.fault(now, fault, self))
+        } else if now >= self.next_check {
+            self.next_check = now + SECOND;
+            if self.is_working() { None } else { recovery.fault(now, Fault::Broken, self) }
+        } else {
+            None
+        };
+        self.recovery = recovery;
+        if let Some(event) = event {
+            log(self.pci_loc, event);
+        }
+        match self.recovery.health() {
+            Health::Ready => Ok(()),
+            Health::Recovering => Err("the NVMe controller is in recovery"),
+            Health::Failed => Err("the NVMe controller failed"),
+            Health::Removed => Err("the NVMe disk was removed"),
+        }
+    }
+
+    /// The time of the next useful call to `recover`.
+    pub(super) fn next_step(&self, now: u64) -> u64 {
+        if self.recovery.is_ready() {
+            self.next_check
+        } else if self.recovery.is_waiting() {
+            now + SECOND / 4
+        } else {
+            now
+        }
+    }
+
+    fn config(&self, at: u8) -> u32 {
+        pci_read32(self.pci_loc.0, self.pci_loc.1, self.pci_loc.2, at)
+    }
+
+    fn set_config(&self, at: u8, value: u32) {
+        pci_write32(self.pci_loc.0, self.pci_loc.1, self.pci_loc.2, at, value);
+    }
+}
+
+impl Controller for NvmeController {
+    fn status(&mut self) -> Option<u32> {
+        let status = rd32(self.bar0 + CSTS);
+        // A read without a device returns all ones on hardware. Some hosts return zero. A new
+        // device in the slot has no address yet.
+        if status & READY != 0 && status != u32::MAX {
+            return Some(status);
+        }
+        let present = self.config(0) == self.pci.id
+            && self.config(COMMAND) & MEMORY_SPACE != 0
+            && self.config(BAR) == self.pci.bar[0];
+        (present && status != u32::MAX).then_some(status)
+    }
+
+    fn abort(&mut self, cid: u16) -> bool {
+        if self.admin_q.prepare().is_err() {
+            return false;
+        }
+        let mut cmd = NvmeCmd::ZERO;
+        (cmd.cdw0, cmd.cdw10) = (0x08, (cid as u32) << 16 | 1);
+        // Nobody waits for the reply. The queue drops it.
+        let abort = self.admin_q.submit(cmd);
+        self.admin_q.abandon(abort);
+        true
+    }
+
+    fn lost_command(&mut self) -> Lost {
+        match (self.io_q.prepare(), self.io_q.fault()) {
+            (Ok(()), _) => Lost::Finished,
+            (_, Some(Fault::Timeout(_))) => Lost::Pending,
+            _ => Lost::Unknown,
+        }
+    }
+
+    fn disable(&mut self) {
+        wr32(self.bar0 + CC, rd32(self.bar0 + CC) & !1);
+    }
+
+    fn isolate(&mut self) {
+        self.set_config(COMMAND, self.pci.command & !BUS_MASTER);
+        // The write has reached the device when this read returns.
+        self.config(COMMAND);
+    }
+
+    fn enable(&mut self) {
+        self.admin_q.reset();
+        self.io_q.reset();
+        self.setup = SetupProgress::default();
+        self.set_config(COMMAND, self.pci.command | BUS_MASTER);
+        let (submissions, completions) = self.admin_q.rings();
+        wr32(self.bar0 + 0x24, (((Q_DEPTH - 1) as u32) << 16) | (Q_DEPTH - 1) as u32);
+        wr64(self.bar0 + 0x28, submissions);
+        wr64(self.bar0 + 0x30, completions);
+        // Pages of 4 KiB, submission entries of 64 bytes, completion entries of 16 bytes.
+        wr32(self.bar0 + CC, (4 << 20) | (6 << 16) | 1);
+    }
+
+    fn setup(&mut self) -> Setup {
+        if let Some(cid) = self.setup.cid {
+            let Some(result) = self.admin_q.completion(cid) else {
+                return Setup::Pending;
+            };
+            if let Err(reason) = self.check_setup(self.setup.step, result) {
+                return Setup::Refused(reason);
+            }
+            self.setup.cid = None;
+            self.setup.step += 1;
+        }
+        if self.setup.step == NAMESPACES + self.namespaces.len() {
+            return Setup::Done;
+        }
+        if self.admin_q.prepare().is_err() {
+            return Setup::Refused("the admin queue broke during the setup");
+        }
+        self.setup.cid = Some(self.admin_q.submit(self.setup_command(self.setup.step)));
+        Setup::Pending
+    }
+
+    fn restore(&mut self) -> bool {
+        if self.config(0) != self.pci.id {
+            return false;
+        }
+        // The device decodes no address while its address changes.
+        self.set_config(COMMAND, self.pci.command & !(MEMORY_SPACE | BUS_MASTER));
+        self.set_config(BAR, self.pci.bar[0]);
+        if self.pci.bar[0] & 4 != 0 {
+            self.set_config(BAR + 4, self.pci.bar[1]);
+        }
+        if let Some((at, value)) = self.pci.device_control {
+            self.set_config(at, value);
+        }
+        self.set_config(COMMAND, self.pci.command & !BUS_MASTER);
+        self.status().is_some()
+    }
+}

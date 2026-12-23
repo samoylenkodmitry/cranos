@@ -1,7 +1,7 @@
 //! CranOS adapter for generated, read-only time series. The registry owns runtime
 //! state and scheduling. Cranpose only holds a snapshot for the current frame.
 use crate::applications::Entry;
-use crate::app_window::AppWindow;
+use crate::app_window::{AppWindow, first_place};
 use crate::desktop_apps::DeChip;
 use crate::{cpu, fat32, persist, power};
 use alloc::rc::Rc;
@@ -327,8 +327,8 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
     }
     for (id, name, program, latest, peak, series) in views {
         cranpose::key(0x5441_534b_0000_0000u64 ^ id, move || {
-            let pos = 70.0 + (id % 8) as f32 * 28.0;
-            let state = rememberWindowStateAt(pos, pos, 430.0, 256.0);
+            let place = first_place(70.0 + (id % 8) as f32 * 28.0, 430.0, 256.0);
+            let state = rememberWindowStateAt(place.x, place.y, 430.0, 256.0);
             bind_window(id, state);
             let series = Rc::clone(&series);
             let p = palette();

@@ -153,8 +153,9 @@ sequenceDiagram
 
 ## 6. Storage, Host VFS Grants & Clipboard Gate
 
-- **NVMe I/O**: Writeback mode (`nvme::write_bytes_noflush`) with advertised `VIRTIO_BLK_F_FLUSH` honoring explicit guest `VIRTIO_BLK_T_FLUSH` barriers and BSP contiguous write coalescing.
+- **NVMe I/O**: Writeback mode (`nvme::OpenDisk::write`) with advertised `VIRTIO_BLK_F_FLUSH` honoring explicit guest `VIRTIO_BLK_T_FLUSH` barriers and BSP contiguous write coalescing.
 - **Flush**: A writable partition of the storage guest offers `VIRTIO_BLK_F_FLUSH`. An fsync in a folder home becomes an NVMe flush. A failed flush makes the volume read-only until the storage guest starts again. The [boot test](../scripts/test_storage_faults_boot.py) drops the write cache of a [test disk](../scripts/fault_disk.py) after a clean stop. It also lets the disk refuse each flush.
+- **Disk faults**: The driver ends a lost command with an abort or a controller reset. See [private files](private-files.md#a-disk-that-stops-answering-or-leaves).
 - **Filesystems**: Pure-Rust `ext4`, `NTFS`, `exFAT`, `FAT32`, and `ISO 9660` drivers plus a host-mediated read-only/overlay-CoW VFS hypercall (`HC_VFS_RO`) that mounts host files, directories, and Windows Steam NTFS libraries directly into containers without copying.
 - **Persistence**: Per-container dedicated ext4 volumes (`home=<uuid>`), host directories (`home=dir:/...`), or ephemeral tmpfs overlays (`Temporary`), configurable live via `/EFI/cranos/LINUX.CFG` or `POST /config/containers`.
 - **Granted folders**: A program in a guest can send file requests without the kernel of its guest. CranOS sends the length of the granted folder with each request. The storage service follows no link after it. The guest kernel reads a link with `OP_READLINK` and resolves it in its own tree. A `STORAGE.CPO` without `guest-base-v1` follows such links. The kernel log and `guest_folders` in `/storage/service` report it.

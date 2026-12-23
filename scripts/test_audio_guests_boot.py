@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Record two Linux guests that play different tones on one emulated output.
+
+The host needs KVM with nested AMD SVM and ALSA development files. The image
+comes from scripts/linux_app/build.py with --calculator and --audio.
+"""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+from audio_capture import RATE, defects, level, load, spans, tail
+from cranos_ctl import CranosClient
+from linux_guest import start_entry, surfaces
+from make_usb_image import build_image
+from test_ext4_boot import build_gpt_ext4_disk
+from test_rust_app import Desktop
+from test_task_boot import probe
+
+LOW, HIGH = 480, 960  # The first guest plays on the left channel, the others on the right one.
+CALCULATOR = "exec /usr/bin/xcalc -geometry 540x580+285+60"
+APPS = {
+    "low": f"/mnt/tone {LOW} left &\n{CALCULATOR}",
+    "high": f"/mnt/tone {HIGH} right &\n{CALCULATOR}",
+    "crash": f"/mnt/tone {HIGH} right crash 6 &\n{CALCULATOR}",
+    "web": "export CRANOS_OPEN_URL=file:///mnt/tone.html\nexec bash /mnt/apps/chrome.sh",
+}
+PAGE = f"""<title>Tone</title><body style="background:#246">
+<script>
+// Chrome starts audio after a click.
+document.onpointerdown = () => {{
+    document.onpointerdown = null;
+    const audio = new AudioContext({{sampleRate: {RATE}}});
+    const tone = new OscillatorNode(audio, {{frequency: {HIGH}}});
+    const gain = new GainNode(audio, {{gain: 0.25}});
+    tone.connect(gain).connect(new StereoPannerNode(audio, {{pan: 1}})).connect(audio.destination);
+    tone.start();
+}};
+</script>
+"""
+CLIP, LAP = 60000 / RATE, 512 * 1024 / 4 / RATE  # Seconds of the longest clip and of the DMA buffer.
+
+
+def fixture(tmp, source):
+    # Never edit the original installation.
+    image = tmp / "desktop.img"
+    subprocess.run(["cp", "--sparse=always", source, image], check=True)
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", Path(__file__).with_name("test_tone.c"),
+                    "-lasound", "-lm", "-o", tmp / "tone"], check=True)
+    (tmp / "tone.html").write_text(PAGE)
+    commands = ["write tone /tone", "sif /tone mode 0104755", "sif /tone uid 0",
+                "write tone.html /tone.html", "sif /tone.html mode 0100644"]
+    for name, command in APPS.items():
+        (tmp / f"{name}.sh").write_text(command + "\n")
+        commands += [f"write {name}.sh /apps/{name}.sh", f"sif /apps/{name}.sh mode 0100755"]
+    subprocess.run(["debugfs", "-w", "-f", "-", image], cwd=tmp, input="\n".join(commands) + "\n",
+                   text=True, check=True, stdout=subprocess.DEVNULL)
+    return image
+
+
+def exercise(port, args, record):
+    d = Desktop(CranosClient("127.0.0.1", port), args.capture)
+    names = list(APPS)
+
+    def note(text):
+        state = d.get("/audio")
+        streams = [(s["id"], s.get("underruns"), s.get("dropped_frames")) for s in state["active_streams"]]
+        print(f"{text}: output {state.get('output')}, underruns {state['underruns']}, "
+              f"streams (id, underruns, dropped) {streams}", flush=True)
+        return state
+
+    def tones():
+        return [level(samples, hz, 0, len(samples)) > 4000 for samples, hz in zip(tail(record), (LOW, HIGH))]
+
+    def sounds(low, high, seconds=60):
+        end = time.monotonic() + seconds
+        while (heard := tones()) != [low, high]:
+            assert time.monotonic() < end, (heard, d.get("/audio"))
+            time.sleep(.05)
+
+    def close(surface):
+        d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
+
+    d.post("/audio", {"volume_pct": 100})
+    low = start_entry(d, names.index("low"))
+    sounds(True, False)
+    # The launch of a guest blocks the desktop core, which also serves the disk of the first
+    # guest. A guest that waits for its disk sends no audio. Let its program finish the start.
+    time.sleep(3)
+    note("one guest")
+    other = start_entry(d, names.index("web" if args.chrome else "high"))
+    if args.chrome:
+        end = time.monotonic() + 60
+        while not tones()[1]:
+            assert time.monotonic() < end, "Chrome plays no tone"
+            # The page takes the click after Chrome shows the window.
+            d.click((900, 560))
+            time.sleep(1)
+    sounds(True, True)
+    note("two guests")
+    count, longest, began = 0, 0, time.monotonic()
+    while time.monotonic() - began < LAP + 1:
+        at = time.monotonic()
+        d.post("/esp/write", {"path": "/esp/SAVE.TXT", "content": chr(65 + count % 26) * 60000, "confirm": True})
+        longest = max(longest, time.monotonic() - at)
+        count += 1
+    assert tones() == [True, True]
+    note(f"{count} file saves in {time.monotonic() - began:.1f} s, the longest took {longest * 1000:.0f} ms")
+    close(other)
+    sounds(True, False)
+    time.sleep(3)
+    note("the other guest stopped")
+    start_entry(d, names.index("crash"))
+    sounds(True, True)
+    note("second run")
+    end = time.monotonic() + 30
+    while len(surfaces(d.get("/vm/window"))) > 1:
+        assert time.monotonic() < end, "the guest did not reset"
+        time.sleep(.1)
+    sounds(True, False)
+    time.sleep(3)
+    state = note("the other guest crashed")
+    survivor = state["active_streams"][0]
+    close(low)
+    end = time.monotonic() + 5
+    while (state := d.get("/audio"))["active_streams"] or state.get("output", "idle") != "idle":
+        assert time.monotonic() < end, state
+        time.sleep(.05)
+    size = record.stat().st_size
+    time.sleep(1)
+    assert record.stat().st_size == size, "the output runs after the last exit"
+    note("the last guest stopped")
+    return survivor
+
+
+def check(path, survivor):
+    left, right = load(path)
+    (first, last), = spans(left)
+    others = spans(right)
+    gaps = [(at, quiet) for at, quiet in defects(left, RATE // LOW, first, last)]
+    for name, samples, hz, start, end in [("left", left, LOW, first, last), *(("right", right, HIGH, *o) for o in others)]:
+        print(name, f"{start / RATE:.3f} to {end / RATE:.3f} s, breaks (s, silent ms)",
+              [(round(at / RATE, 3), round(quiet * 1000 / RATE, 1)) for at, quiet in defects(samples, RATE // hz, start, end)])
+    print(f"the first guest had {survivor.get('underruns')} underruns and "
+          f"{sum(quiet > 0 for _, quiet in gaps)} audible gaps")
+    assert len(others) == 2, others
+    assert min(end - start for start, end in others) / RATE > max(CLIP, LAP), others
+    assert last > others[1][1] + 2 * RATE, "the survivor stopped with the other guest"
+    for _, end in others:
+        near = [quiet for at, quiet in gaps if end - RATE // 5 < at < end + 2 * RATE]
+        assert sum(near) < RATE // 20, f"the end of the other guest silenced the survivor for {near} samples"
+    assert max((quiet for _, quiet in gaps), default=0) < RATE // 10, gaps
+    # Each start of the other guest can cost one gap. It must restore the lead, not lead to more gaps.
+    assert sum(quiet > 0 for _, quiet in gaps) <= 3, gaps
+
+
+def run(args):
+    with tempfile.TemporaryDirectory(dir=args.work) as directory:
+        tmp = Path(directory)
+        image = fixture(tmp, args.image)
+        build_gpt_ext4_disk(str(image), str(tmp / "data.img"), str(tmp / "root"), kernel=args.kernel)
+        rows = "".join(f"desktop {name}+audio {name.title()} tone\n" for name in APPS)
+        (tmp / "LINUX.CFG").write_text(rows)
+        build_image(str(args.efi), str(tmp / "esp.img"), None,
+                    extra_esp_files=[("LINUX.CFG", str(tmp / "LINUX.CFG")), ("CRANOSBL.CPO", str(args.initrd))],
+                    net_cfg="ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3")
+        record = args.capture / "guests.wav"
+        try:
+            survivor = probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=10240, cpus=8,
+                             audio_capture=record, exercise=lambda port: exercise(port, args, record))
+        finally:
+            shutil.copy(tmp / "serial.log", args.capture / "guests.log")
+        check(record, survivor)
+        print("PASS two guests, a file save, a stop, a crash and silence after the last exit")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    for option in ("efi", "image", "initrd", "capture"):
+        p.add_argument("--" + option, required=True, type=Path)
+    p.add_argument("--kernel", required=True, help="Linux kernel of the guests")
+    p.add_argument("--chrome", action="store_true", help="play the second tone with Web Audio in Chrome")
+    p.add_argument("--work", type=Path, help="folder for the temporary disks")
+    args = p.parse_args()
+    args.capture.mkdir(exist_ok=True)
+    run(args)

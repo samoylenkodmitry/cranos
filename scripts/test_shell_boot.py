@@ -271,9 +271,9 @@ def exercise_narrow(client, log_path, capture):
     bmp = d.screen("narrow-init")
     _, _, width, height = struct.unpack_from("<IIii", bmp, 10)
     height = abs(height)
-    assert width <= 1024 and height <= 768, (width, height)
+    assert (width, height) == (832, 624), (width, height)
 
-    # 1. Open all 7 built-in windows outside the dock and 10 native processes on a narrow screen.
+    # 1. Open all 7 built-in windows outside the dock and 4 native processes on a narrow screen.
     for name in ("guest", "triage", "terminal", "editor", "kiwix", "web", "apps"):
         d.post("/desktop", {"action": "open", "app": name})
     running = [app("open", a) for a in app("list") if a["kind"] == "Process"]
@@ -497,8 +497,9 @@ def main():
         )
         narrow_tmp = tmp / "narrow"
         narrow_tmp.mkdir()
-        # Eight more programs stand before ONE and TWO, so both go to the overflow list.
-        crowd = [f"FILL{n}.ELF" for n in range(8)]
+        # Two more programs stand before ONE and TWO, so both go to the overflow list.
+        # The list of programs has room for four.
+        crowd = [f"FILL{n}.ELF" for n in range(2)]
         manifest = narrow_tmp / "APPS.TXT"
         manifest.write_text("".join(f"{name} Program {n}\n" for n, name in enumerate(crowd))
                             + "ONE.ELF Example\nTWO.ELF Example\n")
@@ -515,7 +516,8 @@ def main():
             narrow_tmp,
             image,
             virtual_clock=True,
-            vga="cirrus",
+            # 832x624 is the largest mode in 2 MiB. The dock holds 14 icons there.
+            extra_devices=("-global", "VGA.vgamem_mb=2"),
             exercise=lambda port: exercise_narrow(
                 CranosClient("127.0.0.1", port), narrow_tmp / "serial.log", args.capture
             ),

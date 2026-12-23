@@ -12,6 +12,7 @@ use cranos_runtime::audio::{
     AudioConfig, MicSource, OutputSink,
     mic::MicBuffer,
     mixer::{ActiveSource, Source},
+    player::Route,
 };
 
 use crate::sync::SpinMutex;
@@ -21,18 +22,12 @@ struct AudioState {
     cfg: AudioConfig,
     mic: MicBuffer,
     mic_consumers: u32,
-    out_peak: u16,
-    speaker_frames_sent: u64,
-    headset_frames_sent: u64,
 }
 
 static AUDIO: SpinMutex<AudioState> = SpinMutex::new(AudioState {
     cfg: AudioConfig::default_const(),
     mic: MicBuffer::new(),
     mic_consumers: 0,
-    out_peak: 0,
-    speaker_frames_sent: 0,
-    headset_frames_sent: 0,
 });
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +37,8 @@ pub struct AudioStreamInfo {
     pub gain_pct: u8,
     pub muted: bool,
     pub queued_frames: usize,
+    pub underruns: u64,
+    pub dropped_frames: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +54,9 @@ pub struct AudioUiSnapshot {
     pub mic_packets: u64,
     pub mic_buffered_bytes: usize,
     pub underruns: u64,
+    pub dropped_frames: u64,
+    /// `none`, `idle` or `playing`.
+    pub output: &'static str,
     pub active_streams: Vec<AudioStreamInfo>,
 }
 
@@ -79,12 +79,13 @@ pub fn config() -> AudioConfig {
     AUDIO.lock().cfg
 }
 
+pub fn route() -> Route {
+    Route::new(&config(), vr_runtime::is_connected(), hda::is_ready())
+}
+
 pub fn effective_sinks() -> (bool, bool) {
-    let cfg = AUDIO.lock().cfg;
-    if cfg.muted || cfg.volume_pct == 0 {
-        return (false, false);
-    }
-    cfg.output_sink.resolve(vr_runtime::is_connected(), hda::is_ready())
+    let route = route();
+    (route.speakers, route.headset)
 }
 
 /// Applies a persisted or updated [`AudioConfig`] live to Intel HDA hardware amps and VR mic state.
@@ -98,9 +99,10 @@ pub fn sync_from_system_config(cfg: AudioConfig) {
         cfg.mic_enabled && cfg.mic_source != MicSource::Off && st.mic_consumers > 0
     };
     let (to_speakers, _) = cfg.output_sink.resolve(vr_runtime::is_connected(), hda::is_ready());
-    if hda::is_ready() {
-        hda::set_hw_volume(cfg.volume_pct, cfg.muted || !to_speakers);
-    }
+    hda::set_hw_volume(AudioConfig {
+        muted: cfg.muted || !to_speakers,
+        ..cfg
+    });
     if !to_speakers || cfg.muted {
         hda::stop_speakers_only();
     }
@@ -186,13 +188,6 @@ pub fn unregister_mic_consumer() {
     vr_runtime::set_mic_wanted(want);
 }
 
-pub fn record_mix_telemetry(peak: u16, speaker_frames: u64, headset_frames: u64) {
-    let mut st = AUDIO.lock();
-    st.out_peak = peak;
-    st.speaker_frames_sent = st.speaker_frames_sent.saturating_add(speaker_frames);
-    st.headset_frames_sent = st.headset_frames_sent.saturating_add(headset_frames);
-}
-
 pub fn play_test_chime() -> bool {
     hda::play_chord_async("C5+E5+G5", 220, hda::WaveKind::Sine)
 }
@@ -211,6 +206,8 @@ fn map_sources(sources: Vec<ActiveSource>) -> Vec<AudioStreamInfo> {
                 gain_pct: s.gain_pct,
                 muted: s.muted,
                 queued_frames: s.queued_frames,
+                underruns: s.underruns,
+                dropped_frames: s.dropped_frames,
             },
             Source::Process(id) => AudioStreamInfo {
                 kind: "native",
@@ -218,6 +215,8 @@ fn map_sources(sources: Vec<ActiveSource>) -> Vec<AudioStreamInfo> {
                 gain_pct: s.gain_pct,
                 muted: s.muted,
                 queued_frames: s.queued_frames,
+                underruns: s.underruns,
+                dropped_frames: s.dropped_frames,
             },
         })
         .collect()
@@ -226,25 +225,25 @@ fn map_sources(sources: Vec<ActiveSource>) -> Vec<AudioStreamInfo> {
 pub fn snapshot() -> AudioUiSnapshot {
     let hda_ready = hda::is_ready();
     let headset_connected = vr_runtime::is_connected();
-    let active_streams = map_sources(hda::stream::active_sources());
-    let underruns = hda::stream::underruns();
     let hda_summary = hda::summary_line();
+    let stream = hda::stream::status();
+    let (speakers_active, headset_active) = effective_sinks();
     let st = AUDIO.lock();
-    let (speakers_active, headset_active) =
-        st.cfg.output_sink.resolve(headset_connected, hda_ready);
     AudioUiSnapshot {
         cfg: st.cfg,
         hda_ready,
         hda_summary,
         headset_connected,
-        speakers_active: speakers_active && !st.cfg.muted && st.cfg.volume_pct > 0,
-        headset_active: headset_active && !st.cfg.muted && st.cfg.volume_pct > 0,
-        out_peak_pct: peak_to_pct(st.out_peak),
+        speakers_active,
+        headset_active,
+        out_peak_pct: peak_to_pct(stream.peak),
         mic_peak_pct: peak_to_pct(st.mic.peak),
         mic_packets: st.mic.packets_in,
         mic_buffered_bytes: st.mic.buffered_bytes(),
-        underruns,
-        active_streams,
+        underruns: stream.underruns,
+        dropped_frames: stream.dropped_frames,
+        output: hda::state(),
+        active_streams: map_sources(stream.sources),
     }
 }
 
@@ -260,6 +259,8 @@ pub fn status_json() -> String {
                 "gain_pct": s.gain_pct,
                 "muted": s.muted,
                 "queued_frames": s.queued_frames,
+                "underruns": s.underruns,
+                "dropped_frames": s.dropped_frames,
             })
         })
         .collect();
@@ -280,6 +281,8 @@ pub fn status_json() -> String {
         "out_peak_pct": snap.out_peak_pct,
         "mic_peak_pct": snap.mic_peak_pct,
         "underruns": snap.underruns,
+        "dropped_frames": snap.dropped_frames,
+        "output": snap.output,
         "active_streams": streams,
     })
     .to_string()

@@ -10,7 +10,7 @@ use std::sync::Mutex;
 type Result<T> = core::result::Result<T, &'static str>;
 
 struct Disk {
-    index: usize,
+    disk: nvme::OpenDisk,
     bytes: usize,
 }
 
@@ -19,13 +19,13 @@ impl Source for Disk {
         self.bytes
     }
     async fn read(&mut self, at: usize, data: &mut [u8]) -> Result<()> {
-        nvme::background::transfer(self.index, at, data, false).await
+        nvme::background::transfer(&self.disk, at, data, false).await
     }
 }
 
 fn disks() -> impl Iterator<Item = Result<Disk>> {
     (0..nvme::disk_count()).filter_map(|index| {
-        let Some(info) = nvme::disk_info(index) else {
+        let (Some(info), Ok(disk)) = (nvme::disk_info(index), nvme::OpenDisk::new(index)) else {
             return Some(Err("namespace unavailable"));
         };
         if !matches!(info.sector_size, 512 | 4096) {
@@ -34,7 +34,7 @@ fn disks() -> impl Iterator<Item = Result<Disk>> {
         Some(
             (info.total_sectors as usize)
                 .checked_mul(info.sector_size)
-                .map(|bytes| Disk { index, bytes })
+                .map(|bytes| Disk { disk, bytes })
                 .ok_or("namespace too large"),
         )
     })

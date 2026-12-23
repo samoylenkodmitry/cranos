@@ -4130,7 +4130,11 @@ fn kernel_main(
         } else {
             None
         };
-        if was_guest_target != now_guest_target {
+        // The guest window of a drag keeps the focus until the release, also when a panel opens
+        // above it. A guest releases its buttons when it loses the focus. The release of the drag
+        // would then reach the window a second time.
+        let dragged = ui.pressed_window_state().and_then(live_window::v2_host_id_for_state);
+        if was_guest_target != now_guest_target && (dragged.is_none() || dragged != was_guest_target) {
             if let Some(old_wid) = was_guest_target {
                 for (evdev_code, _) in key_tracker.release_for_blur(old_wid) {
                     if old_wid.0 >= 1000 {
@@ -4141,8 +4145,8 @@ fn kernel_main(
                 }
             }
             live_window::set_v2_focus(v2_active_wid);
+            was_guest_target = now_guest_target;
         }
-        was_guest_target = now_guest_target;
         let mut first_action = None;
         let mut pointer_dirty = false;
         while let Some(ev) = input::pop() {
